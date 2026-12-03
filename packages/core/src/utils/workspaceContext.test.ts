@@ -10,10 +10,24 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { resolveWorkspacePath, WorkspaceContext } from './workspaceContext.js';
 
+// 【補足】このファイルの役割: workspaceContext.ts の WorkspaceContext（セッションで操作を許可する
+// ワークスペースディレクトリ群を管理し、任意のパスがその配下かを判定するクラス）の単体テスト。
+// isPathWithinWorkspace() はファイル系ツールやシェルが「ワークスペース外へのアクセス」を拒否する
+// セキュリティ境界の中核なので、シンボリックリンクで外へ抜ける・存在しないパス・循環リンクといった
+// 抜け道を重点的に検証している。モックは使わず、実際の一時ディレクトリとリンクを作って試す。
+// その他、ディレクトリの追加・削除・置き換え、変更通知リスナー（MCP の roots 通知などが購読する）、
+// 削除できない「初期ディレクトリ（cwd）」の扱いを確認する。
+
 /**
  * Creates a fresh temp dir with `subdirs` inside it and returns
  * [tempDir, ...subdir paths]. os.tmpdir() can return a path using a symlink
  * (standard on macOS), so the temp dir is fully resolved with realpathSync.
+ *
+ * 日本語
+ * 新しい一時ディレクトリを作ってその中に `subdirs` を作成し、[tempDir, ...サブディレクトリのパス] を返す。
+ * os.tmpdir() はシンボリックリンクを含むパスを返すことがある（macOS では標準）ため、
+ * realpathSync で一時ディレクトリを完全に実体パスへ解決している。
+ * 【補足】解決しないと、WorkspaceContext 側が realpath で比較した結果とずれてテストが誤って失敗する。
  */
 function makeTempDirs(prefix: string, ...subdirs: string[]): string[] {
   const tempDir = fs.realpathSync(
@@ -24,7 +38,7 @@ function makeTempDirs(prefix: string, ...subdirs: string[]): string[] {
   return [tempDir, ...dirs];
 }
 
-/** Registers a directories-changed spy on `ctx`. */
+/** Registers a directories-changed spy on `ctx`. （`ctx` にディレクトリ変更を監視するスパイ関数を登録して返す） */
 function listenTo(ctx: WorkspaceContext) {
   const listener = vi.fn();
   ctx.onDirectoriesChanged(listener);
@@ -59,6 +73,7 @@ describe('WorkspaceContext with real filesystem', () => {
       expect(ctx.getDirectories()).toEqual([cwd, otherDir]);
     });
 
+    // 【補足】追加ディレクトリが空でも、cwd だけは必ず含まれる。
     it('should handle empty initialization', () => {
       const directories = new WorkspaceContext(cwd, []).getDirectories();
       expect(directories).toHaveLength(1);
@@ -86,6 +101,7 @@ describe('WorkspaceContext with real filesystem', () => {
       expect(ctx.getDirectories()).toHaveLength(2);
     });
 
+    // 【補足】シンボリックリンクを追加すると、リンク先の実体パスで登録される（以降の判定を実体で行うため）。
     it('should handle symbolic links correctly', () => {
       const realDir = path.join(tempDir, 'real');
       fs.mkdirSync(realDir, { recursive: true });
@@ -98,6 +114,8 @@ describe('WorkspaceContext with real filesystem', () => {
     });
   });
 
+  // 【補足】isPathWithinWorkspace の判定。ツールが新規ファイルを作る場合もあるため、存在しないパスでも
+  // 親をたどってワークスペース配下なら許可する。ワークスペースの親やファイルシステムのルートは拒否。
   describe('path validation', () => {
     it('should accept paths within workspace directories', () => {
       const ctx = new WorkspaceContext(cwd, [otherDir]);
@@ -150,6 +168,7 @@ describe('WorkspaceContext with real filesystem', () => {
       expect(ctx.isPathWithinWorkspace(nonExistentPath)).toBe(true);
     });
 
+    // 【補足】途中のディレクトリが存在しないパスでも、resolveWorkspacePath が形を変えずに返すことを確認。
     it('should preserve paths with missing intermediate components', () => {
       const ctx = new WorkspaceContext(cwd);
       const nonExistentPath = path.join(cwd, 'missing', 'nested.txt');
@@ -158,16 +177,19 @@ describe('WorkspaceContext with real filesystem', () => {
       expect(ctx.isPathWithinWorkspace(nonExistentPath)).toBe(true);
     });
 
+    // 【補足】ワークスペース内に置いたシンボリックリンク経由のパス判定。リンク先がワークスペース内なら許可、
+    // 外（tempDir 直下）なら、たとえリンク自体はワークスペース内にあっても拒否する。
+    // これがないと「cwd/link → /etc」のようなリンクで外部のファイルを読み書きできてしまう。
     describe('with symbolic link', () => {
       let symlinkDir: string;
 
-      /** Whether a fresh cwd-rooted context accepts a path under the link. */
+      /** Whether a fresh cwd-rooted context accepts a path under the link. （cwd をルートにした新しいコンテキストが、リンク配下のパスを許可するか） */
       const acceptsUnderLink = (...segments: string[]) =>
         new WorkspaceContext(cwd).isPathWithinWorkspace(
           path.join(symlinkDir, ...segments),
         );
 
-      /** Links cwd/symlink-file to a new `real-dir` created under `parent`. */
+      /** Links cwd/symlink-file to a new `real-dir` created under `parent`. （`parent` の下に `real-dir` を作り、cwd/symlink-file からそこへリンクを張る） */
       const linkRealDirUnder = (parent: string) => {
         const realDir = path.join(parent, 'real-dir');
         fs.mkdirSync(realDir, { recursive: true });
@@ -207,6 +229,7 @@ describe('WorkspaceContext with real filesystem', () => {
           expect(acceptsUnderLink('deep', 'does-not-exist.txt')).toBe(false);
         });
 
+        // 【補足】途中までは実在し、末端だけ存在しないパスでも、実在部分を実体解決して外部と判定できること。
         it('should reject partially non-existent deep paths', () => {
           fs.mkdirSync(path.join(symlinkDir, 'deep'), { recursive: true });
           expect(acceptsUnderLink('deep', 'does-not-exist.txt')).toBe(false);
@@ -241,17 +264,25 @@ describe('WorkspaceContext with real filesystem', () => {
         const linkA = path.join(cwd, 'link-a');
         const linkB = path.join(cwd, 'link-b');
         // Create a circular dependency: linkA -> linkB -> linkA
+        // 循環参照を作る: linkA -> linkB -> linkA
         fs.symlinkSync(linkB, linkA, 'dir');
         fs.symlinkSync(linkA, linkB, 'dir');
 
         // fs.realpathSync should throw ELOOP, and isPathWithinWorkspace should
         // handle it gracefully and return false.
+        //
+        // 日本語
+        // fs.realpathSync は ELOOP（リンクの循環）例外を投げるはずで、isPathWithinWorkspace はそれを
+        // うまく処理して false（安全側）を返すべき。
         expect(ctx.isPathWithinWorkspace(linkA)).toBe(false);
         expect(ctx.isPathWithinWorkspace(linkB)).toBe(false);
       });
     });
   });
 
+  // 【補足】ディレクトリ集合が実際に変わったときだけリスナーへ通知する（重複追加や同じ集合の再設定では通知しない）。
+  // onDirectoriesChanged の戻り値は購読解除関数。あるリスナーが例外を投げても他のリスナーへの通知や
+  // 呼び出し元の処理は止まらないことも確認する。
   describe('onDirectoriesChanged', () => {
     it('should call listener when adding a directory', () => {
       const ctx = new WorkspaceContext(cwd);
@@ -326,6 +357,7 @@ describe('WorkspaceContext with real filesystem', () => {
     });
   });
 
+  // 【補足】内部配列そのものではなくコピーを返す（呼び出し元が配列を書き換えても内部状態が壊れない防御的コピー）。
   describe('getDirectories', () => {
     it('should return a copy of directories array', () => {
       const ctx = new WorkspaceContext(cwd);
@@ -337,6 +369,8 @@ describe('WorkspaceContext with real filesystem', () => {
     });
   });
 
+  // 【補足】作業ディレクトリの移動（config.ts の relocateWorkingDirectory）で初期ディレクトリを差し替えても、
+  // 実行中に追加されたディレクトリは保持され、新しいルートは削除不可・追加分は削除可のままであること。
   describe('applyRootDirectories', () => {
     it('should preserve runtime-added directories when changing roots', () => {
       const runtimeDir = path.join(tempDir, 'runtime-added');
@@ -359,6 +393,7 @@ describe('WorkspaceContext with real filesystem', () => {
   });
 });
 
+// 【補足】追加ディレクトリのうち存在しないものはエラーにせず読み飛ばす。
 describe('WorkspaceContext with optional directories', () => {
   let tempDir: string;
   let cwd: string;
@@ -390,6 +425,8 @@ describe('WorkspaceContext with optional directories', () => {
   });
 });
 
+// 【補足】removeDirectory の戻り値は成功可否。初期ディレクトリ（cwd）は削除できず、構築時に渡した追加
+// ディレクトリや実行中に追加したものは削除できる。実際に削除できたときだけリスナーへ通知する。
 describe('WorkspaceContext removeDirectory', () => {
   let tempDir: string;
   let cwd: string;
@@ -420,6 +457,7 @@ describe('WorkspaceContext removeDirectory', () => {
   it('should not remove the initial cwd directory', () => {
     const ctx = new WorkspaceContext(cwd, [addedDir]);
     // Only cwd is truly initial (non-removable)
+    // 本当の意味で「初期（削除不可）」なのは cwd だけ
     expect(ctx.removeDirectory(cwd)).toBe(false);
     expect(ctx.getDirectories()).toContain(cwd);
   });
@@ -427,6 +465,7 @@ describe('WorkspaceContext removeDirectory', () => {
   it('should allow removing an additional directory passed at construction', () => {
     const ctx = new WorkspaceContext(cwd, [addedDir]);
     // additionalDirectories are NOT initial — they can be removed
+    // additionalDirectories は初期ディレクトリではないので削除できる
     expect(ctx.removeDirectory(addedDir)).toBe(true);
     expect(ctx.getDirectories()).not.toContain(addedDir);
   });
@@ -451,11 +490,12 @@ describe('WorkspaceContext removeDirectory', () => {
 
     const listener = listenTo(ctx);
 
-    ctx.removeDirectory(addedDir); // not in workspace
+    ctx.removeDirectory(addedDir); // not in workspace （ワークスペースに含まれていない）
     expect(listener).not.toHaveBeenCalled();
   });
 });
 
+// 【補足】isInitialDirectory は「削除不可の初期ディレクトリか」を返す。true になるのは cwd のみ。
 describe('WorkspaceContext isInitialDirectory', () => {
   let tempDir: string;
   let cwd: string;
@@ -483,6 +523,7 @@ describe('WorkspaceContext isInitialDirectory', () => {
   it('should return false for an additional directory passed at construction', () => {
     const ctx = new WorkspaceContext(cwd, [additionalDir]);
     // additionalDirectories are no longer considered 'initial'
+    // additionalDirectories は（以前と異なり）もう「初期」とはみなされない
     expect(ctx.isInitialDirectory(additionalDir)).toBe(false);
   });
 

@@ -16,6 +16,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// 【補足】このファイルの役割: `npm run build:vscode` から実行され、VS Code 拡張
+// （packages/vscode-ide-companion、パッケージ名 qwen-code-vscode-ide-companion）の `package` スクリプトを
+// ルートディレクトリから呼び出すだけの薄いラッパー。`npm run build:all` の最後の工程でもある。
 
 import { execSync } from 'node:child_process';
 import { dirname, join } from 'node:path';

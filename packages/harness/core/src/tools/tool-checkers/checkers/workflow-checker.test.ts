@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: workflow-checker.ts の createWorkflowToolChecker() のテスト。
+// Workflow ツール（名前付きの定型ワークフローを起動するツール）の権限チェックを検証する。
+// デフォルトは ask で「このワークフローを今後許可」の提案が付く。`Workflow(nightly)` ルールは
+// 名前の完全一致でのみ効く。名前（識別子）が無い呼び出しは記憶しようがないので提案なしの ask。
 import { describe, expect, it } from 'vitest';
 import {
   PermissionModes,
@@ -15,6 +19,7 @@ import {
 import { createWorkflowToolChecker } from './workflow-checker.js';
 import type { ToolPermissionReason } from '../checker-reasons.js';
 
+// 【補足】空ルールセットに overrides を上書きするヘルパー。
 function rules(overrides: Partial<PermissionRules> = {}): PermissionRules {
   return { allow: {}, deny: {}, ask: {}, ...overrides };
 }
@@ -48,6 +53,7 @@ describe('workflow tool check', () => {
     }
   });
 
+  // 【補足】'nightly' のルールは 'nightly-2' には一致しない（前方一致ではない）。
   it('matches the name exactly', async () => {
     const ruleSet = rules({ allow: { localSettings: ['Workflow(nightly)'] } });
     expect(

@@ -4,6 +4,15 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割:
+// パース済みの PowerShell コマンドから「どのファイルパスを読む / 書くか」を静的に抽出する。
+// 結果（PowerShellPathAnalysis）は powerShellPermissions.ts の analyzePowerShellPaths() 呼び出し部で使われ、
+// - 読み取り / 書き込み対象がワークスペース内かのチェック（範囲外なら確認や拒否）
+// - acceptEdits モード（ファイル編集を自動承認するモード）で自動承認してよいかの判定
+// に影響する。
+// 方針: PowerShell のパラメータ結合（parameter binding）を、既知の cmdlet について specs の定義で再現する。
+// 値が静的に確定しない、未知のパラメータ、ワイルドカード、UNC パスなど少しでも曖昧なら
+// issue に理由を入れて返し、呼び出し側でユーザー確認（ask）に回す（fail-closed）。
 import path from 'node:path';
 import os from 'node:os';
 import type {
@@ -12,7 +21,16 @@ import type {
 } from './powerShellParser.js';
 import { normalizeDash } from './powerShellParser.js';
 
+// 【補足】パラメータの役割:
+// - 'read' / 'write': 値が読み取り / 書き込み対象のファイルパス
+// - 'value': パスではない値を取る（-Encoding UTF8 など）
+// - 'switch': 値を取らないスイッチ（-Recurse など）
+// - 'leaf': 新しいファイル名（Rename-Item -NewName などの、パス区切りを含まない 1 要素）
 type ParameterRole = 'read' | 'write' | 'value' | 'switch' | 'leaf';
+// 【補足】cmdlet 1 つ分のパス解析定義。
+// parameters: パラメータ名（小文字）→ 役割、positionals: 位置引数が結合される順のパラメータ名、
+// required: 必須（無ければパイプライン経由とみなして確認へ）、defaultPath: 省略時のパス、
+// acceptEdits: acceptEdits モードでの自動承認対象となる編集系 cmdlet か。
 type PathSpec = {
   parameters: Record<string, ParameterRole>;
   positionals: string[];
@@ -20,6 +38,7 @@ type PathSpec = {
   defaultPath?: string;
   acceptEdits?: boolean;
 };
+// 【補足】すべての cmdlet が受け付ける共通パラメータ（Common Parameters）。
 const common: Record<string, ParameterRole> = {
   verbose: 'switch',
   debug: 'switch',
@@ -30,6 +49,7 @@ const common: Record<string, ParameterRole> = {
   informationaction: 'value',
   progressaction: 'value',
 };
+// 【補足】-Path / -LiteralPath を持つ cmdlet 共通のパラメータ群を作るヘルパー。role でパスの読み書きを指定する。
 const pathParameters = (
   role: 'read' | 'write',
 ): Record<string, ParameterRole> => ({
@@ -47,6 +67,7 @@ const contentParameters: Record<string, ParameterRole> = {
   nonewline: 'switch',
   passthru: 'switch',
 };
+// 【補足】cmdlet 名（小文字）→ パス解析定義。この下の for ループで似た cmdlet の定義を追加している。
 const specs: Record<string, PathSpec> = {
   'set-content': {
     parameters: contentParameters,
@@ -303,12 +324,17 @@ for (const name of ['set-item', 'set-itemproperty', 'remove-itemproperty']) {
   };
 }
 
+// 【補足】解析結果。targets は絶対パスとアクセス種別の一覧、issue があれば「静的に検証できない」理由
+// （呼び出し側で確認要求に使う）、acceptEditsEligible は acceptEdits モードで自動承認してよいか。
 export type PowerShellPathAnalysis = {
   targets: Array<{ path: string; access: 'read' | 'write' }>;
   issue?: string;
   acceptEditsEligible: boolean;
 };
 
+// 【補足】値が静的に確定しなくても、パス以外の値（書き込む内容や文字コード）なので
+// preserveStaticPaths モードでは解析を続行してよいパラメータ（`cmdlet名.パラメータ名`）。
+// 例: `Set-Content out.txt $data` の $data は不明でも、書き込み先 out.txt は確定している。
 const PARTIAL_PATH_VALUE_PARAMETERS = new Set([
   'set-content.value',
   'set-content.encoding',
@@ -320,7 +346,9 @@ const PARTIAL_PATH_VALUE_PARAMETERS = new Set([
   'tee-object.encoding',
 ]);
 
-/** Values come from Parser.ParseInput, never from evaluating user expressions. */
+/** Values come from Parser.ParseInput, never from evaluating user expressions. （値は Parser.ParseInput のパース結果から取り出すもので、ユーザーの式を評価して得ることは決してない） */
+// 【補足】要素の静的な値を配列で返す。配列リテラル（a.txt, b.txt）は各要素を展開する。
+// 1 つでも静的に決まらない値（変数・式など）があれば undefined。
 function values(
   element: PowerShellCommandElement | undefined,
 ): string[] | undefined {
@@ -335,7 +363,9 @@ function values(
   return undefined;
 }
 
-/** Native argv is not a cmdlet parameter set. Unknown binding stays ask. */
+/** Native argv is not a cmdlet parameter set. Unknown binding stays ask. （ネイティブコマンドの argv は cmdlet のパラメータセットではない。結合が分からないものは ask のままにする） */
+// 【補足】findstr / tree / where の 3 つのネイティブコマンドだけ、読み取り対象パスを抽出する。
+// それ以外のネイティブコマンドは undefined（パス対象なし扱い）。抽出できない形なら issue 付きで返す。
 function analyzeNativeReadPaths(
   command: ParsedPowerShellCommand,
   cwd: string,
@@ -355,6 +385,9 @@ function analyzeNativeReadPaths(
   });
   const add = (value: string) => {
     // Control characters cannot be safely approved as file operands.
+    // 制御文字を含むものはファイル引数として安全に承認できない。
+    // 【補足】他にもワイルドカード、`~`、UNC（\\server）、プロバイダパス（HKLM:: 等）、
+    // ドライブ相対（C:foo）も拒否する。
     if (
       !value ||
       // eslint-disable-next-line no-control-regex
@@ -400,6 +433,7 @@ function analyzeNativeReadPaths(
       continue;
     } else if (value.startsWith('-') || value.startsWith('/')) {
       // Absolute Unix targets can still be checked; native switches cannot.
+      // Unix の絶対パスならチェックできるが、ネイティブのスイッチ（/x 形式）はチェックできない。
       if (value.startsWith('/') && value.slice(1).includes('/'))
         positional.push(value);
       else return fail();
@@ -408,18 +442,31 @@ function analyzeNativeReadPaths(
   if (name === 'findstr') {
     if (!hasPattern && !positional.shift()) return fail();
     // Recursive search can touch denied descendants not named in argv.
+    // 再帰検索は、argv に現れない（拒否対象の）子孫ファイルにまで触れうる。
     if (recursive || positional.some((value) => !add(value))) return fail();
   } else if (name === 'tree') {
     // A directory read alone cannot enforce rules for each enumerated child.
+    // ディレクトリを読むだけでは、列挙される各子要素に対してルールを適用できない。
     if (positional.length > 1 || !add(positional[0] ?? cwd)) return fail();
     result.issue = 'Recursive directory enumeration requires confirmation.';
   } else {
     // PATH/PATHEXT and recursive glob expansion cannot be enumerated statically.
+    // PATH/PATHEXT による探索や再帰的な glob 展開は静的に列挙できない。
     return fail();
   }
   return result;
 }
 
+// 【補足】公開エントリポイント。1 コマンド分のパス対象を解析する。処理の流れ:
+// 1. リダイレクト（> file）の書き込み先を targets に追加（$null や 2>&1 は除く）
+// 2. specs に無いコマンドは analyzeNativeReadPaths()（findstr 等）に任せる
+// 3. 各引数を、名前付きパラメータ（省略形も一意なら許可）または位置引数として spec に結合する
+// 4. -LiteralPath と -Path の排他チェック、必須パラメータ・パイプライン入力・リンク作成のチェック
+// 5. read / write / leaf の値を検証（制御文字・UNC・ワイルドカード・~ を拒否）し、絶対パス化して targets へ
+//    Remove-Item でルート / ワークスペース / ホームを消す操作は必ず確認へ
+// 6. 問題がなく、編集系 cmdlet で書き込み対象があれば acceptEditsEligible を true に
+// @param hasPipelineInput 前段のパイプラインから入力を受け取るか（パスがパイプ経由で決まりうる）
+// @param preserveStaticPaths true なら、一部の値が不明でも確定しているパスは targets に残して issue を付ける
 export function analyzePowerShellPaths(
   command: ParsedPowerShellCommand,
   cwd: string,
@@ -451,6 +498,7 @@ export function analyzePowerShellPaths(
     if (
       !target ||
       // Control characters make a redirection target unsafe to approve statically.
+      // 制御文字を含むリダイレクト先は、静的に承認するには安全でない。
       // eslint-disable-next-line no-control-regex
       /[\0-\x1f*?[\]]/u.test(target) ||
       target.startsWith('~') ||
@@ -461,6 +509,7 @@ export function analyzePowerShellPaths(
     result.targets.push({ path: path.resolve(cwd, target), access: 'write' });
   }
   // Legacy/incomplete AST must not erase a possible file write.
+  // 古い / 不完全な AST（redirectionDetails が無い）だからといって、ファイル書き込みの可能性を無視してはならない。
   if (
     !command.redirectionDetails &&
     command.redirections.some((text) => !/^(?:\*|\d+)>&\d+$/u.test(text.trim()))
@@ -473,6 +522,7 @@ export function analyzePowerShellPaths(
       ? { ...native, targets: [...result.targets, ...native.targets] }
       : result;
   }
+  // 【補足】bound: パラメータ名 → 結合された値の配列。positional: 次に結合する位置引数のインデックス。
   const parameters = { ...common, ...spec.parameters };
   const bound = new Map<string, string[]>();
   let positional = 0;
@@ -525,6 +575,7 @@ export function analyzePowerShellPaths(
     ) {
       result.issue ??= 'PowerShell argument values cannot be statically bound.';
       // The parameter is bound, but has no statically known value.
+      // パラメータは結合済みだが、静的に分かる値は無い。
       bound.set(key, []);
       continue;
     }
@@ -533,6 +584,8 @@ export function analyzePowerShellPaths(
     bound.set(key, value);
   }
   // Path and LiteralPath are mutually exclusive parameter sets.
+  // Path と LiteralPath は互いに排他的なパラメータセット。
+  // 【補足】-LiteralPath の値は path（または filepath）として扱い、以降の検証を共通化する。
   if (bound.has('literalpath')) {
     const main = Object.hasOwn(spec.parameters, 'path') ? 'path' : 'filepath';
     if (bound.has(main))
@@ -561,6 +614,7 @@ export function analyzePowerShellPaths(
     if (key === 'literalpath') continue;
     for (const value of entries) {
       // Intentionally reject control characters in statically approved file targets.
+      // 静的に承認するファイル対象では、意図的に制御文字を拒否する。
       // eslint-disable-next-line no-control-regex
       if (!value || /[\0-\x1f]/u.test(value))
         return fail(

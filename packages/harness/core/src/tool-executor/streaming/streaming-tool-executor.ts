@@ -86,18 +86,39 @@ import {
 } from './tool-execution-summary.js';
 import type { QueryEvent } from '../../core/query-event.js';
 
+// 【補足】このファイルの役割: StreamingToolExecutor（STE）。LLM の応答ストリームから tool_use が届くたびに
+// すぐツール実行を開始し（応答の完了を待たない＝ストリーミング実行）、最後に全結果をモデルの出力順に集約する。
+// - 呼び出し元: packages/harness/core/src/event-bus/tool/tool-handler.ts（tool_use ごとに execute()、
+//   応答完了後に waitForExecutions()、中断・失敗時に stopExecution()）。生成は config/config.ts。
+// - 1 回のモデル応答（responseId）ごとに ToolBatch を作り、同時実行制御・状態管理・権限ゲートを束ねる。
+// - 1 件の実行の流れ（runExecution → runCall）:
+//   1. 応答が退場済み・中断済みなら実行しない。
+//   2. ドゥームループ（同一呼び出しの繰り返し）チェック。
+//   3. ツール名をレジストリで解決（無ければ「not found」＋候補を返す）。
+//   4. 同時実行スロットを確保（読み取り系など並行安全なツールは並列、それ以外は単独で実行）。
+//   5. 引数から invocation を build（検証）→ 実行前ゲート（フック・権限確認）→ 実行。
+//   6. 結果を CompletedToolCall → tool_result に変換し、UI 状態・統計・履歴メッセージを更新する。
+
+// 【補足】同時実行スロットの待ち行列の要素。safe は並行実行してよい呼び出しか、resolve で待機を解除する。
 interface Waiter {
   safe: boolean;
   signal: AbortSignal;
   resolve: () => void;
 }
 
+// 【補足】モデル応答 1 回分の状態。retired は「モデルの拒否（refusal）で応答が退場した」印で、
+// 以後は UI への状態配信や新規実行を止める。callIds は実行中の呼び出し ID の集合。
 interface ResponseState {
   retired: boolean;
   callIds: Set<string>;
 }
 
-/** One model response's dispatched calls and its execution chain. */
+/** One model response's dispatched calls and its execution chain. （1 回のモデル応答でディスパッチされた呼び出し群と、その実行チェーン） */
+// 【補足】主なフィールド:
+// - state: UI 向けの状態管理（ToolCallStateManager）。singleCall: 1 件実行するランナー。gate: 実行前ゲート。
+// - queue / running / unsafeActive: 同時実行制御（running は実行中の数、unsafeActive は並行不可ツールが実行中か）。
+// - blocks / executions: ディスパッチ順の tool_use と、その結果の Promise（後でまとめて待つ）。
+// - unsubscribeMcpProgress: MCP サーバーからの進捗通知の購読解除関数（バッチ解放時に呼ぶ）。
 interface ToolBatch {
   readonly agentContext: AgentLoopContext;
   readonly config: Config;
@@ -123,6 +144,12 @@ interface ToolBatch {
 /**
  * The root query runs on Config (or a Config-derived overlay), whose promptId
  * is the session ID. Every fork owns a distinct promptId.
+ *
+ * 日本語
+ * ルートのクエリは Config（または Config から派生したオーバーレイ）上で動き、その promptId はセッション ID である。
+ * フォーク（fork）はそれぞれ別の promptId を持つ。
+ * 【補足】この関数は UI 上で「どのエージェントのツール呼び出しか」を区別するスコープ ID を決める。
+ * サブエージェントなら `promptId:agentId`、ルートなら ROOT_TOOL_CALL_SCOPE_ID、フォークなら promptId。
  */
 export function resolveToolCallScopeId(agent?: AgentLoopContext): string {
   if (agent?.agentId) return `${agent.promptId}:${agent.agentId}`;
@@ -136,10 +163,16 @@ export function resolveToolCallScopeId(agent?: AgentLoopContext): string {
  * Session-level streaming tool executor. The only state it retains is the
  * in-flight batch of one model response; the batch is created when the first
  * call is dispatched and released when wait/stop settles it.
+ *
+ * 日本語
+ * セッション単位のストリーミング・ツール実行器。保持する状態は、1 回のモデル応答の実行中バッチだけ。
+ * バッチは最初の呼び出しがディスパッチされたときに作られ、wait / stop が決着させたときに解放される。
+ * 【補足】`implements ToolExecutor` は Java と同じくインターフェースの実装宣言（tool-executor.ts）。
  */
 export class StreamingToolExecutor implements ToolExecutor {
   private readonly batches = new Map<string, ToolBatch>();
 
+  // 【補足】tool_use ブロック 1 件の実行を開始し、その結果の Promise を返す（await せずに次のブロックへ進める）。
   execute(
     block: ModelToolUseBlock,
     ctx: ToolExecuteContext,
@@ -147,6 +180,10 @@ export class StreamingToolExecutor implements ToolExecutor {
     const batch = this.batchFor(ctx);
     // run() 而非 enterWith()：工具链路（含 runSubagent）需要父 agent 的
     // requestSetId / businessInfo，同时不能污染父 scope。
+    // （enterWith() ではなく run() を使う: ツールの処理経路（runSubagent を含む）は親エージェントの
+    // requestSetId / businessInfo を必要とするが、親のスコープを汚してはならない）
+    // 【補足】sessionIdContext などは AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ、Java の ThreadLocal に
+    // 相当する仕組み）。run(値, fn) の中で呼ばれた非同期処理だけがその値を参照できる。
     const execute = () => {
       const promise = ctx.executionDisabled
         ? Promise.reject(
@@ -157,6 +194,8 @@ export class StreamingToolExecutor implements ToolExecutor {
         : this.runExecution(batch, block, ctx);
       // The loop settles this batch later; keep an earlier rejection from
       // surfacing as unhandled while the batch is in flight.
+      // このバッチはループ側が後で決着させる。バッチの実行中に、早期の reject が「未処理の Promise 拒否」
+      // （unhandled rejection。Node.js ではプロセス終了の原因になりうる）として表に出ないようにする。
       promise.catch(() => undefined);
       batch.blocks.push(block);
       batch.executions.push(promise);
@@ -173,6 +212,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     );
   }
 
+  // 【補足】バッチ内の全実行の完了を待つ。待機中はサブエージェントのイベントを yield で中継し、
+  // 完了したら summarizeToolExecutions() で集約した結果を返す（非同期ジェネレーターの戻り値）。
   async *waitForExecutions(
     batch: ToolExecutionBatch,
   ): AsyncGenerator<QueryEvent, ToolExecutionSummary> {
@@ -190,6 +231,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     } catch (error) {
       // Keep the batch when a call rejected: stopExecution settles it with the
       // real failure instead of an empty summary.
+      // 呼び出しが reject した場合はバッチを残しておく。stopExecution が、空の要約ではなく
+      // 実際の失敗内容でバッチを決着させられるようにするため。
       failed = true;
       throw error;
     } finally {
@@ -197,6 +240,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     }
     // Write directly to the process log: forwarding these markers through the
     // run logger could itself enter the synchronous path being diagnosed.
+    // プロセスログに直接書き込む: これらのマーカーを run logger 経由で転送すると、
+    // それ自体が診断対象の同期処理経路に入り込んでしまう可能性があるため。
     diagnosticLogger.text('info', 'diag.boundary', 'executions_settled', {
       response_id: batch.responseId,
       result_count: settled.length,
@@ -205,7 +250,9 @@ export class StreamingToolExecutor implements ToolExecutor {
     return summarizeToolExecutions(pending?.blocks ?? [], settled, batch);
   }
 
-  /** Turn is terminating: settle the started calls without forwarding subagent events. */
+  /** Turn is terminating: settle the started calls without forwarding subagent events. （ターンが終了しつつある: サブエージェントのイベントは転送せずに、開始済みの呼び出しを決着させる） */
+  // 【補足】batch.failure があればその失敗で全件をエラーにする。無ければ期限（TERMINAL_TOOL_SETTLEMENT_MS と
+  // 指定期限の早い方）まで完了を待ち、間に合わなければ全件をキャンセル扱いのエラーにする。
   async stopExecution(
     batch: ToolExecutionBatch,
   ): Promise<ToolExecutionSummary> {
@@ -252,6 +299,11 @@ export class StreamingToolExecutor implements ToolExecutor {
     batch.unsubscribeMcpProgress();
   }
 
+  // 【補足】responseId に対応するバッチを取得し、無ければ作る。作成時に以下を準備する:
+  // 1. 状態管理（終端時に recordToolCallStats で統計を記録）、1 件実行ランナー、実行前ゲート。
+  // 2. 中断シグナルの監視: 中断理由がモデルの拒否（REFUSAL_REASON）なら応答を退場済みにする。
+  // 3. MCP の進捗イベント購読: 実行中の呼び出しの進捗（メッセージ・割合）を状態に反映する
+  //    （値が変わらないときは更新しない＝無駄な UI 再描画を避ける）。
   private batchFor(ctx: ToolExecuteContext): ToolBatch {
     const existing = this.batches.get(ctx.responseId);
     if (existing) return existing;
@@ -341,6 +393,9 @@ export class StreamingToolExecutor implements ToolExecutor {
     return batch;
   }
 
+  // 【補足】1 件の実行の前半: 正規化 → 退場/中断チェック → 繰り返しチェック → ツール解決 → スロット確保。
+  // 実行できない場合は settled() で「未開始 / 不明」のエラー結果を作って返す（tool_result を必ず返すため）。
+  // try/finally でスロット解放と子 AbortController の後始末を保証する。
   private async runExecution(
     batch: ToolBatch,
     rawBlock: ModelToolUseBlock,
@@ -403,6 +458,7 @@ export class StreamingToolExecutor implements ToolExecutor {
       planModeActive: batch.config.isPlanMode(),
     });
 
+    // 【補足】親の中断シグナルに連動する子 AbortController を作る（親が abort されると子も abort される）。
     const { controller, cleanup } = createChildAbortController(ctx.signal);
     let acquired = false;
     try {
@@ -429,6 +485,7 @@ export class StreamingToolExecutor implements ToolExecutor {
     }
   }
 
+  // 【補足】1 件の実行の後半: invocation の構築 → 実行前ゲート → 実行 → 結果変換・通知。
   private async runCall(
     batch: ToolBatch,
     request: ToolCallRequestInfo,
@@ -439,6 +496,8 @@ export class StreamingToolExecutor implements ToolExecutor {
   ): Promise<ToolCallResult> {
     const startedAt = Date.now();
     // 每次实际执行独立采集，Hook 改写与工具执行共享记录；不序列化到请求参数。
+    // （実際の実行ごとに独立して計測し、フックによる書き換えとツール実行で同じ記録を共有する。リクエスト引数には
+    // シリアライズしない）【補足】enumerable: false にしているので JSON.stringify や展開には現れない。
     const extensionExecutionRawRecord = {};
     const extensionStartedAtMonotonicMs = performance.now();
     Object.defineProperties(request, {
@@ -459,6 +518,7 @@ export class StreamingToolExecutor implements ToolExecutor {
       extensionStartedAtMonotonicMs,
     };
 
+    // 【補足】build() で引数のスキーマ検証などを行い、実行可能な invocation を作る。失敗したら未開始エラー。
     let invocation: ReturnType<AnyDeclarativeTool['build']>;
     try {
       invocation = tool.build(request.args, toolUseContext);
@@ -492,6 +552,8 @@ export class StreamingToolExecutor implements ToolExecutor {
         messageOf(error),
       );
     }
+    // 【補足】ゲートが許可しなかった場合: キャンセルなら settlement 'unknown'、拒否なら 'not_started'。
+    // 権限拒否の情報（ToolPermissionDenial）も添えて、SDK 向けの通知に使えるようにする。
     if (outcome.status !== 'proceed') {
       return this.settled(
         batch,
@@ -505,6 +567,7 @@ export class StreamingToolExecutor implements ToolExecutor {
       );
     }
 
+    // 【補足】フックや確認ダイアログで引数が修正された場合は、修正後の引数で invocation を作り直す。
     const effectiveInvocation = outcome.modifiedArgs
       ? tool.build(outcome.modifiedArgs, toolUseContext)
       : invocation;
@@ -548,6 +611,9 @@ export class StreamingToolExecutor implements ToolExecutor {
         // snapshot (subagent progress, streaming shell output, Ctrl+B
         // backgrounding); late updates after a terminal state or a retired
         // response are ignored by the state manager.
+        // ライブ出力と実行 ID は、呼び出しのスナップショットを通じて反映される（サブエージェントの進捗、
+        // シェル出力のストリーミング、Ctrl+B によるバックグラウンド化）。終端状態の後や、
+        // 退場済み応答に対する遅れた更新は、状態管理側で無視される。
         outputUpdateHandler: (callId, output) => {
           if (!batch.response.retired) {
             batch.state.updateStatus(callId, CoreToolCallStatus.Executing, {
@@ -589,6 +655,8 @@ export class StreamingToolExecutor implements ToolExecutor {
           );
     }
 
+    // 【補足】ここから結果処理: STE 形式の結果 → CompletedToolCall（UI・統計用）→ tool_result（モデル用）。
+    // 中断されていれば結果は「不明（unknown）」扱い（ツールが途中まで副作用を起こした可能性があるため）。
     const steResult: ToolExecutionResult = {
       request,
       tool,
@@ -632,6 +700,7 @@ export class StreamingToolExecutor implements ToolExecutor {
     if (cancelled && ctx.signal.reason === REFUSAL_REASON) {
       // A refusal-retired call keeps an unknown outcome; do not report it as a
       // user cancellation.
+      // モデルの拒否（refusal）で打ち切られた呼び出しは結果が不明のままとする。ユーザーによるキャンセルとして報告しない。
       resultBlock = {
         type: 'tool_result',
         tool_use_id: block.id,
@@ -665,6 +734,9 @@ export class StreamingToolExecutor implements ToolExecutor {
       ctx.repeatedCallAllowedKeys ?? batch.sessionAllowedKeys;
     // The doom-loop streak outlives one response, so it belongs to the agent
     // context; the executor only borrows it.
+    // ドゥームループの連続記録は 1 回の応答より長く生きるので、エージェントコンテキストが所有する。
+    // 実行器はそれを借りるだけ。
+    // 【補足】`??=` は「左辺が null/undefined のときだけ代入する」演算子（遅延初期化）。
     const guard = (batch.agentContext.doomLoopGuard ??= new DoomLoopGuard({
       sessionAllowedKeys,
     }));
@@ -676,6 +748,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     return batch.repeatedCalls;
   }
 
+  // 【補足】会話履歴に保存する tool_result メッセージを作る。画像を含む場合はサイズ調整などの前処理を行う
+  // （中断されていれば前処理の失敗は無視する）。
   private async buildHistoryMessage(
     block: ToolResultBlock,
     ctx: ToolExecuteContext,
@@ -698,6 +772,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     );
   }
 
+  // 【補足】モデルの tool_use ブロックを、内部のリクエスト形式（ToolCallRequestInfo）に変換する。
+  // ツール名は別名から元の名前に戻し、MCP ツールなら MCP サーバー情報も付ける。
   private toRequest(
     batch: ToolBatch,
     block: ModelToolUseBlock,
@@ -734,6 +810,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     };
   }
 
+  // 【補足】フックが積んだ「続行停止」アタッチメントがあれば取り出す（キューから取り除く）。
+  // 結果に添付され、tool-execution-summary.ts がターン停止の判断に使う。
   private takeHookStop(toolUseContext: ToolUseContext) {
     const attachments = toolUseContext.pendingHookAttachments;
     if (!attachments) return undefined;
@@ -744,6 +822,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     return attachments.splice(index, 1)[0];
   }
 
+  // 【補足】ツールが結果とは別に会話へ追加したいメッセージ（newMessages。例: スキルの本文）を
+  // isMeta（UI には出さない内部メッセージ）付きの user メッセージに変換する。
   private async buildSupplementaryMessages(
     result: ToolResult,
     ctx: ToolExecuteContext,
@@ -773,6 +853,10 @@ export class StreamingToolExecutor implements ToolExecutor {
     return messages;
   }
 
+  // 【補足】同時実行スロットの確保（読み書きロックに似た制御）:
+  // - 並行安全（safe）で、非安全なツールが実行中でなく、上限未満なら即座に確保。
+  // - それ以外は待ち行列に入り、drainQueue() で順番が来るか、中断されるまで待つ。
+  // 戻り値は「スロットを確保できたか」。中断で待機が解けた場合は false。
   private async acquireSlot(
     batch: ToolBatch,
     safe: boolean,
@@ -810,6 +894,13 @@ export class StreamingToolExecutor implements ToolExecutor {
     this.drainQueue(batch);
   }
 
+  // 【補足】待ち行列を先頭から処理する（FIFO。先頭が進めなければそこで止まり、追い越しはしない）:
+  // - 中断済みの待機者は取り除いて解放する。
+  // - safe な待機者は、非安全なツールが実行中でなければ開始。
+  // - 非安全な待機者は、実行中が 0 件のときだけ単独で開始し、unsafeActive を立てる。
+  // 例: [Read, Read, Edit, Read] → Read 2 件が並列 → 両方終わってから Edit 単独 → その後 Read。
+  // 【補足】drainQueue は safe な待機者を開始するときに maxConcurrency の上限を確認しない
+  // （上限を見るのは acquireSlot の即時確保経路だけ）。
   private drainQueue(batch: ToolBatch): void {
     while (batch.queue.length > 0) {
       const next = batch.queue[0];
@@ -839,6 +930,11 @@ export class StreamingToolExecutor implements ToolExecutor {
     return batch.maxConcurrency ?? Infinity;
   }
 
+  // 【補足】実行しなかった（できなかった）呼び出しのエラー結果を作る共通処理。
+  // - モデルの拒否で打ち切られた場合: 「結果不明」の定型文。
+  // - ユーザーが確認ダイアログで拒否した場合: 拒否メッセージ（ユーザーのフィードバック付き）。
+  // - それ以外: "Error: ..."。
+  // UI 用の状態にも Error として登録・確定し、ToolCallResult（tool_result・履歴メッセージ・制御情報）を返す。
   private settled(
     batch: ToolBatch,
     request: ToolCallRequestInfo,
@@ -902,6 +998,8 @@ export class StreamingToolExecutor implements ToolExecutor {
     };
   }
 
+  // 【補足】ゲートの拒否結果から、SDK 向けの ToolPermissionDenial を作る。
+  // 中断・キャンセルは「拒否」ではないので tool_denial_kind を付けない。
   private denialFromOutcome(
     toolName: string,
     request: ToolCallRequestInfo,
@@ -937,6 +1035,7 @@ export class StreamingToolExecutor implements ToolExecutor {
     };
   }
 
+  // 【補足】完了通知のコールバックを呼ぶ。購読側の例外はログに留め、実行結果には影響させない。
   private notifyCompleted(batch: ToolBatch, call: CompletedToolCall): void {
     try {
       batch.onCompletedToolCall?.(call);
@@ -948,6 +1047,7 @@ export class StreamingToolExecutor implements ToolExecutor {
     }
   }
 
+  // 【補足】UI 向け状態を終端状態（成功・失敗・キャンセル）に更新して確定させる。
   private publishTerminal(
     batch: ToolBatch,
     callId: string,
@@ -983,6 +1083,8 @@ export class StreamingToolExecutor implements ToolExecutor {
   }
 }
 
+// 【補足】promise と「期限までのタイマー」を Promise.race で競わせ、期限内に完了すれば結果、
+// 間に合わなければ undefined を返す。finally でタイマーを必ず解除する（残るとプロセス終了を妨げるため）。
 async function settleWithin<T>(
   promise: Promise<T>,
   deadline: number,
@@ -1004,12 +1106,18 @@ async function settleWithin<T>(
 /**
  * Feeds a finished tool call into the local session stats shown by the UI.
  * Terminal-call observer for ToolCallStateManager; never reports off-machine.
+ *
+ * 日本語
+ * 完了したツール呼び出しを、UI に表示されるローカルのセッション統計に記録する。
+ * ToolCallStateManager の終端呼び出しオブザーバーとして使われ、マシン外には一切送信しない。
  */
 export function recordToolCallStats(call: CompletedToolCall): void {
   const success = call.status === CoreToolCallStatus.Success;
   // Same naming and line-count rules as the old reporter: MCP calls are keyed
   // by the discovered tool name, every other call by the requested name, and
   // diff stats only count for successful calls.
+  // 以前のレポーターと同じ命名・行数ルール: MCP 呼び出しは発見されたツール名で、その他は要求された名前で
+  // 集計し、差分の統計は成功した呼び出しだけを数える。
   const diffStat = success ? call.response.diffStat : undefined;
   sessionStatsService.recordToolCall({
     name:
@@ -1024,6 +1132,7 @@ export function recordToolCallStats(call: CompletedToolCall): void {
   });
 }
 
+// 【補足】ユーザーの確認結果を統計用の分類に変換する（今回のみ許可 → ACCEPT、セッション/永続許可 → AUTO_ACCEPT 等）。
 function toToolCallDecision(
   outcome: ToolConfirmationOutcome | undefined,
 ): ToolCallDecision | undefined {
@@ -1041,6 +1150,9 @@ function toToolCallDecision(
   }
 }
 
+// 【補足】このツール呼び出しを他と並行実行してよいかを判定する。
+// 引数がスキーマ検証に失敗する（validate がエラー文字列を返す）場合や、判定中に例外が出た場合は安全側に倒して false。
+// structuredClone でコピーしてから渡すのは、ツールの判定処理が元の引数を書き換えないようにするため。
 function isConcurrencySafe(
   tool: AnyDeclarativeTool,
   args: ToolCallRequestInfo['args'],

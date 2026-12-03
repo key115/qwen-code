@@ -10,6 +10,19 @@
 //! 管理する新規プロファイルを使う。標準の `all` には含めず、対象のブラウザーを
 //! インストールした対話型デスクトップ上でメンテナーが指定して実行する。
 
+// 【補足】このファイルの役割:
+// 実機にインストールされた Chrome / Chromium / Edge を起動し、cua-driver のブラウザー系ツール
+// （browser_prepare, get_browser_state, browser_click, browser_type, browser_navigate,
+// browser_dialog, browser_set_input_files, browser_pointer, browser_download など）を
+// MCP 経由で呼び出して、実際のブラウザー上で期待どおりに動く／正しく拒否されるかを確かめる E2E テスト。
+// - テスト用 HTML は testkit の BrowserFixtureServer（cua-driver-testkit/src/browser_fixture.rs）が
+//   127.0.0.1 で配信し、ページ側が自分の状態を POST で送り返す。cua-driver の応答とは別経路で
+//   「本当にページが変化したか」を判定する独立した判定役（oracle）になる。
+// - 各シナリオは execute_case（cua-driver-testkit/src/e2e.rs）で包まれ、宣言と結果が JSON 行で記録される。
+// - 多くのシナリオは ForegroundSentinel（前面に置く監視用ウィンドウ）で対象ブラウザーを覆い、
+//   「背面（background）のまま操作でき、フォーカスやカーソルを奪わない」ことも同時に検証する。
+// - すべて #[ignore] 付きなので通常の cargo test では走らない。
+//   例: cargo test -p cua-driver --test standalone_browser_behavior_test -- --ignored --nocapture
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -34,9 +47,16 @@ use cua_driver_testkit::{spawn_in_job, BrowserFixtureServer, Driver, McpDriver, 
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
+// 【補足】FIXTURE_HTML はリポジトリ共通のテスト用ページ（tests/fixtures/shared/web/index.html）を
+// コンパイル時に文字列として埋め込んだもの（include_str! は Java でいうリソース読み込みをビルド時に行うイメージ）。
+// STANDALONE_BROWSER_TEST_LOCK は、cargo test がテストを並列実行してもブラウザーやデスクトップを
+// 取り合わないよう、シナリオを 1 つずつ直列に実行するためのロック（run_browser_scenario で取得）。
 const FIXTURE_HTML: &str = include_str!("../../../../tests/fixtures/shared/web/index.html");
 static STANDALONE_BROWSER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+// 【補足】共通テストページの </body> 直前に「新しいタブを開くリンク」と状態表示を差し込んだ版を作る。
+// ?tab=second で開かれたページは自分を new_tab=open と表示するので、タブを開く操作の結果をページ側で確認できる。
+// 多くのシナリオの基本ページとして launch_browser から使われる。
 fn standalone_fixture_html() -> String {
     FIXTURE_HTML.replace(
         "</body>",
@@ -79,6 +99,10 @@ fn standalone_trust_gated_click_html() -> String {
     )
 }
 
+// 【補足】macOS 限定。ブラウザー固有ツールではなく汎用の type_text（OS のキー入力）で長文を入力する
+// 検証用に、contenteditable の編集領域を追加したページを作る。自動補正やスペルチェックは
+// 入力内容を勝手に変えないよう無効にしている。
+// （#[cfg(...)] は条件付きコンパイル。指定 OS 以外ではこの関数自体が存在しなくなる）
 #[cfg(target_os = "macos")]
 fn standalone_generic_type_text_html() -> String {
     standalone_fixture_html().replace(
@@ -91,6 +115,11 @@ fn standalone_generic_type_text_html() -> String {
     )
 }
 
+// 【補足】ダイアログ（alert/confirm/prompt）、ファイルアップロード、ダウンロード、ホバー、
+// ドラッグ＆ドロップの各機能を確かめるための要素を追加したページ。
+// run_dialogs / run_upload / run_pointer_actions / run_download などで使う。
+// ダイアログは setTimeout で次のイベントループに回して開く。click ハンドラーの中で直接開くと
+// クリック操作自体がダイアログで止まってしまうため、と考えられる【推測】。
 fn standalone_browser_completeness_html() -> String {
     standalone_fixture_html().replace(
         "</body>",
@@ -173,6 +202,10 @@ fn standalone_browser_permission_prompt_html() -> String {
     )
 }
 
+// 【補足】semantic_v2 形式のスナップショット検証用ページ。
+// - 非表示（hidden / aria-hidden）のボタンを 320 個先頭に置く → スナップショットに漏れず「省略数」として数えられるか。
+// - 2000px 下に画面外のボタンを 305 個置く → 一度に返し切れない分が continuation（続き取得用トークン）になるか。
+// run_semantic_state から使う。
 fn standalone_semantic_fixture_html() -> String {
     let hidden = (0..320)
         .map(|index| {
@@ -196,6 +229,11 @@ fn standalone_semantic_fixture_html() -> String {
         )
 }
 
+// 【補足】フレーム経路の検証用ページ。以下の 3 種類の「通常の DOM から辿りにくい」要素を含む。
+// 1. Shadow DOM（attachShadow で作るカプセル化された DOM）内のボタンと入力欄
+// 2. 同一プロセスの iframe（srcdoc で中身を直接指定）
+// 3. 別オリジン（localhost）を読み込む OOPIF（Out-Of-Process iframe: --site-per-process により別プロセスで描画される iframe）
+// 各要素の操作結果は親ページの状態表示か、子サーバー側の状態で確認する。run_frame_roundtrip から使う。
 fn standalone_frame_fixture_html(oopif_url: &str) -> String {
     let oopif_url = serde_json::to_string(oopif_url).expect("serialize OOPIF fixture URL");
     FIXTURE_HTML.replace(
@@ -241,12 +279,16 @@ fn standalone_frame_fixture_html(oopif_url: &str) -> String {
     )
 }
 
+// 【補足】テスト対象のブラウザー 1 種類分の情報。name は製品名（chrome / chromium / edge）、
+// executable は実行ファイルのパス。
 #[derive(Clone, Debug)]
 struct BrowserSpec {
     name: String,
     executable: PathBuf,
 }
 
+// 【補足】環境変数 CUA_E2E_BROWSER_PRODUCTS（例: "edge,chrome"）を解析する。
+// 未対応の製品名・重複・空指定はエラーにする（誤指定に気付かないまま一部の製品だけ検証される事故を防ぐ）。
 const SUPPORTED_BROWSER_PRODUCTS: &[&str] = &["chrome", "chromium", "edge"];
 
 fn parse_browser_products(raw: &str) -> Result<Vec<String>, String> {
@@ -274,6 +316,8 @@ fn parse_browser_products(raw: &str) -> Result<Vec<String>, String> {
     Ok(products)
 }
 
+// 【補足】CUA_E2E_BROWSER_PRODUCTS が未設定なら None（＝見つかったものを既定の規則で選ぶ）。
+// 設定値が不正ならパニックしてテストを止める。
 fn requested_browser_products() -> Option<Vec<String>> {
     let raw = std::env::var("CUA_E2E_BROWSER_PRODUCTS").ok()?;
     Some(
@@ -282,6 +326,7 @@ fn requested_browser_products() -> Option<Vec<String>> {
     )
 }
 
+// 【補足】同じ製品名の BrowserSpec が複数あるとき、最初に見つかったものだけを残す（順序は保持）。
 fn dedupe_browser_products(browsers: Vec<BrowserSpec>) -> Vec<BrowserSpec> {
     browsers.into_iter().fold(Vec::new(), |mut unique, spec| {
         if !unique
@@ -294,6 +339,9 @@ fn dedupe_browser_products(browsers: Vec<BrowserSpec>) -> Vec<BrowserSpec> {
     })
 }
 
+// 【補足】このファイルで唯一、ブラウザーなしで常に実行される単体テスト。
+// 製品名の解析が「指定順を保つ」「大文字小文字と空白を許容する」「空・重複・未対応を拒否する」こと、
+// 重複排除で最初の実行ファイルが残ることを確認する。
 #[test]
 fn browser_product_selection_is_ordered_and_strict() {
     assert_eq!(
@@ -322,6 +370,9 @@ fn browser_product_selection_is_ordered_and_strict() {
     assert_eq!(deduped[0].executable, PathBuf::from("/first/chromium"));
 }
 
+// 【補足】見つかったブラウザー候補から、実際にテストする製品を選ぶ。
+// - CUA_E2E_BROWSER_PRODUCTS 指定あり: 指定された製品がすべて見つからなければ失敗。指定順に並べ替える。
+// - 指定なしで prefer_chrome_over_chromium（Linux のみ true）: Chrome があれば Chromium を除外する。
 fn select_browser_products(
     mut browsers: Vec<BrowserSpec>,
     prefer_chrome_over_chromium: bool,
@@ -361,6 +412,13 @@ fn select_browser_products(
     dedupe_browser_products(browsers)
 }
 
+// 【補足】起動済みのテスト用ブラウザー 1 つ分の状態をまとめた構造体。
+// - driver: このテスト専用の cua-driver への MCP 接続（子プロセスの後始末も担う）
+// - server: テスト用ページを配信するローカル HTTP サーバー
+// - _profile: 使い捨てのブラウザープロファイル用一時ディレクトリ。先頭の _ は「直接は読まないが、
+//   保持しておくことに意味がある」印で、構造体が破棄されると（Drop）ディレクトリも削除される
+// - cdp_port: テストハーネス自身がブラウザーを直接操作するための CDP（Chrome DevTools Protocol）ポート
+// - pid / window_id: 操作対象のブラウザープロセスとネイティブウィンドウの ID
 struct BrowserFixture {
     driver: McpDriver,
     server: BrowserFixtureServer,
@@ -370,6 +428,11 @@ struct BrowserFixture {
     window_id: u64,
 }
 
+// 【補足】テスト対象のブラウザーを探す。
+// 1. CUA_E2E_BROWSER_BIN が設定されていれば、その実行ファイルだけを使う（製品名は CUA_E2E_BROWSER_NAME、既定 chromium）。
+// 2. それ以外は OS ごとの既定のインストール先（Linux は PATH も）を調べ、存在するものを候補にする。
+//    Linux では canonicalize（シンボリックリンク解決）した実体パスが同じものを重複として除く。
+// 3. 最後に select_browser_products で対象を絞り込む。
 fn browser_specs() -> Vec<BrowserSpec> {
     if let Some(path) = std::env::var_os("CUA_E2E_BROWSER_BIN") {
         let executable = PathBuf::from(path);
@@ -517,6 +580,8 @@ fn browser_specs() -> Vec<BrowserSpec> {
     };
 }
 
+// 【補足】ポート 0 で bind して OS に空きポートを割り当てさせ、その番号だけを返す
+// （リスナーはすぐ閉じる）。ブラウザーの --remote-debugging-port に渡す番号を決めるのに使う。
 fn allocate_loopback_port() -> u16 {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
@@ -524,6 +589,9 @@ fn allocate_loopback_port() -> u16 {
         .port()
 }
 
+// 【補足】ブラウザーの CDP HTTP エンドポイント（/json/version や /json/list）に素の TCP で GET を送り、
+// JSON 本文を返す小さな HTTP クライアント。外部の HTTP ライブラリを使わず、ヘッダーと本文の
+// 区切り（空行 \r\n\r\n）を探して本文だけを取り出す。読み取りタイムアウトは致命的エラーとして扱わない。
 fn browser_http_json(port: u16, path: &str) -> Result<serde_json::Value, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|error| format!("connect to harness CDP endpoint {port}: {error}"))?;
@@ -553,6 +621,8 @@ fn browser_http_json(port: u16, path: &str) -> Result<serde_json::Value, String>
         .map_err(|error| format!("parse CDP endpoint {path}: {error}"))
 }
 
+// 【補足】/json/version からブラウザー全体用の WebSocket URL（webSocketDebuggerUrl）を取り出す。
+// CDP のコマンドはこの WebSocket に送る。
 fn browser_endpoint_url(port: u16) -> String {
     let body = browser_http_json(port, "/json/version")
         .unwrap_or_else(|error| panic!("read harness CDP version: {error}"));
@@ -562,6 +632,7 @@ fn browser_endpoint_url(port: u16) -> String {
         .to_owned()
 }
 
+// 【補足】起動直後のブラウザーが CDP エンドポイントを公開するまで、最大 90 秒ポーリングで待つ。
 fn wait_for_browser_endpoint(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -578,6 +649,8 @@ fn wait_for_browser_endpoint(port: u16) {
     }
 }
 
+// 【補足】CUA_E2E_BROWSER_PROVENANCE_FILE が設定されていれば、どの製品・バージョンのブラウザーで
+// テストしたかを JSON 行で追記する（検証結果の出所を後から追跡できるようにするため）。
 fn record_browser_provenance(spec: &BrowserSpec, port: u16) {
     let Some(path) = std::env::var_os("CUA_E2E_BROWSER_PROVENANCE_FILE") else {
         return;
@@ -596,6 +669,11 @@ fn record_browser_provenance(spec: &BrowserSpec, port: u16) {
         .unwrap_or_else(|error| panic!("write browser provenance: {error}"));
 }
 
+// 【補足】テストハーネス自身が CDP コマンドを 1 回送って結果を受け取る同期関数。
+// cua-driver を経由せず、テストの準備（ページ移動、タブ作成など）や独立した確認に使う。
+// 1. 呼び出しごとに tokio ランタイムを作り、block_on で非同期処理の完了を待つ（同期コードから async を呼ぶ定石）。
+// 2. WebSocket で接続し、id=1 のコマンドを送る。
+// 3. 受信したフレームのうち id=1 の応答だけを待ち（途中のイベント通知は読み飛ばす）、error が無ければ result を返す。
 fn harness_cdp_call_at_url(
     ws_url: &str,
     method: &str,
@@ -635,6 +713,10 @@ fn harness_cdp_call(port: u16, method: &str, params: serde_json::Value) -> serde
     harness_cdp_call_at_url(&browser_endpoint_url(port), method, params)
 }
 
+// 【補足】about:blank で起動したブラウザーを、CDP の Page.navigate でテスト用ページへ移動させる。
+// - 新規プロファイルなのでページターゲットは 1 つのはず。複数あれば前提が崩れているので失敗にする。
+// - URL が切り替わり、かつサーバーがページからのマーカー（WEB_HARNESS_MARKER_v1）を受け取ったら完了。
+// - 移動命令は 2 秒以上空けて再送する（起動直後に命令が無視されることへの対策）。最大 30 秒。
 fn navigate_initial_page(port: u16, server: &BrowserFixtureServer) {
     let url = server.page_url();
     wait_for_browser_endpoint(port);
@@ -687,6 +769,11 @@ fn navigate_initial_page(port: u16, server: &BrowserFixtureServer) {
     }
 }
 
+// 【補足】以下 4 つはテストハーネス用の CDP ヘルパー。
+// - cdp_target_for_url: URL に一致するページの targetId を返す
+// - cdp_page_websocket_for_url: そのページ専用の WebSocket URL を返す
+// - bring_harness_page_to_front: Page.bringToFront でそのタブを選択状態にする
+// - harness_page_visibility: ページ内で document.visibilityState（visible / hidden）を評価して返す
 fn cdp_target_for_url(port: u16, url: &str) -> String {
     harness_cdp_call(port, "Target.getTargets", serde_json::json!({}))["targetInfos"]
         .as_array()
@@ -733,6 +820,9 @@ fn harness_page_visibility(port: u16, url: &str) -> String {
         .to_owned()
 }
 
+// 【補足】cua-driver が「隔離された新規プロファイル（isolated_new）」を作る場所を OS ごとに返す。
+// run_prepare_isolated_launch で、セッション終了後にこのディレクトリが元の状態に戻る
+// （作ったプロファイルが消える）ことを確かめるために使う。
 fn driver_profile_root() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -761,6 +851,7 @@ fn driver_profile_root() -> PathBuf {
     }
 }
 
+// 【補足】ディレクトリ直下のエントリ名の集合を返す。ディレクトリが無ければ空集合。
 fn profile_entries(root: &Path) -> HashSet<std::ffi::OsString> {
     std::fs::read_dir(root)
         .ok()
@@ -771,6 +862,10 @@ fn profile_entries(root: &Path) -> HashSet<std::ffi::OsString> {
         .collect()
 }
 
+// 【補足】このテスト専用の cua-driver を起動し、MCP で接続する。
+// - macOS: インストール済みで TCC（macOS のプライバシー許可）を受けたデーモンへのプロキシ接続。
+// - それ以外: 権限モードを unrestricted にし、承認確認を省略する環境変数を付けて起動する。
+//   使い捨てのテスト環境なので、権限確認でテストが止まらないようにしている。
 fn spawn_driver(label: &str) -> McpDriver {
     #[cfg(target_os = "macos")]
     let driver = McpDriver::spawn_macos_daemon_proxy_named(label);
@@ -793,6 +888,8 @@ fn spawn_driver(label: &str) -> McpDriver {
     driver.expect("cua-driver binary/daemon is required for standalone browser E2E")
 }
 
+// 【補足】権限モード standard（通常の利用者と同じ制限付き設定）で起動する cua-driver。
+// 既存プロファイルへの接続が「同意なしでは拒否される」ことを確かめる run_existing_profile_standard_refusal で使う。
 #[cfg(not(target_os = "macos"))]
 fn spawn_standard_driver(label: &str) -> McpDriver {
     McpDriver::spawn_named_with_env(
@@ -805,18 +902,24 @@ fn spawn_standard_driver(label: &str) -> McpDriver {
     .expect("cua-driver binary/daemon is required for standalone browser E2E")
 }
 
+// 【補足】Linux 用の追加起動オプション。キーリング（パスワード保存先）の問い合わせ画面を出さないよう
+// basic を指定し、X11 で描画させる。
 #[cfg(target_os = "linux")]
 fn configure_linux_browser_command(command: &mut Command) {
     command.arg("--password-store=basic");
     command.arg("--ozone-platform=x11");
 }
 
+// 【補足】CUA_E2E_BROWSER_NO_SANDBOX=1 のときだけ --no-sandbox を付ける
+// （コンテナー内など、Chromium のサンドボックスが使えない環境向け）。
 fn configure_test_browser_sandbox(command: &mut Command) {
     if std::env::var("CUA_E2E_BROWSER_NO_SANDBOX").as_deref() == Ok("1") {
         command.arg("--no-sandbox");
     }
 }
 
+// 【補足】テスト用ブラウザーのウィンドウサイズと初期位置（OS 別）。
+// HIGH_DPI 版は表示倍率 2 倍で起動するとき用で、倍率がかかっても画面内に収まるよう小さめにしている。
 #[cfg(target_os = "windows")]
 const TEST_BROWSER_WINDOW_SIZE: &str = "900,640";
 #[cfg(target_os = "windows")]
@@ -833,6 +936,13 @@ const TEST_BROWSER_INITIAL_POSITION: (i32, i32) = (40, 40);
 #[cfg(not(target_os = "windows"))]
 const TEST_BROWSER_INITIAL_POSITION: (i32, i32) = (80, 80);
 
+// 【補足】cua-driver が操作できる「準備済み」ブラウザーの起動コマンドを組み立てる。
+// 主なオプション:
+// - --remote-debugging-port: CDP を公開する（ハーネスとドライバーの双方がこれを使う）
+// - --user-data-dir: 使い捨てのプロファイルを使い、利用者の本物のプロファイルに触れない
+// - --no-first-run など: 初回起動画面や拡張機能、バックグラウンド通信を止めて結果を安定させる
+// - --site-per-process: 別オリジンの iframe を必ず別プロセス（OOPIF）にする
+// 引数名の _force_high_device_scale の先頭 _ は、macOS では使われないため未使用警告を抑える目的。
 fn command_for_browser(
     spec: &BrowserSpec,
     profile: &Path,
@@ -910,6 +1020,9 @@ fn command_for_browser(
     command
 }
 
+// 【補足】利用者が普段使う状態を模した「未準備」のブラウザーの起動コマンド。
+// --remote-debugging-port を付けないので CDP は公開されない。cua-driver の browser_prepare が
+// 既存プロファイルへの接続（existing_profile）や、別の隔離ブラウザーの起動を正しく行えるかを検証するために使う。
 fn command_for_unprepared_browser(
     spec: &BrowserSpec,
     profile: &Path,
@@ -937,6 +1050,9 @@ fn command_for_unprepared_browser(
         // Linux existing-profile setup is authorized through the exact
         // Chromium checkbox in AT-SPI. Chromium otherwise commonly exposes
         // only its top-level frame when no screen reader is active.
+        // Linux で既存プロファイルの設定を許可するときは、AT-SPI（Linux のアクセシビリティ API）経由で
+        // Chromium の特定のチェックボックスを操作する。スクリーンリーダーが動いていないと、Chromium は
+        // 最上位のフレームしかアクセシビリティツリーに公開しないことが多いため、このオプションで強制的に公開させる。
         command.arg("--force-renderer-accessibility");
     }
     command
@@ -954,9 +1070,16 @@ fn configure_macos_test_browser_command(command: &mut Command) {
     // browser UI under test. Cua Driver must still fail closed around an
     // unexpected native prompt; this keeps the setup-success row focused on
     // the exact remote-debugging page instead of pre-answering OS consent.
+    // Chromium 自身の macOS 向けビルド手順でも、テスト時は MediaRouter を無効にしている。
+    // これにより、テスト対象と関係のないローカルネットワーク利用許可のシステムダイアログが、
+    // テスト中のブラウザー UI を覆うのを防ぐ。Cua Driver は想定外のネイティブダイアログに対して
+    // 引き続き安全側に失敗（fail closed）しなければならない。このオプションは OS の同意を事前に
+    // 済ませるためのものではなく、設定成功を確かめるテストの対象をリモートデバッグ用の画面だけに絞るためのもの。
     command.arg("--disable-features=MediaRouter");
 }
 
+// 【補足】CUA_E2E_BROWSER_STDERR が設定されていればブラウザーの標準エラーをテストの出力に流す（調査用）。
+// 通常は捨てて、テストログが大量のブラウザーログで埋まるのを防ぐ。
 fn browser_stderr() -> Stdio {
     if std::env::var_os("CUA_E2E_BROWSER_STDERR").is_some() {
         Stdio::inherit()
@@ -965,6 +1088,8 @@ fn browser_stderr() -> Stdio {
     }
 }
 
+// 【補足】macOS では、準備済み・未準備のどちらの起動コマンドにも MediaRouter 無効化オプションが
+// 含まれることを確認する単体テスト（ブラウザーは起動しない）。
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_browser_commands_disable_unrelated_media_router_prompt() {
@@ -1000,6 +1125,8 @@ fn macos_browser_commands_disable_unrelated_media_router_prompt() {
     }
 }
 
+// 【補足】ドライバーの list_windows で現在のウィンドウ ID の集合を取得する。
+// ブラウザー起動の前後で比較して「新しく現れたウィンドウ」を特定するために使う。
 fn window_ids(driver: &mut McpDriver) -> HashSet<u64> {
     driver
         .call("list_windows", serde_json::json!({}))
@@ -1011,6 +1138,9 @@ fn window_ids(driver: &mut McpDriver) -> HashSet<u64> {
         .collect()
 }
 
+// 【補足】起動前に無かったウィンドウのうち、タイトルに "cua-driver Web Harness" を含むものが現れ、
+// かつページからマーカーが届くまで最大 40 秒待つ。見つかれば (pid, window_id) を返し、
+// タイムアウト時は診断情報を出して None を返す。
 fn wait_for_fixture_window(
     driver: &mut McpDriver,
     before: &HashSet<u64>,
@@ -1057,6 +1187,7 @@ fn wait_for_fixture_window(
     }
 }
 
+// 【補足】ウィンドウのアプリ名が、指定した製品のものかを大まかに判定する。
 fn browser_app_name_matches(spec: &BrowserSpec, app_name: &str) -> bool {
     let app_name = app_name.to_ascii_lowercase();
     match spec.name.as_str() {
@@ -1067,6 +1198,9 @@ fn browser_app_name_matches(spec: &BrowserSpec, app_name: &str) -> bool {
     }
 }
 
+// 【補足】未準備ブラウザー用のウィンドウ待ち。ページのタイトルでは判定できない（about:blank）ため、
+// 「新しく現れ」「画面上に表示され」「サイズが 0 でなく」「pid かアプリ名がブラウザーと一致する」ウィンドウを探す。
+// 起動したプロセスとウィンドウを持つプロセスが別になる場合があるため、アプリ名でも照合する【推測】。
 fn wait_for_new_browser_window(
     driver: &mut McpDriver,
     before: &HashSet<u64>,
@@ -1110,6 +1244,10 @@ fn wait_for_new_browser_window(
     }
 }
 
+// 【補足】指定 pid のウィンドウを順に get_browser_state で調べ、
+// binding_quality が "exact"（ネイティブウィンドウと CDP のブラウザーウィンドウを確実に対応付けられた）で、
+// かつアクティブなタブがちょうど 1 つのものが見つかるまで最大 20 秒待つ。
+// 曖昧な対応付けのまま操作すると別のウィンドウを操作してしまう恐れがあるため、厳密な一致だけを受け入れる。
 fn wait_for_exact_browser_binding(
     driver: &mut McpDriver,
     pid: u32,
@@ -1150,6 +1288,7 @@ fn wait_for_exact_browser_binding(
     }
 }
 
+// 【補足】end_session の後、ドライバーが起動したブラウザーのウィンドウがすべて閉じるまで最大 10 秒待つ。
 fn wait_for_pid_windows_to_close(driver: &mut McpDriver, pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1169,6 +1308,10 @@ fn wait_for_pid_windows_to_close(driver: &mut McpDriver, pid: u32) {
     }
 }
 
+// 【補足】準備済みブラウザーを起動し、driver の reaper（子プロセスの後始末役）に登録する。
+// spawn_in_job は Windows のジョブオブジェクト等にプロセスを入れ、テスト終了時に子孫プロセスごと確実に終了させるため。
+// force_high_device_scale は表示倍率 2 倍で起動する指定、disable_quiet_notification_prompts は
+// Edge で通知許可の確認画面を省略表示させないための指定。
 fn spawn_browser_command(
     driver: &mut McpDriver,
     spec: &BrowserSpec,
@@ -1209,6 +1352,8 @@ fn spawn_browser_command(
     driver.reaper().push(child);
 }
 
+// 【補足】launch_browser → launch_browser_with_html → launch_browser_with_driver の順に既定値を補って呼ぶ。
+// 多くのシナリオはここから始まる。
 fn launch_browser(spec: &BrowserSpec, label: &str) -> BrowserFixture {
     launch_browser_with_html(spec, label, standalone_fixture_html())
 }
@@ -1217,6 +1362,12 @@ fn launch_browser_with_html(spec: &BrowserSpec, label: &str, html: String) -> Br
     launch_browser_with_driver(spec, label, html, spawn_driver(label))
 }
 
+// 【補足】準備済みブラウザーを起動してテスト用ページを表示させるまでの共通手順。
+// 1. テスト用 HTTP サーバーと使い捨てプロファイル、CDP 用ポートを用意する。
+// 2. 起動前のウィンドウ一覧を控えてから about:blank でブラウザーを起動する。
+//    label に "multi-tab" を含むなら表示倍率 2 倍、"browser-owned-permission" を含むなら Edge の簡易通知を無効化する。
+// 3. CDP でテスト用ページへ移動させ、ブラウザーの出所情報を記録する。
+// 4. 新しいテスト用ウィンドウが現れるのを待ち、その pid も後始末対象に登録する。
 fn launch_browser_with_driver(
     spec: &BrowserSpec,
     label: &str,
@@ -1260,6 +1411,8 @@ fn launch_browser_with_driver(
     }
 }
 
+// 【補足】CDP を公開しない「未準備」ブラウザーを起動する。cdp_port は 0（ハーネスからは CDP で操作できない）。
+// 既存プロファイルへの接続を初めて設定するシナリオ（run_existing_profile_setup）で使う。
 fn launch_unprepared_browser(spec: &BrowserSpec, label: &str) -> BrowserFixture {
     let mut driver = spawn_driver(label);
     let server = BrowserFixtureServer::start(&standalone_fixture_html());
@@ -1296,6 +1449,9 @@ fn launch_unprepared_browser(spec: &BrowserSpec, label: &str) -> BrowserFixture 
     }
 }
 
+// 【補足】同じブラウザープロセスに、最初のウィンドウとまったく同じ位置・サイズの 2 つ目のウィンドウを CDP で開く。
+// 「位置とサイズからではどちらのウィンドウか区別できない」状況を作り、ドライバーが推測せずに
+// browser_binding_ambiguous で拒否するかを run_two_window_collision で確かめる。
 fn launch_additional_window(fixture: &mut BrowserFixture) -> (BrowserFixtureServer, u32, u64) {
     let html = standalone_fixture_html();
     let server = BrowserFixtureServer::start(&html);
@@ -1326,6 +1482,10 @@ fn launch_additional_window(fixture: &mut BrowserFixture) -> (BrowserFixtureServ
     (server, pid, window_id)
 }
 
+// 【補足】以下 3 つは、テスト用ページが送ってきた状態を待つヘルパー（ページ側の反映は非同期なので待つ必要がある）。
+// - wait_for_text: 要素のテキストが期待値になるまで最大 3 秒
+// - wait_for_value: 入力欄の値が期待値になるまで最大 3 秒
+// - wait_for_observed: 指定マーカーを一度でも受け取るまで最大 15 秒
 fn wait_for_text(server: &BrowserFixtureServer, id: &str, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while server.text(id).as_deref() != Some(expected) && Instant::now() < deadline {
@@ -1354,6 +1514,11 @@ fn wait_for_observed(server: &BrowserFixtureServer, marker: &str) {
     );
 }
 
+// 【補足】以下 3 つは get_browser_state の結果（refs: 操作可能な要素の一覧）から、要素の参照 ID（ref）を探す。
+// ref は browser_click などに渡す要素の識別子で、スナップショットごとに発行される。
+// - ref_by_label: ラベルに文字列を含む要素
+// - ref_by_frame_label: さらに所属フレーム（main / iframe / oopif）も一致する要素
+// - semantic_ref_by_name: semantic_v2 形式で、名前が一致し、指定した操作（click / type など）が可能な要素
 fn ref_by_label(snapshot: &ToolResponse, fragment: &str) -> String {
     snapshot.structured()["refs"]
         .as_array()
@@ -1401,6 +1566,12 @@ fn semantic_ref_by_name(snapshot: &ToolResponse, name: &str, action: &str) -> St
         .to_owned()
 }
 
+// 【補足】ブラウザーをセッションに結び付け、操作できる状態にする共通手順。
+// 1. start_session でセッションを開始する。
+// 2. browser_prepare で、このブラウザー（pid）をドライバーの操作対象として準備させる。
+// 3. 厳密に対応付けられたウィンドウとアクティブなタブが見つかるまで待つ。
+// 4. そのタブのスナップショット（get_browser_state）を取得する。
+// 戻り値は (target_id, tab_id, スナップショット) で、以降の browser_* ツール呼び出しに渡す。
 fn bind(fixture: &mut BrowserFixture, session: &str) -> (String, String, ToolResponse) {
     let started = fixture
         .driver
@@ -1447,6 +1618,10 @@ fn bind(fixture: &mut BrowserFixture, session: &str) -> (String, String, ToolRes
     (target, tab, snapshot)
 }
 
+// 【補足】このファイルの標準的なテストケース宣言（CaseSpec）を作る。
+// 「ページを対象に、CDP 経由で、背面（Background）のまま、ウィンドウ単位で操作する」ケースで、
+// ページの状態・フォーカス・Z 順序（ウィンドウの重なり順）・入力漏れ・カーソル位置を判定項目（oracle）にする。
+// ケース ID は "<OS>-<ブラウザー>-standalone-<操作名>" の形式。
 fn case(browser: &str, action: &str) -> CaseSpec {
     let mut oracles = vec![
         OracleKind::FixtureState,
@@ -1468,6 +1643,8 @@ fn case(browser: &str, action: &str) -> CaseSpec {
     )
 }
 
+// 【補足】refusal_case は「指定コードで拒否されることが期待結果」のケース。
+// foreground_page_case は前面（Foreground）での操作を前提にし、ページ状態だけを判定するケース。
 fn refusal_case(browser: &str, action: &str, code: RefusalCode) -> CaseSpec {
     case(browser, action).expecting_refusal(vec![code])
 }
@@ -1486,6 +1663,9 @@ fn foreground_page_case(browser: &str, action: &str) -> CaseSpec {
     )
 }
 
+// 【補足】macOS 限定のケース宣言 2 つ。
+// - generic_type_text_case: 座標指定（Px）で、pid 宛ての CGEvent を使い背面のまま入力するケース
+// - web_type_text_verification_case: 前面で HID レベルの CGEvent（実キーボード相当）を使うケース
 #[cfg(target_os = "macos")]
 fn generic_type_text_case(browser: &str) -> CaseSpec {
     CaseSpec::delivered(
@@ -1528,6 +1708,13 @@ fn web_type_text_verification_case(browser: &str) -> CaseSpec {
     )
 }
 
+// 【補足】操作を「背面のまま行われたか」を監視しながら実行する共通ラッパー。
+// 1. 監視用の前面ウィンドウ（ForegroundSentinel）を起動する。
+// 2. 対象ブラウザーを一度前面に出して最小化などの状態を解消してから、監視用ウィンドウで覆い直す。
+// 3. 動画記録を開始し、記録開始で崩れた可能性のある前面状態をもう一度整える。
+// 4. observe_background の中で action（実際のツール呼び出し）を実行し、フォーカス・Z 順序・カーソル・
+//    入力漏れに変化が無いかを計測する。合格した判定項目を Observation に追加して返す。
+// action は FnOnce（一度だけ呼べるクロージャー。Java のラムダに近い）で、Observation を返す。
 fn run_with_background_oracles(
     fixture: &mut BrowserFixture,
     action: impl FnOnce(&mut BrowserFixture) -> Observation,
@@ -1573,6 +1760,10 @@ fn run_with_background_oracles(
     observation
 }
 
+// 【補足】最も基本的なシナリオ: 背面のブラウザーで、ボタンのクリック（カウンターが 1 になる）と
+// 入力欄への文字入力が DOM イベント経由で届くことを確かめる。
+// action_effect が "unverifiable" なのは、ドライバー自身は操作の効果を確認できないと正直に報告するため。
+// 効果はテスト用ページの状態で独立に確認する。
 fn run_roundtrip(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-roundtrip",
@@ -1626,6 +1817,10 @@ fn run_roundtrip(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】event.isTrusted（本物のユーザー操作かどうか）が true のときだけ反応するボタンに、
+// DOM イベント経由（合成イベント＝isTrusted が false）でクリックするシナリオ。
+// ドライバーがクリックを「成功」と偽らず、効果未確認（effect_unconfirmed）としてページへの
+// エスカレーション情報や警告文を返すこと、ページ側では実際に無視されたことを確認する。
 fn run_trust_gated_dom_click(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-trust-gated-dom-click",
@@ -1688,6 +1883,11 @@ fn run_trust_gated_dom_click(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】semantic_v2 形式のスナップショットの検証。
+// - 見えているマーカーが outline（概要テキスト）に含まれる
+// - 非表示の 320 個のボタンが省略数として数えられ、refs には漏れない
+// - 画面外の要素があるので continuation が返る
+// - semantic 形式の ref でクリックと入力ができ、query で絞り込んだ再取得も使える
 fn run_semantic_state(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-semantic-state",
@@ -1797,6 +1997,7 @@ fn run_semantic_state(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】背面のブラウザーの入力欄に browser_type で文字を入力できることを確かめる最小のシナリオ。
 fn run_background_type(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-background-type",
@@ -1827,6 +2028,9 @@ fn run_background_type(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】macOS 限定。ネイティブのアクセシビリティツリー（AX）から、ブラウザーのアドレスバー（omnibox）を探し、
+// (要素番号, スクリーンショット座標系での中心 x, y, 現在の値) を返す。
+// AX の座標は画面上の論理座標なので、ウィンドウ原点を引いてスクリーンショットの倍率を掛けて変換している。
 #[cfg(target_os = "macos")]
 fn native_omnibox(snapshot: &ToolResponse) -> (u64, f64, f64, String) {
     let index = element_index_containing(snapshot.tree_text(), "Address and search bar")
@@ -1865,6 +2069,7 @@ fn native_omnibox(snapshot: &ToolResponse) -> (u64, f64, f64, String) {
     )
 }
 
+// 【補足】macOS 限定。アドレスバーの値が期待値になるまで最大 3 秒ポーリングで待つ。
 #[cfg(target_os = "macos")]
 fn wait_for_native_omnibox_value(fixture: &mut BrowserFixture, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1889,6 +2094,9 @@ fn wait_for_native_omnibox_value(fixture: &mut BrowserFixture, expected: &str) {
     }
 }
 
+// 【補足】macOS 限定。ページではなくブラウザー自身の UI（アドレスバー）に対する汎用ツールの検証。
+// set_value で初期値を入れ、アドレスバーをクリックして Cmd+A（全選択）を送り、type_text で入力すると、
+// 初期値が置き換わる（追記にならない）ことを確認する。
 #[cfg(target_os = "macos")]
 fn run_native_omnibox_select_all(spec: &BrowserSpec) {
     let scenario = format!("macos-{}-native-omnibox-select-all", spec.name);
@@ -1980,6 +2188,8 @@ fn run_native_omnibox_select_all(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】macOS 限定。AX ツリーから contenteditable の編集領域を探し、
+// スクリーンショット座標系での中心座標を返す。type_text の入力位置として使う。
 #[cfg(target_os = "macos")]
 fn generic_editor_coordinates(fixture: &mut BrowserFixture) -> (f64, f64) {
     let state = fixture.driver.call(
@@ -2024,6 +2234,8 @@ fn generic_editor_coordinates(fixture: &mut BrowserFixture) -> (f64, f64) {
     (x, y)
 }
 
+// 【補足】macOS 限定。汎用の type_text で長い文字列（BEGIN-...-END、800 文字超）を背面のまま入力し、
+// ツールが戻った時点で全文字が DOM に反映済みであること（入力完了を待ってから戻ること）を確かめる。
 #[cfg(target_os = "macos")]
 fn run_generic_type_text_completion(spec: &BrowserSpec) {
     let scenario = format!(
@@ -2092,6 +2304,9 @@ fn run_generic_type_text_completion(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】macOS 限定。前面入力（global_input）で type_text を使ったとき、ドライバーが効果を
+// "unverifiable" と正直に報告し、ページへのエスカレーション情報を返すことを確認する。
+// 実際に入力されたかは CDP で DOM を直接読んで独立に判定する。
 #[cfg(target_os = "macos")]
 fn run_web_type_text_verification(spec: &BrowserSpec) {
     let scenario = format!(
@@ -2156,6 +2371,11 @@ fn run_web_type_text_verification(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】input_route "trusted"（OS レベルの本物のクリックで isTrusted=true にする経路）の検証。
+// - Linux / macOS: 背面のまま信頼済みクリックを届ける手段が無いので、browser_input_trust_unavailable で
+//   拒否され、カウンターが 0 のままであることが期待結果。
+// - Windows: 届けられるので、カウンターが 1 になることが期待結果。
+// cfg!(...) は実行時に評価できる真偽値のマクロで、#[cfg] と違いコード自体は全 OS でコンパイルされる。
 fn run_trusted_click(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-trusted-click",
@@ -2211,6 +2431,14 @@ fn run_trusted_click(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】利用者の普段のブラウザー（未準備）を起点に、browser_prepare に allow_launch と
+// profile.mode = "isolated_new" を指定して、別の隔離ブラウザーを新規プロファイルで起動させるシナリオ。
+// 確認すること:
+// 1. 応答が launched_isolated_browser で、ブラウザー起動とプロファイル作成の副作用が報告される
+// 2. 応答にドライバー内部のプロファイルパスが漏れていない
+// 3. 隔離ブラウザーは元のブラウザーと別 pid で、ナビゲーションとクリックを背面のまま行える
+// 4. 元のブラウザーのウィンドウは変更・終了されていない
+// 5. end_session で隔離ブラウザーが閉じ、作られたプロファイルも削除される
 fn run_prepare_isolated_launch(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-prepare-isolated",
@@ -2389,6 +2617,9 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
     );
 }
 
+// 【補足】macOS 以外。権限モード standard のドライバーから既存プロファイルへの接続を要求すると、
+// 利用者の同意が無いため browser_consent_required で拒否されることを確かめる。
+// ブラウザーの起動や監視は unrestricted のドライバーで行い、拒否を判定する相手だけを standard にしている。
 #[cfg(not(target_os = "macos"))]
 fn run_existing_profile_standard_refusal(spec: &BrowserSpec) {
     let scenario = format!(
@@ -2407,6 +2638,9 @@ fn run_existing_profile_standard_refusal(spec: &BrowserSpec) {
             // desktop operations in their own right. Keep those on the
             // explicitly unrestricted disposable-test driver, then use a
             // separate standard daemon solely as the authorization subject.
+            // テスト用ブラウザーの検出、ウィンドウの前面・背面状態の調整、証跡の取得は、
+            // それ自体が保護されたデスクトップ操作である。そのため、これらは明示的に制限を外した使い捨ての
+            // テスト用ドライバーで行い、別に起動した standard モードのデーモンは、権限判定の対象としてだけ使う。
             let mut fixture = launch_browser(spec, &scenario);
             let mut standard_driver =
                 spawn_standard_driver(&format!("{scenario}-authorization-subject"));
@@ -2455,6 +2689,11 @@ fn run_existing_profile_standard_refusal(spec: &BrowserSpec) {
     );
 }
 
+// 【補足】すでに CDP を公開しているブラウザー（＝利用者の既存プロファイル相当）に、
+// browser_prepare の strategy existing_profile で接続するシナリオ。
+// 接続結果（attached_existing_profile）、新規起動やプロファイル複製をしていないこと、
+// CDP の接続先 URL やプロファイルパスが応答に漏れないこと、クリックが届くこと、
+// end_session で利用者のブラウザーが閉じられないことを確認する。
 fn run_existing_profile_attach(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-existing-profile",
@@ -2516,6 +2755,9 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
                 );
 
                 let public_result = prepared.raw.to_string();
+                // 【補足】応答（利用者やモデルに見える公開結果）に、CDP の WebSocket URL やプロファイルのパスといった
+                // 内部情報が含まれていないことを確認する。これらが漏れると、ドライバーを経由せずに
+                // ブラウザーを直接操作される恐れがあるため。
                 assert!(!public_result.contains("ws://"), "{}", prepared.raw);
                 assert!(
                     !public_result.contains("webSocketDebuggerUrl"),
@@ -2602,6 +2844,10 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
     );
 }
 
+// 【補足】CDP を公開していない未準備ブラウザーに対し、existing_profile で接続するシナリオ。
+// ドライバーがリモートデバッグ設定画面を開き、有効化して、設定画面を閉じる、という
+// 副作用（opened_setup_page / enabled_remote_debugging / closed_setup_page）を報告することを確かめ、
+// その後のナビゲーションとクリック、end_session 後もブラウザーが残ることを確認する。
 fn run_existing_profile_setup(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-existing-profile-setup",
@@ -2669,6 +2915,7 @@ fn run_existing_profile_setup(spec: &BrowserSpec) {
             );
 
             let public_result = prepared.raw.to_string();
+            // 【補足】ここでも応答に CDP の接続先やプロファイルパスが漏れていないことを確認する。
             assert!(!public_result.contains("ws://"), "{}", prepared.raw);
             assert!(
                 !public_result.contains(&fixture._profile.path().display().to_string()),
@@ -2761,6 +3008,10 @@ fn run_existing_profile_setup(spec: &BrowserSpec) {
     );
 }
 
+// 【補足】古いスナップショットの ref を使った操作が拒否されることの検証。
+// 1 回目のスナップショットで ref を取り、2 回目を取得して ref を失効させてからクリックする。
+// browser_ref_stale で拒否され、ページは変化しない（カウンター 0）ことを確認する。
+// 古い ref で別の要素を誤操作する事故を防ぐための仕様。
 fn run_stale_ref(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-stale-ref",
@@ -2805,6 +3056,9 @@ fn run_stale_ref(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】Shadow DOM・同一プロセス iframe・OOPIF（別プロセス iframe）の各要素に対して、
+// クリックと入力が正しく届くことを確かめる。OOPIF 側のページは別のサーバー（child_server）が配信し、
+// host を localhost にして別オリジン扱いにすることで、必ず別プロセスになるようにしている。
 fn run_frame_roundtrip(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-frame-roundtrip",
@@ -2894,6 +3148,9 @@ fn run_frame_roundtrip(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】複数タブの検証。2 つ目のタブを背面（非アクティブ）で開き、
+// アクティブなタブを切り替えずに、非アクティブタブへのナビゲーション・スクリーンショット（CDP でタブ単位に取得）・
+// クリック・入力ができることを確かめる。最初のタブの状態が変わらないことも確認する。
 fn run_multi_tab(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-multi-tab",
@@ -2953,6 +3210,10 @@ fn run_multi_tab(spec: &BrowserSpec) {
         // createTarget(background=true) on every host, but Page.bringToFront
         // reliably selects the fixture tab. No browser action below this
         // setup point may activate a target.
+        // 前面の監視用ウィンドウを起動する前に、どのタブが選択されているかを確定させる。
+        // Chromium はすべての環境で createTarget(background=true) を確実に守るわけではないが、
+        // Page.bringToFront ならテスト用タブを確実に選択できる。この準備以降のブラウザー操作では、
+        // どのタブもアクティブにしてはならない。
         bring_harness_page_to_front(fixture.cdp_port, fixture.server.page_url());
 
         // Begin the background proof only after Chromium has honored the
@@ -3290,6 +3551,8 @@ fn run_multi_tab(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】タイトルが同じタブが 2 つあるとき、どちらが選択中かを外部から確定できないため、
+// ドライバーが推測せず「不明」（すべてのタブの active が null）と報告することを確かめる。
 fn run_same_title_tabs(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-same-title-tabs",
@@ -3362,6 +3625,13 @@ fn run_same_title_tabs(spec: &BrowserSpec) {
     );
 }
 
+// 【補足】以下は run_browser_owned_permission_prompt 用のヘルパー群。
+// - browser_owned_permission_evidence_dir: 画像などの証跡を保存するディレクトリ（絶対パス, 成果物内の相対パス）を作る
+// - browser_window_bounds: list_windows からウィンドウの位置とサイズを取る
+// - load_capture: PNG を RGBA 画像として読み込む
+// - desktop_window_crop: デスクトップ全体の画像からウィンドウ部分を切り出し、比較用に同じサイズへ縮小・拡大する
+// - changed_pixel_count: 2 枚の画像で、RGB のいずれかが 32 以上変化した画素数を数える
+// - browser_chrome_changed_pixel_center: ウィンドウ上部（ブラウザー UI 部分）で変化した画素の重心を返す
 fn browser_owned_permission_evidence_dir(spec: &BrowserSpec) -> (PathBuf, PathBuf) {
     let relative = PathBuf::from("capture-evidence").join(format!(
         "{}-{}-browser-owned-permission",
@@ -3514,6 +3784,16 @@ fn browser_chrome_changed_pixel_center(
     })
 }
 
+// 【補足】ブラウザー自身が描画する通知許可の確認画面（ページの外側）が、
+// ウィンドウ単位のスクリーンショットに写るかどうかを OS ごとに検証し、ドライバーの申告と一致するかを確かめる。
+// 手順:
+// 1. 確認画面を出す前に、ウィンドウとデスクトップのスクリーンショットを撮る。
+//    get_window_state の capture_coverage.browser_chrome が OS ごとの期待値
+//    （Linux: 申告なし、macOS: 不完全な可能性あり、Windows: ウィンドウ単位では観測不可）であることを確認する。
+// 2. ページのボタンをクリックし、Notification.requestPermission で確認画面を出す。
+// 3. もう一度ウィンドウとデスクトップを撮り、変化した画素数を比較する。
+// 4. Windows では「デスクトップの方が明らかに多く変化している」＝デスクトップ撮影への切り替えが妥当であることを確認する。
+// 比較結果は capture-metrics.json として証跡に保存する。
 fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-browser-owned-permission",
@@ -3611,6 +3891,10 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         // both Chrome and Edge. Edge rejects a synthetic DOM click before it
         // opens browser chrome. Linux/macOS currently expose only dom_event
         // through browser_click; Linux Chrome accepts it for this API.
+        // Windows では Chrome と Edge の両方で、OS レベルの信頼済みポインター操作を確認して届けられる。
+        // Edge は、合成された DOM クリックではブラウザー UI（権限確認画面）を開かない。
+        // Linux と macOS の browser_click は現在 dom_event しか提供しておらず、Linux の Chrome は
+        // この API（通知許可の要求）では dom_event を受け付ける。
         let input_route = if cfg!(target_os = "windows") {
             "trusted"
         } else {
@@ -3862,6 +4146,10 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】alert / confirm / prompt の各ダイアログを browser_dialog で検出（inspect）し、
+// 承認・却下・文字入力して応答できることを確かめる。
+// Linux ではダイアログ処理を背面のまま行えないため、前面前提のケース（foreground_page_case）として扱い、
+// 監視用ウィンドウも使わない。
 fn run_dialogs(spec: &BrowserSpec) {
     let scenario = format!("{}-{}-standalone-dialogs", std::env::consts::OS, spec.name);
     let spec_case = if cfg!(target_os = "linux") {
@@ -4048,6 +4336,8 @@ fn run_dialogs(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】Linux 限定。背面のまま browser_dialog で応答しようとすると、
+// 信頼済み入力を届けられないため browser_input_trust_unavailable で拒否されることを確かめる。
 #[cfg(target_os = "linux")]
 fn run_dialog_background_refusal(spec: &BrowserSpec) {
     let scenario = format!(
@@ -4097,6 +4387,8 @@ fn run_dialog_background_refusal(spec: &BrowserSpec) {
     );
 }
 
+// 【補足】browser_set_input_files でファイル選択欄に一時ファイルを設定できることを確かめる。
+// OS のファイル選択ダイアログを開かずに設定する。応答にファイル名やパスが漏れないことも確認する。
 fn run_upload(spec: &BrowserSpec) {
     let scenario = format!("{}-{}-standalone-upload", std::env::consts::OS, spec.name);
     execute_case(case(&spec.name, "browser_file_upload"), |evidence| {
@@ -4150,6 +4442,9 @@ fn run_upload(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】browser_pointer（hover / right_click / double_click / scroll / drag）の検証。
+// 最初に、操作対象ではない本文要素（content_refs）へのホバーが browser_action_unavailable で
+// 拒否されることを確かめてから、操作可能な要素への各ポインター操作がページに届くことを確認する。
 fn run_pointer_actions(spec: &BrowserSpec) {
     let scenario = format!("{}-{}-standalone-pointer", std::env::consts::OS, spec.name);
     execute_case(case(&spec.name, "browser_pointer_actions"), |evidence| {
@@ -4276,6 +4571,8 @@ fn run_pointer_actions(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】browser_download でリンク先のファイルを、承認済みの保存先ディレクトリにダウンロードできることを確かめる。
+// 保存されたファイルが 1 つで内容が一致すること、応答に保存先パスやファイル名、URL が漏れないことを確認する。
 fn run_download(spec: &BrowserSpec) {
     let scenario = format!("{}-{}-standalone-download", std::env::consts::OS, spec.name);
     execute_case(case(&spec.name, "browser_download"), |evidence| {
@@ -4344,6 +4641,9 @@ fn run_download(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】同じプロセスに位置とサイズがまったく同じウィンドウが 2 つあるとき、
+// get_browser_state がどちらかを推測で選ばず browser_binding_ambiguous で拒否することを確かめる。
+// どちらのページも変化しない（カウンター 0）ことも確認する。
 fn run_two_window_collision(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-two-window",
@@ -4404,11 +4704,16 @@ fn run_two_window_collision(spec: &BrowserSpec) {
     );
 }
 
+// 【補足】ブラウザー製品を切り替える間に少し待つ（macOS のみ 2 秒）。
+// 前のブラウザーの終了処理がデスクトップに残っている間に次を始めないため【推測】。
 fn settle_between_browser_rows() {
     #[cfg(target_os = "macos")]
     thread::sleep(Duration::from_secs(2));
 }
 
+// 【補足】browser_type の replace オプションの検証。既定は追記、replace=true は置換、
+// keystrokes モードでも置換、空文字 + replace=true で消去でき、選択範囲 API の無い number 型の入力欄では
+// 誤った追記を避けるため拒否されることを確かめる。
 fn run_type_replace(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-type-replace",
@@ -4530,6 +4835,14 @@ fn run_type_replace(spec: &BrowserSpec) {
     });
 }
 
+// 【補足】各テスト関数の本体。シナリオ関数 run を、見つかったすべてのブラウザー製品で順に実行する。
+// 1. 直列実行用のロックを取る。前のテストがパニックしてロックが「毒された（poisoned）」状態でも、
+//    into_inner で中身を取り出して続行する。
+// 2. 実行環境の情報を証跡として書き出す。
+// 3. ブラウザーが見つからなければスキップ（CUA_TEST_REQUIRE_EXTERNAL_BROWSERS があれば失敗）。
+// 4. 製品ごとに catch_unwind でパニックを捕まえ、1 製品の失敗で残りの製品の検証が止まらないようにする。
+// 5. 最後に失敗した製品名をまとめて報告する。
+// fn(&BrowserSpec) は関数ポインター型（Java のメソッド参照に近い）。
 fn run_browser_scenario(run: fn(&BrowserSpec)) {
     let _guard = STANDALONE_BROWSER_TEST_LOCK
         .lock()
@@ -4563,6 +4876,9 @@ fn run_browser_scenario(run: fn(&BrowserSpec)) {
     );
 }
 
+// 【補足】テスト関数を生成するマクロ。standalone_browser_test!(関数名, シナリオ) と書くと、
+// #[test] と #[ignore] の付いた関数が作られ、中で run_browser_scenario(シナリオ) を呼ぶ。
+// #[ignore] なので、実ブラウザーと対話型デスクトップがある環境で -- --ignored を付けたときだけ実行される。
 macro_rules! standalone_browser_test {
     ($name:ident, $run:ident) => {
         #[test]

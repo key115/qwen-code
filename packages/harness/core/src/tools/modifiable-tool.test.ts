@@ -19,7 +19,24 @@ import os from 'node:os';
 import * as path from 'node:path';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】このファイルの役割: modifiable-tool.ts の modifyWithEditor() と
+// isModifiableDeclarativeTool() のテスト。
+// modifyWithEditor() は、ツール承認時にユーザーが「エディタで修正」を選んだとき、
+//   1. 現在の内容 / LLM の提案内容を一時ディレクトリの 2 ファイルに書き出し
+//   2. 外部エディタ（VS Code など）で差分表示を開いてユーザーに提案側を編集させ
+//   3. 編集後の内容からツール引数（params）と差分（unified diff）を作り直し
+//   4. 最後に一時ファイルを必ず削除する
+// という流れ。edit / write-file などのツールが getModifyContext() でこの仕組みに対応する
+// （同等の実装を持つ packages/core 側では services/local-execution-environment.ts などが
+// isModifiableDeclarativeTool() でツールの対応可否を判定している）。
+// 実際にエディタを起動するわけにはいかないので openDiff をモックし、「ユーザーが新ファイルを
+// 書き換えた」動きを fsp.writeFile で再現している。差分生成ライブラリ diff の createPatch も
+// モックして、どんな引数で差分が作られたかだけを確認する。
+
 // Mock dependencies
+// （依存モジュールのモック）
+// 【補足】vi.mock のファクトリは import より先に実行される（巻き上げ）ため、そこで参照する
+// モック関数は vi.hoisted() で同じく先に作っておく必要がある。
 const mockOpenDiff = vi.hoisted(() => vi.fn());
 const mockCreatePatch = vi.hoisted(() => vi.fn());
 
@@ -35,6 +52,7 @@ vi.mock('diff', () => ({
   createPatch: mockCreatePatch,
 }));
 
+// 【補足】テスト用のツール引数の型。実際の edit ツールの引数（file_path 等）を簡略化したもの。
 interface TestParams {
   filePath: string;
   someOtherParam: string;
@@ -66,6 +84,9 @@ describe('modifyWithEditor', () => {
       someOtherParam: 'value',
     };
 
+    // 【補足】ModifyContext はツールごとに「対象ファイルのパス」「現在の内容」「提案内容」
+    // 「編集結果から新しい引数を作る方法」を提供するインターフェース。ここではモック実装で、
+    // createUpdatedParams は受け取った値を引数オブジェクトにそのまま詰めて返す。
     mockModifyContext = {
       getFilePath: vi.fn().mockReturnValue(mockParams.filePath),
       getCurrentContent: vi.fn().mockResolvedValue(currentContent),
@@ -79,6 +100,7 @@ describe('modifyWithEditor', () => {
         })),
     };
 
+    // 【補足】既定の openDiff モック: 「ユーザーがエディタで新側ファイルを modifiedContent に書き換えた」と再現する。
     mockOpenDiff.mockImplementation(async (_oldPath, newPath) => {
       await fsp.writeFile(newPath, modifiedContent, 'utf8');
     });
@@ -96,12 +118,19 @@ describe('modifyWithEditor', () => {
       if (process.platform === 'win32') {
         // Windows reports POSIX modes as 0o666 regardless of requested bits.
         // At minimum confirm the owner read/write bits are present.
+        //
+        // 日本語
+        // Windows は指定したビットに関係なく POSIX のパーミッションを 0o666 と報告する。
+        // そのため最低限「所有者の読み書きビットがある」ことだけを確認する。
         expect(mode & 0o600).toBe(0o600);
         return;
       }
       expect(mode & 0o777).toBe(expected);
     };
 
+    // 【補足】正常系の全体確認: ModifyContext の各メソッドが元の引数で呼ばれること、
+    // 差分が「現在の内容 → ユーザー編集後の内容」で作られること（context: 3 は前後 3 行を含める指定）、
+    // 一時ファイルが削除されること、戻り値に新しい引数と差分が入ることを見る。
     it('should successfully modify content with VSCode editor', async () => {
       const result = await modifyWithEditor(
         mockParams,
@@ -140,6 +169,7 @@ describe('modifyWithEditor', () => {
       );
 
       // Check that temp files are deleted.
+      // （一時ファイルが削除されていることを確認する。access が失敗＝ファイルが存在しない）
       await expect(fsp.access(oldFilePath)).rejects.toThrow();
       await expect(fsp.access(newFilePath)).rejects.toThrow();
 
@@ -153,6 +183,8 @@ describe('modifyWithEditor', () => {
       });
     });
 
+    // 【補足】一時ファイルにはユーザーのソースコードが書かれるため、他ユーザーから読めないよう
+    // ディレクトリは 0o700、ファイルは 0o600 で作られることをエディタ起動中（openDiff 内）に確認する。
     it('should create temp directory and files with restrictive permissions', async () => {
       mockOpenDiff.mockImplementation(async (oldPath, newPath) => {
         const diffDir = path.dirname(oldPath);
@@ -179,10 +211,13 @@ describe('modifyWithEditor', () => {
       const [oldFilePath] = mockOpenDiff.mock.calls[0];
       const diffDir = path.dirname(oldFilePath);
       // Temp directory should be cleaned up after modification
+      // （修正完了後は一時ディレクトリも片付けられているはず）
       await expect(fsp.stat(diffDir)).rejects.toThrow();
     });
   });
 
+  // 【補足】エディタ操作中に一時ファイルが消された場合でも例外にせず、消えた側を空文字列として
+  // 扱って差分を作ることを確認する（旧側が消えた場合と、次のテストで新側が消えた場合）。
   it('should handle missing old temp file gracefully', async () => {
     mockOpenDiff.mockImplementation(async (oldPath, newPath) => {
       await fsp.writeFile(newPath, modifiedContent, 'utf8');
@@ -240,6 +275,10 @@ describe('modifyWithEditor', () => {
     expect(result.updatedDiff).toBe('mock diff content');
   });
 
+  // 【補足】第 5 引数 overrides で現在 / 提案内容を呼び出し側から直接渡せる。渡された場合は
+  // ModifyContext の getCurrentContent / getProposedContent を呼ばない（ファイルを読み直さない）。
+  // 次のテストでは null を「未指定」ではなく「明示的に空の内容（新規ファイルなど）」として扱うことを見る。
+  // 判定は値ではなく `'currentContent' in overrides`（キーが存在するか）で行われている。
   it('should honor override content values when provided', async () => {
     const overrideCurrent = 'override current content';
     const overrideProposed = 'override proposed content';
@@ -296,6 +335,8 @@ describe('modifyWithEditor', () => {
     );
   });
 
+  // 【補足】エディタ起動に失敗して例外が出ても、try/finally により一時ファイルは削除される。
+  // 一時ファイルのパスは fs.writeFileSync の spy（呼び出しを記録するだけで本物も動く）から取り出す。
   it('should clean up temp files even if editor fails', async () => {
     const editorError = new Error('Editor failed to open');
     mockOpenDiff.mockRejectedValue(editorError);
@@ -321,6 +362,9 @@ describe('modifyWithEditor', () => {
     writeSpy.mockRestore();
   });
 
+  // 【補足】一時ファイルの削除自体が失敗しても例外は投げず、ログ出力（runLogger.error）に留める。
+  // 旧ファイル・新ファイル・ディレクトリの 3 回分エラーログが出ることを確認する。
+  // 後片付けの失敗でユーザーの編集結果が失われないようにするため。
   it('should handle temp file cleanup errors gracefully', async () => {
     const consoleErrorSpy = vi
       .spyOn(runLogger, 'error')
@@ -351,6 +395,9 @@ describe('modifyWithEditor', () => {
   });
 
   // skip: 现存失败
+  // （スキップ: 既存の失敗。中国語コメントの訳）
+  // 【補足】一時ファイル名の命名規則（gemini-cli-modify-<名前>-old-<数字>.<拡張子>）を確認するテストだが、
+  // 現在は失敗するため it.skip で無効化されている。【推測】実装側の命名が変わったことが原因。
   it.skip('should create temp files with correct naming with extension', async () => {
     const testFilePath = path.join(
       testProjectDir,
@@ -377,6 +424,7 @@ describe('modifyWithEditor', () => {
   });
 
   // skip: 现存失败
+  // （スキップ: 既存の失敗）
   it.skip('should create temp files with correct naming without extension', async () => {
     const testFilePath = path.join(testProjectDir, 'subfolder', 'test-file');
     mockModifyContext.getFilePath = vi.fn().mockReturnValue(testFilePath);
@@ -399,6 +447,10 @@ describe('modifyWithEditor', () => {
   });
 });
 
+// 【補足】isModifiableDeclarativeTool() は型ガード（戻り値が `tool is ModifiableDeclarativeTool<...>`）。
+// Java の instanceof に近いが、TypeScript ではインターフェースが実行時に存在しないため、
+// 「getModifyContext メソッドを持っているか」というダックタイピングで判定する。
+// `as unknown as X` は型チェックを通すための二段キャスト（テスト用の不完全なオブジェクトに使う）。
 describe('isModifiableTool', () => {
   it('should return true for objects with getModifyContext method', () => {
     const mockTool = {

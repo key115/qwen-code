@@ -7,6 +7,16 @@
 import { describe, it, expect } from 'vitest';
 import { isInternalPromptId } from './internalPromptIds.js';
 
+// 【補足】このファイルの役割: internalPromptIds.ts の isInternalPromptId のテスト。
+// prompt_id は LLM への各リクエストに付く識別子で、ユーザーの入力によるもの（user_query 等）と、
+// エージェントが裏で自動実行する「内部」リクエスト（入力候補の生成 prompt_suggestion、フォークした問い合わせ
+// forked_query、投機実行 speculation、'side-query:' で始まるチャット圧縮・セッション要約など）を区別する。
+// telemetry/loggers.ts や core/loggingContentGenerator などがこの判定を使い、内部リクエストを
+// ログ・統計・UI 表示から除外したり別扱いにしたりする。
+// 判定を誤ると、内部処理がユーザーの操作として記録・表示されてしまうため、境界ケースを確認している:
+//   - undefined や空文字は false
+//   - 'side-query:' は「前方一致」のみ true（途中に含む・先頭に空白がある場合は false）
+
 describe('isInternalPromptId', () => {
   it('returns true for prompt_suggestion', () => {
     expect(isInternalPromptId('prompt_suggestion')).toBe(true);

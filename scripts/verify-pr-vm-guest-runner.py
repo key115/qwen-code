@@ -28,6 +28,38 @@ Supports both real AF_VSOCK (CID/ports, optionally parsed from `/proc/cmdline`)
 and Unix sockets (`--unix-input`/`--unix-model`/`--unix-collector`) for offline
 host-side integration testing.
 """
+# 日本語（上のモジュール docstring の訳）
+# NIC を持たない `/verify-pr` 用 microVM の中で動く、外部依存なしの標準ゲストライフサイクル制御スクリプト。
+#
+# `verify-pr-vm-guest-vsock.py` を使い、ゲスト側の 7 段階の契約を最初から最後まで実行する:
+#   1. ポート 53 から `manifest.json`（形を検証）と `round.bundle`（マニフェストの
+#      `bundleBytes`/`bundleSha256` と照合）を取得し、`manifest.entropyHex` から `entropy.hex` を書く。
+#   2. ホストから渡されたエントロピーを /dev/urandom（または設定された書き込み先）に混ぜる。
+#      書き込みに失敗したら fail-closed（先に進まない）。
+#   3. ゲストの分離に関する不変条件（NIC はループバックのみ、virtiofs/9p の共有なし）を確認する。
+#      sysfs/procfs が読めない場合も fail-closed。
+#   4. round.bundle から隔離された git ワークスペースを展開し、baseRefOid / headRefOid が
+#      正確に存在することを確認する（git のない最小イメージ向けに `--skip-materialize` が明示された
+#      場合は bundle ヘッダーの検証だけを行う）。
+#   5. manifest.modelProxy があれば、取り決めた `manifest.modelProxy.port` でループバックの
+#      model-bridge を起動し、ワークロード開始前に GET /__health が返す nonce が一致するか確認する。
+#   6. 設定されたワークロードスクリプト、または組み込みの自己テストを、認証情報を取り除いた環境で
+#      時間制限付きで実行する。分離やエントロピーの違反があればワークロードを起動せず、
+#      `inconclusive`（判定不能）レポートを出す。
+#   7. `finally` で必ず model-bridge を止め、成果物をホストのコレクター（ポート 52）へストリーム送信する。
+#
+# 本物の AF_VSOCK（CID とポート。`/proc/cmdline` から読むことも可）と、オフラインのホスト側結合テスト用の
+# Unix ソケット（`--unix-input`/`--unix-model`/`--unix-collector`）の両方に対応する。
+#
+# 【補足】このファイルの役割:
+# ゲスト VM の起動後に実行される「ゲスト側の司令塔」。ホスト側の対になる実装は
+# scripts/verify-pr-vm-channel.mjs（入力配信, port 53）、scripts/verify-pr-model-proxy.mjs（port 54）、
+# scripts/verify-pr-vm-dep-gateway.mjs（port 55）、scripts/verify-pr-vm-collector.mjs（成果物回収, port 52）。
+# 実際のソケット通信は同じディレクトリの guest-vsock スクリプト（verify-pr-vm-guest-vsock.py）を
+# モジュールとして動的ロードして使う。ワークロード本体は scripts/verify-pr-vm-guest-workload.py など。
+# テストは scripts/tests/verify-pr-vm-guest-runner.test.js。
+# 【補足】設計の要点: どんな失敗が起きても「合格（merge-ready）」と誤報告しないこと。失敗時は
+# ハーネスがメモリ上で作った inconclusive レポートだけを送る。
 
 import argparse
 import hashlib
@@ -46,6 +78,8 @@ import tempfile
 import urllib.error
 import urllib.request
 
+# 【補足】vsock の既定値。CID 2 は vsock で「ホスト」を表す固定アドレス。ポートは
+# 52=成果物コレクター、53=入力、54=モデルプロキシ、55=依存ゲートウェイ。
 DEFAULT_CID = 2
 DEFAULT_COLLECTOR_PORT = 52
 DEFAULT_INPUT_PORT = 53
@@ -62,6 +96,8 @@ MAX_VSOCK_PORT = 0xFFFFFFFE
 # に 15 秒の余裕を残す。より長いワークロードでは qwen.workload_timeout=<N> を指定し、
 # runHardwareRound が acceptDeadlineMs を調整できるようにする。
 DEFAULT_WORKLOAD_TIMEOUT = 30
+# 【補足】ホストとディレクトリを共有するファイルシステムの種類。これがマウントされていると
+# ゲストからホストのファイルに触れられる恐れがあるため、分離違反として扱う。
 SHARED_FS_TYPES = frozenset({"virtiofs", "9p", "vboxsf", "vmhgfs", "fuse.sshfs"})
 OID_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -74,6 +110,8 @@ SKILL_DIGEST_RE = re.compile(r"^[0-9a-f]{12}$")
 _DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+# 【補足】vsock 通信用スクリプトのパスを決める。明示指定がなければ、このファイルと同じディレクトリの
+# `guest-vsock.py`（VM イメージ内での名前）→ `verify-pr-vm-guest-vsock.py`（リポジトリ内での名前）の順に探す。
 def resolve_vsock_script(explicit_path=None):
     if explicit_path:
         path = Path(explicit_path).resolve()
@@ -88,6 +126,7 @@ def resolve_vsock_script(explicit_path=None):
     raise RuntimeError(f"could not locate guest-vsock script next to {__file__}")
 
 
+# 【補足】ファイル名にハイフンを含み通常の import ができないため、importlib でパスから直接モジュールとして読み込む。
 def load_vsock_module(script_path):
     spec = importlib.util.spec_from_file_location("qwen_guest_vsock", str(script_path))
     if spec is None or spec.loader is None:
@@ -99,6 +138,9 @@ def load_vsock_module(script_path):
 
 def parse_kernel_cmdline(cmdline_text):
     """Parses `qwen.*` key=value tokens from a Linux `/proc/cmdline` string."""
+    # （訳）Linux の `/proc/cmdline` 文字列から `qwen.*` 形式の key=value を取り出す。
+    # 【補足】ホストは VM 起動時のカーネル引数（例: qwen.input_port=53 qwen.workload=...）で設定を渡す。
+    # 戻り値のキーは `qwen.` を除いた名前。apply_cmdline_overrides() から使われる。
     parsed = {}
     try:
         tokens = shlex.split(cmdline_text)
@@ -113,6 +155,9 @@ def parse_kernel_cmdline(cmdline_text):
     return parsed
 
 
+# 【補足】ホストから受け取った 32 バイトの乱数を /dev/urandom に書き込み、カーネルの乱数プールに混ぜる。
+# 起動直後の VM はエントロピーが乏しく、乱数（TLS 鍵や一時ファイル名など）が予測されやすいため。
+# 失敗しても例外にはせず結果を返し、呼び出し元（run_guest_round）がワークロード実行可否を判断する。
 def inject_entropy(entropy_hex, urandom_path="/dev/urandom"):
     if not isinstance(entropy_hex, str) or HEX64_RE.fullmatch(entropy_hex) is None:
         raise RuntimeError("invalid entropyHex: expected 64 lowercase hex characters")
@@ -128,6 +173,10 @@ def inject_entropy(entropy_hex, urandom_path="/dev/urandom"):
     return {"bytes": len(raw), "written": written, "error": error_message}
 
 
+# 【補足】ゲストが本当に隔離されているかを調べる。
+#   - /sys/class/net に lo 以外のインターフェースがないこと（noNic）。
+#   - /proc/mounts に共有ファイルシステムがないこと。
+# 読めなかった場合は「隔離を確認できない」= 違反扱い（hasDirectoryShare が True になる、noNic は False）。
 def inspect_guest_isolation(sys_net_dir="/sys/class/net", proc_mounts="/proc/mounts"):
     net_inspected = False
     interfaces = []
@@ -163,6 +212,10 @@ def inspect_guest_isolation(sys_net_dir="/sys/class/net", proc_mounts="/proc/mou
     }
 
 
+# 【補足】vsock スクリプトの `model-bridge` サブコマンドを子プロセスで起動する。これは
+# 127.0.0.1 の空きポートで待ち受け、ホストのモデルプロキシ（vsock port 54）へ中継する。
+# 子プロセスは最初の 1 行で `{"host": ..., "port": ...}` を JSON で通知するので、それを読み取って検証する。
+# 引数の `*` 以降はキーワード専用引数（呼び出し時に名前の指定が必須）。
 def start_model_bridge(vsock_script, *, cid, model_port, unix_model=None):
     cmd = [
         sys.executable,
@@ -218,6 +271,7 @@ def start_model_bridge(vsock_script, *, cid, model_port, unix_model=None):
     return proc, host, port
 
 
+# 【補足】子プロセスを停止する。まず SIGTERM で穏便に止め、grace_seconds 待っても終わらなければ SIGKILL。
 def stop_process(proc, grace_seconds=5.0):
     if proc is None or proc.poll() is not None:
         return
@@ -238,6 +292,9 @@ def stop_process(proc, grace_seconds=5.0):
             pass
 
 
+# 【補足】ブリッジ経由で `/__health` を呼び、返ってきた本文がマニフェストの nonce と一致するか確認する。
+# 一致すれば「このラウンドの正しいプロキシにつながっている」ことが分かる。プロキシ環境変数は無視する
+# （_DIRECT_HTTP_OPENER）。
 def verify_model_proxy_health(host, port, expected_nonce, timeout=10.0):
     url = f"http://{host}:{port}/__health"
     req = urllib.request.Request(url, method="GET")
@@ -263,6 +320,14 @@ def verify_bundle_header(bundle_path, base_oid, head_oid):
     `-`<oid> prerequisite line (incremental bundles list the base commit as a
     prerequisite).
     """
+    # 日本語（docstring の訳）
+    # `git` コマンドを使わずに、Python だけで Git v2/v3 bundle のヘッダーを検証する。
+    #
+    # `head_oid` は bundle に含まれる公開 ref（前提コミットではない行）として現れなければならない。
+    # `base_oid` は公開 ref、または `-<oid>` 形式の前提（prerequisite）行のどちらかに現れればよい
+    # （差分 bundle では base コミットが前提として列挙されるため）。
+    # 【補足】bundle 先頭のテキスト部分は「# v2 git bundle」の行に続き、`<oid> <refname>` や
+    # `-<oid>` の行が並び、空行の後にパックデータが続く。ここでは最大 1024 行だけ読む。
     if not OID_RE.fullmatch(base_oid) or not OID_RE.fullmatch(head_oid):
         raise RuntimeError("baseRefOid and headRefOid must be 40-char lowercase hex")
     advertised = set()
@@ -302,6 +367,10 @@ def verify_bundle_header(bundle_path, base_oid, head_oid):
     }
 
 
+# 【補足】bundle から git ワークスペースを作る。グローバル/システムの git 設定を読ませない最小限の
+# 環境変数で git を実行し、unbundle → base/head が実在するコミットかを確認 → head を detached で
+# チェックアウト → base..head の変更ファイル一覧を取得、の順に処理する。
+# 戻り値の changedFiles はレポート（report.md の「Changed files in bundle」）に使われる。
 def materialize_bundle(bundle_path, repo_dir, base_oid, head_oid):
     if not OID_RE.fullmatch(base_oid) or not OID_RE.fullmatch(head_oid):
         raise RuntimeError("baseRefOid and headRefOid must be 40-char lowercase hex")
@@ -358,6 +427,10 @@ def materialize_bundle(bundle_path, repo_dir, base_oid, head_oid):
 def _force_write_text(path, text):
     """Writes a harness-owned artifact even if a workload replaced the path
     with a symlink, directory, FIFO, or other special file."""
+    # （訳）ワークロードがパスをシンボリックリンク・ディレクトリ・FIFO などの特殊ファイルに
+    # 置き換えていても、ハーネス（このスクリプト）が所有する成果物を確実に書き込む。
+    # 【補足】ワークロードは信頼できない PR コードを実行するので、ログの出力先にシンボリックリンクを置いて
+    # 別ファイルを上書きさせる、といった細工を想定し、既存のものを消してから書く。
     p = Path(path)
     if p.is_symlink():
         p.unlink()
@@ -368,6 +441,8 @@ def _force_write_text(path, text):
     p.write_text(text, encoding="utf-8")
 
 
+# 【補足】ゲストの実行状況（分離確認・エントロピー・展開結果・ブリッジ URL など）を
+# artifacts_dir/logs/guest-runtime.json に書く。ワークロード実行前に呼ばれ、ワークロードからも参照できる。
 def write_runtime_log(
     artifacts_dir,
     *,
@@ -427,6 +502,12 @@ def build_self_test_payloads(
     """Builds harness-authored inconclusive diagnostic artifacts in process memory
     so neither a failing workload nor a detached setsid descendant can overwrite
     uploaded bytes on disk."""
+    # （訳）ハーネスが作る「判定不能（inconclusive）」の診断用成果物をプロセスのメモリ上で組み立てる。
+    # これにより、失敗したワークロードや setsid で切り離された子孫プロセスが、アップロードされる
+    # ディスク上のバイト列を上書きすることはできない。
+    # 【補足】戻り値は「ファイル名 → bytes」の辞書（verdict.txt / assertions.json / report.md /
+    # comment.md / logs/guest-runtime.json）。checks には必ず workload-completed=False が入るため、
+    # 判定は常に inconclusive になる（自己テストやエラー時に合格と誤認させないため）。
     checks = [
         {"name": "entropy-injected", "ok": bool(entropy_status.get("written"))},
         {"name": "guest-no-nic", "ok": bool(isolation.get("noNic"))},
@@ -547,6 +628,11 @@ def build_self_test_payloads(
 def upload_memory_artifacts(vsock_mod, upload_ns, artifacts_map):
     """Streams in-memory artifact bytes directly to the host collector using the
     exact same frame protocol as `cmd_upload_artifacts`."""
+    # （訳）メモリ上の成果物のバイト列を、`cmd_upload_artifacts` とまったく同じフレームプロトコルで
+    # ホストのコレクターへ直接ストリーム送信する。
+    # 【補足】送信順: GREETING → ACK 受信 → H(report-v1) → ファイルごとに B(サイズ+名前) / C(チャンク)… /
+    # E(SHA-256) → R（ラウンド終了）→ 応答が `O` で始まれば成功。受信側は scripts/verify-pr-vm-collector.mjs。
+    # struct.pack(">Q", n) はビッグエンディアンの uint64 へのパック。
     names = sorted(artifacts_map.keys())
     chunk_size = getattr(vsock_mod, "UPLOAD_CHUNK_SIZE", 2048)
     with vsock_mod.connect_endpoint(upload_ns, timeout=30.0) as sock:
@@ -576,6 +662,8 @@ def upload_memory_artifacts(vsock_mod, upload_ns, artifacts_map):
     return 0
 
 
+# 【補足】CID・タイムアウトは正の整数、各ポートは 1..MAX_VSOCK_PORT であることを検証する。
+# Python では bool が int のサブクラスなので、True/False を数値として受け入れないよう明示的に除外している。
 def _validate_runtime_args(args):
     for name in ("cid", "workload_timeout"):
         val = getattr(args, name)
@@ -593,6 +681,10 @@ def _validate_runtime_args(args):
             )
 
 
+# 【補足】ゲストラウンド全体を実行するメイン処理（モジュール docstring の手順 1〜7）。
+# 戻り値はワークロードの終了コード（自己テスト時は None の可能性）。どこで例外が起きても finally で
+# ブリッジを止め、可能な限り成果物（成功時はワークロードの出力ディレクトリ、失敗時はメモリ上の
+# inconclusive レポート）をコレクターへ送ってから例外を再送出する。
 def run_guest_round(args):
     _validate_runtime_args(args)
     vsock_script = resolve_vsock_script(args.vsock_script)
@@ -984,6 +1076,8 @@ def run_guest_round(args):
     return workload_rc
 
 
+# 【補足】コマンドライン引数の定義。`--unix-*` はテスト用に vsock の代わりに Unix ソケットを使う指定。
+# `--from-cmdline` を付けると /proc/cmdline の qwen.* 値で上書きされる（apply_cmdline_overrides）。
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         description="Standard guest lifecycle runner for NIC-less /verify-pr microVMs"
@@ -1032,6 +1126,9 @@ def _parse_skill_digest(raw):
     return raw
 
 
+# 【補足】`--from-cmdline` 指定時、カーネルコマンドラインの qwen.* 値で引数を上書きする。
+# カーネル引数はホストが決めた値なので、ポートや数値は厳格に検証してから採用する。
+# workload はコマンドラインで明示されていない場合だけ上書きする。
 def apply_cmdline_overrides(args):
     if not args.from_cmdline or not os.path.isfile(args.cmdline_file):
         return args
@@ -1066,6 +1163,7 @@ def main(argv=None):
     return run_guest_round(args)
 
 
+# 【補足】スクリプトとして直接実行されたときの入口。例外はメッセージだけ stderr に出し、終了コード 1。
 if __name__ == "__main__":
     try:
         sys.exit(main())

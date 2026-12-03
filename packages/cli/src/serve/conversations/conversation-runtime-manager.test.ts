@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ConversationRuntimeManager（Live 会話用の専用ルートディレクトリに
+// 対応するワークスペースランタイムを 1 つだけ生成・再利用・検証し、異常時に隔離する管理クラス、
+// conversation-runtime-manager.ts）の単体テスト。
+// 本物の ACP ブリッジやファイルシステムは使わず、ブリッジ・ワークスペース・publishRuntime 等の
+// 依存をすべてモック（vi.fn）で注入し、レジストリ（登録簿）だけは本物の createWorkspaceRegistry() を使う。
+// 主な検証観点:
+// 1. single-flight（同時 ensure() が 1 回の生成にまとまる）と、生成済みランタイムの再利用
+// 2. 所有条件（非プライマリ / provenance='live-conversation' / trusted / removable=false /
+//    必須リース証明）を満たさないランタイムは 'conversation_root_compromised'（再試行不可）で拒否
+// 3. ランタイムが drain・置換・削除された場合は 'conversation_runtime_unavailable'（再試行可）
+// 4. quarantine（隔離）は終端状態で、以後の ensure()/assertCurrent() はすべて失敗する
 import type { AcpSessionBridge } from '@qwen-code/acp-bridge/bridgeTypes';
 import { describe, expect, it, vi } from 'vitest';
 import type { WorkspaceFileSystemFactory } from '../fs/index.js';
@@ -19,6 +30,8 @@ import {
   type ConversationRuntimeManagerOptions,
 } from './conversation-runtime-manager.js';
 
+// 【補足】テスト用の「検証済みルートディレクトリ」情報。conversation-workspace.ts の
+// revalidate()/assertExactRoot() が返す値の形（設定上のパス・正規化パス・デバイス番号・inode）。
 const root = {
   configuredRoot: '/work/conversations',
   canonicalRoot: '/work/conversations',
@@ -27,6 +40,12 @@ const root = {
   inodeVerifiable: true,
 };
 
+// 【補足】ACP ブリッジ（子プロセスの qwen エージェントと通信する部品）のモック。
+// mandatoryLeaseAttested は「必須リース（mandatory lease）が子プロセスに届くことを証明済みか」のフラグで、
+// false にすると証明欠如のケースを再現できる。preheat / setLive*Handler は
+// 「会話ランタイムはプリヒートや Live 用ハンドラ登録をしない」ことを確認するために spy として用意している。
+// `as unknown as T` は TypeScript の二段キャストで、必要なメンバーだけ持つオブジェクトを型だけ偽装する
+// （Java でいう Mockito の部分モックに近い）。
 function createBridge(mandatoryLeaseAttested = true) {
   return {
     mandatoryLeaseAttested,
@@ -37,6 +56,10 @@ function createBridge(mandatoryLeaseAttested = true) {
   } as unknown as AcpSessionBridge;
 }
 
+// 【補足】WorkspaceRuntime（ワークスペースごとの実行単位）のテスト用ファクトリ。
+// provenance（生成元）と removable は省略可能で、省略時はプロパティ自体を持たせない。
+// `...(cond ? { key: v } : {})` はスプレッド構文で「条件付きでプロパティを追加する」TS/JS の定石。
+// これで「provenance が無い」「removable が無い」不正ランタイムを作れる。
 function createRuntime(options: {
   workspaceId: string;
   workspaceCwd: string;
@@ -64,6 +87,8 @@ function createRuntime(options: {
   };
 }
 
+// 【補足】プライマリ（daemon 起動ディレクトリ用）ランタイムを必ず含み、必要なら会話用ランタイムを
+// 追加登録したレジストリを作る。実運用でも常にプライマリが存在するため、それに合わせている。
 function createRegistry(
   conversationRuntime?: WorkspaceRuntime,
 ): WorkspaceRegistry {
@@ -77,6 +102,10 @@ function createRegistry(
   ]);
 }
 
+// 【補足】ConversationWorkspace のモック。revalidate() は常に root を返し、assertExactRoot() は
+// 渡されたパスが root.canonicalRoot と一致しなければ例外を投げる（＝別ディレクトリ上のランタイムを弾く）。
+// `satisfies` は「この型に適合するか検査しつつ、変数の型は推論結果（vi.fn のモック型）のまま保つ」演算子。
+// `as` と違い型を偽装しないので、mockClear() などのモック API をそのまま呼べる。
 function createWorkspace() {
   return {
     revalidate: vi.fn(async () => root),
@@ -89,6 +118,7 @@ function createWorkspace() {
   } satisfies Pick<ConversationWorkspace, 'revalidate' | 'assertExactRoot'>;
 }
 
+// 【補足】所有条件をすべて満たす「正しい」会話用ランタイムを作る。各テストの正常系の基準になる。
 function createOwnedRuntime(bridge = createBridge()): WorkspaceRuntime {
   return createRuntime({
     workspaceId: 'conversations',
@@ -101,6 +131,9 @@ function createOwnedRuntime(bridge = createBridge()): WorkspaceRuntime {
   });
 }
 
+// 【補足】テスト対象の生成ヘルパー。必須オプションの checkLegacyOwner / quarantineRuntime を
+// 省略可能にし、省略時は何もしないモックを入れる。
+// `Omit<T, K> & {...}` は「T から K を除き、別の定義で付け直す」型演算（Java には無い構造的型操作）。
 function createManager(
   options: Omit<
     ConversationRuntimeManagerOptions,
@@ -119,6 +152,9 @@ function createManager(
 }
 
 describe('ConversationRuntimeManager', () => {
+  // 【補足】旧方式の所有者チェック（checkLegacyOwner）が 1 回目に失敗しても、2 回目で回復できること、
+  // そして一度ランタイムを取得した後は checkLegacyOwner を再度呼ばない（毎回問い合わせない）ことを検証する。
+  // mockRejectedValueOnce → mockResolvedValue で「1 回目だけ失敗、以後成功」を表現している。
   it('retries legacy admission after failure but never polls a published runtime', async () => {
     const candidate = createOwnedRuntime();
     const checkLegacyOwner = vi
@@ -137,6 +173,8 @@ describe('ConversationRuntimeManager', () => {
     expect(checkLegacyOwner).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】旧所有者チェックが失敗したら、ルートディレクトリの検証もレジストリへの登録も一切行わないことを検証。
+  // 別デーモンが所有中なのにディレクトリやレジストリを触ると競合・破壊の恐れがあるため、最初に止める必要がある。
   it('checks the legacy owner before touching the root or registry', async () => {
     const workspace = createWorkspace();
     const registry = createRegistry();
@@ -159,6 +197,12 @@ describe('ConversationRuntimeManager', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】検証内容:
+  // 1. 同時に呼んだ ensure() 2 回が同じ Promise を返し、publishRuntime は 1 回だけ（single-flight）
+  // 2. キャッシュ済みランタイムを再利用する 3 回目の ensure() でもルート再検証は行われる
+  //    （revalidate/assertExactRoot が 2 回 = 初回 + 再利用時）
+  // 3. 会話用ランタイムではプリヒートや Live 用ハンドラ登録をしない
+  // publicationGate は外から解放できる Promise で、publishRuntime を途中で止めて並行状態を作るための仕掛け。
   it('one-flights publication and revalidates cached reuse without preheating or binding Live', async () => {
     const workspace = createWorkspace();
     const registry = createRegistry();
@@ -197,6 +241,8 @@ describe('ConversationRuntimeManager', () => {
     expect(bridge.setLiveSpeakToUserHandler).not.toHaveBeenCalled();
   });
 
+  // 【補足】レジストリに条件を満たすランタイムが既に active で登録されていれば、新規生成せずそれを採用する。
+  // （例: 以前の ensure() やデーモン内の別経路で登録済みのケース）
   it('adopts an active owned runtime without publishing another one', async () => {
     const candidate = createOwnedRuntime();
     const registry = createRegistry(candidate);
@@ -213,6 +259,8 @@ describe('ConversationRuntimeManager', () => {
     expect(workspace.assertExactRoot).toHaveBeenCalledWith(root.canonicalRoot);
   });
 
+  // 【補足】assertCurrent() は同期・メモリ上の確認のみで、ディスク I/O（revalidate/assertExactRoot）を
+  // 行わないことを検証。リクエストごとに呼ばれる軽量チェックなので、I/O をしないことが重要。
   it('asserts the cached current generation without root I/O', async () => {
     const candidate = createOwnedRuntime();
     const registry = createRegistry(candidate);
@@ -231,6 +279,9 @@ describe('ConversationRuntimeManager', () => {
     expect(workspace.assertExactRoot).not.toHaveBeenCalled();
   });
 
+  // 【補足】レジストリ上でランタイムが別世代（replacement）に置き換えられた後、古い世代を assertCurrent() に
+  // 渡すと再試行可能な 'conversation_runtime_unavailable' になることを検証（これも I/O なし）。
+  // 古いランタイムに対して操作を続けると、破棄済みのブリッジに要求を送ってしまうため。
   it('rejects a stale expected runtime generation without root I/O', async () => {
     const candidate = createOwnedRuntime();
     const replacement = createOwnedRuntime();
@@ -262,6 +313,12 @@ describe('ConversationRuntimeManager', () => {
     expect(workspace.assertExactRoot).not.toHaveBeenCalled();
   });
 
+  // 【補足】隔離（quarantine）の検証:
+  // 1. 同じランタイムへの 2 回の quarantine() は同じ Promise を返す（破棄は 1 回だけ）
+  // 2. 観測者 onTerminalQuarantine は同期的に 1 回呼ばれる
+  // 3. 隔離開始直後から assertCurrent() / ensure() は失敗する（終端状態）
+  // 4. quarantineRuntime（実際の破棄処理）はマイクロタスクで非同期に 1 回呼ばれ、完了で Promise が解決する
+  // quarantineGate で破棄処理を止め、「破棄完了前でも既に終端状態になっている」ことを確かめている。
   it('terminally quarantines the current runtime with one disposal', async () => {
     const candidate = createOwnedRuntime();
     const registry = createRegistry(candidate);
@@ -302,6 +359,9 @@ describe('ConversationRuntimeManager', () => {
     await expect(first).resolves.toBeUndefined();
   });
 
+  // 【補足】現役でない（古い・別の）ランタイムを quarantine() しようとしても例外になるだけで、
+  // 現役ランタイムは隔離されず、観測者も破棄処理も呼ばれないことを検証する。
+  // 誤った対象の隔離要求で健全なランタイムまで止めてしまうのを防ぐため。
   it('does not terminalize for a stale quarantine target', async () => {
     const candidate = createOwnedRuntime();
     const stale = createOwnedRuntime();
@@ -327,6 +387,8 @@ describe('ConversationRuntimeManager', () => {
     expect(quarantineRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】観測者が例外を投げても、破棄処理が失敗しても、隔離（終端状態）は維持されることを検証。
+  // 失敗したからといって隔離済みランタイムが再び使われると危険なため。
   it('keeps quarantine terminal when its observer or disposal fails', async () => {
     const candidate = createOwnedRuntime();
     const registry = createRegistry(candidate);
@@ -350,6 +412,8 @@ describe('ConversationRuntimeManager', () => {
     });
   });
 
+  // 【補足】会話ルート上に primary=true のランタイムがあるのは異常（ルートが乗っ取られた可能性）なので、
+  // 採用せず 'conversation_root_compromised'（再試行不可）で拒否し、新規生成もしない。
   it('rejects an adopted runtime marked as primary', async () => {
     const candidate = createRuntime({
       workspaceId: 'conversations',
@@ -375,6 +439,9 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】既存ランタイムの検証中（assertExactRoot の await 中）に drain が始まった場合、
+  // 採用せず再試行可能エラーにすることを検証。mockImplementationOnce で検証処理の途中に状態変化を差し込み、
+  // await をまたぐ競合（race condition）を再現している。
   it('rejects an adopted runtime that stops being active during validation', async () => {
     const candidate = createOwnedRuntime();
     const registry = createRegistry(candidate);
@@ -397,6 +464,10 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest に相当）。
+  // 所有条件のどれか 1 つ（provenance が 'existing'・trusted=false・removable=true・
+  // provenance 欠落・removable 欠落）を破った既存ランタイムは採用されず、
+  // 'conversation_root_compromised'（再試行不可）になることを検証する。テスト名の $name は各ケースの name に置換される。
   it.each([
     {
       name: 'provenance',
@@ -466,6 +537,9 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】新規生成した候補ランタイムに必須リース証明が無い場合、publishRuntime に渡した validate が
+  // 例外を投げてレジストリに登録されないことを検証。validate が通ってしまうと 'unreachable' の
+  // エラーが投げられ、テストが失敗する仕掛けになっている。
   it('rejects and does not publish a candidate missing the mandatory-lease attestation', async () => {
     const candidate = createOwnedRuntime(createBridge(false));
     const registry = createRegistry();
@@ -491,6 +565,8 @@ describe('ConversationRuntimeManager', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】既にレジストリに登録されている（＝採用候補の）ランタイムに必須リース証明が無い場合は、
+  // 拒否するだけでなく理由 'missing_mandatory_lease_attestation' で終端的に隔離されることを検証する。
   it('terminally quarantines a registered runtime missing the mandatory-lease attestation', async () => {
     const candidate = createOwnedRuntime(createBridge(false));
     const registry = createRegistry(candidate);
@@ -517,6 +593,8 @@ describe('ConversationRuntimeManager', () => {
     // The static contract violation keeps its non-retryable classification on
     // every later access instead of degrading to retryable
     // `conversation_runtime_unavailable`.
+    // 静的な契約違反（リース証明の欠如）は、以後のアクセスでも再試行可能な
+    // `conversation_runtime_unavailable` に格下げされず、再試行不可の分類を保ち続ける。
     await expect(manager.ensure()).rejects.toMatchObject({
       code: 'conversation_root_compromised',
       retryable: false,
@@ -526,6 +604,8 @@ describe('ConversationRuntimeManager', () => {
     );
   });
 
+  // 【補足】レジストリ上のエントリが drain 中、または置換がブロックされた状態なら、代わりのランタイムを
+  // 新規生成せず再試行可能エラーを返すことを検証。途中状態のエントリに別ランタイムを重ねると二重所有になるため。
   it.each(['draining', 'blocked'] as const)(
     'rejects an existing %s entry without publishing a replacement',
     async (state) => {
@@ -553,6 +633,8 @@ describe('ConversationRuntimeManager', () => {
     },
   );
 
+  // 【補足】一度採用（adopt）したランタイムがレジストリから削除された後、ensure() は勝手に作り直さず
+  // 再試行可能エラーを返すことを検証（publishRuntime は呼ばれない）。
   it('rejects a cached runtime after it is removed without publishing a replacement', async () => {
     const candidate = createOwnedRuntime();
     const registry = createRegistry(candidate);
@@ -573,6 +655,7 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】上のテストの「自分で publish したランタイム」版。削除後に再 publish しない（呼び出しは初回の 1 回のみ）。
   it('rejects a published cached runtime after it is removed without republishing', async () => {
     const candidate = createOwnedRuntime();
     const registry = createRegistry();
@@ -597,6 +680,7 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).toHaveBeenCalledOnce();
   });
 
+  // 【補足】キャッシュしたランタイムが別世代に置換された場合も、新世代を勝手に採用せず再試行可能エラーにする。
   it('rejects a cached runtime replaced by another active generation', async () => {
     const candidate = createOwnedRuntime();
     const replacement = createOwnedRuntime();
@@ -619,6 +703,8 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】上の it.each と同じ不正パターン（＋primary）を、既存ランタイムではなく publishRuntime が
+  // 新規生成した候補に対して検証する。validate で弾かれるためレジストリには何も登録されない。
   it.each([
     {
       name: 'primary status',
@@ -705,6 +791,8 @@ describe('ConversationRuntimeManager', () => {
     },
   );
 
+  // 【補足】1 回目の publish で別ディレクトリ（/work/wrong）のランタイムが返ると root_compromised で拒否されるが、
+  // マネージャは壊れた状態にならず、2 回目の ensure() で正しい候補を採用できることを検証する。
   it('retries after rejecting a publication candidate outside the exact root', async () => {
     const registry = createRegistry();
     const workspace = createWorkspace();
@@ -743,6 +831,8 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】publishRuntime には設定上のパス（configuredRoot）ではなく、revalidate() で得た
+  // 正規化済みパス（canonicalRoot、シンボリックリンク解決後の実パス）が渡されることを検証する。
   it('publishes with the revalidated canonical root', async () => {
     const canonicalRoot = '/canonical/conversations';
     const revalidatedRoot = {
@@ -781,6 +871,8 @@ describe('ConversationRuntimeManager', () => {
     );
   });
 
+  // 【補足】publishRuntime が返る前に（登録直後に）そのランタイムが drain に入った場合は再試行可能エラーとし、
+  // drain 完了後の次の ensure() で新しいランタイムを生成できることを検証する。
   it('retries after a published runtime stops being active before publication returns', async () => {
     const registry = createRegistry();
     const first = createOwnedRuntime();
@@ -813,6 +905,11 @@ describe('ConversationRuntimeManager', () => {
     expect(publishRuntime).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】一時的な失敗からの回復を検証:
+  // 1. 1 回目: revalidate 失敗 → 'conversation_root_compromised'（ルート検証失敗は再試行不可の分類）
+  // 2. 2 回目: publishRuntime 失敗 → 'conversation_runtime_unavailable'（I/O 等の一般エラーは再試行可に包まれる）
+  // 3. 3 回目: 成功
+  // 「再試行不可」はクライアントへのエラー分類であって、マネージャ自体が終端状態になるわけではない点に注意。
   it('retries root revalidation and publication failures', async () => {
     const workspace = createWorkspace();
     workspace.revalidate

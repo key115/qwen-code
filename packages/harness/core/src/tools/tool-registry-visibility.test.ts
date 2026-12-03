@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: tool-registry.ts の ToolRegistry における「どのツールがモデルに見えるか
+// （可視性 visibility）」のテスト。主に 2 つの観点:
+//   1. 非同期のユーザー対話ツール（AskUserQuestionAsync / Sleep）の出し入れと、プランモード遷移時の
+//      ツール宣言（function declarations）の安定性
+//   2. getVisibleMcpTools(): 未登録の MCP ツール候補に、レジストリと同じ可視性ルール
+//      （deny ルール、組み込みツールとの名前衝突、除外設定）を適用する処理
+// makeFakeConfig() はテスト用の設定オブジェクト。new ToolRegistry(config, true) の第 2 引数は
+// メインセッション用レジストリかどうか（false は子 = サブエージェント用）【推測】。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DiscoveredMCPTool } from '../mcp/tools/mcp-tool.js';
 import { makeFakeConfig } from '../test-utils/config.js';
@@ -14,6 +22,9 @@ import { AskUserTool } from './ask-user.js';
 import { AskUserAsyncTool } from './ask-user-async.js';
 import { SleepTool } from './sleep.js';
 
+// 【補足】テスト用の MCP ツールを作るヘルパー。コンストラクタの多数の省略可能引数は undefined で埋め、
+// 最後のオプションで exposedName（モデルに見せる別名）を指定できる。別名があれば alwaysLoad も true。
+// `{} as never` はテストで使わない引数（MCP クライアント）を型チェックだけ通すための値。
 function mcpTool(server: string, name: string, exposedName?: string) {
   return new DiscoveredMCPTool(
     {} as never,
@@ -33,9 +44,17 @@ function mcpTool(server: string, name: string, exposedName?: string) {
   );
 }
 
+// 【補足】非同期ユーザー対話機能（ユーザーの返答を待たずに作業を続けられる質問ツール等）の有効/無効で
+// ツールが出し入れされることを検証する。afterEach で vi.spyOn の差し替えを毎回元に戻す。
 describe('async user interaction tool availability', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】確認していること（順に）:
+  //   1. 既定では AskUserQuestion だけが見え、Async 版と Sleep は見えない
+  //   2. 機能を有効化すると Async 版と Sleep が加わる（別の config には影響しない）
+  //   3. プランモードに入っても宣言配列は同じオブジェクトのまま（toBe）で、キャッシュを無効化しても内容は同じ
+  //      → 宣言が変わるとプロンプトキャッシュが効かなくなるので、モード遷移で揺らさないことが重要【推測】
+  //   4. 無効化に戻すと Sleep が消える
   it('keeps declarations stable across Plan transitions without changing other sessions', async () => {
     const config = makeFakeConfig();
     const registry = new ToolRegistry(config, true);
@@ -67,6 +86,7 @@ describe('async user interaction tool availability', () => {
     expect(names()).not.toContain('Sleep');
   });
 
+  // 【補足】ホスト側の除外設定（getExcludeTools）で外された AskUserQuestion を、プランモード等が復活させない。
   it('does not restore a synchronous question excluded by the host', async () => {
     const config = makeFakeConfig();
     await config.setAsyncUserInteractionEnabled(true);
@@ -78,6 +98,8 @@ describe('async user interaction tool availability', () => {
     expect(registry.getFunctionDeclarations()).toEqual([]);
   });
 
+  // 【補足】子レジストリ（サブエージェント用）には非同期対話ツールを出さない。また、対話ツールを隠す設定
+  // （shouldHideInteractiveTools）や除外設定を、この機能がすり抜けないことを確認する。
   it('does not expose new tools in a child registry or bypass interactive restrictions', async () => {
     const config = makeFakeConfig();
     await config.setAsyncUserInteractionEnabled(true);
@@ -96,9 +118,12 @@ describe('async user interaction tool availability', () => {
   });
 });
 
+// 【補足】getVisibleMcpTools は、登録状態やスキーマのキャッシュを変えずに（＝副作用なしで）、
+// 渡された MCP ツール候補のうち「見えるもの」だけを返す。遅延探索（CodeMode のスクリプト探索等）で使われる【推測】。
 describe('ToolRegistry.getVisibleMcpTools', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】結果は名前順（navigate, snapshot）。登録済みツール一覧・宣言キャッシュ・getKnownTool に影響しない。
   it('includes unregistered tools without changing registrations or cached schemas', () => {
     const config = makeFakeConfig();
     const registry = new ToolRegistry(config, true);
@@ -117,6 +142,8 @@ describe('ToolRegistry.getVisibleMcpTools', () => {
   });
 
   it.each(['mcp__browser__navigate', 'mcp__browser__*', 'mcp__*'])(
+    // 【補足】↑ 完全一致・サーバー単位・全 MCP の各 deny ルールが、その時点（live）のルールで適用される。
+    // ルールを消せばすぐ見えるようになる（キャッシュされた判定を使わない）。
     'applies live deny rules to unregistered tools: %s',
     (rule) => {
       const config = makeFakeConfig();
@@ -140,6 +167,8 @@ describe('ToolRegistry.getVisibleMcpTools', () => {
     },
   );
 
+  // 【補足】別名 'Read' が組み込みの Read と衝突する MCP ツールは隠す（警告は出さない）。
+  // ただし組み込みの Read が除外設定で外されていれば衝突しないので見える。
   it('filters aliases conflicting with builtins and rechecks live exclusions', () => {
     const config = makeFakeConfig();
     const registry = new ToolRegistry(config, true);
@@ -153,6 +182,8 @@ describe('ToolRegistry.getVisibleMcpTools', () => {
     expect(registry.getVisibleMcpTools([tool])).toEqual([tool]);
   });
 
+  // 【補足】2 つのサーバーが同じ別名 SearchDocs を名乗ると両方とも隠す（どちらが正か決められないため）。
+  // 片方だけなら見える。この判定では警告ログや診断イベントを発行しない（副作用なし）。
   it('resolves conflicts across the full catalog without publishing diagnostics', () => {
     const config = makeFakeConfig();
     const emitDiagnostic = vi.fn();
@@ -176,6 +207,7 @@ describe('ToolRegistry.getVisibleMcpTools', () => {
     expect(emitDiagnostic).not.toHaveBeenCalled();
   });
 
+  // 【補足】同名ツールは重複を除き、渡された新しい定義（fresh）を返す。登録済みの古い定義は差し替えない。
   it('uses fresh definitions and deduplicates already registered tools', () => {
     const config = makeFakeConfig();
     const registry = new ToolRegistry(config, true);

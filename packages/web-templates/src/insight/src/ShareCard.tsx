@@ -3,11 +3,29 @@ import React from 'react';
 import type { InsightData } from './types';
 import { dayKey, parseDayKey } from './dates';
 
+// 【補足】このファイルの役割: insight レポートの「Share as Card」機能用のカード画像の元になる
+// React コンポーネント群。
+// - App.tsx が <ShareCard data={data} theme={cardTheme} /> を画面外に常時描画しておき、
+//   ユーザーがボタンを押すと document.getElementById('share-card') で取り出して
+//   html2canvas（DOM を canvas に描き写すライブラリ）で PNG 化する。
+// - html2canvas は外部 CSS の再現が不完全なため、Tailwind クラスではなく
+//   すべてインライン style で見た目を指定している【推測】。
+// - 上段に統計値、左にミニヒートマップ（直近約 26 週）、右に時間帯別アクティビティと
+//   LLM による定性分析（interactionStyle / memorableMoment）を表示する。
+// - 先頭の `import React` は未使用に見えるが、tsconfig の `"jsx": "react"` では JSX が
+//   React.createElement(...) に変換されるためスコープに必要（eslint の誤検知を抑止している）。
+
 /**
  * Theme configuration for the share card
+ *
+ * 日本語
+ * シェアカードのテーマ設定（ライト / ダーク）。
+ * 【補足】`'light' | 'dark'` は文字列リテラルのユニオン型で、Java の enum に近い役割を
+ * 型レベルだけで果たす（実行時の値はただの文字列）。
  */
 export type Theme = 'light' | 'dark';
 
+// 【補足】テーマごとの配色一式。下の各サブコンポーネント（StatBox など）に `theme` として渡される。
 interface ThemeConfig {
   background: string;
   textPrimary: string;
@@ -20,6 +38,8 @@ interface ThemeConfig {
   heatmapEmpty: string;
 }
 
+// 【補足】`Record<Theme, ThemeConfig>` は「Theme の全キーを必ず持つマップ」の型。
+// 'light' / 'dark' のどちらかを書き忘れるとコンパイルエラーになる（Java の EnumMap に近いが網羅が強制される）。
 const themes: Record<Theme, ThemeConfig> = {
   light: {
     background: 'linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%)',
@@ -30,6 +50,7 @@ const themes: Record<Theme, ThemeConfig> = {
     cardBackgroundSecondary: 'rgba(255,255,255,0.5)',
     borderColor: '#e2e8f0',
     // GitHub contribution graph color palette (light mode)
+    // GitHub の草（contribution graph）と同じ配色（ライトモード）。薄い→濃いの 4 段階
     heatmapColors: ['#9be9a8', '#40c463', '#30a14e', '#216e39'],
     heatmapEmpty: '#ebedf0',
   },
@@ -42,6 +63,7 @@ const themes: Record<Theme, ThemeConfig> = {
     cardBackgroundSecondary: 'rgba(255,255,255,0.04)',
     borderColor: 'rgba(255,255,255,0.08)',
     // GitHub contribution graph color palette (dark mode)
+    // GitHub の草（contribution graph）と同じ配色（ダークモード）
     heatmapColors: ['#0e4429', '#006d32', '#26a641', '#39d353'],
     heatmapEmpty: '#2d333b',
   },
@@ -50,6 +72,14 @@ const themes: Record<Theme, ThemeConfig> = {
 /**
  * A hidden 1200x675 card optimized for Twitter/X sharing.
  * Rendered off-screen; captured by html2canvas when the user clicks "Share as Card".
+ *
+ * 日本語
+ * Twitter/X での共有向けに最適化した、非表示の 1200x675 のカード。
+ * 画面外に描画しておき、ユーザーが「Share as Card」をクリックすると html2canvas でキャプチャされる。
+ * 【補足】「画面外」は style の position: absolute + left/top: -9999px で実現している。
+ * display: none にすると html2canvas がレイアウトを計算できないため、見えない位置に置く方式【推測】。
+ * id="share-card" は App.tsx が要素を探すキーなので変更しないこと。
+ * 引数は分割代入（`{ data, theme = 'light' }`）で受け取り、theme 省略時は 'light'。
  */
 export function ShareCard({
   data,
@@ -60,6 +90,8 @@ export function ShareCard({
 }) {
   const t = themes[theme];
 
+  // 【補足】data から必要な値を分割代入で取り出し、未定義なら 0 / {} を既定値にする。
+  // 古いデータや欠損があってもカードの描画が落ちないようにするため。
   const {
     totalMessages = 0,
     totalSessions = 0,
@@ -72,6 +104,7 @@ export function ShareCard({
   } = data;
 
   // Calculate active days
+  // 活動日数（ヒートマップに記録がある日の数）と、表示用の期間文字列「最古日 — 最新日」を計算する
   const heatmapKeys = Object.keys(data.heatmap || {});
   let activeDays = 0;
   let dateRangeStr = '';
@@ -85,12 +118,31 @@ export function ShareCard({
   }
 
   // Key pattern (truncated for card)
+  // 利用スタイルの特徴的なパターン（カード用に短縮）
+  // 【注意: 実装との差異】コメントでは「短縮（truncated）」とあるが、実際には切り詰め処理はなく値をそのまま使う。
+  // 【補足】`?.` はオプショナルチェーン（途中が null/undefined なら undefined を返す）、
+  // `??` は左辺が null/undefined のときだけ右辺を使う演算子。定性分析が未実行でも安全に null になる。
   const keyPattern = data.qualitative?.interactionStyle?.key_pattern ?? null;
 
   // Memorable moment headline (truncated)
+  // 印象に残った出来事の見出し（短縮）
+  // 【注意: 実装との差異】こちらも実際には切り詰めていない。
   const truncatedHeadline = data.qualitative?.memorableMoment?.headline ?? null;
 
   // Mini heatmap: last 52 weeks (simplified 7-row grid)
+  // ミニヒートマップ: 直近 52 週分（簡略化した 7 行のグリッド）
+  // 【注意: 実装との差異】buildMiniHeatmap() の weeksToShow は 26 なので、実際は直近約 26 週（約半年）分。
+
+  // 【補足】以下の JSX の構成（JSX 内の英語コメントの訳をここにまとめる）:
+  // - Header: タイトル「Qwen Code Insights」、期間、右上に qwen.ai
+  // - Stats Grid: メッセージ数・セッション数・変更行数・ファイル数・連続日数・最長連続日数の 6 列
+  // - Body: Heatmap + Tools + Moment（本体。2 列グリッド）
+  //   - Left: Mini Heatmap（左: ミニヒートマップと凡例）
+  //   - Right: Active Hours + Moment（右: 時間帯別アクティビティと印象的な瞬間）
+  //     - Active Hours: 朝/昼/夕/夜ごとの活動量バー
+  //     - Key Pattern + Memorable Moment: 利用パターンと印象的な出来事。
+  //       Decorative large quote mark = 装飾用の大きな引用符「“」
+  // - Footer: 生成日と GitHub リポジトリ URL
   const miniHeatmap = buildMiniHeatmap(data.heatmap || {}, t);
 
   return (
@@ -350,6 +402,8 @@ export function ShareCard({
   );
 }
 
+// 【補足】統計値 1 つ分（大きな数値 + 小さなラベル）を表示する小コンポーネント。
+// small=true のとき数値の文字を小さくする（「+123/-45」のような長い値向け）。
 function StatBox({
   value,
   label,
@@ -388,6 +442,9 @@ function StatBox({
   );
 }
 
+// 【補足】時間帯別アクティビティの横棒グラフ。
+// activeHours は「時（0〜23）→ 件数」のマップで、これを Morning / Afternoon / Evening / Night の
+// 4 区分に合算し、最大値を 100% とした相対的な長さのバーで表示する。
 function ActiveHoursChart({
   activeHours,
   theme,
@@ -426,6 +483,7 @@ function ActiveHoursChart({
     ...phase,
     total: phase.hours.reduce((acc, h) => acc + (activeHours[h] || 0), 0),
   }));
+  // 【補足】最低値を 1 にしているのは、全区分 0 件のときに 0 除算（NaN）を避けるため。
   const maxTotal = Math.max(...data.map((d) => d.total), 1);
 
   return (
@@ -491,7 +549,12 @@ function ActiveHoursChart({
   );
 }
 
-/** Build a 7x~26 grid of intensity values for the mini heatmap (last ~6 months). */
+/** Build a 7x~26 grid of intensity values for the mini heatmap (last ~6 months). （ミニヒートマップ用に、7 行 × 約 26 列の強度グリッドを作る。直近約 6 か月分） */
+// 【補足】処理の流れ:
+// 1. 今日から 26 週 × 7 日前を開始日とし、その週の日曜日まで戻して揃える。
+// 2. 終了日は今週の土曜日。
+// 3. 開始日から終了日まで 1 日ずつ進め、heatmap[YYYY-MM-DD] の件数を色に変換して配列に積む。
+// 戻り値は 1 次元配列で、MiniHeatmapGrid が「7 件ごとに 1 列（日〜土）」として並べる。
 function buildMiniHeatmap(
   heatmap: Record<string, number>,
   theme: ThemeConfig,
@@ -503,17 +566,20 @@ function buildMiniHeatmap(
   const startDate = new Date(today);
   startDate.setDate(startDate.getDate() - totalDays + 1);
   // Align to the beginning of the week (Sunday)
+  // 週の始まり（日曜日）に揃える。getDay() は日曜 = 0
   startDate.setDate(startDate.getDate() - startDate.getDay());
 
   const cells: Array<{ color: string }> = [];
 
   const endDate = new Date(today);
-  endDate.setDate(endDate.getDate() + (6 - endDate.getDay())); // end of this week
+  endDate.setDate(endDate.getDate() + (6 - endDate.getDay())); // end of this week （今週の終わり＝土曜日）
 
   const d = new Date(startDate);
   while (d <= endDate) {
     // Local key: the cursor walks local days, and storage keys are local
     // (#6835) — a UTC key here shifted the whole strip for non-UTC viewers.
+    // ローカルのキーを使う: カーソル d はローカル日単位で進み、保存されているキーもローカル基準（#6835）。
+    // ここで UTC のキーを使うと、UTC 以外のタイムゾーンの閲覧者では帯全体が 1 日ずれていた。
     const key = dayKey(d);
     const val = heatmap[key] || 0;
     cells.push({ color: heatColor(val, theme) });
@@ -524,6 +590,8 @@ function buildMiniHeatmap(
 }
 
 // GitHub contribution graph color palette - theme aware
+// GitHub の草と同じ配色を、テーマに応じて返す。
+// 【補足】件数 0 → 空色、1 → 1 段目、2〜3 → 2 段目、4〜9 → 3 段目、10 以上 → 最も濃い色。
 function heatColor(val: number, theme: ThemeConfig): string {
   if (val === 0) return theme.heatmapEmpty;
   if (val < 2) return theme.heatmapColors[0];
@@ -532,6 +600,8 @@ function heatColor(val: number, theme: ThemeConfig): string {
   return theme.heatmapColors[3];
 }
 
+// 【補足】buildMiniHeatmap() の結果を SVG の正方形（rect）で描画する。
+// i 番目のセルは「列 = i / 7（切り捨て）、行 = i % 7」に置く（列 = 週、行 = 曜日）。
 function MiniHeatmapGrid({ cells }: { cells: Array<{ color: string }> }) {
   const rows = 7;
   const cols = Math.ceil(cells.length / rows);
@@ -566,6 +636,7 @@ function MiniHeatmapGrid({ cells }: { cells: Array<{ color: string }> }) {
 }
 
 // Mini Heatmap Legend Component for ShareCard (theme aware)
+// シェアカード用ミニヒートマップの凡例（Less 〜 More）。テーマ対応
 function MiniHeatmapLegend({ theme }: { theme: ThemeConfig }) {
   return (
     <div

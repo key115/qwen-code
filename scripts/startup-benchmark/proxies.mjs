@@ -17,6 +17,20 @@
 // `--credentials settings|dotenv` moves the model key and URL from the shell
 // into the settings file or `~/.qwen/.env`. Linux only: it needs strace. See
 // docs/design/2026-09-25-startup-benchmark-harness.md.
+//
+// 日本語
+// 1 つのビルドに対する起動の代理指標（proxy）。プロセスの連鎖、または起動時に読み込む
+// モジュールグラフが変わったときだけ値が動く（実時間より揺らぎが少ない）:
+//   D1  プロンプトが入力可能になるまでに（`-p` では終了までに）起動した Node プロセス数
+//   D2  それらのプロセスが開いた JavaScript のバイト数
+//
+// `--credentials settings|dotenv` はモデルのキーと URL をシェルから設定ファイル、または
+// `~/.qwen/.env` に移す。Linux 専用: strace が必要。docs/design/2026-09-25-startup-benchmark-harness.md 参照。
+//
+// 【補足】このファイルの役割: strace（システムコールトレーサー）で execve（プロセス起動）と
+// openat（ファイルオープン）を記録しながら CLI を起動し、lib.mjs の parseStrace で D1/D2 を数える。
+// 対話モードではプロンプトが入力可能になった時刻（ttiEpochMs）以降の記録を除外する。
+// テストは scripts/tests/startup-benchmark.test.js。
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -48,6 +62,7 @@ if (!CREDENTIAL_SOURCES.includes(options.credentials)) {
 }
 
 // Containers can ship strace without the right to trace, so try it once.
+// （コンテナには strace が入っていてもトレース権限（ptrace）がない場合があるので、一度試しに実行する）
 try {
   execFileSync(
     'strace',
@@ -71,6 +86,8 @@ try {
         modelServer,
         credentials: options.credentials,
       });
+      // 【補足】strace の引数: -f 子プロセスも追跡、-qq 付加メッセージ抑制、-ttt エポック秒の
+      // タイムスタンプ、execve/openat のみ記録、シグナルは記録しない、-o で出力先ファイル指定。
       const trace = path.join(run.dir, 'strace.txt');
       const args = [
         '-f',

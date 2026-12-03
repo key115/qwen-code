@@ -19,12 +19,27 @@
 //! と `processes`、get_config のプラットフォーム名、check_permissions のキー、
 //! type_text の対象アプリ、hotkey の修飾キーなど、OS による差がある場所だけ分岐する。
 
+// 【補足】このファイルの役割: cua-driver が MCP の `tools/call` で公開する各ツールを、
+// 実バイナリに対して 1 つずつ呼び出して応答の形と副作用を確かめる結合テスト。
+// - RawDriver（crates/cua-driver-testkit/src/raw.rs）は initialize から自分で送る低レベルクライアント。
+//   Windows 専用テストで使う McpDriver（同 mcp.rs）は initialize を自動で済ませ、`call()` で
+//   ツールを呼べる高レベルクライアント。
+// - 応答は MCP の CallToolResult 形式で、`result.content`（人間/LLM 向けのテキスト配列）と
+//   `result.structuredContent`（プログラム向けの JSON）、失敗時の `result.isError` を持つ。
+//   プロトコル自体の失敗は `error` フィールドに入るので、両方を区別して検査している。
+// - バイナリ未ビルド時は spawn が None を返し、テストは何もせず終わる（スキップ扱い）。
+// - `cfg!(...)` は実行時に分岐する式（両 OS の分岐がともにコンパイルされる）、`#[cfg(...)]` は
+//   コンパイル時にその項目自体を除外する属性、という違いがある。
+
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
 use cua_driver_testkit::RawDriver;
 #[cfg(target_os = "windows")]
 use cua_driver_testkit::{Driver, McpDriver};
 
+// 【補足】権限モードを unrestricted にし、承認（approval）を迂回してドライバーを起動する。
+// クリックや入力などの操作系ツールは既定の権限モードだと拒否・承認待ちになるため、
+// ツール本体の動作を検証するテストではこの設定が必要になる。
 fn spawn_unrestricted() -> Option<RawDriver> {
     RawDriver::spawn_with_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
@@ -52,6 +67,8 @@ fn tools_call_list_apps() {
         "method": "tools/call",
         "params": { "name": "list_apps", "arguments": {} }
     }));
+    // 【補足】list_apps はインストール済みアプリの探索も行うが、それは時間予算内で打ち切る設計。
+    // 8 秒を超えたら、探索が予算を守らず MCP 応答を遅らせている（エージェントが待たされる）と判断する。
     let started = std::time::Instant::now();
     let resp = d.recv();
     assert!(
@@ -92,6 +109,11 @@ fn tools_call_list_apps() {
 #[test]
 #[cfg(target_os = "windows")]
 fn launch_unknown_app_is_bounded_and_keeps_mcp_session_responsive() {
+    // 【補足】存在しないアプリ名で launch_app を呼んだときの回帰テスト（名前の Issue2856 は関連 Issue 番号）。
+    // 検証内容:
+    //   1. 10 秒以内に「見つからない」等の明示的なエラーで返ること（探索が無限に続かない）
+    //   2. その直後の list_windows が 5 秒以内に正常応答すること（失敗した起動がセッションを固まらせない）
+    // アプリ名にプロセス ID を含めているのは、偶然実在する名前と衝突しないようにするため。
     let Some(mut driver) = McpDriver::spawn_with_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
         ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
@@ -144,6 +166,8 @@ fn launch_unknown_app_is_bounded_and_keeps_mcp_session_responsive() {
 #[cfg(target_os = "windows")]
 #[ignore = "requires an interactive Windows desktop with Microsoft Edge installed"]
 fn launch_edge_from_apps_folder_registration() {
+    // 【補足】Edge のような AppsFolder（スタートメニュー登録）経由のアプリを名前で起動できるかを確かめる。
+    // 実デスクトップと Edge が必要なので `#[ignore]` で通常は実行されず、`cargo test -- --ignored` で手動実行する。
     let Some(mut driver) = McpDriver::spawn_with_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
         ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
@@ -187,6 +211,7 @@ fn get_config_and_check_permissions() {
         "params":{"name":"get_config","arguments":{}}
     }));
     let resp = d.recv();
+    // 【補足】get_config の platform が実行中の OS 名と一致することを確認する。
     assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
     if cfg!(target_os = "windows") {
         assert_eq!(resp["result"]["structuredContent"]["platform"], "windows");
@@ -358,6 +383,7 @@ fn get_screen_size_and_cursor_position() {
     d.recv();
 
     // get_screen_size
+    // 画面サイズを取得し、幅・高さが正の値であることを確認する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"get_screen_size","arguments":{}}
@@ -378,6 +404,7 @@ fn get_screen_size_and_cursor_position() {
     );
 
     // get_cursor_position
+    // 現在のマウスカーソル位置を取得する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"get_cursor_position","arguments":{}}
@@ -410,6 +437,11 @@ fn get_window_state_returns_both_with_opt_out() {
     //! 観測結果はモードに依存しない。既定の get_window_state はツリーと
     //! スクリーンショットの両方を返し、非推奨の `capture_mode` 引数は
     //! 無視する。`include_screenshot:false` を指定するとツリーだけを返す。
+    // 【補足】get_window_state はエージェントが「いま画面がどうなっているか」を知るための主要ツール。
+    // AX（アクセシビリティ）ツリー＝ UI 要素の階層構造と、スクリーンショット画像の両方を返す。
+    // 手順: list_windows で pid と window_id を持つウィンドウを 1 つ選び、
+    //   (1) 既定呼び出し (2) include_screenshot:false (3) 非推奨 capture_mode:"vision" の 3 通りで応答を比べる。
+    // 対象ウィンドウが 1 つも無い環境（ヘッドレス CI など）ではスキップする。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -971,6 +1003,9 @@ fn click_pixel_path() {
 #[test]
 #[cfg(target_os = "windows")]
 fn double_click_and_right_click() {
+    // 【補足】画面上のウィンドウを 1 つ選び、ウィンドウ左上付近 (5, 5)（タイトルバー付近で無害な位置）に
+    // double_click と right_click を送る。プロトコルエラーが無く、content が空でないことだけを確認する
+    // （実際のクリック結果は対象アプリ次第なので検証しない）。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };

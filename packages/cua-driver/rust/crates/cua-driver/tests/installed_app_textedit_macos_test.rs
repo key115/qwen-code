@@ -14,6 +14,14 @@
 
 #![cfg(target_os = "macos")]
 
+// 【補足】このファイルの役割: 本物の TextEdit に対し、type_text を delivery_mode="background"（前面に出さない）で
+// 実行したとき、次の 3 点が成り立つことを確認する。
+//   1. 入力がアクセシビリティ（AX）API の値書き込みで届く（action_route = "accessibility"）。
+//   2. ドライバーが書いた値を読み戻して確認済み（action_effect = "confirmed"、evidence に value_readback）。
+//   3. その間、ユーザー側の前面ウィンドウのフォーカス・重なり順・カーソルを乱さず、入力も漏らさない。
+// 「ladder（はしご）」は、ドライバーが入力経路を優先順に試す仕組みのこと（AX 書き込み → 合成キー入力 … の順）。
+// ネイティブ Cocoa の入力欄なら最上段の AX 書き込みで成功するはず、というのがこのテストの期待値。
+
 // ── End-to-end ladder behavior (interactive; needs a GUI session) ────────────
 // 優先順に試す入力経路の動作を通しで検証する（対話型。GUI セッションが必要）。
 
@@ -83,6 +91,11 @@ fn background_type_on_native_cocoa_is_ax_verified() {
         // TextEdit では、画面に見えている空の文書のほかに、復元されたウィンドウが画面外に残ることが
         // ある。WindowServer はその順序を保証しないため、`windows[0]` が文書だと仮定せず、
         // 表示されているウィンドウを優先して、実際にエディターを公開しているものを選ぶ。
+        // 【補足】sort_by_key は false < true の順に並べるので、`!is_on_screen` をキーにすると表示中のウィンドウが先頭に来る。
+        // その後 find_map で各ウィンドウの AX ツリー（capture_mode="ax"）を取得し、最初に AXTextArea（本文の入力欄）を
+        // 持つウィンドウの (window_id, element_index, snapshot_id) を採用する。
+        // snapshot_id は「どの時点の要素一覧に基づく element_index か」を示し、type_text に渡すことで
+        // 古い番号で別の要素を操作してしまう事故をドライバー側で防げる。
         windows.sort_by_key(|window| !window["is_on_screen"].as_bool().unwrap_or(false));
         let (wid, el, snapshot_id) = windows
             .iter()
@@ -108,6 +121,9 @@ fn background_type_on_native_cocoa_is_ax_verified() {
             })
             .expect("TextEdit opened no window containing an AXTextArea");
 
+        // 【補足】run_with_background_oracles（testkit の sentinel.rs）は、前面に監視用ウィンドウを置いて対象を隠したうえで
+        // クロージャ内の操作を実行し、Focus / ZOrder / Cursor / NoLeakedInput の各判定に合格したものを passed として返す。
+        // 1 つでも乱れがあれば Err になり、ここで panic（テスト失敗）する。
         let (typed, mut passed) = run_with_background_oracles(
             &mut driver,
             TargetWindow {

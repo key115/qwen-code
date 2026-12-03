@@ -4,6 +4,21 @@ use cua_driver_sdk::{
     RuntimeAuthorizationOptions, SessionPermissionMode, TrustedSessionOptions,
 };
 
+// 【補足】このファイルの役割: cua-driver-sdk（Rust SDK、他言語バインディングの土台）の 2 つの組み込み形態について、
+// 「権限（authority）が正しい持ち主にだけ与えられる」ことを確認する統合テスト。
+// - private worker（CuaDriver::create_private_worker）: SDK オブジェクトがドライバーを子プロセスとして直接起動し、
+//   標準入出力だけでやり取りする形態。デーモンもソケットも作らず、他プロセスから再接続できる窓口が無い。
+// - embedded service（EmbeddedCuaDriverHost）: ホストアプリがデーモンをソケット付きで起動する形態。
+//   ソケットに届く同一ユーザーの別プロセスが「信頼済みセッション」を勝手に作れないことが重要。
+// - trusted session（create_trusted_session）: ホストが権限モードや TTL（有効期限）を決めて発行するセッション。
+//   その中のツール呼び出しは発行時の認可内容に固定され、引数で別セッション名を指定してすり替えることはできない。
+// - #[tokio::test] は非同期（async）テストを tokio ランタイム上で実行する属性。`.await` は Java の Future.get() に近いが、
+//   スレッドをブロックせずに待つ。
+
+// 【補足】各テストで共通の private worker 設定。
+// - binary_path: テスト対象のビルド済みドライバー。host_bundle_id: 権限の帰属先として報告されるホストの識別子。
+// - authorization: このワーカーで許す権限モード（standard と unrestricted）。unrestricted_acknowledged=true は
+//   危険モードの利用に同意済みであることを示す。セッションの最大寿命 60 秒・最大アイドル 30 秒。
 fn worker_options() -> PrivateWorkerOptions {
     PrivateWorkerOptions {
         binary_path: env!("CARGO_BIN_EXE_qwen-cua-driver").to_owned(),
@@ -30,6 +45,13 @@ fn worker_options() -> PrivateWorkerOptions {
     }
 }
 
+// 【補足】private worker の基本性質を確認する。手順:
+// 1. 実行モードが PrivateWorker で、socket_path が空（再接続できるエンドポイントが無い）であること。
+// 2. metadata().pid がテストプロセス自身の PID と異なる（別プロセスで動いている）こと。
+// 3. ツール一覧が空でないこと（ランタイムが正常に起動している）。
+// 4. 信頼済みセッションから health_report を呼ぶと permission_denied にならないこと。
+// 5. 引数に {"session": "other"} を入れて別セッションになりすますと permission_denied になること。
+// 6. shutdown 後は is_available() が false になること。
 #[tokio::test]
 async fn private_worker_owns_one_runtime_without_a_reconnect_endpoint() {
     let driver = cua_driver_sdk::CuaDriver::create_private_worker(worker_options()).unwrap();
@@ -75,6 +97,10 @@ async fn private_worker_owns_one_runtime_without_a_reconnect_endpoint() {
     assert!(!driver.is_available());
 }
 
+// 【補足】macOS 専用。カーソルオーバーレイは AppKit のメインスレッドでしか動かせないため、
+// private worker がそのためのアダプターを用意していること（facility_unavailable にならないこと）を確認する。
+// あわせて check_permissions の結果で、権限の帰属先（source.attribution）がワーカー自身ではなく
+// ホスト（host_bundle_id）として報告されることを確認する。macOS の TCC 権限はホストアプリに付くため。
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn private_worker_owns_the_macos_cursor_overlay_facility() {
@@ -109,6 +135,12 @@ async fn private_worker_owns_the_macos_cursor_overlay_facility() {
     driver.shutdown().await.unwrap();
 }
 
+// 【補足】Linux 専用（CUA_REQUIRE_GUI=1 のときだけ実行、それ以外は即 return でスキップ）。
+// private worker がホストの X11 ディスプレイ（DISPLAY 環境変数）を引き継いで画面を扱えることを確認する。
+// 1. standard セッションで list_windows がエラーにならない（日常的な観測に特別な認可ホストは不要）。
+// 2. unrestricted セッションで start_session に capture_scope="desktop" を指定し、実効スコープも desktop になる。
+// 3. get_desktop_state が画像を返す（実際に X11 からキャプチャできた）。
+// 4. end_session で後片付けできる。
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn private_worker_inherits_the_interactive_linux_display_scope() {
@@ -200,6 +232,9 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
     driver.shutdown().await.unwrap();
 }
 
+// 【補足】SDK オブジェクトを drop（Java でいえば参照を捨てて GC される／close される状況）すると、
+// 子プロセスのワーカーも終了することを確認する。kill(pid, 0) はシグナルを送らずに「プロセスが存在するか」だけを
+// 調べる Unix の定石で、0 が返る間は生存している。3 秒以内に消えなければ失敗（孤児プロセスが残る不具合）。
 #[tokio::test]
 async fn dropping_the_host_closes_and_terminates_the_private_worker() {
     let driver = cua_driver_sdk::CuaDriver::create_private_worker(worker_options()).unwrap();
@@ -220,6 +255,12 @@ async fn dropping_the_host_closes_and_terminates_the_private_worker() {
     }
 }
 
+// 【補足】embedded service の権限が「起動したホストとの元の接続」に結び付いていることを確認する。手順:
+// 1. EmbeddedCuaDriverHost でデーモンを起動し、そのソケットに接続して信頼済みセッションを作る（成功するはず）。
+// 2. このテストバイナリ自身を子プロセスとして再実行し、下の service_untrusted_child_probe だけを走らせる。
+//    子プロセスは同じユーザーで同じソケットに到達できるが、ホストのプロセスではない。
+// 3. 子プロセスでの信頼済みセッション作成が拒否されれば（子のテストが成功すれば）合格。
+// 「同じユーザーならソケットに触れる」だけで権限を得られると、同一ユーザーの任意プロセスに GUI 操作権を奪われるため。
 #[tokio::test]
 async fn embedded_service_binds_authority_to_the_original_host_connection() {
     let host = cua_driver_sdk::EmbeddedCuaDriverHost::with_options(EmbeddedDriverHostOptions {
@@ -279,6 +320,8 @@ async fn embedded_service_binds_authority_to_the_original_host_connection() {
     host.stop().await.unwrap();
 }
 
+// 【補足】上のテストから子プロセスとしてのみ実行されるプローブ（#[ignore] なので通常実行では走らない）。
+// 環境変数で受け取ったソケットに接続し、信頼済みセッションの作成が Err になることを確認する。
 #[test]
 #[ignore = "subprocess-only trusted-service authentication probe"]
 fn service_untrusted_child_probe() {

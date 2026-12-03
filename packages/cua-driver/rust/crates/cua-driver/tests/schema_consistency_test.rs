@@ -27,6 +27,13 @@
 //! 自動化したもの。`#[ignore]` の対象にはしない。`tools/list` は GUI も
 //! 権限もディスプレイも必要とせず、通常の CI で実行できる。
 
+// 【補足】このファイルの役割: 「契約（contract）」と実装のずれを CI で検出するゲートテスト。
+// - 契約の定義元は crates/cua-driver-contract（manifest() が全ツールの名前・入力スキーマ・注釈・capability を返す）。
+// - 実装側は、実際に起動したドライバーが `tools/list` で返すツール一覧（＝ MCP クライアントや LLM が見る定義）。
+// - LLM はこのスキーマを見てツール呼び出しの引数を組み立てるため、OS ごとにスキーマがずれると
+//   「macOS では通る引数が Windows では拒否される」といった不具合になる。それを事前に防ぐのが目的。
+// - 違反は Vec<String> に溜めて最後にまとめて assert する（1 件目で止めず、全違反を一度に報告するため）。
+
 use cua_driver_contract::{
     compatibility::schema_subset_violations, is_action_result_tool, manifest, ActionResult,
     Platform, SchemaMode, ToolOutput,
@@ -38,6 +45,13 @@ use serde_json::{json, Value};
 
 #[test]
 fn registered_tool_contracts_match_on_active_backend() {
+    // 【補足】登録済みの全ツールについて、次の規則を検査する:
+    //   1. risk.class（危険度の分類）が存在し、unclassified ではない（権限判定に使われるため必須）
+    //   2. inputSchema が共通規約（shared_schema_violations）に違反していない
+    //   3. outputSchema があるなら、そのルートは type=object
+    //   4. スキーマが delivery_mode 引数を受け付けることと、capability "input.delivery_mode" を
+    //      公開していることが一致している（片方だけだとクライアントが誤解する）
+    //   5. ActionResult を返す操作系ツールの outputSchema が、共有定義と完全一致している
     let Some(mut driver) = RawDriver::spawn() else {
         // Binary not built — testkit already printed a skip note.
         // バイナリがビルドされていない。テストキットがすでにスキップの案内を表示した。
@@ -137,6 +151,11 @@ fn registered_tool_contracts_match_on_active_backend() {
 
 #[test]
 fn portable_desktop_contracts_are_accepted_by_active_backend() {
+    // 【補足】SDK 向けの「移植可能（PortableSubset）」な契約が、実行中 OS の実装で受け付けられるかを検査する。
+    // PortableSubset の入力スキーマは各 OS 実装の共通部分集合なので、
+    // 「契約で有効な入力は、実装スキーマでも必ず有効」（schema_subset_violations が空）であればよい。
+    // あわせて MCP のツール注釈（readOnlyHint など）と capability 一覧が契約どおりかも比べる。
+    // `cfg!(target_os = ...)` で実行中の OS を判定し、その OS を対象に含む契約だけを検査する。
     let Some(mut driver) = RawDriver::spawn() else {
         // Binary not built — testkit already printed a skip note.
         // バイナリがビルドされていない。テストキットがすでにスキップの案内を表示した。
@@ -246,6 +265,10 @@ fn portable_desktop_contracts_are_accepted_by_active_backend() {
 
 #[test]
 fn canonical_cursor_contracts_match_active_backend() {
+    // 【補足】エージェントカーソル系（capability が "agent_cursor." で始まる）ツールのうち、
+    // CanonicalRuntime（契約のスキーマが実行時スキーマそのもの）とされたものは、
+    // description・inputSchema・capabilities・注釈が実装と完全一致しなければならない。
+    // こちらは部分集合ではなく等価性を求めるため、違反を溜めずに最初の不一致で assert_eq! が失敗する。
     let Some(mut driver) = RawDriver::spawn() else {
         return;
     };
@@ -307,6 +330,9 @@ fn canonical_cursor_contracts_match_active_backend() {
 
 #[test]
 fn health_report_is_callable_through_authorized_mcp_surface() {
+    // 【補足】診断用ツール health_report が、既定の権限設定（環境変数で unrestricted にしていない）でも
+    // 拒否されずに呼べること、そして応答の schema_version が "1" のまま保たれていることを確認する。
+    // schema_version を変えると、この出力を解析する外部ツールが壊れるため固定値で検査している。
     let Some(mut driver) = RawDriver::spawn() else {
         // Binary not built — testkit already printed a skip note.
         // バイナリがビルドされていない。テストキットがすでにスキップの案内を表示した。

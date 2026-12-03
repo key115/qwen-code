@@ -5,6 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Windows 向けの PowerShell ツール（LLM が PowerShell コマンドを実行するツール）の実装。
+// Bash 用のシェルツールの PowerShell 版で、powerShellFeatureGate.ts の判定で公開が決まり、
+// config/config.ts で new PowerShellTool(config, edition) として登録される。
+// edition は 'core'（PowerShell 7+）か Windows PowerShell 5.1 で、構文の違い（&& や ?? が使えるか等）を
+// ツール説明文に反映して LLM に伝える。
+// 主な処理:
+// - コマンド実行（services/shellExecutionService.ts）、タイムアウト・自動バックグラウンド化
+// - 長い前景 sleep の禁止（Monitor ツールを使わせる）
+// - 終了コードの解釈（where/fc/diff/git diff など「1 = 失敗ではない」コマンドの特別扱い）
+// - 大きな出力のファイル保存、コマンドによるファイル変更の検出ヒント
+// - 読み取り専用コマンド判定（並行実行可否・破壊的操作か）は shell-permissions/powerShellPermissions.ts に委譲
+
 import { MODEL_ONLY_HINTS } from '../codemode/types.js';
 import type { Config } from '../config/config.js';
 import type {
@@ -76,6 +88,8 @@ import {
   SHELL_PROGRESS_THRESHOLD_MS,
 } from '../utils/shellOutputPolicy.js';
 
+// 【補足】既定のタイムアウト（ミリ秒）。環境変数 BASH_DEFAULT_TIMEOUT_MS が正の数ならそれを使う
+// （Bash ツールと同じ環境変数を共有）。不正値なら定義ファイルの既定値。
 function getDefaultShellTimeoutMs(): number {
   const value = Number(process.env['BASH_DEFAULT_TIMEOUT_MS']);
   return Number.isFinite(value) && value > 0
@@ -83,6 +97,8 @@ function getDefaultShellTimeoutMs(): number {
     : defaultTimeoutMs;
 }
 
+// 【補足】タイムアウトの上限。BASH_MAX_TIMEOUT_MS（無ければ既定上限）と、既定タイムアウトの大きい方
+// （既定値が上限を超える矛盾した設定でも、既定値を上限として許容するため）。
 function getMaxShellTimeoutMs(): number {
   const value = Number(process.env['BASH_MAX_TIMEOUT_MS']);
   return Math.max(
@@ -91,6 +107,8 @@ function getMaxShellTimeoutMs(): number {
   );
 }
 
+// 【補足】LLM が渡す引数。command=実行するコマンド、timeout=ミリ秒、description=何をするかの短い説明、
+// run_in_background=true ならバックグラウンドで実行し、完了は自動で通知される。
 export interface PowerShellToolParams {
   command: string;
   timeout?: number;
@@ -98,6 +116,9 @@ export interface PowerShellToolParams {
   run_in_background?: boolean;
 }
 
+// 【補足】LLM に渡すツール説明文（システムプロンプトの一部）を組み立てる。
+// エディションに応じた構文の注意、コマンドの書き方のルール、Bash コマンドとの対応表、
+// タイムアウト値などを含む。文字列はプロンプトそのものなので変更しないこと。
 function getPowerShellDescription(edition: PowerShellEdition): string {
   const defaultTimeoutMs = getDefaultShellTimeoutMs();
   const maxTimeoutMs = getMaxShellTimeoutMs();
@@ -152,6 +173,7 @@ The default timeout is ${Math.round(defaultTimeoutMs / 1000)} seconds and the ma
 For git, create a new commit by default instead of amending. Before destructive git operations, consider a safer alternative. Do not bypass hooks or signing unless the user explicitly requests it.`;
 }
 
+// 【補足】ツール名・説明・引数の JSON Schema をまとめたツール宣言。timeout の上限はスキーマにも反映する。
 function getPowerShellSchema(edition: PowerShellEdition) {
   const maxTimeoutMs = getMaxShellTimeoutMs();
   return {
@@ -186,6 +208,8 @@ function getPowerShellSchema(edition: PowerShellEdition) {
   };
 }
 
+// 【補足】バックグラウンドに移ったときに LLM へ返すメッセージ。理由（reason）ごとに文言を変える:
+// model=LLM が run_in_background を指定、timeout=タイムアウト超過で自動移行、user=ユーザー操作で移行。
 function formatBackgroundMessage(
   id: string,
   reason: BackgroundReason | undefined,
@@ -206,6 +230,15 @@ function formatBackgroundMessage(
   }
 }
 
+// 【補足】終了コードを解釈し、エラー扱いにするか・どう説明するかを決める。
+// 例: `where.exe foo` が 1 で終わるのは「見つからなかった」だけで失敗ではない。`git diff` の 1 は「差分あり」。
+// 手順:
+// 1. シグナル終了・終了コード不明・0 の場合は共通処理に任せる。
+// 2. 最後のコマンド（lastPowerShellCommand）から実行ファイル名を取り出す（`&` や `.` の呼び出し演算子は除く）。
+// 3. where.exe / fc.exe / diff.exe が 1 で終わった場合: 出力が何も無ければエラー、あれば「見つからない」「差分あり」。
+// 4. 拡張子なしの where/fc/diff は PowerShell のエイリアス（Where-Object など）なので特別扱いしない。
+// 5. git の場合はサブコマンド（-C/-c の値を読み飛ばして最初の非オプション引数）が diff/grep なら `git diff` 等として扱う。
+// 6. 共通の interpretKnownShellExitStatus()（shell-exit-status.ts）で最終判定する。
 export async function interpretPowerShellExitStatus(
   command: string,
   exitCode: number | null,
@@ -217,6 +250,8 @@ export async function interpretPowerShellExitStatus(
     return interpretKnownShellExitStatus(undefined, exitCode, signal);
   // Result interpretation is independent of permission analysis. In particular,
   // a restricted host may execute an approved command but prohibit AST parsing.
+  // 結果の解釈は権限の解析とは独立している。特に、制限された環境（ホスト）では承認済みコマンドの
+  // 実行はできても AST（構文木）解析が禁止されている場合がある（だからここでは簡易的な文字列解析を使う）。
   const lastCommand = lastPowerShellCommand(command)
     .trim()
     .replace(/^[&.]\s+/u, '');
@@ -240,6 +275,7 @@ export async function interpretPowerShellExitStatus(
     };
   }
   // Bare fc/diff/where are PowerShell aliases, not the native executables.
+  // 拡張子なしの fc/diff/where は PowerShell のエイリアスであり、ネイティブ実行ファイルではない。
   if (['where', 'fc', 'diff'].includes(key)) key = undefined;
   if (key === 'git') {
     const args = lastCommand.slice(token.length).trim().split(/\s+/u);
@@ -258,7 +294,12 @@ export async function interpretPowerShellExitStatus(
   return interpretKnownShellExitStatus(key, exitCode, signal);
 }
 
-/** Lightweight result attribution only; never use this to authorize a command. */
+/** Lightweight result attribution only; never use this to authorize a command. （結果を対応付けるための軽量な処理にすぎない。コマンドの許可判定には絶対に使わないこと） */
+// 【補足】コマンド文字列を `;` `|` 改行 `&&`（およびコマンド途中の単独 `&`）で区切り、最後の空でない区間を返す。
+// 引用符（'...' / "..."、" 内ではバッククォートでのエスケープ）の中の区切り文字は無視し、
+// `#` から行末まではコメントとして除外する。厳密な構文解析ではないので、セキュリティ判定に使うと
+// 細工されたコマンドで誤判定されうる（だから上のような注意書きがある）。
+// `findLast` は ES2023 の配列メソッドで、条件を満たす最後の要素を返す。
 function lastPowerShellCommand(source: string): string {
   const segments: string[] = [];
   let start = 0;
@@ -297,6 +338,10 @@ function lastPowerShellCommand(source: string): string {
   return segments.findLast((segment) => segment.trim()) ?? source;
 }
 
+// 【補足】実行結果の出力が一時ファイルに書き出されている（大きな出力）場合、それをプロジェクトの
+// 一時ディレクトリ配下のセッション別フォルダに移動し、上限サイズ（SHELL_PERSISTED_OUTPUT_MAX_BYTES）で切り詰める。
+// LLM には「全出力はこのパスに保存した」と伝え、必要なら Read ツールで読ませる。
+// rename が失敗（別ドライブ間の移動など）したらコピー + 削除で代替する。失敗しても空オブジェクトを返すだけ。
 async function persistLargeOutput(
   context: AgentLoopContext,
   sessionId: string,
@@ -337,6 +382,8 @@ async function persistLargeOutput(
   }
 }
 
+// 【補足】PowerShell ツール 1 回分の呼び出し。execute（旧経路）と executeWithContext（ToolUseContext 付き）の
+// 両方から executeInternal() に集約する。
 class PowerShellToolInvocation extends BaseToolInvocation<
   PowerShellToolParams,
   ToolResult
@@ -360,6 +407,8 @@ class PowerShellToolInvocation extends BaseToolInvocation<
     return this.params.command;
   }
 
+  // 【補足】承認ダイアログなどに出す補足説明。改行を除いた description、現在の作業ディレクトリ、
+  // バックグラウンド実行かどうかを 1 行にまとめる。
   override getExplanation(): string {
     const description = this.params.description
       ?.replace(/[\r\n]+/gu, ' ')
@@ -384,6 +433,18 @@ class PowerShellToolInvocation extends BaseToolInvocation<
     );
   }
 
+  // 【補足】実行本体。おおまかな流れ:
+  // 1. 既に中断されていれば「開始前にキャンセル」の結果を返す。
+  // 2. シェル実行設定を用意し、ツール固有の環境準備（prepareEnvironment）があればセッション既定の代わりに使う。
+  // 3. Bash ツールと Monitor ツールが有効なのに 25 秒以上の前景 sleep をしようとしたら拒否する
+  //    （待ち合わせは Monitor か run_in_background を使わせる）。
+  // 4. タイムアウトを決め、自動バックグラウンド化してよいコマンドか判定する。
+  // 5. 対話モードで、書き込みの可能性があるコマンドなら、既知ファイルの状態を事前にスナップショットする
+  //    （実行後に「Read 済みファイルが変更された」ことを LLM に伝えるため）。
+  // 6. ShellExecutionService.execute() で起動し、出力イベントを受け取る。
+  // 7. ユーザー中断時は、自動バックグラウンド可能ならバックグラウンドへ移し、そうでなければ kill する。
+  // 8. 一定時間（SHELL_PROGRESS_THRESHOLD_MS）以内に終わらなければ、ライブ出力の表示を有効にする。
+  // 9. 結果がバックグラウンド化ならその旨を、完了なら stdout/stderr/終了状態などを整形して返す。
   private async executeInternal(
     signal: AbortSignal,
     updateOutput?: (output: ToolLiveOutput) => void,
@@ -416,6 +477,7 @@ class PowerShellToolInvocation extends BaseToolInvocation<
     const shellExecutionConfig = {
       ...originalConfig,
       // Tool preparation replaces the session default; do not run both.
+      // ツール側の環境準備はセッション既定のものを置き換える。両方を実行してはいけない。
       environmentPreparation: await this.prepareEnvironment?.(preparationConfig, {
         command: this.params.command,
         context: toolUseContext,
@@ -432,6 +494,7 @@ class PowerShellToolInvocation extends BaseToolInvocation<
       this.params.run_in_background === true && !suppressBackground;
     const registry = (toolUseContext?.agentLoopContext ?? this.context)
       .toolRegistry;
+    // 【補足】最初の文が `Start-Sleep 30` / `sleep -Seconds 30` のような単純な sleep かを正規表現で調べる。
     const firstStatement = this.params.command
       .trim()
       .split(/[;|&\r\n]/u)[0]
@@ -469,11 +532,15 @@ class PowerShellToolInvocation extends BaseToolInvocation<
       !suppressBackground &&
       (await isPowerShellAutoBackgroundAllowed(this.params.command));
 
+    // 【補足】出力イベントで更新される最新の出力・行数・バイト数。progressEnabled になるまでは UI に流さない
+    // （すぐ終わるコマンドで表示がちらつかないようにするため）。
     let cumulativeOutput = '';
     let latestLines = 0;
     let latestBytes = 0;
     let progressEnabled = false;
 
+    // 【補足】ユーザーが直接打ったシェルコマンド（user-shell）ではファイル変更の追跡をしない。
+    // スナップショットは、前景実行・対話モード・ACP モードでない・読み取り専用でない場合だけ取る。
     const fileStateCache =
       toolUseContext?.invocationOrigin === 'user-shell'
         ? undefined
@@ -538,6 +605,8 @@ class PowerShellToolInvocation extends BaseToolInvocation<
       options?.setExecutionIdCallback?.(handle.pid);
     }
 
+    // 【補足】中断（abort）時のハンドラー。理由が 'interrupt'（ユーザーの割り込み）で、プロセスがまだ動いている
+    // 場合だけ処理する。自動バックグラウンドが許されるコマンドなら停止せずバックグラウンドへ移す。
     const executionId = handle.pid;
     const onInterrupt = (): void => {
       if (
@@ -568,6 +637,9 @@ class PowerShellToolInvocation extends BaseToolInvocation<
       signal.addEventListener('abort', onInterrupt, { once: true });
     }
 
+    // 【補足】Promise.race で「実行完了」と「しきい値時間経過」のどちらが先かを競わせる。
+    // しきい値を過ぎたらライブ出力を有効にし、それまでの出力をまとめて UI に送る。
+    // timer.unref() は、このタイマーだけが残っていても Node.js プロセスの終了を妨げないようにする指定。
     if (!requestedBackground) {
       let thresholdTimer: ReturnType<typeof setTimeout> | undefined;
       const earlyResult = await Promise.race([
@@ -632,6 +704,9 @@ class PowerShellToolInvocation extends BaseToolInvocation<
       };
     }
 
+    // 【補足】ここからは前景で完了した場合の結果整形。stdout の先頭の改行 1 つと末尾の空白を除き、
+    // 起動失敗/実行失敗のメッセージを stderr に追記する。コマンドが作業ディレクトリをワークスペース外へ
+    // 移した場合は元に戻し、その旨を stderr に付け加える。
     const stdout = (result.stdout ?? '').replace(/^\r?\n/u, '').trimEnd();
     const executionFailure = result.error
       ? `PowerShell ${result.pid === undefined ? 'could not start' : 'execution failed'}: ${result.error.message}`
@@ -670,6 +745,7 @@ class PowerShellToolInvocation extends BaseToolInvocation<
       ...(result.exitCode !== null ? { exitCode: result.exitCode } : {}),
     };
 
+    // 【補足】事前スナップショットと比較して、Read 済みファイルがコマンドで変更されていればヒント文を作る。
     const fileChangeHint =
       fileStateCache && !signal.aborted
         ? await shellChangedFilesHint(
@@ -696,6 +772,7 @@ class PowerShellToolInvocation extends BaseToolInvocation<
     ]
       .filter(Boolean)
       .join('\n');
+    // 【補足】失敗時はどの段階（起動・タイムアウト・キャンセル・実行）で失敗したかをログに残す。
     const failed = exitStatus.isError === true;
     if (failed) {
       runLogger.warn('[PowerShellTool] Execution failed', {
@@ -739,6 +816,8 @@ class PowerShellToolInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】PowerShell のツール定義。モデル専用（MODEL_ONLY_HINTS）。Kind.Execute。
+// configurationName は設定ファイル上でこのツールを指す名前。
 export class PowerShellTool extends BaseDeclarativeTool<
   PowerShellToolParams,
   ToolResult
@@ -769,6 +848,7 @@ export class PowerShellTool extends BaseDeclarativeTool<
     this.cachedSchema = schema;
   }
 
+  // 【補足】設定（セッションのコンテキスト）に紐付いているか。context なしで作られた定義だけのインスタンスもありうる。
   get isBoundToConfig(): boolean {
     return this.context !== undefined;
   }
@@ -780,6 +860,8 @@ export class PowerShellTool extends BaseDeclarativeTool<
     return new PowerShellTool(config, edition);
   }
 
+  // 【補足】呼び出し時のコンテキストの config がこのインスタンスのものと異なる場合（別セッション/サブエージェント等）は、
+  // その config に紐付けた新しいインスタンスで build し直す。セッション間で設定が混ざらないようにするため。
   override build(
     params: PowerShellToolParams,
     context?: ToolUseContext,
@@ -790,6 +872,7 @@ export class PowerShellTool extends BaseDeclarativeTool<
     return super.build(params, context);
   }
 
+  // 【補足】ツール固有の実行環境準備のフック。既定では何もしない（undefined）。サブクラスで上書きする想定【推測】。
   async prepareEnvironment(
     _config: ShellSpawnPreparationConfig,
     _invocation?: ShellEnvironmentInvocation,
@@ -797,10 +880,12 @@ export class PowerShellTool extends BaseDeclarativeTool<
     return undefined;
   }
 
+  // 【補足】ツール結果として会話に入れる最大文字数。
   override get maxResultSizeChars(): number {
     return 30_000;
   }
 
+  // 【補足】読み取り専用と判定できたコマンドだけ並行実行可・非破壊とする。判定できなければ安全側（並行不可・破壊的）。
   override isConcurrencySafe(input?: PowerShellToolParams): boolean {
     if (!input) return false;
     return isPowerShellReadOnlyCached(input.command, { cwd: getCwd() });
@@ -812,6 +897,7 @@ export class PowerShellTool extends BaseDeclarativeTool<
       : true;
   }
 
+  // 【補足】ユーザーが割り込んだときの既定動作はバックグラウンドへの移行（kill ではない）。
   override interruptBehavior(): InterruptBehavior {
     return 'background';
   }
@@ -827,6 +913,8 @@ export class PowerShellTool extends BaseDeclarativeTool<
       return 'Timeout must be a finite, non-negative number.';
     }
     // CRLF is a visible line break; a lone CR can conceal text in the dialog.
+    // CRLF は目に見える改行だが、単独の CR は（行頭に戻って上書き表示されるため）ダイアログ上でテキストを隠せてしまう。
+    // 【補足】タブ（9）と LF（10）以外の制御文字（C0: 0〜31、C1: 127〜159）を含むコマンドは拒否する。
     for (const character of params.command.replaceAll('\r\n', '\n')) {
       const codePoint = character.codePointAt(0)!;
       if (
@@ -842,6 +930,9 @@ export class PowerShellTool extends BaseDeclarativeTool<
     return null;
   }
 
+  // 【補足】呼び出しオブジェクトを作る。context が無いインスタンスでは実行できないので例外。
+  // prepareEnvironment.bind(this) は、メソッドを関数として渡しても this がこのインスタンスを指すよう固定する
+  // （JS では関数として切り出すと this が失われるため）。
   protected createInvocation(
     params: PowerShellToolParams,
     toolName?: string,

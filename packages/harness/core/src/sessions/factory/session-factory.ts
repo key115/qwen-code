@@ -11,6 +11,15 @@
  * the {@link SessionImpl} concrete class. All other callers receive the
  * {@link Session} interface so the aggregate implementation remains an
  * internal detail.
+ *
+ * 日本語
+ * Session 集約を組み立てるファクトリー。
+ *
+ * パッケージ内で具象クラス SessionImpl をインスタンス化してよいのはここだけ。他の呼び出し側は
+ * すべて Session インターフェースを受け取るので、集約の実装は内部の詳細に留まる。
+ *
+ * 【補足】このファイルの役割: SessionStamp → Session の変換。主な呼び出し元は
+ * domain/impl/manager/standard-session-manager.ts（create / loadByStamp / ディスクからの読み込み結果の組み立て）。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -26,6 +35,20 @@ import { buildTurn, groupMessagesIntoTurns } from './turn-factory.js';
  * Default-value logic and field assignment live here, not in the
  * {@link SessionImpl} constructor, keeping the implementation class empty
  * after `new` and letting this factory own the aggregate construction policy.
+ *
+ * 日本語
+ * スタンプから、全フィールドを埋めた Session を組み立てる。
+ *
+ * 既定値の決定とフィールド代入は SessionImpl のコンストラクターではなくここで行う。
+ * 実装クラスは `new` 直後は空のままにし、集約の組み立て方針はこのファクトリーが持つ。
+ *
+ * 【補足】処理の流れ:
+ * 1. 識別子・時刻・場所などのスカラー値を既定値付きで代入（sessionId 省略時は randomUUID() で採番、
+ *    updatedAt は startedAt → 現在時刻の順でフォールバック、cwd は projectDir にフォールバック）。
+ * 2. 子要素: turns があればそれを優先し、メッセージはターンから平坦化して導く。
+ *    turns が無く messages だけなら、メッセージを組み立ててから promptId でターンに分割する。
+ * 3. 検索用メッセージは型を合わせるため強制キャスト（`as unknown as`）で代入している。
+ * 4. 最後に rebuildTurns() で内部索引を同期する。
  */
 export function buildSession(stamp: SessionStamp): Session {
   const now = new Date().toISOString();
@@ -69,6 +92,9 @@ export function buildSession(stamp: SessionStamp): Session {
     );
     session.turns = groupMessagesIntoTurns(session.messages, session.sessionId);
   }
+  // 【補足】注意: stamp.searchableMessages の要素は { role, content } のプレーンオブジェクトで
+  // Message インターフェースのメソッドを持たないが、型だけ Message[] に読み替えている。
+  // Session.getSearchableMessages() の要素で getUuid() 等を呼ぶと実行時エラーになり得る。
   if (stamp.searchableMessages) {
     session.searchableMessages = stamp.searchableMessages as unknown as ReadonlyArray<
       import('../domain/interface/message/message.js').Message
@@ -76,6 +102,7 @@ export function buildSession(stamp: SessionStamp): Session {
   }
 
   // Synchronize the promptId -> turn index used by incremental addMessage.
+  // 増分の addMessage が使う「promptId → ターン」の索引を同期する。
   session.rebuildTurns();
 
   return session;

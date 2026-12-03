@@ -17,6 +17,15 @@ import {
 
 /**
  * Returns the description for `EnterPlanMode`.
+ *
+ * 日本語
+ * `EnterPlanMode`（プランモード開始ツール）の説明文を返す。
+ * 【補足】このファイルの役割:
+ * プランモードは「コードを書く前に、読み取り専用で調査して実装方針を立て、ユーザーの承認を得る」モード。
+ * この説明文は、どんなタスクでプランモードに入るべきか（新機能・複数の実装案がある・広範囲の変更など）と、
+ * 入らなくてよいケース（1 行修正、明確な指示、純粋な調査）を具体例付きで LLM に教える。
+ * 呼び出し元: model-family-sets/core-tool-set.ts の CORE_TOOL_SET.EnterPlanMode。
+ * 実際のモード切り替え処理は tools/enter-plan-mode.ts。
  */
 export function getEnterPlanModeDescription(): string {
   return `Use this tool proactively when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where you can explore the codebase and design an implementation approach for user approval.

@@ -2,6 +2,19 @@
 // End-to-end self-test of the parity harness against its deterministic
 // fixtures. Runs both the library API and the CLI, and exits non-zero on
 // any failure.
+//
+// 日本語
+// パリティハーネスを、同梱の決定的フィクスチャに対してエンドツーエンドで自己テストする。
+// ライブラリ API と CLI の両方を動かし、1 つでも失敗があれば非 0 で終了する。
+// 【補足】このファイルの役割: vitest を使わない素の Node スクリプトで、「ハーネスが正しく欠陥を検出し、
+// 正しく合格させ、条件違いを拒否する」ことを検証する。検証項目の大まかな流れ:
+// 1. 同梱シナリオ（stream-redraw）で base=fail / fixed=pass になり、成果物ファイルが揃うこと
+// 2. 2 回実行して raw.ansi がバイト単位で同一（決定的）であること
+// 3. native PTY が本物の TTY を確保すること、PTY 無しなら拒否すること、wrapped のハンドシェイクが通ること
+// 4. fixed がしきい値違反 / 片側だけのパラメーター / --rows 不一致 をそれぞれ fail・error にすること
+// 5. CLI の終了コード（0/1/2）と、--base/--fixed 上書き時の再検証が機能すること
+// 使用フィクスチャ: fixtures/scenarios/stream-redraw.scenario.json、fixtures/emitters/tui-emitter.mjs、
+// fixtures/wrappers/pty-launcher.mjs。
 import { spawn } from 'node:child_process';
 import {
   mkdir,
@@ -29,6 +42,8 @@ const scenarioPath = join(
 const launcherPath = join(here, 'fixtures', 'wrappers', 'pty-launcher.mjs');
 const handshakePath = join(here, 'lib', 'tty-handshake.mjs');
 
+// 【補足】check() は条件が偽なら失敗数を加算して FAIL を出力する簡易アサーション（TAP 風の ok/FAIL 出力）。
+// 途中で止めずに全項目を実行し、最後に失敗数で終了コードを決める。
 let failures = 0;
 function check(name, condition, extra = '') {
   if (condition) {
@@ -52,6 +67,7 @@ async function fileExists(file) {
   }
 }
 
+// 【補足】runner.mjs を別プロセスの CLI として起動し、終了コードと stdout/stderr を返す（CLI の契約を検証するため）。
 function cli(args, cwd) {
   return new Promise((resolveExit) => {
     const child = spawn(process.execPath, [join(here, 'runner.mjs'), ...args], {
@@ -72,6 +88,8 @@ function cli(args, cwd) {
 async function main() {
   const work = await mkdtemp(join(tmpdir(), 'tui-parity-selftest-'));
   try {
+    // 【補足】(1) 同梱シナリオの正常系: base（欠陥あり）が fail、fixed が pass になり、
+    // 全画面クリアや重複イベントの差分（delta）が検出されることを確認する。
     const outPass = join(work, 'run-pass');
     const pass = await runScenarios({
       paths: [scenarioPath],
@@ -160,6 +178,8 @@ async function main() {
       fixedScreen.includes('frame=3'),
     );
 
+    // 【補足】(2) 決定性: 同じシナリオを再実行して raw.ansi が完全一致するか。
+    // 一致しないとフィクスチャの比較結果が実行ごとに揺れ、信頼できなくなる。
     const outDeterminism = join(work, 'run-determinism');
     await runScenarios({ paths: [scenarioPath], outDir: outDeterminism });
     for (const side of ['base', 'fixed']) {
@@ -172,6 +192,7 @@ async function main() {
       check(`deterministic ${side} capture`, first.equals(second));
     }
 
+    // 【補足】(3) native PTY: 子プロセス側から isTTY=true と、シナリオで指定した rows が見えることを確認する。
     const nativeProbe =
       'process.stdout.write(JSON.stringify({isTTY: process.stdout.isTTY, ' +
       'rows: process.stdout.rows}))';
@@ -189,6 +210,8 @@ async function main() {
       nativeCap.stdoutText,
     );
 
+    // 【補足】PTY バックエンドが無い状況を TUI_PARITY_NO_PTY=1 で再現し、パイプへ黙って
+    // フォールバックせず PTY_REFUSAL で拒否されることを確認する。finally で環境変数を必ず戻す。
     process.env.TUI_PARITY_NO_PTY = '1';
     let refusedCap;
     try {
@@ -207,6 +230,8 @@ async function main() {
       refusedCap.spawnError,
     );
 
+    // 【補足】wrapped: pty-launcher（PTY を確保するラッパー）→ tty-handshake.mjs → 子コマンド の順に入れ子で起動し、
+    // ハンドシェイクが 'verified' になり、子が本物の TTY 上で動いたこと（wrapped-true）を確認する。
     const wrappedCap = await capture(
       [
         process.execPath,
@@ -229,6 +254,8 @@ async function main() {
       }),
     );
 
+    // 【補足】(4) 否定系: fixed にフレームごとの全画面クリアを追加してしきい値違反にし、
+    // overall=fail / outcome=fixed-fails になることを確認する。
     const divergedFixture = await readJson(scenarioPath);
     divergedFixture.id = 'fixed-violates';
     divergedFixture.commands.fixed = {
@@ -252,6 +279,7 @@ async function main() {
       violates.scenarios[0]?.outcome,
     );
 
+    // 【補足】base 側だけに env を指定（共有パラメーターの片側指定）すると、検証エラーで overall=error になること。
     const divergedParams = await readJson(scenarioPath);
     divergedParams.id = 'diverged-params';
     divergedParams.commands.base = {
@@ -275,6 +303,7 @@ async function main() {
       diverged.errors.join(' '),
     );
 
+    // 【補足】compareParams に --rows を宣言し、両側で値を変えると検証エラーになること。
     const divergedRows = await readJson(scenarioPath);
     divergedRows.id = 'diverged-rows';
     divergedRows.compareParams = ['--frames', '--rows'];
@@ -303,6 +332,7 @@ async function main() {
       divergedRowsRun.errors.join(' '),
     );
 
+    // 【補足】(5) CLI の終了コード契約（0=合格, 1=しきい値違反, 2=引数不足）を確認する。
     check(
       'cli exits 0 for the passing fixture scenario',
       (
@@ -325,6 +355,7 @@ async function main() {
       'cli exits 2 for missing arguments',
       (await cli(['--scenario', scenarioPath], repoRoot)).code === 2,
     );
+    // 【補足】--base/--fixed の上書き: 上書きコマンドは常に native PTY で実行され、PTY 証跡が記録されること。
     const overridesDir = join(work, 'cli-overrides');
     await mkdir(overridesDir, { recursive: true });
     const emitterCmd = (flags) =>
@@ -368,6 +399,11 @@ async function main() {
     // Adversarial counterexample: scenario validation saw equal compareParams,
     // but the overrides diverge. The final resolved argv must be re-validated
     // after overrides, so the run must abort before anything is captured.
+    //
+    // 日本語
+    // 意図的な反例: シナリオ検証の時点では compareParams は等しかったが、上書きで食い違う。
+    // 最終的に解決された argv を上書き後に再検証しなければならないので、何もキャプチャする前に
+    // 実行が中止されるはず（終了コード 2、raw.ansi が作られない）。
     const divergentOverride = await cli(
       [
         '--scenario',
@@ -405,6 +441,7 @@ async function main() {
       )),
     );
 
+    // 【補足】上書きコマンドの --rows がシナリオの terminal.rows と一致しない場合も終了コード 2 になること。
     const dimensionOverride = await cli(
       [
         '--scenario',

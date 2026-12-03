@@ -7,6 +7,11 @@ import subprocess
 import pytest
 
 
+# 【補足】このファイルの役割: scripts/uninstall.sh が、自動起動設定（macOS の LaunchAgent plist、
+# Linux の systemd ユーザーサービス）を、現行名 `qwen-cua-driver` と旧名 `qwen-cua-driver-rs` の
+# 両方について停止・削除することを検証する pytest。launchctl / systemctl / tccutil / sudo は
+# 呼び出し内容を calls.log に記録するだけの偽コマンドに差し替え、どのコマンドが呼ばれたかで判定する。
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 UNINSTALL = REPO_ROOT / "packages/cua-driver/scripts/uninstall.sh"
 
@@ -16,6 +21,8 @@ def _write_executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+# 【補足】サンドボックス環境を作り (HOME, 呼び出し記録ファイル, 環境変数) を返す。
+# uname は指定の OS 名（Darwin / Linux）を返す偽物にし、OS ごとの分岐を Linux 上でも試せるようにする。
 def _sandbox(tmp_path: Path, os_name: str) -> tuple[Path, Path, dict[str, str]]:
     home = tmp_path / "home"
     fake_bin = tmp_path / "bin"
@@ -35,6 +42,13 @@ def _sandbox(tmp_path: Path, os_name: str) -> tuple[Path, Path, dict[str, str]]:
     # developer machine, so the shim removes regular files/symlinks only when
     # they are below the sandbox HOME and records every outside request as a
     # no-op.
+    #
+    # 日本語
+    # アンインストーラーは、実際のインストール先ディレクトリを意図的に再帰削除する処理を含む。
+    # テストが開発者のマシン上のそれらのパスに絶対に到達できないよう、この偽 rm（shim）は
+    # サンドボックスの HOME 配下にある通常ファイル／シンボリックリンクだけを削除し、
+    # それ以外への要求はすべて何もせず（no-op）記録だけする。
+    # 【補足】HOME 配下でもディレクトリ（リンクでないもの）の削除要求が来たら exit 97 で止め、記録する。
     _write_executable(
         fake_bin / "rm",
         f"""for argument in "$@"; do
@@ -65,6 +79,7 @@ done
     return home, calls, env
 
 
+# 【補足】uninstall.sh を実行し、終了コード 0 であることを確認して結果を返す。
 def _run_uninstall(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         ["/bin/bash", str(UNINSTALL)],
@@ -78,6 +93,10 @@ def _run_uninstall(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return result
 
 
+# 【補足】OS ごとに、現行名と旧名の自動起動ファイルを置いてからアンインストールし、
+# ファイルが消えたことと、期待どおりのサービス停止コマンド（launchctl unload / systemctl stop・disable・
+# daemon-reload）が呼ばれたことを確認する。旧名も扱うのは、旧バージョンからの移行ユーザーに
+# 自動起動設定が残り、削除済みのバイナリを起動しようとし続けるのを防ぐため。
 @pytest.mark.parametrize(
     ("os_name", "relative_paths", "expected_calls"),
     [
@@ -128,6 +147,9 @@ def test_uninstall_removes_current_and_legacy_autostart(
         assert expected_call.format(home=home) in call_lines
 
 
+# 【補足】現行名の自動起動ファイルが「Rust 版がインストールされている印（マーカー）」として扱われることを確認する。
+# マーカーがあるとアンインストーラーは Rust 版の後始末（スキルへのシンボリックリンク
+# ~/.agents/skills/cua-driver の削除など）も行うはず、という仕様の検証。
 @pytest.mark.parametrize(
     ("os_name", "current_autostart_path"),
     [

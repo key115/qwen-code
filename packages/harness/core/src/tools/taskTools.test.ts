@@ -31,11 +31,20 @@ import { deriveSessionTeamName } from '../agents/teams/agent-teams-feature.js';
 import { _resetConfigHomeDirCache } from '../utils/paths.js';
 import { runWithAgentContext } from '../utils/agentContext.js';
 
+// 【補足】このファイルの役割: taskTools.ts のタスク管理ツール群（TaskCreate / TaskGet / TaskList /
+// TaskUpdate）のテスト。これらはモデルが作業を ToDo 形式で管理するためのツールで、
+// 実データは tasks/task-store.ts の TaskStore（一時ディレクトリ上のファイル）に保存される。
+// 検証内容: 基本の CRUD、モデルに返すテキスト形式、フック（hook）による作成/完了のブロック、
+// 同時更新時のフック 1 回保証、一覧の表示フィルタ、エージェントチーム（Agent Teams）での
+// 担当者（owner）自動設定・チームメイトへの通知、モデルが送りがちな別名パラメータの補正。
 describe('task tools', () => {
   let rootDir: string;
   let store: TaskStore;
   let config: Config;
 
+  // 【補足】テストごとに一時ディレクトリに TaskStore を作り、フックシステムなし（undefined）の
+  // 最小 Config スタブを用意する。afterEach ではチームメイトコントローラー・環境変数スタブ
+  // （vi.stubEnv）・設定ディレクトリのキャッシュも元に戻し、テスト間の干渉を防ぐ。
   beforeEach(async () => {
     rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'task-tools-test-'));
     store = new TaskStore(rootDir, 'session');
@@ -52,6 +61,9 @@ describe('task tools', () => {
     await fs.rm(rootDir, { recursive: true, force: true });
   });
 
+  // 【補足】TaskUpdate の入力スキーマ（JSON Schema）が taskId 必須のシンプルな object で、
+  // anyOf を使っていないことを確認する。上流（互換対象の仕様）と同じ形に保ち、
+  // anyOf を扱えない LLM プロバイダーでもツール定義が通るようにするため【推測】。
   it('uses an upstream-compatible TaskUpdate input schema', () => {
     expect(TASK_UPDATE_DECLARATION.parametersJsonSchema).toMatchObject({
       type: 'object',
@@ -62,6 +74,9 @@ describe('task tools', () => {
     );
   });
 
+  // 【補足】作成 → 取得 → 更新 → 一覧 の基本フローを通しで確認する。
+  // llmContent はモデルに返す文字列、toolUseResult は構造化された結果（UI/SDK 向け）。
+  // buildAndExecute() はパラメータ検証（build）と実行（execute）をまとめて行うヘルパー。
   it('creates, gets, updates, and lists tasks', async () => {
     const create = await new TaskCreateTool(config).buildAndExecute(
       { subject: 'Implement feature', description: 'Acceptance criteria' },
@@ -120,6 +135,9 @@ describe('task tools', () => {
     });
   });
 
+  // 【補足】空一覧・存在しないタスク・依存なしの詳細・削除（status='deleted'）それぞれで、
+  // モデルに返す文言と構造化結果が決められた形式になっていることを確認する。
+  // 存在しないタスクの取得はエラーではなく 'Task not found'（task: null）を返す点に注意。
   it('uses the task result text protocol', async () => {
     const emptyList = await new TaskListTool(config).buildAndExecute(
       {},
@@ -171,6 +189,9 @@ describe('task tools', () => {
     });
   });
 
+  // 【補足】TaskCreated フックがブロック（blocked: true）を返したら、作成済みタスクを取り消し
+  // （ロールバック）、フックの理由をエラーとして返すことを確認する。
+  // フックはユーザーが設定する外部スクリプトで、ポリシー違反のタスク作成を拒否できる。
   it('rolls back a created task when the hook blocks', async () => {
     const finalOutput = {
       shouldStopExecution: vi.fn().mockReturnValue(false),
@@ -195,6 +216,8 @@ describe('task tools', () => {
     expect(await store.listTasks()).toEqual([]);
   });
 
+  // 【補足】TaskCompleted フックがブロックした場合、完了状態は保存されず pending のまま残ることを確認する。
+  // 例: 「テストが通っていないのに完了にしようとした」ことをフックで検出して差し戻す用途。
   it('does not persist completion when the hook blocks', async () => {
     const task = await store.createTask({ subject: 'Work', description: '' });
     const finalOutput = {
@@ -226,6 +249,12 @@ describe('task tools', () => {
     expect((await store.getTask(task.id))?.status).toBe('pending');
   });
 
+  // 【補足】同じタスクを同時に 2 回 completed にしたとき、完了フックが 1 回しか走らないことを確認する。
+  // 手順:
+  // 1. 1 回目の更新を開始し、フック内で hookGate（手動で開ける Promise）により一時停止させる
+  // 2. その間に 2 回目の更新を開始し、50ms 待っても終わらない（1 回目を待っている）ことを確認
+  // 3. フックを解放すると、1 回目は status を更新、2 回目は変更なし（"Updated task #N" のみ）で終わる
+  // 排他制御がないとフックが二重に発火し、通知や検証処理が重複してしまう。
   it('runs the completion hook once for concurrent updates of one task', async () => {
     const task = await store.createTask({ subject: 'Work', description: '' });
     let releaseHook: (() => void) | undefined;
@@ -282,6 +311,9 @@ describe('task tools', () => {
     });
   });
 
+  // 【補足】TaskList の表示ルールを確認する:
+  // - metadata._internal=true の内部タスクは表示しない
+  // - ブロック元（blocker）が完了済みなら「blocked by」を表示しない（もう待つ必要がないため）
   it('hides internal tasks and completed blockers from TaskList', async () => {
     const blocker = await store.createTask({
       subject: 'Done',
@@ -325,6 +357,7 @@ describe('task tools', () => {
     });
   });
 
+  // 【補足】Agent Teams 機能が無効な通常時は、in_progress にしても owner を自動設定しないこと。
   it('does not apply Agent Teams ownership semantics to ordinary updates', async () => {
     const task = await store.createTask({
       subject: 'Start work',
@@ -343,6 +376,8 @@ describe('task tools', () => {
     expect((await store.getTask(task.id))?.owner).toBeUndefined();
   });
 
+  // 【補足】Agent Teams 有効時でも、メインセッション（リーダー）が着手した場合は owner を設定しないこと。
+  // vi.stubEnv は環境変数をテスト中だけ差し替える。
   it('does not assign main as owner when main starts a task', async () => {
     vi.stubEnv(ENV_AGENT_TEAMS, '1');
     const task = await store.createTask({
@@ -362,6 +397,8 @@ describe('task tools', () => {
     expect((await store.getTask(task.id))?.owner).toBeUndefined();
   });
 
+  // 【補足】チームメイト（runWithAgentContext でエージェント文脈を設定）が担当者なしのタスクを
+  // in_progress にすると、そのチームメイト名（architect）が owner に自動設定されること。
   it('assigns the current teammate when it starts an unowned task', async () => {
     vi.stubEnv(ENV_AGENT_TEAMS, '1');
     config = {
@@ -395,6 +432,11 @@ describe('task tools', () => {
     });
   });
 
+  // 【補足】アイドル中の同一プロセス内チームメイトにタスクを割り当てたケース。
+  // チームメイトのコントローラーが登録されている（registerTeammateController）ため、taskTools.ts は
+  // signalTeammateController() でコントローラー経由で知らせて処理を終える。
+  // そのためチーム設定ファイル上のメンバー状態は idle のまま（別経路の wakeTeamMemberIfIdle で
+  // 状態を書き換えない）であることを確認している。
   it('signals an idle in-process teammate when assigning a task', async () => {
     vi.stubEnv(ENV_AGENT_TEAMS, '1');
     vi.stubEnv(ENV_CONFIG_DIR, rootDir);
@@ -447,6 +489,10 @@ describe('task tools', () => {
     });
   });
 
+  // 【補足】モデルが仕様と少し違う形で引数を送ってきた場合の補正（coerce）を確認する:
+  // { task: {...} } で包む、subject の代わりに title、description の代わりに content、
+  // activeForm の代わりに active_form（スネークケース）など。
+  // `as never` は型チェックを通すためのキャスト（不正な形の入力をわざと渡すため）。
   it('coerces TaskCreate wrappers, aliases, and missing titles', async () => {
     const wrapped = {
       task: {
@@ -471,6 +517,7 @@ describe('task tools', () => {
     });
   });
 
+  // 【補足】TaskUpdate でも task_id → taskId、active_form → activeForm の別名を受け付けること。
   it('coerces TaskUpdate parameter aliases', async () => {
     const task = await store.createTask({
       subject: 'Alias update',

@@ -11,6 +11,14 @@ import {
 } from '../base-declarations.js';
 import type { PromptBundle } from '../../../prompts/types.js';
 
+// 【補足】このファイルの役割:
+// Edit ツール（文字列の完全一致置換でファイルを編集する）の LLM 向け説明文を返す。
+// bundle（プロンプトの版）が 'lean' なら短縮版、それ以外（'full'）なら詳しい版を返す。
+// 呼び出し元: model-family-sets/core-tool-set.ts（既定の full 版）、
+// tools/edit.ts の getSchema()（モデルに応じて resolvePromptBundleForModel() で版を選ぶ）。
+// 説明文の要点: 編集前に必ず Read でファイルを読むこと（読んでいないと edit.ts 側でエラーになる）、
+// Read 出力の「行番号 + タブ」の接頭辞を old_string に含めないこと、old_string はファイル内で一意であること。
+
 export function getReplaceDescription(
   bundle: PromptBundle = 'full',
 ): string {

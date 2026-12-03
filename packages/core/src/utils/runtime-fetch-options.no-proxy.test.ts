@@ -23,12 +23,21 @@ import {
   resetDispatcherCache,
 } from './runtimeFetchOptions.js';
 
+// 【補足】このファイルの役割: runtimeFetchOptions.ts の getOrCreateSharedDispatcher() が返す
+// 共有プロキシ Dispatcher（undici の EnvHttpProxyAgent）が、環境変数 NO_PROXY / no_proxy を
+// 正しく尊重するかを、実際にローカルで HTTP サーバーを 2 つ（接続先 origin とプロキシ）立てて検証する結合寄りのテスト。
+// プロキシ設定時、LLM API への fetch はこの Dispatcher を通るため、NO_PROXY が効かないと
+// 社内のローカルモデル（例: 127.0.0.1 の推論サーバー）にまでプロキシ経由でアクセスしてしまい失敗する。
+
 describe('shared proxy dispatcher NO_PROXY behavior', () => {
+  // 【補足】テストで NO_PROXY を書き換えるので、元の値を保存しておき afterEach で復元する
+  // （環境変数はプロセス全体で共有されるため、戻さないと他テストに影響する）。
   const savedEnv = {
     NO_PROXY: process.env['NO_PROXY'],
     no_proxy: process.env['no_proxy'],
   };
 
+  // 【補足】undici モジュールは遅延ロードされるため、getOrCreateSharedDispatcher（同期関数）を呼ぶ前に読み込んでおく。
   beforeAll(async () => {
     await preloadRuntimeFetchModule();
   });
@@ -37,6 +46,7 @@ describe('shared proxy dispatcher NO_PROXY behavior', () => {
     delete process.env['NO_PROXY'];
     delete process.env['no_proxy'];
     resetDispatcherCache();
+    // 【補足】undici の実験的機能に関する警告などがテスト出力に出ないよう、process.emitWarning を握りつぶす。
     vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
   });
 
@@ -55,6 +65,9 @@ describe('shared proxy dispatcher NO_PROXY behavior', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】NO_PROXY（大文字）と no_proxy（小文字）のどちらでも、接続先が一致すればプロキシを迂回することを確認する。
+  // プロキシ側は来たリクエストを数えて 502 を返すだけのダミー。origin に 1 回届き、プロキシには 0 回なら成功。
+  // サーバーは listen(0) で空きポートを自動割り当てし、address() で実際のポートを取得している。
   it.each(['NO_PROXY', 'no_proxy'] as const)(
     'bypasses the explicit proxy when %s matches the target',
     async (noProxyKey) => {
@@ -110,6 +123,9 @@ describe('shared proxy dispatcher NO_PROXY behavior', () => {
     },
   );
 
+  // 【補足】逆に NO_PROXY が一致しない場合はプロキシ経由になることを確認する。
+  // HTTP 宛てでもプロキシには CONNECT メソッド（トンネル）が来るので、'connect' イベントで接続先 host:port を記録し、
+  // net.connect で origin へ双方向にパイプして本物のプロキシのように中継している。
   it('still routes through the proxy when NO_PROXY does not match the target', async () => {
     let originRequests = 0;
     const proxyConnects: string[] = [];

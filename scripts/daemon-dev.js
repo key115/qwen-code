@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `npm run dev:daemon`（ルート package.json）の本体。開発用に
+// 次の 2 つをまとめて起動するランチャー:
+//   1. qwen デーモン（HTTP サーバー）: `node scripts/dev.js serve ...` を子プロセスで起動
+//      （dev.js 経由なので TypeScript ソースを tsx でそのまま実行する）
+//   2. Web Shell（packages/web-shell の Vite 開発サーバー）: デーモンの /health が応答してから起動し、
+//      ブラウザを認証トークン付き URL で開く
+// どちらかの子プロセスが終了したら、もう一方も止めてランチャー自身も終了する（shutdown()）。
+// 受け付ける引数は `qwen serve` のオプションのうち serveOptionNames に列挙したものだけ。
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -16,6 +24,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const args = process.argv.slice(2);
 const isWin = platform() === 'win32';
+// 【補足】`qwen serve` にそのまま転送してよいオプション名の許可リスト。これ以外の引数は
+// validateLauncherArgs() でエラーにする（タイプミスを黙って無視しないため）。
+// --require-auth だけは値を取らないフラグ。
 const serveOptionNames = new Set([
   '--port',
   '--hostname',
@@ -30,6 +41,8 @@ const serveOptionNames = new Set([
   '--initialize-timeout-ms',
 ]);
 
+// 【補足】`--name value` と `--name=value` の両形式からオプション値を読む。値が無い・
+// 次が別のオプション（`--` 始まり）の場合は undefined。
 function readOption(name) {
   const prefix = `${name}=`;
   for (let i = 0; i < args.length; i++) {
@@ -47,6 +60,8 @@ function hasOption(name) {
   return readOption(name) !== undefined;
 }
 
+// 【補足】引数をすべて走査し、未知のオプションや値の欠落があれば例外を投げる。
+// 値を取るオプションは次の要素を値として消費するため i を 1 進める。
 function validateLauncherArgs() {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -67,6 +82,8 @@ function validateLauncherArgs() {
   }
 }
 
+// 【補足】ランチャーの引数を `serve` サブコマンドの引数列に変換する
+// （例: ['--port', '5000'] → ['serve', '--port', '5000']）。
 function serveArgsFromLauncherArgs() {
   const result = ['serve'];
   for (let i = 0; i < args.length; i++) {
@@ -82,6 +99,8 @@ function serveArgsFromLauncherArgs() {
   return result;
 }
 
+// 【補足】ホスト名とポートから URL を組み立てる。IPv6 アドレス（':' を含む）は URL 中では
+// `[::1]` のように角括弧で囲む必要があるため、未付与なら付ける。
 function daemonUrl(hostname, port) {
   const host =
     hostname.includes(':') && !hostname.startsWith('[')
@@ -92,6 +111,12 @@ function daemonUrl(hostname, port) {
 
 const MAX_PORT_ATTEMPTS = 10;
 
+// 【補足】startPort から順に最大 MAX_PORT_ATTEMPTS 個のポートを試し、空いている最初のポートを返す。
+// 手順: (1) net.createServer() で一時的に listen を試す → (2) EADDRINUSE（使用中）なら次の番号へ
+// → (3) listen 成功ならすぐ close して、その番号で Promise を解決する。
+// 使用中以外のエラー（権限不足など）は即座に reject。
+// 【注意】確認後に close するので、実際にデーモンが bind するまでの間に他のプロセスに取られる
+// 可能性はゼロではない（開発用途なので許容）。
 function findAvailablePort(host, startPort) {
   return new Promise((resolveFind, rejectFind) => {
     let attempt = 0;
@@ -126,6 +151,12 @@ function findAvailablePort(host, startPort) {
   });
 }
 
+// 【補足】子プロセスを起動し、children に登録する共通関数。
+// - stdio: 'inherit' で子の出力をそのまま端末に流す。
+// - detached: Windows 以外では新しいプロセスグループを作る。これにより killChild() で
+//   `process.kill(-pid)`（負の PID = プロセスグループ全体）を送り、孫プロセス
+//   （npm → vite など）までまとめて止められる。
+// - 子が起動失敗・異常終了したら shutdown() でもう一方の子も道連れに終了する。
 function spawnDevProcess(label, command, commandArgs, options) {
   const child = spawn(command, commandArgs, {
     stdio: 'inherit',
@@ -156,6 +187,8 @@ function spawnDevProcess(label, command, commandArgs, options) {
   return child;
 }
 
+// 【補足】子プロセス（とその子孫）に SIGTERM を送る。グループへの送信に失敗した場合は
+// 子プロセス単体の kill() にフォールバックする。
 function killChild(child) {
   if (child.killed) return;
   try {
@@ -169,6 +202,10 @@ function killChild(child) {
   }
 }
 
+// 【補足】デーモンの `/health` を 250ms 間隔でポーリングし、2xx が返ったら resolve する。
+// 30 秒以内に応答しなければ reject。各リクエストは 1 秒でタイムアウト。
+// retryOnce() は、同じリクエストで error と timeout が両方発火しても再試行を 1 回にするためのガード。
+// Web Shell はデーモン起動後でないと接続できないので、この待機が終わってから起動する。
 function waitForDaemon(url) {
   const healthUrl = new URL('/health', url);
   const deadline = Date.now() + 30_000;
@@ -209,6 +246,11 @@ function waitForDaemon(url) {
   });
 }
 
+// 【補足】全子プロセスを停止してから終了コード code でプロセスを終える。
+// 1. shuttingDown フラグで二重実行を防ぐ（子の close イベントから再度呼ばれるため）
+// 2. まだ生きている子に SIGTERM を送り、全員の close を待って process.exit()
+// 3. 子が応答しない場合に備え 5 秒後に強制終了。unref() でこのタイマー自体が
+//    プロセスの終了を妨げないようにしている
 function shutdown(code) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -227,6 +269,8 @@ function shutdown(code) {
   setTimeout(() => process.exit(code), 5_000).unref();
 }
 
+// 【補足】関数より後ろで宣言しているが、関数が実際に呼ばれるのはこれ以降なので問題ない
+// （let/const は宣言前に参照すると TDZ エラーになる点が Java と異なる）。
 const children = [];
 let shuttingDown = false;
 
@@ -254,10 +298,13 @@ if (startPort === 0) {
   );
   process.exit(1);
 }
+// 【補足】空きポート探索用には角括弧を外した素の IPv6 アドレスを使う（listen() は角括弧なしを要求する）。
 const probeHostname =
   hostname.startsWith('[') && hostname.endsWith(']')
     ? hostname.slice(1, -1)
     : hostname;
+// 【補足】--port が明示されたらその番号をそのまま使い（使用中ならデーモン側でエラー）、
+// 省略時のみ既定 4170 から空きポートを自動探索する。
 let port;
 try {
   port = hasOption('--port')
@@ -269,6 +316,8 @@ try {
   );
   process.exit(1);
 }
+// 【補足】デーモン API の認証トークン。優先順位は --token → 環境変数 QWEN_SERVER_TOKEN →
+// ランダム生成（16 バイトの 16 進文字列）。Web Shell には URL クエリ `?token=` で渡す。
 const token =
   readOption('--token') ||
   process.env.QWEN_SERVER_TOKEN ||
@@ -279,6 +328,8 @@ const serveArgs = serveArgsFromLauncherArgs();
 if (!hasOption('--port')) serveArgs.push('--port', port);
 if (!hasOption('--workspace')) serveArgs.push('--workspace', workspace);
 
+// 【補足】NODE_OPTIONS に `--import <tsx のローダー>` を追加し、デーモンが起動する Node プロセス
+// （その子プロセスを含む）でも .ts ファイルを直接 import できるようにする。既存の NODE_OPTIONS は残す。
 const tsxLoaderUrl = pathToFileURL(
   join(root, 'node_modules', 'tsx', 'dist', 'esm', 'index.mjs'),
 ).href;
@@ -297,8 +348,18 @@ const serveEnv = {
   // and this one deferred to an inherited value (`??`) — so a daemon started from
   // inside another qwen session's shell pointed every subprocess at the OUTER
   // session's CLI: the exact skew the variable exists to prevent, one level up.
+  //
+  // 日本語
+  // QWEN_CODE_CLI（`qwen …` を呼ぶサブプロセスが、このビルドに到達するために使うエントリー）は
+  // ここでは設定しない。下でデーモンを起動する経路である `scripts/dev.js` が無条件に設定するため。
+  // 以前はここでも設定しており、書き込み元が 2 つになっていた。しかもこちらは継承済みの値を
+  // 優先（`??`）していたので、別の qwen セッションのシェル内からデーモンを起動すると、すべての
+  // サブプロセスが「外側」のセッションの CLI を指してしまった。これはこの変数が防ぐために
+  // 存在するまさにそのズレ（バージョン不一致）が、1 階層上で起きたということ。
+  // 【補足】QWEN_CODE_NO_RELAUNCH: CLI が起動時にメモリ設定などのため自分自身を再起動する処理を抑止する。
 };
 
+// 【補足】Web Shell（Vite）側には接続先デーモンの URL だけを環境変数で渡す。
 const webEnv = {
   ...process.env,
   QWEN_DAEMON_URL: daemonUrl(hostname, port),
@@ -320,6 +381,8 @@ spawnDevProcess('daemon', 'node', ['scripts/dev.js', ...serveArgs], {
   env: serveEnv,
 });
 
+// 【補足】デーモンの起動完了を待ってから Web Shell を起動する。`--open` で Vite がブラウザを
+// `/?token=...` 付きで開く。Windows では npm が npm.cmd なので shell: true が必要。
 waitForDaemon(webEnv.QWEN_DAEMON_URL)
   .then(() => {
     spawnDevProcess(

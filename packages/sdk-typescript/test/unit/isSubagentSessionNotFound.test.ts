@@ -11,6 +11,15 @@ import {
   isSubagentSessionNotFound,
 } from '../../src/daemon/DaemonHttpError.js';
 
+// 【補足】このファイルの役割: src/daemon/DaemonHttpError.ts の 2 つの判定関数のテスト。
+// - isSubagentSessionNotFound: デーモンの `GET /session/:id/subagents/:toolCallId` が返す 404 が
+//   「（指定した toolCallId の）サブエージェントが見つからない」ことを示すか判定する。
+// - isSessionLevelNotFound: 404 が「セッション自体が見つからない」（toolCallId を含まない）ことを示すか判定する。
+// SDK 利用者はこの 2 つで「サブエージェントだけ消えた」のか「セッションごと消えた」のかを区別し、
+// 後続処理（再取得するか、セッションを諦めるか）を切り替える。誤判定すると別の 404 を取り違えるため、
+// ステータス・code・toolCallId の各条件を 1 つずつ崩したケースで false になることを網羅している。
+
+// 【補足】特定のサブエージェント（toolCallId = call-1）が見つからない場合の、デーモンの 404 ボディの典型例。
 const missingAgentBody = {
   code: 'session_not_found',
   sessionId: 'session-1',
@@ -39,6 +48,9 @@ describe('isSubagentSessionNotFound', () => {
     ).toBe(true);
   });
 
+  // 【補足】it.each はテーブル駆動テスト（JUnit の @ParameterizedTest に相当）。各行は
+  // [ラベル, エラー, 期待する toolCallId] で、%s にラベルが入る。正例の条件を 1 つずつ崩し、
+  // どれか 1 つでも欠けたら false になる（＝条件がすべて必須である）ことを確認する。
   it.each([
     ['non-DaemonHttpError', new Error('not found'), 'call-1'],
     [
@@ -87,6 +99,7 @@ describe('isSubagentSessionNotFound', () => {
     expect(isSubagentSessionNotFound(error, toolCallId as string)).toBe(false);
   });
 
+  // 【補足】ボディが JSON オブジェクトでなく文字列の場合でも、例外にならず false を返すこと。
   it('rejects non-object bodies', () => {
     expect(
       isSubagentSessionNotFound(
@@ -97,6 +110,8 @@ describe('isSubagentSessionNotFound', () => {
   });
 });
 
+// 【補足】セッション単位の 404 判定。toolCallId が「無い」または「null」のときだけ true。
+// toolCallId を持つ 404（＝サブエージェント単位）や、code 違い・500 などは false。
 describe('isSessionLevelNotFound', () => {
   it('matches a 404 whose body has no toolCallId', () => {
     expect(

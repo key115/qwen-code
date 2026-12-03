@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: StreamingToolExecutor（streaming-tool-executor.ts）の単体テスト。
+// StreamingToolExecutor は、LLM のストリーミング応答の中に tool_use ブロックが届くたびにツールを実行し、
+// 結果を tool_result ブロック（LLM へ返す形式）と会話履歴メッセージに変換する実行器。
+// 内部では pre-execution-gate.ts の関門（権限確認）→ LocalToolCallExecutor（tool-call-runner.ts）で実行、
+// ToolCallStateManager で状態を記録しスナップショットを UI 等へ公開する。
+// ここでは以下を検証する:
+//   - 画像を返すツール結果が LLM 向け結果と履歴の両方に残ること
+//   - 呼び出しごとのメトリクス・Skill 名の書き換えが他の呼び出しや共有コンテキストに漏れないこと
+//   - 実行中の逐次出力（live output）や実行 ID（pid）がスナップショットに反映されること
+//   - 並列実行時に各呼び出しの親 ID（AsyncLocalStorage ベースのコンテキスト）が混ざらないこと
+//   - resolveToolCallScopeId / recordToolCallStats（スコープ ID の決定とセッション統計の記録）
+// 多くのテストで createToolPreExecutionGate を vi.spyOn で差し替え、権限確認を常に 'proceed' にしている
+// （権限ロジックは pre-execution-gate.test.ts で別途検証するため、ここでは実行経路だけに集中する）。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentLoopContext } from '../../config/agent-loop-context.js';
 import {
@@ -42,8 +55,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 
+// 【補足】各テスト後に vi.spyOn で差し替えたメソッドを元に戻す（テスト間の干渉防止）。
 afterEach(() => vi.restoreAllMocks());
 
+// 【補足】Read ツールが画像（inlineData, base64）を返した場合、LLM へ返す tool_result ブロックには
+// 「バイナリ内容を提供した」旨のテキストと image ブロックが入り、会話履歴（historyMessage）にも画像が残ることを確認する。
+// 画像対応（is_vl: true）モデルを指定しているので、画像が落とされずに渡される。
+// 【補足】ブロック側は mediaType（camelCase）、履歴側は media_type（snake_case）と、形式の違いにも注意。
 it('keeps Read images in the active executor result and conversation history', async () => {
   vi.spyOn(gate, 'createToolPreExecutionGate').mockImplementation(
     (options) => async (invocation, request) => {
@@ -119,6 +137,10 @@ it('keeps Read images in the active executor result and conversation history', a
   }
 });
 
+// 【補足】関門（gate）の中で Skill 名を書き換え（original → rewritten）た場合に、その情報が実行時のコンテキストまで
+// 引き継がれること、ただし呼び出しごとに独立した記録オブジェクトが使われ、凍結（Object.freeze）された共有の
+// toolUseContext や request オブジェクト自体は汚染されないことを確認する。
+// 2 回連続で実行し、記録オブジェクト（extensionExecutionRawRecord）が呼び出し間で共有されていないことも見ている。
 it('keeps per-call metrics and rewritten Skill attribution through the active executor', async () => {
   vi.spyOn(gate, 'createToolPreExecutionGate').mockImplementation(
     (options) => async (invocation, request, _tool, _signal, context) => {
@@ -193,6 +215,10 @@ it('keeps per-call metrics and rewritten Skill attribution through the active ex
   }
 });
 
+// 【補足】ラウンド（ツール実行の各回）ごとに、初期コンテキストではなく「その回の」requestSetId / businessInfo が
+// ツールへ渡されることを確認する。外側の AsyncLocalStorage（businessInfoContext / requestSetIdContext）に
+// 無関係な値を入れておき、それが使われないことも検証している。sessionBound は sessionId 指定の有無の両方を試すパラメータ。
+// 初期コンテキストや元の businessInfo オブジェクトが書き換えられていないことも最後に確認する。
 it.each([false, true])(
   'uses current lifecycle identity across rounds instead of the initial context (session-bound=%s)',
   async (sessionBound) => {
@@ -278,6 +304,9 @@ it.each([false, true])(
   },
 );
 
+// 【補足】ツールが実行中に updateOutput() で途中経過（例: サブエージェントの進捗）を送ると、
+// ツール完了前の時点で Executing 状態のスナップショットに liveOutput として載り、
+// さらに呼び出し元の updateOutput コールバックにも転送されることを確認する（UI のリアルタイム表示のため）。
 it('publishes live tool output on the executing call snapshot', async () => {
   vi.spyOn(gate, 'createToolPreExecutionGate').mockImplementation(
     (options) => async (invocation, request) => {
@@ -297,6 +326,7 @@ it('publishes live tool output on the executing call snapshot', async () => {
     execute: async (_args, context) => {
       context.updateOutput?.(progress as unknown as ToolLiveOutput);
       // The snapshot is projected before the tool finishes.
+            // スナップショットはツールが終了する前に反映（projection）されている。
       const executing = snapshots
         .at(-1)
         ?.find((call) => call.request.callId === 'live');
@@ -346,6 +376,8 @@ it('publishes live tool output on the executing call snapshot', async () => {
   }
 });
 
+// 【補足】シェル実行などのツールが setExecutionIdCallback で実行 ID（プロセス ID 等）を通知すると、
+// Executing 状態のスナップショットに pid として載ることを確認する（UI からの中断操作などに使われる）。
 it('publishes the execution id on the executing call snapshot', async () => {
   vi.spyOn(gate, 'createToolPreExecutionGate').mockImplementation(
     (options) => async (invocation, request) => {
@@ -408,6 +440,12 @@ it('publishes the execution id on the executing call snapshot', async () => {
   }
 });
 
+// 【補足】テスト名（中国語）の意味: 「ストリーミングでのツール実行は、それぞれの親呼び出しの識別情報を保持し、
+// 子イベントは消費可能で、呼び出し元を汚染しない」。
+// 2 つのツール呼び出し（first / second）を並列に実行し、各ツール内で getToolCallContext()（AsyncLocalStorage による
+// 非同期コンテキスト）から取得した親呼び出し ID が自分自身の ID になっていること、サブエージェント SDK イベントキューに
+// 積んだ子イベントを waitForExecutions() で受け取れること、実行後に呼び出し元のコンテキストが undefined に戻ることを確認する。
+// setImmediate で一度イベントループを譲ることで、並列実行の処理が交互に進む状況を作っている。
 it('流式工具执行保留各自父调用身份，子事件可被消费且不污染调用方', async () => {
   vi.spyOn(gate, 'createToolPreExecutionGate').mockImplementation(
     (options: import('./pre-execution-gate.js').ToolGateOptions) =>
@@ -500,10 +538,13 @@ it('流式工具执行保留各自父调用身份，子事件可被消费且不�
   }
 });
 
+// 【補足】ここから下は recordToolCallStats / resolveToolCallScopeId のテスト用 import。
+// ESM の import 宣言は巻き上げ（hoisting）されるため、ファイル途中に書いても先頭に書いたのと同じ扱いになる。
 import { sessionStatsService, ToolCallDecision } from '../../services/session-stats.js';
 import { ToolConfirmationOutcome } from '../../tools/tools.js';
 import type { CompletedToolCall } from '../types.js';
 
+// 【補足】最小限のエージェントコンテキストを作って resolveToolCallScopeId を呼ぶヘルパー。
 function scopeFor(overrides: Record<string, unknown>): string {
   return resolveToolCallScopeId({
     promptId: 'session-1',
@@ -512,6 +553,12 @@ function scopeFor(overrides: Record<string, unknown>): string {
   } as unknown as AgentLoopContext);
 }
 
+// 【補足】ツール呼び出しの「スコープ ID」の決定規則を検証する。スコープ ID は、メインセッション・内部フォーク
+// （例: auto-dream）・サブエージェントのツール呼び出しを区別し、状態や表示が混ざらないようにするためのもの。
+//   - メインセッション: ルートスコープ
+//   - 内部フォーク: 自身の promptId
+//   - サブエージェント: "promptId:agentId"
+//   - コンテキストなし: ルートスコープ
 describe('resolveToolCallScopeId', () => {
   it('keeps the main session on the root scope', () => {
     expect(scopeFor({})).toBe(ROOT_TOOL_CALL_SCOPE_ID);
@@ -532,6 +579,7 @@ describe('resolveToolCallScopeId', () => {
   });
 });
 
+// 【補足】完了済みツール呼び出し（既定は read_file の成功、所要 42ms）のフェイクを作るヘルパー。
 function makeCompletedCall(
   overrides: Record<string, unknown> = {},
 ): CompletedToolCall {
@@ -545,12 +593,16 @@ function makeCompletedCall(
   } as unknown as CompletedToolCall;
 }
 
+// 【補足】完了したツール呼び出しをセッション統計（/stats 等で表示される集計）に記録する recordToolCallStats を検証する。
 describe('recordToolCallStats', () => {
+  // 【補足】呼び出し回数・成功/失敗数・所要時間・承認結果（ProceedOnce → ACCEPT）が集計されることを確認する。
+  // ツール名はツールインスタンス名（ReadFile）ではなく要求された名前（read_file）で集計される。
   it('keeps tool counts, duration and decisions in local session stats', () => {
     sessionStatsService.clear('tool-stats-test');
 
     recordToolCallStats(
       // Native calls are keyed by the requested name, not the tool instance.
+      // ネイティブ呼び出しは、ツールインスタンスの名前ではなく要求された名前をキーに集計される。
       makeCompletedCall({
         tool: { name: 'ReadFile' },
         outcome: ToolConfirmationOutcome.ProceedOnce,
@@ -567,6 +619,7 @@ describe('recordToolCallStats', () => {
     expect(stats.tools.totalDecisions[ToolCallDecision.ACCEPT]).toBe(1);
   });
 
+  // 【補足】成功したファイル編集の追加・削除行数（diffStat）がファイル統計に加算されることを確認する。
   it('records successful file line deltas', () => {
     sessionStatsService.clear('tool-stats-test');
 
@@ -587,6 +640,7 @@ describe('recordToolCallStats', () => {
     expect(stats.files.totalLinesRemoved).toBe(1);
   });
 
+  // 【補足】失敗した呼び出しは失敗数としては数えるが、行数の差分は加算しないことを確認する（実際には変更されていないため）。
   it('records failed calls without counting their line deltas', () => {
     sessionStatsService.clear('tool-stats-test');
 

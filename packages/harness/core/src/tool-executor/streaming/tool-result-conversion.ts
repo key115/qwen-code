@@ -33,6 +33,20 @@ import {
   fileDataToImagePart,
 } from '../../tools/tool-use-result-builder.js';
 
+// 【補足】このファイルの役割: 実行完了したツール呼び出し（CompletedToolCall）を、LLM API に返す
+// tool_result ブロック（ToolResultBlock）へ変換する。
+// - 呼び出し元: streaming-tool-executor.ts（各ツールの完了時）など。index.ts から外部にも公開されている。
+// - 状態（Success / Error / Cancelled）ごとに、モデルに見せる content と is_error、UI・履歴用の
+//   toolUseResult（構造化データ）を組み立てる。
+// - モデルに見せる本文の取り出し元は優先順位がある（下の Success 分岐の【補足】参照）。
+//   ここを誤るとモデルが不完全・過剰な情報を受け取り、次の判断を誤る。
+
+// 【補足】状態ごとの変換:
+// - Success: 本文を構造化データ → 画像付き結果メッセージ → responseParts の順で探し、空なら
+//   「(ツール名 completed with no output)」を入れる（空の tool_result はモデルが混乱するため）。
+// - Error: ユーザー拒否なら拒否メッセージ（フィードバック付き）、それ以外は "Error: ..." を返す。
+// - Cancelled: responseParts にテキストがあればそれを、無ければ定型の拒否メッセージ（REJECT_MESSAGE）を返す。
+// - その他（想定外の状態）: ハード失敗として汎用エラーを返す。
 export function completedToolCallToResult(
   tc: CompletedToolCall,
 ): ToolResultBlock {
@@ -45,6 +59,12 @@ export function completedToolCallToResult(
       // from responseParts.
       // PowerShell's semantic text includes stderr, background identity and
       // status. Its stdout field alone cannot represent the model result.
+      // 日本語
+      // MCP の toolUseResult は切り詰められていない意味上の結果で、トークン予算（token budget）を通ったのは
+      // llmContent だけなので、モデル向けの本文は responseParts から取る。
+      // PowerShell の意味上のテキストには stderr・バックグラウンド識別子・状態が含まれる。
+      // stdout フィールドだけではモデル向けの結果を表せない。
+      // 【補足】そのため MCP・エラー・PowerShell の場合は構造化データからの抽出（contentFromData）を使わない。
       const contentFromData =
         isMcpToolName(tc.request.name) ||
         tc.response.isError === true ||
@@ -151,6 +171,11 @@ export function completedToolCallToResult(
   }
 }
 
+// 【補足】Gemini 形式の Part 配列（@google/genai の Part。内部の共通表現として使われている）から、
+// tool_result の content を作る。
+// - 画像（inlineData / fileData）は image パーツとして保持する。
+// - functionResponse は response が文字列ならそのまま、オブジェクトなら output プロパティ（無ければ JSON 文字列）。
+// - 画像が 1 つも無ければテキストを連結した単純な文字列を返し、画像があればパーツ配列のまま返す。
 function extractResponseContent(parts: Part[]): ToolResultContent {
   const contentParts: ToolResultContentPart[] = [];
   let hasImages = false;
@@ -189,6 +214,8 @@ function extractResponseContent(parts: Part[]): ToolResultContent {
       }
       // Vision-model responses nest media inside functionResponse rather than
       // emitting siblings. Preserve both forms in the model-facing result.
+      // 画像認識（vision）モデル向けの応答は、メディアを兄弟要素として出さず functionResponse の中に入れ子にする。
+      // モデル向けの結果では、どちらの形式も保持する。
       for (const responsePart of part.functionResponse.parts ?? []) {
         appendImagePart(responsePart);
       }
@@ -206,6 +233,8 @@ function extractResponseContent(parts: Part[]): ToolResultContent {
   return contentParts;
 }
 
+// 【補足】resultMessages の中から、このツール呼び出しの tool_result で画像を含むものを探して content を返す。
+// 画像を含む結果は responseParts 経由だと情報が落ちることがあるため、こちらを優先する。
 function getImageBearingResultMessageContent(
   toolCall: CompletedToolCall,
 ): readonly ToolResultContentPart[] | undefined {
@@ -223,6 +252,9 @@ function getImageBearingResultMessageContent(
   return undefined;
 }
 
+// 【補足】ツールの構造化データ（toolUseResult / data）から、モデル向けの本文を直接取り出せる場合だけ取り出す。
+// undefined を返すと呼び出し側は responseParts からの抽出にフォールバックする。
+// - outputFile がある（出力がファイルに退避された）場合や、失敗を示すデータの場合は使わない（情報が落ちるため）。
 function extractContentFromStructuredToolData(
   data: unknown,
   outputFile: string | undefined,
@@ -237,6 +269,8 @@ function extractContentFromStructuredToolData(
 
   // Agent tool results carry content directly — prefer it over the
   // lossy responseParts round-trip (llmContent → Part[] → string).
+  // Agent ツールの結果は content を直接持っているので、情報が欠落しうる responseParts 経由の往復
+  // （llmContent → Part[] → 文字列）よりも、そちらを優先する。
   if (isAgentToolCompletionResult(data)) {
     return data.content;
   }
@@ -252,9 +286,13 @@ function extractContentFromStructuredToolData(
 
   // Ordinary shell stdout is only raw data. The finalized response also
   // carries persisted-output paths, execution status and other tool feedback.
+  // 通常のシェルの stdout は生データにすぎない。最終的な応答には、保存された出力のパス・実行状態・
+  // その他のツールからのフィードバックも含まれるので、ここでは使わない。
   return undefined;
 }
 
+// 【補足】以下の get*Property / is* は、型が unknown の値から安全にプロパティを読むための小さなヘルパー。
+// TypeScript では外部由来のデータを unknown として受け、型ガード（`value is string` 等）で絞り込んでから使う。
 function getStringProperty(
   value: unknown,
   property: string,
@@ -306,6 +344,12 @@ function isBoolean(value: unknown): value is boolean {
  * (subagents, workflows) that only carry a raw status. `signal` is read
  * untyped because those payloads are not required to agree on a number or a
  * name — only on whether one is present.
+ *
+ * 日本語
+ * 生出力を使う近道をとると情報が失われるかどうかを判定する。シェル系ツールは `isError` を自分で宣言する。
+ * `exitCode` / `signal` の読み取りは、生の状態しか持たないペイロード（サブエージェント、ワークフロー）を
+ * カバーするためのもの。`signal` を型なしで読むのは、それらのペイロード間で数値か名前かの形式が統一されて
+ * いないためで、「存在するかどうか」だけが共通の約束になっている。
  */
 function hasStructuredToolFailure(data: unknown): boolean {
   const kind = getStringProperty(data, 'kind');
@@ -322,6 +366,8 @@ function hasStructuredToolFailure(data: unknown): boolean {
   );
 }
 
+// 【補足】toolUseResult に isHardFailure（真の失敗か、ユーザー中断のような軽い失敗か）が未設定なら既定値を付ける。
+// すでにツール側が boolean で設定していればそれを尊重してそのまま返す。
 function withDefaultIsHardFailure(
   toolUseResult: unknown,
   defaultValue: boolean,
@@ -337,6 +383,12 @@ function withDefaultIsHardFailure(
  * Covers: undefined/null, empty string, whitespace-only strings, empty arrays,
  * and arrays whose only blocks are text blocks with empty/whitespace text.
  * Non-text blocks (images) are treated as non-empty.
+ *
+ * 日本語
+ * tool_result の content が空、または実質的に空なら true を返す。
+ * 対象: undefined/null、空文字列、空白のみの文字列、空配列、
+ * そして空・空白のみのテキストブロックだけから成る配列。
+ * テキスト以外のブロック（画像）は空ではないものとして扱う。
  */
 function isToolResultContentEmpty(
   content: ToolResultContent | undefined,

@@ -10,7 +10,21 @@
  * transcript adapter into the neutral model: user / assistant / tool /
  * thought all surface, tool results pair with their calls, and the replay
  * ends with `done` so the composer returns to the ready state.
+ *
+ * 日本語
+ * OpenTUI のセッション再開（resume）処理が、実際のセッション（~/.qwen/projects/<dir>/chats/<id>.jsonl
+ * に保存される ChatRecord の形）を、トランスクリプトアダプターを通してレンダラー非依存のモデルへ
+ * 再生（replay）できることを検証する。ユーザー発言・アシスタント応答・ツール・思考（thought）が
+ * すべて表示され、ツール結果は対応するツール呼び出しと対になり、再生は最後に `done` で終わって
+ * 入力欄（composer）が入力可能な状態に戻ること。
  */
+
+// 【補足】このファイルの役割: resume-session.ts のテスト。/resume や --resume で過去の会話を開くと、
+// 保存済みの ChatRecord（1 行 1 レコードの JSONL）を、ライブ実行時と同じストリームイベント
+// （OpenTuiStreamEvent: user / thinking / tool-start / tool-result / tool-end / text / done など）に
+// 変換して画面に再生する。主な呼び出し元は session-picker.tsx（resumeEventsFromSession）と
+// 起動時の再開処理（resumeEventsFromConfig）。各イベントには canonicalHistoryItem（正本の履歴アイテム）が
+// 付き、後で /rewind（巻き戻し）などに使われるため、表示だけでなく正本の形も細かく検証している。
 
 import { describe, it, expect } from 'vitest';
 import {
@@ -23,6 +37,10 @@ import type { ChatRecord, Config } from '@qwen-code/qwen-code-core';
 
 const CALL_ID = 'call_1bd0c3272fc749f6a25cd2c8';
 
+// 【補足】本物の resumeEventsFromSession（import 時に replaySession へ別名化）を包むテスト用ラッパー。
+// テストでは各レコードの関心のある項目（Partial<ChatRecord>）だけ書けば済むよう、uuid・親 uuid・
+// セッション ID・タイムスタンプ等の必須項目をここで補う。parentUuid は直前のレコードを指す
+// 一本鎖になる（先頭は null）。
 function resumeEventsFromSession(
   input: { conversation: { messages: Array<Partial<ChatRecord>> } },
   config?: Config,
@@ -50,6 +68,11 @@ function resumeEventsFromSession(
   );
 }
 
+// 【補足】典型的な 1 ターン分の会話サンプル（中国語の文面は実データ由来と思われる）:
+//   1. ユーザー: 「README を読んで」
+//   2. アシスタント: 思考（thought: true）＋ read_file ツール呼び出し（functionCall）
+//   3. ツール結果（tool_result）: CALL_ID で 2 の呼び出しと対応付く
+//   4. アシスタント: 「README の内容を読みました」
 function sampleMessages(): Array<Partial<ChatRecord>> {
   return [
     {
@@ -86,6 +109,10 @@ function sampleMessages(): Array<Partial<ChatRecord>> {
 }
 
 describe('opentui resume mapping', () => {
+  // 【補足】promptId（どのターンのプロンプトか）を保持すること、スラッシュコマンドの記録（system/slash_command）は
+  // ユーザー行として再生すること、subtype 付きの合成ユーザーレコード（goal_runtime など、ユーザーが
+  // 直接入力していないもの）は表示しないことを確認する。同じ文面 'same' が 2 回あっても別の行
+  // （historyId が 4 つとも異なる）として残る。
   it('retains canonical prompt identity and skips synthetic user records', () => {
     const events = resumeEventsFromSession({
       conversation: {
@@ -143,6 +170,11 @@ describe('opentui resume mapping', () => {
     expect(new Set(users.map(({ historyId }) => historyId)).size).toBe(4);
   });
 
+  // 【補足】サンプル会話が期待どおりのイベント列に変換されることを丸ごと比較する。
+  // ポイント: ツール関連の 3 イベントは同じ tool_group を canonicalHistoryItem として共有する／
+  // ツール完了後とアシスタント応答後にそれぞれ done が入る／promptId の無い古い記録には
+  // 'legacy-record:<番号>' という rewindId が付く（巻き戻し境界の識別用）。
+  // expect.any(Number) は「数値なら何でもよい」というマッチャー（ID の具体値に依存しないため）。
   it('replays user / thought / tool-call / tool-result / assistant turns', () => {
     const events = resumeEventsFromSession({
       conversation: { messages: sampleMessages() },
@@ -236,6 +268,8 @@ describe('opentui resume mapping', () => {
     ]);
   });
 
+  // 【補足】再生イベントを表示行に畳み込んだ後でも、巻き戻し境界のユーザー行が legacy-record:0 の
+  // rewindId を保持し、存在しない promptId をでっち上げていないことを確認する。
   it('preserves recovered legacy identity through the displayed rewind boundary', () => {
     const events = resumeEventsFromSession({
       conversation: { messages: sampleMessages() },
@@ -288,6 +322,9 @@ describe('opentui resume mapping', () => {
       },
     });
     // Never the "[object Object]" the previous String() flattening produced.
+    // 以前の String() による平坦化で出ていた "[object Object]" には決してならないこと。
+    // 【補足】編集ツールの結果（FileDiff オブジェクト）は文字列ではなく diff 情報として渡し、
+    // 画面側で差分表示できるようにする。
     expect(events).toContainEqual({
       type: 'tool-result',
       historyId: expect.any(Number),
@@ -317,6 +354,8 @@ describe('opentui resume mapping', () => {
     });
   });
 
+  // 【補足】todo_write ツールの結果も同様に、生の JSON 文字列ではなく todos 配列として渡ることを確認。
+  // `as const` は文字列をリテラル型（'completed' など）として扱わせ、status のユニオン型に合わせるため。
   it('carries TodoWrite results as a todo list, not as raw JSON', () => {
     const todos = [
       { id: '1', content: 'write the design', status: 'completed' as const },
@@ -371,6 +410,8 @@ describe('opentui resume mapping', () => {
     });
   });
 
+  // 【補足】イベント列を foldLiveEvent で表示行に畳み込むと、user / thinking / tool / assistant の
+  // 4 行になり、ツールと思考は完了済み（done=true）になることを確認する。
   it('folds the replay into render-ready history items', () => {
     const events = resumeEventsFromSession({
       conversation: { messages: sampleMessages() },
@@ -394,6 +435,9 @@ describe('opentui resume mapping', () => {
     if (thought.kind !== 'thinking') throw new Error('expected thinking item');
     expect(thought.done).toBe(true);
     // Replay must leave the composer ready, not "streaming".
+    // 再生後、入力欄は「ストリーミング中」ではなく入力可能な状態でなければならない。
+    // 【補足】最後のイベントが done でないと、UI は応答待ちのままになりユーザーが入力できない。
+    // 続くループでは、各イベントの canonicalHistoryItem.id と historyId が一致することも確認している。
     expect(events[events.length - 1]).toEqual({ type: 'done' });
     for (const event of events) {
       if ('canonicalHistoryItem' in event && event.canonicalHistoryItem) {
@@ -402,6 +446,7 @@ describe('opentui resume mapping', () => {
     }
   });
 
+  // 【補足】status: 'error' のツール結果は tool-end の success=false、表示ステータス 'Error' になる。
   it('marks errored tool results as failed', () => {
     const events = resumeEventsFromSession({
       conversation: {
@@ -482,6 +527,9 @@ describe('opentui resume mapping', () => {
     ]);
   });
 
+  // 【補足】Mod（拡張の一種）が自動送信したプロンプト（provenance: 'mod_prompt'）は、内部用の枠付き
+  // テキスト（<qwen:mod-prompt>…）をユーザー発言として出さず、「Mod <名前>: <表示用テキスト>」という
+  // info 行として復元する。ユーザーが自分で入力したように見えるのを避けるため。
   it("restores a Mod's own prompt as the line naming the Mod", () => {
     const events = resumeEventsFromSession({
       conversation: {
@@ -515,6 +563,8 @@ describe('opentui resume mapping', () => {
     );
   });
 
+  // 【補足】resumeEventsFromConfig は起動時（--resume 等）に Config から再開対象の会話を読む入口。
+  // 再開対象が無ければ undefined（再生しない）、あれば先頭がユーザー行・末尾が done のイベント列を返す。
   it('returns undefined for a config without a resumed session', () => {
     const config = {
       getResumedSessionData: () => undefined,

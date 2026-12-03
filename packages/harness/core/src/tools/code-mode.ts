@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CodeMode ツールと CodeModeWait ツールを定義する。
+// CodeMode は、モデルが JavaScript の非同期関数本体を書き、その中から tools.<name>(...) で
+// 他のツール（Read/Edit/Bash 等）をプログラム的に呼び出せる仕組み。複数ツール呼び出しを 1 回の
+// スクリプトにまとめられるので、往復回数とトークンを削減できる。
+// 基本の流れ:
+//   1. CodeMode: スクリプトを「セル（cell）」として起動し、yield_time_ms だけ待って途中経過を返す。
+//   2. まだ終わっていなければ、モデルは CodeModeWait に cell_id を渡して続きを待つ（cancel:true で中止）。
+//   3. 完了したらセルを退役（retire）させ、結果（出力・画像・変更点）をモデルへ返す。
+// 実体は codemode/ ディレクトリ（session.ts=セル管理、runtime.ts=スクリプト実行環境、
+// scope.ts=子ツール実行スコープ、host.ts=スクリプトとホストの橋渡し、result.ts=結果整形）にある。
+
 import {
   CODE_MODE_DESCRIPTION,
   CODE_MODE_WAIT_DESCRIPTION,
@@ -40,6 +51,8 @@ interface CodeModeWaitParams {
   max_output_tokens?: number;
 }
 
+// 【補足】両ツール共通の引数スキーマ部品。yield_time_ms は「結果を返すまで待つ時間」で、スクリプト自体の
+// 実行時間上限は変えない。max_output_tokens は 1 回の応答で返す出力のトークン上限。
 const yieldTime = {
   type: 'integer',
   minimum: 0,
@@ -51,6 +64,9 @@ const maxOutputTokens = {
   description: `Token budget for each response, clamped to ${SCRIPT_LIMITS.minOutputTokens}-${SCRIPT_LIMITS.maxOutputTokens}; default ${SCRIPT_LIMITS.defaultOutputTokens}. Oversized output keeps head and tail, favouring the return value; the full-report path is included when saving succeeds.`,
 };
 
+// 【補足】`satisfies Record<keyof CodeModeParams, unknown>` で、スキーマのキーが CodeModeParams の
+// プロパティと過不足なく一致することをコンパイル時に検査している。
+// String.raw はバックスラッシュをエスケープとして解釈しないテンプレートリテラル（Windows パスの例示のため）。
 const CODE_MODE_PARAMETER_PROPERTIES = {
   code: {
     type: 'string',
@@ -88,7 +104,8 @@ const errorResult = (message: string): ToolResult => ({
   isError: true,
 });
 
-/** Undefined when the caller has no agent loop context to own the cell. */
+/** Undefined when the caller has no agent loop context to own the cell. （セルの所有者となるエージェントループのコンテキストが無ければ undefined）
+ * 【補足】セルは (config, sessionId, agentId) の組で識別されるため、その 3 つを取り出す。 */
 function identity(ctx: ToolUseContext) {
   const loop = ctx.agentLoopContext;
   if (!loop) return undefined;
@@ -102,13 +119,17 @@ function identity(ctx: ToolUseContext) {
 const NO_CONTEXT =
   'CodeMode requires an agent loop context that owns permissions and hooks.';
 
-/** One poll of a cell, shared by exec, wait and cancel. */
+/** One poll of a cell, shared by exec, wait and cancel. （セルを 1 回ポーリングする処理。実行・待機・キャンセルで共用） */
 async function pollCell(
   ctx: ToolUseContext,
   cell: CodeModeCell,
   params: { yield_time_ms?: number; max_output_tokens?: number },
   cancel: boolean,
 ): Promise<ToolResult> {
+  // 【補足】手順:
+  //   1. 待ち時間を上限内に丸め、セルの進捗を yieldMs だけ待って取得（cancel なら中止を指示）。
+  //   2. スクリプト中の子ツールが生んだフック出力を ctx に引き渡す。
+  //   3. 完了していればセルを退役させ、結果を整形する。
   const yieldMs = Math.min(
     params.yield_time_ms ?? SCRIPT_LIMITS.defaultYieldMs,
     SCRIPT_LIMITS.maxYieldMs,
@@ -128,6 +149,8 @@ async function pollCell(
     params.max_output_tokens,
   );
   // A zero-yield spin on a silent cell must still trip the doom-loop guard.
+  // 出力のないセルを待ち時間 0 で空回しするポーリングは、無限ループ防止（doom-loop guard）に検知させる必要がある。
+  // 【補足】進捗があったポーリングだけ repeatNeutral=true にして、繰り返し呼び出し検知の対象から外す。
   const progressed =
     yieldMs >= SCRIPT_LIMITS.defaultYieldMs ||
     slice.output.length > 0 ||
@@ -139,6 +162,11 @@ async function pollCell(
 /**
  * A failed close must not erase the call receipt: child side effects have landed
  * and the report's `changes:` list is how a retry knows which steps to skip.
+ *
+ * 日本語
+ * スコープのクローズに失敗しても、呼び出しの記録（レシート）を消してはならない。子ツールの副作用は
+ * 既に発生しており、レポートの `changes:` 一覧こそが、再試行時にどの手順を飛ばすべきかを知る手段だから。
+ * 【補足】そのため例外を握りつぶし、進捗情報を残したまま「ターン終了」扱いのサマリーを返す。
  */
 async function closeScope(
   host: CodeModeHost,
@@ -157,6 +185,7 @@ async function closeScope(
   }
 }
 
+// 【補足】defineDeclarativeTool（tools/define-tool.ts）はクラスを書かずに設定オブジェクトからツールを作るヘルパー。
 export const CodeModeTool = defineDeclarativeTool<
   CodeModeParams,
   ToolResult,
@@ -168,7 +197,9 @@ export const CodeModeTool = defineDeclarativeTool<
   kind: Kind.Other,
   canUpdateOutput: true,
   // CodeMode applies its own token budget and persists the complete report.
+  // CodeMode は独自のトークン予算を適用し、完全なレポートを保存するので、汎用の結果サイズ上限は掛けない。
   maxResultSizeChars: Infinity,
+  // 【補足】他ツールとの並列実行は不可（スクリプト内で任意のツールを呼ぶため）。
   isConcurrencySafe: () => false,
   exposureHints: MODEL_ONLY_HINTS,
   parameterSchema: {
@@ -181,6 +212,8 @@ export const CodeModeTool = defineDeclarativeTool<
     if (params === null || typeof params !== 'object' || Array.isArray(params))
       return error;
     // Derive correction from the declared schema, independent of validator wording.
+    // 検証器のエラー文言に依存せず、宣言済みスキーマから修正案を導く。
+    // 【補足】モデルが子ツールの引数（file_path 等）をトップレベルに書く誤りが多いため、正しい書き方を案内する。
     const unexpected = Object.keys(params).filter(
       (name) => !CODE_MODE_PARAM_NAMES.includes(name),
     );
@@ -198,6 +231,14 @@ export const CodeModeTool = defineDeclarativeTool<
       ? `Code exceeds ${SCRIPT_LIMITS.codeBytes / 1024} KiB`
       : null,
   getDescription: ({ description }) => description?.trim() || 'exec CodeMode script',
+  // 【補足】CodeMode の実行:
+  //   1. 同じセッション/エージェントで実行中のセルがあれば拒否（同時に 1 セルのみ）。
+  //   2. セルを作成し、cell.start() に「スクリプトを実際に走らせる非同期関数」を渡してバックグラウンド起動。
+  //      - 実行環境モジュールは動的 import で遅延ロード（使わないセッションの起動を軽くするため）。
+  //      - スクリプトが使う MCP サーバーの接続を待ち、子ツール実行スコープとホストを作る。
+  //      - ScriptRuntime で実行。実行基盤自体の失敗は status:'error' の結果に変換する。
+  //      - 最後にスコープを閉じてサマリーを作る。
+  //   3. 起動直後に pollCell で yield_time_ms だけ待ち、途中経過または完了結果を返す。
   execute: async (params, ctx) => {
     const identified = identity(ctx);
     if (!identified) return errorResult(NO_CONTEXT);
@@ -229,6 +270,7 @@ export const CodeModeTool = defineDeclarativeTool<
         import('../codemode/host.js'),
       ]);
       // The scope binds the callable tools when it is created.
+      // スコープは生成時に呼び出し可能なツールを確定させるので、先に MCP サーバーの準備を待つ。
       await waitForScriptMcpServers(
         config,
         params.code,
@@ -283,7 +325,7 @@ export const CodeModeTool = defineDeclarativeTool<
   },
 });
 
-/** Always registered, removed and declared together with CodeMode. */
+/** Always registered, removed and declared together with CodeMode. （常に CodeMode と一緒に登録・削除・宣言されるコンパニオンツール。実行中セルの待機/中止に使う） */
 export const CodeModeWaitTool = defineDeclarativeTool<
   CodeModeWaitParams,
   ToolResult,
@@ -312,6 +354,7 @@ export const CodeModeWaitTool = defineDeclarativeTool<
     if (!identified) return errorResult(NO_CONTEXT);
     const { config, sessionId, agentId } = identified;
     const cell = getCodeModeCell(config, sessionId, agentId);
+    // 【補足】cell?.id はオプショナルチェーン（cell が undefined なら undefined）。セルが無い、または ID 不一致ならエラー。
     if (cell?.id !== params.cell_id)
       return errorResult(
         cell

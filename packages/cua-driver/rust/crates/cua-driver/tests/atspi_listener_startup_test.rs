@@ -3,6 +3,11 @@
 //! AT-SPI が接続を受け付けたまま応答しなくなる場合
 //! に、Linux でプロセスの準備状態を検証する。
 
+// 【補足】このファイルの役割: Linux でドライバーを `serve`（デーモン）モードで起動したとき、
+// AT-SPI（Linux のアクセシビリティ API。D-Bus セッションバス経由で通信する）が接続だけ受け付けて
+// 応答しない状態でも、一定時間で待機を打ち切ってデーモンのソケットを開く（起動が完了する）ことを確認する。
+// これが無いと、デスクトップ環境の不調でアクセシビリティが固まっているだけで、ドライバー全体が起動せず
+// MCP クライアント（AI エージェント）から一切使えなくなる。Linux 専用（下の `#![cfg]`）。
 #![cfg(target_os = "linux")]
 
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,6 +20,16 @@ use std::time::{Duration, Instant};
 
 use cua_driver_testkit::{spawn_in_job, ChildReaper};
 
+// 【補足】テストの流れ:
+//   1. 一時ディレクトリに偽の D-Bus セッションバス（Unix ソケット）を作り、別スレッドで接続を受け付けるだけで
+//      一切応答しない（release されるまで接続を保持する）「固まったバス」を用意する
+//   2. 実際のドライバー実行ファイル（env!("CARGO_BIN_EXE_qwen-cua-driver") はビルド済みバイナリのパスを
+//      コンパイル時に埋め込む Cargo の機能）を、DBUS_SESSION_BUS_ADDRESS をその偽バスに向けて serve 起動する
+//   3. 最大 6 秒間、デーモンのソケットに接続できるかをポーリングする
+//   4. ドライバーが偽バスに実際に接続したこと（＝本当に AT-SPI 初期化で待たされた状況だったこと）と、
+//      それでもデーモンソケットが開いたことを確認する
+// mpsc::channel はスレッド間のメッセージ通路（Java の BlockingQueue に近い）で、偽バスのスレッドを終わらせる合図に使う。
+// ChildReaper はスコープ終了時に子プロセスを確実に終了させる testkit の仕組み。
 #[test]
 fn serve_binds_while_reachable_atspi_initialization_is_stalled() {
     let directory = tempfile::Builder::new()

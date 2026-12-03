@@ -22,6 +22,15 @@ import {
   _resetPowerShellRuntimeForTest,
 } from '../../utils/shell/powerShell.js';
 
+// 【補足】このファイルの役割: powerShellReadOnlyValidation.ts（PowerShell コマンドが読み取り専用かの判定）のテスト。
+// 読み取り専用と判定されたコマンドはユーザー確認なしで自動許可されるため、誤判定はそのまま安全性の穴になる。
+// ここでは実 pwsh の解析結果を使って、以下を検証する:
+// 1. コマンドの正体（cmdlet か外部 exe か、モジュール修飾）と、許可済みフラグかどうか
+// 2. OS ごとに異なる外部コマンドのフラグ解釈（macOS の `-` と Windows の `/`）
+// 3. 「書き込み → Git / 外部プログラム実行」のような組み合わせの危険を、完全一致の allow ルールより優先して確認すること
+// 環境変数 CLI_TEST_PWSH_EXE（実 pwsh のパス）が無い環境ではテスト群ごとスキップされる。
+// 呼び出し元: powerShellPermissions.ts の isPowerShellReadOnly() / checkPowerShellPermission()。
+
 const executable = process.env['CLI_TEST_PWSH_EXE'];
 describe.skipIf(!executable)('PowerShell native read-only analysis', () => {
   afterEach(() => {
@@ -29,10 +38,17 @@ describe.skipIf(!executable)('PowerShell native read-only analysis', () => {
     _setPowerShellParserRunnerForTest();
     _resetPowerShellRuntimeForTest();
   });
+  // 【補足】実 pwsh で一度解析して結果をキャッシュに載せておく（prime = 下準備）ヘルパー。
+  // 以降の isPowerShellReadOnly() などは、このキャッシュ済みの解析結果を使う。
   async function prime(command: string) {
     _setPowerShellRuntimeForTest({ executable: executable!, edition: 'core' });
     expect((await parsePowerShellCommand(command)).valid).toBe(true);
   }
+  // 【補足】コマンドの正体とフラグの検証。要点:
+  // - docker は ps / logs と既知フラグだけ許可。未知フラグ、リモートホスト指定（--host）、prune は不可
+  // - `Get-Content.exe` は cmdlet ではなく同名の外部 exe なので不可（cmdlet になりすました実行ファイル対策）
+  // - 正規のモジュール修飾（Microsoft.PowerShell.Management\）は可、未知モジュールは不可
+  // - 未知フラグや曖昧な省略形（Select-Object -S）は不可
   it.each([
     ['docker ps --format json', true],
     ['docker logs --tail 10 container', true],
@@ -62,6 +78,9 @@ describe.skipIf(!executable)('PowerShell native read-only analysis', () => {
       expected,
     );
   });
+  // 【補足】同じ外部コマンドでも OS によりフラグの書式・意味が違う。getPlatform をモックして OS を切り替え、
+  // 例えば macOS の `hostname -F=ファイル`（ホスト名をファイルから設定＝書き込み）や、
+  // Windows の `ipconfig /a`（/all の省略形とは限らない曖昧指定）を読み取り専用と見なさないことを確認する。
   it.each([
     ['macos', 'hostname -s', true],
     ['macos', 'hostname -F=hostname-file', false],
@@ -81,6 +100,14 @@ describe.skipIf(!executable)('PowerShell native read-only analysis', () => {
       );
     },
   );
+  // 【補足】コマンド全文と完全一致する allow ルールがあっても、組み合わせとして危険なパターンは
+  // 安全チェック由来の ask（classifierApprovable: false = 分類器でも自動承認不可）にすることを確認する。主な例:
+  // - Git 実行前のファイル変更（.git/config を書き換えてから git を走らせると任意コード実行になりうる）
+  // - 実行するプログラム自体を置き換えうる書き込み・展開（rg.exe を上書きしてから rg を実行）
+  // - スクリプト実行、タスク登録、エンコード済みコマンド、Invoke-Expression、COM オブジェクト、管理者権限での起動、
+  //   WMI/CIM 経由のプロセス生成、モジュールのインポート／インストール、リモートセッション、環境変数の変更など
+  // - 検証できないモジュール修飾名やダウンロード先（BITS / certutil）
+  // 期待するメッセージの断片（reason）が判定理由に含まれることも確認している。
   it.each([
     ['Set-Content .git/config x; git status', 'Filesystem changes before Git'],
     [
@@ -174,6 +201,8 @@ describe.skipIf(!executable)('PowerShell native read-only analysis', () => {
       }
     },
   );
+  // 【補足】一方、無関係なファイルへの書き込み＋読み取り専用コマンドの組み合わせは危険ではないので、
+  // 完全一致の allow ルールどおり allow になること（過剰な確認を出さない）。
   it('allows an approved unrelated write followed by a read-only command', async () => {
     const command = 'Set-Content notes.txt hello; Write-Output done';
     const cwd = mkdtempSync(path.join(os.tmpdir(), 'test-ps-combination-'));
@@ -197,6 +226,9 @@ describe.skipIf(!executable)('PowerShell native read-only analysis', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+  // 【補足】Windows の PowerShell は条件によってカレントディレクトリの git.exe を拾う可能性がある。
+  // そこに偽の git.exe が置かれている場合、`PowerShell(git:*)` の allow ルールがあっても
+  // 本物の git とは限らないので安全チェックの ask にすることを確認する（プログラムのすり替え対策）。
   it('does not allow a cwd executable to inherit a native allow rule on Windows', async () => {
     const cwd = mkdtempSync(path.join(os.tmpdir(), 'test-ps-shadow-'));
     try {

@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: tool-exposure.ts のテスト。「あるエージェントからツールがどう見えるか
+// （公開方法 = exposure）」を決める関数群を検証する。公開方法は次の 5 種類:
+//   - declared: モデルにツール定義として送る（通常のツール呼び出し）
+//   - inline:   CodeMode（モデルがスクリプトを書いて複数ツールをまとめて呼ぶ方式）経由でのみ呼べ、
+//               シグネチャは CodeMode の説明文に埋め込む
+//   - deferred: CodeMode 経由でのみ呼べ、スクリプト内の探索（discovery）で見つける
+//   - meta:     CodeMode の無いエージェントが mcp_call 経由で呼ぶ
+//   - hidden:   宣言もされず呼べもしない
+// ツール定義をすべてモデルに送るとプロンプト（コンテキストウィンドウ）を圧迫するため、
+// 一部を後回し（deferred）にしてトークンを節約するのが狙い。
+// 設定 `codeMode.deferredTools` には名前や `*` パターンを書き、先頭 `!` で「宣言のまま残す」指定になる。
 import { describe, expect, it } from 'vitest';
 import type { ToolExposureHints } from '../codemode/types.js';
 import {
@@ -16,12 +27,16 @@ import {
   type ExposureTool,
 } from './tool-exposure.js';
 
+// 【補足】テスト用のツール（名前と公開ヒント exposureHints だけ持つ）を作るヘルパー。
+// mcp は「MCP サーバー docs のツール」であることを示す名前空間ヒント。
 const tool = (
   name: string,
   exposureHints: ToolExposureHints = {},
 ): ExposureTool => ({ name, exposureHints });
 const mcp = { namespace: { kind: 'mcp', server: 'docs' } } as const;
 
+// （訳）エージェントの種類: on/only は CodeMode を持つ（only は CodeMode 専用）。meta は CodeMode を
+// 持たないが mcp_call を宣言している。bare はどちらも持たない。
 // Agent views: on/only have CodeMode; meta lacks it but declares mcp_call; bare has neither.
 const agents = {
   on: { codeMode: 'on', metaCall: false },
@@ -30,6 +45,11 @@ const agents = {
   bare: { metaCall: false },
 } as const;
 
+// 【補足】resolveExposure は「最初に一致した規則で決まる」単一の判定関数。各行の意味:
+// [説明, ツール, deferredTools のパターン, mcpViaCodeMode（MCP を CodeMode 経由にするか）, エージェント種別, 期待値]
+// 代表的な規則: modelOnly（スクリプトからは呼べない）なら常に declared /
+// pinned（固定指定）はパターンより優先 / `!` の除外は include より優先 / `*` はワイルドカード
+// （名前全体に一致させる。正規表現の特殊文字は文字どおりに扱う）。
 describe('resolveExposure', () => {
   it.each([
     ['model-only stays declared', tool('Agent', { modelOnly: true }), ['Agent'], true, 'only', 'declared'],
@@ -63,6 +83,9 @@ describe('resolveExposure', () => {
   });
 });
 
+// 【補足】MCP ツールの登録方法を決める関数のテスト。各行: [CodeMode 設定, lazy 設定, 期待 mode, 期待 mcpViaCodeMode]。
+// CodeMode があればスクリプトが全 MCP ツールを探索・呼び出すので常に 'full' 登録。
+// lazy（遅延登録: mcp_call 経由）の希望が効くのは CodeMode が無いときだけ。
 describe('resolveMcpRegistration', () => {
   it.each([
     [undefined, false, 'full', false],
@@ -82,7 +105,9 @@ describe('resolveMcpRegistration', () => {
   );
 });
 
+// 【補足】設定値 codeMode.deferredTools を扱う補助関数のテスト。
 describe('deferredTools settings helpers', () => {
+  // 【補足】設定ファイルは手書きされるため、配列でない値や文字列以外の要素は無視する（例外にしない）。
   it('reads only string entries and tolerates malformed settings', () => {
     expect(readDeferredToolPatterns(undefined)).toEqual([]);
     expect(readDeferredToolPatterns({ deferredTools: 'ImageGen' })).toEqual([]);
@@ -98,10 +123,15 @@ describe('deferredTools settings helpers', () => {
     [['mcp__docs__search'], true],
     [['m*'], true],
     [['*'], true],
+  // 【補足】↑ MCP サーバー接続前でも、パターンが MCP ツール（mcp__ で始まる名前）に一致しうるかを判定する。
+  // 'm*' や '*' も一致しうるので true、'!mcp__*'（除外指定）は false。表示文言の切り替えに使われる。
   ] as const)('detects patterns that may defer MCP tools: %j', (patterns, expected) => {
     expect(patternsMayDeferMcp(patterns)).toBe(expected);
   });
 
+  // 【補足】設定に完全一致で書かれた名前のうち、modelOnly（スクリプトから呼べない）ツールを報告する。
+  // こうした指定は効果が無い（後回しにできない）ので、ユーザーへの警告に使う【推測】。
+  // ワイルドカード・除外指定・未登録の名前は対象外。
   it('reports exact names of tools that scripts cannot call', () => {
     expect(
       ineffectiveDeferredNames(

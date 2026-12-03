@@ -9,10 +9,15 @@ import type { AppendChannel } from './append-channel.js';
 import type { AppendChannelLease } from './append-channel-lease.js';
 import type { WriterCoordinator } from './writer-coordinator.js';
 
+// 【補足】このファイルの役割: AppendChannelLease の実装。WriterCoordinator.acquire() が生成し、
+// 共有の AppendChannel への操作を委譲しつつ、release() 時にコーディネーターの参照カウントを減らす。
+// 1 つの AppendChannel を複数のリースで共有するため、リース単位で「解放済みか」を管理している。
 export class ManagedAppendChannelLease implements AppendChannelLease {
   readonly filePath: string;
   private released = false;
 
+  // 【補足】`private readonly coordinator` のようにコンストラクタ引数に修飾子を付けると、
+  // 同名フィールドの宣言と代入を同時に行う（TypeScript のパラメータプロパティ）。
   constructor(
     private readonly coordinator: WriterCoordinator,
     filePath: string,
@@ -45,6 +50,12 @@ export class ManagedAppendChannelLease implements AppendChannelLease {
     return this.channel.readAll();
   }
 
+  // 【補足】解放処理の手順:
+  //   1. 二重解放は何もしない（冪等）。
+  //   2. 受け付け済みの追記がすべて書かれるまで barrier で待つ。
+  //   3. 成否にかかわらず finally でコーディネーターにリース返却を伝える。barrier が失敗した
+  //      （チャネルが壊れた）場合は failed=true を渡し、コーディネーターがチャネルを破棄して
+  //      次回 acquire で新しいチャネルを作れるようにする。barrier のエラー自体は呼び出し元へ伝播する。
   async release(): Promise<void> {
     if (this.released) {
       return;
@@ -59,6 +70,7 @@ export class ManagedAppendChannelLease implements AppendChannelLease {
     }
   }
 
+  // 【補足】解放済みリースの使用はプログラミングミスなので、即座に例外にする。
   private assertActive(): void {
     if (this.released) {
       throw new Error('AppendChannelLease is released');

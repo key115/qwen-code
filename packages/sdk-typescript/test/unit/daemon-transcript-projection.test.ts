@@ -4,12 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: projectChatRecordsToDaemonTranscript（src/daemon/transcript.ts）の単体テスト。
+// この関数は、CLI がディスクに保存した会話記録（チャットレコード: JSONL の 1 行 1 レコード）の配列から、
+// UI 表示用の transcript（user / assistant / thought / tool / prompt_cancelled などのブロック列）を
+// 組み立てる「投影（projection）」処理。セッション再開時や履歴表示で、ライブのイベントストリームの代わりに使う。
+// 主な仕様:
+//   1. レコードは uuid / parentUuid で木構造。最新の葉（leaf）から親をたどったアクティブな枝だけを投影する。
+//   2. 各ブロックは由来となったレコード ID（sourceRecordIds）を持ち、入力が同じなら結果も同じ（決定的）。
+//   3. 欠損・不正入力は例外にせず diagnostics（診断情報）に記録し、complete: false で「不完全」と知らせる。
+//      ただしオプション不正・セッション混在・指定した葉が無い場合は TranscriptProjectionInputError を投げる。
+//   4. ブロック数・テキスト長に上限があり、超えたら truncated: true にする。
 import { describe, expect, it } from 'vitest';
 import {
   projectChatRecordsToDaemonTranscript,
   TranscriptProjectionInputError,
 } from '../../src/daemon/transcript.js';
 
+// 【補足】テスト用ヘルパー: 1 件のチャットレコードを作る。既定はユーザー発話で、テキストは uuid と同じ。
+// overrides で type（assistant / tool_result / system など）や message を上書きする。
 function record(
   uuid: string,
   parentUuid: string | null,
@@ -27,6 +39,9 @@ function record(
 }
 
 describe('projectChatRecordsToDaemonTranscript', () => {
+  // 【補足】ターン結果レコード（subtype: 'turn_result'）が state: 'cancelled' なら、
+  // prompt_cancelled ブロックを作り、経過時間 = cancelledAt - startedAt（11999 - 1000 = 10999）とする。
+  // endedAt（20000）ではなく、利用者がキャンセルした時刻を基準にすることが要点。
   it('restores explicit cancellation timing from the persisted turn result', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('user-1', null),
@@ -61,6 +76,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     { state: 'cancelled', cancelledAt: '2000' },
     { state: 'cancelled', cancelledAt: 2000, startedAt: '1000' },
   ])('does not invent a user cancellation for %j', (payload) => {
+    // 【補足】state が cancelled でない場合や、時刻が欠けている・数値でない場合は、
+    // 「ユーザーがキャンセルした」ブロックを推測で作らない（誤った表示をしない）ことを確認する。
     const projection = projectChatRecordsToDaemonTranscript([
       record('cancel-1', null, {
         type: 'system',
@@ -77,6 +94,10 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     expect(projection.blocks).toEqual([]);
   });
 
+  // 【補足】root から 2 つの回答（abandoned / active）に分岐している場合、配列で後ろにある active の枝だけを投影する。
+  // thought: true のパーツは思考（thought）ブロックとして分離される。
+  // clientReceivedAt を 0 に固定し、内部用メタデータ（qwenTranscript）を出力に含めないのは、
+  // 何度投影しても同じ結果（決定的）になるようにするため。
   it('projects the active branch with deterministic record boundaries', () => {
     const records = [
       record('root', null, {
@@ -119,6 +140,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     ).toBe(true);
   });
 
+  // 【補足】ページングで古い履歴を前に足して再投影しても、既存ブロックの sourceRecordIds と
+  // segmentId（'レコードID:連番'）が変わらないこと。UI はこの ID でブロックを同一視して差分更新するため重要。
   it('keeps persisted source identity when earlier history is prepended', () => {
     const tail = [
       record('root', null),
@@ -146,6 +169,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     expect(prependedAnswer?.segmentId).toBe('answer:0');
   });
 
+  // 【補足】連続する assistant レコードは 1 ブロックに結合せず別ブロックにし、どちらもストリーミング中ではない
+  // （streaming: false = 確定済み）状態にすること。
   it('finalizes earlier assistant blocks when record boundaries prevent merging', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('root', null),
@@ -168,6 +193,7 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     );
   });
 
+  // 【補足】画像だけのユーザーレコードが続いても、レコード（由来 = provenance）ごとに別ブロックにする。
   it('keeps image-only user records in separate provenance blocks', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('image-1', null, {
@@ -190,6 +216,10 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     ]);
   });
 
+  // 【補足】ツール呼び出し（functionCall）とその結果（functionResponse）は別レコードだが、
+  // 同じ呼び出し ID で 1 つの tool ブロックにまとめ、由来は両レコードの和集合にする。
+  // ID に '__proto__' を使っているのは、JS のオブジェクトをマップ代わりに使うと壊れる特殊なキーでも
+  // 正しく扱える（Map 等を使っている）ことを同時に確かめるため。
   it('unions tool start and result provenance on one block', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('root', null),
@@ -235,6 +265,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     });
   });
 
+  // 【補足】Vision Bridge（画像・PDF を視覚モデルで文字に起こす仕組み）の通知（vision_bridge_notice）は、
+  // 要約と注意書きを改行でつないだテキストとしてツールの表示内容に残すこと（変換した事実を利用者に開示するため）。
   it('keeps Vision Bridge disclosure in rendered tool content', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('tool-start', null, {
@@ -294,6 +326,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     );
   });
 
+  // 【補足】保存された ID はあくまでデータとして扱う。'__proto__' / 'constructor' など Object.prototype の
+  // プロパティ名や、8,192 文字の長い ID でも、プロトタイプ汚染や取り違えを起こさずに処理できることを確認する。
   it('treats persisted identifiers as data, including prototype names', () => {
     const identifiers = [
       '__proto__',
@@ -354,6 +388,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     expect(projection.complete).toBe(true);
   });
 
+  // 【補足】結果レコードが無いまま終わったツール呼び出し（宙ぶらりん = dangling）は status: 'failed' で確定し、
+  // ID が無ければ 'qwen-replay-tool:レコードID:連番' を合成する。診断 missing_tool_result を残し、complete: false にする。
   it('finalizes dangling tools as failed and marks the projection incomplete', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('tool-start', null, {
@@ -380,6 +416,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     );
   });
 
+  // 【補足】レコードの最後がツール呼び出しでも、そのレコードのトークン使用量（usageMetadata）を
+  // assistant ブロックの usage（inputTokens / outputTokens）として失わないこと。
   it('preserves assistant usage when the record ends with a tool call', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('assistant', null, {
@@ -413,6 +451,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     });
   });
 
+  // 【補足】todo_write（TODO リスト更新ツール）の結果は、その時点の計画のスナップショット。
+  // 上書きして 1 つにせず、更新ごとに別ブロック（別 toolCallId）として残し、履歴として追えるようにする。
   it('preserves each todo plan snapshot as a separate block', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('plan-1', null, {
@@ -465,6 +505,7 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     });
   });
 
+  // 【補足】TODO が 1,001 件あってもプレビューは 1,000 件で打ち切り、truncated: true を付ける（UI の負荷対策）。
   it('marks a bounded todo preview as truncated', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('large-plan', null, {
@@ -500,6 +541,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     ).toBe(1_000);
   });
 
+  // 【補足】たまたま 'daemon-plan' という ID を持つ通常のツール呼び出しがあっても、
+  // TODO 計画のブロックをそこへ誤って合流させないこと（2 つの tool ブロックが独立して残る）。
   it('does not merge a todo plan into a persisted daemon-plan tool id', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('tool-start', null, {
@@ -568,6 +611,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     );
   });
 
+  // 【補足】壊れたレコード・存在しない親（履歴の欠落）・null や未知のパーツが混じっていても例外にせず、
+  // それぞれ診断コードを記録したうえで、読めた部分（'kept'）は投影すること（部分的にでも表示できるように）。
   it('returns diagnostics for gaps and partial input', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       { broken: true },
@@ -592,6 +637,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     expect(projection.blocks.at(-1)).toMatchObject({ text: 'kept' });
   });
 
+  // 【補足】上限超過の 3 パターン: maxBlocks を超えたブロック数、1 パーツで 100,000 文字超、
+  // ちょうど 100,000 文字に達した後に続くパーツ。いずれも truncated: true と対応する診断を出す。
   it('reports block and text truncation without scanning visible text', () => {
     const blocks = projectChatRecordsToDaemonTranscript(
       [
@@ -638,6 +685,7 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     );
   });
 
+  // 【補足】空入力や、表示対象のないアーティファクトイベントだけの入力は「空だが完全」な結果になること。
   it('returns an empty complete projection for empty and artifact-only input', () => {
     expect(projectChatRecordsToDaemonTranscript([])).toEqual({
       blocks: [],
@@ -659,6 +707,8 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     );
   });
 
+  // 【補足】呼び出し側の誤り（maxBlocks が 0、別セッションのレコードが混在、指定した leafUuid が無い/空）は
+  // 診断ではなく、code 付きの TranscriptProjectionInputError を投げて明確に失敗させる。
   it('rejects invalid options, mixed sessions, and missing explicit leaves', () => {
     expect(() =>
       projectChatRecordsToDaemonTranscript([], { maxBlocks: 0 }),
@@ -697,6 +747,9 @@ describe('projectChatRecordsToDaemonTranscript', () => {
     );
   });
 
+  // 【補足】ツール実行中に送られたユーザーメッセージ（mid_turn_user_message）の添付画像は、記録には
+  // 参照（attachmentId）しか残らない。投影時は本体を復元できないので '[Attachment is no longer available]'
+  // というプレースホルダーを表示し、モデル向けの内部的な前置き文ではなく displayText を表示テキストに使う。
   it('projects reference-only media records as unavailable placeholders', () => {
     const projection = projectChatRecordsToDaemonTranscript([
       record('mid-text-plus-image', null, {

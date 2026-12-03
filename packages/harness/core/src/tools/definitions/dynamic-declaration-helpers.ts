@@ -8,7 +8,20 @@
 /**
  * Reusable logic for generating tool declarations that depend on runtime state
  * (OS, platforms, or dynamic schema values like available skills).
+ *
+ * 日本語
+ * 実行時の状態（OS・プラットフォーム、利用可能なスキルのような動的なスキーマ値）に依存する
+ * ツール宣言（FunctionDeclaration）を生成するための再利用可能なロジック。
  */
+
+// 【補足】このファイルの役割:
+// FunctionDeclaration は「LLM に渡すツール定義」で、name / description（LLM が読む使い方説明）/
+// parametersJsonSchema（引数の JSON Schema）から成る。固定文字列で済まないツールの宣言をここで組み立てる。
+// - Bash: OS（Windows なら Git Bash の注意を追加）、PTY 機能フラグ、プロンプト版（full / lean）で説明文が変わる。
+//   呼び出し元: tools/shell.ts の ShellTool.getSchema()、model-family-sets/core-tool-set.ts の CORE_TOOL_SET.Bash。
+// - ExitPlanMode / Skill: 内容は静的なのでモジュール読み込み時に 1 度だけ生成してキャッシュする。
+// - UpdateTopic: tools/topicTool.ts から使われる。
+// ここの説明文は LLM の振る舞いを直接左右する「プロンプト」の一部なので、文言変更は挙動変更に等しい。
 
 import os from 'node:os';
 import { type FunctionDeclaration } from '@google/genai';
@@ -43,14 +56,19 @@ import { isBashPtyToolsEnabled } from '../bash-pty-feature-gate.js';
 import type { PromptBundle } from '../../prompts/types.js';
 import { zodToToolJsonSchema } from '../../utils/zodToolJsonSchema.js';
 
-/** Default foreground timeout for Bash in milliseconds (2 minutes). */
+/** Default foreground timeout for Bash in milliseconds (2 minutes). （Bash のフォアグラウンド実行の既定タイムアウト。ミリ秒、2 分） */
 export const defaultTimeoutMs = 120000;
-/** Maximum foreground timeout for Bash in milliseconds (10 minutes). */
+/** Maximum foreground timeout for Bash in milliseconds (10 minutes). （Bash のフォアグラウンド実行の最大タイムアウト。ミリ秒、10 分） */
 export const maxTimeoutMs = 600000;
+// 【補足】バックグラウンド実行（run_in_background）の既定タイムアウト 10 分・最大 2 時間（ミリ秒）。
+// longBashSleepSeconds は「先頭が 25 秒以上の sleep のコマンドは自動でバックグラウンドへ回す」閾値（秒）。
 export const defaultBackgroundTimeoutMs = 600000;
 export const maxBackgroundTimeoutMs = 7200000;
 export const longBashSleepSeconds = 25;
 
+// 【補足】以下 4 つは Bash ツール説明文の部品。full 版と lean 版の両方で再利用するため定数に切り出している。
+// GIT_BASH_NOTE: Windows では cmd.exe ではなく Git Bash で動くので Unix 構文を使うよう LLM に伝える。
+// BASH_CWD_GUIDANCE: カレントディレクトリが次の呼び出しへ引き継がれる条件の説明。
 const GIT_BASH_NOTE =
   'This tool runs Git Bash (POSIX sh), not cmd.exe or PowerShell. Use Unix shell syntax: `/dev/null` not `NUL`, forward slashes, `$VAR` not `%VAR%` or `$env:VAR`.';
 
@@ -66,6 +84,16 @@ const BASH_SLEEP_GUIDANCE =
 /**
  * Generates the description for the shell tool: the full Bash prompt with
  * capability-specific additions for the product.
+ *
+ * 日本語
+ * シェルツールの説明文を生成する。Bash 用の完全なプロンプトに、製品の機能（PTY など）に応じた追記を加える。
+ *
+ * 【補足】処理の流れ:
+ * 1. Windows なら GIT_BASH_NOTE を差し込む。
+ * 2. enableBashPtyTools が true なら、対話端末（PTY）用の手順（BashInput/BashOutput/BashResize）を追記する。
+ * 3. bundle === 'lean'（短縮プロンプト版）なら箇条書きの短い説明を返して終了。
+ * 4. それ以外は git コミット・PR 作成の手順まで含む長い説明文（テンプレートリテラル）を返す。
+ * 引数の `= isBashPtyToolsEnabled()` はデフォルト引数（呼び出し時に省略されたら評価される。Java には無い構文）。
  */
 export function getShellToolDescription(
   enableBashPtyTools: boolean = isBashPtyToolsEnabled(),
@@ -117,6 +145,8 @@ export function getShellToolDescription(
       '- Commit or push only when the user asks. Branch first when starting from the default branch.',
       '- Include any attribution lines supplied in a system reminder at the end of commit messages and pull request descriptions.',
     ]
+      // 【補足】空行が連続しないように、「空行かつ直前も空行」の要素を取り除く
+      // （Windows 以外では GIT_BASH_NOTE や leanPtyGuideline が '' になるため）。
       .filter((line, index, lines) => line || lines[index - 1] !== '')
       .join('\n');
   }
@@ -234,6 +264,13 @@ Important:
 
 /**
  * Returns the FunctionDeclaration for the shell tool.
+ *
+ * 日本語
+ * シェルツール（Bash）の FunctionDeclaration を返す。
+ * 【補足】PTY 機能が有効なときだけ pty/cols/rows/wait_ms/idle_ms のプロパティを追加する
+ * （無効時は空オブジェクトをスプレッド `...ptyProperties` するので何も増えない）。
+ * `[SHELL_PARAM_COMMAND]: {...}` は計算されたプロパティ名（computed property name）で、
+ * 定数の値（'command'）をキー名として使う構文。
  */
 export function getShellDeclaration(
   enableBashPtyTools: boolean = isBashPtyToolsEnabled(),
@@ -307,6 +344,11 @@ export function getShellDeclaration(
 
 /**
  * Cached FunctionDeclaration for exiting plan mode (fully static).
+ *
+ * 日本語
+ * プランモード終了ツールの FunctionDeclaration（完全に静的なのでキャッシュしておく）。
+ * 【補足】allowedPrompts は「実装フェーズで事前許可したいコマンドの種類」を LLM が申告する欄だが、
+ * 説明文にあるとおり権限システムでの利用は将来用の予約。
  */
 const EXIT_PLAN_MODE_DECLARATION: FunctionDeclaration = {
   name: EXIT_PLAN_MODE_TOOL_NAME,
@@ -347,6 +389,12 @@ export function getExitPlanModeDeclaration(): FunctionDeclaration {
 
 /**
  * Cached FunctionDeclaration for activating a skill (fully static).
+ *
+ * 日本語
+ * スキル起動ツールの FunctionDeclaration（完全に静的なのでキャッシュしておく）。
+ * 【補足】`(() => { ... })()` は即時実行関数（IIFE）で、モジュール読み込み時に 1 度だけ実行される。
+ * ここでは zod（TypeScript 向けスキーマ定義ライブラリ）でスキーマを書き、zodToToolJsonSchema で
+ * LLM に渡せる JSON Schema に変換している。
  */
 const ACTIVATE_SKILL_DECLARATION: FunctionDeclaration = (() => {
   const schema = z.object({
@@ -373,6 +421,11 @@ export function getActivateSkillDeclaration(): FunctionDeclaration {
 
 /**
  * Returns the FunctionDeclaration for updating the topic context.
+ *
+ * 日本語
+ * 会話のトピック（文脈の章立て）を更新するツールの FunctionDeclaration を返す。
+ * 【補足】必須は strategic_intent（直近の意図を 1 文で）だけ。title / summary は新しい「章」に
+ * 移るときだけ付ける。tools/topicTool.ts から使われる。
  */
 export function getUpdateTopicDeclaration(): FunctionDeclaration {
   return {

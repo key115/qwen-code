@@ -1,3 +1,17 @@
+// 【補足】このファイルの役割: ./transcriptToMessages.ts の transcriptBlocksToDaemonMessages() の単体テスト。
+// daemon から届くトランスクリプトブロック（DaemonTranscriptBlock：会話履歴の生データ）が、
+// Web Shell 画面に描画するメッセージ配列（DaemonMessage[]）へ正しく変換されるかを、膨大な具体例で固定している。
+// 検証の主な観点:
+//   1. ブロック種別（user / assistant / thought / tool / shell / status / debug / permission / error …）ごとの変換結果
+//   2. ストリーミングで細切れに届く本文・思考・ツール呼び出しの結合（いつ結合し、いつ新しいメッセージを始めるか）
+//   3. サブエージェント（Agent ツール）配下の出力の入れ子化と、並列/バックグラウンド実行時の振り分け
+//   4. 開発者向けノイズ（未知イベントの JSON ダンプ等）の非表示と、本物の内容を誤って隠さないこと
+//   5. コンテキスト圧縮・/insight・権限要求・バックグラウンド通知などの特殊な行の扱い
+// 多くのテストは下の textBlock() / toolBlock() 等のヘルパーでブロックを直接組み立てる。一部は SDK の
+// normalizeDaemonEvent()（生イベント→正規化）と reduceDaemonTranscriptEvents()（イベント列→ブロック列）を通し、
+// 実際の daemon イベントから描画までの経路をまとめて検証する。
+// 【補足】vitest の describe/it/expect は JUnit のテストクラス/@Test/assert に相当する。
+// it.each([...]) は JUnit の @ParameterizedTest に相当し、配列の各要素で同じテストを繰り返す（%s に値が入る）。
 import { describe, expect, it } from 'vitest';
 import {
   createDaemonToolPreview,
@@ -22,6 +36,9 @@ import {
 import { getToolDescription } from '../components/messages/toolFormatting';
 import { modReplyRows } from '../components/messages/mod-rows';
 
+// 【補足】ターンエラー（turn_error）に付いたサブスクリプションのクォータ（利用枠）情報が、
+// 変換後のシステムエラー行の data にそのまま残ることを確認する。UI はこの data を見て「枠を使い切った」等の
+// 専用表示を出すため、変換で落ちると利用者に原因が伝わらない。
 it('preserves marked quota data when projecting a terminal error', () => {
   const subscriptionQuota = { type: 'subscription_quota', memberType: 'pro' };
   const state = reduceDaemonTranscriptEvents(
@@ -45,6 +62,9 @@ it('preserves marked quota data when projecting a terminal error', () => {
   );
 });
 
+// 【補足】テスト用ヘルパー: user / assistant / thought（思考）のテキストブロックを作る。
+// createdAt を clientReceivedAt・updatedAt にも流用し、overrides（Partial<T>：全プロパティ省略可の型）で
+// meta や branchRecordId など任意の項目を上書きできる。...overrides はスプレッド構文で、後ろに書いた値が優先される。
 function textBlock(
   id: string,
   kind: 'user' | 'assistant' | 'thought',
@@ -65,6 +85,9 @@ function textBlock(
   };
 }
 
+// 【補足】キュー溢れ（queue full）でバックグラウンド通知が捨てられたときの要約文が、backgroundTurn
+// （どのバックグラウンド実行由来か）の有無にかかわらずシステム行として残ることを確認する。
+// 実際の daemon イベント（agent_message_chunk）から reducer を通して変換する経路で検証している。
 it.each([true, false])(
   'retains queue overflow summaries with background provenance: %s',
   (withBackground) => {
@@ -106,6 +129,10 @@ it.each([true, false])(
   },
 );
 
+// 【補足】スラッシュコマンド（/export 等）の出力本文が、たまたま /insight の JSON に似た文字列
+// （{"insight_ready":...}）を含むディレクトリ名でも insight カードに化けず、文字列のまま表示されることを確認する。
+// あわせて sessionArtifacts（セッションが生成したファイルの記述子）が reportedArtifacts として残ること、
+// 通常のモデル返信には source が付かないことも確かめている。
 it('preserves literal slash-command output and artifact references when a directory resembles insight JSON', () => {
   const workspacePath = '{"insight_ready":{"path":"fixture"}}/export.md';
   const descriptor = {
@@ -125,6 +152,7 @@ it('preserves literal slash-command output and artifact references when a direct
     role: 'assistant',
     content: text,
     // Not the model's reply, so no Mod row.
+    // モデルの返信ではないので Mod 行（Mod による返信行の書き換え対象）にはしない。
     source: 'slash_command',
     reportedArtifacts: [descriptor],
   });
@@ -135,6 +163,8 @@ it('preserves literal slash-command output and artifact references when a direct
   ).not.toHaveProperty('source');
 });
 
+// 【補足】エクスポート記述子が無いスラッシュコマンド出力が insight JSON そのものなら、
+// 従来どおり insight_ready カード（レポート生成完了の行）として描画されることを確認する（上のテストの対になる正常系）。
 it('retains slash-command insight cards when no export descriptor is reported', () => {
   const messages = transcriptBlocksToDaemonMessages([
     {
@@ -154,6 +184,9 @@ it('retains slash-command insight cards when no export descriptor is reported', 
   });
 });
 
+// 【補足】branchRecordId（会話を分岐/巻き戻しするためのチェックポイント ID）が、
+// 描画されるアシスタントメッセージの正しい位置に付くかを検証するグループ。
+// 付く位置を間違えると、ユーザーが選んだ返信とは別の地点から分岐してしまう。
 describe('Assistant branch anchors', () => {
   it('preserves the checkpoint on the rendered Assistant message', () => {
     const messages = transcriptBlocksToDaemonMessages([
@@ -168,6 +201,7 @@ describe('Assistant branch anchors', () => {
     });
   });
 
+  // 【補足】insight JSON だけのブロックは前の返信へ結合されないため、そのチェックポイントを前の返信へ付けてはいけない。
   it('does not anchor an insight-only block onto the previous reply', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('assistant-1', 'assistant', 'first answer', 1),
@@ -192,6 +226,7 @@ describe('Assistant branch anchors', () => {
     expect(messages.some((message) => 'branchRecordId' in message)).toBe(false);
   });
 
+  // 【補足】insight と本文が混在するブロックは分割され、チェックポイントはそのブロック自身の本文部分（'done'）に付く。
   it("anchors a checkpoint onto the insight block's own text segment", () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('assistant-1', 'assistant', 'first answer', 1),
@@ -217,6 +252,10 @@ describe('Assistant branch anchors', () => {
   });
 });
 
+// 【補足】以下はテスト用ブロックを作るヘルパー群。statusBlock: ステータス行、promptCancelledBlock: プロンプト中断、
+// shellBlock: ツール実行に伴うシェル出力、userShellBlock: ユーザーが直接実行したシェル（! コマンド）、
+// toolBlock: ツール呼び出し。toolBlock は既定でツール名 'Read'・preview は generic とし、
+// 必要な項目だけ overrides で指定する（未指定は undefined のまま渡り、変換側の欠損時の挙動も検証できる）。
 function statusBlock(
   id: string,
   text: string,
@@ -317,7 +356,11 @@ function toolBlock(
   };
 }
 
+// 【補足】メインのテスト群。transcriptBlocksToDaemonMessages() の入力ブロック列と出力メッセージ配列の対応を
+// ケースごとに固定する。toEqual は完全一致、toMatchObject は指定したプロパティだけの部分一致（余分な項目は無視）。
 describe('transcriptBlocksToDaemonMessages', () => {
+  // 【補足】ライブ表示と履歴（history）表示のどちらでも、ツールの生成元 ID（generatedUiToolCallId）が
+  // toolCallId から作られ、出力内容がまったく同じ 2 つのツール結果も別物として区別されることを確認する。
   it('keeps producer identity across live/history projections and separates identical tool results', () => {
     const output = {
       resultDisplay: { type: 'mcp_app', documentId: 'same-content' },
@@ -347,6 +390,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(ids(history)).toEqual(['producer-a', 'producer-b']);
   });
 
+  // 【補足】シェルツールの details（入力の伏せ字ダンプ）を「出力」と誤認して表示しないことの検証。
+  // 実際の出力（rawOutput）があればそれを出し、開始時刻は daemon の serverTimestamp を優先する。
   it('keeps shell input previews out of output while preserving actual content', () => {
     const block = toolBlock('shell-live', 'shell-1', 'in_progress', 1000, {
       toolName: 'run_shell_command',
@@ -365,6 +410,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     );
     // `details` is a redacted dump of the input, so it must never surface as
     // the result of a completed or failed call either.
+    // 日本語訳: `details` は入力を伏せ字（redact）にしたダンプなので、完了・失敗した呼び出しの結果としても
+    // 決して表示してはならない。
     expect(getTool({ ...block, status: 'completed' })?.rawOutput).toBe(
       undefined,
     );
@@ -373,6 +420,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】履歴に残った「バックグラウンドで起動した」Agent ツールの completed は「起動処理の完了」であり
+  // エージェント本体の完了ではない。完了扱いにせず pending（実行中）として表示し、終了時刻も付けないことを確認する。
   it('does not treat a historical background launch as agent completion', () => {
     const block = toolBlock('agent-history', 'agent-1', 'completed', 1000, {
       toolName: 'agent',
@@ -398,6 +447,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.endTime).toBeUndefined();
   });
 
+  // 【補足】上の続き。起動後に届いたバックグラウンド完了通知（toolUseId が一致）があれば、
+  // その通知の状態（completed/failed）と時刻をツールに反映する。
   it.each(['completed', 'failed'] as const)(
     'uses an in-range background notification for historical %s status',
     (status) => {
@@ -445,6 +496,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】cron（定期実行）などから送られたユーザー入力の発生元 source が保持されること。
   it('preserves user source metadata', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('user-1', 'user', 'scheduled prompt', 1, false, {
@@ -460,6 +512,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ツール出力の正規化結果のキャッシュ（WeakMap）の検証。同じブロック参照なら同じ配列を返し、
+  // しかも凍結（Object.isFrozen）されている。描画側の再シリアライズを避ける性能最適化を守るためのテスト。
   it('normalizes an unchanged tool block content to a stable reference', () => {
     const block = toolBlock('t1', 'call-1', 'running', 0, {
       content: [{ type: 'content', content: { type: 'text', text: 'body' } }],
@@ -474,10 +528,14 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // The normalizer caches by the original block reference, so a block that
     // did not change yields the same content array across frames,
     // allowing MessageItem's JSON cache to avoid re-serializing the output.
+    // 日本語訳: 正規化処理は元のブロック参照をキーにキャッシュするので、変化していないブロックはフレームを
+    // またいでも同じ content 配列を返す。これにより MessageItem の JSON キャッシュが出力を再シリアライズせずに済む。
     expect(secondContent).toBe(firstContent);
     expect(Object.isFrozen(firstContent)).toBe(true);
   });
 
+  // 【補足】上の対。呼び出し側がブロックを別オブジェクトに差し替えたら（{ ...block }）キャッシュを使わず再正規化する。
+  // 参照が同じまま中身だけ書き換えた場合は検出しない設計であることも、first が 'before' のままで分かる。
   it('renormalizes content when a caller replaces the tool block', () => {
     const block = toolBlock('t1', 'call-1', 'running', 0, {
       content: [{ type: 'content', content: { type: 'text', text: 'before' } }],
@@ -498,6 +556,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ).toMatchObject([{ content: { text: 'after' } }]);
   });
 
+  // 【補足】ユーザーが添付したファイル（Blob データや抽出テキスト）のメタデータが変換後も保持されること。
   it('preserves user file attachment metadata', () => {
     const data = new Blob(['line one']);
     const messages = transcriptBlocksToDaemonMessages([
@@ -530,6 +589,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】本文中の '@attachment:///...' はユーザーが打った文字列にすぎず、添付ファイルとして解釈しないこと。
   it('preserves literal attachment-looking user text', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('user-1', 'user', 'check this\n\n@attachment:///data.json', 1),
@@ -543,6 +603,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages[0]).not.toHaveProperty('files');
   });
 
+  // 【補足】入力中の参照（@dataset:users などの注釈 inputAnnotations）がメッセージに引き継がれること。
   it('preserves user input annotations metadata', () => {
     const inputAnnotations = [
       {
@@ -573,6 +634,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】他セッションから送られたメッセージの送信元（sourceAnnotation）が sentFrom として表示用に付くこと。
+  // 参照注釈が無いメッセージに inputAnnotations が勝手に付かないことも確認している。
   it('shows the normalized sending session beside reference annotations', () => {
     const reference = {
       type: 'reference' as const,
@@ -604,6 +667,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages[1]).not.toHaveProperty('inputAnnotations');
   });
 
+  // 【補足】ライブで届いたバックグラウンドタスクの完了通知（source: background_notification）は、
+  // アシスタント返信ではなく info のシステム行として描画し、直後の通常返信とは別メッセージにする。
   it('renders live background task notifications as system messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock(
@@ -644,6 +709,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】画像を別モデルへ渡す vision bridge の通知はシステム行として分離し、前後のアシスタント返信と結合しない。
   it('keeps vision bridge notices separate from assistant output', () => {
     const notice = {
       status: 'skipped',
@@ -699,6 +765,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】Stop フック（ターン終了時に走るフック）の通知ステータスはシステム行として返信と分ける。
   it('keeps Stop hook notices separate from assistant output', () => {
     const answer = '{"ok":true}';
     const stopReason = 'Model switched: verification still required';
@@ -728,6 +795,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここから数件はコンテキスト圧縮（/compress。会話履歴を要約してトークン数を減らす機能）の行の検証。
+  // 構造化ペイロード（meta.contextCompression）があれば専用のシステム行（source: context_compression）にする。
   it('projects a compression result as a structured system row', () => {
     const result = {
       originalTokenCount: 263195,
@@ -746,6 +815,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
 
     // The daemon's own English sentence is ignored in favour of the payload,
     // which SystemMessage renders in this UI's language.
+    // 日本語訳: daemon が出した英語の文はペイロードを優先して無視される。SystemMessage がペイロードから
+    // この UI の言語で文言を組み立てて描画するため。
     expect(messages).toEqual([
       {
         id: 'compression',
@@ -759,9 +830,12 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】圧縮の進行中（phase: progress、streaming 中）も行を表示し、その ID は完了時の結果が再利用する。
   it('shows the compression row while it streams, on the id the result reuses', () => {
     // The daemon streams one block: the progress frame creates it and the
     // result merges into the same id, so the row is replaced in place.
+    // 日本語訳: daemon は 1 つのブロックをストリーミングする。進捗フレームがブロックを作り、結果が同じ ID に
+    // マージされるので、行はその場で置き換わる（新しい行が増えるのではない）。
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('compression', 'assistant', 'Compressing context...', 1, true, {
         meta: {
@@ -784,6 +858,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ターンが結果を返さないまま終わった（streaming=false なのに progress のまま）圧縮行は、
+  // 「圧縮中…」が永遠に残らないよう非表示にする。
   it('hides a compression row whose turn ended without a result', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock(
@@ -817,6 +893,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // /compress-fast with nothing to strip merges a terminal no-op payload into
     // the progress block. Unlike a stray progress row it must survive, or the
     // user never learns that nothing needed compressing.
+    // 日本語訳: 削るものが無い /compress-fast は、終端の no-op（何もしなかった）ペイロードを進捗ブロックへ
+    // マージする。取り残された進捗行とは違い、この行は残さねばならない。さもないと利用者は
+    // 「圧縮が不要だった」ことを知る手段がない。
     const messages = transcriptBlocksToDaemonMessages([
       textBlock(
         'compression',
@@ -850,6 +929,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // The reducer folds this turn's frames into one block and spreads `_meta`
     // key by key, so the notice keeps its own key while the result overwrites
     // the shared one. Both rows come out of that single block.
+    // 日本語訳: reducer はこのターンのフレームを 1 ブロックに畳み込み、`_meta` をキー単位でスプレッド（上書きマージ）する。
+    // そのため通知（notice）は自分専用のキーで残り、結果は共有キーを上書きする。1 つのブロックから 2 行が生まれる。
+    // 【補足】通知行の ID は元 ID に '-notice' を付けたもの（'compression-notice'）になる。
     const result = {
       originalTokenCount: 263195,
       newTokenCount: 99799,
@@ -900,6 +982,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】圧縮の指示文が長すぎて切り詰められた通知だけがあり、結果が来なかった場合は通知行だけを出す。
   it('shows a notice-only block when the compression never reported', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock(
@@ -934,6 +1017,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】通知と結果のどちらか片方しか解析できない（型が不正・未知の phase）場合は、
+  // 構造化表示を諦めてブロックの元テキストをそのままアシスタント行として表示する。
   it.each<[string, unknown, unknown]>([
     [
       'the notice parses and the result does not',
@@ -950,6 +1035,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     (_label, contextCompressionNotice, contextCompression) => {
       // Rendering only the half that parses would drop the other half's
       // sentence; the block's own text carries both.
+      // 日本語訳: 解析できた半分だけを描画すると、もう半分の文が失われる。ブロック自身のテキストには両方が含まれている。
       const messages = transcriptBlocksToDaemonMessages([
         textBlock(
           'compression',
@@ -981,6 +1067,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】ペイロードが壊れている/未知の phase の場合も、古い daemon（ペイロードを送らない）と同様に
+  // スラッシュコマンドの素のテキストとして扱う（後方互換）。
   it.each([
     ['an unreadable count', { phase: 'done', originalTokenCount: 'many' }],
     ['an unknown phase', { phase: 'later' }],
@@ -1006,6 +1094,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】圧縮ペイロードを持たない普通のブロックは一切加工しない（圧縮処理の誤爆防止）。
   it('keeps a slash-command block without any compression payload untouched', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('command', 'assistant', 'Plain command output.', 1),
@@ -1022,6 +1111,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】バックグラウンド起動した Agent ツールに対し、完了通知（completed/failed/cancelled）が届いたら
+  // ツールカードの状態と終了時刻を更新し、通知自体もシステム行として残す。cancelled は表示上 completed にし、
+  // rawOutput に status: 'cancelled' を入れて中断されたことを示す。
   it.each([
     ['completed', 'completed'],
     ['failed', 'failed'],
@@ -1081,6 +1173,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】履歴のリプレイでは同じ通知が user ブロックとして記録されることがある。その場合もツールへ反映する。
   it('projects a replayed user background agent notification onto its tool', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-block', 'agent-call', 'completed', 1, {
@@ -1126,6 +1219,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】kind が shell の通知は、toolUseId が一致しても Agent ツールには適用しない（種類違いの誤反映防止）。
   it('does not apply a non-agent background notification to an agent tool', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-block', 'agent-call', 'completed', 1, {
@@ -1159,6 +1253,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】タスク情報（backgroundTask）を持たない古い通知も、データ無しのシステム行として表示できること。
   it('renders replayed background notifications without task metadata', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('bg-replay', 'user', 'Monitor completed.', 1, false, {
@@ -1181,6 +1276,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】「plan: {JSON}」形式のステータスブロック（エージェントの作業計画）を plan メッセージ（TODO 一覧）に変換する。
+  // _meta.qwenTodo の id や依存関係（blockedBy）も TODO 項目へ引き継ぐ。
   it('renders daemon plan status blocks as plan messages', () => {
     const plan = {
       sessionUpdate: 'plan',
@@ -1230,6 +1327,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】セッション分岐（branch）完了のステータスは、渡された翻訳関数 labels.branchSuccess で利用者の言語に置き換える。
   it('localizes structured session branch status blocks', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -1265,6 +1363,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここから数件は「ターンの途中で差し込まれたユーザー入力（mid-turn injected）」の表示の検証。
+  // 実行中のエージェントへ追加の指示を送ると、daemon がそのエコーをステータスとして返す。接頭辞なしで本文を表示する。
   it('shows structured mid-turn inserted text without a status prefix', () => {
     const messages = transcriptBlocksToDaemonMessages([
       statusBlock('mid-1', '你好', 1, {
@@ -1283,6 +1383,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】差し込み入力の items に含まれる画像を images として取り出す。
   it('extracts images from mid-turn injected message items', () => {
     const messages = transcriptBlocksToDaemonMessages([
       statusBlock('mid-1', 'look at this', 1, {
@@ -1311,6 +1412,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】差し込み入力の items に含まれるファイル添付（resource）を files として取り出す。
   it('extracts file attachments from mid-turn injected message items', () => {
     const messages = transcriptBlocksToDaemonMessages([
       statusBlock('mid-1', 'explain this', 1, {
@@ -1354,6 +1456,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // When the stored media is gone at drain, the daemon echoes an empty
     // messages array whose items carry only the placeholder text block; the
     // notice must be surfaced instead of rendering an empty bubble.
+    // 日本語訳: 取り出し（drain）時点で保存済みのメディアが消えていると、daemon は空の messages 配列をエコーし、
+    // その items にはプレースホルダーのテキストブロックだけが入る。空の吹き出しを描画する代わりにその通知を表示すること。
     const messages = transcriptBlocksToDaemonMessages([
       statusBlock('mid-1', '', 1, {
         source: 'mid_turn_message_injected',
@@ -1387,6 +1491,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
   it('keeps mid-turn injected echoes that look like status noise', () => {
     // User content that merely starts like a filtered status line must not be
     // dropped by the noise filter.
+    // 日本語訳: フィルタ対象のステータス行と書き出しが似ているだけのユーザー入力を、ノイズフィルタで捨ててはならない。
     const messages = transcriptBlocksToDaemonMessages([
       statusBlock('mid-1', 'Model switched: check this too', 1, {
         source: 'mid_turn_message_injected',
@@ -1409,6 +1514,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
   it('keeps mid-turn injected echoes that start like plan JSON', () => {
     // User content starting with the plan projection shape must not be
     // misrendered as a plan card (which also drops the attached images).
+    // 日本語訳: plan 投影の形で始まるユーザー入力を plan カードとして誤描画してはならない（誤描画すると添付画像も失われる）。
     const planLikeText =
       'plan: {"sessionUpdate":"plan","entries":[{"content":"step"}]}';
     const messages = transcriptBlocksToDaemonMessages([
@@ -1438,6 +1544,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】履歴リプレイでは差し込み入力が user ブロック（qwenDiscreteMessage 付き）で届く。これも差し込み行として表示する。
   it('keeps replayed mid-turn user blocks as inserted messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('mid-1', 'user', 'with image', 1, false, {
@@ -1470,6 +1577,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】本文が空の plan 項目は捨てる。id が無い項目はブロック ID（plan-1）が代わりに使われる。
   it('ignores daemon plan entries without content', () => {
     const plan = {
       sessionUpdate: 'plan',
@@ -1500,6 +1608,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここから「隣接するツール呼び出しを 1 つの tool_group（ツールのまとめ枠）に結合する」規則の検証。
+  // tool_group の ID は先頭ブロックの ID に 'tg-' を付けたもの。
   it('merges adjacent TodoWrite calls into one tool group like any tool', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('todo-1', 'todo-call-1', 'completed', 1, {
@@ -1531,6 +1641,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
 
     // TodoWrite is an ordinary tool: adjacent calls share one group box.
+    // 日本語訳: TodoWrite は普通のツールなので、隣接する呼び出しは 1 つのグループ枠を共有する。
     expect(messages).toEqual([
       {
         id: 'tg-todo-1',
@@ -1569,6 +1680,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ツールの間にアシスタント本文が挟まったら、次のツールは新しい tool_group を始める（時系列順を保つ）。
   it('starts a new tool_group after intervening assistant text', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, { toolName: 'Read' }),
@@ -1583,6 +1695,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここから数件はトークン使用量（usage）の引き継ぎ。返信ごとの消費トークン表示に使われる。
   it('carries token usage from an assistant block onto the message', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'final answer', 1, false, {
@@ -1599,6 +1712,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ストリーミングで分割された連続アシスタントブロックは 1 メッセージに結合され、usage も合算される。
   it('sums usage when consecutive assistant blocks merge into one message', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'hi ', 1, false, {
@@ -1641,6 +1755,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ツールの間に思考（thought）ブロックが挟まった場合も、本文と同様に tool_group を分ける。
   it('starts a new tool_group after an intervening thought block', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, { toolName: 'Read' }),
@@ -1655,6 +1770,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】同じ toolCallId の更新ブロック（t1-done）が後から届いても、新しい行を作らず既存グループ内の該当ツールを更新する。
   it('keeps merged groups intact when a member tool completes later', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'in_progress', 1, { toolName: 'Read' }),
@@ -1673,6 +1789,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tools?.[1]).toMatchObject({ callId: 'tc2', status: 'in_progress' });
   });
 
+  // 【補足】サブエージェント（agent ツール）呼び出しは独立したカードとして描画するため、通常ツールのグループとは結合しない
+  // （前後どちらとも結合せず、3 つの tool_group に分かれる）。
   it('never merges subagent calls into or after a regular tool_group', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, { toolName: 'Read' }),
@@ -1690,6 +1808,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】todo_write（toolKind: think）も特別扱いせず、前後の通常ツールと同じグループに入る。
   it('merges todo_write updates with adjacent tool calls like any tool', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, { toolName: 'Read' }),
@@ -1713,6 +1832,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ユーザー発言直後の素のシェル出力は合成の shell グループ（ID はブロック ID そのもの）になる。
+  // 本物のツール呼び出しはそこへ混ぜず、別の tool_group（'tg-' 接頭辞）を作る。
   it('does not merge real tool calls into synthetic raw-shell groups', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('u1', 'user', 'run it', 1),
@@ -1727,6 +1848,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ツールブロックのタイトル（例: 'Ask user 2 questions'）が表示用ツール呼び出しに引き継がれる。
   it('preserves tool block titles on message tool calls', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('ask-1', 'ask-call-1', 'completed', 1, {
@@ -1751,6 +1873,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここから /insight（セッション分析レポート生成）の出力の検証。本文に埋め込まれた
+  // {"insight_progress"|"insight_ready"|"insight_error": ...} の JSON を専用の行に切り出す。
+  // 生成される ID の接尾辞: -ip（進捗）、-ir-N（完成）、-ie-N（エラー）、-t-N（前後の本文の N 番目のセグメント）。
   it('renders insight progress messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock(
@@ -1773,6 +1898,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】分割後の本文部分にも元ブロックの source（slash_command）と streaming 状態が引き継がれる。
   it('preserves source and streaming when splitting /insight output', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock(
@@ -1796,6 +1922,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】本文と insight 行が交互に並ぶ場合、出現順どおりに本文/完成/本文/エラー/本文の 5 行へ分割される。
   it('renders terminal insight messages with surrounding text', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock(
@@ -1843,6 +1970,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】includeSourceIdentity: true のときは、本文セグメントの ID を「本文だけで数えた連番」（t-0, t-1, t-2）にする。
+  // 上のテストの通常モードでは全セグメント通しの番号（t-0, t-2, t-4）。元ブロック内の位置を安定して指せるようにするため。
   it('uses source-local insight text IDs for identity probes', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -1863,6 +1992,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ).toEqual(['insight-1-t-0', 'insight-1-t-1', 'insight-1-t-2']);
   });
 
+  // 【補足】JSON として壊れている insight 断片は切り出さず、本文全体を普通のアシスタント本文として残す。
   it('keeps malformed insight JSON as assistant text', () => {
     const content = 'before {"insight_ready": bad} after';
     const messages = transcriptBlocksToDaemonMessages([
@@ -1874,6 +2004,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここから modReplyRows()（Mod による書き換え対象となる「モデル返信行」の列挙、mod-rows.ts）との整合の検証。
+  // 履歴の欠落警告（source: history_gap）はアシスタント行として表示しても、モデル返信行には含めない。
   it('keeps an incomplete-history warning out of the model reply rows', () => {
     const warning = 'Some earlier messages are unavailable.';
     const messages = transcriptBlocksToDaemonMessages([
@@ -1893,6 +2025,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect([...modReplyRows(messages)]).toEqual([['answer', true]]);
   });
 
+  // 【補足】親ツール（parentToolCallId の指す呼び出し）が見つからないサブエージェント本文は、モデル自身の返信と結合しない。
+  // 前後のモデル返信だけが Mod 対象行として列挙されることを確認する。
   it('keeps assistant text from a missing parent separate from the model reply', () => {
     const parentToolCallId = 'missing-call';
     const messages = transcriptBlocksToDaemonMessages([
@@ -1922,6 +2056,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】思考ブロックでも同様に、親不明のサブエージェント思考をモデル自身の思考と結合しない。
   it("keeps a thought from a missing parent apart from the model's thought", () => {
     const parentToolCallId = 'missing-call';
     const messages = transcriptBlocksToDaemonMessages([
@@ -1948,6 +2083,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages[0]).not.toHaveProperty('parentToolCallId');
   });
 
+  // 【補足】親を持つ本文が insight で分割されても、分割後の各本文に parentToolCallId が残り、Mod 対象行に紛れ込まない。
   it('keeps the parent on assistant text split around an insight', () => {
     const parentToolCallId = 'missing-call';
     const messages = transcriptBlocksToDaemonMessages([
@@ -1971,6 +2107,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect([...modReplyRows(messages)]).toEqual([['answer', true]]);
   });
 
+  // 【補足】ここからサブエージェントの入れ子表示の検証。parentToolCallId が Agent ツールの callId を指す本文・ツールは、
+  // メイン会話ではなくその Agent カードの subContent（本文）/ subTools（子ツール）へ入る。
+  // Agent 完了後の親なし本文はメイン会話に戻る（結果としてメッセージは 2 件）。
   it('keeps parented assistant chunks inside a subagent', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -2013,6 +2152,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】圧縮後のリプレイでは Agent の完了ブロックが子ブロックより先に来ることがある。順序が逆でも、
+  // 親付きの思考・本文・ツールは Agent カードの中に入り、メイン会話には出てこない。
   it('keeps parented compacted replay subagent content nested', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-completed', 'agent-1', 'completed', 10, {
@@ -2064,6 +2205,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ).toBe(false);
   });
 
+  // 【補足】並列に起動されたトップレベルのサブエージェントは、それぞれ独立した tool_group（兄弟）になり、
+  // 互いの subTools に入れ子にならない。
   it('keeps parallel top-level subagents as sibling tool messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1', 'agent-call-1', 'in_progress', 10, {
@@ -2109,6 +2252,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ).not.toHaveProperty('subTools');
   });
 
+  // 【補足】並列サブエージェントの完了は「起動順のスタックの最後」ではなく callId で対応付ける。
+  // 例: agent-1 → agent-2 の順に起動し、agent-1 が先に終わっても、agent-2 のカードを閉じてしまわない。
+  // 完了ブロックのタイトル・rawOutput が該当カードに反映される。
   it('merges parallel subagent completion by callId instead of stack order', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1-start', 'agent-1', 'in_progress', 10, {
@@ -2170,6 +2316,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】キャンセルの場合も callId で対応付け、兄弟のカードは閉じない。キャンセルされたカードは
+  // 表示上 completed とし、rawOutput に status: 'cancelled' と理由（details 由来）を入れる。
   it('merges cancelled parallel subagent by callId without closing sibling', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1-start', 'agent-1', 'in_progress', 10, {
@@ -2233,6 +2381,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】バックグラウンドに回された（rawOutput.status: 'background'）サブエージェントは pending のまま終了時刻を付けず、
+  // その後の思考・本文はカードに吸い込まれずメイン会話として表示される（メインエージェントは並行して続行するため）。
   it('keeps background subagent launches pending and resumes main thread', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -2286,6 +2436,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】safeToolProjection（生の rawInput/rawOutput を使わず、preview/resultPreview だけで描画する安全側の投影）でも、
+  // background フラグ付きツールの状態と終了時刻が正しく出ることを確認する。
   it('preserves safe background identity without raw output', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -2317,6 +2469,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.endTime).toBe(20);
   });
 
+  // 【補足】安全投影では、バックグラウンド Agent の終端状態（failed/cancelled/canceled の綴り揺れ）をすべて failed として示す。
   it.each(['failed', 'cancelled', 'canceled'] as const)(
     'keeps terminal background agent status %s in safe projection',
     (status) => {
@@ -2342,6 +2495,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】安全投影でも、キャンセル通知が届いたら wasCancelled を立て、結果のプレビュー本文とキャンセル状態を rawOutput に残す。
   it('preserves a cancelled background agent result in safe projection', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -2387,6 +2541,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】background フラグ付きでもシェルなど Agent 以外のツールはサブエージェント扱いしない（普通に completed で表示）。
   it('does not classify non-agent background tools as subagents', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -2408,6 +2563,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.endTime).toBe(20);
   });
 
+  // 【補足】バックグラウンド起動が 1 ブロックに統合された（起動と background 状態が同じブロック）場合も、
+  // 後続のメイン会話の思考・本文をそのカードに取り込まない。
   it('keeps merged background subagent blocks from capturing main-thread text', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-background', 'agent-1', 'completed', 20, {
@@ -2456,6 +2613,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】安全投影で前景（foreground）のサブエージェント 2 つの間に思考が挟まると、groupParallelAgents()
+  // （parallelAgentGrouping.ts。連続するサブエージェントを「並列エージェント」枠にまとめる処理）が
+  // 誤って 1 つの並列枠にまとめないことを確認する。間の思考が消えたり順序が崩れたりするのを防ぐ。
   it('keeps foreground subagent launches separate from intervening thinking in safe projection', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -2502,6 +2662,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(items.some((item) => item.type === 'parallel_agents')).toBe(false);
   });
 
+  // 【補足】サブエージェント実行中でも、parentToolCallId を持たない本文はメイン会話に置き、カードの subContent に入れない。
   it('keeps unparented assistant text in the main transcript', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1', 'agent-call-1', 'in_progress', 10, {
@@ -2533,6 +2694,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ).not.toHaveProperty('subContent');
   });
 
+  // 【補足】ここから本文結合の基本規則。連続するアシスタントの断片（ストリーミングチャンク）は 1 メッセージにまとめる。
   it('merges streaming assistant chunks into one message', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'hello ', 1, true),
@@ -2550,6 +2712,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】スラッシュコマンドの出力（source: slash_command）は前後のモデル返信と結合しない。
+  // 結合すると、コマンドの通知文がモデルの返信の一部に見えてしまう。
   it('keeps adjacent slash-command output and model replies separate', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'Earlier model text.', 1),
@@ -2568,6 +2732,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages[2]).not.toHaveProperty('source');
   });
 
+  // 【補足】segmentId（履歴レコード上の位置を示す識別子）が異なる本文は、連続していても別メッセージとして残す。
   it('keeps identity-tagged assistant segments as separate messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'first', 1, false, {
@@ -2584,6 +2749,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ユーザーが直接実行したシェル（! ls）の出力は user_shell メッセージ（コマンドと出力のペア）になる。
   it('creates standalone user_shell message for user shell output', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('u1', 'user', '! ls', 1),
@@ -2605,6 +2771,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ここから開発者向けノイズの非表示（debug ブロックのフィルタ）の検証。
+  // SDK の正規化処理は、知らないイベントを debugReason: 'unrecognized_*' 付きの debug ブロックにする。
+  // それを画面に出すと JSON ダンプが会話に溢れるため隠す。一方、壊れた既知イベント（malformed_*）は不具合の兆候なので残す。
   it('filters language_changed daemon debug noise', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -2629,6 +2798,11 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // blocks projected or persisted by an SDK older than `debugReason` still
     // arrive with no reason. They must keep being filtered — and not only the
     // two event types that used to be suppressed by name.
+    // 日本語訳: `WebShellTranscript` は呼び出し元から投影済みのブロックを受け取るので、`debugReason` より古い SDK が
+    // 投影/保存したブロックは理由なしのまま届く。それらも引き続きフィルタせねばならない。しかも、以前に名前で
+    // 抑制していた 2 種類のイベントだけでなく、すべての未知イベントを対象にする。
+    // 【補足】そのため debugReason が無いときは「<イベント名> (unrecognized daemon event): <payload>」という
+    // 旧形式の文字列に一致するかで判定する（transcriptToMessages.ts の LEGACY_UNRECOGNIZED_EVENT_PATTERN）。
     const legacy = (id: string, text: string) =>
       ({
         id,
@@ -2660,6 +2834,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
   it('filters unrecognized session_update kinds the daemon adds later', () => {
     // The event kind here is deliberately one no normalizer case handles: the
     // filter must key off `debugReason`, not a list of known-noisy prefixes.
+    // 日本語訳: ここで使うイベント種別は、どの正規化ケースも扱わないものをわざと選んでいる。フィルタは
+    // 「既知のうるさい接頭辞の一覧」ではなく `debugReason` を見て判断しなければならない。
     const messages = transcriptBlocksToDaemonMessages([
       {
         id: 'debug-2',
@@ -2679,6 +2855,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // A newer SDK may stamp reasons this build's `DaemonUiDebugReason` does
     // not list; the category prefix is the contract. `unrecognized_*` noise
     // hides, `malformed_*` defect signals keep rendering.
+    // 日本語訳: 新しい SDK は、このビルドの `DaemonUiDebugReason`（列挙型）に無い理由を付けてくるかもしれない。
+    // 契約はカテゴリの接頭辞である。`unrecognized_*` のノイズは隠し、`malformed_*` の不具合シグナルは描画し続ける。
     const block = (id: string, debugReason: string, text: string) =>
       ({
         id,
@@ -2709,6 +2887,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
   it('keeps malformed-payload debug blocks visible', () => {
     // A frame the client *does* know about arrived broken — that is a real
     // defect signal, not forward-compatibility noise.
+    // 日本語訳: クライアントが *知っている* フレームが壊れて届いた。それは前方互換のノイズではなく、本物の不具合のシグナルである。
     const messages = transcriptBlocksToDaemonMessages([
       {
         id: 'debug-3',
@@ -2737,6 +2916,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // `usage_update` blocks, but a transcript persisted or projected before
     // that still holds them, and `WebShellTranscript` renders whatever its
     // caller passes — so without this the reported spam returns on upgrade.
+    // 日本語訳: 元々のスパム報告がこれ。#8790 で SDK は新たな `usage_update` ブロックを挿入しなくなったが、
+    // それ以前に保存/投影されたトランスクリプトにはまだ残っている。`WebShellTranscript` は呼び出し元が渡したものを
+    // そのまま描画するので、この処理がないとアップグレード時に報告されたスパムが再発する。
     const legacy = (id: string, text: string) =>
       ({
         id,
@@ -2759,6 +2941,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // `DaemonEvent.data` is `unknown`, and `stringifyJson` returns strings
     // verbatim, primitives as `42` / `true` / `null`, and `''` for undefined.
     // Keying the match on a leading `{` let all of those through.
+    // 日本語訳: `DaemonEvent.data` の型は `unknown` で、`stringifyJson` は文字列をそのまま返し、プリミティブは
+    // `42` / `true` / `null` に、undefined は `''` にする。先頭の `{` で判定していた旧実装ではそれらがすべて素通りしていた。
     const legacy = (id: string, payload: string) =>
       ({
         id,
@@ -2786,6 +2970,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // The text match is a compatibility shim, so it must be scoped to `debug`
     // blocks and anchored to the whole projection. Matching the marker as a
     // substring would hide any block that merely relays it.
+    // 日本語訳: テキスト一致は互換性のための応急処置（shim）なので、`debug` ブロックに限定し、投影文字列全体に
+    // アンカー（先頭から末尾まで一致）させねばならない。目印を部分文字列として照合すると、単にそれを中継しただけの
+    // ブロックまで隠してしまう。
     const block = (
       id: string,
       kind: string,
@@ -2804,18 +2991,21 @@ describe('transcriptBlocksToDaemonMessages', () => {
 
     const messages = transcriptBlocksToDaemonMessages([
       // A status line is real content even when it quotes the marker.
+      // 日本語訳: ステータス行は、目印を引用していても本物の内容である。
       block(
         'status-1',
         'status',
         'peer reported (unrecognized daemon event): malformed frame',
       ),
       // A legacy malformed payload relaying an upstream message.
+      // 日本語訳: 上流のメッセージを中継している旧形式の malformed ペイロード。
       block(
         'legacy-malformed',
         'debug',
         'permission_request: {"message":"peer said (unrecognized daemon event): x"}',
       ),
       // A client-dispatched summary that happens to quote it.
+      // 日本語訳: たまたま目印を引用している、クライアントが発行した要約。
       block(
         'client-1',
         'debug',
@@ -2823,6 +3013,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
         { source: 'model_switch_summary' },
       ),
       // A status block whose text starts with a suppressed session-update kind.
+      // 日本語訳: 抑制対象の session-update 種別で始まる本文を持つステータスブロック（debug ではないので隠さない）。
       block('status-2', 'status', 'usage_update: {"used":1}'),
     ]);
 
@@ -2838,6 +3029,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // The prefix list is a compatibility shim for a specific projection
     // shape, not a content filter: it must not hide a block the normalizer
     // explicitly classified, nor text that merely starts with the word.
+    // 日本語訳: 接頭辞リストは特定の投影形式のための互換 shim であり、内容フィルタではない。正規化処理が明示的に
+    // 分類したブロックも、単にその単語で始まるだけの文章も隠してはならない。
     const messages = transcriptBlocksToDaemonMessages([
       {
         id: 'malformed-1',
@@ -2865,6 +3058,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // Web Shell dispatches its own `debug` event for the model-switch summary.
     // Only the normalizer stamps `debugReason`, so client-side debug blocks
     // must not be swept up by the unrecognized-event filter.
+    // 日本語訳: Web Shell はモデル切り替えの要約のために独自の `debug` イベントを発行する。`debugReason` を付けるのは
+    // 正規化処理だけなので、クライアント側の debug ブロックが未知イベントのフィルタに巻き込まれてはならない。
     const messages = transcriptBlocksToDaemonMessages([
       {
         id: 'debug-4',
@@ -2891,6 +3086,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】SDK が出す「Model switched: …」のステータスは、上のクライアント側要約と重複するので隠す。
   it('filters SDK model switch status noise', () => {
     const messages = transcriptBlocksToDaemonMessages([
       statusBlock('st1', 'Model switched: qwen3-coder-plus(openai)', 1),
@@ -2899,6 +3095,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages).toEqual([]);
   });
 
+  // 【補足】本文が空でも source/data を持つ構造化ステータス（例: goal 設定）はそのまま残す。描画側が data から表示を組み立てる。
   it('preserves structured status source and data', () => {
     const data = {
       kind: 'set',
@@ -2925,7 +3122,10 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここからツールに伴うシェル出力（shell ブロック）の付け先の検証。直前の tool_group 内のツールへ出力として付ける。
   it('appends shell output to preceding tool_group', () => {
+    // 【補足】includeSourceIdentity: true なので、グループとツールの sourceBlockIds に元ブロック（t1 と sh1）が記録される。
+    // この ID は、表示中の行がどの元ブロックから作られたかを辿る（削除や識別の）ために使われる。
     const messages = transcriptBlocksToDaemonMessages(
       [
         toolBlock('t1', 'tc1', 'completed', 1, {
@@ -2951,6 +3151,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】シェル出力の後に同じツールの完了ブロックが来ても、付けた出力は消えずに残り、タイトル・状態・終了時刻だけ更新される。
   it('keeps shell output attached when the tool later completes', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'in_progress', 1, {
@@ -2977,6 +3178,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ツールの rawOutput がオブジェクト（構造化出力）のとき、それを文字列化してシェル出力の前に連結しない。シェル出力で置き換える。
   it('does not stringify structured raw output before shell text', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, {
@@ -2992,6 +3194,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toBe('output text');
   });
 
+  // 【補足】ユーザー発言の直後に続く複数のシェル出力は、1 つの合成シェルツールの出力として連結する。
   it('concatenates multiple shell blocks after user message', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('u1', 'user', '! find .', 1),
@@ -3006,6 +3209,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】グループ内に複数ツールがあるとき、シェル出力は「実行中（running）の execute 種別ツール」に付ける（Read には付けない）。
   it('attaches shell output to the running execute tool in a merged group', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc-bash', 'running', 1, {
@@ -3026,6 +3230,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tools?.[1]?.rawOutput).toBeUndefined();
   });
 
+  // 【補足】execute ツールが複数あるときは、最も新しい実行中のものに付け、完了済みの出力は上書きしない。
   it('attaches shell output to the most recent running execute tool', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc-bash-1', 'completed', 1, {
@@ -3053,6 +3258,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】すべて完了済み（履歴のリプレイ等）なら、最後の execute ツールへフォールバックして付ける。
   it('falls back to the last execute tool when every status is terminal', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc-bash', 'completed', 1, {
@@ -3073,6 +3279,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tools?.[1]?.rawOutput).toBeUndefined();
   });
 
+  // 【補足】思考はツールを挟んでも別々の thinking 行になり、本文もツールの後は新しいメッセージになる（時系列順の維持）。
+  // 【推測】テスト名の「merges thought across」は旧仕様の名残で、現在の期待値は思考も分割されている。
   it('merges thought across interleaved tool blocks but splits content after tools', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('t1', 'thought', 'thinking part 1', 1),
@@ -3093,6 +3301,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】思考とツールが交互に並ぶ場合、出現順どおりに thinking / tool_group が交互に並ぶ。
   it('keeps thought blocks after tool groups in transcript order', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('t1', 'thought', 'first thought', 1),
@@ -3115,6 +3324,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】バックグラウンドで並列起動された Agent が完了扱いのブロックで届いても、タイトル・引数（rawInput→args）・
+  // rawOutput がそれぞれのカードに失われず残ることを確認する。
   it('preserves title, args, and rawOutput on completed parallel agents', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1', 'call-1', 'completed', 10, {
@@ -3172,6 +3383,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】キャンセルされたサブエージェントは completed＋wasCancelled: true として表示し、
+  // details の理由文を rawOutput.reason / text に入れて利用者に見せる。
   it('keeps cancelled subagent tools complete with cancellation reason', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -3209,6 +3422,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ユーザー発言をまたいでアシスタント本文を結合しない（別ターンの返信は別メッセージ）。
   it('does not merge assistant text across user message boundaries', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'first reply', 1),
@@ -3223,6 +3437,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(assistantMsgs[1]).toMatchObject({ content: 'second reply' });
   });
 
+  // 【補足】Agent 以外のツールの権限要求ブロックは表示しない（確認ダイアログは別の UI で出すため）。
+  // その結果、権限要求の前後のアシスタント本文は 1 つに結合される。
   it('skips non-agent permission blocks', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'let me run that', 1),
@@ -3249,6 +3465,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ここから「型付きプレビュー（preview / resultPreview：daemon が生データを要約した表示用データ）」の扱い。
+  // 生の rawInput/rawOutput が取り除かれた（安全投影）状態でも、TODO リストの結果が描画できることを確認する。
   it('renders typed todo results after raw fields are removed', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3311,6 +3529,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】安全投影で TODO の preview が args に入り、extractTodosFromToolCall()（utils/todos.ts。TODO パネル用の抽出）で
+  // 取り出せることを確認する。結果が失敗のテキストでも TODO 一覧は失われない。
   it('keeps safe todo preview entries extractable with a text result', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3351,6 +3571,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ファイル差分（file_diff）の preview が args（path / oldText / newText）に、テキスト結果が rawOutput に入る。
   it('preserves typed file diff previews after raw fields are removed', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3383,6 +3604,9 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】MCP ツール（mcp__<サーバー>__<ツール> 形式の名前）の入力が無い/判別できない場合、preview から
+  // 空の引数 {} を推測して作らないこと。作ってしまうと getToolDescription()（toolFormatting.ts）が
+  // タイトルの代わりに空の引数を説明文として出してしまう。$name には各ケースの name が入る。
   it.each([
     { name: 'missing input', input: undefined },
     { name: 'null input', input: null },
@@ -3416,6 +3640,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(getToolDescription(tool!)).toBe(title);
   });
 
+  // 【補足】安全投影でキャンセルされた編集は failed として表示し、「適用済み」に見せない。
   it.each(['cancelled', 'canceled'])(
     'keeps %s edits unapplied in safe projection',
     (status) => {
@@ -3441,6 +3666,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】ここから既定の投影（safeToolProjection を指定しない通常モード）と安全投影の違いを固定する。
+  // 通常モードでは生の rawInput / rawOutput が正（authoritative）で、preview があっても置き換えない。
   it('keeps raw tool data authoritative in the default projection', () => {
     const rawInput = {
       file_path: 'src/generated.ts',
@@ -3470,6 +3697,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toEqual(rawOutput);
   });
 
+  // 【補足】通常モードでは preview/resultPreview の中身を一切読まないので、壊れた型付き投影が付いていても影響しない。
+  // as unknown as T は TypeScript の二段キャスト（型を強制的に変換する。Java のキャストより緩く実行時チェックはない）。
   it('does not inspect typed projections in the default projection', () => {
     const malformedTypedBlock = {
       ...toolBlock('write-malformed', 'write-call', 'completed', 1, {
@@ -3488,6 +3717,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toBe('RAW_OUTPUT');
   });
 
+  // 【補足】通常モードで生データが無く preview しかない場合も、preview を引数/出力に流用しない（どちらも undefined）。
   it('does not consume typed tool projections in the default projection', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('write-preview-only', 'write-call', 'completed', 1, {
@@ -3509,6 +3739,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toBeUndefined();
   });
 
+  // 【補足】開始ブロックの生データの後に preview だけの完了ブロックが来ても、生データを preview で上書きしない。
   it('does not replace raw tool data with completion previews', () => {
     const rawInput = {
       file_path: 'src/generated.ts',
@@ -3539,6 +3770,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toEqual(rawOutput);
   });
 
+  // 【補足】安全投影を明示したときは、複数ブロックにまたがる場合も完了ブロックの preview を採用する。
   it('uses completion previews when multi-block safe projection is explicit', () => {
     const blocks = [
       toolBlock('write-start', 'write-call', 'in_progress', 1, {
@@ -3572,6 +3804,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toBe('SAFE_COMPLETION_RESULT');
   });
 
+  // 【補足】安全投影では、生データがあっても型付き preview を使う（rawOutput の 'DO_NOT_EXPORT' のような内部情報を出さない）。
   it('uses typed tool projections when safe projection is explicit', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3602,6 +3835,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toBe('SAFE_RESULT');
   });
 
+  // 【補足】安全投影では preview が generic で使えなくても、生データ（secret 等）にはフォールバックしない。
+  // 共有・エクスポート用の表示に秘密情報が漏れるのを防ぐための重要な不変条件。
   it('never falls back to raw tool data in safe projection', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3631,6 +3866,10 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.content).toBeUndefined();
   });
 
+  // 【補足】解決済み（resolved）の権限要求の履歴を、安全投影ではツールカードとして描画する。
+  //   1. rejected（拒否）→ failed の状態で、preview の path を引数として表示
+  //   2. resolved（中立。承認/拒否が不明）→ completed として表示
+  //   3. 通常モードでは中立の解決済み権限要求は何も表示しない（本物のツールブロックが別に届くため）
   it('renders resolved permission history from safe identity fields', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3713,6 +3952,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(runtimeNeutral).toEqual([]);
   });
 
+  // 【補足】includeSourceIdentity: true のとき、結合されたアシスタント本文は元ブロックの ID をすべて sourceBlockIds に保持する。
   it('retains every source block when assistant blocks merge', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3731,6 +3971,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】サブエージェント配下の本文・子ツールの元ブロック ID も、トップレベルのカード（とグループ）に集約される。
+  // 子ツール自身の sourceBlockIds は自分のブロックだけ。
   it('retains nested subagent sources on the top-level rendered item', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -3768,6 +4010,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここから権限要求（permission）ブロックの扱い。AskUserQuestion（ユーザーへ質問するツール）の権限要求からは
+  // 汎用のツールカードを合成しない（質問 UI は専用ダイアログで出すため）。前のアシスタント本文だけが残る。
   it('does not synthesize a generic tool card for AskUserQuestion permissions', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'I will ask for student info.', 1),
@@ -3807,6 +4051,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】AskUserQuestion では、権限要求ブロックが持つ詳細（タイトル・質問内容）を、ブロックの到着順にかかわらず
+  // 実ツールのカードへ反映する（実ツール側の rawInput は空 {} のため）。toolFirst=true は順序を逆にしたケース。
   it.each([false, true])(
     'uses AskUserQuestion permission details regardless of block order (tool first=%s)',
     (toolFirst) => {
@@ -3876,6 +4122,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】rawOutput が無いツールでは、content のテキスト（例: 検証エラー文）を出力として表示する。
   it('uses text content as raw output when a tool has no raw output', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('ask-failed', 'ask-call-failed', 'failed', 1, {
@@ -3908,6 +4155,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】失敗した AskUserQuestion では、入力のエコー（rawOutput/details に入った質問 JSON）より
+  // content の失敗理由テキストを優先して表示する。利用者が「なぜ失敗したか」を読めるようにするため。
   it('prefers AskUserQuestion failure text over echoed input', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('ask-failed', 'ask-call-failed', 'failed', 1, {
@@ -3970,6 +4219,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】未解決（pending）の Agent 権限要求はツールカードとして描画しない（承認ダイアログ側で表示される）。
   it('does not render pending permission blocks as tool messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4023,6 +4273,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages).toEqual([]);
   });
 
+  // 【補足】権限要求の後に本物の Agent ツールの更新が届いたら、それを同じ callId のカードに統合し、子ツールも入れ子にする。
   it('merges the real subagent tool update after a permission block', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4066,6 +4317,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(agent?.subTools?.[0]).toMatchObject({ callId: 'sub-a1' });
   });
 
+  // 【補足】合成済みの Agent ツール（confirming 状態）が既にあるところへ権限要求が来ても、カードを重複させない。
   it('does not duplicate a permission block when the synthetic agent tool already exists', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'agent-1', 'confirming', 1, {
@@ -4109,6 +4361,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(agent?.subTools?.[0]).toMatchObject({ callId: 'sub-a1' });
   });
 
+  // 【補足】既に実行中の Agent に対して「承認済み」の権限要求が後から届いても、状態を pending 等へ巻き戻さない。
   it('keeps existing subagent status after approved permission resolves', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'agent-1', 'in_progress', 1, {
@@ -4143,6 +4396,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】承認済み（selected:allow）の権限要求は、本物のツール更新が届くまで Agent カードの仮置き（placeholder）になる。
+  // その間に届いた子の思考・子ツールもそのカードに入り、最終更新で completed になる。
   it('uses resolved approved permission as agent placeholder until final update', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4191,6 +4446,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】バックグラウンド実行（run_in_background: true）の Agent の仮置きは「実行中サブエージェントのスタック」に積まない。
+  // 積むと、後続のメイン会話の思考・本文がカードの中に吸い込まれてしまう。
   it('does not put approved background permission placeholders on the active subagent stack', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4241,6 +4498,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】通常ツール（Agent 以外）の承認済み権限要求は、ツール本体の更新が届くまで仮のカードとして表示し続ける
+  // （承認直後に何も表示されない空白期間を作らないため）。
   it('keeps approved regular tool permission visible until tool update arrives', () => {
     const pendingMessages = transcriptBlocksToDaemonMessages([
       {
@@ -4326,6 +4585,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】'selected:allow_once' のような複合語の選択肢も「承認」と判定する（allow という語を含むため）。
   it('treats compound allow permission resolutions as approved', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4359,6 +4619,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】「デフォルトモードに切り替えて 1 回許可」（proceed_once_and_switch_to_default）も承認として扱う。
   it('treats switch-to-default permission resolutions as approved', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4396,6 +4657,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ツールが既に完了した後に（遅れて）承認済みの権限要求ブロックが届いても、完了状態・出力・終了時刻を上書きしない。
   it.each([
     'selected:proceed_once',
     'selected:proceed_once_and_switch_to_default',
@@ -4446,6 +4708,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】拒否（selected:cancel）された Agent の権限要求は、終了済み（failed）のカードとして描画する。
+  // pending のまま残すと、後続の思考・本文がそのサブエージェントの出力として吸い込まれてしまう。
   it('renders rejected permission as completed agent card', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('t1', 'thought', 'first thinking', 1),
@@ -4472,11 +4736,13 @@ describe('transcriptBlocksToDaemonMessages', () => {
 
     expect(messages).toHaveLength(4);
     // First: thinking message
+    // 日本語訳: 1 件目: 思考メッセージ
     expect(messages[0]).toMatchObject({
       role: 'thinking',
       content: 'first thinking',
     });
     // Second: completed agent card (not pending)
+    // 日本語訳: 2 件目: 完了済みの Agent カード（pending ではない）
     const agentGroup = messages[1];
     expect(agentGroup.role).toBe('tool_group');
     if (agentGroup.role === 'tool_group') {
@@ -4487,6 +4753,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
       });
     }
     // Third: second thinking, fourth: response (not absorbed into agent subContent)
+    // 日本語訳: 3 件目は 2 つ目の思考、4 件目は返信（Agent の subContent に吸収されない）
     expect(messages[2]).toMatchObject({
       role: 'thinking',
       content: 'second thinking',
@@ -4497,6 +4764,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】'not_approved' のような否定語は、approve を含んでいても承認と見なさない（単語単位で判定している）。
   it('does not treat negative approval words as approved permissions', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4527,6 +4795,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】権限要求の前に既に本文がある場合、権限要求の後の思考・本文は新しいメッセージとして分ける。
   it('splits thought across permission boundary when content already exists', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('t1', 'thought', 'first thinking', 1),
@@ -4556,6 +4825,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ここからエラーブロックの変換。通常の error ブロックは再試行不可（retryable: false）のシステムエラー行になる。
   it('converts error blocks to system error messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4580,6 +4850,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ターンエラー（source: turn_error）は再試行可能（retryable: true）として、UI に「再試行」ボタンを出せるようにする。
   it('marks turn_error blocks as retryable system errors', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4606,6 +4877,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ループ検出（同じ操作の繰り返しを daemon が検出して停止）のエラーは、daemon の文言ではなく
+  // 翻訳済みラベル labels.loopDetected で表示し、再試行しても同じ結果になるので retryable: false にする。
   it('renders loop detection errors from a structured localized label', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -4630,6 +4903,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ループ停止の原因（loopReason）が分かれば labels.loopDetectedFor() の原因別文言を、
+  // 分からない（undefined を返す）・loop 情報が無い場合は汎用の loopDetected 文言を使う。
   it('prefers the cause label for a loop stop and falls back without one', () => {
     const loopError = (loop?: { loopType: string; loopReason?: string }) => ({
       id: 'err-loop',
@@ -4670,6 +4945,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(noLoop.content).toBe('Generic loop guidance.');
   });
 
+  // 【補足】モデルのストリームが途中で切れたエラー（errorKind: model_stream_interrupted）は翻訳済み文言にし、
+  // data に errorKind を追記する（既存の diagnosticId 等は残す）。
   it('renders model stream interruption errors from structured errorKind labels', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -4709,6 +4986,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】errorKind を持たない古い daemon の 'terminated' というエラー文も、ストリーム中断として翻訳済み文言に格上げする。
   it('upgrades older daemon terminated turn errors to localized text', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -4736,6 +5014,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】元の data が無いときは、errorKind のためだけに data を新設しない。
   it('does not add data solely for structured errorKind labels', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -4765,6 +5044,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages[0]).not.toHaveProperty('data');
   });
 
+  // 【補足】元の data がオブジェクトでない（文字列等）ときは { value: 元の値, errorKind } に包んで両方を残す。
   it('preserves non-object error data when adding structured errorKind', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [
@@ -4795,6 +5075,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】debugReason を持たない通常の debug ブロックは info のシステム行として表示する（ノイズ扱いしない）。
   it('converts debug blocks to system messages with info variant', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -4818,6 +5099,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】思考ブロックだけのときは thinking メッセージになる。
   it('creates thinking message for thought-only blocks', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('t1', 'thought', 'let me think about this', 1),
@@ -4834,6 +5116,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】入れ子のサブエージェント（Agent の中で起動された Agent）も parentToolCallId を辿って多段に入れ子にする。
+  // 外側カード → subTools に内側 Agent → さらにその subTools に Read、という 3 階層になる。
   it('handles nested subagent via parentToolCallId', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('parent-start', 'parent-1', 'in_progress', 10, {
@@ -4892,6 +5176,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(childTool?.subTools?.[0]?.callId).toBe('read-1');
   });
 
+  // 【補足】ユーザー発言を挟むと、アシスタント本文の結合状態（currentAssistantIdx 等）がリセットされる。
   it('user message resets assistant merge state', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'first', 1),
@@ -4918,6 +5203,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】ツールが無くても、思考と本文は種類が違うので別メッセージになる。
   it('keeps thought and assistant as separate messages without tools', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('t1', 'thought', 'analyzing...', 1),
@@ -4947,6 +5233,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(messages).toEqual([]);
   });
 
+  // 【補足】ツールと思考の間に空白だけのアシスタント断片（空白・改行・CRLF・タブ）が単独で来ても、
+  // 空の吹き出しを作らず捨てる。%j は値を JSON 形式でテスト名に埋め込む書式。
   it.each([' ', '\n', '\r\n', '\t'])(
     'omits a standalone whitespace assistant between tools and thinking: %j',
     (whitespace) => {
@@ -4965,6 +5253,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】一方、既存の本文の途中に来る空白だけの断片（段落区切りの改行など）は捨てずに連結し、usage も保持する。
   it('preserves whitespace chunks within existing assistant prose and usage', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('first', 'assistant', 'First paragraph.', 1, true),
@@ -4983,6 +5272,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】サブエージェント実行中に届いたステータス行は、カードの中ではなくメイン会話にシステム行として出す。
   it('keeps status blocks in the main transcript while subagent is active', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -5010,6 +5300,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ここからプロンプト中断（prompt_cancelled）。ラベル未指定時は英語の既定文言 'Request cancelled.' になる。
   it('renders prompt cancellation blocks as system messages', () => {
     const messages = transcriptBlocksToDaemonMessages([
       promptCancelledBlock('cancel-1', 20),
@@ -5027,6 +5318,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】中断までの経過時間（elapsedMs）を data に残し、描画側で「◯秒後に中断」と表示できるようにする。
   it('preserves cancellation duration for rendering', () => {
     const messages = transcriptBlocksToDaemonMessages([
       {
@@ -5041,6 +5333,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】labels.promptCancelled を渡すと、その翻訳済み文言で表示する。
   it('renders localized prompt cancellation messages', () => {
     const messages = transcriptBlocksToDaemonMessages(
       [promptCancelledBlock('cancel-1', 20)],
@@ -5059,6 +5352,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】完了済みの Agent の後の本文は、カードに入らずメイン会話に置く。
   it('keeps assistant text after a completed agent in the main transcript', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1', 'call-1', 'completed', 10, {
@@ -5082,6 +5376,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】トップレベルのサブエージェントはそれぞれ兄弟の tool_group になる（入れ子にしない）。
   it('creates sibling tool groups for top-level subagents', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1-start', 'agent-1', 'in_progress', 10, {
@@ -5107,6 +5402,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】details も rawOutput も無いキャンセルでは、rawOutput を合成せず undefined のままにする。
   it('cancelled agent without details returns rawOutput as-is', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -5129,6 +5425,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toBeUndefined();
   });
 
+  // 【補足】キャンセル時に既存の rawOutput オブジェクトがあれば、スプレッドで中身を保ったまま status/reason を追加する。
   it('cancelled agent with existing rawOutput object spreads and adds status/reason', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -5156,6 +5453,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ここから inferToolKind()（ツールの種類 kind をアイコン等のために推定する関数）の検証。
+  // daemon が明示した toolKind がツール名からの推定より優先される。
   it('inferToolKind uses toolKind over toolName when both present', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, {
@@ -5169,6 +5468,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.kind).toBe('search');
   });
 
+  // 【補足】ツール名からの推定は完全一致のみ（'grep' / 'glob' は search、'mygrep' は部分一致なので推定しない）。
   it('inferToolKind uses exact match for grep and glob', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, { toolName: 'grep' }),
@@ -5184,6 +5484,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tools?.[2]?.kind).toBeUndefined();
   });
 
+  // 【補足】キャンセル以外では、details（入力の要約）を結果の代わりに表示しない。
   it('does not fall back to input details as a non-cancelled tool result', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, {
@@ -5198,6 +5499,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.rawOutput).toBeUndefined();
   });
 
+  // 【補足】汎用ツールでは content のテキストを rawOutput に流用しない（content は別の描画経路で表示されるため、二重表示を防ぐ）。
   it('does not use content text as generic raw output', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, {
@@ -5222,6 +5524,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     ]);
   });
 
+  // 【補足】subagentSessionReady（サブエージェントのセッションが閲覧可能になったか）は一度 true になったら、
+  // 後のブロックが false / undefined を持ってきても true のまま維持する（表示のちらつき防止）。
   it.each([false, undefined])(
     'keeps merged readiness true when a later block supplies %s',
     (subagentSessionReady) => {
@@ -5245,6 +5549,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     },
   );
 
+  // 【補足】mergeToolCall()（同じ callId の更新ブロックを既存のツール呼び出しへ合成する関数）が、
+  // 完了ブロックのタイトル・状態・終了時刻・executionMode（foreground/background）・rawOutput を反映することを確認する。
   it('mergeToolCall updates fields from completion block', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -5282,6 +5588,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // Only the two known literals may flow through as authoritative; any
     // other value (corrupted recording, future runtime mode) must fall back
     // to the compatibility heuristic instead of forcing a classification.
+    // 日本語訳: 既知の 2 つのリテラル（'foreground' / 'background'）だけが正式な値として通ってよい。それ以外の値
+    // （記録の破損や将来の実行モード）は分類を強制せず、互換性のためのヒューリスティック（推定ロジック）にフォールバックする。
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
         title: 'Agent: work',
@@ -5307,6 +5615,10 @@ describe('transcriptBlocksToDaemonMessages', () => {
     // heuristic's defaultsToBackground branch would classify exactly this
     // block background and hide the inline result — the literal must win so
     // the downgrade direction stays pinned end-to-end.
+    // 日本語訳: 子セッションのトランスクリプトに現れる「格下げされた入れ子エージェント」のブロックの形にしてある。
+    // トップレベル風（parentToolCallId なし）で引数オブジェクトが空。正式なリテラルが無ければ、凍結された互換ヒューリスティックの
+    // defaultsToBackground 分岐がまさにこのブロックを background と判定し、インラインの結果を隠してしまう。
+    // 格下げの方向が端から端まで固定されるよう、リテラルが優先されねばならない。
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
         title: 'Agent: work',
@@ -5322,6 +5634,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool?.status).toBe('in_progress');
   });
 
+  // 【補足】ここから「何を挟むと本文の結合が切れるか」の検証。エラー行を挟んだアシスタント本文は結合しない。
   it('does not merge assistant across error block', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'analyzing...', 1),
@@ -5352,6 +5665,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】plan（作業計画）ステータスを挟んだ場合も結合しない。
   it('does not merge assistant across plan status block', () => {
     const plan = {
       sessionUpdate: 'plan',
@@ -5375,6 +5689,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】システムのステータス行を挟んだ場合も結合しない。
   it('does not merge assistant across system status block', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'working...', 1),
@@ -5397,6 +5712,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ユーザーのシェル実行（! ls とその出力）を挟んだ場合も結合しない。
   it('does not merge assistant across standalone shell block', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('a1', 'assistant', 'before shell', 1),
@@ -5411,6 +5727,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(assistantMsgs[1]).toMatchObject({ content: 'after shell' });
   });
 
+  // 【補足】失敗したサブエージェントも、それまでの子の本文を subContent に保持し、その後の親なし本文はメイン会話に戻る。
   it('failed subAgent keeps parented content and allows assistant to return to main thread', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-start', 'agent-1', 'in_progress', 10, {
@@ -5442,6 +5759,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】ツール状態の正規化: running → in_progress、pending はそのまま、failed はそのまま、
+  // 綴り違いの 'canceled'（米綴り）も 'cancelled' と同様にキャンセル扱い（Agent なら completed 表示）になる。
   it('status mapping covers running, pending, failed, and canceled (alternate spelling)', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'running', 1, { toolName: 'Bash' }),
@@ -5456,6 +5775,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
 
     // tc1-tc3 are adjacent regular tools and share one group; the trailing
     // subagent call stays in its own single-tool group.
+    // 日本語訳: tc1〜tc3 は隣接する通常ツールなので 1 つのグループを共有する。末尾のサブエージェント呼び出しは単独のグループに残る。
     expect(messages).toHaveLength(2);
     const tools =
       messages[0].role === 'tool_group' ? messages[0].tools : undefined;
@@ -5468,6 +5788,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(tool4?.endTime).toBe(5);
   });
 
+  // 【補足】リプレイで完了ブロックの後に届いた親付きブロックも、カードの中に入れ子のまま残す（メイン会話に漏らさない）。
   it('parented blocks after completed subAgent remain nested', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-1', 'call-1', 'completed', 10, {
@@ -5493,6 +5814,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】サブエージェントの判定条件の検証。ツール名が 'task' のもの、または rawOutput.type が 'task_execution' のもの
+  // （ツール名が独自の 'my_runner' でも）をサブエージェントとして扱い、子の本文・ツールを入れ子にする。
   it('identifies subAgent by toolName task and rawOutput.type task_execution', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('task-start', 'task-1', 'in_progress', 10, {
@@ -5547,6 +5870,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(execTool?.subContent).toBe('Running...');
   });
 
+  // 【補足】表示用ツール呼び出し（DaemonMessageToolCall）には content は渡すが、locations や preview は渡さない
+  // （in 演算子でプロパティ自体が存在しないことまで確認している）。
   it('passes content but not locations or preview to DaemonMessageToolCall', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'tc1', 'completed', 1, {
@@ -5580,6 +5905,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect('preview' in tool!).toBe(false);
   });
 
+  // 【補足】権限要求由来の confirming 状態の Agent も（表示上は pending）、parentToolCallId で子ツールを入れ子にできる。
   it('Agent tool with confirming status (from permission_request) nests sub-tools via parentToolCallId', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'agent-call-1', 'confirming', 100, {
@@ -5617,6 +5943,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(agent!.subTools![1].callId).toBe('sub-tool-2');
   });
 
+  // 【補足】権限要求由来の並列 Agent 2 つが、それぞれ自分の子ツールだけを入れ子にする（取り違えない）。
   it('two parallel Agents from permission_request each nest their own sub-tools', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'agent-1', 'confirming', 100, {
@@ -5654,6 +5981,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(agentB!.subTools![0].callId).toBe('sub-b1');
   });
 
+  // 【補足】並列実行中のサブエージェントに対し、思考・本文も parentToolCallId に一致するカードへ振り分ける。
   it('nests parented text inside the matching parallel subagent', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'agent-1', 'running', 100, {
@@ -5686,6 +6014,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     );
   });
 
+  // 【補足】失敗したサブエージェントでも、親付きのシェルツールは子ツールとして入れ子にする。
   it('nests parented shell tools inside the matching failed subagent', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('agent-failed', 'agent-1', 'failed', 100, {
@@ -5717,6 +6046,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     });
   });
 
+  // 【補足】完了更新の後に（リプレイで）遅れて届いた親付きの思考も、カードの subContent に入る。
   it('nests parented replay text after a completed subagent update', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'agent-1', 'completed', 100, {
@@ -5737,6 +6067,7 @@ describe('transcriptBlocksToDaemonMessages', () => {
     expect(agent?.subContent).toBe('late parented thought');
   });
 
+  // 【補足】並列サブエージェント実行中でも、親なしの思考はメイン会話に置き、どのカードにも入れない。
   it('keeps unparented thought text in the main transcript', () => {
     const messages = transcriptBlocksToDaemonMessages([
       toolBlock('t1', 'agent-1', 'running', 100, {
@@ -5766,6 +6097,8 @@ describe('transcriptBlocksToDaemonMessages', () => {
   });
 });
 
+// 【補足】リプレイ（履歴再生）時の「どのエージェントが実行したか」（agent: 実行者のエージェントパス）の引き継ぎを検証する。
+// firstTool() は変換結果から最初のツール呼び出しを取り出す小さなヘルパー。
 describe('replayed agent identity', () => {
   function firstTool(blocks: DaemonTranscriptBlock[]) {
     return transcriptBlocksToDaemonMessages(blocks).find(
@@ -5773,6 +6106,7 @@ describe('replayed agent identity', () => {
     )?.tools[0];
   }
 
+  // 【補足】ブロックに agent（実行者の情報）があれば、その agentName をツールの agentPath として採用する。
   it('adopts the block agent path for a replayed Agent result', () => {
     const tool = firstTool([
       toolBlock('agent', 'agent-1', 'completed', 1_000, {
@@ -5787,6 +6121,7 @@ describe('replayed agent identity', () => {
     expect(tool?.agentPath).toBe('/root/general-purpose');
   });
 
+  // 【補足】リプレイに実行者情報が無ければ agentPath は付けない（推測で埋めない）。
   it('stays unattributed when the replay carried no identity', () => {
     const tool = firstTool([
       toolBlock('agent', 'agent-1', 'completed', 1_000, {
@@ -5797,6 +6132,9 @@ describe('replayed agent identity', () => {
   });
 });
 
+// 【補足】実行中のサブエージェントを、セッションを開き直して（リプレイで）表示したときの開始時刻の検証。
+// クライアントの受信時刻は開き直した時刻になってしまうため、実行中の Agent では daemon の開始時刻（serverTimestamp）を使う。
+// そうしないと経過時間の表示が「開き直した時点から」にリセットされてしまう。
 describe('running subagent replay start time', () => {
   function firstTool(blocks: DaemonTranscriptBlock[]) {
     return transcriptBlocksToDaemonMessages(blocks).find(
@@ -5804,6 +6142,7 @@ describe('running subagent replay start time', () => {
     )?.tools[0];
   }
 
+  // 【補足】受信時刻（10000/20000）がいつであっても、開始時刻は daemon の 1000 になる。
   it.each([10_000, 20_000])(
     'keeps the server start when reopened at %s',
     (receivedAt) => {
@@ -5817,6 +6156,7 @@ describe('running subagent replay start time', () => {
     },
   );
 
+  // 【補足】一方、完了/失敗済みの Agent・Agent 以外のツール・serverTimestamp が無い場合は、従来どおり createdAt（10000）を使う。
   it.each([
     ['Agent', 'completed', 1_000],
     ['Agent', 'failed', 1_000],
@@ -5836,6 +6176,10 @@ describe('running subagent replay start time', () => {
   );
 });
 
+// 【補足】権限要求ブロックと本物の Agent ツールブロックを統合するとき、実行中の経過時間（running clock）と矛盾しないことを検証する。
+// 3 通りの並び（権限要求のみ / 権限要求→本物 / 本物→権限要求）それぞれで:
+//   - 終了済み（拒否などで endTime がある）なら、終了時刻は権限要求の解決時刻（updatedAt=11000）、開始時刻は先頭ブロックの createdAt
+//   - 実行中なら、開始時刻は本物のブロックの serverTimestamp（2000）、本物が無ければ権限要求の serverTimestamp（1000）
 it.each(['selected:allow', 'selected:cancel'])(
   'keeps permission merging compatible with the running clock (%s)',
   (resolved) => {
@@ -5879,6 +6223,7 @@ it.each(['selected:allow', 'selected:cancel'])(
   },
 );
 
+// 【補足】subagentSessionReady（false / true / undefined）が、安全投影の有無にかかわらずそのまま表示用データへ渡ること。
 it.each([true, false])(
   'preserves subagent readiness with safeToolProjection=%s',
   (safeToolProjection) => {
@@ -5899,6 +6244,10 @@ it.each([true, false])(
   },
 );
 
+// 【補足】バックグラウンド実行（バックグラウンドタスク完了後に、メインエージェントが自動で始めるターン）の識別の検証グループ。
+// backgroundTurn は「どのバックグラウンドタスクの結果を処理する自動ターンか」を示す情報で、
+// turnId（自動ターンの ID）・taskId・toolUseId（起動元ツール呼び出し）・sourceTurnId（起動したユーザーターン）などを持つ。
+// 自動ターンの開始位置には「結果の目印（result marker）」となるシステム行（ID は 'background-turn:<turnId>'）が置かれる。
 describe('background execution identity', () => {
   const backgroundTurn = {
     turnId: 'auto-1',
@@ -5909,6 +6258,9 @@ describe('background execution identity', () => {
     label: 'Explore',
     startedAt: 10,
   };
+  // 【補足】自動ターンの開始ブロック（background_notification_turn_started）が明示されていてもいなくても、
+  // 目印のシステム行が 1 つ作られ、その後の自動返信・途中の差し込み入力・追加返信が順に並ぶことを確認する。
+  // 直前のユーザーの別の質問とその返信（promptId: user-2）とは混ざらない。
   it.each([true, false])(
     'retains a result marker and main replies (explicit start: %s)',
     (withStart) => {
@@ -5969,6 +6321,10 @@ describe('background execution identity', () => {
       });
     },
   );
+  // 【補足】タスク完了（completed/failed/cancelled）時の表示の 2 段階を検証する。
+  //   1. 完了通知だけの時点: ツールカードに終了時刻が付き、backgroundResultPending=true（結果はまだメインエージェント未処理）
+  //   2. 自動ターンが始まり通知が消費された後: backgroundResultPending=false、目印のシステム行が 1 つ（data に状態）、
+  //      生の通知（Raw notification）は表示せず、メインエージェントの要約返信が続く
   it.each(['completed', 'failed', 'cancelled'])(
     'shows one result marker with %s status and preserves the main reply',
     (status) => {
@@ -6054,6 +6410,8 @@ describe('background execution identity', () => {
       });
     },
   );
+  // 【補足】返信元のセッション情報（fromSession）を、完了ブロック・通知ブロックのどちらからでも読み取り目印に載せること。
+  // どちらにも無い（none）場合は付けない。
   it.each(['completion', 'notification', 'none'])(
     'reads the replying session from %s metadata',
     (source) => {
@@ -6115,6 +6473,9 @@ describe('background execution identity', () => {
       ).toEqual(source === 'none' ? undefined : fromSession);
     },
   );
+  // 【補足】永続化された（履歴に保存された）daemon の通知が、完了ステータスや自動返信より先に並んでいる場合も整合を取る。
+  // 自動ターンのツール呼び出しが返信より先に来る（toolFirst=true）ケースも含める。
+  // expect.soft は失敗してもテストを止めずに残りの検証を続ける（複数の失敗をまとめて報告する）vitest の機能。
   it.each([false, true])(
     'reconciles a persisted daemon notification before completion and automatic reply (tool first: %s)',
     (toolFirst) => {
@@ -6180,6 +6541,7 @@ describe('background execution identity', () => {
       });
     },
   );
+  // 【補足】promptId（実行/ターンの識別子）が異なる隣り合う返信は結合しない。
   it('does not merge neighboring replies from different executions', () => {
     expect(
       transcriptBlocksToDaemonMessages([
@@ -6190,6 +6552,8 @@ describe('background execution identity', () => {
       ]).map((message) => ('content' in message ? message.content : '')),
     ).toEqual(['First', 'Second']);
   });
+  // 【補足】完了通知が未消費の間は「処理待ち（awaitingProcessing: true）」のシステム行として表示し、自動ターンの目印は作らない。
+  // 通知が消費された（background_notification が届いた）時点で、完了行も通知行も表示から消える（結果は空配列）。
   it('shows completion before consumption without starting an automatic group', () => {
     const completed = textBlock(
       'completed',
@@ -6234,6 +6598,8 @@ describe('background execution identity', () => {
   });
 });
 
+// 【補足】ここから describe の外に置かれたバックグラウンド実行関連の追加ケース。
+// 自動ターン（backgroundTurn 付き）の最初のブロックがツール呼び出しでも、その前に結果の目印（システム行）を復元して挿入する。
 it('restores a background result marker before its first tool', () => {
   const backgroundTurn = {
     turnId: 'auto-1',
@@ -6257,6 +6623,8 @@ it('restores a background result marker before its first tool', () => {
   expect(messages[2]).toMatchObject({ role: 'tool_group' });
 });
 
+// 【補足】同じ taskId のタスクが再実行された場合、前回の実行に対する「消費済み」通知で今回の完了を消費済み扱いにしない。
+// 並び順（消費→完了）なら今回の完了は処理待ち（awaitingProcessing: true）のまま、（完了→消費）なら消費済みで非表示になる。
 it('does not mark a restarted task completion consumed by its previous run', () => {
   const backgroundTask = {
     taskId: 'reused-task',
@@ -6285,6 +6653,10 @@ it('does not mark a restarted task completion consumed by its previous run', () 
   expect(transcriptBlocksToDaemonMessages([completed, consumed])).toEqual([]);
 });
 
+// 【補足】同じ taskId で古い実行（old-execution）がまだ出力している最中に新しい結果が届いた場合:
+//   1. 古い実行の出力が新しい結果を消費済みにしたり、目印のラベル（状態）を書き換えたりしない
+//   2. 新しい結果は処理待ちのまま表示され、専用の消費通知が届いて初めて消える
+//   3. 最初の目印は最初のタスク（completed）の情報を保ち続ける
 it('does not let old execution output consume or relabel a newer result for the same task', () => {
   const backgroundTurn = {
     turnId: 'old-execution',
@@ -6350,6 +6722,8 @@ it('does not let old execution output consume or relabel a newer result for the 
   expect(after[0]).toMatchObject({ data: { backgroundTask: firstTask } });
 });
 
+// 【補足】daemon が付けた promptId（どのユーザープロンプトのターンか）が、変換後のメッセージに引き継がれることを検証する。
+// 巻き戻しや再送など、ターン単位の操作でメッセージを特定するために使われる。
 describe('transcript message prompt ids', () => {
   it('carries the daemon-stamped prompt id onto the messages it built', () => {
     const messages = transcriptBlocksToDaemonMessages([
@@ -6369,9 +6743,12 @@ describe('transcript message prompt ids', () => {
 
     // A replayed turn stamps the prompt's own block; a live turn may stamp the
     // answer instead. Both carry the same value.
+    // 日本語訳: リプレイされたターンではプロンプト自身のブロックに刻印され、ライブのターンでは回答側に刻印されることがある。
+    // どちらも同じ値を持つ。
     expect(promptIdOf('user-1')).toBe('prompt-1');
     expect(promptIdOf('assistant-4')).toBe('prompt-2');
     // A block without a stamp must not have one invented for it.
+    // 日本語訳: 刻印の無いブロックに対して promptId を勝手に作り出してはならない。
     expect(promptIdOf('assistant-2')).toBeUndefined();
   });
 });
@@ -6382,6 +6759,11 @@ describe('assistantBlockRendersAsSystemNotice', () => {
   // added to the renderer reaches both without editing either. The compression
   // rows are the case a list cannot express: their `meta.source` stays
   // `slash_command` and the renderer decides from the payload keys (#12141).
+  // 日本語訳: 確定（settlement）ガードとターン通知スキャナーは、それぞれ `meta.source` の一覧を持つ代わりにこの判定関数を参照する。
+  // そのため描画側に追加された通知の source は、どちらも編集せずに両方へ反映される。圧縮の行は一覧では表現できないケースで、
+  // `meta.source` は `slash_command` のままで、描画側がペイロードのキーから判断する（#12141）。
+  // 【補足】assistantBlockRendersAsSystemNotice() は「このアシスタントブロックはモデルの返信ではなくシステム通知として描画されるか」を返す。
+  // cases は [ラベル, ブロックの上書き内容, 期待値] のタプル配列で、下の for 文で 1 件ずつ it を生成する（it.each の代わり）。
   const cases: Array<[string, Partial<DaemonTextTranscriptBlock>, boolean]> = [
     [
       'a background notification',
@@ -6422,6 +6804,8 @@ describe('assistantBlockRendersAsSystemNotice', () => {
     ],
     // An unreadable payload means this client and the daemon disagree on the
     // schema, and the renderer lets the block's own text through as an answer.
+    // 日本語訳: 読めないペイロードは、このクライアントと daemon のスキーマが食い違っていることを意味し、
+    // 描画側はブロック自身のテキストを返信として表示する。だから通知扱いにはしない（false）。
     [
       'a compression payload this client cannot read',
       {
@@ -6450,6 +6834,7 @@ describe('assistantBlockRendersAsSystemNotice', () => {
     });
   }
 
+  // 【補足】アシスタント以外の種類（user）のブロックは常に通知ではない。
   it('reports a block of another kind as no notice', () => {
     expect(
       assistantBlockRendersAsSystemNotice(textBlock('u-1', 'user', 'hi', 1)),
@@ -6457,6 +6842,8 @@ describe('assistantBlockRendersAsSystemNotice', () => {
   });
 });
 
+// 【補足】汎用ラッパー（ツール名 'tool_call' で、実際のツール名と引数を rawInput.name / arguments に包んだ形）を、
+// 実イベントから reducer を通して変換したとき、本当のツール名（MCP ツール名）と引数で表示されることを確認する。
 it('projects generic tool wrappers into real names and arguments in chat messages', () => {
   const state = reduceDaemonTranscriptEvents(
     createDaemonTranscriptState(),
@@ -6485,6 +6872,8 @@ it('projects generic tool wrappers into real names and arguments in chat message
   });
 });
 
+// 【補足】セッションエージェント（セッションに参加する別のエージェント。例: reviewer）のメッセージ表示の検証グループ。
+// update() は session_update イベントを SDK で正規化するヘルパー、author は発言者エージェントの情報。
 describe('session agent messages', () => {
   const update = (update: Record<string, unknown>) =>
     normalizeDaemonEvent({
@@ -6499,6 +6888,8 @@ describe('session agent messages', () => {
     program: 'claude',
   };
 
+  // 【補足】エージェントの返信（source: agent_message）は、前後のメインアシスタント本文と結合せず独立したメッセージにし、
+  // author（名前・色）と agentMessage（実行 ID・状態・手順・トークン数）を付ける。メインの本文には付けない。
   it('renders an agent reply as its own authored message, apart from the main assistant text around it', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState(),
@@ -6553,6 +6944,7 @@ describe('session agent messages', () => {
     expect(assistants[2]).not.toHaveProperty('agentMessage');
   });
 
+  // 【補足】本文が空でも、失敗（offline 等）したエージェント返信は捨てずに残し、状態とエラーを表示できるようにする。
   it('keeps a failed agent reply with no text, so its status still shows', () => {
     const messages = transcriptBlocksToDaemonMessages([
       textBlock('agent-block', 'assistant', '', 1, false, {
@@ -6584,6 +6976,7 @@ describe('session agent messages', () => {
     ]);
   });
 
+  // 【補足】ユーザーによる @メンション（agent_mention）は通常のユーザーメッセージとして表示し、author は付けない。
   it('renders an @-mention as an ordinary user message', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState(),
@@ -6612,6 +7005,7 @@ describe('session agent messages', () => {
     expect(message).not.toHaveProperty('author');
   });
 
+  // 【補足】エージェント自身がセッションへ投稿したメンションには author を付け、誰の投稿かを表示する。
   it('names the agent on a post an agent made into the session', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState(),
@@ -6640,6 +7034,8 @@ describe('session agent messages', () => {
 
   it("names the agent from an exported block's author, which carries no meta", () => {
     // The export document strips `meta` and keeps the agent as `author`.
+    // 日本語訳: エクスポート文書は `meta` を取り除き、エージェントを `author` として保持する。
+    // 【補足】そのため meta が無くても author からエージェントを判定し、user なら agent_mention、assistant なら agent_message として扱う。
     const exported = (
       id: string,
       kind: 'user' | 'assistant',

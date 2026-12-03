@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: tool-orchestration.ts の partitionToolCalls() のテスト。
+// モデルは 1 回の応答で複数のツール呼び出しを返すことがある。partitionToolCalls はそれを
+// 「並行実行してよいまとまり（concurrent バッチ）」と「1 つずつ順に実行するまとまり（serial バッチ）」に分ける。
+//   - 各ツールの isConcurrencySafe(args) が true なら並行実行して安全（例: Read / Grep / Glob の読み取り）
+//   - 連続する安全なツールは 1 つのバッチにまとめ、安全でないツール（Shell / Write 等）は 1 件ずつのバッチにする
+//   - 元の呼び出し順序は保つ（例: [Glob, Grep, Shell, Read, Read] → [並行{Glob,Grep}, 直列{Shell}, 並行{Read,Read}]）
+// 読み取りと書き込みが同時に走って結果が食い違うのを防ぎつつ、読み取りは並行化して速くするのが目的。
 import { describe, it, expect, vi } from 'vitest';
 import { partitionToolCalls, type ToolResolver } from './tool-orchestration.js';
 import type { ToolCallRequestInfo } from '../tool-executor/types.js';
@@ -16,7 +23,7 @@ import {
   WRITE_FILE_TOOL_NAME,
 } from './tool-names.js';
 
-/** Helper: build a minimal ToolCallRequestInfo stub. */
+/** Helper: build a minimal ToolCallRequestInfo stub. （訳）最小限の ToolCallRequestInfo スタブを作るヘルパー。 */
 function makeRequest(name: string, callId?: string): ToolCallRequestInfo {
   return {
     callId: callId ?? `call-${name}-${Math.random().toString(36).slice(2, 6)}`,
@@ -26,7 +33,7 @@ function makeRequest(name: string, callId?: string): ToolCallRequestInfo {
   };
 }
 
-/** Helper: build a minimal AnyDeclarativeTool stub with concurrency control. */
+/** Helper: build a minimal AnyDeclarativeTool stub with concurrency control. （訳）並行実行可否を指定できる最小限のツールスタブを作る。 */
 function makeTool(name: string, isSafe: boolean): AnyDeclarativeTool {
   return {
     name,
@@ -34,7 +41,7 @@ function makeTool(name: string, isSafe: boolean): AnyDeclarativeTool {
   } as unknown as AnyDeclarativeTool;
 }
 
-/** Helper: build a ToolResolver from a map of tool stubs. */
+/** Helper: build a ToolResolver from a map of tool stubs. （訳）ツールスタブの辞書から ToolResolver（名前→ツール）を作る。 */
 function makeResolver(tools: Record<string, AnyDeclarativeTool>): ToolResolver {
   return (name: string) => tools[name];
 }
@@ -89,6 +96,8 @@ describe('partitionToolCalls', () => {
   });
 
   it('interleaves concurrent and serial batches correctly', () => {
+    // （訳/補足）[Glob, Grep, Shell, ReadFile, ReadFile] の 5 件は、
+    // [{並行: Glob,Grep}, {直列: Shell}, {並行: ReadFile,ReadFile}] の 3 バッチになる。
     // [Glob, Grep, Shell, ReadFile, ReadFile]
     // -> [{concurrent: Glob,Grep}, {serial: Shell}, {concurrent: ReadFile,ReadFile}]
     const tools = {
@@ -126,8 +135,9 @@ describe('partitionToolCalls', () => {
     ]);
   });
 
+  // 【補足】登録されていないツールは安全かどうか分からないので、安全側に倒して直列扱いにする。
   it('treats unknown tools as non-safe (serial)', () => {
-    const resolver = makeResolver({}); // no tools registered
+    const resolver = makeResolver({}); // no tools registered （ツールを 1 つも登録しない）
     const requests = [makeRequest('unknown_tool')];
 
     const result = partitionToolCalls(requests, resolver);
@@ -137,6 +147,7 @@ describe('partitionToolCalls', () => {
     expect(result[0].requests[0].name).toBe('unknown_tool');
   });
 
+  // 【補足】未知のツールが間に入ると、前後の安全なツールは別々のバッチに分かれる（順序を保つため）。
   it('unknown tool breaks a concurrent batch', () => {
     const tools = {
       [GLOB_TOOL_NAME]: makeTool(GLOB_TOOL_NAME, true),
@@ -145,7 +156,7 @@ describe('partitionToolCalls', () => {
     const resolver = makeResolver(tools);
     const requests = [
       makeRequest(GLOB_TOOL_NAME),
-      makeRequest('mystery'), // unknown — serial
+      makeRequest('mystery'), // unknown — serial （未知のツール → 直列扱い）
       makeRequest(GREP_TOOL_NAME),
     ];
 
@@ -184,6 +195,7 @@ describe('partitionToolCalls', () => {
     expect(result[0].requests).toHaveLength(1);
   });
 
+  // 【補足】並行安全性は引数で変わりうる（例: シェルコマンドが読み取り専用かどうか）ので、args を渡して判定する。
   it('passes request args to isConcurrencySafe', () => {
     const tool = makeTool('shell', false);
     const resolver = makeResolver({ shell: tool });

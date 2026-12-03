@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: exit-plan-mode.ts の ExitPlanModeTool のテスト。
+// プランモード（調査と計画だけを行い、コードを変更しないモード）で作った plan ファイルをユーザーに見せ、
+// 承認されたらプランモードを抜けて実装に進むためのツール。enter-plan-mode.ts と対になる。
+// approved / feedback は、確認ダイアログ（権限パイプライン）でのユーザーの判断がツール引数として渡される想定【推測】。
+// 主な検証内容:
+// - 承認/却下時に返す文言と toolUseResult（plan 本文、status、filePath、feedback）
+// - プランモード外での呼び出し拒否（build 時の検証エラーとエラー分類データ）
+// - サブエージェントに束縛（bindSubagentContext）した場合は、グローバルな Config ではなく
+//   そのサブエージェント専用のプラン状態だけを操作すること
+// 実ファイルを一時ディレクトリに書き、plan ファイルの読み取りは本物の fs で行う。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ExitPlanModeTool } from './exit-plan-mode.js';
 import path from 'node:path';
@@ -18,7 +28,7 @@ describe('ExitPlanModeTool', () => {
   let mockConfig: Partial<Config>;
   let tempRootDir: string;
   let mockPlansDir: string;
-  /** The plan file path that the mock planStateManager returns. */
+  /** The plan file path that the mock planStateManager returns. （モックの planStateManager が返す plan ファイルのパス） */
   let defaultPlanFilePath: string;
 
   const SESSION_ID = 'test-session-123';
@@ -35,8 +45,10 @@ describe('ExitPlanModeTool', () => {
     mockPlansDir = fs.realpathSync(plansDirRaw);
 
     // Default plan file the mock planStateManager will return.
+    // モックの planStateManager が返す既定の plan ファイル。
     defaultPlanFilePath = path.join(mockPlansDir, 'test-plan.md');
 
+    // 【補足】既定は「プランモード中（isPlanMode: true）・通常の権限モード・対話モード」の Config モック。
     mockConfig = {
       getTargetDir: vi.fn().mockReturnValue(tempRootDir),
       setPermissionMode: vi.fn(),
@@ -65,13 +77,15 @@ describe('ExitPlanModeTool', () => {
     vi.restoreAllMocks();
   });
 
-  /** Write content to the default plan file and return its path. */
+  /** Write content to the default plan file and return its path. （既定の plan ファイルに内容を書き、そのパスを返す） */
   const writePlanFile = (content: string): string => {
     fs.writeFileSync(defaultPlanFilePath, content);
     return defaultPlanFilePath;
   };
 
   describe('execute — direct (permission pipeline)', () => {
+    // 【補足】startGoal: true で承認された場合、GoalManager に「承認済みプランを実行する」というゴールを設定する。
+    // plan が空白だけでもゴールは作られ、ゴール起動失敗の文言が出ないことを確認する。%j は引数を JSON 形式でテスト名に埋め込む。
     it.each(['# Plan', '   '])(
       'creates a Goal on the supplied Config for plan %j',
       async (content) => {
@@ -89,6 +103,8 @@ describe('ExitPlanModeTool', () => {
       },
     );
 
+    // 【補足】承認時: 権限モードは変更せず、プラン状態変更を 'review_approved' として通知し、
+    // 承認済みプランのパスを Config に記録する（後で実装中に参照できるように）。
     it('should approve with DEFAULT mode after an explicit review decision', async () => {
       writePlanFile('# Content');
       const invocation = tool.build({ approved: true });
@@ -106,6 +122,8 @@ describe('ExitPlanModeTool', () => {
       );
     });
 
+    // 【補足】approved を指定しない（ポリシーで自動許可された）場合に、例外なく実行できることだけを確認している。
+    // 【注意: 実装との差異】テスト名は「Plan review を報告しない」だが、そのことを確かめる expect が無い。
     it('does not report a Plan review when policy auto-allows execution', async () => {
       writePlanFile('# Content');
       const invocation = tool.build({});
@@ -114,7 +132,7 @@ describe('ExitPlanModeTool', () => {
     });
 
     it('should return empty-plan message when plan file is empty at execute time', async () => {
-      writePlanFile('   '); // whitespace only — trim() → ''
+      writePlanFile('   '); // whitespace only — trim() → '' （空白のみ。trim() すると空文字になる）
       const invocation = tool.build({});
       const result = await invocation.execute(new AbortController().signal);
 
@@ -129,6 +147,8 @@ describe('ExitPlanModeTool', () => {
       });
     });
 
+    // 【補足】却下時は plan 本文・status: 'rejected'・フィードバックを toolUseResult に残す（トランスクリプトに保存される）。
+    // モデルにはフィードバックを伝え、計画の修正を促す。
     it('should persist rejected status and feedback when user rejects with feedback', async () => {
       writePlanFile('# Content');
       const invocation = tool.build({
@@ -167,6 +187,7 @@ describe('ExitPlanModeTool', () => {
       });
     });
 
+    // 【補足】plan ファイルが存在せず読めない場合は、例外にせず plan: null として記録する。
     it('should persist a null plan when the rejected plan file cannot be read', async () => {
       const invocation = tool.build({
         approved: false,
@@ -202,6 +223,8 @@ describe('ExitPlanModeTool', () => {
       expect(tool.validateToolParams({ allowedPrompts: [] })).toBeNull();
     });
 
+    // 【補足】モデルが allowedPrompts（実装中に事前承認してほしい操作の一覧）を配列ではなく JSON 文字列で
+    // 渡してしまった場合も受け付け、検証時に配列へ変換して params に書き戻すことを確認する。
     it('should accept JSON string allowedPrompts and write back an array', () => {
       const params = {
         allowedPrompts: JSON.stringify([
@@ -222,6 +245,7 @@ describe('ExitPlanModeTool', () => {
       expect(error).toContain('not in plan mode');
     });
 
+    // 【補足】権限確認をすべて省略する bypassPermissions モードでも、プランモード外での呼び出しは拒否する。
     it('should reject when not in plan mode even with bypassPermissions', () => {
       mockConfig.isPlanMode = vi.fn().mockReturnValue(false);
       mockConfig.getPermissionMode = vi
@@ -231,6 +255,8 @@ describe('ExitPlanModeTool', () => {
       expect(error).toContain('not in plan mode');
     });
 
+    // 【補足】build() 時に投げられるエラーには、テレメトリ用の分類データ（data）が付く:
+    // 失敗段階はパラメータ検証、種別はツール状態（plan_mode_inactive）であることを確認する。
     it('should fail tool.build when invoked outside plan mode', () => {
       mockConfig.isPlanMode = vi.fn().mockReturnValue(false);
       mockConfig.getPermissionMode = vi.fn().mockReturnValue('default');
@@ -269,7 +295,8 @@ describe('ExitPlanModeTool', () => {
   });
 
   describe('subagent-bound (isolated plan state)', () => {
-    /** A minimal AgentLoopContext stub with a mutable toolPermissionContext. */
+    /** A minimal AgentLoopContext stub with a mutable toolPermissionContext. （変更可能な toolPermissionContext を持つ最小限の AgentLoopContext スタブ） */
+    // 【補足】planModeActive はサブエージェント専用のプランモードフラグ。ツールがこれを書き換えるかを検証に使う。
     const makeSubagentContext = (planModeActive: boolean) =>
       ({
         planModeActive,
@@ -286,13 +313,14 @@ describe('ExitPlanModeTool', () => {
 
     it('validate gates on the isolated plan flag, not global isPlanMode()', () => {
       // Global says NOT in plan mode, but the bound subagent context IS.
+      // グローバルな状態はプランモードではないが、束縛したサブエージェントの文脈はプランモードである。
       mockConfig.isPlanMode = vi.fn().mockReturnValue(false);
       tool.bindSubagentContext(makeSubagentContext(true));
       expect(tool.validateToolParams({})).toBeNull();
     });
 
     it('validate rejects when the subagent is not in plan mode', () => {
-      mockConfig.isPlanMode = vi.fn().mockReturnValue(true); // global true
+      mockConfig.isPlanMode = vi.fn().mockReturnValue(true); // global true （グローバルはプランモード）
       tool.bindSubagentContext(makeSubagentContext(false));
       expect(tool.validateToolParams({})).toContain('not in plan mode');
     });
@@ -307,6 +335,7 @@ describe('ExitPlanModeTool', () => {
       expect(result.returnDisplay).toBe('Exited plan mode');
       expect(ctx.planModeActive).toBe(false);
       // Global plan/permission state is untouched.
+      // グローバルなプラン状態・権限状態には触れない。
       expect(mockConfig.setPermissionMode).not.toHaveBeenCalled();
       expect(mockConfig.planStateManager!.exit).not.toHaveBeenCalled();
     });
@@ -324,6 +353,7 @@ describe('ExitPlanModeTool', () => {
       expect(result.llmContent).toContain('needs more detail');
       expect(result.toolUseResult).toMatchObject({ status: 'rejected' });
       // Still in plan mode — rejection does not exit.
+      // まだプランモードのまま。却下ではプランモードを抜けない。
       expect(ctx.planModeActive).toBe(true);
     });
   });

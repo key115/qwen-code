@@ -10,7 +10,26 @@
  *
  * Provides helpers to discover same-repo worktree paths from Git metadata and
  * to list or resolve transcript sessions across those worktrees.
+ *
+ * 日本語
+ * worktree を考慮したセッション探索。
+ *
+ * Git のメタデータから同じリポジトリに属する worktree のパスを見つけ出し、
+ * それらの worktree をまたいで transcript（会話ログ）セッションを一覧・解決するための補助関数群。
  */
+
+// 【補足】このファイルの役割:
+// transcript は「プロジェクトのパス」ごとに ~/.qwen/projects/<パスをサニタイズした名前>/ という
+// 置き場（このファイルでは bucket と呼ぶ）に保存される。git worktree を使うと同じリポジトリでも
+// checkout ごとにパスが違うため、bucket が分かれてしまい、別 worktree で行った会話が
+// --resume の一覧に出てこない。そこで本ファイルは:
+//   1. 同じリポジトリの worktree 一覧を Git メタデータから求める（getSameRepoWorktreePaths）
+//   2. ~/.qwen/projects/ 配下の bucket のうち、それらの worktree に属するものを探す
+//      （名前の一致に加え、JSONL 内の cwd を読んで所属を推定する）
+//   3. 複数 bucket のセッションをまとめて一覧化・番号付けし、ID や番号から再開対象を解決する
+// を提供する。主な呼び出し元: packages/harness/cli/src/utils/sessionUtils.ts、
+// cli/src/startup/rootCommandHandler.ts（--resume / --continue）、cli/src/acp/acpServer.ts、
+// cli/src/headless/sessionResume.ts。1 bucket 内の読み込み自体は transcriptSessionService.ts に委ねる。
 
 import {
   realpathSync,
@@ -53,6 +72,9 @@ import { beginResumeRead, isResumeReadError, type ResumeReadAttempt } from './tr
 
 /**
  * Resolve symlinks, falling back to the original path on failure.
+ *
+ * 日本語
+ * シンボリックリンクを解決した実パスを返す。失敗した場合（パスが存在しない等）は元のパスをそのまま返す。
  */
 function safeRealpath(p: string): string {
   try {
@@ -64,6 +86,7 @@ function safeRealpath(p: string): string {
 
 // ---------------------------------------------------------------------------
 // Same-repo worktree path discovery
+// （同じリポジトリに属する worktree パスの探索）
 // ---------------------------------------------------------------------------
 
 /**
@@ -76,11 +99,28 @@ function safeRealpath(p: string): string {
  * - Returns an empty array when repository metadata is unavailable or `cwd`
  *   is not inside a repository.
  * - All paths are NFC-normalized for macOS compatibility.
+ *
+ * 日本語
+ * `cwd` と同じ git リポジトリに属するすべての worktree の絶対パスを返す。
+ *
+ * - `git worktree list` コマンドは使わず、共通 Git ディレクトリ（commonDir）と、
+ *   リンクされた各 worktree の gitdir ファイルを直接読む。
+ * - `cwd` を含む worktree を先頭に置き、残りはアルファベット順に並べる。
+ * - リポジトリのメタデータが取れない場合や `cwd` がリポジトリ外の場合は空配列を返す。
+ * - macOS との互換のため、すべてのパスを Unicode の NFC 形式に正規化する
+ *   （macOS のファイルシステムは濁点等を分解形 NFD で返すことがあり、文字列比較がずれるため）。
+ * 【補足】手順:
+ *   1. メインの checkout（commonDir が <repo>/.git ならその親）と現在の worktree を集合に入れる。
+ *   2. <commonDir>/worktrees/<名前>/gitdir（checkout 側の .git ファイルへのパス）を読み、
+ *      その場所が本当に同じ commonDir を指す worktree かを確認してから追加する。
+ *   3. cwd を含む最も深い（長い）パスを「現在の worktree」として先頭にする。
  */
 export async function getSameRepoWorktreePaths(cwd: string): Promise<string[]> {
   try {
     // Resolve symlinks on the input cwd for consistent comparison
     // (e.g., macOS /var/folders -> /private/var/folders).
+    // （比較をぶれさせないため、入力 cwd のシンボリックリンクを解決する。
+    //  例: macOS では /var/folders が実際には /private/var/folders を指す）
     const resolvedCwd = safeRealpath(cwd);
 
     const layout = await resolveGitRepositoryLayout(cwd);
@@ -134,6 +174,12 @@ export async function getSameRepoWorktreePaths(cwd: string): Promise<string[]> {
 
     // Sort: current worktree first (the one containing cwd), then alphabetically.
     // Use longest matching path to find the most specific worktree containing cwd.
+    //
+    // 日本語
+    // 並び順: 現在の worktree（cwd を含むもの）を先頭に、残りはアルファベット順。
+    // cwd を含む worktree のうち最も具体的な（パスが最長の）ものを選ぶ。
+    // 【補足】managed worktree は <repo>/.qwen/worktrees/<slug> のようにメイン checkout の内側にあるため、
+    // 単純に「cwd を含むか」だけだとメイン checkout も一致してしまう。最長一致でこれを避ける。
     const normalizedCwd = resolvedCwd.normalize('NFC');
     let currentWorktree: string | undefined;
     for (const p of worktreePaths) {
@@ -165,11 +211,15 @@ export async function getSameRepoWorktreePaths(cwd: string): Promise<string[]> {
 
 // ---------------------------------------------------------------------------
 // Path normalization helpers
+// （パス正規化の補助関数）
 // ---------------------------------------------------------------------------
 
 /**
  * Normalizes a path for reliable comparison: resolves symlinks, normalizes
  * Unicode (NFC), and resolves to absolute.
+ *
+ * 日本語
+ * 確実に比較できるようパスを正規化する: シンボリックリンクを解決し、Unicode を NFC に正規化し、絶対パスにする。
  */
 export function normalizePathForCompare(p: string): string {
   const resolved = safeRealpath(p);
@@ -180,6 +230,11 @@ export function normalizePathForCompare(p: string): string {
  * Returns true if `child` is the same path as `parent` or a subdirectory of it.
  * Uses `path.relative()` to avoid startsWith false positives like
  * `/tmp/repo-extra` matching `/tmp/repo`.
+ *
+ * 日本語
+ * `child` が `parent` と同じパス、またはそのサブディレクトリなら true を返す。
+ * 文字列の startsWith だと `/tmp/repo-extra` が `/tmp/repo` に一致してしまう誤判定が起きるため、
+ * `path.relative()` を使う（相対パスが '..' で始まらず絶対パスでもなければ内側）。
  */
 export function isSameOrChildPath(child: string, parent: string): boolean {
   const childNorm = normalizePathForCompare(child);
@@ -192,22 +247,27 @@ export function isSameOrChildPath(child: string, parent: string): boolean {
 
 // ---------------------------------------------------------------------------
 // Worktree-aware session listing
+// （worktree を考慮したセッション一覧）
 // ---------------------------------------------------------------------------
 
 /**
  * Represents a discovered transcript bucket with full identity.
+ *
+ * 日本語
+ * 見つかった transcript の置き場（bucket）を、その身元情報一式とともに表す。
  */
 interface TranscriptBucket {
-  /** The real project root for this bucket (used for SessionStateStore, resume write-back). */
+  /** The real project root for this bucket (used for SessionStateStore, resume write-back). （この bucket の本当のプロジェクトルート。SessionStateStore や、再開後の書き戻し先に使う） */
   bucketProjectRoot: string;
-  /** Absolute path to `~/.qwen/projects/<sanitized>`. Used for listing JSONL files. */
+  /** Absolute path to `~/.qwen/projects/<sanitized>`. Used for listing JSONL files. （bucket ディレクトリの絶対パス。JSONL ファイルの列挙に使う） */
   bucketProjectDir: string;
-  /** The git worktree root that owns this bucket. */
+  /** The git worktree root that owns this bucket. （この bucket を所有する git worktree のルート） */
   ownerWorktreePath: string;
-  /** Path to display in UI for source attribution. */
+  /** Path to display in UI for source attribution. （どこ由来のセッションかを UI に表示するためのパス） */
   displaySourcePath: string;
 }
 
+// 【補足】現在の worktree ルートと、同じリポジトリに属すると判定された bucket の一覧。
 interface TranscriptBucketSet {
   currentWorktreeRoot: string;
   buckets: TranscriptBucket[];
@@ -215,11 +275,14 @@ interface TranscriptBucketSet {
 
 /**
  * JSONL 中的项目路径与实际存储目录匹配后，得到的仓库归属。
+ *
+ * 日本語
+ * JSONL 内に記録されたプロジェクトパスが実際の保存ディレクトリ（bucket 名）と一致したときに得られる、リポジトリ上の所属。
  */
 interface InferredBucketOwnership {
-  /** 保留原始路径拼写，以便继续定位既有存储目录。 */
+  /** 保留原始路径拼写，以便继续定位既有存储目录。 （元のパス表記をそのまま保持する。既存の保存ディレクトリを引き続き特定できるようにするため） */
   projectRoot: string;
-  /** The worktree path that actually owns this cwd. */
+  /** The worktree path that actually owns this cwd. （この cwd を実際に所有している worktree のパス） */
   ownerWorktreePath: string;
 }
 
@@ -231,6 +294,16 @@ interface InferredBucketOwnership {
  * worktree is removed, its old cwd still sits below the main repository path,
  * so a plain parent-path match would incorrectly attribute its transcript to
  * the main worktree.
+ *
+ * 日本語
+ * transcript の cwd が「既に Git から登録解除された managed worktree」の中を指している場合、
+ * その managed worktree のルートを返す。
+ *
+ * managed worktree（Qwen Code が自分で作る worktree）は `<repo>/<CONFIG_DIR>/worktrees/<slug>` の下に置かれる。
+ * worktree を削除した後も、その古い cwd はメインリポジトリのパスの内側にあるため、
+ * 単純に親パスで照合すると、その transcript をメイン worktree のものと誤って判定してしまう。
+ * 【補足】例: cwd = /repo/.qwen/worktrees/feat-x/src で feat-x が登録済み一覧に無ければ
+ * /repo/.qwen/worktrees/feat-x を返す。
  */
 function findRemovedManagedWorktreeRoot(
   projectRoot: string,
@@ -265,6 +338,8 @@ function findRemovedManagedWorktreeRoot(
   return undefined;
 }
 
+// 【補足】candidatePath が既知の worktree そのもの、または既知 worktree 直下の managed worktree
+// （<worktree>/<CONFIG_DIR>/worktrees/<slug>、ちょうど 1 階層）であれば true。
 function isRecognizedWorktreeOwner(
   candidatePath: string,
   knownWorktreePaths: readonly string[],
@@ -298,6 +373,8 @@ function isRecognizedWorktreeOwner(
   });
 }
 
+// 【補足】bucket 内の JSONL を更新日時の新しい順に最大 maxFiles 件返す。
+// 所属推定に使うのは最近のファイルだけで十分なため、全ファイルを読まずに済ませる。
 async function listRecentTranscriptFiles(
   bucketDir: string,
   maxFiles: number,
@@ -328,6 +405,7 @@ async function listRecentTranscriptFiles(
     .map((entry) => nodePath.join(bucketDir, entry.file));
 }
 
+// 【補足】最近の JSONL それぞれから、記録されたプロジェクトルート（bucket 名と一致する cwd）を読み出す。
 async function readRecentTranscriptProjectRoots(
   bucketDir: string,
   maxFiles = 3,
@@ -346,6 +424,13 @@ async function readRecentTranscriptProjectRoots(
 /**
  * 从最近的 JSONL 读取与 bucket 匹配的项目路径，再校验其仓库归属。
  * Hook 的执行目录可位于其他仓库；它不能替代原项目的存储身份。
+ *
+ * 日本語
+ * 最近の JSONL から bucket と一致するプロジェクトパスを読み取り、そのパスがどのリポジトリ（worktree）に
+ * 属するかを検証する。フックで作られた作業ディレクトリは別リポジトリにあることもあるが、
+ * それを元プロジェクトの保存上の身元の代わりにしてはいけない。
+ * 【補足】bucket 名はパスをサニタイズ（/ を - に置換等）したもので、長いパスは切り詰め + ハッシュ化されるため
+ * 名前から元のパスを完全には復元できない。そこで JSONL の中身から実パスを得て所属を判定する。
  */
 async function inferBucketOwnership(
   bucketDir: string,
@@ -370,6 +455,7 @@ async function inferBucketOwnership(
       }
 
       // Find the longest (most specific) matching worktree path.
+      // （一致する worktree パスのうち最長＝最も具体的なものを探す）
       let bestMatch: string | undefined;
       for (const wtPath of worktreePaths) {
         if (isSameOrChildPath(projectRoot, wtPath)) {
@@ -382,6 +468,12 @@ async function inferBucketOwnership(
       // current checkout. Only accept the path match when Git confirms that
       // both locations share the same common directory (linked worktrees do;
       // nested repositories do not).
+      //
+      // 日本語
+      // 入れ子になった独立リポジトリ（checkout 内に別の git clone を置いた場合など）も、
+      // ファイルシステム上は現在の checkout の子である。そのため、Git で両者が同じ共通ディレクトリ
+      // （commonDir）を共有していると確認できた場合だけパスの一致を採用する
+      // （リンクされた worktree は共有している。入れ子のリポジトリは共有していない）。
       if (
         bestMatch &&
         (await pathsBelongToSameGitRepository(projectRoot, bestMatch))
@@ -391,10 +483,12 @@ async function inferBucketOwnership(
     }
   } catch {
     // Bucket dir unreadable.
+    // （bucket ディレクトリが読めない。所属不明として null を返す）
   }
   return null;
 }
 
+// 【補足】2 つのパスが同じ commonDir（共有 .git ディレクトリ）を持つ＝同じリポジトリかを判定する。
 async function pathsBelongToSameGitRepository(
   left: string,
   right: string,
@@ -418,6 +512,16 @@ async function readGitCommonDir(cwd: string): Promise<string | undefined> {
 /**
  * 流式读取存储归属，不依赖启动元数据的行数。项目路径必须与实际 bucket
  * 编码相符；旧 bucket 仍可使用消息 cwd，不能被 Worktree 的 originalCwd 误改。
+ *
+ * 日本語
+ * JSONL をストリームで 1 行ずつ読み、保存上の所属（どのプロジェクトパスの bucket か）を求める。
+ * 起動時メタデータが何行目にあるかには依存しない。採用するプロジェクトパスは、実際の bucket 名の
+ * エンコード結果と一致しなければならない。古い bucket ではメッセージの cwd も使えるが、
+ * worktree の originalCwd によって誤った所属に書き換えられてはならない。
+ * 【補足】候補は worktree-state の originalCwd、workspace-directories の各ディレクトリ、各エントリの cwd。
+ * sanitizePath(候補) が bucket 名と一致した最初の候補を返す。
+ * strict = true のときは読み取りエラーを呼び出し側へ投げる（削除対象の確認など、読めないことを無視できない用途）。
+ * readline の `for await` は 1 行ずつ非同期に読むので、巨大ファイルでもメモリを圧迫しない。
  */
 async function readTranscriptBucketProjectRoot(
   filePath: string,
@@ -468,13 +572,16 @@ async function readTranscriptBucketProjectRoot(
   } catch (error) {
     if (strict) throw error;
     // Browsing may skip unreadable files; deletion must surface read errors.
+    // （一覧表示では読めないファイルを飛ばしてよいが、削除処理では読み取りエラーを表に出す必要がある）
   } finally {
+    // 【補足】途中で return してもストリームとファイルハンドルを確実に閉じる。
     rl.close();
     stream.destroy();
   }
   return null;
 }
 
+// 【補足】Windows のファイルシステムは大文字小文字を区別しないため、bucket 名の比較を小文字に揃える。
 function normalizeTranscriptBucketNameForCompare(name: string): string {
   return process.platform === 'win32' ? name.toLowerCase() : name;
 }
@@ -482,6 +589,11 @@ function normalizeTranscriptBucketNameForCompare(name: string): string {
 /**
  * 物理项目身份：跟随 symlink/junction（Windows 同时展开 8.3 短名）后的路径，
  * 用于判断两个字面路径是否指向同一目录。路径不可访问时退回字面绝对路径。
+ *
+ * 日本語
+ * 物理的なプロジェクトの身元キー: シンボリックリンク / ジャンクションをたどった後のパス
+ * （Windows では 8.3 形式の短い名前も展開する）。2 つの文字列上のパスが同じディレクトリを指すかの判定に使う。
+ * パスにアクセスできない場合は、文字どおりの絶対パスにフォールバックする。
  */
 function toProjectIdentityKey(projectPath: string): string {
   let resolved: string;
@@ -492,6 +604,8 @@ function toProjectIdentityKey(projectPath: string): string {
   }
   // realpath preserves the filesystem's spelling. Unicode normalization (or
   // case folding on case-sensitive Windows directories) is not file identity.
+  // （realpath はファイルシステム上の表記をそのまま保つ。Unicode 正規化や、大文字小文字を
+  //  区別する設定の Windows ディレクトリでの大小文字の同一視は、ファイルの同一性を意味しないので行わない）
   return nodePath.resolve(resolved);
 }
 
@@ -499,6 +613,15 @@ function toProjectIdentityKey(projectPath: string): string {
  * 判断两个字面路径是否为同一物理目录：先比较解析后的路径，再比较文件身份
  * （POSIX 为 st_dev + st_ino，Windows 为卷序列号 + FileID），覆盖 bind mount
  * 等 realpath 无法归一的别名。路径不可访问时只按解析后的路径判断。
+ *
+ * 日本語
+ * 2 つのパスが物理的に同じディレクトリかを判定する。まず解決後のパスを比べ、次にファイルの身元
+ * （POSIX ではデバイス番号 st_dev + inode 番号 st_ino、Windows ではボリュームシリアル番号 + FileID）を比べる。
+ * これで bind mount のように realpath では同一化できない別名もカバーする。
+ * パスにアクセスできない場合は解決後パスの比較結果だけで判断する。
+ * 【補足】`{ bigint: true }` は inode 等を BigInt（`0n` のような任意精度整数）で返させるオプション。
+ * Windows の FileID は 64 ビットで JavaScript の number（倍精度浮動小数点）では精度が落ちるため。
+ * ino が 0 のファイルシステム（同一性を保証できない）では一致とみなさない。
  */
 function isSameProjectDirectory(left: string, right: string): boolean {
   if (toProjectIdentityKey(left) === toProjectIdentityKey(right)) return true;
@@ -520,6 +643,11 @@ function isSameProjectDirectory(left: string, right: string): boolean {
 /**
  * 返回会话记录中与所在 bucket 名编码一致的项目路径，即写入时用来派生该
  * bucket 的项目根。旧记录没有可识别路径时返回 undefined。
+ *
+ * 日本語
+ * セッション情報に記録されたパスのうち、所属 bucket の名前とエンコード結果が一致するもの、
+ * つまり書き込み時にその bucket 名を導くのに使われたプロジェクトルートを返す。
+ * 古い記録で判別できるパスがない場合は undefined。
  */
 function findRecordedBucketOwnerPath(
   session: TranscriptSessionInfo,
@@ -547,6 +675,13 @@ function findRecordedBucketOwnerPath(
  * bucket 名是项目路径的有损编码，不同目录（如等长的非 ASCII 目录名）会折叠进
  * 同一个 bucket。会话记录的归属路径指向另一个物理目录时，它属于折叠进来的
  * 其他项目，当前项目不能列出或恢复它。
+ *
+ * 日本語
+ * bucket 名はプロジェクトパスの非可逆（lossy）なエンコードなので、別々のディレクトリ
+ * （例: 同じ長さの非 ASCII 名ディレクトリ。英数字以外はすべて '-' に置換されるため）が同じ bucket に
+ * まとめられてしまうことがある。セッション記録の所属パスが別の物理ディレクトリを指している場合、
+ * それはまとめて入り込んだ他プロジェクトのセッションなので、現在のプロジェクトで一覧表示・再開してはいけない。
+ * 【補足】例: /work/日本 と /work/中国 はどちらも -work--- のような同じ bucket 名になりうる。
  */
 function belongsToFoldedForeignProject(
   session: TranscriptSessionInfo,
@@ -572,6 +707,17 @@ function belongsToFoldedForeignProject(
  * recorded in the bucket's JSONL files. This prevents sibling repos with
  * similar sanitized names (e.g., `/tmp/repo-subdir` vs `/tmp/repo/subdir`)
  * from being incorrectly included.
+ *
+ * 日本語
+ * `~/.qwen/projects/` 配下の bucket のうち、与えられたいずれかの worktree パスに属するものをすべて見つける。対象は:
+ * - 完全一致（worktree ルートそのもの。例: `/repo` → `-repo`）
+ * - サブディレクトリ一致（例: `/repo/packages/foo` → `-repo-packages-foo`。サブディレクトリで起動した場合）
+ *
+ * サブディレクトリの bucket は、その bucket の JSONL に記録されたプロジェクトパスを使って所属を検証する。
+ * これにより、サニタイズ後の名前が似ている兄弟リポジトリ（例: `/tmp/repo-subdir` と `/tmp/repo/subdir`、
+ * どちらも `-tmp-repo-subdir` になる）を誤って含めることを防ぐ。
+ * 【補足】手順: (1) 各 worktree の bucket を完全一致として追加。(2) projects ディレクトリを走査し、
+ * 名前の接頭辞で候補を絞る。(3) 候補ごとに inferBucketOwnership() を並列実行して所属を確定。
  */
 async function discoverSameRepoBuckets(
   worktreePaths: string[],
@@ -579,6 +725,9 @@ async function discoverSameRepoBuckets(
   const indexed = worktreePaths.map((wtPath) => {
     // 根路径已带分隔符，生成子目录前缀前先去掉它，避免 C:\ 编码后重复追加 -。
     // 这里只调整匹配前缀，实际存储目录和后续 Git 归属校验仍使用原路径。
+    // （ルートパス（例: C:\ や /）は末尾に区切り文字が付いているので、サブディレクトリ用の接頭辞を作る前に
+    //  取り除く。そうしないと C:\ のエンコード結果の後ろに '-' が重複して付く。ここで調整するのは照合用の
+    //  接頭辞だけで、実際の保存ディレクトリやその後の Git 所属検証には元のパスを使う）
     const prefixRoot = wtPath.endsWith(nodePath.sep)
       ? wtPath.slice(0, -1)
       : wtPath;
@@ -586,6 +735,7 @@ async function discoverSameRepoBuckets(
       path: wtPath,
       prefix: normalizeTranscriptBucketNameForCompare(sanitizePath(prefixRoot)),
       // 长路径使用未截断的编码前缀筛选候选，再通过 transcript cwd 验证归属。
+      // （長いパスでは、切り詰める前のエンコード済み接頭辞で候補を絞り、その後 transcript の cwd で所属を検証する）
       rawPrefix: normalizeTranscriptBucketNameForCompare(
         prefixRoot.replace(/[^a-zA-Z0-9]/g, '-'),
       ),
@@ -593,6 +743,7 @@ async function discoverSameRepoBuckets(
   });
 
   // Always include the worktree roots themselves as exact buckets.
+  // （worktree ルート自身の bucket は、ディレクトリが実在しなくても常に完全一致の bucket として含める）
   const seen = new Set<string>();
   const results: TranscriptBucket[] = [];
   for (const wt of worktreePaths) {
@@ -609,6 +760,7 @@ async function discoverSameRepoBuckets(
   }
 
   // Scan ~/.qwen/projects/ for subdirectory buckets.
+  // （~/.qwen/projects/ を走査してサブディレクトリの bucket を探す）
   try {
     const projectsDir = getTranscriptProjectsDir();
     if (!existsSync(projectsDir)) {
@@ -618,6 +770,7 @@ async function discoverSameRepoBuckets(
     const dirents = await readdir(projectsDir, { withFileTypes: true });
 
     // Collect candidate subdirectory buckets for parallel validation.
+    // （並列で検証するため、サブディレクトリ bucket の候補をまず集める）
     const candidates: Array<{
       dirName: string;
       bucketDir: string;
@@ -635,6 +788,12 @@ async function discoverSameRepoBuckets(
         // For long paths (rawPrefix > MAX_SANITIZED_LENGTH): the dirName is truncated+hashed
         // so it will be shorter than rawPrefix. Use the truncated raw prefix for candidate
         // detection; transcript cwd validation will filter out false positives.
+        //
+        // 日本語
+        // 短いパス: rawPrefix === prefix なので、prefix + '-' で接頭辞が正確に一致するかを見る。
+        // 長いパス（rawPrefix が MAX_SANITIZED_LENGTH 超）: ディレクトリ名は切り詰め + ハッシュ付与されて
+        // rawPrefix より短くなる。そこで切り詰めた rawPrefix で候補を検出し、誤検出は後段の
+        // transcript cwd による検証で取り除く。
         const candidatePrefix =
           rawPrefix.length > MAX_SANITIZED_LENGTH
             ? rawPrefix.slice(0, MAX_SANITIZED_LENGTH)
@@ -654,6 +813,7 @@ async function discoverSameRepoBuckets(
     }
 
     // 校验 JSONL 的项目路径及 Git 归属，路径前缀只用于筛选候选。
+    // （JSONL に記録されたプロジェクトパスと Git 上の所属を検証する。パス接頭辞は候補の絞り込みにしか使わない）
     const validations = await Promise.all(
       candidates.map(async (candidate) => {
         const ownership = await inferBucketOwnership(
@@ -688,6 +848,8 @@ async function discoverSameRepoBuckets(
   return results;
 }
 
+// 【補足】現在のプロジェクトから「同じリポジトリの bucket 一式」を求める。
+// Git リポジトリでなければ（worktreePaths が空）、下の論理 bucket 1 つだけになる。
 async function getSameRepoTranscriptBucketSet(
   currentProjectRoot: string,
 ): Promise<TranscriptBucketSet> {
@@ -702,6 +864,11 @@ async function getSameRepoTranscriptBucketSet(
   // launch cwd (logical !== real) yields buckets keyed only by the real path.
   // Sessions are written under the logical cwd bucket, so always include it or
   // resume/list would never find them.
+  //
+  // 日本語
+  // getSameRepoWorktreePaths は cwd を realpath で解決するので、シンボリックリンク経由で起動した場合
+  // （論理パス !== 実パス）、bucket は実パスをキーにしたものしか得られない。しかしセッションは
+  // 論理 cwd の bucket に書き込まれるため、それを常に含めないと、再開や一覧でそのセッションが見つからない。
   const logicalBucket: TranscriptBucket = {
     bucketProjectRoot: currentProjectRoot,
     bucketProjectDir: getTranscriptProjectDir(currentProjectRoot),
@@ -723,6 +890,8 @@ async function getSameRepoTranscriptBucketSet(
   };
 }
 
+// 【補足】同一リポジトリ横断の一覧取得オプション。各項目の意味は transcriptSessionService.ts の
+// ListTranscriptSessionsOptions と同じで、currentProjectRoot が探索の起点になる。
 export interface ListSameRepoTranscriptSessionsOptions {
   currentProjectRoot: string;
   currentSessionId?: string;
@@ -732,6 +901,8 @@ export interface ListSameRepoTranscriptSessionsOptions {
   resumeAttempt?: ResumeReadAttempt;
 }
 
+// 【補足】2 つの範囲（scope）の一覧。current = 現在の worktree のセッションのみ、
+// all = 同じリポジトリの全 worktree のセッション。ピッカーで表示範囲を切り替えるのに使う。
 export interface TranscriptSessionScopes {
   current: TranscriptSessionInfo[];
   all: TranscriptSessionInfo[];
@@ -742,6 +913,7 @@ interface LoadedTranscriptBucket {
   sessions: TranscriptSessionInfo[];
 }
 
+// 【補足】旧形式（JSONL ではなく別ファイル = sidecar に保存されていた）worktree 状態を読む。読めなければ null。
 async function readSessionWorktreeState(
   projectRoot: string,
   sessionId: string,
@@ -767,6 +939,18 @@ async function readSessionWorktreeState(
  * JSONL worktree state is authoritative when present. The legacy sidecar is
  * consulted only for transcripts written before `worktree-state` existed.
  * transcriptProjectRoot remains unchanged for resume write-back.
+ *
+ * 日本語
+ * セッション情報に、transcript の保存場所・論理プロジェクト・出所の worktree という 3 種類の身元情報を付け加える。
+ *
+ * worktree 内のセッションでも、transcript は元の bucket に書き続けることがある
+ * （例: cwd も明示的に指定された場合）。その場合、JSONL 内の worktree 状態があればそれを正とする。
+ * 旧形式の sidecar ファイルは、`worktree-state` エントリが存在する以前に書かれた transcript に対してだけ参照する。
+ * transcriptProjectRoot は、再開後の書き戻し先として変更しない。
+ * 【補足】結果として session.sourceWorktreePath が設定されるのは「現在の worktree 以外から来たセッション」だけで、
+ * UI はこれを使って「別 worktree のセッション」と表示する。
+ * logicalWorktreePathsByProjectRoot は Git 探索結果の Promise キャッシュで、同じプロジェクトに対する
+ * getSameRepoWorktreePaths() の重複実行を避ける（Promise をキャッシュするので並行呼び出しでも 1 回で済む）。
  */
 async function annotateSessionSource(
   session: TranscriptSessionInfo,
@@ -790,6 +974,9 @@ async function annotateSessionSource(
       worktreeState = projectLegacyWorktreeState(legacyState);
       // 将旧 sidecar 投影到与 JSONL 相同的公开 Session 结构，使
       // Headless、ACP 与 TUI 共用兼容行为，且不覆盖显式 null。
+      // （旧 sidecar の内容を JSONL 由来と同じ公開セッション構造へ写し替え、ヘッドレス・ACP・TUI が
+      //  同じ互換動作を共有できるようにする。明示的な null（worktree から退出済み）は上書きしない。
+      //  ここに来るのは worktreeState === undefined の場合だけなので null は保たれる）
       session.worktreeSession = worktreeState;
       session.cwd = worktreeState.worktreePath;
     }
@@ -801,6 +988,11 @@ async function annotateSessionSource(
     bucket.bucketProjectRoot;
   session.displayProjectPath = logicalProjectPath;
 
+  // 【補足】出所 worktree の決定:
+  //   (a) worktree 状態があり、そのパスが既知の worktree なら、それを出所とする。
+  //   (b) worktree 状態がなく、追加ディレクトリ[0]（論理プロジェクト）が bucket と違う場合は、
+  //       その論理プロジェクトが現在と同じリポジトリに属するか Git で確認し、属するならその worktree を出所とする。
+  //   (c) それ以外は bucket の所有 worktree のまま。
   if (
     worktreeState?.worktreePath &&
     isRecognizedWorktreeOwner(worktreeState.worktreePath, knownWorktreePaths)
@@ -844,6 +1036,8 @@ async function annotateSessionSource(
   }
 }
 
+// 【補足】複数 bucket のセッションを統合する: 同じ ID は更新日時が新しい方を残し、新しい順に並べて
+// index を 1 から振り直す。map で新しいオブジェクトを作るので、scope ごとに別々の index を持てる。
 function dedupeSortAndIndexSessions(
   loadedBuckets: LoadedTranscriptBucket[],
   scope: 'current' | 'all',
@@ -887,6 +1081,17 @@ function dedupeSortAndIndexSessions(
  * copy when another worktree contains a newer transcript with the same session
  * id, while retaining the existing newest-copy behavior for the all-worktrees
  * scope.
+ *
+ * 日本語
+ * 1 回の bucket 走査で、現在の worktree のセッション一覧と、同じリポジトリの全 worktree のセッション一覧を両方作る。
+ *
+ * 重複除去は scope ごとに独立して行う。これにより、別の worktree に同じセッション ID のより新しい
+ * transcript があっても current 側では現在の worktree のコピーを残しつつ、all 側では従来どおり
+ * 最新のコピーを採用する、という動作になる。
+ * 【補足】手順: (1) bucket 一式を求める。(2) 各 bucket を並列に listTranscriptSessions() で読む。
+ * (3) 折り込まれた他プロジェクトのセッション（belongsToFoldedForeignProject と同じ考え方）を除外。
+ * (4) annotateSessionSource() で出所情報を付与。(5) current / all それぞれで重複除去・番号付け。
+ * 主な呼び出し元: packages/harness/cli/src/utils/sessionUtils.ts（セッションピッカー）。
  */
 export async function listSameRepoTranscriptSessionScopes(
   options: ListSameRepoTranscriptSessionsOptions,
@@ -939,6 +1144,11 @@ export async function listSameRepoTranscriptSessionScopes(
             // A bounded catalog can miss a cwd inside a large message line.
             // Only a complete ownership probe may establish that old data has
             // no project identity; an unreadable file must not be admitted.
+            //
+            // 日本語
+            // 上限付きのカタログ読み取りでは、巨大なメッセージ行の中にある cwd を見落とすことがある。
+            // 古いデータに「プロジェクトの身元情報が無い」と確定できるのは完全な所属調査だけであり、
+            // 読めなかったファイルを一覧に入れてはいけない（そのため strict = true で読み、失敗したら除外する）。
             try {
               ownerPath =
                 (await readTranscriptBucketProjectRoot(
@@ -973,8 +1183,11 @@ export async function listSameRepoTranscriptSessionScopes(
             ),
           ),
         );
+        // 【補足】`satisfies T` は「この値が型 T に適合するか検査するが、値の型自体は推論結果のまま」にする
+        // TypeScript 4.9 以降の構文（`as T` のような強制キャストとは異なり、型エラーを隠さない）。
         return { bucket, sessions } satisfies LoadedTranscriptBucket;
       } catch (error) {
+        // 【補足】再開目的での予算超過・キャンセルは全体を止める。それ以外の bucket 単位の失敗は空扱いで続行。
         if (options.forResume && isResumeReadError(error)) throw error;
         runLogger.debug(
           `[worktree-discovery] failed to list sessions for bucket ${bucket.bucketProjectRoot}: ${error instanceof Error ? error.message : String(error)}`,
@@ -984,6 +1197,7 @@ export async function listSameRepoTranscriptSessionScopes(
     }),
   );
 
+  // 【補足】current 範囲は「出所が別 worktree でない」（sourceWorktreePath 未設定の）セッションだけ。
   const currentBuckets = loadedBuckets.map(({ bucket, sessions }) => ({
       bucket,
       sessions: sessions.filter((session) => !session.sourceWorktreePath),
@@ -1001,6 +1215,12 @@ export async function listSameRepoTranscriptSessionScopes(
  * fields (`transcriptProjectRoot`, `transcriptProjectDir`,
  * `sourceWorktreePath`) so resume can rebind the writer to the correct
  * transcript bucket, plus `displayProjectPath` for presentation.
+ *
+ * 日本語
+ * 現在のプロジェクトルートと、同じリポジトリの全 worktree をまたいで transcript セッションを一覧する。
+ * 返す各セッションには出所を追跡するフィールド（`transcriptProjectRoot`、`transcriptProjectDir`、
+ * `sourceWorktreePath`）が付いているので、再開時に writer を正しい bucket へ結び直せる。
+ * 表示用の `displayProjectPath` も付く。
  */
 export async function listSameRepoTranscriptSessions(
   options: ListSameRepoTranscriptSessionsOptions,
@@ -1009,6 +1229,7 @@ export async function listSameRepoTranscriptSessions(
   return scopes.all;
 }
 
+// 【補足】全プロジェクト横断一覧のオプション（--resume のピッカーで「すべてのプロジェクト」を選んだ場合など）。
 export interface ListAllProjectTranscriptSessionsOptions {
   currentSessionId?: string;
   includeFullContent?: boolean;
@@ -1021,6 +1242,13 @@ export interface ListAllProjectTranscriptSessionsOptions {
  * The project root is recovered from recent transcript project metadata rather
  * than from the lossy sanitized bucket name. Unreadable or unidentifiable
  * buckets are skipped so one damaged project does not block the browser.
+ *
+ * 日本語
+ * ~/.qwen/projects/ 直下にあるすべての bucket からセッションを一覧する（リポジトリを問わない）。
+ *
+ * プロジェクトルートは、非可逆なサニタイズ済み bucket 名からではなく、最近の transcript に記録された
+ * プロジェクト情報から復元する。読めない・身元を特定できない bucket は飛ばすので、
+ * 1 つの壊れたプロジェクトのせいでセッションブラウザー全体が使えなくなることはない。
  */
 export async function listAllProjectTranscriptSessions(
   options: ListAllProjectTranscriptSessionsOptions = {},
@@ -1108,6 +1336,8 @@ export async function listAllProjectTranscriptSessions(
   );
 }
 
+// 【補足】削除対象として特定されたセッションファイル。transcriptProjectRoot はセッション状態
+// （SessionStateStore）の後片付けに必要で、空の JSONL などで特定できない場合は省略される。
 export interface TranscriptDeletionTarget {
   sessionPath: string;
   transcriptProjectRoot?: string;
@@ -1117,6 +1347,14 @@ export interface TranscriptDeletionTarget {
  * Locate the exact persisted file for deletion, including empty transcripts.
  * Unlike the session browser, this never samples other files or requires
  * resumable messages. Only ENOENT means absence; I/O errors must reach callers.
+ *
+ * 日本語
+ * 削除するために、保存されている正確なファイルを特定する（空の transcript も対象）。
+ * セッションブラウザーと違い、他のファイルを抜き取り調査したり、再開可能なメッセージを要求したりはしない。
+ * 「存在しない」とみなすのは ENOENT のときだけで、それ以外の I/O エラーは呼び出し側へ伝えなければならない。
+ * 【補足】手順: (1) 全 bucket から <sessionId>.jsonl を探す。(2) 複数あれば、現在のプロジェクトの bucket →
+ * 更新日時が新しい順 → パス名順で 1 つ選ぶ。(3) そのプロジェクトルートを特定する。
+ * 誤って別のファイルを消したり、状態ファイルだけを取り残したりしないよう、曖昧な状況では例外にする方針。
  */
 export async function findTranscriptSessionForDeletion(
   currentProjectRoot: string,
@@ -1151,6 +1389,8 @@ export async function findTranscriptSessionForDeletion(
     } catch (error) {
       if (!isNodeError(error) || error.code !== 'ENOENT') throw error;
       // Do not report an orphaned worktree owner as successfully deleted.
+      // （JSONL が無いのに状態ファイル（state.json）だけが残っている場合、worktree の所有者情報などが
+      //  孤立している可能性がある。それを「削除成功」と報告しないよう例外にする）
       const statePath = nodePath.join(
         projectsDir,
         entry.name,
@@ -1168,6 +1408,8 @@ export async function findTranscriptSessionForDeletion(
       );
     }
   }
+  // 【補足】`Number(bool)` は true → 1、false → 0。`a || b` は a が 0（同順位）のときだけ b で比較する、
+  // という複数キーソートのイディオム。
   candidates.sort((a, b) => {
     const aCurrent = nodePath.dirname(a.sessionPath) === currentDir;
     const bCurrent = nodePath.dirname(b.sessionPath) === currentDir;
@@ -1187,6 +1429,8 @@ export async function findTranscriptSessionForDeletion(
   if (!transcriptProjectRoot) {
     // An empty JSONL can be deleted by path, but must not bypass legacy state
     // whose project root is required for decoding and ownership settlement.
+    // （空の JSONL ならパス指定で削除してよい。ただし旧形式の状態ファイルがある場合は、その解読と
+    //  所有権の後始末にプロジェクトルートが必要なので、素通りしてはいけない）
     const statePath = nodePath.join(
       nodePath.dirname(selected.sessionPath),
       sessionId,
@@ -1208,15 +1452,20 @@ export async function findTranscriptSessionForDeletion(
 
 // ---------------------------------------------------------------------------
 // Worktree-aware session resolution
+// （worktree を考慮したセッションの解決 = 再開対象の決定と読み込み）
 // ---------------------------------------------------------------------------
 
-/** 列表允许跳过坏 sidecar，但选定会话后必须严格解析，不能把读取失败写成普通状态。 */
+/** 列表允许跳过坏 sidecar，但选定会话后必须严格解析，不能把读取失败写成普通状态。 （一覧では壊れた sidecar を飛ばしてよいが、セッションを選んだ後は厳密に解析する。読み取り失敗を「worktree なし」という普通の状態として扱ってはいけない） */
+// 【補足】ここでは getLegacyWorktreeState() の例外を握りつぶさない（readSessionWorktreeState との違い）。
+// 結果として worktreeSession は「オブジェクト（worktree 中）」か「null（worktree なし）」に確定する。
 async function resolveResumeWorktreeSession(
   result: ResolveTranscriptSessionResult,
   projectRoot: string,
 ): Promise<ResolveTranscriptSessionResult> {
   if (result.sessionInfo.worktreeSession === undefined) {
     // 完整恢复读取已经确认 JSONL 无状态；直接兼容 sidecar，避免再读一次 JSONL。
+    // （再開用の完全な読み取りで JSONL に worktree 状態が無いことは確認済み。JSONL を読み直さず、
+    //  直接 sidecar で互換処理する）
     const legacy = await getLegacyWorktreeState(
       new SessionStateStore({
         projectRoot,
@@ -1232,6 +1481,14 @@ async function resolveResumeWorktreeSession(
 
 /**
  * Builds a full resolve result by reading the transcript for a selected session.
+ *
+ * 日本語
+ * 選ばれたセッションの transcript を読み込み、完全な解決結果（再開用データ）を組み立てる。
+ * 【補足】一覧（多くは isMetadataOnly の軽量情報）から選ばれたセッションについて:
+ *   1. 記録された bucket から全文を読む（resolveTranscriptSessionById）。
+ *   2. 別プロジェクトが折り込まれたセッションでないか再確認する（一覧作成後に変化した可能性があるため）。
+ *   3. worktree 状態を確定させる（resolveResumeWorktreeSession）。
+ * 失敗時は、この関数の中で開始した読み取り試行だけを finish() して同時実行枠を解放する。
  */
 async function buildSessionResolveResult(
   session: TranscriptSessionInfo,
@@ -1295,6 +1552,9 @@ async function buildSessionResolveResult(
 
 /**
  * Resolves the exact session selected by the browser using its persisted path.
+ *
+ * 日本語
+ * セッションブラウザー（ピッカー）で選ばれたセッションを、その保存パスを使って正確に解決する。
  */
 export async function resolveSelectedTranscriptSession(
   session: TranscriptSessionInfo,
@@ -1303,6 +1563,9 @@ export async function resolveSelectedTranscriptSession(
   return buildSessionResolveResult(session, undefined, signal);
 }
 
+// 【補足】UUID 指定の再開での高速経路。現在のプロジェクトの bucket に該当セッションがあり、
+// かつ JSONL に worktree 状態（オブジェクトまたは null）が記録されている新形式なら、
+// Git の worktree 列挙や sidecar 読み取りをせずにそのまま返す。旧形式（undefined）なら null を返して通常経路へ。
 async function resolveAuthoritativeCurrentBucketSession(
   currentProjectRoot: string,
   sessionId: string,
@@ -1341,6 +1604,9 @@ function isNumericSessionIndex(value: string): boolean {
   return !Number.isNaN(index) && String(index) === value && index > 0;
 }
 
+// 【補足】同じリポジトリの bucket 群から、指定 ID の JSONL を探して解決する。
+// 複数の bucket に同じ ID がある場合は更新日時の新しい順に試し、読めて、かつ折り込まれた
+// 他プロジェクトのものでない最初の 1 件を返す。
 async function resolveSameRepoTranscriptSessionByIdFromBuckets(
   bucketSet: TranscriptBucketSet,
   sessionId: string,
@@ -1398,6 +1664,12 @@ async function resolveSameRepoTranscriptSessionByIdFromBuckets(
  * 同一物理目录经 junction、symlink、bind mount、不同盘符或 8.3 短名进入时，字面路径不同，
  * 会话写在另一个 bucket。按 UUID 恢复且已知 bucket 未命中时，扫描其他 bucket
  * 中的同名 transcript，仅接受记录的项目路径与当前项目指向同一物理目录的会话。
+ *
+ * 日本語
+ * 同じ物理ディレクトリでも、ジャンクション・シンボリックリンク・bind mount・別のドライブレター・
+ * 8.3 形式の短い名前を経由して入ると文字列上のパスが変わり、セッションは別の bucket に書かれる。
+ * UUID 指定で再開しようとして既知の bucket で見つからなかった場合、他の bucket から同名の transcript を探し、
+ * そこに記録されたプロジェクトパスが現在のプロジェクトと物理的に同じディレクトリを指すセッションだけを採用する。
  */
 async function resolveAliasBucketSessionById(
   bucketSet: TranscriptBucketSet,
@@ -1439,6 +1711,7 @@ async function resolveAliasBucketSessionById(
       }
     } catch (error) {
       // 其他项目的 bucket 不可读时只跳过，不影响当前会话的恢复结论。
+      // （他プロジェクトの bucket が読めなくても飛ばすだけで、現在のセッションの再開判断には影響させない）
       if (!isNodeError(error) || error.code !== 'ENOENT') {
         runLogger.debug(
           `[worktree-discovery] skipping unreadable bucket ${bucketProjectDir} during alias lookup: ${error instanceof Error ? error.message : String(error)}`,
@@ -1498,6 +1771,15 @@ async function resolveAliasBucketSessionById(
  * The returned `ResolveTranscriptSessionResult` includes source tracking
  * fields on `sessionInfo` so the resume chain can rebind the transcript
  * writer to the correct bucket.
+ *
+ * 日本語
+ * セッション指定（UUID または番号）を、現在のプロジェクトルートと同じリポジトリの全 worktree をまたいで解決する。
+ *
+ * 返される `ResolveTranscriptSessionResult` の `sessionInfo` には出所追跡用のフィールドが含まれるので、
+ * 再開処理の後続で transcript writer を正しい bucket に結び直せる。
+ * 【補足】--resume <引数> の処理本体。packages/harness/cli/src/startup/rootCommandHandler.ts などから呼ばれる。
+ * 読み取り試行（beginResumeRead）はここで開始し、失敗時だけここで finish する
+ * （成功時は結果の resumeAttempt を通じて呼び出し側が再開完了後に解放する）。
  */
 export async function resolveSameRepoTranscriptSession(
   currentProjectRoot: string,
@@ -1513,6 +1795,9 @@ export async function resolveSameRepoTranscriptSession(
   }
 }
 
+// 【補足】解決の本体。
+//   - 数値以外（UUID 等）: (1) 現在 bucket の高速経路 → (2) 同リポジトリの bucket 群 → (3) 別名 bucket の順に探す。
+//   - 数値: 同リポジトリ横断の一覧（all 範囲）を作り、その番号（1 = 最新）のセッションを選ぶ。
 async function resolveSameRepoTranscriptSessionWithAttempt(
   currentProjectRoot: string,
   resumeArg: string,
@@ -1523,6 +1808,8 @@ async function resolveSameRepoTranscriptSessionWithAttempt(
   if (!isNumericSessionIndex(trimmed)) {
     // 新 JSONL 已用对象或 null 明确标记会话类型。UUID 在当前 bucket
     // 直接命中时不再承担 Git Worktree 枚举和旧 sidecar 读取成本。
+    // （新形式の JSONL は、セッションの種類（worktree 中か否か）をオブジェクトまたは null で明示している。
+    //  UUID が現在の bucket で直接見つかれば、Git worktree の列挙や旧 sidecar の読み取りコストを払わずに済む）
     const currentBucket = await resolveAuthoritativeCurrentBucketSession(
       currentProjectRoot,
       trimmed,
@@ -1590,9 +1877,11 @@ async function resolveSameRepoTranscriptSessionWithAttempt(
   let selected: TranscriptSessionInfo | undefined;
 
   // Try exact UUID match.
+  // （まず UUID の完全一致を試す）
   selected = sessions.find((session) => session.id === trimmed);
 
   // Try numeric index match.
+  // （次に番号での一致を試す）
   if (!selected) {
     const index = Number.parseInt(trimmed, 10);
     if (
@@ -1619,12 +1908,16 @@ async function resolveSameRepoTranscriptSessionWithAttempt(
     );
   }
 
+  // 【補足】全文読み込みの前に一覧配列を空にしてメモリを解放する。
   sessions.length = 0;
   return buildSessionResolveResult(selected, attempt);
 }
 
 /**
  * Resolves the most recently updated session across same-repo worktrees.
+ *
+ * 日本語
+ * 同じリポジトリの全 worktree の中で、最も新しく更新されたセッションを解決する（--continue 用）。
  */
 export async function resolveLatestSameRepoTranscriptSession(
   currentProjectRoot: string,
@@ -1644,7 +1937,9 @@ export async function resolveLatestSameRepoTranscriptSession(
   }
 }
 
-/** Select the source without loading messages. A daemon session reads them after the close/flush barrier. */
+/** Select the source without loading messages. A daemon session reads them after the close/flush barrier. （メッセージは読み込まずに、再開元のセッションだけを選ぶ。デーモン側のセッションは、close/flush の同期点を越えた後でメッセージを読む） */
+// 【補足】選択と読み込みを分けているのは、まだ書き込み中かもしれないセッションを、
+// writer の close/flush が完了してから読むため（読み込みが早すぎると最後の数行を取りこぼす）。
 export async function selectLatestSameRepoTranscriptSession(
   currentProjectRoot: string,
   currentSessionId: string | undefined,

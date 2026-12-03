@@ -1,7 +1,19 @@
+// 【補足】このファイルの役割: 生の ANSI 出力を「簡易的な端末エミュレーター」で再生し、
+// 最後に画面に残っている文字だけをプレーンテキストとして取り出す（renderFinalScreen）。
+// ベース（Ink）と修正版（OpenTUI）は描画の手順（エスケープシーケンスの並び）が違っても、
+// 最終画面が同じなら「見た目は同等」と判定できる。そのための正規化処理。
+// 呼び出し元: scripts/tui-parity/runner.mjs（final-screen の比較・成果物出力）、
+// テストは scripts/tui-parity/test/normalize.test.mjs。
+// 色や装飾（SGR）は無視し、文字の配置だけを再現する。xterm の完全な再現ではない点に注意。
+
+// 【補足】画面を「行の配列 × 各行は 1 文字ずつの配列」の 2 次元グリッドとして表す。
 const makeRow = (columns) => new Array(columns).fill(' ');
 const makeGrid = (rows, columns) =>
   Array.from({ length: rows }, () => makeRow(columns));
 
+// 【補足】raw を先頭から解釈してグリッドを更新し、最終画面を改行区切りの文字列で返す。
+// 各行の末尾空白と、末尾の空行は削除する（比較時に余計な差分を出さないため）。
+// main = 通常画面、alt = 代替画面（alternate screen。全画面 TUI が使う別バッファ）。
 export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
   const main = makeGrid(rows, columns);
   let alt = null;
@@ -14,6 +26,7 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
     cur.r = clamp(cur.r, rows - 1);
     cur.c = clamp(cur.c, columns - 1);
   };
+  // 【補足】最下行での改行は画面全体を 1 行スクロール（先頭行を捨てて空行を追加）する。
   const linefeed = () => {
     if (cur.r >= rows - 1) {
       grid.shift();
@@ -22,6 +35,8 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
       cur.r += 1;
     }
   };
+  // 【補足】1 文字書き込む。右端を超えたら自動折り返し（行頭へ移動して改行）する。
+  // 全角文字の幅（2 カラム）は考慮していない簡易実装。
   const put = (ch) => {
     if (cur.c >= columns) {
       cur.c = 0;
@@ -33,6 +48,8 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
   const fillRow = (r, from, to) => {
     for (let c = from; c <= to; c += 1) grid[r][c] = ' ';
   };
+  // 【補足】CSI J（画面消去）。mode 0=カーソル位置から画面末尾まで、1=画面先頭からカーソル位置まで、
+  // 2/3=画面全体。
   const eraseDisplay = (mode) => {
     if (mode === 0) {
       fillRow(cur.r, cur.c, columns - 1);
@@ -44,6 +61,8 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
       for (let r = 0; r < rows; r += 1) fillRow(r, 0, columns - 1);
     }
   };
+  // 【補足】代替画面への切り替え（CSI ?1049h 等）。新しい空グリッドを使い、カーソル位置を退避する。
+  // 戻るとき（leaveAltScreen）は通常画面とカーソル位置を復元する。TUI 終了後に元のシェル画面が戻るのと同じ挙動。
   const enterAltScreen = () => {
     if (alt) return;
     alt = makeGrid(rows, columns);
@@ -95,6 +114,10 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
       // `:` is the CSI sub-parameter separator (SGR `38:2::r:g:b`); without
       // it the scan stops at the first colon and the rest of the sequence
       // leaks into the grid as printable text.
+      //
+      // 日本語
+      // `:` は CSI のサブパラメーター区切り（SGR の `38:2::r:g:b` など）。これを含めないと
+      // 最初のコロンで走査が止まり、シーケンスの残りが表示文字としてグリッドに漏れ出してしまう。
       while (
         j < raw.length &&
         ((raw[j] >= '0' && raw[j] <= '9') || raw[j] === ';' || raw[j] === ':')
@@ -115,10 +138,14 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
               const n = Number.parseInt(part, 10);
               return Number.isNaN(n) ? 0 : n;
             });
+      // 【補足】パラメーター省略時や 0 のときは既定値 dflt を使う（例: CSI A は CSI 1A と同じ）。
       const paramAt = (index, dflt) =>
         params.length > index && params[index] > 0 ? params[index] : dflt;
       const n1 = paramAt(0, 1);
 
+      // 【補足】終端文字ごとの処理: A/B/C/D=上下右左に移動、E/F=次/前の行頭、G/`=列指定、d=行指定、
+      // H/f=行列指定（1 始まり）、J/K=画面/行の消去、L/M=行の挿入/削除、@/P=文字の挿入/削除、
+      // X=文字の消去、?h/?l=代替画面の切り替え。それ以外（SGR の m など）は画面の文字に影響しないので無視する。
       switch (final) {
         case 'A':
           cur.r -= n1;
@@ -212,6 +239,7 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
       continue;
     }
 
+    // 【補足】OSC（ESC ]）は画面に文字を出さないので、終端（BEL または ESC \\）まで読み飛ばす。
     if (next === ']') {
       let j = i + 2;
       while (j < raw.length) {
@@ -229,6 +257,7 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
       continue;
     }
 
+    // 【補足】ESC c（RIS: 端末リセット）は代替画面を抜けて通常画面を全消去し、カーソルを左上に戻す。
     if (next === 'c') {
       alt = null;
       grid = main;
@@ -241,6 +270,8 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
 
     // String sequences (DCS `ESC P`, SOS `ESC X`, PM `ESC ^`, APC `ESC _`):
     // consume through ST (`ESC \`) or BEL so payloads stay out of the grid.
+    // 文字列シーケンス（DCS `ESC P`、SOS `ESC X`、PM `ESC ^`、APC `ESC _`）は、
+    // ST（`ESC \`）または BEL まで読み飛ばし、ペイロードがグリッドに入らないようにする。
     if (next === 'P' || next === 'X' || next === '^' || next === '_') {
       let j = i + 2;
       while (j < raw.length) {
@@ -262,6 +293,11 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
     // `ESC ) 0`, …): consume ESC + the 0x20–0x2F intermediates + the final
     // byte. The old 2-byte fallback below leaked the tail (e.g. `B`) into
     // the grid as printable text.
+    //
+    // 日本語
+    // 中間バイトを持つシーケンス（文字セット指定の `ESC ( B`、`ESC ) 0` など）は、
+    // ESC + 0x20〜0x2F の中間バイト + 終端バイトまでをまとめて読み飛ばす。
+    // 以前の 2 バイト固定のフォールバック（下の処理）では、末尾（例: `B`）が表示文字として漏れていた。
     if (next >= ' ' && next <= '/') {
       let j = i + 1;
       while (j < raw.length && raw[j] >= ' ' && raw[j] <= '/') j += 1;
@@ -270,6 +306,7 @@ export function renderFinalScreen(raw, { rows = 24, columns = 80 } = {}) {
       continue;
     }
 
+    // 【補足】その他の 2 バイトのエスケープ（ESC 7 / ESC 8 など）は読み飛ばすだけ（カーソル保存は未対応）。
     i += 2;
   }
 

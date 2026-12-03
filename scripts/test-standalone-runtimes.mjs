@@ -3,6 +3,20 @@
  * Run after npm run build. Uses real, pinned interpreters and the built updater;
  * intentionally independent of Vitest's Bun module loader and coverage support.
  */
+// （上記: npm run build の後に実行すること。固定バージョンの本物のインタープリター（Node / Bun）と
+// ビルド済みのアップデーターを使う。Vitest の Bun 用モジュールローダーやカバレッジ機能とは
+// 意図的に切り離している）
+// 【補足】このファイルの役割: スタンドアロン版（Node または Bun ランタイム同梱の配布形態）の
+// 自己アップデート処理（packages/cli/src/ui/standalone-update.ts のビルド成果物）を、本物の
+// ランタイムで検証する回帰テストスクリプト。`npm run test:standalone:runtimes[:ci]` から実行される。
+// 3 つの起動モード:
+// 1. `--ci`: 固定バージョンの Node / Bun アーカイブをダウンロード（ハッシュ検証付き）して展開し、
+//    自分自身を通常モードで子プロセス起動する。
+// 2. 通常モード（引数なし）: 自己署名 TLS 証明書を作り、Node と Bun それぞれをホストにして
+//    `--worker` モードを順に起動する。
+// 3. `--worker <root> <node> <bun> <host>`: ローカル HTTPS の偽アップデートサーバーを立て、
+//    更新・ロールバック・各種失敗ケースを多数のシナリオで検証する（本体）。
+// assert は node:assert/strict（JUnit の assertEquals 等に相当、失敗すると例外）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -36,9 +50,22 @@ const repo = path.dirname(path.dirname(script));
 // small cap so a slow download, tar or probe fails on its own budget instead
 // of consuming a worker's share of the outer cap. release-workflow.test.js
 // checks the closed budget against the job's total.
+//
+// 日本語
+// リリース用のランナープールはマトリクスの他ジョブとランナーを共有するため、これらの
+// サブプロセスによる検査はそこで約 2 倍遅くなる。リリース実行 39621619809（v0.26.0、当時は
+// ワーカーごと 300 秒・外側 600 秒の上限）では、node ワーカーは 294 秒で通過したが、bun ワーカーは
+// 301 秒で SIGTERM され、bun の全所要時間は観測できなかった。その後 main では上限が
+// 600 秒 / 1200 秒に引き上げられた（#15025）。この変更では両方を *引き下げ*、外側の spawn の上限を
+// ワーカー上限から導出して、閉じた予算が quality_scripts の 30 分上限に収まるようにする:
+// 2 × 540 秒 + 60 秒のセットアップ。各プロセスのセットアップもこの小さな上限を共有するので、
+// 遅いダウンロード・tar・検査は、ワーカーの取り分を食いつぶす前にそれ自身の予算で失敗する。
+// release-workflow.test.js がこの閉じた予算をジョブ全体の上限と照合している。
 const SETUP_TIMEOUT_MS = 60_000;
 const WORKER_TIMEOUT_MS = 540_000;
 const CI_TIMEOUT_MS = 2 * WORKER_TIMEOUT_MS + SETUP_TIMEOUT_MS;
+// 【補足】sha = ファイルの SHA-256（スナップショット比較用）。run = 子プロセスを同期実行し、
+// エラー・シグナル・非 0 終了をすべて assert で失敗扱いにして stdout を返すヘルパー。
 const sha = (file) =>
   createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const run = (bin, args, options = {}) => {
@@ -59,6 +86,13 @@ const run = (bin, args, options = {}) => {
 // default, and fetchVerifiedArchive's per-attempt 300 s signal is replaced by
 // the same budget. Wrapped here rather than by lowering run()'s default, which
 // also serves the worker/updater fixtures.
+//
+// 日本語
+// セットアップ段階は、ダウンロード・展開・検査のすべてで 1 つの締め切りを共有する: 各呼び出しは
+// run() の既定値 300 秒を引き継ぐのではなく残り時間だけを使い、fetchVerifiedArchive の
+// 試行ごとの 300 秒シグナルも同じ予算に置き換える。run() の既定値を下げるのではなくここで
+// 包んでいるのは、run() がワーカー／アップデーターのフィクスチャでも使われるため。
+// 【補足】AbortSignal.timeout(ms) は指定時間後に自動で中断される中断シグナル（AbortSignal）。
 const makeSetupBudget = () => {
   const deadline = Date.now() + SETUP_TIMEOUT_MS;
   const remaining = () => Math.max(1, deadline - Date.now());
@@ -69,6 +103,14 @@ const makeSetupBudget = () => {
   };
 };
 
+// 【補足】ワーカー本体。node または bun で起動され（host）、ビルド済みの standalone-update.js を
+// import して、以下を順に検証する:
+// 1. インストール情報の判定とレジストリ問い合わせ（Bun では npm を呼ばないこと）
+// 2. node / bun 両ペイロードでの更新 → ロールバック（プロジェクトの preload が実行されないこと）
+// 3. バージョン不一致・バージョン表記の正規化・環境変数 CLI_VERSION による偽装の扱い
+// 4. CLI 欠落・構文エラー・異常終了・別ランタイムのバイナリなど失敗ケースで何も変更されないこと
+// 5. 不正な manifest.json でネットワーク・一時ディレクトリ確保の前に拒否されること
+// 失敗時は、どのフェーズ（phase）で失敗したかを JSON で stderr に出してから再 throw する。
 async function worker(root, node, bun, expectedHost) {
   const host = process.versions.bun ? 'bun' : 'node';
   assert.equal(host, expectedHost);
@@ -88,6 +130,9 @@ async function worker(root, node, bun, expectedHost) {
   let phase = 'setup';
   const originalExecFile = childProcess.execFile;
   let probeCount = 0;
+  // 【補足】child_process.execFile を差し替えて（モンキーパッチ）、アップデーターが新バイナリを
+  // 検査（スモークテスト）する呼び出しの所要時間・結果をログに出す。syncBuiltinESMExports() は、
+  // CommonJS 側で書き換えたビルトインモジュールの値を ESM の名前付き import にも反映させる Node の API。
   childProcess.execFile = (command, args, options, callback) => {
     const probeStarted = performance.now();
     const probePhase = args[0] === '-e' ? 'identity' : args.at(-1);
@@ -129,6 +174,11 @@ async function worker(root, node, bun, expectedHost) {
   // Observe allocations before importing the real built module. Bun 1.3.14
   // does not synchronize named builtin bindings; only claim zero allocations
   // on a host whose successful update passes the positive control below.
+  //
+  // 日本語
+  // 本物のビルド済みモジュールを import する前に、一時ディレクトリの確保（mkdtempSync）を観測できる
+  // ようにしておく。Bun 1.3.14 は名前付きビルトインのバインディングを同期しないため、「確保ゼロ」を
+  // 主張するのは、更新成功時に下の陽性対照（positive control）を通過したホストだけにする。
   const allocations = [];
   const originalMkdtemp = fs.mkdtempSync;
   fs.mkdtempSync = (prefix, ...args) => {
@@ -156,6 +206,9 @@ async function worker(root, node, bun, expectedHost) {
   const target = `${process.platform}-${process.arch}`;
   const requests = [];
   let archive, filename, sums;
+  // 【補足】ローカルの偽アップデートサーバー（HTTPS、自己署名証明書）。dist-tags（最新版 1.2.3）、
+  // SHA256SUMS（チェックサム）、アーカイブ本体を返し、署名ファイル SHA256SUMS.sig は 404 にする
+  // （QWEN_REQUIRE_SIGNATURE=0 で署名なしを許可）。requests に受信 URL を記録し、後で検証する。
   const server = https.createServer(
     {
       key: fs.readFileSync(path.join(path.dirname(root), 'key.pem')),
@@ -192,6 +245,9 @@ async function worker(root, node, bun, expectedHost) {
         path.join(repo, 'packages/cli/dist/src/ui/utils/updateCheck.js'),
       ).href
     );
+    // 【補足】シナリオ「real-installation-registry-entry」: スタンドアロン版のディレクトリ構成を偽装し、
+    // getInstallationInfo がスタンドアロンと判定すること、更新確認で Node ホストは npm view を
+    // 1 回呼び、Bun ホストは npm を呼ばずにレジストリへ直接 HTTP で問い合わせることを確認する。
     const detected = path.join(root, 'detected-install');
     for (const subdir of ['bin', 'lib', 'node/bin', `${host}/bin`])
       fs.mkdirSync(path.join(detected, subdir), { recursive: true });
@@ -269,6 +325,9 @@ async function worker(root, node, bun, expectedHost) {
         if (!(key in registryEnv)) delete process.env[key];
       Object.assign(process.env, registryEnv);
     }
+    // 【補足】snapshot = ディレクトリ内容を（名前, ハッシュ）の木として取得し、更新前後の比較に使う。
+    // installFixture = 「現在のインストール（installed）」と「前回のバックアップ（installed.old）」を作る。
+    // clean = 失敗時に一時ファイルが残らず、installed / installed.old だけが残っていることを確認する。
     let allocationObservable = false;
     const snapshot = (dir) =>
       fs
@@ -310,6 +369,10 @@ async function worker(root, node, bun, expectedHost) {
     };
     // Each host exercises both real payload interpreters. Reuse each unsigned
     // archive across cwd scenarios; all network requests still use verified TLS.
+    // （各ホストで、本物のペイロード用インタープリター 2 種の両方を試す。署名なしアーカイブは cwd の
+    // シナリオ間で使い回す。ネットワークリクエストはすべて検証付き TLS を使う）
+    // 【補足】ペイロードには悪意ある bunfig.toml（preload 指定）を仕込み、アーカイブ内の設定が
+    // 検査時に実行されないこと（archiveMarker が作られないこと）も確認する。
     for (const runtime of ['node', 'bun']) {
       const payload = path.join(root, `payload-${runtime}`, 'qwen-code');
       fs.mkdirSync(path.join(payload, runtime, 'bin'), { recursive: true });
@@ -353,6 +416,7 @@ async function worker(root, node, bun, expectedHost) {
           'qwen-code',
         ]);
         // Avoid repeated compression work for the real interpreter fixtures.
+        // （本物のインタープリターを含むフィクスチャの圧縮を何度も繰り返さないよう、圧縮レベル 0 にする）
         fs.writeFileSync(
           archive,
           gzipSync(fs.readFileSync(uncompressedArchive), { level: 0 }),
@@ -379,6 +443,12 @@ async function worker(root, node, bun, expectedHost) {
       pack(
         "if(process.env.QWEN_UPDATE_TEST_ENV!=='preserved')process.exit(19);console.log('1.2.3');",
       );
+      // 【補足】cwd 系シナリオ: 更新処理中のカレントディレクトリや環境変数（NODE_OPTIONS / BUN_OPTIONS）、
+      // bunfig.toml に「プロジェクト側の preload」を仕込んでも、新バイナリの検査時にそれが実行されない
+      // ことを確認する（信頼できないプロジェクトのコードがアップデーター経由で動くのを防ぐ）。
+      // noisy = preload が出力も行う、silent = 出力なし、version-* = --version 時だけ動く preload、
+      // test / run = bunfig.toml の [test] / [run] セクション、legacy = runtime 未記載の古い manifest。
+      // 各シナリオで「更新 → manifest が 1.2.3 → ロールバックで元に戻る」を検証する。
       for (const scenario of [
         'clean',
         'noisy',
@@ -443,6 +513,7 @@ async function worker(root, node, bun, expectedHost) {
             `${['test', 'run'].includes(scenario) ? `[${scenario}]\n` : ''}preload = ["./preload.cjs"]\n`,
           );
         // Also plant the shared temp root: cwd=os.tmpdir() is insufficient.
+        // （共有の一時ディレクトリのルートにも仕込む: cwd=os.tmpdir() にするだけでは対策として不十分なため）
         fs.writeFileSync(
           path.join(tmp, 'bunfig.toml'),
           `preload = [${JSON.stringify(preload)}]\n`,
@@ -529,6 +600,11 @@ async function worker(root, node, bun, expectedHost) {
       delete process.env.BUN_OPTIONS;
       // Both update paths consume the same archive. Build each payload once;
       // repeatedly compressing real runtime binaries can exhaust CI's budget.
+      // （両方の更新経路（direct = performStandaloneUpdate、prepared = prepareStandaloneUpdate →
+      // activate）は同じアーカイブを使う。ペイロードは 1 回だけ作る。本物のランタイムバイナリを
+      // 何度も圧縮すると CI の時間予算を使い切りかねない）
+      // 【補足】ここでは新 CLI が期待と違うバージョン（0.0.9 / 9.9.9）を出力する場合に、
+      // スモークテスト失敗として拒否され、ディレクトリが一切変更されないことを確認する。
       for (const actualVersion of ['0.0.9', '9.9.9']) {
         phase = `${runtime}/mismatch/${actualVersion}`;
         pack(
@@ -576,6 +652,8 @@ async function worker(root, node, bun, expectedHost) {
           );
         }
       }
+      // 【補足】バージョン表記の正規化: 'v1.2.3' と '1.2.3'、プレリリース版の 'v' 有無などを
+      // 同一とみなして更新が成功することを確認する。
       for (const [requested, manifest, actual] of [
         ['v1.2.3', '1.2.3', 'v1.2.3'],
         ['1.2.3-rc.1', '1.2.3-rc.1', 'v1.2.3-rc.1'],
@@ -633,11 +711,15 @@ async function worker(root, node, bun, expectedHost) {
         }
       }
       // Keep the production wrapper separate from the CLI it launches.
+      // （本番用のラッパー（scripts/cli-entry.js）は、それが起動する CLI とは別ファイルのままにする）
       const wrapper = fs.readFileSync(
         path.join(repo, 'scripts/cli-entry.js'),
         'utf8',
       );
       fs.writeFileSync(launcher, wrapper);
+      // 【補足】ambient-wrapper シナリオ: 親プロセスの環境変数 CLI_VERSION（ラッパーが表示に使う）や
+      // QWEN_CODE_RELAUNCH_ARGS が残っていても、それに騙されず新 CLI の実際のバージョンで判定すること
+      // を確認する。まず陽性対照として「CLI_VERSION を渡せば出力が変わる」ことを確かめてから検証する。
       for (const actualVersion of ['1.2.3', '0.0.9', '9.9.9']) {
         phase = `${runtime}/ambient/${actualVersion}`;
         const ambientVersion = actualVersion === '1.2.3' ? '9.9.9' : '1.2.3';
@@ -781,6 +863,8 @@ async function worker(root, node, bun, expectedHost) {
           );
         }
       }
+      // 【補足】CLI 本体の欠落・構文エラー・ランチャー側の構文エラーで、それぞれ固有のエラーメッセージで
+      // 拒否されること、ディレクトリが変更されないことを確認する。
       for (const state of ['missing', 'syntax-error', 'launcher-error']) {
         phase = `${runtime}/${state}`;
         fs.writeFileSync(launcher, wrapper);
@@ -845,6 +929,7 @@ async function worker(root, node, bun, expectedHost) {
       fs.rmSync(path.join(payload, 'lib/package.json'));
       fs.writeFileSync(launcher, 'import "./cli.js";');
       // Real interpreter failures: malformed CLI version and nonzero exit.
+      // （本物のインタープリターでの失敗: 不正なバージョン出力と、非 0 での終了）
       for (const [failure, source, message] of [
         [
           'version',
@@ -870,6 +955,8 @@ async function worker(root, node, bun, expectedHost) {
         console.log(JSON.stringify({ runtime, failure, rejected: true }));
       }
       // A real interpreter of the OTHER runtime must not satisfy identity.
+      // （もう一方のランタイムの本物のインタープリターでは、本人確認（identity）を満たしてはならない。
+      // 例: bun 用ペイロードに node バイナリを入れても拒否される）
       phase = `${runtime}/identity-mismatch`;
       fs.copyFileSync(
         binaries[runtime === 'bun' ? 'node' : 'bun'],
@@ -891,6 +978,9 @@ async function worker(root, node, bun, expectedHost) {
     }
     // Installed manifest gate: direct and prepared must reject before network,
     // lock, download/extract allocation, or any live/backup changes.
+    // （インストール済み manifest の関門: direct / prepared のどちらも、ネットワーク通信・ロック・
+    // ダウンロード／展開用の確保・現行版やバックアップの変更より前に拒否しなければならない）
+    // 【補足】index 0〜4 は形式不正（null / 数値 / 文字列 / 真偽値 / 配列）、5〜6 は未知のランタイム。
     for (const mode of ['direct', 'prepared']) {
       const update =
         mode === 'direct' ? performStandaloneUpdate : prepareStandaloneUpdate;
@@ -978,6 +1068,11 @@ async function worker(root, node, bun, expectedHost) {
 
 // Existing test:scripts CI invokes this mode. Provision only the two fixed
 // runtime tools; package manifests and the dependency lock remain unchanged.
+// （既存の test:scripts の CI がこのモードを呼ぶ。用意するのは固定の 2 つのランタイムだけで、
+// パッケージのマニフェストや依存ロックファイルは変更しない）
+// 【補足】PINNED_NODE / PINNED_BUN が設定されていればそれを使い、なければ nodejs.org と
+// npm レジストリ（@oven/bun-*）からアーカイブを取得して、scripts/lib/standalone-runtime-pins.js の
+// ハッシュ値で検証してから展開する。最後に自分自身を通常モードで起動する。
 async function ci() {
   if (process.platform === 'win32') {
     console.log(
@@ -991,6 +1086,8 @@ async function ci() {
   const setup = makeSetupBudget();
   // Persistent runners point this at a host-wide directory, so each archive
   // is downloaded once per host instead of on every run.
+  // （常駐ランナーではこれをホスト全体のディレクトリに向けるので、各アーカイブは実行ごとではなく
+  // ホストごとに 1 回だけダウンロードされる）
   const cacheDir = process.env.QWEN_STANDALONE_RUNTIME_CACHE;
   const used = [];
   const fetchArchive = (url, filename, pin) => {
@@ -1052,6 +1149,8 @@ async function ci() {
     }
     // Only now: sweeping after the first archive would remove the second one
     // if neither had been used for a week.
+    // （このタイミングで初めて掃除する: 1 つ目のアーカイブ取得直後に掃除すると、両方とも 1 週間
+    // 使われていなかった場合に 2 つ目を消してしまうため）
     if (cacheDir) sweepRuntimeCache(cacheDir, used);
     const result = spawnSync(node, [script], {
       env: { ...process.env, PINNED_NODE: node, PINNED_BUN: bun },
@@ -1066,6 +1165,9 @@ async function ci() {
   }
 }
 
+// 【補足】エントリポイント。引数で --ci / --worker / 通常モードを振り分ける（ファイル冒頭の説明参照）。
+// 通常モードでは openssl で localhost（127.0.0.1）用の自己署名証明書を作り、NODE_EXTRA_CA_CERTS で
+// 信頼させる（TLS 検証を無効化せずにローカル HTTPS サーバーと通信するため）。
 if (process.argv[2] === '--ci') {
   await ci();
 } else if (process.argv[2] === '--worker') {
@@ -1133,6 +1235,7 @@ if (process.argv[2] === '--ci') {
           env,
           encoding: 'utf8',
           // This bounds the whole sequential matrix, not an individual probe.
+          // （これは個々の検査ではなく、順に実行するマトリクス全体の上限）
           timeout: WORKER_TIMEOUT_MS,
           maxBuffer: 8 * 1024 * 1024,
         },

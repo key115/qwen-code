@@ -13,10 +13,21 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: fetch.ts が Bun 上で npm 版 undici（Node.js の HTTP クライアント実装）を使う
+// 通信経路を、実サーバーを立てて検証する結合テスト。対象は主に次の 2 機能:
+//   - fetchWithResolvedIp(): DNS を使わず、事前に解決した IP（HTTPDNS 等で取得）に直接接続しつつ、
+//     Host ヘッダー・URL・TLS の SNI/証明書検証は元のホスト名のまま行う。DNS 汚染やDNS 障害の回避用。
+//     テストでは存在しないホスト名 resolved.invalid を 127.0.0.1 に向けて確認する。
+//   - SOCKS5 プロキシ（undici ネイティブの SOCKS5 サポート）経由の HTTP / HTTPS 通信。
+// `bun run`（インタプリタ実行）と `bun build --compile`（単一バイナリ化）の両モードで同じ結果になることも確認する。
+// 配布される CLI はコンパイル済みバイナリの場合があり、モジュール解決の違いで動かなくなる事故を防ぐため。
+
 const execFileAsync = promisify(execFile);
+// 【補足】Bun スクリプトが結果 JSON を出力する行の目印。
 const RESULT_PREFIX = 'BUN_UNDICI_INTEGRATION_RESULT:';
 const BUN_AVAILABLE =
   spawnSync('bun', ['--version'], { stdio: 'ignore' }).status === 0;
+// 【補足】HTTPS 系シナリオには自己署名証明書が必要。openssl が無ければ HTTPS 系は省略し期待値も変える。
 const OPENSSL_AVAILABLE =
   spawnSync('openssl', ['version'], { stdio: 'ignore' }).status === 0;
 
@@ -25,6 +36,15 @@ interface HttpsTestCert {
   keyPath: string;
 }
 
+// 【補足】Bun スクリプトが出力する結果 JSON の型。各シナリオ:
+//   resolvedIp:           IP 直結でも Host ヘッダー・URL は元のホスト名、マーカーヘッダー（接続先 IP）が付き、
+//                         URLSearchParams の本文が正しく送られるか
+//   resolvedIpCancelRace: 本文キャンセル中に遅れて data イベントが来ても、プロセスレベルの例外にならないか（50 回試行）
+//   formData:             multipart/form-data の本文が正しく送られるか
+//   socks:                SOCKS5 プロキシ経由の HTTP（と HTTPS）通信。proxyHits / targetHits で経路を確認
+//   socksTlsCertificate:  SOCKS5 トンネル越しの HTTPS でも宛先の証明書検証を省略していないか（失敗するのが正しい）
+//   httpsResolvedIp:      IP 直結の HTTPS で、Blob 本文が Content-Length 付きで送られるか
+// `?` 付きのプロパティは openssl が無い環境では出力されない。
 interface BunUndiciIntegrationResult {
   bunVersion: string;
   resolvedIp: {
@@ -89,8 +109,34 @@ interface BunUndiciIntegrationResult {
  * timed-out request no longer destroys its proxy socket. Accepted for a
  * feature with very few users; see docs/designs/2026-08-24-bun-1.4-upgrade.md.
  * Restore them together with a bounded SOCKS connect and socket teardown.
+ *
+ * 日本語
+ * SOCKS5 の接続タイムアウトと中断のシナリオ（応答しないプロキシ、TLS で応答しない宛先、
+ * 呼び出し側による中断、並行リクエストの中断）は、以前はここにあった。それらは自前実装の通信層
+ * （hand-rolled transport）が保証していたが、undici ネイティブの SOCKS5 は保証しない内容を前提にしていた:
+ *
+ * - `socksTimeout` / `socksAbort` は、呼び出し側の `connectTimeoutMs` から 1 秒未満で打ち切られることを
+ *   検証していた。undici はこの値を無視し、固定の接続 10 秒・ハンドシェイク 5 秒の上限を使うので、
+ *   応答しないプロキシは現在約 5 秒で失敗する。
+ * - `socksTlsTimeout` は宛先との TLS ハンドシェイクに上限があることを検証していたが、
+ *   undici はそこにタイムアウトを一切設けない。
+ * - `socksConcurrentAbort` は中断時に接続プールから除去されることを検証していたが、
+ *   接続先ごとのプールとその貸し出し管理（lease accounting）自体が無くなった。
+ *
+ * また 4 つとも `closeServer()` による後始末が終わらないまま残る。タイムアウトしたリクエストが
+ * プロキシのソケットを破棄しなくなったためである。利用者がごく少ない機能なので許容している
+ * （docs/designs/2026-08-24-bun-1.4-upgrade.md を参照）。
+ * SOCKS 接続の上限設定とソケットの破棄処理を実装したら、これらをまとめて復活させること。
  */
 describe.skipIf(!BUN_AVAILABLE)('Bun npm undici transport integration', () => {
+  // 【補足】手順:
+  // 1. シナリオスクリプトを一時ファイルに生成する。
+  // 2. `bun run` で実行し結果を取得（interpreted）。
+  // 3. `bun build --compile` で単一実行ファイルにし（tree-sitter 系の WASM 依存は --external で同梱対象外）、
+  //    それを実行して結果を取得（compiled）。
+  // 4. 両方の結果を assertTransportResult で同じ基準で検証し、Bun の SOCKS5 実験的機能の警告が
+  //    stderr に出ていない（＝ Bun 組み込みではなく npm undici の SOCKS5 が使われている）ことを確認する。
+  // 自己署名証明書は NODE_EXTRA_CA_CERTS / SSL_CERT_FILE で信頼させる。最後の 120_000 は it のタイムアウト（ms）。
   it('supports resolved-IP and SOCKS in run and compiled modes', async () => {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
     const packageRoot = path.resolve(currentDir, '../..');
@@ -157,6 +203,12 @@ describe.skipIf(!BUN_AVAILABLE)('Bun npm undici transport integration', () => {
   }, 120_000);
 });
 
+// 【補足】1 回分（run または compiled）の結果を検証する共通関数。expectHttps は証明書を作れたか。
+// 要点:
+//   - resolvedIp: 接続は 127.0.0.1 だが、Host と response.url は resolved.invalid のまま。
+//   - resolvedIpCancelRace: 50 回すべてで遅延 data イベントを注入しても完走している（途中で落ちない）。
+//   - socks（HTTPS あり）: proxyHits 2 = HTTP 1 回 + HTTPS 1 回分の SOCKS 接続。
+//   - httpsResolvedIp: HTTP/1.1 で Content-Length: 18 が付き、chunked 転送（transfer-encoding）になっていない。
 function assertTransportResult(
   result: BunUndiciIntegrationResult,
   expectHttps: boolean,
@@ -191,6 +243,9 @@ function assertTransportResult(
     // The tunnel must not skip target identity verification. undici's
     // native SOCKS5 surfaces Node's own checkServerIdentity failure
     // rather than a wrapped one, so match on the code and its text.
+    // （訳）トンネル越しでも宛先の身元（証明書）検証を省略してはならない。undici ネイティブの SOCKS5 は、
+    // ラップしたエラーではなく Node 自身の checkServerIdentity の失敗をそのまま出すので、
+    // エラーコードとその文言で照合する。
     expect(result.socksTlsCertificate).toMatchObject({
       code: 'ERR_TLS_CERT_ALTNAME_INVALID',
     });
@@ -227,6 +282,8 @@ function assertTransportResult(
   }
 }
 
+// 【補足】外部コマンド（bun / コンパイル済みバイナリ）を実行する。ホストのプロキシ環境変数は空にし、
+// extraEnv（信頼する証明書の指定など）を上書きで足す。失敗時は stdout / stderr を含むエラーにする。
 async function runCommand(
   executable: string,
   args: string[],
@@ -265,6 +322,8 @@ async function runCommand(
   }
 }
 
+// 【補足】resolved.invalid 用の自己署名証明書を openssl で作る（IP 直結でもホスト名で証明書検証されることの確認用）。
+// SOCKS の TLS 検証シナリオでは、この証明書と一致しない名前（wrong.invalid）で接続して検証失敗を起こさせる。
 async function createHttpsTestCert(
   tmpRoot: string,
 ): Promise<HttpsTestCert | undefined> {
@@ -300,6 +359,8 @@ async function createHttpsTestCert(
   }
 }
 
+// 【補足】自己署名証明書を信頼させるための環境変数。NODE_EXTRA_CA_CERTS は Node.js 互換の追加 CA 指定、
+// SSL_CERT_FILE は OpenSSL/BoringSSL 系が参照する CA ファイル指定（Bun のネイティブ部分向け）。
 function getTrustedCertEnv(
   cert: HttpsTestCert | undefined,
 ): Record<string, string> | undefined {
@@ -310,6 +371,7 @@ function getTrustedCertEnv(
   };
 }
 
+// 【補足】標準出力から RESULT_PREFIX で始まる行を探し、JSON を解析して結果として返す。
 function parseResult(stdout: string): BunUndiciIntegrationResult {
   const resultLine = stdout
     .split(/\r?\n/)
@@ -322,6 +384,11 @@ function parseResult(stdout: string): BunUndiciIntegrationResult {
   ) as BunUndiciIntegrationResult;
 }
 
+// 【補足】Bun で実行する全シナリオのスクリプトをソース文字列として生成する。
+// テンプレートリテラルの中身（中の // コメントを含む）は実行時の文字列値なので、ここには日本語コメントを追加しない。
+// 中でも resolvedIpCancelRace は Readable.prototype.destroy を一時的に差し替え、キャンセル中に
+// 遅れて data イベントを発生させることで、Bun 1.3.14 の Readable.toWeb() アダプターが
+// 閉じたコントローラーにデータを渡してプロセス例外になる不具合の回帰を検出する。
 function buildIntegrationScript(
   fetchModuleUrl: string,
   cert: HttpsTestCert | undefined,

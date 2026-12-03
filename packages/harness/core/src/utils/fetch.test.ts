@@ -14,6 +14,15 @@ import {
   afterAll,
   afterEach,
 } from 'vitest';
+// 【補足】このファイルの役割: fetch.ts（HTTP 通信の共通基盤）の単体テスト。fetch.ts は
+// LLM プロバイダー API や Web 取得ツールなどあらゆる外部 HTTP 通信の土台で、次を担う:
+// - プロキシ設定（HTTPS_PROXY/HTTP_PROXY/NO_PROXY 環境変数、SOCKS5 含む）の解決とグローバル適用
+// - SSRF（サーバーサイドリクエストフォージェリ）対策のプライベート IP 判定と、DNS 解決済み IP への固定接続
+// - 接続/ヘッダー/本文アイドルの各タイムアウト、AbortSignal による中断、レスポンス本文の後始末
+// - 実行環境が Node.js か Bun（別の JavaScript ランタイム）かによる経路の切り替え。Bun は undici の
+//   dispatcher を無視したり、HTTP/2 互換層にバグがあったりするため、多数の回避策がある
+// 内部で使う HTTP クライアントライブラリ undici、DNS、証明書ストアはすべてモックし、
+// 「どの関数がどんなオプションで呼ばれたか」を検証する形のテストが中心。
 import * as dnsPromises from 'node:dns/promises';
 import type { LookupAddress, LookupAllOptions } from 'node:dns';
 import { ENV_AGENT_SDK_ENTRYPOINT } from '../config/brand.js';
@@ -21,6 +30,10 @@ import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import ipaddr from 'ipaddr.js';
 
+// 【補足】vi.hoisted() で undici のクラス/関数モックをファイル先頭に巻き上げて作る。
+// vi.mock() のファクトリは import より前に評価されるため、通常の const では参照できない。
+// Agent/Pool/ProxyAgent は undici の「dispatcher」（接続プールを管理し実際に通信するオブジェクト）、
+// buildConnector は TCP/TLS 接続を作る関数、getCertificateAuthorities は信頼する CA 証明書一覧を返す関数。
 const {
   setGlobalDispatcher,
   Agent,
@@ -43,6 +56,7 @@ const {
   mockUndiciRequest: vi.fn(),
 }));
 
+// 【補足】fetch.ts が import する undici を丸ごと差し替え、実通信を一切行わないようにする。
 vi.mock('undici/index.js', () => ({
   setGlobalDispatcher,
   Agent,
@@ -62,6 +76,9 @@ vi.mock('./certificate-store.js', () => ({
 }));
 
 // Import after mocks are established
+// モックの設定が済んでから import する
+// 【補足】トップレベル await による動的 import。fetch.ts はモジュール読み込み時にグローバル dispatcher を
+// 設定するなどの副作用があるため、モック確立後に読み込む必要がある。
 const {
   isPrivateIp,
   isPrivateIpAsync,
@@ -87,6 +104,8 @@ const {
 } = await import('./fetch.js');
 
 // Mock global fetch
+// グローバルの fetch をモックする
+// 【補足】元の値（fetch、Bun、プロキシ関連の環境変数）を保存しておき、afterEach/afterAll で復元する。
 const originalFetch = global.fetch;
 const originalBun = (globalThis as { Bun?: unknown }).Bun;
 const originalHttpsProxy = process.env['HTTPS_PROXY'];
@@ -99,6 +118,8 @@ interface ErrorWithCode extends Error {
   code?: string;
 }
 
+// 【補足】undici.request() が返すレスポンスオブジェクト（statusCode・headers・Node の Readable 本文）の
+// 形を模したテスト用ヘルパー。Bun 経路では fetch ではなく undici.request を使うため、その戻り値を作る。
 function undiciResponse(
   body: string | Buffer | Readable | null,
   init: {
@@ -129,6 +150,12 @@ function undiciResponse(
  * Collect process-level uncaught exceptions raised while `run()` executes,
  * draining one tick afterwards so a stream's deferred `'error'` emission lands
  * before the caller asserts on the result.
+ *
+ * 日本語
+ * `run()` の実行中に発生したプロセスレベルの未捕捉例外（uncaughtException）を集める。
+ * 実行後に 1 tick 待つことで、ストリームが遅延して発行する `'error'` イベントが
+ * 呼び出し側の検証より前に届くようにする。
+ * 【補足】「ストリームの error が誰にも処理されずプロセスを落としていないか」を検証するためのヘルパー。
  */
 async function captureUncaughtExceptions(
   run: () => Promise<void>,
@@ -145,6 +172,9 @@ async function captureUncaughtExceptions(
   return uncaught;
 }
 
+// 【補足】beforeEach で全モックとプロキシ/Bun 判定のキャッシュをリセットし、NO_PROXY などの環境変数を消す。
+// fetch.ts はモジュール内にグローバル状態（現在のプロキシ、Bun 判定結果）を持つため、
+// テスト間で状態が漏れないよう _reset...ForTesting で初期化している。
 describe('fetch utils', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -168,6 +198,8 @@ describe('fetch utils', () => {
       (globalThis as { Bun?: unknown }).Bun = originalBun;
     }
     // Default DNS lookup to return a public IP, or the IP itself if valid
+    // 既定の DNS 解決は公開 IP（93.184.216.34）を返す。ホスト名が IP として有効ならその IP 自体を返す
+    // 【補足】これにより SSRF 対策のプライベート IP 判定に引っかからず、通常の通信経路をテストできる。
     vi.mocked(
       dnsPromises.lookup as (
         hostname: string,
@@ -207,11 +239,18 @@ describe('fetch utils', () => {
     }
   });
 
+  // 【補足】環境変数からプロキシ URL を決める関数のテスト。優先順位は
+  // HTTPS_PROXY → https_proxy → HTTP_PROXY → http_proxy で、空白だけの値は無視する。
+  // 戻り値の source は「どの環境変数から取ったか」で、エラーメッセージ等で使われる。
+  // 下の中国語のテスト名は文字列リテラルなので変更せず、訳をコメントで添える。
   describe('resolveProxyFromEnvironment', () => {
     it.each([
       ['127.0.0.1:7890', 'http://127.0.0.1:7890'],
       [' proxy.example.test:8080 ', 'http://proxy.example.test:8080'],
       ['[::1]:7890', 'http://[::1]:7890'],
+    // 【補足】テスト名の訳: 「スキーム（協議）なしのプロキシ %s に http:// を補う」。
+    // '127.0.0.1:7890' のような指定は http:// を付けて URL にする。前後の空白も除く。
+    // 渡した environment オブジェクト自体は書き換えない（副作用なし）ことも確認する。
     ])('为无协议代理 %s 补全 HTTP 协议', (input, expected) => {
       const environment = { HTTP_PROXY: input };
 
@@ -223,6 +262,8 @@ describe('fetch utils', () => {
     });
 
     it.each(['http', 'https', 'socks', 'socks5', 'socks5h', 'ftp'])(
+      // 【補足】テスト名の訳: 「明示された %s スキームは後続の検証のためにそのまま残す」。
+      // 未対応のスキーム（ftp 等）もここでは弾かず、プロキシ設定時（setGlobalProxy）に検証する。
       '保留显式的 %s 协议供后续校验',
       (scheme) => {
         const proxy = `${scheme}://proxy.example.test:8080`;
@@ -234,6 +275,7 @@ describe('fetch utils', () => {
       },
     );
 
+    // 【補足】テスト名の訳: 「空白の値は飛ばし、実際に採用した環境変数を source として保持する」。
     it('跳过空白值并保留实际命中的环境变量来源', () => {
       expect(
         resolveProxyFromEnvironment({
@@ -246,6 +288,8 @@ describe('fetch utils', () => {
       expect(resolveProxyFromEnvironment({})).toBeUndefined();
     });
 
+    // 【補足】テスト名の訳: 「大文字/小文字のプロキシ環境変数の優先順位を保つ」。
+    // 優先度の高い変数から 1 つずつ削除し、次の候補が採用されることを順に確認する。
     it('保持大小写代理环境变量的优先级', () => {
       const environment: NodeJS.ProcessEnv = {
         HTTPS_PROXY: 'first.example.test:8080',
@@ -266,6 +310,8 @@ describe('fetch utils', () => {
     });
   });
 
+  // 【補足】SDK（TypeScript SDK 等）から子プロセスとして起動された場合も、親から受け継いだ
+  // HTTPS_PROXY/NO_PROXY を使うことを確認する。ENV_AGENT_SDK_ENTRYPOINT は SDK 経由の起動を示す環境変数。
   describe('SDK proxy environment inheritance', () => {
     it('uses proxy and bypass variables inherited by an SDK child process', () => {
       process.env[ENV_AGENT_SDK_ENTRYPOINT] = 'sdk-ts';
@@ -283,6 +329,9 @@ describe('fetch utils', () => {
     });
   });
 
+  // 【補足】1 リクエスト専用の dispatcher（キャッシュせず呼び出し側が所有・破棄する）を作る関数のテスト。
+  // 長時間のアップロード/ダウンロードなど、グローバル設定と異なるタイムアウトが必要な通信で使う。
+  // connect（TCP 接続）・headers（レスポンスヘッダー到着まで）・body（本文のアイドル）の 3 種のタイムアウトを渡す。
   describe('createRequestScopedDispatcher', () => {
     const timeouts = {
       connectTimeoutMs: 30_000,
@@ -290,6 +339,8 @@ describe('fetch utils', () => {
       bodyTimeoutMs: 60_000,
     };
 
+    // 【補足】呼ぶたびに新しい Agent が作られ（共有しない）、タイムアウトと keep-alive 設定、
+    // 証明書ストアの CA（'test-ca'）を使う connector が渡されることを検証する。
     it('creates a fresh direct dispatcher with Core TLS and timeout options', () => {
       const firstAgent = { kind: 'first-direct' };
       const secondAgent = { kind: 'second-direct' };
@@ -329,6 +380,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】グローバルプロキシ設定中は ProxyAgent を使い、NO_PROXY に一致する宛先なら直接接続の Agent を使う。
+    // ProxyAgent の 1 回目の戻り値は setGlobalProxy 用、2 回目がリクエスト専用 dispatcher 用。
     it('uses the active proxy unless NO_PROXY bypasses the target', () => {
       const globalProxy = { kind: 'global-proxy', close: vi.fn() };
       const proxiedDispatcher = { kind: 'proxied' };
@@ -360,6 +413,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】globalThis.Bun を定義して Bun 実行環境を装う。Bun では HTTP/2 互換層に不具合があるため
+    // allowH2: false（HTTP/1.1 固定）で Agent を作ることを確認する。
     it('uses Bun-compatible HTTP/1.1 options for direct dispatchers', () => {
       const dispatcher = { kind: 'bun-direct' };
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -387,6 +442,9 @@ describe('fetch utils', () => {
     }
   });
 
+  // 【補足】IP アドレスがプライベート/予約済み範囲かの判定。SSRF 対策の中核で、Web 取得ツールなどが
+  // モデルの指示で社内ネットワークやクラウドのメタデータサービス（169.254.169.254）へアクセスするのを防ぐ。
+  // IPv4-mapped IPv6（::ffff:10.0.0.1 など）のような表記揺れによるすり抜けも検出する必要がある。
   describe('isAddressPrivate', () => {
     it('should identify private IPv4 addresses', () => {
       expect(isAddressPrivate('10.0.0.1')).toBe(true);
@@ -402,6 +460,7 @@ describe('fetch utils', () => {
       expect(isAddressPrivate('192.0.2.1')).toBe(true);
       expect(isAddressPrivate('192.88.99.1')).toBe(true);
       // Benchmark range (198.18.0.0/15)
+      // ベンチマーク用範囲（198.18.0.0/15）。ipaddr.js では unicast 扱いだが予約済みなので private とみなす
       expect(isAddressPrivate('198.18.0.0')).toBe(true);
       expect(isAddressPrivate('198.18.0.1')).toBe(true);
       expect(isAddressPrivate('198.19.255.255')).toBe(true);
@@ -437,7 +496,7 @@ describe('fetch utils', () => {
       expect(isAddressPrivate('::ffff:172.16.0.1')).toBe(true);
       expect(isAddressPrivate('::ffff:0.0.0.0')).toBe(true);
       expect(isAddressPrivate('::ffff:100.64.0.1')).toBe(true);
-      expect(isAddressPrivate('::ffff:a9fe:101')).toBe(true); // 169.254.1.1
+      expect(isAddressPrivate('::ffff:a9fe:101')).toBe(true); // 169.254.1.1 （16 進表記の 169.254.1.1 でもすり抜けない）
     });
 
     it('should identify public addresses as non-private', () => {
@@ -448,6 +507,7 @@ describe('fetch utils', () => {
     });
   });
 
+  // 【補足】URL のホスト部分（DNS 解決なし）がプライベート IP か localhost かを同期的に判定する。
   describe('isPrivateIp', () => {
     it('should identify private IPs in URLs', () => {
       expect(isPrivateIp('http://10.0.0.1/')).toBe(true);
@@ -462,6 +522,8 @@ describe('fetch utils', () => {
     });
   });
 
+  // 【補足】ドメイン名を DNS 解決してから判定する非同期版。公開ドメインに見えてもプライベート IP に
+  // 解決されるケース（DNS rebinding 等）を検出する。DNS 解決に失敗したら安全側に倒して例外にする（fail closed）。
   describe('isPrivateIpAsync', () => {
     it('should identify private IPs directly', async () => {
       expect(await isPrivateIpAsync('http://10.0.0.1/')).toBe(true);
@@ -499,6 +561,9 @@ describe('fetch utils', () => {
     });
   });
 
+  // 【補足】ある宛先への通信が実際にプロキシ経由になるかを返す。プロキシ経由だとクライアント側で
+  // 接続先 IP を確認できないため、呼び出し側がセキュリティ判断（プライベート IP 判定の可否等）に使う。
+  // HTTP(S) 以外のスキームや NO_PROXY 一致の宛先は false。
   describe('isProxyActiveForUrl', () => {
     it('requires a configured proxy and an HTTP(S) target', () => {
       expect(
@@ -528,6 +593,7 @@ describe('fetch utils', () => {
       ).toBe(false);
     });
 
+    // 【補足】isGlobalProxyActiveForUrl は引数ではなく、現在インストール済みのグローバルプロキシを見て判定する。
     it('reflects the shared proxy route used by unmanaged requests', () => {
       const target = new URL('https://approval.internal/hook');
 
@@ -540,6 +606,9 @@ describe('fetch utils', () => {
     });
   });
 
+  // 【補足】タイムアウト付き fetch。モックの fetch は signal が中断されるまで解決しない Promise を返し、
+  // タイムアウト時は「Request timed out after 50ms」、呼び出し側の中断時は「Request was aborted」と
+  // 原因を区別したエラーになることを検証する（リトライ判断やユーザー向け表示で区別が必要なため）。
   describe('fetchWithTimeout', () => {
     it('should handle timeouts', async () => {
       vi.mocked(global.fetch).mockImplementation(
@@ -588,7 +657,13 @@ describe('fetch utils', () => {
     });
   });
 
+  // 【補足】プロセス全体のプロキシを設定する setGlobalProxy のテスト。CLI 起動時に設定やプロキシ環境変数から
+  // 呼ばれ、以降の proxiedFetch や（Bun では）global.fetch がこのプロキシを経由する。
+  // 不正な URL を渡しても既存のプロキシ状態を壊さないこと（失敗時の原子性）も重要な検証点。
   describe('setGlobalProxy', () => {
+    // 【補足】証明書ストアが返す CA 一覧（同梱 CA＋OS の CA）が、直接接続の connector と
+    // プロキシ接続（proxyTls: プロキシまでの TLS、requestTls: 宛先までの TLS）の両方に渡ることを確認する。
+    // 社内プロキシの自己署名 CA などを信頼するために必要。
     it('uses the resolved CA collection for direct and proxy TLS', () => {
       vi.mocked(getCertificateAuthorities).mockReturnValue([
         'bundled-ca',
@@ -618,6 +693,9 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】既定のタイムアウトは 300 秒。Node では allowH2 を一切指定しない
+    // （undici 自身の既定値に任せ、Bun 用の回避策が Node に漏れないようにする）ことも確認する。
+    // `mock.calls.at(-1)?.[0]` は「最後の呼び出しの第 1 引数」を取り出す書き方。
     it('should configure ProxyAgent with the default 300s timeout', () => {
       const proxyUrl = 'http://proxy.example.com';
       setGlobalProxy(proxyUrl);
@@ -642,6 +720,7 @@ describe('fetch utils', () => {
       expect(options.requestTls).not.toHaveProperty('allowH2');
     });
 
+    // 【補足】Bun では ProxyAgent 本体・proxyTls・requestTls すべてで allowH2: false にして HTTP/2 を無効化する。
     it('disables npm undici HTTP/2 for safe proxy agents in Bun', () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -665,6 +744,7 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Node では SOCKS5 プロキシも undici の ProxyAgent にそのまま渡す。
     it('should pass SOCKS5 proxy URLs to undici ProxyAgent outside Bun', () => {
       const proxyUrl = 'socks5://proxy.example.com:1080';
 
@@ -677,6 +757,7 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】socks5h（DNS 解決をプロキシ側で行う指定）は undici が理解できる socks5:// に正規化して渡す。
     it('should normalize SOCKS5H proxy URLs before creating ProxyAgent outside Bun', () => {
       setGlobalProxy('socks5h://proxy.example.com:1080');
 
@@ -687,6 +768,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】ProxyAgent の生成が失敗したら、プロキシ状態を中途半端に残さず、後続の proxiedFetch は
+    // 通常の global.fetch（直接接続）で行われることを確認する。
     it('does not retain proxy state when ProxyAgent construction fails', async () => {
       const proxyUrl = 'http://proxy.example.com';
       vi.mocked(ProxyAgent).mockImplementationOnce(() => {
@@ -703,6 +786,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】socks4 などの未対応スキームで再設定しようとして失敗しても、直前に有効だった HTTP プロキシが
+    // 引き続き使われる（undici.fetch に proxyDispatcher が渡る）ことを確認する。
     it('preserves the previous proxy state when a new proxy URL is unsupported', async () => {
       const proxyDispatcher = { kind: 'proxy' };
       vi.mocked(ProxyAgent).mockReturnValue(proxyDispatcher);
@@ -727,6 +812,8 @@ describe('fetch utils', () => {
       expect(nativeFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】Bun ではグローバルの fetch 自体を proxiedFetch に差し替えてプロキシを効かせる。
+    // clearGlobalProxy で元の fetch に戻し、再設定で再び差し替えられることを確認する。
     it('reinstalls the Bun global fetch proxy after clearing and re-enabling it', () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -743,6 +830,7 @@ describe('fetch utils', () => {
     });
 
     it.each([
+      // 【補足】ユーザー名かパスワードの片方だけが空の SOCKS5 認証情報は拒否し、既存のプロキシ設定は維持する（Bun）。
       'socks5://user:@proxy.example.com:1080',
       'socks5://:password@proxy.example.com:1080',
     ])(
@@ -774,7 +862,14 @@ describe('fetch utils', () => {
     );
   });
 
+  // 【補足】プロキシ設定・タイムアウト・中断を考慮して通信する proxiedFetch と、その仲間
+  // （unmanagedRequest: 一般的な外部サイト向け、unmanagedStreamRequest: 長時間ストリーム向け、
+  // fetchWithResolvedIp: DNS 解決済み IP に固定した通信）のテスト。このファイルの大半を占める。
+  // Node では undici.fetch に dispatcher を渡し、Bun では Bun ネイティブ fetch の proxy オプションや
+  // undici.request を使うため、同じ機能をランタイムごとに検証している。
+  // withFetchTimeouts(init, timeouts) はリクエスト初期化オプションにタイムアウト指定を付与するヘルパー。
   describe('proxiedFetch', () => {
+    // 【補足】リクエストごとの接続タイムアウト（1234ms）が TCP connector の timeout に反映されることを確認する。
     it('passes the per-request connect timeout to the Node connector', async () => {
       const timeoutDispatcher = { kind: 'connect-timeout', close: vi.fn() };
       vi.mocked(Agent).mockReturnValue(timeoutDispatcher);
@@ -793,6 +888,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】unmanagedRequest は総タイムアウト（AbortSignal）と接続タイムアウトを持つ専用 dispatcher で
+    // undici.fetch を呼ぶ。HTTPDNS や自動リトライは行わず、global.fetch も使わない。
     it('uses shared bounded semantics for unmanaged requests', async () => {
       const timeoutDispatcher = { kind: 'unmanaged', close: vi.fn() };
       vi.mocked(Agent).mockReturnValue(timeoutDispatcher);
@@ -818,6 +915,9 @@ describe('fetch utils', () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】ストリーム用リクエストは、ヘッダー到着までのタイムアウトはあるが、本文には総時間・アイドルの
+    // 期限を設けない（bodyTimeout: 0、AbortSignal.timeout も使わない）。本文の終了は呼び出し側の signal で制御する。
+    // SSE のような長時間ストリームを途中で切らないため。
     it('keeps unmanaged stream bodies open after response headers', async () => {
       const streamDispatcher = { kind: 'stream', close: vi.fn() };
       const caller = new AbortController();
@@ -850,6 +950,9 @@ describe('fetch utils', () => {
     });
 
     it.each([
+      // 【補足】総タイムアウトで中断された直後に、通信側からソケットエラー（ECONNRESET）が返ってきた場合、
+      // 根本原因であるタイムアウトの理由（TimeoutError）を優先してエラーにすることを Node/Bun 両方で確認する。
+      // AbortSignal.timeout をスパイして、テストから任意のタイミングで中断できる signal に差し替えている。
       { runtime: 'Node', bun: false },
       { runtime: 'Bun', bun: true },
     ])(
@@ -897,6 +1000,7 @@ describe('fetch utils', () => {
       },
     );
 
+    // 【補足】signal が中断されていなければ、通信エラー（TLS 失敗など）はそのまま呼び出し側へ伝える。
     it('preserves a response error when the effective signal is active', async () => {
       const networkError = new Error('TLS handshake failed');
       vi.mocked(mockUndiciFetch).mockRejectedValue(networkError);
@@ -910,6 +1014,8 @@ describe('fetch utils', () => {
       ).rejects.toBe(networkError);
     });
 
+    // 【補足】timeoutMs: 0 のような不正な引数は同期的に throw せず、reject された Promise として返す
+    // （呼び出し側が await/catch だけで扱えるようにするため）。
     it('returns validation failures as rejected promises', async () => {
       const request = unmanagedRequest(
         'https://example.com/path',
@@ -920,6 +1026,8 @@ describe('fetch utils', () => {
       await expect(request).rejects.toThrow(RangeError);
     });
 
+    // 【補足】AbortSignal.any（複数の signal を合成する比較的新しい API）が存在しない実行環境を再現し、
+    // それでも呼び出し側の中断と総タイムアウトを正しく合成して中断できる（フォールバック実装が動く）ことを確認する。
     it('combines unmanaged cancellation without AbortSignal.any', async () => {
       const originalAny = AbortSignal.any;
       Object.defineProperty(AbortSignal, 'any', {
@@ -955,6 +1063,8 @@ describe('fetch utils', () => {
       }
     });
 
+    // 【補足】Bun ネイティブ fetch はヘッダーサイズ上限を持たないため、fetch.ts 側で 16KB の上限を検査し、
+    // 超過したら ProtocolLimitError を投げることを確認する（巨大ヘッダーによるメモリ圧迫対策）。
     it('enforces the response-header limit on Bun native fetch paths', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -975,6 +1085,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Node では requestTimeoutMs から headersTimeout/bodyTimeout を設定した専用 Agent を作り、
+    // undici.fetch に dispatcher として渡す（global.fetch は使わない）。
     it('uses a per-request timeout dispatcher outside Bun', async () => {
       const timeoutDispatcher = { kind: 'timeout', close: vi.fn() };
       vi.mocked(Agent).mockReturnValue(timeoutDispatcher);
@@ -1004,6 +1116,7 @@ describe('fetch utils', () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】bodyIdleTimeoutMs: 0 を明示したら undici の bodyTimeout も 0（無効）になる。長時間ストリーム用。
     it('passes explicit zero to undici to disable the stream body timeout', async () => {
       const streamDispatcher = { kind: 'stream', close: vi.fn() };
       vi.mocked(Agent).mockReturnValue(streamDispatcher);
@@ -1032,6 +1145,7 @@ describe('fetch utils', () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】小数のタイムアウト値は切り上げて整数にしてから undici に渡す（1000.1 → 1001、50.1 → 51）。
     it('rounds fractional fetch timeouts before creating Node dispatchers', async () => {
       const timeoutDispatcher = { kind: 'timeout', close: vi.fn() };
       vi.mocked(Agent).mockReturnValue(timeoutDispatcher);
@@ -1055,6 +1169,10 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Bun ネイティブ fetch には独自のアイドル制限（約 5 分）があり、長いタイムアウトを指定しても
+    // 先に切れてしまう。そこで timeout: false で Bun 側の制限を無効化し、fetch.ts 自身のタイマーで期限を管理する。
+    // 偽タイマー（vi.useFakeTimers）で時間を進め、360 秒時点ではまだ中断されず、600 秒で
+    // response_headers 段階の TimeoutError になることを、直接・プロキシ・NO_PROXY 迂回の 3 経路で確認する。
     it.each(['direct', 'proxy', 'bypass'] as const)(
       'replaces Bun native idle expiry with managed deadlines on %s requests',
       async (route) => {
@@ -1081,6 +1199,7 @@ describe('fetch utils', () => {
         );
         const rejection = request.catch((error: unknown) => error);
         // Bun's own idle limit would have fired by now.
+        // Bun 自身のアイドル制限なら、この時点で既に発火しているはず。
         await vi.advanceTimersByTimeAsync(360_000);
         const init = nativeFetch.mock.calls[0][1];
         expect(init?.signal?.aborted).toBe(false);
@@ -1099,6 +1218,7 @@ describe('fetch utils', () => {
       },
     );
 
+    // 【補足】タイムアウト指定がなければ、オプションを加工せず Bun ネイティブ fetch をそのまま呼ぶ。
     it('keeps Bun native defaults when no deadline is declared', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1112,6 +1232,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Bun でリクエストタイムアウトだけを指定した場合も、本文のアイドル期限としてその値を使い、
+    // 本文が来ないまま止まる（ハングする）ことを防ぐ。
     it('retains a body deadline when only the request timeout is declared on Bun', async () => {
       vi.useFakeTimers();
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -1121,6 +1243,7 @@ describe('fetch utils', () => {
           new ReadableStream({
             start() {
               /* keep body open */
+              // 本文を開いたままにする（何も送らない）
             },
           }),
         ),
@@ -1137,6 +1260,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】本文のチャンクが 50ms 以上届かなければ「Response body idle timeout」で本文の読み取りが失敗する。
+    // `.then(成功時, 失敗時)` の形で、成功してしまったらテスト失敗、失敗時はエラー内容を検証している。
     it('applies body idle timeout to Bun direct native fetch responses', async () => {
       vi.useFakeTimers();
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -1146,6 +1271,7 @@ describe('fetch utils', () => {
           new ReadableStream<Uint8Array>({
             start() {
               /* keep body open without chunks */
+              // チャンクを送らずに本文を開いたままにする
             },
           }),
         ),
@@ -1176,6 +1302,7 @@ describe('fetch utils', () => {
       await rejection;
     });
 
+    // 【補足】アイドルタイムアウト 0 ならレスポンスをラップせず、Bun が返したオブジェクトそのものを返す。
     it('does not synthesize a Bun body timer when idle timeout is zero', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1183,6 +1310,7 @@ describe('fetch utils', () => {
         new ReadableStream<Uint8Array>({
           start() {
             /* keep body open without chunks */
+            // チャンクを送らずに本文を開いたままにする
           },
         }),
       );
@@ -1199,6 +1327,9 @@ describe('fetch utils', () => {
       expect(response).toBe(nativeResponse);
     });
 
+    // 【補足】リクエストタイムアウト 100ms・本文アイドル 50ms の設定で、本文は 40ms 間隔で 4 チャンク届く（計 約 200ms）。
+    // ヘッダー到着後はリクエストタイムアウトを解除し、本文はアイドル期限だけで監視するので、合計 100ms を超えても
+    // 最後まで 'xxxx' を読めることを確認する。
     it('clears the request timeout once Bun response headers arrive when body idle timeout is active', async () => {
       vi.useFakeTimers();
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -1256,6 +1387,7 @@ describe('fetch utils', () => {
       await expect(textPromise).resolves.toBe('xxxx');
     });
 
+    // 【補足】利用者が本文を読み始める前はアイドル期限を数えない。読み始めが遅れただけでタイムアウトにしないため。
     it('does not apply body idle timeout before the consumer starts reading', async () => {
       vi.useFakeTimers();
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -1294,6 +1426,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】1 チャンク目の後、次のチャンクが永遠に来ない（解決しない Promise）場合、
+    // 読み取り待ちの間にアイドル期限が切れてエラーになることを確認する。
     it('applies body idle timeout while the next body read is pending', async () => {
       vi.useFakeTimers();
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -1346,6 +1480,7 @@ describe('fetch utils', () => {
       await rejection;
     });
 
+    // 【補足】プロキシ設定中でも NO_PROXY で直接接続になった Bun の経路に、本文アイドルタイムアウトが効くことを確認する。
     it('applies body idle timeout to Bun NO_PROXY bypass responses', async () => {
       vi.useFakeTimers();
       const proxyUrl = 'http://proxy.example.com:8080';
@@ -1357,6 +1492,7 @@ describe('fetch utils', () => {
           new ReadableStream<Uint8Array>({
             start() {
               /* keep body open without chunks */
+              // チャンクを送らずに本文を開いたままにする
             },
           }),
         ),
@@ -1388,6 +1524,8 @@ describe('fetch utils', () => {
       await rejection;
     });
 
+    // 【補足】タイムアウト用にラップした本文でも、本文を読み終えるまでは呼び出し側（upstream）の中断が
+    // 内部の fetch に伝わり、中断理由（'User cancelled'）がそのまま本文読み取りのエラーになることを確認する。
     it('keeps upstream abort wired until a Bun timeout-wrapped body is consumed', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1434,6 +1572,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】下層ストリームの cancel() が永遠に終わらなくても、中断エラーは待たずにすぐ呼び出し側へ返す。
+    // Promise.race で「1ms 以内にエラーが返るか、'pending' のままか」を判定している。
     it('does not wait for the underlying body cancel before surfacing upstream abort', async () => {
       vi.useFakeTimers();
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -1479,6 +1619,9 @@ describe('fetch utils', () => {
 
     it.each([
       {
+        // 【補足】wrapResponseBodyWithCleanup（本文の終了時に cleanup を 1 回だけ呼ぶラッパー）で、本文ストリームのエラーと
+        // upstream の中断（タイムアウト or 呼び出し側の中断）が競合した場合、根本原因である中断理由を優先することを確認する。
+        // cleanup（dispatcher の close などの後始末）がちょうど 1 回呼ばれることも検証する。
         label: 'timeout',
         reason: new DOMException(
           'Request timed out after 60000ms',
@@ -1529,6 +1672,7 @@ describe('fetch utils', () => {
       },
     );
 
+    // 【補足】upstream が中断されていなければ、本文ストリームのエラーをそのまま返す（上のテストと対になるケース）。
     it('preserves a body stream error while the upstream signal is active', async () => {
       const upstream = new AbortController();
       const streamError = new Error('body read failed');
@@ -1556,6 +1700,11 @@ describe('fetch utils', () => {
       expect(cleanup).toHaveBeenCalledOnce();
     });
 
+    // 【補足】利用者が本文を cancel したら、
+    // 1. 下層ストリームの cancel を理由付きで呼び
+    // 2. その完了を待たずに内部の fetch を中断し（internalSignal.aborted）
+    // 3. upstream signal に登録したリスナーを外し、タイマーも全部消す（リーク防止）
+    // ことを確認する。`void cancellation.catch(...)` は未処理の reject 警告を防ぐための書き方。
     it('cancels the body before aborting Bun fetch without waiting for cancellation', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1612,6 +1761,7 @@ describe('fetch utils', () => {
       }
     });
 
+    // 【補足】下層の cancel が失敗したらその失敗を返しつつ、内部の fetch の中断は必ず行う。
     it('preserves underlying cancellation failures while still aborting Bun fetch', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1633,6 +1783,8 @@ describe('fetch utils', () => {
       expect(internalSignal?.aborted).toBe(true);
     });
 
+    // 【補足】タイムアウト用に作り直した Response でも、url・redirected・type などのメタデータが
+    // clone を重ねても失われないことを確認する。最後に各本文を cancel してリソースを解放する。
     it('preserves response metadata through repeated clones of a timeout-wrapped response', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1672,6 +1824,9 @@ describe('fetch utils', () => {
       secondClone.body?.cancel().catch(() => {});
     });
 
+    // 【補足】fetchWithResolvedIp は、事前に解決した IP（HTTPDNS などで取得）へ接続を固定しつつ、
+    // URL のホスト名は元のまま使う（Host ヘッダー・TLS の SNI・証明書検証は元のホスト名で行う）。
+    // markerHeader（X-Qwen-HTTPDNS-IP）に接続先 IP を付けて送ることも確認する。Node では専用 Agent を dispatcher に使う。
     it('uses an undici dispatcher for resolved IP fetches outside Bun', async () => {
       const resolvedDispatcher = { kind: 'resolved', close: vi.fn() };
       vi.mocked(Agent).mockReturnValue(resolvedDispatcher);
@@ -1702,6 +1857,8 @@ describe('fetch utils', () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】タイムアウト指定がある場合も、タイムアウト用と IP 固定用で Agent を 2 つ作らず、
+    // IP 固定の Agent 1 つにタイムアウトを設定する（そうしないと IP 固定が外れてしまう）。
     it('preserves the resolved IP dispatcher when per-request timeout is set outside Bun', async () => {
       const resolvedDispatcher = { kind: 'resolved-timeout', close: vi.fn() };
       vi.mocked(Agent).mockReturnValue(resolvedDispatcher);
@@ -1741,6 +1898,12 @@ describe('fetch utils', () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】Bun では undici.fetch の本文が止まる不具合があるため、undici.request を使って Response に変換する。
+    // 検証内容:
+    // 1. undici.request に URL・ヘッダー（文字列本文には Content-Type を補う）・dispatcher が渡される
+    // 2. Agent の connect が、hostname を固定 IP に、servername（SNI）を元のホスト名にして基の connector を呼ぶ
+    // 3. 接続済みソケットがそのまま callback に渡る
+    // 4. Bun なので Agent と connector の allowH2 が false
     it('uses the bundled undici request API for resolved IP fetches in Bun', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1805,6 +1968,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】URLSearchParams の本文は文字列化して application/x-www-form-urlencoded を補う。
+    // ただし呼び出し側が content-type を指定していればそれを優先する（大文字小文字違いで重複させない）。
     it('preserves URLSearchParams content type on Bun resolved IP requests', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1864,6 +2029,7 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】Blob の本文は変換せずそのまま undici.request に渡す。
     it('passes Blob bodies directly to undici on Bun resolved IP requests', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1890,6 +2056,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】Web 標準の FormData は undici.request がそのまま扱えないため、multipart/form-data に
+    // エンコードした Readable にして渡す。boundary（区切り文字列）がヘッダーと本文で一致することを確認する。
     it('encodes native FormData before passing it to undici.request in Bun', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1930,6 +2098,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】undici.request が永遠に解決しなくても、25ms のタイムアウトで response_headers 段階の
+    // TimeoutError を返す（下層の Promise の完了を待たない）。
     it('surfaces Bun undici request timeouts without waiting for the transport promise', async () => {
       vi.useFakeTimers();
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -1956,6 +2126,8 @@ describe('fetch utils', () => {
       ]);
     });
 
+    // 【補足】undici.request は fetch と違い自動で解凍しないため、fetch.ts 側で gzip を解凍して本文を返す。
+    // content-encoding ヘッダーは元の値のまま残る。
     it('decodes gzip responses from Bun undici request transports', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -1985,6 +2157,9 @@ describe('fetch utils', () => {
       expect(response.headers.get('content-encoding')).toBe('gzip');
     });
 
+    // 【補足】content-encoding が 6 重（上限 5）の異常なレスポンスで解凍処理がエラーになり本文を破棄した場合も、
+    // エラーは Promise の reject として返し、本文ストリームの error イベントが uncaughtException として
+    // 漏れ出さない（プロセスを落とさない）ことを captureUncaughtExceptions で確認する。
     it('does not leak an error when response decoding already destroyed the body', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -2020,6 +2195,8 @@ describe('fetch utils', () => {
       expect(uncaught).toEqual([]);
     });
 
+    // 【補足】IP 固定の接続で別ホストへのリダイレクト（302）を受けた場合、固定 IP は元のホスト用なので使えない。
+    // そこで通常の fetch でリダイレクト先を取得し、結果の url/redirected を正しく設定することを確認する。
     it('falls back to normal fetch when a Bun resolved IP redirect crosses hosts', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -2055,6 +2232,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】Bun では undici の dispatcher が効かないため、Bun ネイティブ fetch の proxy オプションで
+    // HTTP プロキシを指定する。ここから先は Bun/Node 別のプロキシ経路と NO_PROXY の扱いのテストが続く。
     it('uses Bun native fetch proxy for HTTP proxies', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2077,6 +2256,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】リクエスト単位で proxyUrl を指定（呼び出し側で経路を確定済み）した場合は、
+    // NO_PROXY に一致していてもそのプロキシを使う。
     it('uses Bun native fetch proxy for pinned per-request HTTP proxy routes', async () => {
       const proxyUrl = 'http://selected-proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2098,6 +2279,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Bun ネイティブのプロキシ経由 fetch にも、内部 signal を渡してリクエストタイムアウトを適用する。
+    // 1000ms 経過で内部 signal が中断され、response_headers 段階の TimeoutError になることを確認する。
     it('wraps Bun native proxy fetches with request timeout support', async () => {
       vi.useFakeTimers();
       const proxyUrl = 'http://proxy.example.com:8080';
@@ -2145,6 +2328,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Bun では setGlobalProxy が global.fetch を差し替えるため、proxiedFetch を使わない
+    // ライブラリ等が素の fetch() を呼んでもプロキシが効く。
     it('patches global fetch in Bun so direct fetch uses native proxy support', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2165,6 +2350,7 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】差し替えた global.fetch でも、NO_PROXY に一致する宛先には proxy オプションを付けない。
     it('bypasses Bun native proxy support when NO_PROXY matches', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2185,6 +2371,7 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Node では NO_PROXY 一致時に ProxyAgent ではなく直接接続の Agent を dispatcher に使う。
     it('bypasses the Node proxy dispatcher when NO_PROXY matches', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       const directDispatcher = { kind: 'direct' };
@@ -2212,6 +2399,7 @@ describe('fetch utils', () => {
       expect(nativeFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】NO_PROXY に一致しない（internal.example.com のみ除外）宛先は ProxyAgent を使う。
     it('uses the Node proxy dispatcher when NO_PROXY does not match', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       const proxyDispatcher = { kind: 'proxy' };
@@ -2234,6 +2422,8 @@ describe('fetch utils', () => {
       expect(nativeFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】Node でも proxyUrl を指定すれば、グローバルのプロキシや NO_PROXY を読み直さず、
+    // 指定されたプロキシ用の ProxyAgent を作って使う（経路判断と実際の通信の食い違いを防ぐ）。
     it('uses a per-request proxy URL instead of re-reading global proxy state', async () => {
       const globalProxyDispatcher = { kind: 'global-proxy' };
       const selectedProxyDispatcher = { kind: 'selected-proxy' };
@@ -2266,6 +2456,7 @@ describe('fetch utils', () => {
       expect(nativeFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】file: など HTTP(S) 以外の宛先はプロキシを通さない。
     it('bypasses the Node proxy dispatcher for unsupported target protocols', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       const proxyDispatcher = { kind: 'proxy' };
@@ -2288,6 +2479,7 @@ describe('fetch utils', () => {
       expect(nativeFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】NO_PROXY の IPv6 アドレス＋ポート指定（[2001:db8::1]:8443）も正しく一致判定できることを確認する。
     it('bypasses the Bun proxy when NO_PROXY matches an IPv6 host and port', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2302,6 +2494,7 @@ describe('fetch utils', () => {
       expect(response.status).toBe(200);
     });
 
+    // 【補足】http:// の宛先も Bun ネイティブのプロキシを経由する（クエリ文字列もそのまま）。
     it('passes HTTP targets through Bun native proxy support', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2322,6 +2515,7 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】プロキシ URL に含まれる認証情報（user:pass@）を削らずに Bun へ渡す。
     it('preserves proxy URL credentials for Bun native proxy support', async () => {
       const proxyUrl = 'http://user:pass@proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2339,6 +2533,7 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】https:// のプロキシ（プロキシまでの通信も TLS）も Bun ネイティブで扱える。
     it('uses Bun native proxy support for HTTPS proxy URLs', async () => {
       const proxyUrl = 'https://proxy.example.com:8443';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2356,6 +2551,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】Bun ネイティブ fetch は SOCKS5 を扱えないため、Bun でも SOCKS5 は undici の ProxyAgent ＋
+    // undici.request で送る。タイムアウトも ProxyAgent と request の両方に渡る。
     it('routes SOCKS5 through undici ProxyAgent in Bun', async () => {
       const proxyUrl = 'socks5://proxy.example.com:1080';
       const proxyDispatcher = { kind: 'socks-proxy', close: vi.fn() };
@@ -2395,9 +2592,12 @@ describe('fetch utils', () => {
       );
       // Bun's native fetch ignores undici's dispatcher option, so routing the
       // request through it would silently bypass the proxy.
+      // Bun のネイティブ fetch は undici の dispatcher オプションを無視するので、
+      // そちらに流すとプロキシを黙って迂回してしまう。
       expect(nativeFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】リクエストタイムアウトは headersTimeout、本文アイドルタイムアウトは bodyTimeout に対応づけて渡す。
     it('passes SOCKS request and body-idle timeouts to ProxyAgent and undici.request', async () => {
       const proxyUrl = 'socks5://proxy.example.com:1080';
       const proxyDispatcher = { kind: 'socks-proxy', close: vi.fn() };
@@ -2433,11 +2633,15 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】Bun の Readable.toWeb() には、キャンセル後に enqueue してプロセス例外を起こす不具合があるため、
+    // fetch.ts は独自の pull 型ブリッジで Node ストリームを Web ストリームに変換する。toWeb が呼ばれないこと、
+    // 後から push した本文がストリームとして読めることを確認する。
     it('streams a SOCKS response body without going through Readable.toWeb', async () => {
       const proxyUrl = 'socks5://proxy.example.com:1080';
       const body = new Readable({
         read() {
           // The test controls when the transport body completes.
+          // 転送側の本文がいつ完了するかはテストが制御する。
         },
       });
       const proxyDispatcher = { close: vi.fn() };
@@ -2468,6 +2672,8 @@ describe('fetch utils', () => {
       }
     });
 
+    // 【補足】Bun 固有の tls オプション（証明書検証の無効化など）は SOCKS 経路では効かないため、
+    // 黙って無視せずエラーにする（セキュリティ設定が適用されたと誤解させないため）。
     it('rejects per-request Bun TLS options on SOCKS instead of silently ignoring them', async () => {
       const proxyUrl = 'socks5://proxy.example.com:1080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2484,6 +2690,8 @@ describe('fetch utils', () => {
       ).rejects.toThrow('Per-request tls options are not supported');
     });
 
+    // 【補足】undici.request は自動でリダイレクトを追わないので fetch.ts が手動で追う。その際、
+    // 別オリジンへのリダイレクトでは Authorization や Cookie を外して送る（認証情報の漏洩防止。ブラウザの fetch と同じ挙動）。
     it('strips credentials across cross-origin redirects in Bun', async () => {
       const proxyUrl = 'socks5://proxy.example.com:1080';
       const proxyDispatcher = { kind: 'socks-proxy', close: vi.fn() };
@@ -2533,6 +2741,8 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】Web の ReadableStream のリクエスト本文は、undici.request が扱える Node の Readable に変換して渡す。
+    // duplex: 'half' はストリーム本文を送るときに Node の fetch が要求するオプション。
     it('converts Bun SOCKS streaming request bodies for undici.request', async () => {
       const proxyUrl = 'socks5://proxy.example.com:1080';
       const proxyDispatcher = { kind: 'socks-proxy', close: vi.fn() };
@@ -2575,6 +2785,7 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】Request オブジェクトをそのまま渡した場合も、加工せず proxy オプションだけ付けて Bun に渡す。
     it('passes Request objects through Bun native proxy support', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2597,6 +2808,7 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】HTTP プロキシ経路ではストリーム本文も変換せず、そのまま Bun ネイティブ fetch に渡す。
     it('passes streaming request bodies through Bun native proxy support', async () => {
       const proxyUrl = 'http://proxy.example.com:8080';
       (globalThis as { Bun?: unknown }).Bun = {};
@@ -2629,6 +2841,8 @@ describe('fetch utils', () => {
       });
     });
 
+    // 【補足】同じホストへのリダイレクトなら、固定 IP の dispatcher を使い続ける。
+    // 302 リダイレクトでは POST が GET に変わり本文も送らない（HTTP の仕様どおり）ことも確認する。
     it('keeps the resolved-IP dispatcher across same-host redirects in Bun', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -2672,6 +2886,10 @@ describe('fetch utils', () => {
       );
     });
 
+    // 【補足】SSE（Server-Sent Events）のストリームを、最初のデータが届く前にタイムアウトで cancel したケース。
+    // undici の本文は終了前に破棄されると AbortError を error イベントとして発行するため、
+    // fetch.ts が受け皿（no-op のリスナー）を付けずに破棄すると uncaughtException でプロセスが落ちる。
+    // それが起きないことを captureUncaughtExceptions で確認する。
     it('cancels an unconsumed undici body without leaking an uncaught abort error', async () => {
       (globalThis as { Bun?: unknown }).Bun = {};
       _resetBunRuntimeCacheForTesting();
@@ -2680,6 +2898,9 @@ describe('fetch utils', () => {
       // Mimic undici's BodyReadable: destroying a body that has not ended
       // synthesizes `AbortError: Request aborted` and emits it as an 'error'
       // event. Without a sink that event escapes as an uncaughtException.
+      // undici の BodyReadable を模倣する: 終了していない本文を破棄すると
+      // `AbortError: Request aborted` を合成して 'error' イベントとして発行する。
+      // 受け皿がなければ、そのイベントは uncaughtException として漏れ出す。
       class SynthesizingAbortBody extends Readable {
         override _read(): void {}
         override _destroy(
@@ -2712,6 +2933,7 @@ describe('fetch utils', () => {
       const uncaught = await captureUncaughtExceptions(async () => {
         // The first-payload deadline cancels the response before any iterator
         // consumed it.
+        // 最初のペイロードの期限切れにより、どのイテレーターも読む前にレスポンスが cancel される。
         await response.body?.cancel(
           new Error('Model stream timed out before first payload after 60s'),
         );
@@ -2721,6 +2943,7 @@ describe('fetch utils', () => {
       expect(body.destroyed).toBe(true);
     });
 
+    // 【補足】Node では Bun 用の proxy オプションを使わず、ProxyAgent を dispatcher として undici.fetch に渡す。
     it('uses a Node dispatcher outside Bun instead of Bun proxy options', async () => {
       const proxyUrl = 'http://proxy.example.com';
       const proxyDispatcher = { kind: 'proxy' };

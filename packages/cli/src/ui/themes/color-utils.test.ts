@@ -13,7 +13,16 @@ import {
   INK_SUPPORTED_NAMES,
 } from './color-utils.js';
 
+// 【補足】このファイルの役割: color-utils.ts（テーマの色指定を検証・解決するユーティリティ）の単体テスト。
+// テーマ設定（組み込みテーマやユーザーのカスタムテーマ JSON）では色を
+//   1. 16 進表記（'#ff0000' / 短縮形 '#fff'）
+//   2. Ink（ターミナル UI ライブラリ）がそのまま扱える色名（'red', 'cyanbright' など）
+//   3. CSS の色名（'coral', 'teal' など）→ 16 進へ変換して使う
+// のいずれかで書ける。isValidColor/resolveColor がこの 3 種を一貫して扱えるか、
+// interpolateColor が 2 色の中間色を正しく計算できるかを検証する。
+
 describe('Color Utils', () => {
+  // 【補足】有効な色かどうかの判定。大文字小文字を区別しないこと、空文字や未知の名前を拒否することを確認する。
   describe('isValidColor', () => {
     it('should validate hex colors', () => {
       expect(isValidColor('#ff0000')).toBe(true);
@@ -21,7 +30,7 @@ describe('Color Utils', () => {
       expect(isValidColor('#0000ff')).toBe(true);
       expect(isValidColor('#fff')).toBe(true);
       expect(isValidColor('#000')).toBe(true);
-      expect(isValidColor('#FF0000')).toBe(true); // Case insensitive
+      expect(isValidColor('#FF0000')).toBe(true); // Case insensitive （大文字小文字を区別しない）
     });
 
     it('should validate Ink-supported color names', () => {
@@ -76,6 +85,8 @@ describe('Color Utils', () => {
     });
   });
 
+  // 【補足】色指定を Ink に渡せる値へ変換する処理。16 進と Ink 色名はそのまま返し、
+  // CSS 色名は CSS_NAME_TO_HEX_MAP で 16 進に変換、解決できなければ undefined を返す。
   describe('resolveColor', () => {
     it('should resolve hex colors', () => {
       expect(resolveColor('#ff0000')).toBe('#ff0000');
@@ -123,6 +134,8 @@ describe('Color Utils', () => {
     });
   });
 
+  // 【補足】CSS 色名表と Ink 色名集合が重複しないことを検証する。重複すると、Ink が直接描画できる
+  // 'red' などが不要に 16 進へ変換され、ターミナルのパレット色ではなく固定色になってしまう。
   describe('CSS_NAME_TO_HEX_MAP', () => {
     it('should contain expected CSS color mappings', () => {
       expect(CSS_NAME_TO_HEX_MAP['darkkhaki']).toBe('#bdb76b');
@@ -226,6 +239,9 @@ describe('Color Utils', () => {
     });
   });
 
+  // 【補足】interpolateColor(色1, 色2, 係数) は 2 色を係数 factor（0〜1）で線形補間した 16 進色を返す。
+  // 例: 黒と白の 0.5 → '#808080'。factor は 0 未満/1 超を端に丸め、解釈できない色なら空文字を返す。
+  // 【推測】UI のグラデーションや背景の淡い色付け（factor 0.06 のような小さな値）に使われる。
   describe('interpolateColor', () => {
     it('returns color1 when factor <= 0', () => {
       expect(interpolateColor('#000000', '#ffffff', 0)).toBe('#000000');

@@ -6,6 +6,11 @@ from pathlib import Path
 import subprocess
 
 
+# 【補足】このファイルの役割: scripts/uninstall-local.sh / uninstall-local.ps1（ローカルビルド版の
+# アンインストーラー）のテスト。ローカル版（qwen-cua-driver-local、~/.qwen-cua-driver-local）と
+# リリース版（qwen-cua-driver、~/.cua-driver）は同じマシンに共存できるため、
+# 「ローカル版の所有物だけを消し、リリース版のものには一切触れない」ことが最重要の仕様になる。
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 UNINSTALL_LOCAL = REPO_ROOT / "packages/cua-driver/scripts/uninstall-local.sh"
 SCRIPTS = REPO_ROOT / "packages/cua-driver/scripts"
@@ -17,6 +22,10 @@ def _executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+# 【補足】ローカル版とリリース版の両方を模したファイル群（CLI リンク・スキルリンク・systemd ユニット・
+# キャッシュ・テレメトリのロックファイル・~/.claude.json の MCP 設定）を用意してアンインストールし、
+# ローカル版の分だけが消え、リリース版の分と MCP 設定 "release" は残ることを確認する。
+# --force は確認プロンプトを省略、--keep-tcc は macOS のプライバシー権限（TCC）のリセットを省略する指定。
 def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path: Path) -> None:
     home = tmp_path / "home"
     fake_bin = tmp_path / "fake-bin"
@@ -103,6 +112,8 @@ def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path
     assert set(remaining) == {"release"}
 
 
+# 【補足】スキルのリンク ~/.agents/skills/cua-driver は両版で同じパスを使う。リンク先がリリース版の
+# ディレクトリなら、ローカル版のアンインストールでは消さないことを確認する。
 def test_unix_local_uninstall_keeps_shared_skill_link_owned_by_release(tmp_path: Path) -> None:
     home = tmp_path / "home"
     fake_bin = tmp_path / "fake-bin"
@@ -129,6 +140,10 @@ def test_unix_local_uninstall_keeps_shared_skill_link_owned_by_release(tmp_path:
     assert skill_link.resolve() == release_skill_target
 
 
+# 【補足】Unix 版と Windows 版のスクリプト本文に、ローカル版固有の名前（.app、サービス名、ディレクトリ名）、
+# リンク先がローカル版かを確かめる関数、ホームディレクトリの目印（マーカー）、--validate-only オプション、
+# テレメトリのロックファイル名がそろっていることを文字列検査で確認する。ホームディレクトリを無条件に
+# 再帰削除するコードが無いことも見ている（目印で確認してから消す設計のため）。
 def test_local_uninstall_contract_is_explicit_on_both_platforms() -> None:
     unix = (SCRIPTS / "uninstall-local.sh").read_text()
     windows = (SCRIPTS / "uninstall-local.ps1").read_text(encoding="utf-8-sig")
@@ -165,6 +180,8 @@ def test_local_uninstall_contract_is_explicit_on_both_platforms() -> None:
         assert token in windows
 
 
+# 【補足】CUA_DRIVER_LOCAL_HOME でリリース版のホーム（~/.cua-driver）を指定された場合、
+# 誤ってリリース版を消さないよう、--validate-only の段階で終了コード 2 で拒否することを確認する。
 def test_unix_local_uninstall_rejects_release_home_override(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
@@ -187,6 +204,8 @@ def test_unix_local_uninstall_rejects_release_home_override(tmp_path: Path) -> N
     assert "release-owned local home" in result.stderr
 
 
+# 【補足】逆方向の確認: リリース版のアンインストーラー（uninstall.sh / uninstall.ps1）が
+# ローカル版の名前を一切参照しない（＝ローカル版を消さない）こと。
 def test_release_uninstallers_do_not_target_local_identity() -> None:
     for name in ("uninstall.sh", "uninstall.ps1"):
         script = (SCRIPTS / name).read_text(encoding="utf-8-sig")

@@ -11,6 +11,16 @@ import {
   stripAnsiAndControl,
 } from './textUtils.js';
 
+// 【補足】このファイルの役割: textUtils.ts の文字列ユーティリティの単体テスト。
+//   - safeLiteralReplace: 文字列を「そのまま」置換する（tools/edit.ts のファイル編集ツールで使用）
+//   - normalizeContent: BOM 除去と改行コードの LF 統一
+//   - stripAnsiAndControl: ANSI エスケープと制御文字の除去（表示用の安全化）
+
+// 【補足】JavaScript の String.prototype.replace は置換文字列中の $&（一致部分）、$'（一致より後ろ）、
+// $`（一致より前）、$1（グループ）、$$（$ 自体）を特殊パターンとして解釈する（Java の
+// Matcher.replaceAll での $1 解釈と似た落とし穴）。LLM が編集ツールで '$' を含むコード
+// （シェルスクリプトや正規表現など）を書き込むと内容が化けるため、safeLiteralReplace は
+// $ を一切解釈せず文字どおりに置換すること、全出現箇所を置換することを検証している。
 describe('safeLiteralReplace', () => {
   it('returns original string when oldString empty or not found', () => {
     expect(safeLiteralReplace('abc', '', 'X')).toBe('abc');
@@ -82,6 +92,8 @@ describe('safeLiteralReplace', () => {
   });
 });
 
+// 【補足】ファイル内容の比較・置換の前処理。先頭の BOM（U+FEFF）だけを削り、CRLF / CR を LF に統一する。
+// Windows で作られたファイルでも編集ツールの文字列一致が失敗しないようにするため。
 describe('normalizeContent', () => {
   it('strips UTF-8 BOM from the beginning of the string', () => {
     const contentWithBOM = '\uFEFFHello World';
@@ -122,6 +134,8 @@ describe('normalizeContent', () => {
   });
 });
 
+// 【補足】外部由来の文字列（LLM 出力やツール結果）を端末に表示する前に、画面消去・色変更・
+// OSC 8 ハイパーリンク（見た目と異なる URL への誘導）などのエスケープシーケンスと制御文字を除去する。
 describe('stripAnsiAndControl', () => {
   const ESC = '\x1b';
 
@@ -141,9 +155,11 @@ describe('stripAnsiAndControl', () => {
 
   it('removes residual C0 control chars and DEL', () => {
     // NUL, BEL and DEL between letters are dropped (no escape prefix).
+    // 文字の間にある NUL・BEL・DEL は（エスケープ接頭辞がなくても）削除される。
     expect(stripAnsiAndControl('a\u0000b\u0007c\u007fd')).toBe('abcd');
   });
 
+  // 【補足】以前、別の場所にあった独自コピーの実装が C1 制御文字（0x80-0x9F）を見落としていたことへの回帰テスト。
   it('removes C1 control chars (the range a drifted local copy missed)', () => {
     expect(stripAnsiAndControl('x\u0080y\u0081z')).toBe('xyz');
   });

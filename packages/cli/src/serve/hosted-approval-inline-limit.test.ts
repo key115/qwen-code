@@ -26,11 +26,28 @@ import {
 } from './hosted-tool-approval.js';
 import { slowHostBudgetMs } from '../test-utils/slow-test-host.js';
 
+// 【補足】このファイルの役割: ホスト型ワークスペースのツール承認（native approval）が、
+// リモート HTTP ストアの「インラインリソース上限」（HTTP_MANAGED_SESSION_STORE_CONTRACT.maxInlineResourceBytes、
+// 64 KiB）ぎりぎりの大きなツール引数でも最後まで完了することを検証する。
+// 本番の Managed Agent ではリソース（メッセージ、ツール入力、承認オプション、継続計画など）が HTTP ストアに
+// 保存され、上限を超えると（外部ストレージ未設定なら）保存自体が失敗する。上限付近で承認フローが
+// 壊れないこと、および上限を超えそうな「継続計画（continuation plan）」は作らずに諦めることを固定する。
+// テスト対象: ./hosted-workspace-tool-turn.ts の HostedWorkspaceToolTurn、承認 API: ./hosted-tool-approval.ts。
+
 // The observed chain is a serial run of fsync-backed publishes and journal
 // commits; a fixed 10s budget flaked on a loaded runner (#14084, #15176).
+// 観測対象の処理連鎖は、fsync で永続化されるリソース公開とジャーナルのコミットを直列に行うもの。
+// 固定 10 秒の待ち時間では負荷の高い CI ランナーで不安定に失敗した（#14084, #15176）。
+// 【補足】slowHostBudgetMs(速いホスト用, 遅いホスト用) は実行環境に応じてどちらかの値を返す。
 const WAIT_TIMEOUT_MS = slowHostBudgetMs(10_000, 45_000);
 const TEST_TIMEOUT_MS = slowHostBudgetMs(30_000, 75_000);
 
+// 【補足】パラメータ化テスト。write_file の content を 62,000 / 63,500 バイトに膨らませ、それぞれ
+// 許可（allow）/ 拒否（deny）で承認する 4 通り。
+//   - 62,000: ツール入力は上限内に収まり、承認の継続計画（hosted-approval-continuation）も保存できるサイズ。
+//   - 63,500: ツール入力は上限内だが、入力を含む継続計画は上限を超えるため作られない
+//     （承認オプションに continuationRef が付かない）。それでも承認自体は完了しなければならない。
+// $padding / $decision はパラメータオブジェクトの値をテスト名に埋め込む Vitest の書式。
 it.each([
   { padding: 62_000, decision: 'allow' },
   { padding: 62_000, decision: 'deny' },
@@ -77,9 +94,12 @@ it.each([
         createdBy: 'approval-inline-test',
       },
     });
+    // 【補足】controller はテスト終了時にターンを中断するためのもの。running はターン実行の Promise。
     const controller = new AbortController();
     let running: Promise<unknown> | undefined;
     try {
+      // 【補足】ユーザー入力（プロンプト）をセッションに投入し、Turn を開始できる状態にする。
+      // contentDigest は入力本文の SHA-256 で、投入内容の改ざん・取り違え検知に使われる。
       const content = Buffer.from(
         JSON.stringify([{ type: 'text', text: 'write original.txt' }]),
       );
@@ -105,6 +125,10 @@ it.each([
       );
       const harness = createManagedHarnessHandle(session);
       await harness.ensureRunnable();
+      // 【補足】本番相当の HTTP ストア。接続先 127.0.0.1:1 には実際には通信しない
+      // （publish は上限チェックをしてステージングするだけなので、サイズ検査器として使う）。
+      // session.resources.publish を spy で包み、すべての公開を (1) 記録 (2) HTTP ストアの上限チェックに通す
+      // (3) 本物のローカルストアに保存、の順に行う。上限超過があればここで例外になりテストが失敗する。
       const remote = createHttpManagedSessionStores({
         baseUrl: 'http://127.0.0.1:1',
         sessionKey,
@@ -119,6 +143,9 @@ it.each([
           return localPublish(kind, bytes);
         },
       );
+      // 【補足】ワークスペースブローカー（実際のファイル操作を行う外部ワーカーとの窓口）をモックする。
+      // warm は runtime（実行環境のバインディング情報）を設定するだけにし、prepare/execute は
+      // 呼ばれた回数と引数を確認するためのモック（許可時だけ 1 回ずつ呼ばれるはず）。
       vi.spyOn(
         HostedWorkspaceBroker.prototype,
         'capabilityDigest',
@@ -155,6 +182,9 @@ it.each([
           executionStatus: 'success',
           responseParts: [{ text: 'file written' }],
         });
+      // 【補足】テスト対象のターン。第 6 引数は「このメッセージをトランスクリプトに書いてよいか」の判定で、
+      // ここでは JSON サイズが上限以下かを返す（本番の HTTP ストアの制約を模す）。
+      // 最後の引数で承認モード 'default'（ツール実行ごとに承認を求める）を指定する。
       const waiters = new HostedApprovalWaiters();
       const turn = new HostedWorkspaceToolTurn(
         { baseUrl: 'http://127.0.0.1:1', token: 'fixture-no-traffic' },
@@ -189,6 +219,8 @@ it.each([
         isClientInitiated: false,
         prompt_id: promptId,
       };
+      // 【補足】ターンを開始する（承認待ちで止まるので await しない）。.catch((cause) => cause) で
+      // 例外も値として受け取り、後で「Error でないこと」を確認できるようにする。
       running = turn
         .execute(
           [call],
@@ -205,6 +237,8 @@ it.each([
           controller.signal,
         )
         .catch((cause) => cause);
+      // 【補足】セッションの実行許可（harnessRunAuthorization）をポーリングし、継続フェーズが
+      // 'await_action'（ユーザーの承認待ち）になり、承認リクエストが 'requested' 状態になるまで待つ。
       let requestId = '';
       await vi.waitFor(
         async () => {
@@ -221,6 +255,11 @@ it.each([
         },
         { timeout: WAIT_TIMEOUT_MS },
       );
+      // 【補足】承認待ちの時点での検証:
+      //   - 承認オプションはバージョン 3 形式。63,500 バイトの場合は継続計画への参照を持たない。
+      //   - モデル応答メッセージ・ツール入力のリソースはどちらも上限以下で保存されている。
+      //   - 承認前なのでワークスペース側の prepare/execute はまだ呼ばれていない。
+      // `!`（非 null アサーション）は「ここでは undefined にならない」とコンパイラに伝える TypeScript の構文。
       const action = session.authority.action(requestId)!;
       const options = JSON.parse(
         (await session.resources.read(action.optionsRef!)).toString(),
@@ -236,6 +275,7 @@ it.each([
       ).toBeLessThanOrEqual(limit);
       expect(prepare).not.toHaveBeenCalled();
       expect(execute).not.toHaveBeenCalled();
+      // 【補足】HTTP の承認 API と同じ処理で許可/拒否を送り、ターンの完了を待つ。
       await expect(
         resolveHostedAction(session, waiters, requestId, {
           optionId: decision,
@@ -243,6 +283,8 @@ it.each([
           policyRevision: HOSTED_TOOL_APPROVAL_POLICY,
         }),
       ).resolves.toMatchObject({ status: 200 });
+      // 【補足】完了後の検証: 許可ならツールが 1 回実行され、元の引数がそのまま渡り成功応答が返る。
+      // 拒否なら実行されず 'owner denied' を含む応答になる。
       const result = await running;
       expect(result).not.toBeInstanceOf(Error);
       expect(prepare).toHaveBeenCalledTimes(decision === 'allow' ? 1 : 0);
@@ -260,11 +302,15 @@ it.each([
       } else {
         expect(JSON.stringify(result)).toContain('owner denied');
       }
+      // 【補足】継続計画は 62,000 バイトのときだけ 2 回公開される（63,500 では上限超過になるので作らない）。
+      // また、公開されたリソースはすべて上限以下であることを確認する。
       const plans = published.filter(
         (item) => item.kind === 'hosted-approval-continuation',
       );
       expect(plans).toHaveLength(padding === 62_000 ? 2 : 0);
       expect(published.every((item) => item.bytes <= limit)).toBe(true);
+      // 【補足】ターンを締めくくった後の継続フェーズ: 許可ならツール結果まで確定した 'turn_settled'、
+      // 拒否なら 'model_output_committed'（モデル出力の確定まで）で止まる。
       await turn.consumeResults();
       await turn.finish();
       expect(await session.authority.harnessRunAuthorization()).toMatchObject({
@@ -277,6 +323,7 @@ it.each([
         },
       });
     } finally {
+      // 【補足】成功・失敗にかかわらず、ターン中断 → 完了待ち → モック復元 → セッションを閉じる → 一時ディレクトリ削除。
       controller.abort();
       await running;
       vi.restoreAllMocks();

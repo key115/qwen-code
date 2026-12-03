@@ -2,6 +2,12 @@
 //!
 //! 0.12.6 から安定している CLI と MCP の一部のフィールドについて互換性を確認する。
 
+// 【補足】このファイルの役割: リリース済み 0.12.6 版の CLI と MCP サーバーの「外から見える仕様」が
+// 壊れていないかを確認する互換性テスト。期待値は packages/cua-driver/compat-fixtures/ の cli.json / mcp.json。
+// include_str! はコンパイル時にファイル内容を文字列として埋め込む Rust のマクロ（実行時のファイル読み込み不要）。
+// 利用者のスクリプトや MCP クライアント（AI エージェント）は、ヘルプの書式・サブコマンドの引数・
+// MCP の initialize 応答・tools/list の項目・エラーコードに依存しているため、それらが消えたら失敗させる。
+// 同じ fixture を使う Python 版は packages/cua-driver/python/tests/test_compatibility_contract.py。
 use std::collections::HashSet;
 use std::process::Command;
 
@@ -11,6 +17,9 @@ use serde_json::{json, Value};
 const CLI_FIXTURE: &str = include_str!("../../../../compat-fixtures/cli.json");
 const MCP_FIXTURE: &str = include_str!("../../../../compat-fixtures/mcp.json");
 
+// 【補足】CLI の互換性: `--help` に fixture のヘルプ行が含まれる（コマンド名は cua-driver → qwen-cua-driver に置換して比較）、
+// `manifest` サブコマンドの JSON 出力で schema_version・MCP 起動引数が一致し、バージョンが semver 形式で、
+// 各サブコマンドが fixture にある（引数名, 型）の組をすべて持っていることを確認する（追加は許容、削除は不可）。
 #[test]
 fn released_cli_help_and_manifest_fields_remain_compatible() {
     let fixture: Value = serde_json::from_str(CLI_FIXTURE).expect("valid CLI fixture");
@@ -86,6 +95,8 @@ fn released_cli_help_and_manifest_fields_remain_compatible() {
     }
 }
 
+// 【補足】`mcp-config --client prime-agent` が、MCP 登録ではなくスキル（skills install/status）と
+// CLI 経由の利用方法（snapshot/action/verify の流れ）を案内することを確認する。
 #[test]
 fn prime_agent_connection_guidance_uses_the_skill_and_cli_path() {
     let output = Command::new(env!("CARGO_BIN_EXE_qwen-cua-driver"))
@@ -104,6 +115,8 @@ fn prime_agent_connection_guidance_uses_the_skill_and_cli_path() {
     assert!(stdout.contains("snapshot/action/verify"), "{stdout}");
 }
 
+// 【補足】既定の起動方法（RawDriver::spawn。macOS ではインストール済みデーモン経由の場合がある【推測】）で
+// MCP の互換性契約（下の assert_mcp_contract）を満たすことを確認する。
 #[test]
 fn released_mcp_initialize_tools_list_and_error_fields_remain_compatible() {
     let fixture: Value = serde_json::from_str(MCP_FIXTURE).expect("valid MCP fixture");
@@ -113,6 +126,7 @@ fn released_mcp_initialize_tools_list_and_error_fields_remain_compatible() {
     assert_mcp_contract(&mut driver, &fixture);
 }
 
+// 【補足】macOS 以外では、デーモンを介さず直接起動した MCP ランタイムでも同じ契約を満たすことを確認する。
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn direct_mcp_runtime_matches_the_released_protocol_contract() {
@@ -123,6 +137,11 @@ fn direct_mcp_runtime_matches_the_released_protocol_contract() {
     assert_mcp_contract(&mut driver, &fixture);
 }
 
+// 【補足】macOS で明示的に「直接実行」モードで起動した場合の制約の確認:
+//   - エージェントカーソルなどのオーバーレイ系ツールは使えず、refusal.code = "facility_unavailable" で拒否される
+//   - check_permissions は prompt=true でも OS の権限ダイアログを出さず読み取りのみ（direct_capture_status = "not_checked"）、
+//     権限の帰属先（attribution）はホスト（ドライバーを起動した親アプリ）として報告される
+// macOS の権限はアプリ単位で付与されるため、直接実行時はホスト側の権限を使う、という設計を固定している。
 #[cfg(target_os = "macos")]
 #[test]
 fn explicit_direct_mcp_is_read_only_for_permissions_and_refuses_overlay_tools() {
@@ -179,6 +198,12 @@ fn explicit_direct_mcp_is_read_only_for_permissions_and_refuses_overlay_tools() 
     );
 }
 
+// 【補足】MCP（JSON-RPC 2.0）の互換性契約を順に検査する:
+//   1. initialize: protocolVersion・serverInfo.name が fixture と一致、version が semver、必要な capabilities キーがある
+//   2. tools/list: schema_version / capability_version が一致、必須ツールがすべてあり、選ばれたツールは所定の項目を持ち
+//      inputSchema.type が "object"
+//   3. 未知のメソッド: JSON-RPC エラーの code と message が fixture と一致
+//   4. 未知のツールの tools/call: プロトコルエラーではなく、必要な項目（content / isError など）を持つ result が返る
 fn assert_mcp_contract(driver: &mut RawDriver, fixture: &Value) {
     driver.send(&json!({
         "jsonrpc": "2.0",

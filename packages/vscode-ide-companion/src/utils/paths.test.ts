@@ -14,11 +14,31 @@ import {
   resetEnvBootstrapForTesting,
 } from './paths.js';
 
+// 【補足】このファイルの役割:
+// - paths.ts の getGlobalQwenDir()（Qwen のホーム。既定 ~/.qwen）と getRuntimeBaseDir()（ロックファイル等の置き場）が、
+//   CLI と同じ規則でディレクトリを決めることを検証する。CLI と拡張で場所がずれると、IDE 連携のロックファイルや
+//   セッション履歴を互いに見つけられなくなるため、この規則の回帰テストは重要。
+// - 決定規則（優先度の高い順）:
+//   1. 実際の環境変数 QWEN_RUNTIME_DIR / QWEN_HOME
+//   2. .env ファイル（~/.qwen/.env → ~/.env → 見つかった QWEN_HOME 配下の .env）から補った値
+//   3. 既定値 ~/.qwen
+//   いずれもチルダ（~）展開と、相対パスのカレントディレクトリ基準での絶対パス化を行う。
+// - process.env を直接書き換えるテストなので、各 describe の beforeEach/afterEach で必ず退避・復元している。
+
 /**
  * Each test gets a clean temp homedir (no `.env` files), so the lazy
  * `bootstrapHomeEnvOverrides()` becomes a no-op unless the test explicitly
  * writes `.env` content into the mocked home. ESM bans spying on `os.homedir`,
  * so we redirect via the underlying `HOME` / `USERPROFILE` env vars.
+ *
+ * 日本語
+ * 各テストは .env ファイルの無いまっさらな一時ホームディレクトリを使う。そのため、遅延実行される
+ * `bootstrapHomeEnvOverrides()` は、テストが偽のホームに明示的に .env を書かない限り何もしない。
+ * ESM ではモジュールの export（`os.homedir`）を spy で差し替えられないため、その元になる
+ * 環境変数 `HOME` / `USERPROFILE`（Windows 用）を書き換えて os.homedir() の戻り値を誘導している。
+ * 【補足】戻り値の cleanup() で環境変数を元に戻し、一時ディレクトリを削除する。
+ * fs.realpathSync() で実パスに直すのは、macOS の /tmp → /private/tmp のようなシンボリックリンク差で
+ * 期待値と比較がずれるのを防ぐため（【推測】）。
  */
 function withCleanHome() {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-paths-test-'));
@@ -45,10 +65,12 @@ function withCleanHome() {
   };
 }
 
+// 【補足】Qwen のホームディレクトリの決め方（QWEN_HOME 環境変数とチルダ展開・相対パス解決）を検証する。
 describe('vscode-ide-companion paths – getGlobalQwenDir', () => {
   const originalEnv = process.env['QWEN_HOME'];
   let home: ReturnType<typeof withCleanHome>;
 
+  // 【補足】.env 読み込みは「プロセスで 1 回だけ」のラッチ付きなので、テストごとにリセットしてから偽ホームを用意する。
   beforeEach(() => {
     resetEnvBootstrapForTesting();
     home = withCleanHome();
@@ -63,6 +85,7 @@ describe('vscode-ide-companion paths – getGlobalQwenDir', () => {
     }
   });
 
+  // 【補足】QWEN_HOME 未設定なら <ホーム>/.qwen になる。
   it('defaults to ~/.qwen when QWEN_HOME is not set', () => {
     delete process.env['QWEN_HOME'];
     expect(getGlobalQwenDir()).toBe(path.join(home.tempHome, '.qwen'));
@@ -74,6 +97,7 @@ describe('vscode-ide-companion paths – getGlobalQwenDir', () => {
     expect(getGlobalQwenDir()).toBe(configDir);
   });
 
+  // 【補足】相対パスはカレントディレクトリ（process.cwd()）基準の絶対パスに直す。
   it('resolves relative QWEN_HOME against process.cwd', () => {
     process.env['QWEN_HOME'] = 'relative/config';
     expect(getGlobalQwenDir()).toBe(path.resolve('relative/config'));
@@ -84,6 +108,7 @@ describe('vscode-ide-companion paths – getGlobalQwenDir', () => {
     expect(getGlobalQwenDir()).toBe(path.join(home.tempHome, 'custom-qwen'));
   });
 
+  // 【補足】Windows 形式の区切り文字 "~\" でもチルダ展開されることを確認する。
   it('expands Windows-style tilde (~\\x) in QWEN_HOME', () => {
     process.env['QWEN_HOME'] = '~\\custom-qwen';
     expect(getGlobalQwenDir()).toBe(path.join(home.tempHome, 'custom-qwen'));
@@ -95,11 +120,13 @@ describe('vscode-ide-companion paths – getGlobalQwenDir', () => {
   });
 });
 
+// 【補足】ランタイムディレクトリの決め方を検証する。優先順位は QWEN_RUNTIME_DIR > QWEN_HOME > ~/.qwen。
 describe('vscode-ide-companion paths – getRuntimeBaseDir', () => {
   const originalHome = process.env['QWEN_HOME'];
   const originalRuntime = process.env['QWEN_RUNTIME_DIR'];
   let home: ReturnType<typeof withCleanHome>;
 
+  // 【補足】.env 読み込みは「プロセスで 1 回だけ」のラッチ付きなので、テストごとにリセットしてから偽ホームを用意する。
   beforeEach(() => {
     resetEnvBootstrapForTesting();
     home = withCleanHome();
@@ -153,6 +180,7 @@ describe('vscode-ide-companion paths – getRuntimeBaseDir', () => {
     expect(getRuntimeBaseDir()).toBe(configDir);
   });
 
+  // 【補足】両方設定されていれば QWEN_RUNTIME_DIR が優先される。
   it('QWEN_RUNTIME_DIR takes priority over QWEN_HOME', () => {
     const configDir = path.resolve('/tmp/custom-qwen');
     const runtimeDir = path.resolve('/tmp/custom-runtime');
@@ -162,6 +190,9 @@ describe('vscode-ide-companion paths – getRuntimeBaseDir', () => {
   });
 });
 
+// 【補足】環境変数が無いときに .env ファイルから QWEN_HOME / QWEN_RUNTIME_DIR を補う処理
+// （paths.ts の bootstrapHomeEnvOverrides()。CLI の preResolveHomeEnvOverrides と同じ規則）を検証する。
+// 偽ホームに実際に .env を書き込み、どのファイルがどの順で読まれるかを確認する。
 describe('vscode-ide-companion paths – .env bootstrap', () => {
   const originalHome = process.env['QWEN_HOME'];
   const originalRuntime = process.env['QWEN_RUNTIME_DIR'];
@@ -188,6 +219,7 @@ describe('vscode-ide-companion paths – .env bootstrap', () => {
     }
   });
 
+  // 【補足】~/.qwen/.env の QWEN_HOME が使われ、process.env にも書き戻されることを確認する。
   it('reads QWEN_HOME from <homedir>/.qwen/.env', () => {
     const configDir = path.resolve('/tmp/from-qwen-dotenv');
     fs.mkdirSync(path.join(home.tempHome, '.qwen'), { recursive: true });
@@ -199,6 +231,7 @@ describe('vscode-ide-companion paths – .env bootstrap', () => {
     expect(process.env['QWEN_HOME']).toBe(configDir);
   });
 
+  // 【補足】~/.qwen/.env が無ければ ~/.env も探す。
   it('reads QWEN_HOME from <homedir>/.env when ~/.qwen/.env is absent', () => {
     const configDir = path.resolve('/tmp/from-home-dotenv');
     fs.writeFileSync(
@@ -209,6 +242,7 @@ describe('vscode-ide-companion paths – .env bootstrap', () => {
     expect(process.env['QWEN_HOME']).toBe(configDir);
   });
 
+  // 【補足】実際の環境変数が設定済みなら .env の値で上書きしない（環境変数が最優先）。
   it('process env wins over .env file', () => {
     const envDir = path.resolve('/tmp/from-process-env');
     const dotenvDir = path.resolve('/tmp/from-dotenv');
@@ -221,6 +255,7 @@ describe('vscode-ide-companion paths – .env bootstrap', () => {
     expect(getGlobalQwenDir()).toBe(envDir);
   });
 
+  // 【補足】QWEN_HOME が環境変数で指定済みなら、~/.qwen ではなく <QWEN_HOME>/.env から QWEN_RUNTIME_DIR を読む。
   it('reads QWEN_RUNTIME_DIR from <QWEN_HOME>/.env when QWEN_HOME is preset', () => {
     const configDir = path.join(home.tempHome, 'custom-qwen');
     const runtimeDir = path.resolve('/tmp/from-runtime-dotenv');
@@ -233,6 +268,8 @@ describe('vscode-ide-companion paths – .env bootstrap', () => {
     expect(getRuntimeBaseDir()).toBe(runtimeDir);
   });
 
+  // 【補足】QWEN_HOME が環境変数で指定済みなら ~/.env は読まない。
+  // ~/.env はプロジェクト外の汎用ファイルなので、QWEN_HOME を探す必要があるときだけ参照する設計。
   it('does not read <homedir>/.env when QWEN_HOME is preset', () => {
     const configDir = path.resolve('/tmp/preset-qwen-home');
     process.env['QWEN_HOME'] = configDir;
@@ -244,6 +281,11 @@ describe('vscode-ide-companion paths – .env bootstrap', () => {
     expect(process.env['QWEN_RUNTIME_DIR']).toBeUndefined();
   });
 
+  // 【補足】2 段階の発見を確認する:
+  // 1. ~/.qwen/.env で新しい QWEN_HOME（configDir）が見つかる
+  // 2. その configDir/.env も読み、QWEN_RUNTIME_DIR を得る
+  // これが無いと、拡張が CLI とは別のランタイムディレクトリにロックファイルを書いてしまう。
+  // configDir は偽ホームの外に作るので、try/finally で必ず削除する。
   it('reads QWEN_RUNTIME_DIR from <new QWEN_HOME>/.env after discovery via ~/.qwen/.env', () => {
     const configDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-bootstrap-cfg-')),

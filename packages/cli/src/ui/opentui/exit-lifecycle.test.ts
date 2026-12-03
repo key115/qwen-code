@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: exit-lifecycle.ts の exitSession（OpenTUI 版 CLI の終了処理）を検証する。
+// 終了時は次の順序で後始末をしてから process.exit する:
+//   1. prepareFileWatchersForProcessExit（ファイル監視を止める準備）
+//   2. LLM クライアントへの requestShutdown（進行中の通信の停止要求）
+//   3. registerCleanup で登録された後始末関数を登録順に実行（非同期関数も await する）
+//   4. process.exit(code)
+// 2 回目以降の呼び出しは何もしない（冪等 idempotent）。後始末が例外を投げても終了は続ける。
+// process.exit は実際に呼ぶとテストランナーごと終了してしまうため、vi.spyOn で例外 ExitCalled を投げる偽物に置き換える。
 import {
   describe,
   expect,
@@ -27,6 +35,7 @@ import {
   _resetExitLifecycleForTest,
 } from './exit-lifecycle.js';
 
+// 【補足】core のファイル監視停止関数だけをモックに差し替え、他の export は本物を使う（importOriginal）。
 vi.mock(
   '@qwen-code/qwen-code-core/utils/file-watcher-cleanup.js',
   async (importOriginal) => {
@@ -38,6 +47,7 @@ vi.mock(
   },
 );
 
+// 【補足】process.exit の代わりに投げる例外。終了コードを保持し、「exit が呼ばれた」ことを rejects.toThrow で検出する。
 class ExitCalled extends Error {
   readonly code: string | number | null | undefined;
 
@@ -54,6 +64,8 @@ describe('exitSession', () => {
   let requestShutdown: MockInstance<() => void>;
   let config: Config;
 
+  // 【補足】モジュール内のグローバル状態（終了処理中フラグ・登録済み後始末関数）を毎回リセットし、テスト間で漏れないようにする。
+  // config は getLlmClient だけを持つ最小の偽物（Config 全体は不要なので as unknown as Config で型を合わせる）。
   beforeEach(() => {
     _resetExitLifecycleForTest();
     _resetCleanupFunctionsForTest();
@@ -89,6 +101,8 @@ describe('exitSession', () => {
     expect(exitSpy).toHaveBeenCalledWith(EXIT_CODE_INTERRUPT);
   });
 
+  // 【補足】後始末の順序（監視停止 → クライアント停止 → 後始末関数 → exit）を記録して確認する。
+  // 監視停止の時点で既に isExitInProgress() が true であることも確認する。
   it('prepares watchers before client shutdown, cleanup and exit', async () => {
     const order: string[] = [];
     vi.mocked(prepareFileWatchersForProcessExit).mockImplementation(() => {
@@ -116,6 +130,7 @@ describe('exitSession', () => {
     expect(exitSpy).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】終了コードはシグナル由来の慣例に従う: 128 + SIGINT(2) = 130、128 + SIGTERM(15) = 143。
   it('uses signal-style exit codes', () => {
     expect(EXIT_CODE_INTERRUPT).toBe(130);
     expect(EXIT_CODE_TERMINATED).toBe(143);
@@ -131,6 +146,8 @@ describe('exitSession', () => {
 
     // The second call returns a pending promise and must not re-run cleanup,
     // re-signal the client, or exit again.
+    // 日本語: 2 回目の呼び出しは完了しない（pending の）Promise を返し、後始末の再実行・クライアントへの再通知・再度の exit をしてはならない。
+    // 【補足】Promise.race で 20ms だけ待ち、その間に何も再実行されないことを確認している。
     const second = exitSession(config, 0);
     await Promise.race([
       second,

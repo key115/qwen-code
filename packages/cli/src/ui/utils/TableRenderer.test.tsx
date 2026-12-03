@@ -11,11 +11,27 @@ import { renderWithProviders } from '../../test-utils/render.js';
 import { TableRenderer, type ColumnAlign } from './TableRenderer.js';
 import { HYPERLINK_ENV_KEYS } from './osc8.js';
 
+// 【補足】このファイルの役割: ./TableRenderer.tsx（Markdown の表を罫線付きでターミナルに描く
+// Ink コンポーネント。./MarkdownDisplay.tsx から使われる）の単体テスト。
+// renderWithProviders()（../../test-utils/render.js）で実際に Ink 描画し、lastFrame()（最後に描画された
+// 画面の文字列）を検査する。主な検証観点:
+//   1. 罫線・列揃え・全行の表示幅が揃うこと（CJK 全角文字は幅 2、ANSI 色コードは幅 0 として数える）
+//   2. 狭い端末での折り返し、さらに狭いときの縦型（"見出し: 値"）表示への切り替え閾値
+//   3. セル内のインライン Markdown・ANSI 色・OSC 8 ハイパーリンクの扱いと安全性
+//   4. LLM 応答ストリーミング中の表（行が増えていく途中）の表示安定性と高さ制限
 describe('<TableRenderer />', () => {
   // Force OSC 8 detection off for every test in this file so cell rendering
   // is deterministic regardless of the developer's terminal. Without this,
   // running the suite from iTerm2 / WezTerm / Kitty leaks escape bytes into
   // table output and any future strict assertion would flake.
+  //
+  // 日本語
+  // このファイルの全テストで OSC 8（端末のハイパーリンク機能）の検出を強制的に無効にし、開発者の
+  // 端末に関係なくセルの描画結果が決定的になるようにする。これがないと iTerm2 / WezTerm / Kitty から
+  // テストを実行したときに表の出力へエスケープバイトが混入し、厳密な検証が不安定（flaky）になる。
+  // 【補足】手順: 元の環境変数と stdout.isTTY を退避 → 各テスト前にハイパーリンク判定に使う環境変数を
+  // 削除し isTTY=false にする → 各テスト後に元へ戻す。isTTY は読み取り専用プロパティのため
+  // Object.defineProperty で上書きしている。
   const savedEnv = { ...process.env };
   const savedIsTTY = process.stdout.isTTY;
 
@@ -38,6 +54,8 @@ describe('<TableRenderer />', () => {
     });
   });
 
+  // 【補足】TableRenderer を描画して最終フレームの文字列を返すヘルパー。contentWidth は
+  // 表に使える端末の桁数（既定 80）、aligns は列ごとの揃え（left / center / right）。
   const renderTable = (
     headers: string[],
     rows: string[][],
@@ -55,12 +73,16 @@ describe('<TableRenderer />', () => {
     return lastFrame() ?? '';
   };
 
+  // 【補足】出力を行に分け、\r を除き、空行を捨てる。
   const getVisibleLines = (output: string) =>
     output
       .split('\n')
       .map((line) => line.replace(/\r/g, ''))
       .filter((line) => line.length > 0);
 
+  // 【補足】表が崩れていないことの主要な検証。全行について ANSI コードを除いた（stripAnsi）上で
+  // 見た目の幅（stringWidth: 全角は 2 として数える）を測り、すべて同じ幅であることを確認する。
+  // 文字数（length）ではなく表示幅で比べないと、CJK や色付き文字で罫線がずれても検出できない。
   const expectAllLinesToHaveSameVisibleWidth = (output: string) => {
     const lines = getVisibleLines(output);
     expect(lines.length).toBeGreaterThan(0);
@@ -68,6 +90,15 @@ describe('<TableRenderer />', () => {
     expect(new Set(widths).size).toBe(1);
   };
 
+  // 【補足】出力の中で text が現れる位置に効いている「文字色（前景色）」を ANSI コードから復元する。
+  // セルが折り返されたとき、2 行目以降にも色が引き継がれているかを検証するために使う。
+  // 手順:
+  //   1. text を含む行を探し、その行で text が始まる位置を求める。
+  //   2. 行頭から text の位置までにある SGR シーケンス（ESC [ 数値;... m。色や太字を指定する制御コード）を
+  //      順に読み、最後に有効になった前景色を追跡する。
+  //   3. 0（全リセット）/ 39（前景色リセット）なら色なし、30〜37・90〜97 は基本 16 色、
+  //      38;5;N は 256 色、38;2;R;G;B は truecolor（24bit 色）として記録する。
+  // 戻り値は '31' や '38;5;45' のような色指定文字列。色が効いていなければ undefined。
   const foregroundAtText = (
     output: string,
     text: string,
@@ -132,6 +163,8 @@ describe('<TableRenderer />', () => {
     return foreground;
   };
 
+  // 【補足】wholeText が 1 行のまま出力されていない（＝折り返された）こと、かつ折り返し後の
+  // 続き部分 continuationText を含む行が存在することを確認するヘルパー。
   const expectWrappedContinuation = (
     output: string,
     wholeText: string,
@@ -155,6 +188,7 @@ describe('<TableRenderer />', () => {
     expect(output).toContain('foo');
     expect(output).toContain('bar');
     // Should have border characters
+    // （訳）罫線文字が含まれているはず
     expect(output).toContain('┌');
     expect(output).toContain('┐');
     expect(output).toContain('└');
@@ -163,6 +197,8 @@ describe('<TableRenderer />', () => {
     expectAllLinesToHaveSameVisibleWidth(output);
   });
 
+  // 【補足】中国語（全角）・ANSI 色付き文字・Markdown 記法が混在し、揃えも列ごとに違う最も
+  // 崩れやすいケースで、全行の表示幅が一致することを確認する。
   it('keeps all rendered lines at the same visible width for mixed content', () => {
     const output = renderTable(
       ['项目', 'ANSI', 'Markdown'],
@@ -207,10 +243,11 @@ describe('<TableRenderer />', () => {
     const output = renderTable(
       ['Col'],
       [[longText]],
-      30, // narrow terminal to force wrapping
+      30, // narrow terminal to force wrapping （折り返しを起こすための狭い端末幅）
     );
 
     // The content should still appear (not truncated with ...)
+    // （訳）内容は「...」で切り捨てられず、すべて表示されているはず
     expect(output).toContain('This is a very long');
     expect(output).toContain('text that should');
     expect(output).toContain('wrap');
@@ -218,12 +255,18 @@ describe('<TableRenderer />', () => {
 
   // Alignment tests use contentWidth ≥ 60 so horizontal mode is exercised
   // (vertical mode renders key:value pairs and bypasses pad alignment).
+  //
+  // 日本語
+  // 揃え（alignment）のテストは contentWidth ≥ 60 にして横型（horizontal）表示を通す
+  // （縦型表示は「キー: 値」の組を出すだけで、余白による揃え処理を通らないため）。
 
   it('respects left alignment', () => {
     const output = renderTable(['Header'], [['left']], 60, ['left']);
     expect(output).toContain('left');
     // Horizontal-mode guard so this test fails loudly if the threshold
     // is bumped back above 60 and the test silently degrades to vertical.
+    // （訳）横型表示であることの保険。閾値が 60 より上に戻されてテストがこっそり縦型表示の
+    // 検証に劣化した場合、ここで明確に失敗させる。
     expect(output).toContain('┌');
   });
 
@@ -259,11 +302,13 @@ describe('<TableRenderer />', () => {
         ['AAAA', 'BBBB', 'CCCC'],
         ['DDDD', 'EEEE', 'FFFF'],
       ],
-      30, // narrow terminal
+      30, // narrow terminal （狭い端末）
     );
 
     // Content should still appear, wrapped across lines
     // "Column A" gets split by wrap-ansi into "Colum" + "n A"
+    // （訳）内容は複数行に折り返されても表示されているはず。
+    // "Column A" は wrap-ansi（ANSI 対応の折り返しライブラリ）によって "Colum" と "n A" に分割される。
     expect(output).toContain('Colum');
     expect(output).toContain('n A');
     expect(output).toContain('AAAA');
@@ -273,6 +318,7 @@ describe('<TableRenderer />', () => {
   it('renders CJK-heavy table that would previously be misaligned', () => {
     // This is the classic failure case: CJK chars counted as width 1
     // causes column misalignment
+    // （訳）典型的な失敗例: CJK 文字を幅 1 と数えてしまうと列がずれる
     const output = renderTable(
       ['对比项', 'Claude Code', 'Qwen Code'],
       [
@@ -307,7 +353,7 @@ describe('<TableRenderer />', () => {
   it('handles rows with fewer columns than headers', () => {
     const output = renderTable(
       ['A', 'B', 'C'],
-      [['only-one']], // row has only 1 cell
+      [['only-one']], // row has only 1 cell （行のセルが 1 つしかない）
     );
 
     expect(output).toContain('only-one');
@@ -317,11 +363,13 @@ describe('<TableRenderer />', () => {
     const output = renderTable(
       ['Col1', 'Col2', 'Col3', 'Col4', 'Col5'],
       [['LongValue1', 'LongValue2', 'LongValue3', 'LongValue4', 'LongValue5']],
-      20, // very narrow
+      20, // very narrow （非常に狭い）
     );
 
     // In a very narrow terminal, content gets wrapped into multi-line rows
     // All content should still appear (may be split across lines)
+    // （訳）非常に狭い端末では内容が複数行の行に折り返される。
+    // それでも内容はすべて表示されているはず（行をまたいで分割されることはある）。
     expect(output).toContain('Col');
     expect(output).toContain('Lon');
     expect(output).toContain('gVa');
@@ -329,10 +377,14 @@ describe('<TableRenderer />', () => {
   });
 
   // ─── Reverse audit: edge cases that SHOULD NOT break ───
+  // （訳）逆方向の監査: 壊れてはならない境界ケース群
+  // 【補足】LLM が出力する Markdown の表は不完全なことが多い（列数の不一致、空セル、極端な幅など）。
+  // ここではそうした入力で例外・NaN・内容の消失が起きないことを確認する。
 
   it('handles empty headers array without crash', () => {
     const output = renderTable([], [], 80);
     // Should render an empty box without crashing
+    // （訳）例外を出さずに空の枠を描画するはず
     expect(output).toBeDefined();
   });
 
@@ -369,6 +421,7 @@ describe('<TableRenderer />', () => {
   it('handles row with more columns than headers (truncation)', () => {
     const output = renderTable(['A'], [['extra1', 'extra2', 'extra3']]);
     // Should only show content for declared columns
+    // （訳）見出しで宣言された列の内容だけが表示されるはず
     expect(output).toContain('extra1');
   });
 
@@ -380,6 +433,7 @@ describe('<TableRenderer />', () => {
 
   it('padAligned: center alignment with odd padding', () => {
     // When padding is odd, left gets the extra space
+    // （訳）余白が奇数のときは、余った 1 文字分を左側に割り当てる
     const output = renderTable(['X'], [['A']], 10, ['center']);
     expect(output).toContain('A');
   });
@@ -387,6 +441,7 @@ describe('<TableRenderer />', () => {
   it('table with only one row still has all borders', () => {
     const output = renderTable(['H1', 'H2'], [['v1', 'v2']]);
     // Should have top, single middle, bottom border
+    // （訳）上辺・中間（見出しとデータの区切り）1 本・下辺の罫線があるはず
     const borderChars = output.match(/┌/g);
     expect(borderChars).toHaveLength(1);
     const bottomBorders = output.match(/└/g);
@@ -395,12 +450,16 @@ describe('<TableRenderer />', () => {
 
   it('does not produce NaN column widths when scaling', () => {
     // When contentWidth is very small, scaleFactor could produce NaN/Infinity
+    // （訳）contentWidth が非常に小さいと、列幅の縮小率（scaleFactor）が NaN や Infinity になりうる
     const output = renderTable(['A', 'B'], [['x', 'y']], 5);
     expect(output).toBeDefined();
     expect(output).not.toContain('NaN');
     expect(output).not.toContain('Infinity');
   });
 
+  // 【補足】ここからは ANSI 色付きセルのテスト。\u001b[31m は「文字色を赤に」、\u001b[0m は「リセット」の
+  // 制御コード。色コードが失われないこと、折り返しても色が正しく引き継がれる／リセット後は引き継がれない
+  // ことを確認する。
   it('preserves ANSI escape sequences in non-markdown cells', () => {
     const red = '\u001b[31m红色\u001b[0m';
     const output = renderTable(['状态', '值'], [[red, 'OK']], 40);
@@ -422,6 +481,8 @@ describe('<TableRenderer />', () => {
     expectAllLinesToHaveSameVisibleWidth(output);
   });
 
+  // 【補足】インラインコード（`...`）は truecolor（38;2;R;G;B）で着色される。長いテーブル名が折り返された
+  // とき、続きの行（'244650615' を含む行）でも同じ色が付いていることを確認する（実際に報告された不具合の再現）。
   it('preserves truecolor inline-code foreground across wrapped lines', () => {
     const tableName =
       'deleted_t_spark_odps_sql_type_system2_test_view_more_times_expand_view_f44c82c06096_244650615';
@@ -449,6 +510,8 @@ describe('<TableRenderer />', () => {
     expectAllLinesToHaveSameVisibleWidth(output);
   });
 
+  // 【補足】逆に、\u001b[0m（全リセット）や \u001b[39m（前景色のみリセット）の後ろの文字には色を
+  // 引き継いではいけない（引き継ぐと色が漏れる）ことを確認する 2 件。
   it('does not preserve foreground after an explicit reset', () => {
     const output = renderTable(
       ['Color'],
@@ -502,6 +565,8 @@ describe('<TableRenderer />', () => {
     expect(output).toContain('bold');
   });
 
+  // 【補足】ここからはセル内のインライン Markdown（リンク・太字・コード・<u> タグ・斜体）が記号のまま
+  // 残らず、読める形で表示されることの確認。この時点では OSC 8 が無効なので、リンクは表示テキストになる。
   it('renders markdown links as readable plain text in cells', () => {
     const output = renderTable(
       ['Name', 'Link'],
@@ -578,6 +643,7 @@ describe('<TableRenderer />', () => {
     expect(output).not.toContain('NaN');
   });
 
+  // 【補足】折り返しで生じる行末の余分な空白は削るが、空白の後ろの実際の文字（def）は消さないことを確認。
   it('preserves non-space trailing content while trimming wrap artifacts', () => {
     const output = renderTable(['A'], [['abc   def']], 20);
     expect(output).toContain('abc');
@@ -611,6 +677,8 @@ describe('<TableRenderer />', () => {
     expect(output).not.toContain('NaN');
   });
 
+  // 【補足】幅 10 では横型の表が成立しないので縦型（"見出し: 値" の一覧）にフォールバックする。
+  // その場合でも CJK の見出し・値が読める形で出ることを確認する。
   it('renders vertical fallback with CJK labels readably', () => {
     const output = renderTable(
       ['字段一', '字段二', '字段三'],
@@ -621,7 +689,13 @@ describe('<TableRenderer />', () => {
     expect(output).toContain('很长的值一');
   });
 
+  // 【補足】OSC 8 は端末に「この文字列はこの URL へのリンク」と伝えるエスケープシーケンス
+  // （ESC ] 8 ;; URL BEL 表示文字列 ESC ] 8 ;; BEL）。対応端末ではリンク文字だけを表示しクリック可能にできる。
+  // このブロックでは、セル内リンクの OSC 8 化と、フィッシング等を防ぐ安全対策（危険なスキームを
+  // リンク化しない、ラベルが別 URL に見える場合は実 URL も表示、双方向制御文字の除去）を検証する。
   describe('OSC 8 markdown links in cells', () => {
+    // 【補足】ハイパーリンク対応端末を装う。isTTY=true にし、対応端末として判定される
+    // iTerm2 3.5.0 の環境変数を設定する（外側の afterEach で元に戻る）。
     function enableHyperlinks() {
       Object.defineProperty(process.stdout, 'isTTY', {
         configurable: true,
@@ -643,12 +717,17 @@ describe('<TableRenderer />', () => {
       expect(output).toContain('\x1b]8;;\x07');
       expect(output).toContain('here');
       // Long URL must NOT be repeated as visible text inside the cell.
+      // （訳）長い URL をセル内の表示テキストとして繰り返してはならない。
       expect(output).not.toContain(`(${url})`);
       // Column width math must strip the OSC 8 envelope (otherwise alignment
       // breaks); the rendered table should still have uniform line widths.
+      // （訳）列幅の計算では OSC 8 の包み（envelope）を除外しなければならない（さもないと揃えが崩れる）。
+      // 描画された表の各行の幅は揃ったままのはず。
       expectAllLinesToHaveSameVisibleWidth(output);
     });
 
+    // 【補足】Markdown 記法でない裸の URL もリンク化されるが、直後にくっついた全角括弧（（）などの
+    // CJK 句読点は URL に含めない。含めると壊れた URL へのリンクになる。
     it('stops a bare URL before glued-on CJK punctuation', () => {
       enableHyperlinks();
       const url = 'https://github.com/QwenLM/qwen-code/pull/8742';
@@ -659,6 +738,8 @@ describe('<TableRenderer />', () => {
       expect(stripAnsi(output)).toContain(suffix);
     });
 
+    // 【補足】「_1）和 https://..._」のように URL をまたいで _ が対になっていても、Markdown の斜体
+    // （_text_）として解釈してはいけない。両方の URL がリンク化され、_ がそのまま表示されることを確認。
     it('does not treat underscores around a later URL as emphasis', () => {
       enableHyperlinks();
       const firstUrl = 'https://a.com/x';
@@ -675,6 +756,8 @@ describe('<TableRenderer />', () => {
       expect(stripAnsi(output)).toContain(`${secondUrl}_。`);
     });
 
+    // 【補足】Python の __init__ のような「ダンダー（double underscore）」識別子を太字記法（__text__）と
+    // 誤認して下線を消してしまわないことを確認する。
     it('preserves dunder identifiers as visible text', () => {
       const output = renderTable(['Value'], [['Python 的 __init__ 方法']], 60);
 
@@ -683,6 +766,8 @@ describe('<TableRenderer />', () => {
 
     it('falls back to legacy `label (url)` in cells on unsupported terminals', () => {
       // isTTY=false from the suite-wide beforeEach disables hyperlinks.
+      // （訳）スイート全体の beforeEach で isTTY=false になっているので、ハイパーリンクは無効。
+      // 【補足】非対応端末では従来どおり「ラベル (URL)」形式で表示し、URL を読めるようにする。
       const url = 'https://example.com/page';
       const output = renderTable(
         ['Name', 'Link'],
@@ -694,6 +779,7 @@ describe('<TableRenderer />', () => {
       expect(output).toContain(`(${url})`);
     });
 
+    // 【補足】セキュリティ: javascript: のような危険なスキームはクリック可能なリンクにしない。
     it('does not wrap dangerous schemes in cells', () => {
       enableHyperlinks();
       const url = 'javascript:alert(1)';
@@ -704,9 +790,12 @@ describe('<TableRenderer />', () => {
       );
       expect(output).not.toContain('\x1b]8');
       // The unsafe URL stays visible so the user can read what they would click.
+      // （訳）安全でない URL は表示したままにし、ユーザーが何をクリックすることになるか読めるようにする。
       expect(stripAnsi(output).replace(/\s+/g, ' ')).toContain(url);
     });
 
+    // 【補足】セキュリティ（フィッシング対策）: ラベルが「https://google.com」なのに実際のリンク先が
+    // attacker.com のように、ラベルが別の URL に見える場合は、リンク化しつつ実際の URL も表示する。
     it('keeps `(url)` suffix in cells when label looks like a mismatched URL', () => {
       enableHyperlinks();
       const target = 'https://attacker.com/phish';
@@ -717,9 +806,12 @@ describe('<TableRenderer />', () => {
       );
       expect(output).toContain(`\x1b]8;;${target}\x07`);
       // Real target stays visible next to the clickable label.
+      // （訳）クリック可能なラベルの横に、本当のリンク先が見えるように残す。
       expect(stripAnsi(output)).toContain(`(${target})`);
     });
 
+    // 【補足】セキュリティ: ‮（RIGHT-TO-LEFT OVERRIDE。以降の文字を右から左に表示させる双方向
+    // （bidi）制御文字）を使うと「moc.live」が「evil.com」風に見えるなど表示を偽装できるので、ラベルから除去する。
     it('sanitizes bidi controls in a cell label', () => {
       enableHyperlinks();
       const url = 'https://example.com/page';
@@ -734,10 +826,18 @@ describe('<TableRenderer />', () => {
   });
 
   // ─── Narrow-terminal vertical fallback ───
+  // （訳）狭い端末での縦型表示へのフォールバック
+  // 【補足】横型（罫線の表）を使うのに必要な最小幅 minHorizontal は次の大きい方:
+  //   - 絶対的な下限 ABSOLUTE_MIN_HORIZONTAL_TABLE_WIDTH = 24
+  //   - 列数 n による予算 = n*3（MIN_COLUMN_WIDTH）+ (1 + n*3)（borderOverhead: 罫線と余白）
+  //     + 4（SAFETY_MARGIN）。TableRenderer.tsx の minHorizontalTableWidth を参照。
+  // contentWidth < minHorizontal なら縦型。比較は厳密な `<` なので、ちょうど閾値なら横型になる。
+  // 例: 2 列 → max(24, 6+7+4=17) = 24、5 列 → max(24, 15+16+4=35) = 35。
   describe('horizontal/vertical mode threshold', () => {
     it('uses horizontal mode at ample width (60 cols, 2 short cols)', () => {
       const output = renderTable(['A', 'B'], [['x', 'y']], 60);
       // Horizontal markers must be present.
+      // （訳）横型表示の目印（罫線）があるはず。
       expect(output).toContain('┌');
       expect(output).toContain('└');
       expect(output).toContain('│');
@@ -745,11 +845,14 @@ describe('<TableRenderer />', () => {
 
     it('falls back to vertical below the absolute floor (≤24 cols)', () => {
       // ABSOLUTE_MIN_HORIZONTAL_TABLE_WIDTH is 24.
+      // （訳）ABSOLUTE_MIN_HORIZONTAL_TABLE_WIDTH（横型表示の絶対的な最小幅）は 24。
       const output = renderTable(['A', 'B'], [['x', 'y']], 20);
       // No horizontal table border characters in vertical mode.
+      // （訳）縦型表示では横型の表の罫線文字は出ない。
       expect(output).not.toContain('┌');
       expect(output).not.toContain('└');
       // Vertical mode renders "label:" pairs.
+      // （訳）縦型表示は「見出し:」と値の組を出力する。
       expect(output).toContain('A:');
       expect(output).toContain('B:');
       expect(output).toContain('x');
@@ -759,6 +862,8 @@ describe('<TableRenderer />', () => {
     it('promotes to horizontal once column-budget threshold is met (2 cols, ~30 cols)', () => {
       // borderOverhead = 1 + 2*3 = 7; minHorizontal = max(24, 2*3 + 7 + 4) = 24
       // so 30 cols comfortably fits horizontal.
+      // （訳）罫線分 borderOverhead = 1 + 2*3 = 7、minHorizontal = max(24, 2*3 + 7 + 4) = 24。
+      // よって 30 桁なら余裕で横型に収まる。
       const output = renderTable(['A', 'B'], [['x', 'y']], 30);
       expect(output).toContain('┌');
     });
@@ -766,9 +871,15 @@ describe('<TableRenderer />', () => {
     // Boundary equality tests: the comparator is strict `<`, so the threshold
     // value itself must still render horizontally. Without these, a future
     // off-by-one change from `<` to `<=` would slip through the < / > pair.
+    //
+    // 日本語
+    // 境界値（ちょうど等しい場合）のテスト: 比較は厳密な `<` なので、閾値そのものの幅では横型で
+    // 描画されなければならない。これがないと、将来 `<` を `<=` に変えるような 1 ずれ（off-by-one）の
+    // 変更が「閾値未満／超過」の 2 種類のテストだけでは見逃されてしまう。
     it('renders horizontal at exact absolute floor (2 cols, contentWidth=24)', () => {
       // ABSOLUTE_MIN_HORIZONTAL_TABLE_WIDTH is 24. With strict `<`, equality
       // means horizontal mode is selected.
+      // （訳）ABSOLUTE_MIN_HORIZONTAL_TABLE_WIDTH は 24。厳密な `<` なので、等しい場合は横型が選ばれる。
       const output = renderTable(['A', 'B'], [['x', 'y']], 24);
       expect(output).toContain('┌');
       expect(output).toContain('└');
@@ -783,6 +894,8 @@ describe('<TableRenderer />', () => {
     it('renders horizontal at exact column-budget threshold (5 cols, contentWidth=35)', () => {
       // 5 cols → minHorizontal = 5*3 + (1+5*3) + 4 = 35. Equality must still
       // render horizontally under the strict `<` comparator.
+      // （訳）5 列 → minHorizontal = 5*3 + (1+5*3) + 4 = 35。厳密な `<` 比較のもとでは、
+      // 等しい場合も横型で描画されなければならない。
       const output = renderTable(
         ['A', 'B', 'C', 'D', 'E'],
         [['1', '2', '3', '4', '5']],
@@ -803,6 +916,7 @@ describe('<TableRenderer />', () => {
 
     it('forces vertical for many-column tables on narrow terminals', () => {
       // 5 cols → minHorizontal = 5*3 + (1+5*3) + 4 = 35; 30 cols is below that.
+      // （訳）5 列 → minHorizontal = 35。30 桁はそれ未満なので縦型になる。
       const output = renderTable(
         ['A', 'B', 'C', 'D', 'E'],
         [['1', '2', '3', '4', '5']],
@@ -810,12 +924,15 @@ describe('<TableRenderer />', () => {
       );
       expect(output).not.toContain('┌');
       // Should still surface the data.
+      // （訳）それでもデータは表示されているはず。
       expect(output).toContain('A:');
       expect(output).toContain('1');
       expect(output).toContain('5');
     });
   });
 
+  // 【補足】8〜60 桁の様々な幅で同じ複雑な表を描画し、どの幅でも NaN/Infinity が出ず見出しが残ることを確認する
+  // ファジング（fuzzing）的なテスト。横型（┌ を含む）になった幅では全行の幅が揃っていることも確認する。
   it('stays stable across multiple content widths', () => {
     for (const width of [8, 10, 12, 16, 20, 30, 40, 60]) {
       const output = renderTable(
@@ -842,6 +959,9 @@ describe('<TableRenderer />', () => {
     }
   });
 
+  // 【補足】maxHeight は LLM 応答のストリーミング中（まだ確定していない pending 表示）に表が画面を
+  // 押し流さないよう高さを制限するためのプロパティ。超える分は切り詰め、末尾に「more rows streaming」
+  // （まだ行が流れてきている）という目印を付ける。undefined なら制限なし。
   describe('maxHeight clamp (streaming preview)', () => {
     const renderWithMaxHeight = (
       headers: string[],
@@ -891,17 +1011,25 @@ describe('<TableRenderer />', () => {
     it('also clamps the vertical fallback format', () => {
       // A narrow contentWidth forces the vertical (key/value) layout; it must
       // still be clipped to maxHeight with the cue.
+      // （訳）狭い contentWidth により縦型（キー/値）レイアウトになるが、その場合も maxHeight で
+      // 切り詰められ、目印が付かなければならない。
       const output = renderWithMaxHeight(['A', 'B'], manyRows, 8, 20);
       expect(getVisibleLines(output).length).toBeLessThanOrEqual(8);
       expect(stripAnsi(output)).toContain('more rows streaming');
     });
   });
 
+  // 【補足】LLM がストリーミングで表を出力すると、行が 1 行ずつ増えながら何度も再描画される。
+  // その途中で表の形式（横型/縦型）がコロコロ変わると画面がちらつくため、形式を安定させる仕組みを検証する。
+  // isStreaming=true は「まだ行が追加される途中」、false は「確定済み（committed）の表」を表す。
   describe('streaming table rendering (format stability)', () => {
     it('renders a header-only box (no divider) when there are no data rows', () => {
       // The live empty box shown while the first row streams: header + borders
       // only. The header/body divider must be skipped so it does not stack on
       // the bottom border and read as an empty second row.
+      // （訳）最初の行がストリーミングされてくる間に表示する空の枠: 見出しと罫線だけ。
+      // 見出しと本文の区切り線（├）は省略しなければならない。さもないと下辺の罫線と重なり、
+      // 空の 2 行目があるように見えてしまう。
       const output =
         renderWithProviders(
           <TableRenderer
@@ -920,6 +1048,8 @@ describe('<TableRenderer />', () => {
     it('keeps the zero-row header box horizontal on a narrow terminal', () => {
       // The width trigger would otherwise force the vertical format, which with
       // no rows renders an empty string — a blank box instead of the header.
+      // （訳）そうしないと幅による判定で縦型が強制されるが、行が 0 件の縦型は空文字列を描画するため、
+      // 見出しの代わりに何もない枠になってしまう。
       const output =
         renderWithProviders(
           <TableRenderer
@@ -937,6 +1067,8 @@ describe('<TableRenderer />', () => {
       // The maxLineWidth safety check is a second path to the vertical format;
       // for a zero-row box that would render an empty string (blank). The header
       // box must stay visible rather than vanish.
+      // （訳）maxLineWidth による安全チェック（行が端末幅を超えるか）は縦型へ切り替わる 2 つ目の経路。
+      // 行 0 件の枠でそれが起きると空文字列（何も表示されない）になる。見出しの枠は消えずに表示され続けるべき。
       const output =
         renderWithProviders(
           <TableRenderer
@@ -956,6 +1088,7 @@ describe('<TableRenderer />', () => {
       ['x', 'y'],
       ['x', 'a considerably wider streaming cell'],
     ];
+    // 【補足】上辺の罫線（┌ を含む行）の表示幅を測る。表全体の横幅の代わりに使う。
     const topBorderWidth = (frame: string) => {
       const line =
         stripAnsi(frame)
@@ -965,6 +1098,8 @@ describe('<TableRenderer />', () => {
     };
     // Defaults to streaming (this block covers streaming behavior); pass false
     // to exercise a completed table's all-rows format decision.
+    // （訳）既定はストリーミング中（このブロックはストリーミング時の挙動を扱うため）。false を渡すと、
+    // 完成した表で全行を見て形式を決める処理を検証できる。
     const render = (rows: string[][], isStreaming = true) =>
       renderWithProviders(
         <TableRenderer
@@ -978,6 +1113,8 @@ describe('<TableRenderer />', () => {
     it('widens the table when a wider row is appended (redraw on wider)', () => {
       // Widths always track the current rows: appending a wider row re-sizes
       // (redraws) the whole table rather than staying frozen to the first row.
+      // （訳）列幅は常に現在の行に追従する。より幅の広い行が追加されると、最初の行の幅に固定されたままに
+      // せず、表全体の幅を計算し直して再描画する。
       expect(topBorderWidth(render(withWiderRow))).toBeGreaterThan(
         topBorderWidth(render(firstRowOnly)),
       );
@@ -986,10 +1123,12 @@ describe('<TableRenderer />', () => {
     it('picks the vertical format for a tall-wrapping first row', () => {
       // A single row tall enough to trip the vertical fallback renders vertical
       // — the same whether streaming or committed (its one row IS the first row).
+      // （訳）縦型へのフォールバックを引き起こすほど折り返しで高くなる行が 1 行だけある場合は縦型で描画する。
+      // ストリーミング中でも確定後でも同じ（その 1 行こそが最初の行だから）。
       const tall = [
         [Array.from({ length: 80 }, (_, i) => `w${i}`).join(' '), 'y'],
       ];
-      expect(stripAnsi(render(tall))).not.toContain('┌'); // vertical list
+      expect(stripAnsi(render(tall))).not.toContain('┌'); // vertical list （縦型の一覧）
       expect(stripAnsi(render(tall, false))).not.toContain('┌');
     });
 
@@ -998,6 +1137,9 @@ describe('<TableRenderer />', () => {
       // first row renders horizontal; appending a later tall-wrapping row must
       // NOT flip the whole table to vertical mid-stream — it stays a (taller)
       // horizontal grid. Guards the no-flip guarantee against later rows.
+      // （訳）縦型にするかどうかの判定は見出しと「最初の行」に固定される。最初の行が短ければ横型で描画し、
+      // その後に折り返しで高くなる行が追加されても、ストリーミングの途中で表全体を縦型へ切り替えては
+      // ならない（より縦長の横型グリッドのままにする）。後続行による切り替えが起きないことの保証を守るテスト。
       const tallLaterRow = Array.from({ length: 80 }, (_, i) => `w${i}`).join(
         ' ',
       );
@@ -1007,13 +1149,15 @@ describe('<TableRenderer />', () => {
           [tallLaterRow, 'y'],
         ]),
       );
-      expect(output).toContain('┌'); // still horizontal (box drawn)
+      expect(output).toContain('┌'); // still horizontal (box drawn) （横型のまま。枠が描かれている）
     });
 
     it('DOES use the vertical format for the same table once committed', () => {
       // A committed (non-pending) table has all rows and no flip concern, so it
       // measures every row: a short first row + a tall later row goes vertical,
       // which is more readable than a tall horizontal grid.
+      // （訳）確定済み（pending でない）の表は全行がそろっていて切り替わりの心配がないので、全行を測る。
+      // 短い最初の行＋後から来る高い行の組み合わせは縦型になり、縦長の横型グリッドより読みやすい。
       const tallLaterRow = Array.from({ length: 80 }, (_, i) => `w${i}`).join(
         ' ',
       );
@@ -1026,7 +1170,7 @@ describe('<TableRenderer />', () => {
           false,
         ),
       );
-      expect(output).not.toContain('┌'); // vertical list
+      expect(output).not.toContain('┌'); // vertical list （縦型の一覧）
     });
   });
 });

@@ -10,6 +10,26 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentLoopContext } from '../config/agent-loop-context.js';
 import { PowerShellTool } from './powerShell.js';
 
+// 【補足】このファイルの役割: PowerShell ツール（tools/powerShell.ts の PowerShellTool）のテスト。
+// Windows 環境などで LLM が PowerShell コマンドを実行するためのツールで、Bash ツールと同じく
+// ShellExecutionService 経由でプロセスを起動する。公開するかどうかは powerShellFeatureGate.ts が決める。
+// describe ごとの検証内容:
+//   1. 長いフォアグラウンド sleep の禁止ポリシー（Monitor ツールの利用へ誘導する）
+//   2. ツールの公開スキーマと引数検証（制御文字・timeout）、エディション別の説明文
+//   3. 終了コードの解釈（PowerShell の構文解析 AST を使わずに判定できること）
+//   4. 実際の pwsh を使う承認ダイアログ用データ（環境変数 CLI_TEST_PWSH_EXE があるときだけ実行）
+//   5. タスクのライフサイクル（中断・起動失敗・バックグラウンド実行時の識別情報の受け渡し）
+// 'core' は PowerShell 7+（pwsh、クロスプラットフォーム版）、'desktop' は Windows PowerShell 5.1 を表す。
+// 多くのテストでは ShellExecutionService.execute を spy で差し替え、実プロセスは起動しない。
+
+// 【補足】LLM が「Start-Sleep 30」のように前景で長く待つと、その間エージェントが固まりトークンも
+// 無駄になる。Bash と Monitor の両ツールが有効なら、25 秒以上の sleep を拒否して
+// Monitor ツールか run_in_background を使うようエラーメッセージで誘導する。
+// ただし以下では拒否しない: 25 秒未満 / Monitor が無い / バックグラウンド実行 /
+// ワークフロー内部実行（自動バックグラウンド化が無効）/ ユーザー自身が打ったコマンド（user-shell）。
+// execute が「execution reached」で reject するようにしておき、
+// 「拒否された＝execute に到達しない」「許可された＝execute に到達して reject」で判定している。
+// $command などはケースオブジェクトのプロパティ値をテスト名に埋め込む書式。
 describe('PowerShell foreground sleep policy', () => {
   afterEach(() => vi.restoreAllMocks());
   it.each([
@@ -49,6 +69,9 @@ describe('PowerShell foreground sleep policy', () => {
       const execute = vi
         .spyOn(ShellExecutionService, 'execute')
         .mockRejectedValue(new Error('execution reached'));
+      // 【補足】root はツール生成時のコンテキスト、caller は実行時に渡す呼び出し元エージェントの
+      // コンテキスト。有効ツールの判定は caller 側の toolRegistry で行われることを確かめるため、
+      // hasToolEnabled は caller にだけ持たせている（サブエージェントごとにツール構成が違うため）。
       const root = {
         config: { getSessionId: () => 'sleep-test' },
       } as unknown as AgentLoopContext;
@@ -86,7 +109,10 @@ describe('PowerShell foreground sleep policy', () => {
   );
 });
 
+// 【補足】ツールの「契約」（LLM から見えるスキーマや引数検証の仕様）のテスト。
 describe('PowerShellTool contract', () => {
+  // 【補足】公開パラメータが Bash ツールと揃った 4 つだけで、未知のプロパティは受け付けない
+  // （additionalProperties: false）ことを確認する。
   it('exposes only the aligned public parameters', () => {
     const tool = new PowerShellTool({} as AgentLoopContext, 'core');
     const schema = tool.getSchema().parametersJsonSchema as {
@@ -104,6 +130,9 @@ describe('PowerShellTool contract', () => {
     expect(schema.required).toEqual(['command']);
   });
 
+  // 【補足】NUL（U+0000）や単独の CR（U+000D）などの制御文字があると、承認ダイアログでは
+  // 見えない部分が実行されてしまう恐れがあるため build 時に拒否する。一方、通常の改行や
+  // Windows の改行 CRLF、ヒア文字列（@' ... '@ で囲む複数行文字列）は正当なので許可する。
   it('rejects control characters hidden by permission dialogs', () => {
     const tool = new PowerShellTool({} as AgentLoopContext, 'desktop');
     expect(() => tool.build({ command: 'Get-Item\u0000hidden' })).toThrow(
@@ -135,6 +164,9 @@ describe('PowerShellTool contract', () => {
     },
   );
 
+  // 【補足】ツール説明文（LLM へのプロンプトの一部）がエディションに応じて変わることの確認。
+  // 7+ では && 演算子が使えるが、5.1 では使えず、ファイルの文字コードも BOM 付き UTF-8 が必要など
+  // 構文・挙動が異なるため、モデルに正しい書き方を教える必要がある。
   it('uses edition-specific syntax guidance', () => {
     const core = new PowerShellTool({} as AgentLoopContext, 'core');
     const desktop = new PowerShellTool({} as AgentLoopContext, 'desktop');
@@ -145,6 +177,17 @@ describe('PowerShellTool contract', () => {
   });
 });
 
+// 【補足】interpretPowerShellExitStatus() の終了コード解釈テスト（Bash 版は shell-exit-status.test.ts）。
+// 一部のホスト環境ではポリシーで PowerShell の構文解析（AST）が禁止されるため、解釈は AST なしの
+// 文字列処理だけで行う必要がある。parsePowerShellCommand を「呼ばれたら失敗」にモックし、
+// 一度も呼ばれないことも確認している。
+// 表の各列: [コマンド, 終了コード, 出力, 期待する解釈（undefined ならエラー扱い）]。ポイント:
+// - 最後に実行されるコマンドで判定する（; やパイプの後ろ、# 以降のコメントは除外）
+// - where / fc / diff は .exe 付きのときだけ外部コマンドとみなす。PowerShell では拡張子なしの
+//   where・fc・diff はそれぞれ Where-Object・Format-Custom・Compare-Object のエイリアスになるため
+// - where.exe / fc.exe は出力が空の exit 1 は本当の失敗とみなす
+// - robocopy は 0〜7 が成功系、msiexec の 3010 は「成功・再起動が必要」
+// - シグナルで終了（15）なら常にエラー、exit 0 なら何も付けない
 describe('PowerShell return-code classification without AST', () => {
   afterEach(() => vi.restoreAllMocks());
   it.each([
@@ -209,6 +252,11 @@ describe('PowerShell return-code classification without AST', () => {
   );
 });
 
+// 【補足】実際の pwsh 実行ファイルで構文解析するテスト。CI などで環境変数 CLI_TEST_PWSH_EXE に
+// pwsh のパスが設定されているときだけ実行される（describe.skipIf）。
+// 承認ダイアログに出す内容（確認詳細）で、CRLF を含むヒア文字列と後続の Remove-Item が
+// 省略されずに全文表示され、ルートコマンド（write-output と remove-item）が両方抽出されることを確認する。
+// 危険な後続コマンドがダイアログで隠れると、ユーザーが気付かずに承認してしまうため。
 describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
   'PowerShell approval payload',
   () => {
@@ -253,8 +301,15 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
   },
 );
 
+// 【補足】Bash ツールと共通のタスク管理（中断・起動失敗・バックグラウンド化）の振る舞いのテスト。
+// モジュールは await import() で動的に読み込み、spy を確実に同じモジュールインスタンスへ掛けている。
 describe('PowerShell shared task lifecycle', () => {
   afterEach(() => vi.restoreAllMocks());
+  // 【補足】ユーザーの中断（AbortController.abort）でプロセスを kill しようとして失敗した場合
+  // （例: taskkill のアクセス拒否）でも、未処理の Promise 拒否（unhandled rejection）で
+  // プロセス全体を落とさず、警告ログだけを残すことを確認する。
+  // setExecutionIdCallback（プロセス ID 確定時に呼ばれる）の直後に queueMicrotask で abort して
+  // 「実行開始直後の中断」を再現している。
   it('handles a failed interrupt kill without an unhandled rejection', async () => {
     const { ShellExecutionService } = await import(
       '../services/shellExecutionService.js'
@@ -311,6 +366,9 @@ describe('PowerShell shared task lifecycle', () => {
     );
   });
 
+  // 【補足】pwsh が見つからない（ENOENT）・実行権限がない（EACCES）などの起動失敗では stderr が空になる。
+  // それでもエラー内容をモデル（llmContent）とユーザー（returnDisplay）の両方に伝えること、
+  // ログには起動フェーズなどの診断情報を残しつつ、コマンド引数（機密を含み得る）は書かないことを確認する。
   it.each(['ENOENT', 'EACCES'])(
     'shows startup failure %s even when stderr is empty',
     async (code) => {
@@ -366,6 +424,11 @@ describe('PowerShell shared task lifecycle', () => {
       expect(JSON.stringify(log.mock.calls)).not.toContain('secret-argument');
     },
   );
+  // 【補足】run_in_background: true の実行で、起動前に execute へ渡す options に
+  // タスク ID・所有エージェント・ツール呼び出し ID などが揃っていることを確認する。
+  // バックグラウンド化は起動時に startInBackground で指示し、後から background() を呼ぶ方式ではない。
+  // ワークフロー内部実行（suppress=true、自動バックグラウンド化が無効）の場合は前景実行になる。
+  // 後でタスク通知を正しいエージェントへ届けるため、識別情報はプロセス起動前に確定している必要がある。
   it.each([false, true])(
     'passes ownership and stable task identity before spawning (background suppressed: %s)',
     async (suppress) => {

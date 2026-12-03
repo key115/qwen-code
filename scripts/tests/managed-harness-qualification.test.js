@@ -13,13 +13,32 @@ import {
   validateConfig,
 } from '../run-managed-harness-qualification.mjs';
 
+// 【補足】このファイルの役割: scripts/run-managed-harness-qualification.mjs（Managed Agent
+// サーバーの「適格性確認（qualification）」ハーネス）のテスト。このハーネスは、デプロイ済みの
+// Managed Agent サーバーへ HMAC 署名付き HTTP リクエストを送り、認証・テナント分離・冪等性
+// （idempotency）・ファイル書き込みの実効果・シェル実行の許可/拒否・SSE の切断と再開・
+// キャンセルなどの公開シナリオが仕様どおり動くかを検証し、結果をレポート（JSON）にまとめる。
+// 本物の Java サーバーを起動する代わりに、Node の http モジュールで同じ HTTP 契約を真似る
+// 偽サーバー（下の fixture()）を立て、正常系と「わざと壊した」異常系の両方で qualify() を走らせる。
+// テスト対象の公開関数:
+// - validateConfig(): 設定の安全性チェック（リクエスト送信前に危険な設定を弾く）
+// - qualify(): 全シナリオを順に実行してレポートを返す本体
+// - readSse(): SSE（Server-Sent Events）ストリームを上限付きで読み取るパーサー
+
+// 【補足】HMAC 署名用の共有鍵。qualify() は 32 バイト以上の鍵を要求する。
+// レポートにこの鍵や署名値が漏れていないかも後で検証する。
 const key = 'qualification-test-signing-key-32-bytes';
+// 【補足】テスト用の利用者（actor）を作るヘルパー。tenantId（テナント=組織単位）と
+// actorId（利用者）の組で身元を表し、ファイル操作用・シェル操作用のエージェント ID を持つ。
 const actor = (tenantId, actorId) => ({
   tenantId,
   actorId,
   filesAgentId: 'files-agent',
   shellAgentId: 'shell-agent',
 });
+// 【補足】正常な設定の基準値。validateConfig() は「2 テナント × 各 2 利用者 = 4 actor」を
+// 必須とする（テナント間・利用者間でデータが見えないこと＝分離を確かめるため）。
+// baseUrl の 127.0.0.1:1 はダミーで、実際のテストでは fixture の URL に差し替える。
 const config = {
   baseUrl: 'http://127.0.0.1:1',
   runId: 'qualification-test',
@@ -33,6 +52,16 @@ const config = {
   ],
 };
 
+// 【補足】Managed Agent サーバーの HTTP API を模した偽サーバーを起動する。
+// 引数 fault は { missingReplay: true } のような「故障注入」フラグのオブジェクトで、
+// 指定したフラグに応じてわざと仕様違反の応答を返す。ハーネスがそれを見逃さず
+// FAILED と判定できるか（fail closed）を検証するために使う。
+// 状態はすべてメモリ上の Map に保持する:
+// - workspaces: ワークスペース（ファイル置き場）。owner に作成者の身元を持つ
+// - sessions: エージェントのセッション。イベント列・権限要求（actions）を持つ
+// - mutations: 冪等キー（Idempotency-Key）→ 結果 ID。同じキーの再送を「再実行」でなく「再生（replay）」にする
+// - operations: 非同期操作（権限応答・close）の状態
+// 戻り値は { url, requests, streamReaders, sessions, close }。
 async function fixture(fault) {
   const workspaces = new Map(),
     sessions = new Map(),
@@ -41,6 +70,12 @@ async function fixture(fault) {
   const requests = [],
     streamReaders = [];
   let turnCounter = 0;
+  // 【補足】リクエストごとの処理の流れ:
+  // 1. ボディを全部読み込み JSON として解釈
+  // 2. ヘッダーの tenant/actor・タイムスタンプ・ボディの SHA-256・冪等キーなどから
+  //    正準文字列（canonical）を組み立てて HMAC-SHA256 で期待署名を計算し、
+  //    x-qwen-signature と一致しなければ 401（署名改ざん・無署名の拒否を再現）
+  // 3. URL パスでルーティングし、所有者以外のアクセスには 404 を返す（テナント分離の再現）
   const server = createServer(async (req, res) => {
     try {
       const chunks = [];
@@ -71,12 +106,15 @@ async function fixture(fault) {
         });
         res.end(JSON.stringify(data));
       };
+      // 【補足】ステータスコードと JSON を返すヘルパー。replay=true のときは
+      // x-qwen-idempotent-replay ヘッダーで「冪等キーの再送に対する再生応答」であることを示す。
       requests.push({ method: req.method, path: url.pathname, identity });
       if (req.headers['x-qwen-signature'] !== signature)
         return json(401, { code: 'unauthorized' });
       if (url.pathname === '/v1/agents') return json(405, {});
       if (url.pathname === '/v1/agents/files-agent' && req.method === 'GET')
         return json(200, { id: 'files-agent', object: 'agent' });
+      // 【補足】ワークスペース作成。同じ身元＋同じ idempotencyKey なら既存のものを返す（冪等）。
       if (url.pathname === '/api/agent/web-shell/v1/workspaces/create') {
         let workspace = [...workspaces.values()].find(
           (value) => value.key === `${identity}:${body.idempotencyKey}`,
@@ -104,6 +142,8 @@ async function fixture(fault) {
             })
           : json(404, {});
       }
+      // 【補足】ワークスペース内ファイルの一覧（/query）と読み取り。ハーネスはこれで
+      // 「エージェントが本当にファイルを書いたか（物理的な効果）」を確認する。
       if (
         url.pathname.startsWith('/api/agent/web-shell/v1/workspaces/files/')
       ) {
@@ -122,6 +162,8 @@ async function fixture(fault) {
           ? json(200, { text: workspace.files.get(body.path) })
           : json(404, {});
       }
+      // 【補足】セッション作成。同じ冪等キーの再送なら既存 ID を 202 で返し、再生ヘッダーを true にする。
+      // missingReplay 故障では再生ヘッダーを false のままにして、ハーネスが検出できるかを試す。
       if (url.pathname === '/v1/agents/sessions' && req.method === 'POST') {
         const previous = mutations.get(`${identity}:${mutation}`);
         if (previous) return json(202, { id: previous }, !fault?.missingReplay);
@@ -142,6 +184,7 @@ async function fixture(fault) {
       );
       const session = sessions.get(match?.[1]);
       if (!session || session.owner !== identity) return json(404, {});
+      // 【補足】tail は /v1/agents/sessions/<id> より後ろのパス（'/events'・'/actions' など）。
       const tail = match[2];
       const event = (turn, type, data = {}, terminal = false) =>
         session.events.push({
@@ -152,11 +195,18 @@ async function fixture(fault) {
           terminal,
           data,
         });
+      // 【補足】event() はセッションのイベント列に連番 sequence 付きで追記する。terminal() は
+      // ターン終了イベント（終端）を追加する。duplicateTerminal 故障では終端を 2 回出す。
       const terminal = (turn, type = 'turn.completed') => {
         event(turn, type, {}, true);
         if (fault?.duplicateTerminal) event(turn, type, {}, true);
       };
       if (!tail) return json(200, { id: session.id });
+      // 【補足】POST /events: ユーザー入力（新しいターン）またはキャンセルの投入。
+      // 偽サーバーは入力テキストの書き出しでシナリオを判別し、本物のエージェントの振る舞いを真似る:
+      // - 'Use write_file…' → ファイルを書き、write_file/read_file/edit のツール呼び出しイベントを出して完了
+      // - 'Without using tools…' → ツールを使わず前回の内容を答える（会話履歴の保持確認）
+      // - それ以外（シェルコマンド実行依頼）→ run_shell_command の権限要求（action）を作り、承認待ちで止まる
       if (tail === '/events' && req.method === 'POST') {
         if (body.type === 'agent.session.cancel') {
           terminal(
@@ -231,6 +281,10 @@ async function fixture(fault) {
       }
       if (tail === '/actions')
         return json(200, { data: session.actions, has_more: false });
+      // 【補足】権限要求への応答（allow/deny）。冪等キーの再送なら同じ operation を再生として返す。
+      // input_revision・policy_revision・option_id が要求時と食い違えば 409（古い/不正な決定の拒否）。
+      // allow のときだけシェルコマンドの効果（ファイルへの追記）を起こす。'; sleep 60' で終わる
+      // コマンドはキャンセル試験用なので、allow 後もターンを終わらせず実行中のままにする。
       if (tail.startsWith('/actions/') && tail.endsWith('/responses')) {
         const stored = mutations.get(`${identity}:${mutation}`);
         if (stored) return json(202, { id: stored, replayed: true }, true);
@@ -267,6 +321,11 @@ async function fixture(fault) {
         operations.set(id, { id, status: 'completed' });
         return json(202, { id });
       }
+      // 【補足】GET /events: イベントの取得。after（または Last-Event-ID ヘッダー）より後の
+      // イベントだけを返す。?stream=true なら SSE 形式で送る。streamReaders に読み始め位置を記録し、
+      // 「切断後に途中から再開した」ことをテストで確認できるようにする。
+      // 各フレームを 7 バイト目で 2 回に分けて write するのは、チャンク境界でフレームが
+      // 分断されてもハーネスの SSE パーサーが正しく組み立て直せるかを試すため。
       if (tail === '/events') {
         const after = Number(
           req.headers['last-event-id'] ?? url.searchParams.get('after') ?? 0,
@@ -295,12 +354,15 @@ async function fixture(fault) {
       res.end('{}');
     }
   });
+  // 【補足】ポート 0 を指定すると OS が空きポートを割り当てる。listen 完了を Promise で待つ。
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     requests,
     streamReaders,
     sessions,
+    // 【補足】closeAllConnections() で SSE などの開きっぱなし接続を強制切断してから閉じる。
+    // これが無いと server.close() が接続終了を待ち続けてテストが終わらない。
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections();
@@ -309,6 +371,13 @@ async function fixture(fault) {
   };
 }
 
+// 【補足】設定検証のテスト。it.each は表形式の入力ごとに同じテストを繰り返す vitest の機能
+// （JUnit の @ParameterizedTest に相当）。%j はテスト名に入力を JSON で埋め込む書式。
+// 以下の危険・不正な設定を、HTTP リクエストを送る前に例外で弾けることを確認する:
+// - 平文 HTTP の外部ホスト（ループバック以外の http は盗聴の恐れ）
+// - URL にユーザー名/パスワードを含む / パスが付いている（オリジンのみ許可）
+// - actor が 2 人しかいない / 同じ actor の重複（2 テナント × 2 利用者が組めない）
+// - timeoutSeconds が 0（1〜120 の範囲外）
 describe('public qualification configuration', () => {
   it.each([
     { baseUrl: 'http://public.example.test' },
@@ -323,6 +392,14 @@ describe('public qualification configuration', () => {
 });
 
 describe('signed external qualification against a real HTTP contract fixture', () => {
+  // 【補足】正常系: 仕様どおりに振る舞う偽サーバーに対して全シナリオが通ることを確認する。
+  // Java サーバーを起動せずに HTTP 契約レベルでハーネス自身の正しさを確かめるのが狙い。
+  // 主な確認点:
+  // - status が PUBLIC_SCENARIOS_PASSED で、セッション 8・ワークスペース 4・ターン 11・権限要求 3 件
+  // - SSE が 2 回読まれ、2 回目は 0 より後ろ（切断位置）から再開している
+  // - 本テストでは実施しない受け入れ項目（配置・障害・スケールイン）は NOT_RUN / false のまま
+  // - 途中経過として保存されたレポート（save コールバックで記録）に署名鍵や署名値 'v1=' が
+  //   含まれない（秘密情報の漏えい防止）、かつ RUNNING 状態で途中保存されている
   it('checks owned effects, replay, original decisions, cancellation and SSE resume without starting Java', async () => {
     const backend = await fixture();
     const reports = [];
@@ -368,6 +445,20 @@ describe('signed external qualification against a real HTTP contract fixture', (
     }
   });
 
+  // 【補足】異常系: 故障を 1 つずつ注入し、ハーネスが該当ステージで FAILED を返すこと
+  // （おかしな応答を「合格」と見なさない＝fail closed）を確認する。
+  // 失敗しても、それまでに作成されたセッション ID はレポートに残す（後片付け・調査のため）。
+  // 各故障の意味:
+  // - missingReplay: 冪等キー再送時に再生ヘッダーが付かない
+  // - missingPhysicalEffect: ツール成功を報告するのに実ファイルが書かれていない
+  // - duplicateTerminal: ターン終了イベントが重複
+  // - wrongJsonSession: イベントの session_id が他セッションのもの
+  // - wrongCommand: 権限要求に出てくるコマンドが依頼したものと違う
+  // - effectBeforeApproval: 承認前にシェルの効果が発生している
+  // - duplicateShellEffect: 1 回の承認でコマンドが 2 回実行された
+  // - wrongSseSession / wrongSsePayload: SSE の内容が JSON API の内容と食い違う
+  // - historyUsesTool: 履歴を答えるだけのターンでツールを使っている
+  // - wrongCancelTerminal: キャンセルしたのに終端が turn.cancelled でない
   it.each([
     ['missingReplay', 'public admission'],
     ['missingPhysicalEffect', 'physical file effects'],
@@ -399,7 +490,13 @@ describe('signed external qualification against a real HTTP contract fixture', (
   });
 });
 
+// 【補足】readSse() 単体のテスト。SSE はテキストの行プロトコルで、フレームは空行で区切られ、
+// "id:" 行と "data:" 行（複数行に分かれうる）を持つ。
 describe('bounded SSE parsing', () => {
+  // 【補足】1 バイトずつ届くストリームで、マルチバイト文字（'中文' は UTF-8 で各 3 バイト）が
+  // 途中で切れても文字化けしないこと、複数行の data: を改行で連結して JSON に戻せること、
+  // keepalive コメント行（': keepalive'）を無視すること、stop 条件成立後にリーダーを
+  // cancel してストリームを解放すること（接続を開きっぱなしにしない）を確認する。
   it('handles byte-split UTF-8 and multiline data, then cancels its reader', async () => {
     const event = {
       session_id: 'session-1',
@@ -429,6 +526,10 @@ describe('bounded SSE parsing', () => {
     expect(cancelled).toBe(true);
   });
 
+  // 【補足】受け取ったイベントの身元が不正なら例外にすることを確認する（after=1 で呼ぶ）:
+  // - id 1 / sequence 1: after 以下の古い（stale）イベント
+  // - session_id が 'foreign': 別セッションのイベント混入
+  // - id 3 なのに sequence 2: id と本文の sequence が一致しない
   it.each([
     ['1', { session_id: 'session-1', sequence: 1 }],
     ['2', { session_id: 'foreign', sequence: 2 }],

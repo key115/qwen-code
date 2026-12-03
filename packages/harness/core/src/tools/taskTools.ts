@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - モデルが自分の作業を管理するための「タスクリスト（ToDo リスト）」操作ツール 4 種
+//   TaskCreate / TaskGet / TaskUpdate / TaskList を定義する。
+//   ※ ここでいう「タスク」はバックグラウンドプロセスではなく、作業項目（subject/description/status）のこと。
+// - 実データの保存は Config.getTaskStore()（../tasks/ 配下のタスクストア）に委譲する。
+// - モデルが引数名を間違えがちなため、検証前に別名（title→subject 等）を正規化する
+//   「入力補正（coerce）」処理を持つのが特徴。
+// - エージェントチーム機能が有効な場合、タスクの担当者（owner）設定時に担当チームメイトへ
+//   メッセージを送って起こす連携処理も持つ。
+// - ツール説明文・スキーマは ./definitions/taskTools.ts、登録は ../config/config.ts で行われる。
+
 import {
   getBusinessInfoFromContext,
   getCustomContextFromContext,
@@ -51,6 +62,8 @@ import {
 import { signalTeammateController } from '../agents/teams/agent-team-controller.js';
 import { wakeTeamMemberIfIdle } from '../agents/teams/agent-team-wakeup.js';
 
+// 【補足】各ツールの引数型と、toolUseResult（構造化された結果。UI や SDK 利用者向け）の型。
+// TaskListToolParams の `Record<string, never>` は「プロパティを一つも持たないオブジェクト」を表す。
 export type TaskCreateToolParams = CreateTaskInput;
 export interface TaskGetToolParams {
   taskId: string;
@@ -107,17 +120,17 @@ function isNonEmptyString(value: unknown): value is string {
   return isString(value) && value.trim() !== '';
 }
 
-/** A batch payload — the caller tried to pass multiple items in one call. */
+/** A batch payload — the caller tried to pass multiple items in one call. （一括入力: 呼び出し側が 1 回の呼び出しで複数項目を渡そうとしている） */
 function looksLikeBatchInput(record: Record<string, unknown>): boolean {
   return 'tasks' in record || 'todos' in record;
 }
 
-/** Agent-tool parameters — the caller confused TaskCreate with the Agent tool. */
+/** Agent-tool parameters — the caller confused TaskCreate with the Agent tool. （Agent ツールの引数: 呼び出し側が TaskCreate を Agent ツールと取り違えている） */
 function hasAgentToolParams(record: Record<string, unknown>): boolean {
   return 'prompt' in record || 'subagent_type' in record;
 }
 
-/** Both required TaskCreate fields are present and non-empty. */
+/** Both required TaskCreate fields are present and non-empty. （TaskCreate の必須フィールド 2 つが揃っていて、どちらも空でない） */
 function hasBothRequiredFields(record: Record<string, unknown>): boolean {
   return (
     isNonEmptyString(record['subject']) &&
@@ -125,6 +138,9 @@ function hasBothRequiredFields(record: Record<string, unknown>): boolean {
   );
 }
 
+// 【補足】target オブジェクトの中身を replacement で丸ごと置き換える（参照は同じまま）。
+// 検証処理に渡された params オブジェクト自体を書き換える必要があるため、新しいオブジェクトを
+// 返すのではなく破壊的に更新している（呼び出し側はこの同じ参照で Invocation を作る）。
 function replaceRecord(
   target: Record<string, unknown>,
   replacement: Record<string, unknown>,
@@ -133,6 +149,9 @@ function replaceRecord(
   Object.assign(target, replacement);
 }
 
+// 【補足】description から subject（短いタイトル）を作る。80 文字以内ならそのまま、超える場合は
+// 80 文字で切り、40 文字より後ろに空白があればその単語境界で切る。Array.from で分割しているのは、
+// 絵文字などのサロゲートペアを 1 文字として数えるため（string.length は UTF-16 単位で数える）。
 function truncateSubject(description: string): string {
   const trimmed = description.trim();
   const characters = Array.from(trimmed);
@@ -142,6 +161,16 @@ function truncateSubject(description: string): string {
   return (lastSpace > 40 ? prefix.slice(0, lastSpace) : prefix).trim();
 }
 
+// 【補足】TaskCreate の引数を、モデルがよくやる誤った形から正しい形へ補正する（スキーマ検証の前に実行）。
+// 変更した場合 true を返し、value を直接書き換える。手順:
+//   1. 一括入力（tasks/todos）は補正不能なので何もしない（後でエラー + 誘導メッセージ）。
+//   2. Agent ツールの引数と混同していて必須項目も無い場合も何もしない。
+//   3. { task: "..." } → description に、{ task: {...} } → 中身を展開する。
+//   4. 別名を正式名へ: title/name → subject、content → description、active_form → activeForm。
+//   5. subject と description の片方しか無ければ、もう片方を補う（description は subject の複製、
+//      subject は description を短縮したもの）。
+//   6. 必須 2 項目が揃ったら、許可されたキー以外と型の合わない任意項目を削除する。
+// 例: { title: "テスト追加" } → { subject: "テスト追加", description: "テスト追加" }
 function coerceTaskCreateInput(value: unknown): boolean {
   if (!isRecord(value) || looksLikeBatchInput(value)) return false;
 
@@ -235,6 +264,9 @@ function coerceTaskCreateInput(value: unknown): boolean {
   return true;
 }
 
+// 【補足】検証エラー時に、汎用のスキーマエラー文の代わりにモデルへ返す「誘導（steer）」メッセージを作る。
+// 一括入力なら「1 回に 1 タスク」、Agent ツールの引数なら「サブエージェントへの委任は Agent ツールで」
+// と具体的に正しい使い方を伝え、モデルが同じ誤りを繰り返さないようにする。該当しなければ null。
 function getTaskCreateValidationSteer(value: unknown): string | null {
   if (!isRecord(value)) return null;
   const wrappedTask = isRecord(value['task']) ? value['task'] : undefined;
@@ -254,6 +286,7 @@ function getTaskCreateValidationSteer(value: unknown): string | null {
   return null;
 }
 
+// 【補足】TaskUpdate 版の入力補正。id/task_id → taskId、active_form → activeForm の別名だけを直す。
 function coerceTaskUpdateInput(value: unknown): void {
   if (!isRecord(value)) return;
   const input = { ...value };
@@ -278,6 +311,8 @@ function coerceTaskUpdateInput(value: unknown): void {
   if (changed) replaceRecord(value, input);
 }
 
+// 【補足】例外を「実行失敗」のツール結果に変換する共通関数。例外を投げ上げずに結果として返すことで、
+// モデルにエラー内容が伝わり、エージェントループも止まらない。
 function executionFailure(action: string, error: unknown): ToolResult {
   const message = error instanceof Error ? error.message : String(error);
   return {
@@ -307,6 +342,8 @@ function formatTaskDetails(task: TaskListItem): string {
   return details.join('\n');
 }
 
+// 【補足】以下の build*/format* は表示・結果整形。内部タスク（metadata._internal を持つ、
+// システムが作ったタスク）はモデルから見えないよう、取得・一覧の結果から除外する。
 function buildTaskGetOutput(task: TaskListItem | null): TaskGetToolOutput {
   if (!task || isInternalTask(task)) return { task: null };
   return {
@@ -321,6 +358,7 @@ function buildTaskGetOutput(task: TaskListItem | null): TaskGetToolOutput {
   };
 }
 
+// 【補足】一覧では、完了済みタスクを blockedBy から取り除く（既に完了した依存はもうブロック要因ではないため）。
 function buildTaskListOutput(tasks: TaskListItem[]): TaskListToolOutput {
   const completedIds = new Set(
     tasks.filter((task) => task.status === 'completed').map((task) => task.id),
@@ -353,6 +391,13 @@ function formatTaskList(tasks: TaskListItem[]): string {
     .join('\n');
 }
 
+// 【補足】エージェントチームで、タスクの担当者（owner）がチームメイトに設定されたときに通知する。
+//   1. 担当がリーダー自身（TEAM_LEAD_MEMBER_NAME）または未設定なら何もしない。
+//   2. セッション ID からチーム名を導き、チーム設定から停止していないメンバーを探す。
+//   3. task_assignment 型の JSON メッセージをチームのメールボックスに送る（sendTeamMessage）。
+//   4. 同一プロセス内で動くチームメイトならコントローラーに合図して終了。そうでなければ、
+//      待機中（idle）のメンバーを起こす（wakeTeamMemberIfIdle）。
+// これが無いと、担当を割り当ててもチームメイトがそのタスクに気付かない。
 async function notifyTaskAssignment(params: {
   config: Config;
   context?: AgentLoopContext;
@@ -396,6 +441,13 @@ async function notifyTaskAssignment(params: {
   });
 }
 
+// 【補足】ユーザー定義フック（TaskCreated / TaskCompleted イベント）の結果から、ブロック理由を取り出す。
+// - フックが「実行全体を停止」を指示した → stopped: true（エージェントのターン自体を止める）
+// - フックがこの操作だけをブロックした → stopped: false
+// - どちらでもなければ null（そのまま続行）
+// 引数の複雑な型は「Config.getHookSystem() の fireTaskCreatedEvent が返す Promise の中身の型」を
+// 型演算で取り出したもの（Awaited = Promise を剥がす、ReturnType = 関数の戻り値型、
+// NonNullable = undefined/null を除く）。
 async function getHookBlockReason(
   hookResult: Awaited<
     ReturnType<
@@ -431,6 +483,12 @@ class TaskCreateInvocation extends BaseToolInvocation<
     return `Creating task: ${this.params.subject}`;
   }
 
+  // 【補足】タスク作成の流れ:
+  //   1. タスクストアに作成する（businessInfo は呼び出し元の業務コンテキスト情報【推測】）。
+  //   2. TaskCreated フックを発火する。
+  //   3. フックがブロックしたら、作ったタスクを削除して（ロールバック）エラーを返す。
+  //   4. 成功なら ID と subject を返す。`satisfies` は「この値が型に適合するか検査するが、
+  //      型注釈のように推論結果を上書きはしない」TypeScript の構文。
   override async execute(signal: AbortSignal): Promise<ToolResult> {
     try {
       const task = await this.config
@@ -495,6 +553,9 @@ export class TaskCreateTool extends BaseDeclarativeTool<
     );
   }
 
+  // 【補足】検証の前に入力補正を行う。補正前の入力（rawInput）を浅いコピーで残しておき、
+  // それでも検証エラーになった場合は、補正前の形から誘導メッセージを作れるか試す
+  // （`??` は左辺が null/undefined のときだけ右辺を使う演算子）。
   override validateToolParams(params: TaskCreateToolParams): string | null {
     const rawInput = isRecord(params) ? { ...params } : params;
     coerceTaskCreateInput(params);
@@ -588,11 +649,24 @@ class TaskUpdateInvocation extends BaseToolInvocation<
     return `Updating task ${this.params.taskId}`;
   }
 
+  // 【補足】上流コンテキストからエージェントループ情報を保存してから execute へ進む。
+  // agentLoopContext はチームメイトを起こす処理（notifyTaskAssignment）で使う。
   override async executeWithContext(ctx: ToolUseContext): Promise<ToolResult> {
     this.agentLoopContext = ctx.agentLoopContext;
     return this.execute(ctx.signal);
   }
 
+  // 【補足】タスク更新の流れ（withTaskMutation でタスク単位のロックを取り、読み取り→更新を
+  // 他の更新と競合しないように一括で行う。チームメイトが同時に更新しうるため）:
+  //   1. 対象タスクが無い/内部タスクなら「見つからない」を返す。
+  //   2. チーム機能有効時、チームメイトが owner 未指定のまま in_progress にしたら、自分を owner に自動設定する。
+  //   3. completed への遷移時は TaskCompleted フックを発火し、ブロックされたら更新せずに返す。
+  //   4. 実際に値が変わるフィールド名を updatedFields に集める（結果メッセージ用）。
+  //   5. updateTask で更新する。owner が変わる場合は businessInfo も更新する。
+  //      戻り値が null なら削除された（status: 'deleted'）とみなす。
+  //   6. owner が変わったら担当者に通知する（notifyTaskAssignment）。
+  //   7. 状態遷移があれば statusChange（from/to）を結果に含める。
+  // `const { taskId, ...updates } = this.params` は分割代入とレスト構文で、taskId 以外をまとめて updates に入れる。
   override async execute(signal: AbortSignal): Promise<ToolResult> {
     const { taskId, ...updates } = this.params;
     try {
@@ -782,6 +856,7 @@ export class TaskUpdateTool extends BaseDeclarativeTool<
     return true;
   }
 
+  // 【補足】TaskCreate と同様、スキーマ検証の前に引数名の別名を補正する。
   override validateToolParams(params: TaskUpdateToolParams): string | null {
     coerceTaskUpdateInput(params);
     return super.validateToolParams(params);

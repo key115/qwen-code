@@ -6,6 +6,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `npm run package:hosted-installation` から実行され、
+// CDN/OSS に置く「ホスト型インストーラー」（curl | bash などで直接実行される
+// install/uninstall スクリプト .sh / .bat / .ps1）を dist/installation/ に集めて配置する。
+// 主な処理:
+// 1. scripts/installation/ から各スクリプトをコピー（.bat は改行を CRLF に変換、.sh は実行権限 0755 を付与）
+// 2. コピー前に、必須の機能（引数解析や PATH 掃除など）が含まれているかを正規表現で検査
+// 3. --version 指定時は既定バージョン 'latest' をリリースバージョンに書き換え（stamp）
+// 4. SHA256SUMS を生成し、書き出した内容と一致するか再検証
+// 共通処理（引数解析・SHA-256 計算など）は ./release-script-utils.js。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +29,10 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
+// 【補足】ESM には CommonJS の __filename / __dirname が無いので import.meta.url から自作している。
+
+// 【補足】配置するアセットの一覧。sourcePath = リポジトリ内の元ファイル、output = 出力ファイル名、
+// mode = 付与するファイル権限、lineEndings: 'crlf' = Windows 向けに改行を CRLF へ変換する指定。
 
 const HOSTED_INSTALLATION_ASSETS = [
   {
@@ -51,6 +64,9 @@ const HOSTED_INSTALLATION_ASSET_NAMES = HOSTED_INSTALLATION_ASSETS.map(
 );
 /** Regex guards that verify each installer script contains required behaviors.
  *  Build fails if a pattern is missing, preventing broken entrypoints from shipping. */
+// 各インストーラースクリプトに必須の動作が含まれているかを確かめる正規表現のガード。
+// パターンが 1 つでも見つからなければビルドを失敗させ、壊れたエントリーポイントが出荷されるのを防ぐ。
+// 【補足】キー = 出力ファイル名、値 = { name: 失敗時に表示する機能名, pattern: 検査用正規表現 } の配列。
 const HOSTED_INSTALLER_BEHAVIOR_PATTERNS = {
   'install-qwen-standalone.sh': [
     {
@@ -143,6 +159,11 @@ const HOSTED_INSTALLER_BEHAVIOR_PATTERNS = {
 // Substring matching alone would let the word "latest" leak in via comments
 // or help text even when the actual default has been changed. The patterns
 // allow whitespace flexibility but require the literal default value.
+// 既定バージョンの代入が `latest` であることを固定する、対象を絞った正規表現。
+// 単なる部分一致だと、実際の既定値が変更されていてもコメントやヘルプ文の "latest" という単語で
+// 通ってしまう。空白の揺れは許容するが、既定値そのものは文字どおり一致を要求する。
+// 【補足】ホスト型の入口は常に最新版を入れる前提なので、ソース側が latest でないとビルドを失敗させる
+// （--version 指定時の書き換えは、この検査の後にコピー先に対して行う）。
 const HOSTED_INSTALLER_DEFAULT_VERSION_PATTERNS = {
   'install-qwen-standalone.sh':
     /VERSION\s*=\s*"\$\{QWEN_INSTALL_VERSION:-latest\}"/,
@@ -155,6 +176,14 @@ const HOSTED_INSTALLER_DEFAULT_VERSION_PATTERNS = {
 // prepending --version to the forwarded argument list) fails the build.
 // Patterns are matched per non-comment line (PowerShell line comments start
 // with `#`) so the usage examples in the header docstring keep working.
+// install-qwen-standalone.ps1 は .bat をダウンロードして `@args` をそのまま渡すだけの薄いラッパー（shim）なので、
+// 既定値を固定すべき VERSION 変数を持たない。代わりに「含まれてはならない内容」のパターンで shim を守る:
+// 特定バージョンをハードコードしようとする試み（$env:QWEN_INSTALL_VERSION への代入や、
+// 転送する引数リストの先頭への --version 追加）があればビルドを失敗させる。
+// パターンはコメント以外の行に対して照合する（PowerShell の行コメントは `#` で始まる）ので、
+// ヘッダーの説明に書かれた使用例は引き続き問題にならない。
+// 【補足】実装上は全文に `m`（複数行）フラグ付きの `^\s*...` で照合しており、行頭が `#` の行は
+// 自然にマッチしない、という形で「コメント以外の行」を実現している。
 const HOSTED_INSTALLER_FORBIDDEN_PATTERNS = {
   'install-qwen-standalone.ps1': [
     {
@@ -170,6 +199,10 @@ const HOSTED_INSTALLER_FORBIDDEN_PATTERNS = {
 };
 // SHA256SUMS is allowed in an existing output directory because every staging
 // run rewrites it from scratch after copying the hosted installer assets.
+// 既存の出力ディレクトリに SHA256SUMS があるのは許容する。毎回のステージングで、
+// アセットのコピー後に一から書き直されるため。
+// 【補足】この集合に無いファイルが出力先にあると assertNoUnexpectedHostedFiles() が失敗させる
+// （古い不要ファイルが一緒にアップロードされるのを防ぐ）。
 const HOSTED_INSTALLATION_OUTPUT_NAMES = new Set([
   ...HOSTED_INSTALLATION_ASSET_NAMES,
   'SHA256SUMS',
@@ -180,6 +213,8 @@ const ARG_DEFS = {
   '--version': { key: 'version', type: 'value' },
 };
 
+// 【補足】直接実行されたときだけ main() を呼ぶ（テストからは export した関数を import して使う）。
+// トップレベル await は ESM（.js だが package.json の "type": "module"）なので使える。
 if (isMainModule(import.meta.url)) {
   try {
     await main();
@@ -216,6 +251,9 @@ Options:
 `);
 }
 
+// 【補足】処理全体の本体。options.root はテストで別ディレクトリを元ファイルの場所として使うための差し替え口。
+// 各アセットについて: 存在確認 → 内容の検査 → コピー → （指定時）バージョン書き換え → 権限設定。
+// 最後に SHA256SUMS を書き、読み戻して全ファイルのハッシュを再検証する。
 async function buildHostedInstallationAssets(outDir, options = {}) {
   const root = options.root || rootDir;
   const version = options.version || undefined;
@@ -254,6 +292,8 @@ function assertNoUnexpectedHostedFiles(outDir) {
   }
 }
 
+// 【補足】.bat は cmd.exe が LF 改行だと誤動作することがあるため CRLF に統一する。
+// `\r?\n` で置換するので、元が CRLF でも LF でも結果は CRLF になる。
 function copyHostedInstallationAsset(source, destination, asset) {
   if (asset.lineEndings === 'crlf') {
     const contents = fs.readFileSync(source, 'utf8');
@@ -268,9 +308,15 @@ function copyHostedInstallationAsset(source, destination, asset) {
  * Replaces the default 'latest' version in a copied installer asset with the
  * given release version so the hosted installer installs the tagged version.
  *
- * @param {string} filePath - Path to the copied asset on disk.
- * @param {string} assetName - Logical asset name (e.g. 'install-qwen-standalone.sh').
- * @param {string} version - Release version to stamp (e.g. 'v1.2.3' or '1.2.3').
+ * 日本語
+ * コピー済みのインストーラーに書かれた既定バージョン 'latest' を、指定のリリースバージョンに置き換える。
+ * これにより、ホストされたインストーラーはタグ付けされたそのバージョンをインストールするようになる。
+ * 【補足】.sh と .bat だけが対象。.ps1 は .bat に引数を渡すだけなので書き換え不要。
+ * 置換元の文字列が見つからなければ（スクリプト側の書式が変わった場合）ビルドを失敗させる。
+ *
+ * @param {string} filePath - Path to the copied asset on disk.（コピー済みアセットのディスク上のパス）
+ * @param {string} assetName - Logical asset name (e.g. 'install-qwen-standalone.sh').（論理的なアセット名）
+ * @param {string} version - Release version to stamp (e.g. 'v1.2.3' or '1.2.3').（埋め込むリリースバージョン）
  */
 function stampVersionInAsset(filePath, assetName, version) {
   const replacements = {
@@ -299,6 +345,10 @@ function stampVersionInAsset(filePath, assetName, version) {
   fs.writeFileSync(filePath, contents);
 }
 
+// 【補足】元スクリプトの内容を 3 種類のルールで検査する:
+// 1. 必須パターン（HOSTED_INSTALLER_BEHAVIOR_PATTERNS）がすべて含まれる
+// 2. 既定バージョンが latest（HOSTED_INSTALLER_DEFAULT_VERSION_PATTERNS）
+// 3. 禁止パターン（HOSTED_INSTALLER_FORBIDDEN_PATTERNS）が含まれない
 function assertHostedInstallerSource(source, output) {
   const contents = fs.readFileSync(source, 'utf8');
   const missing = (HOSTED_INSTALLER_BEHAVIOR_PATTERNS[output] || [])
@@ -327,6 +377,8 @@ function assertHostedInstallerSource(source, output) {
   }
 }
 
+// 【補足】`sha256sum` コマンドと同じ形式（"<ハッシュ><空白 2 つ><ファイル名>"）でファイル名順に書き出す。
+// 利用者は `sha256sum -c SHA256SUMS` 等でダウンロードしたスクリプトの改ざんを検証できる。
 async function writeHostedSha256Sums(outDir) {
   const lines = [];
   const assets = [...HOSTED_INSTALLATION_ASSETS].sort((left, right) =>
@@ -339,6 +391,7 @@ async function writeHostedSha256Sums(outDir) {
   fs.writeFileSync(path.join(outDir, 'SHA256SUMS'), `${lines.join('\n')}\n`);
 }
 
+// 【補足】書き出した SHA256SUMS を読み戻し、各ファイルの実際のハッシュと一致するかを確認する（自己検証）。
 async function assertHostedInstallationAssetChecksums(outDir) {
   const checksumsPath = path.join(outDir, 'SHA256SUMS');
   const checksums = parseSha256Sums(fs.readFileSync(checksumsPath, 'utf8'));

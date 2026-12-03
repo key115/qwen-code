@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: tool-use-context-factory.ts のテスト。ツール実行時に各ツールへ渡す
+// 「ツール使用コンテキスト（ToolUseContext: 中断シグナル、出力更新コールバック、設定、呼び出し ID など）」を
+// 作るファクトリ関数を検証する。
+//   - createToolUseContext: 不変（Object.freeze 済み）のコンテキストを作る
+//   - createChildToolUseContext: 親から派生した子コンテキストを作る。子は独自の AbortController を持ち、
+//     親が中断されれば子も中断されるが、子の中断は親に波及しない（中断の一方向伝播）。
+//     cleanup() で親→子の伝播用リスナーを外す（外さないと親に参照が残りメモリリークの原因になる）。
 import { describe, it, expect } from 'vitest';
 import {
   createToolUseContext,
@@ -13,6 +20,7 @@ import {
 import type { Config } from '../config/config.js';
 
 describe('createToolUseContext', () => {
+  // 【補足】必須は signal（AbortSignal）だけ。省略したフィールドは undefined。凍結されているので後から書き換えられない。
   it('creates a frozen context with required signal', () => {
     const ac = new AbortController();
     const ctx = createToolUseContext({ signal: ac.signal });
@@ -52,6 +60,8 @@ describe('createToolUseContext', () => {
 });
 
 describe('createChildToolUseContext', () => {
+  // 【補足】拡張機能の実行記録（extensionExecutionRawRecord）と開始時刻は子ごとに独立する。
+  // 子は空の記録から始まり、子に書き込んでも親や兄弟の子には影響しない（共有オブジェクトにしない）。
   it('isolates extension facts and timing from the parent and siblings', () => {
     const parent = createToolUseContext({
       signal: new AbortController().signal,
@@ -81,8 +91,10 @@ describe('createChildToolUseContext', () => {
 
     const { ctx: childCtx, cleanup } = createChildToolUseContext(parentCtx);
 
+      // （訳）子は親とは別のシグナルを持つ
     // Child has a different signal
     expect(childCtx.signal).not.toBe(parentCtx.signal);
+      // （訳）ただし、それ以外のフィールドは親から引き継ぐ
     // But inherits other fields
     expect(childCtx.config).toBe(parentCtx.config);
     expect(childCtx.callId).toBe('call-parent');
@@ -119,6 +131,7 @@ describe('createChildToolUseContext', () => {
     expect(parent.signal.aborted).toBe(false);
   });
 
+  // 【補足】cleanup 後は親が中断しても子に伝播しない（子の処理が終わった後のリスナー解除を確認）。
   it('cleanup prevents parent abort from propagating to child', () => {
     const parent = new AbortController();
     const parentCtx = createToolUseContext({

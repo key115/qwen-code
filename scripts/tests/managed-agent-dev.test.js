@@ -24,8 +24,24 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割:
+// scripts/managed-agent-dev.js（`npm run dev:managed-agent` で起動する開発用ランチャー）の単体テスト。
+// ランチャーは Managed Agent の Web Shell を開発するために、次の順でプロセスを起動・待機する:
+//   1. 通常の `qwen serve` デーモン（daemon）
+//   2. 非公開の Hosted Harness（`qwen serve --profile hosted-harness`）
+//   3. 別途 Maven で起動する Spring 製 Managed Agent Server（Java）のヘルスチェック待ち
+//   4. Web Shell の Vite 開発サーバー（Managed パネル選択済みの URL を開く）
+// テスト対象は、引数解析・ポート選択・プロセス停止（kill）計画・spring.env の生成と安全な書き込み・
+// HTTP ヘルス待機・URL 生成・スクリプト入口の挙動など、ランチャーを構成する純粋関数や小さな関数群。
+// 【補足】実プロセスを起動しないよう node:child_process の spawn をモックしているのが大きな特徴。
+
 // spawn returns a self-registering fake child so spawnDevProcess can be
 // driven without a real process; spawnSync stays real for script-entry cases.
+// spawn は「自身を登録する」偽の子プロセスを返すので、本物のプロセスなしで spawnDevProcess を
+// 動かせる。spawnSync は、スクリプト入口（script entry）のテストのために本物のままにしておく。
+// 【補足】vi.mock はモジュール単位のモック（Java の Mockito とは異なり、import 自体を差し替える）。
+// vitest は vi.mock を import より前に巻き上げ（hoist）るので、下の import は差し替え後のモジュールを受け取る。
+// importOriginal() で本物を取得し、spawn だけを偽物に置き換えている。
 vi.mock('node:child_process', async (importOriginal) => {
   const original = await importOriginal();
   return {
@@ -33,6 +49,11 @@ vi.mock('node:child_process', async (importOriginal) => {
     // No pid: a fake pushed into the module's children registry stays a
     // 'direct' kill target whose fake kill() is a no-op, so teardown code
     // can never signal a real process through this fixture.
+    // pid を持たせない: モジュール内の子プロセス登録簿（children registry）に入った偽物は
+    // 「直接 kill（direct）」の対象のままで、その kill() は何もしない。こうしておけば、後片付け
+    // （teardown）処理がこのフィクスチャ経由で本物のプロセスにシグナルを送ることは決してない。
+    // 【補足】pid があると「プロセスグループへ負の pid で kill」する経路に入り、偶然実在する
+    // プロセスを殺してしまう危険があるため。
     spawn: vi.fn(() => ({
       on: vi.fn(),
       kill: vi.fn(),
@@ -85,6 +106,10 @@ const script = path.join(__dirname, '..', 'managed-agent-dev.js');
 const VALID_DIGEST = `sha256:${'a'.repeat(64)}`;
 const onWindows = process.platform === 'win32';
 
+// 【補足】parseLauncherArgs: コマンドライン引数（process.argv.slice(2)）をオプションオブジェクトに変換する。
+// `--key value` と `--key=value` の両形式、値の欠落・不正ポート・同一ポート・非 http URL・
+// Spring 側が invalid_tenant で拒否するテナント ID などを、起動前の早い段階でエラーにすることを検証する。
+// 起動後に Java 側で失敗するより、引数の段階で分かりやすいメッセージを出す方が開発者に親切なため。
 describe('parseLauncherArgs', () => {
   it('returns defaults with no arguments', () => {
     expect(parseLauncherArgs([])).toEqual({
@@ -217,6 +242,9 @@ describe('parseLauncherArgs', () => {
   });
 });
 
+// 【補足】ensurePortFree: ユーザーが明示指定（pin）したポートが既に使われていたら、ヘルス待機より前に
+// 即座にエラーにする。使用中ポートのまま起動すると、別プロセスの応答を「起動成功」と誤認しかねないため。
+// テストでは net.createServer().listen(0) で OS に空きポートを割り当てさせ、それを占有/解放して使う。
 describe('ensurePortFree', () => {
   it('rejects a busy pinned port before any health wait', async () => {
     const blocker = net.createServer();
@@ -246,6 +274,9 @@ describe('ensurePortFree', () => {
   });
 });
 
+// 【補足】findAvailablePort(start, excluded, host): start から順に空きポートを探す。
+// excluded（既に他の段で使うと決めたポートの Set）はプローブせずに飛ばすこと、
+// 指定したアドレスファミリー（IPv4 / IPv6）での見え方だけで判定することを検証する。
 describe('findAvailablePort', () => {
   it('skips an excluded port without probing it', async () => {
     const blocker = net.createServer();
@@ -273,6 +304,12 @@ describe('findAvailablePort', () => {
     // port the blind-side probe returns is a kernel choice (a cross-family
     // ephemeral collision is legal), so only the direction is pinned, plus
     // the guarantee that whatever it returns is free on that family.
+    // IPv6 優先のホストでは Vite は ::1 だけにバインドする。別のアドレスファミリー（IPv4）での
+    // プローブ（空き確認）からはその占有が見えないが、Web 用プローブがその見え方を共有しては
+    // いけない。IPv4 側（見えない側）のプローブが返す具体的なポートはカーネル次第（ファミリーを
+    // またいだエフェメラルポートの衝突は合法）なので、固定するのは「進む方向（held 以上）」と
+    // 「返したポートがそのファミリーで本当に空いている」ことだけにする。
+    // 【補足】::1 にバインドできない（IPv6 無効）環境ではテストを何もせず return する。
     const viteStandIn = net.createServer();
     const bound = await new Promise((resolveListen) => {
       viteStandIn.once('error', () => resolveListen(false));
@@ -298,6 +335,10 @@ describe('findAvailablePort', () => {
   });
 });
 
+// 【補足】findWebPort: Vite 開発サーバー用のポートを選ぶ。Vite は 'localhost' が解決される
+// アドレス（IPv4 の 127.0.0.1 か IPv6 の ::1）にバインドするので、dns.lookup('localhost') の結果と
+// 同じファミリーでプローブしなければ占有を見逃す。既定ポート 5174 が埋まっていれば 5183 までの範囲で次を探す。
+// 環境によって localhost が解決できない / バインドできない場合は、テストを黙って終える（return）。
 describe('findWebPort', () => {
   it('probes the family Vite actually binds', async () => {
     const localAddress = await new Promise((resolveLookup) => {
@@ -347,6 +388,12 @@ describe('findWebPort', () => {
   });
 });
 
+// 【補足】buildKillPlan(isWin, hasPid): 子プロセスの止め方を決める純粋関数。
+//   - Windows かつ pid あり → taskkill（/T で子孫ごと強制終了）
+//   - POSIX かつ pid あり → process-group（負の pid でプロセスグループごと SIGTERM）
+//   - pid なし → direct（child.kill() を直接呼ぶ）
+// 【補足】npm/tsx 経由で起動した子は孫プロセスを持つので、子だけ殺すと孫（実サーバー）が残ってしまう。
+// それを防ぐための「ツリーごと停止」の設計。
 describe('buildKillPlan', () => {
   it('uses a tree kill on Windows, a process group on POSIX', () => {
     expect(buildKillPlan(true, true)).toEqual({ kind: 'taskkill' });
@@ -356,6 +403,9 @@ describe('buildKillPlan', () => {
   });
 });
 
+// 【補足】executeKillPlan(plan, pid, child, runners): buildKillPlan の結果を実行する。
+// runners（taskkill / killProcess）は依存性注入（DI）用の引数で、テストでは vi.fn() を渡して
+// 実際のプロセス停止を起こさずに「どう呼ばれたか」だけを確認する。省略時は本物の実装が使われる。
 describe('executeKillPlan', () => {
   it('runs taskkill /T on the Windows plan', () => {
     const taskkill = vi.fn();
@@ -393,6 +443,9 @@ describe('executeKillPlan', () => {
     try {
       // No runners argument: killChild's production call site hits this
       // default, which must target the NEGATIVE pid.
+      // runners 引数を渡さない: 本番の killChild の呼び出し箇所はこの既定経路を通るので、
+      // 必ず「負の pid」を対象にしなければならない。
+      // 【補足】POSIX では process.kill(-pid) がプロセスグループ全体（子の子まで）へのシグナルになる。
       executeKillPlan({ kind: 'process-group' }, 4242, { kill: vi.fn() });
       expect(killSpy).toHaveBeenCalledWith(-4242, 'SIGTERM');
     } finally {
@@ -401,6 +454,8 @@ describe('executeKillPlan', () => {
   });
 });
 
+// 【補足】TEARDOWN_SIGNALS: 受け取ったら子プロセスを片付けて終了するシグナルの一覧。
+// Windows には SIGHUP / SIGQUIT が無いので、POSIX のときだけ含まれることを確認する。
 describe('TEARDOWN_SIGNALS', () => {
   it('covers SIGINT, SIGTERM and (on POSIX) SIGHUP and SIGQUIT', () => {
     expect(TEARDOWN_SIGNALS).toContain('SIGINT');
@@ -415,6 +470,9 @@ describe('TEARDOWN_SIGNALS', () => {
   });
 });
 
+// 【補足】installTeardownHandlers: 各 teardown シグナルと 'exit' イベントに process.on でハンドラーを登録する。
+// process.on をスパイ（mockImplementation で実登録を抑止）し、登録順と関数であることだけを確認する。
+// 'exit' のハンドラーは、どんな終わり方でも子プロセスを刈り取る（reap）ための最後の砦。
 describe('installTeardownHandlers', () => {
   it('registers one handler per teardown signal plus the exit reaper', () => {
     const onSpy = vi.spyOn(process, 'on').mockImplementation(() => process);
@@ -431,6 +489,8 @@ describe('installTeardownHandlers', () => {
   });
 });
 
+// 【補足】isLiveChild: Node.js の ChildProcess は終了すると exitCode か signalCode のどちらかが
+// null 以外になる。両方 null のときだけ「まだ生きている」と判定することを検証する（停止済みの子を再度 kill しないため）。
 describe('isLiveChild', () => {
   it('is true only while both exit channels are unset', () => {
     expect(isLiveChild({ exitCode: null, signalCode: null })).toBe(true);
@@ -441,6 +501,9 @@ describe('isLiveChild', () => {
   });
 });
 
+// 【補足】spawnDevProcess: 開発用の子プロセスを起動し登録簿に記録する。POSIX では detached: true で
+// 新しいプロセスグループのリーダーにする必要がある（そうしないと負の pid による kill がグループに届かない）。
+// spawn はファイル冒頭の vi.mock で偽物になっているので、渡したオプションだけを検査できる。
 describe('spawnDevProcess', () => {
   it('spawns POSIX children detached so a negative-pid kill reaches the group', () => {
     spawnDevProcess('detached-witness', 'echo', ['x'], {});
@@ -452,6 +515,9 @@ describe('spawnDevProcess', () => {
   });
 });
 
+// 【補足】renderSpringEnv: Maven で起動する Spring サーバー向けの env ファイル（spring.env）の本文を作る。
+// 開発者は `source spring.env` してから Spring を起動し、Hosted Harness への接続先（BASE_URL）・
+// 認証トークン・能力ダイジェスト（capability digest: Harness の同一性を確かめる値）を Spring に渡す。
 describe('renderSpringEnv', () => {
   it('exports the four harness wiring values Spring needs', () => {
     const content = renderSpringEnv({
@@ -479,6 +545,10 @@ describe('renderSpringEnv', () => {
 describe('Session Store wiring in spring.env', () => {
   // Without these the Hosted Harness rejects every POST /session
   // (invalid_managed_session_store) and each Managed Turn fails.
+  // これらの設定が無いと、Hosted Harness はすべての POST /session を
+  // （invalid_managed_session_store で）拒否し、Managed のターンがことごとく失敗する。
+  // 【補足】spring.env は POSIX シェル用（export X='…'）、spring.env.ps1 は PowerShell 用（$env:X='…'）の
+  // 2 種類を出力するので、両方の表記で同じ値になっていることを確認する。
   it('enables the Store on the Java URL in both renderings', () => {
     const input = {
       harnessPort: 4270,
@@ -535,6 +605,8 @@ describe('Session Store wiring in spring.env', () => {
 describe('SERVER_PORT wiring in spring.env', () => {
   // Without it Spring binds 8080 no matter what --java-url said, and the
   // launcher waits on a port nothing serves.
+  // これが無いと Spring は --java-url の指定に関係なく 8080 にバインドし、ランチャーは
+  // 誰も応答しないポートを待ち続けることになる。
   it('pins SERVER_PORT from a loopback http --java-url in both renderings', () => {
     const input = {
       harnessPort: 4270,
@@ -565,6 +637,8 @@ describe('SERVER_PORT wiring in spring.env', () => {
   });
 });
 
+// 【補足】renderSpringPs1Env: spring.env と同じ 4 値を PowerShell 構文（$env:NAME='値'）で出力する。
+// Windows の開発者が `. spring.env.ps1` で読み込めるようにするための版。
 describe('renderSpringPs1Env', () => {
   it('emits the same four values in PowerShell syntax', () => {
     const content = renderSpringPs1Env({
@@ -586,6 +660,10 @@ describe('renderSpringPs1Env', () => {
   });
 });
 
+// 【補足】springEnvDir(root): spring.env を置くディレクトリ。トークンを含むので、
+//   1. エージェントが読み書きできる（サーブ対象の）ワークスペース内に置かない
+//   2. チェックアウト（worktree）ごとに別の場所にし、並行起動した 2 つが互いのファイルを上書き（truncate）しない
+// ことを検証する。同じ入力なら同じパスになる（決定的）ことも確認している。
 describe('springEnvDir', () => {
   it('never resolves inside the served workspace', () => {
     expect(springEnvFilePath(root).startsWith(root + path.sep)).toBe(false);
@@ -597,6 +675,13 @@ describe('springEnvDir', () => {
   });
 });
 
+// 【補足】writeSpringEnvFiles: 秘密情報（トークン）入りの env ファイルを安全に書き込む。
+// このブロックはセキュリティ上の防御を中心に検証する:
+//   - POSIX: ディレクトリは 0700、ファイルは 0600（他ユーザーから読めない）。既存ファイル上書き時も 0600 を強制
+//   - ディレクトリや書き込み先に仕込まれたシンボリックリンク（symlink 攻撃）を拒否し、リンク先を汚さない
+//   - 他ユーザー所有のファイル・0700 でないディレクトリを拒否
+//   - Windows 用（isWinPlatform: true）のときだけ .ps1 も書き、0700 チェックは NTFS ACL に任せて省略
+// 権限ビットに依存するテストは、実ホストが Windows ならスキップする（Windows は POSIX 権限を模擬するだけのため）。
 describe('writeSpringEnvFiles', () => {
   const envContent = "export TOKEN='t'\n";
   const ps1Content = "$env:TOKEN='t'\n";
@@ -613,6 +698,11 @@ describe('writeSpringEnvFiles', () => {
   // real Windows runner the production 0700 gate reads the synthesized 777
   // dir mode and the writer throws before either assertion, so this case
   // too must gate on the host like its six siblings.
+  // ここでの `isWinPlatform: false` は注入したフラグであって、実行ホストではない。実際の
+  // Windows ランナーでは本番コードの「0700 チェック」が Windows が合成する 777 のディレクトリ権限を
+  // 読んで、どちらのアサーションより前に例外を投げる。だからこのケースも、他の 6 つの兄弟テストと
+  // 同様にホスト OS でスキップ判定しなければならない。
+  // 【補足】`(onWindows ? it.skip : it)(...)` は条件に応じて登録関数そのものを切り替えるイディオム。
   (onWindows ? it.skip : it)(
     'writes the env content and no ps1 sibling on the POSIX arm',
     () => {
@@ -821,6 +911,9 @@ describe('writeSpringEnvFiles', () => {
   );
 });
 
+// 【補足】springEnvReuseWarning(preExisted): spring.env が既に存在していたときだけ警告文を返す。
+// 実行のたびにトークンを作り直すので、既に起動中の Spring が古いファイルを読み込んだままだと
+// 「古い harness トークン」で接続し失敗する。それを開発者に気付かせるための警告。
 describe('springEnvReuseWarning', () => {
   it('warns only when the file pre-existed', () => {
     expect(springEnvReuseWarning(false)).toBeNull();
@@ -828,6 +921,9 @@ describe('springEnvReuseWarning', () => {
   });
 });
 
+// 【補足】トークン・能力ダイジェストの生成関数。受理される形式（16 進 32 桁 / sha256:16 進 64 桁）で、
+// 呼び出しごとに毎回異なる値（ローテーション）になることを検証する。固定値だと前回起動の古い
+// プロセスが新しい起動に応答しても見分けられないため。
 describe('generateDaemonToken / generateHarnessSecrets', () => {
   it('mints accepted formats', () => {
     const secrets = generateHarnessSecrets();
@@ -844,6 +940,11 @@ describe('generateDaemonToken / generateHarnessSecrets', () => {
   });
 });
 
+// 【補足】buildHarnessWiring: 1 つの入力（ポート・ワークスペース・トークン・ダイジェスト）から、
+//   - Hosted Harness 起動用の argv（serveArgs）と環境変数（extraEnv）
+//   - Spring 側に渡す spring.env / spring.env.ps1 の本文
+// をまとめて作る。両側を同じ入力から作るので、トークンやポートの食い違いが構造的に起きない。
+// 「5 条件の契約」= hosted-harness プロファイル・127.0.0.1 限定・指定ポート・認証必須（--require-auth）・Web UI 無し（--no-web）。
 describe('buildHarnessWiring', () => {
   it('produces the five-condition hosted-harness contract', () => {
     const wiring = buildHarnessWiring({
@@ -907,6 +1008,14 @@ describe('buildHarnessWiring', () => {
   });
 });
 
+// 【補足】buildServeStages: 起動する段（stage）の配列 [daemon, harness] を作る。各段は
+// label・args（argv）・env・health（ヘルスチェック URL / トークン / 応答本文の判定関数 expectBody）を持つ。
+// 検証のポイント:
+//   - serveEnv に紛れ込んだ QWEN_SERVER_TOKEN 等（'ambient-must-lose'）は各段固有の値で上書きされる
+//   - daemon のヘルスチェックに harness が答えても受理しない（ポート取り違えの検出）
+//   - harness は「この実行で生成したダイジェスト」を持つインスタンスだけを受理する（古いプロセスの誤認防止）
+//   - ユーザーが pin したポートのときだけ pinnedPort を記録する（起動直前の再チェックに使う）
+// 【補足】expectBody は true なら受理、文字列なら「却下理由」を返す設計。
 describe('buildServeStages', () => {
   const wiring = buildHarnessWiring({
     harnessPort: 4270,
@@ -1014,6 +1123,11 @@ describe('buildServeStages', () => {
   });
 });
 
+// 【補足】runServeStages(stages, { preflightStage, spawnStage, waitStage }): 段を 1 つずつ
+// 「事前チェック → 起動 → ヘルス待機」の順に厳密に直列実行する。待機が失敗（reject）したら次の段は起動しない。
+// 処理本体はコールバックとして注入されるので、テストでは呼び出し順を配列に記録して検証する。
+// 【補足】pin されたポートの再チェックを各段の起動「直前」に行うのは、前の段の起動待ちの間に
+// 別プロセスがそのポートを取る可能性（TOCTOU: 確認時と使用時のずれ）を減らすため。
 describe('runServeStages', () => {
   it('spawns and gates strictly in turn; a failed gate stops the next spawn', async () => {
     const calls = [];
@@ -1076,6 +1190,11 @@ describe('runServeStages', () => {
   });
 });
 
+// 【補足】runJavaGate: Spring（Java）サーバーのヘルス待ちの関門。戻り値は
+//   'skipped'（--skip-java-wait 指定）/ 'teardown'（終了処理中なので何も出さず中断）/ 'continue'（続行）。
+// Spring が起動していなくても警告を出して続行する（Web Shell 自体は開けるように）。
+// 終了処理（Ctrl+C 等）の最中にヘルス待機が失敗した場合は、紛らわしい警告を出さないことも検証している。
+// healthWait / isShuttingDownNow は注入されるので、実際の HTTP 通信は行わない。
 describe('runJavaGate', () => {
   const base = {
     javaHealthUrl: 'http://127.0.0.1:1/actuator/health',
@@ -1147,6 +1266,9 @@ describe('runJavaGate', () => {
   });
 });
 
+// 【補足】springHealthExpectBody: /actuator/health の応答本文が Spring Boot Actuator の形
+// （status フィールドを持つオブジェクト）かを判定する。同じポートで別サーバーが 200 を返しても
+// 「Spring が起動した」と誤認しないための同一性チェック。
 describe('springHealthExpectBody', () => {
   it('accepts only a Spring Boot actuator health shape', () => {
     expect(springHealthExpectBody({ status: 'UP' })).toBe(true);
@@ -1163,6 +1285,12 @@ describe('springHealthExpectBody', () => {
   });
 });
 
+// 【補足】launchWebShell: 最終段で Vite 開発サーバーを起動する。検証内容:
+//   - 終了処理が始まっていたらポート探索も起動もしない（false を返す）
+//   - Web ポートは起動直前に決める（daemon / harness のポートは excluded として除外）
+//   - ポート探索（await）の最中に終了処理が始まった場合も起動しない（非同期の隙間で起きる競合への対策）
+// 【補足】JavaScript は await のたびに他のイベント（Ctrl+C のシグナル処理など）が割り込めるため、
+// await の後で isShuttingDownNow() を再確認する必要がある。
 describe('launchWebShell', () => {
   const base = {
     isTTY: false,
@@ -1222,7 +1350,13 @@ describe('launchWebShell', () => {
   });
 });
 
+// 【補足】waitForHttpOk(url, { timeoutMs, intervalMs, token, expectBody }): 指定 URL が 2xx を返し、
+// かつ expectBody（同一性の判定関数）が受理するまでポーリング（一定間隔で再試行）する。
+// タイムアウト時のエラーメッセージに「最後の HTTP ステータス」か「最後の接続エラー（原因 cause）」の
+// 新しい方を含めることで、開発者が「誰も応答していない」のか「別の何かが応答している」のかを区別できる。
+// テストでは http.createServer で本物のローカル HTTP サーバーを立て、ポート 0（OS 任せ）で待ち受ける。
 describe('waitForHttpOk', () => {
+  // 【補足】常に同じステータスと本文を返すテスト用 HTTP サーバーを起動するヘルパー。
   function serve(alwaysStatus, alwaysBody = '{}') {
     const server = http.createServer((_req, res) => {
       res.writeHead(alwaysStatus, { 'content-type': 'application/json' });
@@ -1312,6 +1446,8 @@ describe('waitForHttpOk', () => {
       hits += 1;
       // `connection: close` keeps undici from pooling a keep-alive socket,
       // so after the listener stops the next attempt really is a refusal.
+      // `connection: close` により undici（Node.js 組み込み fetch の実装）が keep-alive ソケットを
+      // プールしないので、リスナー停止後の次の試行は本当に接続拒否（ECONNREFUSED）になる。
       res.writeHead(503, {
         'content-type': 'application/json',
         connection: 'close',
@@ -1319,6 +1455,8 @@ describe('waitForHttpOk', () => {
       res.end('{}');
       // The responder dies early: the next attempts are refusals, and the
       // stale 503 must not outlive them.
+      // 応答側が早々に死ぬ: 以降の試行は接続拒否になり、古い 503 がそれらより長く残っては
+      // いけない（エラーメッセージには最新の失敗理由を出すべき）。
       if (hits >= 2) server.close();
     });
     await new Promise((resolveListen) =>
@@ -1336,6 +1474,8 @@ describe('waitForHttpOk', () => {
       expect(String(err)).toMatch(/ECONNREFUSED/);
       // Matches the response suffix only: the URL carries ephemeral port
       // digits ('503' appears in some of them by accident).
+      // 応答の接尾辞（'last response'）だけで照合する: URL にはエフェメラルポートの数字が入るので、
+      // '503' が偶然そこに現れることがあるため。
       expect(String(err)).not.toContain('last response');
     } finally {
       await new Promise((resolveClose) => server.close(resolveClose));
@@ -1405,6 +1545,9 @@ describe('waitForHttpOk', () => {
   });
 });
 
+// 【補足】buildManagedWebShellPath: Web Shell を開くときのパス（クエリ文字列）を作る。
+// managed=1（Managed パネル選択）・managedProvider=java・tenant・token（daemon の認証トークン）を含める。
+// テナント ID にクエリで特殊な意味を持つ文字（空白・/・?）があっても URL エンコードされることを確認する。
 describe('buildManagedWebShellPath', () => {
   it('selects the Managed panel with the Java provider and daemon token', () => {
     const openPath = buildManagedWebShellPath({
@@ -1430,6 +1573,8 @@ describe('buildManagedWebShellPath', () => {
   });
 });
 
+// 【補足】buildWebShellUrl: ブラウザで開く完全 URL。Vite は --host localhost でバインドするので、
+// 127.0.0.1 ではなく必ず localhost と書く（IPv6 優先環境で ::1 にしかいない Vite に届くように）。
 describe('buildWebShellUrl', () => {
   it('always spells localhost, matching Vite’s bind host', () => {
     expect(
@@ -1444,6 +1589,9 @@ describe('buildWebShellUrl', () => {
   });
 });
 
+// 【補足】buildWebShellLaunch: Vite 起動コマンド（npm run dev --workspace=packages/web-shell …）を組み立てる。
+// トークンを含む開くパスは argv ではなく環境変数（QWEN_WEB_SHELL_OPEN_PATH）で渡す。
+// argv は `ps` コマンド等で他ユーザーからも見えてしまうため、秘密情報を載せてはいけない。
 describe('buildWebShellLaunch', () => {
   it('carries the token-bearing open path by environment, never by argv', () => {
     const launch = buildWebShellLaunch({
@@ -1474,6 +1622,14 @@ describe('buildWebShellLaunch', () => {
   });
 });
 
+// 【補足】buildSpringRecipeLines: ランチャーが画面に表示する「Spring サーバーの起動手順（レシピ）」の行を作る。
+// 検証内容:
+//   - POSIX では `source "spring.env"` と mvn コマンドを `&&` で連結して表示し、PowerShell 用の行は出さない
+//   - Windows では実行ポリシーを一時的に緩める Set-ExecutionPolicy 付きで .ps1 を読み込む行を 1 行だけ出し、
+//     PowerShell では動かない素の `source` は出さない（mvn は `;` で連結）
+//   - MySQL の CREATE DATABASE / CREATE USER 文が、参照 E2E スクリプト（scripts/run-managed-agent-server-e2e.ts）
+//     および packages/managed-agent-server/README.md と一字一句一致する（ドキュメントとのずれ防止）
+//   - 作成するユーザーのパスワードと、export する SPRING_DATASOURCE_PASSWORD が同じ
 describe('buildSpringRecipeLines', () => {
   const envPath = '/tmp/x/spring.env';
   const ps1Path = '/tmp/x/spring.env.ps1';
@@ -1590,6 +1746,11 @@ describe('buildSpringRecipeLines', () => {
   });
 });
 
+// 【補足】script entry: managed-agent-dev.js を実際に node で起動したときの入口の挙動を検証する。
+// ここだけは本物の spawnSync で別プロセスを起動する（ファイル冒頭の vi.mock で spawnSync は本物のまま）。
+//   - 未対応オプションで終了コード 1 と分かりやすいメッセージ
+//   - シンボリックリンク経由で起動しても main() が走る
+//   - import しただけではシグナルハンドラーを登録しない（取り込み側のシグナル挙動を変えない）
 describe('script entry', () => {
   it('exits 1 with a clear message on an unsupported option', () => {
     const result = spawnSync(process.execPath, [script, '--bogus'], {
@@ -1603,6 +1764,10 @@ describe('script entry', () => {
 
   // File symlinks on Windows need a privilege the runner may not grant;
   // the guard logic this pins is platform-agnostic.
+  // Windows でファイルのシンボリックリンクを作るにはランナーが与えないかもしれない特権が要る。
+  // ここで固定するガードのロジック自体はプラットフォームに依存しないので、Windows ではスキップする。
+  // 【補足】「ガード」とは、スクリプトが直接実行されたとき（import されたときではなく）だけ main() を
+  // 走らせる判定（Java の `public static void main` に相当する入口判定）のこと。
   (onWindows ? it.skip : it)(
     'still runs main when invoked through a symlink',
     () => {
@@ -1615,6 +1780,8 @@ describe('script entry', () => {
         });
         // Before realpathSync joined the guard, this invocation exited 0 in
         // silence — resolve() never unwraps the symlink.
+        // ガードに realpathSync が加わる前は、この起動は黙って終了コード 0 で終わっていた。
+        // resolve() はシンボリックリンクを実体パスに展開しないため、「直接実行された」と判定できなかった。
         expect(result.status).toBe(1);
         expect(result.stderr).toContain(
           'Unsupported managed-agent-dev option: --bogus',
@@ -1641,6 +1808,9 @@ describe('script entry', () => {
         });
         // With top-level handler registration, shutdown(0) ran and the probe
         // exited 0 instead of dying by the signal.
+        // シグナルハンドラーをモジュールのトップレベルで登録していた頃は、shutdown(0) が走って
+        // プローブは（シグナルで死ぬのではなく）終了コード 0 で終わっていた。
+        // 【補足】つまり、import しただけのモジュールがプロセス全体の SIGTERM 挙動を乗っ取らないことを確認している。
         expect(result.status).not.toBe(0);
         expect(result.signal).toBe('SIGTERM');
       } finally {

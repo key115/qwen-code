@@ -5,10 +5,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - esbuild のバンドル結果のメタファイル（dist/esbuild.json: どの出力チャンクにどの入力ファイルが
+//   含まれ、チャンク同士がどう import し合うかの記録）を解析し、起動時間を悪化させる
+//   「静的 import の混入」を検出する CI ゲート。
+// - `npm run check:serve-fast-path-bundle`（package.json。ビルド→バンドル→本スクリプト）として
+//   実行され、.github/workflows/ci.yml や preflight からも呼ばれる。
+// - 検査は 4 つ:
+//   1. `qwen serve` の高速パス（HTTP サーバーが listen する前に読み込まれる範囲）に重い実行時モジュールが入っていないか。
+//   2. ACP（Agent Client Protocol）エージェントの静的 import 範囲に UI（Ink/React）や重いテレメトリ・SDK が入っていないか。
+//   3. テレメトリ sdk-impl の静的 import 範囲に OTLP 通信プロトコル（gRPC/HTTP）系が入っていないか。
+//   4. エントリ dist/cli.js にエントリ本体 cli.ts が残っているか（コード分割で空のスタブになっていないか）。
+// - 【補足】「静的 import」はモジュール読み込み時に必ず評価される import、「動的 import()」は
+//   必要になったときに遅延読み込みされる import。重いライブラリは動的 import() の後ろに隠し、
+//   起動時に読み込まないようにしている。
+// - export された関数は scripts/tests/serve-fast-path-bundle-check.test.js でテストされる。
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// 【補足】METAFILE_BUILD_COMMAND はメタファイルが無い・壊れているときにエラーメッセージで案内する再生成コマンド。
+// ENTRY_OUTPUT / ENTRY_INPUT は検査 4 用、SERVE_PRE_LISTEN_ROOTS は検査 1 の起点モジュール。
+// suffixes に src の .ts と dist の .js 両方を書くのは、バンドルが TS ソースから作られる場合と
+// ビルド済み dist から作られる場合のどちらでも一致させるため。
 const DEFAULT_METAFILE_PATH = resolve('dist/esbuild.json');
 const METAFILE_BUILD_COMMAND =
   'node scripts/clean-package-build-artifacts.js && npm run build -- --cli-only && cross-env DEV=true npm run bundle';
@@ -38,6 +57,7 @@ const SERVE_PRE_LISTEN_ROOTS = [
   },
 ];
 
+// 【補足】検査 2 の起点（ACP エージェント本体）。
 const ACP_RUNTIME_ROOT = {
   label: 'ACP agent runtime',
   suffixes: [
@@ -51,6 +71,11 @@ const ACP_RUNTIME_ROOT = {
 // keep NodeSDK and the instrumentations, but must not reach the gRPC cluster
 // or the shared OTLP serialization layer, which only the protocol modules
 // (sdk-exporters-grpc.ts / sdk-exporters-http.ts) are allowed to load.
+// 日本語: テレメトリのプロトコル分割（issue #7264）により、OTLP エクスポーターの依存チェーンは
+// sdk-impl.ts 自身の中の動的 import() の後ろに置かれている。その静的な依存範囲（static closure）には
+// NodeSDK や計装（instrumentation）が残ってもよいが、gRPC 関連群や共有の OTLP シリアライズ層に
+// 到達してはならない。それらを読み込んでよいのはプロトコル別モジュール
+// （sdk-exporters-grpc.ts / sdk-exporters-http.ts）だけである。
 const SDK_IMPL_ROOT = {
   label: 'telemetry sdk-impl',
   suffixes: [
@@ -59,6 +84,8 @@ const SDK_IMPL_ROOT = {
   ],
 };
 
+// 【補足】検査 1（serve の listen 前）に含まれてはいけない自前ソース。対話 UI 本体や ACP 実行系、
+// シェルツールなどは listen 後に必要になってから読み込む設計のため。
 const FORBIDDEN_SOURCE_INPUTS = [
   {
     label: 'Gemini runtime',
@@ -133,6 +160,7 @@ const FORBIDDEN_SOURCE_INPUTS = [
   },
 ];
 
+// 【補足】検査 1 で禁止する外部パッケージ（node_modules 由来）。
 const FORBIDDEN_VENDOR_PACKAGES = [
   { label: 'glob vendor package', packageName: 'glob' },
   { label: 'chokidar vendor package', packageName: 'chokidar' },
@@ -140,6 +168,7 @@ const FORBIDDEN_VENDOR_PACKAGES = [
   { label: 'fzf vendor package', packageName: 'fzf' },
 ];
 
+// 【補足】ACP モードは端末 UI を描画しないので、Ink（React ベースの CLI UI ライブラリ）や React 一式は不要。
 const FORBIDDEN_ACP_UI_PACKAGES = [
   { label: 'Ink TUI runtime', packageName: 'ink' },
   { label: 'React runtime', packageName: 'react' },
@@ -158,6 +187,17 @@ const FORBIDDEN_ACP_UI_PACKAGES = [
 // dependency restructuring; @opentelemetry/otlp-transformer (the serialization
 // layer both chains share) and @opentelemetry/otlp-exporter-base stay listed as
 // belt-and-suspenders for a static re-import of either protocol module.
+//
+// 日本語
+// 重いテレメトリ SDK のパッケージは packages/core/src/telemetry/sdk.ts の動的 import() の後ろに
+// 留めておかなければならない（issue #4748）。正当に即時読み込みされる軽いパッケージ
+// （@opentelemetry/api, semantic-conventions, core, resources, api-logs）は意図的に列挙していない。
+//
+// このうちプロトコルチェーンの部分集合は、さらに sdk-impl の静的な依存範囲からも禁止する（issue #7264）。
+// gRPC と HTTP の両エクスポーターパッケージを明示的に列挙しているのは、ガードの意図が一目で分かり、
+// 上流の依存構造が変わっても有効であり続けるようにするため。@opentelemetry/otlp-transformer
+// （両チェーンが共有するシリアライズ層）と @opentelemetry/otlp-exporter-base は、どちらかの
+// プロトコルモジュールが静的に再 import された場合に備えた念のための保険（belt-and-suspenders）として残している。
 const FORBIDDEN_OTLP_PROTOCOL_PACKAGES = [
   { label: 'gRPC runtime', packageName: '@grpc/grpc-js' },
   { label: 'gRPC proto loader', packageName: '@grpc/proto-loader' },
@@ -196,6 +236,7 @@ const FORBIDDEN_OTLP_PROTOCOL_PACKAGES = [
   },
 ];
 
+// 【補足】ACP の起動範囲では、プロトコル系に加えて NodeSDK 本体や HTTP/undici の計装も禁止する。
 const FORBIDDEN_ACP_TELEMETRY_PACKAGES = [
   ...FORBIDDEN_OTLP_PROTOCOL_PACKAGES,
   { label: 'OTel NodeSDK', packageName: '@opentelemetry/sdk-node' },
@@ -215,16 +256,24 @@ const FORBIDDEN_ACP_PACKAGES = [
   // undici loads behind dynamic import()s at its use sites (issue #7264
   // candidate 4); a static re-import anywhere in the ACP closure would pull
   // ~1 MiB per bundled copy back into every cold start.
+  // 日本語: undici は使用箇所の動的 import() の後ろで読み込まれる（issue #7264 の候補 4）。
+  // ACP の依存範囲のどこかで静的に再 import すると、バンドル内コピー 1 つあたり約 1 MiB が
+  // 毎回のコールドスタートに戻ってきてしまう。
   { label: 'undici vendor package', packageName: 'undici' },
   // Provider implementations and MCP discovery load the Google GenAI SDK on
   // first use (issue #7264 candidate 3). Keep the SDK out of the ACP bootstrap
   // closure.
+  // 日本語: プロバイダー実装と MCP のサーバー探索は Google GenAI SDK を初回使用時に読み込む
+  // （issue #7264 の候補 3）。SDK を ACP の起動時依存範囲に入れないこと。
   { label: 'Google GenAI SDK', packageName: '@google/genai' },
   // The MCP client loads its Google credential providers only for servers
   // configured with them (issue #16234).
+  // 日本語: MCP クライアントは、Google の認証情報プロバイダーを、それを設定したサーバーに
+  // 対してだけ読み込む（issue #16234）。
   { label: 'Google auth library', packageName: 'google-auth-library' },
   // Encoding tables, terminal emulation, and git orchestration load at their
   // first real use (issue #7264 candidate 5).
+  // 日本語: 文字コード表、端末エミュレーション、git 操作は、実際に初めて使うときに読み込む（issue #7264 の候補 5）。
   { label: 'iconv-lite encoding tables', packageName: 'iconv-lite' },
   { label: 'xterm headless runtime', packageName: '@xterm/headless' },
   { label: 'simple-git runtime', packageName: 'simple-git' },
@@ -236,6 +285,7 @@ const FORBIDDEN_ACP_PACKAGES = [
   },
 ];
 
+// 【補足】Windows の `\` を `/` に揃え、先頭の `./` を取り除いてパス比較を安定させる。
 export function normalizeMetafilePath(filePath) {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
 }
@@ -249,6 +299,7 @@ function inputMatchesAnySuffix(input, suffixes) {
   return suffixes.some((suffix) => inputMatchesSuffix(input, suffix));
 }
 
+// 【補足】入力パスが node_modules/<packageName>/ 配下か（ネストした node_modules も含む）を判定する。
 function inputMatchesPackage(input, packageName) {
   const normalizedInput = normalizeMetafilePath(input);
   const marker = `node_modules/${packageName}/`;
@@ -267,6 +318,8 @@ function normalizeOutputs(metafile) {
   );
 }
 
+// 【補足】SERVE_PRE_LISTEN_ROOTS の各起点モジュールが、どの出力チャンクに入ったかを探す。
+// 1 つでも見つからなければ（ファイル移動やメタファイルの古さが原因）、案内付きで例外にする。
 function findServePreListenRootOutputs(outputs) {
   const rootOutputs = [];
   const missingRoots = [];
@@ -301,6 +354,9 @@ function findServePreListenRootOutputs(outputs) {
   return [...new Set(rootOutputs)];
 }
 
+// 【補足】起点チャンクから「静的 import だけ」を辿って到達できるチャンク集合（closure）を
+// 幅優先探索（BFS）で求める。外部モジュールと動的 import() は辿らない＝遅延読み込みなので許容。
+// parent は各チャンクを最初に発見した親チャンクで、エラー時に import 経路を復元するのに使う。
 function collectStaticClosure(outputs, entryOutputs) {
   const queue = [...entryOutputs];
   const closure = new Set(queue);
@@ -327,6 +383,7 @@ function collectStaticClosure(outputs, entryOutputs) {
   return { closure, parent };
 }
 
+// 【補足】parent を逆に辿り、起点 → … → 問題チャンク の import 経路を配列で返す（エラー表示用）。
 function buildImportPath(entryOutputs, outputPath, parent) {
   const roots = new Set(entryOutputs);
   const reversed = [outputPath];
@@ -355,6 +412,8 @@ export function findSdkImplProtocolOffenders(metafile) {
   );
 }
 
+// 【補足】検査 2・3 の共通処理: 起点モジュールを含むチャンクを探し、その静的依存範囲の中で
+// 禁止パッケージを含むチャンクを列挙する（同じラベル×チャンクは 1 回だけ報告）。
 function findRootClosureOffenders(metafile, root, forbiddenPackages) {
   const outputs = normalizeOutputs(metafile);
   let entryOutput;
@@ -404,6 +463,8 @@ function findRootClosureOffenders(metafile, root, forbiddenPackages) {
   return offenders;
 }
 
+// 【補足】検査 1: serve の listen 前の起点群から辿れる範囲に、禁止ソースまたは禁止 vendor パッケージが
+// 含まれていないかを調べ、違反（offender）の一覧を返す。
 export function findServeFastPathBundleOffenders(metafile) {
   const outputs = normalizeOutputs(metafile);
   const entryOutputs = findServePreListenRootOutputs(outputs);
@@ -456,6 +517,7 @@ export function findServeFastPathBundleOffenders(metafile) {
   }
 }
 
+// 【補足】違反一覧を「ラベル / 入力 / 出力チャンクとサイズ / 静的 import 経路」の人が読める形に整形する。
 export function formatServeFastPathBundleOffenders(offenders) {
   return offenders
     .map((offender) => {
@@ -489,6 +551,8 @@ function readMetafile(metafilePath) {
   }
 }
 
+// 【補足】以下の check* 関数はメタファイルを読んで各検査を実行し、{ ok, offenders } を返す公開 API。
+// 引数は分割代入＋既定値で、テストからは metafilePath だけ差し替えられる。
 export function checkServeFastPathBundle({
   metafilePath = DEFAULT_METAFILE_PATH,
 } = {}) {
@@ -521,6 +585,15 @@ export function checkSdkImplProtocolBoundary({
  * a chunk that comparison can never hold, so the bundled CLI exits 0 without
  * running anything — with `tsc`, eslint and every src-based unit test still
  * green. Assert the entry module still compiles into the entry output.
+ *
+ * 日本語
+ * `cli.ts` は自身がメインモジュールのときだけ起動処理を行い、その判定は `import.meta.url` と
+ * `process.argv[1]` の比較で行う。バンドルは `splitting: true`（コード分割）でビルドされるので、
+ * エントリが遅延読み込みするモジュール（例: `llm.tsx`）のどれかが `import ... from './cli.js'` を
+ * 「静的に」書くと、esbuild はエントリ本体を共有チャンクへ移し、`dist/cli.js` を再 export だけの
+ * スタブにしてしまう。チャンクの中ではその比較は決して成立しないので、バンドルされた CLI は
+ * 何も実行せずに終了コード 0 で終わる — しかも `tsc`、eslint、src ベースの単体テストはすべて緑のまま。
+ * そこで、エントリモジュールがまだエントリ出力の中にコンパイルされていることをアサートする。
  */
 export function checkEntryBootstrapIntact({
   metafilePath = DEFAULT_METAFILE_PATH,
@@ -538,6 +611,8 @@ export function checkEntryBootstrapIntact({
   return { ok: inputs.includes(ENTRY_INPUT), inputs };
 }
 
+// 【補足】CLI エントリポイント。4 つの検査をすべて実行し（途中で止めない）、1 つでも失敗すれば
+// 終了コード 1 にする。メタファイルの欠落などの例外もメッセージを出して 1 で終わる。
 function main() {
   try {
     const serveResult = checkServeFastPathBundle();
@@ -591,6 +666,7 @@ function main() {
   }
 }
 
+// 【補足】直接実行されたときだけ main() を呼ぶ（テストからの import では実行しない）。
 if (
   process.argv[1] &&
   fileURLToPath(import.meta.url) === resolve(process.argv[1])

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: exitWorktree.ts の ExitWorktreeTool のテスト。
+// enter-worktree.ts で入った git worktree から元のディレクトリへ戻るツールで、action は 2 種類:
+// - 'keep'  : worktree を残したまま元の cwd に戻る
+// - 'remove': worktree を削除して戻る（破壊的操作。未コミット変更・未プッシュコミットがあれば
+//             discard_changes: true で明示しない限り拒否する）
+// 実処理は WorktreeSessionService の finalize()（変更の検査）と leave()（離脱・削除）。
+// ここではサービスを丸ごとモックしてコンストラクタに注入し（依存性注入）、ツールの分岐と返す文言を検証する。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../config/config.js';
 import type { WorktreeSettings } from '../services/worktree/contracts.js';
@@ -34,6 +41,8 @@ describe('ExitWorktreeTool', () => {
     sessionId: 'session-1',
   };
 
+  // 【補足】既定のモック: leave は keep 成功、finalize（inspect）は「変更 0・コミット 0・自分が所有者」を返す。
+  // Config も必要なメソッドだけを持つオブジェクトを `as unknown as Config` でキャストして使う。
   beforeEach(() => {
     leave = vi.fn().mockResolvedValue({
       action: 'keep',
@@ -66,6 +75,7 @@ describe('ExitWorktreeTool', () => {
     return new ExitWorktreeTool(config, service);
   }
 
+  // 【補足】worktree に入っていなければ、エラーではなく情報メッセージを返し、leave は呼ばない。
   it('returns info when no worktree session is active', async () => {
     vi.mocked(config.getWorktreeSettings).mockReturnValue(undefined);
 
@@ -77,6 +87,8 @@ describe('ExitWorktreeTool', () => {
     expect(leave).not.toHaveBeenCalled();
   });
 
+  // 【補足】戻り先（originalCwd）が記録されていない場合は推測で戻らず、その旨を伝えて何もしない。
+  // 誤ったディレクトリに戻ると、以降の操作が意図しない場所で行われてしまうため。
   it('does not guess a restore directory when originalCwd is missing', async () => {
     vi.mocked(config.getWorktreeSettings).mockReturnValue({
       ...settings,
@@ -91,6 +103,8 @@ describe('ExitWorktreeTool', () => {
     expect(leave).not.toHaveBeenCalled();
   });
 
+  // 【補足】既存の worktree に接続しただけ（lifecycle: 'attached'）の場合、このセッションは所有者ではないので、
+  // discard_changes: true でも削除は拒否する。他人（ユーザー）の作業場所を消さないための安全策。
   it('refuses to remove an attached worktree', async () => {
     vi.mocked(config.getWorktreeSettings).mockReturnValue({
       ...settings,
@@ -106,6 +120,8 @@ describe('ExitWorktreeTool', () => {
     expect(leave).not.toHaveBeenCalled();
   });
 
+  // 【補足】keep の正常系。leave を phase: 'runtime' で呼び、recordWorktreeState（状態の即時保存）が
+  // Config 側の実装に委譲されることを確認する。結果には戻り先と worktree のパスが入る。
   it('routes keep through leave with immediate persistence', async () => {
     const result = await buildTool()
       .build({ action: 'keep' })
@@ -131,6 +147,7 @@ describe('ExitWorktreeTool', () => {
     });
   });
 
+  // 【補足】所有していない worktree でも、削除しない keep なら離脱できる。
   it('allows an attached worktree to leave with keep', async () => {
     vi.mocked(config.getWorktreeSettings).mockReturnValue({
       ...settings,
@@ -147,6 +164,7 @@ describe('ExitWorktreeTool', () => {
     expect(leave).toHaveBeenCalledWith(expect.anything(), { action: 'keep' });
   });
 
+  // 【補足】後片付けが一部失敗（cleanup.status: 'partial'）した場合は、その内容をモデルに伝える。
   it('reports incomplete cleanup when keeping a worktree', async () => {
     leave.mockResolvedValue({
       action: 'keep',
@@ -170,6 +188,8 @@ describe('ExitWorktreeTool', () => {
     });
   });
 
+  // 【補足】discard_changes なしで remove を要求し、未コミットのファイルや未プッシュのコミットがある場合は、
+  // 件数を示して削除を中止し、本当に消すなら discard_changes を指定するよう案内する（leave は呼ばない）。
   it('preserves detailed change warnings before remove', async () => {
     finalize.mockResolvedValue({
       action: 'inspect',
@@ -191,6 +211,7 @@ describe('ExitWorktreeTool', () => {
     expect(leave).not.toHaveBeenCalled();
   });
 
+  // 【補足】変更の検査ができなかった（件数が null）場合も、安全側に倒して削除しない（fail closed）。
   it('fails closed when change inspection is unavailable', async () => {
     finalize.mockResolvedValue({
       action: 'inspect',
@@ -207,6 +228,7 @@ describe('ExitWorktreeTool', () => {
     expect(leave).not.toHaveBeenCalled();
   });
 
+  // 【補足】discard_changes: true で明示された削除は、検査（finalize）を省略して leave を force: true で呼ぶ。
   it('routes confirmed remove through leave', async () => {
     leave.mockResolvedValue({
       action: 'remove',
@@ -227,6 +249,7 @@ describe('ExitWorktreeTool', () => {
     expect(result.toolUseResult).toMatchObject({ action: 'remove' });
   });
 
+  // 【補足】変更がない（検査で 0 件）なら、discard_changes なしでも force: false で削除してよい。
   it('routes a clean unconfirmed remove through leave without force', async () => {
     leave.mockResolvedValue({
       action: 'remove',
@@ -244,6 +267,7 @@ describe('ExitWorktreeTool', () => {
     });
   });
 
+  // 【補足】削除処理の後片付けが一部失敗したら、「削除した」と誤って伝えず、残っているパスと原因を伝える。
   it('reports incomplete cleanup without claiming the worktree was removed', async () => {
     leave.mockResolvedValue({
       action: 'remove',
@@ -269,6 +293,7 @@ describe('ExitWorktreeTool', () => {
     });
   });
 
+  // 【補足】サービスが例外を投げたら、error.type 'execution_failed' のツールエラーに変換する。
   it('maps service failures to the existing tool error shape', async () => {
     leave.mockRejectedValue(new Error('cleanup refused'));
 
@@ -281,11 +306,13 @@ describe('ExitWorktreeTool', () => {
     expect(result.error).toMatchObject({ type: 'execution_failed' });
   });
 
+  // 【補足】isDestructive は権限確認の判断に使われ、remove だけが破壊的操作として扱われる。
   it('marks remove as destructive and keep as non-destructive', () => {
     expect(buildTool().isDestructive({ action: 'remove' })).toBe(true);
     expect(buildTool().isDestructive({ action: 'keep' })).toBe(false);
   });
 
+  // 【補足】'keep' / 'remove' 以外の action は JSON Schema の enum 検証（または独自検証）で拒否される。
   it('rejects invalid action', () => {
     expect(() =>
       buildTool().build({ action: 'invalid' as 'keep' | 'remove' }),

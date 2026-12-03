@@ -23,6 +23,18 @@ import {
 } from '@qwen-code/core';
 import os from 'node:os';
 
+// 【補足】このファイルの役割: fileSystemService.ts の AcpFileSystemService のユニットテスト。
+// このクラスはファイル読み書きを「IDE（ACP クライアント）経由」と「OS のファイルシステム直接（fallback）」の
+// どちらで行うかを振り分ける。IDE 経由にすると未保存のエディタバッファを読めたり、書き込みが IDE の差分表示に
+// 反映されたりする。振り分け規則（各テストで確認）:
+//   1. クライアントがその操作の能力（capabilities.readTextFile / writeTextFile）を宣言していなければ fallback。
+//   2. 対象パスが現在のプロジェクトルート（getRuntimeRoot()）の外なら fallback。
+//   3. グローバル設定ディレクトリ（~/<CONFIG_DIR>、エージェント自身の一時ファイル等）配下は、ルートと重なっていても fallback。
+//   4. それ以外は ACP 接続（connection.readTextFile / writeTextFile）経由。
+// IDE が返す「Resource not found」エラーは、Node の ENOENT（ファイル無し）に正規化されることも確認する。
+
+// 【補足】node:os を部分モックし、homedir() を固定値 '/home/user' にする（テスト環境のホームに依存しないため）。
+// `import os from 'node:os'`（default import）と名前付き import の両方で同じモックが返るよう、default にも入れている。
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>();
   const homedir = vi.fn(() => '/home/user');
@@ -41,6 +53,9 @@ describe('AcpFileSystemService', () => {
   let mockFallback: Mocked<FileSystemService>;
   let service: AcpFileSystemService;
 
+  // 【補足】各テストの前に、ACP 接続と fallback（ローカル FS）を vi.fn だけのモックで作り直し、
+  // グローバル設定ディレクトリを '/home/user/<CONFIG_DIR>' に固定する。`Mocked<T>` は T の全メソッドを
+  // モック関数型にした型で、mockResolvedValue などを型安全に呼べる。
   beforeEach(() => {
     mockConnection = {
       requestPermission: vi.fn(),
@@ -63,6 +78,8 @@ describe('AcpFileSystemService', () => {
   });
 
   describe('readTextFile', () => {
+    // 【補足】ルートは生成時の値ではなく、読み取り時点の getRuntimeRoot() で判定されること。
+    // セッション途中で git worktree（別ディレクトリの作業ツリー）に移動した後も、その中のファイルが IDE 経由で読まれる。
     it('routes files in a worktree entered after construction through the ACP connection', async () => {
       let runtimeRoot = '/path/to';
       service = new AcpFileSystemService(
@@ -86,6 +103,7 @@ describe('AcpFileSystemService', () => {
       expect(mockFallback.readTextFile).not.toHaveBeenCalled();
     });
 
+    // 【補足】同じ worktree 移動後でも、クライアントが fs 能力を持たなければローカル FS で読むこと。
     it('reads worktree files through the local fallback when the host lacks file capabilities', async () => {
       let runtimeRoot = '/path/to';
       mockFallback.readTextFile.mockResolvedValue('worktree content');
@@ -108,6 +126,11 @@ describe('AcpFileSystemService', () => {
       expect(mockConnection.readTextFile).not.toHaveBeenCalled();
     });
 
+    // 【補足】振り分け規則 4 パターンを表形式（it.each にオブジェクト配列）で検証する。
+    // 各ケース: capability=能力の有無、path=対象パス、root=プロジェクトルート（省略時 '/path/to'）、
+    // setup=どちらのモックに戻り値を設定するか、verify=どちらが呼ばれどちらが呼ばれないか。
+    // テスト名の $desc は各ケースの desc プロパティに置き換わる。
+    // 4 つ目の「global gemini dir」はグローバル設定ディレクトリ（旧名の名残）のことで、ホーム全体がルートでも fallback になる。
     it.each([
       {
         capability: true,
@@ -186,6 +209,8 @@ describe('AcpFileSystemService', () => {
       },
     );
 
+    // 【補足】IDE が「Resource not found ...」で失敗した場合、code: 'ENOENT' 付きのエラーに正規化して投げること。
+    // Core のツールは ENOENT を見て「ファイルが存在しない」と判断するため、ローカル FS と同じ形にそろえる必要がある。
     it('should throw normalized ENOENT error when readTextFile encounters "Resource not found"', async () => {
       service = new AcpFileSystemService(
         mockConnection,
@@ -207,6 +232,7 @@ describe('AcpFileSystemService', () => {
     });
   });
 
+  // 【補足】書き込み側も読み取りと同じ振り分け規則・エラー正規化になることを確認する。
   describe('writeTextFile', () => {
     it.each([
       {

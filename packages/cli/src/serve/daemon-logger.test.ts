@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: daemon-logger.ts（`qwen serve` デーモン専用ロガー）のユニットテスト。
+// - buildDaemonLogLine(): 1 行のログ文字列の整形（タイムスタンプ / レベル / 文脈キーの順序 / スタック）を純粋関数として検証。
+// - initDaemonLogger(): 実際の一時ディレクトリにログファイルを書かせ、stderr への tee、pid/port の付与、
+//   オプトアウト（QWEN_DAEMON_LOG_FILE=0 等）、ローテーション、書き込みキュー上限、
+//   proper-lockfile によるリース（stable / fallback の所有権）、close() の挙動などを検証する。
+// - fs を差し替えるオプション（options.fs）で appendFile 等の失敗を注入し、エラー時の劣化（degraded）動作を確認する。
+// 本体の呼び出し元: packages/cli/src/serve/run-qwen-serve.ts（デーモン起動時に initDaemonLogger を呼ぶ）。
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
@@ -29,10 +36,14 @@ import {
   type DaemonLogger,
 } from './daemon-logger.js';
 
+// 【補足】テスト中に作ったロガーを記録しておき、afterEach で必ず close() する（リースやファイルハンドルを残さないため）。
+// TRACE_ID / SPAN_ID は OpenTelemetry のトレース ID（32 桁 16 進）/ スパン ID（16 桁）の形式に合わせたダミー値。
 const openLoggers = new Set<DaemonLogger>();
 const TRACE_ID = '1'.repeat(32);
 const SPAN_ID = '2'.repeat(16);
 
+// 【補足】OpenTelemetry の Span の偽物（テストダブル）を作る。ロガーが使う isRecording() と spanContext() だけを
+// 実装し、`as unknown as Span` で型を合わせている（必要なメソッドだけ持つ部分モック）。
 function fakeSpan({
   recording = true,
   traceId = TRACE_ID,
@@ -50,6 +61,8 @@ function fakeSpan({
   } as unknown as Span;
 }
 
+// 【補足】initDaemonLogger() を呼んでロガーを生成し、後片付け用の openLoggers に登録するヘルパー。
+// `Parameters<typeof initDaemonLogger>[0]` は「initDaemonLogger の第 1 引数の型」を取り出す TypeScript のユーティリティ型。
 async function createLogger(
   options: Parameters<typeof initDaemonLogger>[0],
 ): Promise<DaemonLogger> {
@@ -64,6 +77,9 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+// 【補足】buildDaemonLogLine() は副作用のない純粋関数で、ログ 1 行の文字列を組み立てる。
+// 形式: `<ISO 時刻> [<レベル>] [DAEMON] <pid/port> <固定順の文脈キー> <その他のキー（辞書順）> <メッセージ>\n`。
+// now を固定した Date で渡すことで、出力を完全一致で比較できるようにしている。
 describe('buildDaemonLogLine', () => {
   const FIXED = new Date('2026-05-26T03:14:15.926Z');
 
@@ -77,6 +93,8 @@ describe('buildDaemonLogLine', () => {
     ).toBe('2026-05-26T03:14:15.926Z [INFO] [DAEMON] daemon started\n');
   });
 
+  // 【補足】既知の文脈キー（route → sessionId → clientId → childPid → channelId）は、渡した順序に関係なく
+  // 決まった順で出力される（grep や目視で読みやすくするため）。
   it('renders ctx fields in fixed order', () => {
     const line = buildDaemonLogLine({
       level: 'ERROR',
@@ -97,6 +115,9 @@ describe('buildDaemonLogLine', () => {
     );
   });
 
+  // 【補足】buildDaemonLogLine() 自体はアクティブなスパンを参照しない（純粋関数のまま）こと、
+  // また呼び出し側が ctx に trace_id / span_id を入れても出力されない（偽装できない予約キー）ことを確認する。
+  // トレース情報の付与はロガー本体（info/warn/error）の責務。
   it('stays pure in an active span and filters reserved trace keys', () => {
     const getActiveSpan = vi
       .spyOn(trace, 'getActiveSpan')
@@ -113,6 +134,7 @@ describe('buildDaemonLogLine', () => {
     expect(getActiveSpan).not.toHaveBeenCalled();
   });
 
+  // 【補足】既知キー以外の追加キーは、既知キーの後ろに辞書順で並ぶ（出力を決定的にするため）。
   it('appends extra ctx keys sorted lexicographically after fixed keys', () => {
     const line = buildDaemonLogLine({
       level: 'WARN',
@@ -125,6 +147,7 @@ describe('buildDaemonLogLine', () => {
     );
   });
 
+  // 【補足】空白や = を含む値は JSON.stringify でダブルクォートされる（key=value の区切りが曖昧にならないように）。
   it('JSON.stringify-quotes values that contain spaces or =', () => {
     const line = buildDaemonLogLine({
       level: 'INFO',
@@ -137,6 +160,7 @@ describe('buildDaemonLogLine', () => {
     );
   });
 
+  // 【補足】err を渡すと、スタックトレースが 2 スペースでインデントされた継続行として付く。
   it('appends error stack as indented continuation lines', () => {
     const err = new Error('boom');
     err.stack =
@@ -155,6 +179,7 @@ describe('buildDaemonLogLine', () => {
     );
   });
 
+  // 【補足】stack が無いエラーは `<name>: <message>` を代わりに出す。
   it('falls back to err.message when stack missing', () => {
     const err: Error = { name: 'Plain', message: 'no stack' } as Error;
     const line = buildDaemonLogLine({
@@ -169,6 +194,7 @@ describe('buildDaemonLogLine', () => {
     );
   });
 
+  // 【補足】pid / port を渡すと、[DAEMON] の直後に識別情報として出力される（複数デーモンのログを区別するため）。
   it('renders pid and port identity when provided', () => {
     expect(
       buildDaemonLogLine({
@@ -183,6 +209,7 @@ describe('buildDaemonLogLine', () => {
     );
   });
 
+  // 【補足】ポートが決まる前（listen 前）は pid だけが出る。
   it('renders pid alone when the port is not yet known', () => {
     expect(
       buildDaemonLogLine({
@@ -195,6 +222,8 @@ describe('buildDaemonLogLine', () => {
   });
 });
 
+// 【補足】ログ行に「どのデーモンが書いたか」（pid / port / runId）が正しく付くかを検証する describe。
+// ポートは起動後に setPort() で後から決まるので、その前後で出力が変わることを確認する。
 describe('daemon log identity attribution', () => {
   let tmp: string;
   beforeEach(() => {
@@ -205,9 +234,12 @@ describe('daemon log identity attribution', () => {
       rmSync(tmp, { recursive: true, force: true });
     } catch {
       // Lease release may lag on some platforms; OS tmp cleanup owns it.
+      // 日本語: プラットフォームによってはリースの解放が遅れることがあるので、失敗しても OS の一時ファイル掃除に任せる。
     }
   });
 
+  // 【補足】stderr への tee（同時出力）では、setPort() 前は pid のみ、後は pid+port が付く。
+  // options.stderr に配列へ push する関数を渡して、stderr への出力をキャプチャしている。
   it('tees pid before the port is known and pid+port after setPort', async () => {
     const stderr: string[] = [];
     const logger = await createLogger({
@@ -224,6 +256,8 @@ describe('daemon log identity attribution', () => {
     expect(stderr.at(-1)).toContain('[DAEMON] pid=1 port=4170 after listen');
   });
 
+  // 【補足】ファイルに書かれるレコードには runId（32 桁 16 進の実行 ID）も付き、raw() で書いた行にも
+  // setPort() 後は port が付くことを確認する。flush() で非同期の書き込み完了を待ってからファイルを読む。
   it('file records gain port only after setPort, including raw lines', async () => {
     const logger = await createLogger({
       boundWorkspace: '/w',
@@ -252,6 +286,8 @@ describe('daemon log identity attribution', () => {
     );
   });
 
+  // 【補足】呼び出し側が ctx に pid / port を入れても重複キーにならない（デーモン自身の pid/port が優先）。
+  // ワーカープロセスの pid は childPid として渡せば両方の出力先で読める。
   it('renders one identity key per meaning and keeps the worker pid readable as childPid', async () => {
     const stderr: string[] = [];
     const logger = await createLogger({
@@ -262,6 +298,10 @@ describe('daemon log identity attribution', () => {
     });
     logger.setPort(4170);
     // A stray caller `pid`/`port` must not produce a second, conflicting key;
+    //
+    // 日本語
+    // 呼び出し側がうっかり渡した `pid`/`port` で、矛盾する 2 つ目のキーを出してはならない。
+    // ワーカーの pid は childPid として運ばれ、両方の出力先（stderr とファイル）で読めるまま残る。
     // the worker pid travels as childPid and stays readable in both sinks.
     logger.info('channel worker ready', {
       pid: 4242,
@@ -285,6 +325,8 @@ describe('daemon log identity attribution', () => {
     expect(file?.match(/port=/g)).toHaveLength(1);
   });
 
+  // 【補足】ファイル書き込み失敗時に stderr へ出す診断メッセージ（tee を経由しない素の行）にも
+  // pid / port が付くこと。options.fs で appendFile を差し替え、failAppends=true の後は EIO エラーを投げさせる。
   it('carries the daemon identity on the bare write-failure diagnostic', async () => {
     const stderr: string[] = [];
     let failAppends = false;
@@ -305,12 +347,20 @@ describe('daemon log identity attribution', () => {
     });
     // Let the boot record land, bind the port, then fail a runtime write so the
     // diagnostic carries the late-bound port too.
+    //
+    // 日本語
+    // 起動レコードの書き込みを済ませ、ポートを設定してから実行時の書き込みを失敗させ、
+    // 診断メッセージに後から決まったポートも付くことを確かめる。
     logger.setPort(4170);
     failAppends = true;
     logger.info('trigger a write');
     await logger.flush();
     // The write-failure line bypasses the tee; it must still be attributable
     // to this daemon in a shared sink (the line an operator greps for).
+    //
+    // 日本語
+    // 書き込み失敗の行は tee を経由しないが、それでも共有の出力先でこのデーモンのものだと特定できなければならない
+    // （運用者が grep で探すのはこの行）。
     const failure = stderr.find((line) =>
       line.includes('daemon log write failed'),
     );
@@ -319,6 +369,8 @@ describe('daemon log identity attribution', () => {
   });
 });
 
+// 【補足】環境変数 QWEN_DAEMON_LOG_FILE でファイル出力をオフにした場合（stderr-only モード）の検証。
+// テスト後は環境変数を元の値に戻す。
 describe('initDaemonLogger opt-out', () => {
   const originalEnv = process.env['QWEN_DAEMON_LOG_FILE'];
   afterEach(() => {
@@ -326,6 +378,8 @@ describe('initDaemonLogger opt-out', () => {
     else process.env['QWEN_DAEMON_LOG_FILE'] = originalEnv;
   });
 
+  // 【補足】'0' / 'false' / 'off' / 'no'（大文字小文字・前後空白を無視）のどれでもオプトアウトになること。
+  // そのとき getLogPath() は空文字、ディレクトリは作られず、raw() は stderr にも出ない（stderr は 3 行のみ）。
   for (const val of ['0', 'false', 'off', 'no', 'False', ' OFF ']) {
     it(`returns stderr-only logger when QWEN_DAEMON_LOG_FILE=${JSON.stringify(val)}`, async () => {
       process.env['QWEN_DAEMON_LOG_FILE'] = val;
@@ -356,6 +410,8 @@ describe('initDaemonLogger opt-out', () => {
     });
   }
 
+  // 【補足】stderr-only モードでも、サンプリングされ記録中のアクティブなスパンがあれば、各行に
+  // `[trace_id=… span_id=…]` が付く（OpenTelemetry のトレースとログを紐付けるため）。
   it('adds sampled recording trace context in stderr-only mode', async () => {
     process.env['QWEN_DAEMON_LOG_FILE'] = 'off';
     const getActiveSpan = vi
@@ -378,6 +434,7 @@ describe('initDaemonLogger opt-out', () => {
     }
   });
 
+  // 【補足】stderr-only モードでも pid / port の識別情報が付くこと。
   it('carries pid and port identity in stderr-only mode', async () => {
     process.env['QWEN_DAEMON_LOG_FILE'] = 'off';
     const stderr: string[] = [];
@@ -395,6 +452,7 @@ describe('initDaemonLogger opt-out', () => {
   });
 });
 
+// 【補足】ファイル出力を有効にした初期化（ディレクトリ・ファイル作成、ポリシー検証、失敗時の縮退）を検証する。
 describe('initDaemonLogger file init', () => {
   let tmp: string;
   beforeEach(() => {
@@ -405,9 +463,12 @@ describe('initDaemonLogger file init', () => {
       rmSync(tmp, { recursive: true, force: true });
     } catch {
       // cleanup best-effort
+      // 日本語: 後片付けはベストエフォート（失敗しても無視）。
     }
   });
 
+  // 【補足】1 レコードの最大バイト数（maxRecordBytes）が、書き込み待ちキューの上限（maxPendingBytes）を
+  // 超える設定は矛盾しているので、初期化時に例外で拒否する。
   it('rejects a pending-byte budget smaller than one capped record', async () => {
     await expect(
       initDaemonLogger({
@@ -420,6 +481,10 @@ describe('initDaemonLogger file init', () => {
     );
   });
 
+  // 【補足】正常な初期化: daemonId は `daemon:<pid>`、ログは `<baseDir>/daemon/daemon.log`（stable パス）に作られ、
+  // 起動レコード（runId / pid / workspace / workspaceHash / "daemon started"）が書かれる。
+  // 起動レコードにはトレース情報を付けない。POSIX ではディレクトリ・ロック・archive が 0700、ログが 0600
+  // （他ユーザーから読めない権限）であることも確認する。
   it('derives daemon-scoped daemon-id and creates the stable log file', async () => {
     const getActiveSpan = vi
       .spyOn(trace, 'getActiveSpan')
@@ -453,9 +518,12 @@ describe('initDaemonLogger file init', () => {
     expect(logger.getStatus()).toMatchObject({ mode: 'stable', health: 'ok' });
   });
 
+  // 【補足】ディレクトリを作れない場合（同名のファイルが邪魔している）でも例外にせず、stderr-only モードに縮退し、
+  // 状態は health: 'degraded' / issues: ['init_failed'] として報告される。
   it('falls back to degraded stderr-only mode when mkdir fails', async () => {
     const stderr: string[] = [];
     // Create a file where the directory should be -> mkdir EEXIST/ENOTDIR
+    // 日本語: ディレクトリがあるべき場所にファイルを作る → mkdir が EEXIST / ENOTDIR で失敗する。
     const blockingFile = path.join(tmp, 'daemon');
     writeFileSync(blockingFile, 'blocker');
 
@@ -476,6 +544,7 @@ describe('initDaemonLogger file init', () => {
   });
 });
 
+// 【補足】raw() は子プロセスの出力などを「そのまま」ログに追記するための API。
 describe('initDaemonLogger raw', () => {
   let tmp: string;
   beforeEach(() => {
@@ -486,9 +555,12 @@ describe('initDaemonLogger raw', () => {
       rmSync(tmp, { recursive: true, force: true });
     } catch {
       // cleanup best-effort
+      // 日本語: 後片付けはベストエフォート（失敗しても無視）。
     }
   });
 
+  // 【補足】raw() はファイルにだけ書き（stderr へは tee しない）、アクティブなスパンのトレース情報も付けない。
+  // 第 2 引数でレベル（'warn' 等）を指定でき、省略時は INFO。
   it('appends prefixed line without ambient trace or stderr tee', async () => {
     const getActiveSpan = vi
       .spyOn(trace, 'getActiveSpan')
@@ -514,10 +586,12 @@ describe('initDaemonLogger raw', () => {
     expect(content).not.toContain('trace_id=');
     expect(getActiveSpan).not.toHaveBeenCalled();
     // No new stderr lines from raw()
+    // 日本語: raw() からは stderr に新しい行が出ていないこと。
     expect(stderr.length).toBe(stderrBefore);
   });
 });
 
+// 【補足】通常のログ API（info / warn / error）と flush()、書き込み失敗時の挙動を検証する。
 describe('initDaemonLogger info/warn/error', () => {
   let tmp: string;
   beforeEach(() => {
@@ -528,9 +602,11 @@ describe('initDaemonLogger info/warn/error', () => {
       rmSync(tmp, { recursive: true, force: true });
     } catch {
       // cleanup best-effort
+      // 日本語: 後片付けはベストエフォート（失敗しても無視）。
     }
   });
 
+  // 【補足】info() はファイルに追記し、同じ行を stderr にも出す（tee）。
   it('info appends to file and tees to stderr', async () => {
     const stderr: string[] = [];
     const fixed = new Date('2026-05-26T03:14:15.926Z');
@@ -548,10 +624,14 @@ describe('initDaemonLogger info/warn/error', () => {
       /\[INFO\] \[DAEMON\] runId=[0-9a-f]{32} pid=1 route=GET \/ hello\n/,
     );
     // Stderr saw the same line (after boot banner, which isn't teed here).
+    // 日本語: stderr にも同じ行が出ている（起動バナーの後。起動バナーはここでは tee されない）。
     const teedLines = stderr.filter((s) => s.includes('[INFO] [DAEMON]'));
     expect(teedLines).toHaveLength(1);
   });
 
+  // 【補足】1 回のログ呼び出しでアクティブなスパンを取得するのは 1 回だけで、stderr とファイルの両方に同じ
+  // trace_id / span_id が付くこと（mockReturnValueOnce で 2 回目以降は別の traceId を返すようにして、
+  // 2 回取得していたら食い違いで検出できるようにしている）。ctx で渡した偽の trace_id / span_id は無視される。
   it('captures one active trace context for stderr and file records', async () => {
     const getActiveSpan = vi
       .spyOn(trace, 'getActiveSpan')
@@ -588,6 +668,8 @@ describe('initDaemonLogger info/warn/error', () => {
     expect(fileRecord).not.toContain('spoofed');
   });
 
+  // 【補足】トレース情報を付けるのは「サンプリング済み・記録中・ID が有効」なスパンだけ。
+  // 記録のみ（SAMPLED フラグなし）/ 非記録 / ゼロ ID / 長さ不正 / 16 進でない ID の場合は付けずにログ自体は出す。
   it.each([
     ['record-only', fakeSpan({ traceFlags: TraceFlags.NONE })],
     ['non-recording', fakeSpan({ recording: false })],
@@ -614,6 +696,8 @@ describe('initDaemonLogger info/warn/error', () => {
     );
   });
 
+  // 【補足】OpenTelemetry 側の呼び出し（getActiveSpan / isRecording / spanContext / traceId の getter）が
+  // 例外を投げても、ログ出力は止めずにトレース情報だけ省くこと。観測基盤の不具合でログまで失われないようにするため。
   it.each([
     [
       'active span lookup',
@@ -671,6 +755,7 @@ describe('initDaemonLogger info/warn/error', () => {
     expect(stderr.at(-1)).not.toContain('trace_id=');
   });
 
+  // 【補足】error(message, err, ctx) は err.stack を継続行として付ける（` {2}` は正規表現で「空白 2 個」）。
   it('error appends err.stack as continuation', async () => {
     const logger = await createLogger({
       boundWorkspace: '/w',
@@ -686,6 +771,8 @@ describe('initDaemonLogger info/warn/error', () => {
     );
   });
 
+  // 【補足】書き込みは非同期のキューで処理されるので、flush() がすべての保留中の追記を待つこと、
+  // かつ順序が保たれることを 50 件で確認する。
   it('flush awaits all pending appends', async () => {
     const logger = await createLogger({
       boundWorkspace: '/w',
@@ -702,6 +789,8 @@ describe('initDaemonLogger info/warn/error', () => {
     }
   });
 
+  // 【補足】追記の結果が不明になった（書けたか分からない）後は、以降のファイル書き込みを止める（poison）。
+  // 1 件目（after-rm-1）は失敗して結果不明扱い、2 件目は書き込まずに破棄され droppedRecords=1 になる（結果不明の 1 件目は「確実に失われた数」に含めない）。
   it('poisons file writes after an append result becomes unknown', async () => {
     const logger = await createLogger({
       boundWorkspace: '/w',
@@ -710,6 +799,7 @@ describe('initDaemonLogger info/warn/error', () => {
       stderr: () => {},
     });
     // Sabotage by removing the parent directory so subsequent appendFile fails with ENOENT.
+    // 日本語: 親ディレクトリを消して妨害し、以降の appendFile を ENOENT で失敗させる。
     rmSync(path.dirname(logger.getLogPath()), { recursive: true, force: true });
     logger.info('after-rm-1');
     logger.info('after-rm-2');
@@ -722,6 +812,7 @@ describe('initDaemonLogger info/warn/error', () => {
   });
 });
 
+// 【補足】`<baseDir>/daemon/latest` というシンボリックリンクで「今書いているログ」を指す機能のテスト。
 describe('initDaemonLogger latest symlink', () => {
   let tmp: string;
   beforeEach(() => {
@@ -732,6 +823,7 @@ describe('initDaemonLogger latest symlink', () => {
       rmSync(tmp, { recursive: true, force: true });
     } catch {
       // cleanup best-effort
+      // 日本語: 後片付けはベストエフォート（失敗しても無視）。
     }
   });
 
@@ -746,6 +838,9 @@ describe('initDaemonLogger latest symlink', () => {
     expect(realpathSync(linkPath)).toBe(realpathSync(logger.getLogPath()));
   });
 
+  // 【補足】2 つのロガー（2 つのデーモン）が同じディレクトリを使う場合、先に stable のリースを取った a が
+  // daemon.log を所有し、b は待たずに（stableAcquireBudgetMs: 0）fallback の runs/run-<runId>/ に書く。
+  // latest は stable（a のログ）を指したままであること。
   it('keeps latest on stable while a concurrent logger uses fallback', async () => {
     const a = await createLogger({
       boundWorkspace: '/w',
@@ -771,6 +866,7 @@ describe('initDaemonLogger latest symlink', () => {
   });
 });
 
+// 【補足】ディスク使用量を抑える仕組み（サイズ上限・ローテーション・アーカイブ数上限・キュー上限・リース管理）を検証する。
 describe('initDaemonLogger bounded storage', () => {
   let tmp: string;
   beforeEach(() => {
@@ -780,6 +876,8 @@ describe('initDaemonLogger bounded storage', () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
+  // 【補足】再起動しても同じ stable パス（daemon.log）に追記し続けること、各レコードの runId / pid は
+  // その実行のもので固定され、呼び出し側の ctx（runId: 'spoofed', pid: 999）で上書きできないことを確認する。
   it('reuses the stable path across restarts and keeps run identity immutable', async () => {
     const stderr: string[] = [];
     const first = await createLogger({
@@ -817,11 +915,17 @@ describe('initDaemonLogger bounded storage', () => {
     expect(content).not.toContain('spoofed');
     // Both sinks reserve the identity keys for the daemon prefix: a caller
     // cannot spoof runId/pid into either the file record or the tee.
+    //
+    // 日本語
+    // 両方の出力先で、識別キーはデーモンの接頭辞用に予約されている: 呼び出し側はファイルのレコードにも
+    // tee にも runId/pid を偽装して入れられない。
     expect(stderr.join('\n')).toContain('[DAEMON] pid=11 first run');
     expect(stderr.join('\n')).not.toContain('spoofed');
     expect(stderr.join('\n')).not.toContain('pid=999');
   });
 
+  // 【補足】1 レコードが maxRecordBytes を超えるとファイル側だけ `[truncated originalBytes=…]` 付きで切り詰める。
+  // マルチバイト文字（'你' は UTF-8 で 3 バイト）の途中で切らず（置換文字 � が出ない）、stderr 側は切り詰めない。
   it('truncates a file record on a UTF-8 boundary without truncating stderr', async () => {
     const stderr: string[] = [];
     const logger = await createLogger({
@@ -848,6 +952,8 @@ describe('initDaemonLogger bounded storage', () => {
     expect(stderr.join('\n')).toContain(message);
   });
 
+  // 【補足】アクティブファイルが maxBytes を超える前にローテーションし、archive/ には maxArchives（2）個までしか残さない。
+  // アーカイブ名の形式は `daemon-<12 桁の世代番号>-<時刻>-<8 桁の 16 進>.log`。
   it('rotates before exceeding the active limit and keeps a strict archive cap', async () => {
     const logger = await createLogger({
       boundWorkspace: '/w',
@@ -875,6 +981,10 @@ describe('initDaemonLogger bounded storage', () => {
     expect(lstatSync(logger.getLogPath()).size).toBeLessThanOrEqual(512);
   });
 
+  // 【補足】rename（ローテーション）が失敗したら、rotationRetryIntervalMs（1 秒）の間は再試行しない（スロットリング）。
+  // その間も、上限に収まる小さなレコードは書き込める。monotonicNow で時計を差し替え、時間経過を手動で進める。
+  // 流れ: 1 回目の rename 失敗 → 小さいレコードは書けるが大きいレコードは再試行せず破棄 → 1 秒後に再試行して成功。
+  // 大きいレコード 2 件（first-trigger / second-trigger）が書けずに droppedRecords=2 になる【推測】。
   it('throttles failed rotation retries while allowing records that still fit', async () => {
     let monotonicMs = 0;
     let renameCalls = 0;
@@ -922,6 +1032,8 @@ describe('initDaemonLogger bounded storage', () => {
     });
   });
 
+  // 【補足】前回の実行が改行なしの中途半端な行（partial-tail）で終わっていた場合、次の起動レコードの前に改行を入れて
+  // 行を分離し、起動レコードに previousTailIncomplete=true を付ける。
   it('separates an incomplete previous tail before writing the next boot record', async () => {
     const first = await createLogger({
       boundWorkspace: '/w',
@@ -945,6 +1057,8 @@ describe('initDaemonLogger bounded storage', () => {
     );
   });
 
+  // 【補足】中途半端な末尾を修復するレコードを書くと上限（512 バイト）を超えてしまう場合は、修復せずに
+  // 古いファイルをアーカイブへローテーションし、新しいファイルの先頭から起動レコードを書く。
   it('rotates an incomplete tail when its repair record would cross the limit', async () => {
     const policy = {
       maxBytes: 512,
@@ -978,6 +1092,11 @@ describe('initDaemonLogger bounded storage', () => {
     expect(readdirSync(path.join(tmp, 'daemon', 'archive'))).toHaveLength(1);
   });
 
+  // 【補足】書き込み待ちのキューは maxPendingBytes（400 バイト）で上限があり、超えたレコードは破棄して
+  // issues に 'queue_overflow' を立て、stderr に「queue limit reached」を 1 回だけ出す（警告の連発を防ぐ）。
+  // 回復後の次のレコードより前に「daemon file log records dropped」という損失サマリーを書くことも確認する。
+  // テクニック: appendFile を gate（Promise）で止めておき、releaseAppend() を呼ぶまで書き込みを保留させる。
+  // サマリー行にはトレース情報を付けない。getActiveSpan は info 呼び出し 6 回分（破棄分も含む）だけ呼ばれる。
   it('caps pending payload and reports recovered queue loss before the next record', async () => {
     let releaseAppend: (() => void) | undefined;
     let blockAppends = false;
@@ -1037,6 +1156,7 @@ describe('initDaemonLogger bounded storage', () => {
     expect(getActiveSpan).toHaveBeenCalledTimes(6);
   });
 
+  // 【補足】キュー損失のサマリー行にも、setPort() 後なら pid と port が付くこと。
   it('carries pid and port in the queue-loss summary after setPort', async () => {
     let releaseAppend: (() => void) | undefined;
     let blockAppends = false;
@@ -1077,6 +1197,7 @@ describe('initDaemonLogger bounded storage', () => {
     expect(summaryLine).toContain('pid=1 port=4170');
   });
 
+  // 【補足】close() の際にも、最後のキュー損失サマリーの書き込みを試みること（終了時に損失が記録されずに消えないように）。
   it('attempts the final queue-loss summary during close', async () => {
     let releaseAppend: (() => void) | undefined;
     let blockAppends = false;
@@ -1111,6 +1232,9 @@ describe('initDaemonLogger bounded storage', () => {
     );
   });
 
+  // 【補足】appendFile の 2 回目（1 回目は起動レコード）を失敗させる。失敗した 'unknown-result' は書けたかどうか
+  // 不明なので「確実な損失数」に含めず、以降は書き込みを止めて 'skipped-after-poison' だけを droppedRecords=1 に数える。
+  // appendCalls が 2 のままであることで、失敗後にファイルへ触っていないことを確認している。
   it('stops file mutation after append failure and excludes the unknown record from exact loss', async () => {
     let appendCalls = 0;
     const logger = await createLogger({
@@ -1139,6 +1263,8 @@ describe('initDaemonLogger bounded storage', () => {
     });
   });
 
+  // 【補足】stable の起動レコード書き込み（probe）に失敗したら、stable の所有権（リース）を手放して fallback に移る。
+  // 手放していれば、次のロガー（next）が stable を取得できる。手放さないと、壊れたプロセスが stable を握り続けてしまう。
   it('releases stable ownership after a failed stable boot probe', async () => {
     let appendCalls = 0;
     const fallback = await createLogger({
@@ -1174,6 +1300,9 @@ describe('initDaemonLogger bounded storage', () => {
     await fallback.close();
   });
 
+  // 【補足】acquireLock（proper-lockfile の lock 相当）を差し替え、stable ロックの解放関数が例外を投げるようにする。
+  // 解放に失敗しても fallback で動作を続け、stderr に「stable log lease release failed; trying fallback」を出すこと。
+  // chmod を何もしない関数にしているのは、本物のロックファイルが作られない（偽の acquireLock）ため【推測】。
   it('uses fallback when releasing failed stable ownership throws', async () => {
     let appendCalls = 0;
     const stderr: string[] = [];
@@ -1215,6 +1344,7 @@ describe('initDaemonLogger bounded storage', () => {
     );
   });
 
+  // 【補足】stderr への警告出力自体が例外を投げても、stable の所有権の解放は確実に行われること。
   it('releases stable ownership when the probe warning cannot reach stderr', async () => {
     let appendCalls = 0;
     const fallback = await createLogger({
@@ -1252,6 +1382,11 @@ describe('initDaemonLogger bounded storage', () => {
     await fallback.close();
   });
 
+  // 【補足】リースの「乗っ取られ検知（onCompromised）」コールバックの扱い。proper-lockfile はロックの更新に失敗すると
+  // onCompromised を呼ぶ。ここではロックファイルのパスごとにコールバックを保存し、任意のタイミングで発火させる。
+  // 1. 既に手放した stable リースの乗っ取られ通知は無視し、fallback への書き込みは続ける。
+  // 2. 現在使っている fallback のリース（.owner.lock）が乗っ取られたら、以降の書き込みを止めて
+  //    'lease_compromised' を報告する（別プロセスと同じファイルに書いて壊すのを防ぐ）。
   it('ignores a released stable lease compromise after switching to fallback', async () => {
     let appendCalls = 0;
     const compromiseByLockPath = new Map<string, (error: Error) => void>();
@@ -1325,6 +1460,8 @@ describe('initDaemonLogger bounded storage', () => {
     });
   });
 
+  // 【補足】ロガーの生存期間中保持するリースが乗っ取られたら、以降のファイル変更（追記）を止める。
+  // onCompromised の中で stderr が例外を投げても、コールバックは例外を外に漏らさないこと。
   it('stops new mutations when the lifetime lease is compromised', async () => {
     let compromise: ((error: Error) => void) | undefined;
     const release = vi.fn(async () => {});
@@ -1356,6 +1493,9 @@ describe('initDaemonLogger bounded storage', () => {
     });
   });
 
+  // 【補足】ローテーション（rename）の最中にリースが乗っ取られた場合、新しいアクティブファイルを作り直さないこと
+  // （別プロセスが所有しているかもしれない場所に書かないため）。結果としてアクティブファイルは存在せず、
+  // archive に 1 つ残り、トリガーとなったレコードは破棄される。
   it('does not recreate the active file when the lease is compromised during rotation', async () => {
     let compromise: ((error: Error) => void) | undefined;
     let appendCalls = 0;
@@ -1400,6 +1540,9 @@ describe('initDaemonLogger bounded storage', () => {
     });
   });
 
+  // 【補足】close() は closeDrainBudgetMs（20ms）の期限で返るが、書き込みが残っている間はリースを解放しない
+  // （早く解放すると、別プロセスが同じファイルを取得して書き込みが混ざるため）。書き込みが終わった後で
+  // 解放されることを vi.waitFor（条件が満たされるまで再試行して待つ）で確認する。
   it('returns from close at its deadline without releasing ownership early', async () => {
     let releaseAppend: (() => void) | undefined;
     let blockAppends = false;
@@ -1433,6 +1576,7 @@ describe('initDaemonLogger bounded storage', () => {
     await vi.waitFor(() => expect(releaseLease).toHaveBeenCalledOnce());
   });
 
+  // 【補足】close() は stderr もリース解放も失敗するような状況でも reject しない（デーモン終了処理を妨げないため）。
   it('keeps close non-rejecting when stderr and lease release both fail', async () => {
     const logger = await createLogger({
       boundWorkspace: '/w',
@@ -1451,6 +1595,7 @@ describe('initDaemonLogger bounded storage', () => {
   });
 });
 
+// 【補足】fallback ファイル群（runs/run-<runId>/）の保持・掃除のルールを検証する describe。
 describe('initDaemonLogger fallback retention', () => {
   let tmp: string;
   beforeEach(() => {
@@ -1460,6 +1605,10 @@ describe('initDaemonLogger fallback retention', () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
+  // 【補足】fallback で動いているロガーの close() で、掃除用の maintenance ロックが取れなくても
+  // （ELOCKED = 他プロセスが保持中）、自分の fallback ファミリーの所有権（.owner.lock）は必ず解放すること。
+  // 掃除はできないのでファミリーのディレクトリは残る。acquireLock のモックはロックファイルのパスで
+  // stable（常に使用中）/ maintenance / owner を振り分けている。
   it('releases fallback ownership when close cannot acquire maintenance', async () => {
     let rejectMaintenance = false;
     let rejectedMaintenanceCalls = 0;
@@ -1505,6 +1654,10 @@ describe('initDaemonLogger fallback retention', () => {
     expect(existsSync(familyDir)).toBe(true);
   });
 
+  // 【補足】fallback ファミリー（runs/run-<runId>/）の保持ルール: 稼働中（ロック保持中）のファミリーはすべて残し、
+  // きれいに閉じられたファミリーは最新の 1 つだけ残す（runs/recent-fallback に記録）。
+  // 1. stable が 1 つ、fallback が first / second の 2 つ稼働 → first を閉じても両方残る（second が稼働中のため掃除の対象外）。
+  // 2. second を閉じると、閉じたもののうち最新の second だけが残り、first は削除される。
   it('keeps all live fallback families and only the latest cleanly closed family', async () => {
     const stable = await createLogger({
       boundWorkspace: '/w',
@@ -1558,6 +1711,8 @@ describe('initDaemonLogger fallback retention', () => {
     await stable.close();
   });
 
+  // 【補足】.owner.lock の更新時刻が lockStaleMs（2 秒）より古い（10 秒前）ファミリーは、異常終了したプロセスの
+  // 残骸（stale）とみなし、稼働中扱いせずに回収（ロックを削除）する。utimes で更新時刻を過去に書き換えて再現している。
   it('reclaims a stale fallback owner instead of treating it as live', async () => {
     const stable = await createLogger({
       boundWorkspace: '/w',
@@ -1595,6 +1750,9 @@ describe('initDaemonLogger fallback retention', () => {
     await stable.close();
   });
 
+  // 【補足】保持するファミリーを選ぶとき、daemon.log がシンボリックリンクでもリンク先（外部ファイル）の更新時刻を
+  // 使わない（lstat 系で判定する）こと。リンク先を辿ると、外部ファイルの未来の時刻で「最新」と誤判定し、
+  // 本物のファミリーを消してしまう。Windows はシンボリックリンク作成に権限が要るためスキップ。
   it.skipIf(process.platform === 'win32')(
     'does not follow fallback log symlinks when selecting retained history',
     async () => {
@@ -1646,6 +1804,8 @@ describe('initDaemonLogger fallback retention', () => {
     },
   );
 
+  // 【補足】古いファミリーの掃除（rm）に失敗した場合は、新しい fallback ファミリーを作らず stderr-only に縮退する
+  // （掃除できないまま増やすとディスクを無制限に使ってしまうため）。
   it('refuses a new fallback family when cleanup fails', async () => {
     const stable = await createLogger({
       boundWorkspace: '/w',
@@ -1703,6 +1863,8 @@ describe('initDaemonLogger fallback retention', () => {
     await stable.close();
   });
 
+  // 【補足】runId が稼働中のファミリーと衝突した場合でも、既存のファミリーを削除せず、新しいロガーは stderr-only に縮退する。
+  // 既存のロガー（live）は引き続き自分のファイルに書けること。
   it('does not delete an existing live family when a run id collides', async () => {
     const stable = await createLogger({
       boundWorkspace: '/w',
@@ -1741,6 +1903,9 @@ describe('initDaemonLogger fallback retention', () => {
     await stable.close();
   });
 
+  // 【補足】maintenance リースが取得直後に乗っ取られた（onCompromised が呼ばれた）場合は、fallback ファミリーを
+  // 割り当てずに stderr-only に縮退し、maintenance リースは解放すること。
+  // acquireLock の 1 回目（stable）は ELOCKED で失敗させ、2 回目（maintenance）で即座に onCompromised を発火させている。
   it('does not allocate a family after the maintenance lease is compromised', async () => {
     let acquireCalls = 0;
     const releaseMaintenance = vi.fn(async () => {});

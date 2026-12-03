@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークフロー（スクリプト）から agent() でサブエージェントを起動するとき、
+// opts で指定された「ツール制約」を検証し、そのサブエージェントのツールレジストリに適用する。
+//   - disallowedTools: 使わせないツール（例: 'Write', 'mcp__github', 'mcp__*'）。
+//   - bashCommandClamp: Bash で実行できるコマンドを Bash(<コマンド or 接頭辞>) ルールに限定する。
+//   - requiredTools: 必須ツール（スキーマモードで StructuredOutput など）。拒否されていたら起動を中止。
+// 呼び出し元: workflows/workflow-runtime.ts（normalizeAgentToolConstraints で入力を正規化）、
+// agents/agent-setup.ts（getAgentToolConstraintNames / applyAgentToolConstraints で適用）。
+// 不正な指定は黙って無視せず TypeError で「Spawn refused（起動拒否）」とし、制約の書き間違いで
+// 意図せず権限が広がることを防ぐ（セキュリティ上の安全側設計）。
+
 import { DiscoveredMCPTool } from '../mcp/tools/mcp-tool.js';
 import { normalizeMcpSegment } from '../mcp/tools/mcp-names.js';
 import { MCP_CALL_TOOL_NAME } from './mcp-lazy/constants.js';
@@ -19,13 +29,18 @@ import {
 } from './tool-names.js';
 import { runLogger } from '../utils/runLogger.js';
 
-/** Execution-local narrowing; never changes an agent definition or Config. */
+/** Execution-local narrowing; never changes an agent definition or Config. （その実行に限った絞り込み。エージェント定義や Config 自体は決して変更しない） */
 export interface AgentToolConstraints {
   disallowedTools?: string[];
   bashCommandClamp?: string[];
   requiredTools?: string[];
 }
 
+// 【補足】入力値（スクリプト由来なので型は unknown）を検証・正規化する。
+//   1. 配列でない、空文字や前後に空白のある要素を含む → TypeError。
+//   2. 重複を除いてソート（[...new Set(x)].sort()）。空配列は undefined に。
+//   3. bashCommandClamp の各要素が `Bash(内容)` 形式で、内容が空でなく前後空白なしかを正規表現で検査。
+// 正規表現の末尾 /s フラグは「. が改行にもマッチする」指定（複数行コマンド対応）。
 export function normalizeAgentToolConstraints(input: {
   disallowedTools?: unknown;
   bashCommandClamp?: unknown;
@@ -61,10 +76,16 @@ export function normalizeAgentToolConstraints(input: {
   return { disallowedTools, bashCommandClamp };
 }
 
+// 【補足】'Bash(git status)' のようなルールから括弧の前のツール名 'Bash' を取り出す。括弧がなければそのまま。
 function ruleToolName(rule: string): string {
   return /^(.*?)\(.*\)$/s.exec(rule)?.[1] ?? rule;
 }
 
+// 【補足】拒否ルール rule がツール名 name に該当するかを判定する。
+//   1. 別名を解決した上でツール名が一致すれば該当。
+//   2. MCP ツール（mcp__サーバー__ツール）の場合、'mcp__*' / 'mcp__*__*' は全 MCP ツールに該当。
+//   3. 'mcp__server' や 'mcp__server__*' は、そのサーバー配下のツールすべてに該当。
+// 例: rule='mcp__github' は name='mcp__github__create_issue' に該当する。
 export function agentToolDenyMatches(rule: string, name: string): boolean {
   const denied = resolveToolName(ruleToolName(rule));
   if (denied === resolveToolName(name)) return true;
@@ -77,7 +98,10 @@ export function agentToolDenyMatches(rule: string, name: string): boolean {
   );
 }
 
-/** Validate against the discovered pool before removing anything from it. */
+/** Validate against the discovered pool before removing anything from it. （何かを取り除く前に、発見済みツール一覧に対して拒否ルールを検証する）
+ * 【補足】ルールの書式不正（括弧・空白・MCP 以外でのワイルドカード）は TypeError。どのツールにも
+ * 一致しない場合、大文字小文字や MCP 名の正規化で一致する「惜しい」綴りがあればエラーで正しい綴りを示し、
+ * 本当に該当がなければデバッグログを出すだけ（そのセッションに無いツールを拒否しても害はないため）。 */
 function validateDeny(rule: string, names: string[]): void {
   const name = ruleToolName(rule);
   if (!name || /[\s()]/.test(name)) {
@@ -126,6 +150,8 @@ function validateDeny(rule: string, names: string[]): void {
   );
 }
 
+// 【補足】ツールが照合されうる名前の一覧。MCP ツールは内部名・完全修飾名・モデル向け公開名、
+// 組み込みツールは別名（エイリアス）すべて。どの名前で拒否指定されても漏れなく一致させるため。
 function toolConstraintNames(tool: AnyDeclarativeTool): string[] {
   return tool instanceof DiscoveredMCPTool
     ? [
@@ -136,14 +162,24 @@ function toolConstraintNames(tool: AnyDeclarativeTool): string[] {
     : getToolAliases(tool.name);
 }
 
-/** Snapshot the caller/discovered pool before an agent definition narrows it. */
+/** Snapshot the caller/discovered pool before an agent definition narrows it. （エージェント定義がツールを絞り込む前の、呼び出し元/発見済みツール名一覧のスナップショットを取る） */
 export function getAgentToolConstraintNames(
   tools: readonly AnyDeclarativeTool[],
 ): string[] {
   return tools.flatMap(toolConstraintNames);
 }
 
-/** Returns denies for the permission boundary, including model-facing MCP aliases. */
+/** Returns denies for the permission boundary, including model-facing MCP aliases. （権限境界に渡す拒否ルールの一覧を返す。モデル向けの MCP 別名も含む）
+ * 【補足】処理の流れ:
+ *   1. 制約を正規化し、レジストリの全ツールとその照合名を集める（検証用に Skill/StructuredOutput も加える）。
+ *   2. Bash が MCP ツールの別名だった場合、bashCommandClamp は掛けられないので拒否。
+ *   3. 各 disallowedTools ルールを validateDeny で検証。
+ *   4. 何か制約があれば REPL も拒否し、clamp がある場合は Bash の権限チェックを迂回できる
+ *      MCP・PowerShell・Monitor・BashInput も拒否に加える。MCP 全拒否なら MCP 呼び出し用ツールも拒否。
+ *   5. requiredTools が拒否と衝突したら起動を中止。
+ *   6. 拒否に該当するツールをレジストリから登録解除し、その全別名も拒否リストへ追加。
+ *   7. clamp があるのに Bash が残っていなければ中止。重複を除いた拒否リストを返す。
+ * 呼び出し元: agents/agent-setup.ts。戻り値は権限チェック側でも使われ、登録解除だけでは防げない経路を塞ぐ。 */
 export function applyAgentToolConstraints(
   registry: ToolRegistry,
   constraints: AgentToolConstraints,
@@ -183,6 +219,7 @@ export function applyAgentToolConstraints(
     ...(normalized.disallowedTools ?? []),
     ...(narrowed ? ['REPL'] : []),
     // These host surfaces can execute outside Bash's command permission path.
+    // これらのホスト側の機能は Bash のコマンド権限チェックを経由せずに実行できてしまうため、まとめて拒否する。
     ...(normalized.bashCommandClamp?.length
       ? ['mcp__*', 'PowerShell', MONITOR_TOOL_NAME, BASH_INPUT_TOOL_NAME]
       : []),

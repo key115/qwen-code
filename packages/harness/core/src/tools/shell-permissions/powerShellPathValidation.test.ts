@@ -26,18 +26,32 @@ import {
 import { withSessionModeForTest } from '../../test-utils/config.js';
 import { PermissionModes, rulesForToolName } from '../../permissions/manager/decision/index.js';
 
+// 【補足】このファイルの役割: powerShellPathValidation.ts（PowerShell コマンドが読み書きするファイルパスの抽出・検証）のテスト。
+// analyzePowerShellPaths() は解析済みコマンドから「どのパスを read / write するか（targets）」「AcceptEdits モードで
+// 自動許可してよいか（acceptEditsEligible）」「静的に確定できない問題（issue）」を返す。
+// その結果は powerShellPermissions.ts の checkPowerShellPermission() で、作業ディレクトリ外への書き込みや
+// `Read(*.secret)` などのファイル deny ルールの判定に使われる。
+// 実 pwsh でパラメータの束縛（どの引数がパスか）を確認する必要があるため、環境変数 CLI_TEST_PWSH_EXE が
+// 設定されているときだけ実行される（未設定ならテスト群ごとスキップ）。
+// 【補足】AcceptEdits は「ファイル編集は確認なしで許可する」権限モード。
+
 const executable = process.env['CLI_TEST_PWSH_EXE'];
 describe.skipIf(!executable)('PowerShell real path binding', () => {
   afterEach(() => {
     _setPowerShellParserRunnerForTest();
     _resetPowerShellRuntimeForTest();
   });
+  // 【補足】実 pwsh で解析し、最初の文の最初のコマンドを返すヘルパー。
+  // 【推測】解析結果はキャッシュされるため、事前に parse() しておくと後続の checkPowerShellPermission() でも
+  // 同じ実 pwsh の解析結果が使われる（多くのテストが判定前に `await parse(command)` しているのはこのため）。
   async function parse(command: string) {
     _setPowerShellRuntimeForTest({ executable: executable!, edition: 'core' });
     const parsed = await parsePowerShellCommand(command);
     expect(parsed.errors).toEqual([]);
     return parsed.statements[0].commands[0];
   }
+  // 【補足】-Value の値はパスではなく書き込む内容。名前付き・省略形（-Pat:）・位置引数のどの書き方でも、
+  // パスは a.txt だけと正しく束縛されることを確認する。
   it.each([
     "Set-Content -Path 'a.txt' -Value 'not-a-path'",
     "Set-Content -Pat:'a.txt' -Val:'not-a-path'",
@@ -49,6 +63,9 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
       acceptEditsEligible: true,
     });
   });
+  // 【補足】AcceptEdits モードで Set-Content が自動許可されても、同じコマンド内の別の文の
+  // ファイルリダイレクト（> や >>）まで許可が広がらないこと。`2>&1` はストリーム合流でファイル書き込みではないので allow。
+  // withToolLevelRules / withHookAsk / withSessionModeForTest で実運用と同じ判定チェーンを組み立てている。
   it.each([
     ['Set-Content a.txt hello; Write-Output done', 'allow'],
     ['Set-Content a.txt hello; Write-Output done > b.txt', 'ask'],
@@ -87,6 +104,8 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
       }
     },
   );
+  // 【補足】`> out.txt` は書き込み対象として扱い AcceptEdits の対象外、`> $null` は捨てるだけなので対象なし、
+  // `> $target`（変数）は書き込み先が静的に決まらないので issue として確認を求める。
   it('checks file redirection targets and treats null or stream merging separately', async () => {
     const file = analyzePowerShellPaths(
       await parse('Write-Output hello > out.txt'),
@@ -110,6 +129,11 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
     ).toBeTruthy();
   });
 
+  // 【補足】allow / ask / deny ルールの組み合わせごとの判定結果。要点:
+  // - 完全一致・プレフィックス（Set-Content:*）・ワイルドカードの allow ルールが効く
+  // - 複数の文があるときは、すべての文が allow ルールで検証されて初めて allow（一部だけなら ask）
+  // - 全文一致の allow があっても、Read(*.secret) の deny が優先される
+  // - ask ルールは allow より優先、作業ディレクトリ外（../outside.txt）への書き込みは allow ルールがあっても ask
   it.each([
     {
       command: 'Set-Content a.txt hello',
@@ -179,6 +203,10 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
       }
     },
   );
+  // 【補足】「読み取りプローブ」（getReadProbeChecker: 読み取り専用として通るかだけを調べる判定器）は、
+  // 権限モードに関係なく書き込みコマンドを ask と判定すること。一方、通常のチェッカーは AcceptEdits なら allow。
+  // モードの緩和がプローブに漏れると、書き込みが読み取り扱いされてしまうため。
+  // await import(...) は動的 import（実行時にモジュールを読み込む ESM 構文）。
   it('keeps the registered read probe independent of permission mode', async () => {
     const { createToolCheckerMap } = await import(
       '../tool-checkers/checker-registry.js'
@@ -228,6 +256,8 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+  // 【補足】HTTP 系 cmdlet の -InFile（アップロード元＝読み取り）と -OutFile（ダウンロード先＝書き込み）もパスとして検証する。
+  // 作業ディレクトリ外への書き込みを含むので、コマンド全文の allow ルールがあっても ask になる。
   it.each(['Invoke-WebRequest', 'Invoke-RestMethod'])(
     'checks upload and download file operands: %s',
     async (name) => {
@@ -255,6 +285,8 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
     },
   );
 
+  // 【補足】先に評価されたパスが ask（作業ディレクトリ外）でも、後ろのパスの deny を見逃さず deny を返すこと。
+  // 最初の ask で判定を打ち切ると、deny 対象のファイルが確認ダイアログ一つで読めてしまう。
   it('does not let an earlier path ask hide a later explicit file deny', async () => {
     const command =
       "Get-Content -LiteralPath '../outside/first.txt','blocked.secret'";
@@ -270,6 +302,8 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
     expect(verdict.kind).toBe('deny');
   });
 
+  // 【補足】モジュール修飾名・サブ式・if の中など書き方を変えても、認識できるファイルの deny は
+  // コマンドの ask ルールや構文由来の ask より優先されること。
   it.each([
     'Get-Content blocked.secret',
     'Microsoft.PowerShell.Management\\Get-Content blocked.secret',
@@ -295,6 +329,8 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
     },
   );
 
+  // 【補足】フォーク（サブエージェント等）向けの読み取り専用シェル制限（readOnlyShell: true）でも、
+  // 書き込みは deny、deny ルール対象の読み取りも deny、無害な出力だけ allow になること（モードに依らない）。
   it.each([PermissionModes.Default, PermissionModes.AcceptEdits])(
     'keeps real fork restrictions and file denies in mode %s',
     async (mode) => {
@@ -328,6 +364,7 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
     },
   );
 
+  // 【補足】Get-WinEvent -Path のイベントログファイルも読み取りパスとして権限判定に含めること。
   it('keeps event-log file operands inside the file permission chain', async () => {
     const result = analyzePowerShellPaths(
       await parse(
@@ -340,6 +377,7 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
     ]);
     expect(result.issue).toBeUndefined();
   });
+  // 【補足】'a.txt','b.txt' のような配列指定では、すべての要素をパスとして扱うこと。
   it('binds every element of a literal path array', async () => {
     const result = analyzePowerShellPaths(
       await parse("Set-Content -LiteralPath 'a.txt','b.txt' -Value x"),
@@ -351,6 +389,7 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
       '/workspace/b.txt',
     ]);
   });
+  // 【補足】Copy-Item はコピー元（read）とコピー先（write）の両方、Rename-Item は元と新名（同じディレクトリ内）の両方を検証する。
   it('checks both source and destination of copying and renaming', async () => {
     expect(
       analyzePowerShellPaths(
@@ -371,6 +410,8 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
       { path: '/workspace/dir/b.txt', access: 'write' },
     ]);
   });
+  // 【補足】パスが無い・曖昧な省略形（-P）・ワイルドカード・変数・パス指定の重複・レジストリプロバイダー・
+  // ディレクトリをまたぐ改名・ルート削除など、静的に確定できない束縛は issue を返して確認を残すこと。
   it.each([
     'Set-Content -Value hello',
     'Set-Content -P a.txt -Value hello',
@@ -385,6 +426,13 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
       analyzePowerShellPaths(await parse(command), '/workspace').issue,
     ).toBeTruthy();
   });
+  // 【補足】AcceptEdits で自動許可されうる編集コマンドについて、権限の優先順位が守られることを総合的に確認する:
+  // 1. Default モードでは ask、AcceptEdits では allow
+  // 2. PowerShell ツール全体への ask / deny ルールは AcceptEdits より優先
+  // 3. PreToolUse フック（ツール実行前に呼ばれるユーザー定義スクリプト）が ask を返せば ask
+  // 4. 操作チェッカー単体はモードを許可に変換しない（モード適用は外側のラッパーの責務）
+  // 5. モデルが入力に acceptEditsEligible: true を混ぜ込んでも無視される（なりすまし防止）
+  // 6. 作業ディレクトリ外の削除は ask のまま
   it.each([
     "Set-Content -LiteralPath 'a.txt' -Value 'hello'",
     "Add-Content -LiteralPath 'a.txt' -Value 'hello'",
@@ -452,6 +500,7 @@ describe.skipIf(!executable)('PowerShell real path binding', () => {
         expect(hooked.kind).toBe('ask');
         expect(hooked.extra?.acceptEditsEligible).not.toBe(true);
         // The operation checker itself does not turn a mode into authorization.
+        // 操作チェッカー自体は、権限モードを許可（authorization）に変換しない。
         expect(
           (
             await operationChecker.check(

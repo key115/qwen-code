@@ -7,6 +7,24 @@ import { build } from 'esbuild';
 import { findUnexpectedImportMeta } from './import-meta-guard.mjs';
 import { TRANSCRIPT_CSS_ENTRY_FILTER } from './transcript-css-entry.mjs';
 
+// 【補足】このファイルの役割: CLI の `/export html`（会話ログを 1 つの HTML ファイルとして書き出す機能）で
+// 使う「ドキュメントテンプレート」と「レンダラー資産（JS/CSS）」を esbuild で生成するビルドスクリプト。
+// - 呼び出し元: packages/web-templates/build.mjs（子プロセスとして実行）。
+// - 出力:
+//   - dist/export-transcript-document.js / .css: ブラウザで会話ログを描画するレンダラー本体。
+//     公開時は npm パッケージ @qwen-code/qwen-code に同梱され、unpkg から配信される。
+//   - ../generated/exportTranscriptDocumentTemplate.ts: HTML テンプレート文字列と各種定数。
+//     packages/cli/src/ui/utils/export/formatters/html.ts がこれに会話データを埋め込んでファイルにする。
+// - 仕組み: エクスポートされた HTML は unpkg 上のレンダラー JS/CSS をバージョン固定 URL と
+//   SRI（Subresource Integrity: sha384 ハッシュ）付きで 1 つずつ読み込む。改ざんや不一致があれば
+//   ブラウザが読み込みを拒否し、安全側に失敗（fail closed）する。
+// - 主な手順:
+//   1. esbuild で src/document-main.tsx を IIFE 1 ファイルにバンドル（不要な重いモジュールはスタブに差し替え）。
+//   2. web-shell の transcript.js に埋め込まれた CSS を取り出して別ファイルにする。
+//   3. 想定外の import.meta、禁止モジュールの混入、サイズ予算超過を検査してビルドを失敗させる。
+//   4. ビルド ID（JS の sha256 先頭 16 桁）と SRI ハッシュを計算し、HTML テンプレートのプレースホルダーを置換。
+//   5. 生成物を書き出す。
+
 const assetsDir = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(assetsDir, 'src');
 const assetsDistDir = join(assetsDir, 'dist');
@@ -17,6 +35,8 @@ const documentTemplateModulePath = join(
   generatedDir,
   'exportTranscriptDocumentTemplate.ts',
 );
+// 【補足】レンダラーが受け付ける会話データの上限（ブロック数と、埋め込みデータ全体のバイト数 32 MiB）。
+// define でレンダラーに埋め込まれ、生成テンプレートの EXPORT_TRANSCRIPT_RENDERER_LIMITS として CLI 側にも渡る。
 const exportTranscriptMaxBlocks = 1_000;
 const exportTranscriptMaxEnvelopeBytes = 32 * 1024 * 1024;
 // Since #9812 the renderer is no longer inlined into each export: the document
@@ -91,6 +111,39 @@ const exportTranscriptMaxEnvelopeBytes = 32 * 1024 * 1024;
 // 2,159,198-byte base build to 2,165,146 bytes (+5,948 bytes; component CSS
 // unchanged at 1,911,270 bytes). Retain the house warning and hard-ceiling
 // margins of 713 and 1,713 bytes (2,165,859 / 2,166,859).
+//
+// 日本語（前半は全訳、後半の計測履歴は要約）
+// #9812 以降、レンダラーは各エクスポートにインライン化されなくなった。ドキュメントは unpkg から、
+// バージョン固定・SRI 保護された資産を 1 つ読み込む。これはコストを無くしたのではなく移しただけで、
+// 同じバイト数がエクスポートファイルを誰かが初めて開いたときに、安全側に失敗（fail closed）すべき経路で
+// ダウンロードされる。だからサイズにはまだ上限が必要。packages/sdk-typescript/scripts/build.js の
+// バンドルサイズの厳格なアサーションと同じ考え方。
+// #11031 が直る前は、ドキュメント用エントリが @qwen-code/web-shell パッケージのルートを import しており、
+// 対話シェル全体がこの資産に入っていた（実行時 19,523,259 バイト）。
+//
+// バイト数の上限だけでは弱い歯止め（ratchet）にしかならない。増加しか捕まえられず、しかも大きく
+// 増えてからでないと気づけない。本当の防御は下の構造的ガード（FORBIDDEN_DOCUMENT_INPUTS）で、
+// エクスポートに決して入ってはならないモジュール群を名指しし、理由付きで失敗させる。両方を維持すること。
+//
+// ドキュメント用エントリの依存を変更したら、この 2 つの定数を測り直して引き下げること:
+//   cd packages/web-templates && node src/export-html/build.mjs
+// （ビルドが `Document export renderer JS is N bytes` と表示する。）
+//
+// #11478 以降、web-shell のコンポーネント用スタイルシートはレンダラー JS の中には無い。ビルドが
+// `__qwenWebShellCss` リテラルを `export-transcript-document.css`（<link> で読み込む）へ取り出すので、
+// これらの定数は JS バンドル単体（トランスクリプト描画前にブラウザがダウンロード・解析・コンパイルする資産）
+// の予算である。CSS は別の、並列に読み込まれ 1 年キャッシュされる資産で、予算ではなくログ出力だけする。
+//
+// 以降は計測履歴の要約: 各 PR（チャンク分割前の 4,133,282 バイトから、CSS 分離後の約 1.93 MB、
+// その後 i18n 文言の追加などで現在の 2,165,146 バイトまで）について、どのコミット・どの CI レーンで何バイトを
+// 測ったか、増加の原因（主に transcript から到達する一次（first-party）コードと、i18n 辞書の文言追加）、
+// 第三者（third-party）依存の構成が変わっていないこと、を記録している。
+// バンドルは web-shell の transcript エントリが持つ i18n 表全体を取り込むので、Web Shell のどこかに
+// 文言を足すとここに効く。ローカル計測と CI レーンの計測は絶対値がずれるため、比較できるのは差分で、
+// 定数が追うのは CI レーンの絶対値である。
+// 警告値は計測値のすぐ上に、上限値はその少し上に置くこと: 計測値よりはるか上に放置された上限は、
+// 依存ファミリーが丸ごと戻ってきても気づけないほど緩い歯止めになる。
+// 現在の方針: 警告値 = 計測値 + 713 バイト、上限 = 計測値 + 1,713 バイト（2,165,859 / 2,166,859）。
 const MEASURED_DOCUMENT_RUNTIME_BYTES = 2_165_146;
 const DOCUMENT_RUNTIME_WARNING_BYTES = MEASURED_DOCUMENT_RUNTIME_BYTES + 713;
 // Grouped deletion plus main 159f8d0266 measures 2,041,583 JS bytes
@@ -228,10 +281,36 @@ const DOCUMENT_RUNTIME_WARNING_BYTES = MEASURED_DOCUMENT_RUNTIME_BYTES + 713;
 // The latest measured merged tree re-tracks this ceiling to 2,166,859,
 // which is 1,713 bytes above its 2,165,146-byte measurement, and stays coupled
 // to the warning threshold instead of becoming an independent literal.
+//
+// 日本語（計測履歴部分は要約）
+// ここまでの各段落は、上限（MAX_DOCUMENT_RUNTIME_BYTES）を引き上げた/追従させた個々の変更の記録である。
+// 例: 削除のグループ化、ループ停止理由の文言（#14828）、MCP Apps へのテーマトークン受け渡し、
+// markdown-chart 0.1.12 → 0.4.1 の更新（#16021。AG Grid はドキュメントモードでは死んだコードなのでスタブ化）、
+// Zod 4 への更新（#16434、+43,494 バイト）、各種 UI 文言（/send、Webhook、目標マーカー、復旧受信箱など）、
+// ChatSurface（#17952）など。どれも「どのコミットで何バイト測ったか」「禁止入力ガードが通ること」
+// 「第三者依存の構成は変わっていないこと」「対話専用の文言は transcript スタブで除外されていること」を確認したうえで、
+// CI レーンの計測値に余白 713 / 1,713 バイトを保って追従させている。
+//
+// 計測値ちょうどの通常ビルドでは警告せず、それ以上の増加だけを警告する。識別子のプレースホルダーは
+// 置換時にバイト長が変わりうるので、予算は下で実際に注入した後の資産（メタデータ検査を含む）を測る。
+// 最新の計測でこの上限は 2,166,859（計測値 2,165,146 の 1,713 バイト上）に追従しており、独立したリテラルに
+// せず警告閾値に連動させている。
+// 【補足】つまり上限 = 計測値 + 713（警告）+ 1,000。予算超過時はビルドが失敗するので、意図的に増やす場合は
+// 計測し直して MEASURED_DOCUMENT_RUNTIME_BYTES を更新し、その根拠をこのコメントに追記する運用になっている。
 const MAX_DOCUMENT_RUNTIME_BYTES = DOCUMENT_RUNTIME_WARNING_BYTES + 1_000;
 
 // Modules that must not be reachable from the document entry, checked against
 // the esbuild metafile inputs after the bundle is produced.
+// ドキュメント用エントリから到達してはならないモジュール。バンドル生成後に esbuild の metafile の
+// 入力一覧と照合する。
+// 【補足】各要素は { pattern: 入力パスに当てる正規表現, why: 失敗時に表示する理由（英語の文字列）}。
+// why は開発者向けの説明で、要旨は次のとおり:
+// - Shiki: ドキュメントモードでは到達不能で、WASM は CSP でも動かない → document-shiki-stub.ts へ。
+// - web-shell/dist/index.js: パッケージルートは対話シェル全体を引き込む → /transcript を import すること。
+// - echarts/zrender: 使われない既定の動的 import 経由でしか到達しない → document-echarts-stub.ts へ。
+// - markdown-chart-table / AG Grid: ドキュメントモードではチャートを描かない → スタブへ。別経路の混入も防ぐ。
+// - mermaid 等: 図はプレーンな <pre> で表示する方針（#11091）→ document-mermaid-stub.ts へ。
+// - CodeMirror: 読み取り専用のエクスポートに入力欄（composer）は無い → エディタ非依存の utils/composerTag.ts を使う。
 const FORBIDDEN_DOCUMENT_INPUTS = [
   {
     pattern: /(^|\/)node_modules\/(shiki|@shikijs)\//,
@@ -297,6 +376,12 @@ const FORBIDDEN_DOCUMENT_INPUTS = [
 // the renderer asset is a single IIFE bundle, so an external specifier would
 // simply fail to resolve in the browser. See src/document-shiki-stub.ts for why
 // this is dead code in an export.
+// `shiki` と `@shikijs/*` は external 指定ではなく丸ごと差し替える。レンダラー資産は単一の IIFE バンドルなので、
+// external な指定子はブラウザで解決できずに失敗するだけだからだ。エクスポートでこれが死んだコードである理由は
+// src/document-shiki-stub.ts を参照。
+// 【補足】stripDocumentDeadModules は esbuild プラグイン。onResolve で import 指定子をフィルタ正規表現に当て、
+// 一致したらスタブファイルのパスを返して差し替える。mermaid.core-*.js は web-shell の dist 内から
+// 相対 import される分割チャンクなので、importer が web-shell/dist の場合だけ差し替える。
 const documentShikiStub = join(srcDir, 'document-shiki-stub.ts');
 const documentEchartsStub = join(srcDir, 'document-echarts-stub.ts');
 const documentMermaidStub = join(srcDir, 'document-mermaid-stub.ts');
@@ -345,6 +430,22 @@ const stripDocumentDeadModules = {
 // inside DOCUMENT_RUNTIME_WARNING_BYTES and MAX_DOCUMENT_RUNTIME_BYTES. So this
 // throw is the only guard on that path — and the createElement shim is what the
 // shipped renderer's own <style> injection still depends on.
+//
+// 日本語
+// web-shell の transcript エントリは、スコープ化したコンポーネント用スタイルシートを
+// `const __qwenWebShellCss="…"` というリテラルとして持っている。これは injectCssModules
+// （packages/web-shell/vite.lib.config.ts）がチャンク先頭に付けたもので、続けて document.head に <style> を
+// 追加する 1 行の実行時注入コードがある。ドキュメントにはどちらも不要だ: document-index.html の nonce 付き <link>
+// でスタイルシートを読み込むので、このプラグインはリテラルを単独の CSS 資産に取り出し、残りをバンドラーに渡す。
+// 取り除きは生成コードの形（CSS 定数の行の直後に実行時注入の行）に合わせてある。injectCssModules の形が
+// 変わったら、同じ約 2.3 MB のスタイルシートを link と注入の両方で配るレンダラーを出荷するのではなく、
+// ここでビルドを失敗させる。その重複は下の 2 つのガードをすり抜けてしまうからだ: ドキュメントは
+// document.createElement で作られるすべての <style> に nonce を付ける（document-index.html のシム）ので、
+// CSP は注入されたコピーをブロックせず許可してしまう。また 367 バイトの注入行を戻すだけなら
+// バンドルは DOCUMENT_RUNTIME_WARNING_BYTES と MAX_DOCUMENT_RUNTIME_BYTES の内側に収まる。
+// つまりこの経路のガードはこの throw だけであり、出荷されるレンダラー自身の <style> 注入は今も
+// その createElement シムに依存している。
+// 【補足】extractedTranscriptCss はプラグインのコールバックから結果を受け取るための入れ物（可変オブジェクト）。
 const extractedTranscriptCss = { css: undefined };
 const extractTranscriptCss = {
   name: 'extract-transcript-css',
@@ -353,6 +454,8 @@ const extractTranscriptCss = {
       // Separators and the `transcript\.js$` tail are both load-bearing; see
       // transcript-css-entry.mjs (extracted so the match is unit-testable
       // without running this build).
+      // パス区切りの扱いと末尾の `transcript\.js$` はどちらも重要。transcript-css-entry.mjs を参照
+      // （このビルドを実行せずに照合を単体テストできるよう別ファイルに切り出している）。
       { filter: TRANSCRIPT_CSS_ENTRY_FILTER },
       async (args) => {
         const source = await readFile(args.path, 'utf8');
@@ -391,11 +494,21 @@ const { version: exportTranscriptRendererPackageVersion } = JSON.parse(
     'utf8',
   ),
 );
+// 【補足】ビルド時点ではレンダラー JS 自身のハッシュ（ビルド ID）が分からないので、まず仮の文字列を埋め込み、
+// バンドル後にハッシュを計算してから実際の「<バージョン>+<ビルドID>」に置換する。
 const rendererVersionPlaceholder = '__QWEN_RENDERER_BUILD_ID__';
 
 // Source builds may delegate generated documents to a version that already
 // publishes both renderer assets. All three values are required; CI serves the
 // local assets and intentionally leaves delegation disabled.
+// ソースからのビルドでは、両方のレンダラー資産を既に公開しているバージョンに、生成ドキュメントの描画を
+// 委譲（delegate）できる。3 つの値はすべて必須。CI はローカルの資産を配信し、委譲は意図的に無効のままにする。
+// 【補足】環境変数で「識別子（semver+16 桁 hex）」「JS の SRI」「CSS の SRI」（任意でスキーマ最大版）を与えると、
+// 生成される HTML は自分のビルドではなく指定した公開済みバージョンのレンダラーを参照する。
+// ソースビルドの CLI は自分のバージョンのレンダラーが unpkg に未公開のことがあるので、
+// 公開済みのものを指すための仕組み【推測】。
+// 以下の if 群は、組み合わせ不足や形式違反を早期に検出してビルドを止める。識別子は URL に埋め込まれるため、
+// 信用せず正規表現で検証している。
 const rendererDelegateIdentity =
   process.env.QWEN_EXPORT_RENDERER_IDENTITY?.trim() || undefined;
 const rendererDelegateIntegrity =
@@ -479,6 +592,14 @@ const documentBuildResult = await build({
   // serves it as `application/javascript; charset=utf-8` — so this is bytes
   // returned without changing what the renderer renders. Local main at
   // bfa7a2f52e measured 2,049,210 bytes with the default; this emits 1,956,663.
+  //
+  // 日本語
+  // esbuild は既定（`charset: 'ascii'`）で文字列リテラル中の非 ASCII 文字をすべてエスケープする。
+  // このバンドルは Web Shell の翻訳表を両ロケール分持つので、UTF-8 なら 3 バイトの文字が `"你"` で
+  // 6 バイトになる。エスケープ形とリテラル形はパーサーにとって同じ文字列値で、この資産を配信する全経路は
+  // UTF-8 として解釈する（読み込むドキュメントは `<meta charset="UTF-8">` を宣言し、unpkg は
+  // `application/javascript; charset=utf-8` で配信する）。だから描画内容を変えずにバイト数を減らせる。
+  // ローカルの main（bfa7a2f52e）では既定で 2,049,210 バイト、この設定で 1,956,663 バイトだった。
   charset: 'utf8',
   write: false,
   metafile: true,
@@ -508,6 +629,11 @@ const documentBuildResult = await build({
 // fail on anything else. No logLevel/logOverride here: silencing the warning
 // class would also hide every other warning this build emits, and
 // logOverride 'silent' would empty result.warnings and vacate this check.
+// esbuild は iife では import.meta を {} に置き換え、エクスポートドキュメントはバンドルをトップレベルで評価する。
+// そのため紛れ込んだ import.meta の読み取り（例: import.meta.env）は、すべてのエクスポートファイルで例外になる。
+// ビルド済み web-shell transcript エントリ内の、ガード付きの意図的な読み取りだけを許容し、それ以外は失敗させる。
+// ここで logLevel/logOverride は使わない: この警告の種類を黙らせると、このビルドが出す他の警告もすべて隠れるうえ、
+// logOverride 'silent' だと result.warnings が空になってこの検査自体が無意味になる。
 const unexpectedImportMeta = findUnexpectedImportMeta(
   documentBuildResult.warnings,
 );
@@ -536,6 +662,10 @@ if (!extractedTranscriptCss.css) {
 // Re-measuring the budget should not require editing this file. The size line
 // below says *how much*; this says *what of*, which is the question a
 // regression actually raises.
+// 予算を測り直すのにこのファイルを編集する必要がないようにする。下のサイズ表示は「どれだけ」を示し、
+// ここは「何が」を示す。サイズの後退（regression）が起きたときに実際に問われるのは後者だ。
+// 【補足】metafile の入力ファイルを node_modules のパッケージ名（無ければ 'first-party'）ごとに集計し、
+// 圧縮前バイト数の上位 8 件をログに出す。環境変数 EXPORT_HTML_METAFILE があれば metafile 全体も書き出す。
 const documentInputs = documentBuildResult.metafile.inputs;
 const inputBytesByPackage = new Map();
 for (const [input, { bytes }] of Object.entries(documentInputs)) {
@@ -575,6 +705,11 @@ if (forbiddenInputs.length > 0) {
   );
 }
 
+// 【補足】ここからバージョン識別子と SRI の計算。
+// 1. ビルド ID = レンダラー JS の sha256 の先頭 16 桁。中身が変われば ID も変わる。
+// 2. プレースホルダーを「<package.json の version>+<ビルド ID>」に置換した JS が最終成果物。
+// 3. 最終 JS のバイト数を予算と比較（上限超過は失敗、警告値超過は警告のみ）。
+// 4. unpkg の URL はバージョン部分（'+' より前）だけを使う。SRI は最終 JS/CSS の sha384（委譲時は与えられた値）。
 const transcriptCssBytes = Buffer.byteLength(extractedTranscriptCss.css);
 const rendererBuildId = createHash('sha256')
   .update(documentJsBundle.contents)
@@ -585,6 +720,7 @@ if (!documentJsBundle.text.includes(rendererVersionPlaceholder)) {
   throw new Error('Document renderer build identity placeholder is missing.');
 }
 // Delegation changes generated documents, not the identity of this asset.
+// 委譲で変わるのは生成されるドキュメントであって、この資産自身の識別子ではない。
 const documentJs = documentJsBundle.text.replaceAll(
   rendererVersionPlaceholder,
   localRendererVersion,
@@ -633,6 +769,8 @@ const documentTemplate = await readFile(
 
 // Function-form replacers preserve `$&`/`$'`/`` $` `` sequences in generated
 // CSS instead of interpreting them as replacement patterns.
+// 置換に関数を渡すことで、生成された CSS 中の `$&` / `$'` / `` $` `` を置換パターンとして解釈させず、そのまま残す。
+// 【補足】String.prototype.replace に文字列を渡すと `$&` 等が特殊な意味を持つ（Java の Matcher.replaceAll の `$1` に近い）。
 const documentHtmlOutput = documentTemplate
   .replace('__DOCUMENT_INLINE_CSS__', () => documentCssBundle.text.trim())
   .replace('__DOCUMENT_RENDERER_URL__', () => documentRendererUrl)
@@ -646,6 +784,8 @@ const documentHtmlOutput = documentTemplate
 
 // A dropped or renamed .replace() above would otherwise still exit 0 and
 // ship a template that throws at view time.
+// 上の .replace() が抜けたり名前が変わったりしても、このチェックが無ければ終了コード 0 のまま、
+// 閲覧時に例外になるテンプレートを出荷してしまう。
 const documentResidualPlaceholder =
   /__(DOCUMENT_INLINE_CSS|DOCUMENT_RENDERER_URL|DOCUMENT_RENDERER_INTEGRITY|DOCUMENT_RENDERER_CSS_URL|DOCUMENT_RENDERER_CSS_INTEGRITY|FAVICON_DATA)__/.exec(
     documentHtmlOutput,
@@ -656,6 +796,10 @@ if (documentResidualPlaceholder) {
   );
 }
 
+// 【補足】src/index.ts から再エクスポートされる TS モジュールのソースを組み立てる。
+// EXPORT_TRANSCRIPT_DOCUMENT_MAX_SCHEMA_VERSION は、参照先レンダラーが読めるデータ形式の最大版
+// （自前ビルドなら 2、委譲時は既定 1）。CLI の packages/cli/src/ui/utils/export/formatters/html.ts は
+// 会話データの schemaVersion がこれを超えるとエラーにする（古いレンダラーで読めない HTML を作らないため）。
 const documentTemplateModule = `/**
  * @license
  * Copyright 2025 Qwen Team

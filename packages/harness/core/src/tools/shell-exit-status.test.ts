@@ -12,7 +12,17 @@ import {
   prependShellExitStatus,
 } from './shell-exit-status.js';
 
+// 【補足】このファイルの役割: シェルコマンドの終了コード（exit code）をどう解釈するかのテスト。
+// - interpretShellExitStatus(command, exitCode, signal): 終了コードが「本当の失敗（isError: true）」か
+//   「grep の 0 件ヒットのような想定内の結果（returnCodeInterpretation にメッセージ）」かを判定する。
+// - prependShellExitStatus(): ツール結果の先頭に "Exit code N" 行を付ける。
+// 呼び出し元は tools/shell.ts・tools/shell-result.ts・tools/bash-pty.ts（シェルツールの結果整形）。
+// 判定結果は LLM に渡るツール結果に影響する。grep の exit 1 をエラー扱いすると、
+// モデルが「コマンドが壊れた」と誤解して無駄なリトライをするため、この区別が重要になる。
+
 describe('interpretShellExitStatus', () => {
+  // 【補足】コマンド文字列を構文解析（tree-sitter 系のパーサー）してパイプラインの最後のコマンドや
+  // 環境変数代入・timeout などのラッパーを取り除くため、事前にパーサーの初期化（非同期）が必要。
   beforeAll(async () => {
     await initializeShellParsers();
   });
@@ -27,6 +37,9 @@ describe('interpretShellExitStatus', () => {
     });
   });
 
+  // 【補足】exit 1 が「失敗」ではなく意味のある結果になるコマンドの一覧
+  // （grep 系: 一致なし、find: 一部ディレクトリにアクセス不可、diff: 差分あり、test/[ ]: 条件が偽）。
+  // git のサブコマンド（diff --exit-code / grep）も同様に扱う。
   it.each([
     ['grep needle file.txt', 'No matches found'],
     ['rg needle', 'No matches found'],
@@ -53,6 +66,8 @@ describe('interpretShellExitStatus', () => {
     });
   });
 
+  // 【補足】シェルのパイプラインの終了コードは最後のコマンド（ここでは head）のものなので、
+  // 判定も最後のコマンドを基準に行う。exit 0 なら何も付かない（空オブジェクト）。
   it('uses the final command in a pipeline', () => {
     expect(
       interpretShellExitStatus('missing-command 2>&1 | head -100', 0, null),
@@ -65,6 +80,8 @@ describe('interpretShellExitStatus', () => {
     });
   });
 
+  // 【補足】git のグローバルオプション、timeout ラッパー、先頭の環境変数代入（FOO=bar）を
+  // 読み飛ばして「実際に動くコマンド」（effective command）を特定できるかの確認。
   it.each([
     ['git --git-dir=/repo/.git grep needle', 'No matches found'],
     ['timeout 30 grep needle file.txt', 'No matches found'],
@@ -81,6 +98,9 @@ describe('interpretShellExitStatus', () => {
     });
   });
 
+  // 【補足】prependShellExitStatus は本文が既に同じ "Exit code N" 行で始まる場合は重複して付けない。
+  // ただし単純な前方一致だと "Exit code 10" を "Exit code 1" と誤認するため、
+  // 改行まで含めて比較していることを確かめる。
   it('does not confuse a longer exit code with an existing prefix', () => {
     expect(prependShellExitStatus('Exit code 10', 1, null)).toBe(
       'Exit code 1\nExit code 10',

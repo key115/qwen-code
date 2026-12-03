@@ -17,6 +17,20 @@ import { tool } from '../../src/mcp/tool.js';
 import { createSdkMcpServer as createDaemonSdkMcpServer } from '../../src/daemon-mcp/createSdkMcpServer.js';
 import { tool as daemonTool } from '../../src/daemon-mcp/tool.js';
 
+// 【補足】このファイルの役割: SDK 利用者が自前のツールを MCP（Model Context Protocol）サーバーとして
+// 公開するためのヘルパー tool() / createSdkMcpServer() のテスト。同じ API が 2 系統あり
+// （src/mcp/ = 通常の SDK 用、src/daemon-mcp/ = デーモン接続用）、多くのテストは it.each で両方に同じ検証を行う。
+// 検証の主眼:
+// - 引数スキーマ（Zod v4 / Zod v4 Mini / Zod v3 のいずれでも）から JSON Schema が正しく生成されること。
+// - 呼び出し時に引数がパース・検証され、ハンドラーには変換済みの値（例: '7' → 7）が渡ること。
+// - 不正な引数は JSON-RPC の Invalid params（-32602）エラーになり、ハンドラーが呼ばれないこと。
+// - 巨大な引数は検証前に拒否されること（DoS 対策）。
+// クライアントとサーバーは InMemoryTransport（ネットワークを使わないメモリ上の接続ペア）でつなぐ。
+// Zod は TypeScript の実行時スキーマ検証ライブラリ（Java の Bean Validation に近い役割）。
+
+// 【補足】ツールのハンドラー引数が「パース後の型」で推論され（expectTypeOf でコンパイル時に確認）、
+// 実行時にも coerce（文字列→数値変換）や default が適用された値が渡ることを検証する。
+// z.custom のようにJSON Schema へ変換できない独自検証も、呼び出し時には効くことを確認している。
 it.each([
   ['sdk', tool, createSdkMcpServer],
   ['daemon', daemonTool, createDaemonSdkMcpServer],
@@ -71,6 +85,7 @@ it.each([
       ).resolves.toMatchObject({
         content: [{ type: 'text', text: 'total: 7' }],
       });
+      // 【補足】文字列 '7' が数値 7 に変換され、省略した label には既定値 'total' が入っている。
       expect(observed).toHaveBeenCalledWith({ count: 7, label: 'total' });
       observed.mockClear();
 
@@ -108,6 +123,12 @@ it.each([
   ['sdk', tool, createSdkMcpServer],
   ['daemon', daemonTool, createDaemonSdkMcpServer],
 ] as const)(
+  // 【補足】tools/list（ツール一覧の取得＝discovery）で返る inputSchema（JSON Schema）の検証。
+  // - Zod Mini のスキーマも通常の Zod と同様に変換されること。
+  // - ネストしたオブジェクト/配列の制約（min/max/int/literal/describe）が JSON Schema に残ること。
+  //   JSON Schema に表せない z.custom は空スキーマ {} になる。
+  // - 関数で与えた default（lazy default）はサーバー生成時には評価されず（defaultCalls=0）、
+  //   一覧取得時に 1 回だけ評価されること。
   '%s MCP discovery preserves Mini schemas, nested constraints, and lazy defaults',
   async (_, defineTool, createServer) => {
     const miniObserved = vi.fn();
@@ -254,6 +275,9 @@ it.each([
   ['sdk', tool, createSdkMcpServer],
   ['daemon', daemonTool, createDaemonSdkMcpServer],
 ] as const)(
+  // 【補足】古い Zod v3 や Zod Mini で書いた「生の形（raw shape: { フィールド名: スキーマ }）」も
+  // 受け付け、JSON Schema の生成と呼び出し時の検証（型違い・最小値違反は -32602）が両方効くことを確認する。
+  // 利用者のプロジェクトが使う Zod のバージョンに依存せず動くための互換性テスト。
   '%s MCP discovery accepts Zod v3 and Mini raw shapes',
   async (_, defineTool, createServer) => {
     const v3Observed = vi.fn();
@@ -367,6 +391,12 @@ it.each([
     // A field that is neither Zod v4 nor Zod v3 is returned untouched, exactly
     // as before this helper existed, so MCP's own registration guard rejects
     // it. It must not be silently routed down the Zod 4 conversion path.
+    //
+    // 日本語
+    // Zod v4 でも Zod v3 でもないフィールドは、このヘルパーが無かった頃と同じく手を加えずにそのまま返し、
+    // MCP SDK 自身の登録時チェックで拒否させる。Zod 4 用の変換処理へ黙って流してはならない。
+    // 【補足】`as unknown as {...}` は TypeScript の二段キャスト。型チェックを意図的にすり抜けて
+    // 不正な値（JSON Schema 風オブジェクトや数値）を渡し、実行時エラーになることを確かめている。
     for (const field of [{ type: 'string' }, 42]) {
       expect(() =>
         createServer({
@@ -385,6 +415,10 @@ it.each([
   },
 );
 
+// 【補足】SDK の createSdkMcpServer（内部で新 API の registerTool を使う）と、MCP SDK の旧 API
+// McpServer.tool() を直接使った場合とで、同じ入力に対する結果（成功・検証エラーの包み方）と
+// ハンドラーが受け取る引数が完全に一致することを比較する等価性テスト。
+// 入力は 4 種類: 正常（'7'）、最小値違反（'0'）、数値でない（'nope'）、必須欠落（{}）。
 it('registerTool parses arguments and wraps errors like the legacy tool() call', async () => {
   const shape = {
     count: z.coerce.number().int().min(1),
@@ -458,6 +492,10 @@ it.each([
   ['sdk', tool, createSdkMcpServer],
   ['daemon', daemonTool, createDaemonSdkMcpServer],
 ] as const)(
+  // 【補足】引数の要素数に上限（src/mcp/createSdkMcpServer.ts の maxToolInputElements: 100_000）があり、
+  // 超えた場合は Zod のパース（refine に仕込んだ parsed）にもハンドラーにも到達せずに拒否されることを検証する。
+  // 巨大入力で CPU/メモリを食い潰されるのを防ぐための仕組み。拒否後もサーバーが正常に使い続けられること、
+  // 上限は「要素数」であって長い文字列 1 つ（100,001 文字）は対象外であることも確認している。
   '%s MCP rejects oversized arguments before parsing and remains usable',
   async (_, defineTool, createServer) => {
     const parsed = vi.fn(() => true);
@@ -520,6 +558,7 @@ it.each([
   },
 );
 
+// 【補足】ツール呼び出し結果の最初の content のテキストを取り出す小ヘルパー（無ければ空文字）。
 function textOf(result: unknown): string {
   const content = (result as { content?: { text?: string }[] }).content;
   return content?.[0]?.text ?? '';

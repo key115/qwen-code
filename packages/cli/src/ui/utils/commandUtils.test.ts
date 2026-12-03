@@ -24,13 +24,29 @@ import {
 import type { RecentSlashCommands } from '../hooks/useSlashCompletion.js';
 import { CommandKind, type SlashCommand } from '../commands/types.js';
 
+// 【補足】このファイルの役割: ./commandUtils.ts の単体テスト。commandUtils.ts は入力欄まわりの小さな
+// ユーティリティ集で、主に次を検証する:
+//   - isAtCommand / isSlashCommand: 入力が @ファイル参照 や /コマンド かの判定（// コメントや絶対パスを誤認しない）
+//   - copyToClipboard: OS ごとのコピーコマンド（pbcopy / clip / wl-copy / xclip / xsel）と、全部ダメなときの
+//     OSC 52 フォールバック、失敗時のエラーメッセージ
+//   - getUrlOpenCommand: URL を開くコマンドの OS 別選択
+//   - findSlashCommandTokens / findMidInputSlashCommand / getBestSlashCommandMatch: 入力途中のスラッシュ
+//     コマンド検出と補完候補の選択
+//   - コンテキストファイル告知（CONTEXT_FILES_ANNOUNCEMENT_PREFIX 等）の判定
+// 呼び出し元の例: ../hooks/slashCommandProcessor.ts、../components/InputPrompt.tsx、./btw-view.ts など。
+// 外部コマンドは実行せず、spawn をモックして EventEmitter 製の偽子プロセスを返す。
+
 // Mock child_process
+// （訳）child_process をモック化する
 vi.mock('child_process');
 
 // Mock process.platform for platform-specific tests
 //
 // 日本語
 // プラットフォーム別のテスト用に process.platform をモックにする。
+// 【補足】process.platform は読み取り専用なので、グローバルの process をコピーしたオブジェクトで差し替え、
+// platform だけ getter で mockProcess.platform を返すようにする。各 describe の beforeEach で
+// mockProcess.platform を書き換えれば OS を切り替えられる。
 const mockProcess = vi.hoisted(() => ({
   platform: 'darwin',
 }));
@@ -42,6 +58,9 @@ vi.stubGlobal('process', {
   },
 });
 
+// 【補足】偽の子プロセスの型と生成関数。copyToClipboard は stdin にテキストを書き込み、stderr を読み、
+// close / error イベントで結果を判定するので、その 3 つだけを持たせる。
+// Object.assign(new EventEmitter(), {...}) は EventEmitter にプロパティを足したオブジェクトを作る書き方。
 interface MockChildProcess extends EventEmitter {
   stdin: EventEmitter & {
     write: Mock;
@@ -85,6 +104,8 @@ describe('commandUtils', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】isAtCommand(): 入力に @ファイル参照（@path でファイル内容をプロンプトに添付する機能）が
+  // 含まれるかの判定。先頭の @ か、空白直後の @ だけを対象にし、メールアドレス（user@host）は除外する。
   describe('isAtCommand', () => {
     it('should return true when query starts with @', () => {
       expect(isAtCommand('@file')).toBe(true);
@@ -112,6 +133,9 @@ describe('commandUtils', () => {
     });
   });
 
+  // 【補足】isSlashCommand(): 入力が /help のようなスラッシュコマンドかの判定。
+  // コードを貼り付けたときの // や /* コメント、/Users/... のような絶対パスをコマンドと誤認すると、
+  // モデルに送るはずの入力がコマンドとして処理されてしまうため、それらを除外できることを確認する。
   describe('isSlashCommand', () => {
     it('should return true when query starts with /', () => {
       expect(isSlashCommand('/help')).toBe(true);
@@ -152,6 +176,9 @@ describe('commandUtils', () => {
     });
   });
 
+  // 【補足】copyToClipboard(text): OS ごとのコマンドを spawn し、stdin にテキストを書き込んでコピーする。
+  // 失敗時は reject（例外）する。テストでは setTimeout(…, 0) で「spawn の直後」に close / error を発火し、
+  // 子プロセスの終了を再現している。
   describe('copyToClipboard', () => {
     describe('on macOS (darwin)', () => {
       beforeEach(() => {
@@ -162,6 +189,7 @@ describe('commandUtils', () => {
         const testText = 'Hello, world!';
 
         // Simulate successful execution
+        // （訳）正常終了（終了コード 0）を再現する
         setTimeout(() => {
           mockChild.emit('close', 0);
         }, 0);
@@ -177,6 +205,7 @@ describe('commandUtils', () => {
         const testText = 'Hello, world!';
 
         // Simulate command failure
+        // （訳）コマンドの失敗を再現する（stderr の内容がエラーメッセージに含まれることも確認）
         setTimeout(() => {
           mockChild.stderr.emit('data', 'Command not found');
           mockChild.emit('close', 1);
@@ -213,6 +242,8 @@ describe('commandUtils', () => {
         mockProcess.platform = 'win32';
       });
 
+      // 【補足】Windows の clip コマンドは既定のコードページで文字を解釈するため、`chcp 65001`（UTF-8）に
+      // 切り替えてから clip を実行し、日本語などが文字化けしないようにしている。
       it('should successfully copy text to clipboard using clip', async () => {
         const testText = 'Hello, world!';
 
@@ -231,6 +262,12 @@ describe('commandUtils', () => {
       });
     });
 
+    // 【補足】Linux のコピーは次の順で試す:
+    //   1. Wayland セッションなら wl-copy
+    //   2. xclip → 3. xsel（X11 用）
+    //   4. 全部失敗したら OSC 52（端末エスケープでのコピー。TTY が必要）
+    // 最終的に全滅したら、各段階の失敗理由をまとめたエラーメッセージで reject する。
+    // 既定（beforeEach）は X11 セッション。Wayland のテストでは XDG_SESSION_TYPE を上書きする。
     describe('on Linux', () => {
       beforeEach(() => {
         mockProcess.platform = 'linux';
@@ -238,6 +275,10 @@ describe('commandUtils', () => {
         vi.stubEnv('WAYLAND_DISPLAY', '');
       });
 
+      // 【補足】wl-copy には `-t text/plain` で型を明示する（【推測】先頭が "GIF89a" のようなテキストを
+      // wl-copy が内容から画像と推定しないようにするため。テスト文字列もそれを意識している）。
+      // stderr は 'ignore' で起動する。wl-copy がクリップボード保持のため残すデーモンが stderr を継承し、
+      // pipe にすると close イベントが発火しなくなるため（commandUtils.ts のコメント参照）。
       it('should prefer wl-copy in a Wayland session', async () => {
         const testText = 'GIF89a selected source text 🧪';
         const waylandOptions: SpawnOptions = {
@@ -302,6 +343,8 @@ describe('commandUtils', () => {
         );
       });
 
+      // 【補足】以下 2 件: wl-copy が見つからない（ENOENT）場合も、非 0 終了の場合も xclip にフォールバックする。
+      // `(error as NodeJS.ErrnoException).code = 'ENOENT'` は Node のエラーに付く errno コードを型キャストで設定している。
       it('should fall back to xclip when wl-copy is unavailable', async () => {
         const linuxOptions: SpawnOptions = {
           stdio: ['pipe', 'inherit', 'pipe'],
@@ -381,6 +424,8 @@ describe('commandUtils', () => {
         );
       });
 
+      // 【補足】wl-copy・xclip・xsel がすべて見つからず、TTY もない（OSC 52 不可）場合、エラーメッセージに
+      // wl-copy の失敗理由も含まれることを確認する。isTTY は finally で必ず元に戻す。
       it('should include the wl-copy failure when all fallbacks fail', async () => {
         vi.stubEnv('XDG_SESSION_TYPE', 'wayland');
         let callCount = 0;
@@ -434,6 +479,8 @@ describe('commandUtils', () => {
         }
       });
 
+      // 【補足】wl-copy が非 0 終了、xclip/xsel も X サーバーに接続できず失敗したとき、それぞれの診断情報が
+      // メッセージに残ること（原因調査に必要）を確認する。
       it('should preserve wl-copy diagnostics when X11 fallbacks also fail', async () => {
         vi.stubEnv('XDG_SESSION_TYPE', 'wayland');
         const originalStdoutIsTTY = process.stdout.isTTY;
@@ -513,6 +560,7 @@ describe('commandUtils', () => {
           setTimeout(() => {
             if (callCount === 0) {
               // First call (xclip) fails
+              // （訳）1 回目の呼び出し（xclip）は失敗する
               const error = new Error('spawn xclip ENOENT');
               (error as NodeJS.ErrnoException).code = 'ENOENT';
               child.emit('error', error);
@@ -520,6 +568,7 @@ describe('commandUtils', () => {
               callCount++;
             } else {
               // Second call (xsel) succeeds
+              // （訳）2 回目の呼び出し（xsel）は成功する
               child.emit('close', 0);
             }
           }, 0);
@@ -563,6 +612,7 @@ describe('commandUtils', () => {
           setTimeout(() => {
             if (callCount === 0) {
               // First call (xclip) fails with ENOENT
+              // （訳）1 回目の呼び出し（xclip）は ENOENT（コマンドが存在しない）で失敗する
               const error = new Error('spawn xclip ENOENT');
               (error as NodeJS.ErrnoException).code = 'ENOENT';
               child.emit('error', error);
@@ -570,6 +620,7 @@ describe('commandUtils', () => {
               callCount++;
             } else {
               // Second call (xsel) fails with ENOENT
+              // （訳）2 回目の呼び出し（xsel）も ENOENT で失敗する
               const error = new Error('spawn xsel ENOENT');
               (error as NodeJS.ErrnoException).code = 'ENOENT';
               child.emit('error', error);
@@ -581,6 +632,7 @@ describe('commandUtils', () => {
         });
 
         // No TTY available → OSC 52 fails → should throw
+        // （訳）TTY がない → OSC 52 も失敗 → 例外になるはず
         await expect(copyToClipboard(testText)).rejects.toThrow(
           'Clipboard unavailable',
         );
@@ -640,6 +692,7 @@ describe('commandUtils', () => {
         });
 
         // TTY available → OSC 52 succeeds → should not throw
+        // （訳）TTY がある → OSC 52 が成功 → 例外にならないはず（stdout に ESC ] 52 ; c ; … BEL が書かれる）
         await copyToClipboard(testText);
 
         expect(writeSpy).toHaveBeenCalled();
@@ -668,6 +721,7 @@ describe('commandUtils', () => {
 
           setTimeout(() => {
             // e.g., cannot connect to X server
+            // （訳）例: X サーバーに接続できない
             if (callCount === 0) {
               child.stderr.emit('data', errorMsg);
               child.emit('close', exitCode);
@@ -682,6 +736,7 @@ describe('commandUtils', () => {
         });
 
         // No TTY available — OSC 52 will fail
+        // （訳）TTY がない — OSC 52 は失敗する
         const originalIsTTY = process.stdout.isTTY;
         Object.defineProperty(process.stdout, 'isTTY', {
           value: false,
@@ -726,6 +781,7 @@ describe('commandUtils', () => {
 
           setTimeout(() => {
             // e.g., cannot connect to X server
+            // （訳）例: X サーバーに接続できない
             if (callCount === 0) {
               child.stderr.emit('data', errorMsg);
               child.emit('close', exitCode);
@@ -740,6 +796,7 @@ describe('commandUtils', () => {
         });
 
         // TTY available — OSC 52 should succeed
+        // （訳）TTY がある — OSC 52 は成功するはず
         const originalIsTTY = process.stdout.isTTY;
         Object.defineProperty(process.stdout, 'isTTY', {
           value: true,
@@ -750,6 +807,7 @@ describe('commandUtils', () => {
           .mockReturnValue(true);
 
         // Should not throw — OSC 52 succeeds
+        // （訳）例外にならないはず — OSC 52 が成功する。書き込まれた内容に Base64 化したテキストが入っていることも確認する
         await copyToClipboard(testText);
 
         expect(writeSpy).toHaveBeenCalled();
@@ -780,6 +838,8 @@ describe('commandUtils', () => {
       });
     });
 
+    // 【補足】macOS（pbcopy）を例に、stderr なしの非 0 終了のメッセージ形式と、空文字・複数行・記号を含む
+    // テキストがそのまま stdin に渡されること（加工・エスケープしない）を確認する。
     describe('error handling', () => {
       beforeEach(() => {
         mockProcess.platform = 'darwin';
@@ -833,6 +893,8 @@ describe('commandUtils', () => {
     });
   });
 
+  // 【補足】getUrlOpenCommand(): URL をブラウザで開く OS 標準コマンド名を返す
+  // （macOS: open、Windows: start、Linux とその他: xdg-open）。認証画面を開く処理などで使われる。
   describe('getUrlOpenCommand', () => {
     describe('on macOS (darwin)', () => {
       beforeEach(() => {
@@ -872,6 +934,11 @@ describe('commandUtils', () => {
   });
 });
 
+// 【補足】findMidInputSlashCommand(text, cursorOffset): 文章の途中（例: "please /rev|"、| はカーソル）で
+// 入力中のスラッシュコマンドを見つけ、補完候補を出すために使う。戻り値は
+//   { token: '/rev'（トークン全体）, startPos: '/' の位置, partialCommand: 'rev'（入力済みの部分） }
+// 見つからなければ null。条件: '/' の直前が空白（または改行）、カーソルがトークンのちょうど末尾にあること。
+// 行頭（位置 0）の '/' は別の「行頭補完」が担当するので対象外。位置は UTF-16 単位ではなくコードポイント単位。
 describe('findMidInputSlashCommand', () => {
   it('returns null for a slash at position 0 (handled by start-of-line completion)', () => {
     expect(findMidInputSlashCommand('/review', 7)).toBeNull();
@@ -897,11 +964,13 @@ describe('findMidInputSlashCommand', () => {
 
   it('returns null when cursor is before the slash token', () => {
     // "hello /review", cursor at position 3 (inside "hello")
+    // （訳）"hello /review" で、カーソルは位置 3（"hello" の中）
     expect(findMidInputSlashCommand('hello /review', 3)).toBeNull();
   });
 
   it('returns match when cursor is exactly at the end of the token', () => {
     // "hello /re", cursor at end (offset=9)
+    // （訳）"hello /re" で、カーソルは末尾（offset=9）
     const result = findMidInputSlashCommand('hello /re', 9);
     expect(result).toEqual({
       token: '/re',
@@ -913,17 +982,22 @@ describe('findMidInputSlashCommand', () => {
   it('returns null when cursor is inside the token (not at the end)', () => {
     // "hello /review", cursor at offset 9 (inside 'review')
     // slashPos=6, fullCommand="review"(len=6), end=13 → 9 !== 13 → null
+    // （訳）"hello /review" で、カーソルは offset 9（'review' の中）。
+    // '/' の位置=6、コマンド全体="review"（長さ 6）、末尾=13 → 9 は 13 と異なる → null
     expect(findMidInputSlashCommand('hello /review', 9)).toBeNull();
   });
 
   it('returns null when cursor has moved past the token into a space', () => {
     // "hello /review ", cursor at offset 14 (after the trailing space)
+    // （訳）"hello /review " で、カーソルは offset 14（末尾の空白の後ろ）
     expect(findMidInputSlashCommand('hello /review ', 14)).toBeNull();
   });
 
   it('returns match for empty partial (cursor immediately after /)', () => {
     // partialCommand="" → getBestSlashCommandMatch will return null, but
     // findMidInputSlashCommand itself should return the match object
+    // （訳）partialCommand="" の場合、getBestSlashCommandMatch は null を返すが、
+    // findMidInputSlashCommand 自体は一致オブジェクトを返すべき
     const result = findMidInputSlashCommand('hello /', 7);
     expect(result).toEqual({
       token: '/',
@@ -934,6 +1008,7 @@ describe('findMidInputSlashCommand', () => {
 
   it('returns null when / is not preceded by whitespace', () => {
     // "hello/review", no space before slash
+    // （訳）"hello/review" で、スラッシュの前に空白がない（パスや "and/or" のような文字列を誤検出しない）
     expect(findMidInputSlashCommand('hello/review', 12)).toBeNull();
   });
 
@@ -941,18 +1016,30 @@ describe('findMidInputSlashCommand', () => {
     // "please 👍 /sto": 👍 is one code point but two UTF-16 units, so the
     // code-point cursor offset (13) is one short of the UTF-16 offset (14).
     // A UTF-16-based implementation slices one char early and returns null.
+    // （訳）"please 👍 /sto": 👍 はコードポイントでは 1 文字だが UTF-16 では 2 単位（サロゲートペア）なので、
+    // コードポイント単位のカーソル位置（13）は UTF-16 単位の位置（14）より 1 小さい。
+    // UTF-16 基準の実装だと 1 文字手前で切り出してしまい null を返す。
+    // 【補足】JS の文字列の length や slice は UTF-16 単位（Java の String と同じ）。`[...input]` で
+    // 展開するとコードポイント単位の配列になる。
     const input = 'please 👍 /sto';
-    const cursorOffset = [...input].length; // 13 code points, cursor at end
+    const cursorOffset = [...input].length; // 13 code points, cursor at end （13 コードポイント。カーソルは末尾）
     expect(cursorOffset).toBe(13);
     const result = findMidInputSlashCommand(input, cursorOffset);
     expect(result).toEqual({
       token: '/sto',
-      startPos: 9, // code-point index of "/"
+      startPos: 9, // code-point index of "/" （"/" のコードポイント単位の位置）
       partialCommand: 'sto',
     });
   });
 });
 
+// 【補足】findSlashCommandTokens(text, commands): 入力中のすべての /コマンド トークンを探し、それぞれが
+// 有効（valid）か判定する。入力欄でのハイライト表示などに使われる。判定ルール:
+//   - 行頭のトークン: ユーザーが呼べる（userInvocable）かつ非表示（hidden）でないコマンドなら有効
+//   - 文中のトークン: モデルが呼べる（modelInvocable）コマンドなら有効（モデルへの依頼文中で参照する用途）
+//   - スキル（kind: 'skill'）が行頭から連続して並ぶ場合は、後続のスキルも有効（スタック）
+// mockCommands は modelInvocable / userInvocable / hidden の組み合わせを網羅したテスト用コマンド一覧。
+// `as Parameters<typeof findSlashCommandTokens>[1]` は「関数の第 2 引数の型」に合わせるキャスト。
 describe('findSlashCommandTokens', () => {
   const mockCommands = [
     {
@@ -1047,6 +1134,9 @@ describe('findSlashCommandTokens', () => {
     expect(tokens[0]).toMatchObject({ commandName: 'clear', valid: false });
   });
 
+  // 【補足】以下 3 件はスキルのスタック（/skillA /skillB と行頭から並べて複数スキルを同時に使う）の境界:
+  // スキルが連続していれば 2 つ目以降も有効、スキル以外のコマンドは有効にならない、
+  // 先頭がスキル以外ならその後のスキルはスタック扱いにならない。
   it('marks same-line stacked skill tokens as valid even when the later skill is not model-invocable', () => {
     const commands = [
       {
@@ -1146,6 +1236,7 @@ describe('findSlashCommandTokens', () => {
   it('marks unknown token as invalid', () => {
     const tokens = findSlashCommandTokens('/usr/bin/something', mockCommands);
     // /usr matches nothing, so invalid
+    // （訳）/usr はどのコマンドにも一致しないので無効
     expect(tokens).toHaveLength(1);
     expect(tokens[0]).toMatchObject({ commandName: 'usr', valid: false });
   });

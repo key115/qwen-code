@@ -8,17 +8,31 @@
 /**
  * @fileoverview `/simplify` bundled skill — behavior-preserving cleanup with
  * four parallel review agents, or one inline pass when delegation is unavailable.
+ *
+ * 日本語
+ * `/simplify` バンドルスキル。挙動を変えないコード整理を、4 つの並列レビューエージェントで行う。
+ * 委譲（サブエージェントの起動）が使えない場合は、1 回のインライン（自分自身による）レビューで行う。
+ *
+ * 【補足】このファイルの役割: 変更差分を「再利用・単純化・効率・抽象度（altitude）」の 4 観点で見直し、
+ * 修正まで行わせるプロンプトを組み立てる。バグ探しはしない（それは別のレビュー用途）。
+ * index.ts の initBundledSkills() から登録される。プロンプト用の定数文字列の中身は実行時の値なので変更しない。
  */
 
 import { AGENT_TOOL_NAME } from '../../tools/definitions/base-declarations.js';
 import type { BundledSkillRegistrar } from './index.js';
 
+// 【補足】getBody の第 2 引数で受け取るコンテキストのうち、このスキルが使う部分の型。
+// skills/inlineSkillActivation.ts が {skillDir, sessionId, toolNames} を組み立てて渡す。
+// toolNames には現在使えるツール名の一覧が入り、サブエージェントを起動できない深さでは
+// Agent ツールが除外されている。
 interface SimplifyBodyContext {
   skillDir: string;
   sessionId: string;
   toolNames?: readonly string[];
 }
 
+// 【補足】プロンプトの部品。REVIEW_SCOPE = 対象 diff の集め方、REVIEW_ANGLES = 4 つのレビュー観点、
+// APPLY_FIXES = 指摘の重複排除と修正の進め方。buildSimplifyPrompt() で組み合わせる。
 const REVIEW_SCOPE = `## Phase 0 — Gather the diff
 
 Run \`git diff @{upstream}...HEAD\` (or \`git diff main...HEAD\` / \`git diff HEAD~1\`
@@ -64,6 +78,9 @@ Finish with a brief summary of what was fixed and what was skipped, or confirm
 that the code was already clean.
 `;
 
+// 【補足】canDelegate（Agent ツールでサブエージェントを起動できるか）に応じて Phase 1/2 の文面を切り替える。
+//   true  → 4 つのレビューエージェントを 1 メッセージで並列起動させ、全員の完了を待ってから修正させる。
+//   false → 自分で 4 観点を 1 回でレビューさせ、要約に「並列レビューではなかった」ことを明記させる。
 function buildSimplifyPrompt(canDelegate: boolean): string {
   const review = canDelegate
     ? `## Phase 1 — Review (4 cleanup agents in parallel)
@@ -111,6 +128,9 @@ export function registerSimplifySkill(registrar: BundledSkillRegistrar): void {
     disableModelInvocation: true,
     async getBody(args, context?: SimplifyBodyContext) {
       // No tool list means the capability is unknown, so assume delegation works.
+      // ツール一覧が無い場合は能力が不明なので、委譲できるものとみなす。
+      // 【補足】`a?.b?.includes(x) ?? true` は、context や toolNames が undefined なら true（既定値）になる。
+      // 引数（PR 番号・ブランチ・パスなど）があれば先頭に「Review target」を付けてレビュー対象を指定する。
       const canDelegate = context?.toolNames?.includes(AGENT_TOOL_NAME) ?? true;
       const target = args?.trim();
       return `${target ? `Review target: \`${target}\`\n\n` : ''}${buildSimplifyPrompt(canDelegate)}`;

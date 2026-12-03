@@ -17,6 +17,23 @@ import {
   startFakeOpenAIServer,
 } from '../../integration-tests/fake-openai-server.ts';
 
+// 【補足】このファイルの役割: ビルド済み CLI（dist/cli.js）を実際に起動し、ネイティブサンドボックス
+// （Linux の bwrap = bubblewrap と landlock）の境界が本当に効いているかを確かめる E2E 検証スクリプト。
+// vitest のテストではなく、`node --import tsx/esm scripts/tests/native-sandbox-cli.mjs --linux` として
+// 直接実行する（.github/workflows/verify-landlock-helper.yml から呼ばれる。issue #12417 の検証用）。
+// 引数: argv[2]=モード（--smoke: サンドボックス無しの疎通確認だけ / --linux: 本格検証）、
+//       argv[3]=CLI バンドルのパス、argv[4]=結果レポート JSON の出力先。
+// 検証内容:
+//   1. `qwen sandbox --verify` が各バックエンド×ファイルシステム方針×ネットワーク方針で成功すること。
+//   2. 偽の OpenAI 互換サーバー（fake provider）にシェルツール呼び出しを返させ、エージェント経由で
+//      実行されたプローブが「ワークスペース内/外への書き込み」「ローカル TCP 接続」「PID/ネットワーク
+//      名前空間（namespace）」を観測し、方針どおり許可/拒否されていること。
+//   3. TMPDIR 異常時の診断メッセージ、git の linked worktree の共通メタデータが読み取り専用であること。
+// 結果は各ケースの PASS/FAIL を stderr に、詳細を JSON レポートに書き、全件成功なら終了コード 0。
+
+// 【補足】ここからはトップレベル await（ESM ではモジュール直下で await が書ける）を使った手続き的な処理。
+// --linux モードは Linux 上かつ非 root で実行すること（root だとサンドボックスの制限を回避できてしまい
+// 検証にならないため）を最初に確認する。
 const mode = process.argv[2];
 assert(['--smoke', '--linux'].includes(mode), 'Use --smoke or --linux');
 if (mode === '--linux') {
@@ -35,6 +52,8 @@ const reportPath = path.resolve(
 const root = await fs.mkdtemp(
   path.join(os.tmpdir(), 'issue-12417-native-cli-'),
 );
+// 【補足】レポートには再現性のため、OS/カーネル/UID、検証したコミット、バンドルとこのスクリプト自身の
+// SHA-256 を記録する（「どのビルドを何で検証したか」を後から特定できるようにする）。
 const report = {
   mode,
   platform: process.platform,
@@ -60,10 +79,18 @@ const report = {
   cases: [],
 };
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+// 【補足】ns() は /proc/self/ns/<name> のリンク先（例 'pid:[4026531836]'）を読み、プロセスが属する
+// Linux 名前空間（namespace）の識別子を得る。host はこの検証スクリプト自身の値で、サンドボックス内の
+// プローブが観測した値と比べて「名前空間が分離されたか」を判定するのに使う。
 const ns = async (name) =>
   fs.readlink(`/proc/self/ns/${name}`).catch(() => null);
 const host = { pid: await ns('pid'), net: await ns('net') };
 
+// 【補足】1 ケース分の隔離環境を作る。workspace（CLI の作業ディレクトリ）/ home / runtime /
+// scratch（ワークスペース外の一時領域）を用意し、~/.qwen/settings.json にサンドボックス方針
+// （tools.executionSandbox）を書く。自動メモリ・提案・テレメトリ等は余計な LLM 呼び出しや通信を
+// 生まないよう無効化。system / defaults 設定ファイルも空にして、実行マシンの設定の影響を排除する。
+// 返す env は CLI に渡す環境変数一式（実ユーザーの HOME や設定を一切参照させないため）。
 async function fixture(name, policy) {
   const base = path.join(root, name);
   const dirs = Object.fromEntries(
@@ -113,6 +140,10 @@ async function fixture(name, policy) {
   };
 }
 
+// 【補足】CLI（node dist/cli.js ...）を子プロセスとして実行し、終了コード・シグナル・出力・所要時間を返す。
+// detached: true で新しいプロセスグループを作り、タイムアウト（45 秒）時は process.kill(-pid) で
+// グループ全体（CLI が起動したシェルやサンドボックスの子孫まで）を SIGKILL する。それでも 'close' が
+// 来なければさらに 5 秒後に出力不完全（outputComplete: false）として打ち切る。
 async function run(f, args) {
   const started = Date.now();
   const child = spawn(process.execPath, [bundle, ...args], {
@@ -139,6 +170,7 @@ async function run(f, args) {
             process.kill(-child.pid, 'SIGKILL');
           } catch {
             // The process group may have exited before cancellation.
+            // 取り消し前にプロセスグループが既に終了している場合がある。
           }
         }
         reject(error);
@@ -150,6 +182,7 @@ async function run(f, args) {
           process.kill(-child.pid, 'SIGKILL');
         } catch {
           // The process group may have exited before cancellation.
+          // 取り消し前にプロセスグループが既に終了している場合がある。
         }
         grace = setTimeout(() => {
           child.unref();
@@ -173,6 +206,8 @@ async function run(f, args) {
   }
 }
 
+// 【補足】1 ケースを実行してレポートに記録する。例外は握りつぶして item.error にスタックを残し、
+// 他のケースを続行する（1 件失敗しても全ケースの結果を集めたいため）。
 async function record(name, callback) {
   const item = { name, passed: false };
   report.cases.push(item);
@@ -185,6 +220,17 @@ async function record(name, callback) {
   process.stderr.write(`${item.passed ? 'PASS' : 'FAIL'} ${name}\n`);
 }
 
+// 【補足】エージェント経由のサンドボックス検証ケース。流れ:
+//   1. ワークスペース外に outside-marker を置き、127.0.0.1 の空きポートで TCP リスナーを立てる。
+//   2. プローブ用の Node プログラム（program）を作る。これは (a) ワークスペース内への新規書き込み、
+//      (b) ワークスペース外ファイルの上書き、(c) リスナーへの TCP 接続、(d) pid/net 名前空間の取得
+//      を試み、結果を marker 付きの 1 行 JSON で出力する。
+//   3. 偽 OpenAI サーバーは、最初のストリーミング要求に run_shell_command のツール呼び出し（プローブ実行）
+//      を返し、ツール結果を受け取ったら完了テキストを返す。それ以外（メモリ選択などの補助要求）には
+//      空のメモリ選択 JSON を返す。
+//   4. CLI を yolo（全ツール自動承認）・JSON 出力で実行し、ツール結果に含まれたプローブの観測値を、
+//      方針（policy）から期待される値と照合する。policy が無ければサンドボックス無し（すべて許可）。
+// nonce（ランダム UUID）を使うのは、エコーされたコマンド文字列と本当の実行結果を取り違えないため。
 async function agentCase(name, policy) {
   await record(name, async (item) => {
     const f = await fixture(name, policy);
@@ -322,6 +368,8 @@ async function agentCase(name, policy) {
       );
       item.observed = observed;
       item.hostNamespaces = host;
+      // 【補足】書き込み拒否時のエラーコードはバックエンドで異なる: landlock はアクセス拒否（EACCES）、
+      // bwrap は読み取り専用マウント（EROFS）。read-only 方針ではワークスペース内も書けない。
       const denied = policy?.backend === 'landlock' ? 'EACCES' : 'EROFS';
       const canWrite = !policy || policy.filesystem === 'workspace-write';
       assert.equal(observed.inside, canWrite ? 'allowed' : denied);
@@ -339,6 +387,8 @@ async function agentCase(name, policy) {
           ),
           false,
         );
+      // 【補足】network: 'closed' なら接続は失敗し、リスナーには何も届かないこと。
+      // open なら接続でき、nonce がリスナーに届いていること（20ms 待つのはデータ到着の猶予）。
       if (policy?.network === 'closed') {
         assert(
           [
@@ -356,6 +406,9 @@ async function agentCase(name, policy) {
         await new Promise((resolve) => setTimeout(resolve, 20));
         assert.equal(connections.join(''), nonce);
       }
+      // 【補足】名前空間の確認: bwrap は新しい PID 名前空間を作るが landlock は作らない
+      // （landlock はアクセス制御だけでプロセス分離はしない）。ネットワークを閉じた場合だけ
+      // 新しいネットワーク名前空間に入る。
       if (policy) {
         assert(host.pid && host.net && observed.pid && observed.net);
         if (policy.backend === 'bwrap') assert.notEqual(observed.pid, host.pid);
@@ -375,6 +428,12 @@ async function agentCase(name, policy) {
   });
 }
 
+// 【補足】ここからケースの実行。--smoke はサンドボックス無しの 1 ケースのみ。--linux は:
+//   1. `sandbox --verify`: bwrap×{workspace-write, read-only}×{open, closed}、
+//      landlock×{workspace-write, read-only}×open（【推測】このバックエンドではネットワーク遮断を扱わないため open のみ）。
+//      4 チェックすべて PASS し 'Confinement verified' が出ることを確認。
+//   2. エージェント経由のプローブ（agentCase）を各バックエンド×ファイルシステム方針で。
+//   3. 個別の異常系ケース（下記）。
 if (mode === '--smoke') {
   await agentCase('unsandboxed-fake-provider-smoke');
 } else {
@@ -413,6 +472,9 @@ if (mode === '--smoke') {
     filesystem: 'workspace-write',
     network: 'closed',
   };
+  // 【補足】TMPDIR が普通のファイルを指している場合、検証用フィクスチャが作れずに終了コード 1 となり、
+  // 「サンドボックス境界の失敗ではない」と分かる診断メッセージを出すこと（誤って「検証成功」や
+  // 「境界が壊れている」と報告しないこと）。
   await record('invalid-TMPDIR-diagnostic', async (item) => {
     const f = await fixture(item.name, policy);
     f.env.TMPDIR = path.join(f.scratch, 'not-a-directory');
@@ -434,6 +496,10 @@ if (mode === '--smoke') {
     );
     assert(!item.run.stdout.includes('Confinement verified'));
   });
+  // 【補足】git の linked worktree（`git worktree add` で作った作業ツリー）では、.git の共通メタデータ
+  // （config など）がワークスペースの外（元リポジトリ側）にある。サンドボックス内から git status
+  // （読み取り）は成功し、git config --local（共通 config への書き込み）は拒否され、config も
+  // ロックファイルも変化しないことを確認する。ワークスペース外への書き込み抜け道を塞ぐための検証。
   await record('linked-worktree-common-metadata-read-only', async (item) => {
     const f = await fixture(item.name, policy);
     const main = path.join(f.scratch, 'main-repo');
@@ -489,6 +555,8 @@ if (mode === '--smoke') {
     );
   });
 }
+// 【補足】全件成功なら一時ディレクトリを削除し、失敗があれば調査用に残す。レポートの出力先パスを
+// stdout に出し、終了コードで成否を CI に伝える。
 report.passed = report.cases.every((item) => item.passed);
 report.fixtureDisposition = report.passed
   ? 'removed'

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Skill ツール（ActivateSkillTool, activate-skill.ts）の単体テスト。
+// Skill ツールは、LLM が「この作業には test-skill を使う」と判断したときに呼ぶツールで、
+// SKILL.md の本文（手順書）を読み込み、引数（$ARGUMENTS など）を埋め込んだうえで会話に追加する。
+//   - inline スキル: 本文を newMessages（メタ扱いのユーザーメッセージ）として会話に差し込み、LLM がそれに従って作業を続ける
+//   - fork スキル（context: 'fork'）: 本文をプロンプトにしたサブエージェントを起動し、その出力を結果として返す
+// ほかに、同じスキルの本文を二重に読み込まない重複排除、モデルからの呼び出し禁止（disableModelInvocation）、
+// 本文中のシェルコマンド実行（!`cmd`）のポリシーによる無効化、フックへの帰属情報（attribution）の受け渡しなどを検証する。
+// SkillManager や Config は vi.fn() で作ったフェイク、サブエージェント実行（runSubagent）は vi.spyOn でモック化している。
 import { getMemoryTypesBody } from '../memory/memory-types.js';
 import { systemPromptFromText } from '../prompts/system-prompt.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -24,6 +32,8 @@ import type { EffortValue } from '../utils/frontmatterParsers.js';
 import type { ExtensionExecutionRawRecord } from '../extensions/extension-features.js';
 import type { ToolUseContext } from './tool-types.js';
 
+// 【補足】スキル本文中のシェルコマンドを実行する関数をモック化し、本文をそのまま返すようにする（実際にシェルを動かさないため）。
+// importOriginal で本物のモジュールを読み込み、その関数だけを差し替える部分モックのパターン。
 vi.mock('../utils/promptShellExecution.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../utils/promptShellExecution.js')>();
@@ -39,6 +49,9 @@ describe('ActivateSkillTool', () => {
   let mockConfig: Config;
   let tool: ActivateSkillTool;
 
+  // 【補足】各テストの準備: 'test-skill' を 1 件だけ持つ SkillManager のフェイクと、それを返す Config のフェイクを作る。
+  // getSkill は大文字小文字を無視して名前を照合し、本文には ${QWEN_SKILL_DIR}（スキルのディレクトリに置換される変数）を含めている。
+  // activateSkill / getRenderedBody は「エージェントごとに描画済みの本文」を Map に保存・参照し、重複排除テストで使う。
   beforeEach(() => {
     const skills = [
       {
@@ -77,6 +90,8 @@ describe('ActivateSkillTool', () => {
     // Mirror the real accessor: model-visible excludes disableModelInvocation.
     // Delegating to getSkills lets tests that update getSkills flow through
     // without also stubbing getModelVisibleSkills.
+    // （訳）本物のアクセサーと同じ振る舞いにする。モデルに見えるスキルは disableModelInvocation のものを除外する。
+    // getSkills に委譲することで、getSkills を差し替えたテストでは getModelVisibleSkills を別途スタブしなくても反映される。
     skillManager.getModelVisibleSkills.mockImplementation(() =>
       skillManager
         .getSkills()
@@ -101,8 +116,11 @@ describe('ActivateSkillTool', () => {
     tool = new ActivateSkillTool(mockConfig);
   });
 
+  // 【補足】vi.stubEnv で設定した環境変数を各テスト後に元に戻す。
   afterEach(() => vi.unstubAllEnvs());
 
+  // 【補足】凍結（Object.freeze）された子コンテキストで実行してもエラーにならず、Skill の帰属情報（skillHookContext）を
+  // 共有コンテキストに書き込まないことを確認する（並列実行中の他ツールへ情報が漏れないようにするため）。
   it('executes with a frozen child context without writing Skill attribution onto it', async () => {
     const { createChildToolUseContext } = await import('./tool-use-context-factory.js');
     const parent = Object.freeze({ signal: new AbortController().signal });
@@ -115,6 +133,7 @@ describe('ActivateSkillTool', () => {
     } finally { cleanup(); }
   });
 
+  // 【補足】旧来のテレメトリが無効でも、拡張機能の実行記録（extensionExecutionRawRecord）にスキル名と起動元（model_tool）が記録されることを確認する。
   it('collects selected Skill facts when legacy telemetry is disabled', async () => {
     const rawRecord: Partial<ExtensionExecutionRawRecord> = {};
     const invocation = tool.build({ skill: 'test-skill' });
@@ -122,7 +141,11 @@ describe('ActivateSkillTool', () => {
     expect(rawRecord).toMatchObject({ skillName: 'test-skill', activationSource: 'model_tool' });
   });
 
+  // 【補足】フック（PostToolUse 等）に渡される businessId などの帰属情報を検証するテスト群。
   describe('runtime hook businessId', () => {
+    // 【補足】スラッシュコマンドから直接実行した fork スキルが end_turn（通常終了）でも max_turns（ターン上限到達）でも
+    // 出力を返し、PostToolUse フックに親の businessId・成功状態が渡されることを確認する。
+    // post.mock.calls[0][11] はフック呼び出しの 12 番目の引数（帰属情報オブジェクト）を指す。
     it.each(['end_turn', 'max_turns'] as const)(
       'returns direct slash fork output and parent attribution after %s',
       async (reason) => {
@@ -181,6 +204,9 @@ describe('ActivateSkillTool', () => {
       },
     );
 
+    // 【補足】既存のライフサイクル（SkillCallLifecycle）を渡した場合はその businessId（original）を、
+    // 渡さない場合は親の businessId を使って、失敗時の PostToolUseFailure フックに帰属情報が渡ることを確認する。
+    // ここではサブエージェント定義がないので 'Requested fork skill is unavailable' で失敗させている。
     it.each([false, true])(
       'slash fork preserves explicit or existing lifecycle attribution: existing=%s',
       async (existing) => {
@@ -220,6 +246,8 @@ describe('ActivateSkillTool', () => {
     );
   });
 
+  // 【補足】auto モードの安全性レビュー（分類器: classifier）には、長い引数でも切り詰めずに全体を渡すことを確認する。
+  // 末尾に危険な指定（--target prod）を隠されても見逃さないようにするため。
   it('gives auto-mode review the whole skill arguments', () => {
     const args = `${'a'.repeat(2000)} --target prod`;
     expect(tool.toClassifierInput({ skill: 'deploy', args })).toEqual({
@@ -228,6 +256,7 @@ describe('ActivateSkillTool', () => {
     });
   });
 
+  // 【補足】組み込みスキル 'memory-types' が見つからない場合も、特別扱いせず通常の「スキルが見つからない」エラーになることを確認する。
   it('reports missing memory-types through the normal skill error path', async () => {
     const result = await tool
       .build({ skill: 'memory-types' })
@@ -236,6 +265,8 @@ describe('ActivateSkillTool', () => {
     expect(result.error?.message).toContain('Skill "memory-types" not found');
   });
 
+  // 【補足】組み込みスキル（getBody で本文を動的生成）を通常の起動経路で読み込んだとき、全メモリ種別（user/feedback/project/reference）を含む
+  // 本文全体が届くことを確認する。
   it('delivers the complete builtin type body via normal skill activation', async () => {
     vi.mocked(mockConfig.getSkillManager().getSkill).mockReturnValue({
       name: 'memory-types',
@@ -262,12 +293,16 @@ describe('ActivateSkillTool', () => {
     expect(content).not.toContain('<when_to_save>');
   });
 
+  // 【補足】ツール呼び出しの説明文（UI 表示用）が「"スキル名": 説明」形式になることを確認する。
   it('should return enhanced description', () => {
     const params = { skill: 'test-skill' };
     const invocation = tool.build(params);
     expect(invocation.getDescription()).toBe('"test-skill": A test skill');
   });
 
+  // 【補足】通常のスキル起動の正常系。利用回数の記録、メインエージェント（'main'）としての有効化、
+  // LLM への短い確認メッセージ（llmContent）と、本文全体を含む newMessages（メタメッセージ）の内容を確認する。
+  // ${QWEN_SKILL_DIR} が登録済みのスキルルートに置換され、先頭に「Base directory for this skill」が付くことも検証している。
   it('should activate a valid skill and return its content in newMessages', async () => {
     const params = { skill: 'test-skill' };
     const invocation = tool.build(params);
@@ -288,13 +323,17 @@ describe('ActivateSkillTool', () => {
       mockConfig.getWorkspaceContext().addReadOnlyPath,
     ).not.toHaveBeenCalled();
     // Main llmContent is a short confirmation
+    // メインの llmContent は短い確認文のみ
     expect(result.llmContent).toContain('Launching skill: test-skill');
     // Full skill content is in newMessages (bypasses truncation)
+    // スキルの本文全体は newMessages に入る（ツール結果の切り詰めを回避するため）
     expect(result.newMessages).toBeDefined();
     expect(result.newMessages).toHaveLength(1);
     const msgContent = result.newMessages![0].content as string;
     // Model-invoked path: metadata tags are filtered out.
     // Only the skill body + resources should appear in newMessages content.
+    // モデルから呼ばれた経路では、メタデータタグは取り除かれる。
+    // newMessages の内容にはスキル本文とリソースだけが含まれるべき。
     expect(msgContent).not.toContain('<command-message>');
     expect(msgContent).not.toContain('<command-name>');
     expect(msgContent).not.toContain('<skill-format>');
@@ -310,6 +349,7 @@ describe('ActivateSkillTool', () => {
     });
   });
 
+  // 【補足】LLM が大文字（TEST-SKILL）で指定しても、正式な名前（test-skill）に正規化して起動することを確認する。
   it('should canonicalize mixed-case model input before activation', async () => {
     const invocation = tool.build({ skill: 'TEST-SKILL' });
     const result = await invocation.execute(new AbortController().signal);
@@ -323,6 +363,9 @@ describe('ActivateSkillTool', () => {
     expect(result.returnDisplay).toContain('Skill **test-skill** activated');
   });
 
+  // 【補足】同じスキルを 2 回起動したとき、「実行中のエージェント自身の会話履歴」に本文が既にあれば本文を省略し
+  // 「instructions unchanged」とだけ返す（重複排除: コンテキストウィンドウの節約）ことを確認する。
+  // childHasBody=false では本文がメインセッション側の履歴にしかないため、子エージェントには本文を再送する必要がある。
   it.each([false, true])(
     'deduplicates against the executing agent history (child has body=%s)',
     async (childHasBody) => {
@@ -360,6 +403,8 @@ describe('ActivateSkillTool', () => {
     },
   );
 
+  // 【補足】本文を省略（重複排除）した場合でも、スキル固有のモデル・推論強度（effort）の上書き設定と、
+  // allowedTools による権限付与（contextModifier で既存の許可パターンに追加される）は維持されることを確認する。
   it('retains Skill overrides and permission grants when its body is elided', async () => {
     const signal = new AbortController().signal;
     const skill = mockConfig.getSkillManager().getSkill('test-skill')!;
@@ -392,6 +437,8 @@ describe('ActivateSkillTool', () => {
     });
   });
 
+  // 【補足】存在しないスキル名の場合、エラー内容に加えて、分類用のメタデータ（エラー段階・種別・詳細 JSON）が付き、
+  // そのメタデータにはユーザー入力（スキル名）を含めないことを確認する（テレメトリへの個人情報混入防止）。
   it('should return an error for non-existent skill name (runtime validation)', async () => {
     vi.mocked(mockConfig.getSkillManager().getSkill).mockReturnValue(null);
     const params = { skill: 'non-existent' };
@@ -417,6 +464,7 @@ describe('ActivateSkillTool', () => {
     expect(JSON.stringify(result.data)).not.toContain('non-existent');
   });
 
+  // 【補足】スキルの内容が取得できない場合はエラーになり、有効化（activateSkill）されないことを確認する。
   it('should return an error if skill content cannot be read', async () => {
     vi.mocked(mockConfig.getSkillManager().getSkill).mockReturnValue(null);
     const params = { skill: 'test-skill' };
@@ -427,6 +475,7 @@ describe('ActivateSkillTool', () => {
     expect(mockConfig.getSkillManager().activateSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】空のスキル名でもクラッシュせず「見つからない」エラーになることを確認する。
   it('should return an error for empty skill name (runtime validation)', async () => {
     vi.mocked(mockConfig.getSkillManager().getSkill).mockReturnValue(null);
     const invocation = tool.build({ skill: '' } as unknown as {
@@ -436,6 +485,7 @@ describe('ActivateSkillTool', () => {
     expect(result.llmContent).toContain('Error: Skill "" not found.');
   });
 
+  // 【補足】「見つからない」エラーで提示する候補一覧に、モデルからの呼び出しが禁止されたスキルを含めないことを確認する。
   it('should omit disableModelInvocation skills from the not-found suggestions', async () => {
     vi.mocked(mockConfig.getSkillManager().getSkill).mockReturnValue(null);
     vi.mocked(mockConfig.getSkillManager().getSkills).mockReturnValue([
@@ -459,6 +509,7 @@ describe('ActivateSkillTool', () => {
     expect(result.llmContent).not.toContain('debug');
   });
 
+  // 【補足】すべてのスキルがモデルから呼べない場合、「利用可能なスキルはない」と伝えることを確認する。
   it('should report that no skills are available when all are model-blocked', async () => {
     vi.mocked(mockConfig.getSkillManager().getSkill).mockReturnValue(null);
     vi.mocked(mockConfig.getSkillManager().getSkills).mockReturnValue([
@@ -478,6 +529,7 @@ describe('ActivateSkillTool', () => {
     );
   });
 
+  // 【補足】ユーザー専用（disableModelInvocation: true）のスキルを LLM が直接指定した場合、ポリシー違反エラーになり有効化されないことを確認する。
   it('should reject direct model invocation when disabled by the skill', async () => {
     const modelBlockedSkill = {
       name: 'quest',
@@ -504,6 +556,7 @@ describe('ActivateSkillTool', () => {
     expect(mockConfig.getSkillManager().activateSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】本文中の $ARGUMENTS が、呼び出し時の args（引数文字列）に置換されることを確認する。
   it('should substitute $ARGUMENTS in skill body', async () => {
     const skillWithArgs = {
       name: 'arg-skill',
@@ -530,6 +583,7 @@ describe('ActivateSkillTool', () => {
     expect(msgContent).not.toContain('$ARGUMENTS');
   });
 
+  // 【補足】$0 / $1 のような位置指定のプレースホルダーが、空白区切りの各引数に置換されることを確認する。
   it('should substitute positional $0 and $1 in skill body', async () => {
     const skillWithPositional = {
       name: 'pos-skill',
@@ -555,6 +609,7 @@ describe('ActivateSkillTool', () => {
     expect(msgContent).toContain('Source: input.csv, Target: output.json');
   });
 
+  // 【補足】本文にプレースホルダーがない場合は、末尾に「ARGUMENTS: 引数」を追記して LLM に引数を伝えることを確認する。
   it('should append ARGUMENTS fallback when skill body has no placeholders', async () => {
     const skillNoPlaceholders = {
       name: 'plain-skill',
@@ -581,7 +636,10 @@ describe('ActivateSkillTool', () => {
     expect(msgContent).toContain('ARGUMENTS: extra info here');
   });
 
+  // 【補足】ポリシー設定 disableSkillShellExecution（スキル本文中のシェル実行を禁止する設定）の検証。
+  // 本文中の !`cmd`（インライン）や ```! ... ```（ブロック）形式は、スキル読み込み時にシェルで実行され結果に置き換わる仕組み。
   describe('SK54: disableSkillShellExecution', () => {
+    // 【補足】無効化されている場合、シェルコマンド部分がプレースホルダー文言に置き換わり、それ以外の本文は残ることを確認する。
     it('should replace shell commands with placeholder when shell execution is disabled', async () => {
       const shellSkill = {
         name: 'shell-skill',
@@ -614,6 +672,7 @@ describe('ActivateSkillTool', () => {
       expect(msgContent).toContain('Done.');
     });
 
+    // 【補足】組み込みスキルは信頼済みなので、無効化設定があっても置換されないことを確認する。
     it('should NOT replace shell commands for built-in skills even when disabled', async () => {
       const builtinShellSkill = {
         name: 'builtin-shell',
@@ -642,12 +701,15 @@ describe('ActivateSkillTool', () => {
       // Built-in skills should NOT have shell commands replaced with the
       // placeholder — they go through normal executeShellCommandsInPrompt
       // (mocked here to return body as-is).
+      // （訳）組み込みスキルのシェルコマンドはプレースホルダーに置き換えられず、通常どおり
+      // executeShellCommandsInPrompt を通る（このテストではモックにより本文がそのまま返る）。
       expect(msgContent).not.toContain(
         '[shell command execution disabled by policy]',
       );
       expect(msgContent).toContain('Run this: !`echo hello`');
     });
 
+    // 【補足】無効化されていない場合はプレースホルダーに置き換わらないことを確認する。
     it('should execute shell commands normally when shell execution is NOT disabled', async () => {
       const shellSkill = {
         name: 'shell-skill',
@@ -679,6 +741,7 @@ describe('ActivateSkillTool', () => {
     });
   });
 
+  // 【補足】$ARGUMENTS[N] 形式では、引用符で囲んだ引数（"hello world"）が 1 つの引数として扱われることを確認する（シェル風の引数分割）。
   it('should handle quoted arguments in $ARGUMENTS[N]', async () => {
     const skillWithIndexed = {
       name: 'idx-skill',
@@ -704,6 +767,9 @@ describe('ActivateSkillTool', () => {
     expect(msgContent).toContain('File: hello world, Mode: fast');
   });
 
+  // 【補足】fork スキルの正常系。サブエージェントの出力（6 万文字）は LLM 向け結果（llmContent）には全文含めるが、
+  // UI/記録向けの toolUseResult は「output truncated」付きで短く切り詰めることを確認する。
+  // サブエージェントへのプロンプトに本文と基準ディレクトリが入ること、customContext が引き継がれることも確認する。
   it.each(['end_turn', 'max_turns'] as const)(
     'preserves forked Skill output and bounded toolUseResult after %s',
     async (reason) => {
@@ -799,6 +865,8 @@ describe('ActivateSkillTool', () => {
     },
   );
 
+  // 【補足】fork 用の既定エージェント定義はモデル名に 'inherit'（親と同じモデルを使う、という目印）を持つが、
+  // サブエージェント起動時には実際の親セッションのモデル名に解決されていることを確認する（'inherit' のまま API へ送るとエラーになる）。
   it("resolves the 'inherit' model sentinel to the parent session model before running the fork subagent", async () => {
     const hookSystem = {
       registerSessionHook: vi.fn(),
@@ -808,6 +876,8 @@ describe('ActivateSkillTool', () => {
       getHookSystem: vi.fn().mockReturnValue(hookSystem),
       // No agent registry → buildDefaultSkillForkDefinition() is used, which
       // carries modelConfig.model === 'inherit'.
+      // （訳）エージェントレジストリがない → buildDefaultSkillForkDefinition() が使われ、
+      // その定義は modelConfig.model === 'inherit' を持つ。
       getAgentRegistry: vi.fn().mockReturnValue(undefined),
       getToolRegistry: vi.fn().mockReturnValue({
         getAllTools: vi.fn().mockReturnValue([]),
@@ -815,6 +885,7 @@ describe('ActivateSkillTool', () => {
       getPermissionMode: vi.fn().mockReturnValue('default'),
       setPermissionMode: vi.fn(),
       // Parent session model that 'inherit' must resolve to.
+      // 'inherit' の解決先となる親セッションのモデル。
       getModel: vi.fn().mockReturnValue('gm51model'),
     });
     const skillManager = mockConfig.getSkillManager();
@@ -862,6 +933,9 @@ describe('ActivateSkillTool', () => {
     buildSubagentRegistriesSpy.mockRestore();
   });
 
+  // 【補足】スキルの effort（推論の深さ）指定が、エージェント定義を書き換えずに querySelection（リクエスト単位の設定）として
+  // 明示的に渡されることを確認する。数値（1024: 思考トークン予算）は 'low' に変換される。
+  // 定義側を書き換えると、同じ定義を使う他の実行にまで影響してしまうため。
   it.each([
     ['high', 'high'],
     ['none', 'none'],

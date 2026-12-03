@@ -13,6 +13,16 @@ import {
   TASK_UPDATE_TOOL_NAME,
 } from './base-declarations.js';
 
+// 【補足】このファイルの役割:
+// タスクリスト系 4 ツール（TaskCreate / TaskGet / TaskUpdate / TaskList）の宣言
+// （LLM 向けの使い方説明 description と、引数の JSON Schema）。
+// 実装は tools/taskTools.ts にあり、ここの description / parametersJsonSchema を参照してツールを構築する。
+// タスクリストは、LLM が多段階作業の進捗を管理し、ユーザーに進み具合を見せるためのもの。
+// 説明文（テンプレートリテラル内の Markdown）は LLM へのプロンプトそのものなので、
+// 「いつ使うか / 使わないか」「完了にしてよい条件」など行動ルールを詳細に書いている。
+
+// 【補足】TaskCreate: 新しいタスクを作る（作成時の状態は常に pending）。
+// subject（命令形の短い件名）と description は必須。activeForm は実行中スピナーに出す進行形の文言。
 export const TASK_CREATE_DECLARATION: FunctionDeclaration = {
   name: TASK_CREATE_TOOL_NAME,
   description: `Use this tool to create a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user.
@@ -82,6 +92,7 @@ All tasks are created with status \`pending\`.
   },
 };
 
+// 【補足】TaskGet: ID を指定してタスクの詳細（依存関係 blocks / blockedBy を含む）を取得する。
 export const TASK_GET_DECLARATION: FunctionDeclaration = {
   name: TASK_GET_TOOL_NAME,
   description: `Use this tool to retrieve a task by its ID from the task list.
@@ -119,6 +130,10 @@ Returns full task details:
   },
 };
 
+// 【補足】TaskUpdate: 状態・件名・担当者（owner）・依存関係などを更新する。
+// 状態遷移は pending → in_progress → completed。'deleted' にするとタスクが完全に削除される。
+// addBlocks / addBlockedBy で依存関係を「追加」する（既存の依存を置き換えるのではない）。
+// metadata は既存キーへのマージで、値を null にしたキーは削除される。
 export const TASK_UPDATE_DECLARATION: FunctionDeclaration = {
   name: TASK_UPDATE_TOOL_NAME,
   description: `Use this tool to update a task in the task list.
@@ -244,6 +259,8 @@ Set up task dependencies:
   },
 };
 
+// 【補足】TaskList: 全タスクの要約一覧を返す（引数なし）。
+// 複数のエージェント（チーム機能）で共有する場合、owner が空かつ blockedBy が空のタスクが「着手可能」。
 export const TASK_LIST_DECLARATION: FunctionDeclaration = {
   name: TASK_LIST_TOOL_NAME,
   description: `Use this tool to list all tasks in the task list.

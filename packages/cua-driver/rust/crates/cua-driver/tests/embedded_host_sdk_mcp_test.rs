@@ -8,6 +8,19 @@
 //! SDK 経由では生成された UniFFI 実装クレートを直接使い、
 //! エージェント経由では同じホストが返す通常の標準入出力 MCP プロキシを使う。
 
+// 【補足】このファイルの役割:
+// - cua-driver-sdk の EmbeddedCuaDriverHost（crates/cua-driver-sdk/src/embedded.rs）を検証する。
+//   これは「ホストアプリが cua-driver デーモンを子プロセスとして抱え込む」ための部品で、
+//   起動・準備待ち・停止・再起動・異常終了時の後始末を Rust 側で一元管理する。
+// - 1 つのデーモンに対し、クライアントは 2 通り:
+//   (a) SDK（CuaDriver 型。UniFFI で Python/Swift 等にも公開される API）から直接呼ぶ
+//   (b) AI エージェント向けに、ホストが返すコマンドで MCP プロキシ（stdio 上の JSON-RPC）を起動して呼ぶ
+//   両者で見えるツール一覧（契約）が一致することと、セッションが接続ごとに分離されることを確かめる。
+// - 後半はライフサイクルのテスト: ホスト破棄で孤児デーモンが残らない／同時 start が 1 回に集約される／
+//   起動中の stop でキャンセルされる／子が即終了したら Stopped に戻る。
+// - `#[tokio::test]` は非同期（async）テスト。tokio は Rust の非同期ランタイム（Java の
+//   ExecutorService + CompletableFuture に近い）で、`.await` で非同期処理の完了を待つ。
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -18,12 +31,15 @@ use cua_driver_sdk::{CuaDriver, DriverError, EmbeddedCuaDriverHost, EmbeddedDriv
 use cua_driver_testkit::{spawn_in_job, ChildReaper};
 use serde_json::{json, Value};
 
+// 【補足】MCP の stdio トランスポートは「1 行 = 1 JSON メッセージ」なので、1 行読んで JSON として解析する。
 fn read_json(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
     let mut line = String::new();
     reader.read_line(&mut line).expect("read MCP response");
     serde_json::from_str(line.trim()).expect("parse MCP response")
 }
 
+// 【補足】tools/list の結果からツール名だけを集合で取り出す。BTreeSet（Java の TreeSet 相当）にするのは、
+// 順序に依存せず SDK 側と MCP 側の一覧を assert_eq! で比較するため。
 fn tool_names(value: &Value, field: &str) -> BTreeSet<String> {
     value[field]
         .as_array()
@@ -52,6 +68,8 @@ fn process_is_alive(_pid: u32) -> bool {
     false
 }
 
+// 【補足】本物のドライバーの代わりに使う「偽ドライバー」シェルスクリプトを書き出し、実行権限を付ける。
+// 後半のテストで「永遠に準備完了にならない」「すぐ終了する」といった異常系を再現するのに使う。
 #[cfg(unix)]
 fn write_test_shell_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -77,6 +95,17 @@ fn write_test_shell_script(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+// 【補足】メインの契約テスト。手順:
+// 1. ビルド済みドライバーを指定してホストを作り、start() で起動 → 状態が Ready になる。
+// 2. SDK で接続し、メタデータ（埋め込みか・PID・契約バージョン・ホストのバンドル ID）が
+//    start() の返した接続情報と一致することを確認。SDK 側のツール一覧も取得しておく。
+// 3. 接続情報に入っている command/args/environment で MCP プロキシを起動し、MCP の手順どおり
+//    initialize → notifications/initialized → tools/list を送る。ツール一覧が SDK と完全一致すること。
+// 4. SDK で "embedded-sdk-window"（window 範囲）、MCP で "embedded-mcp-desktop"（desktop 範囲）の
+//    セッションをそれぞれ開始する。
+// 5. SDK から MCP 側のセッションは見えない（session_not_started）こと、MCP からは自分のセッションが
+//    見えることを確認する（接続＝トランスポート単位でセッションが分離されている）。
+// 6. stop() で停止 → 状態 Stopped、ソケットファイルも削除されていること。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     let host = EmbeddedCuaDriverHost::new(
@@ -230,6 +259,7 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
         "embedded-mcp-desktop"
     );
 
+    // 【補足】stdin を閉じてプロキシに終了を促し、プロセスは reaper に預けて関数終了時に確実に回収する。
     drop(stdin);
     let mut reaper = ChildReaper::new();
     reaper.push(proxy);
@@ -238,6 +268,9 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     assert!(!std::path::Path::new(&connection.socket_path).exists());
 }
 
+// 【補足】stop() を呼ばずにホストを drop（破棄）しただけでも、3 秒以内にデーモンが終了し
+// （接続できない かつ プロセスが存在しない）、孤児プロセスが残らないことを確認する。
+// ホストアプリがクラッシュ・終了処理漏れをしても、利用者の PC に操作権限を持つデーモンが残らないための保証。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_host_cannot_orphan_its_daemon() {
     let host = EmbeddedCuaDriverHost::new(
@@ -265,6 +298,13 @@ async fn dropping_the_host_cannot_orphan_its_daemon() {
     );
 }
 
+// 【補足】ライフサイクルの並行制御を確認する。
+// 1. tokio::join! で start() を 3 つ同時に走らせても、デーモンは 1 つだけ起動され、
+//    3 つとも同じ接続情報を受け取る（重複起動の防止＝coalesce）。
+// 2. restart() すると generation（起動ごとに振られる UUID）が変わり、connection() も新しい値になる。
+//    古い接続情報を持ち続けているクライアントを見分けるための識別子。
+// 3. stop() 後、wait_for_exit でその世代のデーモンが正常終了（success）したことを確認する。
+//    「lifetime pipe」はホストがデーモンの stdin を握っておき、閉じることで終了を伝える仕組み。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_start_coalesces_and_restart_rotates_generation() {
     let host = EmbeddedCuaDriverHost::new(
@@ -302,6 +342,10 @@ async fn concurrent_start_coalesces_and_restart_rotates_generation() {
     );
 }
 
+// 【補足】「stdin を読んで待ち続けるだけ（read _）」の偽ドライバーで、永遠に準備完了にならない状況を作る。
+// start() を別タスク（tokio::spawn）で走らせ、状態が Starting になるまで待ってから stop() を呼ぶ。
+// start() 側が StartupCancelled エラーで抜け、状態が Stopped になること＝起動待ちの呼び出し元が
+// 起動タイムアウトまでブロックされ続けないことを確認する。
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_cancels_startup_and_unblocks_every_waiter() {
@@ -330,6 +374,9 @@ async fn stop_cancels_startup_and_unblocks_every_waiter() {
     assert_eq!(host.state(), EmbeddedDriverHostState::Stopped);
 }
 
+// 【補足】起動直後に終了コード 7 で落ちる偽ドライバーを使う。start() が ExitedBeforeReady { code: Some(7) }
+// を返し、毎回状態が Stopped に戻る（Starting のまま固まらない）ことを 64 回繰り返して確認する。
+// 繰り返すのは、子の終了検知と状態遷移の間の競合（タイミング依存のバグ）を炙り出すため。
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn early_child_exit_resets_the_host_to_stopped() {

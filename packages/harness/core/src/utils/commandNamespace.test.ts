@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: commandNamespace.ts の単体テスト。
+// カスタムコマンド（commands/ 配下の .md）やスキル（SKILL.md）のファイルパスから、
+// スラッシュコマンド名（例: commands/foo/bar.md → "foo:bar"）を導出する処理を検証する。
+// - pathToNamespace: ベースディレクトリからの相対ディレクトリを ":" で連結した名前空間にする
+// - deriveCommandName: identity（完全名）/ displayBase（表示名）/ namespace / leaf（末端名）を返す
+// 呼び出し元: plugins/loadPluginCommands.ts、resource パッケージの skillLoader.ts。
+// path 実装（path.posix / path.win32）を引数で注入できるので、ホスト OS に関係なく両方の挙動をテストしている。
 import { describe, expect, it } from 'vitest';
 import nodePath from 'node:path';
 import {
@@ -12,6 +19,8 @@ import {
   pathToNamespace,
 } from './commandNamespace.js';
 
+// 【補足】POSIX 形式のパスでの名前空間導出。セグメントは空白や非 ASCII も加工せずそのまま使い、
+// ベースの外を指すパスや末尾の区切り文字も正しく扱うことを確認する。
 describe('pathToNamespace (posix)', () => {
   const p = nodePath.posix;
   const base = '/root/commands';
@@ -38,6 +47,7 @@ describe('pathToNamespace (posix)', () => {
     );
   });
 
+  // 【補足】ベースディレクトリの外（../ で抜ける）を指すパスからは名前空間を作らない（空文字）。
   it('returns empty when target escapes base', () => {
     expect(pathToNamespace('/root/escape', base, p)).toBe('');
     expect(pathToNamespace('/elsewhere', base, p)).toBe('');
@@ -50,6 +60,8 @@ describe('pathToNamespace (posix)', () => {
   });
 });
 
+// 【補足】Windows 形式: バックスラッシュ区切りでも ":" で連結され、ドライブ違いや UNC パス（\\server\share）は
+// ベースの外とみなして空文字になることを確認する。
 describe('pathToNamespace (win32)', () => {
   const p = nodePath.win32;
   const base = 'C:\\root\\commands';
@@ -71,6 +83,11 @@ describe('pathToNamespace (win32)', () => {
   });
 });
 
+// 【補足】deriveCommandName（POSIX）の検証:
+// - 通常の .md はファイル名（拡張子除く）が leaf、親ディレクトリが namespace
+// - SKILL.md はファイル名ではなく「入っているディレクトリ名」が leaf になる（スキルはディレクトリ単位のため）
+// - ルート直下の SKILL.md はディレクトリ名が無いので null（コマンドにしない）
+// - プラグイン由来ならプラグイン名を先頭に付ける（表示名 displayBase には付けない）。空のプラグイン名は不正として null
 describe('deriveCommandName (posix)', () => {
   const p = nodePath.posix;
   const base = '/root/commands';
@@ -202,6 +219,7 @@ describe('deriveCommandName (posix)', () => {
   });
 });
 
+// 【補足】Windows 形式での deriveCommandName。区切り文字の違いに関係なく同じ命名規則になることを確認する。
 describe('deriveCommandName (win32)', () => {
   const p = nodePath.win32;
   const base = 'C:\\root\\commands';
@@ -244,6 +262,7 @@ describe('deriveCommandName (win32)', () => {
       path: p,
     });
     // Different drive means relative path becomes absolute → namespace = ''
+    // （日本語）ドライブが異なると相対パスが絶対パスになってしまうため → 名前空間は '' になる
     expect(r?.namespace).toBe('');
     expect(r?.leaf).toBe('bar');
     expect(r?.identity).toBe('bar');
@@ -251,8 +270,10 @@ describe('deriveCommandName (win32)', () => {
 });
 
 describe('deriveCommandName (default path)', () => {
+  // 【補足】path 実装を渡さない場合は node:path（ホスト OS 用）が自動で使われることを確認する。
   it('uses node:path automatically when no impl is provided', () => {
     // Use a path that works on the host OS to verify default wiring.
+    // （日本語）既定の配線を検証するため、ホスト OS で有効なパスを使う
     const cwd = nodePath.resolve('/');
     const baseDir = nodePath.join(cwd, 'root', 'commands');
     const filePath = nodePath.join(baseDir, 'foo', 'bar.md');

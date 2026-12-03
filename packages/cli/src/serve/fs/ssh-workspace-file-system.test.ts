@@ -7,6 +7,22 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+// 【補足】このファイルの役割: ssh-workspace-file-system.ts（SSH 接続先のリモートディレクトリを
+// ワークスペースとして扱うファイルシステム境界）の単体テスト。実際の SSH 接続は行わず、
+// core の SshWorkspaceClient をモックに差し替えて、次を検証する:
+//   1. ローカル側のパス表現（/local/anchor 配下）とリモートパス（/srv/project 配下）の相互変換
+//   2. ワークスペース外への脱出・未信頼ワークスペースへの書き込みを SSH 通信の *前に* 拒否すること
+//   3. テキストのメタ情報（BOM、改行コード CRLF/LF、ハッシュ）の保持と、部分読み込みの正直な報告
+//   4. 失敗時の監査イベント（fs.denied）が 1 回だけ正しい pathHash で出ること
+//   5. リモートのエラーコードを FsError の kind / HTTP ステータスへ対応付けること
+//   6. ランタイム（接続世代）が閉じたら、通信中の結果でも破棄すること
+//
+// 【補足】モックの仕組み: vi.mock() はファイル先頭に巻き上げ（hoist）られて import より先に
+// 実行されるため、モック内で使う関数は vi.hoisted() で同じく先に作っておく必要がある
+// （AGENTS.md の「CLI テストでは vi.hoisted() を使う」という注意点）。ここでは元モジュールの
+// 中身（SshWorkspaceError など）はそのまま残し、SshWorkspaceClient クラスだけを request/dispose が
+// 共有モック関数のクラスに置き換えている。request(operation, params, signal) がリモート操作の
+// 呼び出し口で、テストごとに mockResolvedValue / mockRejectedValue で応答を仕込む。
 const { request, dispose } = vi.hoisted(() => ({
   request: vi.fn(),
   dispose: vi.fn(),
@@ -28,7 +44,13 @@ import { createSshWorkspaceFileSystemFactory } from './ssh-workspace-file-system
 import { MAX_READ_BYTES } from './policy.js';
 
 describe('SSH workspace filesystem boundary', () => {
+  // 【補足】emit は監査イベントの送り先（イベントバス）のモック。発行された fs.access / fs.denied を検査する。
   const emit = vi.fn();
+  // 【補足】ファクトリーを作り、リクエスト単位の境界（forRequest）を返す共通準備。
+  // - cwd: クライアントに見せるローカル側のアンカー（実在しなくてよい。ローカル I/O はしない）
+  // - connection.directory: リモート側の実ディレクトリ
+  // - trusted: ワークスペースが信頼済みか（false なら書き込み系を拒否）
+  // - generationGuard.assertOpen: ランタイムの世代がまだ有効かを確認するフック。閉じていれば例外を投げる
   function setup(trusted = true, assertOpen: () => void = vi.fn()) {
     return createSshWorkspaceFileSystemFactory({
       cwd: '/local/anchor',
@@ -38,12 +60,16 @@ describe('SSH workspace filesystem boundary', () => {
       emit,
     }).forRequest({ route: 'test', sessionId: 'session' });
   }
+  // 【補足】モックの状態をテストごとに初期化する。mockReset は仕込んだ応答も消し、mockClear は呼び出し履歴だけ消す。
   beforeEach(() => {
     request.mockReset();
     dispose.mockClear();
     emit.mockClear();
   });
 
+  // 【補足】相対パス・リモートの絶対パス・ローカルアンカー配下の絶対パスの 3 通りの書き方が、
+  // すべて同じローカル表現に解決され、同じリモートパスへの read 要求になることを確認する。
+  // 成功時に fs.access が出ること、操作ごとにクライアントを破棄（dispose）していることも検証。
   it('maps local aliases and remote paths to the same remote file without local IO', async () => {
     const fs = setup();
     request.mockResolvedValue({
@@ -74,6 +100,9 @@ describe('SSH workspace filesystem boundary', () => {
     expect(dispose).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】脱出（../escape、/etc/passwd）、未信頼ワークスペースへの書き込み、閉じたランタイムは
+  // すべて resolve の段階で拒否され、SSH には一切要求が飛ばない（request が呼ばれない）ことを確認する。
+  // 無駄な接続や、拒否すべき要求がリモートに届くことを防ぐため。
   it('rejects escapes, untrusted and removed runtimes before contacting SSH', async () => {
     await expect(setup().resolve('../escape', 'write')).rejects.toMatchObject({
       kind: 'path_outside_workspace',
@@ -92,6 +121,10 @@ describe('SSH workspace filesystem boundary', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  // 【補足】行範囲指定（line/limit）で一部だけ読んだ場合でも、hash はファイル全体のものを返し
+  // （後の条件付き書き込みで使うため）、BOM・CRLF のメタ情報と truncated/hasMore で
+  // 「一部しか返していない」ことを正直に示すことを検証する。BOM（\ufeff）は content からは除かれる。
+  // 後半は、上限超のファイルは丸読みなら file_too_large、maxBytes 指定なら先頭だけ返すことの確認。
   it('keeps full-file hashes with BOM metadata and reports partial text honestly', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'read');
@@ -124,6 +157,10 @@ describe('SSH workspace filesystem boundary', () => {
     expect((await fs.readText(p, { maxBytes: 5 })).content).toBe('xxxxx');
   });
 
+  // 【補足】SSH 側ではなくローカル側の入力検証（不正なカーソル、line=0、上限超の maxBytes、
+  // 置換対象が見つからない・ハッシュ不一致・複数一致、未対応エンコーディング）で失敗した場合も、
+  // 公開境界で fs.denied がちょうど 1 件、正しい errorKind・intent・pathHash で記録されることを
+  // 表駆動（cases 配列）で検証する。監査漏れや二重記録を防ぐため。
   it('audits local read and write validation failures at the public boundary', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'write');
@@ -191,6 +228,9 @@ describe('SSH workspace filesystem boundary', () => {
     }
   });
 
+  // 【補足】editAtomic は内部で「読む → 書く」の 2 操作になる。書き込み側がリモートで
+  // hash_mismatch（他者が先に変更した）になったとき、fs.denied は 1 回だけで、その pathHash が
+  // 先行する読み込みの fs.access と同じであることを確認する（入れ子の操作で二重監査しないこと）。
   it('audits a nested edit failure once using the same path as its read', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'write');
@@ -216,6 +256,9 @@ describe('SSH workspace filesystem boundary', () => {
     });
   });
 
+  // 【補足】バイト範囲読み込み（readBytesWindow）は、部分データに全体のハッシュを付けると
+  // 誤解を招くので hash を返さないことを確認する（toEqual で余分なキーが無いことまで検証）。
+  // また readBytes（全体読み込み）は全体が揃わない（truncated）場合 file_too_large になる。
   it('returns byte window metadata without a misleading full-file hash', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'read');
@@ -236,6 +279,11 @@ describe('SSH workspace filesystem boundary', () => {
     });
   });
 
+  // 【補足】editAtomic は、読んだ時点のハッシュを expectedHash として付けた条件付き書き込みを
+  // 送る（楽観的ロック: 途中で他者が変更していればリモートが拒否する）。置換文字列 '$&' は
+  // String.prototype.replace では「一致部分」を表す特殊パターンだが、ここでは文字どおり '$&' として
+  // 書き込まれることを検証する。後半は、読んだハッシュが期待値と違えば書き込み要求を送らずに
+  // hash_mismatch になること（request が 3 回目以降呼ばれない）の確認。
   it('sends conditional edits with the read hash and preserves replacement literals', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'edit');
@@ -271,6 +319,9 @@ describe('SSH workspace filesystem boundary', () => {
     expect(request).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】リモートからの拒否（symlink_escape → 400）や接続断（ssh_failed → io_error 503）は、
+  // リトライもローカルへのフォールバックもせずにそのまま呼び出し元へ伝えることを確認する。
+  // ローカルにフォールバックすると、リモートとは別のファイルを読んでしまうため。
   it('propagates remote denial and connection failures without retry or local fallback', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'read');
@@ -294,6 +345,9 @@ describe('SSH workspace filesystem boundary', () => {
     );
   });
 
+  // 【補足】既存ファイルが BOM 付き・CRLF の場合、メタ情報を指定せずに書き込んでも、元の BOM と
+  // 改行コードを保って書き戻すことを、replace（条件付き）と overwrite の両モードで検証する。
+  // 読み込み時は BOM を外して返すので、それを編集して書くと BOM が消える、という事故を防ぐため。
   it.each(['replace', 'overwrite'] as const)(
     'preserves existing BOM and CRLF on %s writes without metadata',
     async (mode) => {
@@ -331,6 +385,9 @@ describe('SSH workspace filesystem boundary', () => {
     },
   );
 
+  // 【補足】bom: false / lineEnding: 'lf' を明示した場合はそれが優先され、内容中の BOM と CRLF が
+  // 取り除かれて書き込まれることを確認する。明示指定があるので既存ファイルの読み込みは不要
+  // （request は書き込みの 1 回だけ）。
   it('honors explicit text metadata overrides', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'write');
@@ -354,6 +411,9 @@ describe('SSH workspace filesystem boundary', () => {
     expect(written.meta).toMatchObject({ bom: false, lineEnding: 'lf' });
   });
 
+  // 【補足】writeTextOverwrite は書き込み前にメタ情報（BOM/改行）を知るため既存ファイルを読む。
+  // ファイルが無い（path_not_found）なら新規作成として進めてよいが、接続断などで読めなかった場合は
+  // 既存の書式を壊しうるので書き込まずに io_error で失敗することを検証する。
   it('creates through overwrite when absent, but does not write after an SSH metadata-read failure', async () => {
     const fs = setup();
     const p = await fs.resolve('new', 'write');
@@ -374,6 +434,9 @@ describe('SSH workspace filesystem boundary', () => {
     });
     expect(request).toHaveBeenCalledTimes(3);
   });
+  // 【補足】未信頼ワークスペースでも読み取り系（read/list/glob/stat）はすべて許可され、実際に
+  // リモートへ要求が飛ぶ一方、書き込みは untrusted_workspace で拒否され（request は読み取り 4 回のみ）、
+  // fs.denied が記録されることを確認する。
   it('permits all read intents while preserving the write trust gate', async () => {
     const fs = setup(false);
     for (const intent of ['read', 'list', 'glob', 'stat'] as const) {
@@ -406,6 +469,8 @@ describe('SSH workspace filesystem boundary', () => {
     );
   });
 
+  // 【補足】リモートが返す「決定的な（再試行しても結果が変わらない）」エラーコードを HTTP ステータスへ
+  // 対応付ける表。422 = 処理できない内容、400 = 不正な要求、413 = 大きすぎる。
   it.each([
     ['unsupported_encoding', 422],
     ['not_file', 422],
@@ -423,6 +488,8 @@ describe('SSH workspace filesystem boundary', () => {
     },
   );
 
+  // 【補足】'one\n' は 1 行として数える（末尾の改行の後ろに空の 2 行目があるとはみなさない）。
+  // 数えてしまうと limit: 1 で hasMore: true と誤報告し、クライアントが無駄に続きを要求する。
   it('does not count a trailing newline as another readable line', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'read');
@@ -437,6 +504,9 @@ describe('SSH workspace filesystem boundary', () => {
     expect((await fs.readText(p)).content).toBe('one\n');
   });
 
+  // 【補足】edit（ハッシュ指定なし）は最初の一致だけを置換する（'one one' → 'two one'）。一方
+  // editAtomic は置換対象が一意でなければ ambiguous_text_match で拒否する。どちらも書き込みには
+  // 読んだ時点のハッシュを expectedHash として付け、読み書きの間の変更を検出する。
   it('uses first-match semantics for a hashless edit while atomic edits require uniqueness', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'edit');
@@ -471,6 +541,8 @@ describe('SSH workspace filesystem boundary', () => {
     expect(request).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】16 MiB を超えるバイナリ書き込みは、base64 変換（メモリを約 1.33 倍消費）や SSH 送信の
+  // 前に file_too_large（413）で拒否することを確認する。
   it('rejects oversized uploads before encoding or contacting SSH', async () => {
     const fs = setup();
     const p = await fs.resolve('a', 'write');
@@ -480,6 +552,9 @@ describe('SSH workspace filesystem boundary', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  // 【補足】リモートの glob が「結果が不完全（truncated）」と返した場合、件数が maxResults 未満でも
+  // その truncated フラグを保持して返すことを確認する（件数だけで完全性を判断させないため）。
+  // リモートパスはローカル表現に変換されて返る。
   it('preserves remote glob incompleteness below the requested result cap', async () => {
     request.mockResolvedValueOnce({
       paths: ['/srv/project/visible.txt'],
@@ -490,6 +565,9 @@ describe('SSH workspace filesystem boundary', () => {
     expect(matches).toHaveProperty('truncated', true);
   });
 
+  // 【補足】SSH 通信中にランタイムの世代が閉じられた（ワークスペースの切り替え・削除など）場合、
+  // 返ってきた結果は古いものとして破棄し例外にすることを確認する。クライアントの後始末（dispose）は
+  // その場合でも 1 回行われる。
   it('rejects a result if its runtime generation closes while SSH is active', async () => {
     let open = true;
     const fs = setup(true, () => {

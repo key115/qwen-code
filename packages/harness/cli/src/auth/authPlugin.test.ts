@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: auth/authPlugin.ts の AuthPlugin（/auth と /logout スラッシュコマンドを提供する
+// アプリプラグイン）の単体テスト。Qoder クライアントや設定、UI をフェイク（偽物）に置き換え、
+// 「どの認証方式のときに何をサインアウトし、どの設定を消すか」を検証する。
+// AuthPlugin は依存注入（createClient / createSubscriptionSession）でテスト用の偽物を受け取れる。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { QoderClient } from '@qwen-code/core';
@@ -11,10 +15,15 @@ import { SettingScope } from '../config/settings.js';
 import type { CommandContext } from '../ui/commands/types.js';
 import { AuthPlugin } from './authPlugin.js';
 
+// 【補足】/auth が呼ぶ ui/auth/authFlow.ts の requestAuthGate() をスパイに差し替える。
+// 本物は TUI の認証ダイアログを開くため、テストでは「呼ばれたか・引数は何か」だけを見る。
 const requestAuthGate = vi.hoisted(() => vi.fn());
 
 vi.mock('../ui/auth/authFlow.js', () => ({ requestAuthGate }));
 
+// 【補足】QoderClient の偽物を作る。api.auth 配下の各メソッドはスパイで、
+// getStatus / startDeviceLogin の結果は overrides で差し替えられる（既定は未ログイン 'missing'）。
+// `Awaited<ReturnType<...>>` は「その関数が返す Promise の中身の型」を取り出す型演算。
 function fakeClient(overrides: {
   status?: Awaited<ReturnType<QoderClient['api']['auth']['getStatus']>>;
   login?: Awaited<
@@ -50,6 +59,7 @@ function fakeClient(overrides: {
   } as unknown as QoderClient;
 }
 
+// 【補足】スラッシュコマンドのアクションに渡す CommandContext の最小フェイク（設定サービス・Config・UI の addItem だけ）。
 function createContext(settings = createSettings()) {
   return {
     services: {
@@ -62,6 +72,7 @@ function createContext(settings = createSettings()) {
   } as unknown as CommandContext;
 }
 
+// 【補足】設定サービスのフェイク。merged は全スコープを統合した設定値、setValue は書き込みの記録用スパイ。
 function createSettings(
   overrides: {
     auth?: Record<string, unknown>;
@@ -82,6 +93,7 @@ describe('Qoder auth plugin', () => {
     requestAuthGate.mockClear();
   });
 
+  // 【補足】/auth は認証ダイアログを開く要求（requestAuthGate('login')）を出すだけで、別名 /connect・/login も持つ。
   it('opens the connect-provider flow from /auth', async () => {
     const context = createContext();
     const command = new AuthPlugin()
@@ -96,6 +108,8 @@ describe('Qoder auth plugin', () => {
     );
   });
 
+  // 【補足】Qoder OAuth でログイン中なら、全リージョン（QODER_ACCOUNT_REGIONS: 2 つ）それぞれで logout し、
+  // ユーザー設定の security.auth.selectedType を消去（undefined を設定）する。
   it('logs out both regions and clears the selected auth type', async () => {
     const client = fakeClient();
     const context = createContext(
@@ -117,6 +131,9 @@ describe('Qoder auth plugin', () => {
     );
   });
 
+  // 【補足】サインアウト後に、現在選択中のモデルが利用可能なモデル一覧に無くなった場合、
+  // 「サインアウト後は使えない」旨と /model での選び直しを案内するメッセージを UI に出すことを確認する。
+  // Config の getModel / getModelProviderManager を後から生やして、一覧に今のモデルが無い状況を作っている。
   it('guides to /model when the signed-out model is no longer listed', async () => {
     const client = fakeClient();
     const settings = createSettings({
@@ -151,6 +168,7 @@ describe('Qoder auth plugin', () => {
     ).toBe(true);
   });
 
+  // 【補足】API キー接続（selectedType: 'openai'）ではサインアウト対象が無いため、logout も設定消去もせず、案内メッセージだけを出す。
   it('leaves API-key connections untouched by /logout', async () => {
     const client = fakeClient();
     const settings = createSettings({ auth: { selectedType: 'openai' } });
@@ -170,6 +188,9 @@ describe('Qoder auth plugin', () => {
     expect(context.ui.addItem).toHaveBeenCalled();
   });
 
+  // 【補足】Qwen サブスクリプションでログイン中なら、サブスクリプションセッションの signOut を 1 回呼び、
+  // 設定の providers['qwen-subscription'] エントリを消去する。一方、model.name は消さない
+  // （ユーザーのモデル選択は残し、必要なら上のテストのように案内する）。
   it('signs out the Qwen account and removes its provider entry', async () => {
     const client = fakeClient();
     const settings = createSettings({
@@ -203,6 +224,7 @@ describe('Qoder auth plugin', () => {
     expect(context.ui.addItem).toHaveBeenCalled();
   });
 
+  // 【補足】/upgrade は CLI の AuthPlugin では提供しない（主名にも別名にも無い）ことを確認する。
   it('does not register /upgrade in the CLI auth plugin', () => {
     const commands = new AuthPlugin().getSlashCommands();
 

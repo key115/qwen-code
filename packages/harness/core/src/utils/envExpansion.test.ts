@@ -5,10 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: envExpansion.ts の expandEnvVars()（文字列中の環境変数参照を展開する関数）の単体テスト。
+// $VAR / ${VAR}（POSIX 形式）は常に展開し、%VAR%（Windows 形式）は Windows 上でのみ展開する。
+// 未定義の変数は空文字に置き換わる。設定ファイル中のパス等で使われる（例: permissions/permission-modes/auto/jev-settings.ts）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { expandEnvVars } from './envExpansion.js';
 
 describe('expandEnvVars', () => {
+  // 【補足】テスト用の環境変数セット。実際の process.env ではなく、この値を引数で渡して結果を決定的にする。
   const defaultEnv = {
     USER: 'morty',
     HOME: '/home/morty',
@@ -17,6 +21,7 @@ describe('expandEnvVars', () => {
   };
 
   describe('POSIX behavior (non-Windows)', () => {
+    // 【補足】process.platform の getter を spyOn し、macOS（darwin）として振る舞わせる。
     beforeEach(() => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
     });
@@ -25,6 +30,8 @@ describe('expandEnvVars', () => {
       vi.restoreAllMocks();
     });
 
+    // 【補足】it.each の各行は [テスト名, 入力, 環境変数, 期待値]。'should handle %s' の %s に先頭要素が入る。
+    // POSIX 環境では %TEMP% を展開せずそのまま残し、未定義の $UNDEFINED / ${NONE} は空文字になる。
     it.each([
       ['$VAR (POSIX)', 'Hello $USER', defaultEnv, 'Hello morty'],
       [
@@ -76,6 +83,7 @@ describe('expandEnvVars', () => {
     });
   });
 
+  // 【補足】Windows（win32）として振る舞わせた場合、POSIX 形式に加えて %VAR% も展開され、未定義なら空文字になる。
   describe('Windows behavior', () => {
     beforeEach(() => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');

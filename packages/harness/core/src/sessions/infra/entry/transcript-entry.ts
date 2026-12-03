@@ -22,7 +22,11 @@ import type {
   WorkspaceDirectoriesEntry,
 } from './transcript-metadata-entries.js';
 
-/** Discriminated union of all JSONL entry types known to the writer. */
+// 【補足】このファイルの役割: トランスクリプト JSONL に現れる全エントリー型のユニオンと、
+// 「メッセージ系エントリーか」を判定する型ガードを定義する。
+// ライター（domain/impl/writer）、コーデック（infra/codec）、リーダー（infra/reader）で共通に使う。
+
+/** Discriminated union of all JSONL entry types known to the writer. （ライターが知っている全 JSONL エントリー型の判別共用体。type フィールドで種類を区別する） */
 export type TranscriptEntry =
   | TranscriptMessageEntry
   | SummaryEntry
@@ -43,6 +47,11 @@ export type TranscriptEntry =
 /**
  * Returns true when the entry is a persisted message that participates in the
  * main or sidechain DAG.
+ *
+ * 日本語
+ * エントリーが、メインまたはサイドチェーンの DAG に参加する永続化メッセージなら true を返す。
+ * 【補足】attachment は type だけでなく実際に attachment フィールドを持つ場合のみメッセージとみなす。
+ * `'attachment' in entry` は「オブジェクトにそのプロパティがあるか」を調べる JS の演算子。
  */
 export function isTranscriptMessageEntry(
   entry: TranscriptEntry,

@@ -13,6 +13,21 @@
  * JSON Schema file that VS Code uses for IntelliSense in settings.json files.
  *
  * Prerequisites: npm run build (core package must be built first)
+ *
+ * 日本語
+ * 内部の SETTINGS_SCHEMA 定義から JSON Schema を生成する。
+ *
+ * 使い方: npx tsx scripts/generate-settings-schema.ts
+ *
+ * TypeScript で書かれた設定スキーマを読み込み、標準の JSON Schema ファイルに変換する。
+ * VS Code はこれを使って settings.json 編集時の入力補完（IntelliSense）や検証を行う。
+ *
+ * 前提条件: npm run build（core パッケージを先にビルドしておく必要がある）
+ *
+ * 【補足】このファイルの役割: `npm run generate:settings-schema`（ルート package.json）から実行される。
+ * 入力は packages/cli/src/config/settingsSchema.ts の getSettingsSchema()（CLI の全設定項目の定義）、
+ * 出力は packages/vscode-ide-companion/schemas/settings.schema.json（VS Code 拡張が同梱）。
+ * 設定項目を追加・変更したら再実行して生成物をコミットする必要がある。
  */
 
 import * as fs from 'node:fs';
@@ -30,6 +45,8 @@ import { SETTINGS_VERSION } from '../packages/cli/src/config/settings.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// 【補足】出力する JSON Schema（draft-07）の 1 ノードを表す型。必要なキーワードだけを定義している。
+// `?:` はオプショナル（省略可能）なプロパティ。
 interface JsonSchemaProperty {
   $schema?: string;
   type?: string | string[];
@@ -48,6 +65,9 @@ interface JsonSchemaProperty {
   allOf?: JsonSchemaProperty[];
 }
 
+// 【補足】配列要素やオブジェクトの子要素の定義（SettingItemDefinition）を JSON Schema に再帰変換する。
+// object なら properties と required、additionalProperties（未定義キーを許すか／その型）を、
+// items があれば配列として要素スキーマを設定する。
 function convertItemDefinitionToJsonSchema(
   itemDef: SettingItemDefinition,
 ): JsonSchemaProperty {
@@ -98,6 +118,9 @@ function convertItemDefinitionToJsonSchema(
   return schema;
 }
 
+// 【補足】トップレベル（およびネストした）設定項目 SettingDefinition 1 件を JSON Schema に変換する。
+// 処理順: (1) jsonSchemaOverride があればそれを優先 → (2) type ごとの変換 → (3) default の付与
+// → (4) minimum / maximum / excludedValues（禁止値）→ (5) legacyTypes があれば anyOf で包む。
 function convertSettingToJsonSchema(
   setting: SettingDefinition,
 ): JsonSchemaProperty {
@@ -105,6 +128,11 @@ function convertSettingToJsonSchema(
   // fragment for cases the `type` field cannot express (most commonly
   // unions). The description is carried forward from the SettingDefinition
   // so we don't have to restate it in the override.
+  //
+  // 日本語
+  // 逃げ道（escape hatch）: `type` フィールドでは表現できないケース（多くはユニオン型）のために、
+  // SettingDefinition は JSON Schema の断片をそのまま指定できる。description は SettingDefinition から
+  // 引き継ぐので、override 側で書き直す必要はない。
   if (setting.jsonSchemaOverride) {
     const override = { ...setting.jsonSchemaOverride } as JsonSchemaProperty;
     if (setting.description && override.description === undefined) {
@@ -150,6 +178,7 @@ function convertSettingToJsonSchema(
           : optionsText;
       } else {
         // Enum without predefined options - accept any string
+        // 日本語: 選択肢が事前定義されていない enum は任意の文字列を受け付ける
         schema.type = 'string';
       }
       break;
@@ -169,6 +198,8 @@ function convertSettingToJsonSchema(
   }
 
   // Add default value for simple and object types
+  // 日本語: 単純型とオブジェクト型に既定値（default）を付ける
+  // 【補足】空配列・空オブジェクト・null の既定値は出力しない（補完に出しても意味がないため）。
   if (setting.default !== undefined && setting.default !== null) {
     const defaultVal = setting.default;
     if (
@@ -186,6 +217,8 @@ function convertSettingToJsonSchema(
     ) {
       // Non-empty plain object — publish so IDE editors can surface the
       // default value (e.g. `{commit: true, pr: true}` for gitCoAuthor).
+      // 日本語: 空でない素のオブジェクトは出力し、IDE のエディターが既定値を表示できるようにする
+      // （例: gitCoAuthor の `{commit: true, pr: true}`）。
       schema.default = defaultVal;
     }
   }
@@ -216,6 +249,16 @@ function convertSettingToJsonSchema(
   // them — burying these behind `anyOf[N]` makes most validators ignore
   // the `default`, which loses the "enabled by default" hint for any
   // setting using `legacyTypes`.
+  //
+  // 日本語
+  // フィールドが旧来のプリミティブ形（例: 後でオブジェクトに拡張された boolean）も受け付ける場合は、
+  // `anyOf` で包む。こうすると、次回起動時にマイグレーションが書き換えるまでの間、ユーザーの
+  // settings.json にある既存値が IDE のスキーマ検証に引っかからない。
+  //
+  // `description` と `default` は外側（anyOf と同じ階層）に持ち上げる。スキーマ由来の既定値・説明を
+  // 表示する IDE エディターがそれらを見られるようにするため。`anyOf[N]` の奥に埋めると多くの
+  // バリデーターが `default` を無視し、`legacyTypes` を使う設定で「既定で有効」というヒントが失われる。
+  // 【補足】出力例: { description, default, anyOf: [{ type: 'boolean' }, { type: 'object', ... }] }
   if (setting.legacyTypes && setting.legacyTypes.length > 0) {
     const description = schema.description;
     const defaultVal = schema.default;
@@ -231,6 +274,8 @@ function convertSettingToJsonSchema(
   return schema;
 }
 
+// 【補足】ルートの JSON Schema を組み立てる。全設定項目を properties に変換して並べ、
+// 未知のキー（拡張や将来の設定）を許すため additionalProperties: true にする。
 function generateJsonSchema(
   settingsSchema: SettingsSchema,
 ): JsonSchemaProperty {
@@ -250,6 +295,8 @@ function generateJsonSchema(
 
   // Add $version property — sourced from settings.ts so a SETTINGS_VERSION
   // bump propagates here instead of needing a parallel manual edit.
+  // 日本語: $version プロパティを追加する。値は settings.ts から取るので、SETTINGS_VERSION を
+  // 上げればここにも反映され、別途手作業で同じ修正をする必要がない。
   jsonSchema.properties!['$version'] = {
     type: 'number',
     description: 'Settings schema version for migration tracking.',
@@ -259,6 +306,8 @@ function generateJsonSchema(
   return jsonSchema;
 }
 
+// 【補足】スクリプト本体: スキーマ取得 → 変換 → 書き出し。`as unknown as` は TypeScript の
+// 型を強制的に変換する二段キャスト（getSettingsSchema() の詳細な戻り値型を汎用型として扱うため）。
 const schema = getSettingsSchema();
 const jsonSchema = generateJsonSchema(schema as unknown as SettingsSchema);
 

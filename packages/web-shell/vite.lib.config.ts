@@ -9,11 +9,30 @@ import selectorParser from 'postcss-selector-parser';
 import pkg from './package.json' with { type: 'json' };
 import { WEB_SHELL_BUILD_TARGET } from './vite.config';
 
+// 【補足】このファイルの役割: Web Shell を「ライブラリ」（npm パッケージ @qwen-code/web-shell）として
+// ビルドするための Vite 設定。アプリ単体用の vite.config.ts とは別に、`vite build --config vite.lib.config.ts
+// --mode <mode>` の形で 3 種類のビルド（パス）を行う:
+// - 既定モード: index / daemon-react-sdk / code-highlighter エントリ（React 等は external = 同梱しない）。
+// - 'transcript': 読み取り専用のトランスクリプト描画エントリ。`/export html` の HTML に丸ごと埋め込まれるので
+//   サイズ予算が厳しく、不要なモジュールをスタブに差し替える（stubTranscriptModules）。
+// - 'managed-host': 依存をすべて同梱した単体ホスト用バンドル（dist-managed-host/ に出力）。
+// もう 1 つの柱が CSS のスコープ化（scopeComponentCss）。ライブラリとして他ページに埋め込まれても、
+// Web Shell の CSS がホストページを汚さず、逆にホストの CSS の影響も受けにくくするため、
+// すべてのスタイルを CSS の `@scope (...)` で Web Shell のルート要素とポータルルート要素の内側に閉じ込める。
+// 生成した CSS は JS チャンクの先頭に「<style> を注入するコード」として埋め込まれる（injectCssModules）。
+
+// 【補足】@scope の対象範囲（scope root）を表すセレクタ。Web Shell 本体のルートと、ダイアログ等を
+// 描画するポータルルートの両方を対象にする（data 属性は client 側のルート要素に付与されている）。
 const COMPONENT_SCOPE_PRELUDE =
   '([data-web-shell-root][data-web-shell-shadcn], [data-web-shell-portal-root][data-web-shell-shadcn])';
 const COMPONENT_ROOT_SCOPE_RE =
   /:is\(\s*\[data-web-shell-root\]:where\(\[data-web-shell-shadcn\]\)\s*,\s*\[data-web-shell-portal-root\]:where\(\[data-web-shell-shadcn\]\)\s*\)/g;
+// 【補足】↑ CSS 側で既にルートを明示している `:is([data-web-shell-root]:where(...), ...)` を検出する正規表現。
+// @scope の中ではこれは `:scope` と同じ意味なので、scopeComponentCss で `:scope` に置き換えて簡略化する。
 
+// 【補足】1 つのルールのセレクタ（カンマ区切りで複数ありうる）を @scope 内で正しく効く形に書き換える。
+// 例: `.app .content` → `:where(:scope).app .content, .app .content`
+// 先頭が `:scope` で始まるものはそのまま残す。
 function scopeRuleSelector(
   selectorText: string,
   scopeWhereTemplate: selectorParser.Node,
@@ -33,6 +52,15 @@ function scopeRuleSelector(
       // `.appChatEmpty .content`). Emit a zero-specificity `:where(:scope)`
       // compound branch alongside the descendant selector so both the scope
       // root itself and its descendants match without universal `*` rules.
+      //
+      // 日本語
+      // @scope の中では、接頭辞の無いセレクタには暗黙に `:where(:scope) `（子孫のみ）が前置される。
+      // そのため `[data-web-shell-root]` 要素そのものに付いたクラス（例: `.app`、`.themeDark`、
+      // `.appChatEmpty .content`）にマッチしなくなる。そこで子孫セレクタと並べて、詳細度 0 の
+      // `:where(:scope)` を複合させた分岐も出力し、スコープのルート自身とその子孫の両方に、
+      // 全称セレクタ `*` を使わずにマッチさせる。
+      // 【補足】`*` で始まるなら `*` を置換、タグ名で始まるならタグ名の直後に挿入（`div:where(:scope)` の形。
+      // CSS ではタグ名は複合セレクタの先頭でなければならないため）、それ以外は先頭に付ける。
       const rootSelector = selector.clone();
       const rootFirst = rootSelector.first;
       const scopeWhere = scopeWhereTemplate.clone();
@@ -49,6 +77,8 @@ function scopeRuleSelector(
   }).processSync(selectorText);
 }
 
+// 【補足】ノードが @keyframes（ベンダー接頭辞付き @-webkit-keyframes 等も含む）の内側にあるか。
+// キーフレーム内の `from` / `50%` などはセレクタではないので、スコープ化の対象から外すために使う。
 function isInsideKeyframes(node: ChildNode): boolean {
   let parent = node.parent;
   while (parent) {
@@ -63,6 +93,9 @@ function isInsideKeyframes(node: ChildNode): boolean {
   return false;
 }
 
+// 【補足】@media / @supports の内側にネストされた @keyframes を取り出し、元の @media 等の条件で
+// 包み直したコピーを返す（元の位置からは削除）。@keyframes は @scope の中に置けないため、
+// 条件を保ったままトップレベルへ持ち上げる（hoist）のに使う。
 function hoistNestedKeyframes(container: AtRule): AtRule[] {
   const hoisted: AtRule[] = [];
   container.walkAtRules((atRule) => {
@@ -89,6 +122,14 @@ function hoistNestedKeyframes(container: AtRule): AtRule[] {
   return hoisted;
 }
 
+// 【補足】CSS（PostCSS の AST）全体を Web Shell 用にスコープ化する中心処理。手順:
+// 1. @keyframes 名と @property（CSS カスタムプロパティ登録）名に `qwen-web-shell-` 接頭辞を付けて改名し、
+//    宣言中の参照（animation: xxx や var(--xxx)）も追従させる。グローバルな名前なのでホストページと衝突しないように。
+// 2. 各スタイルルールのセレクタを書き換える（:root / :host だけのものは :scope に、それ以外は scopeRuleSelector）。
+// 3. @scope の中に置けないグローバルな at-rule（@charset/@import/@font-face/@property/@keyframes）を
+//    トップレベルに持ち上げ、残りのスタイルルールを元の順序のまま `@scope (...) { ... }` で包む。
+//    @layer は @scope の外側に残し、その内側を @scope で包む（カスケードレイヤーの順序を保つため）。
+// 呼び出し元: injectCssModules()（ライブラリの出力 CSS 全体）と、下の postcss プラグイン（xterm.css）。
 function scopeComponentCss(root: Root): void {
   const keyframeNames = new Map<string, string>();
   const propertyNames = new Map<string, string>();
@@ -107,6 +148,7 @@ function scopeComponentCss(root: Root): void {
       atRule.params = scoped;
     }
   });
+  // 【補足】長い名前から順に置換する。`--foo` を先に置換すると `--foo-bar` の一部まで書き換えてしまうため。
   const sortedPropertyNames = [...propertyNames].sort(
     ([left], [right]) => right.length - left.length,
   );
@@ -145,6 +187,8 @@ function scopeComponentCss(root: Root): void {
   // Global declarative at-rules (@charset, @import, @font-face, @property,
   // @keyframes) cannot live inside @scope, so hoist them to the top level
   // while keeping all style rules in their original cascade order.
+  // グローバルな宣言型 at-rule（@charset、@import、@font-face、@property、@keyframes）は @scope の中に
+  // 置けないので、すべてのスタイルルールを元のカスケード順のまま保ちつつ、それらをトップレベルへ持ち上げる。
   const preludeNodes: ChildNode[] = [];
   const hoistedGlobals: ChildNode[] = [];
   const scopedNodes: ChildNode[] = [];
@@ -176,6 +220,8 @@ function scopeComponentCss(root: Root): void {
   for (const node of preludeNodes) root.append(node);
   for (const node of hoistedGlobals) root.append(node);
 
+  // 【補足】連続するスタイルルールは 1 つの @scope にまとめ、@layer が来たらそこで一旦閉じる（flushScope）。
+  // こうしてルールの出現順を崩さずに @scope で包む。
   let currentScope: AtRule | null = null;
   const flushScope = () => {
     if (currentScope) {
@@ -216,6 +262,10 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 【補足】ライブラリビルドの出力から .css アセットを取り除き、スコープ化した CSS を文字列として
+// 各エントリの JS チャンク先頭に埋め込む Vite プラグイン。利用者が CSS ファイルを別途 import しなくても、
+// JS を読み込むだけで <style data-qwen-web-shell="component"> が <head> に 1 回だけ追加される。
+// document が無い環境（Node での SSR や素の import）では何もしない。CSP で拒否された場合は警告だけ出す。
 function injectCssModules(): Plugin {
   return {
     name: 'inject-web-shell-css-modules',
@@ -258,6 +308,21 @@ function injectCssModules(): Plugin {
         // keep `data-qwen-web-shell="component"` so shadow-root style adoption
         // (client/shadowDom.ts) still finds them; that reader concatenates
         // every match rather than taking the first.
+        //
+        // 日本語
+        // コンポーネントを描画するすべてのエントリは、スコープ化したスタイルシートを持たなければならない。
+        // transcript エントリは `/export html` のドキュメントビルドで単独で使われるので、ルートエントリから
+        // CSS を受け継ぐことはできない。
+        //
+        // 2 つのエントリは別々の rollup 実行でビルドされるため、*異なる*スタイルシートを持つ
+        // （transcript 側はサブセット）。そこで注入の重複防止ガードは `data-qwen-web-shell-entry` で
+        // エントリごとにキーを分けている。共有キー 1 つだと先に読み込まれたエントリが勝ってしまい、
+        // `@qwen-code/web-shell` と `@qwen-code/web-shell/transcript` の両方を import するホストで
+        // transcript が先に動くと、エディタやダイアログのルールが黙って失われる。注入はエントリごとに
+        // 冪等（何度実行しても 1 回分）のまま。重なるルールは両スタイルシートで同じ相対順序を保つ必要がある
+        // （詳細度が同じ宣言はカスケード順に依存するため）。両方の <style> タグは
+        // `data-qwen-web-shell="component"` を保持するので、Shadow DOM 内へのスタイル取り込み
+        // （client/shadowDom.ts）でも見つけられる。その読み取り側は最初の 1 つではなく一致したものを全部連結する。
         const entry = item.facadeModuleId?.endsWith('/client/managed-host.tsx')
           ? 'managed-host'
           : item.facadeModuleId?.endsWith('/client/transcript.ts')
@@ -293,6 +358,20 @@ function injectCssModules(): Plugin {
 // `path.resolve` returns backslashes on Windows, so both sides go through
 // `normalizePath`: compared raw, the stub would never apply there and the
 // Windows build would blow the budget this exists to protect.
+//
+// 日本語
+// transcript エントリは独自の rollup 実行（`--mode transcript`）でビルドし、読み取り専用の
+// トランスクリプト描画から到達できる CSS だけを持たせる。ルートエントリと一緒にビルドすると、
+// `/export html` のドキュメント描画がすべてのエクスポートファイルにインライン化する、コンポーネント全体の
+// スタイルシート（エディタ、サイドバー等）を受け継いでしまう（#11031）。
+// トランスクリプト描画は、web-templates がビルド時に強制するバイト予算の下で、すべての
+// `/export html` ドキュメントにインライン化される。読み取り専用のトランスクリプトが決して描画しない
+// 画面の文字列はそこに要らない: Live Voice のダイアログとセットアップカードだけで約 200 エントリある。
+// 選択メニューも対話専用なので、その変換処理もエントリから外す。指定子ではなく解決済み ID で照合することで、
+// モジュールがどう import されても機能する。Vite の ID はどのプラットフォームでも `/` 区切りだが、
+// `path.resolve` は Windows では `\` を返すので、両側とも `normalizePath` を通す。生のまま比べると
+// Windows ではスタブが適用されず、このしくみが守るべき予算を超えてしまう。
+// 【補足】Map の中身は「本物のモジュールの絶対パス → 代わりに使うスタブ（主に空の文言カタログ）の絶対パス」。
 const TRANSCRIPT_STUBS = new Map(
   [
     [
@@ -414,6 +493,8 @@ const TRANSCRIPT_STUBS = new Map(
   ]),
 );
 
+// 【補足】transcript モード専用のプラグイン。通常の解決（this.resolve、自分自身はスキップ）で得た
+// 絶対パスが TRANSCRIPT_STUBS にあればスタブのパスを返し、無ければ null（通常解決に任せる）を返す。
 function stubTranscriptModules(): Plugin {
   return {
     name: 'web-shell-stub-transcript-modules',
@@ -430,6 +511,9 @@ function stubTranscriptModules(): Plugin {
   };
 }
 
+// 【補足】defineConfig に関数を渡すと、CLI の `--mode` を受け取ってモードごとに設定を切り替えられる。
+// css.postcss のプラグインは xterm（端末エミュレータ）の CSS だけを個別にスコープ化する。
+// worker.plugins は Web Worker 用バンドルにも exceljs の差し替えを効かせるため。
 export default defineConfig(({ mode }) => ({
   plugins: [
     pierreResources(),
@@ -479,14 +563,21 @@ export default defineConfig(({ mode }) => ({
   build: {
     // Only the managed-host pass owns its outDir, so it can safely empty it;
     // the other passes share `dist/` with the app build.
+    // 出力先を空にしてよいのは、出力先を専有する managed-host パスだけ。
+    // 他のパスはアプリのビルドと `dist/` を共有している。
     emptyOutDir: mode === 'managed-host',
     // Outside `dist/`: the app build empties that directory, which would
     // silently delete a host bundle a maintainer had just produced.
+    // `dist/` の外に出す: アプリのビルドがそのディレクトリを空にするので、メンテナーが作ったばかりの
+    // ホスト用バンドルが黙って消されてしまうため。
     outDir: mode === 'managed-host' ? 'dist-managed-host' : 'dist',
     // Same floor as the app build: the lib bundle minifies the same xterm
     // (it is not external), and Vite 5's default target lowers its logical
     // assignments into code that throws on the first mode query. Also covers
     // the transcript entry inlined into /export html documents.
+    // アプリのビルドと同じ下限（ターゲット）にする: ライブラリバンドルも同じ xterm を（external にせず）
+    // 圧縮しており、Vite 5 の既定ターゲットだと論理代入演算子が、最初のモード問い合わせで例外になる
+    // コードに変換されてしまう。/export html ドキュメントにインライン化される transcript エントリにも適用される。
     target: WEB_SHELL_BUILD_TARGET,
     lib: {
       entry:
@@ -506,6 +597,10 @@ export default defineConfig(({ mode }) => ({
       external: (id, importer) => {
         if (mode === 'managed-host') return false;
         // Pierre requires Shiki 3/4; keep its copy inside the lazy preview bundle.
+        // Pierre は Shiki 3/4 を必要とするので、その複製は遅延読み込みのプレビューバンドル内に残す。
+        // 【補足】external = 「バンドルに含めず、利用者側の依存として import のまま残す」指定。
+        // managed-host は単体で動く必要があるので何も external にしない。それ以外は下の一覧
+        // （React やマークダウン・エディタ関連など、利用者の node_modules から読ませるもの）に一致したら external。
         if (id === 'shiki') return !importer?.includes('/@pierre/');
         return [
           'react',

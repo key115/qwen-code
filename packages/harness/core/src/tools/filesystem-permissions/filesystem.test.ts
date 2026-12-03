@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: filesystem.ts（ファイル読み書きの権限判定ロジック）の単体テスト。
+// - 危険ファイル/ディレクトリ定数（.bashrc, .git, .qwen など）と、その判定関数
+// - パス正規化・作業ディレクトリ内判定・パターン（`Read(/secret/**)` 等）のルート解決
+// - checkReadPermissionForPath / checkWritePermissionForPath が allow / ask / deny の
+//   どれを返すか（ルールの優先順位、内部パス=auto-memory/plan ファイルの特例、シンボリックリンク脱出）
+// 本番では tool-checkers/file-check-flow.ts や search-permissions.ts、
+// shell-permissions/shellPathConstraints.ts から呼ばれ、ツール実行前に「確認ダイアログを出すか」を決める。
+// ここが壊れると、AI エージェントがユーザーに無断で危険なファイルを書き換えたり、
+// 逆に安全な操作のたびに確認を求めたりする。
+
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -41,6 +51,11 @@ import {
 } from '../../utils/paths.js';
 
 // Mock homedir for consistent test results
+// テスト結果を環境に依存させないため homedir をモックする
+// 【補足】vi.mock は vitest がファイル先頭へ巻き上げ（hoist）て実行するため、filesystem.ts が
+// import 時に取得する homedir() も '/home/testuser' になる。importOriginal で本物の os を取り込み、
+// homedir だけ差し替えている（tmpdir などは本物のまま使える）。
+// `~` 展開や userSettings のルート（rootPathForSource）の期待値がこの値に依存する。
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>();
   return {
@@ -52,6 +67,14 @@ vi.mock('node:os', async (importOriginal) => {
 /**
  * A minimal path-permission context. Callers pass rule buckets by behaviour and
  * trusted directories as paths.
+ *
+ * 日本語
+ * 最小限のパス権限コンテキスト（PathPermissionContext）を作るヘルパー。
+ * 呼び出し側はルールを振る舞い（allow / deny / ask）ごとのバケットで渡し、
+ * 信頼済みの追加ディレクトリはパスの配列で渡す。
+ * 【補足】各バケットは「ルールの出所（source）→ ルール文字列の配列」の Record。
+ * 例: `deny: { projectSettings: ['Read(/secret/**)'] }` は「プロジェクト設定由来で
+ * /secret 以下の Read を拒否」を意味する。出所によってパターンのルート（cwd か homedir か）が変わる。
  */
 function makeContext(
   overrides: {
@@ -72,7 +95,11 @@ function makeContext(
 describe('filesystem', () => {
   // ========================================================================
   // Constants
+  // 定数
   // ========================================================================
+  // 【補足】DANGEROUS_FILES / DANGEROUS_DIRECTORIES は「自動編集（auto-edit）でも必ず確認を挟む」
+  // 対象の一覧。シェル設定や git 設定を書き換えられると、次回のシェル起動・git 操作時に任意コマンドが
+  // 実行され得るため、一覧から消えていないことを固定（pin）している。
 
   describe('constants', () => {
     it('DANGEROUS_FILES should include shell configs', () => {
@@ -104,6 +131,7 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Path Normalization
+  // パスの正規化
   // ========================================================================
 
   describe('normalizeCaseForComparison', () => {
@@ -118,6 +146,8 @@ describe('filesystem', () => {
       () => {
         // On non-Windows, toPosixPath is a no-op since backslashes
         // are not path separators on POSIX systems
+        // Windows 以外では toPosixPath は何もしない。POSIX ではバックスラッシュは
+        // パス区切りではない（ファイル名の一部として有効な文字）ため。
         expect(toPosixPath('C:\\Users\\test\\file.txt')).toBe(
           'C:\\Users\\test\\file.txt',
         );
@@ -149,7 +179,10 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Dangerous File/Directory Detection
+  // 危険なファイル/ディレクトリの検出
   // ========================================================================
+  // 【補足】大文字小文字を区別しないのは、macOS/Windows の既定ファイルシステムでは
+  // `.BASHRC` と `.bashrc` が同じファイルを指すため。区別すると大文字表記で検査をすり抜けられる。
 
   describe('isDangerousFileName', () => {
     it('should detect dangerous filenames', () => {
@@ -185,6 +218,9 @@ describe('filesystem', () => {
     });
   });
 
+  // 【補足】isDangerousFilePathToAutoEdit はフルパスを受け取り、危険ディレクトリ配下か
+  // 危険ファイル名なら true。ただし .qwen 配下でも SAFE_CONFIG_SUBDIRS（skills/agents 等）と
+  // auto-memory 用の memory/ サブツリーは例外として false（自動編集可）になることを検証する。
   describe('isDangerousFilePathToAutoEdit', () => {
     it('should detect files within dangerous directories', () => {
       expect(isDangerousFilePathToAutoEdit('/project/.git/config')).toBe(true);
@@ -256,6 +292,9 @@ describe('filesystem', () => {
     });
   });
 
+  // 【補足】isInternalPath は「Qwen Code 自身が管理する .qwen 内のファイル」（todo.md, memory/,
+  // settings.json 等）かを判定する。内部パスは権限確認なしで扱われるため、許可リスト外（hooks.json）や
+  // `settings.json/malicious.sh` のような名前を悪用したディレクトリ偽装を弾けることが重要。
   describe('isInternalPath', () => {
     const cwd = '/project';
 
@@ -295,7 +334,13 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Windows Path Safety
+  // Windows パスの安全性
   // ========================================================================
+  // 【補足】Windows 特有の「別名でファイルに到達できる」パス形式を検出する。
+  // - ADS（代替データストリーム）: `file.txt:stream` で同じファイルの別ストリームに書ける
+  // - デバイスパス: `\\?\C:\...` や `\\.\COM1`（正規化を迂回する）
+  // - 8.3 短縮名: `PROGRA~1` は `Program Files` の別名
+  // いずれもパターンによるルール照合をすり抜ける手段になり得る。
 
   describe('hasSuspiciousWindowsPathPattern', () => {
     it('should detect ADS (Alternate Data Streams)', () => {
@@ -309,6 +354,7 @@ describe('filesystem', () => {
     });
 
     // skip: 现存失败
+    // スキップ: 現在失敗している既知のテスト（元コメントは中国語「现存失败」）
     it.skip('should detect device paths', () => {
       expect(hasSuspiciousWindowsPathPattern('\\\\?\\C:\\file')).toBe(true);
       expect(hasSuspiciousWindowsPathPattern('\\\\.\\COM1')).toBe(true);
@@ -328,7 +374,13 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Path Safety for Auto-Edit
+  // 自動編集（auto-edit）時のパス安全性
   // ========================================================================
+  // 【補足】checkPathSafetyForAutoEdit の戻り値は判別共用体（discriminated union）。
+  // `safe: false` のときだけ classifierApprovable が存在するので、テストでは `if (!result.safe)` で
+  // 型を絞り込んで（narrowing）から参照している（Java の instanceof 後のキャストに近い）。
+  // classifierApprovable=true は「auto モードの分類器（classifier）が承認できる」、
+  // false は「必ず人間の確認が必要」を意味する。
 
   describe('checkPathSafetyForAutoEdit', () => {
     it('should return safe for normal paths', () => {
@@ -354,6 +406,8 @@ describe('filesystem', () => {
 
     it('should check all provided paths', () => {
       // First path is safe, second is dangerous
+      // 1 つ目は安全、2 つ目は危険。どれか 1 つでも危険なら全体として unsafe になることを確認する。
+      // 【補足】第 2 引数は symlink 解決後のパスなど「実際に触る可能性のある全パス」を想定している。
       const result = checkPathSafetyForAutoEdit('/project/src/main.ts', [
         '/project/src/main.ts',
         '/home/user/.bashrc',
@@ -364,7 +418,12 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Working Directory Checks
+  // 作業ディレクトリの判定
   // ========================================================================
+  // 【補足】作業ディレクトリ = cwd ＋ additionalDirectories（ユーザーが追加で信頼したディレクトリ）。
+  // この範囲内の読み取りは確認なしで許可され、範囲外は ask（確認）になる。
+  // `..` による親ディレクトリ脱出や macOS の /var → /private/var シンボリックリンクを正しく扱えないと、
+  // 範囲外を範囲内と誤判定する（またはその逆）ため、境界ケースを多めに検証している。
 
   describe('allWorkingDirectories', () => {
     it('should include CWD', () => {
@@ -419,6 +478,8 @@ describe('filesystem', () => {
 
     it('should allow directories starting with ".." that are not traversals', () => {
       // '..cache' is a legitimate directory name, not a parent traversal
+      // '..cache' は正当なディレクトリ名であり、親ディレクトリへの遡り（traversal）ではない。
+      // 【補足】単純に「相対パスが '..' で始まるか」で判定すると誤って範囲外扱いになるケース。
       expect(pathInWorkingPath('/workspace/..cache/a.md', '/workspace')).toBe(
         true,
       );
@@ -432,6 +493,7 @@ describe('filesystem', () => {
         false,
       );
       // bare '..' resolves to parent
+      // 単独の '..' は親ディレクトリに解決される
       expect(pathInWorkingPath('/workspace/..', '/workspace')).toBe(false);
     });
   });
@@ -459,7 +521,14 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Pattern Resolution
+  // パターンの解決
   // ========================================================================
+  // 【補足】ルール文字列 `Read(<pattern>)` の <pattern> がどこを起点とするかの決まり:
+  //   1. `//etc/passwd` … 先頭 `//` は絶対パス（ルートは `/`）
+  //   2. `~/docs/**`    … ホームディレクトリ起点
+  //   3. `/src/**`      … 設定の出所に応じたルート（userSettings なら homedir、
+  //                       projectSettings/localSettings/その他なら cwd）起点
+  //   4. `*.test.ts`    … ルートなし（root=null）。どの場所のファイルにもマッチする
 
   describe('rootPathForSource', () => {
     it('should return homedir for userSettings', () => {
@@ -509,7 +578,11 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Rule Matching
+  // ルールの照合
   // ========================================================================
+  // 【補足】matchingRuleForInput(パス, コンテキスト, 'read'|'edit', 振る舞い, cwd) は、
+  // 指定した振る舞い（allow/deny/ask）のバケットから、パスに一致する最初のルールを返す（なければ null）。
+  // 'read' なら Read(...) ルール、'edit' なら Edit(...) ルールが対象になる。
 
   describe('matchingRuleForInput', () => {
     it('should match a simple file pattern', () => {
@@ -607,6 +680,8 @@ describe('filesystem', () => {
         '/project',
       );
       // Tool-wide rules (no content) don't participate in pattern matching
+      // 括弧なしの `Read` のようなツール全体ルール（content なし）はパターン照合に参加しない。
+      // 【補足】ツール全体ルールは別の段階（ツール単位のルール判定）で処理されるため、ここでは null になる。
       expect(rule).toBeNull();
     });
 
@@ -630,7 +705,17 @@ describe('filesystem', () => {
 
   // ========================================================================
   // Permission Check Pipelines
+  // 権限チェックのパイプライン
   // ========================================================================
+  // 【補足】checkRead/WritePermissionForPath はパス 1 つに対する最終判定（kind: allow/ask/deny）を返す。
+  // 判定順序のおおまかなイメージ（テストから読み取れる優先順位）:
+  //   1. 明示的な deny ルール（内部パスの特例よりも優先）
+  //   2. 内部パス（auto-memory / plan ファイル / プロジェクト temp）の許可（ask ルールより優先）
+  //   3. 危険パス・ネットワークパス・symlink 脱出などの安全性チェック → ask
+  //   4. allow ルール、作業ディレクトリ内の読み取り → allow
+  //   5. それ以外 → ask
+  // 書き込みは作業ディレクトリ内でも既定で ask。モード（acceptEdits 等）に応じた最終決定は
+  // 上位の resolveByMode / resolveAutoMode 側で行われる、という役割分担になっている。
 
   describe('checkReadPermissionForPath', () => {
     it('should allow reads within working directory', () => {
@@ -643,6 +728,11 @@ describe('filesystem', () => {
       expect(result.kind).toBe('allow');
     });
 
+    // 【補足】UNC パス（`\\server\share`）を読むと Windows は自動で SMB 接続し、NTLM 認証情報を
+    // 相手サーバーへ送ってしまう恐れがある。そのため Windows 上でのみ ask にする。
+    // vi.stubGlobal で process を「platform だけ差し替えた複製」に置き換え、OS を偽装している
+    // （Object.create で元の process をプロトタイプにするので他のプロパティは本物のまま）。
+    // finally の vi.unstubAllGlobals() で必ず元に戻し、後続テストに影響させない。
     it('should ask for UNC paths (Windows-only enforcement)', () => {
       vi.stubGlobal(
         'process',
@@ -685,6 +775,7 @@ describe('filesystem', () => {
     });
 
     // skip: 现存失败
+    // スキップ: 現在失敗している既知のテスト（元コメントは中国語「现存失败」）
     it.skip('should deny suspicious Windows paths', () => {
       const ctx = makeContext();
       const result = checkReadPermissionForPath(
@@ -709,6 +800,8 @@ describe('filesystem', () => {
       expect(result.kind).toBe('deny');
     });
 
+    // 【補足】plan ファイル = plan モードでエージェントが書く計画書（<設定ホーム>/plans/*.md）。
+    // 作業ディレクトリ外にあるが、エージェント自身の作業ファイルなので読み取りは確認なしで許可される。
     it('should allow plan file reads in plan mode outside the working directory', () => {
       const ctx = makeContext();
       const planFilePath = path.join(
@@ -724,6 +817,12 @@ describe('filesystem', () => {
       // Behavior change: plan files are now exempted in any mode via the
       // InternalPaths.isSessionPlanFile sub-domain, decoupling exemption from
       // context.planModeActive. Plan files are now mode-independent.
+      //
+      // 日本語
+      // 振る舞いの変更: plan ファイルは InternalPaths.isSessionPlanFile サブドメインにより
+      // どのモードでも免除されるようになり、免除の判定が context.planModeActive から切り離された。
+      // つまり plan ファイルの扱いはモードに依存しない。
+      // 【補足】そのため上のテストと同じ入力・同じ期待値になっている（モード指定がもはや無い）。
       const ctx = makeContext();
       const planFilePath = path.join(
         getConfigHomeDir(),
@@ -734,6 +833,9 @@ describe('filesystem', () => {
       expect(result.kind).toBe('allow');
     });
 
+    // 【補足】ユーザーが明示的に書いた deny ルールは、内部パスの特例よりも常に優先される。
+    // `/${toPosixPath(...)}/**` と先頭に `/` を足しているのは、絶対パスを `//...` 形式の
+    // 絶対パスパターンにするため（上の patternWithRoot のテスト参照）。
     it('should keep explicit read deny rules above plan file reads', () => {
       const planFilePath = path.join(
         getConfigHomeDir(),
@@ -781,6 +883,11 @@ describe('filesystem', () => {
       }
     });
 
+    // 【補足】ask を返すとき、UI に「今後このディレクトリの読み取りを常に許可する」選択肢を出すための
+    // 提案（suggestions）が付く。実在ディレクトリが対象なら、そのディレクトリ自体を `Read(//<dir>/**)` として
+    // セッション単位で許可する提案になることを検証する。実ファイルシステムを使うため
+    // mkdtempSync で一時ディレクトリを作り、finally で必ず削除する。
+    // realpathSync は macOS の /var → /private/var のような symlink を解決して期待値をぶれさせないため。
     it.skipIf(process.platform === 'win32')(
       'should suggest the target directory when reading an existing directory outside the working directory',
       () => {
@@ -822,6 +929,9 @@ describe('filesystem', () => {
       },
     );
 
+    // 【補足】auto-memory = エージェントが会話をまたいで覚えておく情報を書くメモリファイル。
+    // ユーザー単位（<設定ホーム>/memory/）とプロジェクト単位（.qwen/projects/<id>/memory/）の 2 種類があり、
+    // どちらも作業ディレクトリ外だが内部パスとして読み取り許可される。
     it('should allow auto-memory reads in default mode', () => {
       const ctx = makeContext();
       const autoMemoryPaths = [
@@ -854,6 +964,9 @@ describe('filesystem', () => {
       expect(result.kind).toBe('deny');
     });
 
+    // 【補足】作業ディレクトリ内に「外部ファイルを指すシンボリックリンク」を置いて読ませる攻撃の検証。
+    // パス文字列上は src/secret-link.txt（作業ディレクトリ内）だが、実体は外にあるため ask になり、
+    // メッセージに解決先の実パスが含まれることを確認する。Windows は symlink 作成に権限が要るのでスキップ。
     it.skipIf(process.platform === 'win32')(
       'should ask for a relative symlink file that resolves outside the working directory',
       () => {
@@ -896,6 +1009,9 @@ describe('filesystem', () => {
     );
   });
 
+  // 【補足】書き込み判定。このレイヤーでは「モード」を受け取らないため、作業ディレクトリ内の
+  // 通常ファイルでも ask を返し、acceptEdits モードなら allow に変える処理は上位の resolveByMode が担う。
+  // テスト名に acceptEdits/auto モードとあっても同じ入力になっているのはこのため（歴史的経緯の名残）。
   describe('checkWritePermissionForPath', () => {
     it('should return ask for writes in working dir when acceptEdits mode (allow decision in resolveByMode)', () => {
       const ctx = makeContext();
@@ -1018,6 +1134,8 @@ describe('filesystem', () => {
       expect(result.kind).toBe('deny');
     });
 
+    // 【補足】deny とは逆に、ask ルールよりは内部パスの許可が優先される（internal → ask の順）。
+    // メモリ書き込みのたびに確認が出るとエージェントの記憶機能が実用にならないため。
     it('should allow auto-memory (internal) writes above explicit write ask rules (internal before ask)', () => {
       const projectMemoryDir = `/Users/u/${PROJECT_CONFIG_DIR_NAME}/projects/-Users-u-cli-app/memory`;
       const ctx = makeContext({
@@ -1046,6 +1164,9 @@ describe('filesystem', () => {
       }
     });
 
+    // 【補足】it.each は配列の各要素でテストを 1 本ずつ生成する（JUnit の @ParameterizedTest に相当）。
+    // テスト名の %s に要素が埋め込まれる。プロジェクトの settings.json は権限ルール自体を含むため、
+    // 書き換えは safetyCheck（protectedPath）扱いの ask にしつつ、分類器による承認は可能とする。
     it.each(['settings.json', 'settings.local.json'])(
       `should route project ${PROJECT_CONFIG_DIR_NAME}/%s writes to a classifier-approvable safety check`,
       (file) => {
@@ -1065,6 +1186,9 @@ describe('filesystem', () => {
       },
     );
 
+    // 【補足】skills/agents/commands など .qwen 配下の「拡張用」ディレクトリは、通常の書き込みと同じ
+    // ask 扱い（safetyCheck ではない）になることを検証。`Commands`（大文字）や worktrees 配下の
+    // 入れ子 .qwen も同様に扱われる。
     it('should not treat config extension writes as a safety check', () => {
       const D = PROJECT_CONFIG_DIR_NAME;
       const reviewed = [
@@ -1092,8 +1216,16 @@ describe('filesystem', () => {
       expect(result.kind).toBe('ask');
       // Tool no longer adds mode-specific suggestions — that's resolveByMode's job.
       // The full pipeline (hasPermissionsToUseTool) will include the setMode suggestion.
+      //
+      // 日本語
+      // このツール層はもうモード固有の提案を付けない。それは resolveByMode の役目。
+      // パイプライン全体（hasPermissionsToUseTool）を通すと setMode の提案
+      // （「acceptEdits モードに切り替える」など）が含まれる。
     });
 
+    // 【補足】書き込み版の symlink 脱出テスト。linked → 外部ディレクトリへの symlink があり、
+    // その先の deep/new-file.txt はまだ存在しない。存在しないパスでも、存在する親までを解決して
+    // 実際の書き込み先（outside/deep/new-file.txt）が作業ディレクトリ外だと検出できる必要がある。
     it.skipIf(process.platform === 'win32')(
       'should ask before acceptEdits writes through a relative symlink directory outside the working directory',
       () => {
@@ -1132,7 +1264,10 @@ describe('filesystem', () => {
 
   // ========================================================================
   // File Read Ignore Patterns
+  // ファイル読み取りの除外パターン
   // ========================================================================
+  // 【補足】getFileReadIgnorePatterns は Read の deny ルールを「ルート → ignore パターン」の Map に変換する。
+  // glob/grep などの検索系ツールが、読み取り禁止ファイルを結果から除外するために使う。
 
   describe('getFileReadIgnorePatterns', () => {
     it('should return empty map when no deny rules', () => {
@@ -1154,6 +1289,16 @@ describe('filesystem', () => {
 });
 
 
+// 【補足】設定ホーム（通常 ~/.qwen）自体がシンボリックリンクになっている環境での検証。
+// ツール出力（例: web_fetch の結果）は <設定ホーム>/tmp/<サニタイズ済み cwd>/tool-outputs/ に保存され、
+// エージェントが後から読み返せるよう内部パスとして読み取り許可される。
+// 検証ポイント:
+//   1. symlink 経由のパスでも実パスでも許可される
+//   2. 設定ホーム名の `%20` を勝手にデコードして別ディレクトリ（'config root'）を信頼しない
+//   3. deny ルールは内部許可より優先
+//   4. 他プロジェクトの temp や、temp 内から外へ出る symlink は許可しない
+// beforeEach で一時ディレクトリに storage（実体）と config（symlink）を作り、
+// setConfigHomeDirOverride で設定ホームを差し替える。afterEach で元に戻して後始末する。
 describe.skipIf(process.platform === 'win32')(
   'project temp reads through a symlinked config home',
   () => {
@@ -1253,6 +1398,10 @@ describe.skipIf(process.platform === 'win32')(
         );
       }
       // Resolving the entire temp prefix would accidentally trust this escape.
+      // temp プレフィックス全体を realpath で解決してしまうと、この脱出を誤って信頼してしまう。
+      // 【補足】プロジェクト temp ディレクトリそのものを外部への symlink に差し替えたケース。
+      // 「解決後のパスが解決後の temp ディレクトリ配下か」で判定すると、temp=outside と見なされて
+      // outside/secret.md が許可されてしまう。実装はこれを防げていることを確認する。
       fs.rmSync(path.join(configHome, 'tmp', sanitizePath(cwd)), {
         recursive: true,
       });
@@ -1272,6 +1421,9 @@ describe.skipIf(process.platform === 'win32')(
   },
 );
 
+// 【補足】テスト内で使う「現在の設定ホームディレクトリ」を返すヘルパー。
+// ESM の import 宣言は位置に関係なくモジュール評価前に処理されるので、ファイル末尾に書いても
+// 上のテストから使える（function 宣言も巻き上げ（hoisting）されるため同様）。
 import { qwenInternalPathDeps } from './internal-path-deps.js';
 function getConfigHomeDir(): string {
   return qwenInternalPathDeps.resolve({ cwd: '/project' }).userConfigDir!;

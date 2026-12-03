@@ -9,6 +9,19 @@ import {
 } from './transcriptAdapter';
 import { isAskUserPermission } from '../utils/askUserPermission';
 
+// 【補足】このファイルの役割: transcriptAdapter.ts のテスト。
+// daemon のトランスクリプト（会話ログのブロック列）から「未解決の権限確認要求」を取り出して
+// UI の確認ダイアログ用データ（PermissionRequest）に変換する extractPendingPermission() と、
+// その軽量版の判定関数 isAskUserPermissionBlock() を検証する。
+// 権限ダイアログはユーザーが「このツール実行を許可するか」を判断する画面なので、
+//   - モデルが作った入力を省略・改ざんせず正確に見せること
+//   - 制御文字などで表示を偽装されないこと
+//   - 内部メタデータを本文として誤表示しないこと
+// が重要であり、それらを中心にテストしている。
+
+// 【補足】ブロック配列から最小限の DaemonTranscriptState を組み立てるテスト用ヘルパー。
+// extractPendingPermission() 自体はブロック配列しか見ないが、実際の呼び出し側と同じく
+// state.blocks を渡す形にそろえるために使っている。各インデックス類は空で十分。
 function state(blocks: DaemonTranscriptBlock[]): DaemonTranscriptState {
   return {
     blocks,
@@ -30,6 +43,8 @@ function state(blocks: DaemonTranscriptBlock[]): DaemonTranscriptState {
 }
 
 describe('extractPendingPermission', () => {
+  // 【補足】toolCall 部分だけを差し替えられる、汎用（generic プレビュー）の未解決権限ブロックを作るヘルパー。
+  // title は '{}' にしてあり、「本文が無いとき title にフォールバックした」ことが見分けられるようにしている。
   const genericPermission = (
     toolCall: Record<string, unknown>,
   ): DaemonTranscriptBlock => ({
@@ -45,6 +60,14 @@ describe('extractPendingPermission', () => {
     updatedAt: 1,
   });
 
+  // 【補足】ツールが説明用の content を持たない場合、入力パラメータそのものを JSON で本文に表示する。
+  // 入力の置き場所は rawInput / input / args のどれでも受け付ける（送信元の形式差の吸収）。
+  // テストデータの工夫:
+  //   - 絵文字 3980 個の長い文字列と末尾の 'END  ' → 途中で切り詰められず「完全に」表示されること
+  //   - \u202e（右から左への書き換え制御）・\u0085（C1 制御文字）・\u{e0001}（タグ文字）
+  //     → 見えない文字がそのまま出ず \uXXXX にエスケープされること（表示偽装の防止）
+  //   - それでも JSON.parse すれば元の入力と一致すること（エスケープが情報を壊さない）
+  //   - rawInput には元のオブジェクトが同一参照のまま入ること
   it.each(['rawInput', 'input', 'args'])(
     'shows complete literal %s when a generic tool has no content',
     (field) => {
@@ -66,6 +89,8 @@ describe('extractPendingPermission', () => {
     },
   );
 
+  // 【補足】入力が空オブジェクトなら '{}' を入力として出さず、タイトルにフォールバックする
+  // （ここでは title がたまたま '{}' なので content は '{}' だが、contentIsInput が付かない点で区別する）。
   it('does not surface an empty parameter object as the approval body', () => {
     const permission = extractPendingPermission([
       genericPermission({ rawInput: {} }),
@@ -74,6 +99,7 @@ describe('extractPendingPermission', () => {
     expect(permission?.contentIsInput).toBeUndefined();
   });
 
+  // 【補足】タイトルと入力プレビューが同じ文字列でも「重複だから」と本文を省略しないことを確認する。
   it('does not hide a parameter preview identical to the title', () => {
     const input = { key: 'value' };
     const text = JSON.stringify(input, null, 2);
@@ -88,6 +114,9 @@ describe('extractPendingPermission', () => {
     });
   });
 
+  // 【補足】ツールが明示的な説明テキストや diff を content に持つ場合はそれを優先し、
+  // 入力パラメータ（privateParameter）は本文に一切出さないことを確認する。
+  // テキストの場合は { type: 'content', content: { type: 'text' } } の入れ子が平らな text ブロックに変換される。
   it('preserves explicit content and diff previews', () => {
     for (const content of [
       [
@@ -116,6 +145,8 @@ describe('extractPendingPermission', () => {
     }
   });
 
+  // 【補足】diff のパスや本文に含まれる制御文字（ここでは \u202e）も、表示前にエスケープされることを確認する。
+  // ファイル名を逆向き表示にして別のファイルに見せかける、といった偽装を防ぐため。
   it('escapes control characters in diff previews', () => {
     const permission = extractPendingPermission([
       genericPermission({
@@ -140,6 +171,8 @@ describe('extractPendingPermission', () => {
     ]);
   });
 
+  // 【補足】rawInput 等が無い toolCall の場合、toolCallId・status・_meta といった管理用メタデータを
+  // 「入力パラメータ」と誤解して本文に表示しないことを確認する（タイトルにフォールバックする）。
   it('does not turn toolCall metadata into a parameter preview', () => {
     const permission = extractPendingPermission([
       genericPermission({
@@ -152,6 +185,10 @@ describe('extractPendingPermission', () => {
     expect(permission?.contentIsInput).toBeUndefined();
   });
 
+  // 【補足】AskUserQuestion（モデルがユーザーに質問するツール）の権限要求を変換したとき、
+  // 選択肢の id/label/kind と、質問 UI が使う rawInput.questions が正しく取り出されることを確認する。
+  // 中国語のデータは多言語文字列がそのまま保持されることの確認も兼ねている。
+  // 【補足】`as DaemonTranscriptBlock` は TS の型アサーション（Java のキャストに近いが実行時検査はしない）。
   it('extracts pending AskUserQuestion options and raw input', () => {
     const permission = {
       id: 'perm-1',
@@ -207,6 +244,9 @@ describe('extractPendingPermission', () => {
     });
   });
 
+  // 【補足】以下 2 つと末尾の 1 つは toolCallId の取り出し順の確認:
+  // toolCall.toolCallId → 無ければ toolCall.id → どちらも無ければ undefined。
+  // toolCallId は権限ダイアログと、トランスクリプト上の対応するツール呼び出し表示を結び付けるのに使う。
   it('extracts toolCallId from toolCall.toolCallId', () => {
     const permission = {
       id: 'perm-tc1',
@@ -247,6 +287,7 @@ describe('extractPendingPermission', () => {
     expect(result?.toolCallId).toBe('call-xyz');
   });
 
+  // 【補足】ツール名はタイトル（'Agent: ...'）や kind（'other'）からではなく、_meta.toolName から取ることを確認する。
   it('extracts the canonical toolName from toolCall._meta', () => {
     const permission = {
       id: 'perm-agent',
@@ -272,6 +313,9 @@ describe('extractPendingPermission', () => {
     expect(result?.toolName).toBe('agent');
   });
 
+  // 【補足】プランモード終了（exit_plan_mode）の承認要求では、content のテキスト（計画本文）が本文になり、
+  // _meta.qwenTodoApproval から planId / sourceCallId が todoPlan として取り出されることを確認する。
+  // UI はこれを使って「どの TODO 計画の承認か」を表示する【推測】。
   it('extracts the plan body from exit-plan permission content', () => {
     const permission = {
       id: 'perm-plan',
@@ -352,6 +396,9 @@ describe('extractPendingPermission', () => {
   });
 });
 
+// 【補足】isAskUserPermissionBlock() は「ユーザーへの質問ツールの権限要求か」を、本文の組み立てを省いて
+// 安く判定する関数。毎レンダー呼ばれるため軽量版が存在する。ここでは結果が正式な経路
+// isAskUserPermission(extractPendingPermission(...)) と常に一致することを検証する（2 つの実装のずれ防止）。
 describe('isAskUserPermissionBlock', () => {
   const permissionBlock = (
     toolCall: Record<string, unknown>,
@@ -371,6 +418,11 @@ describe('isAskUserPermissionBlock', () => {
       updatedAt: 1,
     }) as DaemonTranscriptBlock;
 
+  // 【補足】テーブル駆動テスト。各行は [toolCall の形, 質問ツールと判定されるべきか]:
+  //   - questions を rawInput / input / args のどこに持っていても質問扱い
+  //   - _meta.toolName が ask_user_question なら質問、別のツール名なら questions があっても質問ではない
+  //   - 空入力や exit_plan_mode は質問ではない
+  // `%j` はテスト名に値を JSON で埋め込む vitest の書式指定。
   it.each([
     [{ rawInput: { questions: [{ question: 'Q?' }] } }, true],
     [{ input: { questions: [{ question: 'Q?' }] } }, true],
@@ -409,6 +461,8 @@ describe('isAskUserPermissionBlock', () => {
     },
   );
 
+  // 【補足】すでに回答済み（resolved）の要求は、質問であっても false。正式な経路でも
+  // extractPendingPermission() が null を返すので一致する。
   it('returns false for a resolved permission, like the canonical extraction', () => {
     const block = permissionBlock(
       { rawInput: { questions: [{ question: 'Q?' }] } },

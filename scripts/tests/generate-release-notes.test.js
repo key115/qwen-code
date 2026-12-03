@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: scripts/generate-release-notes.js（AI 支援のリリースノート生成）のテスト。
+// このスクリプトは .github/workflows/finalize-release.yml から呼ばれ、次の流れでリリースノートを作る:
+//   1. GitHub の「自動生成リリースノート」（generate-notes API）本文から PR 一覧を抽出（parseGeneratedEntries）
+//   2. GraphQL で各 PR の本文・ラベルを取得して付加（buildPullRequestQuery / enrichEntries）
+//   3. OpenAI 互換 API の LLM に、PR ごとの要約（英/中）→ ハイライト → テーマ分けを依頼（generateAiContent）
+//   4. テーマが得られれば v2 形式（英中バイリンガルのダイジェスト + 折りたたみの全 PR 一覧）、
+//      得られなければ v1 形式（ハイライト + カテゴリ別の全 PR 一覧）で Markdown を描画
+// 重要な設計方針（テストの多くはこれを検証している）:
+//   - 全 PR が必ず 1 回は載ること（LLM が失敗・暴走しても情報が欠けない）。失敗時は PR タイトルにフォールバック。
+//   - LLM 出力は信頼しない入力として扱う。リンク・HTML・メンション・Markdown 構造の注入を拒否し、
+//     画像は GitHub がホストする許可リストの URL だけに限定する（リリースページの改ざん・フィッシング対策）。
+//   - 劣化（degraded）したときは警告として GitHub Actions のログ/ステップサマリーに残す。
+// LLM 呼び出しは complete(request) という関数として注入される（依存性注入）ので、テストでは
+// 実 API の代わりに固定の JSON を返す偽関数を渡している。request.kind は 'summaries' / 'highlights' / 'themes'。
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
@@ -34,6 +48,8 @@ import {
   tryAppendDegradedStepSummary,
 } from '../generate-release-notes.js';
 
+// 【補足】PR 番号から PR の URL を作るヘルパーと、テスト用の PR エントリを作るヘルパー。
+// entry の形（number / title / url / author / labels / body）は enrichEntries() 後のエントリと同じ。
 const PR = (number) => `https://github.com/QwenLM/qwen-code/pull/${number}`;
 
 const entry = (number, title, labels = []) => ({
@@ -45,6 +61,10 @@ const entry = (number, title, labels = []) => ({
   body: '',
 });
 
+// 【補足】parseGeneratedEntries(): GitHub 自動生成ノートの箇条書き行（`* タイトル by @作者 in PR URL`）を
+// 構造化する。これが「正」の PR 一覧になるので、1 行でも読み落とすとリリースノートから PR が消える。
+// そのため、形式が想定外の行があれば黙って捨てずに例外を投げる（2 件目のテスト）。
+// 共同作者（with @Copilot）は coAuthors に、作者表記が無い行は author: null として残す。
 describe('parseGeneratedEntries', () => {
   it('extracts the authoritative PR list from GitHub generated notes', () => {
     const body = [
@@ -117,6 +137,9 @@ describe('parseGeneratedEntries', () => {
   });
 });
 
+// 【補足】classifyChange(): Conventional Commits のタイトル接頭辞（feat/fix/perf/docs...）やラベルから
+// 「Features / Bug Fixes / ...」の分類を決める。LLM を使わない決定的（deterministic）な処理。
+// breaking-change ラベルはタイトルより優先し、接頭辞の無いタイトルは type/... 等のラベルで分類する。
 describe('classifyChange', () => {
   it.each([
     ['feat(cli): add x', [], 'Features'],
@@ -126,6 +149,9 @@ describe('classifyChange', () => {
     ['test(core): cover x', [], 'Internal Changes'],
     // Object.prototype members must fall back like any unknown type instead
     // of resolving to their inherited truthy value.
+    // Object.prototype のメンバー名（constructor 等）も、未知の型と同じくフォールバックしなければならない。
+    // 継承された truthy な値に解決されてはならない。
+    // 【補足】JS のオブジェクトを辞書として使うと TYPE_CATEGORIES['constructor'] が関数を返してしまう落とし穴の回帰テスト。
     ['constructor: rebuild session flow', [], 'Internal Changes'],
     ['__proto__: rebuild session flow', [], 'Internal Changes'],
   ])('classifies %s deterministically', (title, labels, expected) => {
@@ -153,6 +179,9 @@ describe('classifyChange', () => {
   });
 });
 
+// 【補足】v1 形式（テーマが無いときのフォールバック）の描画。ハイライトの PR は本文に 2 回
+// （ハイライトと一覧）、それ以外は一覧に 1 回だけ現れる＝「全 PR がちょうど 1 回一覧に載る」ことを数えて確認する。
+// 先頭の <!-- qwen-release-notes:v1 --> は、どの形式で生成したかを示す目印の HTML コメント。
 describe('renderReleaseNotes', () => {
   it('renders highlights and every PR exactly once in the complete list', () => {
     const entries = [
@@ -208,6 +237,10 @@ describe('renderReleaseNotes', () => {
   });
 });
 
+// 【補足】isAllowedImageUrl(): リリースノートに埋め込んでよい画像 URL かを判定するセキュリティ上重要な関数。
+// 許可するのは GitHub のアップロード領域（user-attachments 等）と、コミット SHA で固定された
+// raw.githubusercontent.com の URL だけ。外部ホスト・ブランチ名指定・パス操作のトリックを拒否する。
+// （リリースページに任意の外部画像を出すと、閲覧者の追跡や後からの画像差し替えに悪用されうるため。）
 describe('isAllowedImageUrl', () => {
   it.each([
     'https://github.com/user-attachments/assets/abc-123',
@@ -221,13 +254,19 @@ describe('isAllowedImageUrl', () => {
   it.each([
     // camo signs arbitrary external URLs with a deployment-wide key, so it
     // would re-admit every host the allowlist exists to exclude.
+    // camo はデプロイ全体で共通の鍵で任意の外部 URL に署名するので、
+    // 許可すると、許可リストが排除するために存在するあらゆるホストを再び許すことになる。
     'https://camo.githubusercontent.com/dead/beef',
     // Branch refs are mutable: the repo owner can swap the image in an
     // already-published release.
+    // ブランチ参照は可変: リポジトリ所有者が公開済みリリースの画像を差し替えられてしまう。
     'https://raw.githubusercontent.com/QwenLM/qwen-code/main/docs/x.png',
     // GitHub's fetchers normalize before serving: empty path segments and
     // %2F shift the validated position, dot segments resolve away, and
     // CommonMark strips backslash escapes at render time.
+    // GitHub の取得処理は配信前に URL を正規化する: 空のパス区間や %2F は検証した位置をずらし、
+    // ドット区間（..）は解決されて消え、CommonMark は描画時にバックスラッシュエスケープを取り除く。
+    // 【補足】つまり「検証時の見た目」と「実際に取得されるパス」がずれる細工を、すべて拒否する必要がある。
     'https://raw.githubusercontent.com/attacker//0123456789abcdef0123456789abcdef01234567/main/payload.png',
     'https://raw.githubusercontent.com/attacker/repo%2Fsub/0123456789abcdef0123456789abcdef01234567/main/payload.png',
     'https://raw.githubusercontent.com/QwenLM/qwen-code/0123456789abcdef0123456789abcdef01234567/../../other/repo/main/payload.png',
@@ -244,6 +283,10 @@ describe('isAllowedImageUrl', () => {
   });
 });
 
+// 【補足】extractImages(): PR 本文から画像（Markdown の ![alt](url)、<img src>、画像拡張子の素の URL）を
+// 本文の出現順に集める。v2 形式でダイジェストのスクリーンショットとして表示される。
+// 抽出した URL と alt はそのまま ![alt](url) に埋め込まれるため、構文を壊す文字（) や ` や空白、
+// ] や \ など）を含むものは捨てる・無害化する。1 PR あたりの上限（既定 2 枚）と重複除去も検証する。
 describe('extractImages', () => {
   const ATTACHMENT = 'https://github.com/user-attachments/assets/abc-123';
   const ATTACHMENT_2 = 'https://github.com/user-attachments/assets/def-456';
@@ -333,6 +376,7 @@ describe('extractImages', () => {
       { url: ATTACHMENT, alt: 'ab' },
     ]);
     // Stripping the bracket exposes a trailing backslash that must go too.
+    // 角括弧を取り除くと末尾のバックスラッシュが露出するので、それも取り除かなければならない。
     expect(extractImages(`![a\\[](${ATTACHMENT})`)).toEqual([
       { url: ATTACHMENT, alt: 'a' },
     ]);
@@ -369,6 +413,9 @@ describe('extractImages', () => {
   });
 });
 
+// 【補足】normalizeAppendixTitle(): 付録（全 PR 一覧）用に PR タイトルを整える。
+// 例: 'feat(web-shell): x' → 'web-shell: x'（見出しで分類済みなので型名は不要）、'fix: x' → 'x'。
+// Markdown リンク [docs](url) は角括弧を外して無効化する（PR タイトルは外部の人も書けるため）。
 describe('normalizeAppendixTitle', () => {
   it.each([
     [
@@ -392,6 +439,8 @@ describe('normalizeAppendixTitle', () => {
     ['Update README', 'Update README'],
     // Types that classifyChange routes to Internal Changes keep their
     // prefix: the Internal Changes heading alone does not name them.
+    // classifyChange が Internal Changes に振り分ける型は接頭辞を残す。
+    // Internal Changes という見出しだけでは、それが revert なのか ci なのか分からないため。
     [
       'revert: fix crash when opening settings',
       'revert: fix crash when opening settings',
@@ -405,6 +454,10 @@ describe('normalizeAppendixTitle', () => {
   });
 });
 
+// 【補足】v2 形式の描画テスト。構成は概ね次のとおり:
+//   <!-- qwen-release-notes:v2 --> / Highlights / Breaking Changes（英中併記）/ テーマごとの節 /
+//   どのテーマにも入らない PR の「Other Changes」/ 中文摘要ブロック / <details> で折りたたんだ全 PR 一覧
+// 以下の base は 4 件の PR（4 番は破壊的変更）と 2 テーマ、1 ハイライトから成る共通入力。
 describe('renderReleaseNotesV2', () => {
   const entries = [
     entry(1, 'feat(web-shell): upload files'),
@@ -457,6 +510,7 @@ describe('renderReleaseNotesV2', () => {
     repo: 'QwenLM/qwen-code',
   };
 
+  // 【補足】PR タイトル中のリンクは付録で無効化される（攻撃者のリンクをリリースページに出さない）。
   it('renders PR titles in the appendix without live links', () => {
     const markdown = renderReleaseNotesV2({
       entries: [entry(5, 'fix: see [docs](https://attacker.example/q)')],
@@ -492,6 +546,9 @@ describe('renderReleaseNotesV2', () => {
     // Once in the catch-all digest and once in the Internal Changes appendix;
     // an inherited prototype member used to classify as a non-string that
     // matched no section, silently dropping the appendix occurrence.
+    // catch-all のダイジェストに 1 回、付録の Internal Changes に 1 回。
+    // 以前は継承された prototype のメンバーが文字列でない分類値になり、どの節にも一致せず、
+    // 付録での掲載が黙って消えていた。
     expect(markdown.match(/\[#1\]/g)).toHaveLength(2);
   });
 
@@ -504,17 +561,20 @@ describe('renderReleaseNotesV2', () => {
       `Upload files straight into the Web Shell composer. ([#1](${PR(1)}))`,
     );
     // Breaking changes are bilingual and stay out of the appendix.
+    // 破壊的変更は英中併記で、付録には載らない。
     expect(markdown).toContain(
       `Removes the legacy v1 API endpoint. ([#4](${PR(4)})) by @alice`,
     );
     expect(markdown).toContain('  - 移除旧版 v1 API 端点。');
     // Themes with intro, then the catch-all for the unassigned PR.
+    // 導入文付きのテーマ、その後にどのテーマにも割り当てられなかった PR 用の catch-all（Other Changes）。
     expect(markdown.indexOf('## Web Shell')).toBeGreaterThan(0);
     expect(markdown).toContain('Composer uploads landed this release.');
     expect(markdown).toContain('## Desktop');
     expect(markdown).toContain('## Other Changes');
     expect(markdown).toContain(`Tidies CI runner setup. ([#3](${PR(3)}))`);
     // Chinese block mirrors highlights and themes.
+    // 中国語ブロックはハイライトとテーマを同じ構成で繰り返す。
     expect(markdown).toContain('---\n\n## 中文摘要');
     expect(markdown).toContain('### 亮点');
     expect(markdown).toContain(
@@ -525,6 +585,7 @@ describe('renderReleaseNotesV2', () => {
     expect(markdown).toContain('### 桌面应用');
     expect(markdown).toContain('### 其他变更');
     // Appendix: collapsed, normalized titles, authors kept, no breaking PR.
+    // 付録: 折りたたみ表示、タイトルは正規化、作者は残す、破壊的変更の PR は含めない。
     expect(markdown).toContain('<details>');
     expect(markdown).toContain(
       '<summary>Complete Change List (3 pull requests)</summary>',
@@ -556,12 +617,15 @@ describe('renderReleaseNotesV2', () => {
       1,
     );
     // The Chinese digest and the appendix carry no images.
+    // 中国語ダイジェストと付録には画像を載せない。
     expect(markdown.indexOf('## 中文摘要')).toBeLessThan(
       markdown.indexOf('</details>'),
     );
     expect(imageIndex).toBeLessThan(markdown.indexOf('---'));
   });
 
+  // 【補足】1 PR 2 枚 × 5 PR = 10 枚あっても、リリース全体の上限 8 枚までしか描画しない。
+  // 正規表現 /^ {2}!\[/gm は「行頭に空白 2 つ + ![」＝ダイジェスト項目の下にぶら下げた画像行を数えている。
   it('caps the total number of rendered images per release', () => {
     const images = new Map();
     for (const number of [1, 2, 3, 4, 5]) {
@@ -602,6 +666,7 @@ describe('renderReleaseNotesV2', () => {
 
     expect(markdown.match(/^ {2}!\[/gm)).toHaveLength(8);
     // The degraded-release shape keeps its user-visible placeholders.
+    // 劣化したリリースの形でも、利用者に見えるプレースホルダー文言は残す。
     expect(markdown).toContain('_See the complete change list below._');
     expect(markdown).toContain('No known breaking changes.');
     expect(markdown).toContain(
@@ -617,12 +682,15 @@ describe('renderReleaseNotesV2', () => {
 
     expect(markdown).toContain(`支持上传。 ([#1](${PR(1)}))`);
     // Entry 2 has no Chinese summary, so its English one is shown instead.
+    // エントリ 2 には中国語要約が無いので、代わりに英語の要約を表示する。
     const zhSection = markdown.slice(markdown.indexOf('## 中文摘要'));
     expect(zhSection).toContain(
       `Fixes the macOS icon safe area. ([#2](${PR(2)}))`,
     );
   });
 
+  // 【補足】ここから: 中国語訳が実質的に無い（無い、または英語と同じ文の繰り返し）場合は、
+  // 空っぽに見える「中文摘要」ブロックや、英語と同じ内容の中国語サブ行を出さないことを確認する。
   it('omits the Chinese block and bilingual sub-lines without translations', () => {
     const englishOnlyThemes = themes.map((theme) => ({
       ...theme,
@@ -679,6 +747,8 @@ describe('renderReleaseNotesV2', () => {
     expect(markdown).not.toContain('## 中文摘要');
   });
 
+  // 【補足】要約が無く PR タイトルにフォールバックしたダイジェスト項目も、付録と同じ正規化
+  // （'feat(web-shell): ' → 'web-shell: '）を受けること。
   it('normalizes fallback titles in digest items like the appendix does', () => {
     const markdown = renderReleaseNotesV2({
       ...base,
@@ -717,9 +787,11 @@ describe('renderReleaseNotesV2', () => {
     });
 
     // Entry 4 appears exactly once: in the bilingual breaking section.
+    // エントリ 4 はちょうど 1 回だけ、英中併記の破壊的変更セクションに現れる。
     expect(markdown.match(/\[#4\]/g)).toHaveLength(1);
     expect(markdown).toContain('## API');
     // A theme whose only item is breaking collapses away entirely.
+    // 項目が破壊的変更だけのテーマは丸ごと消える。
     expect(markdown).not.toContain('Only breaking');
     expect(markdown).not.toContain('仅破坏性');
   });
@@ -733,8 +805,10 @@ describe('renderReleaseNotesV2', () => {
     });
 
     // The breaking section keeps its bilingual sub-line...
+    // 破壊的変更セクションは英中併記のサブ行を残す…
     expect(markdown).toContain('  - 移除旧版 v1 API 端点。');
     // ...but nothing translated renders inside the block, so it stays omitted.
+    // …が、中国語ブロック内に描画される翻訳は何も無いので、ブロックは省略されたまま。
     expect(markdown).not.toContain('## 中文摘要');
   });
 
@@ -768,13 +842,20 @@ describe('renderReleaseNotesV2', () => {
     );
 
     // Entry 4 is breaking and is listed only under Breaking Changes.
+    // エントリ 4 は破壊的変更なので Breaking Changes にだけ載る（付録の件数に入らない）。
     expect(renderReleaseNotesV2(base)).toContain(
       '<summary>Complete Change List (3 pull requests)</summary>',
     );
   });
 });
 
+// 【補足】generateAiContent() のうち、LLM が返す「テーマ分け」の検証部分のテスト。
+// 存在しない PR 番号・複数テーマへの重複割り当て・テーマ数の上限（8）違反はテーマ全体を捨てて v1 形式へ
+// フォールバックする（themes: null）。一方、テーマ名や導入文（intro）単体の不正はそのフィールドだけ
+// 英語に戻す/空にする。導入文は Markdown として描画されるため、見出し・水平線・リスト・
+// リンク参照定義・強調などの「構造を作る」書き方を含むものは捨てる（ページ構造の乗っ取り防止）。
 describe('generateAiContent themes', () => {
+  // 【補足】要約とハイライトは常に正常値を返し、themes だけ引数で指定した値を返す偽の LLM 呼び出しを作る。
   const themeComplete = (themes) => async (request) => {
     if (request.kind === 'summaries') {
       return JSON.stringify({
@@ -942,6 +1023,7 @@ describe('generateAiContent themes', () => {
           title: 'C',
           titleZh: '丙',
           // A reference definition arms shortcut links in sibling fields.
+          // リンク参照定義があると、隣接するフィールド中のショートカットリンク（[click]）が有効になってしまう。
           intro: '[click]: //evil.example/phish',
           introZh: '',
           items: [3],
@@ -995,6 +1077,7 @@ describe('generateAiContent themes', () => {
           title: 'A',
           titleZh: '甲',
           // Escaped brackets hide "]" from the label checks.
+          // エスケープした角括弧が、ラベルの検査から "]" を隠してしまう。
           intro: '[a\\]]: //evil.example/phish',
           introZh: '',
           items: [1],
@@ -1038,6 +1121,7 @@ describe('generateAiContent themes', () => {
           title: 'E',
           titleZh: '戊',
           // CommonMark accepts list markers at end of line, and _em_ formats.
+          // CommonMark は行末のリストマーカーも受け付け、_em_ は強調として整形される。
           intro: '_Known issues_ coming soon',
           introZh: '',
           items: [5],
@@ -1080,6 +1164,9 @@ describe('generateAiContent themes', () => {
   });
 });
 
+// 【補足】generateAiContent() の要約・ハイライト生成の基本動作と、LLM 出力の検証・フォールバックのテスト。
+// 要約は PR を batchSize 件ずつまとめて依頼し、全バッチの後に highlights、最後に themes を依頼する。
+// LLM の返答は ```json ... ``` のコードフェンス付きでも解釈できる（1 件目のテスト）。
 describe('generateAiContent', () => {
   it('summarizes bounded batches and then generates highlights', async () => {
     const entries = [
@@ -1151,6 +1238,8 @@ describe('generateAiContent', () => {
     ]);
   });
 
+  // 【補足】LLM に送るのは番号・タイトル・本文の先頭 700 文字・分類だけ。作者名などは送らず、
+  // 長い本文は切り詰めてトークン消費とプロンプトインジェクションの攻撃面を抑える。
   it('sends only title, a bounded body excerpt, and category to the model', async () => {
     const long = { ...entry(1, 'feat: long body'), body: 'x'.repeat(5000) };
     const calls = [];
@@ -1225,6 +1314,9 @@ describe('generateAiContent', () => {
     expect(result.warnings[0]).toMatch(/missing pull request summaries/);
   });
 
+  // 【補足】ここから 3 件: 要約に @メンション（通知が飛ぶ）、URL・メールアドレス（GFM の自動リンク）、
+  // HTML 実体参照で隠したメンション（&#x40; = @）、エスケープした角括弧によるリンク、強調記号などが
+  // 含まれたら、その PR の要約だけを PR タイトルに戻し、警告を残す。
   it('falls back only the summary whose text is unsafe', async () => {
     const entries = [entry(1, 'feat: original'), entry(2, 'fix: original')];
     const complete = async (request) => {
@@ -1429,6 +1521,8 @@ describe('generateAiContent', () => {
   });
 });
 
+// 【補足】enrichEntries(): 自動生成ノート由来の順序を保ったまま、GraphQL で取得した本文・ラベルを付け足す。
+// メタデータが取れなかった PR も一覧から消さず、本文は空文字にする。
 describe('enrichEntries', () => {
   it('keeps authoritative order and fills metadata returned by GitHub', () => {
     const base = parseGeneratedEntries(
@@ -1449,6 +1543,8 @@ describe('enrichEntries', () => {
   });
 });
 
+// 【補足】buildPullRequestQuery(): 複数 PR の情報を 1 回の GraphQL リクエストで取るため、
+// pr0: pullRequest(...) のようにエイリアスを付けて並べたクエリ文字列を作る。
 describe('buildPullRequestQuery', () => {
   it('builds one aliased metadata lookup per authoritative PR number', () => {
     const query = buildPullRequestQuery([12, 8]);
@@ -1461,6 +1557,9 @@ describe('buildPullRequestQuery', () => {
   });
 });
 
+// 【補足】createOpenAiCompleter(): OpenAI 互換の /chat/completions を呼ぶ complete 関数を作るファクトリ。
+// fetchImpl を差し替えて、送信内容（URL、Bearer 認証ヘッダー、model、JSON モード
+// response_format、max_tokens、ツール定義を送らないこと、AbortSignal によるタイムアウト）を検査する。
 describe('createOpenAiCompleter', () => {
   it('uses a tool-free JSON completion request', async () => {
     const requests = [];
@@ -1491,6 +1590,7 @@ describe('createOpenAiCompleter', () => {
     expect(requests[0].init.signal).toBeDefined();
   });
 
+  // 【補足】テーマ分けの出力は PR 数に比例して長くなるので、max_tokens を PR 数に応じて増やし、上限 8192 で頭打ちにする。
   it('scales the themes token budget with the PR count and caps it', async () => {
     const requests = [];
     const complete = createOpenAiCompleter({
@@ -1518,6 +1618,9 @@ describe('createOpenAiCompleter', () => {
   });
 });
 
+// 【補足】generateReleaseNotes(): 上記の部品をつなぐ全体の流れのテスト。戻り値は
+// { markdown, usedAi, warnings }。usedAi は「実際に描画された文章に LLM の出力が含まれるか」で、
+// LLM を呼んだかどうかではない（全部フォールバックしたら false）。
 describe('generateReleaseNotes', () => {
   it('returns GitHub notes unchanged when there are no PR entries', async () => {
     const generatedBody =
@@ -1698,6 +1801,7 @@ describe('generateReleaseNotes', () => {
     expect(result.usedAi).toBe(true);
   });
 
+  // 【補足】テーマ取得が失敗して v1 形式になると中国語要約は描画されないので、usedAi に数えない。
   it('does not count Chinese summaries that the v1 layout never renders', async () => {
     const generatedBody = [
       "## What's Changed",
@@ -1820,6 +1924,10 @@ describe('generateReleaseNotes', () => {
     expect(result.warnings[0]).toMatch(/Themes fallback/);
   });
 
+  // 【補足】CLI としての結合テスト。PATH の先頭に偽の gh コマンド（Node スクリプト）を置き、
+  // generate-notes API と GraphQL の応答を偽装する。LLM の設定（OPENAI_*）を空にして、
+  // 「モデル未設定でも v1 形式のノートを書き出し、終了コード 0 で、警告とステップサマリーを残す」ことを確認する。
+  // シェバン付きスクリプトを実行可能ファイルとして使うため Windows ではスキップする。
   it.skipIf(process.platform === 'win32')(
     'runs the CLI path with fake gh data and writes fallback notes',
     () => {
@@ -1886,6 +1994,7 @@ describe('generateReleaseNotes', () => {
     },
   );
 
+  // 【補足】引数エラー時のメッセージに 'ERROR: ' が二重に付かないことの回帰テスト。
   it('does not duplicate ERROR prefixes for argument failures', () => {
     try {
       execFileSync(
@@ -1909,6 +2018,11 @@ describe('generateReleaseNotes', () => {
   });
 });
 
+// 【補足】LLM 呼び出しのリトライ方針:
+//   再試行する: HTTP 5xx、429（レート制限）、タイムアウト、ステータスの無いネットワークエラー
+//   再試行しない: 400 などのクライアントエラー、200 だが内容が不正（何度やっても同じ結果になるため）
+// 加えて、全呼び出しで共有する総時間予算（totalTimeoutMs）を持ち、予算切れでは
+// 「budget exhausted」エラーに元のエラーを cause として残す。baseDelayMs: 1 はテストを速くするため。
 describe('createOpenAiCompleter retries', () => {
   const okResponse = {
     ok: true,
@@ -2024,6 +2138,7 @@ describe('createOpenAiCompleter retries', () => {
       fetchImpl: async () => {
         calls += 1;
         // Returns 200 OK but empty content — triggers content-validation error
+        // 200 OK だが中身が空 — 内容検証エラーを起こす
         return new Response(
           JSON.stringify({ choices: [{ message: { content: '' } }] }),
           {
@@ -2076,6 +2191,8 @@ describe('createOpenAiCompleter retries', () => {
     expect(error.cause?.message).toBe('Model request failed with HTTP 503.');
   });
 
+  // 【補足】Date.now / Math.random（ジッター）/ setTimeout をスパイで差し替え、バックオフ待機中に
+  // 時計が 1001ms に進んだ状況を作る。待機明けに予算切れを検知し、元の HTTP 500 を含むエラーで止まること。
   it('preserves original error when the deadline expires after backoff', async () => {
     let now = 0;
     let calls = 0;
@@ -2111,6 +2228,8 @@ describe('createOpenAiCompleter retries', () => {
     errSpy.mockRestore();
   });
 
+  // 【補足】リトライのログ行に応答本文由来の改行が入ると、GitHub Actions が '::error::' を
+  // ワークフローコマンドとして解釈してしまう（ログ注入）。改行が %0A にエスケープされることを確認する。
   it('logs a retry line when backing off', async () => {
     let calls = 0;
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -2201,6 +2320,9 @@ describe('createOpenAiCompleter retries', () => {
   });
 });
 
+// 【補足】要約バッチの並行数制御のテスト。最大 3 件を同時に投げる「ウェーブ」単位で処理し、
+// 結果は完了順ではなく入力順で検証する（応答の遅速で警告順やサーキットブレーカーの判定が変わらないように）。
+// pending 配列に Promise の resolve を溜めておき、テスト側から好きな順で完了させて並行動作を再現している。
 describe('generateAiContent bounded requests', () => {
   it('overlaps at most three summaries and preserves order before digest calls', async () => {
     const pending = [];
@@ -2256,6 +2378,8 @@ describe('generateAiContent bounded requests', () => {
     expect(calls.slice(-2)).toEqual(['highlights', 'themes']);
   });
 
+  // 【補足】連続失敗の許容数（既定 3）のうち 2 回を使った後は、次のウェーブは残り 1 件しか投げない。
+  // これにより、ブレーカーが開くべき時点を超えて余分な LLM 呼び出しをしない。
   it('limits the next wave to the remaining failure allowance', async () => {
     const pending = [];
     const complete = vi.fn(
@@ -2315,6 +2439,9 @@ describe('generateAiContent bounded requests', () => {
   });
 });
 
+// 【補足】サーキットブレーカー（circuit breaker）: 要約バッチが連続で失敗したら LLM が落ちているとみなし、
+// 以降の呼び出し（残りのバッチ、ハイライト、テーマ）をすべて止めて PR タイトルで代替する。
+// 無駄な待ち時間と API 呼び出しを避けるため。途中で 1 回でも成功すれば連続カウントはリセットされる。
 describe('generateAiContent circuit breaker', () => {
   it('stops calling the model after consecutive batch failures', async () => {
     const calls = [];
@@ -2334,6 +2461,7 @@ describe('generateAiContent circuit breaker', () => {
 
     // 3 batch attempts, then the breaker opens: no more batch calls and no
     // highlights call at all.
+    // バッチを 3 回試した後にブレーカーが開く: それ以上のバッチ呼び出しも、ハイライトの呼び出しも一切行わない。
     expect(calls).toEqual(['summaries', 'summaries', 'summaries']);
     expect([...result.summaries.values()]).toEqual([
       'one',
@@ -2402,11 +2530,15 @@ describe('generateAiContent circuit breaker', () => {
   });
 });
 
+// 【補足】appendDegradedStepSummary(): 警告があれば GitHub Actions のステップサマリー
+// （環境変数 GITHUB_STEP_SUMMARY が指すファイル）に「AI 生成が劣化した」旨を追記する。
+// tryAppend... は書き込み失敗（ディスクフル等）を握りつぶして警告ログだけ出す版で、リリース自体は止めない。
 describe('appendDegradedStepSummary', () => {
   it('appends a degraded note when warnings exist', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qwen-rn-summary-'));
     const summaryPath = join(dir, 'summary.md');
     // test-setup mocks appendFileSync, so assert on the call instead of the file.
+    // test-setup（scripts/tests/test-setup.ts）が appendFileSync をモックしているので、ファイルではなく呼び出しを検証する。
     vi.mocked(appendFileSync).mockClear();
     appendDegradedStepSummary(
       { usedAi: false, warnings: ['Summary batch fallback: HTTP 500'] },
@@ -2451,6 +2583,8 @@ describe('appendDegradedStepSummary', () => {
   });
 });
 
+// 【補足】escapeWorkflowCommand(): GitHub Actions のワークフローコマンド（::warning:: 等）に埋め込む文字列の
+// %・CR・LF をパーセントエンコードする。LLM 由来の文字列に改行があると、偽の注釈コマンドを出力できてしまうため。
 describe('escapeWorkflowCommand', () => {
   it('percent-encodes newlines so model text cannot forge a runner command', () => {
     const malicious = 'batch failed\n::error::forged annotation';
@@ -2469,6 +2603,8 @@ describe('escapeWorkflowCommand', () => {
   });
 });
 
+// 【補足】ステップサマリーは Markdown として描画されるので、警告文は 1 行のインラインコード（中のバッククォートより
+// 長いフェンス ````）に包み、画像・HTML などが効かないようにする。
 describe('appendDegradedStepSummary markdown hardening', () => {
   it('renders warnings as escaped single-line code', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qwen-rn-summary-'));

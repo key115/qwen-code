@@ -14,6 +14,19 @@ import { pipeline } from 'node:stream/promises';
 import { valid } from 'semver';
 import { isMainModule, parseArgs, sha256File } from './release-script-utils.js';
 
+// 【補足】このファイルの役割: Managed Agent Server（Spring Boot の JAR）をリリース成果物
+// として公開する際の補助スクリプト。.github/workflows/release-managed-runtime.yml から
+// 次の 3 つのモードのいずれかで呼ばれる:
+// - 配置（Stage）: --jar --version --out-dir → JAR を版付きの名前でコピーし .sha256 を作る
+// - HTTPS 検証: --check-url --file → 公開先に既に同名ファイルがあるか、あれば同一内容か
+// - OSS 検証: --check-oss --config --file → Alibaba Cloud OSS 上で同様の確認（ossutil 使用）
+// 検証モードは 'present'（同一内容が既にある）か 'missing'（未公開）を出力し、
+// 内容が異なる場合は例外で止めて、公開済み成果物の上書きを防ぐ。
+
+// 【補足】JAR を `qwen-managed-agent-server-<version>.jar` として outDir にコピーし、
+// `sha256sum` 互換形式（"<hash>  <name>"）のチェックサムファイルを書く。
+// version が厳密な semver でない場合や、先頭が ZIP シグネチャ（504b0304）でない
+// （JAR ではない）場合は例外。
 export async function stageManagedRuntimeRelease({ jar, version, outDir }) {
   if (valid(version) !== version)
     throw new Error('An exact CLI release version is required.');
@@ -35,6 +48,13 @@ export async function stageManagedRuntimeRelease({ jar, version, outDir }) {
   return { name, sha256 };
 }
 
+// 【補足】公開 HTTPS URL 上の既存成果物が、ローカルの file とバイト単位で同一かを確認する。
+// - 404 なら 'missing'（まだ公開されていない）。
+// - それ以外の失敗は例外（確認できないまま公開を進めない＝fail-closed）。
+// - 本文をストリーム（pipeline）で読みながら SHA-256 を計算し、途中でローカルの
+//   サイズを超えたら即中断する（巨大な別ファイルを最後までダウンロードしないため）。
+// 【補足】Readable.fromWeb は fetch の Web ストリームを Node のストリームに変換する。
+// Transform は流れるデータを横取りして数えるための中間処理（Java の FilterInputStream に近い）。
 export async function checkManagedRuntimeAsset(url, file, fetchImpl = fetch) {
   const parsed = new URL(url);
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
@@ -84,6 +104,14 @@ export async function checkManagedRuntimeAsset(url, file, fetchImpl = fetch) {
   return 'present';
 }
 
+// 【補足】OSS（oss://bucket/key 形式）上の既存成果物を ossutil でダウンロードし、
+// ローカルの file と同一かを確認する。手順:
+// 1. URL が余計な要素（認証情報、ポート、クエリ等）を含まない OSS オブジェクト URL か検証。
+// 2. `ossutil cat` で一時ファイルに書き出す。失敗時、出力が NoSuchKey（404）の
+//    エラーメッセージだけなら 'missing'、それ以外は例外。
+// 3. ossutil は内容の後ろに改行と経過時間（"\n\n1.234567(s) elapsed\n"）を付け足すので、
+//    その末尾部分が想定どおりの形式であることを確認してから切り詰める。
+// 4. 切り詰めた内容とローカルの SHA-256 を比較する。
 export async function checkManagedRuntimeOssAsset(
   url,
   file,
@@ -112,6 +140,8 @@ export async function checkManagedRuntimeOssAsset(
     let result;
     try {
       // Unlike cp's HEAD precheck, cat uses GET and preserves OSS error codes.
+      // cp は事前に HEAD で確認するが、cat は GET を使い、OSS のエラーコードをそのまま残す。
+      // 【補足】そのためエラー出力から 404（NoSuchKey）を正確に見分けられる。
       result = spawnSync('ossutil', ['cat', url, '-c', path.resolve(config)], {
         stdio: ['ignore', output, 'pipe'],
         timeout,
@@ -138,6 +168,7 @@ export async function checkManagedRuntimeOssAsset(
     }
     const size = fs.statSync(file).size;
     // cat appends a newline, then the 1.7.19 command wrapper prints elapsed time.
+    // cat は末尾に改行を付け、さらに（ossutil 1.7.19 の）コマンドラッパーが経過時間を出力する。
     const trailer = Buffer.alloc(64);
     const input = fs.openSync(download, 'r');
     let length;
@@ -168,6 +199,8 @@ export async function checkManagedRuntimeOssAsset(
   }
 }
 
+// 【補足】CLI として実行されたときの入口。3 つのモードの引数の組み合わせが
+// ちょうど 1 つに一致する場合だけ実行し、混在や不足はエラーにする（誤操作防止）。
 if (isMainModule(import.meta.url)) {
   try {
     const args = parseArgs(process.argv.slice(2), {

@@ -14,8 +14,18 @@ import {
   type GenerateContentParameters,
 } from '@google/genai';
 
+// 【補足】このファイルの役割: apiConversionUtils.ts の convertToRestPayload() の単体テスト。
+// @google/genai SDK の GenerateContentParameters は、生成パラメータもツール定義も安全設定も
+// すべて `config` の中にまとめて持つ。一方、Gemini の REST API の JSON 本文では
+// tools / toolConfig / safetySettings / cachedContent / systemInstruction はトップレベル、
+// temperature などの純粋なハイパーパラメータだけが generationConfig に入る。
+// この関数は SDK 形式 → REST 形式へ詰め替える変換で、ここではその振り分け規則を検証する。
+// 【推測】リポジトリ内に本番コードからの呼び出しは見当たらず、上流 gemini-cli 由来の汎用ユーティリティ。
+
 describe('apiConversionUtils', () => {
   describe('convertToRestPayload', () => {
+    // 【補足】config が無いときは contents だけを返し、空の generationConfig を作らないこと。
+    // model は URL パス側で指定するため本文には含めない。
     it('handles minimal requests with no config', () => {
       const req: GenerateContentParameters = {
         model: 'gemini-3-flash',
@@ -30,6 +40,8 @@ describe('apiConversionUtils', () => {
       expect(result['generationConfig']).toBeUndefined();
     });
 
+    // 【補足】文字列のシステム指示は REST が要求する { parts: [{ text }] } 形式に包むこと。
+    // すでにオブジェクト形式なら（次のテスト）そのまま通すこと。
     it('normalizes string systemInstruction to REST format', () => {
       const req: GenerateContentParameters = {
         model: 'gemini-3-flash',
@@ -88,6 +100,7 @@ describe('apiConversionUtils', () => {
       expect(result['safetySettings']).toBeDefined();
       expect(result['cachedContent']).toBe('cached-content-id');
       // generationConfig should be omitted since no pure hyperparameters were passed
+      // 純粋なハイパーパラメータが渡されていないので generationConfig は省略されるはず
       expect(result['generationConfig']).toBeUndefined();
     });
 
@@ -111,6 +124,10 @@ describe('apiConversionUtils', () => {
       });
     });
 
+    // 【補足】abortSignal は JS 側で通信を中断するためのオブジェクトで、HTTP で送る値ではない。
+    // トップレベルにも generationConfig にも残らないことを確認する。
+    // 末尾の expect 直前にある型エラー抑止の特殊コメント（ts-expect-error）は、型上存在しないキーを
+    // わざと参照して「キーが無いこと」を確かめるためのもの（英文の意味: generationConfig 内にキーが無いことの確認）。
     it('strips JS-specific abortSignal from the final payload', () => {
       const req: GenerateContentParameters = {
         model: 'gemini-3-flash',
@@ -131,6 +148,8 @@ describe('apiConversionUtils', () => {
       expect(result['generationConfig']?.abortSignal).toBeUndefined();
     });
 
+    // 【補足】全種類の設定を混ぜた「全部入り（kitchen-sink）」リクエストで、各項目が正しい場所へ
+    // 振り分けられることをまとめて確認する。
     it('handles a complex kitchen-sink request correctly', () => {
       const req: GenerateContentParameters = {
         model: 'gemini-3-flash',
@@ -153,6 +172,7 @@ describe('apiConversionUtils', () => {
       const result = convertToRestPayload(req);
 
       // Root level checks
+      // トップレベルに置かれる項目の確認
       expect(result['contents']).toBeDefined();
       expect(result['systemInstruction']).toStrictEqual({
         parts: [{ text: 'Be witty.' }],
@@ -169,6 +189,7 @@ describe('apiConversionUtils', () => {
       expect(result['abortSignal']).toBeUndefined();
 
       // Generation config checks
+      // generationConfig に残る項目の確認
       expect(result['generationConfig']).toStrictEqual({
         temperature: 0.8,
         topK: 40,

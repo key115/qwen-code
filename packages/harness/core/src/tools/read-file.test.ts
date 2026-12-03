@@ -48,6 +48,22 @@ import { StreamingToolExecutor } from './streaming-tool-executor.js';
 import type { AnyDeclarativeTool } from './tools.js';
 import { SIMPLE_SYSTEM_PROMPT_ENV } from '../prompts/bundle-resolver.js';
 
+// 【補足】このファイルの役割: Read ツール（tools/read-file.ts の ReadFileTool）の総合的なユニットテスト。
+// Read ツールは LLM がファイル内容を読むための最も基本的なツールで、次のような処理を担う:
+// - テキスト: 行番号付きで返す。既定は先頭 2000 行、offset / limit で範囲指定。
+//   大きすぎる場合はエラー、または設定により「部分表示（PARTIAL）」で途中まで返す
+// - 画像・PDF・Jupyter ノートブック（.ipynb）: モデルが扱える形（画像データ等）に変換して返す
+// - 相対パスはセッション（またはエージェント）の CWD を基準に解決し、見つからないときは似た名前の
+//   ファイルを提案する
+// - 読み込み結果は fileReadState（ファイル読み取り状態キャッシュ）に記録され、Edit / Write の
+//   「先に読んだか」チェックや重複読み込み抑止（read-file-dedup.test.ts）に使われる
+// - 読み込みの後、JIT コンテキスト探索（近くの AGENTS.md などの追加読み込み）を行う
+// 冒頭の fileReadState は import の途中で作られている（並び順に意味はなく、全テストで共有するキャッシュ）。
+// テストの大部分は一時ディレクトリに実ファイルを作って実際に読み込ませる方式で、
+// リモート設定・JIT コンテキスト探索・PDF 処理だけをモックしている。
+
+// 【補足】リモート設定（QCS）の値を返す getConfigValue をテストごとに差し替えられるようにするモック。
+// vi.mock のファクトリから参照するため vi.hoisted() で先に作る。
 const mocks = vi.hoisted(() => ({
   getConfigValue: vi.fn(),
 }));
@@ -61,6 +77,8 @@ vi.mock('./jit-context.js', () => ({
   discoverJitContext: vi.fn().mockResolvedValue(undefined),
 }));
 
+// 【補足】PDF 処理は外部ツール（poppler）に依存するため、ページ数取得と画像抽出だけをモックする。
+// ページ数は既定で null（不明）を返し、必要なテストで個別に値を設定する。
 vi.mock('../utils/pdf.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/pdf.js')>();
   return {
@@ -71,6 +89,8 @@ vi.mock('../utils/pdf.js', async (importOriginal) => {
 });
 
 describe('ReadFileTool', () => {
+  // 【補足】OPEN_READ_PARTIAL は「大きすぎる読み込みをエラーにせず部分表示で返す」機能を有効にする
+  // 環境変数名。beforeEach で毎回未設定に戻し、必要なテストだけで有効化する。
   const openReadPartialEnv = 'OPEN_READ_PARTIAL';
   let tempRootDir: string;
   let tool: ReadFileTool;
@@ -81,6 +101,9 @@ describe('ReadFileTool', () => {
     mocks.getConfigValue.mockReset();
     vi.stubEnv(openReadPartialEnv, undefined);
     // Create a unique temporary root directory for each test run
+    // （テストごとに一意の一時ルートディレクトリを作る）
+    // 【補足】macOS では /tmp がシンボリックリンク（/private/tmp）なので、realpath で実体パスにしてから
+    // 使う。そうしないとワークスペース内判定でパスが一致しなくなる。
     const realTmp = await fsp.realpath(os.tmpdir());
     tempRootDir = await fsp.mkdtemp(path.join(realTmp, 'read-file-tool-root-'));
 
@@ -119,6 +142,8 @@ describe('ReadFileTool', () => {
         return `Path not in workspace: Attempted path "${absolutePath}" resolves outside the allowed workspace directories: ${workspaceDirs.join(', ')} or the project temp directory: ${projectTempDir}`;
       },
     } as unknown as Config;
+    // 【補足】シェルセッション（セッションごとの CWD などの状態）を一時ディレクトリで初期化する。
+    // 相対パスの解決はこの CWD が基準になる。
     initializeShellSession(mockConfigInstance, tempRootDir);
     tool = new ReadFileTool(mockConfigInstance);
   });
@@ -128,11 +153,15 @@ describe('ReadFileTool', () => {
     vi.unstubAllEnvs();
     fileReadState.clear();
     // Clean up the temporary root directory
+    // （一時ルートディレクトリを削除する）
     if (fs.existsSync(tempRootDir)) {
       await fsp.rm(tempRootDir, { recursive: true, force: true });
     }
   });
 
+  // 【補足】相対パスは build（引数解決）した時点のセッション CWD を基準に確定し、その後 CWD が
+  // 変わっても同じファイルを読むこと、見つからない場合のエラーメッセージにも build 時の
+  // CWD を表示することを確認する（モデルがどこを探したか分かるように）。
   it('reads relative paths from the session cwd and pins missing-file diagnostics to it', async () => {
     const child = path.join(tempRootDir, 'sub');
     await fsp.mkdir(child);
@@ -153,6 +182,8 @@ describe('ReadFileTool', () => {
     );
   });
 
+  // 【補足】サブエージェント用の CWD 上書き（runWithCwdOverride）の中で作った呼び出しはその CWD を使い、
+  // 外側（親セッション）の CWD には影響しないことを確認する。
   it('uses an agent cwd override without changing the owning session', async () => {
     const child = path.join(tempRootDir, 'agent');
     await fsp.mkdir(child);
@@ -168,12 +199,22 @@ describe('ReadFileTool', () => {
   });
 
   // 超时必须释放调度、保持已有缓存，迟到的发现结果不能发布成功状态。
+  // （中国語コメントの訳: タイムアウト時は (1) ツールスケジューラの順番待ちを解放し、(2) 既存の
+  //  キャッシュを保持し、(3) 遅れて届いた探索結果で「成功」状態を記録してはならない）
+  // 【補足】Read は READ_FILE_TIMEOUT_MS の制限時間付きで実行される。JIT コンテキスト探索が終わらない
+  // ケースを「resolve されない Promise」で再現し、偽タイマーで制限時間まで進めて挙動を確認する。
   describe('execution deadline', () => {
     afterEach(() => {
       vi.useRealTimers();
       vi.mocked(discoverJitContext).mockResolvedValue(undefined);
     });
 
+    // 【補足】手順:
+    //   1. キャッシュに「以前読んだ状態（baseline）」を入れておく
+    //   2. 探索開始を started() で通知し、終了は finishDiscovery() を呼ぶまで保留にする
+    //   3. 制限時間を進めると READ_CONTENT_FAILURE で失敗し、キャッシュは baseline のまま
+    //   4. その後に探索が完了しても、遅れて成功状態がキャッシュに書かれないことを確認する
+    // `let x!: T` の `!` は「後で必ず代入される」とコンパイラに伝える確定代入アサーション。
     it.each(['execute', 'executeWithContext'] as const)(
       'bounds context discovery through %s without overwriting the baseline',
       async (entry) => {
@@ -225,6 +266,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】ユーザーによる中断はタイムアウトとは区別し、中断理由（reason）をそのまま reject で返す。
+    // 中断された読み込みはキャッシュに記録しない（モデルは内容を受け取っていないため）。
     it('preserves user cancellation during context discovery', async () => {
       const filePath = path.join(tempRootDir, 'cancel.txt');
       await fsp.writeFile(filePath, 'content');
@@ -251,6 +294,10 @@ describe('ReadFileTool', () => {
       expect(fileReadState.has(filePath)).toBe(false);
     });
 
+    // 【補足】StreamingToolExecutor（LLM のストリーミング応答中に届いたツール呼び出しを順に実行する
+    // スケジューラ）での確認。並行実行できない（isConcurrencySafe: false）ツール 'next' は Read の
+    // 完了を待つ。Read がハングしてもタイムアウトで結果を 1 件だけ返して順番を解放し、
+    // 'next' が実行され、親の中断シグナルは発火せず、実行キューが空（isDrained）になることを確認する。
     it('releases a queued exclusive tool after Read times out', async () => {
       const filePath = path.join(tempRootDir, 'scheduler.txt');
       await fsp.writeFile(filePath, 'content');
@@ -323,6 +370,8 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】build（引数検証と呼び出しオブジェクトの生成）のテスト。build は不正な引数なら例外を投げ、
+  // 正しければ ToolInvocation（実行可能な呼び出し）を返す。相対パスはここで絶対パスに解決される。
   describe('build', () => {
     it('should return an invocation for valid params (absolute path within root)', () => {
       const params: ReadFileToolParams = {
@@ -345,6 +394,9 @@ describe('ReadFileTool', () => {
     });
 
     // skip: 现存失败
+    // （スキップ: 既存の失敗。中国語コメントの訳）
+    // 【補足】【推測】ワークスペース外のパス判定が build 時ではなく権限チェック側に移ったため、
+    // build で例外を期待するこのテストは失敗するようになり無効化されている。
     it.skip('should throw error if path is outside root', () => {
       const params: ReadFileToolParams = {
         file_path: '/outside/root.txt',
@@ -362,6 +414,7 @@ describe('ReadFileTool', () => {
     });
 
     // skip: 现存失败
+    // （スキップ: 既存の失敗）
     it.skip('should show temp directory in error message when path is outside workspace and temp dir', () => {
       const params: ReadFileToolParams = {
         file_path: '/completely/outside/path.txt',
@@ -399,6 +452,8 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】getDescription は UI に表示する短い説明（作業ディレクトリからの相対パス）を返す。
+  // 深いパスは "..." で省略し、"a/../a" のような正規化されていないパスも整えて表示する。
   describe('getDescription', () => {
     it('should return relative path without ranges', () => {
       const subDir = path.join(tempRootDir, 'sub', 'dir');
@@ -454,7 +509,12 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】実行（execute）のテスト。テキスト・大きなファイル・部分表示・画像・PDF・SVG・空ファイル
+  // などファイル種別ごとの読み込み結果を確認する。
   describe('execute', () => {
+    // 【補足】UTF-8 でないファイル（ここでは GBK のバイト列）を読んだときは、offset がファイル末尾を
+    // 超えて内容が空でも「UTF-8 ではない。Edit/Write は拒否するので、エンコーディングを保つシェル
+    // コマンドで変更するか、UTF-8 への変換をユーザーに確認せよ」という注記をモデルに付ける。
     it('includes the non-UTF-8 note when the offset is beyond the file end', async () => {
       const filePath = path.join(tempRootDir, 'legacy.cs');
       await fsp.writeFile(
@@ -484,6 +544,7 @@ describe('ReadFileTool', () => {
 
       const result = await invocation.execute(abortSignal);
       // Output now includes line numbers
+      // （出力には行番号が付く。形式は "行番号<TAB>内容"。Edit ツールで正確な位置を指定させるため）
       expect(result.llmContent).toContain('1\tThis is a test file.');
       expect(result.returnDisplay).toBe('');
     });
@@ -505,6 +566,9 @@ describe('ReadFileTool', () => {
 
     it('should suggest similar file when text file not found but similar exists', async () => {
       // Create a file with the same basename but different extension
+      // （拡張子だけが違う同名ファイルを作る）
+      // 【補足】以下 3 つのテストは、存在しないファイルを要求されたとき「同じベース名で拡張子違いの
+      // ファイル」を候補として提案することを確認する（モデルの拡張子の思い違いを自己修正させるため）。
       const existingFile = path.join(tempRootDir, 'myfile.js');
       await fsp.writeFile(existingFile, 'content', 'utf-8');
 
@@ -521,6 +585,7 @@ describe('ReadFileTool', () => {
 
     it('should suggest similar file when image file not found but similar exists', async () => {
       // Create a .jpg file, then request a .png with the same basename
+      // （.jpg ファイルを作り、同じベース名の .png を要求する）
       const existingFile = path.join(tempRootDir, 'screenshot.jpg');
       await fsp.writeFile(existingFile, 'fake-image', 'utf-8');
 
@@ -537,6 +602,7 @@ describe('ReadFileTool', () => {
 
     it('should suggest similar file when notebook file not found but similar exists', async () => {
       // Create a .py file, then request a .ipynb with the same basename
+      // （.py ファイルを作り、同じベース名の .ipynb を要求する）
       const existingFile = path.join(tempRootDir, 'analysis.py');
       await fsp.writeFile(existingFile, 'content', 'utf-8');
 
@@ -574,6 +640,10 @@ describe('ReadFileTool', () => {
       expect(result.returnDisplay).toBe('');
     });
 
+    // 【補足】既定の読み込み上限 2000 行の境界値テスト（1999 / 2000 / 2001 / 3000 行）。
+    // 2000 行を超えると先頭 2000 行だけを返し、キャッシュに部分表示（isPartialView）と記録し、
+    // 「次のページは offset=2001 で読め。このページだけで答えるな」という案内をモデルに付ける。
+    // キャッシュの content が '' なのは、大きめの本文はメモリ節約のため保持しないため。
     it.each([1999, 2000, 2001, 3000])(
       'reads at most 2000 of %i lines by default and preserves completeness',
       async (totalLines) => {
@@ -614,6 +684,7 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】offset だけ指定した場合も limit は既定の 2000 行になり、続きのページの案内が付く。
     it('continues with another 2000 lines when only offset is provided', async () => {
       const filePath = path.join(tempRootDir, 'default-continuation.txt');
       const lines = Array.from({ length: 4500 }, (_, i) => `line ${i + 1}`);
@@ -682,6 +753,7 @@ describe('ReadFileTool', () => {
     it('should return error for a file that is too large', async () => {
       const filePath = path.join(tempRootDir, 'largefile.txt');
       // Content exceeding MAX_OUTPUT_SIZE (256KB)
+      // （MAX_OUTPUT_SIZE（256KB）を超える内容。1 行しかないので行数制限では切れず、サイズ超過エラーになる）
       const largeContent = 'x'.repeat(300 * 1024);
       await fsp.writeFile(filePath, largeContent, 'utf-8');
       const params: ReadFileToolParams = { file_path: filePath };
@@ -693,6 +765,12 @@ describe('ReadFileTool', () => {
       expect(result.error?.message).toContain('exceeds maximum allowed size');
     });
 
+    // 【補足】ここから「部分表示（PARTIAL view）」機能のテスト群。サイズやトークン数の上限を超える読み込みを
+    // エラーにせず、収まる範囲の完全な行だけを返して続きの offset を案内する機能。
+    // 有効化の経路は 2 つ: リモート設定（QCS）による段階的リリース（gray = グレーリリース、一部ユーザーから
+    // 順に有効化する方式）と、環境変数 OPEN_READ_PARTIAL。このテストは
+    // (1) 対話モード + QCS 有効 → 部分表示、(2) QCS 無効 → エラー、
+    // (3) 環境変数で明示的に '0'（無効）→ QCS 有効でもエラー、の順に確認する。
     it('applies the live gray rule to oversized reads', async () => {
       mockConfigInstance.isInteractive = () => true;
       mocks.getConfigValue.mockReturnValue({ enabled: true });
@@ -716,6 +794,9 @@ describe('ReadFileTool', () => {
       expect(manual.error?.type).toBe(ToolErrorType.FILE_TOO_LARGE);
     });
 
+    // 【補足】QCS による自動の部分表示はメインエージェントのツール呼び出しだけが対象。
+    // コンテキストなしの execute（bare）、サブエージェント（child）、ワークフロー内部実行（internal）
+    // では従来どおりサイズ超過エラーになることを確認する。
     it.each(['bare', 'child', 'internal'] as const)(
       'does not auto-PARTIAL %s execution',
       async (entry) => {
@@ -743,6 +824,15 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】以下、環境変数 OPEN_READ_PARTIAL による部分表示のルールを 1 つずつ確認する:
+    // - 未設定なら従来どおりサイズ超過エラー
+    // - 有効なら「先頭から、limit 未指定」の読み込みだけを自動で部分表示にする。続きの offset と
+    //   同じ行数の limit を案内し、その案内どおりに続きが読めることも確認する
+    // - offset が 2 以降（途中から）の読み込みや、部分表示の続きを limit なしで読む場合は自動部分表示にしない
+    //   （モデルが範囲を意識して読んでいるので、黙って切り詰めず明確なエラーにする）
+    // - 判定は「今回の引数の形」で行い、過去の読み込み履歴には依存しない
+    // - バイト数ではなくトークン数（文字数 / 4 で概算）の上限だけ超える場合も部分表示にする
+    // - offset と limit を明示して要求した範囲が上限を超える場合は、ハードエラーのまま
     it('keeps an oversized default range as an error when OPEN_READ_PARTIAL is absent', async () => {
       const filePath = path.join(tempRootDir, 'large-default-off.txt');
       const content = Array.from(
@@ -901,6 +991,9 @@ describe('ReadFileTool', () => {
       expect(result.llmContent).toContain('PARTIAL view');
     });
 
+    // 【補足】readTextFileWithLimits() を直接呼ぶテスト。中国語と英字が混ざった行でも、トークン上限
+    // （ここでは 10）に収まる「完全な行」だけを返し、行の途中で切らないことを確認する。
+    // 1 行 "中文ab" は約 3 トークンと見積もられ、3 行で上限に達する（全体 5 行で 14 トークン）。
     it('fits complete mixed-language lines inside the partial read token allowance', async () => {
       const filePath = path.join(tempRootDir, 'mixed.txt');
       const line = '中文ab';
@@ -946,13 +1039,22 @@ describe('ReadFileTool', () => {
       const result = await invocation.execute(abortSignal);
       const content = result.llmContent as string;
       // Long lines are NOT truncated
+      // （長い行は切り詰められない）
       expect(content).not.toContain('...(truncated)');
       // Line numbers are present
+      // （行番号が付いている）
       expect(content).toContain('1\tShort line');
       expect(content).toContain(`2\t${longLine}`);
       expect(content).toContain('3\tAnother short line');
     });
 
+    // 【補足】画像を読めるかどうかの判定（ホスト画像読み込みの能力ゲート）のテスト。
+    // 画像を送っても、モデルが画像入力（vision、is_vl）に対応していなければ意味がないため、
+    // 呼び出し時に渡されたモデル情報（modelEntry）で判定する。確認点:
+    // - hostImageRead（ホストアプリがプログラム的に画像を読む）の場合、modelEntry が vision 対応のときだけ画像を返す。
+    //   モデル情報が無い・キー（modelKey）しか無い場合は安全側に倒して「画像非対応」とする
+    // - 従来の通常 Read（モデル情報なし）は従来どおり画像を返す
+    // - どの場合もモデル情報の動的な問い合わせ（getModel）はしない（呼び出し時に確定した情報だけを使う）
     it.each([
       {
         scenario: 'vision Model without a key',
@@ -1024,6 +1126,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】プログラム消費（resultConsumption: 'programmatic'）の通常 Read はテキスト専用。
+    // hostImageRead を指定しない限り、画像・PDF・ノートブックは読まずにエラーにする。
     it.each(['png', 'pdf', 'ipynb'])(
       'keeps ordinary programmatic Read text-only for %s',
       async (extension) => {
@@ -1044,6 +1148,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】画像の基本動作: llmContent は Gemini API 形式の Part（inlineData に base64 データと MIME タイプ）
+    // の配列になり、モデルに画像として渡される。UI 表示はサイズだけ、構造化結果には寸法も入る。
     it('should handle image file and return appropriate content', async () => {
       const imagePath = path.join(tempRootDir, 'image.png');
       const imageBuffer = await createPngBuffer(16, 16);
@@ -1087,6 +1193,12 @@ describe('ReadFileTool', () => {
       expect(scanMarker).toBeGreaterThan(0);
       // Keep dimensions and the scan header, but remove the pixel entropy data.
       // Dropping only EOI leaves every pixel decodable with tolerant decoders.
+      //
+      // 日本語
+      // 画像の寸法とスキャンヘッダー（SOS: 0xFFDA）は残し、画素のエントロピー符号化データだけを取り除く。
+      // 末尾の EOI（終了マーカー）を消すだけだと、寛容なデコーダーなら全画素を復元できてしまうため。
+      // 【補足】メタデータだけ見て「正常な画像」と判定せず、実際にデコードできない壊れた画像は
+      // モデルに送らずエラーにすることを確認する（API 側で画像エラーになり会話が壊れるのを防ぐ）。
       const entropyStart =
         scanMarker + 2 + completeJpeg.readUInt16BE(scanMarker + 2);
       await fsp.writeFile(imagePath, completeJpeg.subarray(0, entropyStart));
@@ -1101,6 +1213,10 @@ describe('ReadFileTool', () => {
       );
     });
 
+    // 【補足】以下 2 つは「画像データをローカルに保つ」ことの確認。カタログ登録モデルでも
+    // カスタムプロバイダー（local/vision など）のモデルでも、自動ルーティング（auto）やサブエージェントでも、
+    // 画像は base64 のまま llmContent に入れ、外部アップロード用の URL（file.url）には変換しない。
+    // 補助的なユーザーメッセージ（newMessages）として別送もしない。
     it.each(['catalog-model', 'local/vision'])(
       'keeps Core image reads local with configured model %s',
       async (configuredModel) => {
@@ -1255,6 +1371,8 @@ describe('ReadFileTool', () => {
       expect(result.newMessages).toBeUndefined();
     });
 
+    // 【補足】画像はテキスト用のトークン上限（MAX_READ_TOKENS）で縮小・圧縮しない。メディアとしての
+    // 上限内なら元のバイト列のまま送ることを、900x900 の画像で確認する（細部が読めなくなるのを防ぐ）。
     it('does not compress image reads to the text token budget when the image fits media limits', async () => {
       const imagePath = path.join(tempRootDir, 'detail.png');
       const imageBuffer = await createPngBuffer(900, 900);
@@ -1282,12 +1400,16 @@ describe('ReadFileTool', () => {
       await fsp.writeFile(pdfPath, Buffer.from('%PDF-1.4'));
 
       // Create a temp output dir with fake extracted images
+      // （ページから抽出された画像の代わりに、偽の画像を置いた一時出力ディレクトリを作る）
+      // 【補足】PDF はページごとに画像（JPEG）へ変換してモデルに渡す。変換（poppler の pdftoppm）は
+      // モックし、出力ディレクトリの画像を読み込んで inlineData にする部分を確認する。
       const outputDir = path.join(tempRootDir, 'pdf-extract-output');
       await fsp.mkdir(outputDir, { recursive: true });
       const imgData = await createJpegBuffer(1, 1);
       await fsp.writeFile(path.join(outputDir, 'page-01.jpg'), imgData);
 
       // Mock extractPDFPages to succeed
+      // （extractPDFPages が成功したことにする）
       const mockedExtractPDFPages = vi.mocked(extractPDFPages);
       mockedExtractPDFPages.mockResolvedValueOnce({
         success: true,
@@ -1316,6 +1438,7 @@ describe('ReadFileTool', () => {
       expect(result.returnDisplay).toContain('Read PDF as images');
     });
 
+    // 【補足】.bin などのバイナリ拡張子は、ファイルを開く前の build 時点で拒否する。
     it('should reject binary file at build time', () => {
       const params: ReadFileToolParams = {
         file_path: path.join(tempRootDir, 'binary.bin'),
@@ -1332,6 +1455,7 @@ describe('ReadFileTool', () => {
 
       const result = await invocation.execute(abortSignal);
       // SVG is read as text with line numbers
+      // （SVG は画像ではなく、行番号付きのテキスト（XML）として読む）
       expect(result.llmContent).toContain(
         '1\t<svg><circle cx="50" cy="50" r="40"/></svg>',
       );
@@ -1341,6 +1465,7 @@ describe('ReadFileTool', () => {
     it('should handle large SVG file', async () => {
       const svgPath = path.join(tempRootDir, 'large.svg');
       // Create SVG content larger than MAX_OUTPUT_SIZE (256KB)
+      // （MAX_OUTPUT_SIZE（256KB）より大きい SVG を作る。テキスト扱いなのでサイズ超過エラーになる）
       const largeContent = '<svg>' + 'x'.repeat(300 * 1024) + '</svg>';
       await fsp.writeFile(svgPath, largeContent, 'utf-8');
       const params: ReadFileToolParams = { file_path: svgPath };
@@ -1351,6 +1476,8 @@ describe('ReadFileTool', () => {
       expect(result.error?.type).toBe(ToolErrorType.FILE_TOO_LARGE);
     });
 
+    // 【補足】空ファイルは空文字列ではなく <system-reminder> で「存在するが空」と明示する。
+    // 空の結果だとモデルが読み込み失敗と誤解して再試行することがあるため。
     it('should handle empty file', async () => {
       const emptyPath = path.join(tempRootDir, 'empty.txt');
       await fsp.writeFile(emptyPath, '', 'utf-8');
@@ -1387,6 +1514,8 @@ describe('ReadFileTool', () => {
       expect(result.returnDisplay).toBe('Read lines 6-8 of 20');
     });
 
+    // 【補足】プロジェクト用一時ディレクトリ（大きなツール出力の保存先など）はワークスペース外でも読める。
+    // 長いシェル出力をファイルに退避した後、モデルがそれを Read で読み直せるようにするため。
     it('should successfully read files from project temp directory', async () => {
       const tempDir = path.join(tempRootDir, '.temp');
       await fsp.mkdir(tempDir, { recursive: true });
@@ -1405,6 +1534,12 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】自動メモリ（auto-memory: エージェントが過去セッションの知見を保存するファイル群。
+  // ここではプロジェクト一時ディレクトリ配下の memory/）の鮮度注記のテスト。
+  // 1 日より古いメモリファイルを読んだときだけ「内容が古い可能性がある」という注意書きを先頭に付け、
+  // モデルが古い情報を事実として扱わないようにする。
+  // writeMemoryFile は utimes で更新時刻を ageDays 日前にずらしたメモリファイルを作るヘルパー。
+  // withAutoMemoryEnabled はツール内部の config を書き換えて機能の有効 / 無効を切り替える。
   describe('auto-memory freshness note', () => {
     const ONE_DAY_MS = 86_400_000;
     async function writeMemoryFile(
@@ -1485,7 +1620,16 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】Jupyter ノートブック（.ipynb）の読み込みテスト。ノートブックはセルを <cell id="..."> 形式の
+  // テキストに変換し、出力（実行結果・画像）も含めてモデルに渡す。
   describe('notebook (.ipynb) support', () => {
+    // 【補足】Read と NotebookEditTool の連携を、3 種類のエンコーディング（BOM なし UTF-8 / BOM 付き
+    // UTF-8 / BOM 付き UTF-16LE）と CRLF 改行・絵文字を含むノートブックで確認する。手順:
+    //   1. 未読のまま編集しようとすると権限確認前に拒否される（キャッシュを事前登録しない）
+    //   2. replace / insert / delete の各モードで「Read → 編集 → 再 Read」を繰り返す
+    //   3. 毎回、文字化け（U+FFFD）が無いこと、BOM の有無と CRLF が保たれること、
+    //      編集対象外のセルとノートブック全体の metadata が変わらないこと、
+    //      再 Read で編集後の内容が返り、キャッシュにも反映されることを確認する
     it.each([
       ['UTF-8 without BOM', 'utf8', ''],
       ['UTF-8 with BOM', 'utf8', '\uFEFF'],
@@ -1598,6 +1742,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】GBK などの旧エンコーディングのノートブックは、Read 自体は成功する（文字化けを含む表示）が、
+    // その後の NotebookEditTool は build 時に拒否し、ファイルのバイト列を一切変えないことを確認する。
     it('refuses a legacy-encoded notebook after a real Read without changing its bytes', async () => {
       const nbPath = path.join(tempRootDir, 'legacy.ipynb');
       const bytes = Buffer.concat([
@@ -1656,6 +1802,9 @@ describe('ReadFileTool', () => {
       expect(result.error).toBeUndefined();
       expect(result.returnDisplay).toBe('Read notebook (2 cells)');
       // Content should contain cell markers
+      // （内容にはセルの区切りマーカー <cell id="..."> が含まれるはず）
+      // 【補足】llmContent は文字列・Part の配列・単一の Part のいずれかになり得るので、
+      // 三項演算子の連鎖でどの形でもテキストを取り出している。
       const content =
         typeof result.llmContent === 'string'
           ? result.llmContent
@@ -1742,12 +1891,17 @@ describe('ReadFileTool', () => {
 
       expect(result.error).toBeUndefined();
       // Should return multi-part content with text + image
+      // （テキストと画像の複数 Part からなる内容を返すはず。matplotlib のグラフ等の出力画像も
+      //  inlineData としてモデルに見せる）
       expect(Array.isArray(result.llmContent)).toBe(true);
       const parts = result.llmContent as Array<Record<string, unknown>>;
       const imagePart = parts.find((p) => 'inlineData' in p);
       expect(imagePart).toBeDefined();
     });
 
+    // 【補足】同じ呼び出しを 2 回実行し、どちらでもセルのソースと出力を返すこと、キャッシュには
+    // mtime と「セル配列の JSON」が記録されることを確認する。2 回目は ToolUseContext の無い
+    // execute なので重複読み込み抑止は働かず、内容が返る（read-file-dedup.test.ts 参照）。
     it('returns notebook source and outputs on both initial read and unchanged reread', async () => {
       const nbPath = path.join(tempRootDir, 'cached.ipynb');
       const notebook = {
@@ -1790,6 +1944,11 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】PDF の pages 引数（"5" や "1-10" のようなページ指定）のテスト。
+  // - PDF 以外に pages を指定するとエラー（空文字・空白だけなら無視）
+  // - 書式不正や、1 回で読める最大ページ数を超える範囲は build 時に拒否
+  // - pages 未指定でページ数が多すぎる PDF は、pages を使うよう案内してエラーにする
+  // - ページの画像化に必要な poppler（pdftoppm）が無い場合は、インストール方法を案内する
   describe('PDF pages parameter', () => {
     it('should reject pages param on non-PDF files at build time', () => {
       const params: ReadFileToolParams = {
@@ -1854,6 +2013,7 @@ describe('ReadFileTool', () => {
       await fsp.writeFile(pdfPath, Buffer.from('%PDF-1.4'));
 
       // Mock getPDFPageCount to return a large number
+      // （getPDFPageCount が大きなページ数を返すようにする）
       const mockedGetPDFPageCount = vi.mocked(getPDFPageCount);
       mockedGetPDFPageCount.mockResolvedValueOnce(50);
 
@@ -1873,10 +2033,12 @@ describe('ReadFileTool', () => {
       await fsp.writeFile(pdfPath, pdfContent);
 
       // Mock getPDFPageCount to return small number (within threshold)
+      // （getPDFPageCount が小さいページ数（しきい値以内）を返すようにする）
       const mockedGetPDFPageCount = vi.mocked(getPDFPageCount);
       mockedGetPDFPageCount.mockResolvedValueOnce(5);
 
       // Mock extractPDFPages to fail (poppler not installed)
+      // （extractPDFPages が失敗するようにする。poppler 未インストールの想定）
       const mockedExtractPDFPages = vi.mocked(extractPDFPages);
       mockedExtractPDFPages.mockResolvedValueOnce({
         success: false,
@@ -1901,6 +2063,7 @@ describe('ReadFileTool', () => {
       await fsp.writeFile(pdfPath, Buffer.from('%PDF-1.4'));
 
       // Create a temp output dir with fake extracted images
+      // （抽出済みページ画像の代わりに、偽の画像 2 枚を置いた一時出力ディレクトリを作る）
       const outputDir = path.join(tempRootDir, 'pdf-output');
       await fsp.mkdir(outputDir, { recursive: true });
       const imgData = await createJpegBuffer(1, 1);
@@ -1908,6 +2071,7 @@ describe('ReadFileTool', () => {
       await fsp.writeFile(path.join(outputDir, 'page-02.jpg'), imgData);
 
       // Mock extractPDFPages
+      // （extractPDFPages をモックし、2 ページ分の抽出に成功したことにする）
       const mockedExtractPDFPages = vi.mocked(extractPDFPages);
       mockedExtractPDFPages.mockResolvedValueOnce({
         success: true,
@@ -1966,6 +2130,9 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】LLM に渡すツール定義（スキーマ）のテスト。説明文はスナップショット（toMatchSnapshot。
+  // __snapshots__ に保存された前回の出力と比較する）で固定し、意図しない変更を検出する。
+  // SIMPLE_SYSTEM_PROMPT_ENV を有効にすると、軽量モデル向けの簡潔な説明（Lean Read description）に切り替わる。
   describe('getSchema', () => {
     it('should return the base schema when no modelId is provided', () => {
       const schema = tool.getSchema();
@@ -1995,6 +2162,10 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】現在のモデルが画像入力（vision）に対応していない場合、画像を送らずに「このモデルは画像を
+  // 読めない」という情報メッセージを返す（エラーではない）ことを確認する。非対応モデルに画像を送ると
+  // API エラーになり会話が続けられなくなるため。makeToolWithModel は getModel だけを変えた Config で
+  // ツールを作るヘルパー。モデル一覧（getModelProviderManager）は空のものを使う。
   describe('vision-capability gate', () => {
     function makeToolWithModel(model: string | undefined): ReadFileTool {
       const cfg = {
@@ -2040,6 +2211,10 @@ describe('ReadFileTool', () => {
       );
       // Unknown model key → catalog returns undefined → is_vl defaults to
       // false → gate fires.
+      //
+      // 日本語
+      // 未知のモデルキー → カタログは undefined を返す → is_vl（vision 対応フラグ）は既定の false →
+      // ゲートが働く（画像は送らない）。
       const gatedTool = makeToolWithModel('lite-no-vision-test');
       const invocation = gatedTool.build({ file_path: imagePath });
       const result = await invocation.execute(abortSignal);
@@ -2055,6 +2230,8 @@ describe('ReadFileTool', () => {
       const imageBuffer = await createPngBuffer(16, 16);
       await fsp.writeFile(imagePath, imageBuffer);
       // tool from outer beforeEach has no getModel → gate is skipped.
+      // （外側の beforeEach で作ったツールの Config には getModel が無い → ゲートは判定されず画像を返す。
+      //  従来の設定なしの経路との互換性のため）
       const invocation = tool.build({ file_path: imagePath });
       const result = await invocation.execute(abortSignal);
 

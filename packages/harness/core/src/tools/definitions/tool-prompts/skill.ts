@@ -7,6 +7,15 @@
 
 /**
  * Returns the description for `Skill`.
+ *
+ * 日本語
+ * `Skill`（スキル呼び出しツール）の説明文を返す。
+ * 【補足】このファイルの役割:
+ * スキルとは、ユーザー・プロジェクト・プラグインが用意した「特定作業向けの手順書パッケージ」。
+ * 利用可能なスキル一覧は system-reminder で LLM に知らされ、LLM は該当するタスクでこのツールを呼んで
+ * 手順を読み込む。説明文では、一覧にない名前を推測で呼ばないこと、/help などの組み込み CLI コマンドは
+ * スキルではないこと、<command-name> ブロックが既にあれば読み込み済みなので再度呼ばないことを伝えている。
+ * 呼び出し元: dynamic-declaration-helpers.ts の ACTIVATE_SKILL_DECLARATION。
  */
 export function getActivateSkillDescription(): string {
   return `Invoke a skill.

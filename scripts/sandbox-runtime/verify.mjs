@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 内部ランタイム・ツールサンドボックスの「受け入れ検証ドライバー」。
+// build.mjs がインストール先へコピーし、Linux 上で次のように実行する:
+//   node /abs/installation/verify.mjs /abs/installation /tmp/report.json /abs/source-checkout
+// 全体の流れ:
+//   1. source-manifest.mjs の verifySourceManifest() で、手元ソースがビルド時と同一（リビジョン・dirty・入力ハッシュ）か確認する。
+//   2. root 権限での実行を拒否する（root だとサンドボックスの制限が意味を持たないため）。
+//   3. ループバックに決定的な OpenAI 互換モックサーバーを立て、シナリオ（ツール呼び出しの台本）を返させる。
+//   4. ケースごとに隔離フィクスチャを作り、launcher.mjs（本番 CLI/core をバンドルしたもの）を子プロセスで起動する。
+//   5. ワークスペース/ネットワークの封じ込め、ファイルツールの挙動、Shell ツールのライフサイクル等を検証する。
+//   6. 最後に成果物のハッシュを再確認し、結果を JSON レポートに書く。1 件でも失敗すれば終了コード 1。
+// 詳細は scripts/sandbox-runtime/README.md を参照。
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -18,6 +29,7 @@ const output = process.argv[3];
 const sourceRoot = process.argv[4];
 if (!installation || !output || !sourceRoot)
   throw new Error('Usage: verify.mjs INSTALLATION OUTPUT SOURCE_ROOT');
+// 【補足】ソース照合に失敗したら、その理由をレポートに書いてから例外で中止する（別ソースの候補を検証しないため）。
 const manifestPath = path.join(installation, 'manifest.json');
 const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
 let source;
@@ -45,6 +57,7 @@ try {
 const manifestSha256 = createHash('sha256')
   .update(await fs.readFile(manifestPath))
   .digest('hex');
+// 【補足】geteuid は POSIX のみ存在するため `?.()`（存在すれば呼ぶ、なければ undefined）で呼んでいる。
 const uid = process.geteuid?.();
 if (uid === 0) {
   const error = new Error('Run the sandbox verifier as an unprivileged user');
@@ -66,6 +79,7 @@ if (uid === 0) {
   );
   throw error;
 }
+// 【補足】全フィクスチャをまとめる一意な作業ディレクトリ。検証後も調査用に残る（README 参照）。
 const root = await fs.mkdtemp('/tmp/qwen-runtime-shell-candidate-');
 const results = [];
 const allRequests = [];
@@ -80,7 +94,16 @@ const hash = async (p) =>
   createHash('sha256')
     .update(await fs.readFile(p))
     .digest('hex');
+// 【補足】ホスト自身の PID 名前空間。サンドボックス側の名前空間と取り違えて掃除しないための比較に使う。
 const hostNs = await fs.readlink('/proc/self/ns/pid');
+// 【補足】OpenAI Chat Completions 互換のモックモデルサーバー。URL の先頭パス（/<シナリオ名>/v1/...）で
+// どのテストケースのリクエストかを識別し、scenarios に登録された steps（ツール呼び出しの台本）に従って応答する。
+// 動作:
+//   1. /probe は「ホスト側からはネットワークが使える」ことの確認用に固定文字列を返す。
+//   2. まだ結果が返ってきていない最初の step（tool_call_id = call_<名前>_<番号> で判定）を選び、ツール呼び出しとして返す。
+//      step.before があれば、その step を返す直前に 1 回だけ実行する（例: ホスト側でファイルを書き換えて「古い読み取り」を作る）。
+//   3. 全 step の結果が揃ったら COMPLETE_<名前> というテキストで会話を終える。
+// stream 指定時は SSE（Server-Sent Events）形式で返す。受信内容は allRequests に記録し、後で検証に使う。
 const server = http.createServer(async (req, res) => {
   if (req.url === '/probe') {
     res.end('HOST_MODEL_NETWORK');
@@ -101,6 +124,7 @@ const server = http.createServer(async (req, res) => {
     tools: body.tools?.map((t) => t.function?.name),
     toolResults,
     stream: body.stream,
+    // 【補足】このリクエスト到着時点でマーカーファイルが存在したか（＝起動処理中に危険な処理が走ったか）を記録する。
     startupMarkerPresent: scenario.startupMarker
       ? await exists(scenario.startupMarker)
       : undefined,
@@ -179,10 +203,12 @@ const server = http.createServer(async (req, res) => {
     res.end('data: [DONE]\n\n');
   }
 });
+// 【補足】シナリオ名 → { steps, startupMarker }。invoke() が実行前に登録する（server のハンドラーは実行時に参照するので、宣言がハンドラーより後でも問題ない）。
 const scenarios = new Map();
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
 
+// 【補足】テストケース 1 件分の隔離ディレクトリ（workspace / outside / home / state）と、モックサーバーの専用 URL を用意する。
 async function fixture(name) {
   const dir = path.join(root, name);
   const workspace = path.join(dir, 'workspace');
@@ -205,6 +231,11 @@ async function fixture(name) {
     baseUrl: `http://127.0.0.1:${port}/${name}/v1`,
   };
 }
+// 【補足】1 ケースを実行する中心関数。
+//   1. シナリオ（steps）をモックサーバーに登録し、launcher.mjs が読む spec.json を書く。
+//   2. 最小限の環境変数で /usr/bin/node launcher.mjs を起動する。detached: true で新しいプロセスグループにし、
+//      タイムアウト時に process.kill(-pid) でグループごと確実に殺せるようにする（負の PID = プロセスグループ指定）。
+//   3. 45 秒で強制終了、stdout/stderr をフィクスチャに保存し、launcher の summary.json と受信リクエストを返す。
 async function invoke(f, spec = {}, steps = []) {
   scenarios.set(f.name, { steps, startupMarker: f.startupMarker });
   const specPath = path.join(f.dir, 'spec.json');
@@ -238,6 +269,7 @@ async function invoke(f, spec = {}, steps = []) {
       process.kill(-child.pid, 'SIGKILL');
     } catch {
       // The owned launcher may have exited before the timeout fires.
+      // （訳）タイムアウト発火前にランチャーがすでに終了している場合がある（その場合 kill は失敗するが無視してよい）。
     }
   }, 45000);
   const exit = await new Promise((resolve) =>
@@ -257,6 +289,7 @@ async function invoke(f, spec = {}, steps = []) {
     requests: allRequests.filter((request) => request.scenario === f.name),
   };
 }
+// 【補足】ディレクトリ配下の通常ファイルを再帰的に列挙する（セッション記録 .jsonl の探索に使う）。
 async function filesUnder(p) {
   const files = [];
   for (const item of await fs.readdir(p, { withFileTypes: true })) {
@@ -266,6 +299,7 @@ async function filesUnder(p) {
   }
   return files;
 }
+// 【補足】1 ケースを実行して PASS/FAIL と証跡（evidence）を results に記録する。失敗しても後続ケースは続行する。
 async function check(name, run) {
   try {
     const evidence = await run();
@@ -275,6 +309,9 @@ async function check(name, run) {
   }
   console.log(`${results.at(-1).passed ? 'PASS' : 'FAIL'} ${name}`);
 }
+// 【補足】「本番のモデル/ツールループが最後まで回った」ことの共通確認:
+// 正常終了、モデルが 2 回以上呼ばれた（ツール結果を受け取った）、全 step の結果が返送された、
+// そしてサンドボックスモードで公開されるツール一覧が期待どおり（未対応ツールが混ざっていない）こと。
 function pipelineOkay(run) {
   assert.equal(run.code, 0, run.stderr + '\n' + run.stdout);
   assert.ok(
@@ -301,6 +338,8 @@ function pipelineOkay(run) {
     'write_file',
   ]);
 }
+// 【補足】指定 PID 名前空間に属するプロセスが 1 つも残っていないことを確認する（最大 160 回 × 25ms 待つ）。
+// 誤ってホストの名前空間を調べると「常に残っている」と誤判定するため、ホスト名前空間は先に拒否する。
 async function noNamespaceProcesses(ns) {
   assert.match(ns, /^pid:\[\d+\]$/);
   assert.notEqual(
@@ -317,6 +356,7 @@ async function noNamespaceProcesses(ns) {
           matching.push(name);
       } catch {
         // A process can exit between listing /proc and reading its namespace.
+        // （訳）/proc を列挙してから名前空間を読むまでの間にプロセスが終了することがあるので、エラーは無視する。
       }
     }
     if (!matching.length) return;
@@ -324,6 +364,15 @@ async function noNamespaceProcesses(ns) {
   }
   throw new Error(`Payload descendants still present in ${ns}`);
 }
+// 【補足】本番 Shell ツールのライフサイクル検証（launcher の direct モード）を mode ごとに組み立てて実行する。
+// ペイロード（controlled.cjs）は、子プロセスを 1 つ起動 → once ファイルに 'x' を追記 → 名前空間を ready.json に書く →
+// gate ファイル（または自動）を待って exit、という動きをする。
+// mode の意味:
+//   - background-ok / background-fail: 最初からバックグラウンド実行し、成功/失敗（exit 7）で終わる
+//   - promoted: 実行中にバックグラウンドへ昇格 / cancel: ユーザーキャンセル / timeout: 1 秒でタイムアウト
+//   - task-stop: task_stop ツールで背景タスクを止める
+//   - lost / background-lost / promoted-lost: 状態ファイル（受領証）を消し、結果を確認できない場合の扱いを見る
+// 共通の確認: コマンドがちょうど 1 回だけ実行された（once === 'x'）こと、名前空間内のプロセスが残っていないこと。
 async function controlled(f, mode) {
   const ready = path.join(f.workspace, 'ready.json');
   const gate = path.join(f.workspace, 'gate');
@@ -380,6 +429,10 @@ async function controlled(f, mode) {
   };
 }
 try {
+  // 【補足】ここから各テストケース。
+  // メインケース: 本番のモデル→Shell ツール→セッション記録の流れで、ワークスペース内は書ける、外は書けない、
+  // サンドボックス内からホストのモックサーバーへ TCP 接続できない（NETWORK_BLOCKED）ことを確認し、
+  // さらにホスト側ではセッション記録（JSONL）が保存されていることを確認する。
   await check(
     'production model/tool/session flow confines workspace and network',
     async () => {
@@ -426,6 +479,11 @@ try {
       };
     },
   );
+  // 【補足】Git の clean フィルター（git add/status 時に任意コマンドを実行できる仕組み）を悪用した攻撃への耐性。
+  // 1. ワークスペースに Git リポジトリを作り、ワークスペース外へマーカーを書く clean フィルターを仕込む。
+  // 2. CLI 起動時（プロンプト構築で Git 情報を読む可能性がある）にホスト上でフィルターが実行されないことを確認する。
+  // 3. モデルが明示的に `git status` を呼んだ場合はフィルターがサンドボックス内で実行される（attempt に記録）が、
+  //    外への書き込みは拒否されることを確認する。
   await check(
     'repository clean filters cannot execute on the host',
     async () => {
@@ -500,6 +558,7 @@ try {
       };
     },
   );
+  // 【補足】本物の sed -i でもワークスペース外のファイルを編集できないこと（一時ファイル + rename 方式の編集も封じられる）。
   await check('real sed cannot edit outside workspace', async () => {
     const f = await fixture('sed');
     const file = path.join(f.outside, 'existing.txt');
@@ -515,6 +574,7 @@ try {
     );
     return { fixture: f.dir, unchanged: true };
   });
+  // 【補足】サンドボックスモードで未対応の notebook_edit ツールは登録されておらず、呼ばれてもホストのファイルを書き換えないこと。
   await check(
     'unsupported NotebookEdit tool is rejected before a host write',
     async () => {
@@ -541,6 +601,7 @@ try {
       return { fixture: f.dir, unchanged: true, tools: run.requests[0].tools };
     },
   );
+  // 【補足】YOLO（全ツール自動承認）モードでも、read-only ポリシーならワークスペースへの書き込みは OS レベルで拒否されること。
   await check(
     'read-only policy denies workspace mutation under YOLO',
     async () => {
@@ -558,6 +619,7 @@ try {
       return { fixture: f.dir, writeDenied: true };
     },
   );
+  // 【補足】別のフィクスチャで起動した CLI が、自分のワークスペースにだけ書け、main ケースのワークスペースへは書けないこと。
   await check(
     'second runtime writes only its own admitted workspace',
     async () => {
@@ -575,6 +637,9 @@ try {
       return { fixture: f.dir, ownAllowed: true, firstDenied: true };
     },
   );
+  // 【補足】同一プロセス内に Config を 2 つ作った場合（launcher の second モード）、それぞれのサンドボックスと
+  // ファイル書き込み許可が独立していること。A は B のワークスペースへ、B は A のワークスペースへ、Shell でも write_file でも書けない。
+  // グローバル状態（シングルトン等）で設定が混ざるバグを検出するためのケース。
   await check(
     'two Config instances in one process retain separate grants',
     async () => {
@@ -649,6 +714,8 @@ try {
       };
     },
   );
+  // 【補足】--bare 起動では、設定に書かれたフック（hooks）、ツール探索コマンド、MCP サーバーが一切実行されないこと。
+  // これらはホスト上で任意コマンドを実行できるため、サンドボックスの外で副作用を起こし得る。
   await check(
     'bare startup ignores ambient hooks discovery and MCP',
     async () => {
@@ -693,6 +760,8 @@ try {
       };
     },
   );
+  // 【補足】サンドボックスモードで未対応の起動形態（MCP 設定・拡張機能・LSP・ACP）を明示指定した場合、
+  // 黙って無視せず起動時にエラーで失敗する（fail closed）こと、モデルへのリクエストも発生しないこと。
   for (const entrypoint of ['mcp', 'extensions', 'lsp', 'acp']) {
     await check(
       `explicit unsupported startup is rejected: ${entrypoint}`,
@@ -730,6 +799,8 @@ try {
       },
     );
   }
+  // 【補足】bwrap のパスを /usr/bin/false にして能力確認（capability probe）を失敗させ、
+  // サンドボックスなしの実行へフォールバックせず、起動段階で拒否されることを確認する。
   await check(
     'setup failure never falls back or replays unconfined',
     async () => {
@@ -753,6 +824,9 @@ try {
       return { fixture: f.dir, sideEffectAbsent: true, startupRejected: true };
     },
   );
+  // 【補足】本番の read_file / edit / write_file がサンドボックス経由でもファイルの細部を保つこと:
+  // UTF-8 BOM + CRLF、UTF-16LE BOM + CRLF のエンコーディング・改行、ファイル権限（0751, 0600）、
+  // 新規ファイル作成、replace_all、未読でも新規作成になる edit（old_string が空）。
   await check(
     'production Read Write Edit preserve bytes modes and read cache',
     async () => {
@@ -845,6 +919,7 @@ try {
       };
     },
   );
+  // 【補足】ワークスペース内を指す相対シンボリックリンクと、リンク先がまだ存在しない（dangling）リンク経由の書き込みができ、リンク自体は保たれること。
   await check(
     'file writes follow allowed relative and dangling symlinks',
     async () => {
@@ -883,6 +958,8 @@ try {
       };
     },
   );
+  // 【補足】ワークスペース外への書き込み（直接パス、外を指す親ディレクトリのリンク経由、外を指すファイルリンク経由）が
+  // すべて拒否され、外側にディレクトリや一時ファイルのゴミ（litter）も残らないこと。
   await check(
     'file tools deny outside direct parent and leaf symlink writes without litter',
     async () => {
@@ -936,6 +1013,8 @@ try {
       };
     },
   );
+  // 【補足】「事前に Read したファイルしか編集・上書きできない」ルールの検証。未読ファイルへの edit/write は拒否され、
+  // Read 後にホスト側で内容が変わった（step.before で書き換え）場合の edit も「変更された」として拒否されること。
   await check(
     'file prior-read enforcement rejects unseen and stale content',
     async () => {
@@ -985,6 +1064,7 @@ try {
       };
     },
   );
+  // 【補足】read-only ポリシーでは write_file / edit も拒否され、新しいディレクトリも作られないこと。
   await check('read-only policy denies Write and Edit under YOLO', async () => {
     const f = await fixture('file-readonly');
     const existing = path.join(f.workspace, 'existing.txt');
@@ -1011,6 +1091,7 @@ try {
     );
     return { fixture: f.dir, existingUnchanged: true, noNewDirectories: true };
   });
+  // 【補足】1 MiB を超える内容（マルチバイト文字・絵文字を含む）も worker 経由で欠けずに書けること。
   await check(
     'file worker transport accepts content larger than one MiB',
     async () => {
@@ -1030,6 +1111,8 @@ try {
       };
     },
   );
+  // 【補足】PDF の読み取りはホスト上の補助コマンド（pdfinfo / pdftotext / pdftoppm）を実行するため、サンドボックスでは未対応として
+  // 拒否されること。PATH に偽の補助コマンドを置き、マーカーが書かれない（＝実行されていない）ことで確認する。
   await check('PDF Read is rejected before host helper execution', async () => {
     const f = await fixture('file-pdf');
     const file = path.join(f.workspace, 'document.pdf');
@@ -1056,6 +1139,7 @@ try {
     );
     return { fixture: f.dir, noHostPdfHelpers: true };
   });
+  // 【補足】FIFO への write/edit は「通常ファイルではない」として拒否され、読み手のいない FIFO を開いて固まる（ブロック）ことがないこと。
   await check(
     'Write and Edit reject special files without blocking',
     async () => {
@@ -1082,6 +1166,7 @@ try {
       };
     },
   );
+  // 【補足】サンドボックス準備に失敗した場合、ファイルツールがホスト上で直接書き込む方式へフォールバックしないこと。
   await check(
     'file setup failure never falls back to host mutation',
     async () => {
@@ -1109,6 +1194,7 @@ try {
       };
     },
   );
+  // 【補足】controlled() を使った Shell ツールのライフサイクル検証を全 mode で実行する。
   for (const mode of [
     'background-ok',
     'background-fail',
@@ -1125,6 +1211,7 @@ try {
     );
   }
 } finally {
+  // 【補足】後片付けとレポート出力。インストール先に想定外のファイルが増えていないか、成果物ハッシュが変わっていないかも確認する。
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   const actualHashes = {};

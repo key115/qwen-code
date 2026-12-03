@@ -2,6 +2,21 @@
 //!
 //! 標準の E2E テストを開始する前に、GUI と記録の動作をまとめて厳密に確認する。
 
+// 【補足】このファイルの役割:
+// - CI/VM で E2E テスト群（harness_*_test.rs、cross_platform_behavior_test.rs など）を流す前に、
+//   「そもそも環境が正しく整っているか」を 1 回だけ厳しく確認する前段チェック（preflight）。
+// - 確認内容（run_preflight の順）:
+//   1. チェックアウトしたソースが CI の指定コミット（CUA_E2E_SOURCE_SHA）と一致する
+//   2. ソースからビルドしたドライバーが実行でき、バージョンが Cargo.toml と一致する
+//   3. 接続したドライバー（macOS はインストール済みデーモン）も同じバージョン・同じコミット由来
+//   4. テストアプリを起動し、ウィンドウ・アクセシビリティツリー・スクリーンショットが揃って取れる
+//   5. 前面監視（ForegroundSentinel）がわざと起こした違反を検出できる（カナリア）
+//   6. 録画（recording.mp4）が生成され、ffprobe/ffmpeg で読めて、真っ黒でない
+// - ここで失敗すれば、後続テストの失敗は「コードのバグ」ではなく「環境の問題」と切り分けられる。
+//   結果は write_environment_from_env で環境レコード（ready / error）として書き出され、
+//   レポーターが集計に使う。
+// - `#![cfg(any(...))]` は Windows/macOS/Linux 以外ではファイルごとコンパイルしない指定。
+
 #![cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 
 use std::any::Any;
@@ -17,6 +32,9 @@ use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::ForegroundSentinel;
 use cua_driver_testkit::{driver_binary, harness_app, spawn_in_job, Driver, McpDriver};
 
+// 【補足】preflight で起動するテストアプリの情報。path=実行ファイル、args=起動引数、
+// title=ウィンドウを探すためのタイトル断片、ax_marker=アクセシビリティツリーに必ず現れる目印文字列。
+// `&'static str` は「プログラム全体の寿命を持つ文字列参照」＝文字列リテラルのこと。
 struct PreflightFixture {
     path: std::path::PathBuf,
     args: Vec<&'static str>,
@@ -24,6 +42,10 @@ struct PreflightFixture {
     ax_marker: &'static str,
 }
 
+// 【補足】テストアプリの子プロセスを預かるガード（RAII パターン。Java の try-with-resources に相当）。
+// ウィンドウ待ちの途中で panic しても、Drop で kill + wait して孤児プロセスを残さない。
+// 準備完了後は into_child() で中身を取り出し、driver.reaper() に所有権を移す
+// （Option を take() で None にするので、このガードの Drop では何もしなくなる）。
 struct FixtureChildGuard {
     child: Option<Child>,
 }
@@ -51,6 +73,10 @@ impl Drop for FixtureChildGuard {
     }
 }
 
+// 【補足】OS ごとに使うテストアプリを選ぶ。基本は Electron 版（Web 技術の UI）。
+// Electron には --force-renderer-accessibility を付け、Chromium のアクセシビリティツリーを
+// 最初から有効にする（付けないと支援技術が接続するまでツリーが空のことがある）。
+// Linux でネイティブ GUI 用のレーン（CUA_E2E_INTERNAL_LANE=native）では GTK3 アプリを使う。
 fn preflight_fixture() -> PreflightFixture {
     #[cfg(target_os = "windows")]
     {
@@ -101,6 +127,9 @@ fn preflight_fixture() -> PreflightFixture {
     }
 }
 
+// 【補足】macOS では画面収録・アクセシビリティの権限（TCC）がアプリ単位で付与されるため、
+// 権限付与済みのインストール済みデーモンにプロキシ接続する。他 OS ではソースからビルドした
+// ドライバーを直接起動する。どちらも名前 "environment-preflight" で録画ディレクトリを作る。
 fn spawn_driver() -> McpDriver {
     #[cfg(target_os = "macos")]
     {
@@ -114,6 +143,8 @@ fn spawn_driver() -> McpDriver {
     }
 }
 
+// 【補足】応答にスクリーンショットが含まれるか。MCP の content 配列に type="image" がある形式と、
+// structuredContent に base64 PNG を持つ形式の両方に対応する（経路によって返し方が違うため）。
 fn has_image(response: &cua_driver_testkit::ToolResponse) -> bool {
     response.raw["result"]["content"]
         .as_array()
@@ -129,6 +160,9 @@ fn has_image(response: &cua_driver_testkit::ToolResponse) -> bool {
             .unwrap_or(false)
 }
 
+// 【補足】「準備完了」の判定条件。エラーでない・要素が 1 つ以上・目印文字列あり・画像あり、の
+// 4 条件すべてが同時に満たされる必要がある。判定だけを純粋関数に切り出してあるので、
+// GUI 無しの単体テスト（readiness_requires_... ）で条件の組み合わせを検証できる。
 fn readiness_contract(
     is_error: bool,
     element_count: usize,
@@ -138,6 +172,8 @@ fn readiness_contract(
     !is_error && element_count > 0 && marker_present && image_present
 }
 
+// 【補足】get_window_state の応答から判定材料を取り出して readiness_contract に渡す。
+// 要素数は element_count があればそれを、無ければ elements 配列の長さを使う（応答形式の差を吸収）。
 fn preflight_state_ready(response: &cua_driver_testkit::ToolResponse, ax_marker: &str) -> bool {
     let element_count = response.structured()["element_count"]
         .as_u64()
@@ -152,7 +188,11 @@ fn preflight_state_ready(response: &cua_driver_testkit::ToolResponse, ax_marker:
     )
 }
 
+// 【補足】preflight 本体。失敗はすべて assert!/expect による panic で表し、
+// 呼び出し元 canonical_e2e_environment_is_ready が catch_unwind で捕まえて記録する。
 fn run_preflight() {
+    // 【補足】手順 1: ソースのコミット確認。git が使えない環境（ソースだけ同期した VM など）では
+    // .cua-e2e-source-sha というマーカーファイルの内容で代用する。
     let expected_sha = std::env::var("CUA_E2E_SOURCE_SHA").ok();
     if let Some(expected_sha) = expected_sha.as_deref() {
         assert!(
@@ -180,6 +220,8 @@ fn run_preflight() {
         );
     }
 
+    // 【補足】手順 2: ビルド済みドライバーの `--version` 出力に、このテストクレートの
+    // バージョン（env!("CARGO_PKG_VERSION") はコンパイル時に埋め込まれる値）が含まれるか確認する。
     let driver_path = driver_binary();
     assert!(
         driver_path.is_file(),
@@ -209,6 +251,9 @@ fn run_preflight() {
     let recordings_root = std::env::var_os("CUA_E2E_RECORDINGS_ROOT")
         .expect("CUA_E2E_RECORDINGS_ROOT is required for canonical E2E");
 
+    // 【補足】手順 3: 実際に接続したドライバー（macOS ではインストール済みデーモン）が
+    // 同じバージョン・同じコミットか確認する。古いデーモンに繋がったまま新コードをテストする事故を防ぐ。
+    // 録画ディレクトリが成果物ルート配下にあることも確認する（成果物として回収されるように）。
     let mut driver = spawn_driver();
     let config = driver.call("get_config", serde_json::json!({}));
     assert!(
@@ -237,6 +282,8 @@ fn run_preflight() {
         "preflight recording escaped the artifact root"
     );
 
+    // 【補足】手順 4: アプリ起動前のウィンドウ ID 一覧を控えておき、起動後に「新しく現れた」
+    // ウィンドウだけを対象にする（同名の古いウィンドウが残っていても取り違えないため）。
     let before = driver.call("list_windows", serde_json::json!({}));
     assert!(!before.is_error(), "list_windows failed: {}", before.text());
     let before_ids = before.structured()["windows"]
@@ -258,6 +305,14 @@ fn run_preflight() {
     let launched_pid = child.id() as i64;
     let mut child = FixtureChildGuard::new(child);
 
+    // 【補足】最大 35 秒、200ms 間隔のポーリングループ。各周回で:
+    //   a. アプリが早期終了していないか確認（try_wait は待たずに終了状態だけを調べる）
+    //   b. list_windows で「新規かつタイトル一致」のウィンドウを探す
+    //   c. Linux/X11 では最初の 1 回だけ bring_to_front で前面化する（X11 は表示されていないと
+    //      スクリーンショットが取れないため【推測】）
+    //   d. get_window_state（capture_mode: "ax"）が準備完了条件を満たせばループを抜ける
+    // `loop { ... break 値; }` はループ自体が値を返す Rust の式で、ここでは (pid, window_id) を返す。
+    // last_readiness はタイムアウト時のエラーメッセージに直近の状況を載せるためのもの。
     let deadline = Instant::now() + Duration::from_secs(35);
     let mut last_readiness = "fixture window has not appeared".to_owned();
     #[cfg(target_os = "linux")]
@@ -330,6 +385,8 @@ fn run_preflight() {
     };
     driver.reaper().push(child.into_child());
 
+    // 【補足】手順 5: 前面監視ウィンドウ（sentinel）を起動し、カナリア検査を行う。
+    // 監視が壊れていると背面操作テストが「違反なし」で誤合格するため、ここで検出器自体を検証する。
     let target = TargetWindow {
         pid: pid as u32,
         native_id: window_id,
@@ -350,6 +407,10 @@ fn run_preflight() {
         .expect("foreground sentinel guard canaries failed");
     drop(sentinel);
 
+    // 【補足】手順 6: driver を drop（破棄）すると録画が停止・確定する。その後、
+    // (a) recording.mp4 が空でない (b) 録画エラーファイルが無い (c) ffprobe が動画として認識する
+    // (d) ffmpeg で末尾 0.2 秒のフレームを PNG に切り出し、明るさ 30 超の画素が全体の 0.1% 以上ある
+    // （＝真っ黒な録画ではない）ことを確認する。画面ロックや表示無しの環境だと (d) で検出できる。
     drop(driver);
     let video = recording_dir.join("recording.mp4");
     assert!(
@@ -405,6 +466,9 @@ fn run_preflight() {
     );
 }
 
+// 【補足】panic の中身（任意型の Box）からメッセージ文字列を取り出す。
+// panic!("{}", x) は String、panic!("固定文字列") は &str を載せるので両方を試す（downcast_ref は
+// Java の instanceof + キャストに相当）。
 fn panic_message(payload: &Box<dyn Any + Send>) -> String {
     payload
         .downcast_ref::<String>()
@@ -417,6 +481,8 @@ fn panic_message(payload: &Box<dyn Any + Send>) -> String {
         .unwrap_or_else(|| "preflight panicked without a string payload".to_owned())
 }
 
+// 【補足】GUI 不要の単体テスト。4 条件のどれか 1 つでも欠ければ「準備未完了」になることを確認する
+// （例えばスクリーンショットだけ取れてツリーが空の状態を準備完了と誤判定しないように）。
 #[test]
 fn readiness_requires_nonempty_ax_marker_and_screenshot_together() {
     assert!(readiness_contract(false, 1, true, true));
@@ -426,6 +492,9 @@ fn readiness_requires_nonempty_ax_marker_and_screenshot_together() {
     assert!(!readiness_contract(true, 1, true, true));
 }
 
+// 【補足】preflight のエントリーポイント（#[ignore] なので CI が明示的に実行する）。
+// catch_unwind で panic を捕まえ、成功なら ready、失敗なら error として環境レコードを書き出した後、
+// resume_unwind で panic を再送出してテスト自体も失敗させる（記録と失敗通知を両立させる）。
 #[test]
 #[ignore]
 fn canonical_e2e_environment_is_ready() {

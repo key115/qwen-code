@@ -18,6 +18,16 @@ import {
 } from '../opentui-package-assets.js';
 import { requiredOpenTuiAssetKeys } from '../../packages/cli/src/ui/opentui/opentui-assets.js';
 
+// 【補足】このファイルの役割: scripts/opentui-package-assets.js（npm 配布物に OpenTUI のネイティブ
+// ライブラリや tree-sitter アセットを同梱する処理）の単体テスト。
+// 確認すること: Bun ランタイムのバージョンがスタンドアロン版と揃っていること、pnpm-lock.yaml の
+// 確定バージョンを npm でライフサイクルスクリプト無しに取得すること、バージョンの曖昧さ・食い違いを
+// 拒否すること、コピー結果が実行時（packages/cli/src/ui/opentui/opentui-assets.ts）の要求するキーと
+// 一致すること。ここがずれると、配布版 CLI で OpenTUI 画面が起動時にアセット不足で落ちる。
+
+// 【補足】npm install を実際に実行しないよう execFileSync をモックする（呼び出し引数だけ検証する）。
+// roots は各テストで作った一時ディレクトリの一覧で、afterEach で削除する。
+
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
 const roots = [];
 afterEach(() => {
@@ -33,6 +43,10 @@ function write(file, contents) {
   fs.writeFileSync(file, contents);
 }
 
+// 【補足】一時ディレクトリに「npm install 済み」相当の状態を作るフィクスチャ:
+//   - pnpm-lock.yaml（中身は JSON だが YAML としても読める）に各ネイティブパッケージの 0.5.10 を記録
+//   - stage/opentui-modules/node_modules/<pkg>/ に package.json とネイティブライブラリ（中身はパッケージ名）
+//   - dist/opentui-assets/ に共通アセット（中身はキー名）
 function fixture() {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), 'qwen-opentui-packaging-'),
@@ -61,6 +75,9 @@ function fixture() {
 }
 
 describe('npm OpenTUI package construction', () => {
+  // 【補足】npm 版の Bun optionalDependencies が、build-standalone-release.js の
+  // DEFAULT_BUN_VERSION（ソースを正規表現で読み取る）と同じ 1 バージョンに揃っていること。
+  // 配布形態ごとに Bun のバージョンがずれると、片方だけで発生する不具合の原因になる。
   it('pins the official POSIX runtime packages to the standalone Bun cohort', () => {
     const standalone = fs.readFileSync(
       new URL('../build-standalone-release.js', import.meta.url),
@@ -81,6 +98,9 @@ describe('npm OpenTUI package construction', () => {
     ]);
   });
 
+  // 【補足】npm を「今動いている node + npm_execpath の npm-cli.js」で呼び、ロック済みバージョンを
+  // --ignore-scripts（postinstall 等の任意コード実行を防ぐ）付きで、lockfile も package.json も
+  // 書き換えずにインストールすること。--force は他 OS 用パッケージでも強制取得するため【推測】。
   it('stages the exact lockfile versions without lifecycle scripts', () => {
     const f = fixture();
     vi.stubEnv('npm_execpath', '/operator/npm-cli.js');
@@ -104,6 +124,8 @@ describe('npm OpenTUI package construction', () => {
     );
   });
 
+  // 【補足】lockfile に同じパッケージの複数バージョンがあればどれを入れるか決められないので、
+  // npm を呼ぶ前にエラーにすること。
   it('rejects ambiguous lockfile versions before invoking npm', () => {
     const f = fixture();
     vi.stubEnv('npm_execpath', '/operator/npm-cli.js');
@@ -122,6 +144,7 @@ describe('npm OpenTUI package construction', () => {
     expect(execFileSync).not.toHaveBeenCalled();
   });
 
+  // 【補足】インストール後の package.json のバージョンが lockfile と違えばエラー（取得結果の検証）。
   it('rejects a staged package that differs from the exact lockfile pin', () => {
     const f = fixture();
     vi.stubEnv('npm_execpath', '/operator/npm-cli.js');
@@ -134,6 +157,10 @@ describe('npm OpenTUI package construction', () => {
     );
   });
 
+  // 【補足】4 プラットフォーム（darwin/linux × arm64/x64）それぞれについて、実行時コードの
+  // requiredOpenTuiAssetKeys() が要求する 14 キー（先頭がネイティブライブラリ、残りが共通アセット）が
+  // すべて dist/opentui-assets/ にファイルとして存在し、ネイティブライブラリの中身も正しいこと。
+  // ビルド側と実行時側のキー一覧の食い違いを検出するのが目的。
   it('copies all four natives into a complete root matching the real runtime keys', () => {
     const f = fixture();
     prepareNpmOpenTuiAssets(f.dist, f.modules);
@@ -160,6 +187,8 @@ describe('npm OpenTUI package construction', () => {
     }
   });
 
+  // 【補足】存在チェックが「ファイルであること」まで見ているかの確認。パーサーワーカーの位置に
+  // ディレクトリがあると existsSync では通ってしまうため、ファイル名入りのエラーになることを検証する。
   it('does not accept a directory where the parser worker should be', () => {
     const f = fixture();
     const worker = path.join(

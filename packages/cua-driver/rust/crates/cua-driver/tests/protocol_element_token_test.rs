@@ -13,6 +13,14 @@
 //! 単体テストは `cua-driver-core::element_token` および OS 別のツールモジュールに
 //! ある。このファイルは JSON-RPC の境界を越えて観測できる内容だけを扱う。
 
+// 【補足】このファイルの役割: UI 要素の「指定方法」が安全な形でだけ公開されていることを、tools/list の内容から確認する。
+// 背景: get_window_state で取得した要素一覧は element_index（0,1,2… の通し番号）で参照できるが、
+// 画面が変わると同じ番号が別の要素を指してしまう。誤クリックを防ぐため、要素指定は次のどちらかに限る:
+//   (1) element_token: 要素ごとに発行される不透明な文字列（中身を解釈せずそのまま渡す ID）。
+//   (2) element_index + snapshot_id: 「どの時点の一覧の何番か」をセットで渡す。古い snapshot なら拒否できる。
+// ここで見ているのはスキーマ（inputSchema）と capabilities（機能宣言）だけで、実際に要素を解決する処理の
+// 単体テストは cua-driver-core 側にある。
+
 use cua_driver_testkit::RawDriver;
 
 /// Spawn the driver, send initialize + tools/list, return the parsed
@@ -39,6 +47,10 @@ fn fetch_tools_list() -> Option<serde_json::Value> {
 ///
 /// 要素を指定して操作する各ツールは、安全な二つの指定形式を公開する。
 /// 不透明なトークン、または整数のインデックスと対応するスナップショット ID の組。
+// 【補足】TOKEN_TOOLS の各ツールについて、(a) inputSchema に element_token（string）・element_index（integer）・
+// snapshot_id（string）の 3 フィールドがあり、(b) capabilities に accessibility.element_tokens があることを確認する。
+// エージェント（LLM）はスキーマを見て引数を組み立てるため、ここが欠けるとトークン指定を使ってもらえない。
+// `match ... { None => return }` はバイナリ未ビルド時にテストを黙ってスキップするための書き方。
 #[test]
 fn token_accepting_tools_advertise_element_token_in_schema_and_capabilities() {
     let resp = match fetch_tools_list() {
@@ -148,6 +160,10 @@ fn get_window_state_claims_element_tokens_capability() {
 ///
 /// ネイティブメニューの操作はパスで対象を指定する。変化し
 /// 得るスナップショットのインデックスを渡す別の入口にはしない。
+// 【補足】invoke_menu は「ファイル > 保存」のようなメニューパスで対象を指定する設計。
+// element_index / element_token を受け付けないこと（＝変化し得る番号で操作する裏口が無いこと）と、
+// menu.path.invoke / accessibility.menu.native の機能宣言があることを確認する。
+// `let Some(resp) = ... else { return; };` は let-else 構文。パターンに一致しなければ else 側で抜ける（早期 return）。
 #[test]
 fn invoke_menu_is_path_only_and_claims_native_menu_capability() {
     let Some(resp) = fetch_tools_list() else {

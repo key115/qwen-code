@@ -15,6 +15,28 @@
 // merged/closed PR drives no transition and retires its binding. G4 dormant
 // wake is the Harness/Java funnel, covered by ManagedPrWatchServiceTest and the
 // Harness unit suites, not this adapter<->control-plane wire rig.
+// 日本語
+// PR 監視（PR-watch）+ セッション紐付け（bound-session）機能（スライス 1、プライベート限定）の、外部に依存しない（hermetic）E2E テスト。
+// 実際の CLI プロセス（node dist/cli.js channel managed-github）と実際の Octokit（GitHub API クライアント）を、
+// テスト側が PR/CI の状態を書き換えるローカルの偽 GitHub に向けて動かす。さらに、managed-channel-client.ts の
+// pr-watch 通信形式（wire shape）を模倣し、冪等な入力 ID を本物の core の prWatchInputId で導出する「記録型の偽コントロールプレーン」を使う
+// （言語をまたいだ ID 導出の一致を確認する証拠になる）。本物の GitHub、本物の ~/.qwen、デーモンは使わない。
+// build と bundle の後にリポジトリルートから実行する:
+//   node scripts/run-managed-pr-watch-e2e.mjs
+//
+// カバー範囲: G1 紐付け（binding）に基づく監視とベースライン記録。G3 ci_failure / head_change / merge_conflict の検出と
+// 永続化されるエピソード番号。G2 注入（inject）の冪等性と、SIGKILL によるクラッシュ後の再送（同じ導出 ID で replayed になる）。
+// G5 プライベート限定（公開コメントも channel_delivery も一切しない）。マージ済み/クローズ済みの PR は終端状態で、
+// 遷移を起こさず紐付けを解除する。G4 休眠からの起床は Harness/Java 側の処理で、ManagedPrWatchServiceTest と
+// Harness の単体テストが担当し、このアダプター⇔コントロールプレーン間の通信テストの対象外。
+//
+// 【補足】このファイルの役割: 上記 E2E の実行スクリプト。package.json の `npm run test:e2e:managed-pr-watch` から呼ばれ、
+// CI の Hosted failover E2E ジョブにも組み込まれている（scripts/tests/hosted-process-ci.test.js が固定）。
+// 構成要素:
+//   - fakeGithub(): PR・チェック結果・コメント投稿を模倣する HTTP サーバー（呼び出し回数も記録）
+//   - fakeControlPlane(): マネージドチャネルの内部 API（登録・切断・pr-watch の list/inject/retire・配信 claim）を模倣
+//   - startCli(): 実 CLI を子プロセスで起動 / stateFile()・watchEntry(): CLI が永続化した監視状態ファイルを読む
+//   - scenarioP1〜P4: 各シナリオ。check() で個々の確認を記録し、最後に失敗があれば終了コード 1。
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import {
@@ -39,6 +61,7 @@ const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
 const cleanups = [];
 const failures = [];
+// 【補足】1 つの確認を記録する。失敗しても例外にせず failures に溜め、最後にまとめて報告する（ソフトアサーション）。
 function check(label, condition, detail) {
   if (condition) {
     console.log(`  ok ${label}`);
@@ -54,6 +77,8 @@ function listen(server, port = 0) {
     server.listen(port, '127.0.0.1', () => resolve(server.address().port));
   });
 }
+// 【補足】注入リクエストの内容から、本物の core 実装（prWatchInputId）で冪等な入力 ID を導出する。
+// 同じ PR・遷移・head・エピソードなら常に同じ ID になるため、クラッシュ後の再送をサーバー側で「同一入力」と識別できる。
 function inputIdFor(body) {
   return prWatchInputId({
     tenantId: TENANT,
@@ -69,6 +94,8 @@ function inputIdFor(body) {
 
 // The mutable PR the fake GitHub serves. The test flips headSha / mergeableState
 // / checks between ticks to drive edge-triggered transitions.
+// （訳）偽 GitHub が返す、書き換え可能な PR の状態。テストは監視の周期（tick）の合間に headSha / mergeableState /
+// checks を切り替えて、変化時にだけ発火する（edge-triggered）遷移を起こす。
 function prState(overrides = {}) {
   return {
     headSha: SHA_A,
@@ -82,6 +109,9 @@ function prState(overrides = {}) {
   };
 }
 
+// 【補足】偽 GitHub API サーバー。/user（ボットのログイン名）、/notifications（空）、PR 取得、check-runs、
+// combined status、コメント投稿だけを実装し、呼び出し回数や参照された ref を state に記録する。
+// コメント投稿（posted）が 0 件であることが「プライベート限定」の確認に使われる。
 async function fakeGithub(pr) {
   const state = {
     pr,
@@ -109,6 +139,7 @@ async function fakeGithub(pr) {
       }
       if (req.method === 'GET' && url.pathname === '/notifications') {
         // No @mention inbound: this rig isolates the PR-watch path.
+        // （訳）@メンションの受信はなし。この試験装置は PR 監視の経路だけを切り出して検証する。
         return send(200, [], { 'x-poll-interval': '1' });
       }
       const pullMatch = url.pathname.match(/^\/repos\/Owner\/Repo\/pulls\/7$/);
@@ -167,6 +198,12 @@ async function fakeGithub(pr) {
   return { baseUrl: `http://127.0.0.1:${port}`, state };
 }
 
+// 【補足】偽コントロールプレーン（マネージドチャネルの内部 API）。
+//   - PUT <root>: チャネル登録 / POST disconnect: 切断
+//   - pr-watch:list: 監視対象の紐付け一覧を返す / pr-watch:retire: 紐付け解除
+//   - pr-watch:inject: PR イベントの注入。ID が受付済み（admitted）なら replayed: true を返す（冪等性の模倣）
+//   - deliveries:claim: 配信キューの取得（常に空）
+// opts.preadmitted で受付済み ID を事前登録、opts.injectDelayMs で応答を遅らせ（クラッシュ再現用）、opts.port で待受ポートを固定できる。
 async function fakeControlPlane(opts = {}) {
   const state = {
     register: [],
@@ -235,6 +272,7 @@ async function fakeControlPlane(opts = {}) {
           state.admitted.add(inputId);
           state.injects.push({ ...body, inputId, replayed });
           // Private-only: a pr_event input plans NO channel_delivery.
+          // （訳）プライベート限定: pr_event 入力はチャネルへの配信（channel_delivery）を一切計画しない。
           return send(200, {
             inputId,
             turnId: `turn-${state.injects.length}`,
@@ -254,6 +292,8 @@ async function fakeControlPlane(opts = {}) {
         // The queue is never written, so deliveriesServed alone is identically
         // 0; counting claims witnesses that the adapter actually polled the
         // delivery lane (the half of private-only that can otherwise not fail).
+        // （訳）キューには何も書かれないので deliveriesServed だけでは常に 0 になる。claim の回数を数えることで、
+        // アダプターが実際に配信レーンをポーリングしたことを確認する（そうしないと「プライベート限定」の検証の半分が失敗し得ない空テストになる）。
         state.claims += 1;
         const claimed = state.queue.splice(0);
         state.deliveriesServed += claimed.length;
@@ -280,6 +320,7 @@ async function fakeControlPlane(opts = {}) {
   return { baseUrl: `http://127.0.0.1:${port}`, state, port, server };
 }
 
+// 【補足】使い捨ての作業ディレクトリと HOME（QWEN_HOME）を作る。本物の ~/.qwen を汚さないため。
 function workspace() {
   const cwd = mkdtempSync(join(tmpdir(), 'mgh-prw-cwd-'));
   const home = mkdtempSync(join(tmpdir(), 'mgh-prw-home-'));
@@ -288,6 +329,7 @@ function workspace() {
   cleanups.push(() => rmSync(home, { recursive: true, force: true }));
   return { cwd, home };
 }
+// 【補足】ワークスペースの .qwen/settings.json に、偽 GitHub を向いた github チャネル設定を書く（ポーリング間隔 1 秒）。
 function writeSettings(ws, gh) {
   writeFileSync(
     join(ws.cwd, '.qwen', 'settings.json'),
@@ -308,6 +350,7 @@ function writeSettings(ws, gh) {
     ),
   );
 }
+// 【補足】バンドル済み CLI を `channel managed-github` モードで起動する。終了時に残っていれば SIGKILL するよう cleanups に登録する。
 function startCli(ws, controlPlaneUrl) {
   const child = spawn(
     process.execPath,
@@ -349,6 +392,7 @@ async function waitFor(predicate, timeoutMs, label) {
   }
   throw new Error(`timeout waiting for ${label}`);
 }
+// 【補足】CLI が QWEN_HOME/channels/<scope>/github-*/ 配下に永続化した監視状態ファイル（台帳）のパスを探す。
 function stateFile(ws) {
   const channelsDir = join(ws.home, 'channels');
   if (!existsSync(channelsDir)) return null;
@@ -362,6 +406,9 @@ function stateFile(ws) {
         // back a managed-state.json.stranded-<uuid> archive or an in-flight
         // <uuid>.tmp. Fall back to the pre-upgrade managed-state.json so the
         // rig also works against an older build.
+        // （訳）現行の状態台帳（ledger）は ID をキーにしたファイル名（managed-state-<16 桁 16 進>.json、ストアの slice(0, 16) のキー）。
+        // 完全一致で探すことで、managed-state.json.stranded-<uuid> のアーカイブや書き込み途中の <uuid>.tmp を誤って返さない。
+        // 古いビルドでも動くよう、アップグレード前の managed-state.json にもフォールバックする。
         const keyed = readdirSync(dir).find((f) =>
           /^managed-state-[0-9a-f]{16}\.json$/.test(f),
         );
@@ -373,6 +420,7 @@ function stateFile(ws) {
   }
   return null;
 }
+// 【補足】台帳から PR owner/repo#7 の監視エントリ（ベースラインの headSha、未送信の pending など）を取り出す。
 function watchEntry(ws) {
   const file = stateFile(ws);
   if (!file) return undefined;
@@ -380,6 +428,9 @@ function watchEntry(ws) {
   return state.watch?.prs?.['owner/repo#7'];
 }
 
+// 【補足】シナリオ P1: ベースライン記録 → CI 失敗で ci_failure を 1 回注入。
+// エピソード番号 1、ID の一致、プライベート限定、CI 読み取り対象の head、さらに CI 結果が揺れても再発火しないこと、
+// SIGTERM で切断（disconnect）が呼ばれることを確認する。
 async function scenarioP1() {
   console.log(
     'Scenario P1: baseline → ci_failure, episode 1, private-only, id parity',
@@ -390,6 +441,7 @@ async function scenarioP1() {
   writeSettings(ws, gh);
   const proc = startCli(ws, cp.baseUrl);
   // First observation establishes the baseline (no injection).
+  // （訳）最初の観測はベースラインを記録するだけ（注入はしない）。
   await waitFor(
     () => watchEntry(ws)?.headSha === SHA_A && !watchEntry(ws)?.pending?.length,
     60_000,
@@ -410,6 +462,7 @@ async function scenarioP1() {
     cp.state.injects,
   );
   // Flip CI to failing on the same head.
+  // （訳）同じ head のまま CI を失敗に切り替える。
   gh.state.pr.checks = [
     { name: 'build', status: 'completed', conclusion: 'failure' },
   ];
@@ -451,6 +504,8 @@ async function scenarioP1() {
   // Independent witness: the id the adapter's fields derive must equal the
   // expected identity for THIS known transition (not a re-derivation of the
   // same recorded body, which would be tautological).
+  // （訳）独立した証拠: アダプターが送ったフィールドから導出される ID が、この既知の遷移に対して期待される ID と一致すること
+  // （記録された本文から同じ計算をし直すだけでは、必ず一致する無意味な検証になってしまう）。
   const expectedId = prWatchInputId({
     tenantId: TENANT,
     channelInstanceId: CHANNEL,
@@ -479,6 +534,7 @@ async function scenarioP1() {
   );
   // The CI read must target the head the adapter reports, not an arbitrary
   // ref: every recorded check-runs ref equals the injected head.
+  // （訳）CI の読み取りは任意の ref ではなく、アダプターが報告した head に対して行われること。記録された check-runs の ref がすべて注入した head と一致する。
   check(
     'CI read for the reported head',
     gh.state.ciRefs.length > 0 && gh.state.ciRefs.every((r) => r === SHA_A),
@@ -487,6 +543,8 @@ async function scenarioP1() {
   // The aggregate fallback: a head whose check runs all passed still reads the
   // legacy combined status, so a lane that only ever read check-runs is not
   // what this seed exercises.
+  // （訳）集約フォールバック: check-runs がすべて成功した head でも、旧来の combined status（コミットステータスの集約）を読む。
+  // check-runs しか読まない実装ではこの初期状態の検証を通らない。
   check(
     'legacy combined status read for the reported head',
     gh.state.statusRefs.length > 0 &&
@@ -495,6 +553,8 @@ async function scenarioP1() {
   );
   // The fired pin keeps ci_failure once-per-head: a flapping aggregate on the
   // same head must not re-fire, and the pin must also suppress the CI re-read.
+  // （訳）発火済みの記録（pin）により ci_failure は head ごとに 1 回だけ。同じ head で集約結果が揺れても（flapping）再発火せず、
+  // CI の再読み取りも抑制されること。
   const ciReadsAfterFire = gh.state.ciReads;
   const pullsGetsAfterFire = gh.state.pullsGets;
   gh.state.pr.checks = [
@@ -508,6 +568,8 @@ async function scenarioP1() {
   // Both "must not happen" checks below are equalities against a snapshot, so
   // they also hold over a window in which no tick ran at all. Prove the watch
   // actually observed the PR inside it.
+  // （訳）下の 2 つの「起きてはいけない」確認はスナップショットとの等値比較なので、その間に監視周期が 1 度も回らなくても成立してしまう。
+  // そこで、この期間中に実際に PR を観測していたことを先に証明する。
   check(
     'watch passes kept observing the PR through the flap window',
     gh.state.pullsGets > pullsGetsAfterFire,
@@ -532,6 +594,8 @@ async function scenarioP1() {
   );
 }
 
+// 【補足】シナリオ P2: 1 回の周期で head 変更・CI 失敗・マージコンフリクトが同時に起きた場合、3 つの遷移がすべて検出され、
+// エピソード番号が 1,2,3 と永続カウンターで増え、入力 ID もすべて異なることを確認する。
 async function scenarioP2() {
   console.log(
     'Scenario P2: head_change + ci_failure + merge_conflict, episodes increment',
@@ -550,6 +614,7 @@ async function scenarioP2() {
     throw e;
   });
   // One tick: new head, failing CI on the new head, and a merge conflict.
+  // （訳）1 回の周期で、新しい head・新 head での CI 失敗・マージコンフリクトを同時に起こす。
   gh.state.pr.headSha = SHA_B;
   gh.state.pr.mergeableState = 'dirty';
   gh.state.pr.mergeable = false;
@@ -617,6 +682,11 @@ async function scenarioP2() {
   await waitFor(() => proc.child.exitCode !== null, 30_000, 'cli exit');
 }
 
+// 【補足】シナリオ P3: クラッシュ復旧と冪等性。手順:
+//   1. 注入の応答を 15 秒遅らせるコントロールプレーンを使い、CI 失敗を起こす。
+//   2. 注入が送信中の時点で pending が永続化されていることを確認し、CLI を SIGKILL する。
+//   3. ロックの期限切れを待ち、「その ID は受付済み」の状態にした新しいコントロールプレーンを同じポートで立てる。
+//   4. CLI を再起動すると、同じイベント・同じ ID で再送し、サーバーが replayed（二重受付なし）と返し、pending が空になることを確認する。
 async function scenarioP3() {
   console.log(
     'Scenario P3: SIGKILL between persist and inject answer → idempotent replay',
@@ -639,6 +709,8 @@ async function scenarioP3() {
   ];
   // The inject is in flight (answer delayed past the kill); the pending entry
   // is already durable because observePr persists before any injection.
+  // （訳）注入リクエストは送信中（応答は kill より後まで遅延させてある）。observePr は注入前に永続化するので、
+  // pending エントリはすでにディスクに保存されている。
   await waitFor(
     () => cp1.state.injectSeen >= 1,
     60_000,
@@ -657,6 +729,7 @@ async function scenarioP3() {
   if (!pending) {
     // Everything below reads the persisted occurrence; without it the probe
     // would throw a TypeError and lose the recorded failures on the way out.
+    // （訳）以降はすべて永続化された発生記録を読む。それがないと TypeError で落ち、記録済みの失敗が報告されずに失われる。
     proc1.child.kill('SIGKILL');
     throw new Error(
       'P3 cannot continue: the pending entry was not persisted before the inject answer.',
@@ -672,6 +745,7 @@ async function scenarioP3() {
   );
   // A SIGKILLed holder leaves its lock; proper-lockfile reaps it after the
   // stale window (default 10s). Wait it out (mgh-g2 hygiene).
+  // （訳）SIGKILL されたプロセスはロックを残す。proper-lockfile は古いロック期間（既定 10 秒）が過ぎると回収するので、それを待つ（mgh-g2 の後始末）。
   await new Promise((r) => setTimeout(r, 12_000));
 
   // The replacement control plane already holds the admission (committed,
@@ -681,6 +755,10 @@ async function scenarioP3() {
   // would be a NEW registration opening a fresh ledger with no pending to
   // re-drive. Crash-recovery is the SAME destination, so close cp1 and reuse
   // its port (R7-3).
+  // （訳）代わりのコントロールプレーンはすでに受付済み（コミット済みだが応答が失われた）状態にしてある。再送は同じ ID を導出し、
+  // replay（再送扱い）にならなければならない。また cp1 と同じポートで待ち受ける必要がある: 台帳ファイルは宛先キー
+  // （先頭要素がコントロールプレーンの baseUrl）でキー付けされるため、別ポートだと新規登録扱いになり、再送すべき pending のない新しい台帳が開かれてしまう。
+  // クラッシュ復旧は「同じ宛先」なので、cp1 を閉じてそのポートを再利用する（R7-3）。
   await new Promise((resolve) => {
     cp1.server.close(resolve);
     cp1.server.closeAllConnections();
@@ -721,6 +799,7 @@ async function scenarioP3() {
     gh.state.posted,
   );
   // The pending drained and the fired key recorded after the replay.
+  // （訳）再送の後、pending が空になり、発火済みキーが記録される。
   await waitFor(
     () => !watchEntry(ws)?.pending?.length,
     30_000,
@@ -735,6 +814,7 @@ async function scenarioP3() {
   await waitFor(() => proc2.child.exitCode !== null, 30_000, 'cli exit');
 }
 
+// 【補足】シナリオ P4: PR がクローズ/マージされたら終端状態として注入を行わず、紐付けを解除（retire）し、ベースラインも削除されることを確認する。
 async function scenarioP4() {
   console.log(
     'Scenario P4: merged/closed PR is terminal — no injection, binding retired',
@@ -755,6 +835,8 @@ async function scenarioP4() {
   // Merge the PR and flip CI to failing: a check concluding after the merge
   // must not drive a CI-failure turn, and the binding must be retired so the
   // PR stops consuming an observation slot and can be rebound.
+  // （訳）PR をマージ（クローズ）し CI を失敗に切り替える。マージ後に確定したチェックで CI 失敗ターンを起こしてはならず、
+  // 紐付けを解除して、この PR が監視枠を消費し続けないように（また再度紐付けできるように）しなければならない。
   gh.state.pr.state = 'closed';
   gh.state.pr.checks = [
     { name: 'build', status: 'completed', conclusion: 'failure' },
@@ -783,6 +865,7 @@ async function scenarioP4() {
     gh.state.posted,
   );
   // The binding is gone, so the watch prunes the baseline and stops observing.
+  // （訳）紐付けがなくなったので、監視はベースラインを削除して観測をやめる。
   await waitFor(
     () => watchEntry(ws) === undefined,
     30_000,
@@ -805,11 +888,13 @@ try {
 } catch (error) {
   // A scenario that throws (a precondition, a timeout) would otherwise leave
   // the recorded failures unread behind the stack trace.
+  // （訳）例外を投げたシナリオ（前提条件違反やタイムアウト）があると、記録済みの失敗がスタックトレースに埋もれて読まれなくなるので、先に一覧を出す。
   console.log(
     `\nPR-WATCH E2E ABORTED with ${failures.length} recorded failure(s): ${failures.join('; ') || 'none'}`,
   );
   throw error;
 } finally {
+  // 【補足】登録の逆順で後片付け（子プロセス終了 → サーバー停止 → 一時ディレクトリ削除）。後片付けの失敗は無視する。
   for (const cleanup of cleanups.reverse())
     await Promise.resolve(cleanup()).catch(() => {});
 }

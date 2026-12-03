@@ -11,6 +11,15 @@ import {
 } from './toml-to-markdown-converter.js';
 import { parse as parseYaml } from './yaml-parser.js';
 
+// 【補足】このファイルの役割: toml-to-markdown-converter.ts の単体テスト。Gemini CLI 互換の
+// カスタムスラッシュコマンド（prompt / description を持つ .toml）を、Qwen Code の Markdown 形式
+// （YAML フロントマター + 本文）へ変換する処理と、TOML かどうかの判定を検証する。
+// 変換はコマンド移行（packages/cli/src/services/command-migration-tool.ts）や
+// Gemini 拡張機能の変換（packages/core/src/extension/gemini-converter.ts）で使われる。
+
+// 【補足】生成された Markdown 先頭の `---` で囲まれた YAML フロントマターを取り出し、実際に YAML として
+// 解析した description を返すヘルパー。文字列比較ではなく再解析することで、YAML として正しく
+// エスケープされているか（読み戻すと元の値になるか）まで検証できる。`match![1]` の `!` は非 null 表明。
 function readDescriptionFromFrontmatter(markdown: string): unknown {
   const match = markdown.match(/^---\n([\s\S]*?)\n---\n/);
   expect(match).not.toBeNull();
@@ -58,6 +67,11 @@ description = "Multi-line test"`;
     // Windows editors write the BOM, and `@iarna/toml` rejects U+FEFF with
     // `Unknown character "65279" at row 1, col 2`, so the command was dropped
     // before it ever reached Markdown.
+    //
+    // 日本語
+    // Windows のエディタは BOM を書き込むが、`@iarna/toml` は U+FEFF を
+    // `Unknown character "65279" at row 1, col 2` として拒否するため、以前はそのコマンドが
+    // Markdown に変換される前に捨てられていた。
     const tomlContent = `\uFEFFprompt = "BOM prompt"
 description = "BOM command"`;
 
@@ -100,6 +114,8 @@ description = "Command with: special, characters!"`;
     );
   });
 
+  // 【補足】'false' / '123' / 'null' をそのまま YAML に書くと真偽値・数値・null と解釈されてしまう。
+  // 引用符で囲むなど適切にエスケープされ、読み戻しても文字列のままであることを確認する。
   it('should preserve YAML-like description strings as strings', () => {
     for (const description of ['false', '123', 'null', 'line one\nline two']) {
       const tomlContent = `prompt = "Test prompt"
@@ -112,6 +128,7 @@ description = ${JSON.stringify(description)}`;
   });
 });
 
+// 【補足】ファイル内容が TOML として解析できるかを判定する関数のテスト（Markdown は false）。
 describe('isTomlFormat', () => {
   it('should return true for valid TOML', () => {
     const validToml = `prompt = "Test"
@@ -144,6 +161,11 @@ Prompt content`;
     // The two exported functions must not disagree: a consumer composing them
     // as `if (isTomlFormat(c)) convertTomlToMarkdown(c)` would otherwise skip a
     // command file a Windows editor saved with a BOM.
+    //
+    // 日本語
+    // エクスポートされた 2 つの関数の判断が食い違ってはならない。食い違うと、
+    // `if (isTomlFormat(c)) convertTomlToMarkdown(c)` のように組み合わせて使う側が、
+    // Windows のエディタで BOM 付きで保存されたコマンドファイルを読み飛ばしてしまう。
     const withBom = '\uFEFFprompt = "x"';
 
     expect(isTomlFormat(withBom)).toBe(true);

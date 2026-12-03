@@ -10,14 +10,29 @@ import type { PathPermissionContext } from '../tool-checkers/checker-reasons.js'
 import { getPlatform } from '../../utils/platform.js';
 import { checkReadOnlyShellPathConstraints } from './shellPathConstraints.js';
 
+// 【補足】このファイルの役割: shellPathConstraints.ts のテスト。
+// checkReadOnlyShellPathConstraints() は、読み取り専用と判定済みの Bash コマンド（cat, grep, ls など）が
+// 「どのパスを読むか」を引数から取り出し、ワークスペース（作業ディレクトリ）外や deny ルール対象を読もうとしていないかを判定する。
+// 戻り値の allowed は 3 通り:
+// - true: 読むパスがすべてワークスペース内で問題なし
+// - false: 範囲外などで自動許可できない（behavior / decision に ask・deny の詳細が入る）
+// - 'skip': パスを読まないコマンド（pwd, git status など）なのでパス検証自体が不要
+// つまり「読み取り専用コマンドなら何でも自動許可」ではなく、`cat ~/.ssh/id_rsa` のような
+// 秘密情報の読み出しを止めるための第 2 の関門。
+// 呼び出し元: shellPermissions.ts の権限判定（読み取り専用コマンドの自動許可の直前）。
+
+// 【補足】OS 判定関数 getPlatform をモックし、既定では Linux として振る舞わせる。
+// vi.mock はファイル先頭に巻き上げ（hoist）られ、import より先に適用される。
 vi.mock('../../utils/platform.js', () => ({
   getPlatform: vi.fn(() => 'linux'),
 }));
 
 // ============================================================================
 // Helpers
+// ヘルパー関数
 // ============================================================================
 
+// 【補足】ルールが空（追加ディレクトリもなし）の権限コンテキストを作る。分割代入の既定値で未指定の項目を {} / [] にしている。
 function makeContext(
   overrides: {
     allow?: Record<string, string[]>;
@@ -35,7 +50,12 @@ function makeContext(
   return { rules: { allow, deny, ask }, additionalDirectories };
 }
 
+// 【補足】テスト用の架空のワークスペース。実在しなくてよい（パスの文字列上の包含関係だけで判定される）。
 const PROJECT_CWD = '/Users/dev/myproject';
+
+// 【補足】以下 3 つは結果の種類を確認するヘルパー。executionCwd はコマンドが走るディレクトリ、
+// permissionCwd は許可範囲の基準ディレクトリ（省略時は executionCwd と同じ）。
+// expectAllowed は「false でない」（true または 'skip'）ことだけを確認する点に注意。
 
 function expectAllowed(
   command: string,
@@ -81,6 +101,7 @@ function expectSkip(
 
 // ============================================================================
 // Tests
+// テスト本体
 // ============================================================================
 
 describe('checkReadOnlyShellPathConstraints', () => {
@@ -88,6 +109,8 @@ describe('checkReadOnlyShellPathConstraints', () => {
     vi.mocked(getPlatform).mockReturnValue('linux');
   });
 
+  // 【補足】ファイルを読まないコマンド（出力・環境情報・文字列操作だけ）はパス検証を 'skip'。
+  // 例外的に realpath は実際にファイルシステムを参照するので skip ではなくパス検証する。
   describe('commands that skip path validation', () => {
     it('skips literal echo', () => expectSkip('echo "safe"'));
     it('skips stdout-only printf', () => expectSkip('printf "%s\\n" safe'));
@@ -116,6 +139,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectAllowed('realpath ./file'));
   });
 
+  // 【補足】Git の読み取り系コマンドはリポジトリ内で完結するのでパス検証を skip する。
   describe('git commands that skip path validation', () => {
     it('skips git status', () => expectSkip('git status'));
     it('skips git log --oneline -5', () => expectSkip('git log --oneline -5'));
@@ -135,6 +159,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
     it('skips git worktree list', () => expectSkip('git worktree list'));
   });
 
+  // 【補足】ワークスペース内の相対パス・絶対パスは許可。
   describe('relative paths within workspace — allowed', () => {
     it('allows cat package.json', () => expectAllowed('cat package.json'));
     it('allows cat src/index.ts', () => expectAllowed('cat src/index.ts'));
@@ -161,6 +186,8 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectAllowed(`ls ${PROJECT_CWD}/src`));
   });
 
+  // 【補足】Windows（Git Bash 等）でのパス表記の正規化。/d/workspace と D:\workspace と D:/workspace を
+  // 同じ場所として扱えること、UNC パス（\\server\share）やデバイスパスはネットワーク／特殊領域なのでブロックすること。
   describe('Windows path normalization', () => {
     const WINDOWS_POSIX_CWD = '/d/workspace';
     const WINDOWS_NATIVE_CWD = 'D:\\workspace';
@@ -170,6 +197,12 @@ describe('checkReadOnlyShellPathConstraints', () => {
       // Network-path enforcement reads process.platform directly; stub it so
       // the UNC/device blocks below hold on every CI OS. An ask verdict from
       // the permission pipeline maps to allowed:false here.
+      //
+      // 日本語
+      // ネットワークパスの制限は process.platform を直接参照するので、これをスタブ化して
+      // 下の UNC/デバイスパスのブロックがどの CI の OS でも成り立つようにする。
+      // 権限パイプラインからの ask 判定は、ここでは allowed:false に対応する。
+      // 【補足】Object.create(process, ...) で、platform だけ 'win32' を返す process の派生オブジェクトを作っている。
       vi.stubGlobal(
         'process',
         Object.create(process, { platform: { get: () => 'win32' } }),
@@ -215,11 +248,13 @@ describe('checkReadOnlyShellPathConstraints', () => {
       ));
   });
 
+  // 【補足】Linux では D:/... のようなドライブレター表記を特別扱いしない（ただの相対パス名として扱う）。
   describe('non-Windows path behavior', () => {
     it('does not normalize Windows drive-letter syntax', () =>
       expectBlocked('cat D:/workspace/file', '/d/workspace', '/d/workspace'));
   });
 
+  // 【補足】ワークスペース外（ホームの秘密鍵、/etc、/var/log など）の読み取りはブロック。
   describe('paths outside workspace — blocked', () => {
     it('blocks cat ~/.ssh/id_rsa', () => expectBlocked('cat ~/.ssh/id_rsa'));
     it('blocks head /etc/passwd', () => expectBlocked('head /etc/passwd'));
@@ -233,6 +268,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
     it('blocks du -sh /tmp', () => expectBlocked('du -sh /tmp'));
   });
 
+  // 【補足】grep/rg の最初の位置引数は検索パターンであってパスではない。2 番目以降をパスとして検証する。
   describe('grep/rg: pattern is not treated as path', () => {
     it('allows grep pattern with relative file', () =>
       expectAllowed('grep -n TODO src/main.ts'));
@@ -246,6 +282,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectBlocked('rg secret ~/.config'));
   });
 
+  // 【補足】find の検索開始ディレクトリもパスとして検証する。
   describe('find command paths', () => {
     it('allows find with relative path', () =>
       expectAllowed('find . -name "*.ts"'));
@@ -257,11 +294,13 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectBlocked('find ~ -name "*.config"'));
   });
 
+  // 【補足】パス引数がなければカレントディレクトリ（ワークスペース内）を読むだけなので許可。
   describe('commands with no positional args — allowed', () => {
     it('allows ls with no args', () => expectAllowed('ls'));
     it('allows ls -la with no path', () => expectAllowed('ls -la'));
   });
 
+  // 【補足】`../../` でワークスペースの外へ抜け出すパストラバーサルはブロック。
   describe('path traversal attempts — blocked', () => {
     it('blocks relative path escaping workspace', () =>
       expectBlocked('cat ../../etc/passwd'));
@@ -269,6 +308,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectBlocked('cat ../../../root/.ssh/id_rsa'));
   });
 
+  // 【補足】末尾の 2>&1 を取り除いても、パス検証の結果は変わらないこと。
   describe('2>&1 suffix handling', () => {
     it('allows command with 2>&1 and workspace path', () =>
       expectAllowed('cat package.json 2>&1'));
@@ -278,7 +318,10 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: Issue 5 — realpath/readlink path validation
+  // セキュリティ修正: Issue 5 — realpath/readlink のパス検証
   // ==========================================================================
+  // 【補足】以前は realpath/readlink を skip していたため、ワークスペース外のファイルの存在や
+  // リンク先を探れてしまった。現在はパス検証の対象。
   describe('realpath/readlink path validation (Issue 5)', () => {
     it('allows realpath with workspace-relative path', () =>
       expectAllowed('realpath ./file'));
@@ -301,6 +344,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectBlocked('readlink /usr/bin/node'));
 
     // basename/dirname remain skipped (string manipulation only)
+    // basename/dirname は文字列操作だけ（ファイルを読まない）なので引き続き skip
     it('still skips basename /etc/passwd', () =>
       expectSkip('basename /etc/passwd'));
     it('still skips dirname /etc/passwd', () =>
@@ -309,9 +353,13 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: Issue 1 — git diff/grep --no-index bypass
+  // セキュリティ修正: Issue 1 — git diff/grep の --no-index による回避
   // ==========================================================================
+  // 【補足】--no-index を付けると git diff / git grep はリポジトリ外の任意ファイルを読めるため、
+  // そのときだけパス検証を行う。
   describe('git diff/grep --no-index path validation (Issue 1)', () => {
     // Without --no-index: should skip (operates within git repo)
+    // --no-index なし: skip すべき（Git リポジトリ内で動作するため）
     it('still skips git diff without --no-index', () => expectSkip('git diff'));
     it('still skips git diff --stat', () => expectSkip('git diff --stat'));
     it('still skips git diff HEAD~1', () => expectSkip('git diff HEAD~1'));
@@ -320,12 +368,14 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectSkip('git grep -i pattern'));
 
     // With --no-index and workspace paths → allowed
+    // --no-index あり、ワークスペース内のパス → 許可
     it('allows git diff --no-index with workspace paths', () =>
       expectAllowed('git diff --no-index file1.txt file2.txt'));
     it('allows git grep --no-index pattern src/', () =>
       expectAllowed('git grep --no-index pattern src/'));
 
     // With --no-index and paths outside workspace → blocked
+    // --no-index あり、ワークスペース外のパス → ブロック
     it('blocks git diff --no-index /etc/passwd /etc/shadow', () =>
       expectBlocked('git diff --no-index /etc/passwd /etc/shadow'));
     it('blocks git grep --no-index pattern /etc/', () =>
@@ -336,7 +386,10 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: Issue 3 — deny behavior preserved
+  // セキュリティ修正: Issue 3 — deny / ask の判定内容を保持する
   // ==========================================================================
+  // 【補足】ブロック時は単に false を返すだけでなく、ask か deny か（behavior）と、どのパスが原因か（decision.reason.blockedPath）を
+  // 呼び出し側へ伝えること。これが無いと、deny ルールに当たったのに ask（確認ダイアログ）として扱われてしまう恐れがある。
   describe('deny/ask behavior preserved (Issue 3)', () => {
     it('returns behavior field when path is outside workspace', () => {
       const result = checkReadOnlyShellPathConstraints(
@@ -348,6 +401,8 @@ describe('checkReadOnlyShellPathConstraints', () => {
       if (result.allowed === false) {
         // checkReadPermissionForPath returns 'ask' for paths outside workspace
         // (unless there's an explicit deny rule)
+        // checkReadPermissionForPath はワークスペース外のパスに対して 'ask' を返す
+        // （明示的な deny ルールがある場合を除く）
         expect(result.behavior).toBeDefined();
         expect(result.decision).toMatchObject({
           kind: 'ask',
@@ -359,7 +414,10 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: Issue 4 — diff --from-file + unknown flag fail-closed
+  // セキュリティ修正: Issue 4 — diff --from-file と、未知フラグは拒否（fail closed）
   // ==========================================================================
+  // 【補足】diff の --from-file / --to-file の値もパスとして検証する。また、値がパスかどうか分からない未知のフラグは
+  // 一律ブロックする（`--secret-output=/etc/shadow` のように値にパスを隠す手口への対策）。
   describe('diff --from-file/--to-file and unknown flags (Issue 4)', () => {
     it('blocks diff --from-file=/etc/passwd a.txt', () =>
       expectBlocked('diff --from-file=/etc/passwd a.txt'));
@@ -371,6 +429,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectAllowed('diff --to-file=out.txt a.txt'));
 
     // Unknown flags — fail closed
+    // 未知のフラグ — 拒否側に倒す
     it('blocks diff --unknown-flag=value a.txt', () =>
       expectBlocked('diff --unknown-flag=value a.txt'));
     it('blocks cat --secret-output=/etc/shadow file.txt', () =>
@@ -381,15 +440,20 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: Issue 2 — grep/rg pattern vs path distinction
+  // セキュリティ修正: Issue 2 — grep/rg のパターンとパスの区別
   // ==========================================================================
+  // 【補足】-e / --regexp / -f でパターンを指定した場合、位置引数はすべてパスになる。
+  // これを見落とすと `grep -e TODO /etc/` の /etc/ をパターンと誤認して検証をすり抜けてしまう。
   describe('grep/rg -e/--regexp pattern detection (Issue 2)', () => {
     // Standard form: first positional is pattern, second is path
+    // 通常の形式: 最初の位置引数がパターン、2 番目がパス
     it('allows grep pattern file (normal form)', () =>
       expectAllowed('grep TODO src/main.ts'));
     it('blocks grep pattern /etc (normal form)', () =>
       expectBlocked('grep password /etc/shadow'));
 
     // -e form: all positionals are paths
+    // -e 形式: 位置引数はすべてパス
     it('allows grep -e pattern src/', () => expectAllowed('grep -e TODO src/'));
     it('blocks grep -e pattern /etc/', () =>
       expectBlocked('grep -e TODO /etc/'));
@@ -397,14 +461,17 @@ describe('checkReadOnlyShellPathConstraints', () => {
     it('blocks rg -e pattern /etc/', () => expectBlocked('rg -e TODO /etc/'));
 
     // --regexp= form
+    // 「--regexp=パターン」で指定する形式（この場合も位置引数はすべてパス）
     it('blocks grep --regexp=pattern /etc/', () =>
       expectBlocked('grep --regexp=TODO /etc/'));
 
     // Bundled flags with 'e' (e.g. -ie)
+    // 'e' を含むまとめ書きフラグ（例: -ie）
     it('blocks grep -ie pattern /etc/', () =>
       expectBlocked('grep -ie TODO /etc/'));
 
     // -f/--file flag values are paths
+    // -f/--file フラグの値（パターンファイル）もパス
     it('allows grep -f patterns.txt src/', () =>
       expectAllowed('grep -f patterns.txt src/'));
     it('blocks grep -f /etc/passwd src/', () =>
@@ -417,26 +484,33 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: attached short flag values (-f/path)
+  // セキュリティ修正: 短いフラグに直結した値（-f/path）
   // ==========================================================================
   describe('attached short flag path values', () => {
     // -f/etc/passwd (attached value, not separated)
+    // -f/etc/passwd（空白で区切らずに値を直結した形）
     it('blocks grep -f/etc/passwd package.json', () =>
       expectBlocked('grep -f/etc/passwd package.json'));
     it('blocks rg -f/etc/passwd package.json', () =>
       expectBlocked('rg -f/etc/passwd package.json'));
 
     // Workspace-relative attached value → allowed
+    // ワークスペース相対の直結値 → 許可
     it('allows grep -fpatterns.txt src/', () =>
       expectAllowed('grep -fpatterns.txt src/'));
 
     // diff with attached value on unknown flag
+    // 未知フラグに値を直結した diff
     it('blocks diff -X/etc/passwd a.txt b.txt', () =>
       expectBlocked('diff -X/etc/passwd a.txt b.txt'));
   });
 
   // ==========================================================================
   // Security fixes: --exclude-from and other path-reading flags
+  // セキュリティ修正: --exclude-from などファイルを読むその他のフラグ
   // ==========================================================================
+  // 【補足】wc --files0-from は「ファイルに列挙されたパス」を読むため、リスト自体がワークスペース内でも
+  // 中身のパスを静的に検証できないのでブロックする。
   describe('path-reading flags beyond -f/--file', () => {
     it('blocks grep --exclude-from=/etc/passwd TODO package.json', () =>
       expectBlocked('grep --exclude-from=/etc/passwd TODO package.json'));
@@ -454,6 +528,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: git grep --no-index -f/path
+  // セキュリティ修正: git grep --no-index と -f/path の組み合わせ
   // ==========================================================================
   describe('git grep --no-index with -f flag', () => {
     it('blocks git grep --no-index -f/etc/passwd package.json', () =>
@@ -466,6 +541,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Security fixes: -f/--file provides pattern, so positionals are paths
+  // セキュリティ修正: -f/--file がパターンを与えるので、位置引数はすべてパス
   // ==========================================================================
   describe('-f/--file pattern providers', () => {
     it('blocks grep -f patterns.txt /etc/passwd', () =>
@@ -489,6 +565,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectAllowed('git grep --no-index -f patterns.txt src'));
   });
 
+  // 【補足】rg --files はパターンを取らずファイル一覧を出すモードなので、位置引数はすべてパスとして検証する。
   describe('rg modes without a search pattern', () => {
     it('blocks rg --files with outside path', () =>
       expectBlocked('rg --files /etc'));
@@ -500,6 +577,9 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectAllowed('rg --files'));
   });
 
+  // 【補足】相対パスは実行ディレクトリ基準で解決し、許可範囲は permissionCwd 基準で判定する。
+  // 例: 実行ディレクトリが /etc なら `cat passwd` は /etc/passwd を読むのでブロック。
+  // サブディレクトリから `../../package.json` でワークスペース直下を読むのは範囲内なので許可。
   describe('execution cwd and permission cwd are distinct', () => {
     it('blocks relative path resolved outside permission cwd', () =>
       expectBlocked('cat passwd', '/etc', PROJECT_CWD));
@@ -529,6 +609,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Phase 3 收尾: git ls-remote skips path check
+  // フェーズ 3 の仕上げ（「收尾」は中国語で仕上げの意）: git ls-remote はパス検証を skip
   // ==========================================================================
   describe('git ls-remote skips path check', () => {
     it('skips git ls-remote', () => expectSkip('git ls-remote'));
@@ -539,6 +620,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Phase 4B: checksum commands path validation
+  // フェーズ 4B: チェックサム系コマンドのパス検証
   // ==========================================================================
   describe('checksum commands path validation', () => {
     it('allows sha256sum with workspace file', () =>
@@ -559,6 +641,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Phase 4B: tree command path validation
+  // フェーズ 4B: tree コマンドのパス検証
   // ==========================================================================
   describe('tree command path validation', () => {
     it('allows tree with workspace path', () => expectAllowed('tree src'));
@@ -574,6 +657,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Phase 4C: fd / fdfind path validation
+  // フェーズ 4C: fd / fdfind のパス検証
   // ==========================================================================
   describe('fd / fdfind path validation', () => {
     it('allows fd with workspace search root', () =>
@@ -599,6 +683,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
       expectBlocked('fdfind pattern /etc'));
 
     // Path-valued flags validation
+    // パスを値に取るフラグ（--search-path, --base-directory）の検証
     it('blocks fd --search-path /etc', () =>
       expectBlocked('fd --search-path /etc pattern'));
     it('blocks fd --base-directory /etc', () =>
@@ -611,6 +696,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Phase 4D: sed path validation
+  // フェーズ 4D: sed のパス検証（-f のスクリプトファイルも対象）
   // ==========================================================================
   describe('sed path validation', () => {
     it('allows sed with workspace file', () =>
@@ -632,6 +718,7 @@ describe('checkReadOnlyShellPathConstraints', () => {
 
   // ==========================================================================
   // Phase 4E: jq path validation
+  // フェーズ 4E: jq のパス検証（ファイル指定なしは標準入力なので許可）
   // ==========================================================================
   describe('jq path validation', () => {
     it('allows jq with workspace file', () =>

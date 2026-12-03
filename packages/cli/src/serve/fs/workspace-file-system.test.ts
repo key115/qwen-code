@@ -27,6 +27,22 @@ import { isFsError } from './errors.js';
 import { PathMutexRegistry } from './path-mutex-registry.js';
 import { arePermissionBitsEnforced } from '../../test-utils/permission-bits.js';
 
+// 【補足】このファイルの役割: workspace-file-system.ts（`qwen serve` のローカル版ファイルシステム境界）の
+// 統合寄りの単体テスト。WorkspaceFileSystem は、HTTP クライアント（Web UI や IDE 連携など）からの
+// ファイル読み書き要求を受ける唯一の窓口で、次をまとめて担う:
+//   - パス解決（paths.ts）: ワークスペース外・シンボリックリンク経由の脱出を拒否
+//   - ポリシー（policy.ts）: 信頼ゲート、サイズ上限、バイナリ判定、.gitignore 系の無視ルール
+//   - テキスト処理: エンコーディング判定（UTF-8/UTF-16/BOM）、改行コード、行単位のページング（カーソル）
+//   - 書き込み: アトミック書き込み（一時ファイル + rename）、楽観的ロック（expectedHash）、パスごとの排他
+//   - 監査（audit.ts）: 成功時 fs.access / 失敗時 fs.denied イベントの発行
+// 呼び出し元は packages/cli/src/serve/server/fs-factory.ts（createWorkspaceFileSystemFactory で生成）で、
+// HTTP ルート（acp-http/dispatch.ts など）が forRequest() でリクエスト単位のインスタンスを得て使う。
+// テストはすべて一時ディレクトリに実ファイルを作って行う（OS の realpath・権限・rename の挙動を
+// そのまま検証するため、fs はモックしない）。
+//
+// 【補足】Harness はテストごとの作業環境一式。factory（ファクトリー）、fs（リクエスト単位の境界）、
+// events（発行された監査イベントの記録先）、workspace（正規化済みワークスペースのパス）、
+// scratch（ワークスペースの親の一時ディレクトリ。ワークスペース「外」のファイル置き場にも使う）。
 interface Harness {
   factory: WorkspaceFileSystemFactory;
   fs: WorkspaceFileSystem;
@@ -35,6 +51,11 @@ interface Harness {
   scratch: string;
 }
 
+// 【補足】単一ルートのワークスペースを持つ Harness を作る。opts で信頼状態・無視ルール・生パス監査・
+// 世代ガード（ランタイムが閉じたら操作を拒否するフック）・新規ファイルのパーミッション方針・
+// パスロック（PathMutexRegistry）を差し替えられる。未指定なら trusted=true。
+// `opts?.trusted ?? true` の `?.` はオプショナルチェーン（opts が undefined でも例外にしない）、
+// `??` は null/undefined のときだけ右辺を使う演算子（Java の Optional.orElse に近い）。
 async function makeHarness(opts?: {
   trusted?: boolean;
   ignore?: Ignore;
@@ -68,6 +89,10 @@ async function makeHarness(opts?: {
   return { factory, fs, events, workspace, scratch };
 }
 
+// 【補足】ワークスペースルートが 2 つ（primary と second）ある Harness を作る。setup コールバックで、
+// 正規化（canonicalize）前の生ディレクトリにファイルやシンボリックリンクを仕込める。
+// 戻り値の型 `Harness & { secondWorkspace: string }` は交差型（intersection type）で、
+// Harness のフィールドに secondWorkspace を足した型を表す。
 async function makeMultiRootHarness(
   setup?: (primaryDir: string, secondDir: string) => Promise<void>,
 ): Promise<
@@ -103,10 +128,15 @@ async function teardown(h: Harness): Promise<void> {
   await fsp.rm(h.scratch, { recursive: true, force: true });
 }
 
+// 【補足】実装が返すハッシュ表記（'sha256:' + 16 進ダイジェスト全体）を独立に計算するヘルパー。
+// 戻り値型 `sha256:${string}` はテンプレートリテラル型で、「'sha256:' で始まる文字列」だけを許す型。
+// このハッシュは条件付き書き込み（expectedHash による楽観的ロック）に使われる。
 function rawHash(data: string | Buffer): `sha256:${string}` {
   return `sha256:${createHash('sha256').update(data).digest('hex')}`;
 }
 
+// 【補足】resolve（パス解決）と stat（メタ情報取得）の基本動作。resolve 単体では成功監査を出さず、
+// 失敗時だけ fs.denied を出すことを確認する。
 describe('WorkspaceFileSystem - resolve and stat', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -147,6 +177,12 @@ describe('WorkspaceFileSystem - resolve and stat', () => {
   });
 });
 
+// 【補足】readText（テキスト読み込み）のテスト群。主な観点:
+//   1. サイズ上限: 窓指定なしで上限超なら file_too_large、maxBytes/line/limit 指定なら部分的に返す
+//   2. エンコーディング: UTF-16 などを UTF-8 に変換した結果のバイト数で上限を守る、文字化け（U+FFFD）を出さない
+//   3. 改行コード: CRLF ファイルはどのページでも lineEnding='crlf' と一貫して報告する
+//   4. カーソル（nextCursor）によるページングで、大きなファイルを分割取得して正確に再構成できる
+//   5. ハッシュ: ファイル全体を読んだときだけ hash を返す（部分読み込みでは誤解を招くため返さない）
 describe('WorkspaceFileSystem - readText', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -176,6 +212,10 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(out.content.length).toBeLessThanOrEqual(1024);
   });
 
+  // 【補足】UTF-16LE（BOM 0xFF 0xFE 付き）の「中」は 2 バイトだが、UTF-8 に変換すると 3 バイトに膨らむ。
+  // 上限は「元ファイルのバイト数」ではなく「返す UTF-8 のバイト数」で守る必要があることを検証する。
+  // 前半: 82 バイトのファイルを maxBytes=100 で読むと、変換後 120 バイトになるので 99 バイト（33 文字）で
+  // 切り、文字の途中で切って置換文字 U+FFFD を混ぜないこと。後半: 既定の上限でも同じことが成り立つこと。
   it('caps decoded UTF-8 bytes when a smaller source encoding expands', async () => {
     const smallTarget = path.join(h.workspace, 'expanded-small.txt');
     const smallRaw = Buffer.concat([
@@ -217,6 +257,7 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(isFsError(err)).toBe(true);
     expect((err as { kind: string }).kind).toBe('file_too_large');
     // Audit was recorded for the denial (P0 silent-failure fix).
+    // 拒否についても監査が記録されている（P0 の「黙って失敗する」問題の修正）。
     const denied = h.events.find((e) => e.type === FS_DENIED_EVENT_TYPE);
     expect(denied).toBeDefined();
     expect((denied!.data as { errorKind: string }).errorKind).toBe(
@@ -227,6 +268,10 @@ describe('WorkspaceFileSystem - readText', () => {
   it('serves oversized text for any explicit window argument, not just limit', async () => {
     // `maxBytes` and `line` bound the response just as much as `limit` does;
     // refusing them while admitting a deep `line` had the cost model backwards.
+    // `maxBytes` と `line` も `limit` と同じくらい応答サイズを制限する。それらを拒否しつつ深い `line` を
+    // 許していたのでは、コストの考え方があべこべだった。
+    // 【補足】つまり窓（範囲）の指定が 1 つでもあれば、上限超のファイルでも部分的に返す。部分読み込みなので
+    // hash は返さず、maxBytes で切った場合は（行境界でないため）nextCursor も返さない。
     const big = path.join(h.workspace, 'huge-window.txt');
     const maxReadBytes = (await import('./policy.js')).MAX_READ_BYTES;
     const line = `${'a'.repeat(99)}\n`;
@@ -248,6 +293,9 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(fromLine.meta.truncated).toBe(true);
   });
 
+  // 【補足】指定行を探すには先頭から改行を数えて走査する必要がある。走査量が MAX_TEXT_SCAN_BYTES を
+  // 超えるほど深い line 指定は、黙って重い全走査をする代わりに file_too_large で拒否し、
+  // hint で readBytes（バイト範囲読み込み）を案内することを検証する。
   it('refuses a line offset beyond MAX_TEXT_SCAN_BYTES', async () => {
     const { MAX_TEXT_SCAN_BYTES } = await import('./policy.js');
     const big = path.join(h.workspace, 'deep-offset.txt');
@@ -257,10 +305,12 @@ describe('WorkspaceFileSystem - readText', () => {
     const r = await h.fs.resolve('deep-offset.txt', 'read');
 
     // A shallow window on the same file is still cheap and still works.
+    // 同じファイルでも浅い範囲の読み込みは安価なので、引き続き動く。
     const head = await h.fs.readText(r, { limit: 2 });
     expect(head.content.split('\n')).toHaveLength(2);
 
     // The deep one is refused rather than silently costing a full scan.
+    // 深い位置の指定は、黙って全走査のコストを払うのではなく拒否される。
     const err = await h.fs
       .readText(r, { line: lineCount - 5, limit: 2 })
       .catch((e: unknown) => e);
@@ -273,6 +323,10 @@ describe('WorkspaceFileSystem - readText', () => {
     // A one-line slice arrives as text ending in '\r' — the '\n' was consumed
     // as its terminator — so detecting on the slice would call page 1 'lf'
     // while the cursor path called page 2 'crlf', for one file.
+    // 1 行だけの切り出しは '\r' で終わるテキストになる（'\n' は行の終端として消費されるため）。
+    // そのため切り出した部分で判定すると、同じファイルなのに 1 ページ目は 'lf'、カーソル経由の 2 ページ目は
+    // 'crlf' と報告されてしまう。【補足】切り出した文字列だけでなく、行の終端（CRLF の組）を基準に判定して
+    // 同じファイルの全ページで一貫させる。
     const target = path.join(h.workspace, 'crlf-pages.txt');
     await fsp.writeFile(target, 'aa\r\nbb\r\ncc\r\n');
     const r = await h.fs.resolve('crlf-pages.txt', 'read');
@@ -298,6 +352,9 @@ describe('WorkspaceFileSystem - readText', () => {
     // The tail page holds only `bb` — no terminator to test — so detection
     // must come from the CRLF pair the cursor resumed after, or the two pages
     // of one file disagree, the exact symptom fixed above.
+    // 末尾ページは `bb` だけで、判定に使える終端（改行）が無い。したがって判定はカーソルが再開した直前の
+    // CRLF の組から行わなければならない。そうしないと同じファイルの 2 ページで報告が食い違う
+    // （上のテストで修正したのとまったく同じ症状）。
     const target = path.join(h.workspace, 'crlf-no-final.txt');
     await fsp.writeFile(target, 'aa\r\nbb');
     const r = await h.fs.resolve('crlf-no-final.txt', 'read');
@@ -311,6 +368,8 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(tail.meta.lineEnding).toBe('crlf');
   });
 
+  // 【補足】上限（MAX_READ_BYTES）を超える 6000 行のログを limit=500 行ずつカーソルでページングし、
+  // 全ページを連結すると元の内容と完全一致することを検証する（行の欠落・重複がないこと）。
   it('pages a large log by cursor and reassembles it exactly', async () => {
     const target = path.join(h.workspace, 'cursor-page.log');
     const lines = Array.from(
@@ -345,6 +404,9 @@ describe('WorkspaceFileSystem - readText', () => {
   it('serves a cursor read of a file below MAX_READ_BYTES', async () => {
     // The dispatch must branch on `cursor` before the size check; otherwise a
     // small file lands on the snapshot path and silently returns line 0.
+    // 処理の振り分け（dispatch）はサイズチェックより前に `cursor` の有無で分岐しなければならない。
+    // そうしないと小さなファイルはスナップショット（全体読み込み）経路に入り、カーソルを無視して
+    // 黙って先頭行から返してしまう。
     const target = path.join(h.workspace, 'small-cursor.txt');
     await fsp.writeFile(target, 'one\ntwo\nthree\nfour\n');
     const r = await h.fs.resolve('small-cursor.txt', 'read');
@@ -367,6 +429,11 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(completeSnapshot.meta.nextCursor).toBeUndefined();
   });
 
+  // 【補足】カーソルは encodeTextCursor({ off, size, dev, ino }) で作る不透明な文字列。off は読み始めの
+  // バイト位置、size はカーソル発行時のファイルサイズ、dev/ino はファイルの実体（デバイス番号と inode）を
+  // 表し、後で「同じファイルか・縮んでいないか」を確認するのに使う。
+  // このテストでは、改行のない 5000 バイトの 1 行を maxBytes=100 で切った場合、hasMore=true で続きが
+  // あることは報告するが、行の途中から再開するカーソルは発行しない（nextCursor なし）ことを確認する。
   it('reports remaining content when a cursor page truncates its final line', async () => {
     const target = path.join(h.workspace, 'cursor-long-final-line.txt');
     await fsp.writeFile(target, 'x'.repeat(5_000));
@@ -387,6 +454,8 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(page.meta.nextCursor).toBeUndefined();
   });
 
+  // 【補足】ログファイルのように末尾へ追記されただけなら、発行済みのカーソルは有効なまま使える
+  // （tail -f 的な読み方を可能にするため）。
   it('keeps an outstanding cursor valid across an append', async () => {
     const target = path.join(h.workspace, 'cursor-append.log');
     await fsp.writeFile(target, 'a\nb\nc\nd\n');
@@ -409,6 +478,9 @@ describe('WorkspaceFileSystem - readText', () => {
     const first = await h.fs.readText(r, { limit: 2 });
 
     // Replace via write-new + rename so the inode genuinely changes.
+    // 新しいファイルを書いてから rename で置き換え、inode が実際に変わるようにする。
+    // 【補足】inode が変わる＝別ファイルになったので、古いカーソルの位置は意味を失う。hash_mismatch
+    // （409 相当: 読み直しが必要）で拒否されることを確認する。
     const replacement = path.join(h.workspace, 'cursor-stale.new');
     await fsp.writeFile(replacement, 'z\ny\nx\nw\n');
     await fsp.rename(replacement, target);
@@ -420,6 +492,7 @@ describe('WorkspaceFileSystem - readText', () => {
     expect((err as { kind: string }).kind).toBe('hash_mismatch');
 
     // And a shrink on a stable inode is rejected too.
+    // inode が同じままでもファイルが縮んだ（truncate）場合も拒否される。
     await fsp.writeFile(target, 'a\nb\nc\nd\n');
     const fresh = await h.fs.readText(r, { limit: 2 });
     await fsp.truncate(target, 2);
@@ -430,6 +503,8 @@ describe('WorkspaceFileSystem - readText', () => {
     expect((shrunk as { kind: string }).kind).toBe('hash_mismatch');
   });
 
+  // 【補足】壊れたカーソル（空文字、base64url として不正、長すぎる）と、cursor と line の同時指定
+  // （どちらから読むか曖昧）はいずれも parse_error（400）になることを確認する。
   it('rejects malformed cursors and cursor+line together', async () => {
     const target = path.join(h.workspace, 'cursor-bad.txt');
     await fsp.writeFile(target, 'a\nb\n');
@@ -449,6 +524,7 @@ describe('WorkspaceFileSystem - readText', () => {
     expect((conflict as { kind: string }).kind).toBe('parse_error');
   });
 
+  // 【補足】off=1 のように行の途中を指すカーソルは、正規に発行されたものではありえないので parse_error。
   it('maps a cursor that points inside a line to parse_error', async () => {
     const target = path.join(h.workspace, 'cursor-mid-line.txt');
     await fsp.writeFile(target, 'alpha');
@@ -491,6 +567,7 @@ describe('WorkspaceFileSystem - readText', () => {
       .catch((e: unknown) => e);
     expect(isFsError(err)).toBe(true);
     // dev/ino are placeholders, so the staleness gate fires before decoding.
+    // dev/ino はダミー値なので、デコードの前に「古いカーソル」判定（staleness gate）で弾かれる。
     expect((err as { kind: string }).kind).toBe('hash_mismatch');
   });
 
@@ -518,10 +595,16 @@ describe('WorkspaceFileSystem - readText', () => {
     // Real dev/ino clear the staleness gate, so decoding starts and the
     // non-UTF-8 content is reclassified — not `file_too_large`, which a
     // client would retry forever on.
+    // 実際の dev/ino なので「古いカーソル」判定は通過し、デコードが始まって UTF-8 でない内容と判明し
+    // binary_file に分類し直される。`file_too_large` にはしない。そうするとクライアントが（範囲を狭めて）
+    // 永遠に再試行してしまうため。
     expect((err as { kind: string }).kind).toBe('binary_file');
     expect((err as { hint?: string }).hint).toMatch(/convert.*UTF-8/i);
   });
 
+  // 【補足】ちょうど MAX_READ_BYTES+1 バイトのファイルに対して、limit/line 指定の行範囲はストリーミングで
+  // 返せることを確認する。全体を読まないので hash と originalLineCount（総行数）は返さない。
+  // ただし EOF を越えた line 指定では、最後まで走査したので総行数が分かり originalLineCount を返す。
   it('streams bounded line windows from text above MAX_READ_BYTES', async () => {
     const target = path.join(h.workspace, 'large-window.txt');
     const lines = Array.from(
@@ -560,6 +643,7 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(beyondEof.meta.hash).toBeUndefined();
   });
 
+  // 【補足】上限超のバイナリ（NUL バイトだらけ）は、行数制限があっても binary_file で拒否する。
   it('rejects oversized binary content even with a finite line limit', async () => {
     const target = path.join(h.workspace, 'large-binary.dat');
     const bytes = (await import('./policy.js')).MAX_READ_BYTES + 1;
@@ -587,10 +671,15 @@ describe('WorkspaceFileSystem - readText', () => {
     // Not `file_too_large`: shrinking the window can never make a GBK file
     // decodable, so a client retrying on 413 would loop forever. 422 with the
     // readBytes hint is the same remedy that already works for binary.
+    // `file_too_large` ではない: 範囲をいくら狭めても GBK などのファイルが UTF-8 として読めるようには
+    // ならないので、413 で再試行するクライアントは永遠にループしてしまう。readBytes を案内する hint 付きの
+    // 422 は、バイナリに対してすでに機能している対処法と同じである。
     expect((err as { kind: string }).kind).toBe('binary_file');
     expect((err as { hint?: string }).hint).toMatch(/convert.*UTF-8/i);
   });
 
+  // 【補足】'中文🙂' は UTF-8 で 3+3+4 バイト。maxBytes=7 で切ると、文字の途中で切らず '中文'（6 バイト）
+  // までを返し、置換文字 U+FFFD を混ぜないことを確認する。
   it('byte-truncates an oversized multibyte line without replacement characters', async () => {
     const target = path.join(h.workspace, 'large-unicode.txt');
     const content = '中文🙂'.repeat(40_000);
@@ -620,6 +709,9 @@ describe('WorkspaceFileSystem - readText', () => {
     const out = await h.fs.readText(r, { line: 2, limit: 2 });
     // Splitting on LF preserves the selected line's CR terminator, matching
     // the existing full-snapshot range behavior.
+    // LF で分割するので選択した行の CR はそのまま残る。これは既存の全体スナップショットでの範囲指定と同じ挙動。
+    // 【補足】BOM（UTF-8 の EF BB BF）付き・CRLF の大きなファイルでも、bom/encoding/lineEnding の
+    // メタ情報を正しく報告することを検証している。
     expect(out.content).toBe(`${lines[1]}\r\n${lines[2]}\r`);
     expect(out.meta.bom).toBe(true);
     expect(out.meta.encoding).toBe('utf-8');
@@ -627,6 +719,8 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(out.meta.hash).toBeUndefined();
   });
 
+  // 【補足】大きなファイルの範囲読み込みでは、改行コードはファイル先頭ではなく選択した範囲から判定する。
+  // 先頭行だけ CRLF で残りが LF のファイルで、2 行目以降を読むと 'lf' と報告されることを確認する。
   it('reports line endings from the selected large-file window', async () => {
     const target = path.join(h.workspace, 'large-mixed-endings.txt');
     const lines = Array.from(
@@ -645,6 +739,13 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(out.meta.lineEnding).toBe('lf');
   });
 
+  // 【補足】以下の「large range is being read」系テストは、読み込み途中にファイルが変化する競合
+  // （TOCTOU: Time-Of-Check to Time-Of-Use、確認時と使用時の間に状態が変わる問題）を再現する。
+  // 手法: core の StandardFileSystemService.prototype.readTextFileFromHandle を vi.spyOn で横取りし、
+  // 本物の読み込み（original.call）の直後や途中にファイルを差し替える。finally で mockRestore して
+  // プロトタイプを元に戻し、他のテストへの影響を防ぐ。
+  // このテストでは、読み込み後に対象ファイルをワークスペース外を指すシンボリックリンクにすり替え、
+  // 読み終わり時点の再検証で symlink_escape として拒否されることを確認する。
   it('rejects a symlink swap while a large range is being read', async () => {
     const target = path.join(h.workspace, 'large-swap.txt');
     const moved = path.join(h.workspace, 'large-swap.original.txt');
@@ -680,6 +781,7 @@ describe('WorkspaceFileSystem - readText', () => {
     }
   });
 
+  // 【補足】読み込み中にファイルが切り詰められた（縮んだ）場合は、返す内容が整合しないので hash_mismatch。
   it('rejects a truncation while a large range is being read', async () => {
     const target = path.join(h.workspace, 'large-change.txt');
     const lines = Array.from(
@@ -714,6 +816,8 @@ describe('WorkspaceFileSystem - readText', () => {
   it('serves a prefix window from a file being appended to during the read', async () => {
     // The whole point of the feature: tailing a live log. A prefix window
     // does not depend on the tail, so an append must not fail the read.
+    // この機能の主目的は、書き込み中のログを追いかけて読む（tail する）こと。先頭側の範囲は末尾に
+    // 依存しないので、追記があっても読み込みを失敗させてはいけない。
     const target = path.join(h.workspace, 'large-append.txt');
     const lines = Array.from(
       { length: 4_000 },
@@ -739,12 +843,20 @@ describe('WorkspaceFileSystem - readText', () => {
       expect(out.content).toBe(lines.slice(0, 20).join('\n'));
       // sizeBytes describes the snapshot the window was cut from, not the
       // file as it stands after the concurrent append.
+      // sizeBytes は、範囲を切り出した時点のスナップショットのサイズを表す。並行して追記された後の
+      // 現在のファイルサイズではない。
       expect(out.meta.sizeBytes).toBe(sizeBefore);
     } finally {
       readSpy.mockRestore();
     }
   });
 
+  // 【補足】サイズを変えずにファイルの中身を上書きされた場合も検出できることを確認する。手順:
+  //   1. mtime（更新時刻）を固定値にしておく
+  //   2. FileHandle.read を差し替え、最初の 512KiB チャンクを読んだ直後に 600,000 バイト目を 'X' で上書き
+  //   3. さらに mtime を元に戻す（サイズも mtime も変化なしに見える状態を作る）
+  //   4. それでも ctime（inode 変更時刻。utimes では戻せない）が変わっているので hash_mismatch になる
+  // つまり「サイズ + mtime だけでなく ctime まで見て変更を検出している」ことの証明。
   it('rejects same-size in-place overwrites during a large range read', async () => {
     const target = path.join(h.workspace, 'large-overwrite.txt');
     const lines = Array.from(
@@ -786,6 +898,8 @@ describe('WorkspaceFileSystem - readText', () => {
             }
             // Restore mtime after ctime has advanced so the stability check
             // proves that ctime alone detects the same-size overwrite.
+            // ctime が進んだ後で mtime を元に戻し、同じサイズの上書きを ctime だけで検出できることを
+            // 安定性チェックで証明する（50ms 待つのは ctime の変化を確実にするため）。
             await new Promise((resolve) => setTimeout(resolve, 50));
             await fsp.utimes(target, before.atime, before.mtime);
           }
@@ -810,6 +924,11 @@ describe('WorkspaceFileSystem - readText', () => {
     }
   });
 
+  // 【補足】読み込み途中に 0xFF（UTF-8 として不正なバイト）が書き込まれた場合、デコードエラー
+  // （binary_file）より「読み込み中に変更された」（hash_mismatch）を優先して報告することを確認する。
+  // 本当の原因は並行変更なので、読み直せば成功しうる、とクライアントに伝えるため。
+  // また、エラー時でもファイルハンドルが確実に閉じられている（stat が EBADF になる）ことも検証する
+  // （ハンドルリーク防止）。
   it('prioritizes a read-time mutation over the resulting decode error', async () => {
     const target = path.join(h.workspace, 'large-invalidated.txt');
     await fsp.writeFile(
@@ -852,6 +971,8 @@ describe('WorkspaceFileSystem - readText', () => {
             }
             // Restore mtime after ctime has advanced so the stability check
             // proves that ctime alone detects the same-size overwrite.
+            // ctime が進んだ後で mtime を元に戻し、同じサイズの上書きを ctime だけで検出できることを
+            // 安定性チェックで証明する（50ms 待つのは ctime の変化を確実にするため）。
             await new Promise((resolve) => setTimeout(resolve, 50));
             await fsp.utimes(target, before.atime, before.mtime);
           }
@@ -876,6 +997,7 @@ describe('WorkspaceFileSystem - readText', () => {
     }
   });
 
+  // 【補足】NUL バイトを含むファイルを readText すると binary_file（422）で拒否し、fs.denied を記録する。
   it('throws binary_file when reading binary content', async () => {
     const bin = path.join(h.workspace, 'bin.dat');
     const buf = Buffer.alloc(64);
@@ -888,6 +1010,8 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(h.events.find((e) => e.type === FS_DENIED_EVENT_TYPE)).toBeDefined();
   });
 
+  // 【補足】無視ルール（*.log）に該当するファイルも読み込み自体は許可し、meta.matchedIgnore で
+  // 「無視対象だった」ことをクライアントに知らせる（拒否はしない）。
   it('annotates meta.matchedIgnore when path is ignored', async () => {
     const ignore = new Ignore().add(['*.log']);
     h = await makeHarness({ ignore });
@@ -898,6 +1022,10 @@ describe('WorkspaceFileSystem - readText', () => {
     expect(out.meta.matchedIgnore).toBe('file');
   });
 
+  // 【補足】世代ガード（generationGuard）: ワークスペースのランタイムが閉じられた（設定変更や削除で
+  // 作り直された）後に、古い世代の操作結果を返さないための仕組み。assertOpen() は操作の開始時と
+  // 結果を返す直前などで呼ばれる。ここでは 2 回目の呼び出し（＝読み終わった後）で閉じたことにして、
+  // 読んだ内容が返されず例外になることを確認する。
   it('rejects a read result when its runtime generation closes in flight', async () => {
     let checks = 0;
     await teardown(h);
@@ -923,6 +1051,9 @@ describe('WorkspaceFileSystem - readText', () => {
   });
 });
 
+// 【補足】readBytes / readBytesWindow（バイナリをそのまま返す読み込み）のテスト。テキスト変換はしない。
+// readBytesWindow は offset と maxBytes でバイト範囲を指定でき、上限超のファイルでも一部を返せる
+// （部分読み込みなので hash は返さない）。
 describe('WorkspaceFileSystem - readBytes', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -944,6 +1075,9 @@ describe('WorkspaceFileSystem - readBytes', () => {
     // above the HARD `MAX_READ_BYTES` cap still throw — see
     // separate test below — but a caller-supplied tighter cap
     // truncates rather than rejects.
+    // 以前はここで `file_too_large` を投げていたが、パラメータ名の `maxBytes` は「範囲読み込み」の
+    // 挙動を約束している。ハード上限 `MAX_READ_BYTES` を超えるファイルは引き続き例外になる（別のテスト参照）が、
+    // 呼び出し側がそれより厳しい上限を指定した場合は、拒否ではなく切り詰めて返す。
     const target = path.join(h.workspace, 'small.bin');
     await fsp.writeFile(target, Buffer.alloc(2048, 0xab));
     const r = await h.fs.resolve('small.bin', 'read');
@@ -976,6 +1110,8 @@ describe('WorkspaceFileSystem - readBytes', () => {
   });
 });
 
+// 【補足】list（ディレクトリ一覧）のテスト。beforeEach で *.log を無視するルールと、a.ts・b.log・sub/ を用意。
+// 既定では無視対象を除外し、includeIgnored=true なら ignored フラグ付きで含める。
 describe('WorkspaceFileSystem - list', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -1001,6 +1137,9 @@ describe('WorkspaceFileSystem - list', () => {
     expect(log?.ignored).toBe(true);
   });
 
+  // 【補足】customIgnoreFiles で指定した独自の無視ファイル（ここでは .cursorignore）が既定の読み込み処理で
+  // 使われ、指定していないファイル（.agentignore）は使われないことを確認する。このテストだけは
+  // 独自設定のファクトリーが必要なので、Harness を使わずに直接作っている。
   it('uses configured custom ignore files in the default ignore loader', async () => {
     const scratch = await fsp.mkdtemp(
       path.join(os.tmpdir(), `qwen-wfs-${randomBytes(4).toString('hex')}-`),
@@ -1045,6 +1184,9 @@ describe('WorkspaceFileSystem - list', () => {
     // Infinity/NaN make `entries.length >= maxEntries` silently never break;
     // floats / 0 / negatives are equally meaningless. Reject them up front,
     // matching how readText() guards its `limit` / `line`.
+    // Infinity や NaN だと `entries.length >= maxEntries` が永遠に成立せず、上限が黙って効かなくなる。
+    // 小数・0・負数も同様に意味がない。readText() が `limit` / `line` を検査するのと同じく、最初に拒否する。
+    // 【補足】MAX_SAFE_INTEGER + 1 は、JavaScript の number（倍精度浮動小数点）で整数を正確に表せる上限を超えた値。
     for (const bad of [
       Infinity,
       NaN,
@@ -1060,6 +1202,9 @@ describe('WorkspaceFileSystem - list', () => {
   });
 });
 
+// 【補足】glob（パターンによるファイル検索）のテスト。ワークスペース外を探索させるパターン
+// （`..`、POSIX 絶対パス、Windows のドライブ文字・UNC）は I/O の前に parse_error で拒否する。
+// 無視ルールの適用と、node_modules / .git を探索段階で枝刈り（prune）することも確認する。
 describe('WorkspaceFileSystem - glob', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -1111,6 +1256,8 @@ describe('WorkspaceFileSystem - glob', () => {
     const names = hits.map((p) => path.basename(p)).sort();
     // `dist` directory is filtered because the trailing-slash dir
     // pattern now probes `<rel>/` against the directory ignorer.
+    // 末尾スラッシュ付きのディレクトリパターンについて、`<相対パス>/` の形でディレクトリ用の判定器に
+    // 照合するようになったので、`dist` ディレクトリは除外される。
     expect(names).not.toContain('dist');
     expect(names).toContain('src.ts');
   });
@@ -1122,6 +1269,11 @@ describe('WorkspaceFileSystem - glob', () => {
     // shouldIgnore filter. Simulate a workspace with deps and
     // assert the deeply-nested `node_modules` file is absent
     // even from a `**/*` glob.
+    // `globAsync` に渡す `ignore` オプションは、ディレクトリ単位で探索を打ち切る。そのため
+    // node_modules / .git 配下のファイルは、ヒットごとの realpath + shouldIgnore のフィルタまで到達しない。
+    // 依存パッケージを含むワークスペースを模して、深い階層の `node_modules` 内のファイルが
+    // `**/*` の glob でも結果に出ないことを確認する。
+    // 【補足】node_modules は数万ファイルになりうるので、探索してから捨てるのでは遅すぎる。
     await fsp.mkdir(
       path.join(h.workspace, 'node_modules', 'left-pad', 'dist'),
       {
@@ -1163,6 +1315,14 @@ describe('WorkspaceFileSystem - glob', () => {
   });
 });
 
+// 【補足】書き込み・編集のテスト群。主な API:
+//   - writeText: 単純な書き込み
+//   - writeTextAtomic: 一時ファイルに書いてから rename で置き換える「アトミック書き込み」。
+//     mode は 'create'（新規のみ。既存なら file_already_exists）/ 'replace'（expectedHash 必須の条件付き上書き）など。
+//     戻り値の hash は書き込んだ生バイトの SHA-256 で、次回の条件付き書き込みに使える
+//   - edit / editAtomic: 文字列の置換による編集（editAtomic は一意な一致と expectedHash が必要）
+// 検証観点: 楽観的ロック（ハッシュ不一致の検出）、エンコーディング・BOM・改行の保持、パーミッション保持、
+// 同一パスへの並行書き込みの直列化、世代ガード、シンボリックリンクのすり替え対策など。
 describe('WorkspaceFileSystem - write/edit', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -1194,6 +1354,9 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(await fsp.readFile(r as string, 'utf-8')).toBe('hello\n');
   });
 
+  // 【補足】世代ガードの 5 回目の確認（＝一時ファイルを本来のパスへ確定させる直前）で閉じたことにして、
+  // ファイルが作られない（ENOENT のまま）ことを確認する。閉じたランタイムの書き込みが確定すると、
+  // 新しい世代から見て予期しない変更になるため。
   it('rechecks the runtime generation immediately before an atomic write', async () => {
     let checks = 0;
     await teardown(h);
@@ -1227,6 +1390,9 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(await fsp.readFile(target, 'utf-8')).toBe('old');
   });
 
+  // 【補足】楽観的ロック（optimistic locking）の検証。replace は「読んだ時点のハッシュ」を expectedHash として
+  // 要求し、現在の内容のハッシュと違えば（他者が先に変更した）hash_mismatch で拒否してファイルを変えない。
+  // 一致すれば上書きし、新しい内容のハッシュを返す。Java の JPA の @Version による楽観ロックに近い考え方。
   it('writeTextAtomic replace requires the current expectedHash', async () => {
     const target = path.join(h.workspace, 'replace.txt');
     await fsp.writeFile(target, 'old\n');
@@ -1266,9 +1432,19 @@ describe('WorkspaceFileSystem - write/edit', () => {
   // BridgeFileSystem-contract guarantees the adapter relies on:
   // atomic write, mode preservation, `0o600` default for new files,
   // symlink rejection.
+  // 日本語
+  // ----- writeTextOverwrite -----
+  // 「無条件に新規作成または上書きする（クライアントのハッシュ不要）」基本操作。通信形式に expectedHash が
+  // 無いアダプター向け（直接の利用者は ACP の `WriteTextFileRequest`）。テストでは、アダプターが依存している
+  // BridgeFileSystem 契約の保証を固定する: アトミック書き込み、既存ファイルのパーミッション保持、
+  // 新規ファイルは `0o600` が既定、シンボリックリンクの拒否。
+  // 【補足】ACP（Agent Client Protocol）は、エディタ等のクライアントとエージェントの間のプロトコル。
 
   it('writeTextOverwrite creates a new file at 0o600 (no umask leakage)', async () => {
     // Skipped on Windows where POSIX permission bits are not honored.
+    // POSIX のパーミッションビットが効かない Windows ではスキップする。
+    // 【補足】0o600 は所有者だけ読み書き可。umask（プロセスの既定パーミッションのマスク）任せにすると
+    // 他ユーザーが読めるファイルが作られうるので、明示的に 0o600 で作ることを確認する。
     if (process.platform === 'win32') return;
     const r = await h.fs.resolve('new-overwrite.txt', 'write');
     const out = await h.fs.writeTextOverwrite(r, 'hello\n');
@@ -1280,6 +1456,8 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(st.mode & 0o7777).toBe(0o600);
   });
 
+  // 【補足】上書き時は既存ファイルのパーミッションを引き継ぐ（アトミック書き込みは一時ファイルを rename するので、
+  // 何もしないと一時ファイル側のパーミッションに変わってしまう）。次のテストは実行ビット（+x）の保持。
   it('writeTextOverwrite preserves existing target mode bits', async () => {
     if (process.platform === 'win32') return;
     const target = path.join(h.workspace, 'secret.txt');
@@ -1313,11 +1491,17 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // `writeText rejects when path was swapped to a symlink between
     // resolve and write` shape so the test only differs in which
     // method is invoked (writeTextOverwrite).
+    // 日本語
+    // writeTextAtomic や PR 20 の HTTP POST /file と同じ挙動にそろえる。F1 以前のインライン BridgeClient
+    // プロキシはシンボリックリンクを解決していたが、PR 18 では意図的に拒否する。仕込まれたリンクによって、
+    // 運用者の想定外の場所へ書き込みが誘導されるのを防ぐため。既存の「resolve と write の間でパスが
+    // シンボリックリンクにすり替えられたら writeText は拒否する」テストと同じ形にしてあり、違いは呼び出す
+    // メソッド（writeTextOverwrite）だけ。
     if (process.platform === 'win32') return;
     const target = path.join(h.workspace, 'about-to-overwrite.txt');
     const r = await h.fs.resolve('about-to-overwrite.txt', 'write');
     const outside = path.join(h.scratch, 'overwrite-outside.txt');
-    await fsp.writeFile(outside, ''); // pre-create so symlink isn't dangling
+    await fsp.writeFile(outside, ''); // pre-create so symlink isn't dangling （リンクがダングリングにならないよう先に作っておく）
     await fsp.symlink(outside, target, 'file');
     const err = await h.fs
       .writeTextOverwrite(r, 'attacker')
@@ -1325,6 +1509,7 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(isFsError(err)).toBe(true);
     expect((err as { kind: string }).kind).toBe('symlink_escape');
     // The outside file MUST remain empty (no escape).
+    // ワークスペース外のファイルは空のままでなければならない（脱出していないこと）。
     expect(await fsp.readFile(outside, 'utf-8')).toBe('');
   });
 
@@ -1360,6 +1545,10 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // block the overwrite — pre-PR the inline `BridgeClient` proxy
     // never read the existing file, so overwriting a 1 MiB log via
     // the agent was always supported. Regression guard for that.
+    // wenshao による #4334 のレビュー指摘: writeTextOverwrite 内のメタ情報読み込みはベストエフォート
+    // （エンコーディング / BOM / 改行コードの手がかりにしか使わない）。`readExistingTextMeta` が投げる
+    // `file_too_large` で上書きを止めてはいけない。この PR 以前のインライン `BridgeClient` プロキシは既存ファイルを
+    // 読まなかったので、エージェント経由で 1 MiB のログを上書きすることは常にできていた。その退行を防ぐテスト。
     const { MAX_READ_BYTES } = await import('./policy.js');
     const target = path.join(h.workspace, 'big-existing.log');
     await fsp.writeFile(target, 'a'.repeat(MAX_READ_BYTES + 1024));
@@ -1377,6 +1566,13 @@ describe('WorkspaceFileSystem - write/edit', () => {
   // defense — bubbling EACCES on overwrite would let agents probe
   // file readability indirectly. Skipped where permission bits do not
   // bind (Windows, or root bypassing mode bits).
+  // 日本語
+  // wenshao による #4334 のレビュー指摘: ベストエフォートのメタ情報読み込みで EACCES（読み取り権限なし）に
+  // なっても上書きを止めてはいけない。この PR 以前のインライン BridgeClient プロキシは既存ファイルを読まなかった
+  // ので、デーモンは読めないファイルでも常に上書きできた（親ディレクトリの書き込み権限次第）。0o000 のケースは
+  // 探り（probing）対策としても重要で、上書き時に EACCES をそのまま返すと、エージェントがファイルの読み取り可否を
+  // 間接的に探れてしまう。パーミッションビットが効かない環境（Windows、またはモードを無視する root）ではスキップ。
+  // 【補足】it.skipIf(条件) は条件が true のときテストをスキップする vitest の書き方。
   it.skipIf(!arePermissionBitsEnforced())(
     'writeTextOverwrite succeeds over an existing 0o000 (unreadable) file',
     async () => {
@@ -1388,10 +1584,12 @@ describe('WorkspaceFileSystem - write/edit', () => {
         const out = await h.fs.writeTextOverwrite(r, 'new-content');
         expect(out.created).toBe(false);
         // Restore mode so the test can read back the content for verification.
+        // 検証のため内容を読み戻せるよう、パーミッションを戻す。
         await fsp.chmod(target, 0o600);
         expect(await fsp.readFile(target, 'utf-8')).toBe('new-content');
       } finally {
         // Best-effort restore so afterEach rm doesn't trip on a 0o000 file.
+        // afterEach の削除が 0o000 のファイルでつまずかないよう、できる範囲で戻しておく。
         await fsp.chmod(target, 0o600).catch(() => {});
       }
     },
@@ -1402,9 +1600,12 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // content makes `readExistingTextMeta` throw `binary_file`. The
     // overwrite must still succeed since the new content is text and
     // ACP semantics is "just write".
+    // >MAX_READ_BYTES の退行テストの兄弟分: 既存の内容がバイナリだと `readExistingTextMeta` は
+    // `binary_file` を投げる。新しい内容はテキストであり、ACP の意味論は「とにかく書く」なので、
+    // 上書きはそれでも成功しなければならない。
     const target = path.join(h.workspace, 'binary-existing.bin');
     const buf = Buffer.alloc(64);
-    buf[5] = 0; // null byte → looksBinary()
+    buf[5] = 0; // null byte → looksBinary() （NUL バイトがあるのでバイナリと判定される）
     await fsp.writeFile(target, buf);
     const r = await h.fs.resolve('binary-existing.bin', 'write');
     const out = await h.fs.writeTextOverwrite(r, 'now-text');
@@ -1418,6 +1619,9 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // branch (parity with 'replace'). Pin it so a future refactor that
     // accidentally relaxes that branch (e.g. by treating a directory
     // as "missing target → create") is caught.
+    // wenshao による #4334 のレビューの補足項目: `assertAtomicTargetPrecondition` は 'overwrite' 分岐でも
+    // 通常ファイル以外に対して `parse_error` を投げる（'replace' と同じ）。将来のリファクタリングでこの分岐が
+    // 誤って緩められる（例: ディレクトリを「対象なし → 新規作成」と扱う）のを検出できるよう固定する。
     const dir = path.join(h.workspace, 'a-dir');
     await fsp.mkdir(dir);
     const r = await h.fs.resolve('a-dir', 'write');
@@ -1435,6 +1639,10 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // `writeText`; pin the cap for `writeTextOverwrite` too since it's
     // the primary consumer (ACP adapter). A regression dropping this
     // check would let agents write arbitrarily large files undetected.
+    // wenshao による #4334 のレビュー指摘: `writeTextOverwrite` 冒頭の `enforceWriteSize(decodedSizeBytes)` は
+    // `writeText` の 5 MiB 上限と同じもの。既存のサイズ超過テストは `writeText` しか通らないので、主な利用者
+    // （ACP アダプター）である `writeTextOverwrite` についても上限を固定する。このチェックが消える退行が入ると、
+    // エージェントが任意の大きさのファイルを気付かれずに書けてしまう。
     const { MAX_WRITE_BYTES } = await import('./policy.js');
     const r = await h.fs.resolve('huge-overwrite.txt', 'write');
     const err = await h.fs
@@ -1454,6 +1662,13 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // rejects this combination so the only supported path for
     // unconditional-overwrite semantics is the dedicated
     // `writeTextOverwrite()` method (which handles both correctly).
+    // wenshao による #4334 のレビュー指摘: `'overwrite'` は `WriteMode` の値の 1 つだが、`writeTextAtomic` の
+    // `existingMeta` 分岐は `'replace'` のときしかメタ情報を読まず、さらに `created` の結果は
+    // `opts.mode === 'create'` で決め打ちされている。`writeTextAtomic({mode: 'overwrite'})` を直接呼ぶと、
+    // Windows 形式のファイルの CRLF が黙って失われ、新規ファイルでも `created: false` と報告してしまう。
+    // そのため検証処理がこの組み合わせを明示的に拒否し、無条件上書きの唯一のサポート経路を専用の
+    // `writeTextOverwrite()`（両方を正しく扱う）にしている。
+    // 【補足】`'overwrite' as never` は型チェックをすり抜けて不正値を渡すためのキャスト（実行時の検証を試すため）。
     const r = await h.fs.resolve('atomic-overwrite-reject.txt', 'write');
     const err = await h.fs
       .writeTextAtomic(r, 'x', { mode: 'overwrite' as never })
@@ -1473,6 +1688,7 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(after).toBe('foo=42\nbar=2\n');
   });
 
+  // 【補足】edit でも、確定（commit）直前の世代確認で閉じていれば書き込まず、元の内容が残ることを確認する。
   it('rechecks the runtime generation immediately before an edit commit', async () => {
     let checks = 0;
     await teardown(h);
@@ -1495,6 +1711,9 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(await fsp.readFile(target, 'utf-8')).toBe('foo=1\n');
   });
 
+  // 【補足】edit は内部でファイルを読んでから置換する。読み込みに既定の範囲上限（行数など）がかかって
+  // 途中までしか読まないと、書き戻しでファイルの後半が消えてしまう。6000 行のファイルで末尾が
+  // 保たれることを確認する（データ消失の退行防止）。
   it('edit() preserves the tail of files larger than the default range cap', async () => {
     const target = path.join(h.workspace, 'large-edit.txt');
     const tail = 'tail-marker\n';
@@ -1518,6 +1737,7 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect((err as { kind: string }).kind).toBe('parse_error');
   });
 
+  // 【補足】上限超のファイルを丸ごとメモリに読み込む（slurp）ことはせず、file_too_large で拒否する。
   it('rejects edit on file > MAX_READ_BYTES with file_too_large (no slurp)', async () => {
     const policy = await import('./policy.js');
     const big = path.join(h.workspace, 'huge.txt');
@@ -1533,6 +1753,9 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // `current.slice(0, 0) + newText + current.slice(0)` would
     // silently prepend `newText` to the entire file with a success
     // audit event — textbook silent data corruption. Reject up-front.
+    // JS の `''.indexOf('')` は 0 を返すので、空文字チェックがないと
+    // `current.slice(0, 0) + newText + current.slice(0)` によって `newText` がファイル全体の先頭に黙って
+    // 挿入され、しかも成功の監査イベントまで出る。典型的な「静かなデータ破損」なので、最初に拒否する。
     const target = path.join(h.workspace, 'silent.txt');
     await fsp.writeFile(target, 'original\n');
     const r = await h.fs.resolve('silent.txt', 'edit');
@@ -1540,10 +1763,13 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(isFsError(err)).toBe(true);
     expect((err as { kind: string }).kind).toBe('parse_error');
     // File must be unchanged.
+    // ファイルは変更されていないこと。
     const after = await fsp.readFile(target, 'utf-8');
     expect(after).toBe('original\n');
   });
 
+  // 【補足】置換対象が見つからないとき、hint に探した文字列の一部を含めて、クライアント（エージェント）が
+  // 何が見つからなかったかを把握できるようにしていることを確認する。
   it('edit() error includes oldText snippet in the hint', async () => {
     const target = path.join(h.workspace, 'snippet.txt');
     await fsp.writeFile(target, 'foo=1\nbar=2\n');
@@ -1562,6 +1788,10 @@ describe('WorkspaceFileSystem - write/edit', () => {
     // strip the BOM, silently changing the file's encoding
     // profile. Using `lowFs.readTextFile` strips the BOM for
     // matching and `_meta.bom: true` preserves it on write-back.
+    // 以前の `fsp.readFile(p, 'utf-8')` は、返す文字列に BOM（\\uFEFF のコードポイント）を含めてしまい、
+    // ユーザーが元のテキストどおりに渡しても `oldText` が一致しなくなっていた。さらに `_meta` なしで書き戻すと
+    // BOM が取り除かれ、ファイルのエンコーディング特性が黙って変わってしまった。`lowFs.readTextFile` を使うことで、
+    // 照合時は BOM を除き、書き戻し時は `_meta.bom: true` で BOM を保持する。
     const target = path.join(h.workspace, 'bom.txt');
     const bom = Buffer.from([0xef, 0xbb, 0xbf]);
     await fsp.writeFile(
@@ -1570,14 +1800,17 @@ describe('WorkspaceFileSystem - write/edit', () => {
     );
     const r = await h.fs.resolve('bom.txt', 'edit');
     // oldText is `'foo=1'` WITHOUT BOM — must still match.
+    // oldText は BOM *なし* の `'foo=1'` だが、それでも一致しなければならない。
     const out = await h.fs.edit(r, 'foo=1', 'foo=42');
     expect(out.writtenBytes).toBeGreaterThan(0);
     const after = await fsp.readFile(target);
     // BOM preserved at start
+    // 先頭の BOM が保持されていること
     expect(after[0]).toBe(0xef);
     expect(after[1]).toBe(0xbb);
     expect(after[2]).toBe(0xbf);
     // Edit applied
+    // 編集が適用されていること
     expect(after.subarray(3).toString('utf-8')).toBe('foo=42\nbar=2\n');
   });
 
@@ -1598,6 +1831,8 @@ describe('WorkspaceFileSystem - write/edit', () => {
     const r = await h.fs.resolve('lines.txt', 'read');
     const out = await h.fs.readText(r, { line: 1, limit: 1 });
     // 1-based line 1 → 0-based slice index 0 → first line "one"
+    // 1 始まりの line 1 → 0 始まりのスライス添字 0 → 最初の行 "one"
+    // 【補足】API の line は人間向けの 1 始まり、内部の配列操作は 0 始まり。その変換の境界値テスト。
     expect(out.content.split('\n')[0]).toBe('one');
   });
 
@@ -1609,6 +1844,8 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(out.content.split('\n')[0]).toBe('two');
   });
 
+  // 【補足】line / limit / maxBytes は正の整数（maxBytes は上限以下）でなければ parse_error。
+  // JavaScript の number は Infinity・NaN・小数も取りうるので、明示的に検査しないとループ条件が壊れる。
   it('rejects non-positive-integer opts.line with parse_error', async () => {
     const target = path.join(h.workspace, 'v.txt');
     await fsp.writeFile(target, 'a\nb\nc\n');
@@ -1675,6 +1912,8 @@ describe('WorkspaceFileSystem - write/edit', () => {
     );
   });
 
+  // 【補足】以下 editAtomic のテスト。editAtomic は expectedHash 必須の「条件付き・一意一致」編集で、
+  // 成功すると新しい内容のハッシュを返す（クライアントは続けて次の条件付き編集ができる）。
   it('editAtomic applies exactly one replacement and returns the new hash', async () => {
     const target = path.join(h.workspace, 'atomic-edit.txt');
     await fsp.writeFile(target, 'foo=1\nbar=2\n');
@@ -1687,6 +1926,8 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(await fsp.readFile(target, 'utf-8')).toBe('foo=42\nbar=2\n');
   });
 
+  // 【補足】置換対象が存在しない場合でも、まずハッシュ照合を先に行い hash_mismatch を返す。
+  // クライアントは「古い内容を見ている」ことを先に知るべきで、読み直せば置換対象が見つかる可能性があるため。
   it('editAtomic validates expectedHash against the edited snapshot first', async () => {
     const target = path.join(h.workspace, 'atomic-edit-stale.txt');
     await fsp.writeFile(target, 'foo=1\n');
@@ -1701,6 +1942,8 @@ describe('WorkspaceFileSystem - write/edit', () => {
     expect(await fsp.readFile(target, 'utf-8')).toBe('foo=1\n');
   });
 
+  // 【補足】一致なしは text_not_found、複数一致は ambiguous_text_match という型付きエラーで区別する
+  // （どちらも 422）。どこを置換するか曖昧なまま編集すると、意図しない箇所を書き換えてしまうため。
   it('editAtomic rejects absent and ambiguous matches with typed errors', async () => {
     const target = path.join(h.workspace, 'atomic-ambiguous.txt');
     await fsp.writeFile(target, 'x\nx\n');
@@ -1722,6 +1965,14 @@ describe('WorkspaceFileSystem - write/edit', () => {
 // created every NEW file at `0o600` regardless of the process umask.
 // `QWEN_SERVE_NEW_FILE_MODE=system` lets operators opt into the
 // standard `0o666 & ~umask` handling; the default stays owner-only.
+//
+// 日本語
+// 新規ファイルのパーミッション方針（#9250）: デーモンのテキスト書き込み処理は従来、プロセスの umask に
+// 関係なくすべての *新規* ファイルを `0o600` で作成してきた。`QWEN_SERVE_NEW_FILE_MODE=system` を設定すると、
+// 運用者は標準的な `0o666 & ~umask` の扱いを選べる。既定は所有者のみ（owner）のまま。
+// 【補足】umask はプロセスの「新規ファイルから外すパーミッションビット」。例: umask 0o022 なら
+// 0o666 & ~0o022 = 0o644（所有者は読み書き、他者は読み取りのみ）。process.umask(値) は umask を設定し
+// 直前の値を返すので、各テストは finally で元に戻している（プロセス全体の状態のため）。
 describe('WorkspaceFileSystem - new-file mode policy', () => {
   const isPosix = process.platform !== 'win32';
 
@@ -1803,6 +2054,8 @@ describe('WorkspaceFileSystem - new-file mode policy', () => {
     }
   });
 
+  // 【補足】writeSameHostToolText は、ワークスペース外のパスにも書けるファクトリー直下の経路
+  // （同じホスト上で動くツールの書き込み用）。ここにも system 方針が適用されることを確認する。
   it('system policy applies to the same-host external tool write route', async () => {
     if (!isPosix) return;
     const h = await makeHarness({ newFileMode: 'system' });
@@ -1822,6 +2075,7 @@ describe('WorkspaceFileSystem - new-file mode policy', () => {
     }
   });
 
+  // 【補足】バイナリ書き込み（writeBytesAtomic）は方針の対象外で、system でも常に 0o600。
   it('writeBytesAtomic keeps 0o600 even under the system policy', async () => {
     if (!isPosix) return;
     const h = await makeHarness({ newFileMode: 'system' });
@@ -1838,6 +2092,9 @@ describe('WorkspaceFileSystem - new-file mode policy', () => {
   });
 });
 
+// 【補足】信頼ゲート: 未信頼ワークスペース（trusted: false）では読み取りは許可、書き込み・編集は
+// untrusted_workspace（403）で拒否し、fs.denied を記録する。クローンしただけの未知のリポジトリに
+// エージェントが勝手に書き込むのを防ぐための仕組み。
 describe('WorkspaceFileSystem - trust gate', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -1870,6 +2127,9 @@ describe('WorkspaceFileSystem - trust gate', () => {
   });
 });
 
+// 【補足】TOCTOU（確認と使用の間の競合）、UTF-8 の安全な切り詰め、glob の cwd 検証といった
+// セキュリティ強化（hardening）のテスト群。攻撃者（悪意あるエージェントやワークスペース内のスクリプト）が
+// resolve の後にファイルをシンボリックリンクへすり替えても、ワークスペース外を読み書きできないことを確認する。
 describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -1884,10 +2144,14 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
     // *before* the call but after `resolve`; since the pre-stat
     // and post-lstat happen back-to-back in the actual call, the
     // post-lstat catches the symlink state.
+    // すり替えを再現する: 通常ファイルを書いて resolve し、その後、境界が事前に stat した *後で* ファイルを
+    // ワークスペース外へのシンボリックリンクに置き換える。ここでは近似として、呼び出しの *前*（ただし `resolve` の後）
+    // にすり替える。実際の呼び出しでは事前 stat と事後 lstat が続けて行われるので、事後 lstat がリンクの状態を捕まえる。
     const target = path.join(h.workspace, 'victim.txt');
     await fsp.writeFile(target, 'plain');
     const r = await h.fs.resolve('victim.txt', 'read');
     // Replace the regular file with a symlink to an outside path.
+    // 通常ファイルを、ワークスペース外を指すシンボリックリンクに置き換える。
     const outside = path.join(h.scratch, 'sensitive.txt');
     await fsp.writeFile(outside, 'sensitive');
     await fsp.unlink(target);
@@ -1900,6 +2164,7 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
   it('safeUtf8Truncate keeps multi-byte codepoints intact at the boundary', async () => {
     // 4-char Chinese string, each char 3 bytes UTF-8 = 12 bytes.
     // A naive slice at 7 bytes would split the 3rd char.
+    // 4 文字の中国語。UTF-8 では 1 文字 3 バイトで計 12 バイト。単純に 7 バイトで切ると 3 文字目が分断される。
     const src = '中文测试';
     const target = path.join(h.workspace, 'cjk.txt');
     await fsp.writeFile(target, src, 'utf-8');
@@ -1908,6 +2173,7 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
     expect(out.meta.truncated).toBe(true);
     // Result must be a valid prefix (no U+FFFD); 7 bytes / 3 bytes
     // per char → 2 complete chars.
+    // 結果は正しい接頭辞（U+FFFD を含まない）でなければならない。7 バイト ÷ 1 文字 3 バイト → 完全な 2 文字。
     expect(out.content).toBe('中文');
     expect(out.content).not.toMatch(/�/);
   });
@@ -1915,6 +2181,9 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
   it('glob rejects opts.cwd that lies outside boundWorkspace', async () => {
     // Forge a `cwd` brand cast pointing outside the workspace; the
     // entry-point validation should refuse before `globAsync` runs.
+    // ワークスペース外を指す `cwd` をブランド型への強制キャストで偽造する。入口の検証で `globAsync` 実行前に拒否されるべき。
+    // 【補足】`as unknown as ResolvedPath` は、検証済みでない文字列を無理やり ResolvedPath 型にする二段キャスト。
+    // 型だけでは防げない（キャストで偽造できる）ので、実行時にも再検証していることを確かめている。
     const outsideCwd = h.scratch as unknown as ResolvedPath;
     const err = await h.fs
       .glob('**/*', { cwd: outsideCwd })
@@ -1928,6 +2197,9 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
     // `<ws>/link` even when `<ws>/link → /scratch` is a symlink
     // to outside. `realpath` on cwd follows the chain so the
     // containment check sees the actual walk root and rejects.
+    // 文字列ベースの `path.resolve` + `isWithinRoot` のチェックでは、`<ws>/link → /scratch` がワークスペース外への
+    // シンボリックリンクでも `<ws>/link` を通してしまう。cwd に `realpath` をかけるとリンクの先までたどるので、
+    // 包含チェックが実際の探索ルートを見て拒否できる。
     const link = path.join(h.workspace, 'link-to-scratch');
     await fsp.symlink(h.scratch, link, 'dir');
     const err = await h.fs
@@ -1942,15 +2214,18 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
     // writeText should reject with `symlink_escape` rather than
     // letting `atomicWriteFile`'s symlink-following code write
     // outside the workspace.
+    // パスを resolve → 対象をワークスペース外へのシンボリックリンクにすり替え → writeText は、
+    // リンクをたどる `atomicWriteFile` の処理にワークスペース外へ書かせるのではなく、`symlink_escape` で拒否すべき。
     const target = path.join(h.workspace, 'about-to-write.txt');
     const r = await h.fs.resolve('about-to-write.txt', 'write');
     const outside = path.join(h.scratch, 'outside-target.txt');
-    await fsp.writeFile(outside, ''); // pre-create so symlink isn't dangling
+    await fsp.writeFile(outside, ''); // pre-create so symlink isn't dangling （リンクがダングリングにならないよう先に作っておく）
     await fsp.symlink(outside, target, 'file');
     const err = await h.fs.writeText(r, 'hello').catch((e: unknown) => e);
     expect(isFsError(err)).toBe(true);
     expect((err as { kind: string }).kind).toBe('symlink_escape');
     // The outside file MUST remain empty (no escape).
+    // ワークスペース外のファイルは空のままでなければならない（脱出していないこと）。
     const outsideContent = await fsp.readFile(outside, 'utf-8');
     expect(outsideContent).toBe('');
   });
@@ -1964,10 +2239,16 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
     // we test the boundary directly by setting up a symlink that
     // matches a pre-existing inode but points outside, similar
     // shape to the writeText test above.
+    // edit() はファイルを読んでから書き戻す。読み込み後の inode チェックの後、writeTextFile を呼ぶまでの間に
+    // 攻撃者がシンボリックリンクへすり替える可能性が理論上ある。それは書き込み前のガードが捕まえる。
+    // ここでは近似として、ファイルを書いて resolve し、編集の準備をする。操作の途中に割り込むのは簡単ではないので、
+    // 代わりに既存の inode に対応しつつ外を指すシンボリックリンクを用意して、境界を直接検証する
+    // （上の writeText のテストと同じ形）。
     const target = path.join(h.workspace, 'edit-target.txt');
     await fsp.writeFile(target, 'foo=1\n');
     const r = await h.fs.resolve('edit-target.txt', 'edit');
     // Replace with symlink-to-outside AFTER resolve.
+    // resolve の *後で* ワークスペース外へのシンボリックリンクに置き換える。
     const outside = path.join(h.scratch, 'edit-outside.txt');
     await fsp.writeFile(outside, 'foo=1\n');
     await fsp.unlink(target);
@@ -1976,11 +2257,17 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
     expect(isFsError(err)).toBe(true);
     // post-read inode check fires first since inode changed; either
     // catch is acceptable as a security signal.
+    // inode が変わっているので読み込み後の inode チェックが先に発火する。どちらで捕まえても
+    // セキュリティ上のシグナルとしては受け入れられる。
     expect(['symlink_escape']).toContain((err as { kind: string }).kind);
     const outsideContent = await fsp.readFile(outside, 'utf-8');
     expect(outsideContent).toBe('foo=1\n');
   });
 
+  // 【補足】アトミック書き込みで作る一時ファイル（<名前>.<乱数>.tmp、'wx' = 排他作成モードで open）が、
+  // 書き込み直前にワークスペース外へのリンクへすり替えられる競合を再現する。fsp.open をスパイして
+  // 該当の一時ファイルの FileHandle.writeFile を横取りし、すり替えてから本来の書き込みを行わせる。
+  // それでも symlink_escape で拒否され、外のファイルが書き換わらないことを確認する。
   it('writeTextAtomic does not write through a swapped temporary symlink', async () => {
     const outside = path.join(h.scratch, 'temp-race-outside.txt');
     await fsp.writeFile(outside, 'outside\n');
@@ -2018,6 +2305,7 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
     }
   });
 
+  // 【補足】readBytes の maxBytes にハード上限を超える値を渡すと、上限を緩める抜け道にならないよう parse_error。
   it('readBytes rejects opts.maxBytes above MAX_READ_BYTES', async () => {
     const policy = await import('./policy.js');
     const big = path.join(h.workspace, 'overrun.bin');
@@ -2031,6 +2319,8 @@ describe('WorkspaceFileSystem - TOCTOU + UTF-8 + cwd hardening', () => {
   });
 });
 
+// 【補足】操作本体で発生した生のエラー（ENOENT など）も FsError に変換され、必ず fs.denied が記録される
+// ことを確認するテスト群。監査ログに抜けがあると、拒否・失敗の追跡ができなくなるため。
 describe('WorkspaceFileSystem - audit always emits on body errors', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -2042,6 +2332,8 @@ describe('WorkspaceFileSystem - audit always emits on body errors', () => {
     // edit() reads via fsp.readFile; against a non-existent file the
     // raw ENOENT used to escape uncategorized — the wrapper now
     // converts it to FsError(path_not_found) and records denial.
+    // edit() は fsp.readFile で読む。存在しないファイルに対しては、以前は生の ENOENT が分類されないまま漏れ出ていた。
+    // 今はラッパーが FsError(path_not_found) に変換し、拒否として記録する。
     const r = await h.fs.resolve('vanished.txt', 'write');
     const err = await h.fs.edit(r, 'a', 'b').catch((e: unknown) => e);
     expect(isFsError(err)).toBe(true);
@@ -2055,6 +2347,9 @@ describe('WorkspaceFileSystem - audit always emits on body errors', () => {
 
   it('rejects ENOTDIR ancestor walk with parse_error rather than passing boundary', async () => {
     // Place a regular file where the request expects a directory.
+    // 要求がディレクトリを想定している場所に通常ファイルを置く。
+    // 【補足】'block/leaf' の祖先 'block' がファイルなので ENOTDIR になる。これを「存在しない祖先」と誤解して
+    // 境界を通してしまわず、parse_error で拒否することを確認する。
     await fsp.writeFile(path.join(h.workspace, 'block'), 'not a dir');
     const err = await h.fs
       .resolve('block/leaf', 'write')
@@ -2073,6 +2368,10 @@ describe('WorkspaceFileSystem - audit always emits on body errors', () => {
     // raw-path logging via not-setting `QWEN_AUDIT_RAW_PATHS`.
     // See `audit.ts:recordDenied` — message gates on
     // `includeRawPaths`.
+    // 既定（プライバシー）モード: `message` は含めてはならない。元の `FsError.message` には `${p}` の絶対パスが
+    // 埋め込まれており、運用者が `QWEN_AUDIT_RAW_PATHS` を設定せず生パスの記録を無効にしていても、
+    // 監査ログの消費者にワークスペースの構造が漏れてしまうため。`audit.ts:recordDenied` を参照
+    // （message は `includeRawPaths` で制御される）。
     const err = (await h.fs
       .resolve('../escape', 'read')
       .catch((e: unknown) => e)) as { message: string };
@@ -2080,12 +2379,15 @@ describe('WorkspaceFileSystem - audit always emits on body errors', () => {
     const denied = h.events.find((e) => e.type === FS_DENIED_EVENT_TYPE);
     expect(denied).toBeDefined();
     // Privacy-default mode: message is OMITTED.
+    // プライバシー既定モード: message は省略される。
     expect((denied!.data as { message?: string }).message).toBeUndefined();
   });
 
   it('fs.denied carries message when includeRawPaths is enabled (forensic mode)', async () => {
     // Build a fresh harness with includeRawPaths: true to verify
     // the audit message round-trip works in raw-path mode.
+    // includeRawPaths: true の新しいファクトリーを作り、生パスモードでは監査の message が
+    // エラーメッセージと同じ内容で記録されることを確認する（事後調査（forensic）用のモード）。
     const events: BridgeEvent[] = [];
     const factory = createWorkspaceFileSystemFactory({
       boundWorkspaces: [h.workspace],
@@ -2108,6 +2410,8 @@ describe('WorkspaceFileSystem - glob escape audit', () => {
   // `pattern` rides on the same privacy gate as `relPath` /
   // `message`. Use `includeRawPaths: true` so the orchestrator's
   // pattern wiring is observable in the test harness.
+  // `pattern` は `relPath` / `message` と同じプライバシー制御に従う。オーケストレーターが pattern を
+  // 監査に渡していることをテストで観測できるよう、`includeRawPaths: true` を使う。
   let h: Harness;
   beforeEach(async () => {
     h = await makeHarness({ includeRawPaths: true });
@@ -2119,6 +2423,9 @@ describe('WorkspaceFileSystem - glob escape audit', () => {
     // resolves outside the workspace (filtered hit). The glob
     // aggregation reports the escape count via a single denial
     // event so audit volume stays bounded on misconfigured trees.
+    // ワークスペース内のファイル（正当なヒット）と、ワークスペース外に解決されるシンボリックリンク（除外されるヒット）を作る。
+    // glob の集約処理は、脱出したヒットの件数を 1 件の拒否イベントにまとめて報告するので、設定のおかしいツリー
+    // （外向きリンクが大量にある等）でも監査ログの量が抑えられる。
     await fsp.writeFile(path.join(h.workspace, 'inside.ts'), 'x');
     const outside = path.join(h.scratch, 'outside.ts');
     await fsp.writeFile(outside, 'y');
@@ -2139,6 +2446,9 @@ describe('WorkspaceFileSystem - glob escape audit', () => {
     expect((denied!.data as { pattern?: string }).pattern).toBe('*.ts');
   });
 
+  // 【補足】glob のヒットの realpath が EACCES（権限なし）で失敗した場合は、symlink_escape ではなく
+  // permission_denied として別に分類して監査することを確認する（原因を取り違えないため）。
+  // fsp.realpath をスパイして、blocked.ts だけ EACCES を投げるようにしている。
   it('classifies glob realpath permission failures separately', async () => {
     await fsp.writeFile(path.join(h.workspace, 'inside.ts'), 'x');
     await fsp.writeFile(path.join(h.workspace, 'blocked.ts'), 'y');
@@ -2190,6 +2500,8 @@ describe('WorkspaceFileSystem - glob escape audit', () => {
     // Hash equals sha256(boundWorkspace) sliced to 16 hex chars —
     // every glob audit row in this workspace shares the same
     // pathHash, and `pattern` is the per-call signal.
+    // ハッシュは sha256(boundWorkspace) の先頭 16 桁の 16 進数と等しい。このワークスペースの glob 監査行は
+    // すべて同じ pathHash を共有し、呼び出しごとの違いは `pattern` で表れる。
     const expectedHash = createHash('sha256')
       .update(h.workspace)
       .digest('hex')
@@ -2215,6 +2527,9 @@ describe('WorkspaceFileSystem - glob audit privacy default', () => {
   // still passes the pattern, but the audit publisher must strip it
   // — same gate as `relPath` / `message`. Locks the privacy regression
   // surfaced by the round-1 review on PR #4269.
+  // 既定のファクトリーは `includeRawPaths: false`。オーケストレーターは pattern を渡し続けるが、監査の
+  // 発行側（publisher）はそれを取り除かなければならない（`relPath` / `message` と同じ制御）。PR #4269 の
+  // 第 1 回レビューで見つかったプライバシーの退行を固定する。
   let h: Harness;
   beforeEach(async () => {
     h = await makeHarness();
@@ -2247,6 +2562,10 @@ describe('WorkspaceFileSystem - glob audit privacy default', () => {
   });
 });
 
+// 【補足】複数ワークスペースルート（primary と second）のテスト群。IDE で複数フォルダを開いた状態に相当。
+// 相対パスは primary 基準、絶対パスはどのルート配下でも可。glob は全ルートを探索し、同じ実体（シンボリック
+// リンク経由の重複）は 1 件にまとめる。一部のルートが失敗しても健全なルートの結果は返し、全滅なら
+// AggregateError（複数の例外をまとめる組み込みエラー）を原因とする FsError を投げる。
 describe('WorkspaceFileSystem - multi-root workspaces', () => {
   let h: Harness & { secondWorkspace: string };
   beforeEach(async () => {
@@ -2318,6 +2637,8 @@ describe('WorkspaceFileSystem - multi-root workspaces', () => {
 
   // Where permission bits do not bind, the mode-000 root stays readable
   // and the failing-root branch is never taken.
+  // パーミッションビットが効かない環境では mode 000 のルートも読めたままになり、「失敗したルート」の
+  // 分岐を通らないので、スキップする。
   it.skipIf(!arePermissionBitsEnforced())(
     'returns healthy root glob results when one workspace root fails',
     async () => {
@@ -2335,6 +2656,7 @@ describe('WorkspaceFileSystem - multi-root workspaces', () => {
 
   // Where permission bits do not bind, both mode-000 roots stay readable
   // and both globs succeed.
+  // パーミッションビットが効かない環境では mode 000 の両ルートとも読めたままで、両方の glob が成功してしまう。
   it.skipIf(!arePermissionBitsEnforced())(
     'throws AggregateError when every workspace root glob fails',
     async () => {
@@ -2374,6 +2696,8 @@ describe('WorkspaceFileSystem - multi-root workspaces', () => {
     expect(hits).toEqual([target]);
   });
 
+  // 【補足】primary 内のリンク linked.log が second 内の secret.log を指す場合、無視ルールはリンクの置き場所
+  // （primary）ではなく実体のあるワークスペース（second の .gitignore の *.log）で判定されることを確認する。
   it('glob applies ignore rules from the canonical target workspace', async () => {
     await teardown(h);
     h = await makeMultiRootHarness((_primaryDir, secondDir) =>
@@ -2388,6 +2712,8 @@ describe('WorkspaceFileSystem - multi-root workspaces', () => {
     expect(hits).toEqual([]);
   });
 
+  // 【補足】入れ子のルート（parent と parent/child）は、どちらの規則を適用するか曖昧になるので、
+  // ファクトリー作成時点で拒否する。
   it('rejects nested workspace roots at factory construction', async () => {
     const scratch = await fsp.mkdtemp(
       path.join(
@@ -2416,6 +2742,8 @@ describe('WorkspaceFileSystem - multi-root workspaces', () => {
   });
 });
 
+// 【補足】writeBytesAtomic（バイナリのアトミック書き込み。ファイルアップロード用）のテスト群。
+// テキストとは別の上限（MAX_UPLOAD_BYTES = 50 MiB）を使い、既存ファイルは上書きしない（no-clobber）。
 describe('WorkspaceFileSystem - writeBytesAtomic', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -2443,6 +2771,8 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
   it('accepts a payload above the 5 MiB text cap (binary policy applies)', async () => {
     // 6 MiB > MAX_WRITE_BYTES (5 MiB) but <= MAX_UPLOAD_BYTES (50 MiB):
     // proves the byte path does not reuse the text-write default.
+    // 6 MiB > MAX_WRITE_BYTES（5 MiB）だが <= MAX_UPLOAD_BYTES（50 MiB）: バイナリ経路がテキスト書き込みの
+    // 既定上限を使い回していないことを証明する。
     const data = Buffer.alloc(6 * 1024 * 1024, 7);
     const r = await h.fs.resolve('big.bin', 'write');
     const out = await h.fs.writeBytesAtomic(r, data);
@@ -2470,6 +2800,7 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
     expect(isFsError(err)).toBe(true);
     expect((err as { kind: string }).kind).toBe('file_already_exists');
     // The existing content is untouched.
+    // 既存の内容には手を付けていないこと。
     expect(
       await fsp.readFile(path.join(h.workspace, 'taken.bin'), 'utf-8'),
     ).toBe('x');
@@ -2478,6 +2809,9 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
   it('does not audit a no-clobber collision as fs.denied', async () => {
     // Collisions are the upload route's expected candidate-loop control
     // flow; monitoring keyed on fs.denied volume must not see them.
+    // 衝突（同名ファイルの存在）は、アップロードのルートが候補名を順に試すループでの想定内の制御フローであり、
+    // fs.denied の件数を監視するモニタリングに拾われてはならない。
+    // 【補足】例: upload.png が既にあれば upload-1.png を試す、という流れで毎回 fs.denied が出るとノイズになる。
     await fsp.writeFile(path.join(h.workspace, 'taken.bin'), 'x');
     const r = await h.fs.resolve('taken.bin', 'write');
     const deniedBefore = h.events.filter(
@@ -2507,6 +2841,10 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
     // lstat branch in the no-clobber create path. The route never hands
     // `writeBytesAtomic` an in-workspace symlink (it numbers instead), but
     // the fs primitive must still refuse to publish through one.
+    // `resolve` の realpath によるリンク追跡をあえて迂回し、上書きしない新規作成経路にある防御的な lstat 分岐を
+    // 通す。ルート（アップロード API）はワークスペース内のシンボリックリンクを `writeBytesAtomic` に渡すことは
+    // ない（代わりに番号付きの別名にする）が、ファイルシステムの基本操作としてもリンク越しに公開（確定）することは
+    // 拒否しなければならない。
     const real = path.join(h.workspace, 'real.bin');
     await fsp.writeFile(real, 'orig');
     const link = path.join(h.workspace, 'link.bin');
@@ -2538,6 +2876,8 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
     expect((err as { kind: string }).kind).toBe('untrusted_workspace');
   });
 
+  // 【補足】一時ファイルを書き終えて本来の名前で公開（publish）する直前に世代が閉じた場合、対象ファイルも
+  // 一時ファイル（*.tmp）も残さないことを確認する（後始末の検証）。
   it('leaves no target when the generation closes before publication', async () => {
     let checks = 0;
     await teardown(h);
@@ -2549,6 +2889,8 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
           // the inside-lock re-check (4) precede the pre-publish checkpoint
           // (5). Close at the final publish checkpoint, when the temp file
           // already exists.
+          // resolve() が 1〜2 回目を消費し、writeBytesAtomic の入口（3）とロック取得後の再確認（4）が
+          // 公開直前のチェックポイント（5）より前にある。一時ファイルがすでに存在する最後の公開チェックポイントで閉じる。
           if (checks === 5) throw new Error('generation closed');
         },
       },
@@ -2561,12 +2903,16 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
     expect(checks).toBe(5);
     await expect(fsp.stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
     // No stray temp files left behind in the workspace.
+    // ワークスペースに一時ファイルの残骸が残っていないこと。
     const leftover = (await fsp.readdir(h.workspace)).filter((n) =>
       n.endsWith('.tmp'),
     );
     expect(leftover).toEqual([]);
   });
 
+  // 【補足】公開直前に外部のプロセスが同じ名前のファイルを先に作った（競争に負けた）場合でも、それを上書き
+  // （clobber）せず file_already_exists で失敗し、一時ファイルも残さないことを確認する。公開には上書きしない
+  // 操作（例: link/rename の排他版）を使っている、という契約の検証。
   it('never clobbers when an external writer wins the pre-publish race', async () => {
     let checks = 0;
     let target = '';
@@ -2577,6 +2923,8 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
           checks += 1;
           // At the pre-publish checkpoint (after the entry/lock checks and
           // the temp write), an external writer grabs the name.
+          // 公開直前のチェックポイント（入口・ロックの確認と一時ファイルの書き込みの後）で、外部の書き込み手が
+          // その名前を先に取ってしまう。
           if (checks === 5) writeFileSync(target, 'external');
         },
       },
@@ -2589,6 +2937,7 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
     expect(isFsError(err)).toBe(true);
     expect((err as { kind: string }).kind).toBe('file_already_exists');
     // The external writer's content is untouched.
+    // 外部の書き込み手の内容には手を付けていないこと。
     expect(await fsp.readFile(target, 'utf-8')).toBe('external');
     const leftover = (await fsp.readdir(h.workspace)).filter((n) =>
       n.endsWith('.tmp'),
@@ -2628,6 +2977,15 @@ describe('WorkspaceFileSystem - writeBytesAtomic', () => {
   });
 });
 
+// 【補足】deleteDirectory（ディレクトリの再帰削除）のテスト群。再帰削除は最も破壊的な操作なので、
+// 次をすべて確認する:
+//   - 削除中に中身が変わった（ENOTEMPTY）場合は再試行可能な io_error（503）にし、兄弟ファイルは消さない
+//   - 中のシンボリックリンクはリンク自体だけ消し、リンク先（ワークスペース内外とも）は消さない
+//   - 空文字・'.'・'..'・ワークスペースルート・通常ファイル・外向きリンク（祖先含む）は拒否
+//   - 検査後にシンボリックリンクへすり替えられても拒否（TOCTOU 対策）
+//   - 未信頼ワークスペースでは拒否、再帰削除の直前に世代を再確認
+// deleteDirectory はオプショナルなメソッドなので、呼び出しに `!`（非 null アサーション）を付けている。
+// afterEach の vi.restoreAllMocks() は各テストで張った fsp のスパイを元に戻す。
 describe('WorkspaceFileSystem - deleteDirectory', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -2783,6 +3141,8 @@ describe('WorkspaceFileSystem - deleteDirectory', () => {
     }
   });
 
+  // 【補足】後半: 削除対象の lstat（メタ情報の検査）が終わった時点で世代を閉じ、再帰削除の直前の
+  // 世代確認で中断されて、中身が消されないことを確認する。
   it('refuses untrusted deletion and rechecks generation before recursive removal', async () => {
     await teardown(h);
     h = await makeHarness({ trusted: false });
@@ -2818,6 +3178,10 @@ describe('WorkspaceFileSystem - deleteDirectory', () => {
   });
 });
 
+// 【補足】createDirectory（クライアント指定の相対パスに、ディレクトリを 1 つだけ作る API）のテスト群。
+// 既存の親ディレクトリの下に 1 階層だけ作り、既存ならファイル・ディレクトリを問わず file_already_exists（409）。
+// 同じパスへの同時作成は 1 つだけ成功する。Windows の危険な名前（末尾ドット、NUL などのデバイス名）、
+// 脱出、親のシンボリックリンクへのすり替え、未信頼・世代クローズもすべて拒否する。
 describe('WorkspaceFileSystem - createDirectory', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -2847,6 +3211,10 @@ describe('WorkspaceFileSystem - createDirectory', () => {
     },
   );
 
+  // 【補足】'reports.' は Windows では 'reports' と同じものを指し、NUL はデバイス名。どちらも
+  // 作成・削除ともに拒否し、既存の reports ディレクトリが巻き込まれないことを確認する。
+  // `operation.call(h.fs, input)` は、取り出したメソッドを this=h.fs で呼ぶため（JS のメソッドは
+  // 取り出すと this が外れるので call で明示する）。
   it.each(['reports.', 'NUL'])(
     'rejects suspicious leaf %j and preserves reports',
     async (input) => {
@@ -2899,6 +3267,8 @@ describe('WorkspaceFileSystem - createDirectory', () => {
     );
   });
 
+  // 【補足】Promise.allSettled は全 Promise の結果（成功/失敗）を待って配列で返す。同時に 2 回作っても
+  // 成功は 1 つだけで、もう一方は file_already_exists になることを確認する（競合時の排他性）。
   it('only one same-path create succeeds', async () => {
     const results = await Promise.allSettled([
       h.fs.createDirectory!('same'),
@@ -2912,6 +3282,8 @@ describe('WorkspaceFileSystem - createDirectory', () => {
     ).toMatchObject({ reason: { kind: 'file_already_exists' } });
   });
 
+  // 【補足】最後の mkdir の直前に外部プロセスが同じディレクトリを作った場合（EEXIST）も、
+  // 衝突（409）として報告することを確認する。
   it('reports a directory created externally at the final mkdir as a collision', async () => {
     const target = path.join(h.workspace, 'raced');
     const mkdir = fsp.mkdir;
@@ -2962,6 +3334,8 @@ describe('WorkspaceFileSystem - createDirectory', () => {
     );
   });
 
+  // 【補足】検証後、作成直前に親ディレクトリがワークスペース外へのリンクにすり替えられても、
+  // 外側にディレクトリを作らず symlink_escape で拒否することを確認する（TOCTOU 対策）。
   it('refuses a canonical parent swapped for a symlink before creation', async () => {
     await fsp.mkdir(path.join(h.workspace, 'parent'));
     const target = path.join(h.workspace, 'parent/new');
@@ -3012,6 +3386,9 @@ describe('WorkspaceFileSystem - createDirectory', () => {
   });
 });
 
+// 【補足】mkdir（resolve 済みパスに対する低レベルのディレクトリ作成）のテスト群。createDirectory と違い、
+// 既存ディレクトリならエラーにせず再利用し、recursive: true で親も作れる（mkdir -p 相当）。
+// 作成の途中で対象や途中の親がシンボリックリンクにすり替えられても、外側に作らないことを確認する。
 describe('WorkspaceFileSystem - mkdir', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -3057,6 +3434,8 @@ describe('WorkspaceFileSystem - mkdir', () => {
   it('rejects a target that becomes a symlink before creation completes', async () => {
     // `resolve` already rejects symlink escapes at admission; this pins the
     // post-create `lstat` re-check that defends the create itself.
+    // `resolve` は受付時点でシンボリックリンクによる脱出をすでに拒否している。このテストは、作成処理そのものを
+    // 守る「作成後の `lstat` による再確認」を固定する。
     const realMkdir = fsp.mkdir;
     const target = path.join(h.workspace, 'race-dir');
     const spy = vi
@@ -3090,6 +3469,8 @@ describe('WorkspaceFileSystem - mkdir', () => {
     // The per-component `lstat` re-check cannot see an INTERMEDIATE ancestor
     // that becomes a symlink (it only refuses to follow the final component);
     // the parent re-check before the next `mkdir` is what closes that window.
+    // パス要素ごとの `lstat` による再確認では、*途中の* 祖先がシンボリックリンクに変わったことは見えない
+    // （最後の要素をたどらないことしか保証しない）。その隙を塞ぐのは、次の `mkdir` の前に行う親の再確認である。
     let checks = 0;
     let firstComponent = '';
     await teardown(h);
@@ -3100,6 +3481,9 @@ describe('WorkspaceFileSystem - mkdir', () => {
           // The create loop's second iteration is about to mkdir `a/b`; the
           // just-created `a` has been swapped for a symlink out of the
           // workspace in the meantime.
+          // 作成ループの 2 回目が `a/b` を mkdir しようとしている。その間に、作ったばかりの `a` が
+          // ワークスペース外へのシンボリックリンクにすり替えられている。
+          // 【補足】世代ガードの呼び出しタイミング（5 回目）をすり替えのフックとして流用している。
           if (checks === 5) {
             rmSync(firstComponent, { recursive: true, force: true });
             symlinkSync(h.scratch, firstComponent, 'dir');
@@ -3115,6 +3499,7 @@ describe('WorkspaceFileSystem - mkdir', () => {
     expect(isFsError(err)).toBe(true);
     expect((err as { kind: string }).kind).toBe('symlink_escape');
     // Nothing was created through the symlink.
+    // シンボリックリンク越しに何も作成されていないこと。
     await expect(fsp.stat(path.join(h.scratch, 'b'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
@@ -3137,14 +3522,18 @@ describe('WorkspaceFileSystem - mkdir', () => {
     );
     expect(access).toBeDefined();
     // Privacy mode hashes the path; only `QWEN_AUDIT_RAW_PATHS=1` exposes it.
+    // プライバシーモードではパスはハッシュ化される。生のパスが出るのは `QWEN_AUDIT_RAW_PATHS=1` のときだけ。
     expect((access!.data as { pathHash: string }).pathHash).toMatch(
       /^[0-9a-f]{16}$/,
     );
     // `mkdir` must be distinguishable from a zero-byte file write.
+    // `mkdir` は 0 バイトのファイル書き込みと区別できなければならない（そのため operation: 'mkdir' を付ける）。
     expect((access!.data as { operation?: string }).operation).toBe('mkdir');
   });
 });
 
+// 【補足】ファクトリーは作成時にワークスペースのパスを 1 回だけ正規化（realpath）する。シンボリックリンク
+// （alias）で指定されたワークスペースでも、実体側のファイルを正しく読めることを確認する。
 describe('WorkspaceFileSystem - factory', () => {
   it('canonicalizes the workspace once at factory build', async () => {
     const scratch = await fsp.mkdtemp(
@@ -3175,6 +3564,10 @@ describe('WorkspaceFileSystem - factory', () => {
   });
 });
 
+// 【補足】deleteFile（ファイル 1 つの削除）のテスト群。テキスト・バイナリ・空ファイルを削除でき、
+// 他のファイルに影響しないこと、不正なパス（'.'、'..'、ディレクトリ、末尾ドット、NUL 文字入り等）の拒否、
+// 他の変更操作と同じパスロックを待つこと、親のすり替え・最終要素のリンク・未信頼・世代クローズの
+// 各ケースで何も消さないことを確認する。
 describe('WorkspaceFileSystem - deleteFile', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -3260,6 +3653,10 @@ describe('WorkspaceFileSystem - deleteFile', () => {
     });
   });
 
+  // 【補足】削除は、書き込みなど他の変更操作と同じ「正規パスをキーにしたロック」（PathMutexRegistry）を待つ。
+  // テスト側で先に同じキー（正規化済みの target）のロックを保持しておき、'./keep.txt' という別表記で削除を
+  // 要求しても、ロックが解放されるまで unlink が呼ばれないことを確認する。vi.waitFor は条件が満たされるまで
+  // 繰り返し評価して待つヘルパー（runExclusive が 2 回目＝削除側から呼ばれるのを待つ）。
   it('waits on the canonical path lock used by other mutations', async () => {
     await teardown(h);
     const pathLocks = new PathMutexRegistry();
@@ -3287,6 +3684,10 @@ describe('WorkspaceFileSystem - deleteFile', () => {
     await expect(fsp.stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】親ディレクトリが「ロック取得直後」または「メタ情報の読み込み時」に、ワークスペース外への
+  // リンクにすり替えられるケース。どちらでも symlink_escape で拒否し、元のファイル（saved に退避された方）も
+  // 外側のファイルも消さないことを確認する。ロック取得直後のケースでは、すり替え検出がメタ情報の読み込みより
+  // 前に働く（対象の lstat まで進まない）ことも検証している。
   it.each(['lock acquisition', 'metadata read'])(
     'refuses a parent replaced after %s without deleting either file',
     async (phase) => {
@@ -3378,6 +3779,8 @@ describe('WorkspaceFileSystem - deleteFile', () => {
     expect(await fsp.readFile(target, 'utf8')).toBe('keep');
   });
 
+  // 【補足】メタ情報の検査（lstat）が終わった後で世代を閉じ、unlink の直前の再確認で中断されて
+  // ファイルが残ることを確認する。
   it('rechecks generation after metadata work and before unlink', async () => {
     await teardown(h);
     let closed = false;

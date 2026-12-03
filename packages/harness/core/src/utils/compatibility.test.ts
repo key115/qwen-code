@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: compatibility.ts（ターミナル環境の互換性判定）の単体テスト。
+// TUI（Ink による端末 UI）は色数や端末の種類によって表示が崩れることがあるため、起動時に環境を判定して警告を出す。
+// 判定材料は OS 情報（os.platform / os.release）、環境変数（TERM, COLORTERM, TMUX, STY, TERMINAL_EMULATOR など）、
+// process.stdout.getColorDepth()（端末の色深度）。
+// getCompatibilityWarnings の結果は cli パッケージの utils/userStartupWarnings.ts で起動時警告として表示される。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import os from 'node:os';
 import {
@@ -20,6 +25,7 @@ import {
   WarningPriority,
 } from './compatibility.js';
 
+// 【補足】node:os をモックし、platform / release の戻り値をテストごとに差し替える（default エクスポートの形に合わせている）。
 vi.mock('node:os', () => ({
   default: {
     platform: vi.fn(),
@@ -28,6 +34,8 @@ vi.mock('node:os', () => ({
 }));
 
 describe('compatibility', () => {
+  // 【補足】getColorDepth はテスト内で直接上書きするので、元の関数を保存しておき afterEach で戻す。
+  // vi.unstubAllEnvs() で vi.stubEnv による環境変数の差し替えも元に戻す。
   const originalGetColorDepth = process.stdout.getColorDepth;
 
   afterEach(() => {
@@ -36,6 +44,8 @@ describe('compatibility', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】Windows 11 も OS バージョンは 10.0 と報告されるため、ビルド番号 22000 以上かどうかで Windows 10 と区別する。
+  // it.each<型> は表形式（テーブル駆動）テスト。$expected / $desc はテスト名に各行の値を埋め込む書式。
   describe('isWindows10', () => {
     it.each<{
       platform: NodeJS.Platform;
@@ -71,6 +81,8 @@ describe('compatibility', () => {
     );
   });
 
+  // 【補足】JetBrains 系 IDE 内蔵ターミナルの判定。TERMINAL_EMULATOR が JetBrains で始まるか、JETBRAINS_IDE が設定されていれば true。
+  // 開発者の実環境の値に影響されないよう、毎回空文字に初期化してからテスト用の値を設定する。
   describe('isJetBrainsTerminal', () => {
     beforeEach(() => {
       vi.stubEnv('TERMINAL_EMULATOR', '');
@@ -107,6 +119,7 @@ describe('compatibility', () => {
     });
   });
 
+  // 【補足】tmux / GNU screen の中で動いているかを、それぞれ TMUX / STY 環境変数の有無で判定する。
   describe('isTmux', () => {
     it('should return true when TMUX is set', () => {
       vi.stubEnv('TMUX', '/tmp/tmux-1001/default,1425,0');
@@ -131,6 +144,7 @@ describe('compatibility', () => {
     });
   });
 
+  // 【補足】tmux 内で TERM=screen かつ COLORTERM 未設定なら、色数が少ないモードとみなす。
   describe('isLowColorTmux', () => {
     it('should return true when TERM=screen and COLORTERM is not set', () => {
       vi.stubEnv('TERM', 'screen');
@@ -153,6 +167,7 @@ describe('compatibility', () => {
     });
   });
 
+  // 【補足】TERM=dumb や vt100 のような機能の乏しい端末を判定する。
   describe('isDumbTerminal', () => {
     it('should return true when TERM=dumb', () => {
       vi.stubEnv('TERM', 'dumb');
@@ -170,6 +185,7 @@ describe('compatibility', () => {
     });
   });
 
+  // 【補足】256 色対応: 色深度 8 ビット以上、または TERM に 256color を含めば true。
   describe('supports256Colors', () => {
     it.each<{
       depth: number;
@@ -206,6 +222,7 @@ describe('compatibility', () => {
     });
   });
 
+  // 【補足】トゥルーカラー（24 ビット色）対応: COLORTERM が truecolor/24bit、または色深度 24 以上なら true。
   describe('supportsTrueColor', () => {
     it.each<{
       colorterm: string;
@@ -250,18 +267,21 @@ describe('compatibility', () => {
   describe('getCompatibilityWarnings', () => {
     beforeEach(() => {
       // Clear out potential local environment variables that might trigger warnings
+      // 開発者のローカル環境変数が警告を誘発しないように、関係する変数をクリアしておく
       vi.stubEnv('TERMINAL_EMULATOR', '');
       vi.stubEnv('JETBRAINS_IDE', '');
       vi.stubEnv('TMUX', '');
       vi.stubEnv('STY', '');
-      vi.stubEnv('TERM', 'xterm-256color'); // Prevent dumb terminal warning
+      vi.stubEnv('TERM', 'xterm-256color'); // Prevent dumb terminal warning （dumb 端末の警告を防ぐ）
       vi.stubEnv('TERM_PROGRAM', '');
 
       // Default to supporting true color to keep existing tests simple
+      // （日本語）既存テストを簡潔に保つため、既定ではトゥルーカラー対応の状態にしておく
       vi.stubEnv('COLORTERM', 'truecolor');
       process.stdout.getColorDepth = vi.fn().mockReturnValue(24);
     });
 
+    // 【補足】以下、各条件で対応する警告（id・メッセージ・優先度 priority）が返ることを確認する。
     it('should return Windows 10 warning when detected', () => {
       vi.mocked(os.platform).mockReturnValue('win32');
       vi.mocked(os.release).mockReturnValue('10.0.19041');
@@ -334,6 +354,7 @@ describe('compatibility', () => {
       },
     );
 
+    // 【補足】JetBrains 端末の警告は、代替画面バッファ（alternate buffer: 全画面 TUI モード）使用時だけ出す。
     it('should not return JetBrains warning when detected but NOT in alternate buffer', () => {
       vi.mocked(os.platform).mockReturnValue('darwin');
       vi.stubEnv('TERMINAL_EMULATOR', 'JetBrains-JediTerm');
@@ -360,6 +381,7 @@ describe('compatibility', () => {
         }),
       );
       // Should NOT show true-color warning if 256-color warning is shown
+      // （日本語）256 色警告を出す場合は、トゥルーカラー警告は出さないこと（重複して出さない）
       expect(warnings.find((w) => w.id === 'true-color')).toBeUndefined();
     });
 
@@ -382,6 +404,7 @@ describe('compatibility', () => {
       );
     });
 
+    // 【補足】macOS 標準の Terminal.app はトゥルーカラー非対応だが対処法がないため、警告を出さない【推測】。
     it('should NOT return true color warning for Apple Terminal', () => {
       vi.mocked(os.platform).mockReturnValue('darwin');
       vi.stubEnv('TERMINAL_EMULATOR', '');
@@ -393,6 +416,7 @@ describe('compatibility', () => {
       expect(warnings.find((w) => w.id === 'true-color')).toBeUndefined();
     });
 
+    // 【補足】複数該当時は Windows 10 → JetBrains → トゥルーカラーの順で並ぶことを確認する。
     it('should return all warnings when all are detected', () => {
       vi.mocked(os.platform).mockReturnValue('win32');
       vi.mocked(os.release).mockReturnValue('10.0.19041');

@@ -16,7 +16,33 @@
  *
  * Refuses to silently downgrade `hardware-isolated` work to containers, bwrap,
  * bare Seatbelt, or the host when no hardware backend is available (§4.4/D10).
+ *
+ * 日本語
+ * PoC（概念実証）で実証済みの 3 つのハードウェア分離 `/verify-pr` バックエンドについて、
+ * フェイルクローズ（fail-closed: 迷ったら安全側＝実行しない側に倒す）なバックエンド選択と、
+ * 正規化された起動計画（launch plan）のビルダーを提供する:
+ *   - Linux KVM: Firecracker + jailer（NIC なし、ディレクトリ共有なし、vsock は UNIX ドメインソケット）
+ *   - macOS VZ:  deny-default（既定で全拒否）の Seatbelt 内で動かす vfkit（NIC/virtio-fs/REST なし）
+ *   - クラウド ECS: 使い捨ての Aliyun provider-vm（インバウンド 0、外向き通信を遮断、IMDSv2、
+ *                パブリック IP なし、RAM ロールなし、AutoReleaseTime による自動解放の保険）
+ *
+ * ハードウェアバックエンドが使えないとき、`hardware-isolated` の作業をコンテナ、bwrap、
+ * 素の Seatbelt、ホストへ黙ってダウングレードすることは拒否する（§4.4/D10）。
  */
+
+// 【補足】このファイルの役割:
+// 信頼できない PR を microVM の中で検証する仕組みの中核。主な公開関数:
+//   - selectBackend(): 実行クラスとホスト能力からバックエンドを決める
+//   - buildFirecrackerLaunchPlan() / buildVfkitLaunchPlan() / buildAliyunProviderPlan(): 起動計画を作る
+//   - runHardwareRound(): 1 ラウンドの全工程（資産配置 → 入力サーバ・モデルプロキシ・結果回収サーバ起動 →
+//     VM 起動 → 結果回収 → VM 破棄 → 実行記録/boundary.json 書き出し → verify-pr-check 実行）
+// 主な呼び出し元: ./verify-pr-vm-local.mjs の runLocalMicrovmRound()。
+// CLI 側 packages/cli/src/commands/review/lib/sandbox-backends.ts は、このファイルの契約
+// （前提条件）に合わせて実装されている。
+// 関連ファイル: ./verify-pr-vm-channel.mjs（入力配信）、./verify-pr-vm-collector.mjs（結果回収）、
+// ./verify-pr-model-proxy.mjs（LLM プロキシ）、./verify-pr-vm-lifecycle.mjs（所有権・後片付け）、
+// ./verify-pr-vm-host.mjs（ホスト調査・資産配置）、./verify-pr-check.mjs（最終検査）。
+// 文中の「§4.4」「D3」「P7」等は設計ドキュメントの節番号・決定事項番号への参照【推測】。
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -83,6 +109,8 @@ import {
   writeOwnershipRecord,
 } from './verify-pr-vm-lifecycle.mjs';
 
+// 【補足】runId はパスやソケット名・jailer の --id に使うため、英数字始まり 2〜32 文字に制限する。
+// MAX_HOST_JSON_BYTES はホストが読む JSON の上限（巨大ファイルでメモリを食い潰されないため）。
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$/;
 const FULL_OID_RE = /^[0-9a-f]{40}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -91,6 +119,8 @@ const CHECK_SCRIPT = fileURLToPath(
   new URL('./verify-pr-check.mjs', import.meta.url),
 );
 
+// 【補足】値を JSON 化して SHA-256 を取る。起動ポリシーのダイジェスト（launchPolicyDigest）に使い、
+// 実行記録に「どの設定で起動したか」を改ざん検知可能な形で残す。
 function sha256Json(value) {
   return createHash('sha256')
     .update(JSON.stringify(value), 'utf8')
@@ -105,6 +135,8 @@ function assertRunId(runId) {
   }
 }
 
+// 【補足】vfkit の引数は "virtio-blk,path=..." のようにカンマ区切りで値を埋め込むため、
+// 値にカンマ・引用符・改行・NUL が入ると別のオプションを注入できてしまう。それを防ぐ検査。
 function assertCsvSafe(name, value) {
   if (
     typeof value !== 'string' ||
@@ -120,6 +152,21 @@ function assertCsvSafe(name, value) {
 /**
  * Selects the execution backend for a classified round. Never silently
  * downgrades `hardware-isolated` to shared-kernel or host execution.
+ *
+ * 日本語
+ * 分類済みのラウンドに使う実行バックエンドを選ぶ。`hardware-isolated` を、カーネル共有型
+ * （コンテナ等）やホスト直接実行へ黙ってダウングレードすることは決してない。
+ *
+ * 【補足】判定ルール:
+ *   - executionClass = 'trusted-shared-kernel'（信頼済み PR）: 通常は 'container'。
+ *     ハードウェア系バックエンドが希望されていれば、hardware-isolated として選び直す（格上げは可）。
+ *   - executionClass = 'hardware-isolated': 次の条件で使えるものを選ぶ。
+ *       firecracker = Linux かつ /dev/kvm 利用可
+ *       vfkit       = macOS かつ Apple Silicon（arm64）かつ vfkit 利用可かつ Seatbelt が強制有効
+ *       provider-vm = クラウド設定済み
+ *     希望（preferredBackend）があればそれだけを見て、使えなければエラー（他へ逃げない）。
+ *     希望が無ければ firecracker → vfkit → provider-vm の順。どれも無ければエラー。
+ * 戻り値は `{ backend, error }`。backend が null なら error に理由が入る（例外は投げない）。
  */
 export function selectBackend({
   executionClass,
@@ -147,6 +194,7 @@ export function selectBackend({
       ['firecracker', 'vfkit', 'provider-vm'].includes(preferredBackend)
     ) {
       // Upgrading a trusted round to hardware isolation is allowed (§4.4).
+      // 信頼済みラウンドをハードウェア分離へ格上げするのは許可されている（§4.4）。
       return selectBackend({
         executionClass: 'hardware-isolated',
         preferredBackend,
@@ -227,6 +275,22 @@ export function selectBackend({
  *   - no virtio-fs / shared host directory
  *   - single virtio-vsock UDS validated < 107 bytes on Linux
  *   - non-root uid/gid + `--new-pid-ns` + cgroup v2 + resource limits
+ *
+ * 日本語
+ * Firecracker + jailer の正規化された起動計画を作る（D3/D6/D8）:
+ *   - NIC なし（設定に `network-interfaces` を含めない）
+ *   - virtio-fs なし / ホストディレクトリの共有なし
+ *   - virtio-vsock の UNIX ドメインソケット（UDS）パスは Linux の上限 107 バイト未満であることを検証
+ *   - 非 root の uid/gid + `--new-pid-ns`（新しい PID 名前空間）+ cgroup v2 + リソース制限
+ *
+ * 【補足】jailer は Firecracker 付属の隔離ランチャーで、`<jailBaseDir>/<実行ファイル名>/<runId>/root`
+ * に chroot してから firecracker を起動する。そのため VM 設定内のパス（/vmlinuz, /rootfs.ext4,
+ * /v.sock, /config.json）は chroot 内から見たパスになっている。
+ * Firecracker の vsock は「ホスト側 UDS パス + "_" + ポート番号」のソケットでゲストからの接続を待つ規約なので、
+ * ポートごとのホスト側パスは `v.sock_<port>` になる。
+ * 戻り値は、起動に必要な argv・VM 設定・ソケットパス・PID ファイル、後片付け用の
+ * ownershipTemplate（所有権記録のひな形）、設定内容のダイジェストをまとめたオブジェクト。
+ * 実際にはプロセスを起動しない純粋関数（テストしやすい）。
  */
 export function buildFirecrackerLaunchPlan({
   runId,
@@ -256,6 +320,8 @@ export function buildFirecrackerLaunchPlan({
   if (!Number.isInteger(guestCid) || guestCid < 3) {
     throw new Error('firecracker guestCid must be an integer >= 3');
   }
+  // 【補足】vsock のポート番号は 32 ビット。0xffffffff は「任意ポート（VMADDR_PORT_ANY）」の予約値なので除く。
+  // 以下、数値パラメータとポート番号の範囲・重複を検査する。
   const MAX_VSOCK_PORT = 0xfffffffe;
   for (const [label, val] of [
     ['cpus', cpus],
@@ -319,6 +385,8 @@ export function buildFirecrackerLaunchPlan({
     }
   }
 
+  // 【補足】Firecracker の設定ファイル（--config-file）の中身。network-interfaces を持たないので
+  // ゲストにはネットワークが存在しない。smt:false は同時マルチスレッディング無効（サイドチャネル対策【推測】）。
   const vmConfig = {
     'boot-source': {
       kernel_image_path: '/vmlinuz',
@@ -343,6 +411,8 @@ export function buildFirecrackerLaunchPlan({
     },
   };
 
+  // 【補足】jailer のコマンドライン。`--` より後ろは jailer が firecracker に渡す引数。
+  // --resource-limit で開けるファイル数（no-file）と書き込めるファイルサイズ（fsize）を制限する。
   const argv = [
     jailerBin,
     '--id',
@@ -369,6 +439,7 @@ export function buildFirecrackerLaunchPlan({
     '/console.log',
   ];
 
+  // 【補足】セキュリティ上重要な起動条件のまとめ。これのハッシュ（launchPolicyDigest）を実行記録に残す。
   const policy = {
     backend: 'firecracker',
     vmmUid,
@@ -399,6 +470,8 @@ export function buildFirecrackerLaunchPlan({
     argv,
     vmmUid,
     vmmGid,
+    // 【補足】所有権記録のひな形。ラウンド終了時やクラッシュ後の回収（reapOwnership）で、
+    // 「このプロセス・ディスク・ソケットは自分のラウンドのもの」と確認して安全に片付けるために使う。
     ownershipTemplate: {
       runId,
       backend: 'firecracker',
@@ -422,6 +495,17 @@ export function buildFirecrackerLaunchPlan({
  *   - mandatory deny-default Seatbelt wrapper via `env -i` + `sandbox-exec`
  *   - no `virtio-net`, no `virtio-fs`, no Rosetta/GPU/USB/NBD
  *   - `--restful-uri none://` (no inbound REST listener)
+ *
+ * 日本語
+ * macOS 用に、サンドボックス化した vfkit の正規化された起動計画を作る（D3/D7）:
+ *   - `env -i`（環境変数を空にする）+ `sandbox-exec` による deny-default Seatbelt ラッパーを必須とする
+ *   - `virtio-net`・`virtio-fs`・Rosetta/GPU/USB/NBD は使わない
+ *   - `--restful-uri none://`（外部から操作を受け付ける REST リスナーを開かない）
+ *
+ * 【補足】Seatbelt は macOS 標準のサンドボックス機構。プロファイル（.sb）に -D で
+ * POC_DIR / POC_SOCKET_DIR を渡し、vfkit がアクセスできる場所をそのディレクトリ内に限定する。
+ * vsock はポートごとに socketDir 配下の短い名前のソケット（v.sock / in.sock / mp.sock / dg.sock）
+ * にマッピングする（macOS の sun_path 上限 104 バイトに収めるため）。
  */
 export function buildVfkitLaunchPlan({
   runId,
@@ -448,6 +532,7 @@ export function buildVfkitLaunchPlan({
   if (typeof seatbeltProfile !== 'string' || seatbeltProfile.trim() === '') {
     throw new Error('vfkit requires an explicit enforcing Seatbelt profile');
   }
+  // 【補足】ポートの範囲・重複検査と、vfkit 引数に埋め込む値のカンマ等混入検査（assertCsvSafe）。
   const MAX_VSOCK_PORT = 0xfffffffe;
   const seenPorts = new Set([vsockPort]);
   for (const [label, val] of [
@@ -604,6 +689,21 @@ export function buildVfkitLaunchPlan({
  *   - `HttpTokens=required` (IMDSv2)
  *   - 0 inbound rules; egress drops RFC1918 and `0.0.0.0/0` using `--PortRange=-1/-1`
  *   - `AutoReleaseTime` failsafe >= 30 minutes (Aliyun API minimum)
+ *
+ * 日本語
+ * Aliyun（Alibaba Cloud）の使い捨て `provider-vm` 用の正規化された計画を作る（§5.1 / P7）:
+ *   - パブリック IP なし（`InternetMaxBandwidthOut=0`）
+ *   - RAM ロール（AWS の IAM ロール相当）は空（メタデータ経由で認証情報を取れない）
+ *   - `HttpTokens=required`（IMDSv2: トークン必須のメタデータアクセス）
+ *   - インバウンドルール 0 件。外向き（egress）は `--PortRange=-1/-1` を使って
+ *     RFC1918 のプライベートアドレス帯と `0.0.0.0/0` を遮断（Drop）
+ *   - `AutoReleaseTime` による自動解放の保険を 30 分以上先に設定（Aliyun API の最小値）
+ *
+ * 【補足】egressRules の priority は数値が小さいほど優先。100.100.0.0/16 への 443/80 だけは
+ * 先に Accept している。これは Aliyun 内部サービス（クラウドアシスタント等）用のアドレス帯【推測】で、
+ * それ以外の外向き通信はすべて Drop される。
+ * 戻り値の authorizeEgressArgvs / runInstancesArgv はセキュリティグループ ID を受け取って
+ * `aliyun` CLI の引数配列を返す関数（SG 作成後でないと ID が分からないため遅延評価にしている）。
  */
 export function buildAliyunProviderPlan({
   runId,
@@ -639,6 +739,7 @@ export function buildAliyunProviderPlan({
       'Aliyun AutoReleaseTime must be at least 30 minutes in the future',
     );
   }
+  // 【補足】Aliyun API はミリ秒なしの ISO 8601（例: 2026-01-01T00:35:00Z）を要求するので .000 を落とす。
   const releaseTime = new Date(now.getTime() + autoReleaseMinutes * 60 * 1000)
     .toISOString()
     .replace(/\.\d{3}Z$/, 'Z');
@@ -785,6 +886,11 @@ export function buildAliyunProviderPlan({
 /**
  * Matches the real Aliyun `DescribeInvocationResults` terminal states
  * observed in P7 (`InvocationStatus === 'Success'` / `InvokeRecordStatus === 'Finished'`).
+ *
+ * 日本語
+ * P7 で実際に観測された Aliyun `DescribeInvocationResults` の終了状態に一致するかを判定する
+ * （`InvocationStatus === 'Success'` / `InvokeRecordStatus === 'Finished'`）。
+ * 【補足】成功だけでなく Failed / Stopped / Timeout も「終了」とみなす（ポーリングを止める判定に使う）。
  */
 export function isAliyunInvocationComplete(inv) {
   if (!inv || typeof inv !== 'object') return false;
@@ -798,6 +904,11 @@ export function isAliyunInvocationComplete(inv) {
 /**
  * Identifies transient Aliyun `DeleteInstance` errors during the first few
  * seconds after an instance enters `Running` (`IncorrectInstanceStatus.Initializing`).
+ *
+ * 日本語
+ * インスタンスが `Running` になった直後の数秒間に出る、一時的な Aliyun `DeleteInstance` エラー
+ * （`IncorrectInstanceStatus.Initializing`）かどうかを判定する。
+ * 【補足】true なら呼び出し側は削除をリトライすればよい（恒久的な失敗ではない）。
  */
 export function isAliyunTransientDeleteError(stderr) {
   return (
@@ -806,6 +917,8 @@ export function isAliyunTransientDeleteError(stderr) {
   );
 }
 
+// 【補足】外向き通信が既定で開いている（P7 の調査で判明）組み込みテンプレート名。
+// 高保証の PR 検証ではこれらの使用を拒否する。
 const PUBLIC_UNRESTRICTED_SANDBOX_TEMPLATES = new Set([
   'code-interpreter-v1',
   'base',
@@ -821,6 +934,21 @@ const PUBLIC_UNRESTRICTED_SANDBOX_TEMPLATES = new Set([
  *   - binds E2B-compatible data-plane URLs (`https://api.<region>.sandbox.aliyuncs.com`)
  *   - encodes the observed two-step API key teardown (`UpdateApiKey status=inactive`
  *     followed by `DeleteApiKey`)
+ *
+ * 日本語
+ * `provider-vm` ラウンド用に、Aliyun Agent Sandbox（`fcsandbox` 2026-05-09 / E2B 互換）の
+ * 正規化された計画を作る:
+ *   - 高保証の PR 検証には、強化したカスタムテンプレート（`runtimeConfig.internetAccess: false`
+ *     + 分離した VPC セキュリティグループ）を強制する。P7 の調査で既定の外向き通信が「開いている」
+ *     と判明した `code-interpreter-v1` などの組み込み公開テンプレートは拒否する
+ *   - E2B 互換のデータプレーン URL（`https://api.<region>.sandbox.aliyuncs.com`）を設定する
+ *   - 観測された 2 段階の API キー破棄手順（`UpdateApiKey status=inactive` の後に
+ *     `DeleteApiKey`）を組み込む
+ *
+ * 【補足】allowPublicTemplateForProbe=true は調査（probe）用の抜け道で、公開テンプレートと
+ * VPC なしを許可する。本番の検証では使わない想定【推測】。
+ * 戻り値は、テンプレート作成用の body、サンドボックス作成オプション、
+ * API キー破棄用 CLI 引数を返す関数、設定ダイジェスト。
  */
 export function buildAliyunAgentSandboxPlan({
   runId,
@@ -918,6 +1046,8 @@ export function buildAliyunAgentSandboxPlan({
 
   // Two-step teardown observed in P7: DeleteApiKey rejects active keys with
   // InvalidApiKeyStatus ("only inactive API keys can be deleted").
+  // P7 で観測した 2 段階の破棄手順: 有効（active）なキーに DeleteApiKey すると
+  // InvalidApiKeyStatus（「無効化済みのキーしか削除できない」）で拒否されるため、先に無効化する。
   const revokeApiKeyArgvs = (apiKeyId) => [
     [
       'fcsandbox',
@@ -969,12 +1099,17 @@ export function buildAliyunAgentSandboxPlan({
   };
 }
 
+// 【補足】target が root と同じか root 配下かを文字列の前方一致で判定する（両方とも正規化済みパス前提）。
+// "/a/b" と "/a/bc" を取り違えないよう、区切り文字 sep を付けて比較する。
 function withinDir(root, target) {
   return (
     target === root || target.startsWith(root.endsWith(sep) ? root : root + sep)
   );
 }
 
+// 【補足】所有者のみ読み書き可（0600）でファイルを書く。既存ファイルが symlink・非通常ファイル・
+// ハードリンク付きなら上書きを拒否する（symlink 経由で別の場所を書き換えさせる攻撃の防止）。
+// 書いた後にも chmod するのは、既存ファイルを上書きした場合 writeFileSync の mode が効かないため。
 function writePrivateSafeFile(filePath, content) {
   try {
     const st = lstatSync(filePath);
@@ -990,6 +1125,10 @@ function writePrivateSafeFile(filePath, content) {
   chmodSync(filePath, 0o600);
 }
 
+// 【補足】通常ファイルの SHA-256 を計算する。例外は投げず { error, digest, dev, ino, nlink, bytes } を返す。
+// maxBytes を渡すと空ファイルや上限超過を 'bundle-size-budget:<上限>' エラーにする（入力バンドル用）。
+// lstat（パス）→ open(O_NOFOLLOW) → fstat（fd）の順で二重に確認し、途中ですり替えられても検出する。
+// dev/ino（デバイス番号・inode 番号）は、後で「同じファイルのままか」を比べるために返している。
 function sha256RegularFile(filePath, maxBytes = null) {
   let st;
   try {
@@ -1044,6 +1183,8 @@ function sha256RegularFile(filePath, maxBytes = null) {
   }
 }
 
+// 【補足】自分が作ったソケットファイルだけを削除する。identity（作成時の dev/ino）と一致しなければ
+// 「別物に置き換えられた」として削除せずエラー文字列を返す。成功または元々無ければ null。
 function removeOwnedSocket(filePath, identity) {
   let st;
   try {
@@ -1064,6 +1205,11 @@ function removeOwnedSocket(filePath, identity) {
   }
 }
 
+// 【補足】既定の起動処理（launchBackend 未指定時）で使う前に、起動計画の argv / VM 設定が
+// 検証済みの kernel・作業ディスクを指しているかを確認する。問題なければ null、あれば理由文字列。
+//   - firecracker: kernel が /vmlinuz、root ドライブが 1 本で /rootfs.ext4、--config-file が /config.json
+//   - vfkit: --bootloader がちょうど 1 つで検証済み kernel を指し、virtio-blk も検証済みディスク 1 本だけ
+// 計画オブジェクトが途中で書き換えられて、検証していないイメージで起動するのを防ぐ。
 function validateDefaultLaunchInputs(plan) {
   if (plan.backend === 'firecracker') {
     const kernelImage = plan.vmConfig?.['boot-source']?.kernel_image_path;
@@ -1107,6 +1253,9 @@ function validateDefaultLaunchInputs(plan) {
     : 'vfkit argv does not match the validated working disk';
 }
 
+// 【補足】ホスト側の JSON ファイル（コンテキスト等）を安全に読む。symlink・ハードリンク・
+// 16MiB 超を拒否し、JSON オブジェクト（配列やプリミティブではない）であることを確認する。
+// 戻り値の text は元の文字列（ハッシュ照合用）、parsed は解析結果。
 function readSingleLinkJsonFile(filePath) {
   let st;
   try {
@@ -1134,6 +1283,10 @@ function readSingleLinkJsonFile(filePath) {
   }
 }
 
+// 【補足】VMM プロセス（firecracker / vfkit）が PID ファイルを書くまで 50ms 間隔でポーリングする。
+// 有効な PID（2 以上の整数）が読めたらそれを返し、タイムアウトまたは shouldAbort() が true なら null。
+// `await new Promise((r) => setTimeout(r, 50))` は JS で「50ms 待つ」定番の書き方（Thread.sleep 相当だが
+// スレッドをブロックせず、その間もイベントループは他の処理を進められる）。
 async function waitForPidFile(pidFile, timeoutMs = 10_000, shouldAbort = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1146,6 +1299,7 @@ async function waitForPidFile(pidFile, timeoutMs = 10_000, shouldAbort = null) {
         }
       } catch {
         // Retry until written cleanly.
+        // 書き込み途中などで読めなければ、きれいに書かれるまで再試行する。
       }
     }
     if (typeof shouldAbort === 'function' && shouldAbort()) {
@@ -1159,6 +1313,10 @@ async function waitForPidFile(pidFile, timeoutMs = 10_000, shouldAbort = null) {
 const COLLECTOR_DEFAULT_ACCEPT_MS = 45_000;
 const COLLECTOR_WORKLOAD_HEADROOM_MS = 30_000;
 // Clamp derived deadline to 24h so setTimeout never overflows its 32-bit limit.
+// 導出した期限は 24 時間で頭打ちにする。setTimeout の遅延は 32 ビット符号付き整数（約 24.8 日）が上限で、
+// 超えると即時実行扱いになってしまうため。
+// 【補足】上 2 つ: 結果回収サーバ（collector）がゲストからの接続を待つ既定時間（45 秒）と、
+// ワークロード制限時間に上乗せする余裕（30 秒）。
 const COLLECTOR_MAX_DERIVED_ACCEPT_MS = 24 * 60 * 60 * 1000;
 
 /**
@@ -1166,6 +1324,17 @@ const COLLECTOR_MAX_DERIVED_ACCEPT_MS = 24 * 60 * 60 * 1000;
  * token in the launch plan's kernel cmdline when the caller did not pass an
  * explicit `collectorOptions.acceptDeadlineMs`, keeping guest and host budgets
  * aligned without loosening per-read or byte/file collector limits.
+ *
+ * 日本語
+ * 呼び出し側が `collectorOptions.acceptDeadlineMs` を明示しなかった場合に、起動計画の
+ * カーネルコマンドラインにある `qwen.workload_timeout=<N>` から collector の受付期限
+ * （`acceptDeadlineMs`）を導出する。これによりゲスト側とホスト側の時間予算を揃えつつ、
+ * 1 回の読み取りの期限やバイト数/ファイル数の上限は緩めない。
+ *
+ * 【補足】具体例: workload_timeout=1800 なら 1800×1000 + 30000 = 1,830,000ms。
+ * 最小 45 秒・最大 24 時間に丸める。トークンが複数あれば最後のものを採用し、無ければ undefined
+ * （collector 側の既定値に任せる）。cmdline は firecracker の boot_args、plan.bootArgs、
+ * vfkit の argv 内 `cmdline="..."` の 3 か所から集める。
  */
 export function deriveCollectorAcceptDeadlineMs(plan, collectorOptions = {}) {
   if (collectorOptions?.acceptDeadlineMs !== undefined) {
@@ -1227,6 +1396,25 @@ export function deriveCollectorAcceptDeadlineMs(plan, collectorOptions = {}) {
  *      model proxy, and verifies source golden rootfs digest immutability.
  *   5. Finalizes `execution-record.json` + `boundary.json` (only on clean pass)
  *      and runs production `verify-pr-check.mjs`.
+ *
+ * 日本語
+ * ハードウェア分離された `/verify-pr` の 1 ラウンドを端から端まで統括する:
+ *   1. ホストが保持する `contextPath` + `contextSha256` を検証し、`trustClassification`
+ *      （信頼度分類）と突き合わせる（プロセスを 1 つも起動する前に、フェイルクローズで判定）。
+ *   2. ラウンドごとの `token.json`（0o600）を作り、必要ならその `tokenFile` と `maxRequests`
+ *      （リクエスト数上限）に紐づいた `verify-pr-model-proxy` と、`verify-pr-vm-collector` を起動する。
+ *   3. 設定されたハードウェアバックエンド（Firecracker+jailer、サンドボックス化 vfkit、
+ *      または provider-vm ドライバ）を起動し、`ownership.json` を記録する。
+ *   4. 上限付きで collector の完了を待ち、その後は無条件に、ワーカー（VMM）の回収、
+ *      作業ディスク/ソケットの削除、`token.json` の失効、モデルプロキシの停止を行い、
+ *      元のゴールデン rootfs のダイジェストが変わっていないことを検証する。
+ *   5. `execution-record.json` + `boundary.json` を確定させ（問題がなかった場合のみ）、
+ *      本番用の `verify-pr-check.mjs` を実行する。
+ *
+ * 【補足】戻り値は `{ ok, errors, ... }`。早期の検証失敗では `{ ok: false, errors }` だけを返し、
+ * 例外は投げない方針。主な呼び出し元は ./verify-pr-vm-local.mjs の runLocalMicrovmRound()。
+ * launchBackend / providerDriver はテストやクラウド実行用に起動処理を差し替える口。
+ * roundInput を渡すと入力バンドルをここで作る。渡さない場合は trustedInputDigest（入力の期待ハッシュ）が必須。
  */
 export async function runHardwareRound({
   contextPath,
@@ -1252,6 +1440,9 @@ export async function runHardwareRound({
   runChecker = true,
   verifyLivePid = true,
 }) {
+  // 【補足】===== 段階 1: 起動前の検証（ここで失敗すればプロセスは何も起動しない） =====
+  // ハッシュ形式・バックエンド種別・ディレクトリの重なり・コンテキストの改ざん有無・
+  // 信頼度分類・各種オプションの整合性を順に確認する。
   const errors = [];
   if (!SHA256_RE.test(contextSha256 ?? '')) {
     return {
@@ -1288,6 +1479,8 @@ export async function runHardwareRound({
   mkdirSync(resolve(vaultDir), { recursive: true, mode: 0o700 });
   const realLauncher = realpathSync(resolve(launcherDir));
   const realVault = realpathSync(resolve(vaultDir));
+  // 【補足】launcher（起動用の作業場所）と vault（ゲスト成果物の保管場所）は分離する。
+  // 重なっていると、ゲスト由来のファイルが起動用ファイルを上書きできてしまう恐れがある。
   if (
     realLauncher === realVault ||
     withinDir(realVault, realLauncher) ||
@@ -1299,6 +1492,9 @@ export async function runHardwareRound({
     };
   }
 
+  // 【補足】コンテキスト JSON を読み、バイト列の SHA-256 が contextSha256 と一致するか確認する。
+  // さらに checkTrustClassification()（verify-pr-check.mjs）で、PR の信頼度分類が
+  // head コミットと整合しているかを検査する。
   const ctxRead = readSingleLinkJsonFile(contextPath);
   if (ctxRead.error) {
     return { ok: false, errors: [`host context rejected: ${ctxRead.error}`] };
@@ -1328,6 +1524,9 @@ export async function runHardwareRound({
     return { ok: false, errors: tcCheck.errors };
   }
 
+  // 【補足】provider-vm では、計画の headRefOid と、実際に RunInstances に渡すタグ
+  // （qwen-head-oid）がホストのコンテキストと一致するかを確認する。
+  // ダミーの SG ID で argv を一度生成し、--Tag.3.Key の 2 つ後ろ（Tag.3.Value の値）を見ている。
   if (
     plan.backend === 'provider-vm' &&
     plan.headRefOid !== contextSnapshot.headRefOid
@@ -1359,6 +1558,9 @@ export async function runHardwareRound({
       };
     }
   }
+  // 【補足】モデルプロキシの待受先を決める。明示の socketPath があればそれ、TCP の listenHost
+  // 指定が無く計画に modelVsockPath があればそれ（ゲストから vsock 経由で届く UDS）、それ以外は null。
+  // 続く if ブロックで modelProxy の各フィールド（maxRequests 必須、vmmUid/vmmGid は対で指定など）を検証する。
   const effectiveProxySocketPath =
     modelProxy !== null
       ? (modelProxy.socketPath ??
@@ -1428,6 +1630,8 @@ export async function runHardwareRound({
     }
   }
 
+  // 【補足】isLocalVmm: このホスト上で VMM を動かすバックエンドか（provider-vm はクラウド側）。
+  // 依存取得ゲートウェイ（depGateway）の設定もモデルプロキシと同様に検証する。
   const isLocalVmm = plan.backend === 'firecracker' || plan.backend === 'vfkit';
   const effectiveDepSocketPath =
     depGateway !== null
@@ -1493,6 +1697,9 @@ export async function runHardwareRound({
     }
   }
 
+  // 【補足】ゲストへ渡す入力（roundInput）の検証。base/head コミットはホストのコンテキストと
+  // 完全一致（40 桁の完全な OID）でなければならない。別のコミットを検証させる取り違えを防ぐ。
+  // モデルプロキシを使う場合は、ゲストから届くよう plan.modelVsockPath で待ち受ける必要がある。
   if (roundInput !== null) {
     if (typeof roundInput !== 'object' || Array.isArray(roundInput)) {
       return { ok: false, errors: ['roundInput must be an object'] };
@@ -1547,6 +1754,8 @@ export async function runHardwareRound({
       };
     }
   }
+  // 【補足】===== 段階 1b: VM イメージの配置と完全性確認（ローカル VMM のみ） =====
+  // failBeforeLaunch(): VM 起動前に失敗したとき、配置済みのラウンド用資産を片付けてから失敗を返す。
   let kernelDigest = null;
   let rootfsDigest = null;
   let stagedAssets = null;
@@ -1556,6 +1765,7 @@ export async function runHardwareRound({
         stagedAssets.cleanup();
       } catch {
         // Best-effort cleanup of unlaunched per-round staged assets.
+        // 起動しなかったラウンド用の配置済み資産をできる範囲で片付ける（失敗は無視）。
       }
       stagedAssets = null;
     }
@@ -1576,6 +1786,9 @@ export async function runHardwareRound({
         'local VMM backends require sourceKernelPath and sourceRootfsPath for digest verification',
       ]);
     }
+    // 【補足】stageAssets=true なら、ゴールデン kernel/rootfs を jail（または vfkit 実行ディレクトリ）へ
+    // コピーする（verify-pr-vm-host.mjs の stageLocalVmRound）。VM はコピーした作業ディスクに書き込むので、
+    // 元のゴールデンイメージは汚れない。その後、元ファイルと配置先のハッシュが一致するかを確認する。
     if (stageAssets === true) {
       try {
         stagedAssets = stageLocalVmRound({
@@ -1611,12 +1824,16 @@ export async function runHardwareRound({
         'local VMM plan requires ownershipTemplate.workDiskPath',
       ]);
     }
+    // 【補足】作業ディスクは「ラウンド専用のコピー」でなければならない。
+    // 元 rootfs と同じパス・同じ inode（ハードリンク）だと、ゲストの書き込みがゴールデンイメージを
+    // 汚してしまい、次回以降の検証が改ざんされた OS で走る危険がある。
     const realSrcRootfs = realpathSync(resolve(sourceRootfsPath));
     let realWorkDisk = resolve(workDisk);
     try {
       realWorkDisk = realpathSync(realWorkDisk);
     } catch {
       // Keep lexical resolved path if working disk does not exist yet.
+      // 作業ディスクがまだ存在しない場合は、文字列として解決したパスのままにする。
     }
     if (realWorkDisk === realSrcRootfs) {
       return failBeforeLaunch([
@@ -1637,6 +1854,8 @@ export async function runHardwareRound({
         'working disk must be independently owned storage, not a hardlink or shared inode',
       ]);
     }
+    // 【補足】既定の起動処理を使う場合だけ、argv/設定ファイル・Seatbelt プロファイルの中身まで検証する
+    // （テスト用の launchBackend を差し込む場合は実プロセスを起動しないため省略）。
     if (typeof launchBackend !== 'function') {
       const launchError = validateDefaultLaunchInputs(plan);
       if (launchError) return failBeforeLaunch([launchError]);
@@ -1659,6 +1878,11 @@ export async function runHardwareRound({
     rootfsDigest = rHash.digest;
   }
 
+  // 【補足】===== 段階 2a: ラウンド用の秘密値と入力バンドルの準備 =====
+  // - tokenFile: ラウンドの有効/失効を表すファイル。終了時に revoked:true にすると、モデルプロキシは
+  //   以後のリクエストを拒否する（isTokenFileRevoked で確認）。
+  // - proxyToken/proxyNonce, depToken/depNonce: ゲストがプロキシ/ゲートウェイを呼ぶときの
+  //   ラウンド限定の認証値。入力マニフェスト経由でゲストに渡す。本物の API キーはゲストに渡さない。
   const tokenFile = join(realLauncher, 'token.json');
   const proxyToken = randomBytes(24).toString('hex');
   const proxyNonce = randomBytes(24).toString('hex');
@@ -1668,6 +1892,15 @@ export async function runHardwareRound({
     ? Object.keys(depGateway.mirrors ?? DEFAULT_ALLOWED_MIRRORS)
     : [];
 
+  // 【補足】roundInput がある場合、ゲストに渡す入力を作る:
+  //   1. repoDir があれば base..head の git バンドルを作成（createRoundInputBundle）
+  //      bundlePath（作成済みバンドル）なら、ハッシュ計算 → 安全な一時ファイルへコピー →
+  //      コピー中の内容がハッシュ時と同一か再確認 → rename で launcher 内の非公開バンドルにする
+  //   2. モデルプロキシ/依存ゲートウェイの接続情報（ポート・トークン・nonce）と PR 情報を
+  //      入力マニフェストにまとめる（buildInputManifest）。PR 情報は sanitizePrContextForGuest で
+  //      ゲストに見せてよい項目だけに絞る
+  //   3. マニフェストのダイジェストを trustedInputDigest として実行記録に残す
+  // entropyHex はゲストに渡す乱数（ラウンドごとに異なる値にする）。
   let effectiveTrustedInputDigest = trustedInputDigest;
   let preparedInput = null;
   if (roundInput !== null) {
@@ -1745,6 +1978,10 @@ export async function runHardwareRound({
             'roundInput.bundlePath size does not match bundleBytes',
           );
         }
+        // 【補足】外部から渡されたバンドルを、そのまま使わず launcher 内に複製する。
+        // 一時ファイルは O_CREAT|O_EXCL（新規作成のみ）+ 0600 で作り、書き終えてから rename で
+        // 置き換える（rename は同一ファイルシステム内でアトミック）。finally では、一時ファイルが
+        // 自分の作ったもの（dev/ino 一致）である場合に限り削除する。
         const privateBundle = join(realLauncher, 'round-input.bundle');
         const stagedBundle = join(
           realLauncher,
@@ -1819,6 +2056,7 @@ export async function runHardwareRound({
               throw new Error(`bundle-size-budget:${prebuiltHashBudget}`);
             }
             copyHash.update(buffer.subarray(0, bytes));
+            // 【補足】writeSync は要求より少ないバイト数しか書かないことがあるので、全部書けるまで繰り返す。
             let offset = 0;
             while (offset < bytes) {
               offset += writeSync(
@@ -1932,6 +2170,7 @@ export async function runHardwareRound({
     }
   }
 
+  // 【補足】ラウンドトークンを「有効（revoked:false）」として書き出す。
   try {
     writePrivateSafeFile(
       tokenFile,
@@ -1941,6 +2180,9 @@ export async function runHardwareRound({
     return failBeforeLaunch([`token-file-rejected:${error.message}`]);
   }
 
+  // 【補足】ここから先で起動するサーバ・VM の参照と、後片付け（teardown）の状態を保持する変数群。
+  // 途中で失敗しても finally 側でこれらを見て、起動済みのものだけを確実に停止・削除する。
+  // teardownStatus は後片付けがすべて成功したときだけ 'destroyed' に変わる（初期値 'failed'）。
   let proxyServer = null;
   let proxyInfo = null;
   let proxySocketOwned = false;
@@ -1974,6 +2216,9 @@ export async function runHardwareRound({
   const startedAt = new Date().toISOString();
   let endedAt = startedAt;
   let destroyedAt = null;
+  // 【補足】syncOwnershipSockets(): 自分が作成したソケットや起動したプロセスの情報を
+  // ownership.json に随時書き出す。ホストのこのプロセスがクラッシュしても、後から
+  // reapOwnership（verify-pr-vm-lifecycle.mjs）がこの記録を頼りに残骸を安全に回収できる。
   const ownedSocketPaths = new Set();
   let ownedSocketDir = undefined;
   const syncOwnershipSockets = (extra = {}) => {
@@ -1992,12 +2237,22 @@ export async function runHardwareRound({
     // before listener or process launch. Socket paths are added only after
     // each listener succeeds so refusing a pre-existing path never deletes
     // it during teardown.
+    // 検証済みのラウンド用資産について、リスナーやプロセスを起動する前に回復用の記録を作っておく。
+    // ソケットのパスは、各リスナーの起動が成功してから追加する。こうすることで、既に存在していた
+    // パスを（使用拒否した場合でも）後片付けで誤って削除することがない。
     if (isLocalVmm) {
       ownershipPath = join(realLauncher, 'ownership.json');
       syncOwnershipSockets();
     }
 
     // 1. Optional host-side model proxy bound to this round's token.json
+    // 1. （任意）このラウンドの token.json に紐づいた、ホスト側のモデルプロキシ。
+    // 【補足】ゲストは本物の API キーを持たず、このプロキシに proxyToken 付きでリクエストする。
+    // プロキシがキーを付け替えて上流 LLM へ中継し、maxRequests 回で打ち止めにする。
+    // 待受は UNIX ソケット（VM 用: 既存パスは拒否、0600、VMM の UID/GID に chown）か、
+    // TCP の 127.0.0.1 の空きポート（listen(0)）のどちらか。
+    // `await new Promise((res, rej) => { server.once('error', rej); server.listen(..., res); })` は、
+    // コールバック式の listen を await できる形に包む定番パターン。
     if (modelProxy) {
       proxyServer = createModelProxy({
         baseUrl: modelProxy.baseUrl,
@@ -2060,6 +2315,9 @@ export async function runHardwareRound({
     }
 
     // 1.4. Optional host-side read-only allowlist dependency gateway (vsock port 55)
+    // 1.4. （任意）ホスト側の、読み取り専用・許可リスト方式の依存取得ゲートウェイ（vsock ポート 55）。
+    // 【補足】ゲストには NIC が無いため npm パッケージ等を直接取得できない。このゲートウェイが
+    // 許可されたミラー/ホストへの GET だけを代行する。待受方法はモデルプロキシと同じ。
     if (depGateway) {
       depGatewayServer = createDependencyGateway({
         token: depToken,
@@ -2070,6 +2328,7 @@ export async function runHardwareRound({
         allowedPorts: depGateway.allowedPorts ?? null,
         allowInsecureHttp: depGateway.allowInsecureHttp === true,
         // Never populated by CLI `run --config`; programmatic in-process tests only.
+        // CLI の `run --config` からは決して設定されない。プロセス内でプログラム的に呼ぶテスト専用。
         unsafeDisableIpGuardForTest:
           depGateway.unsafeDisableIpGuardForTest === true,
         ...(depGateway.resolveHost
@@ -2146,6 +2405,9 @@ export async function runHardwareRound({
     }
 
     // 1.5. Optional host-to-guest read-only input server (vsock port 53)
+    // 1.5. （任意）ホストからゲストへ読み取り専用で入力を渡すサーバ（vsock ポート 53）。
+    // 【補足】ゲストはここから入力マニフェストと git バンドルを受け取り、PR のコードを復元する。
+    // ディレクトリ共有を使わないので、ゲストがホストのファイルシステムに触れることはない。
     if (preparedInput && plan.inputVsockPath) {
       inputServer = startInputServer({
         socketPath: plan.inputVsockPath,
@@ -2165,6 +2427,9 @@ export async function runHardwareRound({
     }
 
     // 2. Start bounded content-only collector when plan carries a UDS path
+    // 2. 計画に UDS パスがあれば、上限付き・内容のみを受け取る collector（結果回収サーバ）を起動する。
+    // 【補足】ゲストは検証結果（verdict / report 等）をここ（vsock ポート 52）へ送る。collector は
+    // ファイル内容だけを vault に書き、サイズ・件数・時間に上限を設ける（ゲストは信頼できないため）。
     if (plan.hostVsockPath) {
       const derivedAcceptDeadlineMs = deriveCollectorAcceptDeadlineMs(
         plan,
@@ -2192,6 +2457,11 @@ export async function runHardwareRound({
     }
 
     // 3. Launch hardware backend (or injected driver) and record ownership
+    // 3. ハードウェアバックエンド（または注入されたドライバ）を起動し、所有権を記録する。
+    // 【補足】分岐は 3 通り:
+    //   - provider-vm: providerDriver.allocate() にクラウド VM の確保と実行を任せる
+    //   - launchBackend 注入あり: テスト等が用意した起動関数を呼ぶ
+    //   - 既定: plan.argv を spawn して jailer+firecracker / sandbox-exec+vfkit を実プロセスとして起動
     if (plan.backend === 'provider-vm') {
       if (!providerDriver || typeof providerDriver.allocate !== 'function') {
         throw new Error(
@@ -2233,6 +2503,8 @@ export async function runHardwareRound({
       } else {
         // Re-verify on-disk VM configs right before spawn to narrow the window
         // after staging/token/collector setup.
+        // 資産配置・トークン・collector の準備で時間が経っているので、起動直前にディスク上の VM 設定を
+        // 再検証し、すり替えが起こりうる時間の窓を狭める。
         const preSpawnConfigCheck = verifyFirecrackerDiskConfig(plan, {
           requireExists: stageAssets === true,
         });
@@ -2252,6 +2524,9 @@ export async function runHardwareRound({
           detached: plan.backend === 'firecracker',
           env: {
             // The VMM/helper must not inherit host credentials.
+            // VMM や補助プロセスにホストの認証情報（API キー等の環境変数）を継承させてはならない。
+            // 【補足】そのため PATH 以外の環境変数は一切渡さない。detached:true（firecracker のみ）は
+            // 子を新しいプロセスグループにし、後でグループごと kill できるようにするため。
             PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
           },
         });
@@ -2267,6 +2542,8 @@ export async function runHardwareRound({
         });
         // Wait one turn (or spawn/error event) so ENOENT / EACCES surfaces
         // cleanly instead of leaving an unhandled error or undefined PID.
+        // 1 ターン（または spawn/error イベント）待つ。これで ENOENT（実行ファイルなし）や
+        // EACCES（権限なし）が、未処理エラーや PID 未定義のまま放置されず、きれいに例外として表に出る。
         await new Promise((resolveSpawn, rejectSpawn) => {
           if (spawnError) {
             rejectSpawn(spawnError);
@@ -2298,6 +2575,9 @@ export async function runHardwareRound({
               : {}),
           },
         });
+        // 【補足】firecracker では spawn した子は jailer（監督プロセス）で、実際の VMM（firecracker）は
+        // jailer が新しい PID 名前空間内で起動する別プロセス。その本当の PID を PID ファイルから取得する。
+        // 取得できなければ workerIdentityUnproven（ワーカーの身元が証明できない）として失敗扱いにする。
         let pid = child.pid;
         let supPid = child.pid;
         if (plan.backend === 'firecracker' && plan.workerPidFile) {
@@ -2376,6 +2656,10 @@ export async function runHardwareRound({
           : {}),
       });
 
+      // 【補足】collector の完了（ゲストが結果を送り終える）を待つ。ただし VMM が先に終了してしまった場合、
+      // collector は受付期限まで待ち続けてしまうので、子プロセスの exit を検知したら 500ms 後に
+      // ワーカーの生存を確認し、死んでいれば collector を閉じて待ちを打ち切る。
+      // timer.unref() は「このタイマーだけのために Node プロセスを生かし続けない」指定。
       let collectorFinished = false;
       let earlyExitTimer = null;
       const onEarlyExit = () => {
@@ -2425,6 +2709,7 @@ export async function runHardwareRound({
         collectorSummary = await collector.done;
       } catch {
         // Ignore collector shutdown error.
+        // collector 停止時のエラーは無視する。
       }
     }
   } finally {
@@ -2432,6 +2717,13 @@ export async function runHardwareRound({
     //    (so no further calls can fly and per-round socketDir is empty before
     //    reapOwnership rmdirs it), then reap local VMM or destroy provider VM,
     //    revoke token.json, and verify source golden immutability.
+    // 4. 無条件の後片付け: まずモデルプロキシと入力サーバの UDS を閉じる（これ以上の呼び出しが
+    //    飛ばないようにし、かつ reapOwnership がラウンド用 socketDir を rmdir する前にそこを空にするため）。
+    //    次にローカル VMM を回収するか provider VM を破棄し、token.json を失効させ、
+    //    元のゴールデンイメージが変更されていないことを検証する。
+    // 【補足】finally 節なので、成功・失敗・例外のどの場合でも必ず実行される（Java の finally と同じ）。
+    // ソケットが自分の作ったもの（dev/ino 一致）でなくなっていた場合は削除せず、
+    // replacedSocketPaths に記録して ownership.json からも外す（他人のファイルを消さないため）。
     const replacedSocketPaths = new Set();
     if (proxyServer) {
       let proxyIdentityChanged = false;
@@ -2457,6 +2749,9 @@ export async function runHardwareRound({
           // Avoid libuv uv_pipe_close() blind-unlinking the replacement entry;
           // the old listening inode is already unlinked and unref() prevents
           // the handle from keeping the event loop alive.
+          // libuv の uv_pipe_close() が、置き換わった別のエントリを確認せずに unlink してしまうのを避ける。
+          // 元の待受 inode は既に unlink 済みで、unref() によりこのハンドルがイベントループを
+          // 生かし続けることもない。
           proxyServer.unref();
         } else {
           await new Promise((done) => {
@@ -2520,6 +2815,7 @@ export async function runHardwareRound({
         }
       } catch {
         // Leave existing ownership record intact if unreadable.
+        // 読めない場合は既存の所有権記録をそのまま残す。
       }
     }
 
@@ -2529,6 +2825,15 @@ export async function runHardwareRound({
         error.startsWith('dep-socket-') ||
         error.startsWith('input-socket-'),
     );
+    // 【補足】ローカル VMM の後片付け:
+    //   1. reapOwnership(): 所有権記録に基づき、プロセス（身元確認の上で kill）・作業ディスク・ソケットを
+    //      承認済みディレクトリ内に限って削除し、token を失効させる
+    //   2. 念のため spawn した子プロセスに SIGKILL
+    //   3. ワーカー/監督プロセスが本当に消えたか、ディスクが消えたか、トークンが失効したか、
+    //      ゴールデン rootfs のハッシュが変わっていないかを確認
+    //   4. すべて満たせば teardownStatus='destroyed'、1 つでも欠ければ 'failed'
+    //   5. プロセスが確実に消えた場合のみ、配置済み資産（stagedAssets）を削除
+    // workerExitEvidence: 'absent'（終了確認済み）/ 'alive'（まだ生きている）/ 'unknown'（身元不明）。
     if (isLocalVmm) {
       let reapClean = true;
       if (ownershipPath && existsSync(ownershipPath)) {
@@ -2556,6 +2861,7 @@ export async function runHardwareRound({
         errors.push('ownership-record-missing-at-teardown');
         // No trusted ownership record: revoke the token without guessing
         // which other paths are safe to delete.
+        // 信頼できる所有権記録がない: どのパスなら消して安全かを推測せず、トークンの失効だけ行う。
         try {
           writePrivateSafeFile(
             tokenFile,
@@ -2571,6 +2877,7 @@ export async function runHardwareRound({
           launched.child.kill('SIGKILL');
         } catch {
           // Already exited.
+          // 既に終了している。
         }
       }
       const aliveAfterReap =
@@ -2624,6 +2931,8 @@ export async function runHardwareRound({
       }
       destroyedAt = new Date().toISOString();
     } else if (plan.backend === 'provider-vm') {
+      // 【補足】クラウド VM の後片付け: providerDriver.destroy() でインスタンス終了とディスク削除を行い、
+      // トークンを失効させる。結果は providerLifecycle として実行記録に残す。
       let destroyRes = { terminated: false, diskDeleted: false };
       let destroyClean = true;
       if (
@@ -2671,6 +2980,10 @@ export async function runHardwareRound({
   }
 
   // 5. Finalize host-held execution-record.json and (only on pass) boundary.json
+  // 5. ホストが保持する execution-record.json と、（合格時のみ）boundary.json を確定させる。
+  // 【補足】実行記録には、どのコンテキスト・どの設定（launchPolicyDigest）・どのイメージ（kernel/rootfs
+  // のダイジェスト）・どの入力（trustedInputDigest）で動き、後片付けがどう終わったかを残す。
+  // これをゲストが触れない launcher 側に書くことで、ゲストが「隔離して実行した」と偽れないようにする。
   const record = buildExecutionRecord({
     contextSnapshot,
     contextSha256,
@@ -2707,6 +3020,9 @@ export async function runHardwareRound({
     errors.push(...finalized.errors);
   }
 
+  // 【補足】最終検査: verify-pr-check.mjs を子プロセスで実行し、コンテキスト・実行記録・vault の
+  // 成果物が整合しているか（ハッシュ一致、境界条件を満たすか等）を独立に確認する。
+  // ok は「エラーなし かつ 記録の確定成功 かつ rootfs 不変 かつ（実行したなら）check が exit 0」。
   let checkExitCode = null;
   let checkStdout = '';
   let checkStderr = '';
@@ -2762,6 +3078,12 @@ export async function runHardwareRound({
   };
 }
 
+// 【補足】CLI のエントリーポイント。サブコマンドは 3 つ:
+//   - probe:  ホストのハードウェア能力を調べて JSON 出力（何か 1 つでも使えれば exit 0）
+//   - select: コンテキストの実行クラスとホスト能力（--probe で実測、または --kvm 等で手動指定）から
+//             バックエンドを選んで JSON 出力（決まれば exit 0）
+//   - run:    JSON 設定ファイル（--config）を読んで起動計画を作り、runHardwareRound を実行
+// 終了コード: 0 = 成功、1 = 失敗、2 = 引数エラー。
 async function main(argv) {
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(
@@ -2772,6 +3094,10 @@ async function main(argv) {
     );
     return 0;
   }
+  // 【補足】probe / select 共通の引数解析。allowSelectFlags=true（select）のときだけ
+  // --context / --backend / --probe / --kvm / --vfkit / --seatbelt-enforcing を受け付ける。
+  // バイナリパス等の「実測用フラグ」を使ったかどうかを hasProbeOnlyFlag に記録する
+  // （select で --probe なしにそれらを指定するのは無意味なのでエラーにするため）。
   const parseProbeFlags = (
     args,
     startIndex,
@@ -2898,6 +3224,11 @@ async function main(argv) {
       caps.providerConfigured;
     return anyHardware ? 0 : 1;
   }
+  // 【補足】run サブコマンド: 設定 JSON の各セクション（planOptions / modelProxy / collectorOptions /
+  // roundInput / depGateway）から、許可したキーだけを取り出して runHardwareRound に渡す
+  // （設定ファイルに未知のキーを書いても内部オプションを勝手に有効化できないようにするため）。
+  // CLI 経由は firecracker / vfkit のローカル実行のみ対応。API キーは設定の apiKey か
+  // 環境変数 REVIEW_OPENAI_API_KEY から取る。
   if (argv[0] === 'run') {
     let configPath = null;
     for (let i = 1; i < argv.length; i += 1) {
@@ -3056,6 +3387,7 @@ async function main(argv) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return result.ok ? 0 : 1;
   }
+  // 【補足】ここから select サブコマンド。--probe と手動フラグの併用、--probe なしの実測用フラグは拒否する。
   if (argv[0] !== 'select') {
     process.stderr.write(
       `verify-pr vm-runner: unknown subcommand ${argv[0]}\n`,
@@ -3137,6 +3469,7 @@ async function main(argv) {
   return decision.backend ? 0 : 1;
 }
 
+// 【補足】直接実行されたときだけ main を動かす（テストから import した場合は動かない）。
 if (isEntryPoint(import.meta.url, process.argv[1])) {
   main(process.argv.slice(2)).then(
     (code) => {

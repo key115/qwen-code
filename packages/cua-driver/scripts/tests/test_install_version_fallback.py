@@ -14,6 +14,29 @@ Published installer-state agreement is owned by
 .github/scripts/validate_release_versions.py; this module tests runtime
 resolution and failure semantics.
 """
+# 日本語（上の docstring の訳）
+# インストーラーのリリース解決（どのバージョンを入れるかの決定）に関するガード。
+#
+# リリースワークフローは、配置したすべての成果物（asset）が公開された後でのみ、インストーラーに
+# 埋め込む（baked）バージョンを進める。実行時のフォールバックは多層防御（defense in depth）として残す。
+# 手作業の編集、成果物の削除、中断された旧方式のリリース、そして埋め込みバージョンがまだ入手できない
+# 成果物を指している可能性のある古いブランチのインストーラーのコピー、といったケースに備えるためである。
+#
+# したがって、埋め込み値の成果物が見つからない場合は、インストールを失敗させずに GitHub Releases API
+# （最新版の問い合わせ）へ格下げしてよい。明示的な固定指定（CUA_DRIVER_RS_VERSION、-Release）は逆で、
+# ユーザーが 1 つのバージョンを名指ししているので、成果物が無ければ別のバージョンを黙って入れずに
+# 致命的エラーのままにしなければならない。
+#
+# 公開済みインストーラーの状態の整合性は .github/scripts/validate_release_versions.py が担当する。
+# このモジュールが検証するのは実行時の解決処理と失敗時の振る舞い（semantics）である。
+#
+# 【補足】このファイルの役割: Windows 用 scripts/install.ps1 と Unix 用 scripts/_install-rust.sh の両方を対象にする。
+# テストは 2 種類ある:
+#   (a) 静的テスト: スクリプト本文を文字列として読み、特定のコード片の有無や記述順序を index() で比べる。
+#   (b) 振る舞いテスト: スクリプトから関数だけを切り出し、curl / ダウンロード関数をスタブに差し替えて
+#       bash や PowerShell で実際に実行する（requires_posix_bash / requires_powershell 付き）。
+# ダウンロード結果の約束事（Unix 側）: 戻り値 0=成功、44=404（成果物が存在しないと確定）、1=その他の失敗。
+# 44 かつ埋め込みバージョンのときだけ API で最新版を調べて再ダウンロードする。
 
 from __future__ import annotations
 
@@ -35,6 +58,12 @@ import pytest
 # below are posix-only. Gating on os.name as well as bash's presence matters:
 # on Windows, `bash.exe` is usually the WSL launcher, which resolves via
 # shutil.which but cannot execute anything when no distro is installed.
+#
+# 日本語
+# _install-rust.sh は macOS と Linux でしか実行されないので、以下の振る舞いテストは POSIX 環境専用。
+# bash の有無だけでなく os.name でも判定するのが重要: Windows の `bash.exe` は通常 WSL の起動用で、
+# shutil.which では見つかるが、ディストリビューションが入っていなければ何も実行できない。
+# 【補足】pytest.mark.skipif で作ったマーカーを変数に入れておき、各テストにデコレーターとして付ける。
 requires_posix_bash = pytest.mark.skipif(
     os.name != "posix" or shutil.which("bash") is None,
     reason="requires a posix host with bash",
@@ -61,8 +90,10 @@ def _unix_source() -> str:
 
 
 # ---------- Windows -------------------------------------------------------
+# ここから Windows 用インストーラー（install.ps1）のテスト。
 
 
+# 【補足】PowerShell の `function 名前` から次の `function` の直前までを切り出す。
 def _extract_powershell_function(source: str, name: str) -> str:
     start = source.index(f"function {name}")
     next_function = source.find("\nfunction ", start + 1)
@@ -70,6 +101,8 @@ def _extract_powershell_function(source: str, name: str) -> str:
     return source[start:next_function].strip()
 
 
+# 【補足】本文を一時 .ps1 に書き、エラーで止まる設定（$ErrorActionPreference = 'Stop'）を付けて
+# pwsh/powershell で実行する。check=True なので失敗すると例外になりテストが落ちる。
 def _run_powershell(tmp_path: Path, body: str) -> subprocess.CompletedProcess[str]:
     script = tmp_path / "installer-harness.ps1"
     script.write_text(
@@ -84,6 +117,10 @@ def _run_powershell(tmp_path: Path, body: str) -> subprocess.CompletedProcess[st
     )
 
 
+# 【補足】ローカルの 127.0.0.1 に一時 HTTP サーバーを立て、シナリオに応じた失敗を返す。
+#   network: 応答せず接続を切る / missing: 404 / server: 503 / auth: 401
+# 受けたリクエストのパスを requests に記録し、何回ダウンロードを試みたかを数えられるようにする。
+# ポート 0 指定で OS に空きポートを選ばせ、別スレッド（daemon）で処理する。with を抜けると停止する。
 @contextmanager
 def _powershell_download_server(
     scenario: str,
@@ -119,6 +156,9 @@ def _powershell_download_server(
         thread.join()
 
 
+# 【補足】docstring の訳: Get-ReleaseZip は失敗を exit ではなく戻り値で報告しなければならない。
+# ダウンロード補助関数の中に `exit 1` があると、その後の再試行に到達できなくなる。
+# これがまさに元の不具合が回復不能になった原因である。
 def test_windows_download_failure_is_recoverable_rather_than_fatal() -> None:
     """Get-ReleaseZip must report failure by returning, not by exiting.
 
@@ -135,16 +175,20 @@ def test_windows_download_failure_is_recoverable_rather_than_fatal() -> None:
     assert "exit 1" not in body
 
 
+# 【補足】埋め込みバージョンが未公開（404）のとき、API 問い合わせ → 再ダウンロード → それでも無ければ致命的、
+# の順で書かれていることを index の大小で確認する。
 def test_windows_installer_falls_back_when_baked_release_is_unpublished() -> None:
     source = _windows_source()
 
     # The baked branch must record its provenance for the download path to key on.
+    # 埋め込み値を使う分岐は、ダウンロード処理が判断材料にできるよう、値の出どころ（provenance）を記録しなければならない。
     assert "$Script:CuaDriverRsVersionSource = 'baked'" in source
 
     fallback = source.index(
         "if ($download.Missing -and $Script:CuaDriverRsVersionSource -eq 'baked')"
     )
     # The recovery must consult the API and retry the download, in that order.
+    # 回復処理は API に問い合わせてからダウンロードを再試行する。この順序でなければならない。
     api_call = source.index("$apiVersion = Get-LatestVersionFromApi", fallback)
     retry = source.index(
         "$download = Get-ReleaseZip $resolvedVersion $archLabel $destDir", api_call
@@ -153,6 +197,7 @@ def test_windows_installer_falls_back_when_baked_release_is_unpublished() -> Non
     assert fallback < api_call < retry < fatal
 
 
+# 【補足】環境変数（env）や -Release 引数（release-arg）で明示指定されたバージョンは、フォールバックしないこと。
 def test_windows_installer_does_not_fall_back_for_an_explicit_version_pin() -> None:
     source = _windows_source()
 
@@ -160,9 +205,14 @@ def test_windows_installer_does_not_fall_back_for_an_explicit_version_pin() -> N
     assert "$Script:CuaDriverRsVersionSource = 'release-arg'" in source
     # Exactly one fallback site, and it is gated on the baked provenance, so
     # neither pin route can reach it.
+    # フォールバック箇所はちょうど 1 つで、しかも埋め込み由来であることを条件にしているので、
+    # どちらの固定指定の経路からも到達できない。
     assert source.count("$Script:CuaDriverRsVersionSource -eq 'baked'") == 1
 
 
+# 【補足】docstring の訳: フォールバックすると、インストール先のパスやカーソルテーマ対応可否の判定が変わる。
+# そのため Get-ReleaseAsset は解決後のバージョンを返し、呼び出し側は何かを配置する前に
+# そのバージョンから $versionedDir を導き直さなければならない。
 def test_windows_installer_adopts_the_version_that_actually_downloaded() -> None:
     """A fallback changes the install path and the cursor-theme capability check.
 
@@ -178,9 +228,12 @@ def test_windows_installer_adopts_the_version_that_actually_downloaded() -> None
         "$versionedDir = Join-Path $ReleasesDir", adopt
     )
     # The retarget has to precede the directory creation that consumes it.
+    # 配置先の付け替えは、それを使うディレクトリ作成より前に行う必要がある。
     assert adopt < source.index("New-Item -ItemType Directory -Force -Path $versionedDir", adopt)
 
 
+# 【補足】docstring の訳: フォールバック先のバージョンのバイナリが実行中なら Windows ではロックされているので、
+# 上書きしてはならない。そのため「付け替え → 既に存在するかの再確認 → コピー」の順になっていることを見る。
 def test_windows_installer_rechecks_an_already_installed_fallback_before_copy() -> None:
     """A running fallback binary is locked on Windows and must not be overwritten."""
     source = _windows_source()
@@ -194,6 +247,8 @@ def test_windows_installer_rechecks_an_already_installed_fallback_before_copy() 
     assert adopt < recheck < copy
 
 
+# 【補足】docstring の訳: $matches は `-match` を実行するたびに上書きされる自動変数なので、
+# 同名のローカル変数を使うのは罠になる。コメント行を除いたコードに $matches が無いことを確認する。
 def test_windows_api_resolver_avoids_the_automatic_matches_variable() -> None:
     """$matches is clobbered by every `-match`; a local of that name is a trap."""
     source = _windows_source()
@@ -204,9 +259,12 @@ def test_windows_api_resolver_avoids_the_automatic_matches_variable() -> None:
 
     assert "$releaseMatches" in code
     # Word-boundary match so $releaseMatches does not count as a hit.
+    # 単語境界（\b）で照合するので、$releaseMatches は該当とみなされない。
     assert not re.search(r"\$matches\b", code)
 
 
+# 【補足】docstring の訳: Cua Driver のリリースは、タグが安定版形式 x.y.z でも GitHub の prerelease フラグを使っている。
+# そのため draft（下書き）だけを除外し、prerelease は除外しないこと、x.y.z の正規表現で絞ることを確認する。
 def test_windows_api_resolver_accepts_published_stable_tags_marked_prerelease() -> None:
     """Cua Driver releases use GitHub's prerelease flag despite stable x.y.z tags."""
     source = _windows_source()
@@ -220,6 +278,11 @@ def test_windows_api_resolver_accepts_published_stable_tags_marked_prerelease() 
     assert "[0-9]+\\.[0-9]+\\.[0-9]+" in body
 
 
+# 【補足】Get-ReleaseZip を実際に PowerShell で動かし、失敗の分類と再試行回数を確認する振る舞いテスト。
+#   missing(404): 「存在しない」と確定 → 再試行せず 1 回、エラー扱いではなく Missing=true（フォールバック可）
+#   server(503) / network(切断): 一時的な失敗 → 3 回まで再試行し、エラーとして報告
+#   auth(401): 認証の問題で再試行しても無駄 → 1 回でエラー
+# ダウンロード URL を一時サーバーへ、Start-Sleep を何もしない式へ置換して高速に実行する。
 @requires_powershell
 @pytest.mark.parametrize(
     ("scenario", "missing", "attempts", "has_error"),
@@ -281,11 +344,15 @@ $download = Get-ReleaseZip '1.2.3' 'windows-x86_64' '{tmp_path.as_posix()}'
     if scenario == "network":
         # Invoke-WebRequest has its own transport retry on a dropped socket;
         # the installer-level Attempts count must still remain bounded at three.
+        # Invoke-WebRequest はソケット切断に対して独自の通信レベルの再試行を持つため、実リクエスト数は
+        # 増えうる。それでもインストーラー側の Attempts は 3 回までに収まっていなければならない。
         assert len(requests) >= attempts
     else:
         assert len(requests) == attempts
 
 
+# 【補足】Invoke-RestMethod（GitHub API 呼び出し）をスタブ関数で差し替え、draft の 9.0.0 と
+# 形式外の 8.0.0-rc.1 を除外して、prerelease フラグ付きの 1.20.3 を最新版として選ぶことを確認する。
 @requires_powershell
 def test_windows_api_resolver_filters_drafts_but_accepts_stable_prereleases(
     tmp_path: Path,
@@ -324,8 +391,11 @@ Get-LatestVersionFromApi
 
 
 # ---------- Unix ----------------------------------------------------------
+# ここから Unix 用インストーラー（_install-rust.sh）のテスト。
 
 
+# 【補足】Windows 版と同じ方針の Unix 版。ダウンロード → 「埋め込みかつ 44（404）以外なら終了」のガード →
+# API 問い合わせ → VERSION の採用 → 再ダウンロード、の順に書かれていることを確認する。
 def test_unix_installer_falls_back_when_baked_release_is_unpublished() -> None:
     source = _unix_source()
 
@@ -348,12 +418,16 @@ def test_unix_installer_does_not_fall_back_for_an_explicit_version_pin() -> None
     assert 'VERSION_SOURCE="pin"' in source
     # The non-baked route exits before reaching the API recovery below it,
     # including when its requested asset is a confirmed 404.
+    # 埋め込み以外の経路は、要求した成果物が 404 と確定した場合も含め、下にある API による回復処理に
+    # 到達する前に終了する。
     guard = source.index(
         'if [[ "$VERSION_SOURCE" != "baked" || "$DOWNLOAD_STATUS" != "44" ]]; then'
     )
     assert source.index("exit 1", guard) < source.index("resolve_latest_version_from_api", guard)
 
 
+# 【補足】docstring の訳: リリースから導かれる名前は、すべて VERSION が確定した後に計算しなければならない。
+# フォールバックで VERSION が変わった後に TAG → TARBALL → STAGE を作り直していることを順序で確認する。
 def test_unix_installer_recomputes_the_tarball_after_a_fallback() -> None:
     """Every release-derived name must be computed after VERSION settles."""
     source = _unix_source()
@@ -368,6 +442,9 @@ def test_unix_installer_recomputes_the_tarball_after_a_fallback() -> None:
     assert adopt < retag < archive < stage
 
 
+# 【補足】docstring の訳: このリポジトリでは lume / Python / Swift のリリースが混在している。
+# 1 ページが小さいと cua-driver-rs-v* タグが 1 つも含まれず、健全なリポジトリが空に見えてしまい、
+# 新しいフォールバックが行き止まりになる。そのため 1 ページ 100 件で最大 10 ページまで調べることを確認する。
 def test_unix_api_resolver_queries_bounded_full_pages() -> None:
     """The repo interleaves lume/Python/Swift releases with these.
 
@@ -381,12 +458,18 @@ def test_unix_api_resolver_queries_bounded_full_pages() -> None:
     assert "per_page=40" not in source
 
 
+# 【補足】正規表現で `name() {` から行頭の `}` までのシェル関数定義を切り出す（MULTILINE で ^ が各行頭に一致）。
 def _extract_shell_function(source: str, name: str) -> str:
     match = re.search(rf"^{re.escape(name)}\(\) \{{.*?^\}}", source, re.MULTILINE | re.DOTALL)
     assert match, f"could not locate shell function {name}()"
     return match.group(0)
 
 
+# 【補足】docstring の訳: 本物の解決関数を、curl をシェル関数で上書き（shadow）した状態で実行する。
+# ここでは PATH に偽コマンドを置くより関数で差し替えるほうが良い。実行権限も PATH の登録も不要なので、
+# テスト環境が Linux でも macOS でも、ドライブレターが PATH 区切りの ':' と衝突する Windows のチェックアウトでも
+# 同じように動く。
+# 【補足】curl は常に releases_json の内容を返す。epilogue は最後に実行するシェルコード（結果の表示方法）。
 def _run_resolver(tmp_path: Path, releases_json: str, epilogue: str, strict: bool) -> str:
     """Runs the real resolver function with curl shadowed by a shell function.
 
@@ -413,6 +496,8 @@ def _run_resolver(tmp_path: Path, releases_json: str, epilogue: str, strict: boo
             # `set -euo pipefail` when the resolver is expected to succeed;
             # `set -uo pipefail` when the test asserts on its non-zero return,
             # which -e would otherwise turn into an abort before the assertion.
+            # 解決が成功する想定なら `set -euo pipefail`、非 0 の戻り値を検証するテストなら
+            # `set -uo pipefail` にする。後者で -e を付けると、検証の前にスクリプトが中断されてしまう。
             flags="e" if strict else "",
             fixture=fixture.as_posix(),
             github_api_curl=_extract_shell_function(_unix_source(), "github_api_curl"),
@@ -429,6 +514,9 @@ def _run_resolver(tmp_path: Path, releases_json: str, epilogue: str, strict: boo
     return result.stdout.strip()
 
 
+# 【補足】docstring の訳: curl をスタブにして grep/sed/sort のパイプラインの振る舞いを確認する。
+# 文字列として比べると 0.9.1 が 0.12.6 より上に並ぶので、数値ソートのキー指定が退行するとこのテストは失敗する。
+# 無関係な cua-driver-v* や lume-v* のタグは完全に除外されなければならない。
 @requires_posix_bash
 def test_unix_api_resolver_picks_the_highest_semver(tmp_path: Path) -> None:
     """Behavioral check on the grep/sed/sort pipeline, with curl stubbed.
@@ -469,6 +557,8 @@ def test_unix_api_resolver_picks_the_highest_semver(tmp_path: Path) -> None:
     assert resolved == "0.12.6"
 
 
+# 【補足】docstring の訳: 一致するタグが無ければ非 0 を返し、呼び出し側が報告できるようにすること。
+# ゴミの値を出力してはならない（それをバージョンとして使ってしまうため）。
 @requires_posix_bash
 def test_unix_api_resolver_fails_when_no_tag_matches(tmp_path: Path) -> None:
     """A miss must return non-zero so the caller can report it, not print junk."""
@@ -481,6 +571,8 @@ def test_unix_api_resolver_fails_when_no_tag_matches(tmp_path: Path) -> None:
     assert resolved == "NOMATCH"
 
 
+# 【補足】-rc.1 のようなプレリリース表記、+build のビルドメタデータ、4 要素や 2 要素の形式外タグを
+# 除外し、厳密な x.y.z の 5.4.3 だけを採用することを確認する。
 @requires_posix_bash
 def test_unix_api_resolver_rejects_prerelease_and_malformed_tags(tmp_path: Path) -> None:
     resolved = _run_resolver(
@@ -515,6 +607,7 @@ def test_unix_api_resolver_rejects_prerelease_and_malformed_tags(tmp_path: Path)
     assert resolved == "5.4.3"
 
 
+# 【補足】Windows 版と同じく、draft は除外し、prerelease フラグ付きの安定版タグは採用することを確認する。
 @requires_posix_bash
 def test_unix_api_resolver_rejects_drafts_but_accepts_stable_prereleases(
     tmp_path: Path,
@@ -541,6 +634,9 @@ def test_unix_api_resolver_rejects_drafts_but_accepts_stable_prereleases(
     assert resolved == "1.20.3"
 
 
+# 【補足】1 ページ目を無関係な lume タグ 100 件で埋め、2 ページ目に目的のタグを置く。
+# 解決関数が 2 ページ目まで読み、見つけたら 3 ページ目を要求しないこと、GH_TOKEN があれば
+# API 呼び出しに Authorization ヘッダーを付けること（レート制限緩和のため）を確認する。
 @requires_posix_bash
 def test_unix_api_resolver_paginates_and_sends_token_header(tmp_path: Path) -> None:
     calls = tmp_path / "calls"
@@ -593,6 +689,9 @@ def test_unix_api_resolver_paginates_and_sends_token_header(tmp_path: Path) -> N
     assert all("page=3" not in line for line in call_lines)
 
 
+# 【補足】docstring の訳: 本物のダウンロード補助関数を、決定的な（毎回同じになる）HTTP/curl の振る舞いで実行する。
+# 偽 curl はシナリオに応じて HTTP ステータスを出力し（-o の出力先も解釈する）、sleep は待たない。
+# 戻り値は (終了コード, curl 呼び出しの記録, stderr)。
 def _run_download(tmp_path: Path, scenario: str, token_env: str = "") -> tuple[int, list[str], str]:
     """Run the real download helper with deterministic HTTP/curl behavior."""
     calls = tmp_path / "download-calls"
@@ -653,6 +752,7 @@ def _run_download(tmp_path: Path, scenario: str, token_env: str = "") -> tuple[i
     return result.returncode, call_lines, result.stderr
 
 
+# 【補足】404 は「存在しない」と確定した状態なので、再試行せず 1 回で終了コード 44 を返すこと。
 @requires_posix_bash
 def test_unix_download_reports_confirmed_404_without_retry(tmp_path: Path) -> None:
     returncode, calls, _ = _run_download(tmp_path, "missing")
@@ -660,6 +760,8 @@ def test_unix_download_reports_confirmed_404_without_retry(tmp_path: Path) -> No
     assert len(calls) == 1
 
 
+# 【補足】503 や通信失敗は一時的かもしれないので 3 回試し、それでも駄目なら 1 で終了する。
+# このとき古いリリースへのフォールバックはしない（一時障害で古い版を入れてしまわないため）。
 @requires_posix_bash
 @pytest.mark.parametrize("scenario", ["transient", "network"])
 def test_unix_download_retries_transient_failure_without_fallback(
@@ -671,6 +773,7 @@ def test_unix_download_retries_transient_failure_without_fallback(
     assert "refusing to fall back to an older release" in stderr
 
 
+# 【補足】401（認証エラー）は再試行しても直らないので 1 回で失敗し、フォールバックもしないこと。
 @requires_posix_bash
 def test_unix_download_does_not_retry_auth_failure_or_fallback(tmp_path: Path) -> None:
     returncode, calls, stderr = _run_download(tmp_path, "auth")
@@ -680,6 +783,8 @@ def test_unix_download_does_not_retry_auth_failure_or_fallback(tmp_path: Path) -
     assert "refusing to fall back to an older release" in stderr
 
 
+# 【補足】公開成果物のダウンロードには API トークン（GITHUB_TOKEN）を付けず、ログにも出さないこと。
+# トークンはリダイレクト先など別ホストに漏れる恐れがあるため、API 呼び出しにだけ使う。
 @requires_posix_bash
 def test_unix_public_asset_download_does_not_forward_api_token(tmp_path: Path) -> None:
     returncode, calls, stderr = _run_download(tmp_path, "success", 'GITHUB_TOKEN="api-token"')
@@ -689,6 +794,8 @@ def test_unix_public_asset_download_does_not_forward_api_token(tmp_path: Path) -
     assert "api-token" not in stderr
 
 
+# 【補足】明示的なバージョン指定は、数字だけでもタグ名そのものでもよく、安定版は cua-driver-rs-v*、
+# nightly 版は nightly-cua-driver-rs-v* の正確なタグに変換されることを確認する。
 @requires_posix_bash
 @pytest.mark.parametrize(
     ("value", "expected"),
@@ -727,6 +834,8 @@ def test_unix_explicit_pin_selects_an_exact_stable_or_nightly_tag(
     assert result.stdout == expected
 
 
+# 【補足】チャネル違い（nightly 接頭辞なのに rc 版、安定版接頭辞なのに nightly 版）、別製品（lume）、
+# 形式外（1.2）の指定は拒否（非 0 終了）されることを確認する。
 @requires_posix_bash
 @pytest.mark.parametrize(
     "value",
@@ -757,6 +866,9 @@ def test_unix_explicit_pin_rejects_cross_channel_and_malformed_tags(
     assert result.returncode != 0
 
 
+# 【補足】docstring の訳: インストーラーの本物の「ダウンロード後のフォールバック制御」を実行する。
+# スクリプトから `DOWNLOAD_STATUS=0` から TARBALL 計算の直前までを切り出し、download_release_tarball は
+# download_statuses の値を順に返すスタブ、API 解決は常に 1.2.2 を返すスタブにして、呼び出し順を記録する。
 def _run_fallback_flow(
     tmp_path: Path, *, version_source: str, download_statuses: list[int]
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
@@ -802,6 +914,8 @@ def _run_fallback_flow(
     return result, call_lines
 
 
+# 【補足】埋め込み版が 404 → API で 1.2.2 を取得 → 1.2.2 のダウンロード成功、という流れで、
+# VERSION と TAG が 1.2.2 に更新され、「一時的な公開遅延」の警告が出ることを確認する。
 @requires_posix_bash
 def test_unix_baked_404_falls_back_and_adopts_downloaded_version(tmp_path: Path) -> None:
     result, calls = _run_fallback_flow(
@@ -813,6 +927,8 @@ def test_unix_baked_404_falls_back_and_adopts_downloaded_version(tmp_path: Path)
     assert "temporary publish lag" in result.stderr
 
 
+# 【補足】フォールバック対象外の組み合わせ（固定指定での 404 / その他失敗、埋め込みでのその他失敗）では、
+# API を一度も呼ばずに終了コード 1 で終わることを確認する。
 @requires_posix_bash
 @pytest.mark.parametrize(
     ("version_source", "download_status"),

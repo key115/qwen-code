@@ -6,6 +6,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `npm run package:standalone`（ルート package.json）の本体で、
+// Node.js（または Bun）ランタイムを同梱した「スタンドアロン版」アーカイブ
+// （qwen-code-<target>.tar.gz / .zip）を作る。ユーザーは Node.js を別途インストールせずに
+// 展開するだけで qwen を使える。scripts/build-standalone-release.js（リリース時に全ターゲット分を
+// 作る）から呼ばれ、standaloneArchiveName() は scripts/verify-installation-release.js も使う。
+// 処理の流れ（main()）:
+//   1. 引数検証と、dist/（`npm run bundle` の成果物）に必要なファイルがあるかの確認
+//   2. 一時ディレクトリに qwen-code/ を組み立てる:
+//      lib/ ← dist/ の許可済みエントリー、lib/node_modules ← ターゲット用ネイティブアドオン
+//      （音声入力・クリップボード・PTY・OpenTUI）、node/（または bun/）← ランタイム、
+//      bin/qwen・bin/qwen.cmd ← 起動用シム、manifest.json
+//   3. tar.gz または zip に固めて、出力先の SHA256SUMS を更新する
+// 「ターゲット」はアーカイブの動作環境（OS-CPU）。クロスビルド（別 OS 向けの作成）も想定している。
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -21,6 +34,7 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const distDir = path.join(rootDir, 'dist');
 
+// 【補足】サポートするターゲット → アーカイブ拡張子と、ランタイム内の node 実行ファイルの相対パス。
 const TARGETS = new Map([
   [
     'darwin-arm64',
@@ -41,6 +55,9 @@ const TARGETS = new Map([
 // Standalone target -> prebuildify platform-arch dir name (process.platform
 // based, so Windows is 'win32'). Only this archive's matching prebuild is
 // bundled, keeping each archive lean and correct-arch.
+// 日本語: スタンドアロンのターゲット名 → prebuildify のプラットフォーム-アーキテクチャ名
+// （process.platform 基準なので Windows は 'win32'）。そのアーカイブに合うビルド済みバイナリ
+// （prebuild）だけを同梱し、各アーカイブを小さく、かつ正しいアーキテクチャに保つ。
 const TARGET_PREBUILD_DIR = new Map([
   ['darwin-arm64', 'darwin-arm64'],
   ['darwin-x64', 'darwin-x64'],
@@ -49,6 +66,7 @@ const TARGET_PREBUILD_DIR = new Map([
   ['win-x64', 'win32-x64'],
 ]);
 
+// 【補足】ターゲットごとのクリップボード（画像貼り付け）用ネイティブパッケージ名。
 const TARGET_CLIPBOARD_PACKAGE = new Map([
   ['darwin-arm64', '@teddyzhu/clipboard-darwin-arm64'],
   ['darwin-x64', '@teddyzhu/clipboard-darwin-x64'],
@@ -62,6 +80,14 @@ const TARGET_CLIPBOARD_PACKAGE = new Map([
 // is glibc-only: the bundled Bun runtime is glibc-linked and cannot start on
 // musl hosts, so shipping -musl render packages would claim support the
 // archive cannot deliver.
+//
+// 日本語
+// 一時的な OpenTUI プレビュー用: ネイティブ描画ライブラリを実行時に
+// `import('@opentui/core-<platform>-<arch>')` で解決するプラットフォーム別パッケージ。Linux は
+// glibc 版のみ。同梱する Bun ランタイムは glibc にリンクされており musl 環境（Alpine など）では
+// 起動できないので、-musl 版の描画パッケージを同梱するとアーカイブが提供できないサポートを
+// うたうことになってしまう。
+// 【補足】OpenTUI は Ink（React ベースの TUI）に代わる実験的な端末描画エンジンで、bun:ffi を必要とする。
 const TARGET_OPENTUI_PACKAGES = new Map([
   ['darwin-arm64', ['@opentui/core-darwin-arm64']],
   ['darwin-x64', ['@opentui/core-darwin-x64']],
@@ -70,6 +96,7 @@ const TARGET_OPENTUI_PACKAGES = new Map([
   ['win-x64', ['@opentui/core-win32-x64']],
 ]);
 
+// 【補足】dist/ に必ず存在すべきパス。欠けていたらバンドル手順の実行漏れとして即エラーにする。
 const DIST_REQUIRED_PATHS = [
   'mem0/main.js',
   'mem0/write-confirmation.js',
@@ -89,6 +116,8 @@ const DIST_REQUIRED_PATHS = [
   'vendor',
   'bundled/qc-helper/docs',
 ];
+// 【補足】lib/ にコピーしてよい dist/ 直下のエントリーの許可リスト。未知のエントリーがあると
+// copyRuntimeAssets() が失敗する（意図しないファイルの混入や、名前変更の見落としを防ぐため）。
 const DIST_ALLOWED_ENTRIES = new Set([
   'mem0',
   'generated-ui',
@@ -96,9 +125,13 @@ const DIST_ALLOWED_ENTRIES = new Set([
   'execution-worker.js',
   // bin wrapper emitted by prepare-package.js. Standalone shims use it for
   // `qwen serve` so daemon startup gets the same fast path as npm installs.
+  // 日本語: prepare-package.js が出力する bin ラッパー。スタンドアロンのシムは `qwen serve` に
+  // これを使い、デーモン起動が npm インストール版と同じ高速経路を通るようにする。
   'cli-entry.js',
   // fzf fuzzy-search worker; esbuild emits it as a standalone entry that must
   // sit next to cli.js so `new URL('./fzfWorker.js', ...)` resolves at runtime.
+  // 日本語: fzf によるあいまい検索のワーカー。esbuild が独立したエントリーとして出力するので、
+  // 実行時に `new URL('./fzfWorker.js', ...)` が解決できるよう cli.js の隣に置く必要がある。
   'fzfWorker.js',
   'glob-search-worker.js',
   'codeModeHost.js',
@@ -106,6 +139,9 @@ const DIST_ALLOWED_ENTRIES = new Set([
   // Sandbox relays + confined file worker; esbuild emits them as
   // standalone entries that sandboxAsset() resolves from the bundle dir at
   // execution time (packages/core/src/sandbox/sandbox-execution.ts).
+  // 日本語: サンドボックスの中継プロセスと、権限を制限したファイルワーカー。esbuild が独立した
+  // エントリーとして出力し、実行時に sandboxAsset() がバンドルのディレクトリから解決する
+  // （packages/core/src/sandbox/sandbox-execution.ts）。
   'sandboxBwrapRelay.js',
   'sandboxLandlockRelay.js',
   'sandboxFileWorker.js',
@@ -119,6 +155,9 @@ const DIST_ALLOWED_ENTRIES = new Set([
   // copy_bundle_assets.js. Harmless to ship: a standalone install lays the
   // dist entries out under `lib/`, and the staleness check only applies to
   // a `<root>/dist/cli.js` layout — it never reads the stamp there.
+  // 日本語: このバンドルの元になったレビュー対象ソースのダイジェスト（copy_bundle_assets.js が記録）。
+  // 同梱しても無害: スタンドアロン版は dist のエントリーを `lib/` 配下に配置し、鮮度チェックは
+  // `<root>/dist/cli.js` という配置にのみ適用されるので、そこでこの記録が読まれることはない。
   'review-sources.sha256',
   'locales',
   'examples',
@@ -127,11 +166,18 @@ const DIST_ALLOWED_ENTRIES = new Set([
   // copy_bundle_assets.js; the bundled renderer sets OTUI_ASSET_ROOT to this
   // directory for code-block syntax highlighting. copyOpenTuiAddon syncs the
   // target's native library into it.
+  // 日本語: OpenTUI 描画エンジンの実行時アセット（tree-sitter の文法定義、パーサーワーカー、
+  // web-tree-sitter の wasm、ネイティブ描画ライブラリ）。copy_bundle_assets.js が配置し直したもの。
+  // 同梱の描画エンジンはコードブロックの構文ハイライトのために OTUI_ASSET_ROOT をこのディレクトリに
+  // 設定する。copyOpenTuiAddon がターゲットのネイティブライブラリをここへ同期する。
   'opentui-assets',
   // Web Shell SPA served at the daemon root by `qwen serve` (index.html +
   // assets/). Copied into dist/web-shell/ by copy_bundle_assets.js when the
   // web-shell workspace has been built; optional, so it's allowed but not
   // required.
+  // 日本語: `qwen serve` がデーモンのルートで配信する Web Shell の SPA（index.html + assets/）。
+  // web-shell ワークスペースがビルド済みのときに copy_bundle_assets.js が dist/web-shell/ へ
+  // コピーする。任意なので、許可はするが必須ではない。
   'web-shell',
 ]);
 const DIST_ALLOWED_ENTRY_PATTERNS = [
@@ -139,6 +185,7 @@ const DIST_ALLOWED_ENTRY_PATTERNS = [
 ];
 // Emitted into dist/ by prepare-package.js for npm publishing only;
 // standalone archives must not copy them into lib/.
+// 日本語: prepare-package.js が npm 公開専用に dist/ へ出力するもの。スタンドアロン版では lib/ にコピーしない。
 const DIST_NPM_PACKAGE_ONLY_ENTRIES = new Set([
   'export-transcript-document.js',
   'export-transcript-document.css',
@@ -147,6 +194,8 @@ const DIST_NPM_PACKAGE_ONLY_ENTRIES = new Set([
 ]);
 const ROOT_REQUIRED_PATHS = ['README.md', 'LICENSE'];
 
+// 【補足】直接実行されたときだけ main() を動かす（テストから import された場合は動かさない）。
+// 関数宣言は巻き上げ（hoisting）されるので、定義より前のここから呼び出せる。
 if (isMainModule()) {
   try {
     await main();
@@ -164,6 +213,8 @@ async function main() {
     return;
   }
 
+  // 【補足】引数の整合性チェック。--managed-server-jar と --managed-jre-home は Managed Agent
+  // サーバー（Java）同梱版「managed-local」を作るときに必ずセットで指定する。
   const target = args.target;
   if (!target || !TARGETS.has(target)) {
     fail(`--target must be one of: ${Array.from(TARGETS.keys()).join(', ')}`);
@@ -219,11 +270,14 @@ async function main() {
     fs.mkdirSync(packageRoot, { recursive: true });
     fs.mkdirSync(runtimeExtractDir, { recursive: true });
 
+    // 【補足】ここから一時ディレクトリ内の qwen-code/ を組み立てる。finally で必ず一時ディレクトリを消す。
     copyRuntimeAssets(packageRoot, outDir, args.runtime);
     copyNativeAddon(packageRoot, target);
     copyClipboardAddon(packageRoot, target, args.nativeModulesDir);
     // Node needs the PTY packages on every target; Bun uses them on POSIX.
     // Bun's Windows PTY gate makes them unreachable in that target archive.
+    // 日本語: Node 版は全ターゲットで PTY パッケージが必要、Bun 版は POSIX でのみ使う。
+    // Bun の Windows では PTY 機能が無効化されているため、そのアーカイブでは到達不能になる。
     if (args.runtime !== 'bun' || target !== 'win-x64') {
       copyNodePtyAddon(packageRoot, target, args.nativeModulesDir);
     }
@@ -287,6 +341,14 @@ function isMainModule() {
 // gated releases. build-standalone-release.js and
 // verify-installation-release.js derive their expected names from this
 // function, so the suffix stays consistent across the release pipeline.
+//
+// 日本語
+// ターゲットとランタイム種別から決まる、スタンドアロンアーカイブの正式な名前。bun ランタイムは
+// 一時的な OpenTUI プレビュー版なので、アーカイブ名に -opentui-preview を付け、ゲート付きリリースでは
+// 従来の Node.js 版アーカイブと並べて置く。build-standalone-release.js と
+// verify-installation-release.js は期待するファイル名をこの関数から導出するので、
+// リリースパイプライン全体で接尾辞が一致し続ける。
+// 例: ('linux-x64', 'bun') → 'qwen-code-linux-x64-opentui-preview.tar.gz'
 function standaloneArchiveName(target, runtime = 'node') {
   const targetConfig = TARGETS.get(target);
   if (!targetConfig) {
@@ -296,6 +358,7 @@ function standaloneArchiveName(target, runtime = 'node') {
   return `qwen-code-${target}${flavorSuffix}.${targetConfig.outputExtension}`;
 }
 
+// 【補足】コマンドライン引数を解析して設定オブジェクトを返す。未知のオプションはエラー。
 function parseArgs(argv) {
   const args = {
     help: false,
@@ -365,6 +428,7 @@ function parseArgs(argv) {
   return args;
 }
 
+// 【補足】オプションの次の要素を値として取り出す。値が無い・`-` 始まりならエラー。
 function readOptionValue(argv, index, optionName) {
   const value = argv[index + 1];
   if (!value || value.startsWith('-')) {
@@ -409,6 +473,7 @@ Options:
   -h, --help              Show this help message.`);
 }
 
+// 【補足】dist/ とリポジトリ直下の必須ファイルがそろっているか確認する（ビルド手順の実行漏れ検出）。
 function assertRequiredInputs() {
   if (!fs.existsSync(distDir)) {
     fail('dist/ directory not found. Run "npm run bundle" first.');
@@ -438,6 +503,11 @@ function readPackageVersion() {
   return packageJson.version;
 }
 
+// 【補足】dist/ の中身を qwen-code/lib/ にコピーし、README.md / LICENSE / package.json をルートに置く。
+// 出力先（outDir）自体が dist/ 配下（既定の dist/standalone など）にある場合は、それをコピー対象から
+// 除外する（skippedDistEntry）。そうしないと過去のアーカイブを自分自身の中に取り込んでしまう。
+// シンボリックリンクは実体をコピーし（dereference）、最後にリンクが残っていないことを確認する
+// （インストーラーはリンクを含むアーカイブを拒否するため）。
 function copyRuntimeAssets(packageRoot, outDir, runtime) {
   const libDir = path.join(packageRoot, 'lib');
   const skippedDistEntry = topLevelDistEntryForPath(outDir);
@@ -448,11 +518,21 @@ function copyRuntimeAssets(packageRoot, outDir, runtime) {
   // native library, so the all-or-nothing asset gate could never activate.
   // (--runtime=bun copies it here and prunes it to the target's libraries in
   // copyOpenTuiAddon.)
+  //
+  // 日本語
+  // 従来の Node 版パッケージには描画エンジンのペイロードを含めない。OpenTUI バックエンドは bun:ffi を
+  // 必要とし、さらにクロスビルドしたアーカイブには別プラットフォームのネイティブライブラリが入って
+  // しまうので、「全部そろっていなければ無効」というアセットチェックが有効になることは決してない。
+  // （--runtime=bun ではここでコピーし、copyOpenTuiAddon でターゲットのライブラリだけに間引く。）
   for (const entry of fs.readdirSync(distDir)) {
     // Standalone rebuilds a clean, target-trimmed lib/node_modules via the
     // native addon copy steps. If a local dist/node_modules exists from older
     // packaging output or manual testing, copying it would drag in unrelated
     // packages or every platform's native prebuild.
+    // 日本語: スタンドアロン版は、ネイティブアドオンのコピー処理を通じて、ターゲット向けに絞った
+    // きれいな lib/node_modules を作り直す。古いパッケージング出力や手動テストで dist/node_modules が
+    // ローカルに残っていた場合、それをコピーすると無関係なパッケージや全プラットフォーム分の
+    // ネイティブ prebuild を引きずり込んでしまう。
     if (
       entry === skippedDistEntry ||
       entry === '.DS_Store' ||
@@ -492,6 +572,14 @@ function copyRuntimeAssets(packageRoot, outDir, runtime) {
 // and resolved at runtime via import('@qwen-code/audio-capture') from
 // lib/cli.js, so lib/node_modules is where Node looks. Without it, standalone
 // users fall back to SoX/arecord (batch only) — #5502 follow-up #5590.
+//
+// 日本語
+// @qwen-code/audio-capture ネイティブアドオン（コンパイル済み JS + このターゲットの prebuild のみ +
+// 実行時依存の node-gyp-build）を lib/node_modules に同梱し、スタンドアロン版でもストリーミング
+// 音声入力が動くようにする。このアドオンは esbuild で external（バンドルに含めない）扱いで、
+// lib/cli.js から実行時に import('@qwen-code/audio-capture') で解決されるため、Node が探すのは
+// lib/node_modules になる。これがないと、スタンドアロン版のユーザーは SoX/arecord（一括処理のみ）に
+// フォールバックする — #5502 の追加対応 #5590。
 function copyNativeAddon(packageRoot, target) {
   const prebuildDirName = TARGET_PREBUILD_DIR.get(target);
   const addonSrc = path.join(rootDir, 'packages', 'audio-capture');
@@ -506,6 +594,10 @@ function copyNativeAddon(packageRoot, target) {
     // artifacts). Ship without the addon: voice degrades to the SoX/arecord
     // fallback, streaming is unavailable. The release pipeline downloads
     // prebuilds before packaging, so release archives do bundle it.
+    // 日本語: このターゲット用の prebuild がない（例: リリース成果物なしのローカルビルド）。
+    // アドオンなしで出荷する: 音声入力は SoX/arecord へのフォールバックに劣化し、ストリーミングは
+    // 使えない。リリースパイプラインはパッケージング前に prebuild をダウンロードするので、
+    // リリース用アーカイブには必ず同梱される。
     console.warn(
       `[standalone] no audio-capture prebuild for ${prebuildDirName}; ` +
         'bundling without the native addon (streaming voice unavailable; ' +
@@ -514,6 +606,8 @@ function copyNativeAddon(packageRoot, target) {
     return;
   }
 
+  // 【補足】ESM から CommonJS の require.resolve を使うため createRequire で require 関数を作り、
+  // node-gyp-build パッケージの場所を探す。
   const nodeRequire = createRequire(import.meta.url);
   const nodeGypBuildSrc = path.dirname(
     nodeRequire.resolve('node-gyp-build/package.json'),
@@ -525,6 +619,8 @@ function copyNativeAddon(packageRoot, target) {
 
   // Trimmed manifest: keep type/exports so ESM resolution works; drop the
   // install hook (no npm runs inside the archive).
+  // 日本語: 縮小した manifest（package.json）: ESM の解決に必要な type/exports は残し、
+  // インストールフック（scripts）は削除する（アーカイブ内では npm を実行しないため）。
   const addonPkg = JSON.parse(
     fs.readFileSync(path.join(addonSrc, 'package.json'), 'utf8'),
   );
@@ -550,11 +646,15 @@ function copyNativeAddon(packageRoot, target) {
     copyOpts,
   );
   // node-gyp-build is the addon's only runtime dependency (zero-dep itself).
+  // 日本語: node-gyp-build はアドオン唯一の実行時依存（それ自体は依存ゼロ）。
   fs.cpSync(nodeGypBuildSrc, path.join(modulesDir, 'node-gyp-build'), copyOpts);
 
   assertNoSymlinks(modulesDir, 'Bundled native addon still contains symlinks.');
 }
 
+// 【補足】クリップボード用パッケージ（JS ラッパー @teddyzhu/clipboard と、ターゲット用ネイティブ
+// パッケージ）を lib/node_modules にコピーする。ネイティブ側に .node ファイルが無い等で欠けている場合、
+// --native-modules-dir を明示していれば致命的エラー、そうでなければ警告して画像貼り付けなしで続行する。
 function copyClipboardAddon(packageRoot, target, nativeModulesDir) {
   const modulesSrc = path.resolve(
     nativeModulesDir || path.join(rootDir, 'node_modules'),
@@ -622,6 +722,25 @@ function copyClipboardAddon(packageRoot, target, nativeModulesDir) {
 // QWEN_STANDALONE_REQUIRE_NODE_PTY_PREBUILD=1 for the archive build, turning a
 // missing prebuild into a hard failure now that every shipped target has a
 // pinned package.
+//
+// 日本語
+// @lydell/node-pty（ラッパーと、このターゲットのプラットフォーム用 prebuild パッケージのみ）を
+// lib/node_modules に同梱し、スタンドアロン版でも Web ターミナルが PTY（疑似端末）を起動できる
+// ようにする。getPty() は実行時に import('@lydell/node-pty') でラッパーを解決し（esbuild.config.js は
+// node-pty の指定子をすべて external にしている）、ラッパーはさらに node_modules から
+// `@lydell/node-pty-<platform>-<arch>` を require する。この手順がないと、アーカイブは
+// optionalDependencies にパッケージを宣言しているのに 1 つも同梱しないことになり、
+// Web ターミナルの作成がすべて "PTY not available" で失敗する（#11872）。
+// パッケージが欠けている場合、ローカルでは（audio-capture の手順と同様に）ビルドを失敗させず
+// 警告して機能を落とす。これにより、ホストのインストールにそのターゲットの prebuild が無くても
+// 開発者用アーカイブは作れる: npm は os/cpu がインストール先マシンと合わない optionalDependencies を
+// スキップするし、手動で用意した --native-modules-dir がクリップボード用パッケージだけ持ち、
+// このターゲットの node-pty prebuild を持たないこともある。対応表に無いターゲットはこのケースに
+// 当たらない — copyNativeAddon が同じ TARGET_PREBUILD_DIR を読み、ディレクトリ名が undefined だと
+// 無条件の path.join() がこの手順より前に例外を投げるため。
+// リリースビルドは黙って機能を落とせない: release.yml がアーカイブ作成時に
+// QWEN_STANDALONE_REQUIRE_NODE_PTY_PREBUILD=1 を設定し、prebuild の欠落を致命的エラーにする。
+// 出荷する全ターゲットにバージョン固定済みのパッケージがそろった今は、それが可能になった。
 function copyNodePtyAddon(packageRoot, target, nativeModulesDir) {
   const prebuildDirName = TARGET_PREBUILD_DIR.get(target);
   const nativePackage = `@lydell/node-pty-${prebuildDirName}`;
@@ -662,6 +781,10 @@ function copyNodePtyAddon(packageRoot, target, nativeModulesDir) {
     // ~2.05 MiB of the compressed win-x64 archive. Nothing reads them at
     // runtime (a PDB is only opened by a debugger or crash-dump symbolizer),
     // so they are dropped at packaging time.
+    // 日本語: win32-x64 の prebuild パッケージは .node アドオンの横に .pdb デバッグシンボルを
+    // 同梱している: 10,780,672 B で、prebuild ペイロード 12,485,696 B の 86%、圧縮後の win-x64
+    // アーカイブの約 2.05 MiB を占める。実行時には誰も読まない（PDB はデバッガーやクラッシュダンプの
+    // シンボル解決でしか開かれない）ので、パッケージング時に取り除く。
     filter: (src) => !src.endsWith('.pdb'),
   };
   for (let index = 0; index < packageNames.length; index += 1) {
@@ -681,6 +804,11 @@ function copyNodePtyAddon(packageRoot, target, nativeModulesDir) {
 // Temporary OpenTUI preview: bundle the target's @opentui platform package(s)
 // into lib/node_modules so the backend's runtime
 // `import('@opentui/core-<platform>-<arch>')` resolves inside the archive.
+// 日本語: 一時的な OpenTUI プレビュー用: ターゲットの @opentui プラットフォームパッケージを
+// lib/node_modules に同梱し、バックエンドが実行時に行う
+// `import('@opentui/core-<platform>-<arch>')` がアーカイブ内で解決できるようにする。
+// 【補足】ネイティブライブラリ（.dylib/.so/.dll）は lib/opentui-assets/ にもコピーし、
+// その後ターゲット以外のプラットフォーム用ディレクトリを削除する。
 function copyOpenTuiAddon(packageRoot, target, opentuiModulesDir) {
   const packageNames = TARGET_OPENTUI_PACKAGES.get(target) || [];
   const modulesSrc = path.resolve(
@@ -691,6 +819,9 @@ function copyOpenTuiAddon(packageRoot, target, opentuiModulesDir) {
   // only the BUILD host's native library; sync this TARGET's libraries into
   // it so the runtime's OTUI_ASSET_ROOT completeness check (which includes
   // the native library) passes inside the archive.
+  // 日本語: copy_bundle_assets.js が書き出した OpenTUI アセットルートには、ビルドしたホストの
+  // ネイティブライブラリしか入っていない。このターゲットのライブラリをそこへ同期し、実行時の
+  // OTUI_ASSET_ROOT 完全性チェック（ネイティブライブラリも対象）がアーカイブ内で通るようにする。
   const assetRoot = path.join(packageRoot, 'lib', 'opentui-assets');
   const copyOpts = {
     recursive: true,
@@ -731,6 +862,8 @@ function copyOpenTuiAddon(packageRoot, target, opentuiModulesDir) {
 
   // The relocated tree ships the BUILD host's platform library; any other
   // platform package directory is dead weight the runtime can never load.
+  // 日本語: 配置し直されたツリーにはビルドホストのプラットフォーム用ライブラリが入っている。
+  // ターゲット以外のプラットフォーム用パッケージのディレクトリは、実行時に読み込まれることのない無駄な荷物。
   if (packageNames.length > 0) {
     const targetBasenames = new Set(
       packageNames.map((packageName) => packageName.split('/')[1]),
@@ -750,6 +883,7 @@ function copyOpenTuiAddon(packageRoot, target, opentuiModulesDir) {
 
   // The warn-only degradation path copies nothing, so lib/node_modules may
   // not exist here.
+  // 日本語: 警告のみで機能を落とす経路では何もコピーしないので、ここで lib/node_modules が存在しないことがある。
   if (copiedAnyPackage) {
     assertNoSymlinks(
       modulesDest,
@@ -758,6 +892,7 @@ function copyOpenTuiAddon(packageRoot, target, opentuiModulesDir) {
   }
 }
 
+// 【補足】ディレクトリが存在し、ネイティブアドオン（.node ファイル）を 1 つ以上含むか。
 function hasNativePrebuild(prebuildDir) {
   return (
     fs.existsSync(prebuildDir) &&
@@ -765,6 +900,8 @@ function hasNativePrebuild(prebuildDir) {
   );
 }
 
+// 【補足】candidatePath が dist/ 配下なら、その dist/ 直下のエントリー名を返す
+// （例: dist/standalone/x → 'standalone'）。dist/ の外なら undefined。
 function topLevelDistEntryForPath(candidatePath) {
   const relative = path.relative(distDir, candidatePath);
   if (
@@ -785,6 +922,7 @@ function isAllowedDistEntry(entry) {
   );
 }
 
+// 【補足】ダウンロード済みの Node.js（または Bun）ランタイムのアーカイブを形式に応じて展開する。
 function extractNodeArchive(nodeArchive, extractDir) {
   if (nodeArchive.endsWith('.zip')) {
     extractZipArchive(nodeArchive, extractDir);
@@ -805,6 +943,8 @@ function extractNodeArchive(nodeArchive, extractDir) {
   );
 }
 
+// 【補足】zip の展開。Windows では PowerShell の Expand-Archive、それ以外は unzip を使う。
+// パスは環境変数経由で渡し、コマンド文字列に埋め込まない（特殊文字によるコマンド注入を防ぐため）。
 function extractZipArchive(nodeArchive, extractDir) {
   if (process.platform === 'win32') {
     run(
@@ -847,6 +987,10 @@ function copyExtractedNode(extractDir, nodeDir) {
   // Official Unix Node.js archives include internal npm/npx symlinks.
   // The installer rejects symlinks in final archives, so keep safe internal
   // targets by copying their referents during a single checked traversal.
+  // 日本語: 公式の Unix 向け Node.js アーカイブには npm/npx の内部シンボリックリンクが含まれる。
+  // インストーラーは最終アーカイブ内のシンボリックリンクを拒否するので、安全な（アーカイブ内を指す）
+  // リンク先は、検査付きの 1 回の走査の中でリンク先の実体をコピーすることで残す。
+  // 【補足】展開結果が単一ディレクトリ（node-v22.x.y-linux-x64/ など）ならその中身を node/ に置く。
   copyNodeRuntimeEntry(sourceRoot, nodeDir, {
     realRoot: fs.realpathSync(sourceRoot),
     sourceRoot,
@@ -854,6 +998,11 @@ function copyExtractedNode(extractDir, nodeDir) {
   });
 }
 
+// 【補足】ファイル/ディレクトリ/シンボリックリンクを再帰的にコピーする。
+// - シンボリックリンク: resolveRuntimeSymlink() で安全なリンク先か検査し、その実体をコピー
+// - ディレクトリ: activeDirectories（今たどっている途中のディレクトリの実パス）で循環を検出
+// - ファイル: コピーして権限（実行ビットなど）も引き継ぐ
+// - それ以外（デバイスファイル等）はエラー
 function copyNodeRuntimeEntry(source, destination, state) {
   const lstat = fs.lstatSync(source);
 
@@ -900,6 +1049,8 @@ function copyNodeRuntimeEntry(source, destination, state) {
   fail(`Unsupported Node.js runtime entry type: ${source}`);
 }
 
+// 【補足】シンボリックリンクのリンク先を解決する。リンク切れ・循環（ELOOP）・アーカイブの外を
+// 指すリンク（パストラバーサルの危険）はエラーにする。
 function resolveRuntimeSymlink(source, state) {
   const target = fs.readlinkSync(source);
   const resolvedTarget = path.resolve(path.dirname(source), target);
@@ -945,6 +1096,8 @@ function assertNoSymlinks(root, message) {
   }
 }
 
+// 【補足】ジェネレーター関数（function*）。ディレクトリ配下の全パスを 1 つずつ yield する
+// （Java の Iterator を遅延生成するイメージ）。yield* は再帰呼び出しの結果をそのまま流す。
 function* walkDirectory(root) {
   for (const entry of fs.readdirSync(root)) {
     const fullPath = path.join(root, entry);
@@ -955,6 +1108,7 @@ function* walkDirectory(root) {
   }
 }
 
+// 【補足】candidate が root 自身またはその配下にあるか（相対パスが .. で始まらないか）で判定する。
 function isPathInside(root, candidate) {
   const relative = path.relative(root, candidate);
   return (
@@ -963,6 +1117,8 @@ function isPathInside(root, candidate) {
   );
 }
 
+// 【補足】ランタイムの実行ファイルが存在し、Windows 以外では実行権限（0o111 のいずれかのビット）が
+// 付いていることを確認する。
 function validateNodeRuntime(target, nodeDir) {
   const targetConfig = TARGETS.get(target);
   const executablePath = path.join(nodeDir, ...targetConfig.nodeExecutable);
@@ -1012,6 +1168,16 @@ function validateBunRuntime(target, packageRoot) {
 // refuse archives containing symlinks or hardlinks, and a hardlink mirror
 // tripped exactly that check. Unix gets a tiny exec shim (zero size cost);
 // Windows gets a plain copy because a `.sh` shim cannot impersonate an exe.
+//
+// 日本語
+// 一時的な OpenTUI プレビュー対応: Bun のリリースアーカイブには実行ファイルが 1 つだけ
+// （`bun` / `bun.exe`）入っている。これを `bun/` 配下に置き、その名前で起動する — Bun を `node` という
+// 名前で起動すると Node 互換 CLI モードに入り、対話型 TUI が壊れるため。さらに従来の
+// `node/bin/node` の位置にもプレースホルダーを置き、その配置を検証するインストーラースクリプトが
+// 変更なしで動き続けるようにする。これは通常ファイルでなければならない: インストーラーは
+// シンボリックリンクやハードリンクを含むアーカイブを拒否し、ハードリンクによるミラーはまさに
+// そのチェックに引っかかった。Unix には小さな exec シム（サイズ増加ほぼゼロ）を置き、
+// Windows では `.sh` のシムが exe の代わりになれないので単純にコピーする。
 function installBunRuntime(extractDir, nodeDir, target) {
   const executableName = target === 'win-x64' ? 'bun.exe' : 'bun';
   const sourcePath = findFileRecursive(extractDir, executableName);
@@ -1031,6 +1197,7 @@ function installBunRuntime(extractDir, nodeDir, target) {
   fs.chmodSync(bunPath, 0o755);
 
   // Installer-script compatibility mirror at the Node.js layout path.
+  // 日本語: Node.js の配置パスに置く、インストーラースクリプト互換用のミラー。
   const compatPath = path.join(nodeDir, ...targetConfig.nodeExecutable);
   fs.mkdirSync(path.dirname(compatPath), { recursive: true });
   if (target === 'win-x64') {
@@ -1047,6 +1214,7 @@ function installBunRuntime(extractDir, nodeDir, target) {
   fs.chmodSync(compatPath, 0o755);
 }
 
+// 【補足】dir 以下を深さ優先で探し、最初に見つかった fileName のパスを返す（無ければ undefined）。
 function findFileRecursive(dir, fileName) {
   for (const entry of fs.readdirSync(dir)) {
     const fullPath = path.join(dir, entry);
@@ -1062,6 +1230,11 @@ function findFileRecursive(dir, fileName) {
   return undefined;
 }
 
+// 【補足】起動用シム（shim: 小さな起動スクリプト）を bin/ に書き出す。
+// - bin/qwen（Unix の sh スクリプト）と bin/qwen.cmd（Windows のバッチ）
+// - 自分の位置からパッケージルート（ROOT）を求め、同梱ランタイムで lib/cli-entry.js を起動する
+// - QWEN_CODE_LAUNCHER_PATH に自身のパスを渡し、CLI が自分の起動方法を知れるようにする
+// ユーザーはこの bin/ を PATH に通して `qwen` を実行する。
 function writeShims(packageRoot, runtime) {
   const binDir = path.join(packageRoot, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
@@ -1072,6 +1245,10 @@ function writeShims(packageRoot, runtime) {
   // the archive launches what it was built to preview. An explicit user
   // QWEN_TUI_RENDERER still wins. No STRICT default: probe failures keep
   // falling back to ink.
+  // 日本語: bun 版は OpenTUI プレビューなので、描画エンジンの既定を opentui にし、アーカイブが
+  // 本来プレビューするために作られたものを起動するようにする。ユーザーが明示的に
+  // QWEN_TUI_RENDERER を設定していればそちらが優先。STRICT の既定は設けない: 起動確認に
+  // 失敗した場合は引き続き ink にフォールバックする。
   const unixRendererDefault =
     runtime === 'bun'
       ? 'export QWEN_TUI_RENDERER="${QWEN_TUI_RENDERER:-opentui}"\n'
@@ -1101,6 +1278,8 @@ exit /b %ERRORLEVEL%
   fs.writeFileSync(path.join(binDir, 'qwen.cmd'), windowsShim);
 }
 
+// 【補足】パッケージ情報（バージョン、ターゲット、ランタイム種別、作成日時など）を manifest.json に書く。
+// インストーラーや更新処理がアーカイブの中身を識別するために使う。
 function writeManifest(packageRoot, manifest) {
   const manifestPath = path.join(packageRoot, 'manifest.json');
   fs.writeFileSync(
@@ -1121,6 +1300,7 @@ function writeManifest(packageRoot, manifest) {
   );
 }
 
+// 【補足】一時ディレクトリ内の qwen-code/ を tar.gz または zip に固める。
 function createArchive(outputExtension, outputPath, cwd) {
   if (outputExtension === 'zip') {
     createZipArchive(outputPath, cwd);
@@ -1155,6 +1335,9 @@ function createZipArchive(outputPath, cwd) {
   run('zip', ['-qr', outputPath, 'qwen-code'], { cwd });
 }
 
+// 【補足】出力ディレクトリ内の全 qwen-code-* アーカイブの SHA-256 を計算し、SHA256SUMS
+// （`<hash>  <ファイル名>` 形式。sha256sum -c で検証できる）に書き出す。
+// 今回作ったものだけでなく、同じディレクトリにある既存アーカイブもまとめて記載する。
 async function writeSha256Sums(outDir) {
   const entries = fs
     .readdirSync(outDir)
@@ -1181,12 +1364,15 @@ async function writeSha256Sums(outDir) {
   fs.writeFileSync(path.join(outDir, 'SHA256SUMS'), `${lines.join('\n')}\n`);
 }
 
+// 【補足】ファイルをストリームで読みながらハッシュを計算する（大きなファイルを一度にメモリへ載せない）。
+// pipeline() は読み込み側とハッシュ側をつなぎ、完了またはエラーで解決する Promise を返す。
 async function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
   await pipeline(fs.createReadStream(filePath), hash);
   return hash.digest('hex');
 }
 
+// 【補足】外部コマンドをシェルを介さず同期実行する。失敗したら fail() で例外に変換する。
 function run(command, args, options = {}) {
   try {
     execFileSync(command, args, {
@@ -1202,6 +1388,7 @@ function run(command, args, options = {}) {
   }
 }
 
+// 【補足】エラーを投げる共通関数。トップレベルの catch でメッセージを表示し終了コード 1 にする。
 function fail(message) {
   throw new Error(`Error: ${message}`);
 }
@@ -1212,6 +1399,10 @@ export {
   // together: the release build now fails on a missing prebuild, so a target
   // mapped to an unpinned package name would abort the whole archive step
   // instead of degrading one archive.
+  // 日本語: テストがターゲット対応表と manifest のバージョン固定を突き合わせられるように export する。
+  // リリースビルドは prebuild の欠落で失敗するようになったので、固定されていないパッケージ名に
+  // 対応付けられたターゲットがあると、1 つのアーカイブが機能を落とすのではなく、アーカイブ作成工程
+  // 全体が中断してしまうため。
   TARGET_PREBUILD_DIR,
   TARGETS,
   standaloneArchiveName,
@@ -1219,5 +1410,8 @@ export {
   // Exported so a test can hold the allowlist and the build's stamp together:
   // the packager aborts on any dist entry it does not know, and nothing else
   // would notice a one-sided rename until a release was cut.
+  // 日本語: テストが許可リストとビルドの出力（スタンプ）を突き合わせられるように export する。
+  // パッケージャーは知らない dist エントリーがあると中断するが、片側だけの名前変更には、
+  // リリースを作るまで他に誰も気付かないため。
   isAllowedDistEntry,
 };

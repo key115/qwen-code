@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// PowerShell ツール（tools/powerShell.ts）で実行するコマンドの権限判定の本体。Bash 側の
+// shellPermissions.ts に相当する。最終的に allow（自動実行）/ ask（ユーザー確認）/ deny（拒否）を返す。
+// - 主な呼び出し元: tools/tool-checkers/checkers/powershell-checker.ts（checkPowerShellPermission）、
+//   tools/tool-checkers/fork-restrictions.ts、tools/powerShell.ts（isPowerShellReadOnlyCached 等）。
+// - 関連: powerShellParser.ts（PowerShell 自身の AST パーサーで構文解析）、
+//   powerShellReadOnlyValidation.ts（読み取り専用判定）、powerShellPathValidation.ts（ファイル対象の抽出）、
+//   filesystem-permissions/filesystem.ts（パスごとの読み書き権限）。
+// - 権限ルールの例: settings の `PowerShell(Get-ChildItem:*)` のような allow / ask / deny ルール。
 import path from 'node:path';
 import { analyzePowerShellPaths } from './powerShellPathValidation.js';
 import {
@@ -52,17 +61,23 @@ import {
   type ShellReadOnlyContext,
 } from './gitReadOnlySafety.js';
 
+// 【補足】権限判定の入力。executionCwd はコマンドを実行するディレクトリ（相対パス解決用）、
+// permissionCwd は権限境界（ワークスペース）判定の基準ディレクトリ。permissionCwd が無いとパス検査は行わない。
 export interface PowerShellPermissionInput {
   command: string;
   executionCwd?: string;
   permissionCwd?: string;
 }
 
+// 【補足】カレントディレクトリを変えるコマンド。複合コマンド内で使われると、後続コマンドの
+// 相対パスが静的には解決できなくなるため確認に回す。
 const LOCATION_COMMANDS = new Set([
   'set-location',
   'push-location',
   'pop-location',
 ]);
+// 【補足】任意のコード実行・別プロセス起動・モジュール読み込み・変数/エイリアス操作など、
+// 静的解析で安全性を保証できない（動的な）コマンド。使われていれば常にユーザー確認。
 const DYNAMIC_COMMANDS = new Set([
   'invoke-expression',
   'invoke-command',
@@ -110,6 +125,9 @@ const DYNAMIC_COMMANDS = new Set([
   'new-alias',
 ]);
 
+// 【補足】設定の権限ルール（context.rules の allow / deny / ask）から、このツール（または `*`）向けで
+// 内容（括弧内のコマンドパターン）を持つルールだけを PermissionRule 形式で集める。
+// source はルールの出所（ユーザー設定・プロジェクト設定など）。
 function collectContentRulesForTool(
   context: PathPermissionContext,
   toolName: string,
@@ -137,7 +155,9 @@ function collectContentRulesForTool(
   return rules;
 }
 
-/** Normalize only the command token, keeping native paths and arguments intact. */
+/** Normalize only the command token, keeping native paths and arguments intact. （コマンド名のトークンだけを正規化し、ネイティブのパスや引数はそのまま保つ） */
+// 【補足】例: `gci -Recurse` → `Get-ChildItem -Recurse`（エイリアスを正規名へ）、`git.exe status` → `git status`。
+// ルールとコマンドの両方をこの関数で正規化してから比較する。
 function normalizeRuleCommand(command: string): string {
   const source = command.trim();
   const match =
@@ -151,6 +171,10 @@ function normalizeRuleCommand(command: string): string {
   return (/\s/u.test(name) ? JSON.stringify(name) : name) + match[4];
 }
 
+// 【補足】候補コマンドがルール内容にマッチするか。ルールの種類（shellRuleMatching.ts の parsePermissionRule）ごとに:
+// - exact: 完全一致（大文字小文字を無視、アクセント記号は区別）
+// - prefix: `cmd:*` 形式。コマンドがプレフィックスと同じか、プレフィックス + 空白で始まる
+// - wildcard: `*` を含むパターン（大文字小文字を無視）
 function matchesRule(candidate: string, content: string): boolean {
   if (!content) return false;
   const parsed = parsePermissionRule(content);
@@ -185,6 +209,8 @@ function matchesRule(candidate: string, content: string): boolean {
   }
 }
 
+// 【補足】ルール照合に使う候補文字列の一覧: 元のコマンド全体、各コマンドのテキスト、
+// エイリアスを正規名に置き換えたテキスト。deny ルールをエイリアスですり抜けられないようにするため。
 function commandCandidates(parsed: ParsedPowerShell): string[] {
   const candidates = new Set<string>([parsed.originalCommand.trim()]);
   const commands = getAllParsedPowerShellCommands(parsed);
@@ -203,6 +229,7 @@ function commandCandidates(parsed: ParsedPowerShell): string[] {
   return [...candidates].filter(Boolean);
 }
 
+// 【補足】候補のいずれかにマッチする最初のルールを返す。exactOnly なら完全一致ルールだけを対象にする。
 function findRule(
   candidates: readonly string[],
   rules: readonly PermissionRule[],
@@ -217,6 +244,8 @@ function findRule(
   });
 }
 
+// 【補足】静的に値が決まらない要素（スクリプトブロック、$(...)、展開を含む文字列、メソッド呼び出し、
+// 変数、@ スプラッティングなど）を子要素まで再帰的に探す。1 つでもあれば安全性を保証できない。
 function hasUnsafeElement(element: PowerShellCommandElement): boolean {
   if (
     element.elementType === 'ScriptBlock' ||
@@ -233,6 +262,13 @@ function hasUnsafeElement(element: PowerShellCommandElement): boolean {
   return element.children.some(hasUnsafeElement);
 }
 
+// 【補足】コマンド全体を静的に見て「自動承認できない理由」を返す（無ければ undefined）。
+// 返された文字列は ask の理由としてユーザーに表示される。主なチェック:
+// 1. 構文エラー、--%（stop-parsing）、using 文、#requires、バックグラウンドジョブ、型リテラル、代入
+// 2. パイプライン以外の文（if/foreach 等）や入れ子の実行、ディレクトリ移動を含む複合コマンド
+// 3. 動的なコマンド名、状態を書き換える共通パラメータ（-OutVariable 等）、対話的な -ErrorAction 値
+// 4. 動的な式、ForEach-Object -MemberName、モジュール修飾名、転送ツール、スクリプト実行、DYNAMIC_COMMANDS
+// 5. UNC パスやファイルシステム以外のプロバイダ（レジストリ等）、ダウンロード + ネイティブ実行の組み合わせ
 function getStaticSafetyIssue(parsed: ParsedPowerShell): string | undefined {
   if (!parsed.valid)
     return parsed.errors[0] ?? 'PowerShell syntax could not be validated.';
@@ -340,6 +376,7 @@ function getStaticSafetyIssue(parsed: ParsedPowerShell): string | undefined {
       return 'An unverified module-qualified command requires confirmation.';
     }
     // Broaden safety recognition only; allow-rule identity keeps the full path.
+    // 安全性の判定だけを広げる（パスを除いた名前で判定）。allow ルールとの照合ではフルパスのまま扱う。
     const safetyName = path.win32.basename(canonical).replace(/\.exe$/iu, '');
     if (/^(?:start-bitstransfer|certutil)$/iu.test(safetyName)) {
       return 'This transfer utility has unverified file targets and requires confirmation.';
@@ -385,6 +422,8 @@ function getStaticSafetyIssue(parsed: ParsedPowerShell): string | undefined {
   return undefined;
 }
 
+// 【補足】アーカイブ展開コマンド（Expand-Archive, tar, unzip, 7z など）か。展開でどのファイルが
+// 書き換わるか静的に分からないため、後続の git 実行やネイティブ実行と組み合わせると確認に回す。
 function isArchiveCommand(command: ParsedPowerShellCommand): boolean {
   const name = path.win32.basename(command.canonicalName ?? command.name ?? '');
   return /^(?:expand-archive|(?:tar|bsdtar|unzip|7z|7za|gzip|gunzip)(?:\.exe)?)$/iu.test(
@@ -392,6 +431,8 @@ function isArchiveCommand(command: ParsedPowerShellCommand): boolean {
   );
 }
 
+// 【補足】ask の判定に「このコマンドを許可するルール」の提案（suggestions）を付け加える。
+// 確認ダイアログで「今後は常に許可」を選べるようにするため。
 function withPowerShellSuggestion(
   decision: ToolPermissionResult,
   toolName: string,
@@ -411,6 +452,11 @@ function stripQuotes(value: string): string {
   return value.trim().replace(/^(['"])(.*)\1$/su, '$2');
 }
 
+// 【補足】パース済みコマンドが読み取り専用（確認なしで実行してよい）か。
+// 安全性の問題・ネイティブコマンドの問題・複合コマンドでの移動・git の実行コンテキストの問題・
+// 書き込み対象やパス解析の問題が 1 つでもあれば false。最後に全コマンドを
+// validateReadOnlyPowerShellCommand（powerShellReadOnlyValidation.ts）で確認する。
+// パイプラインの 2 番目以降のコマンド（index > 0）はパイプライン入力ありとして解析する。
 function isParsedPowerShellReadOnly(
   parsed: ParsedPowerShell,
   safetyIssue: string | undefined = getStaticSafetyIssue(parsed),
@@ -461,6 +507,8 @@ function isParsedPowerShellReadOnly(
   return commands.every(validateReadOnlyPowerShellCommand);
 }
 
+// 【補足】コマンド文字列をパースして読み取り専用かを判定する（非同期。パーサーは外部の PowerShell プロセスを使う）。
+// 呼び出し元: tools/tool-checkers/fork-restrictions.ts。
 export async function isPowerShellReadOnly(
   command: string,
   context?: ShellReadOnlyContext,
@@ -469,6 +517,8 @@ export async function isPowerShellReadOnly(
   return isParsedPowerShellReadOnly(parsed, undefined, context);
 }
 
+// 【補足】同期版。パース結果がキャッシュに無ければ（まだ解析していなければ）安全側に倒して false。
+// 呼び出し元: tools/powerShell.ts。
 export function isPowerShellReadOnlyCached(
   command: string,
   context?: ShellReadOnlyContext,
@@ -484,6 +534,9 @@ export async function isPowerShellAutoBackgroundAllowed(
 ): Promise<boolean> {
   // Scheduling eligibility is not a permission decision and must work even
   // when the host policy prevents the AST analyzer from running.
+  // バックグラウンド実行に回してよいかの判定は権限判定ではなく、ホストのポリシーで
+  // AST 解析器が動かせない場合でも機能しなければならない。
+  // 【補足】そのためパーサーを使わず、先頭トークンが Start-Sleep（およびそのエイリアス）でないかだけを見る。
   const root = command.trim().split(/\s+/u)[0];
   if (!root) return true;
   return (
@@ -491,6 +544,11 @@ export async function isPowerShellAutoBackgroundAllowed(
   );
 }
 
+// 【補足】公開エントリポイント: PowerShell コマンドの権限判定。
+// 1. まずコマンド全体と完全一致する deny ルールを確認（パース前に即拒否）
+// 2. パースして候補を作り、管理者（managed）ポリシーのルールを確認。deny なら即拒否
+// 3. checkParsedPowerShellPermission() でローカルの詳細判定を行い、managed の ask 等と合成する
+// @param preserveProtectedPathAsk 【補足】保護対象パスへの ask を優先して保持するか（auto モード等で使用）。
 export async function checkPowerShellPermission(
   input: PowerShellPermissionInput,
   context: PathPermissionContext,
@@ -511,6 +569,7 @@ export async function checkPowerShellPermission(
   );
   if (managed?.kind === 'deny') return managed;
   // Preserve local path and safety checks before applying managed confirmation.
+  // 管理者ポリシーの確認要求を適用する前に、ローカルのパスチェックと安全性チェックの結果を保持する。
   return applyManagedRuleResult(
     checkParsedPowerShellPermission(
       input,
@@ -525,6 +584,15 @@ export async function checkPowerShellPermission(
   );
 }
 
+// 【補足】パース済みコマンドに対する詳細な権限判定。判定順（上から順に、先に決まったものが優先）:
+// 1. deny ルール → deny
+// 2. 全コマンド（入れ子含む）のファイル対象に、パス単位の deny があれば deny
+// 3. ask ルール → ask、保護パスの ask（preserveProtectedPathAsk 時）→ ask
+// 4. 静的な安全性の問題（getStaticSafetyIssue 等）→ ask（分類器による自動承認も不可）
+// 5. コマンドの組み合わせ問題（ファイル変更の後の git 実行、書き換えたプログラムの実行など）やパス解析の問題 → ask
+// 6. パス単位の ask（ワークスペース外の読み書き等）→ ask
+// 7. 完全一致 allow ルール、読み取り専用、または全コマンドが個別に許可 → allow
+// 8. それ以外 → ask（acceptEdits モードで自動承認可能かの情報 acceptEditsEligible を付ける）
 function checkParsedPowerShellPermission(
   input: PowerShellPermissionInput,
   context: PathPermissionContext,
@@ -543,6 +611,8 @@ function checkParsedPowerShellPermission(
     | undefined;
   // Scan recognizable file operands for explicit denies, including nested
   // commands, before returning any ask. Flattening here can only deny, never allow.
+  // ask を返す前に、入れ子のコマンドを含めて認識できるファイル引数を走査し、明示的な deny を探す。
+  // ここでの平坦化（全コマンドの列挙）は deny にしか使わず、allow の根拠にはしない。
   if (input.permissionCwd) {
     for (const entry of getAllParsedPowerShellCommands(parsed)) {
       const paths = analyzePowerShellPaths(
@@ -621,6 +691,11 @@ function checkParsedPowerShellPermission(
       ),
     })),
   );
+  // 【補足】コマンドの組み合わせによる危険を検出する。各コマンドについて、それより前のコマンドが:
+  // - git の内部ファイル（.git, HEAD, hooks, config 等）を書き換える / アーカイブ展開 / コピー・移動をしてから git を実行
+  //   → git の設定やフックが改ざんされ、任意コード実行になりうる
+  // - 後続で実行するネイティブプログラムと同名のファイルを書き込む / 展開 / ダウンロードする
+  //   → 実行されるプログラム自体がすり替わりうる
   let combinationIssue: string | undefined;
   for (let index = 1; index < analyses.length; index++) {
     const current = analyses[index].entry;
@@ -685,6 +760,8 @@ function checkParsedPowerShellPermission(
         },
       },
     };
+  // 【補足】ordinaryWriteAsk: ワークスペース内への通常の書き込み確認（acceptEdits で自動承認されうる）。
+  // constrainedPathAsk: それ以外のパス確認（ワークスペース外の読み取り、保護パスなど）。こちらが優先される。
   let ordinaryWriteAsk:
     | Extract<ToolPermissionResult, { kind: 'ask' }>
     | undefined;
@@ -725,6 +802,9 @@ function checkParsedPowerShellPermission(
   if (wholeCommandAllow)
     return { kind: 'allow', extra: { explicitAllow: true } };
   // A prefix match for one command grants only that command, not its siblings.
+  // あるコマンドへのプレフィックス一致は、そのコマンドだけを許可し、同じ行の他のコマンドは許可しない。
+  // 【補足】そのため各コマンドを 1 つずつ「ルールで許可されている、または読み取り専用」か確認する。
+  // 全コマンドがルールで許可されていれば explicitAllow（明示的な許可）として返す。
   const commands = parsed.statements.flatMap((statement) => statement.commands);
   let allRuleAllowed = true;
   const individuallyAllowed =
@@ -770,6 +850,8 @@ function checkParsedPowerShellPermission(
         ? { extra: { explicitAllow: true as const } }
         : {}),
     };
+  // 【補足】acceptEdits モードで自動承認してよいか: 編集系の cmdlet が少なくとも 1 つあり、
+  // 他のコマンドはすべて読み取りのみの読み取り専用コマンドである場合に限る。
   const acceptEditsEligible =
     !!permissionCwd &&
     analyses.some((a) => a.paths.acceptEditsEligible) &&
@@ -795,7 +877,9 @@ function checkParsedPowerShellPermission(
   };
 }
 
-/** @internal test-only */
+/** @internal test-only （テスト専用） */
 export function _resetPowerShellPermissionCachesForTest(): void {
   // Read-only decisions are not cached; syntax cache reset is owned by the parser.
+  // 読み取り専用判定はキャッシュしていない。構文解析キャッシュのリセットはパーサー側の責務。
+  // 【補足】そのため本体は空。テストからの呼び出し互換のために残されている。
 }

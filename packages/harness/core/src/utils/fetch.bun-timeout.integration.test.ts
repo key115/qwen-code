@@ -13,7 +13,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: fetch.ts の withFetchTimeouts で指定したタイムアウトが、Bun ランタイムの
+// ネイティブなアイドルタイムアウト（無通信が続くと接続を切る。既定は約 5 分）より長くても守られることを、
+// 実際に Bun で実行して確かめる結合テスト。LLM は応答の最初のトークンを返すまで長く黙ることがあるため、
+// Bun の既定制限で途中切断されると、ユーザーには原因不明のタイムアウトに見えてしまう。
+// テストスクリプトを一時ファイルに書いて `bun run` し、'managed-timeouts-ok' が出力されれば合格。
+
 const execFileAsync = promisify(execFile);
+// 【補足】bun コマンドが使えるか（使えなければ describe.skipIf でスキップ）。
 const BUN_AVAILABLE =
   spawnSync('bun', ['--version'], { stdio: 'ignore' }).status === 0;
 const packageRoot = path.resolve(
@@ -24,7 +31,18 @@ const fetchModule = path.join(packageRoot, 'src/utils/fetch.ts');
 
 // Bun's native idle limit is not observable through a mocked fetch, so this
 // runs the real module under Bun against a server that stays silent past it.
+//
+// 日本語
+// Bun ネイティブのアイドル制限はモックした fetch では観測できないので、本物のモジュールを Bun で動かし、
+// その制限を超えて黙り続けるサーバーに対して通信する。
 describe.skipIf(!BUN_AVAILABLE)('Bun native idle timeout', () => {
+  // 【補足】スクリプト内では、サーバーが 12 秒後にやっと応答する（/headers はヘッダーも遅らせ、
+  // /body はヘッダーだけ先に返して本文を遅らせる）。5 つのリクエストを並行に投げる:
+  //   [0] 素の fetch（対照実験）: Bun のアイドル制限で TimeoutError になるべき
+  //       ＝ 制限が実際に働く環境でテストしていることの証明。
+  //   [1]〜[4] proxiedFetch + withFetchTimeouts: 20 秒の期限や、ストリーミング要求の形
+  //       （本文アイドル無効 bodyIdleTimeoutMs: 0 など）では、制限を超えても最後まで応答を受け取れるべき。
+  // 最後の引数 30_000 は、この it 自体のタイムアウト（ミリ秒）。
   it('honors declared deadlines beyond the native idle limit', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'qoder-bun-timeout-'));
     try {
@@ -87,6 +105,8 @@ try {
           ...process.env,
           // Scales the five-minute native limit down; its coarse timer fires
           // within about eight seconds, which the control request proves.
+          // （訳）5 分のネイティブ制限を縮小する。タイマーの粒度が粗いので約 8 秒以内に発火し、
+          // そのことは対照用のリクエスト（素の fetch）で確かめられる。
           BUN_CONFIG_HTTP_IDLE_TIMEOUT: '1',
           HTTP_PROXY: '',
           HTTPS_PROXY: '',

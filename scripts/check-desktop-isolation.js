@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `npm run check:desktop-isolation`（および mobile-shell の CI）で実行され、
+// デスクトップ／モバイル向けのネイティブパッケージ（Electron 製デスクトップアプリ、Android シェルなど）が
+// ルートのワークスペースから隔離されているかを検査する。検査項目:
+// 1. ネイティブパッケージがルートの npm ワークスペース集合に含まれていない
+// 2. ルートの pnpm-lock.yaml にネイティブパッケージの importer が無い
+// 3. Electron や Sentry などデスクトップ専用の依存がルートの node_modules に入っていない
+// 4. Android の Gradle wrapper（gradle-wrapper.jar）の SHA-256 が記録値と一致する（改ざん防止）
+// 【推測】重い Electron 依存などが CLI 本体のインストールやビルドに混入するのを防ぐ目的。
 import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -18,6 +26,7 @@ const nativePrefixes = [
   'packages/desktop',
   // The pre-rename location: nothing should be created under it again, and it
   // must never enter a workspace set either.
+  // 名前変更前の旧配置: ここに再び何かが作られてはならず、ワークスペース集合にも決して入ってはならない。
   'packages/desktop-shell',
   'packages/live-host',
   'packages/mobile-shell',
@@ -52,6 +61,7 @@ function rootPackageJsonPath(packageName) {
   return join(root, 'node_modules', ...packageName.split('/'), 'package.json');
 }
 
+// 【補足】`npm query .workspace --json` で現在のワークスペース一覧（各 location はルートからの相対パス）を得る。
 let workspaces;
 try {
   workspaces = JSON.parse(
@@ -100,6 +110,8 @@ if (installedForbiddenPackages.length > 0) {
   );
 }
 
+// 【補足】gradle-wrapper.jar はリポジトリに含まれるバイナリで、ビルド時に実行される。
+// 差し替えられると任意コードが走る危険があるため、横に置いた .sha256 ファイルの値と照合する。
 const wrapperJar = join(
   root,
   'packages',

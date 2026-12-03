@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: tasks モジュールの公開 API をまとめるバレル（barrel）ファイル。
+// unified-task.ts（タスクの型と判定関数）、task-registry.ts（実行中タスクの登録簿）、
+// task-control.ts（停止操作）、execution-bridge.ts（実行ライフサイクルの橋渡し）、
+// タスクリスト関連（task-list-*.ts / task-store.ts）をここから再エクスポートする。
+// `type X` 付きの項目は型だけのエクスポートで、コンパイル後の JS には残らない。
+
 export {
   type TaskType,
   type TaskStatus,

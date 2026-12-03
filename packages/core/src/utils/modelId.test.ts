@@ -12,6 +12,17 @@ import {
   stripRuntimeSnapshotPrefix,
 } from './modelId.js';
 
+// 【補足】このファイルの役割: modelId.ts のテスト。サブエージェント定義などで書かれる
+// 「モデル指定子（selector）」文字列を、実際に使うモデル ID と認証種別（AuthType = どのプロバイダーの
+// 認証・API を使うか）に解決する処理を検証する。呼び出し元は subagents/subagent-manager.ts、
+// subagents/validation.ts、agents/forkedAgent.ts、config/config.ts。
+// 指定子の種類:
+//   - 省略 / 'inherit' → 親（現在のセッション）と同じモデル
+//   - 'fast' → 設定の fastModel（軽量・高速なモデル）
+//   - 'glm-5' のような素のモデル ID、'openai:glm-5' のような「認証種別:モデル ID」
+// また、内部で使う '$runtime|{auth}|{model}' 形式のランタイムスナップショット ID の生成・除去も検証する。
+
+// 【補足】ランタイムスナップショット ID: 認証種別とモデルをまとめて 1 つの文字列で表す内部 ID の組み立て。
 describe('buildRuntimeSnapshotId', () => {
   it('builds the canonical $runtime|{auth}|{model} id', () => {
     expect(buildRuntimeSnapshotId('openai', 'qwen3.6-27b-autoround')).toBe(
@@ -33,6 +44,8 @@ describe('stripRuntimeSnapshotPrefix', () => {
     ).toBe('qwen3.6-27b-autoround');
   });
 
+  // 【補足】過去の不具合で '$runtime|...' が二重に付いて保存された設定でも、すべて剥がして
+  // 素のモデル ID に戻す（壊れたデータの自己修復）。一方、モデル ID が空の不正な形は変更せず返す。
   it('strips nested runtime snapshot prefixes (corruption self-heal)', () => {
     expect(
       stripRuntimeSnapshotPrefix(
@@ -49,6 +62,8 @@ describe('stripRuntimeSnapshotPrefix', () => {
   });
 });
 
+// 【補足】resolveModelId の基本挙動。戻り値 undefined は「解決できない（呼び出し側で既定動作にする）」の意味。
+// authType を含まない戻り値は「呼び出し側の現在の認証種別で使う」の意味になる。
 describe('resolveModelId', () => {
   it('returns undefined for omitted models without a current model', () => {
     expect(resolveModelId(undefined)).toBeUndefined();
@@ -95,6 +110,7 @@ describe('resolveModelId', () => {
     });
   });
 
+  // 【補足】fastModel 自体が 'fast' だと無限に参照し合うため、解決せず undefined を返すこと。
   it('returns undefined for recursive fast selectors', () => {
     expect(resolveModelId('fast', { fastModel: 'fast' })).toBeUndefined();
   });
@@ -116,6 +132,10 @@ describe('resolveModelId', () => {
     // The model picker persists aux selectors as `authType:modelId\0baseUrl`
     // so same-id endpoints stay distinct (#12760). The baseUrl is routing
     // metadata for the registry, not part of the model id.
+    // モデル選択画面は補助モデルの指定子を `authType:modelId\0baseUrl` の形で保存する。
+    // 同じモデル ID でもエンドポイントが違えば区別できるようにするためである（#12760）。
+    // baseUrl はモデルレジストリ向けの振り分け情報であって、モデル ID の一部ではない。
+    // 【補足】'\0' は NUL 文字（通常のモデル名には現れない区切り文字として使われている）。
     expect(resolveModelId('openai:glm-5\0https://api.example.com/v1')).toEqual({
       authType: AuthType.USE_OPENAI,
       modelId: 'glm-5',
@@ -132,6 +152,9 @@ describe('resolveModelId', () => {
     });
   });
 
+  // 【補足】コロンの前が既知の認証種別名でなければ、コロンを含めた全体をモデル ID として扱う。
+  // 'gpt-4o:online' のようにモデル名自体にコロンを含むプロバイダーがあるため。
+  // 逆に 'openai:' のように既知の認証種別の後ろが空なら、設定ミスとして例外を投げる。
   it('treats unknown prefix as bare model ID (colon in model ID)', () => {
     expect(resolveModelId('invalid:glm-5')).toEqual({
       modelId: 'invalid:glm-5',
@@ -151,6 +174,13 @@ describe('resolveModelId', () => {
   });
 });
 
+// 【補足】設定済みモデル一覧（getAvailableModels）を渡したときの、素のモデル ID の認証種別の決め方:
+//   1. 現在の認証種別にそのモデルが登録されていれば、現在の認証種別を使う
+//   2. 現在の認証種別に無く、別の認証種別に登録されていれば、そちらを使う
+//   3. どこにも登録が無ければ、現在の認証種別にフォールバックする
+// 'fast' で解決した fastModel にも同じ規則が適用される。
+// getAvailableModels のモックは、引数の authTypes（絞り込み条件）に応じて返す一覧を変えることで、
+// 実装がどの順で問い合わせているかを間接的に検証している。
 describe('resolveModelId with configured model context', () => {
   it('resolves bare model IDs under the current auth type when available', () => {
     expect(

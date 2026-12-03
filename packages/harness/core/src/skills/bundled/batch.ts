@@ -7,6 +7,10 @@
  * @fileoverview `/batch` bundled skill — applies a batch change across the codebase
  */
 
+// 【補足】このファイルの役割: `/batch` スキルの定義。ユーザーが指示した一括変更を、計画 → 並列ワーカー
+// （各自が隔離された git worktree で作業するサブエージェント）起動 → 進捗確認、の 3 段階で行わせる
+// プロンプトを提供する。index.ts の initBundledSkills() から、worktree 機能が有効なときだけ登録される。
+// BATCH_PROMPT はモデルへの指示文そのもの（文字列）なので、中身は実行時の値であり変更してはいけない。
 import { AGENT_TOOL_NAME } from '../../tools/definitions/base-declarations.js';
 import type { BundledSkillRegistrar } from './index.js';
 
@@ -61,6 +65,11 @@ Rules:
 - If worktree isolation is not available (no git repo), fall back to sequential processing
 `;
 
+// 【補足】登録内容のポイント:
+// - userInvocable: true → ユーザーが /batch で呼べる。
+// - disableModelInvocation: true → モデルが自発的にこのスキルを使うことはない（影響が大きいため）。
+// - body は空で、getBody(args) が呼び出し時に本文を生成する。/batch の後ろの引数があれば
+//   「User Instruction」節として末尾に付け足す。
 export function registerBatchSkill(registrar: BundledSkillRegistrar): void {
   registrar.registerBundledSkill({
     name: 'batch',

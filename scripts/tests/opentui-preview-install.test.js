@@ -25,6 +25,17 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: OpenTUI プレビュー版のインストーラー
+// （scripts/installation/install-opentui-preview.sh / Windows では .ps1）を「本物のシェルで実際に
+// 実行して」検証する結合テスト。主眼は「失敗しても既存の環境を壊さないこと（preservation）」で、
+// 壊れたアーカイブ・不正な構造・シンボリックリンク・ロック競合・最終切り替え（activation）の失敗の
+// いずれでも、既存のプレビュー版・従来版（classic）のインストール・PATH 設定・ホームディレクトリの
+// ファイルが変化しないことを、ディレクトリツリーのハッシュ比較で確認する。
+// インストーラーは「一時ステージング領域に展開 → 検証 → mv でアトミックに差し替え」する設計で、
+// その途中で失敗しても半端な状態を残さないことがユーザーデータ保護の要。
+
+// 【補足】quote は POSIX シェル用、psQuote は PowerShell 用のシングルクォートでのエスケープ。
+// hash はファイル内容の SHA-256（ツリー比較で「中身が変わっていないか」を見るため）。
 const windows = process.platform === 'win32';
 const installer = path.resolve(
   `scripts/installation/install-opentui-preview.${windows ? 'ps1' : 'sh'}`,
@@ -40,6 +51,9 @@ const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const psQuote = (value) => `'${value.replaceAll("'", "''")}'`;
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 
+// 【補足】root 以下を再帰的に走査し「相対パス → {権限, リンク先 or ディレクトリ印 or 内容ハッシュ}」
+// の辞書を作る。操作の前後でこの辞書を toEqual 比較すれば、1 ファイルでも変化があれば検出できる。
+// lstat を使うのはシンボリックリンクを辿らずリンク自体を記録するため。存在しなければ null。
 function tree(root) {
   if (!existsSync(root)) return null;
   const entries = {};
@@ -60,6 +74,8 @@ function tree(root) {
 
 // Windows shells create their own %USERPROFILE%\AppData folders on first run;
 // only file contents are an installer's to preserve.
+// Windows のシェルは初回実行時に %USERPROFILE%\AppData フォルダーを勝手に作る。
+// インストーラーが保全すべきなのはファイルの内容だけなので、ここではファイルだけを比較対象にする。
 function filesIn(root) {
   return Object.fromEntries(
     Object.entries(tree(root) ?? {}).filter(([, row]) => row.sha256),
@@ -72,6 +88,8 @@ function put(file, content, executable = false) {
   if (executable) chmodSync(file, 0o755);
 }
 
+// 【補足】spawnSync で同期実行し、起動失敗（error）やシグナルによる強制終了（タイムアウト 15 秒等）が
+// なかったことだけを保証する。終了コード（status）の成否は呼び出し側で判定する。
 function checked(command, args, options) {
   const result = spawnSync(command, args, {
     encoding: 'utf8',
@@ -83,6 +101,12 @@ function checked(command, args, options) {
   return result;
 }
 
+// 【補足】1 テスト分の隔離環境を一時ディレクトリに作り、操作用の関数群を返すフィクスチャ。
+//   - preview/qwen-code: 既存プレビュー版（起動すると 'OLD_PREVIEW' を出力）
+//   - classic-and-path: 従来版インストールと PATH 設定の代役（絶対に変更されてはいけない領域）
+//   - home: HOME / USERPROFILE の代わり。実ユーザーのホームを汚さないよう環境変数を差し替える
+// 返す関数: archive()=テスト用アーカイブ作成、install()=インストーラー実行、launch()=インストール済み
+// qwen を起動して出力を得る、assertOld/assertProtected/assertNoStaging=保全確認用アサーション。
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'qwen-preview-preserve-'));
   const dir = path.join(root, 'preview');
@@ -106,6 +130,8 @@ function fixture() {
           ComSpec: process.env.ComSpec,
           // PowerShell writes its own startup cache under these. Keep it out of
           // the home tree whose contents the assertions attribute to installers.
+          // PowerShell は自分の起動キャッシュをこれらの下に書き込む。アサーションが「インストーラーが
+          // 書いたもの」と見なす home ツリーにそれが混ざらないよう、別の場所に向けておく。
           APPDATA: path.join(root, 'appdata', 'Roaming'),
           LOCALAPPDATA: path.join(root, 'appdata', 'Local'),
         }
@@ -115,6 +141,8 @@ function fixture() {
   const initialProtected = tree(protectedRoot);
   const initialHome = filesIn(path.join(root, 'home'));
   const entry = (base) => path.join(base, 'bin', windows ? 'qwen.cmd' : 'qwen');
+  // 【補足】base に qwen 起動スクリプト（marker を出力するだけ）とユーザーデータの目印ファイルを置く。
+  // 目印に「甲」を含めているのは、非 ASCII のファイル内容も壊さずコピーされるかを見るため【推測】。
   const seed = (base, marker) => {
     put(
       entry(base),
@@ -133,6 +161,9 @@ function fixture() {
       ? // A .cmd cannot be spawned directly; route it through cmd.exe. Going via
         // PowerShell's `&` plus `exit $LASTEXITCODE` returns before the batch
         // child writes its output and leaves the process holding qwen.cmd.
+        // .cmd は直接 spawn できないので cmd.exe 経由（shell: true）で起動する。PowerShell の `&` と
+        // `exit $LASTEXITCODE` を経由すると、バッチの子プロセスが出力を書く前に戻ってしまい、
+        // qwen.cmd を掴んだままのプロセスが残る。
         checked(entry(live), [], { env, shell: true })
       : checked(entry(live), [], { env });
     expect(result.status).toBe(0);
@@ -166,6 +197,11 @@ function fixture() {
       cwd: root,
       env: { ...env, ...overrides },
     });
+  // 【補足】テスト用アーカイブ（POSIX は tar.gz、Windows は zip）を作る。kind の意味:
+  //   'valid'   = 正しいプレビュー版（manifest.json、lib/、bun・node ランタイムを含む。起動で 'NEW_PREVIEW'）
+  //   'invalid' = 展開はできるが必要な構造（起動スクリプトやランタイム）がない
+  //   'outside' = qwen-code 以外の想定外トップレベル要素を含む（展開先の外を汚す攻撃の模擬）
+  //   'symlink' = lib/cli.js が外部ファイルへのシンボリックリンク（リンク経由での外部書き換えの模擬）
   const archive = (name, kind = 'valid') => {
     const payload = path.join(root, `payload-${name}`);
     const packageRoot = path.join(payload, 'qwen-code');
@@ -226,10 +262,13 @@ function fixture() {
     install,
     installArgs,
     launch,
+    // 【補足】既存プレビュー版がビット単位で元のままで、起動しても旧版の出力になること。
     assertOld() {
       expect(tree(live)).toEqual(oldTree);
       expect(launch()).toBe('OLD_PREVIEW');
     },
+    // 【補足】従来版・PATH 設定・ホームのファイル・このテストプロセスの PATH・同じ親ディレクトリの
+    // 無関係なファイルが、どれも変更されていないこと（withFixture が毎テスト最後に必ず呼ぶ）。
     assertProtected() {
       expect(tree(protectedRoot)).toEqual(initialProtected);
       expect(filesIn(path.join(root, 'home'))).toEqual(initialHome);
@@ -238,6 +277,7 @@ function fixture() {
         'PRESERVE_SIBLING\n',
       );
     },
+    // 【補足】ステージング用一時ディレクトリやロックが後片付けされ、元の 2 要素しか残っていないこと。
     assertNoStaging() {
       expect(readdirSync(dir).sort()).toEqual([
         'outside-preview-data',
@@ -247,6 +287,8 @@ function fixture() {
   };
 }
 
+// 【補足】フィクスチャを作ってテスト本体を実行し、最後に保護領域の不変を確認、成否に関わらず
+// 一時ディレクトリを削除する（try/finally。Java の try-finally と同じ）。
 async function withFixture(check) {
   const f = fixture();
   try {
@@ -257,11 +299,14 @@ async function withFixture(check) {
   }
 }
 
+// 【補足】インストーラーが非 0 で終了した（＝拒否した）ことを確認する。失敗時に出力を表示する。
 function rejected(result) {
   expect(result.status, result.stdout + result.stderr).not.toBe(0);
 }
 
 describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservation`, () => {
+  // 【補足】途中で切れたアーカイブ（gzip/zip のヘッダーだけ）と、そもそもアーカイブでないファイル。
+  // 展開に失敗しても旧版が残り、ステージングのゴミも残らないこと。
   it.each(['truncated', 'bad-format'])(
     'rejects %s archives without deleting the prior executable or data',
     async (kind) => {
@@ -280,6 +325,7 @@ describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservatio
     },
   );
 
+  // 【補足】展開には成功するが中身がプレビュー版の構造でない場合、切り替え前の検証で拒否すること。
   it('rejects an extractable package missing the launcher/runtime structure', async () => {
     await withFixture(async (f) => {
       rejected(f.install(f.archive('invalid-structure', 'invalid')));
@@ -288,6 +334,7 @@ describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservatio
     });
   });
 
+  // 【補足】想定外のトップレベル要素を含むアーカイブは拒否し、その要素がインストール先に漏れ出ないこと。
   it('rejects an archive with an unexpected top-level member before activation', async () => {
     await withFixture(async (f) => {
       rejected(f.install(f.archive('outside', 'outside')));
@@ -297,6 +344,8 @@ describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservatio
     });
   });
 
+  // 【補足】正常系: 新版に切り替わり（起動で NEW_PREVIEW）、ランタイムも配置され、
+  // 保護領域（withFixture 内の assertProtected）は変わらないこと。
   it('activates a complete preview and leaves classic entry, PATH config and siblings alone', async () => {
     await withFixture(async (f) => {
       const result = f.install(f.archive('complete'));
@@ -312,6 +361,8 @@ describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservatio
     });
   });
 
+  // 【補足】インストール先 qwen-code がディレクトリでなく普通のファイルだったら、ユーザーの持ち物の
+  // 可能性があるので消さずに拒否すること。
   it('rejects a non-directory live destination without removing its contents', async () => {
     await withFixture(async (f) => {
       const file = f.archive('non-directory');
@@ -324,6 +375,8 @@ describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservatio
     });
   });
 
+  // 【補足】インストール先がシンボリックリンク（Windows ではジャンクション）なら、リンク先の別の
+  // インストールを上書き・削除する危険があるので拒否し、リンクもリンク先も変えないこと。
   it('rejects a live symlink or junction without touching its target', async () => {
     await withFixture(async (f) => {
       const file = f.archive('linked');
@@ -342,6 +395,8 @@ describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservatio
     });
   });
 
+  // 【補足】他のインストーラーがロック（POSIX はディレクトリ、Windows はファイル）を持っていたら、
+  // 待たずに拒否し、ロックも既存インストールも変更しないこと（他プロセスのロックを奪わない）。
   it('rejects an occupied install lock without modifying the active install or lock owner', async () => {
     await withFixture(async (f) => {
       const file = f.archive('occupied-lock');
@@ -359,6 +414,8 @@ describe(`real ${windows ? 'PowerShell' : 'POSIX'} preview installer preservatio
   });
 });
 
+// 【補足】以降の 3 テストは POSIX 専用（it.skipIf(windows)）。
+// アーカイブ内のシンボリックリンクを拒否し、リンク先の外部ファイルが変更されないこと。
 it.skipIf(windows)(
   'rejects a real archive symlink without touching its owned target',
   async () => {
@@ -374,6 +431,9 @@ it.skipIf(windows)(
   },
 );
 
+// 【補足】最終切り替え（ステージングから qwen-code への mv）だけを失敗させるため、PATH の先頭に
+// 偽の mv（shim）を置く。shim はステージングの qwen-code を動かそうとした時だけ印のファイルを作って
+// 終了コード 71 で失敗し、それ以外は本物の /bin/mv に委ねる。切り替え失敗後に旧版が復元されること。
 it.skipIf(windows)(
   'restores the prior tree if actual final activation fails',
   async () => {
@@ -399,6 +459,12 @@ it.skipIf(windows)(
   },
 );
 
+// 【補足】同時実行の排他制御の確認。偽の tar（shim）で 1 つ目のインストーラーを展開中に止めておき:
+//   1. 1 つ目が展開を始めたら ready ファイルを作る（最大約 4 秒待つ）。
+//   2. その間に 2 つ目のインストーラーを実行 → ロックにより拒否され、旧版のままであること。
+//   3. release ファイルを作って 1 つ目を再開させ、正常終了（code 0）すること。
+//   4. 最終的に新版が起動できること。
+// shim 側も release を最大 100 回 × 0.05 秒で待ち、来なければ 72 で失敗する（無限待ちの防止）。
 it.skipIf(windows)(
   'excludes a second real installer while the first extracts',
   async () => {

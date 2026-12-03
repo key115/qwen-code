@@ -9,13 +9,23 @@
  * PermissionsDialog content: the four tabs, rule descriptions, scope
  * labels, the rule-save scope items, and the workspace directory input
  * validation (same fs checks, same error strings).
+ *
+ * 日本語
+ * OpenTUI 版の権限（permissions）ダイアログが、元の Ink 版 PermissionsDialog と同じ内容を
+ * 再現しているかを検証する: 4 つのタブ、ルールの説明文、スコープのラベル、ルール保存先の選択肢、
+ * ワークスペースディレクトリ入力の検証（同じファイルシステムのチェック、同じエラーメッセージ）。
  */
 
+// 【補足】このファイルの役割: dialogs-permissions.tsx が export する「描画に依存しない純粋なヘルパー関数」
+// （タブ定義・ルール説明・スコープラベル・保存先選択肢・ディレクトリ検証）を単体テストする。
+// UI を描画するテストは dialogs-permissions.test.tsx / dialogs-permissions.burst.test.tsx 側にある。
+// Ink 版から OpenTUI 版へ移植（port）した際に、ユーザーに見える文言や挙動が変わっていないことを固定する目的。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
 
+// 【補足】@opentui/core はネイティブモジュールを読み込むため、import 時に参照される定数だけを持つ空実装に差し替える。
 vi.mock('@opentui/core', () => ({
   SyntaxStyle: { fromStyles: () => ({}) },
   MouseButton: { LEFT: 0 },
@@ -30,6 +40,7 @@ import {
 } from './dialogs-permissions.js';
 import { SettingScope } from '../../config/settings.js';
 
+// 【補足】タブの id・順序・ラベル・説明文が Ink 版と同一であること（Allow / Ask / Deny / Workspace）。
 describe('getPermissionsTabs', () => {
   it('keeps the original four tabs, order, and copy', () => {
     const tabs = getPermissionsTabs();
@@ -52,6 +63,8 @@ describe('getPermissionsTabs', () => {
   });
 });
 
+// 【補足】権限ルール文字列（例: `Bash`、`Bash(ls:*)`）を人が読める説明文に変換する関数の検証。
+// 括弧内の指定子（specifier）があればパターン一致、なければツール全体、解析できなければ原文をそのまま返す。
 describe('describePermissionRule', () => {
   it('describes a bare tool as any use', () => {
     expect(describePermissionRule('Bash')).toBe('Any use of the Bash tool');
@@ -68,6 +81,7 @@ describe('describePermissionRule', () => {
   });
 });
 
+// 【補足】ルールの出所（user / workspace / session）を表示用ラベルに変換する。未知の値はそのまま表示する。
 describe('permissionScopeLabel', () => {
   it('maps rule sources to the original labels', () => {
     expect(permissionScopeLabel('user')).toBe('From user settings');
@@ -77,6 +91,7 @@ describe('permissionScopeLabel', () => {
   });
 });
 
+// 【補足】新しいルールの保存先の選択肢。プロジェクト設定（.qwen/settings.json）が先、ユーザー設定（~/.qwen/settings.json）が後。
 describe('getPermissionScopeItems', () => {
   it('lists project first, then user, with the save locations', () => {
     const items = getPermissionScopeItems();
@@ -96,6 +111,8 @@ describe('getPermissionScopeItems', () => {
   });
 });
 
+// 【補足】ワークスペースへ追加するディレクトリの検証。実際の一時ディレクトリを作って fs のチェックを通す。
+// 空入力・存在しない・ファイル・重複・既存ディレクトリの配下、の各ケースでエラー文言を確認する。
 describe('validateWorkspaceDirectory', () => {
   let tmpRoot: string;
 
@@ -110,6 +127,9 @@ describe('validateWorkspaceDirectory', () => {
   it('returns the falsy empty-input sentinel (handler must short-circuit)', () => {
     // ink short-circuits empty input in the submit handler before calling
     // the validator — the sentinel keeps that contract visible here.
+    // 日本語
+    // Ink 版では、検証関数を呼ぶ前に送信ハンドラー側で空入力を打ち切っている。
+    // ここで返る「偽値（空文字の error）」という目印（sentinel）は、その約束事をテストで明示するためのもの。
     expect(validateWorkspaceDirectory('   ', [])).toEqual({ error: '' });
   });
 

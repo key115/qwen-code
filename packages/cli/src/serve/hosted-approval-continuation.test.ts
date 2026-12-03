@@ -41,19 +41,43 @@ import type { ManagedSessionDurableRef } from '@qwen-code/qwen-code-core/managed
 import { managedToolDigest } from '@qwen-code/qwen-code-core/tools/managed-tool-protocol.js';
 import { hostedDurableMcpOwnerId } from './hosted-mcp-session.js';
 
+// 【補足】このファイルの役割: ./hosted-approval-continuation.ts（承認の継続計画）と、それを使って
+// 保存済みバッチを再開する HostedWorkspaceToolTurn.resumeSavedNativeBatch()（./hosted-workspace-tool-turn.ts）のテスト。
+// 継続計画（continuation plan）とは、ツール承認待ちで止まった Turn の「残りの実行手順」を耐久ストアに
+// 保存したもの。プロセスが落ちても、別のワーカー（置き換え先のハーネス）が承認結果を受けて同じバッチを
+// 再開できる。計画が少しでも元の Turn と食い違えば、二重実行や誤実行を避けるため回復を拒否する。
+// テストの構成:
+//   1. nativeContinuationFixture() を使った readHostedApprovalContinuation() の検証（受理/拒否の境界）。
+//   2. 実セッションで承認待ちまで進め、ワーカーを置き換えて計画から復元する通し試験。
+//   3. resumeSavedNativeBatch() の「所有者ゲート」（Hooks/MCP/コマンドステップとの組み合わせ）の検証。
+
+// 【補足】各テスト後に vi.spyOn で差し替えたメソッドを元に戻す。
 afterEach(() => vi.restoreAllMocks());
 
 // The observed chain is a serial run of fsync-backed publishes and journal
 // commits; a fixed 10s budget flaked on a loaded runner (#15176).
+// 観測対象の連鎖は、fsync で永続化される公開とジャーナルのコミットを直列に行うもの。
+// 固定 10 秒の待ち時間では負荷の高いランナーで不安定に失敗した（#15176）。
+// 【補足】slowHostBudgetMs(速いホスト用, 遅いホスト用) で実行環境に応じた待ち時間を選ぶ。
 const WAIT_TIMEOUT_MS = slowHostBudgetMs(10_000, 45_000);
 const TEST_TIMEOUT_MS = slowHostBudgetMs(20_000, 75_000);
 
+// 【補足】readHostedApprovalContinuation() を単体で検証するための偽セッションと継続計画を作るフィクスチャ。
+//   - toolNames: バッチに含めるツール呼び出し名（既定は ask_user_question 1 件）。
+//   - definition: セッション定義（ツールプロファイルなど）。計画との整合チェックに使われる。
+// 返り値:
+//   - plan / runtime: テスト側で書き換えて「壊れた計画」を作るための可変オブジェクト。
+//   - read(): その時点の plan を公開（publish）して読み直し、検証結果を Promise で返す。
+// 計画の各フィールド（digest、prepareKey など）は本物の計算式で整合した値にしてあり、
+// テストは 1 か所だけを壊して「その違反が検出されるか」を確かめる。
 function nativeContinuationFixture(
   toolNames = ['ask_user_question'],
   definition: Record<string, unknown> = {
     toolProfile: 'hosted-workspace-files/1',
   },
 ) {
+  // 【補足】メモリ上の簡易リソースストア。publish すると SHA-256 付きの耐久参照（DurableRef）を返し、
+  // 偽セッションの resources.read() はこの Map から内容を返す。
   const bytesById = new Map<string, Buffer>();
   const publish = (kind: string, value: unknown): ManagedSessionDurableRef => {
     const bytes = Buffer.from(JSON.stringify(value));
@@ -142,6 +166,8 @@ function nativeContinuationFixture(
       };
     }),
   };
+  // 【補足】偽セッション。ジャーナルには計画の batchId と同じ ID のアシスタントメッセージだけがコミット済み。
+  // Awaited<ReturnType<typeof openManagedSession>> は「openManagedSession の戻り Promise を解決した型」。
   const session = {
     authority: {
       sessionHeader: { sessionKey, definitionRef, rootSnapshotRef },
@@ -174,6 +200,8 @@ function nativeContinuationFixture(
   };
 }
 
+// 【補足】受理されるケース: provisionerKind の無い（古い）runtime、単独の ask_user_question 待ちに限り
+// 'local-process' のプロバイダーピン付き runtime、および通常のツール（read_file）のバッチ。
 it('accepts legacy native owners and the local question provider pin', async () => {
   const fixture = nativeContinuationFixture();
   await expect(fixture.read()).resolves.toMatchObject({
@@ -190,6 +218,7 @@ it('accepts legacy native owners and the local question provider pin', async () 
   });
 });
 
+// 【補足】個人メモリ（context_*）ツールだけのバッチはワークスペースを使わないので、runtime: null でも受理する。
 it('accepts runtime-free personal memory batches', async () => {
   const fixture = nativeContinuationFixture([
     'context_search',
@@ -203,6 +232,8 @@ it('accepts runtime-free personal memory batches', async () => {
   });
 });
 
+// 【補足】ワークスペースを使うツール（read_file、ask_user_question）が 1 つでも含まれるのに
+// runtime: null の計画は、元の Turn と矛盾するので拒否する。
 it.each([
   { tools: ['read_file'] },
   { tools: ['ask_user_question'] },
@@ -215,6 +246,8 @@ it.each([
   );
 });
 
+// 【補足】runtime: null のメモリバッチに、ワークスペース実行を前提とするメタデータ（拡張コマンドステップや
+// 公開子エージェントのモデル）が付いていたら拒否する。
 it.each(['commandStep', 'publicChildModel'])(
   'rejects %s metadata on runtime-free personal memory batches',
   async (field) => {
@@ -231,6 +264,12 @@ it.each(['commandStep', 'publicChildModel'])(
 // definition no longer runs a public-shell profile is a durable verdict —
 // the typed error the load route maps to the terminal decline instead of
 // the retriable refusal that looped the coordinator's recovery forever.
+//
+// 日本語
+// #17260: shell 構成の下で捕捉された継続で、保存済みの定義がもう公開 shell プロファイルで動いていないものは、
+// 恒久的な判定（durable verdict）である。ロードルートはこの型付きエラーを「終端的な辞退（terminal decline）」に
+// 変換する。以前は再試行可能な拒否として扱っていたため、コーディネーターの回復が永久にループしていた。
+// 【補足】instanceof で HostedPublicChildRecoveryProfileChanged を判別できることと、メッセージの両方を確認する。
 it.each([
   'hosted-workspace-external-files/1',
   'hosted-workspace-files/1',
@@ -261,6 +300,15 @@ it.each([
 
 // S8a: the pinned definition, not the public-children pin, admits a Shell
 // call, and its captureBytes says which Shell lane the identity belongs to.
+//
+// 日本語
+// S8a: Shell 呼び出しを認めるのは公開子エージェントのピンではなく、ピン留めされた定義である。
+// 定義の captureBytes が、その呼び出しの識別子（identity）がどちらの Shell レーンに属するかを示す。
+// 【補足】レーンは 2 種類:
+//   - 'publication': 出力を公開（publication）経由で取り込むレーン。定義に captureBytes があり、
+//     各呼び出しは publicationId（UUID）を持たなければならない。
+//   - 'Shell': captureBytes の無い通常レーン。publicationId は null でなければならない。
+// このヘルパーは指定レーン用の定義を持つフィクスチャを作る（publicChildren なら公開子モデルも付ける）。
 function shellContinuationFixture(
   lane: 'publication' | 'Shell',
   publicChildren = false,
@@ -284,6 +332,7 @@ function shellContinuationFixture(
   return fixture;
 }
 
+// 【補足】計画の最初の呼び出しエントリを取り出す（publicationId を書き換えるため）。
 function shellCall(fixture: ReturnType<typeof nativeContinuationFixture>) {
   return (fixture.plan['calls'] as Array<Record<string, unknown>>)[0];
 }
@@ -293,6 +342,8 @@ it.each(
     [false, true].map((publicChildren) => ({ lane, publicChildren })),
   ),
 )(
+  // 【補足】両レーン × 公開子の有無の 4 通りで、正しい publicationId（publication なら UUID、Shell なら null）の
+  // Shell 継続が受理されること。
   'accepts a Shell continuation on the $lane lane (public children: $publicChildren)',
   async ({ lane, publicChildren }) => {
     const fixture = shellContinuationFixture(lane, publicChildren);
@@ -310,6 +361,8 @@ it.each([
   'hosted-workspace-team-lead/2',
   'hosted-workspace-external-shell/1',
 ])(
+  // 【補足】定義のツールプロファイルが Shell を実行できないもの（files、team-lead、external-shell）なら、
+  // 計画に Shell 呼び出しがあっても拒否する（定義と計画の不一致）。
   'rejects a Shell continuation whose definition names %s',
   async (toolProfile) => {
     const fixture = shellContinuationFixture('Shell', false, toolProfile);
@@ -336,6 +389,8 @@ it.each(
     ).map((identity) => ({ ...identity, publicChildren })),
   ),
 )(
+  // 【補足】レーンと publicationId の組み合わせが不正なケース（publication レーンで null/未設定/UUID でない、
+  // Shell レーンで UUID あり/未設定）はバッチメンバー不正として拒否する。
   'rejects a $lane-lane Shell call whose identity is $publicationId (public children: $publicChildren)',
   async ({ lane, publicationId, publicChildren }) => {
     const fixture = shellContinuationFixture(lane, publicChildren);
@@ -347,6 +402,7 @@ it.each(
   },
 );
 
+// 【補足】Shell 以外のツール（write_file）の呼び出しに Shell 用の識別子（publicationId）が付いていたら拒否する。
 it('rejects a Shell identity on a call that is not Shell', async () => {
   const fixture = shellContinuationFixture(
     'Shell',
@@ -361,6 +417,7 @@ it('rejects a Shell identity on a call that is not Shell', async () => {
 });
 
 it.each(['ssh-process', 'external-workspace', 'static', '', null, true])(
+  // 【補足】provisionerKind は 'local-process' 以外（他のプロビジョナー名、空文字、null、真偽値）を許さない。
   'rejects an unsupported question provider pin (%s)',
   async (provider) => {
     const fixture = nativeContinuationFixture();
@@ -372,6 +429,8 @@ it.each(['ssh-process', 'external-workspace', 'static', '', null, true])(
 );
 
 it.each([['read_file'], ['ask_user_question', 'read_file']])(
+  // 【補足】'local-process' のピンが許されるのは ask_user_question 単独のバッチだけ。
+  // 通常ツールや、質問 + 通常ツールの混在バッチでは拒否する。
   'rejects provider pins outside a single question (%j)',
   async (...toolNames) => {
     const fixture = nativeContinuationFixture(toolNames);
@@ -382,6 +441,7 @@ it.each([['read_file'], ['ask_user_question', 'read_file']])(
   },
 );
 
+// 【補足】プロバイダーピン付きの runtime に、コマンドステップが付いている場合や、未知のキーが混入している場合も拒否する。
 it('rejects a question provider pin on command steps or open Runtime shapes', async () => {
   const command = nativeContinuationFixture();
   command.runtime['provisionerKind'] = 'local-process';
@@ -401,6 +461,21 @@ it('rejects a question provider pin on command steps or open Runtime shapes', as
   );
 });
 
+// 【補足】通し試験（最も重要なケース）: 実セッションで承認待ちまで進めた後、元のワーカーを閉じ、
+// 別のワーカー（replacement）で同じセッションを開き直して、保存された継続計画から元のバッチと
+// 承認 Action を復元できることを確認する。パラメータの組み合わせ:
+//   - decision: 承認結果（allow / deny）または承認の終了（cancelled / expired）。
+//   - promptId: 通常の UUID のほか、監視（mon_...）や自動化（arun_...）由来の形式も含む。
+//   - round: モデルとの往復回数（0 と 16）。計画に正しく記録されるか。
+//   - planMode: plan モード中の exit_plan_mode 承認か。
+//   - profile / publicTool: ツールプロファイルと承認対象のツール（write_file、web_fetch、skill、agent、
+//     run_shell_command）。
+// 流れ:
+//   1. 元ワーカーでセッションを作成し入力を投入、ブローカーをモックしてツール呼び出しを実行 → 承認待ち。
+//   2. 元ワーカーを閉じて実行を中断する（クラッシュ相当）。
+//   3. 置き換えワーカーで開き直し、承認結果を記録する。
+//   4. findHostedApprovalContinuation() で計画を読み、元の呼び出し・入力・runtime などが一致するか確認。
+//   5. ハーネスで待機を解決し、継続を採用（adopt）できるか確認。skill / Shell は実際に再開まで試す。
 it.each(
   ['allow', 'deny', 'cancelled', 'expired']
     .flatMap((decision) =>
@@ -510,6 +585,7 @@ it.each(
         createdBy: 'baseline-probe',
       },
     });
+    // 【補足】closed は finally で二重 close しないためのフラグ。
     let closed = false;
     const controller = new AbortController();
     let running: Promise<unknown> | undefined;
@@ -518,6 +594,8 @@ it.each(
       const content = Buffer.from(
         JSON.stringify([{ type: 'text', text: 'write original.txt' }]),
       );
+      // 【補足】入力を投入する。plan モードのときは source を 'hosted-harness' にし、受理情報（admission）に
+      // plan モード付きの承認選択を保存する（Turn にピン留めされる選択として読まれる）。
       await first.authority.submitInput(
         {
           operation: 'submitInput',
@@ -579,8 +657,11 @@ it.each(
         snapshots: [],
         files: {},
       });
+      // 【補足】prepare/execute はモックせず監視だけ。承認前に止めるので、最後まで呼ばれないことを確認する。
       const prepare = vi.spyOn(HostedWorkspaceBroker.prototype, 'prepare');
       const execute = vi.spyOn(HostedWorkspaceBroker.prototype, 'execute');
+      // 【補足】公開 shell 構成（公開子エージェント + 出力の publication 取り込み）で動かすか。
+      // skill の場合は拡張機能のコマンド（!{...} でシェルを実行する）を持つスキルカタログを用意する。
       const publicShell = profile === 'hosted-workspace-shell/1' && !planMode;
       const commandSkills =
         publicTool === 'skill'
@@ -620,6 +701,7 @@ it.each(
             captureBytes: 1024 * 1024,
           }
         : undefined;
+      // 【補足】元ワーカーのターン。公開 shell 構成ならバックグラウンド実行レーンと子エージェントの設定も渡す。
       const turn = new HostedWorkspaceToolTurn(
         { baseUrl: 'http://127.0.0.1:1', token: 'fixture-no-traffic' },
         first,
@@ -671,6 +753,7 @@ it.each(
             : {}),
         },
       );
+      // 【補足】承認対象のツール呼び出し。ツールごとに妥当な引数を三項演算子の連鎖で選ぶ。
       const call = {
         name: planMode ? 'exit_plan_mode' : publicTool,
         callId: 'original-call',
@@ -732,6 +815,8 @@ it.each(
         },
         { timeout: WAIT_TIMEOUT_MS },
       );
+      // 【補足】承認待ちに入ったら、承認オプション（descriptor）を読んでおき、元ワーカーを閉じて実行を中断する。
+      // ここから先は「元のプロセスが消えた後」の状態として扱う。
       const action = first.authority.action(requestId)!;
       const descriptor = JSON.parse(
         (await first.resources.read(action.optionsRef!)).toString(),
@@ -748,6 +833,8 @@ it.each(
         expect(replacement.authority.action(requestId)?.state).toBe(
           'requested',
         );
+        // 【補足】置き換えワーカーで承認結果を記録する。allow/deny は承認 API と同じ処理、
+        // cancelled/expired は Action を終了状態にする処理を使う。
         if (decision === 'allow' || decision === 'deny') {
           const answer = await resolveHostedAction(
             replacement,
@@ -767,6 +854,9 @@ it.each(
             decision as 'cancelled' | 'expired',
           );
         }
+        // 【補足】保存された計画の検証: promptId・round・バッチ ID（元のアシスタントメッセージ）・
+        // stage 'approval'・Action ID・元の runtime（バインディング）が一致し、呼び出しと入力が元のまま復元できる。
+        // plan モードの場合、許可されたときだけ plan モードが解除される。
         const saved = await findHostedApprovalContinuation(
           replacement,
           promptId,
@@ -805,6 +895,8 @@ it.each(
         expect(descriptor.v).toBe(3);
         expect(prepare).not.toHaveBeenCalled();
         expect(execute).not.toHaveBeenCalled();
+        // 【補足】置き換えワーカーのハーネスで永続待機を解決し、準備済みの継続を採用（adopt）する。
+        // 採用後は置き換え側のアクティベーション ID で 'model_output_committed' フェーズから再開可能になる。
         const harness = createManagedHarnessHandle(replacement);
         await harness.resolveDurableWait();
         await harness.adoptPreparedContinuation(promptId);
@@ -816,6 +908,8 @@ it.each(
             continuation: { phase: 'model_output_committed' },
           },
         });
+        // 【補足】skill の場合: 計画にコマンドステップ（拡張コマンドを shell で実行する手順）が保存されている。
+        // 許可されていれば、保存済みバッチを再開して拡張コマンドがちょうど 1 回実行されることを確認する。
         if (publicTool === 'skill') {
           expect(saved!.plan.commandStep).toMatchObject({
             toolName: 'shell',
@@ -855,6 +949,9 @@ it.each(
             expect(commandExecute).toHaveBeenCalledTimes(1);
           }
         }
+        // 【補足】公開 shell の run_shell_command の場合: 計画に publicationId（UUID）が保存されている。
+        // 許可されていれば再開を試み、prepareV3（実際の実行準備）が保存された識別子で呼ばれることを確認する。
+        // prepareV3 は意図的に失敗させ、物理的な実行の手前で止める（結果は回復要求エラーになる）。
         if (publicShell && publicTool === 'run_shell_command') {
           expect(saved!.plan.calls[0].publicationId).toMatch(
             /^[a-f0-9-]{36}$/u,
@@ -935,6 +1032,19 @@ it.each(
 // extensionConfig on the turn does not exempt the owner gate. The harness
 // takeover entry's `session.extensions?.enabled` clause is a separate
 // route-level surface, recorded as a follow-up in the design doc.
+//
+// 日本語
+// A6 (G1): 保存済みバッチの所有者ゲート（owner gate）は、Hook/MCP 所有者の下でのコマンドステップ無し計画と、
+// configRevision がもう一致しないコマンドステップ計画を拒否する。一方、revision が一致するコマンドステップ計画は
+// ゲートを通過する（A3 のコマンドステップ後続処理は動き続ける）。ゲートが読むのは所有権と revision であって
+// 計画の中身ではないので、識別子だけを一致させた最小限の計画でこの条件だけを切り出して検証する
+// （計画の読み取りには別のテスト群がある）。
+// G2 の範囲: これはツールターン側の最終防衛線（backstop）を固定するもので、ターンに extensionConfig が
+// あっても所有者ゲートが免除されないことも含む。ハーネスの引き継ぎ（takeover）入口にある
+// `session.extensions?.enabled` の条件は別のルートレベルの面であり、設計書に後続課題として記録されている。
+// 【補足】各行のパラメータ: hooks/mcp = ターンに Hook/MCP セッションがあるか（mcp は 'durable' 永続所有者か
+// 'activation' アクティベーション単位所有者か）、planOwner = 計画の runtimeSessionId が Turn 所有者か MCP 所有者か、
+// commandStep = 計画のコマンドステップ（なし / revision 不一致 / 一致）、verdict = 期待結果（拒否 / 通過）。
 it.each([
   {
     owner: 'hooks',
@@ -1041,10 +1151,14 @@ it.each([
     try {
       const promptId = randomUUID();
       // S6b: an MCP Session resumes a plan saved on its own durable owner.
+      // S6b: MCP セッションは、自身の永続所有者の下で保存された計画を再開する。
       const mcpOwner =
         mcp === 'activation'
           ? 'hooks-activation-a6'
           : hostedDurableMcpOwnerId(sessionKey, undefined);
+      // 【補足】パラメータに応じて Hook / MCP / extensionConfig を持つターンを作る。Hook と MCP は
+      // ゲートが参照するプロパティ（broker.runtimeSessionId など）だけを持つ偽物で十分。
+      // `import('./x.js').Type` は import 文を書かずに型だけを参照する TypeScript の構文。
       const turn = new HostedWorkspaceToolTurn(
         { baseUrl: 'http://127.0.0.1:1', token: 'fixture-no-traffic' },
         session,
@@ -1086,6 +1200,7 @@ it.each([
             : {}),
         },
       );
+      // 【補足】ゲート判定に必要な識別子だけを持つ最小限の保存済み計画。
       const saved = {
         plan: {
           promptId,
@@ -1114,6 +1229,7 @@ it.each([
       const error = await turn
         .resumeSavedNativeBatch(saved, 1, new AbortController().signal)
         .catch((cause: unknown) => cause);
+      // 【補足】拒否の場合は、原因（cause）が文字列 'Unsupported saved batch owner.' の回復要求エラーになる。
       if (verdict === 'refuse') {
         expect(error).toBeInstanceOf(HostedToolRecoveryRequiredError);
         expect((error as HostedToolRecoveryRequiredError).cause).toBe(
@@ -1125,6 +1241,12 @@ it.each([
         // family error with the TypeError as its cause — never the owner
         // refusal's string cause. Dropping `!plan.commandStep &&` from the
         // gate's first arm turns this row into the owner refusal and reds it.
+        //
+        // 日本語
+        // ゲートを通過した場合: ターンはフィクスチャの到達不能なブローカーに対してウォームアップを試み、
+        // 再開処理はその通信失敗を同系統のエラーで包む。cause は TypeError（fetch failed）であり、
+        // 所有者拒否の文字列 cause には決してならない。ゲートの最初の条件から `!plan.commandStep &&` を
+        // 取り除くと、この行は所有者拒否になりテストが失敗する（＝その条件を固定するテスト）。
         expect(error).toBeInstanceOf(HostedToolRecoveryRequiredError);
         const cause = (error as HostedToolRecoveryRequiredError).cause;
         expect(cause).toBeInstanceOf(TypeError);

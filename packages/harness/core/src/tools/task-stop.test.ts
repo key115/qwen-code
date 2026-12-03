@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: task-stop.ts の TaskStopTool（TaskStop ツール）の単体テスト。
+// TaskStop はモデルが「バックグラウンドで動いているタスク」を ID 指定で止めるためのツール。
+// タスクは tasks/task-registry.ts の TaskRegistry に登録されており、種類（type）ごとに停止方法が違う:
+// - local_bash: バックグラウンド実行中のシェルコマンド
+// - local_agent / in_process_teammate: バックグラウンドのサブエージェント・チームメイト
+// - local_workflow: ワークフロー（複数エージェントを動かすスクリプト）
+// - internal_agent: 内部用エージェント（メモリ抽出など。killable なものだけ停止可）
+// 実プロセスの終了処理は ExecutionLifecycleService.kill をスパイ（spyOn）して呼ばれ方だけ確認する。
+// 停止後に SDK 向けイベント（task_updated / task_notification / background_tasks_changed）が
+// 正しい順で 1 回ずつ出ることも agents/subagent-sdk-events.ts の drain で確認している。
 import {
   afterEach,
   beforeEach,
@@ -29,6 +39,9 @@ import type {
 } from '../tasks/unified-task.js';
 import { TaskStopTool } from './task-stop.js';
 
+// 【補足】以下 4 つは各タスク種別のテスト用データを作るファクトリ関数。
+// 既定値に overrides を上書きして使う（Java のテストデータビルダーに相当）。
+// id はレジストリ内部 ID、publicId はモデルに見せる ID で、TaskStop には publicId を渡す。
 function bashTask(overrides: Partial<BashUnifiedTask> = {}): BashUnifiedTask {
   return {
     id: 'b-b12345678',
@@ -129,6 +142,8 @@ describe('TaskStopTool', () => {
   let config: Config;
   let killSpy: MockInstance<typeof ExecutionLifecycleService.kill>;
 
+  // 【補足】毎回新しいレジストリと最小限の Config スタブを用意し、
+  // ExecutionLifecycleService.kill は実際には何もしない（Promise を即 resolve する）モックにする。
   beforeEach(() => {
     registry = new TaskRegistry();
     config = {
@@ -145,6 +160,9 @@ describe('TaskStopTool', () => {
     disposeSessionEventQueue('session-1');
   });
 
+  // 【補足】TaskStop を実行するヘルパー。agentId を渡すと「そのサブエージェントから呼ばれた」扱いになり、
+  // 省略するとメインセッションからの呼び出しになる（所有者チェックのテストで使い分ける）。
+  // executeWithContext! の `!` は「undefined ではない」と型チェッカーに伝える非 null アサーション。
   async function stop(taskId: string, agentId?: string) {
     const tool = new TaskStopTool(config);
     // @ts-expect-error createInvocation is protected by the declarative tool API.
@@ -157,6 +175,8 @@ describe('TaskStopTool', () => {
     });
   }
 
+  // 【補足】モデルに見せるツール説明文とパラメータ説明が一字一句期待どおりであることを確認する。
+  // 説明文はモデルの振る舞い（いつ・どう使うか）に直結するため、意図しない変更を検出する目的。
   it('uses the exact model-visible TaskStop description', () => {
     const schema = new TaskStopTool(config).getSchema();
     const parameters = schema.parametersJsonSchema as {
@@ -176,6 +196,9 @@ describe('TaskStopTool', () => {
     );
   });
 
+  // 【補足】存在しない ID と、既に完了したタスクに対するエラーメッセージを確認する。
+  // 存在しない場合は診断用データ（tool_error_* フィールド）に「参照先が見つからない」分類が入り、
+  // かつ ID 文字列そのものは診断データに含めない（テレメトリ等へ機微な値を漏らさない）こと。
   it('returns the reference not-found and not-running errors', async () => {
     const missingResult = await stop('private-task-id');
     expect(missingResult.llmContent).toBe(
@@ -207,6 +230,7 @@ describe('TaskStopTool', () => {
     );
   });
 
+  // 【補足】あるサブエージェントが起動したタスクを、別のサブエージェントは停止できないこと（権限チェック）。
   it('prevents one agent from stopping another owner\'s task', async () => {
     registry.register(bashTask({ ownerAgentId: 'agent-owner' }));
 
@@ -216,6 +240,7 @@ describe('TaskStopTool', () => {
     expect(killSpy).not.toHaveBeenCalled();
   });
 
+  // 【補足】一方メインセッション（agentId なし）は子エージェントのタスクも停止できること。
   it('allows the main session to stop a task owned by a child agent', async () => {
     registry.register(bashTask({ ownerAgentId: 'agent-owner' }));
 
@@ -228,6 +253,7 @@ describe('TaskStopTool', () => {
     expect(killSpy).toHaveBeenCalledWith(101);
   });
 
+  // 【補足】killable でない internal_agent は停止手段がないため「未対応のタスク種別」として拒否すること。
   it('rejects task types without a background stop handler', async () => {
     registry.register(internalAgentTask());
 
@@ -236,6 +262,8 @@ describe('TaskStopTool', () => {
     );
   });
 
+  // 【補足】killable=true の内部メモリエージェントは停止でき、状態が killed・通知済みになり、
+  // SDK イベントが「更新 → 停止通知 → バックグラウンドタスク一覧の変化」の順で出ることを確認する。
   it('stops a killable internal memory agent', async () => {
     registry.register(
       internalAgentTask({
@@ -279,6 +307,8 @@ describe('TaskStopTool', () => {
     ]);
   });
 
+  // 【補足】バックグラウンド bash タスクを停止し、結果には参照用フィールド（メッセージ・ID・種別・コマンド）
+  // だけが含まれることを確認する（toEqual は余分なフィールドがあると失敗する厳密比較）。
   it('stops a local bash task and returns only the reference fields', async () => {
     registry.register(bashTask());
 
@@ -293,6 +323,9 @@ describe('TaskStopTool', () => {
     });
   });
 
+  // 【補足】バックグラウンドエージェントの停止。kill が markNotified より先に呼ばれること
+  // （mock.invocationCallOrder で呼び出し順を比較）と、停止通知が 1 回だけ出ることを確認する。
+  // 先に通知済みにしてしまうと、kill 時の完了通知と二重にならない／欠けないようにする順序保証のため【推測】。
   it('marks a local agent killed and emits one stopped notification', async () => {
     registry.register(agentTask());
     const markNotifiedSpy = vi.spyOn(
@@ -340,6 +373,8 @@ describe('TaskStopTool', () => {
     ]);
   });
 
+  // 【補足】エージェントチームのチームメイトは、タスク ID の代わりにエージェント ID（name@team）や
+  // 素の名前でも停止できることを確認する（ツール説明文に書かれている仕様）。
   it.each([
     ['agent ID', 'researcher@team'],
     ['bare name', 'researcher'],
@@ -363,6 +398,7 @@ describe('TaskStopTool', () => {
     expect(killSpy).toHaveBeenCalledWith(202);
   });
 
+  // 【補足】アイドル状態の同一プロセス内チームメイトも、通常のエージェントと同じ流れで停止できること。
   it('stops an idle in-process teammate through the same task lifecycle', async () => {
     registry.register(
       agentTask({
@@ -386,6 +422,11 @@ describe('TaskStopTool', () => {
     expect(killSpy).toHaveBeenCalledWith(202);
   });
 
+  // 【補足】ワークフローの停止を検証する:
+  // 1. 全体の AbortController と各エージェントの AbortController が reason='task_stop' で中断される
+  // 2. レジストリ上は killed・通知済みになり、コントローラー参照は解放（undefined）される
+  // 3. kill は 1 回だけ、イベントは 1 組だけ出る
+  // 4. 2 回目の停止は「実行中ではない」となり、kill もイベントも追加で発生しない（冪等性）
   it('stops a local workflow and emits one killed/stopped event pair', async () => {
     const topController = new AbortController();
     const agentController = new AbortController();
@@ -450,6 +491,8 @@ describe('TaskStopTool', () => {
     expect(drainSubagentSdkEvents('session-1', () => true)).toEqual([]);
   });
 
+  // 【補足】registry.kill() の後にタスクが killed 状態で確認できない（ここでは削除されてしまう）場合、
+  // 成功と報告しないことを確認する。実際に止まったか分からないのに「停止しました」と言わないため。
   it('does not report success when the workflow kill cannot be confirmed', async () => {
     registry.register(workflowTask());
     vi.spyOn(registry, 'kill').mockImplementation((taskId) => {
@@ -463,6 +506,7 @@ describe('TaskStopTool', () => {
     expect(drainSubagentSdkEvents('session-1', () => true)).toEqual([]);
   });
 
+  // 【補足】一時停止中（paused）のワークフローは「実行中ではない」として停止対象外になること。
   it('does not stop a paused workflow', async () => {
     registry.register(workflowTask({ status: 'paused', notified: true }));
 

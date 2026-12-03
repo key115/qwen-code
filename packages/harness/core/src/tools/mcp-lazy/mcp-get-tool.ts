@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: lazy MCP モードの「詳細取得用メタツール」mcp_get の実装。
+// 完全修飾名（mcp__サーバー__ツール）を受け取り、そのツールの説明・入力 JSON Schema・
+// サーバー名・元のツール名を JSON で返す。LLM は mcp_list で名前を見つけ、mcp_get で
+// スキーマを確認してから mcp_call で実行する。index.ts の registerLazyMcpMetaTools() で登録される。
+
 import type { Config } from '../../config/config.js';
 import { defineDeclarativeTool } from '../define-tool.js';
 import { Kind } from '../tools.js';
@@ -23,6 +28,14 @@ interface McpGetParams {
  * (description, JSON Schema for inputs, server name).
  *
  * Always pair with `mcp_list` (to discover names) and `mcp_call` (to invoke).
+ *
+ * 日本語
+ * lazy モードの内容確認（introspection）ツール — 1 つの MCP ツールの完全なメタデータ
+ * （説明、入力の JSON Schema、サーバー名）を取得する。
+ *
+ * 必ず `mcp_list`（名前の発見）と `mcp_call`（呼び出し）と組み合わせて使う。
+ * 【補足】ツールが見つからない場合は、名前の最後の `__` 以降（ツール名部分）を含む候補を
+ * 最大 5 件「Did you mean」として提示し、LLM が自己修正できるようにする。
  */
 export const McpGetTool = defineDeclarativeTool<
   McpGetParams,
@@ -85,6 +98,9 @@ export const McpGetTool = defineDeclarativeTool<
       };
     }
     // 查询单个目标时沿用它的初始化身份；读取 schema 不等于激活所属插件。
+    // （訳）単一の対象を照会するときは、その初期化時の身元（マーケットプレイス情報）をそのまま使う。
+    // スキーマを読むことは、所属プラグインを有効化（実際に使用）したことにはならない。
+    // 【補足】そのためここではマーケットプレイス情報だけを記録し、pluginName 等は記録しない。
     if (ctx.extensionExecutionRawRecord) {
       Object.assign(
         ctx.extensionExecutionRawRecord,

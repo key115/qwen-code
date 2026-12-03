@@ -4,9 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// Qwen Code の「インストール／リリース配布」まわりのスクリプト群をまとめて検証するテスト。
+// 対象は大きく 4 種類:
+//   1. インストーラー本体 scripts/installation/install-qwen-standalone.{sh,bat,ps1} と
+//      アンインストーラー uninstall-qwen-standalone.{sh,ps1}（ソース文字列の検査と、実際に実行する E2E）
+//   2. スタンドアロン配布アーカイブ（Node.js/Bun ランタイム同梱の qwen-code-<target>.tar.gz/.zip）を作る
+//      scripts/create-standalone-package.js / scripts/build-standalone-release.js
+//   3. ホスティング用インストーラー資産を作る scripts/build-hosted-installation-assets.js と
+//      リリース成果物を検証する scripts/verify-installation-release.js（SSRF 対策のホスト判定を含む）
+//   4. GitHub Actions のリリースワークフロー（.github/workflows/release.yml 等）の配線
+// 【補足】vitest（Java の JUnit に相当）で書かれた Node.js の ESM テスト。CI では
+// scripts/tests 配下のテストとして実行される。テストの多くは「スクリプトのソースに特定の文字列が
+// 含まれる／含まれない」を確認する“ソース固定（pin）”テストで、リファクタで重要な防御処理が
+// 消えたときに CI を赤くするための回帰ガードになっている。
 import { describe, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
 
+// 【補足】vi.importActual() は「モックされていない本物のモジュール」を取得する vitest の API。
+// 他のテスト設定で node:fs などがモックされても影響を受けないよう、実ファイル操作用に本物を使う。
+// トップレベル await はファイルが ESM（"type": "module"）なので使える（CommonJS では不可）。
 const {
   appendFileSync,
   chmodSync,
@@ -27,6 +44,8 @@ const { tmpdir } = await vi.importActual('node:os');
 const path = await vi.importActual('node:path');
 const { pathToFileURL } = await vi.importActual('node:url');
 const readScript = (path) => readFileSync(path, 'utf8');
+// 【補足】テスト対象スクリプトは動的 import（await import(url)）で読み込むため、
+// ファイルパスを file:// 形式の URL に変換しておく（ESM の import は URL 指定が確実なため）。
 const standaloneReleaseScriptUrl = pathToFileURL(
   path.resolve('scripts/build-standalone-release.js'),
 ).href;
@@ -44,11 +63,21 @@ const releaseScriptUtilsUrl = pathToFileURL(
 ).href;
 // These E2E cases execute the Unix shell installer and POSIX symlink behavior.
 // Windows batch behavior has separate Windows-only E2E coverage below.
+//
+// 日本語
+// この E2E ケースは Unix のシェルインストーラーと POSIX のシンボリックリンク挙動を実際に実行する。
+// Windows のバッチ（.bat）の挙動は、後述の Windows 専用 E2E で別途カバーしている。
+// 【補足】itOnUnix / itOnWindows は「その OS でだけ実行し、他では skip する」it の別名。
 const itOnUnix = process.platform === 'win32' ? it.skip : it;
 const itOnWindows = process.platform === 'win32' ? it : it.skip;
 // The POSIX fixture helpers shell out to the `zip` and `unzip` binaries.
 // Local minimal images may omit them, but CI must keep the archive-safety
 // cases active.
+//
+// 日本語
+// POSIX 用のフィクスチャ（テスト用データ）作成ヘルパーは `zip` / `unzip` コマンドを外部実行する。
+// ローカルの最小構成イメージにはこれらが無いことがあるが、CI ではアーカイブ安全性のテストを
+// 必ず有効にしておく必要がある（だから CI で zip が無ければ skip せずエラーにする）。
 const zipAvailable =
   process.platform === 'win32' ||
   (spawnSync('zip', ['--version']).error === undefined &&
@@ -61,7 +90,13 @@ if (process.env.CI && process.platform !== 'win32' && !zipAvailable) {
 const itWithZip = zipAvailable ? it : it.skip;
 const itOnUnixWithZip = zipAvailable ? itOnUnix : it.skip;
 
+// 【補足】インストーラースクリプト本体（.sh / .bat / .ps1）のソースを文字列として読み、
+// 必要な機能・安全策が入っていること、古い方式（nvm 導入や npm prefix 書き換え等）が
+// 戻っていないことを固定するテスト群。実行はしない（実行する E2E は後半の describe）。
 describe('installation scripts', () => {
+  // 【補足】Linux/macOS 用インストーラーが「軽量」であること＝nvm のインストールや
+  // ~/.npmrc の書き換えなど、ユーザー環境を大きく変える処理を含まないことを確認する。
+  // 一方で Node.js 22 以上の要求、npm パッケージ指定、ロゴ表示などの必須要素は含むこと。
   it('keeps the Linux/macOS installer lightweight', () => {
     const script = readScript(
       'scripts/installation/install-qwen-standalone.sh',
@@ -95,6 +130,13 @@ describe('installation scripts', () => {
     expect(script).not.toContain('rm -rf $(shell_quote "${install_dir}")');
   });
 
+  // 【補足】code-server 方式（ランタイム同梱アーカイブを落として展開する方式）のインストールに
+  // 必要な機能がシェルスクリプトに揃っているかを確認する。主な観点:
+  //   - --method/--mirror/--base-url/--archive オプション
+  //   - SHA256SUMS によるチェックサム検証、アーカイブ内の危険なパス／シンボリックリンク拒否
+  //   - Aliyun ミラー失敗時は GitHub ミラー、さらに失敗したら npm へフォールバック
+  //   - curl/wget のタイムアウト・リトライ設定、Ctrl+C 時にダウンロードプロセスを kill する処理
+  //   - シェルの rc ファイルへの PATH 追記ブロック（begin/end マーカー付き）
   it('supports code-server-style standalone install on Linux/macOS', () => {
     const script = readScript(
       'scripts/installation/install-qwen-standalone.sh',
@@ -215,6 +257,8 @@ describe('installation scripts', () => {
     expect(script).not.toContain('-print -quit');
   });
 
+  // 【補足】Windows 用バッチインストーラーも同様に軽量であること（Node.js を直接インストール
+  // する等の重い処理を含まない）と、危険な削除コマンドが残っていないことを確認する。
   it('keeps the Windows installer lightweight', () => {
     const script = readScript(
       'scripts/installation/install-qwen-standalone.bat',
@@ -274,6 +318,10 @@ describe('installation scripts', () => {
     expect(script).not.toContain('del /F /Q "!INSTALLED_BIN!"');
   });
 
+  // 【補足】Windows バッチ版のスタンドアロンインストール機能を確認する。Get-FileHash や
+  // certutil に頼らずチェックサムを検証すること、ファイル名の完全一致で SHA256SUMS を引くこと、
+  // ARM64 を検出対象にしない（npm にフォールバックさせる）ことなどを固定する。
+  // readBatchRoutine() はバッチ内の :Label から次のラベルまでを切り出すヘルパー（ファイル末尾参照）。
   it('supports code-server-style standalone install on Windows', () => {
     const script = readScript(
       'scripts/installation/install-qwen-standalone.bat',
@@ -417,12 +465,18 @@ describe('installation scripts', () => {
     // ARM64 is intentionally not detected: RELEASE_TARGETS has no win-arm64
     // entry, so we want :DetectTarget to fall through to the unsupported-arch
     // branch and let the caller fall back to npm.
+    //
+    // 日本語
+    // ARM64 はあえて検出しない: RELEASE_TARGETS に win-arm64 が無いため、:DetectTarget は
+    // 「未対応アーキテクチャ」の分岐に落ちて、呼び出し側が npm インストールにフォールバックするのが正しい。
     expect(script).not.toContain(
       'if /i "!PROCESSOR_ARCHITECTURE!"=="ARM64" set "TARGET=win-arm64"',
     );
     expect(script).not.toContain('%RANDOM%');
   });
 
+  // 【補足】.bat ファイルは cmd.exe の都合で改行が CRLF でないと誤動作することがあるため、
+  // .gitattributes で eol=crlf が指定されていること、実ファイルに LF だけの行が無いことを確認する。
   it('checks out the Windows standalone batch installer with CRLF line endings', () => {
     const attrs = execFileSync(
       'git',
@@ -448,6 +502,8 @@ describe('installation scripts', () => {
     expect(bareLfLines).toHaveLength(0);
   });
 
+  // 【補足】以下 3 つはテスト用ヘルパー自体のテスト。Windows の環境変数名は大文字小文字を
+  // 区別しないが、Node の env オブジェクトでは PATH と Path が別キーになり得るため両方に設定する。
   it('prepends fake Windows tools to both PATH casings', () => {
     const fakeBin = 'C:\\qwen-test-bin';
 
@@ -457,6 +513,8 @@ describe('installation scripts', () => {
     expect(env.Path).toMatch(/^C:\\qwen-test-bin;/);
   });
 
+  // 【補足】偽の curl.cmd（URL に応じて固定の応答を返すスタブ）が正しく作られることを確認する。
+  // destination が第 2 引数（%~2）から取られることなど、スタブ自体のバグを防ぐ。
   it('creates a fake Windows curl command script', () => {
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-curl-helper-'));
 
@@ -475,6 +533,10 @@ describe('installation scripts', () => {
     }
   });
 
+  // 【補足】prepareWindowsCommand() が PROCESSOR_ARCHITECTURE 等の上書き値を
+  // 「set "KEY=VALUE" && ...」の形でコマンド先頭に注入し、元の環境変数側の同名キーを
+  // 大文字小文字を無視して取り除くことを確認する（cmd.exe 経由だと env 指定だけでは確実に
+  // 上書きできないため）。
   it('injects Windows command overrides case-insensitively', () => {
     const prepared = prepareWindowsCommand(
       'call "C:\\tools\\install-qwen-standalone.bat"',
@@ -501,6 +563,8 @@ describe('installation scripts', () => {
     });
   });
 
+  // 【補足】バッチから PowerShell で検証スクリプトを実行する際、一時ファイルに .ps1 拡張子が
+  // 付くことを確認する（PowerShell は .ps1 以外のファイルを -File で実行できないため）。
   it('creates PowerShell validation scripts with a ps1 extension', () => {
     const script = readScript(
       'scripts/installation/install-qwen-standalone.bat',
@@ -515,7 +579,11 @@ describe('installation scripts', () => {
   });
 });
 
+// 【補足】scripts/release-script-utils.js の共通ユーティリティ（SHA256SUMS の解析、
+// CLI 引数パーサー parseArgs、エラー送出 fail）の単体テスト。リリース系スクリプト全体で共有される。
 describe('release-script-utils', () => {
+  // 【補足】BOM（先頭の \uFEFF）、空行、CRLF、バイナリモード記号「*」付きの行が混在しても
+  // ファイル名 → ハッシュ値の Map として正しく読めることを確認する。
   it('parses SHA256SUMS with BOM, empty lines, and CRLF', async () => {
     const { parseSha256Sums } = await import(releaseScriptUtilsUrl);
 
@@ -528,6 +596,7 @@ describe('release-script-utils', () => {
     expect(checksums.get('install-qwen-standalone.ps1')).toBe('c'.repeat(64));
   });
 
+  // 【補足】ハッシュが 64 桁の16進でない等の不正行は、黙って無視せず行番号付きで例外にする。
   it('rejects malformed SHA256SUMS entries', async () => {
     const { parseSha256Sums } = await import(releaseScriptUtilsUrl);
 
@@ -536,6 +605,7 @@ describe('release-script-utils', () => {
     ).toThrow(/Malformed SHA256SUMS line 1/);
   });
 
+  // 【補足】同じファイル名が 2 回出てきたら、どちらを信じるか曖昧になるので例外にする。
   it('rejects duplicate SHA256SUMS entries', async () => {
     const { parseSha256Sums } = await import(releaseScriptUtilsUrl);
     const first = 'a'.repeat(64);
@@ -548,6 +618,8 @@ describe('release-script-utils', () => {
     ).toThrow(/Duplicate SHA256SUMS entry for: install-qwen-standalone\.sh/);
   });
 
+  // 【補足】parseArgs の定義 defs は「オプション名 → { key: 結果オブジェクトのキー名, type }」。
+  // type が 'value' なら値を取り、'flag' なら true になる。ここでは --key=value 形式を確認。
   it('supports --key=value form in parseArgs', async () => {
     const { parseArgs } = await import(releaseScriptUtilsUrl);
     const defs = {
@@ -569,6 +641,8 @@ describe('release-script-utils', () => {
     expect(args.outDir).toBe('/tmp/build');
   });
 
+  // 【補足】未知オプションや値の欠落（--out-dir の直後が別オプションや「-」始まりの値を含む）を
+  // エラーにする。値の取り違えでリリース先ディレクトリを誤るのを防ぐため。
   it('rejects unknown options and missing values', async () => {
     const { parseArgs } = await import(releaseScriptUtilsUrl);
     const defs = { '--out-dir': { key: 'outDir', type: 'value' } };
@@ -617,6 +691,8 @@ describe('release-script-utils', () => {
   });
 });
 
+// 【補足】以下の STUB_* は、ホスティング用インストーラー生成スクリプトの「入力ソース検査」を
+// テストするための最小限の偽インストーラー本文。必須パターン（--version の解釈など）だけを含む。
 const STUB_BAT_CONTENT =
   '@echo off\r\n' +
   'set "VERSION=%QWEN_INSTALL_VERSION%"\r\n' +
@@ -646,7 +722,16 @@ const STUB_UNINSTALL_PS1_CONTENT =
   'function Remove-CurrentCmdPathShim { }\n' +
   '$env:QWEN_UNINSTALL_PURGE = ""\n';
 
+// 【補足】スタンドアロン配布アーカイブの作成・リリース処理を検証するテスト群（このファイルで最大）。
+// 関係するスクリプト:
+//   - scripts/create-standalone-package.js: 1 ターゲット分のアーカイブを作る（dist/ + ランタイム同梱）
+//   - scripts/build-standalone-release.js: Node.js/Bun ランタイムをダウンロードし全ターゲット分を作る
+//   - scripts/build-hosted-installation-assets.js: Web 配信用インストーラー一式＋SHA256SUMS を作る
+//   - scripts/verify-installation-release.js: リリース成果物（ローカル or URL）を検証する
+// dist/ を書き換えるテストは ensureMinimalDist() で本物の dist/ を退避し、finally で復元する。
 describe('standalone release packaging', () => {
+  // 【補足】package.json の npm scripts と各スクリプトファイルの存在、および各スクリプトに
+  // 重要な処理（許可リスト、ランタイム検証、チェックサム）が含まれていることを固定する。
   it('defines a standalone packaging script', () => {
     const packageJson = JSON.parse(readScript('package.json'));
 
@@ -696,6 +781,10 @@ describe('standalone release packaging', () => {
     expect(releaseScript).toContain('verifyNodeArchive');
     // Archive names come from the shared standaloneArchiveName() helper so the
     // -opentui-preview flavor suffix stays consistent across release scripts.
+    //
+    // 日本語
+    // アーカイブ名は共通ヘルパー standaloneArchiveName() から生成する。こうすることで
+    // 「-opentui-preview」フレーバー（派生版）の接尾辞がリリース系スクリプト間で食い違わない。
     expect(releaseScript).toContain(
       'standaloneArchiveName(qwenTarget, runtime)',
     );
@@ -749,6 +838,14 @@ describe('standalone release packaging', () => {
     // with "Unexpected dist asset" at archive time, and an asset that must
     // ship inside the archive (the sandbox workers) must land in
     // DIST_ALLOWED_ENTRIES specifically, not the npm-only skip list.
+    //
+    // 日本語
+    // PR #12067 のレビューで入った回帰ガード: prepare-package.js の npm `files` リストと
+    // create-standalone-package.js の許可リストがずれてはいけない。
+    // DIST_ALLOWED_ENTRIES（とそのパターン）にも DIST_NPM_PACKAGE_ONLY_ENTRIES にも無いエントリがあると、
+    // アーカイブ作成時に "Unexpected dist asset" でリリースビルドが止まる。また、アーカイブに
+    // 必ず同梱すべき資産（サンドボックスのワーカー）は npm 専用のスキップリストではなく
+    // DIST_ALLOWED_ENTRIES 側に入っていなければならない。
     const prepareScript = readScript('scripts/prepare-package.js');
     const packageScript = readScript('scripts/create-standalone-package.js');
     const filesBlock = /files:\s*\[([\s\S]*?)\]/.exec(prepareScript);
@@ -770,6 +867,9 @@ describe('standalone release packaging', () => {
       if (topLevelEntry.includes('*')) {
         // Glob entries (today: '*.sb') are covered by
         // DIST_ALLOWED_ENTRY_PATTERNS rather than a literal name.
+        //
+        // 日本語
+        // グロブ指定のエントリ（現状は "*.sb"）は具体名ではなく DIST_ALLOWED_ENTRY_PATTERNS で扱う。
         expect(packageScript).toContain('DIST_ALLOWED_ENTRY_PATTERNS');
         continue;
       }
@@ -785,6 +885,12 @@ describe('standalone release packaging', () => {
     // the npm-only skip list is the wrong home for them — and they must be
     // required, so an archive that somehow lacked them fails at build time
     // rather than at first sandbox launch.
+    //
+    // 日本語
+    // サンドボックスのワーカーは実行時にインストール済みバンドルから解決されるので、アーカイブの
+    // lib/ にコピーされていなければならない（npm 専用スキップリストに置くのは誤り）。さらに
+    // 必須（DIST_REQUIRED_PATHS）にしておくことで、万一欠けたアーカイブは初回のサンドボックス起動時
+    // ではなくビルド時に失敗する。
     const requiredBlock = /DIST_REQUIRED_PATHS = \[([\s\S]*?)\]/.exec(
       packageScript,
     );
@@ -810,6 +916,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】スクリプトを実際に node で --help 付き起動し、import 時に副作用で処理が走らない
+  // （isMainModule() のときだけ本処理を実行する）ことと、ヘルプが出力されることを確認する。
   it('loads the standalone release packaging helper', () => {
     const releaseScript = readScript('scripts/build-standalone-release.js');
     expect(releaseScript).toMatch(
@@ -845,6 +953,8 @@ describe('standalone release packaging', () => {
     expect(verifierOutput).toContain('--base-url URL');
   });
 
+  // 【補足】verify-installation-release.js の CLI 引数エラー（未知オプション、値なし、
+  // --dir と --base-url の同時指定）が正しいメッセージで失敗することを、子プロセス実行で確認する。
   it('rejects invalid installation release verification CLI arguments', () => {
     const expectFail = (args, expectedOutput) => {
       let caughtError;
@@ -899,6 +1009,7 @@ describe('standalone release packaging', () => {
     );
   });
 
+  // 【補足】nodejs.org が配布する SHASUMS256.txt の形式を解析できることを確認する。
   it('parses Node.js SHASUMS entries', async () => {
     const { parseChecksums } = await import(standaloneReleaseScriptUrl);
 
@@ -914,6 +1025,9 @@ describe('standalone release packaging', () => {
     expect(checksums.get('node-v22.0.0-win-x64.zip')).toBe('b'.repeat(64));
   });
 
+  // 【補足】downloadWithRetry() のリトライを検証する。fetchImpl / sleepImpl を引数で差し替えられる
+  // 設計（依存性注入）なので、vi.fn() のモックで「1 回目失敗→2 回目成功」を再現し、実際には
+  // 待たずに待機時間（5 秒）だけを検証できる。console.warn も spy で黙らせて内容を確認する。
   it('retries a failed standalone runtime download', async () => {
     const { downloadWithRetry } = await import(standaloneReleaseScriptUrl);
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-download-retry-'));
@@ -942,6 +1056,10 @@ describe('standalone release packaging', () => {
       expect(fetchImpl.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
       // A real undici failure reads only "fetch failed"; the retry warning
       // has to surface error.cause or the log carries no actionable detail.
+      //
+      // 日本語
+      // 実際の undici（Node 組み込み fetch の実装）の失敗は "fetch failed" としか出ない。リトライ時の
+      // 警告で error.cause（本当の原因）を表示しないと、ログから原因を追えない。
       expect(warnSpy.mock.calls[0][0]).toContain('socket hang up');
       expect(readFileSync(destination, 'utf8')).toBe('runtime-bytes');
     } finally {
@@ -950,6 +1068,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】最大 5 回まで試行し、待機時間が 5s→10s→20s→40s と倍々に伸びる
+  // 指数バックオフ（exponential backoff）であることを確認する。
   it('keeps retrying a transient download until a later attempt succeeds', async () => {
     const { downloadWithRetry } = await import(standaloneReleaseScriptUrl);
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-download-retry-'));
@@ -973,6 +1093,10 @@ describe('standalone release packaging', () => {
 
       // A fourth transient failure must still leave one attempt, and a
       // success on the final attempt must still write the destination.
+      //
+      // 日本語
+      // 4 回目の一時的失敗の後でも試行が 1 回残っていなければならず、最後の試行で成功した場合も
+      // 保存先ファイルにきちんと書き込まれなければならない。
       expect(fetchImpl).toHaveBeenCalledTimes(5);
       expect(sleepImpl.mock.calls.map(([ms]) => ms)).toEqual([
         5_000, 10_000, 20_000, 40_000,
@@ -984,6 +1108,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】ダウンロード自体は成功しても verify（検証コールバック）が失敗したら再ダウンロードする。
   it('re-downloads a runtime archive that fails verification', async () => {
     const { downloadWithRetry } = await import(standaloneReleaseScriptUrl);
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-download-retry-'));
@@ -1008,6 +1133,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】HTTP 500 が続く場合、5 回試行した後で "Failed to download" として失敗する。
   it('fails the download after the final attempt', async () => {
     const { downloadWithRetry } = await import(standaloneReleaseScriptUrl);
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-download-retry-'));
@@ -1038,6 +1164,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】プロキシの中間ページ（HTML）などが返り、SHASUMS256.txt に必要なアーカイブが
+  // 載っていない場合は、壊れた応答とみなして再取得することを確認する。
   it('re-downloads a checksum list that omits the runtime archives', async () => {
     const { downloadRuntimeChecksums } = await import(
       standaloneReleaseScriptUrl
@@ -1074,6 +1202,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】it.each は同じテストをパラメータを変えて複数回実行する（JUnit の @ParameterizedTest 相当）。
+  // Node.js と Bun それぞれで、チェックサム一覧に無いアーカイブを全部まとめてエラー表示することを確認。
   it.each([
     {
       runtime: 'node',
@@ -1124,6 +1254,8 @@ describe('standalone release packaging', () => {
     },
   );
 
+  // 【補足】downloadRuntimeArchive() が毎回の試行後に SHA-256 を照合し、途中で切れた
+  // （truncated）ダウンロードを受け入れずに取り直すことを確認する。
   it('verifies the runtime archive checksum after every download attempt', async () => {
     const { downloadRuntimeArchive } = await import(standaloneReleaseScriptUrl);
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-download-retry-'));
@@ -1156,6 +1288,10 @@ describe('standalone release packaging', () => {
       // The truncated first download fails the checksum verify, so the retry
       // re-fetches: dropping the verify wiring would accept the corrupt
       // bytes after a single fetch and leave them on disk.
+      //
+      // 日本語
+      // 途中で切れた 1 回目のダウンロードはチェックサム検証に失敗するので、リトライで取り直す。
+      // 検証の配線が外れると、壊れたバイト列を 1 回の取得で受け入れてディスクに残してしまう。
       expect(fetchImpl).toHaveBeenCalledTimes(2);
       expect(warnSpy.mock.calls[0][0]).toContain(
         'Checksum verification failed for node-v22.0.0-linux-x64.tar.xz',
@@ -1183,12 +1319,19 @@ describe('standalone release packaging', () => {
     ).toBe('bun-linux-x64.zip');
   });
 
+  // 【補足】ヘルパー単体のテストだけでは「本番の処理が本当にそのヘルパーを呼んでいるか」は
+  // 分からない。そこでリリーススクリプトのソースを正規化して、呼び出し箇所とリトライ定数を固定する。
   it('routes every standalone runtime download through the retry wrapper', () => {
     const releaseScript = readScript('scripts/build-standalone-release.js');
     // Pin the wiring, not its spelling: strip comments and collapse
     // whitespace so a reflow or an added comment cannot turn a source-text
     // pin red while the wiring is intact. The archive leg's verify wiring is
     // pinned behaviourally by the downloadRuntimeArchive test above.
+    //
+    // 日本語
+    // 書き方ではなく配線（どの関数がどこから呼ばれるか）を固定する: コメントを除去し空白をまとめるので、
+    // 改行位置の変更やコメント追加では赤くならない。アーカイブ取得側の検証配線は、上の
+    // downloadRuntimeArchive のテストで振る舞いとして固定済み。
     const normalised = releaseScript
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/\/\/[^\n]*/g, '')
@@ -1199,11 +1342,22 @@ describe('standalone release packaging', () => {
     // Every needle avoids `//` and newlines, so all can match against
     // `normalised`; that transform truncates string literals containing
     // `//`, so a URL-bearing needle here would silently never match.
+    //
+    // 日本語
+    // ヘルパー自身のテストは、リリース処理がそれを呼ばなくなっても緑のままなので、呼び出し箇所と
+    // リトライ定数をソースで固定する。検索文字列はどれも `//` や改行を含まないので `normalised` に
+    // 対して照合できる。この変換は `//` を含む文字列リテラルを途中で切ってしまうため、URL を含む
+    // 検索文字列を使うと黙って一致しなくなる点に注意。
     expect(normalised.match(/await downloadWithRetry\(/g)).toHaveLength(2);
     expect(normalised.match(/await downloadFile\(/g)).toHaveLength(1);
     // The archive leg: packageTarget must route through the verifying helper
     // with the shared checksum map and label: dropping the call or either
     // argument leaves the helper exercised but the release path unverified.
+    //
+    // 日本語
+    // アーカイブ取得側: packageTarget は共有チェックサム Map とラベルを渡して検証付きヘルパーを
+    // 経由しなければならない。呼び出しや引数のどちらかが抜けると、ヘルパーはテストされていても
+    // リリース処理は未検証のままになる。
     expect(normalised.match(/await downloadRuntimeArchive\(/g)).toHaveLength(1);
     expect(normalised).toMatch(
       /await downloadRuntimeArchive\(\{[^;]*checksums,[^;]*label: runtimeLabel\(runtime\)/,
@@ -1211,6 +1365,10 @@ describe('standalone release packaging', () => {
     // The checksum leg: emptying this derivation (expectedArchives: [])
     // leaves the whole suite green while a truncated SHASUMS256.txt is
     // accepted instead of re-downloaded.
+    //
+    // 日本語
+    // チェックサム一覧側: この導出を空にする（expectedArchives: []）と、テストは全部緑のまま
+    // 途中で切れた SHASUMS256.txt が再取得されずに受け入れられてしまう。
     expect(normalised).toMatch(
       /downloadRuntimeChecksums\(\{[^;]*expectedArchives: RELEASE_TARGETS\.map/,
     );
@@ -1220,6 +1378,8 @@ describe('standalone release packaging', () => {
     expect(normalised).toContain('AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)');
   });
 
+  // 【補足】クリップボード用ネイティブモジュール（@teddyzhu/clipboard）の全プラットフォーム版が
+  // ロックされたバージョンで同梱対象になっていることを確認する。
   it('stages the locked clipboard packages for every release target', async () => {
     const { readClipboardPackageSpecs } = await import(
       standaloneReleaseScriptUrl
@@ -1242,6 +1402,10 @@ describe('standalone release packaging', () => {
 
     // The list tracks the root package.json optionalDependencies, so a newly
     // pinned platform package is staged automatically.
+    //
+    // 日本語
+    // このリストはルートの package.json の optionalDependencies に追従するので、新しく固定された
+    // プラットフォーム用パッケージは自動的に同梱対象になる。
     expect(readNodePtyPackageSpecs()).toEqual([
       '@lydell/node-pty@1.2.0-beta.10',
       '@lydell/node-pty-darwin-arm64@1.2.0-beta.10',
@@ -1284,6 +1448,15 @@ describe('standalone release packaging', () => {
     // target with no map entry would otherwise never be visited, deleting a
     // whole entry would merely remove an iteration, and an emptied map would
     // pass vacuously.
+    //
+    // 日本語
+    // 期待値は固定バージョンから導出し、バージョン一覧を一箇所で管理する。チェックは意図的に一方向:
+    // @lydell/node-pty-win32-arm64 は固定されているが、対応するターゲットは無い。Windows では
+    // prebuild のディレクトリ名がターゲット名と異なる（win-x64 -> win32-x64）ので、ターゲット名と
+    // パッケージ接尾辞を直接比べず、必ずマップを介して引く。
+    // ループは検証対象のマップではなく TARGETS から回す: そうしないと、マップに無いターゲットは
+    // 一度も検査されず、エントリ丸ごとの削除は単に反復が 1 回減るだけになり、マップを空にすると
+    // 何も検査せずに合格してしまう。
     const specs = readNodePtyPackageSpecs();
     for (const target of TARGETS.keys()) {
       const dir = TARGET_PREBUILD_DIR.get(target);
@@ -1298,6 +1471,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】assertStandaloneOutput() は SHA256SUMS に全ターゲット分のアーカイブがちょうど揃って
+  // いるかを確認する。余分な行（Extra）があれば失敗することを検証する。
   it('validates standalone release checksum output', async () => {
     const { assertStandaloneOutput, RELEASE_TARGETS } = await import(
       standaloneReleaseScriptUrl
@@ -1323,6 +1498,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】opentui-preview（Bun ランタイム版の試験的フレーバー）のアーカイブは、
+  // runtime に ['node', 'bun'] を指定した二系統ビルドのときだけ許可される。
   it('accepts opentui-preview archives only for a dual-flavor build', async () => {
     const { assertStandaloneOutput, RELEASE_TARGETS } = await import(
       standaloneReleaseScriptUrl
@@ -1348,6 +1525,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】sh / bat / ps1 の各インストーラーが --version 引数と QWEN_INSTALL_VERSION 環境変数で
+  // バージョンを指定できること、ps1 がダウンロード後にチェックサム検証することを確認する。
   it('installer scripts honor --version for hosted entrypoints', () => {
     const installShellSource = readScript(
       'scripts/installation/install-qwen-standalone.sh',
@@ -1389,6 +1568,8 @@ describe('standalone release packaging', () => {
     expect(installPowerShellSource).toContain('@args');
   });
 
+  // 【補足】PowerShell 版の入口スクリプトが、インストール後に「今開いているシェル」の PATH も
+  // 更新すること（新しいターミナルを開かなくても qwen が使える）を確認する。
   it('PowerShell hosted entrypoint refreshes the current Windows shell', () => {
     const installPowerShellSource = readScript(
       'scripts/installation/install-qwen-standalone.ps1',
@@ -1424,6 +1605,8 @@ describe('standalone release packaging', () => {
     );
   });
 
+  // 【補足】QWEN_NO_MODIFY_PATH=1 でない限り、インストール先 bin を User（または Machine）の
+  // PATH 環境変数に永続的に書き込むことを確認する。
   it('persists the Windows install bin unless PATH updates are disabled', () => {
     const script = readScript(
       'scripts/installation/install-qwen-standalone.bat',
@@ -1446,6 +1629,8 @@ describe('standalone release packaging', () => {
     );
   });
 
+  // 【補足】buildHostedInstallationAssets() が 5 つのインストーラー資産をコピーし（.bat は CRLF に
+  // 正規化）、SHA256SUMS を生成すること、.sh に実行権限があること、改ざんを検知できることを確認する。
   it('stages hosted installation assets with checksums', async () => {
     const {
       HOSTED_INSTALLATION_ASSET_NAMES,
@@ -1531,6 +1716,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】以下 4 つは、ホスティング用資産生成時の「入力ソース検査」のテスト。偽のリポジトリ
+  // ルートに STUB_* の内容を置き、必須パターン欠如や禁止パターン（バージョン固定）を検出できるか確認する。
   it('rejects hosted installer sources without pinned hosted behavior', async () => {
     const { buildHostedInstallationAssets } = await import(
       hostedInstallationScriptUrl
@@ -1638,6 +1825,10 @@ describe('standalone release packaging', () => {
       // The ps1 shim has every required behavior pattern but also contains
       // a hardcoded $env:QWEN_INSTALL_VERSION assignment, which must be
       // rejected by the forbidden-patterns guard.
+      //
+      // 日本語
+      // この ps1 シムは必須の振る舞いパターンをすべて含むが、$env:QWEN_INSTALL_VERSION への
+      // 固定値代入も含んでいる。これは禁止パターンのガードで拒否されなければならない。
       writeFileSync(
         path.join(sourceDir, 'install-qwen-standalone.ps1'),
         '# QWEN_INSTALL_VERSION documentation\n' +
@@ -1687,6 +1878,10 @@ describe('standalone release packaging', () => {
       // ps1 contains the exact docstring shipped in production
       // ("$env:QWEN_INSTALL_VERSION = 'vX.Y.Z'") as a `#` comment; the
       // forbidden-pattern guard must not regress on that documented example.
+      //
+      // 日本語
+      // ps1 には本番で出荷している説明文（"$env:QWEN_INSTALL_VERSION = 'vX.Y.Z'"）が `#` コメントとして
+      // 含まれている。禁止パターンのガードが、この説明用の例を誤検知するようになってはいけない。
       writeFileSync(
         path.join(sourceDir, 'install-qwen-standalone.ps1'),
         '# To pin a specific release, set $env:QWEN_INSTALL_VERSION before invoking,\n' +
@@ -1706,6 +1901,7 @@ describe('standalone release packaging', () => {
       );
 
       // Build should succeed (only resolves; throws would fail the test).
+      // ビルドは成功するはず（resolve するだけ。例外が出ればテストが失敗する）。
       await buildHostedInstallationAssets(tmpDir, { root: tmpRoot });
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
@@ -1713,6 +1909,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】出力先に古い資産（以前の別名 install など）が残っていたら誤って配信しないようエラーにする。
   it('rejects stale hosted installation assets in the output directory', async () => {
     const { buildHostedInstallationAssets } = await import(
       hostedInstallationScriptUrl
@@ -1730,6 +1927,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】以下は verifyReleaseDirectory()（ローカルのリリースディレクトリ検証）のテスト。
+  // writeStandaloneReleaseAssets() で正しい成果物一式を作り、改ざん・欠落・余分なファイルを検出できるか確認する。
   it('verifies release asset directory contents and checksums', async () => {
     const { EXPECTED_STANDALONE_ARCHIVE_NAMES, verifyReleaseDirectory } =
       await import(installationReleaseVerificationScriptUrl);
@@ -1843,6 +2042,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】成果物や SHA256SUMS がシンボリックリンクだと、検証対象と実際にアップロードされる
+  // 内容がすり替わる恐れがあるため、通常ファイル以外は拒否することを確認する。
   itOnUnix('rejects symlinked release assets and checksum files', async () => {
     const { EXPECTED_STANDALONE_ARCHIVE_NAMES, verifyReleaseDirectory } =
       await import(installationReleaseVerificationScriptUrl);
@@ -1881,6 +2082,9 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】以下は verifyReleaseBaseUrl()（公開 URL 上のリリース成果物検証）のテスト。
+  // fetchImpl を差し替えて実ネットワークに出ずに検証する。https 強制、リダイレクト不許可、
+  // プライベートアドレス拒否は SSRF（サーバー側から内部ネットワークへ不正アクセスさせる攻撃）対策。
   it('verifies release asset URLs from SHA256SUMS', async () => {
     const { EXPECTED_STANDALONE_ARCHIVE_NAMES, verifyReleaseBaseUrl } =
       await import(installationReleaseVerificationScriptUrl);
@@ -1966,6 +2170,8 @@ describe('standalone release packaging', () => {
     ).rejects.toThrow(/--base-url must use https/);
   });
 
+  // 【補足】302 リダイレクトでクラウドのメタデータ URL（169.254.169.254）へ誘導される攻撃を想定し、
+  // fetch を redirect: 'manual' で呼んでリダイレクト応答自体をエラーにすることを確認する。
   it('does not follow remote release redirects', async () => {
     const { verifyReleaseBaseUrl } = await import(
       installationReleaseVerificationScriptUrl
@@ -2034,15 +2240,19 @@ describe('standalone release packaging', () => {
       verifyReleaseBaseUrl('https://sub.localhost./releases/'),
     ).rejects.toThrow(/must not target a private network/);
     // IPv4-mapped IPv6
+    // IPv4 射影 IPv6 アドレス（IPv4-mapped IPv6）
     await expect(
       verifyReleaseBaseUrl('https://[::ffff:127.0.0.1]/releases/'),
     ).rejects.toThrow(/must not target a private network/);
     // IPv4-compatible IPv6
+    // IPv4 互換 IPv6 アドレス（IPv4-compatible IPv6）
     await expect(
       verifyReleaseBaseUrl('https://[::7f00:1]/releases/'),
     ).rejects.toThrow(/must not target a private network/);
   });
 
+  // 【補足】HEAD リクエストだけでは中身の正しさが分からないため、本体を GET で取得して
+  // ハッシュを照合することを確認する。
   it('downloads release archive bodies instead of relying on HEAD probes', async () => {
     const { EXPECTED_STANDALONE_ARCHIVE_NAMES, verifyReleaseBaseUrl } =
       await import(installationReleaseVerificationScriptUrl);
@@ -2101,6 +2311,10 @@ describe('standalone release packaging', () => {
             }
             // The first asset always fails (HEAD and Range); the rest succeed
             // on HEAD. Verifier should list only the failing one in the error.
+            //
+            // 日本語
+            // 最初の資産だけ常に失敗し（HEAD でも Range 付き GET でも）、残りは HEAD で成功する。
+            // 検証側はエラーメッセージに失敗したものだけを列挙すべき。
             if (url.endsWith(`/${unavailableAsset}`)) {
               return new Response(null, { status: 404 });
             }
@@ -2203,6 +2417,9 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】ここから下は create-standalone-package.js を子プロセスで実際に実行するテスト。
+  // 偽の dist/ と偽のランタイムアーカイブを用意し、アーカイブ作成の成否と中身を確認する。
+  // このテストは node 実行ファイルを含まないランタイムアーカイブを拒否することを確認する。
   it('rejects a runtime archive without a Node executable', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -2237,6 +2454,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】dist/cli-entry.js（スタンドアロン用の起動ラッパー）が無いと、対処法
+  // （npm run prepare:package）付きのエラーで止まることを確認する。
   itWithZip('requires the standalone cli-entry wrapper in dist', () => {
     const createdDist = ensureMinimalDist({ includeCliEntry: false });
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -2267,6 +2486,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】Generated UI の必須資産が 1 つでも欠けたら、ランタイム展開より前に失敗することを確認する。
   it.each([
     'main.js',
     'app.html',
@@ -2303,6 +2523,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】Windows 向け zip アーカイブを作り、展開して qwen.cmd シムなどの中身を確認する。
   itWithZip('packages a win-x64 standalone archive', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -2379,6 +2600,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】npm パッケージ専用の成果物（postinstall.js、patches 等）はアーカイブに入れないことを確認する。
   itWithZip('skips npm-only artifacts staged in dist', () => {
     const createdDist = ensureMinimalDist({
       includeNpmPackageArtifacts: true,
@@ -2442,6 +2664,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】環境変数 QWEN_STANDALONE_REQUIRE_AUDIO_CAPTURE_PREBUILD=1 のときは、音声キャプチャの
+  // ネイティブ prebuild が無ければ失敗する（リリース時に機能欠落版を出さないためのゲート）。
   it('requires the native audio prebuild when release packaging opts in', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -2536,6 +2760,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】Unix 向けアーカイブを作り、bin/qwen シムが同梱 node で lib/cli-entry.js を起動することを確認する。
   itOnUnix(
     'packages a Unix standalone archive through the CLI entry wrapper',
     () => {
@@ -2571,6 +2796,8 @@ describe('standalone release packaging', () => {
     },
   );
 
+  // 【補足】以下は、ネイティブモジュール（audio-capture / clipboard / node-pty）の同梱内容のテスト。
+  // 不要なテスト成果物やデバッグシンボル（.pdb）を含めず、ターゲットに合うものだけを入れることを確認する。
   itOnUnix('does not package audio-capture test artifacts', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -2690,6 +2917,11 @@ describe('standalone release packaging', () => {
       // the only thing that varies per target and the filter keys off the file
       // name, so staging them under linux-x64's layout pins the same line
       // without a Windows host.
+      //
+      // 日本語
+      // デバッグシンボル（PDB）を同梱するのは win-x64 だが、ターゲットごとに変わるのは prebuild の
+      // ディレクトリだけで、除外判定はファイル名で行う。だから linux-x64 の配置で置いても同じ処理行を
+      // 固定でき、Windows ホストが不要になる。
       const prebuildDir = path.join(
         extractDir,
         'qwen-code',
@@ -2709,6 +2941,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】QWEN_STANDALONE_REQUIRE_NODE_PTY_PREBUILD=1（ゲート ON）のとき、node-pty の prebuild が
+  // 無ければリリースビルドを失敗させることを Node/Bun 両フレーバーで確認する。
   itOnUnix.each(['node', 'bun'])(
     'fails the release build when a node-pty prebuild is missing under %s',
     (runtime) => {
@@ -2722,6 +2956,11 @@ describe('standalone release packaging', () => {
         // copyNodePtyAddon emits the same message on both, so a prefix-less
         // match is also satisfied by the warning a build prints before dying
         // for an unrelated reason.
+        //
+        // 日本語
+        // `Required ` が、致命的エラーにするゲート側と、機能を落として続行する側を区別する目印になる。
+        // copyNodePtyAddon はどちらでも同じメッセージを出すので、接頭辞なしで照合すると、無関係な理由で
+        // 失敗するビルドが事前に出す警告にも一致してしまう。
         expect(() =>
           packageFakeStandalone(
             tmpDir,
@@ -2740,6 +2979,7 @@ describe('standalone release packaging', () => {
     },
   );
 
+  // 【補足】ゲート OFF のときは失敗させず、node-pty 抜きのアーカイブを作って続行することを確認する。
   itOnUnix('still builds a PTY-less archive when the gate is off', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -2750,6 +2990,10 @@ describe('standalone release packaging', () => {
       // The converse arm: a polarity flip on the gate would throw here instead
       // of building, and degrade still has to ship an archive — just without
       // the addon it could not find.
+      //
+      // 日本語
+      // 逆側の確認: ゲートの判定が反転するとここでビルドせず例外になる。機能を落とす側でも
+      // アーカイブは出荷されなければならない（見つからなかったアドオンが入っていないだけ）。
       const archive = packageFakeStandalone(tmpDir, {}, { nativeModulesDir });
       const extractDir = path.join(tmpDir, 'extract');
       mkdirSync(extractDir, { recursive: true });
@@ -2782,6 +3026,13 @@ describe('standalone release packaging', () => {
   // reddens a swap of either name. Nothing here is POSIX-specific — the
   // packager is host-independent — so this arm is live on every lane instead
   // of only on test_windows.
+  //
+  // 日本語
+  // 上の 2 つのゲートのテストは linux-x64 を使うが、これは prebuild ディレクトリ名とターゲット名が
+  // 一致する唯一のターゲットなので、copyNodePtyAddon 内の `prebuildDirName` と `target` を取り違えても
+  // 区別できない。win-x64 は両者が異なる（win-x64 -> win32-x64）ため、ゲート ON で梱包すれば
+  // どちらの名前を取り違えても赤くなる。POSIX 固有の処理は無い（梱包処理はホスト非依存）ので、
+  // このケースは test_windows だけでなくすべての CI レーンで有効にしている。
   itWithZip(
     'bundles the win-x64 node-pty prebuild under its win32-x64 dir name',
     () => {
@@ -2827,6 +3078,10 @@ describe('standalone release packaging', () => {
         ).toBe(true);
         // The staged package name comes from the prebuild dir, never from the
         // target name, so the target-spelled directory must not exist.
+        //
+        // 日本語
+        // 同梱パッケージ名は prebuild ディレクトリ名から決まり、ターゲット名からは決して作られない。
+        // したがってターゲット名表記のディレクトリは存在してはいけない。
         const targetSpelled = path.join(scopedDir, 'node-pty-win-x64');
         expect(existsSync(targetSpelled)).toBe(false);
       } finally {
@@ -2836,6 +3091,8 @@ describe('standalone release packaging', () => {
     },
   );
 
+  // 【補足】Bun フレーバーの win-x64 版だけは node-pty を同梱しない（【推測】Bun on Windows では
+  // node-pty のネイティブアドオンが使えないため）。ゲート ON でも失敗しないことを確認する。
   itWithZip('omits node-pty only from the win-x64 bun archive', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -2876,6 +3133,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】Bun フレーバーは「-opentui-preview」付きのアーカイブ名になり、シムが Bun で起動し、
+  // manifest.json に runtime: bun が記録されることを確認する。通常（Node）版との違いも比較する。
   itOnUnix(
     'packages the bun flavor as an opentui-preview archive with a renderer-default shim',
     () => {
@@ -2952,6 +3211,7 @@ describe('standalone release packaging', () => {
           '"runtime": "bun"',
         );
         // Installer-compat mirror stays a regular file at the Node layout path.
+        // インストーラー互換用のミラーは、Node の配置パスに通常ファイル（シンボリックリンクでない）として残る。
         const compatNode = path.join(packageRoot, 'node', 'bin', 'node');
         expect(existsSync(compatNode)).toBe(true);
         expect(lstatSync(compatNode).isSymbolicLink()).toBe(false);
@@ -2960,6 +3220,7 @@ describe('standalone release packaging', () => {
         );
 
         // The classic flavor keeps a renderer-neutral shim.
+        // 通常（classic）フレーバーは、レンダラーに依存しない中立なシムのまま。
         const nodeArchive = packageFakeStandalone(tmpDir);
         expect(nodeArchive).toContain('qwen-code-linux-x64.tar.gz');
         const nodeExtractDir = path.join(tmpDir, 'extract-node');
@@ -2977,6 +3238,8 @@ describe('standalone release packaging', () => {
     },
   );
 
+  // 【補足】opentui-preview 用の簡易インストーラー（sh / ps1）がチェックサム検証を行い、
+  // PATH や本番インストーラーには触れないことを確認する。
   it('ships a thin opentui-preview installer pair', () => {
     const previewInstallShell = readScript(
       'scripts/installation/install-opentui-preview.sh',
@@ -2994,6 +3257,9 @@ describe('standalone release packaging', () => {
     );
     // Scratch-directory install only: never touches PATH or the hosted
     // installer chain.
+    //
+    // 日本語
+    // スクラッチディレクトリへのインストール専用: PATH にもホスティング版インストーラーの連鎖にも触れない。
     expect(previewInstallShell).not.toContain('PATH=');
     expect(previewInstallShell).not.toContain('install-qwen-standalone');
 
@@ -3007,6 +3273,8 @@ describe('standalone release packaging', () => {
     expect(previewInstallPs1).not.toContain('$env:PATH');
   });
 
+  // 【補足】簡易インストーラーを実際に実行し、ローカルのアーカイブを展開・再インストールできること、
+  // 不正な --tag / --target をネットワークアクセス前に拒否することを確認する。
   itOnUnix('installs a local preview archive with the thin installer', () => {
     const installer = 'scripts/installation/install-opentui-preview.sh';
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-preview-install-'));
@@ -3058,6 +3326,7 @@ describe('standalone release packaging', () => {
       ).toBe(true);
 
       // Reinstalling over an existing directory replaces it cleanly.
+      // 既存ディレクトリへの再インストールでも、きれいに置き換えられること。
       execFileSync(
         'sh',
         [installer, '--archive', archive, '--dir', installDir],
@@ -3070,6 +3339,7 @@ describe('standalone release packaging', () => {
       ).toBe(true);
 
       // Malformed tags/targets are rejected before any network access.
+      // 不正な形式のタグ／ターゲットは、ネットワークにアクセスする前に拒否されること。
       const badTag = spawnSync('sh', [installer, '--tag', '../evil'], {
         encoding: 'utf8',
       });
@@ -3087,6 +3357,8 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】以下 4 つは、Node ランタイム内のシンボリックリンクの扱い（安全なものは実体化、
+  // アーカイブ外を指すものや循環は拒否）と、クリップボード配置の不備検出のテスト。
   itOnUnix('rejects incomplete explicit clipboard staging', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -3189,6 +3461,7 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】dist/ に許可リスト外のファイル（デバッグ用キャッシュ等）があれば、誤って配布しないよう失敗する。
   itWithZip('rejects unexpected dist assets', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-package-test-'));
@@ -3219,6 +3492,9 @@ describe('standalone release packaging', () => {
     }
   });
 
+  // 【補足】GitHub Actions のリリースワークフロー（release.yml）とステップスクリプト、OSS 同期
+  // ワークフロー（sync-release-to-oss.yml）の配線を固定する。yaml の parse() で構造的に確認する箇所もある。
+  // AGENTS.md にある通り、ワークフローを変更したらこのテストも更新が必要。
   it('syncs standalone and hosted installation assets during release', () => {
     const releaseWorkflow = readScript('.github/workflows/release.yml');
     const releaseStepScript = readScript('.github/scripts/run-release-step.sh');
@@ -3226,6 +3502,10 @@ describe('standalone release packaging', () => {
 
     // The step script builds standalone archives, verifies them, and creates
     // the GitHub Release; release.yml keeps only the env wiring.
+    //
+    // 日本語
+    // ステップスクリプトがスタンドアロンアーカイブのビルド・検証・GitHub Release の作成を行い、
+    // release.yml は環境変数の配線だけを持つ。
     expect(releaseStepScript).toContain(
       'npm run package:standalone:release --',
     );
@@ -3239,6 +3519,13 @@ describe('standalone release packaging', () => {
     // into a neighbouring step's env, and the gate then silently reverts to
     // warn-and-degrade. The value stays the conditional expression because the
     // publish job also runs on forks, where the gate is deliberately off.
+    //
+    // 日本語
+    // ゲートは「実際に梱包処理を実行するステップ」に対して構造的に固定する: build-standalone-release.js は
+    // 環境変数を上書きせずに梱包処理を起動するので、値は create-standalone-package.js にこのステップの env
+    // からしか届かない。ファイル全体の部分文字列一致だと、その行がコメントアウトされたり隣のステップの env
+    // に移動したりしても緑のままで、ゲートは黙って「警告して機能を落とす」動作に戻ってしまう。値が
+    // 条件式のままなのは、publish ジョブはフォーク上でも動き、そこでは意図的にゲートを OFF にするため。
     const archiveStep = parse(releaseWorkflow).jobs.publish.steps.find(
       (step) => step.name === 'Build Standalone Archives',
     );
@@ -3251,6 +3538,10 @@ describe('standalone release packaging', () => {
     // Pin the operator, not just the variable name: these two sites are the
     // build-time decision, and an assertion that accepts either comparison
     // lets the flavor's default polarity flip without the suite noticing.
+    //
+    // 日本語
+    // 変数名だけでなく比較演算子まで固定する: この 2 箇所がビルド時の判定であり、どちらの比較でも
+    // 通る検査だと、フレーバーの既定の向きが反転してもテストが気付かない。
     expect(releaseWorkflow).toContain(
       "vars.OPENTUI_PREVIEW_RELEASE_ENABLED == 'true'",
     );
@@ -3264,6 +3555,7 @@ describe('standalone release packaging', () => {
     expect(releaseStepScript).toContain('dist/standalone/qwen-code-*');
     expect(releaseStepScript).toContain('dist/standalone/SHA256SUMS');
     // OSS upload logic must not remain in release.yml
+    // OSS へのアップロード処理は release.yml に残っていてはいけない
     expect(releaseWorkflow).not.toContain('secrets.ALIYUN_OSS_ACCESS_KEY_ID');
     expect(releaseWorkflow).not.toContain(
       'node scripts/upload-aliyun-oss-assets.js',
@@ -3272,6 +3564,10 @@ describe('standalone release packaging', () => {
 
     // sync-release-to-oss.yml handles OSS sync triggered by release publish;
     // its job guard is pinned exactly in release-sdk-workflow.test.js.
+    //
+    // 日本語
+    // OSS 同期は、リリース公開をトリガーとする sync-release-to-oss.yml が担当する。
+    // そのジョブの実行条件は release-sdk-workflow.test.js で厳密に固定している。
     expect(ossWorkflow).toContain(
       'npm run package:hosted-installation -- --out-dir dist/installation',
     );
@@ -3287,6 +3583,12 @@ describe('standalone release packaging', () => {
     // tag, so it derives the flavor from the archives the release actually
     // shipped. A repository variable describes the default branch instead, and
     // asking a pre-flavor tag for preview archives fails the sync.
+    //
+    // 日本語
+    // 同期ワークフローは任意のタグに対して再実行でき、ステップ定義はデフォルトブランチから、
+    // チェックアウトと成果物はそのタグから来る。そのため、フレーバーは実際にリリースされた
+    // アーカイブから導出する。リポジトリ変数はデフォルトブランチの状態を表すので、フレーバー導入前の
+    // タグに preview アーカイブを要求すると同期が失敗してしまう。
     expect(ossWorkflow).not.toContain('vars.OPENTUI_PREVIEW_RELEASE_ENABLED');
     expect(ossWorkflow).toContain('dist/standalone/*-opentui-preview.*');
     expect(ossWorkflow).toContain('steps.flavor.outputs.preview_args');
@@ -3334,6 +3636,10 @@ describe('standalone release packaging', () => {
     expect(verifyHostedStepIndex).toBeGreaterThan(syncHostedStepIndex);
     // Latest VERSION pointer must flip only after every release asset and
     // hosted installer object is uploaded and verified.
+    //
+    // 日本語
+    // 最新版を指す VERSION ポインタは、すべてのリリース資産とホスティング用インストーラーの
+    // アップロード・検証が終わった後でだけ切り替えなければならない（途中状態を公開しないため）。
     expect(publishLatestStepIndex).toBeGreaterThan(verifyHostedStepIndex);
     expect(ossWorkflow.slice(syncStepIndex, verifyStepIndex)).not.toContain(
       'releases/qwen-code/latest/VERSION',
@@ -3413,6 +3719,7 @@ describe('standalone release packaging', () => {
     );
   });
 
+  // 【補足】安定版（prerelease でない v* タグ）の CLI リリース後に VSCode 拡張も自動公開される設定を確認する。
   it('automatically publishes the VSCode companion after stable CLI releases', () => {
     const workflow = readScript(
       '.github/workflows/release-vscode-companion.yml',
@@ -3439,6 +3746,8 @@ describe('standalone release packaging', () => {
     expect(gitignore).not.toContain('!.qwen/e2e-tests/');
   });
 
+  // 【補足】INSTALLATION_GUIDE.md に、スタンドアロン版のネイティブモジュール対応状況などの
+  // 説明が記載されていることを確認する（ドキュメントと実装の乖離防止）。
   it('documents optional native module parity for standalone installs', () => {
     const guide = readScript('scripts/installation/INSTALLATION_GUIDE.md');
 
@@ -3460,6 +3769,11 @@ describe('standalone release packaging', () => {
     // guide has to say so instead of sending PTY users to an npm install. Bare
     // 'linux-arm64' also occurs in the release-artifact list, so pin the
     // sentence that names it as a covered PTY target (#11872).
+    //
+    // 日本語
+    // アーカイブには node-pty のラッパーとターゲット用 prebuild が同梱されているので、ガイドは
+    // PTY 利用者に npm インストールを勧めるのではなく、そう明記しなければならない。単なる
+    // 'linux-arm64' はリリース成果物の一覧にも出てくるため、PTY 対応ターゲットとして挙げている文そのものを固定する（#11872）。
     expect(guide).toContain('@lydell/node-pty');
     const flattenedGuide = guide.replace(/\s+/g, ' ');
     expect(flattenedGuide).toContain(
@@ -3471,6 +3785,8 @@ describe('standalone release packaging', () => {
     );
   });
 
+  // 【補足】アンインストーラーが「インストーラーが作ったものだけ」を消し、ユーザー設定は残す
+  // （QWEN_UNINSTALL_PURGE 指定時のみ削除）ことをソースで確認する。
   it('provides standalone uninstall scripts that clean install-owned files only', () => {
     const uninstallShellSource = readScript(
       'scripts/installation/uninstall-qwen-standalone.sh',
@@ -3512,6 +3828,9 @@ describe('standalone release packaging', () => {
   });
 });
 
+// 【補足】verify-installation-release.js の isPrivateOrReservedHost() の単体テスト。
+// --base-url に指定されたホストがループバック・プライベート・リンクローカル・クラウドメタデータ
+// などの内部アドレスなら true を返し、検証時の SSRF を防ぐ。IPv6 の各種表記も網羅的に確認する。
 describe('isPrivateOrReservedHost', () => {
   it('rejects empty hostname', async () => {
     const { isPrivateOrReservedHost } = await import(
@@ -3580,12 +3899,16 @@ describe('isPrivateOrReservedHost', () => {
       installationReleaseVerificationScriptUrl
     );
     // ::7f00:1 → 127.0.0.1 (loopback)
+    // ::7f00:1 → 127.0.0.1（ループバック）
     expect(isPrivateOrReservedHost('::7f00:1')).toBe(true);
     // ::a9fe:a9fe → 169.254.169.254 (cloud metadata)
+    // ::a9fe:a9fe → 169.254.169.254（クラウドのメタデータサービス）
     expect(isPrivateOrReservedHost('::a9fe:a9fe')).toBe(true);
     // ::a00:1 → 10.0.0.1 (private)
+    // ::a00:1 → 10.0.0.1（プライベート）
     expect(isPrivateOrReservedHost('::a00:1')).toBe(true);
     // ::c0a8:101 → 192.168.1.1 (private)
+    // ::c0a8:101 → 192.168.1.1（プライベート）
     expect(isPrivateOrReservedHost('::c0a8:101')).toBe(true);
   });
 
@@ -3598,6 +3921,7 @@ describe('isPrivateOrReservedHost', () => {
     expect(isPrivateOrReservedHost('example.com')).toBe(false);
     expect(isPrivateOrReservedHost('example.com.')).toBe(false);
     // Public IPv6
+    // 公開 IPv6 アドレス
     expect(isPrivateOrReservedHost('2607:f8b0:4004:800::200e')).toBe(false);
   });
 
@@ -3607,11 +3931,20 @@ describe('isPrivateOrReservedHost', () => {
     );
     // Decimal-encoded 127.0.0.1 — not 4 dotted parts, so parseIpv4Octets
     // returns null and the value is treated as a non-IP hostname (safe).
+    //
+    // 日本語
+    // 10 進表記の 127.0.0.1 — ドット区切り 4 部ではないので parseIpv4Octets は null を返し、
+    // IP ではないホスト名として扱われる（安全）。
     expect(isPrivateOrReservedHost('2130706433')).toBe(false);
     // Octal-encoded 127.0.0.1 — parsed as dotted quad but leading zeros
     // are interpreted as decimal by Number(), so 0177 → 177 (not 127).
     // The resulting IP 177.0.0.1 is public, so this returns false.
     // Node's URL API normalizes these before they reach isPrivateOrReservedHost.
+    //
+    // 日本語
+    // 8 進表記の 127.0.0.1 — ドット区切り 4 部として解析されるが、Number() は先頭ゼロを
+    // 10 進として解釈するので 0177 → 177（127 ではない）。結果の 177.0.0.1 は公開アドレスなので false。
+    // Node の URL API は、これらを isPrivateOrReservedHost に渡す前に正規化する。
     expect(isPrivateOrReservedHost('0177.0.0.1')).toBe(false);
   });
 
@@ -3623,10 +3956,17 @@ describe('isPrivateOrReservedHost', () => {
     // Node's URL API rejects URLs with IPv6 zone IDs as invalid, so this
     // value would not normally reach isPrivateOrReservedHost. If it arrives
     // raw, fe80::1%25eth0 contains ':' and is parsed as IPv6 link-local.
+    //
+    // 日本語
+    // Node の URL API は IPv6 のゾーン ID 付き URL を不正として拒否するので、この値は通常
+    // isPrivateOrReservedHost まで届かない。生のまま届いた場合、fe80::1%25eth0 は「:」を含むので
+    // IPv6 のリンクローカルとして解析される。
     expect(isPrivateOrReservedHost('fe80::1%25eth0')).toBe(true);
   });
 });
 
+// 【補足】ログ出力用に URL から認証情報（user:pass@、クエリ、フラグメント）を取り除く
+// redactUrlForLog() のテスト。トークン付き URL がログに漏れるのを防ぐ。
 describe('redactUrlForLog', () => {
   it('strips username and password from URLs', async () => {
     const { redactUrlForLog } = await import(
@@ -3674,7 +4014,13 @@ describe('redactUrlForLog', () => {
   });
 });
 
+// 【補足】install-qwen-standalone.sh / uninstall-qwen-standalone.sh を bash で実際に実行する E2E。
+// HOME と QWEN_INSTALL_ROOT を一時ディレクトリに向けて実環境を汚さない。curl / uname / node / npm は
+// 一時ディレクトリの偽コマンド（fakeBin）を PATH の先頭に置いて差し替え、ネットワークに出ずに
+// ミラー切り替えやフォールバックの分岐を再現する。
 describe('Linux/macOS installer end-to-end', () => {
+  // 【補足】ローカルの偽アーカイブを --archive で渡し、チェックサム検証付きでインストールできること、
+  // インストールされた qwen が実際に起動してバージョンを返すことを確認する。
   itOnUnix(
     'installs a local standalone archive with checksum verification',
     () => {
@@ -3716,6 +4062,9 @@ describe('Linux/macOS installer end-to-end', () => {
     },
   );
 
+  // 【補足】Aliyun ミラーで latest を指定した場合、まず latest/VERSION を 1 回取得して具体的な
+  // バージョンに解決し、そのバージョンのパスからアーカイブを取得する（latest/ 直下からは取らない）ことを
+  // 偽 curl のアクセスログで確認する。末尾の 15000 はこのテストのタイムアウト（ミリ秒）。
   itOnUnix(
     'resolves Aliyun latest through a single VERSION pointer before downloading archives',
     () => {
@@ -3823,6 +4172,7 @@ describe('Linux/macOS installer end-to-end', () => {
     15000,
   );
 
+  // 【補足】自動選択された Aliyun ミラーにアーカイブが無い場合、npm へ行く前に GitHub ミラーを試すことを確認する。
   itOnUnix(
     'tries GitHub before npm when auto-selected Aliyun archive is unavailable',
     () => {
@@ -3947,6 +4297,9 @@ describe('Linux/macOS installer end-to-end', () => {
     15000,
   );
 
+  // 【補足】以下はアンインストールと、シェル rc ファイル（~/.bashrc 等）の PATH ブロック管理の E2E。
+  // インストーラーが書いた「# Qwen Code PATH block begin/end」で囲まれた部分だけを扱い、
+  // ユーザーが書いた行は残すことを確認する。
   itOnUnix('uninstalls standalone files while preserving user config', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-uninstall-test-'));
@@ -4031,6 +4384,7 @@ describe('Linux/macOS installer end-to-end', () => {
     },
   );
 
+  // 【補足】既存の別の qwen が PATH 上にあり、新しいインストールが隠れてしまう場合に警告することを確認する。
   itOnUnix(
     'warns when an existing qwen could shadow the standalone install',
     () => {
@@ -4116,6 +4470,12 @@ describe('Linux/macOS installer end-to-end', () => {
           // warning is NOT asserted on either way: PRE_INSTALL_QWENS also
           // scans well-known absolute paths (/usr/local/bin etc.), so its
           // output depends on the host machine.
+          //
+          // 日本語
+          // PATH を最小限にして、新しいインストール先が呼び出し元シェルの PATH に入らないようにし、
+          // 再読み込みの案内が必ず表示されるようにする。シャドウ（別の qwen に隠れる）警告はどちらの
+          // 向きでも検査しない: PRE_INSTALL_QWENS は既知の絶対パス（/usr/local/bin など）も調べるので、
+          // 出力がホストマシンに依存するため。
           { SHELL: '/bin/bash', PATH: '/usr/bin:/bin' },
         ).toString();
 
@@ -4142,6 +4502,10 @@ describe('Linux/macOS installer end-to-end', () => {
 
         // Default macOS bash setup: ~/.bash_profile exists, ~/.bashrc does
         // not, so maybe_update_shell_path falls back to ~/.bash_profile.
+        //
+        // 日本語
+        // macOS の bash の標準構成: ~/.bash_profile はあるが ~/.bashrc は無いので、
+        // maybe_update_shell_path は ~/.bash_profile に書き込む方へフォールバックする。
         mkdirSync(home, { recursive: true });
         writeFileSync(bashProfile, '# existing profile\n');
 
@@ -4158,6 +4522,10 @@ describe('Linux/macOS installer end-to-end', () => {
         );
         // An ANSI reset sits between "in" and the rc name, so match the
         // success message and the reload hint on the rc name alone.
+        //
+        // 日本語
+        // "in" と rc ファイル名の間に ANSI のリセットコード（色指定の解除）が入るので、
+        // 成功メッセージと再読み込みの案内は rc ファイル名だけで照合する。
         expect(output).toContain('source ~/.bash_profile');
         expect(output).not.toContain('~/.bashrc');
       } finally {
@@ -4312,6 +4680,8 @@ describe('Linux/macOS installer end-to-end', () => {
     },
   );
 
+  // 【補足】空白や記号を含むインストール先パスでも、生成されるラッパースクリプトや rc ファイルの
+  // PATH 行が正しくクォートされる（シェルインジェクションや分割が起きない）ことを確認する。
   itOnUnix('shell-quotes custom install paths in the generated wrapper', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-install-test-'));
@@ -4429,6 +4799,8 @@ describe('Linux/macOS installer end-to-end', () => {
     15000,
   );
 
+  // 【補足】HEAD リクエストでアーカイブの存在確認ができないサーバーでも、Range 付き GET で
+  // 代替確認できることを確認する。
   itOnUnix(
     'uses ranged GET fallback when archive HEAD probes fail',
     () => {
@@ -4577,6 +4949,8 @@ describe('Linux/macOS installer end-to-end', () => {
     15000,
   );
 
+  // 【補足】以下はアーカイブの安全性チェックの E2E。改ざん、SHA256SUMS 欠如、シンボリックリンクや
+  // パストラバーサル（../ でインストール先の外に書き込む）を含むアーカイブ、空アーカイブを拒否する。
   itOnUnix('rejects a tampered local archive', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-install-test-'));
@@ -4682,6 +5056,7 @@ describe('Linux/macOS installer end-to-end', () => {
     },
   );
 
+  // 【補足】インストール先に Qwen Code 以外のディレクトリがある場合、削除せずバックアップしてから上書きする。
   itOnUnix('backs up and overwrites a non-managed install directory', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-install-test-'));
@@ -4703,6 +5078,7 @@ describe('Linux/macOS installer end-to-end', () => {
       expect(output).toContain('Backing up to');
 
       // Original directory should be backed up, not destroyed
+      // 元のディレクトリは破棄されずにバックアップされていること
       const backups = readdirSync(path.join(installRoot, 'lib')).filter((e) =>
         e.startsWith('qwen-code.backup.'),
       );
@@ -4712,6 +5088,7 @@ describe('Linux/macOS installer end-to-end', () => {
       ).toBe('keep me\n');
 
       // New install should be at the original location
+      // 新しいインストールは元の場所に置かれていること
       expect(existsSync(path.join(installDir, 'manifest.json'))).toBe(true);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -4719,6 +5096,8 @@ describe('Linux/macOS installer end-to-end', () => {
     }
   });
 
+  // 【補足】以下は npm フォールバックの E2E。detect モードでも「アーカイブが壊れている」場合は
+  // npm に逃げず失敗する（安全性の問題を隠さないため）。「アーカイブが無い」場合だけ npm に切り替える。
   itOnUnix('does not fall back to npm when detect finds a bad archive', () => {
     const createdDist = ensureMinimalDist();
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-install-test-'));
@@ -4918,6 +5297,11 @@ describe('Linux/macOS installer end-to-end', () => {
       // runners) with a stub that fails version detection, so the npm fallback
       // deterministically fails with "Unable to determine Node.js version"
       // regardless of whether the host has Node installed in /usr/bin.
+      //
+      // 日本語
+      // PATH 上のシステムの Node（例: セルフホストランナーの /usr/bin/node）を、バージョン検出に
+      // 失敗するスタブで隠す。こうすると、ホストの /usr/bin に Node があるかどうかに関係なく、npm
+      // フォールバックが必ず "Unable to determine Node.js version" で失敗する。
       writeFileSync(path.join(fakeBin, 'node'), '#!/usr/bin/env sh\nexit 1\n');
       chmodSync(path.join(fakeBin, 'curl'), 0o755);
       chmodSync(path.join(fakeBin, 'node'), 0o755);
@@ -4962,6 +5346,9 @@ describe('Linux/macOS installer end-to-end', () => {
   });
 });
 
+// 【補足】install-qwen-standalone.bat を cmd.exe で実際に実行する Windows 専用 E2E。
+// runWindowsInstaller()/runWindowsCommand() 経由で実行し、QWEN_NO_MODIFY_PATH=1 により
+// レジストリの PATH は変更しない。Linux/macOS 版と同様の観点（検証・フォールバック）を確認する。
 describe('Windows installer end-to-end', () => {
   itOnWindows(
     'installs a local standalone archive with checksum verification',
@@ -5004,6 +5391,9 @@ describe('Windows installer end-to-end', () => {
     },
   );
 
+  // 【補足】Issue #7118 の回帰テスト: PowerShell 7 のモジュールパスが混ざった環境では Windows
+  // PowerShell 5 が Get-FileHash を解決できないことがある。その状態でもインストールできることを確認する。
+  // ({ skip }) は vitest のテストコンテキストで、条件次第で実行中に skip するために使う。
   itOnWindows(
     '#7118 installs when Windows PowerShell cannot resolve Get-FileHash',
     ({ skip }) => {
@@ -5333,6 +5723,7 @@ describe('Windows installer end-to-end', () => {
   });
 });
 
+// 【補足】uninstall-qwen-standalone.ps1 を実行する Windows 専用 E2E。
 describe('Windows PowerShell uninstaller end-to-end', () => {
   itOnWindows('prints help without deleting standalone files', () => {
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'qwen-uninstall-test-'));
@@ -5397,6 +5788,12 @@ describe('Windows PowerShell uninstaller end-to-end', () => {
   });
 });
 
+// 【補足】ここから下はテスト用ヘルパー関数（function 宣言は巻き上げられるので、上のテストから使える）。
+//
+// 【補足】ensureMinimalDist: 梱包スクリプトが読む dist/ を、最小限の偽ファイルで作り直す。
+// 本物の dist/ があれば一意な名前に rename して退避し、戻り値の { backupPath, distPath } を
+// restoreMinimalDist() に渡すと元に戻る。必ず try/finally で対にして呼ぶこと。
+// includeCliEntry=false で cli-entry.js 欠如、includeNpmPackageArtifacts=true で npm 専用成果物の混入を再現する。
 function ensureMinimalDist({
   includeCliEntry = true,
   includeNpmPackageArtifacts = false,
@@ -5482,6 +5879,8 @@ function restoreMinimalDist(state) {
   }
 }
 
+// 【補足】「echo 0.0.0-smoke」するだけの偽 node を含む Node.js ランタイム風 tar.gz を作る。
+// options で安全なシンボリックリンク／外を指すリンク／循環リンクを仕込み、梱包側の検査を試せる。
 function createFakeNodeArchive(tmpDir, options = {}) {
   const fakeNodeDir = path.join(tmpDir, 'node-v22.0.0-linux-x64');
   mkdirSync(path.join(fakeNodeDir, 'bin'), { recursive: true });
@@ -5549,6 +5948,7 @@ function createFakeBunArchive(tmpDir, { target = 'linux-x64' } = {}) {
   return archive;
 }
 
+// 【補足】node 実行ファイルを含まない不正なランタイムアーカイブ（Unix 版 / Windows 版）を作る。
 function createBadUnixNodeArchive(tmpDir) {
   const fakeRuntimeDir = path.join(tmpDir, 'not-node');
   mkdirSync(fakeRuntimeDir, { recursive: true });
@@ -5582,6 +5982,7 @@ function createFakeWindowsNodeArchive(tmpDir) {
   return archive;
 }
 
+// 【補足】Windows 向けスタンドアロンアーカイブ（qwen.cmd・偽 node.exe・manifest.json）と SHA256SUMS を作る。
 function createFakeWindowsStandaloneArchive(tmpDir) {
   const packageRoot = path.join(tmpDir, 'qwen-code');
   const outDir = path.join(tmpDir, 'out');
@@ -5605,6 +6006,7 @@ function createFakeWindowsStandaloneArchive(tmpDir) {
   return archive;
 }
 
+// 【補足】インストール済み状態（アンインストーラーのテスト用）をファイル配置だけで再現する。
 function createFakeWindowsStandaloneInstall(installRoot) {
   const installDir = path.join(installRoot, 'qwen-code');
   const installBinDir = path.join(installRoot, 'bin');
@@ -5629,6 +6031,8 @@ function createFakeWindowsStandaloneInstall(installRoot) {
   );
 }
 
+// 【補足】npm フォールバックのテスト用に、偽の node.cmd / npm.cmd / qwen.cmd を作る。
+// npm install の引数は QWEN_FAKE_NPM_LOG に書き出され、テストから検査できる。
 function createFakeWindowsNpmTools(fakeBin) {
   mkdirSync(fakeBin, { recursive: true });
   writeFileSync(
@@ -5714,6 +6118,8 @@ function createFakeWindowsCurlCommand(fakeBin) {
   return outputPath;
 }
 
+// 【補足】Windows では環境変数名の大文字小文字が揺れる（PATH / Path）ため、既存のキー名を探し、
+// PATH・Path・実際のキー名のすべてに同じ値を設定した env 断片を返す。
 function prependWindowsPath(directory) {
   const pathKey =
     Object.keys(process.env).find((key) => key.toLowerCase() === 'path') ||
@@ -5726,6 +6132,8 @@ function prependWindowsPath(directory) {
   };
 }
 
+// 【補足】zip の作成／展開。Windows では PowerShell の Compress-Archive / Expand-Archive、
+// それ以外では zip / unzip コマンドを使う。パスは環境変数で渡し、引数のクォート問題を避けている。
 function createZipForTest(archive, cwd, entry) {
   if (process.platform === 'win32') {
     execFileSync(
@@ -5783,6 +6191,9 @@ function extractZipForTest(archive, destination) {
   });
 }
 
+// 【補足】create-standalone-package.js を子プロセスで実行し、偽ランタイムからアーカイブを作る中心ヘルパー。
+// 戻り値は生成されたアーカイブのパス（例: out/qwen-code-linux-x64.tar.gz、Bun なら -opentui-preview 付き）。
+// 第 3 引数で native-modules-dir、追加の環境変数、ターゲット、ランタイム（node/bun）を指定できる。
 function packageFakeStandalone(
   tmpDir,
   nodeArchiveOptions = {},
@@ -5855,6 +6266,12 @@ function createFakeClipboardModules(tmpDir, nativePackages) {
 // .pdb files model the win-x64 prebuild package's payload. `prebuildDirName`
 // is the prebuildify platform-arch name, which differs from the target name on
 // Windows: --target win-x64 stages node-pty-win32-x64/prebuilds/win32-x64.
+//
+// 日本語
+// クリップボードのパッケージは --native-modules-dir 使用時に必須で、node-pty の prebuild も同じ
+// ディレクトリから取るので、両方ここで作る。.pdb ファイルは win-x64 の prebuild パッケージの中身を
+// 模したもの。`prebuildDirName` は prebuildify の「プラットフォーム-アーキテクチャ」名で、Windows では
+// ターゲット名と異なる: --target win-x64 なら node-pty-win32-x64/prebuilds/win32-x64 に配置する。
 function createFakeNodePtyModules(
   tmpDir,
   {
@@ -5905,6 +6322,12 @@ function createFakeNodePtyModules(
 // matters: copyClipboardAddon runs first and hard-fails on a staged dir that
 // lacks them, while hasNativePrebuild() keys off a .node entry, so the leftover
 // .pdb files do not satisfy it.
+//
+// 日本語
+// createFakeNodePtyModules からアドオンだけを抜いたもの。梱包処理からは「正しいクリップボード
+// パッケージはあるが、コピーすべき prebuild が無い」配置ディレクトリに見える。pty.node だけを消す
+// のが重要: copyClipboardAddon が先に走り、クリップボードパッケージが無い配置では即座に失敗する一方、
+// hasNativePrebuild() は .node ファイルの有無で判定するので、残った .pdb ではそれを満たさない。
 function createFakeNodePtyModulesWithoutAddon(tmpDir, options = {}) {
   const { prebuildDirName = 'linux-x64' } = options;
   const modulesDir = createFakeNodePtyModules(tmpDir, options);
@@ -5921,6 +6344,8 @@ function createFakeNodePtyModulesWithoutAddon(tmpDir, options = {}) {
   return modulesDir;
 }
 
+// 【補足】Unix インストーラー／アンインストーラーを bash で実行する。HOME と QWEN_INSTALL_ROOT を
+// 一時ディレクトリに向ける。失敗時は stdout/stderr を例外メッセージに含め、原因を読みやすくする。
 function runUnixInstaller(
   archive,
   installRoot,
@@ -5991,6 +6416,7 @@ function runUnixUninstaller(installRoot, home, extraEnv = {}) {
   }
 }
 
+// 【補足】Windows では cmd.exe の call でバッチを実行し、USERPROFILE を一時ディレクトリに向ける。
 function runWindowsInstaller(
   archive,
   installRoot,
@@ -6040,6 +6466,7 @@ function runWindowsCommand(command, env = {}) {
         },
         stdio: 'pipe',
         // cmd.exe parses the command string itself; preserve quoted paths.
+        // cmd.exe はコマンド文字列を自分で解析するので、クォートされたパスをそのまま渡す。
         windowsVerbatimArguments: true,
       },
     );
@@ -6087,6 +6514,7 @@ function runWindowsPowerShellScript(scriptPath, args = [], env = {}) {
   }
 }
 
+// 【補足】env オプションでは確実に上書きできないため、コマンド先頭の set で注入する環境変数の一覧。
 const WINDOWS_COMMAND_ENV_OVERRIDES = [
   'PROCESSOR_ARCHITECTURE',
   'PROCESSOR_ARCHITEW6432',
@@ -6095,6 +6523,8 @@ const WINDOWS_COMMAND_ENV_OVERRIDES = [
 
 function prepareWindowsCommand(command, env = {}, baseEnv = process.env) {
   // USERPROFILE does not isolate the account's persistent registry PATH.
+  // USERPROFILE を変えても、アカウントのレジストリに保存された永続 PATH は分離できない。
+  // 【補足】そのため QWEN_NO_MODIFY_PATH=1 を常に付け、テストで実ユーザーの PATH を書き換えないようにする。
   const commandEnv = { ...baseEnv, QWEN_NO_MODIFY_PATH: '1', ...env };
   const commandPrefix = [];
 
@@ -6117,6 +6547,7 @@ function prepareWindowsCommand(command, env = {}, baseEnv = process.env) {
   };
 }
 
+// 【補足】action が例外を投げればそのメッセージを返し、投げなければ「失敗するはず」としてテストを落とす。
 function captureFailure(action) {
   try {
     action();
@@ -6126,6 +6557,7 @@ function captureFailure(action) {
   throw new Error('Expected command to fail.');
 }
 
+// 【補足】失敗したインストールが中途半端なファイル（.new / .old、ラッパー、source.json）を残していないことを確認する。
 function expectNoStandaloneInstallSideEffects(installRoot, home) {
   const installDir = path.join(installRoot, 'qwen-code');
   const wrapper = path.join(installRoot, 'bin', 'qwen.cmd');
@@ -6144,6 +6576,8 @@ function expectNoStandaloneInstallSideEffects(installRoot, home) {
   }
 }
 
+// 【補足】バッチファイルから「:ラベル」行から次のラベル直前までのサブルーチン本文を切り出す。
+// 特定のルーチン内に処理があることを、ファイル全体ではなく範囲を絞って検査するために使う。
 function readBatchRoutine(script, label) {
   const normalized = script.replaceAll('\r\n', '\n');
   const marker = `:${label}\n`;
@@ -6156,6 +6590,7 @@ function readBatchRoutine(script, label) {
   return normalized.slice(start, start + marker.length + nextLabel.index);
 }
 
+// 【補足】攻撃を模した不正アーカイブを作る: bin/qwen が /usr/bin/env へのシンボリックリンクになっているもの。
 function createSymlinkStandaloneArchive(tmpDir) {
   const packageRoot = path.join(tmpDir, 'malicious', 'qwen-code');
   mkdirSync(path.join(packageRoot, 'bin'), { recursive: true });
@@ -6186,6 +6621,7 @@ function createSymlinkStandaloneArchive(tmpDir) {
   return archive;
 }
 
+// 【補足】「../qwen-slip」というエントリを含み、展開先の外へ書き込もうとする（パストラバーサル）zip を作る。
 function createTraversalStandaloneArchive(tmpDir) {
   const maliciousRoot = path.join(tmpDir, 'malicious');
   const packageRoot = path.join(maliciousRoot, 'qwen-code');
@@ -6218,6 +6654,8 @@ function createTraversalStandaloneArchive(tmpDir) {
   return archive;
 }
 
+// 【補足】以下は SHA256SUMS を作るヘルパー。実ファイルのハッシュを計算して「<hash>  <name>」形式で書く。
+// placeholderChecksumContent は URL 検証テスト用に、「<名前>\n」という本文のハッシュを並べた内容を返す。
 function writeChecksumFile(outDir, archiveName) {
   const archive = path.join(outDir, archiveName);
   const hash = crypto
@@ -6258,6 +6696,7 @@ function placeholderChecksumContent(archiveNames) {
     .join('\n')}\n`;
 }
 
+// 【補足】文字列を正規表現に埋め込むため、特殊文字をエスケープする。
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

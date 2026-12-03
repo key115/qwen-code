@@ -6,6 +6,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - CLI の UI 文言の多言語化（i18n）辞書 packages/cli/src/i18n/locales/<言語コード>.js を検査する。
+// - ルートの `npm run check-i18n` → packages/cli の `tsx ../../scripts/check-i18n.ts` として実行され、
+//   .github/workflows/ci.yml の CI ジョブでも走る。
+// - 主な検査: (1) en.js のキーと値が一致しているか（英文そのものをキーにする方式のため）、
+//   (2) 各言語のキー不足・余分なキー、(3) 必須キー（MUST_TRANSLATE_KEYS）が英語のままでないか、
+//   (4) zh-TW（台湾華語）に簡体字や中国本土の語彙が混入していないか、(5) ソースで使われていないキー。
+// - checkI18n() / printCheckI18nResult() は export され、scripts/tests/check-i18n.test.ts から
+//   一時ディレクトリの辞書を渡してテストされる。
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { dirname } from 'node:path';
@@ -22,6 +31,8 @@ import {
   type TranslationDict,
 } from '../packages/cli/src/i18n/translationDict.js';
 
+// 【補足】言語ごとの集計結果。translatedKeys は「英語と異なる値になっているキー数」で、
+// 進捗率（翻訳カバレッジ）の表示に使う。
 export interface LocaleStats {
   code: string;
   id: string;
@@ -32,6 +43,7 @@ export interface LocaleStats {
   untranslatedMustKeys: string[];
 }
 
+// 【補足】checkI18n() の戻り値。errors が 1 件でもあれば CI 失敗、warnings は表示のみ。
 export interface CheckResult {
   success: boolean;
   errors: string[];
@@ -44,6 +56,9 @@ export interface CheckResult {
   };
 }
 
+// 【補足】テスト用の差し替え口。未指定なら実リポジトリの辞書・ソース・言語定義を使う。
+// `?:` は省略可能プロパティ（Java でいえば null 許容のフィールド）を表す。
+// `Pick<T, K>` は型 T から K のプロパティだけを抜き出す TypeScript のユーティリティ型。
 export interface CheckI18nOptions {
   localesDir?: string;
   sourceDir?: string;
@@ -60,15 +75,21 @@ export interface PrintCheckI18nOptions {
   unusedKeysOutputPath?: string;
 }
 
+// 【補足】ESM では CommonJS の __dirname が無いため、import.meta.url（このファイルの file:// URL）から自前で作る。
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WRITE_UNUSED_KEYS_FLAG = '--write-unused-locale-keys';
 const WRITE_UNUSED_KEYS_ENV = 'QWEN_CHECK_I18N_WRITE_UNUSED_KEYS';
 const EN_SEMANTIC_KEY_EXCEPTIONS: ReadonlySet<string> = new Set([
   // Multi-line copy is intentionally keyed by a stable identifier so wording
   // changes do not silently break locale lookup.
+  // 日本語: 複数行の文言は、言い回しを変えたときに各言語の参照が黙って壊れないよう、
+  // 英文ではなく安定した識別子をキーにしている（en.js でキー≠値を許す例外）。
   'auto_mode.entry_notice',
 ]);
 
+// 【補足】未使用キーの JSON レポートを書き出すかどうか。CLI フラグ
+// `--write-unused-locale-keys` か環境変数 QWEN_CHECK_I18N_WRITE_UNUSED_KEYS=1 で有効になる。
+// 既定では CI で余計なファイルを作らないよう書き出さない。
 export function shouldWriteUnusedKeysJson(): boolean {
   return (
     process.argv.includes(WRITE_UNUSED_KEYS_FLAG) ||
@@ -99,25 +120,50 @@ export function shouldWriteUnusedKeysJson(): boolean {
  * contains the substring `鏈接` even though neither word is wrong. When this
  * happens, add the affected translation key to ZH_TW_ALLOWED_EXCEPTIONS below
  * with a brief justification, rather than weakening the pattern list.
+ *
+ * 日本語
+ * zh-TW（台湾の繁体字中国語）の訳文に含まれてはいけない部分文字列。
+ *
+ * 自動で検出したい退行（regression）は次の 3 種類:
+ *   1. OpenCC（簡体→繁体変換ツール）の s2t が既定で出力するが、台湾では標準字形として
+ *      使わない異体字（例: 爲, 啓）。
+ *   2. 字自体は正しい繁体字だが、語として台湾では使われない中国本土の語彙（例: 服務器, 菜單, 鏈接）。
+ *   3. OpenCC をまったく通さなかった場合にだけ現れる純粋な簡体字（例: 为, 启, 链）。
+ *
+ * 誤検出を避けるため、あえて除外しているもの:
+ *   - 禁用 / 配置 / 設置 — 台湾でも標準的。
+ *   - 文件 — 文脈次第（「文書」の意味で正当に使われうる）。
+ *   - 打開 — UI では 開啟 が好まれるが、台湾の口語でもよく使われる。
+ *   - 単独の 鏈 — 區塊鏈（ブロックチェーン）などで正当。二字の 鏈接 だけを検出する。
+ *
+ * 既知の制限: 照合は単純な部分文字列一致（`includes()`）で、中国語の単語境界を考慮しない。
+ * そのため二字パターンが複合語の境界をまたいで誤検出することがある。例えば `區塊鏈接口`
+ * （= `區塊鏈` + `接口`）はどちらの語も誤りではないのに部分文字列 `鏈接` を含む。
+ * その場合はパターン一覧を弱めるのではなく、該当する翻訳キーを下の
+ * ZH_TW_ALLOWED_EXCEPTIONS に短い理由付きで追加すること。
  */
 const ZH_TW_FORBIDDEN_PATTERNS_RAW: ReadonlyArray<{
   pattern: string;
   preferred: string;
 }> = [
   // Variant Traditional characters from OpenCC s2t output
+  // 日本語: OpenCC s2t の出力に由来する異体字
   { pattern: '爲', preferred: '為' },
   { pattern: '啓', preferred: '啟' },
   // Mainland-Chinese vocabulary (valid Traditional chars, wrong word for Taiwan)
+  // 日本語: 中国本土の語彙（字は正しい繁体字だが、台湾では使わない語）
   { pattern: '曆史', preferred: '歷史' },
   { pattern: '鏈接', preferred: '連結' },
   { pattern: '菜單', preferred: '選單' },
   { pattern: '服務器', preferred: '伺服器' },
   // Same Mainland vocabulary written in Simplified form
+  // 日本語: 上と同じ本土語彙を簡体字で書いたもの
   { pattern: '菜单', preferred: '選單' },
   { pattern: '服务器', preferred: '伺服器' },
   { pattern: '链接', preferred: '連結' },
   { pattern: '历史', preferred: '歷史' },
   // Pure Simplified characters (no ambiguity with valid Traditional usage)
+  // 日本語: 純粋な簡体字（正しい繁体字の用法と紛れる余地がないもの）
   { pattern: '为', preferred: '為' },
   { pattern: '启', preferred: '啟' },
   { pattern: '历', preferred: '歷' },
@@ -133,6 +179,8 @@ const ZH_TW_FORBIDDEN_PATTERNS_RAW: ReadonlyArray<{
 // Sorted longest-first so that more specific patterns (e.g. `历史`) are matched
 // before their constituent characters (`历`), avoiding duplicate findings on
 // the same translation value.
+// 日本語: 長いパターン順に並べ替え、より具体的なパターン（例: `历史`）をその構成文字（`历`）より
+// 先に照合させる。同じ訳文に対して重複した指摘が出るのを防ぐため。
 const ZH_TW_FORBIDDEN_PATTERNS = [...ZH_TW_FORBIDDEN_PATTERNS_RAW].sort(
   (a, b) => b.pattern.length - a.pattern.length,
 );
@@ -145,9 +193,16 @@ const ZH_TW_FORBIDDEN_PATTERNS = [...ZH_TW_FORBIDDEN_PATTERNS_RAW].sort(
  *
  * Example:
  *   'Open block explorer for {{address}}': '...區塊鏈瀏覽器...', // 區塊鏈 = blockchain
+ *
+ * 日本語
+ * zh-TW の値に、本来は禁止されている部分文字列を含めてよい翻訳キーの一覧。
+ * 正当な翻訳がどうしても禁止文字・禁止語を必要とする場合の逃げ道（escape hatch）として使う。
+ * グローバルなパターン一覧を弱めるのではなく、ここにキーを追加し、理由をコメントで書くこと。
+ * （例は上の英語部分を参照）
  */
 const ZH_TW_ALLOWED_EXCEPTIONS: ReadonlySet<string> = new Set<string>([
   // (empty — no legitimate exceptions today)
+  // 日本語: （空 — 現時点で正当な例外はない）
 ]);
 
 /**
@@ -158,6 +213,15 @@ const ZH_TW_ALLOWED_EXCEPTIONS: ReadonlySet<string> = new Set<string>([
  *
  * Only the longest matching pattern per value is reported, to keep CI output
  * focused on the most actionable fix.
+ *
+ * 日本語
+ * すべての翻訳値を走査し、禁止部分文字列を含む値を報告する。生のファイルではなく
+ * パース済みの辞書を走査することで、問題のキー名を報告でき、ファイル中のコメントや
+ * JS 構文内の文字に誤って一致することも避けられる。
+ *
+ * CI の出力を最も対処しやすい修正に絞るため、1 つの値につき最長一致のパターンだけを報告する
+ * （ZH_TW_FORBIDDEN_PATTERNS が長い順なので、最初に一致した時点で break する）。
+ * 【補足】値が配列（複数形などで複数の文言を持つ場合）のときは各要素を検査する。
  */
 export function findForbiddenZhTwPatterns(
   translations: TranslationDict,
@@ -182,6 +246,9 @@ export function findForbiddenZhTwPatterns(
   return findings;
 }
 
+// 【補足】言語ファイル（ESM モジュール）を動的 import で読み込み、辞書オブジェクトを取り出す。
+// Windows でも import() できるよう、パスを file:// URL に変換している。
+// export の形（default かどうか等）の差は getTranslationModuleExport()（translationDict.ts）が吸収する。
 async function loadTranslationsFile(
   filePath: string,
 ): Promise<TranslationDict> {
@@ -196,6 +263,9 @@ async function loadTranslationsFile(
   return result as TranslationDict;
 }
 
+// 【補足】content の startPos にある引用符から始まる文字列リテラルを読み取り、
+// エスケープ（\\, \n, \t, \r, 引用符）を解釈した値と閉じ引用符の位置を返す。
+// 閉じ引用符が見つからなければ null。TypeScript のパーサーを使わない簡易字句解析。
 function extractStringLiteral(
   content: string,
   startPos: number,
@@ -237,6 +307,12 @@ function extractStringLiteral(
   return null;
 }
 
+// 【補足】ソースコード中で実際に使われている翻訳キーを集める。
+// 手順:
+// 1. sourceDir 配下の .ts/.tsx（テスト・dist・node_modules を除く）を列挙する。
+// 2. 正規表現 `\bta?\s*\(` で `t(` または `ta(`（翻訳関数呼び出し）を探す。
+// 3. 括弧の直後（空白を飛ばして）が ' か " の文字列リテラルなら、その値をキーとして記録する。
+// テンプレートリテラルや変数を渡している呼び出しは検出できない（未使用と誤判定されうる）。
 async function extractUsedKeys(sourceDir: string): Promise<Set<string>> {
   const usedKeys = new Set<string>();
 
@@ -285,6 +361,8 @@ async function extractUsedKeys(sourceDir: string): Promise<Set<string>> {
   return usedKeys;
 }
 
+// 【補足】このプロジェクトの i18n は「英文そのものをキーにする」方式なので、en.js では
+// キーと値が同一でなければならない（例外は EN_SEMANTIC_KEY_EXCEPTIONS のみ）。配列値は対象外。
 function checkKeyValueConsistency(enTranslations: TranslationDict): string[] {
   const errors: string[] = [];
 
@@ -301,6 +379,7 @@ function checkKeyValueConsistency(enTranslations: TranslationDict): string[] {
   return errors;
 }
 
+// 【補足】値は文字列または文字列配列なので、JSON 文字列化して深い比較を簡易に行う。
 function translationValuesMatch(
   left: TranslationValue | undefined,
   right: TranslationValue | undefined,
@@ -308,6 +387,7 @@ function translationValuesMatch(
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+// 【補足】英語と異なる値になっているキーの数＝実質的に翻訳済みのキー数を数える。
 function countTranslatedKeys(
   enTranslations: TranslationDict,
   localeTranslations: TranslationDict,
@@ -348,6 +428,9 @@ function saveKeysOnlyInLocalesToJson(
   }
 }
 
+// 【補足】未使用キーのうち、言語ファイル以外のソースのどこにも文字列として現れないものを返す。
+// extractUsedKeys() は `t('...')` 形式しか拾えないので、定数経由などで参照されているキーを
+// 「削除してよい」と誤判定しないための二次チェック。結果は削除候補として表示される。
 async function findKeysOnlyInLocales(
   unusedKeys: string[],
   sourceDir: string,
@@ -397,6 +480,13 @@ async function findKeysOnlyInLocales(
   return keysOnlyInLocales;
 }
 
+// 【補足】検査のメイン関数。処理の流れ:
+// 1. 設定（辞書ディレクトリ・ソース・言語一覧・必須キー・厳密一致が必要な言語）を決める。
+// 2. EN_SEMANTIC_KEY_EXCEPTIONS が必須キーにも登録されているか確認する。
+// 3. 各言語ファイルを読み込み（失敗はエラーとして記録）、en が読めなければ即終了。
+// 4. en のキー＝値チェック、各言語の不足/余分/英語のままの必須キーを検査する。
+//    strictParity の言語は不足・余分がすべてエラー、それ以外は必須キーだけエラーで残りは警告。
+// 5. zh-TW の語彙チェック、未使用キーの検出を行い、結果をまとめて返す。
 export async function checkI18n(
   options: CheckI18nOptions = {},
 ): Promise<CheckResult> {
@@ -420,6 +510,8 @@ export async function checkI18n(
     );
 
   const builtinMustTranslateKeySet = new Set(MUST_TRANSLATE_KEYS);
+  // 【補足】キー≠値の例外キーは英語のままだと意味をなさない（識別子が表示される）ので、
+  // 必ず各言語で翻訳される必須キーにも入っていることを要求する。
   for (const key of EN_SEMANTIC_KEY_EXCEPTIONS) {
     if (!builtinMustTranslateKeySet.has(key)) {
       errors.push(
@@ -450,6 +542,7 @@ export async function checkI18n(
   }
 
   const enTranslations = localeTranslations.get('en');
+  // 【補足】基準となる en が読めないと以降の比較ができないので、ここで失敗結果を返す。
   if (!enTranslations) {
     return {
       success: false,
@@ -505,6 +598,7 @@ export async function checkI18n(
     });
 
     const requiresStrictKeyParity = strictKeyParityLocales.has(locale.code);
+    // 【補足】strictParity（キー完全一致必須）の言語かどうかで、不足・余分キーをエラーにするか警告にするかを切り替える。
 
     if (missingKeys.length > 0) {
       if (requiresStrictKeyParity) {
@@ -555,6 +649,7 @@ export async function checkI18n(
 
   // Check zh-TW.js for Taiwan-vocabulary regressions (raw OpenCC output,
   // Mainland-Chinese vocabulary, or Simplified characters slipping in).
+  // 日本語: zh-TW.js に台湾語彙としての退行（OpenCC の生出力、中国本土の語彙、簡体字の混入）がないか検査する。
   const zhTWTranslations = localeTranslations.get('zh-TW');
   if (zhTWTranslations) {
     for (const { key, pattern, preferred } of findForbiddenZhTwPatterns(
@@ -567,6 +662,8 @@ export async function checkI18n(
   }
 
   const usedKeys = await extractUsedKeys(sourceDir);
+  // 【補足】実リポジトリでの実行時（sourceDir 未指定）は、core パッケージの utils でも
+  // 翻訳キーが使われているため、そこも使用キーに含める。
   if (options.sourceDir === undefined) {
     const sharedKeys = await extractUsedKeys(
       path.join(__dirname, '../packages/core/src/utils'),
@@ -596,6 +693,9 @@ export async function checkI18n(
   };
 }
 
+// 【補足】checkI18n() の結果を人が読める形でコンソールに出す（言語別カバレッジ、警告、
+// 未使用キー最大 10 件、言語ファイルにしか存在しないキー）。必要なら JSON レポートも書き出す。
+// errors の表示は main() 側で行う。
 export function printCheckI18nResult(
   result: CheckResult,
   options: PrintCheckI18nOptions = {},
@@ -669,6 +769,7 @@ export function printCheckI18nResult(
   }
 }
 
+// 【補足】CLI エントリポイント。エラーがあれば一覧を出して終了コード 1（CI 失敗）にする。
 async function main() {
   const result = await checkI18n();
 
@@ -686,6 +787,7 @@ async function main() {
   console.log('✅ All checks passed!\n');
 }
 
+// 【補足】直接実行されたときだけ main() を走らせる（テストから import した場合は実行しない）。
 if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)

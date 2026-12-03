@@ -34,12 +34,30 @@ import {
 } from './paths.js';
 import type { Config } from '../config/config.js';
 
+// 【補足】このファイルの役割: paths.ts（パス操作ユーティリティ群）の単体テスト。対象は:
+//   - escapePath / unescapePath: シェル特殊文字のバックスラッシュエスケープ（入力欄でのパス補完などで使用）
+//   - isSubpath / resolvePath / expandHomeDir / tildeifyPath: パスの包含判定、解決、~ の展開/短縮
+//   - validatePath / resolveAndValidatePath: ツールに渡されたパスがワークスペース内に収まるかの検証
+//     （ワークスペース外のファイルを AI に触らせないためのセキュリティ境界）
+//   - realpathNearestExisting(Async): 存在しない部分を含むパスでも symlink を解決して正規化する
+//   - shortenPath / formatDisplayPath: UI 表示用にパスを短くする
+//   - getProjectHash: プロジェクトごとの保存先ディレクトリ名に使うハッシュ
+// 実ファイルが必要なテストは一時ディレクトリ（os.tmpdir()）に作成する。
+
 const { sep } = path;
 const homeDir = os.homedir();
 
 // One test per row: [title, ...checks], where each check is [...args,
 // expected] and runs one toBe assertion, in order. The test is named by
 // substituting the row title for %s in `name`.
+//
+// 日本語
+// 1 行につき 1 テスト: 各行は [タイトル, ...チェック] で、各チェックは [...引数, 期待値]。
+// チェックごとに toBe のアサーションを 1 回、順番に実行する。テスト名は `name` 中の %s を
+// 行のタイトルで置き換えたものになる。
+// 【補足】例: table('should escape %s', escapePath, [['spaces', ['my file.txt', 'my\\ file.txt']]]) は
+// 「should escape spaces」というテストを作り、expect(escapePath('my file.txt')).toBe('my\\ file.txt') を実行する。
+// ジェネリクス A は fn の引数の型リストで、チェック配列の型を fn のシグネチャと整合させるためのもの。
 function table<A extends unknown[]>(
   name: string,
   fn: (...args: A) => unknown,
@@ -56,6 +74,8 @@ function table<A extends unknown[]>(
   });
 }
 
+// 【補足】validatePath 系が使う Config のメソッド（getTargetDir / getWorkspaceContext）だけを持つスタブ。
+// isPathWithinWorkspace は「許可ディレクトリからの相対パスが .. で始まらず、絶対パスでもない」なら内側と判定する。
 function createConfigStub(
   targetDir: string,
   allowedDirectories: string[],
@@ -85,11 +105,15 @@ function createConfigStub(
 
 // A temp workspace containing subdir/, which is the target and only allowed
 // directory of `config`.
+// subdir/ を含む一時ワークスペース。このルートが `config` の対象ディレクトリかつ唯一の許可ディレクトリになる。
+// 【補足】beforeAll / afterAll を内部で登録するので、describe ブロック内で呼ぶ前提のヘルパー。
+// ws.root は beforeAll 実行後に確定するため、テスト本体からは ws.root として遅延参照する。
 function useWorkspace(prefix: string) {
   const ws = {
     root: '',
     config: {} as Config,
     // Creates <root>/<name> for the duration of fn.
+    // fn の実行中だけ <root>/<name> のファイルを作成する。
     withFile(name: string, fn: (filePath: string) => void) {
       const filePath = path.join(ws.root, name);
       fs.writeFileSync(filePath, 'content');
@@ -100,6 +124,7 @@ function useWorkspace(prefix: string) {
       }
     },
     // Runs fn with an extra temp dir and a config that also allows it.
+    // 追加の一時ディレクトリと、それも許可する config を渡して fn を実行する。
     withExtraDir(dirPrefix: string, fn: (dir: string, config: Config) => void) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), dirPrefix));
       try {
@@ -120,6 +145,8 @@ function useWorkspace(prefix: string) {
   return ws;
 }
 
+// 【補足】シェルで特別な意味を持つ文字（空白、括弧、$、& など）の前にバックスラッシュを付ける。
+// 既にエスケープ済みの文字は二重にエスケープしない点が重要（何度適用しても結果が変わらない）。
 describe('escapePath', () => {
   table('should escape %s', escapePath, [
     ['spaces', ['my file.txt', 'my\\ file.txt']],
@@ -160,18 +187,24 @@ describe('escapePath', () => {
     [
       'should handle escaped backslashes correctly',
       // Double backslash (escaped backslash) + space: the space is escaped.
+      // バックスラッシュ 2 個（エスケープされたバックスラッシュ）+ 空白: 空白はエスケープされる。
+      // 【補足】TS の文字列リテラル中では '\\' が実際のバックスラッシュ 1 個を表す点に注意（'\\\\' なら 2 個）。
       ['path\\\\ file.txt', 'path\\\\\\ file.txt'],
       // Triple backslash (escaped backslash + escaping backslash) + space: not
       // double-escaped.
+      // バックスラッシュ 3 個（エスケープされたバックスラッシュ + エスケープ用バックスラッシュ）+ 空白: 二重にはエスケープしない。
       ['path\\\\\\ file.txt', 'path\\\\\\ file.txt'],
       // Quadruple backslash (two escaped backslashes) + space: space escaped.
+      // バックスラッシュ 4 個（エスケープされたバックスラッシュ 2 組）+ 空白: 空白はエスケープされる。
       ['path\\\\\\\\ file.txt', 'path\\\\\\\\\\ file.txt'],
     ],
     [
       'should handle complex escaped backslash scenarios',
       // Escaped backslash before a special character that needs escaping.
+      // エスケープが必要な特殊文字の前に、エスケープされたバックスラッシュがある場合。
       ['file\\\\(test).txt', 'file\\\\\\(test\\).txt'],
       // Multiple escaped backslashes.
+      // エスケープされたバックスラッシュが複数ある場合。
       ['path\\\\\\\\with space.txt', 'path\\\\\\\\with\\ space.txt'],
     ],
     [
@@ -206,6 +239,8 @@ describe('unescapePath', () => {
 
   // On Windows, backslashes are path separators, not shell escape chars, so
   // unescapePath is intentionally a no-op on win32.
+  // Windows ではバックスラッシュはシェルのエスケープ文字ではなくパス区切りなので、
+  // win32 では unescapePath は意図的に何もしない。
   it.skipIf(!isWindows)('should be a no-op on Windows', () => {
     for (const p of [
       'C:\\Users\\my file.txt',
@@ -274,6 +309,7 @@ describe('unescapePath', () => {
   });
 });
 
+// 【補足】isSubpath(親, 子): 子が親と同じか親の配下にあるかを判定する。.. を含むパスや末尾スラッシュも正規化してから比べる。
 describe('isSubpath', () => {
   table('%s', isSubpath, [
     ['should return true for a direct subpath', ['/a/b', '/a/b/c', true]],
@@ -303,6 +339,9 @@ describe('isSubpath', () => {
   ]);
 });
 
+// 【補足】process.platform を一時的に 'win32' に書き換え、Windows 用の判定（ドライブレターや
+// パス要素の大文字小文字を区別しない、/ と \ の混在を許す）を Linux 上でも検証する。
+// process.platform は読み取り専用なので Object.defineProperty で上書きしている。
 describe('isSubpath on Windows', () => {
   const originalPlatform = process.platform;
   const setPlatform = (value: string) => {
@@ -341,6 +380,7 @@ describe('isSubpath on Windows', () => {
 
 describe('resolvePath', () => {
   // Relative inputs resolve like path.resolve against the base (or cwd).
+  // 相対パスの入力は、base（無ければ cwd）を基準に path.resolve と同じように解決される。
   it.each([
     [
       'resolves relative paths against the provided base directory',
@@ -399,6 +439,9 @@ describe('resolvePath', () => {
   ]);
 });
 
+// 【補足】validatePath(config, パス, options): パスが (1) ワークスペース内にあり (2) 存在し
+// (3) ディレクトリである（allowFiles: true ならファイルも可）ことを検証し、違反時は例外を投げる。
+// ツールがファイル操作の前に呼び、ワークスペース外へのアクセスを防ぐ。
 describe('validatePath', () => {
   const ws = useWorkspace('validate-path-test-');
   const validate = (p: string, options?: { allowFiles?: boolean }) => () =>
@@ -409,6 +452,8 @@ describe('validatePath', () => {
     // cases mutate the same absolute paths (create, remove, re-create as a
     // possibly different type), so reset it to keep stale lookups from
     // masking regressions.
+    // モジュールレベルの isDirectory キャッシュはテストをまたいで残る。ここのテストは同じ絶対パスを
+    // 変化させる（作成・削除・別種類で再作成）ので、古いキャッシュ結果がリグレッションを隠さないようリセットする。
     _resetValidatePathCacheForTest();
   });
 
@@ -449,6 +494,9 @@ describe('validatePath', () => {
     // must NOT be rejected on the second call. Positive stats are cached,
     // ENOENT is not, so a file the model creates with Edit is visible to the
     // next tool call.
+    // リグレッション防止: 最初のチェック時には存在せず、その後作成されたパスは、2 回目の呼び出しで
+    // 拒否されてはならない。「存在した」結果はキャッシュするが ENOENT（存在しない）はキャッシュしないので、
+    // モデルが Edit で作ったファイルは次のツール呼び出しから見える。
     const ephemeralDir = path.join(ws.root, 'late-created');
     expect(validate(ephemeralDir)).toThrowError(/Path does not exist:/);
     fs.mkdirSync(ephemeralDir);
@@ -459,6 +507,7 @@ describe('validatePath', () => {
     }
   });
 
+  // 【補足】fs.statSync を spyOn で監視し、2 回目の呼び出しで stat が増えない＝キャッシュが効いていることを確認する。
   it('caches positive isDirectory — repeat call does not re-stat', () => {
     const spy = vi.spyOn(fs, 'statSync');
     const dir = path.join(ws.root, 'subdir');
@@ -479,6 +528,8 @@ describe('validatePath', () => {
   });
 });
 
+// 【補足】resolveAndValidatePath: 相対パス・~ を解決したうえで validatePath と同じ検証を行い、絶対パスを返す。
+// パス未指定ならターゲットディレクトリ（プロジェクトルート）を返す。
 describe('resolveAndValidatePath', () => {
   const ws = useWorkspace('resolve-and-validate-');
   const resolveIn = (p: string) => () => resolveAndValidatePath(ws.config, p);
@@ -541,6 +592,8 @@ describe('resolveAndValidatePath', () => {
   });
 });
 
+// 【補足】tildeifyPath: ホームディレクトリで始まるパスを ~ に短縮する（表示用）。
+// /home/user2 のように「前方一致するだけの別ディレクトリ」を誤って置換しないことも確認する。
 describe('tildeifyPath', () => {
   const siblingPath = `${homeDir}2${sep}project${sep}file.txt`;
   const tildeify = (p: string) => tildeifyPath(p);
@@ -563,12 +616,15 @@ describe('tildeifyPath', () => {
     ],
     [
       // The home dir is not replaced in the middle of a path.
+      // パスの途中にあるホームディレクトリは置き換えない。
       'handles paths with home directory in the middle',
       [`/mnt/backup${homeDir}/data`, `/mnt/backup${homeDir}/data`],
     ],
   ]);
 });
 
+// 【補足】formatDisplayPath(対象, ルート, 最大長?): UI 表示用の整形。プロジェクト内ならルートからの相対パス、
+// 外ならホームを ~ に短縮した絶対パス、長すぎれば shortenPath と同じ方式で ... を挟んで省略する。
 describe('formatDisplayPath', () => {
   const root = path.resolve(sep, 'projects', 'my-app');
   const homeRoot = path.join(homeDir, 'work', 'proj');
@@ -625,6 +681,8 @@ const itPosix = it.skipIf(process.platform === 'win32');
 
 // A temp root holding real/file.txt. The base itself is realpath'd so
 // assertions do not trip over macOS's /var -> /private/var symlink.
+// real/file.txt を含む一時ルート。macOS の /var -> /private/var という symlink でアサーションが
+// 狂わないよう、ルート自体を realpath で正規化しておく。
 function useRealRoot(prefix: string) {
   let root = '';
   beforeAll(() => {
@@ -640,6 +698,7 @@ function useRealRoot(prefix: string) {
     at,
     real: (...segments: string[]) => at('real', ...segments),
     // Creates <root>/<name> as a symlink to target and returns its path.
+    // <root>/<name> を target への symlink として作成し、そのパスを返す。
     link(name: string, target: string, type?: 'dir') {
       fs.symlinkSync(target, at(name), type);
       return at(name);
@@ -647,8 +706,12 @@ function useRealRoot(prefix: string) {
   };
 }
 
+// 【補足】どの祖先ディレクトリも存在しない（解決できない）パス。
 const absent = path.resolve(sep, 'no', 'such', 'ancestor', 'x');
 
+// 【補足】realpathNearestExisting: 存在する最も近い祖先までを realpath（symlink 解決）し、存在しない残りを
+// 付け足して返す。これから作成するファイルのパスでも「実際にはどこを指すか」を判定でき、symlink を使って
+// ワークスペース外へ書き込む攻撃を検出するのに使われる。
 describe('realpathNearestExisting', () => {
   const { at, real, link } = useRealRoot('realpath-nearest-');
 
@@ -672,6 +735,8 @@ describe('realpathNearestExisting', () => {
     // fs.existsSync() follows links and reports a dangling one as missing,
     // so a naive nearest-existing walk would classify this by where the
     // link sits rather than where it points.
+    // fs.existsSync() はリンクを辿るため、リンク先が存在しない（dangling な）リンクを「存在しない」と報告する。
+    // そのため素朴に「存在する最も近い祖先」を探す実装では、リンクの指す先ではなくリンクが置かれた場所で判定してしまう。
     const l = link('dangling', real('absent.txt'));
     expect(realpathNearestExisting(l)).toBe(real('absent.txt'));
   });
@@ -700,11 +765,13 @@ describe('realpathNearestExisting', () => {
       const a = link('cycle-a', at('cycle-b'));
       link('cycle-b', a);
       // Bounded by SYMLOOP_MAX hops; the caller still range-checks the result.
+      // 辿る回数は SYMLOOP_MAX 回までに制限される。結果の範囲チェックは呼び出し側が別途行う。
       expect(() => realpathNearestExisting(a)).not.toThrow();
     },
   );
 });
 
+// 【補足】非同期版が同期版と同じ結果を返すことを確認する。
 describe('realpathNearestExistingAsync', () => {
   const { real, link } = useRealRoot('realpath-nearest-async-');
 
@@ -724,9 +791,13 @@ describe('realpathNearestExistingAsync', () => {
   });
 });
 
+// 【補足】shortenPath(パス, 最大長=80): 長いパスを「先頭部分/.../末尾部分」の形に縮める。
+// 末尾のセグメント（ファイル名側）をできるだけ多く残す。
 describe('shortenPath', () => {
+  // 【補足】区切り文字（Windows では \）を正規表現で使えるようエスケープしたもの。
   const sepForRegex = sep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // abs('a/b') is `${sep}a${sep}b`.
+  // abs('a/b') は `${sep}a${sep}b` になる（OS の区切り文字で絶対パスを組み立てる）。
   const abs = (p: string) => sep + p.split('/').join(sep);
 
   const shorten = (p: string, maxLen: number) => shortenPath(p, maxLen);
@@ -744,17 +815,20 @@ describe('shortenPath', () => {
   ]);
 
   // Each row is shortened to fit maxLen and contains every listed part.
+  // 各行は maxLen に収まるよう短縮され、列挙された部分文字列をすべて含む。
   it.each<[string, string, number, ...string[]]>([
     [
       'shortens long paths by showing start and end with ellipsis in between',
       abs('home/user/projects/qwen-code/packages/core/src/file.ts'),
       40,
       // root + first segment, then the ellipsis; ends with file.ts
+      // ルート + 最初のセグメント、続いて省略記号。末尾は file.ts
       `${sep}home${sep}...${sep}`,
       'file.ts',
     ],
     [
       // e.g. /home/.../subdir/file.txt, fitting as many end segments as possible
+      // 例: /home/.../subdir/file.txt。末尾のセグメントをできるだけ多く収める
       'includes as many end segments as possible',
       abs('home/user/workspace/projects/subdir/file.txt'),
       35,
@@ -770,6 +844,7 @@ describe('shortenPath', () => {
     ['handles paths with two segments', abs('home/file.txt'), 10, '...'],
     [
       // shortenPath works with any string, though it usually gets absolute paths.
+      // shortenPath は普段は絶対パスを受け取るが、任意の文字列でも動作する。
       'handles relative-looking paths correctly',
       'very/long/relative/path/to/file.txt',
       20,
@@ -777,6 +852,7 @@ describe('shortenPath', () => {
     ],
     [
       // Falls back to simple truncation.
+      // 単純な切り詰めにフォールバックする。
       'handles paths where even minimum representation is too long',
       '/verylongdirectoryname/verylongfilename.txt',
       15,
@@ -790,6 +866,7 @@ describe('shortenPath', () => {
 
   it('shows all segments when they all fit after including ellipsis space', () => {
     // Short enough to need no ellipsis.
+    // 省略記号が不要なほど短い。
     const testPath = abs('a/b/c/d.txt');
     const result = shortenPath(testPath, 50);
     expect(result).toBe(testPath);
@@ -825,6 +902,7 @@ describe('shortenPath', () => {
     );
     expect(result.length).toBeLessThanOrEqual(maxLen);
     // With an ellipsis, the result is exactly two parts around it.
+    // 省略記号がある場合、結果はそれを挟んだちょうど 2 つの部分からなる。
     if (result.includes('...')) {
       const parts = result.split('...');
       expect(parts.length).toBe(2);
@@ -835,6 +913,7 @@ describe('shortenPath', () => {
   it('maintains path separator consistency', () => {
     const result = shortenPath(abs('a/b/c/d/e/f.txt'), 20);
     // Every separator is the platform one.
+    // すべての区切り文字がプラットフォームのものになっている。
     for (const s of result.match(new RegExp(`\\${sep}`, 'g')) ?? []) {
       expect(s).toBe(sep);
     }
@@ -844,6 +923,7 @@ describe('shortenPath', () => {
     const testPath = abs('path/to/a/very/long/directory/file.txt');
     const result = shortenPath(testPath, 35);
     // Start and end with an ellipsis between.
+    // 先頭と末尾の間に省略記号がある。
     expect(result).toMatch(
       new RegExp(`^${sepForRegex}path${sepForRegex}\\.\\.\\..+file\\.txt$`),
     );
@@ -851,8 +931,12 @@ describe('shortenPath', () => {
   });
 });
 
+// 【補足】getProjectHash: プロジェクトのパスから SHA-256 ハッシュを作る。~/.qwen 配下のプロジェクト別
+// 一時ディレクトリ名などに使われるため、同じプロジェクトなら常に同じ値になる必要がある。
+// Windows ではパスの大文字小文字を区別しないため、表記揺れ（C: と c: など）でも同じハッシュになることを確認する。
 describe('getProjectHash', () => {
   // Runs fn while os.platform() reports the given platform.
+  // os.platform() が指定したプラットフォームを返す状態で fn を実行する。
   function onPlatform(platform: NodeJS.Platform, fn: () => void) {
     const platformSpy = vi.spyOn(os, 'platform').mockReturnValue(platform);
     try {
@@ -865,7 +949,7 @@ describe('getProjectHash', () => {
   it('should generate consistent hashes for the same path', () => {
     const hash1 = getProjectHash('/test/project');
     expect(hash1).toBe(getProjectHash('/test/project'));
-    expect(hash1).toHaveLength(64); // SHA256 produces 64 hex characters
+    expect(hash1).toHaveLength(64); // SHA256 produces 64 hex characters （SHA256 は 16 進 64 文字になる）
   });
 
   it('should generate different hashes for different paths', () => {
@@ -882,6 +966,7 @@ describe('getProjectHash', () => {
         'c:\\Users\\TEST\\project',
       ].map((p) => getProjectHash(p));
       // On Windows, all case variations produce the same hash.
+      // Windows では、大文字小文字の違いはすべて同じハッシュになる。
       expect(hash1).toBe(hash2);
       expect(hash2).toBe(hash3);
     });
@@ -897,6 +982,7 @@ describe('getProjectHash', () => {
 
   it('should handle Windows drive letter variations', () => {
     // Common cases where users type the drive letter in a different case.
+    // ユーザーがドライブレターを違う大文字小文字で入力するよくあるケース。
     onPlatform('win32', () => {
       for (const [path1, path2] of [
         ['e:\\work', 'E:\\work'],
@@ -909,6 +995,8 @@ describe('getProjectHash', () => {
   });
 });
 
+// 【補足】expandHomeDir: 先頭の ~ / ~\ / %USERPROFILE%（Windows の環境変数表記、大文字小文字無視）を
+// ホームディレクトリに展開し、path.normalize で正規化する。'~documents' のように区切りが続かない ~ は展開しない。
 describe('expandHomeDir', () => {
   const home = path.normalize(homeDir);
   const homeSlash = path.normalize(homeDir + sep);

@@ -13,9 +13,28 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
+// 【補足】このファイルの役割: パッケージルート src/index.ts が行う「モンキーパッチ」を検証するユニットテスト。
+//   - paste / callTool("paste") を macOS メインランループのポンプ（pumpMainRunLoop を 10ms ごとに呼ぶタイマー）を
+//     回しながら実行するラッパー（中断シグナル AbortSignal の扱い、タイマーの後片付け）。
+//   - CuaDriver の各ファクトリーが UI ホスト利用可能フラグを一時的に立て、ポンプの参照を借りて返す処理
+//     （withUiHost、src/native/node-runtime.ts の retainMainRunLoop の参照カウント）。
+// 本物の Rust ライブラリは使わず、ビルド済みの dist/index.js と dist/native/node-runtime.js だけを一時ディレクトリへ
+// コピーし、その依存先（native-assets.js, runtime.cjs, native/cua_driver_sdk.js）を JS のフェイクに置き換える。
+// これにより「呼ばれた回数」「ポンプ回数」「タイマー数」を観測できる。macOS 以外でも実行可能。
+
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+// 【補足】ESM から CommonJS の require() を得る。フェイク runtime.cjs の状態（pumps 回数）を読むのに使う。
+// ラッパー側も同じ runtime.cjs を require するので、Node のモジュールキャッシュにより同じオブジェクトを共有する。
 const require = createRequire(import.meta.url);
 
+// 【補足】テストごとに新しい一時ディレクトリへ SDK のコピーとフェイク依存を組み立て、import して返す。
+// t.after() で一時ディレクトリを削除する。ディレクトリが毎回別なので import キャッシュも分かれ、
+// モジュールレベルの状態（参照カウントやタイマー）がテスト間で混ざらない。
+// フェイクの役割:
+//   - native-assets.js: ネイティブ資産のパス解決を、同じディレクトリの runtime.cjs を指すように差し替え。
+//   - runtime.cjs: Node アドオンの代わり。pumpMainRunLoop() は回数を数え、メインスレッド以外では本物同様に例外。
+//   - native/cua_driver_sdk.js: UniFFI 生成コードの代わり。呼び出しを state.calls に記録し、
+//     state.operation（差し替え可能）の結果を返す。nativeUsers はネイティブ側でポンプを必要とする利用者数の模擬。
 async function fixture(t) {
   const directory = mkdtempSync(
     path.join(os.tmpdir(), 'cua-paste-host-bridge-'),
@@ -24,6 +43,7 @@ async function fixture(t) {
   mkdirSync(path.join(directory, 'native'));
   writeFileSync(path.join(directory, 'package.json'), '{"type":"module"}');
   // Exercise the shipped wrappers unchanged, replacing only native dependencies.
+  // 出荷されるラッパーは無改変のまま動かし、ネイティブ依存だけを置き換える。
   for (const name of ['index.js', 'native/node-runtime.js']) {
     copyFileSync(path.join(dist, name), path.join(directory, name));
   }
@@ -104,6 +124,11 @@ async function fixture(t) {
   };
 }
 
+// 【補足】globalThis.setInterval / clearInterval をフェイクに差し替え、作られたタイマーを Map で追跡する。
+// 実際には時間経過で発火しないので、テストが entry.callback() を手動で呼んで「1 回分のタイマー発火」を再現する。
+// unref() の呼び出し回数も記録する（unref されたタイマーは Node の終了を妨げない）。
+// clearInterval で未登録のハンドルを消そうとしたら assert で失敗させ、二重解除を検出する。
+// t.after() で元の関数に戻す。
 function trackTimers(t) {
   const setInterval = globalThis.setInterval;
   const clearInterval = globalThis.clearInterval;
@@ -129,13 +154,18 @@ function trackTimers(t) {
   return timers;
 }
 
+// 【補足】CuaDriver / CuaDriverSession × paste / callTool('paste') の 4 通りに同じテストを生成する
+// （ループ内で test() を呼ぶと、組み合わせごとに別名のテストが登録される。パラメータ化テストの代わり）。
 for (const className of ['CuaDriver', 'CuaDriverSession']) {
   for (const method of ['paste', 'callTool']) {
     const input = { pid: 123, windowId: 456, text: 'test', format: 1 };
+    // 【補足】paste は入力オブジェクト 1 つ、callTool は (ツール名, 引数 JSON 文字列) を渡す。
     const nativeArgs = method === 'paste' ? [input] : ['paste', '{}'];
     const invoke = (receiver, options) =>
       receiver[method](...nativeArgs, options);
 
+    // 【補足】呼び出し前に既に中断済みの signal を渡すと、ネイティブ呼び出しもポンプも一切行わず、
+    // 中断理由（reason）そのもので reject されること。
     test(`${className}.${method} rejects preabort before native dispatch or pumping`, async (t) => {
       const { sdk, native } = await fixture(t);
       const reason = new Error('already aborted');
@@ -147,6 +177,14 @@ for (const className of ['CuaDriver', 'CuaDriverSession']) {
       assert.equal(native.state.pumps, 0);
     });
 
+    // 【補足】実行中に中断されたケースの最重要テスト。手順:
+    //   1. ネイティブ処理を「finish を呼ぶまで終わらない Promise」にしておく。
+    //   2. 呼び出し直後: ネイティブ呼び出しが 1 回（signal は渡さず nativeArgs のみ）、同期ポンプ 1 回、
+    //      10ms 間隔のタイマーが 1 個できている。
+    //   3. abort() しても、ネイティブ処理（クリップボードの後片付け）が終わるまでは結果が確定しない（settled=false）。
+    //      その間もタイマー発火でポンプが続く（pumps=2）。
+    //   4. ネイティブ処理が完了すると、結果ではなく中断理由で終わり、タイマーが解除される。
+    // 中断と同時にポンプを止めると、macOS ではクリップボード復元が完了せず利用者のクリップボードが壊れたままになるため。
     test(`${className}.${method} keeps pumping until cleanup after cancellation`, async (t) => {
       const { sdk, native } = await fixture(t);
       const timers = trackTimers(t);
@@ -177,6 +215,7 @@ for (const className of ['CuaDriver', 'CuaDriverSession']) {
       assert.equal(timer.delay, 10);
       const reason = new Error('cancelled during cleanup');
       controller.abort(reason);
+      // 【補足】マイクロタスクを 1 回進め、もし中断で即 reject される実装なら settled が true になる機会を与える。
       await Promise.resolve();
       assert.equal(settled, false);
       timer.callback();
@@ -188,6 +227,8 @@ for (const className of ['CuaDriver', 'CuaDriverSession']) {
       assert.equal(sdk.state.calls.length, 1);
     });
 
+    // 【補足】成功・同期例外（throw）・非同期失敗（reject）のどの終わり方でも、タイマーが残らず解除されること
+    // （try/finally での後片付け漏れによるタイマーリーク＝プロセスが CPU を使い続ける問題の防止）。
     test(`${className}.${method} clears the pump after success or native failure`, async (t) => {
       const { sdk } = await fixture(t);
       const timers = trackTimers(t);
@@ -209,6 +250,8 @@ for (const className of ['CuaDriver', 'CuaDriverSession']) {
     });
   }
 
+  // 【補足】paste 以外のツール（health_report）は特別扱いせず、options（signal 含む）をそのままネイティブへ渡し、
+  // ポンプもしないこと。
   test(`${className}.callTool preserves other tools' cancellation and skips pumping`, async (t) => {
     const { sdk, native } = await fixture(t);
     const options = { signal: new AbortController().signal };
@@ -221,6 +264,8 @@ for (const className of ['CuaDriver', 'CuaDriverSession']) {
   });
 }
 
+// 【補足】default エクスポート経由（`sdk.default.cua_driver_sdk.CuaDriver`）でも、パッチ済みの同じクラスが
+// 見えること。プロトタイプを直接書き換える方式なので、どの経路で取得しても同一クラスになる。
 test('root default exports use the same wrapped driver and session', async (t) => {
   const { sdk } = await fixture(t);
   assert.equal(sdk.default.cua_driver_sdk.CuaDriver, sdk.CuaDriver);
@@ -230,6 +275,11 @@ test('root default exports use the same wrapped driver and session', async (t) =
   );
 });
 
+// 【補足】5 種類のファクトリー（公開名, フェイク側で記録される名前, 引数）それぞれについて:
+//   1. 生成関数が「引数 + SdkClientKind.Typescript」で呼ばれ、その瞬間は hostAvailable=true だったこと。
+//   2. 生成後はフラグが元（false）に戻ること。
+//   3. unref 済みのタイマーが 1 個残り、ネイティブ利用者（nativeUsers）がいる間はタイマー発火後も残り続け、
+//      0 になった後の発火で解除されること（ネイティブ UI の「リース」が終わるまでポンプを続ける）。
 for (const [factory, method, args] of [
   ['create', 'create', [{}]],
   ['createConfigured', 'configured', [{}]],
@@ -272,6 +322,8 @@ for (const [factory, method, args] of [
   });
 }
 
+// 【補足】ドライバーを 2 個作ってもタイマーは 1 個だけ（共有）。利用者が 1 人減っても止まらず、
+// 0 人になって初めて解除される。解除後に新しく作れば、タイマーが作り直されること。
 test('multiple native owners share the pump and can recreate it after teardown', async (t) => {
   const { sdk } = await fixture(t);
   const timers = trackTimers(t);
@@ -292,6 +344,9 @@ test('multiple native owners share the pump and can recreate it after teardown',
   assert.equal(timers.size, 0);
 });
 
+// 【補足】生成関数が例外を投げた場合:
+//   - 他に利用者がいなければ、一時的に借りたポンプは即解除され（timers=0）、フラグも false に戻る。
+//   - 別の利用者（nativeUsers=1）がいるときは、失敗しても既存のタイマーを止めない。
 test('constructor failure releases its temporary lease without stopping another owner', async (t) => {
   const { sdk } = await fixture(t);
   const timers = trackTimers(t);
@@ -317,6 +372,9 @@ test('constructor failure releases its temporary lease without stopping another 
   assert.equal(timers.size, 0);
 });
 
+// 【補足】生成処理の中で別のドライバーを生成する（入れ子）ケース。内側の生成が終わっても、外側の生成中は
+// hostAvailable が true のまま（内側は「以前の値 = true」を復元する）で、外側が終わって初めて false に戻ること。
+// フラグを単純に false に戻す実装だと、外側の生成の途中で UI ホストが無効になってしまう。
 test('nested constructors restore their enclosing trusted UI host scope', async (t) => {
   const { sdk } = await fixture(t);
   const timers = trackTimers(t);
@@ -338,6 +396,10 @@ test('nested constructors restore their enclosing trusted UI host scope', async 
   assert.equal(timers.size, 0);
 });
 
+// 【補足】フラグ設定関数（setNativeUiHostAvailable）自体が例外を投げる場合:
+//   1. 立てる時点で失敗 → 生成関数は呼ばれず（calls=0）、ポンプも解除される。
+//   2. 生成後に元へ戻す時点で失敗 → 例外は呼び出し元へ伝わるが、入れ子の finally によりポンプの参照解放は行われる
+//      （nativeUsers が 0 になれば次の発火でタイマーが消える）。
 test('host setter failures still release the temporary pump', async (t) => {
   const { sdk } = await fixture(t);
   const timers = trackTimers(t);
@@ -367,6 +429,8 @@ test('host setter failures still release the temporary pump', async (t) => {
   assert.equal(timers.size, 0);
 });
 
+// 【補足】ネイティブ利用者がいる状態で paste を 2 件同時に実行しても、タイマーは 1 個を共有する。
+// ネイティブ利用者が 0 になっても、実行中の paste が残っている間はタイマーが残り、最後の paste が終わると解除される。
 test('concurrent paste cleanup shares a temporary pump with the native owner', async (t) => {
   const { sdk } = await fixture(t);
   const timers = trackTimers(t);
@@ -385,6 +449,11 @@ test('concurrent paste cleanup shares a temporary pump with the native owner', a
   assert.equal(timers.size, 0);
 });
 
+// 【補足】Worker スレッド（node:worker_threads）から SDK を使った場合。macOS の UI 操作はメインスレッド必須なので、
+// フェイク runtime.cjs の pumpMainRunLoop が「requires the Node main thread」で例外を投げる。このとき
+// paste / callTool('paste') / createConfigured のすべてが、ネイティブ呼び出しやタイマー作成の前に失敗することを、
+// Worker 内で動くスクリプト（文字列）で検証し、成功したら親へメッセージを送る。
+// 最初の同期ポンプで例外にすることで、ネイティブ処理を中途半端に始めてしまうのを防ぐ設計。
 test(
   'a native main-thread refusal prevents Worker paste dispatch and timer creation',
   { timeout: 10_000 },

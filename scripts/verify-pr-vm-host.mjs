@@ -19,6 +19,34 @@
  *     assets with independent inodes and SHA-256 parity, writes Firecracker
  *     `config.json` or macOS Seatbelt profiles atomically, and rolls back every
  *     newly created file on error without touching golden sources.
+ *
+ * 日本語
+ * ハードウェア隔離された `/verify-pr` 実行のための、ホスト能力の検査（probe）、既定拒否
+ * （deny-default）の macOS Seatbelt プロファイル生成、そしてラウンドごとの資産配置
+ * （失敗時は安全側に倒す fail-closed）を提供する。
+ *
+ *   - Linux KVM: `/dev/kvm` が本物のキャラクターデバイスとして開けるか、cgroup v2、
+ *     root 以外の VMM 用 uid/gid、本物の `firecracker` / `jailer` バイナリを確認する。
+ *   - macOS VZ:  Apple Silicon であること、`codesign` による `vfkit` の仮想化エンタイトルメント
+ *     （entitlement）を確認し、既定拒否の Seatbelt プロファイルに対して `/usr/bin/sandbox-exec`
+ *     の実動作プローブ（許可されるべき操作と拒否されるべき操作の両方）を実行する（D7）。
+ *   - 資産配置（Staging）: 読み取り専用のゴールデン資産から、独立した inode を持ち SHA-256 が
+ *     一致するラウンドごとの作業用ディスク／カーネルを作る。Firecracker の `config.json` や
+ *     macOS Seatbelt プロファイルをアトミックに書き出し、エラー時は新規作成したファイルを
+ *     すべてロールバックする（ゴールデン資産そのものには触れない）。
+ *
+ * 【補足】このファイルの役割:
+ *   PR 検証用 microVM を起動する前の「ホスト側の準備」を担うライブラリ兼 CLI。
+ *   - 主な呼び出し元: scripts/verify-pr-vm-runner.mjs（VM の起動。probeHostCapabilities、
+ *     stageLocalVmRound、verifyFirecrackerDiskConfig、verifyVfkitSeatbeltProfile を使う）、
+ *     scripts/verify-pr-vm-local.mjs（ローカルでの一括実行。discoverLocalVmDefaults など）、
+ *     scripts/verify-pr-vm-image.mjs（ゴールデンイメージ構築。パス正規化関数を使う）。
+ *   - CLI としての入口（main）は持たず、関数を export するライブラリとして使われる。
+ *   - テスト: scripts/tests/verify-pr-vm-host.test.js
+ *   用語: VMM = 仮想マシンモニター（Firecracker や vfkit）、ゴールデン資産 = 検証済みの元となる
+ *   カーネル／ルートファイルシステム（rootfs）イメージ。ラウンドごとにコピーして使い捨てる。
+ *   この種の処理では「シンボリックリンクやハードリンクで別ファイルにすり替えられる」攻撃を
+ *   防ぐため、lstat・O_NOFOLLOW・nlink===1 の確認が随所に出てくる。
  */
 
 import { spawnSync } from 'node:child_process';
@@ -60,6 +88,8 @@ import {
 import { isDeepStrictEqual } from 'node:util';
 import { isPathWithinApprovedRoots } from './verify-pr-vm-lifecycle.mjs';
 
+// 【補足】設定ファイル読み込み上限、コピー時のチャンクサイズ、macOS の標準コマンドのパス、
+// バイナリやゴールデン資産を自動探索するときの既定ディレクトリとファイル名候補。
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const COPY_CHUNK_BYTES = 1024 * 1024;
 const DEFAULT_SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -75,6 +105,7 @@ const DEFAULT_INITRAMFS_FILENAMES = [
   'golden-initramfs.img',
 ];
 
+// 【補足】一時ファイル名を一意にするための連番（プロセス ID と組み合わせて使う）。
 let stagingSeq = 0;
 
 function nextTempSuffix() {
@@ -82,12 +113,17 @@ function nextTempSuffix() {
   return `${process.pid}.${stagingSeq}`;
 }
 
+// 【補足】target が root 自身か、root 配下のパスかを判定する（文字列の前方一致。区切り文字を
+// 付けて比較するので /a/bc が /a/b 配下と誤判定されない）。
 function withinDir(root, target) {
   return (
     target === root || target.startsWith(root.endsWith(sep) ? root : root + sep)
   );
 }
 
+// 【補足】Seatbelt プロファイル（Lisp 風の S 式）に文字列として埋め込む値を検証する。
+// 引用符やバックスラッシュ、改行があるとプロファイルの構文を壊したり、規則を注入されたり
+// するため拒否する。
 function assertSafeSeatbeltLiteral(label, value) {
   if (
     typeof value !== 'string' ||
@@ -105,6 +141,16 @@ function assertSafeSeatbeltLiteral(label, value) {
  * Renders the minimal deny-default Seatbelt `.sb` profile for macOS `vfkit`
  * host-process confinement (D7). Parameters `POC_DIR` and `POC_SOCKET_DIR`
  * must be passed via `sandbox-exec -D` using canonicalized (`realpath`) paths.
+ *
+ * 日本語
+ * macOS の `vfkit` ホストプロセスを閉じ込める（D7）ための、最小限の既定拒否 Seatbelt `.sb`
+ * プロファイルを生成する。パラメーター `POC_DIR` と `POC_SOCKET_DIR` は、正規化
+ * （`realpath`）したパスで `sandbox-exec -D` 経由で渡す必要がある。
+ * 【補足】Seatbelt は macOS のサンドボックス機構。プロファイルの要点:
+ *   - 既定ですべて拒否し、IP ネットワークの送受信も拒否する（VM ホストプロセスを外に出さない）。
+ *   - 実行できるのは /bin・/usr/bin と vfkit 本体（実体パスとリンクパスの両方）だけ。
+ *   - Virtualization.framework を使うための mach-lookup と iokit の権限を許可する。
+ *   - ファイル書き込みと Unix ソケットは POC_DIR / POC_SOCKET_DIR 配下だけに限定する。
  */
 export function renderVfkitSeatbeltProfile({ vfkitBin = null } = {}) {
   const execRules = ['  (subpath "/bin")', '  (subpath "/usr/bin")'];
@@ -116,6 +162,7 @@ export function renderVfkitSeatbeltProfile({ vfkitBin = null } = {}) {
       resolvedBin = realpathSync(vfkitBin);
     } catch {
       // Keep explicit path when rendering a plan before installation.
+      // 日本語: インストール前に計画として描画する場合は、指定されたパスをそのまま使う。
     }
     assertSafeSeatbeltLiteral('vfkitBin', resolvedBin);
     execRules.push(`  (literal "${resolvedBin}")`);
@@ -177,6 +224,10 @@ export function renderVfkitSeatbeltProfile({ vfkitBin = null } = {}) {
   ].join('\n');
 }
 
+// 【補足】パスを正規化（realpath）する。ただし末尾の要素（leaf）や、まだ存在しない途中の
+// ディレクトリは実在しなくてもよい。存在する最も近い祖先ディレクトリまでを realpath で解決し、
+// 残りの要素を後ろに付け直す。例: /tmp/x/new/file で /tmp が /private/tmp へのリンクなら
+// /private/tmp/x/new/file を返す（macOS の /tmp 対策）。
 export function canonicalizePreservingLeaf(absPath) {
   const leaf = basename(absPath);
   let cursor = dirname(absPath);
@@ -196,6 +247,7 @@ export function canonicalizePreservingLeaf(absPath) {
   }
 }
 
+// 【補足】資格情報などを保管するディレクトリ（vault）のパスを正規化する。未指定なら null。
 export function canonicalizeVaultDir(vaultDir) {
   if (!vaultDir) return null;
   const abs = resolve(vaultDir);
@@ -206,6 +258,8 @@ export function canonicalizeVaultDir(vaultDir) {
   }
 }
 
+// 【補足】承認済みルート（このディレクトリ配下ならファイルを置いてよい、という許可リスト）を
+// 正規化した絶対パスの配列にする。不正な要素は捨てる。
 export function normalizeApprovedRoots(approvedRoots) {
   if (!Array.isArray(approvedRoots)) return [];
   return approvedRoots
@@ -220,10 +274,14 @@ export function normalizeApprovedRoots(approvedRoots) {
     });
 }
 
+// 【補足】ファイルを安全に読む。シンボリックリンク（O_NOFOLLOW → ELOOP）、通常ファイル以外、
+// ハードリンクで別名が存在するもの（nlink !== 1）、上限超過を拒否する。戻り値は
+// { error, text } で、例外を投げずに理由文字列で失敗を表す。
 function readSingleLinkFile(filePath, maxBytes = MAX_CONFIG_BYTES) {
   let fd;
   try {
     // O_NONBLOCK prevents blocking indefinitely if an attacker plants a FIFO.
+    // 日本語: 攻撃者が FIFO（名前付きパイプ）を置いた場合に、無期限にブロックすることを O_NONBLOCK で防ぐ。
     fd = openSync(
       filePath,
       fsConstants.O_RDONLY |
@@ -244,6 +302,8 @@ function readSingleLinkFile(filePath, maxBytes = MAX_CONFIG_BYTES) {
   }
 }
 
+// 【補足】実行ファイルの安全確認。シンボリックリンクは拒否（リンク先をすり替えられる恐れ）し、
+// 通常ファイルで実行権限があることを確かめる。ok なら resolvedPath に実体パスを返す。
 function isRegularExecutable(filePath) {
   if (typeof filePath !== 'string' || filePath.trim() === '') {
     return { ok: false, reason: 'missing-path', resolvedPath: null };
@@ -276,6 +336,7 @@ function isRegularExecutable(filePath) {
   return { ok: true, reason: null, resolvedPath: realpathSync(filePath) };
 }
 
+// 【補足】PATH 環境変数からバイナリを探す（which コマンド相当）。名前にパス区切りを含む場合は対象外。
 function findInPath(binaryName, envPath = process.env.PATH ?? '') {
   if (typeof binaryName !== 'string' || binaryName.includes(sep)) return null;
   for (const dir of envPath.split(':')) {
@@ -285,16 +346,21 @@ function findInPath(binaryName, envPath = process.env.PATH ?? '') {
       const st = lstatSync(candidate);
       if (st.isFile() || st.isSymbolicLink()) {
         // Return the unresolved candidate so isRegularExecutable applies the
+        // 日本語: 解決前の候補パスをそのまま返す。こうすると、PATH からの探索でも明示的な
+        // --*-bin フラグでも、isRegularExecutable が同じ「シンボリックリンク不可」の方針を適用できる。
         // same non-symlink policy to PATH discovery and explicit --*-bin flags.
         return candidate;
       }
     } catch {
       // Try next PATH entry.
+      // 日本語: 次の PATH エントリを試す。
     }
   }
   return null;
 }
 
+// 【補足】`<bin> --version` を最小限の環境変数で実行し、出力の最初の空でない行をバージョンとして返す。
+// バイナリが実際に動くことの確認も兼ねる。
 function probeBinaryVersion(binPath, args = ['--version'], timeoutMs = 5_000) {
   const res = spawnSync(binPath, args, {
     encoding: 'utf8',
@@ -333,6 +399,18 @@ function probeBinaryVersion(binPath, args = ['--version'], timeoutMs = 5_000) {
  *   3. Fail to create a file outside `POC_DIR` (negative write control).
  * Fails closed (`enforcing: false`) on any missing binary, bad profile, or
  * unexpected pass/leak.
+ *
+ * 日本語
+ * macOS Seatbelt が実際に強制されているかを確かめる実動作プローブ（D7 / 受け入れ基準 10）。
+ * 環境変数を空にした `/usr/bin/sandbox-exec` サブプロセスを実行し、次をすべて満たす必要がある:
+ *   1. `POC_DIR` 内で読み書きできる（許可されるべき操作の確認 = 陽性対照）、かつ
+ *   2. `POC_DIR` 外にあるホストのカナリア（目印）ファイルを読めない（陰性対照）、かつ
+ *   3. `POC_DIR` 外にファイルを作成できない（書き込みの陰性対照）。
+ * バイナリが無い、プロファイルが不正、想定外に成功した／漏れたなどの場合は、
+ * 失敗扱い（`enforcing: false`）にする。
+ * 【補足】「サンドボックスが有効だと思い込んでいたが実は効いていなかった」事態を防ぐため、
+ * 設定を読むだけでなく実際にシェルスクリプトを閉じ込めて動かし、結果を乱数トークンで照合する。
+ * 一時ディレクトリは finally で必ず削除する。
  */
 export function probeSeatbeltEnforcement({
   platform = process.platform,
@@ -423,6 +501,9 @@ export function probeSeatbeltEnforcement({
       });
     }
 
+    // 【補足】サンドボックス内で実行するシェルスクリプト。引数 $1〜$5 は
+    // 内部ファイル・書き込み先・書き込むトークン・カナリアファイル・外部への書き込み先。
+    // 各操作の成否を "KEY=値" 形式で標準出力に出し、後で照合する。
     const script = [
       'set -u',
       'if READ_VAL=$(/bin/cat "$1" 2>/dev/null); then',
@@ -447,6 +528,8 @@ export function probeSeatbeltEnforcement({
       'fi',
     ].join('\n');
 
+    // 【補足】`env -i` で環境変数をすべて消してから sandbox-exec を起動する（ホストの環境変数が
+    // 判定に影響しないようにするため）。
     const res = spawnSync(
       envBin,
       [
@@ -523,6 +606,11 @@ export function probeSeatbeltEnforcement({
   }
 }
 
+// 【補足】Linux で Firecracker（KVM ベースの軽量 VMM）を使えるかを検査する。
+// 確認項目: /dev/kvm が本物のキャラクターデバイスで読み書きで開けること、cgroup v2 が有効なこと、
+// VMM を root 以外の uid/gid で動かす設定であること、firecracker と jailer（Firecracker を
+// chroot・名前空間・cgroup で閉じ込めるラッパー）が実行でき --version に応答すること。
+// 1 つでも欠ければ available=false とし、reasons に理由を積む。
 function probeLinuxKvm({
   platform,
   kvmDevice = '/dev/kvm',
@@ -638,6 +726,10 @@ function probeLinuxKvm({
   };
 }
 
+// 【補足】macOS で vfkit（Apple の Virtualization.framework を使う VMM）を使えるかを検査する。
+// Apple Silicon（arm64）必須。vfkit が実行でき、codesign で仮想化エンタイトルメント
+// （com.apple.security.virtualization）付きで署名されていること、Seatbelt が実際に
+// 効くこと（probeSeatbeltEnforcement）を確認する。
 function probeMacVfkit({
   platform,
   arch,
@@ -744,6 +836,7 @@ function probeMacVfkit({
   };
 }
 
+// 【補足】環境変数から読んだ値を正の安全な整数として解釈する（未設定なら null、不正なら例外）。
 function parsePositiveEnvInt(label, rawValue) {
   if (rawValue === undefined || rawValue === null || rawValue === '') {
     return null;
@@ -759,6 +852,9 @@ function parsePositiveEnvInt(label, rawValue) {
   return num;
 }
 
+// 【補足】バイナリの探索順: 明示指定 → PATH → 既定ディレクトリ（fallbackDirs）。
+// どこにも安全な実行ファイルが無ければ PATH の結果（null かもしれない）を返し、後段の検査で
+// 理由付きで失敗させる。
 function findLocalBinary(binaryName, { explicitPath, envPath, fallbackDirs }) {
   if (typeof explicitPath === 'string' && explicitPath.trim() !== '') {
     return explicitPath.trim();
@@ -777,6 +873,8 @@ function findLocalBinary(binaryName, { explicitPath, envPath, fallbackDirs }) {
   return fromPath;
 }
 
+// 【補足】ゴールデン資産を探す。シンボリックリンクでない・通常ファイル・ハードリンク別名なし
+// （nlink === 1）の最初の候補を返す。
 function findSingleLinkRegularAsset(searchDirs, fileNames) {
   for (const dir of searchDirs) {
     if (!dir) continue;
@@ -789,6 +887,7 @@ function findSingleLinkRegularAsset(searchDirs, fileNames) {
         }
       } catch {
         // Try next candidate.
+        // 日本語: 次の候補を試す。
       }
     }
   }
@@ -800,6 +899,17 @@ function findSingleLinkRegularAsset(searchDirs, fileNames) {
  * `/dev/kvm`'s non-zero group when group-rw), and golden kernel/rootfs/manifest
  * assets from explicit overrides, environment variables, `PATH`, and standard
  * host locations without relaxing the non-symlink regular-file policy.
+ *
+ * 日本語
+ * ローカルの microVM 用バイナリ、Linux で root 以外の VMM UID/GID（`/dev/kvm` がグループ
+ * 読み書き可能なら、その 0 以外のグループに自動で合わせる）、およびゴールデンの
+ * kernel/rootfs/manifest 資産を、明示指定・環境変数・`PATH`・ホストの標準的な場所から探す。
+ * 「シンボリックリンクでない通常ファイルに限る」という方針は緩めない。
+ * 【補足】各項目の優先順位は「引数で明示 → 環境変数（QWEN_VERIFY_*）→ 自動探索」。
+ * 資産の探索ディレクトリは QWEN_VERIFY_VM_ASSETS_DIR → ~/.local/share/qwen-verify/vm →
+ * /var/lib/qwen-verify/vm の順。manifest が見つかれば imageSha256（rootfs の期待ハッシュ）を読む。
+ * 探すだけで検証はしない（検証は probeHostCapabilities() や stageRoundAssets() が行う）。
+ * 主な呼び出し元: scripts/verify-pr-vm-local.mjs（ローカル一括実行の既定値決定）。
  */
 export function discoverLocalVmDefaults({
   platform = process.platform,
@@ -859,6 +969,9 @@ export function discoverLocalVmDefaults({
         })
       : null;
 
+  // 【補足】VMM の UID 既定は 65534（nobody）。GID は未指定なら /dev/kvm の所有グループ
+  // （通常 "kvm" グループ）に合わせ、nobody のままでも KVM を開けるようにする。
+  // vmmGidSource はどこから決まったかの記録（診断用）。
   const resolvedVmmUid =
     vmmUid ??
     parsePositiveEnvInt('QWEN_VERIFY_VMM_UID', env.QWEN_VERIFY_VMM_UID) ??
@@ -889,6 +1002,7 @@ export function discoverLocalVmDefaults({
         }
       } catch {
         // Keep 65534 when /dev/kvm is absent or unreadable.
+        // 日本語: /dev/kvm が無いか読めない場合は 65534 のままにする。
       }
     }
   }
@@ -1004,6 +1118,13 @@ export function discoverLocalVmDefaults({
 /**
  * Probes real host hardware-isolation capabilities without silent downgrades.
  * Returns fields directly consumable by `selectBackend()`.
+ *
+ * 日本語
+ * ホストの実際のハードウェア隔離能力を、黙って機能を落とす（silent downgrade）ことなく検査する。
+ * 戻り値は `selectBackend()` がそのまま使えるフィールドを持つ。
+ * 【補足】Linux 向け（Firecracker）と macOS 向け（vfkit）の両方の検査を常に呼ぶが、
+ * プラットフォームが合わない側は即座に available=false を返す。selectBackend() は
+ * scripts/verify-pr-vm-runner.mjs にあり、これらのフラグから使用する VM 実装を選ぶ。
  */
 export function probeHostCapabilities({
   platform = process.platform,
@@ -1055,6 +1176,8 @@ export function probeHostCapabilities({
   };
 }
 
+// 【補足】ゴールデン資産（コピー元）の安全確認。シンボリックリンク不可・通常ファイル・
+// ハードリンク別名なし（nlink=1）・vault（秘密情報置き場）の外にあること。
 function assertSafeSourceAsset(label, sourcePath, realVault) {
   if (typeof sourcePath !== 'string' || sourcePath.trim() === '') {
     throw new Error(`${label} is required`);
@@ -1084,6 +1207,8 @@ function assertSafeSourceAsset(label, sourcePath, realVault) {
   return { abs, real, st };
 }
 
+// 【補足】書き込み先パスが承認済みルート配下にあり、かつ vault の中ではないことを確認する。
+// 未作成のパスでも判定できるよう canonicalizePreservingLeaf() で正規化してから比較する。
 function assertApprovedDestination(
   label,
   targetPath,
@@ -1108,6 +1233,7 @@ function assertApprovedDestination(
   return abs;
 }
 
+// 【補足】ディレクトリが承認済みルートそのもの、またはその配下であるかを判定する。
 function isDirWithinOrEqualApprovedRoots(dirPath, normalizedRoots) {
   const canonical = canonicalizePreservingLeaf(resolve(dirPath));
   return (
@@ -1116,6 +1242,14 @@ function isDirWithinOrEqualApprovedRoots(dirPath, normalizedRoots) {
   );
 }
 
+// 【補足】承認済みルート配下にディレクトリ階層を安全に作成する（mkdir -p の安全版）。
+// 手順:
+//   1. 対象パスから親方向へたどり、存在しないディレクトリを missing に集める。
+//      各段で承認済みルート内・vault 外であることを確認する。既存の葉ディレクトリは
+//      本物のディレクトリであること（requirePrivateLeaf なら他者アクセス不可）も確かめる。
+//   2. 上位から順に mkdir し、作ったディレクトリを createdDirs に記録する（失敗時のロールバック用）。
+//   3. 最後に realpath で解決し直し、リンク経由で承認済みルート外へ出ていないかを再確認する。
+// 戻り値は実体パス。
 function ensureApprovedDirHierarchy(
   label,
   dirPath,
@@ -1179,6 +1313,8 @@ function ensureApprovedDirHierarchy(
     const nextDir = missing[i];
     mkdirSync(nextDir, { mode });
     // Record immediately after mkdirSync so a failing chmodSync still rolls back,
+    // 日本語: mkdirSync の直後に記録しておけば、chmodSync が失敗してもロールバックできる。
+    // また、approvedRoot 自身と同じパスは決して記録しない（ルートを削除しないため）。
     // and never record a path equal to an approvedRoot itself.
     if (
       createdDirs &&
@@ -1202,6 +1338,17 @@ function ensureApprovedDirHierarchy(
  * Copies a single-link golden asset to an independently owned per-round file,
  * verifying independent `(dev, ino)`, `nlink === 1`, byte size, and SHA-256
  * parity without modifying the source. Refuses to overwrite existing targets.
+ *
+ * 日本語
+ * 単一リンクのゴールデン資産を、ラウンド専用の独立したファイルへコピーする。独立した
+ * `(dev, ino)`、`nlink === 1`、バイトサイズ、SHA-256 の一致を確認し、コピー元は変更しない。
+ * 既存のコピー先を上書きすることは拒否する。
+ * 【補足】ラウンドごとに VM がディスクに書き込んでもゴールデン資産が汚れないよう、
+ * 「リンクではない完全な複製」を作る。手順:
+ *   1. コピー元・コピー先の安全確認（承認済みルート、vault 外、既存ファイルなし）。
+ *   2. O_EXCL で新規作成した一時ファイルへ 1MiB ずつコピーしながら SHA-256 を計算する。
+ *   3. 期待ハッシュ（expectedSha256）があれば照合し、inode が元と別であることを確かめる。
+ *   4. 一時ファイルをコピー先へ rename する（途中で失敗したら一時ファイルを削除）。
  */
 export function copyIsolatedAsset(
   sourcePath,
@@ -1227,6 +1374,8 @@ export function copyIsolatedAsset(
   if (absDest === src.real) {
     throw new Error('staged asset destination must differ from source asset');
   }
+  // 【補足】「コピー先が存在しないこと」の確認。lstat が成功したら（＝既に存在）throw し、
+  // その Error には code が無いので catch で再送出される。ENOENT（存在しない）のときだけ先へ進む。
   try {
     lstatSync(absDest);
     throw new Error(`refusing to overwrite existing staged asset: ${absDest}`);
@@ -1241,6 +1390,8 @@ export function copyIsolatedAsset(
     0o750,
     { approvedRoots: normalizedRoots, realVault, createdDirs },
   );
+  // 【補足】親ディレクトリを実体パスに解決したうえで最終パスを組み立て直し、改めて範囲を確認する
+  // （途中のディレクトリがシンボリックリンクで外を指していた場合への対策）。
   const safeDest = join(realParent, basename(absDest));
   if (!isPathWithinApprovedRoots(safeDest, normalizedRoots)) {
     throw new Error(`staged asset parent escaped approvedRoots: ${realParent}`);
@@ -1260,6 +1411,8 @@ export function copyIsolatedAsset(
   let dstFd;
   let promoted = false;
   try {
+    // 【補足】開いたファイル記述子（fd）の (dev, ino, size) が事前の lstat 結果と一致するかを確認する。
+    // 確認と使用の間にファイルをすり替えられる TOCTOU 競合への対策。
     srcFd = openSync(src.real, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
     const srcFdStat = fstatSync(srcFd);
     if (
@@ -1272,6 +1425,8 @@ export function copyIsolatedAsset(
       throw new Error('source asset changed identity before copy');
     }
 
+    // 【補足】O_EXCL で「新規作成のみ」、O_NOFOLLOW でリンクを開かない。既存ファイルやリンクを
+    // 罠として置かれていても書き込まない。
     dstFd = openSync(
       tmpPath,
       fsConstants.O_WRONLY |
@@ -1298,6 +1453,7 @@ export function copyIsolatedAsset(
         `source asset changed size during copy (${copied} != ${srcFdStat.size})`,
       );
     }
+    // 【補足】コピー先が独立した inode（ハードリンクではない別実体）になっていることを確かめる。
     const dstStat = fstatSync(dstFd);
     if (
       !dstStat.isFile() ||
@@ -1327,11 +1483,16 @@ export function copyIsolatedAsset(
         unlinkSync(tmpPath);
       } catch {
         // Best-effort cleanup of unpromoted temp file.
+        // 日本語: rename されなかった一時ファイルをできる範囲で削除する（失敗しても無視）。
       }
     }
   }
 }
 
+// 【補足】文字列 content を承認済みルート配下のファイルへアトミックに書き出す（copyIsolatedAsset の
+// テキスト版）。既存ファイルは上書きしない。一時ファイルへ書いてから rename することで、
+// 読み手が書きかけの内容を見ることがないようにする。Firecracker の config.json や
+// Seatbelt プロファイルの書き出しに使う。
 function writeAtomicStagedFile(
   destPath,
   content,
@@ -1410,11 +1571,15 @@ function writeAtomicStagedFile(
         unlinkSync(tmpPath);
       } catch {
         // Ignore temp cleanup race.
+        // 日本語: 一時ファイル削除時の競合（既に消えている等）は無視する。
       }
     }
   }
 }
 
+// 【補足】Firecracker（jailer）の起動引数から `--resource-limit fsize=<バイト数>`
+// （VM プロセスが作れるファイルサイズの上限）を取り出す。無ければ null。
+// stageLocalVmRound() で、ステージした rootfs がこの上限を超えないかの確認に使う。
 function parseFirecrackerFsizeLimit(plan) {
   const argv = Array.isArray(plan?.argv) ? plan.argv : [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -1435,6 +1600,9 @@ function parseFirecrackerFsizeLimit(plan) {
   return null;
 }
 
+// 【補足】vfkit の起動計画（plan.argv。sandbox-exec 経由の起動コマンド列）から、Seatbelt
+// プロファイル（-f）、POC_DIR / POC_SOCKET_DIR（-D）、HOME・TMPDIR、initramfs（--bootloader の
+// initrd=）、vfkit 本体（--cpus の直前の引数）を取り出す。
 function parseVfkitPlanPaths(plan) {
   const argv = Array.isArray(plan?.argv) ? plan.argv : [];
   let seatbeltProfile = null;
@@ -1484,6 +1652,12 @@ function parseVfkitPlanPaths(plan) {
  * Verifies `<jailRoot>/config.json` on disk against `plan.vmConfig` so a
  * tampered on-disk Firecracker config (e.g. injected NIC or host drive) is
  * refused before launch.
+ *
+ * 日本語
+ * ディスク上の `<jailRoot>/config.json` を `plan.vmConfig` と照合する。これにより、改ざんされた
+ * Firecracker の設定（例: NIC やホストのドライブを注入されたもの）を起動前に拒否する。
+ * 【補足】isDeepStrictEqual で JSON の内容が完全一致するかを比べる。requireExists=false のときは
+ * ファイルがまだ無い（ENOENT）ことを許す（ステージ前の検査用）。
  */
 export function verifyFirecrackerDiskConfig(
   plan,
@@ -1534,6 +1708,13 @@ export function verifyFirecrackerDiskConfig(
  * Verifies the macOS `vfkit` Seatbelt `.sb` profile on disk immediately before
  * launch so a profile tampered with after staging (e.g. rewritten to
  * `(allow default)`) is refused fail-closed before spawning `sandbox-exec`.
+ *
+ * 日本語
+ * macOS `vfkit` 用 Seatbelt `.sb` プロファイルを起動直前にディスク上で検証する。これにより、
+ * ステージ後に改ざんされたプロファイル（例: `(allow default)` に書き換えられたもの）を、
+ * `sandbox-exec` を起動する前に拒否する（fail-closed）。
+ * 【補足】ディスク上の内容が renderVfkitSeatbeltProfile() で再生成したものと一致するか、
+ * 置き場所が承認済みルート内かなどを確認する。
  */
 export function verifyVfkitSeatbeltProfile(
   plan,
@@ -1562,6 +1743,7 @@ export function verifyVfkitSeatbeltProfile(
       profilePath,
     };
   }
+  // 【補足】承認済みルートが渡された場合だけ、プロファイルの置き場所が範囲内かを確認する。
   const normalizedRoots = normalizeApprovedRoots(approvedRoots);
   const realVault = canonicalizeVaultDir(vaultDir);
   if (normalizedRoots.length > 0) {
@@ -1588,6 +1770,7 @@ export function verifyVfkitSeatbeltProfile(
       profilePath,
     };
   }
+  // 【補足】1 文字でも異なれば拒否する。たとえば規則が 1 行追加されただけでも閉じ込めが緩む可能性があるため。
   if (read.text !== expectedProfile) {
     return {
       ok: false,
@@ -1603,6 +1786,21 @@ export function verifyVfkitSeatbeltProfile(
  * Firecracker `config.json` / `console.log`, or macOS `vfkit` initramfs /
  * Seatbelt `.sb` profile and private directories) inside `approvedRoots`.
  * Rolls back every file/directory created by this call if any step fails.
+ *
+ * 日本語
+ * ラウンドごとのハードウェア VM 用資産（カーネル、独立した作業用ディスク、Firecracker の
+ * `config.json` / `console.log`、または macOS `vfkit` の initramfs / Seatbelt `.sb`
+ * プロファイルと専用ディレクトリ）を `approvedRoots` 内に配置する。いずれかの手順が失敗したら、
+ * この呼び出しで作成したファイル／ディレクトリをすべてロールバックする。
+ * 【補足】主な呼び出し元: scripts/verify-pr-vm-runner.mjs（VM 起動前の準備）。
+ * 戻り値には配置したパスと SHA-256、そして後片付け用の cleanup 関数が含まれ、呼び出し側は
+ * ラウンド終了時に cleanup() を呼んで資産を削除できる。
+ * 処理の流れ（backend ごと）:
+ *   - firecracker: jailRoot 作成 → カーネルと rootfs をコピー → fsize 上限チェック →
+ *     config.json と空の console.log を書く → root 実行時は VMM ユーザーへ chown。
+ *   - vfkit: 専用ディレクトリ（POC_DIR, ソケット, HOME, TMPDIR）を 0700 で作成 →
+ *     カーネル・initramfs・rootfs をコピー → Seatbelt プロファイルを書く（既存なら内容一致と
+ *     実動作プローブで検証）。
  */
 export function stageLocalVmRound({
   plan,
@@ -1623,10 +1821,14 @@ export function stageLocalVmRound({
   }
   const normalizedRoots = normalizeApprovedRoots(approvedRoots);
   const realVault = canonicalizeVaultDir(vaultDir);
+  // 【補足】ロールバック用の記録。createdFiles/createdDirs はこの呼び出しで新規作成したもの、
+  // ownedRuntimeDirs は「このラウンド専用に新規作成したので中身ごと消してよい」ディレクトリ。
   const createdFiles = [];
   const createdDirs = [];
   const ownedRuntimeDirs = new Set();
 
+  // 【補足】ensureApprovedDirHierarchy() のラッパー。trackOwnedRuntimeDir 指定時、呼び出し前に
+  // 存在しなかったディレクトリを ownedRuntimeDirs に登録する（既存ディレクトリは消さないため）。
   const ensureApprovedDir = (
     label,
     dirPath,
@@ -1647,6 +1849,9 @@ export function stageLocalVmRound({
     return realDir;
   };
 
+  // 【補足】ロールバック処理。作成の逆順にファイル → ディレクトリを削除する。
+  // 承認済みルート外や vault 内のパスは安全のため触らない。共有の親ディレクトリは rmdir
+  // （空のときだけ成功）で消し、中身が残っていれば残す。
   const cleanup = () => {
     const liveRoots = normalizeApprovedRoots(approvedRoots);
     for (let i = createdFiles.length - 1; i >= 0; i -= 1) {
@@ -1656,6 +1861,7 @@ export function stageLocalVmRound({
         unlinkSync(target);
       } catch {
         // Best-effort rollback.
+        // 日本語: できる範囲でロールバックする（失敗しても続行）。
       }
     }
     const seen = new Set();
@@ -1671,10 +1877,14 @@ export function stageLocalVmRound({
         // Both Firecracker's jailer (chroot device nodes, binary copy, pid)
         // and vfkit (guest.log, vfkit.pid, HOME/TMPDIR, vsock sockets) write
         // runtime state inside directories created exclusively for this round.
+        // 日本語: Firecracker の jailer（chroot 用のデバイスノード、バイナリのコピー、pid）も
+        // vfkit（guest.log、vfkit.pid、HOME/TMPDIR、vsock ソケット）も、このラウンド専用に作った
+        // ディレクトリ内に実行時の状態を書く。そのため中身ごと再帰的に削除する。
         try {
           rmSync(dir, { recursive: true, force: true });
         } catch {
           // Best-effort rollback.
+          // 日本語: できる範囲でロールバックする（失敗しても続行）。
         }
         continue;
       }
@@ -1682,12 +1892,15 @@ export function stageLocalVmRound({
         rmdirSync(dir);
       } catch {
         // Leave non-empty shared parent directories untouched.
+        // 日本語: 中身が残っている共有の親ディレクトリには手を付けない。
       }
     }
   };
 
   try {
     if (plan.backend === 'firecracker') {
+      // 【補足】chown するかどうか。applyChown が明示されていればそれに従い、未指定なら
+      // 「root で実行中かつ plan に VMM の uid/gid がある」場合に chown する（Firecracker を root 以外で動かすため）。
       const shouldChown =
         applyChown !== null
           ? applyChown === true
@@ -1730,6 +1943,9 @@ export function stageLocalVmRound({
 
       // Fail closed before boot if the rootfs image exceeds jailer's RLIMIT_FSIZE;
       // otherwise any guest write past maxFsizeBytes kills Firecracker with SIGXFSZ.
+      // 日本語: rootfs イメージが jailer の RLIMIT_FSIZE（作成できるファイルサイズの上限）を
+      // 超えるなら、起動前に失敗させる。そうしないと、ゲストが maxFsizeBytes を超えて書き込んだ
+      // 時点で Firecracker が SIGXFSZ で強制終了されてしまう。
       const maxFsizeBytes = parseFirecrackerFsizeLimit(plan);
       if (Number.isInteger(maxFsizeBytes) && disk.bytes > maxFsizeBytes) {
         throw new Error(
@@ -1785,6 +2001,7 @@ export function stageLocalVmRound({
     }
 
     // macOS sandboxed vfkit staging
+    // 日本語: macOS のサンドボックス化された vfkit 向けの資産配置。
     const parsed = parseVfkitPlanPaths(plan);
     if (!parsed.initramfsPath) {
       throw new Error('vfkit plan bootloader must declare an initrd path');
@@ -1852,6 +2069,9 @@ export function stageLocalVmRound({
     );
     createdFiles.push(disk.path);
 
+    // 【補足】Seatbelt プロファイルが既に存在する場合は上書きせず、(1) 承認済みルート内であること、
+    // (2) 期待する内容と完全一致すること、(3) macOS 上なら実際に閉じ込めが効くこと、を検証する。
+    // 存在しない場合は読み取り専用（0400）で新規に書き出す。
     let seatbeltProfilePath = parsed.seatbeltProfile;
     const expectedProfile = renderVfkitSeatbeltProfile({
       vfkitBin: parsed.vfkitBin,
@@ -1922,6 +2142,7 @@ export function stageLocalVmRound({
       cleanup,
     };
   } catch (error) {
+    // 【補足】どこかで例外が出たら、ここまでに作ったものをすべて削除してから例外を再送出する。
     cleanup();
     throw error;
   }

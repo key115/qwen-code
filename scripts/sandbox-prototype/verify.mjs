@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: bwrap（bubblewrap）サンドボックス実行基盤の「試作版」を、実 Linux 上で検証する開発者向けハーネス。
+// scripts/sandbox-prototype/build.mjs がインストール先にコピーし、同じ場所の shell-service.mjs（core のシェル実行
+// サービス等をバンドルしたもの）を import して、モデルや CLI を介さず低レベル API を直接叩く。
+// 検証内容の例: PID 名前空間（namespace）の分離、ワークスペース外への書き込み拒否、ネットワーク遮断、
+// キャンセル/タイムアウト時の子孫プロセス掃除、バックグラウンド化、PTY 入出力、ファイル worker の安全な書き込み。
+// 各ケースは check() で実行して PASS/FAIL を記録し、最後に JSON レポートを出す（期待件数は 36 件）。
+// 設計の背景は docs/design/2026-09-17-bwrap-execution-foundation.md を参照。
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -28,10 +35,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+// 【補足】シェル用シングルクォート・エスケープ（' を '\'' に置換して全体を '...' で囲む）。
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const self = fileURLToPath(import.meta.url);
 const installation = path.dirname(self);
+// 【補足】子プロセスに渡す最小限の環境変数。開発者の環境変数（NODE_OPTIONS など）が検証結果に
+// 混ざらないよう、PATH/HOME/LANG と必要な変数だけに絞る。
 const cleanEnv = {
   PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
   HOME: os.homedir(),
@@ -43,6 +53,10 @@ const cleanEnv = {
 };
 if (process.platform !== 'linux')
   throw new Error('Real Linux is required; no skip.');
+// 【補足】起動モードは 3 種類:
+//   1. 引数なし（利用者が実行）: 自分自身を cleanEnv だけで `--clean` 付きで再起動し、その終了コードで終わる。
+//   2. `--clean`: クリーンな環境で verify() を実行する本体。
+//   3. `--parent-driver`: 「親プロセスが死んだらサンドボックスも終わるか」のテストで使う使い捨ての親役。
 if (!['--clean', '--parent-driver'].includes(process.argv[2])) {
   if (process.env.QWEN_SANDBOX_TEST_REPORT)
     rmSync(process.env.QWEN_SANDBOX_TEST_REPORT, { force: true });
@@ -62,8 +76,11 @@ const {
   encodeSandboxWriteRequest,
   sandboxAsset,
 } = await import('./shell-service.mjs');
+// 【補足】↑ バンドル済みの API を動的 import（await import）で読み込む。Linux 判定や再起動の後に読むため静的 import にしていない【推測】。
+// 【補足】`node -e '<script>'` 形式のシェルコマンド文字列を作る。テスト用ペイロードを JavaScript で書くためのヘルパー。
 const makeCommand = (script) =>
   `${quote(process.execPath)} -e ${quote(script)}`;
+// 【補足】Promise に制限時間を付ける。時間切れなら Timeout エラーで reject し、テストのハングを防ぐ。
 const bounded = async (promise, label, ms = 8000) => {
   let timer;
   try {
@@ -77,6 +94,7 @@ const bounded = async (promise, label, ms = 8000) => {
     clearTimeout(timer);
   }
 };
+// 【補足】同期の条件関数が真になるまで 25ms 間隔で最大 8 秒待つ。
 const until = async (predicate, label) => {
   const deadline = Date.now() + 8000;
   while (!predicate()) {
@@ -84,6 +102,7 @@ const until = async (predicate, label) => {
     await delay(25);
   }
 };
+// 【補足】ファイルが作られ、内容が predicate を満たすまで待ってその内容を返す（ENOENT は「まだない」とみなす）。
 const waitForFile = async (
   file,
   label,
@@ -103,6 +122,9 @@ const waitForFile = async (
   }, label);
   return content;
 };
+// 【補足】プロセスの「同一性スタンプ」を返す。/proc/<pid>/stat の 22 番目のフィールド（starttime: 起動時刻）を使う。
+// PID は再利用されるため、「同じ PID かつ同じ起動時刻」で同一プロセスと判定する。ゾンビ（Z）や消えたプロセスは null。
+// コマンド名に空白や ')' が含まれ得るので、最後の ')' 以降を分割している。
 const identity = (pid) => {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -113,6 +135,8 @@ const identity = (pid) => {
     throw error;
   }
 };
+// 【補足】指定した PID 名前空間（例: 'pid:[4026532xxx]'）に属するホスト上の全プロセスを列挙し、PID → 起動時刻スタンプの Map を返す。
+// サンドボックス内の子孫プロセスがすべて終了したかを確認するために使う。権限不足や途中で消えたプロセスは無視する。
 const namespaceMembers = (namespace) => {
   const members = new Map();
   for (const name of readdirSync('/proc').filter((name) =>
@@ -130,6 +154,9 @@ const namespaceMembers = (namespace) => {
   }
   return members;
 };
+// 【補足】長時間動き続けるテスト用ペイロード。setsid で切り離した sleep 60 を子孫として起動し、
+// 自分の PID 名前空間 ID をファイルに書いて準備完了を知らせる。キャンセル等の後に、切り離された子孫まで
+// 確実に殺されるかを検証するためのもの。
 const longPayload = (namespaceFile) =>
   makeCommand(`
   const fs = require('node:fs');
@@ -140,6 +167,9 @@ const longPayload = (namespaceFile) =>
   });
   setInterval(() => {}, 1000);
 `);
+// 【補足】`--parent-driver` モード: サンドボックスを起動し、relay プロセスのコマンドライン引数から
+// bwrap に渡された TMPDIR（サンドボックス用スクラッチディレクトリ）を記録してから、永遠に待ち続ける。
+// テスト側がこのプロセスを SIGKILL し、親の死亡で名前空間内のプロセスが全滅するかを確認する。
 if (process.argv[2] === '--parent-driver') {
   const fixture = JSON.parse(process.argv[3]);
   const handle = await executeBwrap(
@@ -173,6 +203,12 @@ if (process.argv[2] === '--parent-driver') {
   await verify();
 }
 
+// 【補足】検証本体。大まかな流れ:
+//   1. 使い捨てのフィクスチャ（workspace / state / ワークスペース外ファイル outside.txt）を作る。
+//   2. manifest.json の成果物ハッシュと実ファイルを照合（検証前の改ざんチェック）。
+//   3. check() で各テストケースを実行（失敗しても次へ進み、結果を results に貯める）。
+//   4. finally で残存プロセスを強制終了・フィクスチャ削除、成果物ハッシュを再確認する。
+//   5. 環境情報と結果を JSON レポートとして出力し、全件 PASS なら終了コード 0。
 async function verify() {
   const fixture = mkdtempSync(path.join(os.tmpdir(), 'qwen-tool-prototype-'));
   const workspace = path.join(fixture, 'workspace');
@@ -202,6 +238,8 @@ async function verify() {
     assert.equal(artifactsBefore.hashes[file], hash, file);
   }
   const results = [];
+  // 【補足】owned: このテストが起動した（掃除責任を持つ）プロセスの PID → 起動時刻スタンプ。
+  // 最後の掃除で、無関係なプロセス（PID 再利用されたもの）を誤って kill しないためにスタンプも比較する。
   const owned = new Map();
   const ownedScratch = new Set();
   let artifactsAfter = { hashes: {}, errors: [] };
@@ -211,6 +249,8 @@ async function verify() {
       if (start) owned.set(pid, start);
     }
   };
+  // 【補足】名前空間内のプロセスを owned に登録する。ホスト自身の PID 名前空間を誤って登録すると
+  // 最後の掃除でホストのプロセスを全部 kill しかねないため、形式チェックとホスト名前空間の拒否を先に行う。
   const rememberNamespace = (namespace) => {
     assert.match(namespace, /^pid:\[\d+\]$/);
     assert.notEqual(
@@ -222,6 +262,7 @@ async function verify() {
     for (const [pid, start] of members) owned.set(pid, start);
     return members;
   };
+  // 【補足】1 つのテストケースを実行し、例外の有無で PASS/FAIL を記録する（JUnit の 1 テストメソッド相当）。
   const check = async (name, run) => {
     try {
       const evidence = await run();
@@ -232,6 +273,8 @@ async function verify() {
       console.error(`FAIL ${name}: ${error.message}`);
     }
   };
+  // 【補足】executeBwrap に渡す起動計画（ポリシー + ペイロード）を組み立てる。既定はワークスペースのみ書き込み可・
+  // ネットワーク遮断・bwrap による完全な強制（enforcement: 'full'）。options でポリシーを部分的に上書きできる。
   const plan = (command, options = {}) => ({
     policy: {
       workspace,
@@ -250,6 +293,9 @@ async function verify() {
       env: cleanEnv,
     },
   });
+  // 【補足】サンドボックス内でコマンドを起動し、handle（pid, result Promise など）と中断用 AbortController を返す。
+  // pty=true なら疑似端末（node-pty）経由、false なら通常のパイプ（child_process）経由。
+  // postPromote はバックグラウンドへ昇格した後の出力・終了通知を受け取るコールバック。
   const start = async (command, pty = false, options = {}) => {
     const controller = new AbortController();
     const launch = options.launch ?? plan(command, options.policy);
@@ -265,6 +311,9 @@ async function verify() {
     remember(handle.pid);
     return { ...handle, controller };
   };
+  // 【補足】結果を待って共通の検証を行う。実行方式（PTY かパイプか）を確認し、exitCode が null でなければ
+  // 終了コード・シグナルなし・エラーなし、そして sandboxStatus が「確認済み（confirmed）」であることを確認する。
+  // sandboxStatus は「ペイロードが本当にサンドボックス内で実行され、その終了コードが信頼できるか」を表す。
   const finish = async (handle, pty, exitCode = 0) => {
     const result = await bounded(handle.result, 'command result');
     assert.equal(
@@ -282,6 +331,8 @@ async function verify() {
   };
   const run = async (command, pty = false, options = {}) =>
     finish(await start(command, pty, options), pty);
+  // 【補足】ホスト側のローカル HTTP サーバー（モデル API の代役）。ホスト自身からは届くが、
+  // ネットワーク遮断（network: 'closed'）されたサンドボックス内からは届かないことを確認するために使う。
   const server = createServer((_, response) =>
     response.end('host-model-fixture'),
   );
@@ -291,6 +342,7 @@ async function verify() {
     `fetch(${JSON.stringify(url)}, {signal:AbortSignal.timeout(700)}).then(async r=>console.log(await r.text()), ()=>process.exit(17))`,
   );
   try {
+    // 【補足】掃除の安全装置のテスト: ホストの PID 名前空間や不正な値を登録しようとしたら拒否し、owned が変化しないこと。
     await check(
       'cleanup refuses host or invalid PID namespace before tracking',
       async () => {
@@ -308,8 +360,12 @@ async function verify() {
         }
       },
     );
+    // 【補足】パイプ版と PTY 版の両方の転送方式で同じ検証を繰り返す。
     for (const pty of [false, true]) {
       const transport = pty ? 'PTY' : 'pipes';
+      // 【補足】名前空間とファイルシステムの検証: サンドボックス内の PID 名前空間がホストと異なり PID 1 と同じであること、
+      // ホストの /proc/<自分の pid> が見えないこと、ワークスペース内は書けて外（outside.txt）は書けないこと、
+      // 終了後にスクラッチ用 TMPDIR が削除されていること。
       await check(`${transport}: namespaces and filesystem`, async () => {
         const hostNs = readlinkSync('/proc/self/ns/pid');
         const target = path.join(workspace, `write-${transport}`);
@@ -331,6 +387,9 @@ async function verify() {
           executionMethod: result.executionMethod,
         };
       });
+      // 【補足】ネットワーク遮断の検証: サンドボックス内の fetch は失敗（終了コード 17）するが、同時にホスト側は
+      // モデル API 相当のサーバーに通信でき、state ディレクトリへのセッション保存もできること。
+      // network: 'open' にした場合はサンドボックス内からも届くこと（遮断がポリシー由来であることの対照実験）。
       await check(
         `${transport}: host communication with closed tool network`,
         async () => {
@@ -348,6 +407,8 @@ async function verify() {
         },
       );
       for (const mode of ['cancel', 'timeout']) {
+        // 【補足】キャンセル（AbortController.abort）とタイムアウト（AbortSignal.timeout）のそれぞれで、
+        // 結果が aborted / interrupted になり、setsid で切り離した孫プロセスまで含めて名前空間内の全プロセスが終了すること。
         await check(
           `${transport}: ${mode} cleans namespace descendants`,
           async () => {
@@ -381,6 +442,10 @@ async function verify() {
           },
         );
       }
+      // 【補足】バックグラウンド昇格の検証: 実行中のコマンドを abort({ kind: 'background' }) で背景へ移しても、
+      // 1. 結果は promoted=true / state='running' で返り、プロセスは生き続ける。
+      // 2. 背景化後もワークスペース外への書き込みとネットワークは拒否されたまま（制限が緩まない）。
+      // 3. 完了時に onSettle がちょうど 1 回だけ呼ばれ、制御ディレクトリ（sandbox-control-*）が片付けられる。
       await check(
         `${transport}: background retains restrictions and settles once`,
         async () => {
@@ -452,6 +517,9 @@ async function verify() {
           );
         },
       );
+      // 【補足】起動失敗時の検証: bwrap が存在しない／ペイロード実行ファイルが存在しない場合は state='unconfirmed' となり、
+      // ペイロードは一度も実行されない。また、普通に失敗したコマンド（exit 23）が自動で再実行（replay）されないこと。
+      // 副作用のあるコマンドを二重実行しないための重要な性質。
       await check(
         `${transport}: setup failures and command failure do not replay`,
         async () => {
@@ -480,6 +548,9 @@ async function verify() {
         },
       );
     }
+    // 【補足】サンドボックスを使わない通常経路（service.executeLaunch）での背景化の検証。
+    // 親プロセスが終了しても、stdio を継承した孫プロセス（sleep 2）が出力パイプを閉じるまでは「完了」と通知しないこと。
+    // 早すぎる完了通知で出力が欠けるのを防ぐ。
     await check(
       'pipes: shared promotion waits for inherited stdio to close',
       async () => {
@@ -551,6 +622,9 @@ async function verify() {
       },
     );
     for (const pty of [false, true]) {
+      // 【補足】終了コードの「受領証（receipt）」の偽装耐性の検証。サンドボックス内のペイロードが
+      // status.json の書き換え（読み取り専用なので EROFS）、FD 3 への書き込み、標準出力への偽 JSON 出力を試みても、
+      // ホスト側は本当の終了コード 42 を確認済みとして報告すること。
       await check(
         `${pty ? 'PTY' : 'pipes'}: trusted receipt resists stdout, file and FD spoofing`,
         async () => {
@@ -568,6 +642,8 @@ async function verify() {
           });
         },
       );
+      // 【補足】引数と環境の保護の検証: 空白・クォート・`$(...)`・空文字を含む引数がシェル解釈されずそのまま渡ること、
+      // ホスト側の NODE_OPTIONS（--require で任意コードを先に読み込ませる）がサンドボックス起動処理に影響しないこと。
       await check(
         `${pty ? 'PTY' : 'pipes'}: literal argv and protected bootstrap environment`,
         async () => {
@@ -602,6 +678,8 @@ async function verify() {
         },
       );
     }
+    // 【補足】ファイル書き込みクライアント（writeSandboxFile）の検証: サンドボックス内のファイル worker に stdin 経由で
+    // 内容を渡して書き込めること、read-only ポリシーでは拒否されること、2 MiB の大きな内容も書けること。
     await check(
       'file worker client uses confined stdin and validates result',
       async () => {
@@ -640,6 +718,7 @@ async function verify() {
         assert.deepEqual(readFileSync(request.destination), largeContent);
       },
     );
+    // 【補足】構造化起動（executeLaunch）で、指定した環境変数だけが渡り、バイナリ stdin が EOF まで欠けずに届くこと。
     await check(
       'structured launch passes exact env and binary stdin until EOF',
       async () => {
@@ -668,6 +747,8 @@ async function verify() {
         });
       },
     );
+    // 【補足】存在しないパスを --ro-bind させて bwrap のマウント準備を失敗させ、受領証が
+    // 「unconfirmed かつ payloadExitObserved: false（ペイロードは実行されていない）」になり、副作用もないことを確認する。
     await check(
       'mount setup failure has no exec receipt or payload effects',
       async () => {
@@ -716,12 +797,19 @@ async function verify() {
           // bwrap forked (child-pid on the wire) but the mount setup failed
           // before exec, so there is no exit-code record — a positive
           // no-exec attestation (PR #12067 review, round 2).
+          //
+          // 日本語
+          // bwrap はフォーク済み（child-pid は通知された）だがマウント準備が exec 前に失敗したので、
+          // 終了コードの記録がない。これは「実行されなかった」ことの積極的な証明になる（PR #12067 のレビュー 2 回目での指摘）。
           payloadExitObserved: false,
         });
         assert.ok(!existsSync(marker));
         rmSync(control, { recursive: true });
       },
     );
+    // 【補足】ペイロード実行後にサンドボックス内の監視役（supervisor）プロセスを SIGKILL した場合、
+    // 「実行されなかった（unconfirmed）」ではなく「中断された（interrupted）」と報告されること、子孫も掃除されること。
+    // 実際に実行済みのコマンドを未実行と誤認すると、再実行で副作用が二重に起きる危険がある。
     await check(
       'supervisor killed after exec never means payload did not run',
       async () => {
@@ -757,6 +845,7 @@ async function verify() {
         return { namespace, hostPids: [...members.keys()], supervisor };
       },
     );
+    // 【補足】PTY 経由で、初期サイズ（24x80）、writeToPty による入力、resizePty によるサイズ変更（37x101）が反映されること。
     await check('PTY: input and resize', async () => {
       const ready = path.join(workspace, 'pty-ready');
       const task = await start(
@@ -771,6 +860,7 @@ async function verify() {
       assert.match(result.output, /INPUT:hello-prototype/);
       assert.match(result.output, /37 101/);
     });
+    // 【補足】PTY に Ctrl+C（\x03）を送ると SIGINT（シグナル 2）で終了と報告され、名前空間内の子孫も掃除されること。
     await check(
       'PTY: terminal Ctrl+C reports SIGINT and cleans descendants',
       async () => {
@@ -799,6 +889,8 @@ async function verify() {
         };
       },
     );
+    // 【補足】read-only ポリシーで書き込みが失敗すること、そしてホームディレクトリ・ルート・state・インストール先・/proc
+    // など危険な場所をワークスペースに指定すると起動前に拒否されることを確認する。
     await check('read-only workspace and protected roots', async () => {
       const target = path.join(workspace, 'readonly-denied');
       const task = await start(`printf changed > ${quote(target)}`, false, {
@@ -819,6 +911,8 @@ async function verify() {
         /protected/,
       );
     });
+    // 【補足】node-pty が入っていないインストールでは、PTY を要求してもサンドボックスを保ったまま
+    // パイプ方式（child_process）へフォールバックすること。node_modules のない別ディレクトリへ成果物だけコピーして検証する。
     await check(
       'missing PTY dependency falls back to confined pipes',
       async () => {
@@ -862,6 +956,8 @@ async function verify() {
         assert.equal(readFileSync(outside, 'utf8'), 'original');
       },
     );
+    // 【補足】ファイル worker（sandboxFileWorker.js）をサンドボックス内で直接起動し、書き込み要求を stdin で渡すヘルパー。
+    // request が文字列なら生データとしてそのまま渡す（不正入力テスト用）。
     const worker = async (request) => {
       const launch = plan('');
       launch.payload = {
@@ -882,6 +978,9 @@ async function verify() {
         output: result.output,
       };
     };
+    // 【補足】ファイル worker の基本動作: 親ディレクトリを作成して新規作成できること、期待バージョンが一致すれば置換できること、
+    // 古いバージョン（stale）を指定した書き込みは "File changed since" で拒否され内容が変わらないこと、一時ファイルが残らないこと。
+    // バージョン比較は、Read した後に他者が変更したファイルを上書きしてしまう事故を防ぐ楽観的排他制御。
     await check(
       'file worker: mkdir, atomic replacement, stale-version denial',
       async () => {
@@ -916,6 +1015,7 @@ async function verify() {
         assert.deepEqual(readdirSync(path.dirname(destination)), ['note.txt']);
       },
     );
+    // 【補足】空内容の書き込みでも、ファイルの権限モード（0751）とシンボリックリンク自体が保たれ、リンク先が書き換わること。
     await check(
       'file worker: empty content preserves mode and leaf symlink',
       async () => {
@@ -936,6 +1036,8 @@ async function verify() {
         assert.equal(readlinkSync(link), 'worker-mode.txt');
       },
     );
+    // 【補足】期待バージョン取得後にファイルが置き換え／削除／新規出現した 3 パターンで、ESTALE で失敗し、
+    // ディレクトリ内容にも副作用がないこと。
     await check(
       'file worker: replaced, removed and appeared versions fail without side effects',
       async () => {
@@ -968,6 +1070,7 @@ async function verify() {
         }
       },
     );
+    // 【補足】FIFO（名前付きパイプ）などの特殊ファイルは開かずに EINVAL で拒否すること（開くとブロックする恐れがある）。
     await check(
       'file worker: special files rejected without opening them',
       async () => {
@@ -989,6 +1092,7 @@ async function verify() {
         );
       },
     );
+    // 【補足】ワークスペース外への直接書き込みと、シンボリックリンク経由で外へ抜ける書き込みが拒否され、一時ファイルも残らないこと。
     await check('file worker: outside and symlink escape denied', async () => {
       const request = {
         operation: 'write',
@@ -1014,11 +1118,16 @@ async function verify() {
         ),
       );
     });
+    // 【補足】16 KiB を超えるメタデータヘッダーは拒否されること（巨大入力によるメモリ浪費の防止）。
     await check('file worker: bounded metadata header', async () => {
       const result = await worker('x'.repeat(16 * 1024 + 1));
       assert.equal(result.code, 1);
       assert.match(result.output, /exceeds 16 KiB/);
     });
+    // 【補足】親プロセスの死亡で名前空間が終わることの検証:
+    // 1. 自分自身を --parent-driver モードで別プロセス起動し、サンドボックスを開始させる。
+    // 2. スクラッチディレクトリ（TMPDIR）が OS の一時ディレクトリ直下の qwen-sandbox-* であることを確認。
+    // 3. 親役を SIGKILL し、名前空間内の全プロセスが終了することを確認する（--die-with-parent の効果）。
     await check('parent death terminates the private namespace', async () => {
       const namespaceFile = path.join(workspace, 'parent-death-ns');
       const scratchRecord = path.join(state, 'parent-scratch');
@@ -1070,6 +1179,8 @@ async function verify() {
       );
       return { namespace, hostPids: [...members.keys()] };
     });
+    // 【補足】陰性対照（negative control）: 制限がない状態ではホストから outside.txt を書き換えられ、ネットワークにも届くので、
+    // 上の「拒否された」判定が本当に失敗し得る（常に PASS する空テストではない）ことを確かめる。
     await check(
       'negative controls detect missing filesystem/network confinement',
       async () => {
@@ -1087,6 +1198,8 @@ async function verify() {
       },
     );
   } finally {
+    // 【補足】後片付け: 記録したプロセスのうち起動時刻スタンプが一致するもの（＝本当に自分が起動したもの）だけを SIGKILL し、
+    // 全滅を確認する。全テスト成功時のみフィクスチャを削除（失敗時は調査用に残す）。最後に成果物ハッシュを再確認する。
     service.cleanup();
     const cleanupErrors = [];
     for (const [pid, stamp] of owned) {
@@ -1129,6 +1242,7 @@ async function verify() {
       errors: artifactErrors,
     });
   }
+  // 【補足】ここからレポート作成。環境情報（カーネル、アーキテクチャ、Node、bwrap のバージョン）と既知の制約を含める。
   let bwrapVersion;
   try {
     bwrapVersion = execFileSync('/usr/bin/bwrap', ['--version'], {
@@ -1168,6 +1282,7 @@ async function verify() {
       process.env.QWEN_SANDBOX_TEST_REPORT,
       JSON.stringify(report, null, 2),
     );
+  // 【補足】ケースが黙って減っていないかを件数で確認する（ループの条件ミス等でテストが実行されなかった場合の検出）。
   assert.equal(results.length, 36, 'Unexpected adapter case count');
   process.exitCode = results.every((result) => result.passed) ? 0 : 1;
 }

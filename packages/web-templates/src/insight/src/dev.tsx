@@ -1,6 +1,16 @@
 /**
  * Dev entry point — injects mock data then mounts the app.
  * Used by `vite` dev server via index.html.
+ *
+ * 日本語
+ * 開発用エントリーポイント。モックデータを注入してからアプリをマウントする。
+ * index.html 経由で `vite` の開発サーバーから使われる。
+ *
+ * 【補足】このファイルの役割: 本番では cli の TemplateRenderer が実データを
+ * `window.INSIGHT_DATA` に埋め込んだ HTML を生成するが、UI 開発中はそれが無い。
+ * そこで下の MOCK_DATA（ヒートマップ、連続日数、時間帯別アクティビティ、
+ * 定性分析結果など本番と同じ形のダミー値）を window に入れ、App.tsx を動かせるようにする。
+ * 本番バンドル（build.mjs）には含まれない。
  */
 import type { InsightData } from './types';
 
@@ -356,8 +366,13 @@ const MOCK_DATA: InsightData = {
 };
 
 // Inject mock data into window so App.tsx can read it on mount
+// App.tsx がマウント時に読めるよう、モックデータを window に注入する
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (window as any).INSIGHT_DATA = MOCK_DATA;
 
 // Dynamic import to ensure INSIGHT_DATA is set before App.tsx executes
+// App.tsx の実行前に INSIGHT_DATA が設定済みになるよう、動的 import を使う
+// 【補足】静的な `import './App'` はファイル先頭に巻き上げ（hoist）られ、この代入より先に
+// App.tsx のトップレベル（window.INSIGHT_DATA を見て描画する処理）が走ってしまう。
+// `import()` は Promise を返す実行時の読み込みなので、代入の後に評価される。
 import('./App');

@@ -1,5 +1,15 @@
 // @vitest-environment jsdom
 
+// 【補足】このファイルの役割: Web Shell のチャット入力欄コンポーネント ChatEditor（./ChatEditor.tsx）の
+// 単体テスト。jsdom（ブラウザ DOM のエミュレーション）上で React 19 の createRoot で実際に描画し、
+// ツールバー（承認モード / Plan / Workflow / モデル選択 / 推論レベル / コンテキスト使用量リング /
+// Git ブランチ / ワークスペース）、＋メニュー（addMenu）、音声入力、添付カード、スラッシュメニュー、
+// モバイル（タッチ）用コンポーザー、ファイルのドラッグ&ドロップ・アップロード可否判定などの UI 挙動を検証する。
+// 【補足】テスト戦略: 入力状態と送信ロジックの中核 ../hooks/useComposerCore.ts の useComposerCore() は
+// vi.mock で丸ごと差し替え、テストごとに composerCoreState / mockComposerCoreState（下で定義）の値を書き換えて
+// 「コア側がこういう状態を返したら UI はどう描画・反応するか」だけを見る（エディタ本体 CodeMirror は動かさない）。
+// daemon（バックエンドプロセス）との通信部分も vi.mock でスタブ化しているため、ネットワークは一切使わない。
+// 【補足】実行方法: cd packages/web-shell && npx vitest run client/components/ChatEditor.test.tsx
 import {
   act,
   createRef,
@@ -48,10 +58,17 @@ import type {
   WebShellModelPickerMount,
 } from '../model-picker';
 
+// 【補足】React の act() を「テスト環境で使っている」と React に知らせるグローバルフラグ。
+// これを立てないと act() 呼び出しごとに「act 環境ではない」という警告が出る。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】jsdom は scrollIntoView を実装していないため、メニュー項目のスクロール処理で例外にならないよう空関数で差し替える。
 Element.prototype.scrollIntoView = vi.fn();
 
+// 【補足】vi.hoisted(): vi.mock() のファクトリはファイル先頭へ巻き上げ（hoist）られて import より先に実行されるため、
+// ファクトリ内から参照する変数も vi.hoisted() で同じタイミングに作っておく必要がある（AGENTS.md の Test gotchas 参照）。
+// mockComposerCoreState はモック版 useComposerCore() が返す「添付・タグ」系の状態。renderChatEditor() の
+// composerTags / pastedImages / pastedFiles 引数でテストごとに上書きされ、afterEach で空に戻る。
 const mockComposerCoreState = vi.hoisted(() => ({
   composerTags: [] as WebShellComposerTag[],
   pastedImages: [] as Array<{ data: string; media_type: string }>,
@@ -65,6 +82,11 @@ const mockComposerCoreState = vi.hoisted(() => ({
 }));
 
 // Mock useWorkspace for workspace-aware composer helpers without a real provider.
+// ワークスペース対応のコンポーザー補助機能のために、本物の Provider なしで useWorkspace をモックする。
+// 【補足】daemon-react-sdk の useWorkspace() は daemon への接続クライアントを返すフック。ここでは Git 状態取得
+// （workspaceGit）・ブランチ一覧・checkout/push/pull 等をすべて固定値を返す vi.fn() に置き換え、通信を発生させない。
+// 一方 useOptionalWorkspace() は呼ばれたら例外を投げるようにしている。コンポーザーは daemon のフックを直接読まず、
+// 中立的な useOptionalComposerWorkspace()（次の vi.mock）経由で参照する設計なので、その境界が崩れたらテストが落ちて気付ける。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -135,6 +157,8 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', async (importOriginal) => {
   };
 });
 
+// 【補足】コンポーザー用の中立フック useOptionalComposerWorkspace() を、テストから制御できる
+// uploadWorkspaceState.current（下で定義）を返すように差し替える。ファイルアップロード可否の判定に使われる。
 vi.mock('../hooks/useComposerWorkspace.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../hooks/useComposerWorkspace.js')>();
@@ -144,6 +168,11 @@ vi.mock('../hooks/useComposerWorkspace.js', async (importOriginal) => {
   };
 });
 
+// 【補足】モック版 useComposerCore() が返す値・関数の「つまみ」をまとめたオブジェクト。
+// テストは例えば composerCoreState.hasContent = true（入力あり）や slashMenu = {...}（スラッシュメニュー表示中）を
+// 代入してから描画し、UI の反応や、focus / submitText / insertText などの vi.fn() が呼ばれたかを検証する。
+// mobileComposer に値を入れるとタッチ端末用の textarea バックエンドが有効になった状態を再現できる（touchComposer() 参照）。
+// 値はファイル共通の afterEach でリセットされる。
 const composerCoreState = vi.hoisted(() => ({
   viewRef: { current: null } as { current: unknown },
   workspaceActionsRef: { current: undefined } as {
@@ -193,6 +222,15 @@ const composerCoreState = vi.hoisted(() => ({
 // `useOptionalWorkspace` entry throws, so re-coupling the composer to the
 // daemon hook reddens this suite instead of passing silently.
 // Defaults to undefined (upload disabled) so existing tests are unaffected.
+//
+// 日本語
+// ファイルアップロード可否（gating）のテスト用に、制御可能な `useOptionalComposerWorkspace()` の値を用意する。
+// 値は上の中立フックのモック経由で供給する。daemon 側バレル（barrel: まとめて再エクスポートする index）の
+// `useOptionalWorkspace` は例外を投げるので、もしコンポーザーが再び daemon のフックに依存するよう変更されたら、
+// このスイートは黙って通るのではなく失敗（赤）になる。
+// 既定値は undefined（アップロード無効）なので、既存のテストには影響しない。
+// 【補足】features に 'workspace_file_upload' 等の機能フラグ（capability）を入れると、daemon がその機能を
+// 提供していると見なされる。trusted は「信頼済みワークスペース」かどうかで、未信頼ならアップロードは無効になる。
 const uploadWorkspaceState = vi.hoisted(() => ({
   current: undefined as
     | {
@@ -215,11 +253,16 @@ const uploadWorkspaceState = vi.hoisted(() => ({
     | undefined,
 }));
 
+// 【補足】テスト用の音声入力ボタン（TestVoiceButton）が受け取った onActiveChange（録音中かどうかの通知コールバック）と、
+// 録音内容を確定して文字列を返す flush() を保持する。テストから onActiveChange(true) を呼んで「録音中」を再現する。
 const voiceButtonState = vi.hoisted(() => ({
   onActiveChange: undefined as ((active: boolean) => void) | undefined,
   flush: vi.fn(async () => ''),
 }));
 
+// 【補足】jsdom には window.matchMedia（メディアクエリ判定 API）が無いため、常に matches: false を返すスタブを入れる。
+// つまり既定では「タッチ端末でもない・狭い画面でもない」デスクトップ環境として描画される。
+// タッチ端末を再現したいテストは vi.mocked(window.matchMedia).mockImplementation(...) で一時的に上書きする。
 Object.defineProperty(window, 'matchMedia', {
   writable: true,
   value: vi.fn().mockImplementation(() => ({
@@ -229,10 +272,16 @@ Object.defineProperty(window, 'matchMedia', {
   })),
 });
 
+// 【補足】ChatEditor が useComposerCore() に渡した options（disabled、onFileUploadRequest など）を記録する。
+// 「ChatEditor がコアにどんな設定を渡したか」を検証したいテストが参照する。
 const latestComposerCoreOptions = vi.hoisted(() => ({
   current: null as Record<string, unknown> | null,
 }));
 
+// 【補足】useComposerCore() 本体のモック。本物は CodeMirror エディタ・送信・履歴検索・スラッシュ/@ 補完などを
+// まとめて管理する巨大なフックだが、ここでは ChatEditor が描画に必要とする戻り値の「形」だけを用意し、
+// 中身は composerCoreState / mockComposerCoreState から読む。canSubmit（送信可能か）や submitBlocked は、
+// 本物と同様に disabled・アップロード中（workspaceUploadBusy）・入力有無から計算している。
 vi.mock('../hooks/useComposerCore', async (importOriginal) => {
   const React = await import('react');
   const actual =
@@ -357,6 +406,10 @@ vi.mock('../hooks/useComposerCore', async (importOriginal) => {
   };
 });
 
+// 【補足】ここから下は ComposerIntegrations（ホストアプリが注入する差し込み部品）のテスト用実装。
+// 本物の音声入力・ライブ音声・ブランチピッカーは重い依存を持つため、data-testid 付きの軽い代替部品で置き換え、
+// 「描画されたか」「どの props を受け取ったか」だけを確認できるようにしている。
+// liveVoiceState.supported は「ブラウザがライブ音声をサポートしているか」の疑似値。
 const liveVoiceState = { supported: false };
 
 const TestBranchPickerPopover: NonNullable<
@@ -390,18 +443,24 @@ const TestLiveVoiceButton: NonNullable<
   return <span data-testid="live-voice-button" data-open={open} />;
 };
 
+// 【補足】既定でテストに渡す部品一式。renderChatEditor() で composerIntegrations を明示しなければこれが使われる。
 const TEST_COMPOSER_INTEGRATIONS: ComposerIntegrations = {
   BranchPickerPopover: TestBranchPickerPopover,
   VoiceButton: TestVoiceButton,
   LiveVoiceButton: TestLiveVoiceButton,
 };
 
+// 【補足】renderChatEditor() でマウントした React ルートと DOM ノードの一覧。afterEach でまとめてアンマウント・削除し、
+// テスト間で DOM が残らないようにする。
 const mounted: Array<{
   root: Root;
   container: HTMLDivElement;
   portalRoot: HTMLDivElement;
 }> = [];
 
+// 【補足】ファイル共通の後片付け。モックの状態（composerCoreState 等）を既定値に戻し、vi.fn() の呼び出し履歴をリセットし、
+// マウントした React ツリーを破棄する。これが無いと前のテストの状態が次のテストに漏れて結果が順序依存になる。
+// mockReset().mockReturnValue('') のように、リセット後に既定の戻り値を設定し直しているものもある。
 afterEach(() => {
   composerCoreState.slashMenu = null;
   composerCoreState.viewRef.current = null;
@@ -451,6 +510,9 @@ afterEach(() => {
   latestComposerCoreOptions.current = null;
 });
 
+// 【補足】テスト用描画ヘルパーが受け付ける props の型。Pick<ComponentProps<typeof ChatEditor>, ...> は
+// 「ChatEditor の props 型から指定キーだけを抜き出す」TypeScript のユーティリティ型（Java には無い型レベル操作）。
+// それに加えて、モックの状態に流し込む composerTags 等のテスト専用項目を足している。
 interface ChatEditorRenderProps
   extends Pick<
     ComponentProps<typeof ChatEditor>,
@@ -542,6 +604,11 @@ interface ChatEditorRenderProps
   composerIntegrations?: ComposerIntegrations;
 }
 
+// 【補足】既存の React ルートに ChatEditor を（再）描画する共通処理。
+// 1. composerTags / pastedImages / pastedFiles はモック状態に書き込み、残りの props は ChatEditor へそのまま渡す。
+// 2. 'composerIntegrations' in props で「キー自体が指定されたか」を判定する。undefined を明示した場合も
+//    「部品なし」として尊重し、未指定のときだけ TEST_COMPOSER_INTEGRATIONS を使う。
+// 3. ポータル（portal: 別 DOM ノードへ描画する仕組み）の描画先、カスタマイズ設定、i18n（多言語化）の Provider で包む。
 function renderChatEditorInto(
   root: Root,
   portalRoot: HTMLDivElement,
@@ -598,6 +665,8 @@ function renderChatEditorInto(
   });
 }
 
+// 【補足】タッチ端末用のコンポーザー（CodeMirror ではなく素の textarea を使うモバイル用バックエンド）が有効な状態を再現する。
+// satisfies は「型に合っているか検査するが、変数の型推論は変えない」TypeScript 4.9+ の演算子。
 function touchComposer() {
   composerCoreState.mobileComposer = {
     textareaRef: createRef<HTMLTextAreaElement>(),
@@ -609,6 +678,9 @@ function touchComposer() {
   } satisfies MobileComposerBackend;
 }
 
+// 【補足】テスト用の描画ヘルパー。本番と同じく data-web-shell-root 属性付きのコンテナと
+// data-web-shell-portal-root 属性付きのポータル先を body に追加し、そこに ChatEditor を描画して コンテナを返す。
+// 戻り値のコンテナに対して querySelector で要素を探し、クリック等のイベントを送ってテストする。
 function renderChatEditor(props: ChatEditorRenderProps) {
   const container = document.createElement('div');
   container.dataset.webShellRoot = '';
@@ -625,6 +697,10 @@ function renderChatEditor(props: ChatEditorRenderProps) {
 
 // Re-render an already-mounted editor with new props (e.g. to switch the
 // upload target while a picker session is conceptually open).
+//
+// 日本語
+// マウント済みのエディタを新しい props で再描画する（例: ピッカー操作中という想定のまま、アップロード先を切り替える）。
+// 【補足】アンマウントせずに props だけ変えることで、「状態を保ったまま props が変化したとき」の挙動を検証できる。
 function rerenderChatEditor(
   container: HTMLDivElement,
   props: ChatEditorRenderProps,
@@ -634,6 +710,7 @@ function rerenderChatEditor(
   renderChatEditorInto(entry.root, entry.portalRoot, props);
 }
 
+// 【補足】コンポーザーの「グロー（入力中に光る装飾）」の検証。無効化（disabled）時に装飾が消え、キー入力に反応しなくなること。
 describe('ChatEditor composer glow', () => {
   it('removes the glow and stops responding to keystrokes when disabled', () => {
     const contentDOM = document.createElement('div');
@@ -669,6 +746,9 @@ describe('ChatEditor composer glow', () => {
   });
 });
 
+// 【補足】composerVariant: 'simple'（簡易版コンポーザー）の検証。簡易版は機能を絞った入力欄で、
+// ＋メニュー（追加メニュー）に添付などの基本操作だけを出し、高度な操作やホスト独自の操作は出さない。
+// openSimpleMenu() は＋ボタンに pointerdown を送ってメニューを開き、メニューが描画されるポータル先を返す。
 describe('ChatEditor simple composer', () => {
   const simple = { composerVariant: 'simple' } as const;
 
@@ -688,6 +768,7 @@ describe('ChatEditor simple composer', () => {
     return portalRoot;
   }
 
+  // 簡易モードでは＋（追加）入口を提供するが、既定（通常版）の挙動は変えないこと。
   it('provides the add entry in simple mode without changing the default', () => {
     const defaults = renderChatEditor({});
     const explicitDefault = renderChatEditor({
@@ -717,6 +798,7 @@ describe('ChatEditor simple composer', () => {
     ).not.toBeNull();
   });
 
+  // モバイル用コンポーザーを展開・折りたたみした後、エディタへのフォーカスを要求すること。
   it('requests editor focus after expanding and collapsing the mobile composer', () => {
     touchComposer();
     const container = renderChatEditor({ customization: simple });
@@ -744,6 +826,7 @@ describe('ChatEditor simple composer', () => {
     }
   });
 
+  // バリアント（simple / 通常）を切り替えてもエディタがマウントし直されない（入力内容を失わない）こと。
   it('preserves the editor mount when switching between variants', () => {
     const container = renderChatEditor({});
     const editor = container.querySelector('[data-web-shell-composer-editor]');
@@ -762,6 +845,7 @@ describe('ChatEditor simple composer', () => {
     );
   });
 
+  // 簡易版で音声入力している間も、エディタと操作ボタンがマウントされ続けること。
   it('keeps the editor and controls mounted throughout simple voice capture', () => {
     const container = renderChatEditor({
       customization: simple,
@@ -806,6 +890,8 @@ describe('ChatEditor simple composer', () => {
     );
   });
 
+  // 【補足】it.each: 同じテスト本体を配列の各値（ここでは 'session' と 'images'）で繰り返し実行する。%s にその値が入る。
+  // 準備中（preparing）の間は待機中のマイクボタンを隠すが、録音中のものは隠さないこと。
   it.each(['session', 'images'] as const)(
     'keeps the idle microphone hidden while preparing %s without hiding active capture',
     (source) => {
@@ -844,6 +930,7 @@ describe('ChatEditor simple composer', () => {
     },
   );
 
+  // 高度な操作やホスト提供の操作を簡易版のメニューに出さないこと。
   it('keeps advanced and host controls out of the simple menu', async () => {
     const props: ChatEditorRenderProps = {
       customization: {
@@ -888,6 +975,7 @@ describe('ChatEditor simple composer', () => {
     expect(container.textContent).toContain('Host right action');
   });
 
+  // 除外された任意アクションが、簡易版の入力欄にもメニューにも出ないこと。
   it('keeps excluded optional actions out of the simple input and menu', async () => {
     const container = renderChatEditor({
       customization: simple,
@@ -902,6 +990,7 @@ describe('ChatEditor simple composer', () => {
     }
   });
 
+  // 送信・無効化・実行中のキャンセル（停止）の挙動が簡易版でも保たれること。
   it('preserves send, disabled, and running cancellation behavior', () => {
     composerCoreState.hasContent = true;
     const onCancel = vi.fn();
@@ -931,6 +1020,7 @@ describe('ChatEditor simple composer', () => {
     expect(composerCoreState.submitText).toHaveBeenCalledOnce();
   });
 
+  // 簡易版の＋メニューからセッション添付（ファイル取り込み）ができること。
   it('ingests session attachments from the simple add menu', async () => {
     const container = renderChatEditor({
       customization: simple,
@@ -964,7 +1054,10 @@ describe('ChatEditor simple composer', () => {
   });
 });
 
+// 【補足】音声入力（dictation: 音声を文字起こしして入力する機能）と Live（リアルタイム音声対話）のツールバー統合の検証。
+// 録音中に送信した場合、送信前に録音内容を確定（flush）して入力に挿入する「送信ファイナライザ（finalizer）」の挙動が中心。
 describe('ChatEditor voice toolbar integration', () => {
+  // ホストのツールバーが voice を許可したとき、音声入力と Live のボタンが並んで表示されること。
   it('keeps dictation and Live together when the host toolbar allows voice', () => {
     const defaults = renderChatEditor({});
     const voiceOnly = renderChatEditor({ visibleToolbarActions: ['voice'] });
@@ -984,6 +1077,7 @@ describe('ChatEditor voice toolbar integration', () => {
     ).toBeNull();
   });
 
+  // 録音中に送信したら、送信処理の前に録音内容を確定してコンポーザーへ挿入すること。
   it('finalizes active dictation into the composer before a submit proceeds', async () => {
     composerCoreState.hasContent = true;
     voiceButtonState.flush.mockResolvedValue('  dictated tail  ');
@@ -1002,6 +1096,7 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // 確定した録音内容が空なら何も挿入しないこと。
   it('does not insert anything when the finalized dictation is empty', async () => {
     composerCoreState.hasContent = true;
     voiceButtonState.flush.mockResolvedValue('   ');
@@ -1019,6 +1114,7 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(composerCoreState.insertText).not.toHaveBeenCalled();
   });
 
+  // 送信が録音確定を待っている間、送信ボタンを「準備中」表示にすること。
   it('shows the send button as preparing while a submit finalizes dictation', () => {
     composerCoreState.hasContent = true;
     composerCoreState.submitPreparing = true;
@@ -1032,6 +1128,7 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(composerCoreState.submitText).not.toHaveBeenCalled();
   });
 
+  // 送信が録音確定を待っている間も、エージェント実行中の停止ボタンは使えること。
   it('keeps the running-agent stop button usable while a submit finalizes dictation', () => {
     composerCoreState.hasContent = true;
     composerCoreState.submitPreparing = true;
@@ -1054,8 +1151,10 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(submit.disabled).toBe(true);
   });
 
+  // デスクトップ版でも、録音確定待ちの間に停止操作が使えること。
   it('keeps the desktop stop affordance usable while a submit finalizes dictation', () => {
     // Empty draft during a run: the submit button doubles as the Stop control.
+    // 実行中で下書きが空のときは、送信ボタンが停止（Stop）ボタンを兼ねる。
     composerCoreState.hasContent = false;
     composerCoreState.submitPreparing = true;
     const onCancel = vi.fn();
@@ -1074,6 +1173,7 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(composerCoreState.submitText).not.toHaveBeenCalled();
   });
 
+  // 下書きが空でも、録音中なら送信（Send）ボタンを有効にすること。
   it('enables Send for an active dictation even with an empty draft', () => {
     composerCoreState.hasContent = false;
     const container = renderChatEditor({ visibleToolbarActions: ['voice'] });
@@ -1091,6 +1191,7 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(submit.disabled).toBe(true);
   });
 
+  // 送信ファイナライザは録音中だけ登録されること。
   it('installs the submit finalizer only while a capture is active', () => {
     renderChatEditor({ visibleToolbarActions: ['voice'] });
     expect(latestComposerCoreOptions.current?.prepareSubmit).toBeUndefined();
@@ -1104,9 +1205,14 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(latestComposerCoreOptions.current?.prepareSubmit).toBeUndefined();
   });
 
+  // 実行中に録音中だった場合、ボタンはキャンセルではなく録音内容の送信として働くこと。
   it('sends the dictation instead of cancelling when a capture is active during a run', () => {
     // Touch layouts have no Enter-to-submit: with an active dictation the
     // button must send (queue) it, not take the Stop role.
+    //
+    // 日本語
+    // タッチ用レイアウトには Enter キーでの送信が無い。録音中は、このボタンが停止役ではなく
+    // 録音内容を送信（キューに積む）役にならなければならない。
     composerCoreState.hasContent = false;
     const onCancel = vi.fn();
     const container = renderChatEditor({
@@ -1125,6 +1231,7 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(onCancel).not.toHaveBeenCalled();
   });
 
+  // 送信ガード（submit guard）が送信を止めている間は、録音中でも Send を無効のままにすること。
   it('keeps Send disabled while submit guards block even with an active capture', () => {
     composerCoreState.hasContent = false;
     composerCoreState.submitBlocked = true;
@@ -1136,6 +1243,7 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(submit.disabled).toBe(true);
   });
 
+  // 下書きが空のまま録音中でも、停止ボタンに到達できること。
   it('keeps a stop control reachable during dictation on an empty draft', () => {
     composerCoreState.hasContent = false;
     composerCoreState.submitPreparing = true;
@@ -1156,12 +1264,18 @@ describe('ChatEditor voice toolbar integration', () => {
     expect(onCancel).toHaveBeenCalledOnce();
   });
 
+  // 簡易版では、確定した文字起こしを（確認ステップを挟まず）直接挿入すること。
   it('inserts the finalized transcript directly in the simple variant', async () => {
     voiceButtonState.flush.mockResolvedValue('simple tail');
     // Record whether the finalizer was still installed when the insertion
     // happened: direct insertion runs while voiceActive is true; the
     // deferred review path only inserts after the voiceActive=false render
     // uninstalls it — too late for the submit in the same continuation.
+    //
+    // 日本語
+    // 挿入が起きた時点でファイナライザがまだ登録されていたかを記録する。直接挿入は voiceActive が true の間に走るが、
+    // 遅延レビュー経路は voiceActive=false での再描画がファイナライザを解除した後にしか挿入しない。
+    // それでは同じ継続処理（continuation）内の送信には間に合わない。
     let prepareSubmitAtInsert: unknown;
     composerCoreState.insertText.mockImplementation(() => {
       prepareSubmitAtInsert = latestComposerCoreOptions.current?.prepareSubmit;
@@ -1184,12 +1298,17 @@ describe('ChatEditor voice toolbar integration', () => {
   });
 });
 
+// 【補足】＋ボタン（addMenu: 添付・参照・スキル等をまとめた追加メニュー）の検証。
+// addMenu はホストが visibleToolbarActions に明示的に含めたときだけ表示される「オプトイン」型のアクション。
+// 開いたままのファイル選択ダイアログ（file picker）が、セッション切り替えや無効化の後に古い対象へ
+// ファイルを取り込んでしまわないこと（取り違え防止）もここで確認している。
 describe('ChatEditor add menu (+)', () => {
   const trigger = (container: HTMLElement) =>
     container.querySelector<HTMLButtonElement>(
       '[data-testid="composer-add-menu-trigger"]',
     );
 
+  // addMenu がオプトインされたとき、ツールバーの先頭に描画されること。
   it('renders at the front of the toolbar when addMenu is opted in', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['addMenu', 'approvalMode', 'voice'],
@@ -1207,6 +1326,7 @@ describe('ChatEditor add menu (+)', () => {
     ).toBeTruthy();
   });
 
+  // ツールバー一覧に addMenu が無ければ描画しないこと。
   it('does not render when addMenu is not in the toolbar list', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['approvalMode', 'voice'],
@@ -1214,6 +1334,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(trigger(container)).toBeNull();
   });
 
+  // ホスト側が＋入口を自前で持つ場合は、ChatEditor は描画を譲ること。
   it('yields the add entry to the host when the host owns it', () => {
     const container = renderChatEditor({
       customization: { hostOwnsAddMenu: true },
@@ -1222,6 +1343,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(trigger(container)).toBeNull();
   });
 
+  // タッチ端末用の「コマンドのみ」入口も同様にホストへ譲ること。
   it('yields the touch commands-only entry to the host too', () => {
     touchComposer();
     const container = renderChatEditor({
@@ -1235,6 +1357,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(container.textContent).toContain('Host add action');
   });
 
+  // ホストが持っていない場合は、タッチ用の「コマンドのみ」入口を残すこと。
   it('keeps the touch commands-only entry when the host does not own it', () => {
     touchComposer();
     const container = renderChatEditor({
@@ -1243,6 +1366,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(trigger(container)).not.toBeNull();
   });
 
+  // ワークスペース操作が無くても、セッション添付は使えること。
   it('keeps session attachments available without workspace actions', async () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['addMenu'],
@@ -1264,11 +1388,14 @@ describe('ChatEditor add menu (+)', () => {
     ).toBeNull();
   });
 
+  // ホストがツールバー一覧を渡さないときは既定でオフであること。
   it('stays off by default when the host passes no toolbar list', () => {
     const container = renderChatEditor({});
     expect(trigger(container)).toBeNull();
   });
 
+  // コンポーザーの持ち主（セッション）が変わったら、開いていたファイル選択を破棄すること。
+  // 【補足】セッション A で開いた OS のファイル選択ダイアログの結果が、セッション B の入力欄に取り込まれる事故を防ぐ。
   it('discards a pending file picker when the composer owner changes', async () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['addMenu'],
@@ -1305,6 +1432,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(composerCoreState.ingestFiles).not.toHaveBeenCalled();
   });
 
+  // ファイル取り込みが無効になったら、開いていたファイル選択を破棄すること。
   it('discards a pending file picker when file ingestion is disabled', async () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['addMenu'],
@@ -1343,6 +1471,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(composerCoreState.ingestFiles).not.toHaveBeenCalled();
   });
 
+  // コンポーザーが無効化されたら、開いている＋メニューを閉じること。
   it('closes an open add menu when the composer becomes disabled', async () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['addMenu'],
@@ -1362,6 +1491,7 @@ describe('ChatEditor add menu (+)', () => {
     ).toBeNull();
   });
 
+  // ワークスペースの機能（capability）が消えたら、開いている＋メニューを閉じること。
   it('closes an open add menu when a workspace capability disappears', async () => {
     composerCoreState.workspaceActionsRef.current = {
       loadExtensionsStatus: vi.fn().mockResolvedValue({
@@ -1402,6 +1532,8 @@ describe('ChatEditor add menu (+)', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // 【補足】＋メニューを開き、指定 testId のサブメニュー項目をクリックする補助関数。
+  // タッチ（mobileComposer あり）では click、デスクトップでは pointerdown でメニューが開く実装に合わせてイベントを切り替えている。
   async function openAddSubmenu(container: HTMLDivElement, testId: string) {
     const portalRoot = mounted.find(
       (entry) => entry.container === container,
@@ -1422,6 +1554,7 @@ describe('ChatEditor add menu (+)', () => {
     return portalRoot;
   }
 
+  // ＋メニューからの添付が、コンポーザーのファイル取り込み経路（file lane）を通ること。
   it('routes add-menu attachments through the composer file lane', async () => {
     const container = renderChatEditor({ visibleToolbarActions: ['addMenu'] });
     const portalRoot = await openAddSubmenu(
@@ -1450,6 +1583,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // ＋メニューのファイル選択がキャンセルされたら、コンポーザーへフォーカスを戻すこと。
   it('refocuses the composer when the add-menu file picker is canceled', async () => {
     const container = renderChatEditor({ visibleToolbarActions: ['addMenu'] });
     const portalRoot = await openAddSubmenu(
@@ -1474,6 +1608,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // ＋メニューからの参照（reference）は、インラインタグの経路を通ること。
   it('routes add-menu references through the inline tag lane', async () => {
     let docLength = 0;
     const dispatch = vi.fn();
@@ -1521,6 +1656,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // 【補足】＋メニューのスキル（Skill: 再利用可能なプロンプト/手順）サブメニューから review スキルを選ぶ補助関数。
   async function selectReviewSkill(container: HTMLDivElement) {
     const portalRoot = await openAddSubmenu(
       container,
@@ -1537,6 +1673,7 @@ describe('ChatEditor add menu (+)', () => {
     });
   }
 
+  // デスクトップでは、既存の下書きを置き換えずにスキルを先頭へ付け加えること。
   it('prepends a skill without replacing the desktop draft', async () => {
     const dispatch = vi.fn();
     const focus = vi.fn();
@@ -1560,6 +1697,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(focus).toHaveBeenCalled();
   });
 
+  // スキルが既に先頭にある場合も、デスクトップのエディタへフォーカスを戻すこと。
   it('refocuses the desktop editor when the skill is already prepended', async () => {
     const dispatch = vi.fn();
     const focus = vi.fn();
@@ -1579,6 +1717,7 @@ describe('ChatEditor add menu (+)', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // タッチ端末では textarea バックエンド経由でスキルを先頭に付け加えること。
   it('prepends a skill through the textarea backend on touch', async () => {
     composerCoreState.mobileComposer = {
       textareaRef: createRef<HTMLTextAreaElement>(),
@@ -1604,12 +1743,16 @@ describe('ChatEditor add menu (+)', () => {
   });
 });
 
+// 【補足】コンテキスト使用量リング（会話がモデルのコンテキストウィンドウ = 一度に扱える最大トークン数 をどれだけ
+// 使っているかを円弧で示すインジケーター）の検証。値が不明なときの扱い、ホバーカードの内容、
+// 80% / 95% などのしきい値で色が警告色に変わること、100% 超過時の表示を確認する。
 describe('ChatEditor context usage ring', () => {
   const ring = (container: HTMLElement) =>
     container.querySelector<HTMLButtonElement>(
       '[data-web-shell-context-usage]',
     );
 
+  // 観測値 0 を表示し、ホストが用意していない操作ハンドラを勝手に作らず、読み取り専用のポップアップを有効にすること。
   it('shows observed zero and enables a read-only popup without inventing action handlers', async () => {
     const container = renderChatEditor({
       tokenCount: 0,
@@ -1629,6 +1772,7 @@ describe('ChatEditor context usage ring', () => {
     ).toBeNull();
   });
 
+  // 明示的な「不明」と Local の推定値を区別し、Local の詳細操作を保つこと。
   it('keeps explicit unknown separate from Local inferred counts and preserves the Local details action', async () => {
     const openDetails = vi.fn();
     const container = renderChatEditor({
@@ -1652,6 +1796,7 @@ describe('ChatEditor context usage ring', () => {
     expect(ring(container)!.textContent).toBe('12.3%');
   });
 
+  // ツールバー右側（toolbarRight）で、音声ボタン群の前に描画すること。
   it('renders in toolbarRight before the voice actions', () => {
     const container = renderChatEditor({
       tokenCount: 34_298,
@@ -1670,12 +1815,14 @@ describe('ChatEditor context usage ring', () => {
       '[data-testid="live-voice-button"]',
     )!;
     // The ring sits immediately left of the voice cluster.
+    // リングは音声ボタン群のすぐ左に置かれる。
     expect(
       button.compareDocumentPosition(liveVoice) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 
+  // contextUsage ツールバーアクションで表示が制御されること。
   it('is controlled by the contextUsage toolbar action', () => {
     const shown = renderChatEditor({
       tokenCount: 100,
@@ -1692,6 +1839,7 @@ describe('ChatEditor context usage ring', () => {
     expect(ring(hidden)).toBeNull();
   });
 
+  // 使用量やコンテキストウィンドウが不明な間は隠れていること。
   it('stays hidden while usage or the context window is unknown', () => {
     const noUsage = renderChatEditor({ tokenCount: 0, contextWindow: 1000 });
     const noWindow = renderChatEditor({ tokenCount: 100, contextWindow: 0 });
@@ -1700,6 +1848,7 @@ describe('ChatEditor context usage ring', () => {
     expect(ring(noWindow)).toBeNull();
   });
 
+  // 持ち主のセッションが変わったら、保留中のホバーを破棄すること。
   it('discards a pending hover when the owning session changes', async () => {
     vi.useFakeTimers();
     try {
@@ -1726,6 +1875,7 @@ describe('ChatEditor context usage ring', () => {
     }
   });
 
+  // 常時表示のリングでは、値が不明でもホバー時の操作を使えること。
   it('keeps live hover actions available for an always-visible ring with unknown counts', async () => {
     const compress = vi.fn().mockResolvedValue(undefined);
     const onOpenContextUsage = vi.fn();
@@ -1764,6 +1914,7 @@ describe('ChatEditor context usage ring', () => {
     expect(getContextUsage).not.toHaveBeenCalled();
   });
 
+  // クリックで詳細パネルを開くこと。
   it('opens the details panel when clicked', () => {
     const onOpenContextUsage = vi.fn();
     const onShowContextUsage = vi.fn();
@@ -1784,6 +1935,7 @@ describe('ChatEditor context usage ring', () => {
     expect(onShowContextUsage).not.toHaveBeenCalled();
   });
 
+  // ホストに詳細パネルが無い場合は、会話記録（transcript）のスナップショット表示にフォールバックすること。
   it('falls back to a transcript snapshot when the host has no details panel', () => {
     const onShowContextUsage = vi.fn();
     const container = renderChatEditor({
@@ -1801,6 +1953,7 @@ describe('ChatEditor context usage ring', () => {
     expect(onShowContextUsage).toHaveBeenCalledTimes(1);
   });
 
+  // クリックで詳細パネルを開いたら、会話へのヒントは消すこと。
   it('drops the conversation hint once the click opens the details panel', async () => {
     const container = renderChatEditor({
       tokenCount: 100,
@@ -1819,6 +1972,7 @@ describe('ChatEditor context usage ring', () => {
     );
   });
 
+  // フォーカス時のホバーカードに「使用量 / 総量」の詳細を表示すること。
   it('shows the used/total detail in the hover card on focus', async () => {
     const container = renderChatEditor({
       tokenCount: 53_600,
@@ -1854,6 +2008,7 @@ describe('ChatEditor context usage ring', () => {
     ).toBe('53,600 of 1,000,000 tokens used');
   });
 
+  // 使用量がコンテキストウィンドウを超えたら、残り容量を 0 と表示すること。
   it('shows zero remaining capacity when usage exceeds the context window', async () => {
     const container = renderChatEditor({
       tokenCount: 120_000,
@@ -1868,6 +2023,7 @@ describe('ChatEditor context usage ring', () => {
     ).toContain('Remaining0 tokens');
   });
 
+  // 表示ラベルとフォーカス時ツールチップで、%s パーセントの深刻度（severity）を使うこと。
   it.each([
     [60, 'normal'],
     [61, 'warning'],
@@ -1897,6 +2053,7 @@ describe('ChatEditor context usage ring', () => {
     },
   );
 
+  // /context パネルと同じしきい値で、円弧の色を段階的に強めること。
   it('escalates the arc color at the /context panel thresholds', () => {
     const arcClass = (container: HTMLElement) =>
       ring(container)!.querySelectorAll('circle')[1].getAttribute('class') ??
@@ -1907,6 +2064,9 @@ describe('ChatEditor context usage ring', () => {
     const normal = renderChatEditor({ tokenCount: 60, contextWindow: 100 });
     // Both thresholds are strict: exactly 80% is still warning, matching the
     // /context panel.
+    //
+    // 日本語
+    // どちらのしきい値も「より大きい」（strict）判定: ちょうど 80% はまだ warning 扱いで、/context パネルと一致する。
     const atError = renderChatEditor({ tokenCount: 80, contextWindow: 100 });
 
     expect(arcClass(warn)).toContain('contextRingValueWarning');
@@ -1917,6 +2077,7 @@ describe('ChatEditor context usage ring', () => {
     expect(arcClass(atError)).not.toContain('contextRingValueError');
   });
 
+  // ラベルは実際の超過値を表示しつつ、円弧は 100% で頭打ちにすること。
   it('caps the arc at 100% while the label keeps the real overflow', () => {
     const container = renderChatEditor({
       tokenCount: 150,
@@ -1934,7 +2095,10 @@ describe('ChatEditor context usage ring', () => {
   });
 });
 
+// 【補足】添付カードの表示検証。貼り付けた長文（large paste）は「折りたたまれたカード」として表示され、
+// タイトル（本文の 1 行目）、サイズ、展開ボタンを持つ。画像・ファイルのプレビュー、添付有無のホストへの通知も確認する。
 describe('ChatEditor attachment reporting', () => {
+  // 添付をファイルアイコン・タイトル・種類付きで描画すること。
   it('renders attachments with a file icon, title, and type', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -1961,6 +2125,7 @@ describe('ChatEditor attachment reporting', () => {
     ).not.toBeNull();
   });
 
+  // 折りたたまれた貼り付けをサイズ付きで表示し、要求に応じて展開すること。
   it('shows a folded paste with its size and expands it on request', () => {
     const text = `${'line\n'.repeat(199)}line`;
     const onAttachmentPreview = vi.fn();
@@ -1982,6 +2147,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(attachments?.textContent).not.toContain('lines');
 
     // The action leads the second line and the size follows it.
+    // 操作ボタンが 2 行目の先頭に来て、サイズがその後に続く。
     const meta = container.querySelector<HTMLElement>(
       '[class*="fileChipMeta"]',
     );
@@ -2009,6 +2175,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(composerCoreState.expandPastedText).toHaveBeenCalledWith(0);
   });
 
+  // 折りたたまれた貼り付けのタイトルには、ファイル名ではなく本文の 1 行目を使うこと。
   it('titles a folded paste with its first line instead of the file name', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -2033,6 +2200,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(attachments?.textContent).not.toContain('pasted-text.txt');
   });
 
+  // 1 行目が 1 単語だけなら、次の行まで続けてタイトルを埋めること。
   it('fills the title past a one-word first line', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -2048,10 +2216,12 @@ describe('ChatEditor attachment reporting', () => {
       container.querySelector<HTMLElement>('[class*="fileChipTitle"]')
         ?.textContent ?? '';
     // The one-word first line is not the whole title: it runs into the next.
+    // 1 単語の 1 行目だけがタイトルではなく、次の行へと続いていく。
     expect(title).toContain('import {');
     expect(title.length).toBeLessThanOrEqual(PASTE_TITLE_MAX_CHARS + 1);
   });
 
+  // タイトルを長さ上限付きの 1 行に切り詰めること（上限は PASTE_TITLE_MAX_CHARS）。
   it('clips the title to a single line of bounded length', () => {
     const firstLine = `head ${'x'.repeat(200)}`;
     const container = renderChatEditor({
@@ -2074,6 +2244,7 @@ describe('ChatEditor attachment reporting', () => {
     );
   });
 
+  // 表示する本文が無いときはファイル名にフォールバックすること。
   it('falls back to the file name when there is no content to show', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -2091,6 +2262,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(attachments?.textContent).toContain('pasted-text.txt');
   });
 
+  // インラインの本文を持たない貼り付けファイルには展開ボタンを付けないこと。
   it('leaves a pasted file without inline text without an expand action', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -2108,6 +2280,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(attachments?.textContent).not.toContain('lines');
   });
 
+  // サイズだけを表示し、行数は表示しないこと。
   it('shows only the size, with no line count', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -2126,6 +2299,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(attachments?.textContent).not.toContain('lines');
   });
 
+  // サイズ情報を持たないテキストカードではサイズを省略すること。
   it('omits the size for a text card that carries none', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -2141,9 +2315,11 @@ describe('ChatEditor attachment reporting', () => {
     );
     expect(meta?.textContent).not.toContain(' B');
     // The action survives on its own when there is no size to show.
+    // 表示するサイズが無くても、操作ボタンは単独で残る。
     expect(meta?.lastElementChild?.textContent).toBe('Show inline');
   });
 
+  // クリックされた操作ボタンのカードを展開すること（別のカードではなく）。
   it('expands the card whose action was clicked', () => {
     const container = renderChatEditor({
       pastedFiles: [
@@ -2171,6 +2347,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(composerCoreState.expandPastedText).toHaveBeenCalledWith(1);
   });
 
+  // コンポーザーにタグや貼り付け画像があるかどうかを（onAttachmentsChange で）ホストへ報告すること。
   it('reports whether the composer has tags or pasted images', () => {
     const onEmptyAttachmentsChange = vi.fn();
     renderChatEditor({
@@ -2208,6 +2385,7 @@ describe('ChatEditor attachment reporting', () => {
     );
   });
 
+  // 貼り付け画像をクリックしたら画像プレビューを開くこと。
   it('opens the image preview when a pasted image is clicked', () => {
     const onImagePreview = vi.fn();
     const container = renderChatEditor({
@@ -2229,6 +2407,7 @@ describe('ChatEditor attachment reporting', () => {
     expect(onImagePreview).toHaveBeenCalledWith('data:image/png;base64,abc');
   });
 
+  // インライン本文の無いチップをクリックしたらプレビューを開くこと。
   it('opens the preview when a chip without inline text is clicked', () => {
     const onAttachmentPreview = vi.fn();
     const container = renderChatEditor({
@@ -2264,7 +2443,9 @@ describe('ChatEditor attachment reporting', () => {
   });
 });
 
+// 【補足】入力欄上部に並ぶタグ（composer tag: 参照ファイル等を表すチップ）のアイコン表示の検証。
 describe('ChatEditor composer tag icons', () => {
+  // 上部タグに組み込みアイコンを描画すること。
   it('renders built-in icons for top composer tags', () => {
     const kinds = ['extension', 'file', 'mcp', 'skill'] as const;
     const container = renderChatEditor({
@@ -2284,6 +2465,7 @@ describe('ChatEditor composer tag icons', () => {
     ).not.toBeNull();
   });
 
+  // 上部タグのカスタムアイコン URL が安全でない（javascript: 等）場合は拒否すること。【補足】XSS 対策の確認。
   it('rejects unsafe custom icon URLs for top composer tags', () => {
     const container = renderChatEditor({
       visibleToolbarActions: [],
@@ -2303,7 +2485,9 @@ describe('ChatEditor composer tag icons', () => {
   });
 });
 
+// 【補足】Git ブランチ表示チップ（ツールバー上の現在ブランチ表示とブランチピッカー）の検証。
 describe('ChatEditor git branch toolbar integration', () => {
+  // ブランチアクションが表示対象なら、Git ブランチ表示を出すこと。
   it('shows the git branch indicator when the branch action is visible', () => {
     const container = renderChatEditor({
       gitBranch: 'feature/web-shell',
@@ -2317,6 +2501,7 @@ describe('ChatEditor git branch toolbar integration', () => {
     ).not.toBeNull();
   });
 
+  // ブランチピッカーへワークスペースの Git 状態を渡し、操作ヒント（未コミット変更の有無など）に使わせること。
   it('hands the workspace git status to the branch picker for its action hints', () => {
     const container = renderChatEditor({
       gitBranch: 'feature/web-shell',
@@ -2336,6 +2521,7 @@ describe('ChatEditor git branch toolbar integration', () => {
     expect(picker?.getAttribute('data-status-unstaged')).toBe('4');
   });
 
+  // ブランチ名も表示アクションも無ければ、Git ブランチ表示を隠すこと。
   it('hides the git branch indicator without a branch or visible action', () => {
     expect(
       renderChatEditor({
@@ -2351,7 +2537,9 @@ describe('ChatEditor git branch toolbar integration', () => {
   });
 });
 
+// 【補足】ワークスペース（作業ディレクトリ = cwd）の選択・表示チップの検証。
 describe('ChatEditor workspace toolbar integration', () => {
+  // workspace アクションでワークスペース選択の表示を制御すること。
   it('controls the workspace selector with the workspace action', () => {
     const props = {
       workspaces: [
@@ -2387,6 +2575,9 @@ describe('ChatEditor workspace toolbar integration', () => {
     ).toBeNull();
   });
 
+  // Live 用には従来の入力履歴フォールバック（legacy history fallback）を残しつつ、スタンドアロンの下書きは分離すること。
+  // 【補足】composerScopeKey が 'live' なら disableLegacyHistoryFallback=false、'standalone' や Managed のキーなら true として
+  // useComposerCore() に渡されることを latestComposerCoreOptions で確認している。
   it('keeps legacy history fallback for Live but isolates standalone drafts', () => {
     renderChatEditor({
       composerScopeKey: 'live',
@@ -2415,6 +2606,7 @@ describe('ChatEditor workspace toolbar integration', () => {
     expect(latestComposerCoreOptions.current?.shellModeEnabled).toBe(false);
   });
 
+  // workspace アクションが表示対象なら、ワークスペース表示を出すこと。
   it('shows the workspace indicator when the workspace action is visible', () => {
     const container = renderChatEditor({
       workspaceName: 'api',
@@ -2425,6 +2617,9 @@ describe('ChatEditor workspace toolbar integration', () => {
     expect(chip).not.toBeNull();
     // The full cwd is surfaced via the hover tooltip (mirroring the git branch
     // chip), not a native `title` attribute.
+    //
+    // 日本語
+    // cwd のフルパスは（Git ブランチのチップと同様に）ホバー時のツールチップで見せる。ネイティブの `title` 属性は使わない。
     expect(chip?.getAttribute('data-web-shell-workspace-title')).toBe(
       '/work/api',
     );
@@ -2434,6 +2629,7 @@ describe('ChatEditor workspace toolbar integration', () => {
     ).not.toBeNull();
   });
 
+  // 明示的な Managed の選択肢が 1 つだけでも、ネイティブのワークスペース選択を残すこと。
   it('retains the native Workspace selector for a sole explicit Managed choice', () => {
     const container = renderChatEditor({
       workspaces: [
@@ -2451,12 +2647,14 @@ describe('ChatEditor workspace toolbar integration', () => {
     ).not.toBeNull();
   });
 
+  // title が与えられないときは、ツールチップにワークスペース名を使うこと。
   it('falls back to the workspace name for the tooltip when no title is given', () => {
     const container = renderChatEditor({
       workspaceName: 'api',
       visibleToolbarActions: ['workspace'],
     });
     // No `workspaceTitle` → the chip's tooltip uses the name itself.
+    // `workspaceTitle` が無い → チップのツールチップは名前そのものを使う。
     expect(
       container
         .querySelector('[data-web-shell-workspace]')
@@ -2464,6 +2662,7 @@ describe('ChatEditor workspace toolbar integration', () => {
     ).toBe('api');
   });
 
+  // 名前も表示アクションも無ければ、ワークスペース表示を隠すこと。
   it('hides the workspace indicator without a name or visible action', () => {
     expect(
       renderChatEditor({
@@ -2478,6 +2677,7 @@ describe('ChatEditor workspace toolbar integration', () => {
     ).toBeNull();
   });
 
+  // ワークスペースのチップを Git ブランチのチップより前に描画すること。
   it('renders the workspace chip before the git branch chip', () => {
     const container = renderChatEditor({
       gitBranch: 'main',
@@ -2490,12 +2690,16 @@ describe('ChatEditor workspace toolbar integration', () => {
     expect(ws).not.toBeNull();
     expect(git).not.toBeNull();
     // The workspace chip must precede the git-branch chip in document order.
+    // ドキュメント順で、ワークスペースのチップが Git ブランチのチップより前になければならない。
     expect(
       ws!.compareDocumentPosition(git!) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 });
 
+// 【補足】ワークスペースと Git ブランチの「コンテキストチップ」をどこに置くか（contextChipPlacement）の検証。
+// 既定はツールバー内、'below' ならコンポーザーの下の行、'header' ならワークスペースはヘッダー側に任せる。
+// workspaceProps / bothChips は両方のチップを表示させるための共通 props。
 describe('ChatEditor context chip placement', () => {
   const workspaceProps = {
     workspaces: [
@@ -2522,6 +2726,7 @@ describe('ChatEditor context chip placement', () => {
     visibleToolbarActions: ['workspace', 'gitBranch'] as const,
   };
 
+  // 既定では両方のチップをツールバー内に置くこと。
   it('keeps both chips in the toolbar by default', () => {
     const container = renderChatEditor(bothChips);
 
@@ -2536,6 +2741,7 @@ describe('ChatEditor context chip placement', () => {
     ).not.toBeNull();
   });
 
+  // 両方のチップをコンポーザーの下の行へ移すこと。
   it('moves both chips into the row under the composer', () => {
     const container = renderChatEditor({
       ...bothChips,
@@ -2555,6 +2761,7 @@ describe('ChatEditor context chip placement', () => {
       row!.querySelector('[aria-label="Current Git branch: main"]'),
     ).not.toBeNull();
     // Neither chip stays behind in the toolbar.
+    // どちらのチップもツールバーに残らない。
     const toolbar = container.querySelector('[data-web-shell-toolbar-leading]');
     expect(toolbar!.querySelector('button[aria-label="Workspace"]')).toBeNull();
     expect(
@@ -2562,6 +2769,7 @@ describe('ChatEditor context chip placement', () => {
     ).toBeNull();
   });
 
+  // サービス側（Managed）が持つ Git 操作部品を、Local 用の Git ピッカー無しでワークスペースの横に置くこと。
   it('places a service-owned Git control beside the workspace without a Local Git picker', () => {
     const container = renderChatEditor({
       ...workspaceProps,
@@ -2586,6 +2794,7 @@ describe('ChatEditor context chip placement', () => {
     expect(container.querySelector('[data-testid="branch-picker"]')).toBeNull();
   });
 
+  // ワークスペースはヘッダーに任せ、Git はツールバーに残すこと。
   it('leaves the workspace to the header and keeps git in the toolbar', () => {
     const container = renderChatEditor({
       ...bothChips,
@@ -2603,6 +2812,7 @@ describe('ChatEditor context chip placement', () => {
     ).not.toBeNull();
   });
 
+  // git アクションだけが表示対象なら、Git だけのための行を描画すること。
   it('renders the row for git alone when only the git action is visible', () => {
     const container = renderChatEditor({
       gitBranch: 'main',
@@ -2619,6 +2829,7 @@ describe('ChatEditor context chip placement', () => {
     expect(row?.querySelector('button[aria-label="Workspace"]')).toBeNull();
   });
 
+  // スタンドアロン対応があってもコールバックが無いなら、空の行を残さないこと。
   it('does not keep an empty row for standalone support without a callback', () => {
     const props = {
       ...workspaceProps,
@@ -2646,6 +2857,7 @@ describe('ChatEditor context chip placement', () => {
     ).toBeNull();
   });
 
+  // ワークスペースの選択状態を変えずに、制御された（controlled）表示/非表示に従うこと。
   it('follows controlled visibility without changing the workspace selection', () => {
     const onSelectWorkspace = vi.fn();
     const props = {
@@ -2682,6 +2894,7 @@ describe('ChatEditor context chip placement', () => {
     expect(onSelectWorkspace).not.toHaveBeenCalled();
   });
 
+  // どちらのチップも出せないときは行ごと省略すること。
   it('omits the row when neither chip is available', () => {
     const container = renderChatEditor({
       ...workspaceProps,
@@ -2695,7 +2908,9 @@ describe('ChatEditor context chip placement', () => {
   });
 });
 
+// 【補足】入力欄に挿入された @ファイル参照タグをクリックしたときのプレビュー動作の検証。
 describe('ChatEditor file tag preview', () => {
+  // 挿入されたファイルタグを添付プレビューで開くこと。
   it('opens an inserted file tag in the attachment preview', () => {
     const onAttachmentPreview = vi.fn();
     const onComposerTagClick = vi.fn();
@@ -2721,6 +2936,7 @@ describe('ChatEditor file tag preview', () => {
     expect(onComposerTagClick).toHaveBeenCalledWith(info);
   });
 
+  // 挿入されたディレクトリのタグはプレビューしないこと。
   it('does not preview an inserted directory tag', () => {
     const onAttachmentPreview = vi.fn();
     renderChatEditor({ onAttachmentPreview });
@@ -2744,7 +2960,10 @@ describe('ChatEditor file tag preview', () => {
   });
 });
 
+// 【補足】上部タグのツールチップ（ホストが renderComposerTagTooltip で独自内容を描画できる）とクリック処理の検証。
+// ホストの描画関数が例外を投げても素のタグにフォールバックし、入力欄全体が壊れないことも確認する。
 describe('ChatEditor top composer tag tooltip', () => {
+  // クリックとキーボード操作で素のタグを活性化し、外側タグの矩形（位置）をハンドラへ渡すこと。
   it('activates the plain tag from click and keyboard with the outer tag rect', () => {
     mockComposerCoreState.composerTags = [
       { id: 'orders', label: 'Table', value: 'orders', removable: false },
@@ -2787,6 +3006,7 @@ describe('ChatEditor top composer tag tooltip', () => {
     expect(container.querySelector('[role="tooltip"]')).toBeNull();
   });
 
+  // タグを活性化せずに削除できること。
   it('removes a tag without activating it', () => {
     mockComposerCoreState.composerTags = [
       { id: 'orders', label: 'Table', value: 'orders' },
@@ -2815,6 +3035,7 @@ describe('ChatEditor top composer tag tooltip', () => {
     expect(onComposerTagClick).not.toHaveBeenCalled();
   });
 
+  // カスタムツールチップの描画が例外を投げたら、素のタグにフォールバックすること。
   it('falls back to a plain tag when custom tooltip rendering throws', () => {
     mockComposerCoreState.composerTags = [
       { id: 'orders', label: 'Table', value: 'orders' },
@@ -2838,6 +3059,7 @@ describe('ChatEditor top composer tag tooltip', () => {
     warn.mockRestore();
   });
 
+  // 上部タグのカスタム内容を、設定されたポータル先に開くこと。
   it('opens custom content from a top tag in the configured portal root', () => {
     mockComposerCoreState.composerTags = [
       { id: 'orders', label: 'Table', value: 'orders' },
@@ -2881,6 +3103,9 @@ describe('ChatEditor top composer tag tooltip', () => {
   });
 });
 
+// 【補足】＋メニュー内の BTW（"by the way" = 実行中の本題とは別に投げる「横道の質問」。/btw コマンド）項目の検証。
+// 項目を選ぶと下書きの先頭に "/btw " を付けるだけで、送信はしない。添付がある・画像取り込み中・準備中は無効、
+// btwEnabled=false やシェルモードでは項目自体を出さない。openBtw() は＋メニューを開いて BTW 項目を返す補助関数。
 describe('ChatEditor BTW in the add menu', () => {
   async function openBtw(props: ChatEditorRenderProps = {}) {
     const container = renderChatEditor({
@@ -2904,6 +3129,7 @@ describe('ChatEditor BTW in the add menu', () => {
     );
   }
 
+  // 下書き %j から横道の質問を準備するが、送信はしないこと。
   it.each(['', 'Explain this decision'])(
     'prepares a side question from %j without sending',
     async (draft) => {
@@ -2919,6 +3145,7 @@ describe('ChatEditor BTW in the add menu', () => {
     },
   );
 
+  // 既に "/btw" で始まる下書き %j では接頭辞を二重に付けないこと。
   it.each(['/btw', '/btw already asked'])(
     'keeps the existing prefix in %j',
     async (draft) => {
@@ -2931,6 +3158,7 @@ describe('ChatEditor BTW in the add menu', () => {
     },
   );
 
+  // 大文字の既存コマンド（/BTW）を、ローカルの BTW ルーター（振り分け処理）が認識できる小文字に正規化すること。
   it('normalizes an existing uppercase command for the local BTW router', async () => {
     composerCoreState.getText.mockReturnValue('  /BTW\nquestion');
     const item = await openBtw();
@@ -2940,6 +3168,7 @@ describe('ChatEditor BTW in the add menu', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // 添付（画像・ファイル・タグ）があると横道の質問にできない理由を表示すること: %j
   it.each([
     { pastedImages: [{ data: 'image', media_type: 'image/png' }] },
     {
@@ -2963,27 +3192,36 @@ describe('ChatEditor BTW in the add menu', () => {
     },
   );
 
+  // 画像の取り込みが保留中なら項目を無効にすること。
   it('blocks pending image ingestion', async () => {
     composerCoreState.pendingImageBatchCount = 1;
     const item = await openBtw();
     expect(item?.hasAttribute('data-disabled')).toBe(true);
   });
 
+  // 準備中（isPreparing）なら項目を無効にすること。
   it('blocks preparation', async () => {
     const item = await openBtw({ isPreparing: true });
     expect(item?.hasAttribute('data-disabled')).toBe(true);
   });
 
+  // メインチャット側が有効化（btwEnabled）しない限り項目を出さないこと。
   it('requires the main chat to enable the entry', async () => {
     expect(await openBtw({ btwEnabled: false })).toBeNull();
   });
 
+  // シェルモードでは項目を隠すこと。
   it('hides the entry in shell mode', async () => {
     composerCoreState.shellMode = true;
     expect(await openBtw()).toBeNull();
   });
 });
 
+// 【補足】Plan モード（実行前にまず計画を立てさせ、承認後に実行するモード）を＋メニューに置く場合の検証。
+// Plan が ON の間はツールバーに「チップ」（✕で解除できる小さなボタン）として表示される。
+// 後半は、Plan 終了でチップが消える瞬間にフォーカスを失わないよう、隣の操作部品やコンポーザーへ
+// フォーカスを引き渡す（handoff）処理の細かな条件を検証している。フォーカスが body に落ちるとキーボード操作の
+// 利用者が現在位置を見失うため、アクセシビリティ上重要。
 describe('ChatEditor Plan in the add menu', () => {
   const actions = ['addMenu', 'approvalMode', 'plan', 'model'] as const;
   const planButton = (container: HTMLElement) =>
@@ -3001,6 +3239,7 @@ describe('ChatEditor Plan in the add menu', () => {
         );
     });
     // A missing entry only means something once the menu is known to be open.
+    // 項目が無いことに意味があるのは、メニューが開いていると分かっている場合だけ。
     const menu = portalRoot.querySelector('[role="menu"]');
     expect(menu).not.toBeNull();
     const entry = portalRoot.querySelector<HTMLElement>(
@@ -3013,6 +3252,7 @@ describe('ChatEditor Plan in the add menu', () => {
     return entry;
   }
 
+  // Plan が ON になるまではツールバーに出さず、メニューから有効化できること。
   it('keeps Plan off the toolbar until it is on and enables it from the menu', async () => {
     const onTogglePlan = vi.fn();
     const container = renderChatEditor({
@@ -3032,12 +3272,14 @@ describe('ChatEditor Plan in the add menu', () => {
     await act(async () => {
       item.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
       // The menu runs the choice once it has closed.
+      // メニューは閉じた後に選択内容を実行する。
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
     expect(onTogglePlan).toHaveBeenCalledOnce();
     expect(composerCoreState.focus).toHaveBeenCalledOnce();
   });
 
+  // 有効な Plan を、権限（承認モード）ボタンの直後に「解除可能なチップ」として表示すること。
   it('reports an enabled Plan as a dismissible chip after the permission control', async () => {
     const onTogglePlan = vi.fn();
     const props = {
@@ -3056,11 +3298,18 @@ describe('ChatEditor Plan in the add menu', () => {
     // The close mark is what makes the chip dismissible. It sits inside the
     // icon slot, which it takes over on hover, rather than trailing the label
     // where revealing it would widen the chip.
+    //
+    // 日本語
+    // 閉じる印（✕）があるからチップを解除できる。印はラベルの後ろではなくアイコン枠の中に置かれ、ホバー時に
+    // アイコンと入れ替わる。ラベルの後ろに置くと、表示したときにチップの幅が広がってしまうため。
     const iconSlot = chip.querySelector('[class*="planChipIcon"]')!;
     const closeMarks = chip.querySelectorAll('[class*="planChipClose"]');
     expect(closeMarks).toHaveLength(1);
     // The stylesheet reaches both through a child combinator: the Plan icon
     // first, then the mark stacked over it.
+    //
+    // 日本語
+    // スタイルシートは子結合子（child combinator: `>`）で両方を指定している。Plan アイコンが先、その上に印が重なる。
     expect(Array.from(iconSlot.children)).toEqual([
       iconSlot.querySelector('[style*="mode-icon-url"]'),
       closeMarks[0],
@@ -3070,9 +3319,14 @@ describe('ChatEditor Plan in the add menu', () => {
     // The slot the mark fills is the fixed icon box, which is why revealing
     // it cannot change the width of the chip; and the forced-colours repaint
     // is written for the icon being a span.
+    //
+    // 日本語
+    // 印が入る枠は固定サイズのアイコン枠なので、表示してもチップの幅は変わらない。また、強制カラーモード
+    // （forced-colors: Windows のハイコントラスト等）での再描画は、アイコンが span であることを前提に書かれている。
     expect(iconSlot.className).toContain('toolBtnModeIcon');
     expect(iconSlot.firstElementChild?.tagName).toBe('SPAN');
     // Hosts that select the Plan control by this hook still find it.
+    // このフック（data 属性）で Plan 操作部品を選択しているホストも、引き続き見つけられる。
     expect(chip.hasAttribute('data-web-shell-plan-control')).toBe(true);
     expect(chip.getAttribute('aria-pressed')).toBe('true');
     expect(chip.getAttribute('aria-label')).toBe('Plan');
@@ -3095,6 +3349,7 @@ describe('ChatEditor Plan in the add menu', () => {
     ).toBe('true');
 
     // Propagation is what closes a menu the chip was clicked on top of.
+    // チップの下で開いていたメニューを閉じるのは、イベントの伝播（propagation）によるもの。
     act(() =>
       container
         .querySelector<HTMLButtonElement>('[data-web-shell-mode-button]')!
@@ -3111,13 +3366,19 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(onTogglePlan).toHaveBeenCalledOnce();
     // The chip's own handoff, and the composer surface the click reaches. The
     // permission button above stops propagation, so it added none.
+    //
+    // 日本語
+    // チップ自身のフォーカス引き渡しと、クリックが届いたコンポーザー面の分で 2 回。上の権限ボタンは
+    // 伝播を止める（stopPropagation）ので、回数には加わらない。
     expect(composerCoreState.focus).toHaveBeenCalledTimes(2);
     // Controlled: the chip stays until the host reports Plan off.
+    // 制御（controlled）コンポーネント: ホストが Plan OFF を報告するまでチップは残る。
     expect(planButton(container)).not.toBeNull();
     rerenderChatEditor(container, { ...props, planMode: false });
     expect(planButton(container)).toBeNull();
   });
 
+  // 入力欄が無効でも操作でき、Plan 終了時には入力欄を飛ばして次へフォーカスを渡すこと。
   it('stays operable with the input disabled and hands focus past it when Plan ends', () => {
     const onTogglePlan = vi.fn();
     const container = renderChatEditor({
@@ -3134,6 +3395,10 @@ describe('ChatEditor Plan in the add menu', () => {
     // With the input disabled the click cannot move focus into it, so the
     // chip still holds focus when Plan turns off and takes it down with it
     // unless it is handed on.
+    //
+    // 日本語
+    // 入力欄が無効なのでクリックしてもフォーカスはそこへ移れない。そのため Plan が OFF になった時点でも
+    // チップがフォーカスを持っており、引き渡さなければチップと一緒にフォーカスも消えてしまう。
     const props = {
       visibleToolbarActions: actions,
       disabled: true,
@@ -3144,6 +3409,9 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(onTogglePlan).toHaveBeenCalledOnce();
     // Both hosts go busy inside that click and stay so until the mode has
     // changed, and the chip keeps focus throughout.
+    //
+    // 日本語
+    // どちらのホストもそのクリックの中でビジー状態になり、モードが変わるまでビジーのまま。その間ずっとチップがフォーカスを保つ。
     rerenderChatEditor(container, {
       ...props,
       planMode: true,
@@ -3153,6 +3421,10 @@ describe('ChatEditor Plan in the add menu', () => {
     // The mode event can land before the request settles, so the permission
     // control may still be disabled when the chip goes; the model control
     // beside it never is.
+    //
+    // 日本語
+    // モード変更イベントはリクエスト完了より先に届くことがあるため、チップが消える時点で権限ボタンはまだ
+    // 無効かもしれない。一方、隣のモデル選択ボタンが無効になることは無い。
     rerenderChatEditor(container, {
       ...props,
       planMode: false,
@@ -3164,6 +3436,7 @@ describe('ChatEditor Plan in the add menu', () => {
     );
   });
 
+  // 権限ボタンが再び有効になったら、チップの隣の権限ボタンを優先してフォーカスを渡すこと。
   it('prefers the permission control beside the chip once it is enabled again', () => {
     const props = {
       visibleToolbarActions: actions,
@@ -3178,9 +3451,13 @@ describe('ChatEditor Plan in the add menu', () => {
     );
   });
 
+  // ホストがチップの隣に操作部品を出していないなら、どこにもフォーカスを渡さないこと。
   it('hands focus nowhere when the host shows no control beside the chip', () => {
     // The chip renders only where the host lists the add menu, so the
     // narrowest host without a handoff target still keeps it.
+    //
+    // 日本語
+    // チップはホストが＋メニューを列挙している場合にだけ描画されるので、引き渡し先の無い最小構成のホストでもチップは残る。
     const props = {
       visibleToolbarActions: ['addMenu', 'plan'] as const,
       disabled: true,
@@ -3195,9 +3472,13 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // チップの隣の唯一の操作部品が無効な間は、どこにもフォーカスを渡さないこと。
   it('hands focus nowhere while the only control beside the chip is disabled', () => {
     // The permission control stays disabled for as long as the reported mode
     // change is in flight, which can outlast the chip.
+    //
+    // 日本語
+    // 権限ボタンは、報告されたモード変更が処理中の間ずっと無効のままで、その期間はチップより長く続くことがある。
     const props = {
       visibleToolbarActions: ['addMenu', 'approvalMode', 'plan'] as const,
       disabled: true,
@@ -3213,6 +3494,7 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // 利用者がその後フォーカスを別の場所へ移したなら、そこに置いたままにすること。
   it('leaves focus where the user has since put it', () => {
     const props = { visibleToolbarActions: actions, onTogglePlan: vi.fn() };
     const container = renderChatEditor({ ...props, planMode: true });
@@ -3221,6 +3503,10 @@ describe('ChatEditor Plan in the add menu', () => {
     act(() => planButton(container)!.focus());
     // A blur React never hears of, which it listens for as `focusout` on the
     // root: the flag goes stale while the focus does not.
+    //
+    // 日本語
+    // React が感知しない blur（React はこれをルートでの `focusout` として監視している）。
+    // フラグは古くなるが、フォーカス自体は古くならない。
     planButton(container)!.addEventListener('focusout', (event) =>
       event.stopPropagation(),
     );
@@ -3231,6 +3517,7 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(document.activeElement).toBe(elsewhere);
   });
 
+  // フォーカスの引き渡しは 1 回だけで、後で入力欄が無効になっても再度は行わないこと。
   it('hands focus on once, not again when the input is later disabled', () => {
     const props = { visibleToolbarActions: actions, onTogglePlan: vi.fn() };
     const container = renderChatEditor({ ...props, planMode: true });
@@ -3240,6 +3527,10 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(composerCoreState.focus).toHaveBeenCalledOnce();
     // The input going disabled re-runs the handoff's effect; a flag left set
     // would send focus to the permission control out of nowhere.
+    //
+    // 日本語
+    // 入力欄が無効になると引き渡し処理の effect（useEffect）が再実行される。フラグが立ったままだと、
+    // 何のきっかけも無く権限ボタンへフォーカスが飛んでしまう。
     rerenderChatEditor(container, {
       ...props,
       planMode: false,
@@ -3251,6 +3542,7 @@ describe('ChatEditor Plan in the add menu', () => {
     );
   });
 
+  // チップがまだマウントされている間は、「フォーカスを持っていた」フラグを消費しないこと。
   it('does not spend the had-focus flag while the chip is still mounted', () => {
     const props = { visibleToolbarActions: actions, onTogglePlan: vi.fn() };
     const container = renderChatEditor({ ...props, planMode: true });
@@ -3259,6 +3551,11 @@ describe('ChatEditor Plan in the add menu', () => {
     // `disabled` is the one dep of the handoff effect that can flip while
     // Plan is still on — an approval overlay arriving, say — and re-running
     // the effect must not spend the flag on a chip that has not unmounted.
+    //
+    // 日本語
+    // `disabled` は引き渡し effect の依存配列のうち、Plan が ON のまま切り替わりうる唯一の値
+    // （例えば承認オーバーレイが出たとき）。effect が再実行されても、まだアンマウントされていないチップのために
+    // フラグを使い切ってはならない。
     rerenderChatEditor(container, {
       ...props,
       planMode: true,
@@ -3276,6 +3573,7 @@ describe('ChatEditor Plan in the add menu', () => {
     );
   });
 
+  // 粗いポインタ（coarse pointer = タッチ端末）では、フォーカスの引き渡しで画面キーボードを出さないこと。
   it('does not raise the keyboard by handing focus on where the pointer is coarse', () => {
     const props = { visibleToolbarActions: actions, onTogglePlan: vi.fn() };
     const container = renderChatEditor({ ...props, planMode: true });
@@ -3293,6 +3591,7 @@ describe('ChatEditor Plan in the add menu', () => {
       rerenderChatEditor(container, { ...props, planMode: false });
       expect(composerCoreState.focus).not.toHaveBeenCalled();
       // A button raises no keyboard, so the handoff still happens there.
+      // ボタンはキーボードを出さないので、そこへの引き渡しはタッチ端末でも行われる。
       expect(document.activeElement).toBe(
         container.querySelector('[data-web-shell-mode-button]'),
       );
@@ -3308,8 +3607,10 @@ describe('ChatEditor Plan in the add menu', () => {
     }
   });
 
+  // クリックが無くても、フォーカス中のチップの下で Plan が終われば入力欄へフォーカスを渡すこと。
   it('hands focus to the input when Plan ends under a focused chip with no click', () => {
     // The host reports the mode; Plan can end without the chip being used.
+    // モードはホストが報告するので、チップを使わなくても Plan が終わることがある。
     const props = { visibleToolbarActions: actions, onTogglePlan: vi.fn() };
     const container = renderChatEditor({ ...props, planMode: true });
     act(() => planButton(container)!.focus());
@@ -3319,6 +3620,7 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(composerCoreState.focus).toHaveBeenCalledOnce();
   });
 
+  // チップがフォーカスを持っていないときに Plan が終わっても、フォーカスには触れないこと。
   it('leaves focus alone when Plan ends while the chip does not hold it', () => {
     const props = { visibleToolbarActions: actions, onTogglePlan: vi.fn() };
     const container = renderChatEditor({ ...props, planMode: true });
@@ -3329,6 +3631,7 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // Plan の引き渡し中は、メニュー項目とチップを inert（操作不能）にすること。
   it('makes the menu entry and the chip inert during a plan handoff', async () => {
     const onTogglePlan = vi.fn();
     const props = {
@@ -3342,12 +3645,17 @@ describe('ChatEditor Plan in the add menu', () => {
     // Inert rather than natively disabled: both hosts go busy inside the
     // chip's own click, and a focused button that becomes `disabled` loses
     // focus to the body there and then.
+    //
+    // 日本語
+    // ネイティブの disabled ではなく inert にする理由: どちらのホストもチップ自身のクリックの中でビジーになり、
+    // フォーカス中のボタンが `disabled` になると、その瞬間にフォーカスが body へ移ってしまうため。
     expect(chip.getAttribute('aria-disabled')).toBe('true');
     expect(chip.disabled).toBe(false);
     act(() => chip.click());
     const item = (await openPlanMenuItem(container))!;
     expect(item.hasAttribute('data-disabled')).toBe(true);
     // The add menu never disables a row without saying why.
+    // ＋メニューは、理由を示さずに行を無効化することは無い。
     expect(item.textContent).toContain('Switching mode');
     await act(async () => {
       item.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
@@ -3361,6 +3669,9 @@ describe('ChatEditor Plan in the add menu', () => {
     expect(onTogglePlan).toHaveBeenCalledOnce();
   });
 
+  // 【補足】getBoundingClientRect をスパイして、ツールバーの横幅を疑似的に 0 / 300 にする。
+  // 幅が足りなければラベル無し（アイコンのみ）、足りればラベル "Plan" 付きになることを確認する。
+  // ツールバーの利用可能幅 $width に合わせてチップのラベルを出し分けること。
   it.each([
     { width: 0, label: '' },
     { width: 300, label: 'Plan' },
@@ -3387,11 +3698,18 @@ describe('ChatEditor Plan in the add menu', () => {
         expect(planButton(container)!.textContent).toBe(label);
         // Where nothing can hover, the close mark replaces the icon only on a
         // chip that still names itself.
+        //
+        // 日本語
+        // ホバーできない環境では、閉じる印がアイコンと入れ替わるのは、まだ名前（ラベル）を表示しているチップだけ。
         expect(planButton(container)!.hasAttribute('data-labelled')).toBe(
           label !== '',
         );
         // The budget is only right if the replicas stand in for the real chip,
         // and the mark, being stacked over the icon, takes no room in either.
+        //
+        // 日本語
+        // 幅の見積もりが正しいのは、計測用の複製（replica）が本物のチップの代わりになっている場合だけ。
+        // 印はアイコンの上に重なるので、どちらの複製でも幅を取らない。
         expect(
           container.querySelector(
             '[data-toolbar-measure^="plan:"] [class*="planChipClose"]',
@@ -3411,6 +3729,7 @@ describe('ChatEditor Plan in the add menu', () => {
     },
   );
 
+  // マウント後に Plan が ON になったときもチップの幅を計測すること。
   it('measures the chip when Plan turns on after mount', () => {
     const bounds = vi
       .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
@@ -3434,6 +3753,7 @@ describe('ChatEditor Plan in the add menu', () => {
     }
   });
 
+  // plan アクションとトグル用ハンドラ（onTogglePlan）の両方が無いと Plan を出さないこと: %j
   it.each([
     { visibleToolbarActions: ['addMenu'] as const, onTogglePlan: vi.fn() },
     { visibleToolbarActions: ['addMenu', 'plan'] as const },
@@ -3448,7 +3768,13 @@ describe('ChatEditor Plan in the add menu', () => {
 });
 
 // A host that lists `plan` without `addMenu` has no menu to hold the entry.
+// `plan` を列挙して `addMenu` を列挙しないホストには、項目を入れるメニューが無い。
+// 【補足】そのためこのスイートでは Plan をツールバー上のスイッチとして表示する「フォールバック」形態を検証する。
+// 後半は承認モード（permission）ドロップダウン・モード選択・モデル選択が、無効化やリストの変化で閉じるときの
+// フォーカス引き渡しも扱う。
 describe('ChatEditor Plan toolbar switch fallback', () => {
+  // Plan スイッチに、状態に応じて変わるアクセシブルな説明（aria-describedby）を関連付けること。
+  // 【補足】スクリーンリーダー向けの説明文が「計画前」「承認後に Full Access / Auto Edit で実行」などに切り替わるかを確認する。
   it('associates the Plan switch with its changing accessible description', () => {
     const props = {
       visibleToolbarActions: ['plan'] as const,
@@ -3495,6 +3821,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     }
   });
 
+  // モード操作部品が無効化されたら、開いている権限（承認モード）ドロップダウンを閉じること。
   it('closes an open permission dropdown when mode controls become disabled', () => {
     const props = {
       visibleToolbarActions: ['approvalMode', 'plan'] as const,
@@ -3516,6 +3843,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     ).toBeNull();
   });
 
+  // モデルが固定（pinned）されたら選択ボタンを無効化し、開いているモデルメニューを閉じるが、Local の既定値は変えないこと。
   it('disables a pinned model and closes an existing model menu without changing Local defaults', () => {
     const select = vi.fn();
     const props = {
@@ -3552,6 +3880,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(select).toHaveBeenCalledWith('other-model');
   });
 
+  // ホスト向けには権限ポリシーを絞り込み、省略時は Local の全ポリシーを保持すること。
   it('filters policies for a host while retaining all Local policies when omitted', () => {
     const onSelectMode = vi.fn();
     const props = {
@@ -3594,6 +3923,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(choices()).toHaveLength(4);
   });
 
+  // 権限の一覧から Plan を除き、すべての実行ポリシー（承認モード）を保持すること。
   it('omits Plan from permissions and retains every execution policy', () => {
     const onSelectMode = vi.fn();
     const container = renderChatEditor({
@@ -3638,6 +3968,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     ).toBe('true');
   });
 
+  // 選択中の Full Access（全操作を承認なしで実行する危険なモード）のボタンを「危険」として印付けること。
   it('marks the selected Full Access trigger as dangerous', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['approvalMode'],
@@ -3658,6 +3989,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     ).not.toContain('modeToolBtnDanger');
   });
 
+  // 与えられたモード選択肢だけを描画し、実際の現在モードは保持すること。
   it('renders only the supplied mode choices and retains the actual current mode', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['approvalMode'],
@@ -3677,6 +4009,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(labels[1]).toContain('(auto)');
   });
 
+  // 選択肢が空のときはモード選択を無効にすること。
   it('disables the mode picker for an empty list', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['approvalMode'],
@@ -3688,6 +4021,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     ).toBe(true);
   });
 
+  // 選択肢が空になったら、開いているモードのドロップダウンを閉じること。
   it('closes an open mode dropdown when the list becomes empty', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -3703,10 +4037,18 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     ).not.toBeNull();
     // The list emptying while the trigger holds focus must hand focus to the
     // composer; a disabled button cannot keep it and the body must not get it.
+    //
+    // 日本語
+    // ボタンがフォーカスを持ったまま選択肢が空になったら、フォーカスをコンポーザーへ渡さなければならない。
+    // 無効になったボタンはフォーカスを保てず、body にフォーカスが落ちてもいけない。
     act(() => modeButton.focus());
     // A real browser blurs a focused button to the body the moment it becomes
     // disabled; jsdom never does, so emulate the loss explicitly. The handoff
     // must still find the composer.
+    //
+    // 日本語
+    // 実ブラウザでは、フォーカス中のボタンが無効になった瞬間に body へ blur する。jsdom はそうしないので、
+    // フォーカスの喪失を明示的に再現する。それでも引き渡し処理はコンポーザーを見つけなければならない。
     act(() => modeButton.blur());
     composerCoreState.focus.mockClear();
     rerenderChatEditor(container, { ...props, availableModes: [] });
@@ -3720,6 +4062,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // 最初から選択肢が空の場合はフォーカスに触れないこと。
   it('leaves focus alone when the list is empty from the start', () => {
     renderChatEditor({
       visibleToolbarActions: ['approvalMode'],
@@ -3728,6 +4071,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // 選択肢が絞り込まれてフォーカス中の行がアンマウントされたら、フォーカスをコンポーザーへ渡すこと。
   it('hands focus to the composer when a narrowing list unmounts the focused row', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -3752,10 +4096,14 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     });
     // The picker stays open with the surviving rows; focus cannot stay on the
     // removed row, so it is handed on rather than dropped to the body.
+    //
+    // 日本語
+    // ピッカーは残った行で開いたまま。消えた行にフォーカスは留まれないので、body に落とさず別の要素へ引き渡す。
     expect(rows()).toHaveLength(2);
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // 絞り込み後も残った行にはフォーカスを保つこと。
   it('keeps focus on a row that survives a narrowing', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -3783,6 +4131,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // 失われる行が無い（選択肢が増える）変化では、コンポーザーへフォーカスを移さないこと。
   it('leaves the composer unfocused when the mode list widens with no row lost', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -3796,6 +4145,10 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     // A blur that lands nowhere (reading transcript text, say) keeps the
     // ownership record; a widening loses no row and must not steal focus
     // back to the composer.
+    //
+    // 日本語
+    // どこにも着地しない blur（例えば会話記録の文字を読んでいる）では所有記録（ownership record）は残る。
+    // 選択肢が増えても行は失われないので、フォーカスをコンポーザーへ奪い返してはならない。
     act(() => modeButton.blur());
     composerCoreState.focus.mockClear();
     rerenderChatEditor(container, {
@@ -3805,6 +4158,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // 絞り込みでフォーカス行が残った後に選択肢が空になったら、コンポーザーへフォーカスを渡すこと。
   it('hands focus to the composer when the list empties after a narrowing kept the focused row', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -3825,6 +4179,10 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     composerCoreState.focus.mockClear();
     // The narrowing keeps the focused row: focus stays put, and the
     // ownership record must survive for the handoff a later emptying owes.
+    //
+    // 日本語
+    // 絞り込みではフォーカス中の行が残るのでフォーカスはそのまま。後で空になったときに必要な引き渡しのため、
+    // 所有記録は残っていなければならない。
     rerenderChatEditor(container, {
       ...props,
       availableModes: ['default', 'auto'],
@@ -3834,11 +4192,15 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
     // A real browser drops an unmounted row's focus to the body; emulate the
     // loss explicitly, as jsdom never fires that blur.
+    //
+    // 日本語
+    // 実ブラウザはアンマウントされた行のフォーカスを body に落とす。jsdom はその blur を発火しないので明示的に再現する。
     act(() => rows()[0]!.blur());
     rerenderChatEditor(container, { ...props, availableModes: [] });
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // $label のとき、開いているピッカーの行からコンポーザーへフォーカスを渡すこと。
   it.each([
     {
       flip: { modeControlsDisabled: true },
@@ -3871,11 +4233,15 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
       composerCoreState.focus.mockClear();
       // The picker's rows are portaled, so they are never inside the toolbar;
       // the handoff must still find them through the ownership record.
+      //
+      // 日本語
+      // ピッカーの行はポータルで別の場所に描画されるのでツールバーの内側には無い。それでも引き渡し処理は所有記録を通じて行を見つけなければならない。
       rerenderChatEditor(container, { ...props, ...flip });
       expect(composerCoreState.focus).toHaveBeenCalled();
     },
   );
 
+  // モードの選択肢が空になっても、開いているモデルのドロップダウンには手を出さないこと。
   it('leaves an open model dropdown alone when the mode list empties', () => {
     const props = {
       visibleToolbarActions: ['approvalMode', 'model'] as const,
@@ -3900,6 +4266,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(popover()).not.toBeNull();
   });
 
+  // $label の場合、選択肢が空でも開いているモデルのドロップダウンには手を出さないこと。
   it.each([
     { flip: { disabled: true }, label: 'the input is disabled' },
     { flip: { modeControlsDisabled: true }, label: 'the mode controls lock' },
@@ -3931,6 +4298,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     },
   );
 
+  // 自分の選択肢が空になっても、別のエディタインスタンスからフォーカスを奪わないこと。
   it('does not pull focus from another editor instance when its own list empties', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -3956,6 +4324,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     ).not.toBeNull();
   });
 
+  // 古い所有記録を持っていても、別インスタンスからフォーカスを奪わないこと。
   it('does not pull focus from another instance when this one holds a stale ownership record', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -3967,9 +4336,13 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     )!;
     // This instance's control held focus and lost it to nowhere, so its
     // ownership record outlives the focus...
+    //
+    // 日本語
+    // このインスタンスの操作部品がフォーカスを持ち、どこでもない場所へ失った。そのため所有記録はフォーカスより長く残る……
     act(() => firstButton.focus());
     act(() => firstButton.blur());
     // ...while the user moves on to another instance's open picker.
+    // ……一方、利用者は別インスタンスの開いているピッカーへ移っている。
     const second = renderChatEditor(props);
     act(() =>
       second
@@ -3986,6 +4359,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(document.activeElement).toBe(row);
   });
 
+  // 選択肢が空になったとき、無効なモデル選択ボタンは飛ばしてフォーカスを渡すこと。
   it('hands focus past a disabled model control when the list empties', () => {
     const props = {
       visibleToolbarActions: ['approvalMode', 'model'] as const,
@@ -4009,10 +4383,14 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     rerenderChatEditor(container, { ...props, availableModes: [] });
     // The disabled model control cannot take focus, and with the input
     // disabled too the handoff goes nowhere rather than to a dead target.
+    //
+    // 日本語
+    // 無効なモデル選択ボタンはフォーカスを受け取れず、入力欄も無効なので、引き渡しは使えない対象ではなく「どこにも渡さない」になる。
     expect(modelFocus).not.toHaveBeenCalled();
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // 入力欄が無効なまま選択肢が空になったら、有効なモデル選択ボタンへフォーカスを渡すこと。
   it('hands focus to an enabled model control when the list empties with the input disabled', () => {
     const props = {
       visibleToolbarActions: ['approvalMode', 'model'] as const,
@@ -4036,6 +4414,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // タッチ端末でフォーカスを受け取れるツールバー部品が無いときは、コンポーザーにフォールバックすること。
   it('falls back to the composer on a coarse pointer when no toolbar control can take focus', () => {
     const props = {
       visibleToolbarActions: ['approvalMode'] as const,
@@ -4070,6 +4449,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     }
   });
 
+  // タッチ端末では、コンポーザーより有効なツールバー部品へフォーカスを渡すこと。
   it('hands focus to an enabled toolbar control rather than the composer on a coarse pointer', () => {
     const props = {
       visibleToolbarActions: ['approvalMode', 'model'] as const,
@@ -4101,6 +4481,10 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
       // A programmatic composer focus outside a gesture claims the active
       // element on touch devices without raising the keyboard; an enabled
       // toolbar control takes the handoff instead.
+      //
+      // 日本語
+      // タッチ端末では、ユーザー操作（gesture）の外で行うプログラムからのコンポーザーへの focus は、キーボードを出さずに
+      // アクティブ要素だけを奪う。そのため有効なツールバー部品があればそちらが引き渡し先になる。
       expect(modelFocus).toHaveBeenCalled();
       expect(composerCoreState.focus).not.toHaveBeenCalled();
     } finally {
@@ -4115,6 +4499,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     }
   });
 
+  // タッチ端末で選択肢が空になっても、ビジー状態の Plan チップへはフォーカスを渡さないこと。
   it('does not hand focus to a busy plan chip when the list empties on a coarse pointer', () => {
     const onTogglePlan = vi.fn();
     const props = {
@@ -4145,6 +4530,9 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     try {
       // The mode change's round trip is still in flight when the list
       // empties: the busy chip is inert and must not take the handoff.
+      //
+      // 日本語
+      // 選択肢が空になった時点でモード変更の往復通信がまだ処理中。ビジーなチップは inert なので引き渡し先にしてはならない。
       rerenderChatEditor(container, {
         ...props,
         availableModes: [],
@@ -4166,6 +4554,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     }
   });
 
+  // 実行承認（承認モード）を選べるまま、Plan だけを個別に無効化できること。
   it('can disable Plan independently while keeping execution approval selectable', () => {
     const onSelectMode = vi.fn();
     const onTogglePlan = vi.fn();
@@ -4196,6 +4585,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(onTogglePlan).not.toHaveBeenCalled();
   });
 
+  // 承認待ちで入力欄が無効になっても、権限と Plan の操作部品は操作できること。
   it('keeps permission and Plan controls operable while approval disables input', () => {
     const onSelectMode = vi.fn();
     const onTogglePlan = vi.fn();
@@ -4228,6 +4618,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(onTogglePlan).toHaveBeenCalledOnce();
   });
 
+  // Plan の引き渡し中は両方の操作部品を無効化し、その後元に戻すこと。
   it('disables both controls during a plan handoff and restores them afterward', () => {
     const onSelectMode = vi.fn();
     const onTogglePlan = vi.fn();
@@ -4265,6 +4656,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     expect(onTogglePlan).toHaveBeenCalledOnce();
   });
 
+  // 制御されたトグルを権限ボタンの直後に置き、実行中でも使えること。
   it('places the controlled toggle immediately after permission and allows use while running', () => {
     const onTogglePlan = vi.fn();
     const props = {
@@ -4301,6 +4693,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     ).toContain('Full Access');
   });
 
+  // ツールバーの利用可能幅 $width に合わせて Plan のラベルを出し分けること。
   it.each([
     { width: 0, label: '' },
     { width: 300, label: 'Plan' },
@@ -4342,6 +4735,7 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
     },
   );
 
+  // Plan のツールバーアクションを明示的に指定しない限り（未指定 / 空 / approvalMode のみ）Plan を出さないこと: %j
   it.each([undefined, [], ['approvalMode']] as const)(
     'requires an explicit Plan toolbar action: %j',
     (visibleToolbarActions) => {
@@ -4356,7 +4750,12 @@ describe('ChatEditor Plan toolbar switch fallback', () => {
   );
 });
 
+// 【補足】ツールバー上のポップオーバー（承認モード選択・モデル選択・推論レベル等の小さなメニュー）の検証。
+// 選択後にエディタへフォーカスを戻すこと、ツールバー幅の計測（ResizeObserver）が無限ループしないこと、
+// モデル一覧の検索・表示名・利用不可モデル（ホストが注入する disabled な行）の扱い、推論レベル（reasoning effort）の
+// 表示などを確認する。
 describe('ChatEditor toolbar popovers', () => {
+  // 承認モードのポップオーバーを開き、選択後にエディタへフォーカスを戻すこと。
   it('opens the approval mode popover and restores editor focus after selection', async () => {
     const onSelectMode = vi.fn();
     const container = renderChatEditor({
@@ -4384,6 +4783,10 @@ describe('ChatEditor toolbar popovers', () => {
       yolo?.click();
       // Long enough to catch a focus restore that arrives from the popover's
       // post-unmount timeout, which is what this asserts does not happen.
+      //
+      // 日本語
+      // ポップオーバーのアンマウント後のタイムアウトから遅れて届くフォーカス復元を捕まえられる程度に長く待つ。
+      // そうした復元が「起きないこと」を確認しているため。
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
 
@@ -4394,6 +4797,7 @@ describe('ChatEditor toolbar popovers', () => {
     ).toBeNull();
   });
 
+  // 利用可能幅を計測する際、カスタムツールバーの描画ルートも監視すること。
   it('observes custom toolbar render roots when measuring available width', () => {
     const originalResizeObserver = globalThis.ResizeObserver;
     const observed = new Set<Element>();
@@ -4450,6 +4854,7 @@ describe('ChatEditor toolbar popovers', () => {
     }
   });
 
+  // addMenu の表示が変わったらツールバーを再計測すること。
   it('remeasures the toolbar when addMenu visibility changes', () => {
     const originalResizeObserver = globalThis.ResizeObserver;
     let observers = 0;
@@ -4477,6 +4882,7 @@ describe('ChatEditor toolbar popovers', () => {
     }
   });
 
+  // ツールバーの計測値が交互に変わっても、同期的な無限ループにならないこと。
   it('does not synchronously loop when toolbar measurements alternate', () => {
     let leadingWidthReads = 0;
     const bounds = vi
@@ -4519,6 +4925,7 @@ describe('ChatEditor toolbar popovers', () => {
     }
   });
 
+  // 幅切替（width toggle）分の余白は、承認モードのラベルに優先して使わせること。
   it('gives the approval label first use of the width toggle space', () => {
     const mode = '[data-web-shell-mode-button]';
     const toggle = 'button[aria-label="Ultra wide"]';
@@ -4586,6 +4993,7 @@ describe('ChatEditor toolbar popovers', () => {
     }
   });
 
+  // モデルのポップオーバーを開くたびに、ローカルのモデル一覧（catalog）だけを再取得すること。
   it('refreshes only the local catalog each time the model popover opens', () => {
     const refresh = vi.fn().mockResolvedValue(undefined);
     const refreshLocal = vi.fn().mockResolvedValue(undefined);
@@ -4610,6 +5018,7 @@ describe('ChatEditor toolbar popovers', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
+  // 検索可能なモデルのポップオーバーを開き、絞り込んだモデルを選択できること。
   it('opens a searchable model popover and selects the filtered model', () => {
     const onSelectModel = vi.fn();
     const container = renderChatEditor({
@@ -4653,6 +5062,9 @@ describe('ChatEditor toolbar popovers', () => {
     expect(onSelectModel).toHaveBeenCalledWith('qwen-max');
   });
 
+  // 【補足】各行は [推論設定（reasoning controls）, 思考トグルを押したとき onSelectReasoningEffort に渡るはずの値] の組。
+  // 期待値が undefined の行は「その方向へは切り替えられない」ケースで、トグルが無効になり何も呼ばれないことを確認する。
+  // 要求された方向（ON/OFF）が利用可能なときだけ思考（thinking）を切り替えること: %j
   it.each([
     [
       {
@@ -4738,6 +5150,7 @@ describe('ChatEditor toolbar popovers', () => {
     },
   );
 
+  // DeepSeek の %s ルートでは、対応している推論レベルだけを OFF / 既定 の操作と一緒に描画すること。
   it.each([
     ['official', ['low', 'high', 'max']],
     ['maas-pro', ['high', 'max']],
@@ -4818,6 +5231,7 @@ describe('ChatEditor toolbar popovers', () => {
     },
   );
 
+  // 実行時に言語を切り替えた後も、固定の推論レベル名をすべて翻訳表示すること。
   it('localizes every fixed effort tier after a runtime language change', () => {
     const props: ChatEditorRenderProps = {
       visibleToolbarActions: ['model'],
@@ -4859,6 +5273,7 @@ describe('ChatEditor toolbar popovers', () => {
     expect(controls?.textContent).not.toContain('reasoning.effort.');
   });
 
+  // 提供元の既定値が不明なときは "Thinking" として描画し、"Default" レベルは出さないこと。
   it('renders an unknown provider default as Thinking without a Default effort', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['model'],
@@ -4888,6 +5303,7 @@ describe('ChatEditor toolbar popovers', () => {
     ).toBe(true);
   });
 
+  // 選択もモデル一覧も空になったら、キャッシュしていたモデル名表示を消すこと。
   it('clears the cached model label when the selection and model catalog are empty', () => {
     const props = {
       visibleToolbarActions: ['model'] as const,
@@ -4912,6 +5328,7 @@ describe('ChatEditor toolbar popovers', () => {
     );
   });
 
+  // 中身の分からないルート ID ではなく、モデルの表示名を出すこと。
   it('displays the model label instead of an opaque route id', () => {
     const routeId = 'qwen-route:v1:abcdefghijklmnop';
     const container = renderChatEditor({
@@ -4927,6 +5344,7 @@ describe('ChatEditor toolbar popovers', () => {
     expect(button?.textContent).not.toContain(routeId);
   });
 
+  // ドロップダウン項目にモデルの完全な名前を持たせ、ホバーで読めるようにすること。
   it('exposes the complete model name on dropdown items for hover', () => {
     const modelLabel =
       'Qwen Very Long Model Name For Web Shell Reproduction 2026';
@@ -4951,6 +5369,7 @@ describe('ChatEditor toolbar popovers', () => {
     expect(option?.title).toBe(modelLabel);
   });
 
+  // ホストが注入したモデルは無効表示にし、選択されても無視すること。
   it('renders host-injected models as disabled and ignores their selection', () => {
     const onSelectModel = vi.fn();
     const container = renderChatEditor({
@@ -4992,6 +5411,7 @@ describe('ChatEditor toolbar popovers', () => {
     expect(onSelectModel).toHaveBeenCalledWith('qwen-plus');
   });
 
+  // 無効なモデルにフォーカスしたとき、ホストの文字列ツールチップを表示すること。
   it('shows a host string tooltip on focus of a disabled model', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['model'],
@@ -5021,6 +5441,7 @@ describe('ChatEditor toolbar popovers', () => {
     expect(hint?.textContent).toContain('Need Pro');
   });
 
+  // ホストのツールチップ内容をマウントし、その中のボタンがクリックされてもピッカーを開いたままにすること。
   it('mounts host tooltip content and keeps the picker open when a button is clicked', () => {
     const onSelectModel = vi.fn();
     const authorize = vi.fn();
@@ -5069,6 +5490,7 @@ describe('ChatEditor toolbar popovers', () => {
     ).not.toBeNull();
   });
 
+  // 検索結果でも無効なモデルを表示し続けること。
   it('keeps disabled models visible in search results', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['model'],
@@ -5101,6 +5523,7 @@ describe('ChatEditor toolbar popovers', () => {
     ).not.toBeNull();
   });
 
+  // 兄弟関係のツールバーポップオーバー間を、切替先を閉じずに行き来できること。
   it('switches between sibling toolbar popovers without dismissing the target', async () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['approvalMode', 'model'],
@@ -5140,6 +5563,7 @@ describe('ChatEditor toolbar popovers', () => {
     ).toBeNull();
   });
 
+  // 承認モードボタンのアクセシブルな名前（aria-label）を翻訳すること。
   it('localizes the approval-mode button accessible name', () => {
     const english = renderChatEditor({
       visibleToolbarActions: ['approvalMode'],
@@ -5163,6 +5587,11 @@ describe('ChatEditor toolbar popovers', () => {
   });
 });
 
+// 【補足】モデルピッカーにホスト（Web Shell を組み込むアプリ）が独自の内容を差し込む仕組み
+// （model-picker の WebShellModelPickerMount: 対象 DOM と文脈を受け取り、update/dispose を返す関数）の検証。
+// 行ごとのカスタム描画、ヘッダーへの描画、選択の取り消し、絞り込みやスコープ変更時の dispose（破棄）呼び出し、
+// タッチ端末でボトムシート（画面下から出るパネル）として開くことなどを確認する。
+// row() / open() / filter() / createRowMount() はピッカーの行取得・開く・検索・マウント関数作成の補助関数。
 describe('ChatEditor model picker host content', () => {
   const modelA = { id: 'shared-model(openai)', label: 'Shared Model' };
   const modelB = { id: 'shared-model(anthropic)', label: 'Shared Model' };
@@ -5191,6 +5620,11 @@ describe('ChatEditor model picker host content', () => {
   // A real coarse-pointer device matches both queries: the sheet's own query
   // and the raw pointer check the touch sizing is gated on. The file-level
   // afterEach never resets matchMedia, so every caller must restore.
+  //
+  // 日本語
+  // 実際の粗いポインタ（タッチ）端末は両方のクエリに一致する: シート自身のクエリと、タッチ向けサイズ調整の条件となる
+  // 生のポインタ判定。ファイル共通の afterEach は matchMedia を戻さないので、呼び出し側が毎回元に戻さなければならない。
+  // 【補足】戻り値の関数を finally で呼んで matchMedia を「常に false」の状態へ戻す使い方をする。
   function mockCoarsePointerMedia({ coarse = true } = {}) {
     const media = vi.mocked(window.matchMedia).mockImplementation(
       (query: string) =>
@@ -5247,6 +5681,7 @@ describe('ChatEditor model picker host content', () => {
     return { mount, update, dispose };
   }
 
+  // 生のモデル ID で一致させ、一致しない ID の行はネイティブ（既定）の描画のまま残すこと。
   it('matches raw model ids and preserves the native row for an unmatched id', () => {
     const { mount } = createRowMount();
     const unmatched = vi.fn(() => null);
@@ -5285,6 +5720,7 @@ describe('ChatEditor model picker host content', () => {
     expect(mount.mock.calls[0]![1].rowElement).toBe(row(modelA.id));
   });
 
+  // カスタムの利用不可行は無効のままにし、そのホバー処理の所有権をホストへ渡すこと。
   it('keeps custom unavailable rows disabled and gives their hover ownership to the host', () => {
     const { mount } = createRowMount();
     const originalTooltip = vi.fn(() => null);
@@ -5325,6 +5761,7 @@ describe('ChatEditor model picker host content', () => {
     ).toBeNull();
   });
 
+  // カスタム内容が描画を辞退（decline）/ 例外（throw）したとき（%s）、元の「利用不可」の説明を復元すること。
   it.each(['decline', 'throw'] as const)(
     'restores the original unavailable explanation when custom content %s',
     (result) => {
@@ -5359,6 +5796,7 @@ describe('ChatEditor model picker host content', () => {
     },
   );
 
+  // ホスト側のネイティブクリックの取り消しを尊重し、内容が外されたら選択状態を復元すること。
   it('honors host native click cancellation and restores selection when content is removed', () => {
     const onSelectModel = vi.fn();
     const dispose = vi.fn();
@@ -5396,6 +5834,7 @@ describe('ChatEditor model picker host content', () => {
     expect(onSelectModel).toHaveBeenCalledWith(modelA.id);
   });
 
+  // 安定した行ファクトリ（mount 関数）を、再マウントせずに update でマップと選択の変化に追従させること。
   it('updates a stable row factory for map and selection changes without remounting', () => {
     const { mount, update } = createRowMount();
     const props: ChatEditorRenderProps = {
@@ -5426,6 +5865,7 @@ describe('ChatEditor model picker host content', () => {
     );
   });
 
+  // 絞り込みで消えた行は dispose し、行が戻ったりピッカーを開き直したりしたら新しくマウントすること。
   it('disposes filtered rows and mounts fresh content when they return or the picker reopens', () => {
     const first = { id: 'first-model', label: 'First Model' };
     const second = { id: 'second-model', label: 'Second Model' };
@@ -5451,6 +5891,7 @@ describe('ChatEditor model picker host content', () => {
     expect(mount).toHaveBeenCalledTimes(3);
   });
 
+  // コンポーザーのスコープ（セッション/ワークスペース）が変わったら、古いヘッダーと行の内容を dispose すること。
   it('disposes old header and row content when the composer scope changes', () => {
     const content = createRowMount();
     const headerDispose = vi.fn();
@@ -5485,6 +5926,7 @@ describe('ChatEditor model picker host content', () => {
     expect(mountHeader.mock.calls[1]![1].sessionId).toBe('next-session');
   });
 
+  // ヘッダーを推論サブメニュー付きでマウントし、そのコンポーザーの選択だけに追従すること。
   it('mounts the header with the reasoning submenu and follows only its composer selection', () => {
     const update = vi.fn<(context: WebShellModelPickerContext) => void>();
     const mountHeader = vi.fn<
@@ -5536,6 +5978,7 @@ describe('ChatEditor model picker host content', () => {
     expect(update.mock.lastCall?.[0].currentModelId).toBe(modelB.id);
   });
 
+  // 粗いポインタ（タッチ）端末ではモデルピッカーをボトムシートとして開くこと。
   it('opens the model picker as a bottom sheet on coarse pointers', async () => {
     const restoreMedia = mockCoarsePointerMedia();
     try {
@@ -5667,6 +6110,7 @@ describe('ChatEditor model picker host content', () => {
     }
   });
 
+  // シートの検索欄にタッチ向けの高さと 16px の最小文字サイズを与えること。
   it('gives the sheet search field a touch height and a 16px floor', () => {
     const restoreMedia = mockCoarsePointerMedia();
     try {
@@ -5684,10 +6128,17 @@ describe('ChatEditor model picker host content', () => {
       expect(search).not.toBeNull();
       // Whole tokens, not substrings: 'md:h-11' contains 'h-11' but leaves
       // the phone at the primitive's h-8.
+      //
+      // 日本語
+      // 部分文字列ではなくトークン単位で比較する: 'md:h-11' は 'h-11' を含むが、スマホ幅ではプリミティブ既定の h-8 のまま。
       const tokens = search.className.split(/\s+/);
       expect(tokens).toContain('h-11');
       // The shared Input shrinks to text-sm at md, which a landscape tablet
       // still matches; iOS zooms the page below 16px.
+      //
+      // 日本語
+      // 共通の Input は md 以上で text-sm に縮むが、横向きタブレットもそれに一致する。iOS は 16px 未満の入力欄で
+      // ページを自動拡大（ズーム）してしまうため、16px を下限にする必要がある。
       expect(tokens).toContain('md:text-base');
       expect(search.getAttribute('autocapitalize')).toBe('off');
       expect(search.getAttribute('autocorrect')).toBe('off');
@@ -5698,6 +6149,7 @@ describe('ChatEditor model picker host content', () => {
     }
   });
 
+  // デスクトップのポップオーバーの検索欄は既定サイズのままにすること。
   it('leaves the desktop popover search field at its default size', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['model'],
@@ -5715,9 +6167,13 @@ describe('ChatEditor model picker host content', () => {
     expect(search.getAttribute('enterkeyhint')).toBeNull();
   });
 
+  // 狭いデスクトップ窓でシートが代わりに出る場合は、コンパクトな入力欄のままにすること。
   it('keeps the compact field when the sheet stands in for a narrow desktop window', () => {
     // MODEL_SHEET_QUERY also matches (max-width: 639px), so a mouse-driven
     // narrow window gets the sheet without being a touch device.
+    //
+    // 日本語
+    // MODEL_SHEET_QUERY は (max-width: 639px) にも一致するので、マウス操作の狭い窓でもタッチ端末でないままシートになる。
     const restoreMedia = mockCoarsePointerMedia({ coarse: false });
     try {
       const container = renderChatEditor({
@@ -5741,6 +6197,7 @@ describe('ChatEditor model picker host content', () => {
     }
   });
 
+  // タッチ端末でも、モード選択はポップオーバーのままにすること。
   it('keeps the mode picker as a popover on coarse pointers', () => {
     const restoreMedia = mockCoarsePointerMedia();
     try {
@@ -5763,6 +6220,7 @@ describe('ChatEditor model picker host content', () => {
     }
   });
 
+  // ホストのオーバーレイ（重ねて表示される部品）を操作しても、ボトムシートを開いたままにすること。
   it('keeps the bottom sheet open when interacting with host overlays', async () => {
     const restoreMedia = mockCoarsePointerMedia();
     try {
@@ -5885,7 +6343,12 @@ describe('ChatEditor model picker host content', () => {
   });
 });
 
+// 【補足】スラッシュコマンド（"/" で始まるコマンド）入力時の補完メニューの検証。
+// composerCoreState.slashMenu に補完候補を入れて「メニューが開いた状態」を作り、Skill（スキル）や
+// Extension（拡張機能が提供するコマンド。"拡張名:コマンド名" 形式）の表示、ホバー時の詳細、
+// 読み込み中・失敗時の状態表示、shadcn の Popover 部品を使っていることを確認する。
 describe('ChatEditor slash command popovers', () => {
+  // スラッシュメニューには Skill 名だけを表示し、ホバー詳細で Extension 名を強調すること（$source の場合）。
   it.each([
     { source: 'plugin-command', extensionName: undefined },
     { source: 'skill', extensionName: 'suite' },
@@ -5941,6 +6404,7 @@ describe('ChatEditor slash command popovers', () => {
     },
   );
 
+  // 説明文の無い Extension の Skill でもホバー詳細を表示すること。
   it('shows the hover detail for an Extension Skill without a description', () => {
     const name = 'suite:rust:chat';
     composerCoreState.slashMenu = {
@@ -5974,6 +6438,7 @@ describe('ChatEditor slash command popovers', () => {
     expect(detail?.querySelector(`.${styles.slashDetailText}`)).toBeNull();
   });
 
+  // /skills のサブコマンド行では Extension の接頭辞を取り除き、他のサブコマンドはそのままにすること。
   it('strips the Extension prefix in /skills subcommand rows while leaving other subcommands intact', () => {
     const name = 'suite:rust:chat';
     composerCoreState.slashMenu = {
@@ -6032,6 +6497,7 @@ describe('ChatEditor slash command popovers', () => {
     expect(detail?.querySelector(`.${styles.slashDetailExtension}`)).toBeNull();
   });
 
+  // Extension を持たないコロン入りの名前はそのまま保つこと（Skill かどうか: %s）。
   it.each([true, false])(
     'preserves colon names without an Extension (Skill: %s)',
     (isSkill) => {
@@ -6076,6 +6542,7 @@ describe('ChatEditor slash command popovers', () => {
     },
   );
 
+  // ローカルコマンドで埋まったメニューには Skill の状態メッセージを出さないこと。
   it('keeps Skill status messages out of populated local command menus', () => {
     composerCoreState.slashMenu = {
       kind: 'command',
@@ -6098,6 +6565,7 @@ describe('ChatEditor slash command popovers', () => {
     ).not.toContain('Failed to load results');
   });
 
+  // スラッシュ候補が開いたら Skill 一覧を要求し、読み込み中と失敗の状態を表示すること。
   it('requests Skills when slash suggestions open and shows loading and failure states', () => {
     const onSkillsOpenChange = vi.fn();
     const props = { onSkillsOpenChange, skillsLoading: true };
@@ -6136,6 +6604,10 @@ describe('ChatEditor slash command popovers', () => {
     // A settled catalog renders no status row: the composed app closes an
     // empty panel via allowEmptySlashMenu, so a "no results" arm would only
     // ever flash for one frame.
+    //
+    // 日本語
+    // 読み込みが完了した一覧では状態行を描画しない: 組み立てられたアプリは allowEmptySlashMenu で空のパネルを閉じるので、
+    // 「結果なし」の表示を作っても 1 フレームだけちらつくだけになる。
     rerenderChatEditor(container, { onSkillsOpenChange, skillsLoaded: true });
     expect(
       document.querySelector('[data-web-shell-slash-menu] [role="status"]'),
@@ -6145,6 +6617,7 @@ describe('ChatEditor slash command popovers', () => {
     expect(onSkillsOpenChange).toHaveBeenLastCalledWith(false);
   });
 
+  // コマンドパネルとホバー詳細に shadcn の Popover を使うこと。
   it('uses shadcn popovers for the command panel and hover detail', () => {
     composerCoreState.slashMenu = {
       kind: 'command',
@@ -6205,6 +6678,11 @@ describe('ChatEditor slash command popovers', () => {
   });
 });
 
+// 【補足】モバイル（タッチ端末）用コンポーザーの操作の検証。CodeMirror の代わりに textarea を使う
+// MobileComposerBackend（mobileComposer() で composerCoreState に設定）が有効な状態で、送信/停止ボタン、
+// 追加ドロワー、入力履歴、シェルモード、スラッシュメニュー、展開エディタ、画面キーボードの開閉、
+// フォローアップ提案チップ、編集キー行（矢印キー等）などを検証する。
+// iOS の「タップで textarea が blur → mousedown → click」の順序などタッチ特有の事情への対策が多い。
 describe('ChatEditor mobile composer actions', () => {
   function mobileComposer(value = ''): MobileComposerBackend {
     const backend = {
@@ -6232,6 +6710,7 @@ describe('ChatEditor mobile composer actions', () => {
     });
   }
 
+  // 送信ボタンが、クリックより前にモバイルエディタを blur させない（キーボードを閉じない）こと。
   it('keeps Send from blurring the mobile editor before its click', () => {
     const backend = mobileComposer('draft');
     composerCoreState.hasContent = true;
@@ -6257,6 +6736,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.submitText).toHaveBeenCalledOnce();
   });
 
+  // モバイルの停止ボタンのタッチ押下も、送信ボタンと同じ方法でガードすること。
   it('guards the mobile Stop touch-down the same way as Send', () => {
     mobileComposer('draft');
     composerCoreState.hasContent = true;
@@ -6281,6 +6761,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(onCancel).toHaveBeenCalledOnce();
   });
 
+  // デスクトップの送信ボタンの mousedown は preventDefault せず、外側クリックでの閉じる処理が働くようにすること。
   it('leaves the desktop Send mousedown unprevented so outside clicks still close', () => {
     composerCoreState.hasContent = true;
     const container = renderChatEditor({});
@@ -6299,9 +6780,14 @@ describe('ChatEditor mobile composer actions', () => {
     // The history-search panel closes on an unprevented window `mousedown`;
     // preventing a desktop click on Send would leave the panel open over the
     // just-cleared editor and restore the sent draft on the next click.
+    //
+    // 日本語
+    // 履歴検索パネルは、preventDefault されていない window の `mousedown` で閉じる。デスクトップの送信クリックを
+    // preventDefault すると、パネルがクリア済みのエディタの上に残り、次のクリックで送信済みの下書きを復元してしまう。
     expect(mouseDown.defaultPrevented).toBe(false);
   });
 
+  // モバイル用バックエンドが有効でも、マウスでの送信クリックは preventDefault しないこと。
   it('leaves a mouse click on Send unprevented while the mobile backend is active', () => {
     mobileComposer('draft');
     composerCoreState.hasContent = true;
@@ -6317,6 +6803,10 @@ describe('ChatEditor mobile composer actions', () => {
     // The guard keys on the pointer, not `core.mobileComposer`: a mouse press
     // must reach the history-search panel's window `mousedown` outside handler
     // unprevented, or that panel survives over the just-sent draft.
+    //
+    // 日本語
+    // ガードは `core.mobileComposer` ではなくポインタの種類で判定する。マウスの押下は、履歴検索パネルの window
+    // `mousedown` 外側クリック処理に preventDefault されずに届かなければならない。さもないとパネルが送信済みの下書きの上に残る。
     act(() => {
       send.dispatchEvent(mouseDown);
     });
@@ -6324,6 +6814,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(mouseDown.defaultPrevented).toBe(false);
   });
 
+  // 押下が本物のマウスポインタから始まったら、タッチフラグを解除すること。
   it('clears the touch flag when the press starts from a real mouse pointer', () => {
     mobileComposer('draft');
     composerCoreState.hasContent = true;
@@ -6342,6 +6833,11 @@ describe('ChatEditor mobile composer actions', () => {
     // touch press; that writer is the only one clearing the flag, so without
     // it this `mousedown` stays prevented and the history-search outside
     // handler bails, leaving the panel over the sent draft.
+    //
+    // 日本語
+    // ハイブリッド端末（タッチとマウスの両方を持つ）は、タッチ押下の後に続くマウス押下で `pointerdown` を送る。
+    // フラグを解除するのはその処理だけなので、それが無いとこの `mousedown` は preventDefault されたままになり、
+    // 履歴検索の外側クリック処理が途中で抜けて、パネルが送信済みの下書きの上に残ってしまう。
     act(() => {
       send.dispatchEvent(new Event('touchstart', { bubbles: true }));
       send.dispatchEvent(pointerDown);
@@ -6351,6 +6847,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(mouseDown.defaultPrevented).toBe(false);
   });
 
+  // タッチポインタの押下をタッチとして記録し、その mousedown が preventDefault されたままになること。
   it('marks a touch pointer press as touch so its mousedown stays prevented', () => {
     mobileComposer('draft');
     composerCoreState.hasContent = true;
@@ -6373,6 +6870,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(mouseDown.defaultPrevented).toBe(true);
   });
 
+  // 疑似的なキーボードキー入力を使わずに、追加ドロワーから履歴を開くこと。
   it('opens history from the add drawer without simulated keyboard keys', async () => {
     mobileComposer();
     renderChatEditor({ visibleToolbarActions: ['addMenu'] });
@@ -6397,6 +6895,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.openHistorySearch).toHaveBeenCalledOnce();
   });
 
+  // ＋メニューがツールバーを占めていても、入力履歴にはワンタップで届くこと。
   it('keeps Input history one tap away when the add menu owns the toolbar', async () => {
     mobileComposer();
     const container = renderChatEditor({ visibleToolbarActions: ['addMenu'] });
@@ -6417,6 +6916,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // ＋メニューが無いときは、入力履歴の操作を 1 つだけ描画し、ツールバー側に重複させないこと。
   it('renders one Input history control, not a toolbar copy, without the add menu', () => {
     mobileComposer();
     const container = renderChatEditor({ visibleToolbarActions: [] });
@@ -6429,6 +6929,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).not.toBeNull();
   });
 
+  // Managed ではモバイルの Shell 項目を隠し、通常の既定ではそのまま残すこと。
   it('hides the mobile Shell entry for Managed while retaining the ordinary default', () => {
     mobileComposer();
     const container = renderChatEditor({
@@ -6450,6 +6951,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBe(null);
   });
 
+  // ドロワーから Shell モードに入った後、コンポーザーへフォーカスを戻すこと。
   it('returns focus to the composer after entering Shell from the drawer', async () => {
     mobileComposer('draft');
     renderChatEditor({ visibleToolbarActions: ['addMenu'] });
@@ -6463,6 +6965,8 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // モバイルのスラッシュメニューを縦積みレイアウトで描画し、iOS のタッチ blur を挟んでもクリックで確定でき、
+  // 展開・キーボード非表示・＋メニューで閉じること。
   it('renders mobile slash menu with stacked layout, accepts on click across iOS touch-blur, and closes on expand/hide/add', async () => {
     const backend = mobileComposer('/ver');
     composerCoreState.slashMenu = {
@@ -6499,12 +7003,14 @@ describe('ChatEditor mobile composer actions', () => {
     expect(option.textContent).toContain('/verify-pr');
 
     // Touch hover must not spawn desktop detail popovers on mobile.
+    // タッチのホバーで、デスクトップ用の詳細ポップオーバーを出してはならない。
     act(() => {
       option.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
     });
     expect(document.querySelector('[data-web-shell-slash-detail]')).toBeNull();
 
     // Simulate iOS tap: touchstart -> touchend -> textarea blur(relatedTarget: null) -> mousedown -> click.
+    // iOS のタップを再現する: touchstart → touchend → textarea の blur（relatedTarget: null）→ mousedown → click。
     const textarea = container.querySelector<HTMLTextAreaElement>(
       '[data-web-shell-composer-editor]',
     )!;
@@ -6522,6 +7028,7 @@ describe('ChatEditor mobile composer actions', () => {
     });
 
     // mousedown preserves focus without prematurely accepting before click.
+    // mousedown ではフォーカスを保つだけで、click より前に早まって確定してはならない。
     const mouseDown = new MouseEvent('mousedown', {
       bubbles: true,
       cancelable: true,
@@ -6541,6 +7048,7 @@ describe('ChatEditor mobile composer actions', () => {
     );
 
     // Hiding the keyboard closes an open slash menu even right after panel touch.
+    // キーボードを隠すと、パネルを触った直後でも開いているスラッシュメニューを閉じる。
     act(() => {
       textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     });
@@ -6553,6 +7061,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.closeSlashMenu).toHaveBeenCalled();
 
     // Expanding the mobile editor or opening AddMenu closes an open slash menu.
+    // モバイルエディタを展開するか＋メニュー（AddMenu）を開くと、開いているスラッシュメニューを閉じる。
     composerCoreState.closeSlashMenu.mockClear();
     await clickButton('Expand editor');
     expect(composerCoreState.closeSlashMenu).toHaveBeenCalled();
@@ -6563,6 +7072,8 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.closeSlashMenu).toHaveBeenCalled();
   });
 
+  // visualViewport（画面キーボードを除いた見えている領域）を使い、モバイルのスラッシュパネルの最大高さを
+  // コンポーザーより上の見えている余白までに制限すること。
   it('caps mobile slash panel max-height to visible room above composer using visualViewport', () => {
     mobileComposer('/');
     composerCoreState.slashMenu = {
@@ -6652,6 +7163,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // 移行した残りのボタンでも mousedown の既定動作を preventDefault すること。
   it('prevents mousedown default on the remaining migrated buttons', async () => {
     mobileComposer('draft');
     renderChatEditor({ visibleToolbarActions: [] });
@@ -6700,6 +7212,7 @@ describe('ChatEditor mobile composer actions', () => {
     );
   });
 
+  // コンポーザーが無効なときは編集行の操作を無効にすること。
   it('disables the editing row actions when the composer is disabled', () => {
     mobileComposer('draft');
     const container = renderChatEditor({ disabled: true });
@@ -6713,6 +7226,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.openHistorySearch).not.toHaveBeenCalled();
   });
 
+  // ＋メニューをオプトインしなくても、シェルと履歴の操作を保つこと: %j
   it.each([['approvalMode', 'model'], ['commands']] as const)(
     'preserves shell and history without add opt-in: %j',
     async (...actions) => {
@@ -6728,6 +7242,7 @@ describe('ChatEditor mobile composer actions', () => {
     },
   );
 
+  // 添付を出さずに「コマンドのみ」を開き、シェルモードではそれを隠すこと。
   it('opens commands-only without exposing attachments and hides it in shell mode', async () => {
     mobileComposer();
     const props: ChatEditorRenderProps = {
@@ -6747,6 +7262,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // 無効な下書きを送信したり、シェルモードを抜けたりできないこと。
   it('cannot submit a disabled draft or exit shell', async () => {
     mobileComposer('draft');
     composerCoreState.hasContent = true;
@@ -6761,6 +7277,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.toggleShellMode).not.toHaveBeenCalled();
   });
 
+  // 下書きが空のときも展開エディタからも停止でき、送信はしないこと。
   it('stops with an empty draft and from the expanded editor without submitting', async () => {
     mobileComposer();
     const onCancel = vi.fn();
@@ -6783,6 +7300,9 @@ describe('ChatEditor mobile composer actions', () => {
 
     // The expanded Stop must survive submit finalization too — while the
     // modal is open it is the only reachable stop control.
+    //
+    // 日本語
+    // 展開エディタの停止ボタンは送信ファイナライズ中も残らなければならない。モーダルが開いている間は、それが唯一押せる停止操作だから。
     composerCoreState.submitPreparing = true;
     rerenderChatEditor(container, { isRunning: true, onCancel });
     const stopDuringFlush = [
@@ -6796,6 +7316,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.submitText).not.toHaveBeenCalled();
   });
 
+  // モバイルでも、要求されたコンテキスト操作（ワークスペース/Git）を保持すること: %j
   it.each([
     { tokenCount: 10, contextWindow: 100 },
     { contextUsageAlwaysVisible: true },
@@ -6810,6 +7331,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).not.toBeNull();
   });
 
+  // サービス側が持つ Git 操作部品を、モバイルのコンテキスト行に 1 回だけ表示すること。
   it('keeps the service-owned Git control once in the mobile context row', () => {
     mobileComposer();
     const container = renderChatEditor({
@@ -6829,6 +7351,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // 展開編集は、その持ち主（セッション・cwd）が変わったり無効になったりしたときだけ閉じること: %j
   it.each([{ sessionId: 'b' }, { atWorkspaceCwd: '/b' }, { disabled: true }])(
     'closes expanded editing only when its owner changes: %j',
     async (change) => {
@@ -6863,6 +7386,7 @@ describe('ChatEditor mobile composer actions', () => {
     },
   );
 
+  // 展開編集が無効になっても、次に開いたダイアログからフォーカスを奪わないこと。
   it('does not steal focus from the next dialog when expanded editing becomes disabled', async () => {
     mobileComposer('draft');
     const container = renderChatEditor({});
@@ -6881,6 +7405,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // セッションが変わっても「キーボードを隠す」ボタンをフォーカス状態と同期させ、クリックはバブリング（親へ伝播）させること。
   it('keeps Hide keyboard in sync with focus across session changes and allows clicks to bubble', async () => {
     const backend = mobileComposer('draft');
     const container = renderChatEditor({ sessionId: 'a' });
@@ -6900,6 +7425,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // 【補足】履歴検索パネルに設定された CSS 変数（使える高さ room とずらし量 shift）を読み出す補助関数。
   function historyPanelFit(container: HTMLElement) {
     const panel = container.querySelector<HTMLElement>(
       '[data-web-shell-composer-history-search]',
@@ -6912,6 +7438,10 @@ describe('ChatEditor mobile composer actions', () => {
 
   // Only the composer surface and hidden-overflow ancestors get a real top, so
   // measuring any other node changes the result.
+  //
+  // 日本語
+  // コンポーザー面と overflow が hidden の祖先要素だけに実際の top 座標を与える。それ以外の要素を測ると結果が変わってしまう。
+  // 【補足】getBoundingClientRect をスパイし、レイアウト計算をしない jsdom に疑似的な座標を返させる。
   function mockComposerGeometry(geometry: {
     composerTop: number;
     clipTop: number;
@@ -6935,6 +7465,12 @@ describe('ChatEditor mobile composer actions', () => {
 
   // The harness ResizeObserver stub never fires, so re-measure paths wired
   // through observe() are only reachable when the test invokes the callback.
+  //
+  // 日本語
+  // テスト環境の ResizeObserver スタブは一度も発火しないので、observe() 経由でつながった再計測処理には、
+  // テストがコールバックを直接呼んだときにしか到達できない。
+  // 【補足】captureResizeObservers() で ResizeObserver を一時的に差し替えて監視対象を記録し、fireResize() で手動発火する。
+  // 使い終わったら restore() で元に戻す。
   function captureResizeObservers(): {
     observers: CapturedResizeObserver[];
     restore: () => void;
@@ -6976,6 +7512,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   }
 
+  // 履歴パネルの高さを、コンポーザーより上の余白に収めること。
   it('limits the history panel to the room above the composer', () => {
     mobileComposer('draft');
     composerCoreState.searchMode = true;
@@ -6991,6 +7528,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // 履歴パネルを再計測し、クリッピング（はみ出しを切り取る）祖先要素より下に保つこと。
   it('re-measures the history panel and keeps it below a clipping ancestor', async () => {
     mobileComposer('draft');
     composerCoreState.searchMode = true;
@@ -7007,6 +7545,10 @@ describe('ChatEditor mobile composer actions', () => {
 
       // A header above the clipping pane leaves less than the minimum height,
       // so the panel moves down over the composer instead of under the header.
+      //
+      // 日本語
+      // クリッピングする領域の上にヘッダーがあると最低高さ未満の余白しか残らないので、パネルはヘッダーの下に潜らず、
+      // コンポーザーの上に重なる位置まで下へずれる。
       container.style.overflowY = 'hidden';
       geometry.clipTop = 120;
       await settle(() => window.dispatchEvent(new Event('resize')));
@@ -7026,6 +7568,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // コンポーザー自体のサイズが変わったら、履歴パネルを再計測すること。
   it('re-measures the history panel when the composer itself resizes', async () => {
     mobileComposer('draft');
     composerCoreState.searchMode = true;
@@ -7044,6 +7587,9 @@ describe('ChatEditor mobile composer actions', () => {
 
       // The composer grows (a multi-line draft, a new attachment); the panel
       // re-fits through the ResizeObserver on the container.
+      //
+      // 日本語
+      // コンポーザーが大きくなる（複数行の下書き、新しい添付）と、コンテナの ResizeObserver を通じてパネルが再調整される。
       geometry.composerTop = 300;
       await act(async () => {
         fireResize(observers, surface);
@@ -7059,6 +7605,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // 履歴パネルを最小高さではなく、実際に描画された高さに合わせること。
   it('fits the history panel to its rendered height, not its minimum', async () => {
     mobileComposer('draft');
     composerCoreState.searchMode = true;
@@ -7081,6 +7628,11 @@ describe('ChatEditor mobile composer actions', () => {
       // overflow rather than the 42px the 96px minimum would charge. The
       // re-measure arrives through the ResizeObserver on the panel, which a
       // change in match count resizes without touching the container.
+      //
+      // 日本語
+      // 一致が無いとパネルは検索バーだけ（70px）になるので、余白が 54px まで減ったとき、パネルがコンポーザーに重なる量は
+      // 96px の最小高さで計算した 42px ではなく、パネル自身のはみ出し分 16px になる。再計測はパネルの ResizeObserver
+      // から届く。一致件数が変わるとコンテナには触れずにパネルの大きさだけが変わるため。
       const panel = container.querySelector<HTMLElement>(
         '[class*="searchPanel"]',
       )!;
@@ -7100,6 +7652,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // 計測したワークスペース行の高さを、コンポーザーの高さ上限に加えること。
   it('adds the measured workspace row height to the composer cap', () => {
     mobileComposer('draft');
     const { observers, restore } = captureResizeObservers();
@@ -7110,6 +7663,7 @@ describe('ChatEditor mobile composer actions', () => {
       });
     try {
       // The branch usually arrives after the composer mounts.
+      // ブランチ情報は通常、コンポーザーのマウント後に届く。
       const container = renderChatEditor({});
       const surface = container.querySelector<HTMLElement>(
         '[data-web-shell-composer-surface]',
@@ -7124,6 +7678,9 @@ describe('ChatEditor mobile composer actions', () => {
 
       // A long branch can wrap an already-mounted row; only the
       // ResizeObserver refreshes the allowance then.
+      //
+      // 日本語
+      // 長いブランチ名はマウント済みの行を折り返させることがあり、そのとき余白を更新するのは ResizeObserver だけ。
       const row = surface.querySelector<HTMLElement>(
         '[class*="mobileContextRow"]',
       )!;
@@ -7140,6 +7697,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // ドロワーの Live 項目を、ブラウザ対応とホストの音声オプトインで出し分け、制御されたダイアログを開くこと。
   it('gates the drawer Live entry by support and host voice opt-in and opens the controlled dialog', async () => {
     mobileComposer();
     const props: ChatEditorRenderProps = {
@@ -7179,6 +7737,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).not.toContain('Open Live Voice');
   });
 
+  // 下書きがあっても停止と送信に届き、下書きを消さないこと。
   it('keeps stop and send reachable with a draft without clearing it', async () => {
     const backend = mobileComposer('keep this draft');
     composerCoreState.hasContent = true;
@@ -7199,6 +7758,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.setText).not.toHaveBeenCalled();
   });
 
+  // textarea を blur させ、それがコンポーザーへのフォーカスとして跳ね返らないこと。
   it('blurs the textarea without bubbling back into composer focus', async () => {
     const backend = mobileComposer('draft');
     renderChatEditor({});
@@ -7210,6 +7770,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(backend.textareaRef.current!.value).toBe('draft');
   });
 
+  // 同じ下書きを展開し、添付を落とさずに選択範囲を復元すること。
   it('expands the same draft and restores selection without dropping attachments', async () => {
     const backend = mobileComposer('hello world');
     const container = renderChatEditor({
@@ -7243,6 +7804,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(mockComposerCoreState.pastedFiles).toHaveLength(1);
   });
 
+  // 持ち主のセッションが変わったら展開編集を閉じること。
   it('closes expanded editing when the owning session changes', async () => {
     mobileComposer('draft');
     const container = renderChatEditor({ sessionId: 'a' });
@@ -7253,6 +7815,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // ターンをキャンセルせずに、シェルモードを明示的に抜けられること。
   it('offers explicit shell exit without canceling a turn', async () => {
     mobileComposer();
     composerCoreState.shellMode = true;
@@ -7263,6 +7826,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(onCancel).not.toHaveBeenCalled();
   });
 
+  // モバイルの音声入力中は、縮小したツールバーを維持すること。
   it('retains the reduced toolbar during mobile voice capture', () => {
     mobileComposer();
     const container = renderChatEditor({
@@ -7282,6 +7846,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // モバイルのコンテキスト表示位置を、広い（iPad）・中間（分割表示）・狭い（スマホ 3A）幅で切り替えること。
   it('switches mobile context placement across wide (iPad), medium (split), and narrow (phone 3A) widths', () => {
     const backend = mobileComposer('draft');
     const { observers, restore } = captureResizeObservers();
@@ -7327,6 +7892,7 @@ describe('ChatEditor mobile composer actions', () => {
         )!;
 
       // Wide (iPad): inline workspace + full git branch alongside the 7 keys.
+      // 広い（iPad）: 7 つの編集キーと並んで、インラインのワークスペース + ブランチ名のフル表示。
       expect(actions().getAttribute('data-mobile-layout')).toBe('wide');
       expect(
         actions().querySelector('[class*="mobileContextRow"]'),
@@ -7342,6 +7908,7 @@ describe('ChatEditor mobile composer actions', () => {
       ).toBeNull();
 
       // Medium (iPad narrow split): inline workspace + compact git branch.
+      // 中間（iPad の狭い分割）: インラインのワークスペース + 短縮表示のブランチ名。
       containerWidth = 480;
       act(() => fireResize(observers, surface));
       expect(actions().getAttribute('data-mobile-layout')).toBe('medium');
@@ -7360,6 +7927,10 @@ describe('ChatEditor mobile composer actions', () => {
 
       // Narrow (phone 3A): top row has only the 7 editing keys; workspace + git
       // move below the composer while blurred and hide while focused.
+      //
+      // 日本語
+      // 狭い（スマホ 3A）: 上の行には 7 つの編集キーだけ。ワークスペースと Git はフォーカスが無いときはコンポーザーの下へ移り、
+      // フォーカス中は隠れる。
       containerWidth = 390;
       act(() => fireResize(observers, surface));
       expect(actions().getAttribute('data-mobile-layout')).toBe('narrow');
@@ -7387,6 +7958,9 @@ describe('ChatEditor mobile composer actions', () => {
 
       // Narrow + existing session (`header`): workspace is owned by the header
       // and is not duplicated under the composer.
+      //
+      // 日本語
+      // 狭い + 既存セッション（`header`）: ワークスペースはヘッダーが持つので、コンポーザーの下に重複表示しない。
       rerenderChatEditor(container, {
         workspaces,
         selectedWorkspaceCwd: '/tmp/secondary',
@@ -7414,6 +7988,7 @@ describe('ChatEditor mobile composer actions', () => {
       }
 
       // Without git either, existing sessions render zero rows below.
+      // Git も無ければ、既存セッションではコンポーザーの下に行を 1 つも描画しない。
       rerenderChatEditor(container, {
         workspaces,
         selectedWorkspaceCwd: '/tmp/secondary',
@@ -7445,6 +8020,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // 応答的（responsive）なコンテキスト配置を通じて、読み取り専用のワークスペース表示を保つこと。
   it('preserves the read-only workspace indicator through responsive context placement', () => {
     const backend = mobileComposer('draft');
     const { observers, restore } = captureResizeObservers();
@@ -7510,6 +8086,7 @@ describe('ChatEditor mobile composer actions', () => {
     }
   });
 
+  // Git の機能が消えたら古い Git メニューの所有記録を消し、機能が戻ったら復帰すること。
   it('clears stale Git menu ownership when Git capability disappears and recovers', () => {
     mobileComposer('draft');
     const onGitModeIntentChange = vi.fn();
@@ -7532,6 +8109,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).not.toBeNull();
 
     // Simulate a failed Git poll removing gitBranch and gitModeIntent.
+    // Git 状態のポーリング失敗で gitBranch と gitModeIntent が消えた状態を再現する。
     rerenderChatEditor(container, {
       visibleToolbarActions: ['gitBranch'] as const,
       contextChipPlacement: 'below' as const,
@@ -7539,6 +8117,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(document.querySelector('[data-slot="popover-content"]')).toBeNull();
 
     // Restoring the same Git props must keep the popover closed until tapped again.
+    // 同じ Git の props を戻しても、再びタップされるまでポップオーバーは閉じたままでなければならない。
     rerenderChatEditor(container, withGit);
     expect(document.querySelector('[data-slot="popover-content"]')).toBeNull();
 
@@ -7551,6 +8130,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】フォローアップ提案（AI が次に送りそうな入力を候補として示す機能）が表示中の状態をモックに設定する補助関数。
   function visibleFollowup() {
     composerCoreState.followupState = {
       isVisible: true,
@@ -7558,6 +8138,7 @@ describe('ChatEditor mobile composer actions', () => {
     };
   }
 
+  // タッチ端末では、フォローアップのチップバーを唯一の「受け入れ」操作面として表示すること。
   it('shows the follow-up chip bar as the only touch accept surface', () => {
     mobileComposer();
     visibleFollowup();
@@ -7595,6 +8176,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBe('Accept suggestion');
   });
 
+  // 編集キー行の方向キーとスラッシュキーを、コンポーザーのコアにつなぐこと。
   it('wires the editing-row direction and slash keys to the composer core', async () => {
     mobileComposer('draft');
     const container = renderChatEditor({ visibleToolbarActions: [] });
@@ -7614,6 +8196,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.pressEditingKey).toHaveBeenCalledTimes(4);
   });
 
+  // 補完候補が一致するときに限り、右キーで受け入れられることを（読み上げ等で）案内すること。
   it('announces the accept on the right key exactly when a completion matches', () => {
     mobileComposer('run');
     visibleFollowup();
@@ -7639,6 +8222,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBe('Move cursor right');
   });
 
+  // 簡易版には編集キー行を出さないこと。
   it('keeps the editing-row keys out of the simple variant', () => {
     mobileComposer();
     const container = renderChatEditor({
@@ -7652,6 +8236,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // フォローアップを送信せずに下書きへ受け入れること。
   it('accepts the follow-up into the draft without submitting', async () => {
     mobileComposer();
     visibleFollowup();
@@ -7661,6 +8246,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.submitText).not.toHaveBeenCalled();
   });
 
+  // フォローアップ提案を受け入れずに閉じること。
   it('dismisses the follow-up suggestion without accepting it', async () => {
     mobileComposer();
     visibleFollowup();
@@ -7670,6 +8256,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.onAcceptFollowup).not.toHaveBeenCalled();
   });
 
+  // 空の textarea にフォーカスせずに閉じること（キーボードを勝手に出さない）。
   it('dismisses without focusing the empty textarea', async () => {
     mobileComposer();
     visibleFollowup();
@@ -7678,6 +8265,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.focus).not.toHaveBeenCalled();
   });
 
+  // タッチ用 textarea で、IME 変換（composition）とキャレット列のリセットをつなぐこと。
   it('wires IME composition and caret-column resets on the touch textarea', () => {
     const backend = mobileComposer();
     renderChatEditor({ visibleToolbarActions: [] });
@@ -7697,6 +8285,10 @@ describe('ChatEditor mobile composer actions', () => {
     // React synthesizes onSelect from selectionchange/keyup, not from a
     // native select event, and suppresses it while a mousedown is open —
     // sibling tests dispatch unpaired mousedowns, so close one first.
+    //
+    // 日本語
+    // React は onSelect を、ネイティブの select イベントではなく selectionchange / keyup から合成し、mousedown が
+    // 押されたままの間はそれを抑止する。兄弟テストが対になっていない mousedown を送っているので、先に 1 つ閉じておく。
     act(() => {
       textarea.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
       textarea.focus();
@@ -7706,6 +8298,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(composerCoreState.resetVerticalColumn).toHaveBeenCalled();
   });
 
+  // 下書きが空の間は、展開した textarea でも提案を表示し続けること。
   it('keeps the suggestion on the expanded textarea while the draft is empty', async () => {
     const backend = mobileComposer();
     visibleFollowup();
@@ -7722,6 +8315,7 @@ describe('ChatEditor mobile composer actions', () => {
     expect(expanded.getAttribute('aria-label')).toBe('Ask anything');
   });
 
+  // 下書きに文字が入ったら、フォローアップの操作を隠すこと。
   it('hides the follow-up controls once the draft has text', () => {
     mobileComposer('draft');
     visibleFollowup();
@@ -7731,6 +8325,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // 提案が表示対象でないときは、フォローアップの操作を隠すこと。
   it('hides the follow-up controls when no suggestion is visible', () => {
     mobileComposer();
     const container = renderChatEditor({ visibleToolbarActions: [] });
@@ -7739,6 +8334,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // デスクトップのバックエンドではフォローアップの操作を出さないこと。
   it('keeps the follow-up controls off the desktop backend', () => {
     visibleFollowup();
     const container = renderChatEditor({});
@@ -7747,6 +8343,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // コンポーザーが無効な間は、フォローアップの操作を隠すこと。
   it('hides the follow-up controls while the composer is disabled', () => {
     mobileComposer();
     visibleFollowup();
@@ -7759,6 +8356,7 @@ describe('ChatEditor mobile composer actions', () => {
     ).toBeNull();
   });
 
+  // 簡易版でもフォローアップのチップバーを表示すること。
   it('shows the follow-up chip bar in the simple variant', () => {
     mobileComposer();
     visibleFollowup();
@@ -7774,6 +8372,8 @@ describe('ChatEditor mobile composer actions', () => {
   });
 });
 
+// 【補足】@ メンション（"@" で始めるファイル等の参照）の候補提供元（provider）を、ChatEditor の props で
+// 渡さなかったときにカスタマイズ設定（WebShellCustomization）から補うこと、および props が優先されることの検証。
 describe('ChatEditor at mention context fallback', () => {
   const tablesProvider = {
     id: 'tables',
@@ -7790,6 +8390,7 @@ describe('ChatEditor at mention context fallback', () => {
     },
   };
 
+  // ChatEditor の props で省略されたら、カスタマイズの atProviders を使うこと。
   it('uses customization atProviders when ChatEditor props omit them', () => {
     const contextProviders = [tablesProvider];
     renderChatEditor({
@@ -7800,6 +8401,7 @@ describe('ChatEditor at mention context fallback', () => {
     );
   });
 
+  // カスタマイズより、明示的な atProviders props を優先すること。
   it('prefers explicit atProviders props over customization', () => {
     const contextProviders = [tablesProvider];
     const propProviders = [hostFilesProvider];
@@ -7810,6 +8412,7 @@ describe('ChatEditor at mention context fallback', () => {
     expect(latestComposerCoreOptions.current?.atProviders).toBe(propProviders);
   });
 
+  // ChatEditor の props で省略されたら、カスタマイズの builtinAtProviders を使うこと。
   it('uses customization builtinAtProviders when ChatEditor props omit them', () => {
     const builtinAtProviders = { exclude: ['extensions'] as const };
     renderChatEditor({
@@ -7820,6 +8423,7 @@ describe('ChatEditor at mention context fallback', () => {
     );
   });
 
+  // カスタマイズより、明示的な builtinAtProviders props を優先すること。
   it('prefers explicit builtinAtProviders props over customization', () => {
     renderChatEditor({
       customization: { builtinAtProviders: { exclude: ['extensions'] } },
@@ -7831,6 +8435,15 @@ describe('ChatEditor at mention context fallback', () => {
   });
 });
 
+// 【補足】ファイルのワークスペースへのアップロード可否（gating）と、ドラッグ&ドロップの振り分けの検証。
+// アップロードが有効になるのは「daemon が 'workspace_file_upload' 機能を提供し、ワークスペースが信頼済み」の場合だけ。
+// ドロップされたファイルは次のいずれかの経路（lane）に振り分けられる:
+//   1. 添付（attach / reference）: コンポーザーの添付として取り込む（ingestFiles）
+//   2. アップロード（upload）: daemon 経由でワークスペースへ保存し、@参照タグを挿入する
+//   3. 両方使えるときは、どちらにするかを選ぶダイアログを出す
+// また、アップロード中の送信ガード、セッション切り替え時のキャンセル、古い対象への誤アップロード防止も確認する。
+// makeWorkspace() はテスト用のワークスペース状態、dispatchDrag() は疑似ドラッグイベント送信、
+// chooseDropAction() は選択ダイアログのボタン押下を行う補助関数。
 describe('ChatEditor file upload gating', () => {
   const makeWorkspace = (
     features: string[],
@@ -7856,6 +8469,10 @@ describe('ChatEditor file upload gating', () => {
     // When `items` is provided it mimics the DataTransfer items API (how
     // browsers expose dropped folders); without it the handler falls back to
     // `dataTransfer.files`.
+    //
+    // 日本語
+    // `items` を渡すと DataTransfer の items API（ブラウザがドロップされたフォルダを表現する方法）を模倣する。
+    // 渡さなければ、ハンドラは `dataTransfer.files` にフォールバックする。
     const transferItems = items?.map(({ file, isDirectory }) => ({
       kind: 'file',
       getAsFile: () => file,
@@ -7884,6 +8501,7 @@ describe('ChatEditor file upload gating', () => {
     uploadWorkspaceState.current = undefined;
   });
 
+  // 機能（capability）があればアップロードの入口を有効にすること。
   it('enables the upload entry point when the capability is present', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({});
@@ -7892,6 +8510,7 @@ describe('ChatEditor file upload gating', () => {
     ).not.toBeNull();
   });
 
+  // daemon の機能を有効にせずとも、明示的な Managed のアップロード先を通じてアップロードすること。
   it('uploads through an explicit Managed target without enabling daemon features', async () => {
     const metadata = { managedUpload: { source: 'managed-workspace' } };
     const client = {
@@ -7943,6 +8562,7 @@ describe('ChatEditor file upload gating', () => {
     expect(container.querySelector('[data-web-shell-upload-input]')).toBeNull();
   });
 
+  // fileUploadEnabled={false} は、機能があっても強制的に無効化すること。
   it('fileUploadEnabled={false} force-disables even with the capability', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({
@@ -7952,17 +8572,20 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.onFileUploadRequest).toBeUndefined();
   });
 
+  // fileUploadEnabled={false} でも、添付のドラッグ&ドロップは有効のままにすること。
   it('fileUploadEnabled={false} keeps attachment drag-and-drop enabled', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     renderChatEditor({ customization: { fileUploadEnabled: false } });
     expect(latestComposerCoreOptions.current?.fileDragEnabled).toBe(true);
   });
 
+  // 添付が無効なときは、添付のドラッグ時の視覚フィードバックを無効にすること。
   it('disables attachment drag feedback when attachments are disabled', () => {
     renderChatEditor({ attachmentsEnabled: false });
     expect(latestComposerCoreOptions.current?.fileDragEnabled).toBe(false);
   });
 
+  // 「添付のみ」のドロップ設定では、アップロードを提示しないこと。
   it('does not advertise upload for an attach-only drop preference', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({
@@ -7976,12 +8599,14 @@ describe('ChatEditor file upload gating', () => {
     expect(container.querySelector('[data-upload-drag-active]')).toBeNull();
   });
 
+  // 既定ではコンポーザーのコアでファイルのドラッグ&ドロップを有効にすること。
   it('enables file drag-and-drop in the composer core by default', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     renderChatEditor({});
     expect(latestComposerCoreOptions.current?.fileDragEnabled).toBe(true);
   });
 
+  // fileUploadEnabled={false} では、確認せずにドロップを添付へ振り分けること。
   it('fileUploadEnabled={false} routes drops to attachments without asking', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8009,6 +8634,7 @@ describe('ChatEditor file upload gating', () => {
     expect(container.querySelector('[data-web-shell-upload-strip]')).toBeNull();
   });
 
+  // 既定のドロップ動作 %s・添付の有効/無効 %s の組み合わせごとに、確認ダイアログ無しで振り分けること。
   it.each([
     ['upload', true],
     ['attach', true],
@@ -8060,6 +8686,7 @@ describe('ChatEditor file upload gating', () => {
     },
   );
 
+  // 優先したアップロードが使えないときは添付にフォールバックすること。
   it('falls back to attachments when the preferred upload is unavailable', () => {
     uploadWorkspaceState.current = makeWorkspace([]);
     const container = renderChatEditor({
@@ -8077,6 +8704,7 @@ describe('ChatEditor file upload gating', () => {
     ).toBeNull();
   });
 
+  // どちらの振り分け先も使えないときはドロップをキャンセルすること。
   it('cancels drops when neither destination is available', () => {
     const workspace = makeWorkspace([]);
     uploadWorkspaceState.current = workspace;
@@ -8102,6 +8730,7 @@ describe('ChatEditor file upload gating', () => {
     ).toBeNull();
   });
 
+  // 振り分け条件が変わったら、保留中の選択ダイアログを閉じること: %j
   it.each([
     { attachmentsEnabled: false },
     { customization: { fileDropAction: 'attach' as const } },
@@ -8126,6 +8755,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // ドロップしたファイルを参照（添付）にするかアップロードするかを尋ねること。
   it('asks whether dropped files should be referenced or uploaded', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8146,6 +8776,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 選択ダイアログが開いている間は、最初のドロップを保持すること（後続のドロップで置き換えない）。
   it('keeps the first drop while its choice dialog is open', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8161,6 +8792,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.ingestFiles).toHaveBeenCalledWith(firstFiles);
   });
 
+  // ドロップの選択をキャンセルしたら、取り込みもアップロードもしないこと。
   it('cancels a dropped-file choice without ingesting or uploading', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8174,6 +8806,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // セッションの対象が変わったら、ドロップの選択ダイアログを閉じること。
   it('closes a dropped-file choice when the session target changes', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8194,6 +8827,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 任意のファイルを参照（添付）にできること。
   it('lets an arbitrary file be referenced', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     workspace.client.uploadWorkspaceFile.mockResolvedValue({
@@ -8223,6 +8857,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 大きなファイルを参照にできるかどうかの判断は、添付の取り込み処理に任せること。
   it('lets the attachment ingestion path decide whether a large file can be referenced', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8247,6 +8882,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.ingestFiles).toHaveBeenCalledWith(files);
   });
 
+  // ドロップされたファイルを設定されたディレクトリへアップロードすること。
   it('uploads dropped files into the configured directory', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     workspace.client.uploadWorkspaceFile.mockResolvedValue({
@@ -8270,6 +8906,9 @@ describe('ChatEditor file upload gating', () => {
     );
     // The directory flows through the whole chain: request path, server
     // response, and the inserted @reference.
+    //
+    // 日本語
+    // ディレクトリは一連の流れ全体（リクエストのパス、サーバーの応答、挿入される @参照）に行き渡る。
     expect(composerCoreState.addTags).toHaveBeenCalledWith(
       [
         expect.objectContaining({
@@ -8281,6 +8920,7 @@ describe('ChatEditor file upload gating', () => {
     );
   });
 
+  // 既定ではドロップされたファイルをワークスペースのルートへアップロードすること。
   it('uploads dropped files to the workspace root by default', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     workspace.client.uploadWorkspaceFile.mockResolvedValue({
@@ -8302,9 +8942,13 @@ describe('ChatEditor file upload gating', () => {
     );
   });
 
+  // fileUploadEnabled={true} でも機能（capability）は必須であること（上書きではなく AND 条件）。
   it('fileUploadEnabled={true} still requires the capability (AND, not override)', () => {
     // No workspace_file_upload capability: upload stays disabled even though
     // the host prop opts in — the prop does not bypass the capability check.
+    //
+    // 日本語
+    // workspace_file_upload 機能が無い: ホストの prop がオプトインしていてもアップロードは無効のまま。prop で機能チェックを迂回することはできない。
     uploadWorkspaceState.current = makeWorkspace([]);
     const container = renderChatEditor({
       customization: { fileUploadEnabled: true },
@@ -8313,6 +8957,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.onFileUploadRequest).toBeUndefined();
   });
 
+  // 機能も prop も無ければ無効のままであること。
   it('stays disabled without the capability and without the prop', () => {
     uploadWorkspaceState.current = makeWorkspace([]);
     const container = renderChatEditor({});
@@ -8320,6 +8965,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.onFileUploadRequest).toBeUndefined();
   });
 
+  // 未信頼のレガシー主（legacy-primary）ワークスペースでは無効のままであること。【補足】セキュリティ上の境界の確認。
   it('stays disabled for an untrusted legacy-primary workspace', () => {
     uploadWorkspaceState.current = makeWorkspace(
       ['workspace_file_upload'],
@@ -8330,6 +8976,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.onFileUploadRequest).toBeUndefined();
   });
 
+  // ファイル以外のドロップ（テキスト等）は横取りしないこと。
   it('does not intercept non-file drops', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({});
@@ -8340,6 +8987,7 @@ describe('ChatEditor file upload gating', () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
+  // dragleave がデータ転送の種類（types）を含まなくても、ファイルドロップ用のオーバーレイを消すこと。
   it('clears the file-drop overlay when dragleave omits data-transfer types', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({});
@@ -8357,6 +9005,8 @@ describe('ChatEditor file upload gating', () => {
     ).toBeNull();
   });
 
+  // 入れ子の dragenter の深さが完全に戻るまで、オーバーレイを残すこと。
+  // 【補足】子要素に入るたびに dragenter/dragleave が発火するため、深さを数えないとオーバーレイがちらつく。
   it('keeps the overlay until nested dragenter depth fully drains', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({});
@@ -8375,6 +9025,7 @@ describe('ChatEditor file upload gating', () => {
     ).toBeNull();
   });
 
+  // window の dragend と blur で、アップロード用のドラッグ状態を消すこと。
   it('clears the upload drag state on window dragend and blur', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({});
@@ -8395,6 +9046,7 @@ describe('ChatEditor file upload gating', () => {
     }
   });
 
+  // アップロードのドラッグ中は、画像ドラッグ用のハイライトを抑えること。
   it('suppresses the image-drag highlight while an upload drag is active', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     composerCoreState.imageDragActive = true;
@@ -8413,6 +9065,7 @@ describe('ChatEditor file upload gating', () => {
     expect(surface.getAttribute('data-image-drag-active')).toBe('true');
   });
 
+  // コンポーザーが無効な間は、ファイルのドラッグ&ドロップを無視すること。
   it('ignores file drag-and-drop while the composer is disabled', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8435,12 +9088,16 @@ describe('ChatEditor file upload gating', () => {
     );
     // Cancelled so the browser cannot navigate to the dropped file, but
     // nothing is ingested on any lane.
+    //
+    // 日本語
+    // ブラウザがドロップされたファイルへ遷移しないよう（既定動作は）キャンセルするが、どの経路にも取り込まない。
     expect(drop.defaultPrevented).toBe(true);
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
     expect(composerCoreState.addTags).not.toHaveBeenCalled();
     expect(composerCoreState.imageDropCapture).not.toHaveBeenCalled();
   });
 
+  // 機能がオフのときのファイルドロップは、従来の画像経路に残すこと。
   it('keeps capability-off file drops on the legacy image lane', () => {
     const workspace = makeWorkspace([]);
     uploadWorkspaceState.current = workspace;
@@ -8463,6 +9120,7 @@ describe('ChatEditor file upload gating', () => {
     expect(container.querySelector('[data-web-shell-upload-strip]')).toBeNull();
   });
 
+  // 混在したまとまりのファイルすべてを参照にできること。
   it('lets every file in a mixed batch be referenced', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8492,6 +9150,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // ファイルドロップをエディタより先に横取りし、状態表示をエディタの上に描画すること。
   it('intercepts file drops before the editor and renders status above it', () => {
     const workspace = makeWorkspace(['workspace_file_upload'], true, 1);
     uploadWorkspaceState.current = workspace;
@@ -8520,13 +9179,20 @@ describe('ChatEditor file upload gating', () => {
     expect(surface.contains(strip)).toBe(false);
     // The daemon-advertised 1-byte cap must reach the size pre-check: the
     // 2-byte file fails locally and is never sent.
+    //
+    // 日本語
+    // daemon が通知する 1 バイトの上限が、サイズの事前チェックまで届かなければならない。2 バイトのファイルはローカルで弾かれ、送信されない。
     expect(strip?.querySelector('[data-status="error"]')).not.toBeNull();
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // アップロード状況ストリップ上でのファイルドロップをキャンセルし、タブが遷移しないようにすること。
   it('cancels file drops on the upload strip so the tab cannot navigate', () => {
     // The 1-byte cap yields a persistent error row without any HTTP call, so
     // the strip — which renders outside the drop-handling surface — exists.
+    //
+    // 日本語
+    // 1 バイトの上限だと HTTP 呼び出し無しで消えないエラー行が出るので、ストリップ（ドロップ処理面の外側に描画される）が存在する状態になる。
     const workspace = makeWorkspace(['workspace_file_upload'], true, 1);
     uploadWorkspaceState.current = workspace;
     const container = renderChatEditor({});
@@ -8538,6 +9204,9 @@ describe('ChatEditor file upload gating', () => {
 
     // Without the shell-level guard the browser navigates the tab to a file
     // released over the strip, tearing down the SPA mid-turn.
+    //
+    // 日本語
+    // シェル全体のガードが無いと、ストリップの上で離したファイルへブラウザがタブを遷移させ、ターンの途中で SPA が破棄されてしまう。
     const dragOver = dispatchDrag(strip, 'dragover', ['Files']);
     expect(dragOver.defaultPrevented).toBe(true);
     const drop = dispatchDrag(
@@ -8550,6 +9219,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // ファイル選択（picker）で選んだものを、記録しておいたディレクトリへアップロードし、タグを挿入すること。
   it('uploads picker selections into the captured directory and inserts a tag', async () => {
     const onAttachmentPreview = vi.fn();
     const workspace = makeWorkspace(['workspace_file_upload']);
@@ -8567,6 +9237,9 @@ describe('ChatEditor file upload gating', () => {
 
     // The @ panel's Upload item captures the browsed directory, then clicks
     // the hidden input.
+    //
+    // 日本語
+    // @ パネルの Upload 項目は閲覧中のディレクトリを記録してから、隠しファイル入力（input type="file"）をクリックする。
     act(() => {
       composerCoreState.onFileUploadRequest?.('docs');
     });
@@ -8576,6 +9249,10 @@ describe('ChatEditor file upload gating', () => {
     });
     // jsdom (like browsers) rejects non-empty programmatic values on file
     // inputs, so shadow the accessor to observe the handler's reset.
+    //
+    // 日本語
+    // jsdom は（ブラウザと同様に）ファイル入力への空でない値のプログラム代入を拒否するので、アクセサを上書きして
+    // ハンドラによるリセットを観測できるようにする。
     let inputValue = 'C:\\fakepath\\notes.txt';
     Object.defineProperty(input, 'value', {
       configurable: true,
@@ -8591,6 +9268,9 @@ describe('ChatEditor file upload gating', () => {
 
     // Clearing the input lets re-selecting the same file fire a new change
     // event in real browsers.
+    //
+    // 日本語
+    // 入力をクリアしておくと、実ブラウザで同じファイルを選び直したときにも新しい change イベントが発火する。
     expect(input.value).toBe('');
 
     expect(workspace.client.uploadWorkspaceFile).toHaveBeenCalledTimes(1);
@@ -8619,6 +9299,7 @@ describe('ChatEditor file upload gating', () => {
     });
   });
 
+  // アップロードのファイル選択がキャンセルされたら、削除したメンションを復元すること。
   it('restores the removed mention when the upload picker is canceled', () => {
     uploadWorkspaceState.current = makeWorkspace(['workspace_file_upload']);
     const container = renderChatEditor({});
@@ -8629,6 +9310,10 @@ describe('ChatEditor file upload gating', () => {
     // The @ panel passes a restore callback for the mention it deleted
     // before opening the picker; a canceled picker must invoke it exactly
     // once (one picker session, one undo).
+    //
+    // 日本語
+    // @ パネルは、ファイル選択を開く前に削除したメンションを戻すための復元コールバックを渡す。キャンセルされた
+    // ファイル選択はそれをちょうど 1 回呼ばなければならない（1 回の選択操作につき 1 回の取り消し）。
     const restore = vi.fn();
     act(() => {
       composerCoreState.onFileUploadRequest?.('docs', restore);
@@ -8644,6 +9329,7 @@ describe('ChatEditor file upload gating', () => {
     expect(restore).toHaveBeenCalledTimes(1);
   });
 
+  // ファイル選択が変更を生んだ後は、メンションを復元しないこと。
   it('does not restore the mention once the picker produced a change', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     workspace.client.uploadWorkspaceFile.mockResolvedValue({
@@ -8672,6 +9358,10 @@ describe('ChatEditor file upload gating', () => {
     // Flush the upload this change started: without it the pending promise
     // resolves after the test body (state updates outside act, a dismiss
     // timer firing into a later test), and every sibling test flushes too.
+    //
+    // 日本語
+    // この change が開始したアップロードを完了させる（flush）。これが無いと保留中の Promise がテスト本体の後に解決し
+    // （act の外での状態更新、後のテストに発火する消去タイマー）、兄弟テストもすべて flush している。
     await act(async () => {});
     act(() => {
       input.dispatchEvent(new Event('cancel'));
@@ -8679,6 +9369,7 @@ describe('ChatEditor file upload gating', () => {
     expect(restore).not.toHaveBeenCalled();
   });
 
+  // 記録した対象と一致しなくなったファイル選択の変更は無視すること。
   it('ignores picker changes whose captured target no longer matches', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8690,6 +9381,10 @@ describe('ChatEditor file upload gating', () => {
     // The captured key never matches the current target when the picker was
     // not opened for it (e.g. the workspace switched while the OS picker
     // was open): the stale-target guard must block the upload.
+    //
+    // 日本語
+    // その対象のために開かれたファイル選択でなければ、記録したキーは現在の対象と決して一致しない
+    // （例: OS のファイル選択ダイアログを開いている間にワークスペースが切り替わった）。古い対象（stale target）のガードがアップロードを止めなければならない。
     Object.defineProperty(input, 'files', {
       value: [new File(['abc'], 'notes.txt')],
       configurable: true,
@@ -8708,10 +9403,15 @@ describe('ChatEditor file upload gating', () => {
 
     // Positive control: the handler ran (it always clears the input), so
     // the negative assertion proves the stale-target guard blocked it.
+    //
+    // 日本語
+    // 陽性対照（positive control）: ハンドラは実行された（必ず入力をクリアする）ので、否定のアサーションは
+    // 古い対象のガードがアップロードを止めたことを証明している。
     expect(input.value).toBe('');
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 画像のファイル種別から「参照したい」という意図を推測しないこと。
   it('does not infer reference intent from an image file type', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8736,6 +9436,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // アップロードが成功したら、インラインのファイルタグとして挿入すること。
   it('inserts a successful upload as an inline file tag', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     workspace.client.uploadWorkspaceFile.mockResolvedValue({
@@ -8764,6 +9465,7 @@ describe('ChatEditor file upload gating', () => {
       { placement: 'inline', position: 'end' },
     );
     // The strip must explain why the final name differs from the drop.
+    // ストリップは、最終的なファイル名がドロップ時と異なる理由を説明しなければならない。
     const row = container.querySelector(
       '[data-web-shell-upload-strip] [data-status="done"]',
     );
@@ -8773,6 +9475,7 @@ describe('ChatEditor file upload gating', () => {
     ).not.toBeNull();
   });
 
+  // ファイル名が変わらなかったときは、単純な「Uploaded」の文言を表示すること。
   it('shows the plain Uploaded copy when the file kept its name', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     workspace.client.uploadWorkspaceFile.mockResolvedValue({
@@ -8796,6 +9499,7 @@ describe('ChatEditor file upload gating', () => {
     expect(row?.textContent).not.toContain('Saved as');
   });
 
+  // 機能はあるが上限値を通知しない daemon では、既定の 50 MiB にフォールバックすること。
   it('falls back to the 50 MiB default when a capable daemon omits the limit', async () => {
     const workspace = {
       client: { uploadWorkspaceFile: vi.fn() },
@@ -8837,6 +9541,7 @@ describe('ChatEditor file upload gating', () => {
     );
   });
 
+  // ドロップされたフォルダは飛ばし、存在しないファイルを公開しないこと。
   it('skips dropped folders instead of publishing phantom files', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     workspace.client.uploadWorkspaceFile.mockResolvedValue({
@@ -8868,6 +9573,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.addTags).toHaveBeenCalledTimes(1);
   });
 
+  // フォルダだけのドロップは、アップロードせず画像経路に回すこと。
   it('routes folder-only drops to the image lane without uploading', () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8886,6 +9592,7 @@ describe('ChatEditor file upload gating', () => {
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // アップロード処理中は、コンポーザーの送信を止める（gate）こと。
   it('gates the composer submit while an upload is in flight', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     let resolveUpload!: (
@@ -8918,6 +9625,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.workspaceUploadBusy).toBe(false);
   });
 
+  // セッションが切り替わったら、処理中のアップロードをキャンセルすること。
   it('cancels an in-flight upload when the session switches', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     let signal: AbortSignal | undefined;
@@ -8941,6 +9649,10 @@ describe('ChatEditor file upload gating', () => {
     // Same workspace, different session: the shared ChatEditor now shows
     // session B's draft, so session A's upload must be canceled instead of
     // appending its @file reference to session B's draft on completion.
+    //
+    // 日本語
+    // 同じワークスペースで別のセッション: 共有の ChatEditor はいまセッション B の下書きを表示しているので、
+    // セッション A のアップロードは完了時に @file 参照をセッション B の下書きへ追加するのではなく、キャンセルされなければならない。
     rerenderChatEditor(container, { sessionId: 'session-b' });
     await act(async () => {});
     expect(signal?.aborted).toBe(true);
@@ -8950,6 +9662,7 @@ describe('ChatEditor file upload gating', () => {
     expect(composerCoreState.addTags).not.toHaveBeenCalled();
   });
 
+  // セッション切り替え後のファイル選択結果はブロックすること。
   it('blocks a picker selection after switching sessions', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -8966,6 +9679,10 @@ describe('ChatEditor file upload gating', () => {
     // The target switch flushed the pending restore synchronously, handing
     // the typed query back to session A's draft BEFORE the swap persists it;
     // the later picker event must find nothing left to restore.
+    //
+    // 日本語
+    // 対象の切り替えは保留中の復元処理を同期的に実行し、入力途中のクエリを（切り替えで保存される前に）セッション A の
+    // 下書きへ戻した。後から届くファイル選択イベントには、もう復元するものが残っていてはならない。
     expect(restore).toHaveBeenCalledOnce();
 
     Object.defineProperty(input, 'files', {
@@ -8981,6 +9698,7 @@ describe('ChatEditor file upload gating', () => {
     expect(restore).toHaveBeenCalledOnce();
   });
 
+  // ファイル選択の全ファイルがローカルで弾かれたら、メンションを復元すること。
   it('restores the mention when every picker selection is locally rejected', async () => {
     const workspace = makeWorkspace(['workspace_file_upload']);
     uploadWorkspaceState.current = workspace;
@@ -9008,10 +9726,17 @@ describe('ChatEditor file upload gating', () => {
 
     // Nothing was queued, so the picker closed without any upload and the
     // consumed restore must give the typed query back.
+    //
+    // 日本語
+    // 何もキューに積まれなかったので、ファイル選択はアップロード無しで閉じた。使われた復元処理は入力途中のクエリを返さなければならない。
     expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
     expect(restore).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】「修飾付き（qualified）」アップロード先の検証。daemon が 'workspace_qualified_rest_core' 機能を持つ場合、
+  // client.workspaceByCwd(cwd) で cwd ごとのクライアントを得て、主（primary）以外のワークスペースにもアップロードできる。
+  // cwd が複数のワークスペースに一致する（曖昧）・未信頼・機能なしのときは、主ワークスペースへ黙って
+  // フォールバックせず無効にすることを確認する（誤ったワークスペースへの書き込みを防ぐ安全策）。
   describe('qualified upload targeting', () => {
     const makeQualifiedWorkspace = (
       features: string[],
@@ -9044,6 +9769,7 @@ describe('ChatEditor file upload gating', () => {
       { cwd: '/secondary', primary: false, trusted: true },
     ];
 
+    // cwd が信頼済みのワークスペースに一致したら、修飾付きクライアント経由でアップロードすること。
     it('routes the upload through the qualified client for a trusted cwd match', async () => {
       const { workspace, qualifiedClient, workspaceByCwd } =
         makeQualifiedWorkspace(qualifiedFeatures, primaryAndSecondary);
@@ -9070,6 +9796,7 @@ describe('ChatEditor file upload gating', () => {
       expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
     });
 
+    // qualified-rest 機能が無ければ無効のままであること。
     it('stays disabled without the qualified-rest capability', () => {
       const { workspace } = makeQualifiedWorkspace(
         ['workspace_file_upload'],
@@ -9082,6 +9809,7 @@ describe('ChatEditor file upload gating', () => {
       ).toBeNull();
     });
 
+    // cwd が複数のワークスペースに一致する場合は無効のままであること。
     it('stays disabled when the cwd matches more than one workspace', () => {
       const { workspace } = makeQualifiedWorkspace(qualifiedFeatures, [
         { cwd: '/secondary', primary: false, trusted: true },
@@ -9094,6 +9822,7 @@ describe('ChatEditor file upload gating', () => {
       ).toBeNull();
     });
 
+    // 一致したワークスペースが未信頼なら無効のままであること。
     it('stays disabled when the matching workspace is untrusted', () => {
       const { workspace } = makeQualifiedWorkspace(qualifiedFeatures, [
         { cwd: '/workspace', primary: true, trusted: true },
@@ -9106,6 +9835,7 @@ describe('ChatEditor file upload gating', () => {
       ).toBeNull();
     });
 
+    // 対象のワークスペースが切り替わった後のファイル選択アップロードはブロックすること。
     it('blocks a picker upload after the target workspace switched', async () => {
       const { workspace, qualifiedClient } = makeQualifiedWorkspace(
         qualifiedFeatures,
@@ -9120,12 +9850,19 @@ describe('ChatEditor file upload gating', () => {
       // The picker opens against the primary target, then the workspace
       // selection switches while the OS picker (which does not block the
       // page) is still open.
+      //
+      // 日本語
+      // ファイル選択は主ワークスペースを対象として開かれ、その後 OS のファイル選択（ページをブロックしない）が開いたまま
+      // ワークスペースの選択が切り替わる。
       act(() => {
         composerCoreState.onFileUploadRequest?.('docs');
       });
       rerenderChatEditor(container, { atWorkspaceCwd: '/secondary' });
       // Premise pin: the switched-to target keeps the input mounted; an
       // unmounted input would make the dispatch below vacuous.
+      //
+      // 日本語
+      // 前提の固定: 切り替え先の対象でもファイル入力はマウントされたまま。アンマウントされていると、下のイベント送信が無意味（vacuous）になってしまう。
       expect(
         container.querySelector('[data-web-shell-upload-input]'),
       ).not.toBeNull();
@@ -9149,11 +9886,15 @@ describe('ChatEditor file upload gating', () => {
 
       // Positive control: the handler ran (it always clears the input), so
       // the negative assertions prove the stale-target guard blocked it.
+      //
+      // 日本語
+      // 陽性対照: ハンドラは実行された（必ず入力をクリアする）ので、否定のアサーションは古い対象のガードがアップロードを止めたことを証明している。
       expect(input.value).toBe('');
       expect(workspace.client.uploadWorkspaceFile).not.toHaveBeenCalled();
       expect(qualifiedClient.uploadWorkspaceFile).not.toHaveBeenCalled();
     });
 
+    // 古い対象のガードがファイル選択をブロックしたとき、メンションのクエリを復元すること。
     it('restores the mention query when the stale-target guard blocks the picker', async () => {
       const { workspace, qualifiedClient } = makeQualifiedWorkspace(
         qualifiedFeatures,
@@ -9191,11 +9932,18 @@ describe('ChatEditor file upload gating', () => {
       expect(qualifiedClient.uploadWorkspaceFile).not.toHaveBeenCalled();
       // The guard blocked the upload, but the deleted mention query must
       // come back instead of vanishing silently.
+      //
+      // 日本語
+      // ガードはアップロードを止めたが、削除したメンションのクエリは黙って消えるのではなく戻ってこなければならない。
       expect(restore).toHaveBeenCalledTimes(1);
     });
   });
 });
 
+// 【補足】Workflow モード（複数ステップの作業手順＝ワークフローとしてエージェントを動かすモード）の切り替え UI の検証。
+// workflowMode は requested（要求）/ available（利用可能）/ effective（実際に有効）の 3 状態を持ち、
+// workflowModeStatus は daemon がこの機能をサポートしているか（'ready' / 'unsupported' 等）を表す。
+// ＋メニュー内の項目、ON 中のチップ、＋メニューが無いホスト向けのスイッチ表示を確認する。
 describe('ChatEditor Workflow mode', () => {
   const ready = {
     workflowModeStatus: 'ready' as const,
@@ -9206,6 +9954,7 @@ describe('ChatEditor Workflow mode', () => {
       '[data-web-shell-workflow-switch] [role="switch"]',
     );
 
+  // Workflow を＋メニューへ移し、応答の実行中でも使えるようにすること。
   it('moves Workflow into the menu and keeps it usable during a running response', async () => {
     const onWorkflowModeChange = vi.fn();
     const container = renderChatEditor({
@@ -9242,6 +9991,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(composerCoreState.submitText).not.toHaveBeenCalled();
   });
 
+  // Workflow が要求されている間は、応答の途中でも解除可能なチップを表示すること。
   it('shows a dismissible chip while Workflow is requested, even mid-response', () => {
     const onWorkflowModeChange = vi.fn();
     const props = {
@@ -9270,6 +10020,7 @@ describe('ChatEditor Workflow mode', () => {
     ).toBeNull();
   });
 
+  // 要求したモードが利用できない間も、チップは解除可能のまま印を付けて表示すること。
   it('keeps the chip dismissible but marked while the requested mode is unavailable', () => {
     const onWorkflowModeChange = vi.fn();
     const container = renderChatEditor({
@@ -9291,6 +10042,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(onWorkflowModeChange).toHaveBeenCalledExactlyOnceWith(false);
   });
 
+  // Workflow の書き込み（設定変更）が保留中の間は、チップを inert（操作不能）にすること。
   it('makes the chip inert while a Workflow write is pending', () => {
     const onWorkflowModeChange = vi.fn();
     const container = renderChatEditor({
@@ -9307,6 +10059,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(onWorkflowModeChange).not.toHaveBeenCalled();
   });
 
+  // フォーカス中のチップが消えたら、コンポーザーへフォーカスを渡すこと。
   it('hands focus to the composer when the focused chip goes away', () => {
     const props = {
       ...ready,
@@ -9326,6 +10079,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(composerCoreState.focus).toHaveBeenCalled();
   });
 
+  // ホストが＋メニューを除外したときは、Workflow をスイッチとして残すこと。
   it('keeps a Workflow switch when the host excludes the add menu', () => {
     const container = renderChatEditor({
       ...ready,
@@ -9340,6 +10094,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(workflowSwitch(container)).not.toBeNull();
   });
 
+  // ホストが＋メニューを自前で持つ場合も、スイッチから Workflow を解除できること。
   it('keeps Workflow dismissible from the switch when the host owns the add menu', () => {
     const onWorkflowModeChange = vi.fn();
     const container = renderChatEditor({
@@ -9361,6 +10116,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(onWorkflowModeChange).toHaveBeenCalledExactlyOnceWith(false);
   });
 
+  // ホストがスイッチから Workflow を再び ON にできること。
   it('lets the host turn Workflow back on from the switch', () => {
     const onWorkflowModeChange = vi.fn();
     const container = renderChatEditor({
@@ -9376,6 +10132,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(onWorkflowModeChange).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  // ＋メニューが Workflow 項目を持っている間はスイッチを出さないこと。
   it('keeps no switch while the add menu holds the Workflow entry', () => {
     const container = renderChatEditor({
       ...ready,
@@ -9385,6 +10142,7 @@ describe('ChatEditor Workflow mode', () => {
     expect(workflowSwitch(container)).toBeNull();
   });
 
+  // Workflow が $name（許可かつ対応 / ホストが除外 / 非対応 / 未通知）のとき、開いたメニューを確認すること。
   it.each([
     {
       name: 'allowed and supported',
@@ -9453,7 +10211,10 @@ describe('ChatEditor Workflow mode', () => {
   );
 });
 
+// 【補足】composerIntegrations（ホストが注入する音声ボタン・ライブ音声・ブランチピッカー）の境界の検証。
+// 指定された部品だけが描画され、指定が無ければ何も描画されないこと（Web Shell 本体がそれらの実装に依存しないこと）を確認する。
 describe('ChatEditor composerIntegrations boundary', () => {
+  // composerIntegrations が渡されなければ、音声・ライブ音声・ブランチピッカーを省くこと。
   it('omits voice, live voice, and branch picker when composerIntegrations is not provided', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['voice', 'gitBranch'],
@@ -9471,6 +10232,7 @@ describe('ChatEditor composerIntegrations boundary', () => {
     ).toBeNull();
   });
 
+  // BranchPickerPopover が無くても、gitModeIntent が与えられれば GitModePopover は描画すること。
   it('still renders GitModePopover when gitModeIntent is provided without BranchPickerPopover', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['gitBranch'],
@@ -9486,6 +10248,7 @@ describe('ChatEditor composerIntegrations boundary', () => {
     ).not.toBeNull();
   });
 
+  // VoiceButton だけが渡されたら、音声ボタンだけを注入すること。
   it('injects only the voice button when only VoiceButton is provided', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['voice'],
@@ -9500,6 +10263,7 @@ describe('ChatEditor composerIntegrations boundary', () => {
     ).toBeNull();
   });
 
+  // LiveVoiceButton だけが渡されたら、ライブ音声だけを注入すること。
   it('injects only live voice when only LiveVoiceButton is provided', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['voice'],
@@ -9512,6 +10276,7 @@ describe('ChatEditor composerIntegrations boundary', () => {
     expect(container.querySelector('[data-testid="voice-button"]')).toBeNull();
   });
 
+  // BranchPickerPopover だけが渡されたら、ブランチピッカーだけを注入すること。
   it('injects only the branch picker when only BranchPickerPopover is provided', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['voice', 'gitBranch'],
@@ -9528,6 +10293,7 @@ describe('ChatEditor composerIntegrations boundary', () => {
     ).toBeNull();
   });
 
+  // VoiceButton の統合が外されたら、録音中の状態をリセットすること。
   it('resets active voice state when VoiceButton integration is removed', () => {
     const container = renderChatEditor({
       visibleToolbarActions: ['voice'],

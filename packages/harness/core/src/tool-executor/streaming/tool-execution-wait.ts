@@ -13,10 +13,23 @@ import {
   waitForSubagentSdkEvent,
 } from '../../agents/subagent-sdk-events.js';
 
+// 【補足】このファイルの役割: ツール実行（execution の Promise）の完了を待つ間に、サブエージェント
+// （Agent ツールが起動した子エージェント）が発した SDK イベントを親のイベントストリームへ中継する。
+// - 呼び出し元: streaming-tool-executor.ts（`yield* waitForExecutionWithSubagentEvents(...)`）。
+// - これが無いと、子エージェントの進捗（assistant / user / stream_event やタスク開始・終了）が
+//   ツール完了までまとめて届かず、UI や SDK 利用者がリアルタイムに進捗を見られない。
+// - イベントのキューは packages/harness/core/src/agents/subagent-sdk-events.ts が管理する。
+
+// 【補足】タスクのライフサイクル（開始・終了など）を表す system イベントかを判定する型ガード（type guard）。
+// 戻り値型 `event is SystemMessage` により、true の分岐では event が SystemMessage 型として扱われる。
 function isTaskSystemEvent(event: QueryEvent): event is SystemMessage {
   return event.type === 'system' && TASK_LIFECYCLE_SUBTYPES.has(event.subtype);
 }
 
+// 【補足】このバッチのツール呼び出しに属するイベントだけを選ぶ判定関数を作る。
+// - assistant / user / stream_event: parent_tool_use_id がこのバッチのいずれかの tool_use id なら対象。
+// - タスク system イベント: tool_use_id で判定。ただしセッション全体のスナップショットは別扱い。
+// - それ以外は対象外（他のバッチや他のクエリのイベントを横取りしないため）。
 function createSubagentEventMatcher(
   toolUseBlocks: ModelToolUseBlock[],
   includeSessionSnapshots: boolean,
@@ -37,6 +50,8 @@ function createSubagentEventMatcher(
     if (isTaskSystemEvent(event)) {
       // Session-wide snapshots have no tool_use_id and belong to the root query.
       // Forward them alongside launches, without child queries taking them away.
+      // セッション全体のスナップショットには tool_use_id が無く、ルートのクエリに属する。
+      // 起動イベントと一緒に転送するが、子クエリに奪われないようにする（includeSessionSnapshots で制御）。
       if (event.subtype === 'background_tasks_changed') {
         return includeSessionSnapshots;
       }
@@ -50,6 +65,13 @@ function createSubagentEventMatcher(
   };
 }
 
+// 【補足】`async function*` は非同期ジェネレーター（async generator）。イベントを yield で 1 件ずつ返しつつ、
+// 最後に execution の結果（型 T）を return する。呼び出し側は `yield*` で中継し、戻り値を受け取る。
+// 処理の流れ（ループ 1 周ごと）:
+// 1. 待機用の AbortController を作り、外部の signal が中断されたら待機も中断されるようにする。
+// 2. 「次のサブエージェントイベント」と「ツール実行の完了」を Promise.race で競わせる。
+// 3. イベントが先なら yield して次の周へ。待機が中断された（wait）なら溜まったイベントを吐き出して継続。
+// 4. 実行完了が先なら、取りこぼしたイベントを回収・排出してから結果を返す（エラーなら throw）。
 export async function* waitForExecutionWithSubagentEvents<T>(
   sessionId: string,
   toolUseBlocks: ModelToolUseBlock[],
@@ -62,6 +84,8 @@ export async function* waitForExecutionWithSubagentEvents<T>(
     includeSessionSnapshots,
   );
 
+  // 【補足】成功・失敗の両方を値に変換しておく。こうすると Promise.race で reject による例外が飛ばず、
+  // 後でイベント排出を済ませてから throw できる。
   const settled = execution.then(
     (value) => ({ kind: 'result' as const, value }),
     (error) => ({ kind: 'error' as const, error }),
@@ -104,6 +128,8 @@ export async function* waitForExecutionWithSubagentEvents<T>(
       // Signal was aborted. Keep draining the already-started tool executor so
       // completed tool results are preserved and only unfinished calls become
       // cancelled results. The parent turn still stops after those results.
+      // 中断シグナルが発火した。すでに開始したツール実行は最後まで待ち続け（排出し続け）、完了済みの結果は
+      // 保持し、未完了の呼び出しだけをキャンセル結果にする。親ターンはそれらの結果の後で停止する。
       abortObserved = true;
       for (const pendingEvent of drainSubagentSdkEvents(sessionId, matches)) {
         yield pendingEvent;
@@ -116,6 +142,10 @@ export async function* waitForExecutionWithSubagentEvents<T>(
     // available event from the queue. If the already-settled execution wins
     // Promise.race, recover that captured event before returning so it cannot
     // disappear between the queue and the SDK stream.
+    // バックグラウンドの Agent は、この待機が始まる前に task_started をキューに入れて起動結果を返すことがある。
+    // waitForSubagentSdkEvent は、すぐ取り出せるイベントがあればキューから取り除いてしまう。
+    // もし決着済みの実行が Promise.race に勝った場合でも、戻る前にその取り出し済みイベントを回収して、
+    // キューと SDK ストリームの間でイベントが消えないようにする。
     const capturedEvent = await pendingEvent;
     if (capturedEvent) {
       yield capturedEvent;

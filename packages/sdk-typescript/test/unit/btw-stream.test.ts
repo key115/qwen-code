@@ -1,7 +1,20 @@
+// 【補足】このファイルの役割: DaemonClient.streamSessionBtw()（src/daemon/DaemonClient.ts）の単体テスト。
+// BTW（"by the way"）は、実行中のセッションに対して本筋の会話を止めずに「ついでの質問」をする機能で、
+// POST /session/:id/btw/stream に質問を送り、SSE（Server-Sent Events）で回答のスナップショットを受け取る。
+// 各イベントは「その時点までの回答全文」（差分ではない）で、type は answer → done、または error。
+// 主な仕様（テストで固定している点）:
+//   1. クライアントが requestId を採番し、再試行・再接続でも同じ requestId を使う（daemon 側で二重生成を防ぐ）。
+//   2. 一度受理（HTTP 2xx 応答）された後の再接続は resume: true を付けて続きを要求する。
+//   3. ネットワークエラー・408・429・5xx は最大 60 秒間、1 秒から倍々（上限 5 秒）の間隔で再試行する。
+//   4. 45 秒間 1 バイトも届かなければ接続を切って再接続する（ハートビートのコメント行でも延長される）。
+//   5. done/error を受け取る前に終わった（中断・失敗・読み手の離脱）場合は DELETE で生成を取り消す。
+// fetch をモックに差し替え、vi.useFakeTimers() で時間を進めてタイマー依存の挙動を検証している。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DaemonClient } from '../../src/daemon/DaemonClient.js';
 import type { DaemonTransport } from '../../src/daemon/DaemonTransport.js';
 
+// 【補足】SSE 形式（`data: <JSON>\n\n` の繰り返し）のレスポンスを作るテスト用ヘルパー。
+// 各イベントにはプロトコルバージョン v: 1 と requestId が付く（クライアントは不一致を不正イベントとして弾く）。
 function snapshots(
   requestId: string,
   events: Array<{
@@ -21,6 +34,7 @@ function snapshots(
   );
 }
 
+// 【補足】モック fetch に渡されたリクエストボディ（JSON）を取り出すヘルパー。
 function body(init?: RequestInit) {
   return JSON.parse(String(init?.body)) as {
     requestId: string;
@@ -29,9 +43,13 @@ function body(init?: RequestInit) {
   };
 }
 
+// 【補足】偽タイマー（fake timers）を使ったテストの後に実時間へ戻し、他のテストへ影響させない。
 afterEach(() => vi.useRealTimers());
 
 describe('BTW answer stream', () => {
+  // 【補足】ACP 系トランスポート（JSON-RPC 用の fetch と REST 用の restFetch を持つ）が設定されていても、
+  // BTW は JSON-RPC ではなく REST エンドポイントを直接叩くこと、セッション ID が URL エンコードされること、
+  // 認証ヘッダー・クライアント ID ヘッダーが付くこと、スナップショットが加工されずに届くことを確認する。
   it('uses native REST with ACP transports and preserves complete answer snapshots', async () => {
     const restFetch = vi.fn(
       async (_url: RequestInfo | URL, init?: RequestInit) =>
@@ -68,6 +86,8 @@ describe('BTW answer stream', () => {
     expect(headers.get('X-Qwen-Client-Id')).toBe('client-1');
   });
 
+  // 【補足】1 回目の接続が done 前に終わった場合、1 秒待って同じ requestId + resume: true で再接続し、
+  // 続きのスナップショットを受け取れることを確認する。
   it('reconnects an interrupted stream with the same request ID and resume flag', async () => {
     vi.useFakeTimers();
     let attempts = 0;
@@ -111,6 +131,8 @@ describe('BTW answer stream', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】まだ受理されていない（2xx が返っていない）段階での失敗は、resume を付けずに
+  // 同じボディ（同じ requestId）で再送する。成功後にタイマーが残っていない（リーク無し）ことも確認する。
   it.each(['network error', 429, 503] as const)(
     'retries before acceptance with the same request ID after %s',
     async (failure) => {
@@ -148,6 +170,8 @@ describe('BTW answer stream', () => {
     },
   );
 
+  // 【補足】サーバーは受理して生成を始めたが、応答ヘッダーがクライアントに届く前に失われたケース。
+  // 再送も同じ requestId なので、daemon 側は生成を重複させず（generations が 1 のまま）既存の作業を再利用できる。
   it('reuses accepted model work when its first response was lost before headers', async () => {
     vi.useFakeTimers();
     const requests = new Set<string>();
@@ -181,6 +205,8 @@ describe('BTW answer stream', () => {
     expect(body(fetch.mock.calls[1]?.[1])).not.toHaveProperty('resume');
   });
 
+  // 【補足】受理後に再接続したら 410 Gone（リクエストが期限切れで消えた）が返るケース。
+  // 新しい生成を勝手に作り直さずエラーで終わり、最後に DELETE で後片付けすることを確認する。
   it.each(['headers only', 'partial snapshot'] as const)(
     'does not recreate an expired request accepted with %s',
     async (stage) => {
@@ -227,6 +253,8 @@ describe('BTW answer stream', () => {
     },
   );
 
+  // 【補足】再接続の待機（バックオフ）中に利用者が AbortSignal で中断した場合、
+  // 追加の POST をせず AbortError で終わり、該当 requestId の DELETE だけを送ることを確認する。
   it.each([false, true])(
     'cancels during reconnect backoff without another connection (accepted=%s)',
     async (accepted) => {
@@ -265,6 +293,8 @@ describe('BTW answer stream', () => {
     },
   );
 
+  // 【補足】for await を途中で break するなど、読み手が done 前に離脱した（return() が呼ばれた）場合も
+  // サーバー側の生成を DELETE で止め、無駄なモデル呼び出しを残さないことを確認する。
   it('cancels generation when a consumer stops reading before done', async () => {
     const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) =>
       init?.method === 'DELETE'
@@ -282,6 +312,8 @@ describe('BTW answer stream', () => {
     expect(fetch.mock.calls[1]?.[1]?.method).toBe('DELETE');
   });
 
+  // 【補足】SSE 内で type: 'error' が届いた場合はアプリケーションとしての失敗なので再試行しない。
+  // イベントを利用者へ渡してそのまま終了する。
   it('does not retry application errors', async () => {
     const fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) =>
       snapshots(body(init).requestId, [
@@ -299,6 +331,9 @@ describe('BTW answer stream', () => {
     expect((await stream.next()).done).toBe(true);
     expect(fetch).toHaveBeenCalledOnce();
   });
+  // 【補足】モデルが長く考えていて回答が来なくても、': heartbeat' の SSE コメント行が届いている限り
+  // 45 秒の無通信タイムアウトは延長され続け、再接続（2 回目の fetch）は発生しないことを確認する。
+  // ReadableStream の controller を writer に保持し、テストから任意のタイミングでバイトを流し込んでいる。
   it('keeps a quiet model connected while heartbeat bytes continue arriving', async () => {
     vi.useFakeTimers();
     let writer!: ReadableStreamDefaultController<Uint8Array>;
@@ -342,6 +377,8 @@ describe('BTW answer stream', () => {
     await stream.next();
   });
 
+  // 【補足】接続は生きているように見えるがバイトが届かなくなった（半開き接続など）場合、
+  // 45 秒の無通信タイムアウトで切断し、resume: true で再接続することを確認する。
   it('reconnects when the connection silently stops delivering bytes', async () => {
     vi.useFakeTimers();
     let attempts = 0;
@@ -377,6 +414,9 @@ describe('BTW answer stream', () => {
     expect(body(fetch.mock.calls[1]?.[1]).resume).toBe(true);
   });
 
+  // 【補足】再試行は最初の失敗から 60 秒の期限（reconnect deadline）まで。期限ちょうどの時点で
+  // 新たな POST を始めず、最後の失敗を利用者へ投げ、DELETE で後片付けすることを確認する。
+  // vi.setSystemTime(0) で Date.now() を 0 に固定し、POST の時刻がすべて 60_000 未満であることを検証する。
   it.each(['network', 'http'] as const)(
     'does not start another POST at the reconnect deadline after %s failure',
     async (failure) => {
@@ -417,6 +457,8 @@ describe('BTW answer stream', () => {
     },
   );
 
+  // 【補足】daemon が 503 を返し続ける場合、指数バックオフにより 60 秒間の試行回数が有限（20 回未満）に収まり、
+  // すべて同じ requestId・resume なし（未受理のため）で送られることを確認する。
   it('bounds reconnect attempts when the daemon remains unavailable', async () => {
     vi.useFakeTimers();
     const fetch = vi.fn(

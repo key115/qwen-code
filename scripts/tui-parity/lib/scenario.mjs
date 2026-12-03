@@ -1,6 +1,15 @@
+// 【補足】このファイルの役割: パリティ比較の「シナリオ定義」（*.scenario.json）を読み込み、厳密に検証して
+// 正規化済みオブジェクトを返す。未知のキーや型違いは即エラー（タイプミスで検証が素通りするのを防ぐ）。
+// シナリオは base（Ink 版）と fixed（OpenTUI 版）の 2 つのコマンドを持ち、端末サイズ・入力・環境変数・
+// しきい値はすべて両者で共有する（片側だけ条件を変えた不公平な比較を許さないため）。
+// 呼び出し元: scripts/tui-parity/runner.mjs（loadScenarios、--base/--fixed 上書き時の再検証で
+// validateCompareParams / validateTerminalFlags / parseSideCommand を使用）、scripts/tui-parity/self-test.mjs。
+// シナリオ例は scripts/tui-parity/fixtures/scenarios/ にある。
+
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
+// 【補足】シナリオ JSON のトップレベルで許可されるキー。
 const TOP_LEVEL_KEYS = new Set([
   'id',
   'description',
@@ -15,6 +24,9 @@ const TOP_LEVEL_KEYS = new Set([
   'proves',
   'doesNotProve',
 ]);
+// 【補足】thresholds（合否判定のしきい値）のキー。整数系は「メトリクスの上限値」、
+// 真偽値系は「同期出力必須」「イベントマーカー必須」「終了コード 0 必須」などの要求。
+// 実際の判定は scripts/tui-parity/runner.mjs で lib/ansi-metrics.mjs の結果と照合して行う。
 const INTEGER_THRESHOLD_KEYS = [
   'maxFullScreenClears',
   'maxPartialScreenErases',
@@ -27,6 +39,9 @@ const BOOLEAN_THRESHOLD_KEYS = [
   'requireEventMarkers',
   'requireExitCodeZero',
 ];
+// 【補足】commands.base / commands.fixed をオブジェクト形式で書いたときに許されるキーと pty モード。
+// 'native' はここに無い（素の argv 配列なら自動で native になるため、明示指定は不要）。
+// SHARED_SCENARIO_KEYS は「片側だけで指定すると拒否する」共有パラメーターの一覧（エラーメッセージを分かりやすくするため）。
 const SIDE_OBJECT_KEYS = new Set(['argv', 'pty']);
 const SIDE_PTY_MODES = new Set(['fixture', 'wrapped']);
 const SHARED_SCENARIO_KEYS = new Set([
@@ -43,6 +58,7 @@ const SHARED_SCENARIO_KEYS = new Set([
   'doesNotProve',
 ]);
 const COMPARE_PARAM_RE = /^--[A-Za-z0-9][A-Za-z0-9-]*$/;
+// 【補足】端末サイズを表す CLI フラグと、scenario.terminal のどの寸法に対応するかの表。
 const TERMINAL_PARAM_TO_DIMENSION = {
   '--rows': 'rows',
   '--lines': 'rows',
@@ -50,6 +66,8 @@ const TERMINAL_PARAM_TO_DIMENSION = {
   '--cols': 'columns',
 };
 
+// 【補足】argv から指定フラグの値をすべて取り出す。`--flag value` と `--flag=value` の両形式を同等に扱う。
+// 例: extractFlagValues(['--rows', '30', '--cols=100'], '--rows') → ['30']
 export function extractFlagValues(argv, flag) {
   const values = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -64,6 +82,10 @@ export function extractFlagValues(argv, flag) {
   return values;
 }
 
+// 【補足】compareParams に列挙されたフラグについて、base と fixed の両方に存在し値が一致するかを検証する。
+// さらに端末サイズ系フラグなら terminal.rows/columns とも一致するかを確認する。
+// 問題は例外ではなく problems 配列に追記する（全問題をまとめて報告するため）。
+// 目的: 「両者が同じ条件で起動された」ことを機械的に保証し、条件違いによる見かけの差分を排除する。
 export function validateCompareParams(
   compareParams,
   base,
@@ -116,6 +138,8 @@ export function validateCompareParams(
 
 // Checks only the terminal-size flags present in argv, independent of
 // compareParams. Used to bind override-supplied argv to the capture geometry.
+// compareParams とは無関係に、argv に含まれる端末サイズ系フラグだけを検査する。
+// --base/--fixed で上書きされた argv を、キャプチャの端末サイズに縛り付けるために使う。
 export function validateTerminalFlags(argv, terminal, label, problems) {
   for (const [flag, dimension] of Object.entries(TERMINAL_PARAM_TO_DIMENSION)) {
     for (const value of extractFlagValues(argv, flag)) {
@@ -133,6 +157,11 @@ export function validateTerminalFlags(argv, terminal, label, problems) {
   }
 }
 
+// 【補足】commands.base / commands.fixed の 1 側分を解析して { argv, pty } に正規化する。
+// 受け付ける形式は 2 つ:
+// 1. argv 配列（例: ["node", "cli.js"]）→ pty は 'native'（本物の PTY 必須）
+// 2. { "argv": [...], "pty": "fixture" | "wrapped" } → PTY 要件の明示的な免除/代替
+// 不正なら problems に追記して null を返す。
 export function parseSideCommand(name, raw, problems) {
   if (raw === undefined) {
     problems.push(`commands.${name} is required`);
@@ -192,6 +221,9 @@ export function parseSideCommand(name, raw, problems) {
   return null;
 }
 
+// 【補足】シナリオ全体を検証し、既定値（rows=24, columns=80, timeoutMs=10000 など）を補った
+// 正規化済みオブジェクトを返す。問題が 1 つでもあれば、すべての問題を「; 」でつないだ Error を投げる。
+// proves / doesNotProve は「このシナリオが何を証明し、何を証明しないか」の必須説明で、レポートに転記される。
 export function validateScenario(input, label = 'scenario') {
   const problems = [];
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
@@ -318,6 +350,8 @@ export function validateScenario(input, label = 'scenario') {
       }
     }
   }
+  // 【補足】両側のコマンドが正しく解析でき、compareParams の形式も正しい場合にだけ値の一致を検証する
+  // （前段のエラーに起因する二次的なエラーメッセージを避けるため）。
   if (
     commands.base &&
     commands.fixed &&
@@ -357,6 +391,8 @@ export function validateScenario(input, label = 'scenario') {
     }
   }
 
+  // 【補足】expectBaseFailure=true は「ベース（旧実装）は不合格になるはず」という期待。
+  // 修正前の問題を再現できていることを示すためのシナリオで使う。
   let expectBaseFailure = false;
   if (input.expectBaseFailure !== undefined) {
     if (typeof input.expectBaseFailure !== 'boolean') {
@@ -385,6 +421,7 @@ export function validateScenario(input, label = 'scenario') {
   };
 }
 
+// 【補足】1 ファイルを読み込んで JSON パースし、validateScenario で検証する。エラーにはファイル名を含める。
 export async function loadScenarioFile(file) {
   let parsed;
   try {
@@ -395,6 +432,8 @@ export async function loadScenarioFile(file) {
   return validateScenario(parsed, file);
 }
 
+// 【補足】ファイルまたはディレクトリのパス一覧からシナリオを読み込む。ディレクトリなら直下の
+// *.scenario.json を名前順に読み込む（順序を固定して結果を再現可能にするため）。
 export async function loadScenarios(paths) {
   const loaded = [];
   for (const p of paths) {

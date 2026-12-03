@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: REST 風の HTTP リクエスト（メソッド + パス）を ACP の JSON-RPC メソッドへ
+// 変換する対応表 ROUTE_TABLE（src/daemon/acpRouteTable.ts）と、それを引く matchRoute()
+// （src/daemon/acpTransportUtils.ts）の単体テスト。
+// SDK の DaemonClient は REST の形でリクエストを組み立てるが、AcpHttpTransport / AcpWsTransport を使う場合は
+// matchRoute() でこの表を引き、例えば `POST /session/abc/prompt` を
+// JSON-RPC の `session/prompt`（params: { sessionId: 'abc', ... }）に変換して送る。
+// 各テストは「どのメソッドに対応付くか」と「extractParams がパス・ボディ・クエリから
+// どんな params を組み立てるか」を確認する。表に無いルートは null になり、呼び出し側で 404 になる。
+// ACP 標準のメソッドは `session/...`、Qwen 独自拡張は `_qwen/...` という接頭辞を持つ。
 import { describe, it, expect } from 'vitest';
 import { ROUTE_TABLE } from '../../src/daemon/acpRouteTable.js';
 import { matchRoute } from '../../src/daemon/acpTransportUtils.js';
@@ -11,6 +20,7 @@ import { matchRoute } from '../../src/daemon/acpTransportUtils.js';
 // ---------------------------------------------------------------------------
 // ROUTE_TABLE shape
 // ---------------------------------------------------------------------------
+// ROUTE_TABLE の形（各エントリが必要なフィールドを持つこと）
 
 describe('acpRouteTable – ROUTE_TABLE', () => {
   it('is a non-empty readonly array', () => {
@@ -31,9 +41,11 @@ describe('acpRouteTable – ROUTE_TABLE', () => {
 // ---------------------------------------------------------------------------
 // matchRoute – session routes
 // ---------------------------------------------------------------------------
+// matchRoute – セッション関連ルート（以降、ワークスペース・ファイル系も同じ describe 内で検証する）
 
 describe('acpRouteTable – matchRoute', () => {
   // ---- POST /session → session/new ------------------------------------
+  // POST /session → session/new（新規セッション作成）
 
   it('POST /session maps to session/new', () => {
     const result = matchRoute('/session', 'POST');
@@ -57,6 +69,7 @@ describe('acpRouteTable – matchRoute', () => {
     expect(params).toEqual({ model: 'gpt-4' });
   });
 
+  // 【補足】SDK 側ではボディを取捨選択せず daemon に渡し、検証は daemon 側に任せることを確認する。
   it('preserves startup configuration and explicit scope for daemon validation', () => {
     const result = matchRoute('/session', 'POST')!;
     const body = {
@@ -88,6 +101,10 @@ describe('acpRouteTable – matchRoute', () => {
     });
   });
 
+  // 【補足】呼び出し側が指定したセッション ID は ACP の session/new に該当フィールドが無いため、
+  // ベンダー拡張用の _meta['qwen-code/sessionId'] に移し替える（既存の _meta とはマージ）。
+  // また sessionScope は非標準パラメータとして取り除かれる（startupConfig がある場合だけ残る。
+  // 上の 'preserves startup scope ...' 参照。実装は src/daemon/acpRouteTable.ts の session/new マッピング）。
   it('POST /session maps sessionId into ACP metadata', () => {
     const result = matchRoute('/session', 'POST')!;
     const params = result.mapping.extractParams(
@@ -118,6 +135,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- POST /session/:id/prompt → session/prompt ---------------------
+  // POST /session/:id/prompt → session/prompt（ユーザー入力を送ってエージェントのターンを開始）
 
   it('POST /session/:id/prompt maps to session/prompt', () => {
     const result = matchRoute('/session/abc-123/prompt', 'POST');
@@ -137,6 +155,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- POST /session/:id/cancel → session/cancel (notification) ------
+  // POST /session/:id/cancel → session/cancel（JSON-RPC の通知 = 応答を待たない一方向メッセージ）
 
   it('POST /session/:id/cancel maps to session/cancel', () => {
     const result = matchRoute('/session/s1/cancel', 'POST');
@@ -152,6 +171,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- DELETE /session/:id → session/close ----------------------------
+  // DELETE /session/:id → session/close（セッション終了）
 
   it('DELETE /session/:id maps to session/close', () => {
     const result = matchRoute('/session/s2', 'DELETE');
@@ -166,6 +186,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- POST /session/:id/load → session/load --------------------------
+  // POST /session/:id/load → session/load（保存済みセッションの読み込み）
 
   it('POST /session/:id/load maps to session/load', () => {
     const result = matchRoute('/session/s3/load', 'POST');
@@ -180,6 +201,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- POST /session/:id/resume → session/resume ----------------------
+  // POST /session/:id/resume → session/resume（セッションの再開）
 
   it('POST /session/:id/resume maps to session/resume', () => {
     const result = matchRoute('/session/s4/resume', 'POST');
@@ -188,6 +210,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- POST /session/:id/permission/:reqId → session/permission ------
+  // POST /session/:id/permission/:reqId → session/permission（ツール実行許可の要求への回答）
 
   it('POST /session/:id/permission/:reqId maps to session/permission', () => {
     const result = matchRoute('/session/s5/permission/req-7', 'POST');
@@ -206,6 +229,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- POST /permission/:reqId (no session prefix) --------------------
+  // POST /permission/:reqId（セッション接頭辞なしの形。params に sessionId は含まれない）
 
   it('POST /permission/:reqId maps to session/permission', () => {
     const result = matchRoute('/permission/req-9', 'POST');
@@ -220,6 +244,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- GET /capabilities → _capabilities (special) -------------------
+  // GET /capabilities → _capabilities（特殊扱い。daemon が対応する機能一覧の取得）
 
   it('GET /capabilities maps to _capabilities', () => {
     const result = matchRoute('/capabilities', 'GET');
@@ -234,6 +259,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- GET /health → _qwen/health ------------------------------------
+  // GET /health → _qwen/health（daemon が生きているかの死活確認）
 
   it('GET /health maps to _qwen/health', () => {
     const result = matchRoute('/health', 'GET');
@@ -241,6 +267,8 @@ describe('acpRouteTable – matchRoute', () => {
     expect(result!.mapping.method).toBe('_qwen/health');
   });
 
+  // 【補足】パス中のワークスペース ID は URL エンコードされた作業ディレクトリ（%2F = '/'）。
+  // クエリパラメータは型付きの params に変換され、size は _meta に入る。
   it('GET /workspace/:id/sessions maps to session/list', () => {
     const result = matchRoute('/workspace/%2Fwork%2Fa/sessions', 'GET');
     expect(result).not.toBeNull();
@@ -277,6 +305,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- POST /session/:id/model → session/set_model --------------------
+  // POST /session/:id/model → session/set_model（使用モデルの切り替え）
 
   it('POST /session/:id/model maps to session/set_model', () => {
     const result = matchRoute('/session/s7/model', 'POST');
@@ -284,6 +313,8 @@ describe('acpRouteTable – matchRoute', () => {
     expect(result!.mapping.method).toBe('session/set_model');
   });
 
+  // 【補足】ボディに偽の sessionId（'forged-owner'）が入っていても URL 側のセッション ID が優先されること、
+  // かつ persist など daemon 側で検証すべきフィールドを落とさずに渡すことを確認する（なりすまし防止）。
   it.each([
     { configId: 'workflow_mode', value: 'off' },
     { configId: 'reasoning_effort', value: 'high', persist: false },
@@ -303,6 +334,7 @@ describe('acpRouteTable – matchRoute', () => {
   );
 
   // ---- Vendor session extensions (_qwen/ prefix) ----------------------
+  // ベンダー独自のセッション拡張（_qwen/ 接頭辞）
 
   it('PATCH /session/:id/metadata maps to _qwen/session/update_metadata', () => {
     const result = matchRoute('/session/s6/metadata', 'PATCH');
@@ -323,6 +355,7 @@ describe('acpRouteTable – matchRoute', () => {
     ).toEqual({ sessionId: 's6', isPinned: true, groupId: 'g-1' });
   });
 
+  // 【補足】ボディの sessionId で URL のセッション ID を上書きできないこと（別セッションの改変防止）。
   it('keeps URL session id when organization body contains sessionId', () => {
     const result = matchRoute('/session/s6/organization', 'PATCH');
     expect(result).not.toBeNull();
@@ -335,6 +368,8 @@ describe('acpRouteTable – matchRoute', () => {
     ).toEqual({ sessionId: 's6', isPinned: true });
   });
 
+  // 【補足】セッショングループの一覧・作成・更新・削除。ここでもボディの workspaceCwd / groupId より
+  // URL 由来の値が優先されることを確認する。
   it('maps session group CRUD routes to _qwen workspace methods', () => {
     const list = matchRoute('/workspace/%2Fwork%2Fa/session-groups', 'GET');
     expect(list?.mapping.method).toBe('_qwen/workspace/session_groups/list');
@@ -480,6 +515,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- Session diagnostic routes (_qwen/ prefix) ----------------------
+  // セッションの診断系ルート（コンテキスト使用量、タスク、エージェント、LSP など。_qwen/ 接頭辞）
 
   it('GET /session/:id/context maps to _qwen/session/context', () => {
     const result = matchRoute('/session/s14/context', 'GET');
@@ -610,6 +646,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- Granular workspace routes ----------------------------------------
+  // ワークスペース単位の細かなルート（MCP、スキル、信頼設定、権限、メモリ、エージェント定義、認証など）
 
   it('GET /workspace/mcp maps to _qwen/workspace/mcp', () => {
     const result = matchRoute('/workspace/mcp', 'GET');
@@ -973,6 +1010,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- File system routes -----------------------------------------------
+  // ファイルシステム系ルート（読み取り・stat・一覧・glob・書き込み・編集）
 
   it('GET /file maps to _qwen/file/read', () => {
     const result = matchRoute('/file', 'GET');
@@ -1035,6 +1073,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- Bulk session operations -------------------------------------------
+  // セッションの一括操作（削除・アーカイブ・アーカイブ解除）
 
   it('POST /sessions/delete maps to _qwen/sessions/delete', () => {
     const result = matchRoute('/sessions/delete', 'POST');
@@ -1064,17 +1103,21 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- Removed routes (no dispatcher handler) ----------------------------
+  // 削除済みルート（daemon 側に処理するハンドラーが無いので、表からも外れていること）
 
   it('returns null for removed route /session/:id/approval-mode', () => {
     expect(matchRoute('/session/s12/approval-mode', 'POST')).toBeNull();
   });
 
+  // 【補足】rewind（会話の巻き戻し）は REST 側で厳格な認可チェックを行う。ACP 経由の別ルートがあると
+  // そのチェックを迂回できてしまうため、意図的に表に載せていないことを固定する。
   it('keeps rewind routes off ACP so strict REST auth cannot be bypassed', () => {
     expect(matchRoute('/session/s12/rewind/snapshots', 'GET')).toBeNull();
     expect(matchRoute('/session/s12/rewind', 'POST')).toBeNull();
   });
 
   // ---- Unknown/unmatched routes ---------------------------------------
+  // 未知のルート・一致しないルート（null が返ること）
 
   it('returns null for unknown path', () => {
     expect(matchRoute('/unknown/path', 'GET')).toBeNull();
@@ -1082,8 +1125,10 @@ describe('acpRouteTable – matchRoute', () => {
 
   it('returns null for wrong HTTP method on known path', () => {
     // /session is POST-only
+    // /session は POST 専用
     expect(matchRoute('/session', 'GET')).toBeNull();
     // /capabilities is GET-only
+    // /capabilities は GET 専用
     expect(matchRoute('/capabilities', 'POST')).toBeNull();
   });
 
@@ -1092,6 +1137,7 @@ describe('acpRouteTable – matchRoute', () => {
   });
 
   // ---- URL-encoded path segments --------------------------------------
+  // URL エンコードされたパスセグメント（デコードしてから params に入ること）
 
   it('decodes URL-encoded sessionId from path', () => {
     const result = matchRoute('/session/has%20space/prompt', 'POST');
@@ -1103,8 +1149,12 @@ describe('acpRouteTable – matchRoute', () => {
 // ---------------------------------------------------------------------------
 // Query-backed routes coerce searchParams into typed JSON-RPC params
 // ---------------------------------------------------------------------------
+// クエリ文字列を使うルートは、searchParams（すべて文字列）を型付きの JSON-RPC params に変換する
+// 【補足】URL のクエリ値は常に文字列だが、daemon 側は number / boolean を期待するため、
+// 数値・真偽値への変換と「空値は未指定扱い」のルールをここで検証する。
 
 describe('acpRouteTable – query param coercion', () => {
+  // 【補足】テスト用ヘルパー: パス＋クエリを URL として解析し、マッチしたメソッド名と params を返す。
   function extract(path: string, method: string) {
     const url = new URL(`http://d${path}`);
     const m = matchRoute(url.pathname, method)!;
@@ -1134,6 +1184,7 @@ describe('acpRouteTable – query param coercion', () => {
       cursor: 'next 1',
     });
     // The daemon requires real numbers — a regression to strings would break it.
+    // daemon は本物の数値を要求する。文字列のまま渡すような退行が起きると daemon 側が壊れる。
     expect(typeof params['maxBytes']).toBe('number');
   });
 
@@ -1145,6 +1196,8 @@ describe('acpRouteTable – query param coercion', () => {
   it('GET /file treats an EMPTY numeric param as absent, not 0 (M3BYd)', () => {
     // `?maxBytes=` is present-but-empty; `Number('')` is 0 — must be omitted so
     // the daemon doesn't honor an unintended 0.
+    // `?maxBytes=` は「キーはあるが値が空」。`Number('')` は 0 になってしまうので、
+    // daemon が意図しない 0（= 0 バイト読み取り）を採用しないよう、params から省く必要がある。
     const { params } = extract('/file?path=a.ts&maxBytes=', 'GET');
     expect(params).toEqual({ path: 'a.ts' });
     expect('maxBytes' in params).toBe(false);
@@ -1177,7 +1230,7 @@ describe('acpRouteTable – query param coercion', () => {
     );
     expect(method).toBe('_qwen/session/context_usage');
     expect(params).toEqual({ sessionId: 's1', detail: true });
-    expect(params['detail']).toBe(true); // not the string 'true'
+    expect(params['detail']).toBe(true); // not the string 'true' （文字列 'true' ではなく真偽値）
   });
 
   it('GET workspace/memory forwards content as the boolean true', () => {
@@ -1197,6 +1250,8 @@ describe('acpRouteTable – query param coercion', () => {
   it('GET context-usage with present-but-empty detail (`?detail=`) omits it, not `false`', () => {
     // Mirror the numeric `?maxBytes=` rule: an empty value is "not set", so we
     // must not forward `{ detail: false }` for a param the caller never set.
+    // 数値の `?maxBytes=` と同じルール: 空の値は「未指定」なので、呼び出し側が設定していない
+    // パラメータについて `{ detail: false }` を送ってはならない。
     const { params } = extract('/session/s1/context-usage?detail=', 'GET');
     expect(params).toEqual({ sessionId: 's1' });
     expect('detail' in params).toBe(false);

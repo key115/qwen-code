@@ -13,19 +13,43 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: fetch.ts のプロキシ対応（setGlobalProxy / clearGlobalProxy /
+// createRequestScopedDispatcher / proxiedFetch）を、Bun ランタイム上で実際のローカル HTTP(S) サーバーと
+// プロキシサーバーを立てて検証する結合テスト。Bun では Node.js の undici のディスパッチャーではなく、
+// Bun ネイティブの fetch の proxy オプションで通信をプロキシ経由にするため、その経路を本物で確認する。
+// 流れ:
+//   1. buildBunProxyIntegrationScript() でシナリオ群を含む TS スクリプトを生成し、一時ファイルに書く。
+//   2. runBunScript() で `bun run` を実行する。スクリプトは結果を RESULT_PREFIX 付きの JSON 1 行で出力する。
+//   3. parseBunProxyResult() でその行を取り出し、vitest 側で各シナリオの期待値を検証する。
+// 企業ネットワークなどプロキシ必須の環境で LLM API に接続できるかに直結する機能。
+
 const execFileAsync = promisify(execFile);
+// 【補足】Bun スクリプトが結果 JSON を出力する行の目印（他のログ行と区別するため）。
 const RESULT_PREFIX = 'BUN_PROXY_INTEGRATION_RESULT:';
+// 【補足】プロキシ URL に埋め込んだ user:pass を Base64 化した Proxy-Authorization ヘッダーの期待値。
 const BASIC_PROXY_AUTH = 'Basic dXNlcjpwYXNz';
 const BUN_AVAILABLE =
   spawnSync('bun', ['--version'], { stdio: 'ignore' }).status === 0;
+// 【補足】HTTPS プロキシのシナリオには自己署名証明書が必要。openssl が無ければそのシナリオだけ省く。
 const OPENSSL_AVAILABLE =
   spawnSync('openssl', ['version'], { stdio: 'ignore' }).status === 0;
 
+// 【補足】HTTPS プロキシ用に生成した証明書と秘密鍵のファイルパス。
 interface HttpsProxyCert {
   certPath: string;
   keyPath: string;
 }
 
+// 【補足】Bun スクリプトが出力する結果 JSON の型。各シナリオの観測値を持つ。
+// proxyHits / targetHits = プロキシサーバー / 宛先サーバーが受けたリクエスト数。
+// 「プロキシ経由なら proxyHits が増え targetHits は 0（宛先にはプロキシが代わりに応答）」のように、
+// どちらに届いたかで経路を判定する。
+//   httpProxy:           HTTP プロキシ経由の通常リクエスト（認証ヘッダー・パス・クエリが保たれるか）
+//   sseProxy:            SSE（Server-Sent Events。LLM のストリーミング応答形式）がプロキシ経由で届くか
+//   noProxy:             NO_PROXY に一致する宛先はプロキシを迂回して直接届くか
+//   requestScopedUpload: リクエスト単位のディスパッチャーでバイナリ本文が壊れず送れるか（経由／迂回の両方）
+//   proxyReenable:       プロキシ設定 → 解除 → 別プロキシで再設定、が正しく切り替わるか
+//   httpsProxy:          https:// のプロキシ（プロキシ自体と TLS 接続）が使えるか（openssl がある場合のみ）
 interface BunProxyIntegrationResult {
   bunVersion: string;
   httpProxy: {
@@ -79,6 +103,14 @@ interface BunProxyIntegrationResult {
 }
 
 describe.skipIf(!BUN_AVAILABLE)('proxiedFetch Bun native proxy integration', () => {
+  // 【補足】全シナリオを 1 回の Bun プロセスで実行し、結果をまとめて検証する（Bun 起動コストを 1 回にするため）。
+  // 期待値のポイント:
+  //   - httpProxy: プロキシが代理応答するので targetHits は 0、プロキシに届いた URL にパスとクエリが残る。
+  //   - requestScopedUpload: 0x00〜0xff を含むバイト列が 16 進表現で完全一致（文字コード変換で壊れていない）。
+  //     迂回側では proxyHits が増えず（1 のまま）targetHits だけ増える。
+  //   - proxyReenable: 1 本目のプロキシ → 直接 → 2 本目のプロキシ、と応答本文が切り替わる。
+  //   - httpsProxy: 証明書を作れなかった環境では結果自体が undefined。
+  // 最後の 60_000 はこの it のタイムアウト（ミリ秒）。
   it('routes Bun HTTP proxy traffic through native fetch proxy support', async () => {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
     const packageRoot = path.resolve(currentDir, '../..');
@@ -165,6 +197,8 @@ describe.skipIf(!BUN_AVAILABLE)('proxiedFetch Bun native proxy integration', () 
   }, 60_000);
 });
 
+// 【補足】Bun でスクリプトを実行する。ホストのプロキシ環境変数を空にして、テスト外の設定が混ざらないようにする。
+// 失敗時は stdout / stderr をエラーメッセージに含め、元のエラーを cause に入れて原因を追いやすくする。
 async function runBunScript(
   scriptPath: string,
   packageRoot: string,
@@ -199,6 +233,8 @@ async function runBunScript(
   }
 }
 
+// 【補足】openssl で 127.0.0.1 / localhost 用の自己署名証明書（有効期限 1 日）を一時ディレクトリに作る。
+// openssl が無い・失敗した場合は undefined を返し、HTTPS プロキシのシナリオは実行されない。
 async function createHttpsProxyCert(
   tmpRoot: string,
 ): Promise<HttpsProxyCert | undefined> {
@@ -234,6 +270,7 @@ async function createHttpsProxyCert(
   }
 }
 
+// 【補足】標準出力の中から RESULT_PREFIX で始まる行を探し、その後ろの JSON を結果として解析する。
 function parseBunProxyResult(stdout: string): BunProxyIntegrationResult {
   const resultLine = stdout
     .split(/\r?\n/)
@@ -246,6 +283,9 @@ function parseBunProxyResult(stdout: string): BunProxyIntegrationResult {
   ) as BunProxyIntegrationResult;
 }
 
+// 【補足】Bun で実行するシナリオスクリプトのソースを文字列で生成する。fetch.ts を file:// URL で直接 import し、
+// テスト用のリセット関数（_resetProxyForTesting 等）でシナリオ間の状態をクリアしながら順に実行する。
+// テンプレートリテラルの中身は実行時の文字列値なので、内部にはコメントを追加しない。
 function buildBunProxyIntegrationScript(params: {
   fetchModuleUrl: string;
   cert: HttpsProxyCert | undefined;

@@ -20,6 +20,15 @@ import {
   type SubagentGeneratedContent,
 } from './subagentGenerator.js';
 
+// 【補足】このファイルの役割: subagentGenerator.ts の subagentGenerator()（ユーザーが自然言語で書いた
+// 「こういうサブエージェントが欲しい」という説明から、LLM に name / description / systemPrompt を
+// JSON で生成させる関数。/agents 作成ウィザード等から呼ばれる）の単体テスト。
+// LLM には接続せず、BaseLlmClient.generateJson をモックして次を検証する:
+//   - 空の説明は LLM を呼ぶ前に拒否する
+//   - プロンプト（ユーザー説明の埋め込み、システム指示、スキーマ、モデル）が正しく渡る
+//   - 必須項目の欠落・空文字・null/undefined 応答をエラーにする（不完全な定義を保存させないため）
+//   - API エラーはそのまま伝播する
+
 describe('subagentGenerator', () => {
   let mockClient: BaseLlmClient;
   let mockConfig: Config;
@@ -27,11 +36,14 @@ describe('subagentGenerator', () => {
 
   beforeEach(() => {
     // Create a mock client with generateJson method
+    // generateJson メソッドだけを持つモッククライアントを作る
     mockClient = {
       generateJson: vi.fn(),
     } as unknown as BaseLlmClient;
 
     // Create a mock config that returns the mock client and model
+    // モッククライアントとモデル名を返すモック Config を作る
+    // 【補足】`as unknown as Config` は必要なメソッドだけの部分オブジェクトを Config 型として扱うためのキャスト。
     mockConfig = {
       getBaseLlmClient: vi.fn().mockReturnValue(mockClient),
       getModel: vi.fn().mockReturnValue('qwen3-coder-plus'),
@@ -42,6 +54,8 @@ describe('subagentGenerator', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】空文字・空白のみの説明は無駄な API 呼び出しを避けるため事前に弾き、
+  // generateJson が一度も呼ばれないことまで確認する。
   it('should throw error for empty user description', async () => {
     await expect(
       subagentGenerator('', mockConfig, abortSignal),
@@ -76,10 +90,13 @@ describe('subagentGenerator', () => {
     expect(mockClient.generateJson).toHaveBeenCalledTimes(1);
 
     // Verify the call parameters - now it's a single object parameter
+    // 呼び出し引数を検証する（現在は 1 つのオブジェクト引数にまとめられている）
+    // 【補足】mock.calls[0] は 1 回目の呼び出しの引数配列、その [0] が第 1 引数。
     const generateJsonCall = (mockClient.generateJson as Mock).mock.calls[0];
     const callParams = generateJsonCall[0];
 
     // Check the contents
+    // contents（LLM へ送るメッセージ列）を確認する
     expect(callParams.contents).toHaveLength(1);
     expect(callParams.contents[0]?.role).toBe('user');
     expect(callParams.contents[0]?.parts?.[0]?.text).toContain(
@@ -87,6 +104,7 @@ describe('subagentGenerator', () => {
     );
 
     // Check other parameters
+    // その他の引数を確認する
     expect(callParams.abortSignal).toBe(abortSignal);
     expect(callParams.model).toBe('qwen3-coder-plus');
     expect(callParams.systemInstruction).toContain(
@@ -94,12 +112,15 @@ describe('subagentGenerator', () => {
     );
   });
 
+  // 【補足】LLM がスキーマを守らず必須項目を省いた場合でも、壊れたサブエージェント定義を
+  // 返さずエラーにすることを確認する。
   it('should throw error when LLM response is missing required fields', async () => {
     const userDescription = 'help with documentation';
     const incompleteResponse = {
       name: 'doc-helper',
       description: 'Helps with documentation',
       // Missing systemPrompt
+      // systemPrompt が欠けている
     };
 
     (mockClient.generateJson as Mock).mockResolvedValue(incompleteResponse);
@@ -184,6 +205,7 @@ describe('subagentGenerator', () => {
     const callParams = generateJsonCall[0];
 
     // Check user query (only message)
+    // ユーザーの問い合わせ（唯一のメッセージ）を確認する
     expect(callParams.contents).toHaveLength(1);
     const userQueryContent = callParams.contents[0]?.parts?.[0]?.text;
     expect(userQueryContent).toContain(userDescription);
@@ -192,11 +214,14 @@ describe('subagentGenerator', () => {
     );
 
     // Check that system prompt is passed correctly
+    // システムプロンプトが正しく渡されていることを確認する
     expect(callParams.systemInstruction).toContain(
       'You are an elite AI agent architect',
     );
   });
 
+  // 【補足】以下 2 件は応答そのものが null / undefined の場合でも TypeError で落ちず、
+  // 分かりやすいエラーメッセージになることを確認する。
   it('should throw error for null response from generateJson', async () => {
     const userDescription = 'security auditing';
     (mockClient.generateJson as Mock).mockResolvedValue(null);

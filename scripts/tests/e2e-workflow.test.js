@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: E2E/TUI 関連の GitHub Actions ワークフロー（.github/workflows/tui-parity.yml、
+// e2e.yml）と、そこから呼ばれるシェルスクリプト（.github/scripts/run-e2e-tests.sh、apt ミラーのプローブ等）を
+// YAML / 文字列として読み、CI の挙動を固定するメタテスト。AGENTS.md の
+// 「ワークフローを変えたら scripts/tests のメタテストも更新する」ルールの主要な対象。
+// 主な describe:
+//   - 'TUI product evidence'            : PR の変更ファイルから「どの TUI 検証レーンを走らせるか」を決める
+//                                         分類スクリプト（actions/github-script の中身）を実際に実行して検証する
+//   - 'e2e workflow'                     : e2e.yml のキャンセル方針・シャード再試行・Docker ロック・ディスク下限・
+//                                         ビルド共有・インストール再試行などの「形」を固定する
+//   - 'installed npm acceptance workflow' / 'installed distribution matrix workflow'
+//                                       : npm からインストールした製品での受け入れテストのジョブ構成を固定する
+// GitHub Actions の `${{ ... }}` 式は、JavaScript とほぼ同じ構文であることを利用し、new Function で評価して検証している。
+
 import {
   existsSync,
   readFileSync,
@@ -25,6 +38,9 @@ describe('TUI product evidence', () => {
     readFileSync('.github/workflows/tui-parity.yml', 'utf8'),
   );
   const steps = workflow.jobs.parity.steps;
+  // 【補足】changes ジョブの actions/github-script に書かれた JS 本文を、async 関数として組み立て直したもの。
+  // AsyncFunction コンストラクタは公開されていないため、async アロー関数のプロトタイプから取り出している。
+  // 引数 github / context / core は、github-script が本番で注入するオブジェクトと同じ名前。
   const classify = new (Object.getPrototypeOf(async () => {}).constructor)(
     'github',
     'context',
@@ -34,6 +50,9 @@ describe('TUI product evidence', () => {
   const serverFile = 'packages/managed-agent-server/src/main/java/Service.java';
   const companionFile =
     'packages/vscode-ide-companion/src/services/settingsWriter.ts';
+  // 【補足】impact(files, count, eventName, apiError): 偽の github（PR ファイル一覧 API）・context・core を与えて
+  // 分類スクリプトを実行し、core.setOutput で出力された値（outputs: レーンごとの 'true'/'false' と reason）を返す。
+  // apiError を渡すと API 呼び出しが失敗するケースを再現できる。ジョブサマリーへの書き込みも検証する。
   async function impact(
     files,
     count = files.length,
@@ -98,9 +117,12 @@ describe('TUI product evidence', () => {
     expect(summary.addRaw).toHaveBeenCalledWith(outputs.reason);
     return { outputs, core };
   }
+  // 【補足】component レーン（最低限の TUI 検証）が必要と判定されたかだけを返す簡易版。
   const required = async (...args) =>
     (await impact(...args)).outputs.component === 'true';
 
+  // 【補足】ジョブ/ステップの `if:` 式を、needs.changes の結果・cancelled()・github.event_name を与えて評価する。
+  // 式が無い（undefined）ステップは常に実行されるので true を返す。
   const condition = (
     expression,
     outputs,
@@ -126,6 +148,7 @@ describe('TUI product evidence', () => {
     'integration',
     'full',
   ];
+  // 【補足】選んだレーンだけ 'true'、他は 'false' にした outputs の期待値を作る。
   const flags = (selected) =>
     Object.fromEntries(
       lanes.map((lane) => [lane, String(selected.includes(lane))]),
@@ -284,6 +307,8 @@ describe('TUI product evidence', () => {
     },
   );
 
+  // 【補足】リネームは新旧両方のパスで判定すること、そして PR 作成者が自由に決められるファイル名
+  // （シェル注入や HTML を含みうる）をサマリーや reason にそのまま出さないこと（セキュリティ）を確認する。
   it('unions both rename paths and reports only fixed reasons, never untrusted path text', async () => {
     const filename = 'packages/unknown/$(touch injected)\n<script>.ts';
     const files = [
@@ -304,6 +329,8 @@ describe('TUI product evidence', () => {
     expect(outputs.reason).not.toContain(filename);
   });
 
+  // 【補足】API エラー時は分類ジョブを失敗させつつ、後続ジョブは全レーン（フル実行）で走ることを確認する。
+  // 検証が抜け落ちる（＝何も走らない）より、多めに走る方を安全側とする設計。
   it('fails the classifier on API errors but routes all downstream full steps even without outputs', async () => {
     const { outputs, core } = await impact(
       [],
@@ -375,6 +402,9 @@ describe('TUI product evidence', () => {
     },
   );
 
+  // 【補足】ワークフローのステップの run スクリプトを bash で実際に実行する。npx を偽のシェル関数に置き換え、
+  // 呼び出しごとに「ランタイム:レンダラー」と引数を出力させて記録する（FAIL_LEG に一致する脚では失敗させる）。
+  // 戻り値の calls を見れば、どの脚でどのテストファイルが実行されたかが分かる。
   const runAcceptance = (step, outputs, failLeg = '') => {
     const root = mkdtempSync(join(tmpdir(), 'tui-workflow-test-'));
     mkdirSync(join(root, 'integration-tests'));
@@ -409,6 +439,7 @@ describe('TUI product evidence', () => {
       rmSync(root, { recursive: true, force: true });
     }
   };
+  // 【補足】レーン名 → そのレーンで実行する interactive テストファイル名（拡張子なし）の対応表。
   const groupFiles = {
     render: ['tui-migration', 'statusline-parity'],
     input: ['tui-input-ownership', 'tui-editor-parity', 'tui-clipboard-source'],
@@ -483,6 +514,7 @@ describe('TUI product evidence', () => {
     },
   );
 
+  // 【補足】ある脚（例: node:ink）が失敗しても残りの脚は最後まで実行し、最終的な終了コードは失敗のまま保つことを確認する。
   it('keeps checkpoint separate and preserves failure after running the remaining serial legs', () => {
     const outputs = flags(['component', 'recovery']);
     const targeted = runAcceptance(
@@ -548,6 +580,9 @@ describe('TUI product evidence', () => {
     }
   });
 
+  // 【補足】ランナーの信頼境界: 外部フォークからの PR は GitHub ホストランナー、メンバーや同一リポジトリからの PR は
+  // セルフホスト（ecs-qwen）で動くことを runs-on 式の評価で確認する。分類ジョブはチェックアウトせず
+  // （PR のコードを実行しない）github-script だけで動くことも確認する。
   it('preserves runner trust boundaries and the no-checkout classifier', () => {
     for (const job of ['changes', 'parity', 'noflicker']) {
       const routing = workflow.jobs[job]['runs-on'];
@@ -1026,6 +1061,8 @@ describe('TUI product evidence', () => {
   });
 });
 
+// 【補足】e2e.yml（メインの E2E ワークフロー）と run-e2e-tests.sh / build_sandbox.js の形を固定するテスト群。
+// 多くのテストは過去の CI 障害（コメント中の run 番号・issue 番号）の再発防止として追加されている。
 describe('e2e workflow', () => {
   const workflow = readFileSync('.github/workflows/e2e.yml', 'utf8');
   const e2eRunScript = readFileSync('.github/scripts/run-e2e-tests.sh', 'utf8');
@@ -1132,6 +1169,7 @@ describe('e2e workflow', () => {
     ).toBe(true);
   });
 
+  // 【補足】エージェントループの実装切り替え（current / unified / kernel）を夜間に比較実行する matrix の検証。
   describe('agent-loop legs (#17045)', () => {
     // The nightly signal each surface's default change waits on: a Linux
     // sandbox:none leg and an OpenTUI leg with the shared loop on, and the
@@ -1272,6 +1310,8 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】Docker サンドボックスイメージの準備: 共有 Docker ホスト上でのロック制御、イメージの再利用、
+  // apt ミラーの自動選択、古いイメージの掃除などを検証する。
   describe('sandbox image preparation', () => {
     const steps = yml.jobs['e2e-test-linux'].steps;
     const setupStep = steps.find((step) => step.name === 'Set up Docker');
@@ -1618,6 +1658,7 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】sandbox:none シャードの 1 回限りの再試行と、ジョブ残り時間による再試行可否判定の「形」を固定する。
   describe('sandbox:none shard retry', () => {
     // Runs 33293739505, 33302550436 and 33317457036 each failed the
     // sandbox:none leg at the 'Run E2E tests' step with zero vitest FAIL
@@ -1750,6 +1791,7 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】macOS ランナーは枠が少ないため、main への push ではシャード数を 1 に減らす設定の検証。
   describe('macOS lane capacity', () => {
     const macosJob = () => yml.jobs['e2e-test-macos'];
 
@@ -1807,6 +1849,7 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】root 所有のまま残った Docker ロックディレクトリの所有権をランナーユーザーへ戻す処理の検証。
   describe('docker lock cache ownership heal', () => {
     // Run 35054004633 (#11990) failed exactly the two steps that open
     // ~/.cache/qwen-code-ci/docker-sandbox-daemon.lock — 'Run E2E tests'
@@ -1857,6 +1900,7 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】ディスク残量が下限を割っていたら早期に失敗させるゲート（check-disk-floor.sh）の配置の検証。
   describe('disk floor gate', () => {
     // The E2E lane's slice of #10035 (#12764): run 36241138248 lost the
     // sandbox:none leg when the saturated pool host's runner worker died on
@@ -2005,6 +2049,7 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】ビルド成果物のダウンロード（とその再試行）に時間上限を設ける設定の検証。
   describe('artifact download time-boxing', () => {
     // #12132: each leg downloads the shared archive twice — once, and again
     // from the retry that only fires when the first attempt failed. Only the
@@ -2101,6 +2146,7 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】ビルドを 1 回だけ行い、各テスト脚はその成果物アーカイブを展開して使う構成の検証。
   describe('one build for every leg', () => {
     // Each leg used to build and bundle on its own runner — 4–8 minutes on a
     // hosted VM, 10–17 on a busy pool host, eleven times per run. The `build`
@@ -2231,6 +2277,7 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】依存関係インストール（pnpm install）を必ず上限付き再試行ループで包むことの検証。
   describe('install retry', () => {
     // Run 34700339334 died at the build job's bare `npm ci` before any test
     // ran — the same install reproduces clean at that commit, so the failure
@@ -2444,12 +2491,16 @@ describe('e2e workflow', () => {
     });
   });
 
+  // 【補足】E2E の一時ファイルを /tmp ではなく /var/tmp 配下に作り、終了時に削除することを確認する。
+  // 【推測】/tmp が tmpfs（メモリ上）で容量が小さいホストや、他ジョブとの共有による汚染を避けるため。
   it('routes Linux E2E scratch files away from /tmp', () => {
     expect(e2eRunScript).toContain('mktemp -d /var/tmp/qwen-ci-XXXXXX');
     expect(e2eRunScript).toContain('rm -rf "$QWEN_CI_TMPDIR"');
   });
 });
 
+// 【補足】npm 公開形式の成果物をインストールして受け入れテストを行う installed-npm ジョブの検証。
+// PR では走らせず、夜間と手動実行だけで動くこと、再試行なし・未処理エラーを無視しないことを確認する。
 describe('installed npm acceptance workflow', () => {
   const workflow = parse(
     readFileSync('.github/workflows/tui-parity.yml', 'utf8'),
@@ -2497,6 +2548,8 @@ describe('installed npm acceptance workflow', () => {
   });
 });
 
+// 【補足】installed-npm が作った正規（canonical）のアーティファクトを、複数の POSIX ホスト・Node/npm の組み合わせで
+// インストールして検証する installed-distribution ジョブの構成を固定する。
 describe('installed distribution matrix workflow', () => {
   const workflow = parse(
     readFileSync('.github/workflows/tui-parity.yml', 'utf8'),

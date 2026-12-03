@@ -11,7 +11,25 @@ import type { Config, SDKMessage } from '@qwen-code/core';
 import { createAcpSessionHost } from './acpSessionHost.js';
 import { createDefaultAcpModelAdapter } from './acpSupport.js';
 
+// 【補足】このファイルの役割: acpSessionHost.ts（ACP セッション 1 つ分のイベント処理）で、複数の prompt が
+// 並行して存在するときのライフサイクル（いつ・どの結果で session/prompt の応答を返すか）を検証するテスト。
+// 用語:
+//   - main: 現在実行中のターンを起動した prompt。出力（agent_message_chunk 等）と使用量はこれに帰属する。
+//   - injected（途中取り込み）: ターン実行中に利用者が送った追加 prompt（例: "stop"）のうち、エンジン（core）が
+//     実行中のターンに取り込んだもの。そのターンの最終状態（stopReason やエラー）を共有するが、
+//     出力を奪ったり使用量を二重計上したりしない（AcpPendingCommand.turnCommandUuid で main に紐付く）。
+//   - queued: 取り込まれずに次のターンを待つ prompt。
+//   - background: タスク通知などで内部的に始まるターン（応答を待つ session/prompt が無い）。
+// テストは host.events.emit() でエンジンからのイベントを直接流し込み、各 prompt の Promise の解決内容を確認する。
+
 describe('ACP concurrent prompt lifecycle', () => {
+  // 【補足】最小限のフェイク Config と ACP 接続で本物の createAcpSessionHost を作る共通フィクスチャ。
+  // state.active = true にして、セッションが利用中（イベントを処理する）状態にする。
+  // 返すヘルパー:
+  //   lifecycle(uuid, 状態, engine): コマンドの開始・完了・取消イベントを流す。engine=true なら
+  //     エンジン由来の SDK メッセージ（command_lifecycle、途中取り込みコマンドで使う）、
+  //     false なら ThreadManager 由来の commandLifecycle イベント（通常のターン起動コマンド）として送る。
+  //   result(value): ターンの最終結果（SDK の result メッセージ）を流す。
   function fixture() {
     const connection = {
       sessionUpdate: vi.fn(async () => ({})),
@@ -68,10 +86,22 @@ describe('ACP concurrent prompt lifecycle', () => {
     return { host, state, connection, lifecycle, result };
   }
 
+  // 【補足】中心となるシナリオ。手順:
+  //   1. main を開始（ツール公開担当 toolPublisher が作られる）。
+  //   2. injected-1/2 を送り、エンジンが user メッセージとして再生（isReplay）し、取り込み開始を通知する。
+  //      さらに queued を送る（まだ開始されない）。
+  //   3. この時点でもアクティブなコマンドは main のままで、toolPublisher も差し替わらない（出力を奪わない）。
+  //   4. injected の completed が result より先に来ても、まだ確定しない（finalized=false。ターンの結果待ち）。
+  //   5. result と main の completed で、main は合計トークン 15 で解決し、injected は end_turn・使用量 0 で解決する
+  //      （使用量を二重計上しない）。ストリーム出力は agent_message_chunk としてクライアントへ送られている。
+  //   6. 残るのは queued だけで、次のターンとして処理され、自分の使用量（5）で解決する。
+  //   7. 遅れて届いた古い lifecycle イベント（injected-1 の completed 再送）は無視され、保留は 0 件になる。
   it('settles consumed prompts with the turn without stealing output or duplicating usage', async () => {
     const { host, state, connection, lifecycle, result } = fixture();
     const main = host.beginPrompt('main', 'hello');
     lifecycle('main', 'started');
+    // 【補足】イベントは state.eventChain（Promise チェーン）で直列に処理されるため、これを await すると
+    // それまでに流したイベントの処理完了を待てる。
     await state.eventChain;
     const publisher = state.toolPublisher;
     const injected = ['injected-1', 'injected-2'].map((uuid) => {
@@ -158,6 +188,8 @@ describe('ACP concurrent prompt lifecycle', () => {
     expect(state.pendingCommands.size).toBe(0);
   });
 
+  // 【補足】injected の completed が先に届いていても、すぐに end_turn で返してしまわず、ターンの最終結果を待って
+  // 同じ stopReason（モデルの応答拒否 refusal / 最大ターン数到達 max_turn_requests）を main と injected の両方に返すこと。
   it.each([
     ['refusal', { subtype: 'success', stop_reason: 'refusal' }],
     ['max_turn_requests', { subtype: 'error_max_turns' }],
@@ -181,6 +213,12 @@ describe('ACP concurrent prompt lifecycle', () => {
     },
   );
 
+  // 【補足】ターンが失敗したとき、main と取り込み済みの injected の両方が、同じ原因に対応するエラーコードで
+  // reject されること（保留コマンドも残らない）:
+  //   - result error（実行中エラー error_during_execution）→ 500
+  //   - budget（費用上限 error_max_budget_usd）→ 429
+  //   - turnFailed（上流 API の失敗。エラーの status 502 を引き継ぐ）→ 502
+  // Promise.allSettled は全 Promise の成否を待って { status, value/reason } の配列で返す（1 つが失敗しても中断しない）。
   it.each([
     ['result error', 500],
     ['budget', 429],
@@ -220,6 +258,9 @@ describe('ACP concurrent prompt lifecycle', () => {
     },
   );
 
+  // 【補足】取り込まれる前に取り消された prompt（dropped）は cancelled で返すが、実行中の main の
+  // toolPublisher やアクティブ状態は壊さないこと。未知の uuid の lifecycle イベントは無視されること。
+  // その後 main が取り消されると、取り込み済みの injected も cancelled で返る。
   it('cancels an unconsumed command without destroying the active tool publisher', async () => {
     const { host, state, lifecycle } = fixture();
     const main = host.beginPrompt('main', 'hello');
@@ -246,6 +287,9 @@ describe('ACP concurrent prompt lifecycle', () => {
     });
   });
 
+  // 【補足】messageReplay（合成 user メッセージ isSynthetic）で内部のバックグラウンドターンが始まり、
+  // その途中で本物の prompt が取り込まれた場合。バックグラウンドターン自体には応答先が無いが、
+  // 取り込まれた prompt にはそのターンの結果（ここでは refusal）を返す必要がある。
   it('settles a real prompt consumed during an internal background turn', async () => {
     const { host, state, lifecycle, result } = fixture();
     host.events.emit({
@@ -264,6 +308,8 @@ describe('ACP concurrent prompt lifecycle', () => {
     expect(state.pendingCommands.size).toBe(0);
   });
 
+  // 【補足】同じくバックグラウンドターンが失敗した場合（失敗 result / turnFailed イベント）、
+  // 取り込まれた prompt は 500 エラーで reject されること。
   it.each(['result', 'turnFailed'])('rejects a prompt consumed by a failed background turn (%s)', async (source) => {
     const { host, state, lifecycle, result } = fixture();
     host.events.emit({ kind: 'messageReplay', commandUuid: 'background', message: { type: 'user', isSynthetic: true } });
@@ -278,6 +324,8 @@ describe('ACP concurrent prompt lifecycle', () => {
     expect(state.pendingCommands.size).toBe(0);
   });
 
+  // 【補足】cancelPendingPrompts()（利用者の取消）でも dispose()（セッション破棄）でも、main / injected / queued の
+  // すべての保留 prompt が cancelled で解決され、保留が残らないこと（クライアントの応答待ちが永遠に終わらない事態の防止）。
   it.each(['cancel', 'dispose'])(
     'cleans up all pending prompts on %s',
     async (action) => {

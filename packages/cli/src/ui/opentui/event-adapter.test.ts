@@ -3,6 +3,15 @@
  * Copyright 2026 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: event-adapter.ts の検証。core の会話ループ（GeminiClient の sendMessageStream）が
+// 送り出すストリームイベント（ServerGeminiStreamEvent: content / thought / tool_call_request / finished / error / retry など）を、
+// OpenTUI 版 UI が扱う「UI 非依存（neutral）なイベント」（OpenTuiStreamEvent: text / thinking / tool-start / segment-end ...）
+// に変換するアダプターをテストする。主な対象:
+//   - createEventMapper(): イベント 1 件を受け取り、UI イベントの配列を返す変換関数を作る（状態を持つ。例: 思考ブロックの開閉）
+//   - renderResultDisplay(): ツール結果の表示用データ（resultDisplay）を文字列にする
+//   - toolResultEvent(): ツール結果を構造化ペイロード（diff / todos / ansi / subagentSummary など）付きの UI イベントにする
+// 変換結果は live-session.ts / live-session-model.ts で画面の履歴に積まれる。
+// 多くのテストは Ink 版（useGeminiStream.ts など）と同じ文言・挙動になっていること（ink parity）を確認している。
 import { describe, it, expect } from 'vitest';
 import { emptyGoalSnapshot } from '@qwen-code/qwen-code-core/goals/goal-protocol.js';
 import {
@@ -15,9 +24,14 @@ import {
   toolResultEvent,
 } from './event-adapter.js';
 
+// 【補足】createEventMapper が返す関数の第 1 引数の型（＝入力イベント型）を取り出す。
+// Parameters<F>[0] は関数型 F の第 1 引数の型、ReturnType<F> は戻り値の型を得る TypeScript の組み込み型。
+// テストでは簡略化したオブジェクトを `as unknown as AnyEv` で無理やりこの型に見せている（Java のキャストに近いが実行時チェックはない）。
 type AnyEv = Parameters<ReturnType<typeof createEventMapper>>[0];
 
 describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
+  // 【補足】クォータ（利用枠）超過の結果は i18n で現在の言語（ここでは繁体字中国語）の文言に変換されるが、
+  // 普通のテキストはそのまま返すこと。言語設定はグローバルなので finally で英語に戻す。
   it('formats marked quota results without touching ordinary text', async () => {
     const { initializeI18n, setLanguageAsync } = await import(
       '../../i18n/index.js'
@@ -34,6 +48,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       await setLanguageAsync('en');
     }
   });
+  // 【補足】Advisor（レビュー役モデル）の助言はそのまま表示テキストに、過去の構造化レビューは Markdown の見出し付きに整形される。
   it('formats native Advisor advice and historical structured reviews', () => {
     expect(
       toolResultEvent('consult', {
@@ -57,6 +72,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ).toContain('## Verdict\n\nSound.');
   });
 
+  // 【補足】モデル本文（content）はテキストの差分（delta）イベントになる。
   it('maps content to text delta', () => {
     const map = createEventMapper();
     expect(
@@ -64,6 +80,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ).toEqual([{ type: 'text', delta: 'hello' }]);
   });
 
+  // 【補足】content に画像（inlineData: Base64 データ）を含むパートがあれば、テキストとは別の image イベントにする。
   it('maps content inlineData parts to image events', () => {
     const map = createEventMapper();
     expect(
@@ -81,6 +98,8 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ]);
   });
 
+  // 【補足】思考（thought）の出力中に本文が始まったら、先に thinking-end を出して思考ブロックを閉じる。
+  // マッパーが「思考中かどうか」の状態を持っていることを確認するテスト。
   it('closes thought before first content', () => {
     const map = createEventMapper();
     expect(
@@ -94,6 +113,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ).toEqual([{ type: 'thinking-end' }, { type: 'text', delta: 'answer' }]);
   });
 
+  // 【補足】ツール呼び出しの要求は tool-start（引数があれば tool-args も）に、応答は tool-end に変換される。
   it('maps tool request/response', () => {
     const map = createEventMapper();
     const s = map({
@@ -105,6 +125,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ]);
     // ink's `ui.showToolCallArgs` row reads the call's raw arguments, so they
     // ride the stream right behind the card that opens.
+    // 日本語: Ink 版の `ui.showToolCallArgs` 設定で表示する行は呼び出しの生の引数を読むので、開いたカードの直後にストリームで流す。
     expect(
       map({
         type: 'tool_call_request',
@@ -122,6 +143,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ).toEqual([{ type: 'tool-end', id: 'c1', success: true, summary: 'ok' }]);
   });
 
+  // 【補足】ファイル編集ツールの結果（fileDiff）は文字列化せず、diff 描画用の構造化データとして渡す。
   it('carries FileDiff resultDisplay as a structured diff payload', () => {
     const map = createEventMapper();
     const fileDiff = '@@ -1,1 +1,1 @@\n-old\n+new';
@@ -143,6 +165,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ]);
   });
 
+  // 【補足】TodoWrite ツールの結果（todo_list）は構造化された todos としてそのまま渡す。
   it('carries TodoWrite resultDisplay as a structured todos payload', () => {
     const map = createEventMapper();
     const out = map({
@@ -171,6 +194,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】不正な todo 項目（id がない・文字列など）は捨て、正しい項目だけ残す。外部（モデル）由来のデータへの防御。
   it('drops malformed todo entries but keeps valid ones', () => {
     const map = createEventMapper();
     const out = map({
@@ -195,6 +219,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】シェル出力の ANSI 色付きトークングリッドを構造化データとして渡す。不正な行は空行に置き換える。
   it('carries AnsiOutputDisplay as a structured token grid', () => {
     const map = createEventMapper();
     const grid = [
@@ -235,6 +260,9 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】「早すぎる完了（premature done）」の修正: core の finished は 1 回のモデル応答の終わりにすぎず、
+  // ツール呼び出しが続く場合もある。そのため done（ターン終了）ではなく segment-end（区切り）に変換する。
+  // 同時にリトライのカウントダウン表示を消す（retry-countdown-clear）。
   describe('finished (premature-done fix)', () => {
     it('maps finished(STOP) to a segment marker, not done', () => {
       const map = createEventMapper();
@@ -254,6 +282,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】STOP 以外の終了理由（MAX_TOKENS など）では、Ink 版と同じ「途中で切れた」警告文を出す。
     it('warns on non-STOP finish reasons (ink truncation copy)', () => {
       const map = createEventMapper();
       const out = map({
@@ -279,6 +308,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       });
     });
 
+    // 【補足】安全性による停止では、プロバイダーが返した拒否メッセージ（finishMessage）があればそれを優先して表示する。
     it('prefers the provider refusal message', () => {
       const map = createEventMapper();
       const out = map({
@@ -294,6 +324,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       });
     });
 
+    // 【補足】安全性以外の理由ではプロバイダーの文言を表示せず、用意した定型文を使う（外部由来テキストをそのまま出さない）。
     it('keeps the curated notice when a non-safety reason carries provider text', () => {
       const map = createEventMapper();
       const out = map({
@@ -316,6 +347,8 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】エラーイベント。formatError（parseAndFormatApiError を差し込む口）がなければ生のメッセージ、あれば整形結果を表示し、
+  // Ctrl+Y で再試行できるヒントを付ける。
   describe('error events', () => {
     it('falls back to the raw message without a formatter', () => {
       const map = createEventMapper();
@@ -352,9 +385,12 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】以前は変換されずに捨てられていた core イベント群の検証（圧縮・リトライ・モデル切り替え・上限超過・ループ検出・フックなど）。
   describe('previously dropped core events', () => {
     // ink parity: useGeminiStream's handleChatCompressionEvent adds a
     // `type: 'info'` history item (InfoMessage row) for auto-compact.
+    // 日本語: Ink 版との互換。useGeminiStream の handleChatCompressionEvent は自動圧縮（auto-compact）時に
+    // `type: 'info'` の履歴項目（InfoMessage 行）を追加する。
     it('maps chat_compressed to an info notice with token counts', () => {
       const map = createEventMapper({ getModelName: () => 'qwen3-max' });
       const out = map({
@@ -373,6 +409,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】画像（スクリーンショット）の蓄積による圧縮では専用の説明文と警告を表示する。
     it('labels image-overflow compaction triggers', () => {
       const map = createEventMapper({ getModelName: () => 'm' });
       const out = map({
@@ -398,6 +435,8 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       );
     });
 
+    // 【補足】リトライイベントは、待ち時間・試行回数などを持つカウントダウン表示イベントになる。
+    // skipDelay は待機をスキップするコールバックで、UI からキー操作で呼べるようにそのまま渡す。
     it('maps retry with retryInfo to a structured countdown event', () => {
       const map = createEventMapper();
       const skipDelay = () => {};
@@ -424,6 +463,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】continuation（応答の続きを取りに行く）リトライでは isContinuation をそのまま渡す。
     it('maps a continuation retry, passing isContinuation through', () => {
       const map = createEventMapper();
       const out = map({
@@ -454,12 +494,15 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     it('forwards isContinuation on the countdown clear (R2-50)', () => {
       // Core's continuation/recovery retries carry isContinuation without
       // retryInfo; the backend keys keep-vs-discard on it like ink does.
+      // 日本語: core の継続／回復リトライは retryInfo なしで isContinuation を持つ。バックエンドは Ink 版と同様に、
+      // これを見て途中までの出力を残すか捨てるかを決める。
       const map = createEventMapper();
       expect(
         map({ type: 'retry', isContinuation: true } as unknown as AnyEv),
       ).toEqual([{ type: 'retry-countdown-clear', isContinuation: true }]);
     });
 
+    // 【補足】推定値のトークン数には「~」を付ける（Ink 版の formatCount と同じ）。
     it('marks estimated token counts with ~ (R2-3, ink formatCount parity)', () => {
       const map = createEventMapper({ getModelName: () => 'm' });
       const out = map({
@@ -474,6 +517,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       expect((out[1] as { text: string }).text).not.toContain('~1200');
     });
 
+    // 【補足】モデルが使えず別モデルへ切り替えた（fallback）ことを通知する。
     it('maps model_fallback to a retry clear + info notice', () => {
       const map = createEventMapper();
       const out = map({
@@ -490,6 +534,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】セッションのトークン上限超過は、エラーと対処法（/clear・設定の sessionTokenLimit・/compress）を表示する。
     it('maps session_token_limit_exceeded to error + solutions', () => {
       const map = createEventMapper();
       const out = map({
@@ -518,6 +563,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】ループ検出（同じツール呼び出しの繰り返しなど）で処理を止めたことを警告する。
     it('maps loop_detected to the halt warning text', () => {
       const map = createEventMapper();
       const out = map({ type: 'loop_detected' } as unknown as AnyEv);
@@ -531,6 +577,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】原因が分かるループ検出（1 ターンのツール呼び出し上限など）では、ヘッドレスモードと同じ詳しい説明を出す。
     it('maps a loop_detected with a known cause to the headless explanation', () => {
       const map = createEventMapper();
       const out = map({
@@ -572,6 +619,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】フックが返したシステムメッセージは stop-hook-message（Markdown 表示）になる。
     it('maps hook_system_message to a stop-hook markdown message', () => {
       const map = createEventMapper();
       const out = map({
@@ -597,6 +645,8 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】UserPromptSubmit フックがプロンプトをブロックした場合、理由と元のプロンプトを表示する。
+    // canonicalHistoryItem は、保存・再開（チェックポイント）用に整形前の正規の履歴項目を持たせたもの。
     it('maps user_prompt_submit_blocked to reason + original prompt', () => {
       const map = createEventMapper();
       const out = map({
@@ -619,6 +669,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】表示する元プロンプトは sanitizeSensitiveText で API キーなどの秘密情報を伏せ字にする（R1-79）。
     it('redacts the echoed prompt through sanitizeSensitiveText (R1-79)', () => {
       const map = createEventMapper();
       const out = map({
@@ -633,6 +684,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       expect(text).not.toContain('sk-abcdefghijklmnopqrstuvw');
     });
 
+    // 【補足】表示する元プロンプトは 200 文字（末尾 ... を含む）で切り詰める。
     it('truncates the echoed prompt at 200 chars (R1-79)', () => {
       const map = createEventMapper();
       const long = 'x'.repeat(300);
@@ -648,6 +700,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       expect(echoed.endsWith('...')).toBe(true);
     });
 
+    // 【補足】Stop フックが繰り返し実行された（ループ）場合、最後の失敗理由を表示する。
     it('maps stop_hook_loop to the hook error text', () => {
       const map = createEventMapper();
       const out = map({
@@ -674,10 +727,13 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】ゴール（/goal 機能: 達成条件を設定してエージェントに作業を続けさせる）の状態イベントの変換。
   describe('goal events', () => {
     // ink parity: addItem({type: 'goal_state', snapshot, cause}) renders via
     // GoalStatusMessage (GoalStateCard) — the adapter passes the snapshot
     // through untouched.
+    // 日本語: Ink 版との互換。addItem({type: 'goal_state', snapshot, cause}) は GoalStatusMessage（GoalStateCard）で描画される。
+    // アダプターはスナップショットを手を加えずにそのまま渡す。
     it('maps goal_state with a displayable cause to a goal event', () => {
       const map = createEventMapper();
       const snapshot = {
@@ -712,6 +768,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       );
     });
 
+    // 【補足】表示対象でない原因（ターン終了ごとの更新など）では何も出さない。毎ターン表示されると画面が埋まるため。
     it('stays silent for non-displayable causes', () => {
       const map = createEventMapper();
       expect(
@@ -736,6 +793,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ).toEqual([]);
     });
 
+    // 【補足】同じスナップショットが続いても重複除去はしない（Ink 版と同じ）。
     it('does not dedupe consecutive displayable snapshots (ink parity)', () => {
       const map = createEventMapper();
       const value = { goal: { objective: 'ship it', status: 'active' } };
@@ -775,6 +833,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ]);
     });
 
+    // 【補足】未知のイベント型は無視して空配列を返す（例外にしない）。core 側にイベントが増えても UI が壊れないようにするため。
     it('ignores an event type it does not know', () => {
       const map = createEventMapper();
       expect(
@@ -797,6 +856,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     ).toBe('hello world\nline2');
   });
 
+  // 【補足】引用（citation）の表示は設定 showCitations() で切り替えられる（R1-20）。
   describe('citation visibility gate (R1-20)', () => {
     it('suppresses citations when showCitations() is false', () => {
       const map = createEventMapper({ showCitations: () => false });
@@ -819,6 +879,8 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】さまざまな構造化ツール結果（計画・チーム結果・サブエージェント実行・指摘一覧・画像・MCP 進捗・シェル結果など）を
+  // 1 行〜数行の表示文字列に変換するときの文言を固定する。
   describe('renderResultDisplay structured displays (R1-66/68)', () => {
     it('renders plan_summary as message + plan', () => {
       expect(
@@ -847,6 +909,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ).toBe('S\nN');
     });
 
+    // 【補足】サブエージェント（task ツール）の実行結果は Ink 版と同じ 1 行の要約（ツール数・サブエージェント数・時間・トークン数）になる。
     it('renders task_execution as ink one-line summary (R1-68)', () => {
       expect(
         renderResultDisplay({
@@ -879,6 +942,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       );
     });
 
+    // 【補足】実行中のサブエージェントは別の一覧（roster）に表示されるので、結果としては何も描画しない。
     it('renders nothing for a task_execution that is still running', () => {
       expect(
         renderResultDisplay({
@@ -978,6 +1042,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       ).toBe('Deploy where?\nStaging');
     });
 
+    // 【補足】MCP アプリの結果は HTML を表示せず（漏洩・表示崩れ防止）、代替テキストだけを使う。
     it('renders mcp_app with its fallbackText only', () => {
       expect(
         renderResultDisplay({
@@ -989,6 +1054,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
     });
   });
 
+  // 【補足】toolResultEvent がどのペイロード（todos / subagentSummary / テキスト）を優先して載せるかの検証。
   describe('toolResultEvent payload precedence', () => {
     it('keeps a todo list structured instead of flattening it to JSON', () => {
       const todos = [
@@ -1043,6 +1109,7 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
       );
     });
 
+    // 【補足】画像を説明文に置き換えた旨の通知（vision-bridge notice）は、どのペイロードが選ばれても付いてくる。
     it('rides the vision-bridge notice on whichever payload wins', () => {
       expect(
         toolResultEvent('c1', { type: 'todo_list', todos: [] }, 'bridged 2'),
@@ -1057,6 +1124,9 @@ describe('event-adapter (ServerGeminiStreamEvent -> neutral)', () => {
   });
 });
 
+// 【補足】チェックポイント（セッション保存）用の canonicalHistoryItem には、表示用に整形・切り詰める前の
+// 生のデータ（長いプロンプトやゴールのスナップショットそのもの）が入ることを確認する。
+// toBe(snapshot) は同じオブジェクト参照であること（Java の == 相当）を確かめている。
 it('keeps unformatted blocked, stop-loop and full goal payloads for checkpoints', () => {
   const mapper = createEventMapper();
   const blocked = {
@@ -1110,6 +1180,8 @@ it('keeps unformatted blocked, stop-loop and full goal payloads for checkpoints'
   ).toBe(snapshot);
 });
 
+// 【補足】ネイティブ履歴を再生（セッション復元）した後でも、最初のモデルイベントに割り当てる履歴 id が
+// 復元済みの id と衝突しないこと（負の方向に採番され、既存より小さい値になる）を確認する。
 it('allocates a distinct source for the first model event after replaying native history', () => {
   const original = { id: -1000000, type: 'info' as const, text: 'restored' };
   const restored = foldLiveEvent([], {

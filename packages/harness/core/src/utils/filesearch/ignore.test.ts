@@ -15,7 +15,18 @@ import {
 import { BRAND_IGNORE_FILE_NAME } from '../../config/constants.js';
 import { FileDiscoveryService } from '../../services/fileDiscoveryService.js';
 
+// 【補足】このファイルの役割: ignore.ts の Ignore クラスと loadIgnoreRules() の単体テスト。
+// Ignore は .gitignore 形式のパターンを 3 種類のフィルタに振り分けて保持する:
+//   - getDirectoryFilter(): ディレクトリ除外用（crawler.ts の crawl() が走査中の枝刈りに使う）
+//   - getFileFilter(): ファイルパターン用
+//   - getPathFilter(): 最終判定用。ディレクトリパターンをその配下のファイルにも適用する
+//     （fileSearch.ts の FileSearch.search() が結果を返す直前に使う）
+// loadIgnoreRules() は FileDiscoveryService から .gitignore / ブランド ignore ファイルの場所を受け取り、
+// さらに .ignore / .rgignore（ripgrep 互換）と常に除外する '.git/' を加えて Ignore を組み立てる。
+
 describe('Ignore', () => {
+  // 【補足】'foo/' のように末尾 '/' のパターンはディレクトリ除外に入り、'*.log' や 'foo.js' のように
+  // 拡張子（ドット）を含むパターンはディレクトリ除外に入らないことを確認する。
   describe('getDirectoryFilter', () => {
     it('should ignore directories matching directory patterns', () => {
       const ig = new Ignore().add(['foo/', 'bar/']);
@@ -33,6 +44,8 @@ describe('Ignore', () => {
     });
   });
 
+  // 【補足】getFileFilter はファイルパターンだけを見るので、'foo/' のようなディレクトリパターンでは
+  // 'foo/file.txt' も除外されない（配下まで含めた判定は getPathFilter の役割）。
   describe('getFileFilter', () => {
     it('should not ignore files with directory patterns', () => {
       const ig = new Ignore().add(['foo/', 'bar/']);
@@ -50,6 +63,7 @@ describe('Ignore', () => {
     });
   });
 
+  // 【補足】getPathFilter は全パターンで判定するため、'dist/' が 'dist/index.js' にも効く。
   describe('getPathFilter', () => {
     it('should apply directory patterns to contained files', () => {
       const pathFilter = new Ignore().add('dist/').getPathFilter();
@@ -68,19 +82,26 @@ describe('Ignore', () => {
     expect(fileFilter('baz.js')).toBe(false);
   });
 
+  // 【補足】getFingerprint() は crawlCache のキャッシュキーの材料。配列で渡しても改行区切り文字列で
+  // 渡しても同じルールなら同じ値になり、ルールが増えれば変わること（＝キャッシュの誤ヒットを防ぐ）を確認する。
   it('should return a stable and consistent fingerprint', () => {
     const ig1 = new Ignore().add(['foo', '!bar']);
     const ig2 = new Ignore().add('foo\n!bar');
 
     // Fingerprints should be identical for the same rules.
+    // 同じルールならフィンガープリントは同一になるはず
     expect(ig1.getFingerprint()).toBe(ig2.getFingerprint());
 
     // Adding a new rule should change the fingerprint.
+    // ルールを追加するとフィンガープリントは変わるはず
     ig2.add('baz');
     expect(ig1.getFingerprint()).not.toBe(ig2.getFingerprint());
   });
 });
 
+// 【補足】loadIgnoreRules() の検証。一時ディレクトリに実際の ignore ファイルを作り、
+// FileDiscoveryService の respectGitIgnore / respectBrandIgnore 設定に応じて読み込まれるかを見る。
+// '.git': {} を作るのは、.gitignore を読む条件（Git リポジトリであること）を満たすため。
 describe('loadIgnoreRules', () => {
   let tmpDir: string;
 
@@ -170,6 +191,10 @@ describe('loadIgnoreRules', () => {
     expect(dirFilter('.git/')).toBe(true);
   });
 
+  // 【補足】standardIgnoreRoots（Git ルートとプロジェクトルート）それぞれの .ignore / .rgignore を、
+  // そのルートからの相対パスとして解釈できること。候補パスは candidateRoot（workspace）基準なので、
+  // ルートの .ignore の '/workspace/root-only.txt' は workspace 内の 'root-only.txt' に一致し、
+  // '/sibling/sibling-only.txt' は workspace 外を指すので 'sibling-only.txt' には一致しない。
   it('should load .ignore and .rgignore from each standard root', async () => {
     tmpDir = await createTmpDir({
       '.ignore': ['/workspace/root-only.txt', '/sibling/sibling-only.txt'].join(

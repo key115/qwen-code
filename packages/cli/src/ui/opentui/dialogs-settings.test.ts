@@ -9,12 +9,22 @@
  * SettingsDialog data logic: tab labels, the schema-sourced settings list,
  * the search filter, the toggle/cycle value transitions, and the inline
  * edit buffer operations.
+ *
+ * 日本語
+ * OpenTUI 版の設定（settings）ダイアログが、元の Ink 版 SettingsDialog のデータ処理を再現しているかを検証する:
+ * タブのラベル、設定スキーマ（schema）から作る設定一覧、検索フィルター、トグル／循環（cycle）による値の遷移、
+ * インライン編集バッファの操作。
  */
 
+// 【補足】このファイルの役割: dialogs-settings.tsx が export する描画非依存のヘルパー関数を単体テストする。
+// /settings ダイアログの一覧は packages/cli/src/config/settingsSchema.ts のスキーマから生成されるため、
+// スキーマ側の変更（キー追加・並び順）がダイアログにどう現れるかもここで固定している。
+// また補助モデル（fastModel / visionModel）の値に含まれる URL の認証情報を画面に出さない（秘匿化 redact）ことも検証する。
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
+// 【補足】@opentui/core はネイティブ依存を含むため、import 時に参照される定数だけのスタブに置き換える。
 vi.mock('@opentui/core', () => ({
   SyntaxStyle: { fromStyles: () => ({}) },
   MouseButton: { LEFT: 0 },
@@ -38,6 +48,7 @@ import {
   SUB_DIALOG_SETTING_KEYS,
 } from './dialogs-settings.js';
 
+// 【補足】3 つのタブ（Settings / Status / Stats）のラベル・順序と、一覧の表示行数（8 行）が Ink 版と同じであること。
 describe('settingsTabLabel', () => {
   it('labels the three original tabs', () => {
     expect(settingsTabLabel('settings')).toBe('Settings');
@@ -54,6 +65,7 @@ describe('settingsTabLabel', () => {
   });
 });
 
+// 【補足】Enter で値を直接切り替えず、別の選択ダイアログ（サブダイアログ）を開く設定キーの一覧を検証する。
 describe('sub-dialog settings', () => {
   it('matches the four rows that open a picker', () => {
     expect([...SUB_DIALOG_SETTING_KEYS]).toEqual([
@@ -69,6 +81,8 @@ describe('sub-dialog settings', () => {
 
 describe('formatSettingRowValue', () => {
   // The picker persists `authType:id\0baseUrl`; the suffix can carry userinfo.
+  // 日本語: モデル選択ダイアログは `authType:id\0baseUrl` 形式で保存する。後半の URL にはユーザー情報（user:password@）が含まれ得る。
+  // 【補足】\0 は NUL 文字（区切り記号として使用）。ここでは URL に API キー風の値（sk-secret）を埋め込み、画面に漏れないかを試す。
   const credentialSelector = 'o:f\0https://user:sk-secret@h.example/v1';
 
   it('redacts userinfo from an aux-model selector row', () => {
@@ -95,6 +109,8 @@ describe('formatSettingRowValue', () => {
   });
 });
 
+// 【補足】行の描画契約（contract）: 認証情報を含み得る補助モデルのキーは文字列行として表示され、
+// 表示値は必ず秘匿化対応のフォーマッター（formatSettingRowValue）を通ること。
 describe('settings row rendering contract', () => {
   it('lists the credential-bearing aux keys as inline string rows', () => {
     const items = buildSettingsListItems();
@@ -104,18 +120,22 @@ describe('settings row rendering contract', () => {
   });
 
   it('routes the inline number/string row value through the aux-aware formatter', () => {
+    // 【補足】ソースコード文字列そのものを読んで検査する「構造テスト」。描画経路で生の String() に戻されると
+    // 秘匿化がすり抜けるため、その退行を静的に検出する。
     const source = readFileSync(
       fileURLToPath(new URL('./dialogs-settings.tsx', import.meta.url)),
       'utf8',
     );
     expect(source).toContain('displayValue = formatSettingRowValue(');
     // Reverting the row to the raw string re-opens the credential egress.
+    // 日本語: 行の表示を生の文字列に戻すと、認証情報の外部流出（egress）経路が再び開いてしまう。
     expect(source).not.toContain(
       'displayValue = String(effectiveCurrentValue)',
     );
   });
 });
 
+// 【補足】スキーマから組み立てた一覧について、検索でキーが見つかること・並び順・非表示キー（tools.freeform）を検証する。
 describe('buildSettingsListItems', () => {
   it('finds the experimental Mods toggle by label and setting key', () => {
     const items = buildSettingsListItems();
@@ -140,12 +160,15 @@ describe('buildSettingsListItems', () => {
     );
     expect(keys).not.toContain('tools.freeform');
     // Labels are resolved from the schema definitions.
+    // 日本語: ラベルはスキーマ定義から解決される。
     const themeItem = items.find((item) => item.key === 'ui.theme');
     expect(themeItem?.label).toBeTruthy();
     expect(themeItem?.type).toBeDefined();
   });
 });
 
+// 【補足】検索フィルターはキー・ラベル・説明文・スコープメッセージ（第 3 引数のコールバックが返す文字列）のいずれかに
+// 大文字小文字を区別せず一致すれば残す。
 describe('filterSettingsItems', () => {
   const items = [
     {
@@ -172,6 +195,8 @@ describe('filterSettingsItems', () => {
   });
 });
 
+// 【補足】Enter/スペースで値を切り替えたときの次の値。boolean は反転、未設定（undefined）は通常 false へ、
+// ただしスキーマ上の既定値が別のもの（unifiedAgentLoop）は true へ。enum は次の選択肢へ循環する。
 describe('nextToggleValue', () => {
   it('flips booleans', () => {
     expect(nextToggleValue({ type: 'boolean' }, true)).toBe(false);
@@ -210,6 +235,8 @@ describe('nextToggleValue', () => {
   });
 });
 
+// 【補足】文字列・数値設定をその場で編集するためのバッファ操作（純粋関数）。cursor は書記素（grapheme）単位の位置。
+// 絵文字のような複数コード単位の文字も 1 文字として移動することを確認する。
 describe('inline edit buffer', () => {
   it('inserts at the cursor', () => {
     const state = { buffer: 'ac', cursor: 1 };
@@ -254,6 +281,8 @@ describe('inline edit buffer', () => {
   });
 });
 
+// 【補足】編集を確定したときの値の変換。outputLanguage は前後空白を除去し空なら 'auto'、
+// 数値（number / integer）は数値化し、空や NaN なら null（＝確定をキャンセル）を返す。
 describe('parseEditCommit', () => {
   it('commits outputLanguage trimmed, with empty meaning auto', () => {
     expect(parseEditCommit('general.outputLanguage', 'string', '  zh  ')).toBe(

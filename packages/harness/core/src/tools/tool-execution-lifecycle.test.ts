@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: tool-execution-lifecycle.ts の runToolUseLifecycle() のテスト。
+// runToolUseLifecycle は「1 回のツール呼び出し」を次の段階で実行するパイプライン:
+//   1. 実行時検証（invocation.validateBeforePermission。例: 編集前にファイルを読んだか）
+//   2. 実行前ゲート（preExecutionGate: BeforeTool フック・ポリシー・ユーザー確認）
+//   3. 実行（execute）
+//   4. 実行後処理（postExecution: AfterTool フック等）
+// 結果の stage（'validation' / 'pre-gate' / 'execution' / 'post-hook' / 'abort'）で、どの段階で
+// 止まったかを呼び出し元に伝える。主な呼び出し元は streaming-tool-executor.ts。
+// 各段階のコールバックはすべて引数で注入されるため、テストでは vi.fn() のモックを渡して
+// 「呼ばれたか・呼ばれた順番・結果がどう伝わるか」を検証する。中断（AbortSignal）の扱いも重点。
 import { describe, it, expect, vi } from 'vitest';
 import {
   runToolUseLifecycle,
@@ -19,6 +29,7 @@ import type {
 } from './tools.js';
 
 // ---------------------------------------------------------------------------
+// ヘルパー（テスト用のダミーオブジェクトを作る関数群）
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -31,6 +42,8 @@ function makeRequest(name = 'test_tool'): ToolCallRequestInfo {
   };
 }
 
+// 【補足】ツール定義のダミー。必要なプロパティだけ持つオブジェクトを `as unknown as` で型変換している
+// （TypeScript の型チェックを通すための強制キャスト。Java の無検査キャストに近い）。
 function makeTool(name = 'test_tool'): AnyDeclarativeTool {
   return {
     name,
@@ -66,6 +79,8 @@ function makeErrorResult(message = 'tool error'): ToolResult {
   };
 }
 
+// 【補足】runToolUseLifecycle に渡すオプションの既定値。overrides で一部だけ差し替えられる。
+// execute は既定で成功結果を返すモック。
 function defaultOptions(
   overrides?: Partial<ToolUseLifecycleOptions>,
 ): ToolUseLifecycleOptions {
@@ -81,6 +96,7 @@ function defaultOptions(
 }
 
 // ---------------------------------------------------------------------------
+// テスト本体
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -96,6 +112,7 @@ describe('runToolUseLifecycle', () => {
       expect(result.stage).toBe('execution');
     });
 
+    // 【補足】execute コールバックが invocation と中断シグナル（AbortSignal）を受け取ることを確認。
     it('passes invocation and signal to execute callback', async () => {
       const executeFn = vi.fn().mockResolvedValue(makeSuccessResult());
       const invocation = makeInvocation();
@@ -112,6 +129,7 @@ describe('runToolUseLifecycle', () => {
       expect(executeFn).toHaveBeenCalledWith(invocation, ac.signal);
     });
 
+    // 【補足】例外ではなく ToolResult.error で返された失敗も error として報告される（結果本体も残る）。
     it('reports error from ToolResult.error field', async () => {
       const result = await runToolUseLifecycle(
         defaultOptions({
@@ -129,6 +147,8 @@ describe('runToolUseLifecycle', () => {
     });
   });
 
+  // 【補足】中断（AbortController.abort()）がどの時点で起きても cancelled として扱われることの検証。
+  // toolDenialKind は中断の種類: 開始前なら 'cancelled'、実行中/実行後なら 'interrupted'。
   describe('abort handling', () => {
     it('returns cancelled if signal already aborted before start', async () => {
       const ac = new AbortController();
@@ -144,6 +164,7 @@ describe('runToolUseLifecycle', () => {
       expect(result.error!.message).toContain('cancelled');
     });
 
+    // 【補足】ゲートの最中に中断されたら、ゲートが proceed を返しても実行に進まない。
     it('returns cancelled if signal aborted during pre-execution gate', async () => {
       const ac = new AbortController();
 
@@ -177,6 +198,7 @@ describe('runToolUseLifecycle', () => {
       expect(result.toolDenialKind).toBe('interrupted');
     });
 
+    // 【補足】実行は完了したがその直後に中断された場合も cancelled。ただし結果は捨てずに残す。
     it('returns cancelled if signal aborted after execution completes', async () => {
       const ac = new AbortController();
 
@@ -192,12 +214,16 @@ describe('runToolUseLifecycle', () => {
       expect(result.cancelled).toBe(true);
       expect(result.stage).toBe('execution');
       expect(result.toolDenialKind).toBe('interrupted');
+      // （訳）キャンセル扱いでも結果は取得できる
       // The result is still available even though cancelled
       expect(result.result).toBeDefined();
     });
   });
 
+  // 【補足】実行前ゲートの各結果（proceed / denied / cancelled / hook-error / 例外）の扱いを検証する。
   describe('pre-execution gate', () => {
+    // 【補足】実行時検証で失敗したら、ゲート（＝ユーザーへの確認）も実行もせず stage 'validation' で返す。
+    // 確認ダイアログを出す前に弾くことで、どうせ失敗する呼び出しでユーザーを煩わせない。
     it('returns runtime validation errors before invoking the gate', async () => {
       const validationResult = makeErrorResult('read the file first');
       const validateBeforePermission = vi
@@ -266,6 +292,8 @@ describe('runToolUseLifecycle', () => {
       expect(result.stage).toBe('execution');
     });
 
+    // 【補足】denied の場合は実行せず、拒否理由（toolDenialKind / userFeedback / decisionReason 等）を
+    // 結果にそのまま引き継ぐ。これらはモデルへの返答や権限ログに使われる。
     it('blocks execution when gate returns denied', async () => {
       const executeFn = vi.fn();
       const preExecutionGate = vi.fn().mockResolvedValue({
@@ -292,6 +320,8 @@ describe('runToolUseLifecycle', () => {
       expect(result.decisionReason).toBe('Denied by configured mode');
     });
 
+    // 【補足】ゲートが deny と同時にターン全体を中断した場合、中断（cancelled）ではなく
+    // deny（拒否）として扱う。モデルに「拒否された」という情報を正しく伝えるため。
     it('preserves a denied outcome when the gate also aborts the turn', async () => {
       const ac = new AbortController();
       const executeFn = vi.fn();
@@ -318,6 +348,7 @@ describe('runToolUseLifecycle', () => {
       expect(result.stage).toBe('pre-gate');
     });
 
+    // 【補足】cancelled（確認プロンプトが回答なしで中断された）なら cancelled: true。
     it('cancels execution when gate returns cancelled', async () => {
       const executeFn = vi.fn();
       const preExecutionGate = vi.fn().mockResolvedValue({
@@ -335,6 +366,7 @@ describe('runToolUseLifecycle', () => {
       expect(result.stage).toBe('pre-gate');
     });
 
+    // 【補足】フック自体の評価が失敗した場合も実行はしない（安全側に倒す）。
     it('handles hook-error outcome', async () => {
       const executeFn = vi.fn();
       const preExecutionGate = vi.fn().mockResolvedValue({
@@ -365,6 +397,7 @@ describe('runToolUseLifecycle', () => {
       expect(result.stage).toBe('pre-gate');
     });
 
+    // 【補足】ゲートは (invocation, request, tool, signal, 第 5 引数) で呼ばれる。第 5 引数はこのテストでは undefined。
     it('passes correct arguments to gate', async () => {
       const invocation = makeInvocation();
       const request = makeRequest('my_tool');
@@ -394,6 +427,9 @@ describe('runToolUseLifecycle', () => {
       );
     });
 
+    // 【補足】ゲート（フック等）が引数を書き換えた（modifiedArgs）場合、tool.build() で invocation を
+    // 作り直してから実行する。request.args も更新され、結果の invocation は作り直したものになる。
+    // 例: フックがパスを /tmp/original から /tmp/modified に差し替えるケース。
     it('rebuilds invocation with modified args before execute', async () => {
       const originalInvocation = makeInvocation();
       const rebuiltInvocation = {
@@ -432,6 +468,7 @@ describe('runToolUseLifecycle', () => {
     });
   });
 
+  // 【補足】execute が例外を投げても runToolUseLifecycle 自体は例外を投げず、error に変換して返す。
   describe('execution errors', () => {
     it('catches thrown errors from execute', async () => {
       const execute = vi.fn().mockRejectedValue(new Error('execution boom'));
@@ -444,6 +481,7 @@ describe('runToolUseLifecycle', () => {
       expect(result.stage).toBe('execution');
     });
 
+    // 【補足】文字列など Error 以外が throw されても message に変換される。
     it('wraps non-Error throws', async () => {
       const execute = vi.fn().mockRejectedValue('string error');
 
@@ -453,6 +491,7 @@ describe('runToolUseLifecycle', () => {
     });
   });
 
+  // 【補足】postExecution（AfterTool フック等）は実行が成功したときだけ呼ばれる。
   describe('post-execution callback', () => {
     it('calls postExecution after successful execution', async () => {
       const invocation = makeInvocation();
@@ -515,6 +554,7 @@ describe('runToolUseLifecycle', () => {
         }),
       );
 
+      // （訳）実行後フックが失敗しても、実行結果は保持される
       // Result is preserved even when post-hook fails
       expect(result.result).toBe(toolResult);
       expect(result.error!.message).toBe('after-hook failed');
@@ -523,6 +563,7 @@ describe('runToolUseLifecycle', () => {
     });
   });
 
+  // 【補足】ゲート → 実行 → 実行後処理 の順序を記録して確認する統合的なテスト。
   describe('full pipeline', () => {
     it('runs gate → execute → post-execution in order', async () => {
       const callOrder: string[] = [];

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ユーザーがプロンプトに添付した「リソースリンク」（ACP の resource_link
+// コンテンツブロック。ファイルや URL への参照で、本体ではなく URI とメタデータだけを持つ）が、
+// daemon の UI 層で正しく扱われることを検証する。対象は次の処理の流れ:
+//   1. normalizeDaemonEvent（src/daemon/ui/normalizer.ts）: daemon の生イベント（session_update）を
+//      UI 用イベント 'user.resource_link.delta' に正規化する。
+//   2. reduceDaemonTranscriptEvents / createDaemonTranscriptStore（src/daemon/ui/transcript.ts, store.ts）:
+//      UI イベントを会話履歴（transcript）のブロック列に畳み込む（reducer）。メモリ上限（retainedBytes）の勘定も行う。
+//   3. daemonUiEventToTerminalText / transcriptBlockToTerminalText: 端末表示用のテキストに変換（'[file: 名前]'）。
+//   4. projectChatRecordsToDaemonTranscript（src/daemon/transcript.ts）: 保存済みの会話記録から transcript を復元する。
 import { describe, expect, it } from 'vitest';
 import type { DaemonEvent } from '../../src/daemon/types.js';
 import {
@@ -23,6 +32,7 @@ import type {
   DaemonUiUserResourceLinkEvent,
 } from '../../src/daemon/index.js';
 
+// 【補足】テスト用ヘルパー: ACP のメタデータを全項目埋めたリソースリンクを作る（URI だけ差し替え可能）。
 function link(uri = 'transit://attachment-1'): DaemonResourceLink {
   return {
     type: 'resource_link',
@@ -42,6 +52,8 @@ function link(uri = 'transit://attachment-1'): DaemonResourceLink {
   };
 }
 
+// 【補足】テスト用ヘルパー: 正規化済みの UI イベント 'user.resource_link.delta' を作る。
+// identity で promptId / sourceRecordIds などの識別情報を上書きできる。
 function linkEvent(
   resourceLink: DaemonResourceLink = link(),
   identity: Partial<DaemonUiUserResourceLinkEvent> = {},
@@ -49,6 +61,8 @@ function linkEvent(
   return { type: 'user.resource_link.delta', resourceLink, ...identity };
 }
 
+// 【補足】テスト用ヘルパー: daemon が SSE で送ってくる生イベント（ユーザーメッセージの断片
+// user_message_chunk を含む session_update）を作る。content にリソースリンク等を入れる。
 function frame(content: unknown): DaemonEvent {
   return {
     v: 1,
@@ -72,6 +86,8 @@ describe('daemon user resource links', () => {
     'https://example.com/report.pdf',
     'file:///tmp/report.pdf',
   ])('normalizes the original URI and all ACP metadata: %s', (uri) => {
+    // 【補足】独自スキーム・https・file のどの URI でも書き換えずに保持し、ACP のメタデータを欠落させないこと。
+    // また、ネイティブ添付用の attachmentId や生の data を UI イベントに持ち込まないことを確認する。
     const resourceLink = link(uri);
     const [event] = normalizeDaemonEvent(frame(resourceLink));
     expect(event).toEqual({
@@ -87,6 +103,9 @@ describe('daemon user resource links', () => {
     expect(daemonUiEventToTerminalText(event!)).toBe('[file: report.pdf]');
   });
 
+  // 【補足】ACP では null を明示的に許すフィールドがあるため、null を undefined に変えたり捨てたりしないこと。
+  // また suppressOwnUserEcho: 自分（client-1）が送ったユーザー入力のエコーは、既にローカル表示済みなので
+  // 二重表示しないよう取り除かれる（空配列になる）ことを確認する。
   it('preserves null ACP fields and applies own-echo suppression', () => {
     const resourceLink: DaemonResourceLink = {
       type: 'resource_link',
@@ -110,6 +129,8 @@ describe('daemon user resource links', () => {
     ).toEqual([]);
   });
 
+  // 【補足】attachmentId を持つネイティブ添付（type: 'resource'）は resource_link 扱いにせず、
+  // 従来どおり 'user.file.delta' イベントになること（既存経路を壊していないこと）。
   it('keeps native attachment references on their existing file event path', () => {
     expect(
       normalizeDaemonEvent(
@@ -126,6 +147,8 @@ describe('daemon user resource links', () => {
     });
   });
 
+  // 【補足】リプレイ（保存済み記録の再送）では promptId が外側のエンベロープに無く、_meta 側に入っている。
+  // その場合は _meta から promptId・記録 ID を復元し、エンベロープに promptId があればそちらを優先することを確認する。
   it('restores persisted prompt identity and preserves envelope precedence', () => {
     const event = frame(link());
     event.data = {
@@ -153,6 +176,8 @@ describe('daemon user resource links', () => {
     });
   });
 
+  // 【補足】同じファイル名でも URI が異なれば別物として両方保持し、同じプロンプトのテキストと
+  // 1 つのユーザーブロックにまとめること。retainedBytes（保持バイト数の見積もり）がブロックと一致することも確認する。
   it('keeps two same-name, different-URI links on one text message', () => {
     const links = [link(), link('https://example.com/report.pdf')];
     const state = reduceDaemonTranscriptEvents(
@@ -180,6 +205,8 @@ describe('daemon user resource links', () => {
     );
   });
 
+  // 【補足】テキスト無し（添付だけ）のプロンプトが連続しても、promptId が違えば別ブロックにすること。
+  // 同じ URI が別ターンで再び添付されても、重複除去で消さないこと。
   it('separates adjacent attachment-only prompts and repeated URIs across turns', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -202,6 +229,11 @@ describe('daemon user resource links', () => {
     ]);
   });
 
+  // 【補足】同じプロンプト内で同じ URI が再送（エコー）された場合の挙動:
+  //   1. URI で重複除去して 1 件にする。
+  //   2. 後から届いたメタデータで欠けている項目を補い、既存の値（audience や _meta.retained）は残す。
+  //   3. reducer は不変（immutable）に動き、前の状態 first は変更されない。
+  //   4. 取り込んだ値は複製（clone）されるので、呼び出し元が incoming を後で書き換えても状態に影響しない。
   it('deduplicates echoes by URI, fills metadata, and leaves retained snapshots unchanged', () => {
     const original: DaemonResourceLink = {
       type: 'resource_link',
@@ -250,6 +282,8 @@ describe('daemon user resource links', () => {
     });
   });
 
+  // 【補足】同じ promptId でも保存記録（sourceRecordIds）が異なれば別ブロックに分けること。
+  // また新しい状態のブロックを書き換えても、前の状態 initial のブロックに波及しない（深いコピーされている）こと。
   it('separates persisted record boundaries within a prompt and clones retained link metadata', () => {
     const initial = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -283,6 +317,8 @@ describe('daemon user resource links', () => {
     ]);
   });
 
+  // 【補足】promptId 不明のまま届いたテキストに、後続のリンクイベントの promptId を後から埋める（backfill）。
+  // その際も retainedBytes が全ブロックの見積もり合計と一致し続けること。
   it('backfills prompt identity without losing retention accounting', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -306,6 +342,8 @@ describe('daemon user resource links', () => {
     );
   });
 
+  // 【補足】session.rewound（会話の巻き戻し）で対象ターン以降の添付だけのブロックが削除されること、
+  // reset() で全ブロックと保持バイト数が 0 に戻り、その後も新しいリンクを正常に受け付けることを確認する。
   it('prunes attachment-only turns on rewind and clears resource links on reset', () => {
     const store = createDaemonTranscriptStore({ now: 1 });
     store.dispatch([
@@ -337,6 +375,8 @@ describe('daemon user resource links', () => {
     });
   });
 
+  // 【補足】メモリ上限 maxRetainedBytes（ここでは 8,000 バイト）に対して、リンクの巨大なメタデータ
+  // （5,000 文字の description）も保持量として数え、上限超過時に古いターン（p1）が追い出されることを確認する。
   it('counts large link metadata against the live retention budget', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1, maxRetainedBytes: 8_000 }),
@@ -361,6 +401,11 @@ describe('daemon user resource links', () => {
   });
 });
 
+// 【補足】保存済み会話記録（チャットレコード）からの transcript 復元。記録は parentUuid で木構造になっており、
+// 巻き戻しなどで分岐した場合は「最新記録から親をたどった枝（アクティブブランチ）」だけを表示する。
+// この例では user-1 → active-answer → user-2 が有効な枝で、abandoned-answer / abandoned-user は捨てられた枝。
+// リンクは記録の systemPayload.resourceLinks に保存されている。
+// 最後の 2 行で、投影が決定的（同じ入力から同じ結果）であり、入力の記録を書き換えないことも確認している。
 describe('persisted user resource-link projection', () => {
   it('restores text and attachment-only prompts on the active branch with their identities', () => {
     const firstLinks = [link(), link('https://example.com/report.pdf')];

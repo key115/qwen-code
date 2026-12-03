@@ -11,6 +11,12 @@
  * This file stores all command read-only specifications (configs) and
  * the pre-built lookup index for O(1) matching. Extracted from the
  * monolithic shellReadOnlyValidation.ts for maintainability.
+ *
+ * 日本語
+ * 読み取り専用シェルコマンドの設定（config）と検索用インデックス。
+ *
+ * このファイルには、各コマンドの読み取り専用仕様（どのフラグなら安全か等）と、O(1) で照合するための
+ * 事前構築済みインデックスを置いている。保守しやすくするため、巨大だった shellReadOnlyValidation.ts から切り出した。
  */
 
 import type {
@@ -18,9 +24,23 @@ import type {
   FlagArgType,
 } from './shellCommandValidation.js';
 
+// 【補足】このファイルの役割:
+// 「自動許可してよい読み取り専用コマンド」の許可リスト（allowlist）をデータとして定義する。
+// - COMMAND_ALLOWLIST / ALLOWLIST_INDEX: フラグ単位で検証するコマンド（git の各サブコマンド、grep, ls, sed, jq など）。
+//   shellCommandValidation.ts の isSingleCommandReadOnly() と shellPathConstraints.ts（パス制約チェック）、
+//   powerShellReadOnlyValidation.ts が参照する。
+// - SIMPLE_READONLY_REGEXES: 引数がほぼ無い単純なコマンド（pwd, whoami 等）を正規表現で判定する。
+// 各エントリの CommandReadOnlySpec（shellCommandValidation.ts で定義）は次の 2 つから成る:
+//   - safeFlags: 許可するフラグと、その引数の種類（FlagArgType）。'none' は引数なし、'number' は数値、
+//     'string' は文字列を 1 つ取る。ここに無いフラグが使われたら読み取り専用とみなさない（許可リスト方式）。
+//   - additionalIsDangerousCallback: フラグ表だけでは判断できない危険性を調べる追加の関数。true なら「危険」。
+// 方針: 「書き込み・外部コマンド実行・任意ファイル読み取り・長時間ブロック」につながるものは載せない。
+
 // ============================================================================
 // Git safe flag groups (shared across git subcommands)
 // ============================================================================
+// （git の安全なフラグ群。複数の git サブコマンドで共有する）
+// 【補足】`...GIT_STAT_FLAGS` のようにスプレッド構文（spread）で各サブコマンドの safeFlags に展開して使う。
 
 const GIT_REF_SELECTION_FLAGS: Record<string, FlagArgType> = {
   '--all': 'none',
@@ -148,6 +168,8 @@ const FD_SPEC: CommandReadOnlySpec = {
     '--max-buffer-time': 'number',
   },
   // SECURITY: -x/--exec, -X/--exec-batch execute arbitrary commands
+  // セキュリティ: -x/--exec と -X/--exec-batch は任意のコマンドを実行するため危険として扱う
+  // 【補足】FD_SPEC は fd（高速な find 代替）用の仕様で、下の fd / fdfind（Debian 系での名前）で共用する。
   additionalIsDangerousCallback: (_rawCommand: string, args: string[]) =>
     args.some(
       (a) => a === '-x' || a === '--exec' || a === '-X' || a === '--exec-batch',
@@ -155,12 +177,20 @@ const FD_SPEC: CommandReadOnlySpec = {
 };
 
 /** Flags in jq that consume the next argument (hoisted to avoid per-call alloc). */
+// jq で次の引数を値として消費するフラグ（呼び出しごとの生成を避けるため外に出してある）。
 const JQ_FLAGS_WITH_VALUE = new Set(['--indent', '--arg', '--argjson']);
 
 /**
  * Detects dangerous 'w' (write to file) or 'e' (execute) flags in a sed
  * s/// substitution command. Input must already have the address stripped,
  * so it starts with 's<delim>...'.
+ *
+ * 日本語
+ * sed の s/// 置換コマンドに、危険な 'w'（ファイルへ書き込み）や 'e'（コマンド実行）フラグがあるか検出する。
+ * 入力は先頭のアドレス部分を除去済みで、's<区切り文字>...' で始まっている必要がある。
+ * 【補足】例: `s/foo/bar/w out.txt` は置換結果を out.txt に書き込み、`s/x/date/e` は結果をコマンドとして実行する。
+ * 処理: 区切り文字（2 文字目）を特定し、パターン部と置換部の 2 つの区切りを（エスケープ `\` を考慮して）読み飛ばし、
+ * その後ろに続く英数字のフラグ列に w / e があるかを調べる。
  */
 function hasUnsafeSedSubstitutionFlag(noAddr: string): boolean {
   if (noAddr.length < 2 || noAddr[0] !== 's') return false;
@@ -187,6 +217,7 @@ function hasUnsafeSedSubstitutionFlag(noAddr: string): boolean {
   }
 
   // Check flags directly without allocating a substring
+  // 部分文字列を作らずに、フラグを直接 1 文字ずつ確認する
   while (pos < noAddr.length && /[a-zA-Z0-9]/.test(noAddr[pos])) {
     if (noAddr[pos] === 'w' || noAddr[pos] === 'e') return true;
     pos++;
@@ -198,15 +229,25 @@ function hasUnsafeSedSubstitutionFlag(noAddr: string): boolean {
  * Checks if a sed script contains dangerous commands:
  * w/W (write to file), e (execute), r/R (read external file),
  * or 'w'/'e' flags on s/// substitutions.
+ *
+ * 日本語
+ * sed スクリプトが危険なコマンドを含むか調べる:
+ * w/W（ファイルへ書き込み）、e（コマンド実行）、r/R（外部ファイルの読み込み）、
+ * または s/// 置換の 'w'/'e' フラグ。
  */
 function hasDangerousSedCommand(script: string): boolean {
   // Split on semicolons and newlines to get individual commands
   // (simplified — doesn't handle escaped semicolons in s///)
+  // セミコロンと改行で分割して個々のコマンドを取り出す
+  // （簡易実装 — s/// 内のエスケープされたセミコロンは考慮しない）
+  // 【補足】簡易分割で誤って分かれても、断片ごとに危険判定するので「見逃し」より「過剰検出」側に倒れる【推測】。
   const commands = script.split(/[;\n]/);
   for (const cmd of commands) {
     const trimmed = cmd.trim();
     // Strip leading address (line numbers, /regex/, $, etc.)
     // Addresses: N, N,N, /re/, /re/,/re/, $, 0~N, etc.
+    // 先頭のアドレス（行番号、/正規表現/、$ など）を取り除く
+    // アドレスの形式: N, N,N, /re/, /re/,/re/, $, 0~N など
     const noAddr = trimmed
       .replace(/^[0-9~,$]*/, '')
       .replace(/^\/(?:[^/\\]|\\.)*\/,?/, '')
@@ -214,12 +255,16 @@ function hasDangerousSedCommand(script: string): boolean {
       .trim();
 
     // Check s/// substitution flags (w/e)
+    // s/// 置換のフラグ（w/e）を確認する
     if (hasUnsafeSedSubstitutionFlag(noAddr)) {
       return true;
     }
 
     // Single-letter commands that are dangerous. GNU/BSD sed accept the file
     // argument immediately after w/W/r/R, e.g. `1w/tmp/out`.
+    // 単独の 1 文字コマンドで危険なもの。GNU/BSD の sed は w/W/r/R の直後に
+    // 空白なしでファイル引数を書ける（例: `1w/tmp/out`）。
+    // 【補足】そのため「w の後が空白か末尾」だけでなく「英数字・_ 以外の文字」も危険と判定する。
     if (/^[wWrR](?:\s|$|[^a-zA-Z0-9_])/.test(noAddr)) {
       return true;
     }
@@ -233,16 +278,22 @@ function hasDangerousSedCommand(script: string): boolean {
 // ============================================================================
 // Shared callback helpers
 // ============================================================================
+// （コールバック用の共通ヘルパー）
 
 /**
  * Validates that a git command has at most one positional arg and that it
  * is a safe remote name. Used by `git remote show` and `git ls-remote`.
  *
+ * 日本語
+ * git コマンドの位置引数（positional arg）が高々 1 つで、しかも安全なリモート名であることを検証する。
+ * `git remote show` と `git ls-remote` で使う。戻り値 true は「危険」。
+ *
  * @param strict - When true, additionally blocks URLs (`://`), SSH syntax (`@`),
  *   absolute paths, and path traversal (`..`). Needed for ls-remote which can
- *   contact arbitrary remotes.
+ *   contact arbitrary remotes. （true のとき、URL（`://`）、SSH 形式（`@`）、絶対パス、パストラバーサル（`..`）も拒否する。任意のリモートに接続しうる ls-remote で必要）
  * @param allowSlash - Whether to allow `/` in remote names (e.g. fork-style
- *   refs like `origin/main`).
+ *   refs like `origin/main`). （リモート名に `/` を許可するか。例: `origin/main` のようなフォーク形式の参照）
+ * 【補足】opts は `= {}` で既定値を持つ省略可能な引数。`strict?: boolean` の `?` は省略可能なプロパティを表す。
  */
 function hasUnsafeRemotePositional(
   args: string[],
@@ -270,6 +321,8 @@ function hasUnsafeRemotePositional(
   return false;
 }
 
+// 【補足】git ls-remote 用。値を取るフラグ（--sort）の値を除いた位置引数だけを、厳格モード（strict）で検証する。
+// ls-remote はネットワーク越しに任意のリモートへ接続できるため、URL やパス指定を許さない。
 function hasUnsafeLsRemotePositional(args: string[]): boolean {
   const positionals = extractNonFlagArgs(args, LS_REMOTE_FLAGS_WITH_VALUES);
   return hasUnsafeRemotePositional(positionals, {
@@ -278,6 +331,10 @@ function hasUnsafeLsRemotePositional(args: string[]): boolean {
   });
 }
 
+// 【補足】引数列からフラグとその値を取り除き、位置引数（positional arguments）だけを返す。
+// - `--` 以降はすべて位置引数
+// - flagsWithValues に含まれるフラグは次の引数を値として消費する（`--sort=x` のように = 付きなら消費しない）
+// - 短いフラグは先頭 2 文字（`-B` 等）で判定し、`-B1K` のように値がくっついている場合は次を消費しない
 function extractNonFlagArgs(
   args: string[],
   flagsWithValues = new Set<string>(),
@@ -308,6 +365,8 @@ function extractNonFlagArgs(
   return positionals;
 }
 
+// 【補足】以下は man / info / help / locale / tput 等のコールバックで使う、位置引数の許容パターン。
+// トピック名やアカウント名にパス区切りやシェルの特殊文字が入らないことを正規表現で保証する。
 const SAFE_HELP_TOPIC_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._+:-]*$/;
 const SAFE_ACCOUNT_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const SAFE_LOCALE_CATEGORY_PATTERN = /^(?:LANG|LC_ALL|LC_[A-Z0-9_]+)$/;
@@ -339,6 +398,7 @@ function hasSafeTopic(topic: string): boolean {
   return SAFE_HELP_TOPIC_PATTERN.test(topic);
 }
 
+// 【補足】args に flags のいずれかが含まれるか（`--where=xxx` のような = 付き長形式も含めて）判定する。
 function hasFlag(args: string[], flags: Set<string>): boolean {
   return args.some((arg) => {
     if (flags.has(arg)) return true;
@@ -349,6 +409,8 @@ function hasFlag(args: string[], flags: Set<string>): boolean {
   });
 }
 
+// 【補足】値を取らないはずの真偽フラグ（例: --where）に `--where=...` の形で値が付いているかを判定する。
+// 想定外の形なので、呼び出し側（man / info）は危険として扱う。
 function hasBooleanFlagWithInlineValue(args: string[], flags: Set<string>) {
   return args.some(
     (arg) =>
@@ -365,6 +427,16 @@ function hasBooleanFlagWithInlineValue(args: string[], flags: Set<string>) {
  * - Skip values consumed by flags that take arguments
  * - If a "list-like" flag is present, positional args are patterns (safe)
  * - Otherwise, positional args indicate write operations (dangerous)
+ *
+ * 日本語
+ * git サブコマンドが「書き込み目的の位置引数」を持つか判定する。
+ * 同じパターンを持つ `git branch` と `git tag` のコールバックで使う:
+ * - 短いフラグに「書き込み」を表す文字が含まれていれば拒否
+ * - 引数を取るフラグが消費する値は読み飛ばす
+ * - 「一覧表示系」のフラグがあれば、位置引数はパターン（安全）とみなす
+ * - それ以外の場合、位置引数は書き込み操作（危険）を意味する
+ * 【補足】例: `git branch -l 'feat/*'` は一覧表示（安全）、`git branch new-feature` はブランチ作成（危険）、
+ * `git branch -D old` は書き込み文字 D を含むので危険。
  */
 function hasWritePositionals(
   args: string[],
@@ -373,6 +445,7 @@ function hasWritePositionals(
     flagsWithArg: Set<string>;
     listFlags: Set<string>;
     /** Whether to detect list flags inside bundled short flags (e.g., -ln → has 'l') */
+    // 短いフラグをまとめた形の中から一覧フラグを検出するか（例: -ln → 'l' を含む）
     detectBundledListFlag?: boolean;
   },
 ): boolean {
@@ -395,11 +468,13 @@ function hasWritePositionals(
       continue;
     }
     // Check for write flags in short flag tokens (single or bundled)
+    // 短いフラグのトークン（単独またはまとめ書き）に書き込みフラグが無いか確認する
     if (arg.startsWith('-') && !arg.startsWith('--') && arg.length >= 2) {
       for (let i = 1; i < arg.length; i++) {
         if (opts.writeFlagChars.has(arg[i])) return true;
       }
       // Detect list flags in bundled short flags
+      // まとめ書きの短いフラグの中に一覧フラグがあるか検出する
       if (opts.detectBundledListFlag) {
         for (let i = 1; i < arg.length; i++) {
           if (opts.listFlags.has(`-${arg[i]}`)) {
@@ -411,8 +486,10 @@ function hasWritePositionals(
     }
     if (opts.listFlags.has(arg)) hasListFlag = true;
     // Long flags with = inline value
+    // = で値を付けた長いフラグ（値は同じトークン内にあるので読み飛ばし不要）
     if (arg.startsWith('--') && arg.includes('=')) continue;
     // Flags that consume next arg
+    // 次の引数を値として消費するフラグ
     if (opts.flagsWithArg.has(arg)) {
       skipNext = true;
       continue;
@@ -426,6 +503,9 @@ function hasWritePositionals(
 // ============================================================================
 // Git read-only subcommands with their allowed flags
 // ============================================================================
+// （git の読み取り専用サブコマンドと、それぞれで許可するフラグ）
+// 【補足】キーは "git diff" のようにスペース区切り。ALLOWLIST_INDEX 構築時に分割され、
+// コマンドの先頭トークン列と最長一致で照合される（`git stash list` は `git stash` より優先、など）。
 
 const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
   'git diff': {
@@ -472,6 +552,7 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '-D': 'none',
       '-R': 'none',
       // SECURITY: -S/-G/-O take REQUIRED string arguments
+      // セキュリティ: -S/-G/-O は文字列引数が必須（値として扱わないと、次の引数がパスと誤認される等の解析ずれが起きる）
       '-S': 'string',
       '-G': 'string',
       '-O': 'string',
@@ -663,8 +744,10 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--verbose': 'none',
     },
     // Only allow bare 'git remote' or 'git remote -v/--verbose'
+    // 素の 'git remote' と 'git remote -v/--verbose' だけを許可する
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) =>
       // Any positional arg (add, remove, set-url, etc.) is a write operation
+      // 位置引数（add, remove, set-url など）があれば書き込み操作
       args.some((a) => !a.startsWith('-')),
   },
   'git branch': {
@@ -842,12 +925,13 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       ...GIT_AUTHOR_FILTER_FLAGS,
     },
     // Block write subcommands: expire, delete, exists
+    // 書き込み系のサブコマンド expire, delete, exists をブロックする
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       const DANGEROUS_SUBCOMMANDS = new Set(['expire', 'delete', 'exists']);
       for (const token of args) {
         if (!token || token.startsWith('-')) continue;
         if (DANGEROUS_SUBCOMMANDS.has(token)) return true;
-        break; // First non-flag positional is safe (show/HEAD/ref)
+        break; // First non-flag positional is safe (show/HEAD/ref) （最初のフラグ以外の位置引数が上記以外なら安全: show/HEAD/参照名）
       }
       return false;
     },
@@ -881,8 +965,10 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--path': 'none',
     },
     // Only allow read operations: --get, --get-all, --get-regexp, --list, or bare key lookup
+    // 読み取り操作だけを許可する: --get, --get-all, --get-regexp, --list、または素のキー参照
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       // If any write flag is present, reject
+      // 書き込みフラグが 1 つでもあれば拒否
       const writeFlagPrefixes = [
         '--add',
         '--replace-all',
@@ -901,11 +987,15 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
         }
       }
       // Must have a read flag or just a key name (single positional)
+      // 読み取りフラグがあるか、キー名だけ（位置引数 1 つ）であること
       const readFlags = ['--get', '--get-all', '--get-regexp', '--list', '-l'];
       const hasReadFlag = args.some((a) => readFlags.includes(a));
       if (hasReadFlag) return false;
       // Without a read flag, allow bare key lookup (at most 1 positional) but
       // reject if there are 2+ positionals (key + value = set operation)
+      // 読み取りフラグが無い場合は素のキー参照（位置引数 1 つまで）を許可するが、
+      // 位置引数が 2 つ以上（キー + 値 = 設定の書き込み）なら拒否する
+      // 【補足】例: `git config user.name` は読み取り、`git config user.name foo` は書き込み。
       const positionals = args.filter((a) => !a.startsWith('-'));
       return positionals.length > 1;
     },
@@ -969,6 +1059,8 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '-f': 'string',
     },
     // git grep is inherently read-only within the repo, no callback needed
+    // git grep はリポジトリ内で本質的に読み取り専用なので、コールバックは不要
+    // 【補足】ただし --open-files-in-pager（-O）は外部ページャーを起動するため safeFlags に含めていない【推測】。
   },
   'git remote show': {
     safeFlags: {
@@ -994,6 +1086,7 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--sort': 'string',
     },
     // SECURITY: --upload-pack NOT in safeFlags (executes arbitrary command)
+    // セキュリティ: --upload-pack は safeFlags に入れない（任意のコマンドを実行できるため）
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) =>
       hasUnsafeLsRemotePositional(args),
   },
@@ -1002,6 +1095,7 @@ const GIT_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
 // ============================================================================
 // Non-git read-only commands with their allowed flags
 // ============================================================================
+// （git 以外の読み取り専用コマンドと、それぞれで許可するフラグ）
 
 const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
   grep: {
@@ -1177,6 +1271,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--help': 'none',
       '--version': 'none',
       // SECURITY: --pre EXCLUDED (executes arbitrary preprocessor)
+      // セキュリティ: --pre は除外（任意の前処理プログラムを実行するため）
     },
   },
   find: {
@@ -1227,6 +1322,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '-executable': 'none',
     },
     // Block -exec, -execdir, -ok, -delete, -fprint, etc.
+    // -exec, -execdir, -ok, -delete, -fprint などをブロックする
+    // 【補足】find の「アクション」系の引数はコマンド実行やファイル削除・書き込みを伴うため。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       const DANGEROUS_FIND_ARGS = new Set([
         '-exec',
@@ -1286,6 +1383,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
     // SECURITY: -o/--output writes to file — NOT in safeFlags
     // Additional callback not needed since -o not in safeFlags
+    // セキュリティ: -o/--output はファイルに書き込むため safeFlags に含めない
+    // -o が safeFlags に無いので、追加のコールバックは不要
   },
   tail: {
     safeFlags: {
@@ -1303,6 +1402,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--zero-terminated': 'none',
     },
     // SECURITY: -f/-F/--follow NOT in safeFlags — they cause streaming/blocking
+    // セキュリティ: -f/-F/--follow は safeFlags に含めない — 出力を流し続けて処理がブロックする（終わらない）ため
   },
   uniq: {
     safeFlags: {
@@ -1326,14 +1426,19 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--zero-terminated': 'none',
     },
     // SECURITY: uniq with 2 positional args writes to the second file
+    // セキュリティ: uniq に位置引数を 2 つ渡すと、2 つ目のファイルに書き込む
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       // Count non-flag positional arguments
+      // フラグ以外の位置引数を数える
       const positionals = args.filter((a) => !a.startsWith('-'));
       // uniq accepts at most 1 positional (input). 2nd positional is output file.
+      // uniq の位置引数は 1 つ（入力）まで。2 つ目は出力ファイル。
       return positionals.length > 1;
     },
   },
   // ---- Migrated from regex fallback to structured configs ----
+  // ---- 以前は正規表現のフォールバックで判定していたものを、構造化された設定に移行 ----
+  // 【補足】構造化設定にすることで、フラグ検証とパス制約（shellPathConstraints.ts）のチェックが効くようになった。
   ls: {
     safeFlags: {
       '-l': 'none',
@@ -1423,6 +1528,9 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     // SECURITY: --files0-from is intentionally excluded. Its value is a list
     // file whose contents name additional files for wc to read, so validating
     // only the list file path cannot prove the resulting reads stay in-bounds.
+    // セキュリティ: --files0-from は意図的に除外している。その値は「wc に読ませる追加ファイル名の一覧」を
+    // 中身に持つリストファイルなので、リストファイル自体のパスを検証しても、実際に読まれるファイルが
+    // 許可範囲内に収まることを証明できないため。
   },
   stat: {
     safeFlags: {
@@ -1650,6 +1758,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '-x': 'none',
     },
     // SECURITY: -o/--output writes to file, --fromfile reads arbitrary listing
+    // セキュリティ: -o/--output はファイルに書き込み、--fromfile は任意の一覧ファイルを読むため拒否する
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) =>
       args.some(
         (a) =>
@@ -1660,6 +1769,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       ),
   },
   // ---- Phase 4B: process/system viewing commands ----
+  // ---- フェーズ 4B: プロセス・システム情報の閲覧コマンド ----
   groups: {
     safeFlags: {
       '--help': 'none',
@@ -1677,6 +1787,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
     // On macOS, `arch -x86_64 command` executes a command under another
     // architecture. Keep this to metadata-only forms.
+    // macOS では `arch -x86_64 command` が別アーキテクチャでコマンドを実行する。
+    // そのためメタ情報を表示するだけの形（--help / --version）に限定する。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) =>
       extractNonFlagArgs(args).length > 0,
   },
@@ -1741,6 +1853,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
     // Keep df path-free for now: positional paths may disclose mounts for
     // arbitrary filesystem locations and should go through explicit approval.
+    // 当面 df ではパス指定を許可しない: 位置引数のパスは任意のファイルシステムの
+    // マウント情報を漏らしうるので、明示的な承認を通すべきである。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) =>
       extractNonFlagArgs(args, DF_FLAGS_WITH_VALUES).length > 0,
   },
@@ -1767,6 +1881,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
     // SECURITY: -s/--seconds and -c/--count are intentionally excluded because
     // they can turn a simple query into repeated output.
+    // セキュリティ: -s/--seconds と -c/--count は意図的に除外している。
+    // 単純な問い合わせを、繰り返し出力し続けるコマンドに変えてしまうため。
   },
   ps: {
     safeFlags: {
@@ -1790,10 +1906,13 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--ppid': 'string',
     },
     // SECURITY: 'e' in BSD-style positional args exposes environment variables
+    // セキュリティ: BSD 形式の位置引数に含まれる 'e' は環境変数を表示してしまう
+    // 【補足】例: `ps aux` は OK だが `ps eww` / `ps auxe` は他プロセスの環境変数（API キー等）を表示しうる。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       for (const a of args) {
         if (a.startsWith('-')) continue;
         // BSD-style positional containing 'e' → leaks env vars
+        // 'e' を含む BSD 形式の位置引数 → 環境変数が漏れる
         if (a.includes('e')) return true;
       }
       return false;
@@ -1848,6 +1967,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '+%': 'none',
     },
     // date with no write flags is inherently safe — just reject --set
+    // 書き込みフラグの無い date は本質的に安全 — --set（-s。システム時刻の変更）だけを拒否する
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) =>
       args.some((a) => a === '-s' || a === '--set' || a.startsWith('--set=')),
   },
@@ -1868,6 +1988,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       '--all-fqdns': 'none',
     },
     // Reject bare positional (sets hostname)
+    // 素の位置引数は拒否する（ホスト名を設定してしまうため）
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       const positionals = args.filter((a) => !a.startsWith('-'));
       return positionals.length > 0;
@@ -1897,6 +2018,9 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
     // Only allow path lookup forms. Rendering a page can invoke a pager from
     // PAGER/MANPAGER, so plain `man ls` is left to normal approval.
+    // パスを調べるだけの形（-w / --where）に限定する。ページを表示すると PAGER/MANPAGER の
+    // ページャーが起動されうるので、素の `man ls` は通常の承認フローに任せる。
+    // 【補足】許可される形: `man -w ls`、`man -w 1 ls`（セクション指定 + トピック）。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       if (hasBooleanFlagWithInlineValue(args, WHERE_BOOLEAN_FLAGS)) {
         return true;
@@ -1921,6 +2045,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
     // Keep to metadata-only forms. `info TOPIC` can open the interactive info
     // reader; --where/--version are simple local queries.
+    // メタ情報を返すだけの形に限定する。`info TOPIC` は対話的な info リーダーを開きうる。
+    // --where/--version は単純なローカル問い合わせ。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       if (hasBooleanFlagWithInlineValue(args, WHERE_BOOLEAN_FLAGS)) {
         return true;
@@ -1948,9 +2074,11 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
   },
   // ---- Phase 4C: fd / fdfind ----
+  // ---- フェーズ 4C: fd / fdfind ----
   fd: FD_SPEC,
   fdfind: FD_SPEC,
   // ---- Phase 4D: sed read-only subset ----
+  // ---- フェーズ 4D: sed の読み取り専用サブセット ----
   sed: {
     safeFlags: {
       '-n': 'none',
@@ -1977,8 +2105,13 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     },
     // SECURITY: -i/--in-place writes files; sed script commands w/e/r/R/W can
     // write files, execute commands, or read arbitrary files.
+    // セキュリティ: -i/--in-place はファイルを書き換える。sed スクリプト内の w/e/r/R/W コマンドは
+    // ファイル書き込み・コマンド実行・任意ファイルの読み込みを行いうる。
+    // 【補足】処理手順: (1) -i 系フラグを拒否 → (2) 引数からスクリプト部分を収集 → (3) hasDangerousSedCommand() で中身を検査。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       // Block -i/--in-place (in-place editing)
+      // -i/--in-place（ファイルのその場編集）をブロックする
+      // 【補足】`-i.bak` のような接尾辞付きもあるため startsWith('-i') でも判定する。
       for (const a of args) {
         if (
           a === '-i' ||
@@ -1991,6 +2124,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       }
       // Collect sed script expressions from args.
       // Scripts can come from: -e 'script', --expression='script', or bare positional.
+      // 引数から sed スクリプトの式を集める。
+      // スクリプトの指定元: -e 'script'、--expression='script'、または素の位置引数。
       const scripts: string[] = [];
       let skipNext = false;
       let foundScript = false;
@@ -2014,6 +2149,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
           continue;
         }
         // -f/--file takes a script file path — skip it
+        // -f/--file はスクリプトファイルのパスを取る — その中身はここでは検査せず読み飛ばす
+        // 【補足】foundScript を true にして、後続の位置引数を「スクリプト」ではなく入力ファイルとして扱わせる。
         if (a === '-f' || a === '--file') {
           foundScript = true;
           skipNext = true;
@@ -2024,24 +2161,29 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
           continue;
         }
         // Skip known flags that take values
+        // 値を取る既知のフラグは、その値ごと読み飛ばす
         if (a === '-l' || a === '--line-length') {
           skipNext = true;
           continue;
         }
         if (a.startsWith('-') && a !== '--') continue;
         // First non-flag, non-consumed positional is the script if no -e/-f was found
+        // -e/-f が無かった場合、最初の「フラグでも値でもない」位置引数がスクリプト
         if (!foundScript) {
           scripts.push(a);
           foundScript = true;
           continue;
         }
         // Remaining positionals are input files — don't check here
+        // 残りの位置引数は入力ファイル — ここでは検査しない（パスの検査は shellPathConstraints.ts 側）
       }
       // Check scripts for dangerous sed commands
+      // 集めたスクリプトに危険な sed コマンドがないか確認する
       return scripts.some(hasDangerousSedCommand);
     },
   },
   // ---- Phase 4E: jq read-only subset ----
+  // ---- フェーズ 4E: jq の読み取り専用サブセット ----
   jq: {
     safeFlags: {
       '-c': 'none',
@@ -2077,6 +2219,10 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
     // SECURITY: Block flags that read arbitrary files or execute code
     // -f/--from-file, --rawfile, --slurpfile, -L, --run-tests
     // Also block filter expressions that access environment variables
+    // セキュリティ: 任意のファイルを読む、またはコードを実行するフラグをブロックする
+    // -f/--from-file, --rawfile, --slurpfile, -L, --run-tests
+    // さらに、環境変数にアクセスするフィルター式もブロックする
+    // 【補足】`jq -n 'env.OPENAI_API_KEY'` のように、秘密情報を環境変数から読み出せてしまうため。
     additionalIsDangerousCallback: (_rawCommand: string, args: string[]) => {
       for (const a of args) {
         if (
@@ -2097,6 +2243,8 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
       }
       // Collect the jq filter expression to check for env access.
       // Filter is the first positional (non-flag) arg.
+      // 環境変数アクセスを調べるため、jq のフィルター式を取り出す。
+      // フィルターは最初の位置引数（フラグ以外）。
       let filter: string | null = null;
       let skipNext = false;
       for (let i = 0; i < args.length; i++) {
@@ -2110,6 +2258,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
         if (a.startsWith('-') && a.length > 1) {
           if (JQ_FLAGS_WITH_VALUE.has(a)) {
             // --arg and --argjson take TWO arguments (name, value)
+            // --arg と --argjson は引数を 2 つ取る（名前と値）
             if (a === '--arg' || a === '--argjson') {
               i += 2;
             } else {
@@ -2120,10 +2269,12 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
           continue;
         }
         // First non-flag is the filter
+        // 最初のフラグ以外の引数がフィルター
         filter = a;
         break;
       }
       // Block filter expressions that access environment variables
+      // 環境変数にアクセスするフィルター式（env / $ENV）をブロックする
       if (filter && (/\benv\b/.test(filter) || /\$ENV\b/.test(filter))) {
         return true;
       }
@@ -2135,6 +2286,7 @@ const SIMPLE_READ_ONLY_COMMANDS: Record<string, CommandReadOnlySpec> = {
 // ============================================================================
 // Combined command allowlist with pre-built lookup index
 // ============================================================================
+// （許可リストの統合と、事前構築した検索インデックス）
 
 export const COMMAND_ALLOWLIST: Record<string, CommandReadOnlySpec> = {
   ...GIT_READ_ONLY_COMMANDS,
@@ -2144,6 +2296,13 @@ export const COMMAND_ALLOWLIST: Record<string, CommandReadOnlySpec> = {
 /**
  * Pre-built index for O(1) lookup by first token.
  * Maps first word → list of {keyTokens, config} sorted longest-first.
+ *
+ * 日本語
+ * 先頭トークンで O(1) 検索するための事前構築インデックス。
+ * 先頭の単語 → {keyTokens, config} のリスト（長いキーから順に並べたもの）への対応表。
+ * 【補足】例: 'git' → [{keyTokens: ['git','stash','list']}, ..., {keyTokens: ['git','diff']}, ...]。
+ * 長い順に試すことで、`git stash list` が `git stash`（未登録）などより先に正しく一致する。
+ * `(() => { ... })()` は即時実行関数（IIFE）で、モジュール読み込み時に一度だけ構築する（Java の static 初期化ブロック相当）。
  */
 export const ALLOWLIST_INDEX: Map<
   string,
@@ -2162,6 +2321,7 @@ export const ALLOWLIST_INDEX: Map<
     index.get(firstWord)!.push({ keyTokens, config });
   }
   // Sort each group by key length descending so longer matches are tried first
+  // 各グループをキーのトークン数の降順に並べ、長い一致から先に試されるようにする
   for (const group of index.values()) {
     group.sort((a, b) => b.keyTokens.length - a.keyTokens.length);
   }
@@ -2171,6 +2331,7 @@ export const ALLOWLIST_INDEX: Map<
 // ============================================================================
 // Simple read-only regex patterns
 // ============================================================================
+// （単純な正規表現による読み取り専用判定）
 
 /**
  * Commands validated via simple regex patterns.
@@ -2184,21 +2345,39 @@ export const ALLOWLIST_INDEX: Map<
  *
  * All commands that read files from user-specified paths have been migrated
  * to SIMPLE_READ_ONLY_COMMANDS for proper flag validation and path constraints.
+ *
+ * 日本語
+ * 単純な正規表現パターンで検証するコマンド。
+ *
+ * 次のいずれかに当てはまるコマンドにだけ使う:
+ * 1. 引数を取らない（完全一致）: pwd, whoami
+ * 2. 純粋な文字列操作（ファイル入出力なし）: basename, dirname
+ * 3. 単純なシステム情報: uname, id
+ * 4. 完全一致のバージョン確認: node -v, python --version
+ * 5. 構造化検証に値するほど複雑なフラグの意味を持たない: which, type, tr, column, seq
+ *
+ * ユーザー指定のパスからファイルを読むコマンドはすべて、適切なフラグ検証とパス制約のために
+ * SIMPLE_READ_ONLY_COMMANDS へ移行済み。
+ * 【補足】多くのパターンにある `[^<>()$`|{}&;\n\r]*` は「リダイレクト・置換・パイプ・連結・改行などの
+ * シェル特殊文字を含まない引数」だけを許す、という意味。shellCommandValidation.ts から順に照合される。
  */
 export const SIMPLE_READONLY_REGEXES: Array<{
   pattern: RegExp;
   description: string;
 }> = [
   // Exact-match commands (no args)
+  // 完全一致のコマンド（引数なし）
   { pattern: /^pwd$/, description: 'pwd' },
   { pattern: /^whoami$/, description: 'whoami' },
   // Waiting has no filesystem effects; reject flags and non-duration arguments.
+  // 待機はファイルシステムに影響しない。フラグや、時間指定以外の引数は拒否する。
   {
     pattern: /^sleep(?:\s+(?:\d+(?:\.\d*)?|\.\d+)[smhd]?)+$/,
     description: 'sleep',
   },
 
   // Commands that don't read user-specified file paths
+  // ユーザー指定のファイルパスを読まないコマンド
   {
     pattern: /^which(?:\s+[^<>()$`|{}&;\n\r]*)?$/,
     description: 'which (read-only)',
@@ -2209,6 +2388,7 @@ export const SIMPLE_READONLY_REGEXES: Array<{
   },
 
   // System info commands (no file path args)
+  // システム情報のコマンド（ファイルパス引数なし）
   {
     pattern: /^uname(?:\s+[^<>()$`|{}&;\n\r]*)?$/,
     description: 'uname (read-only)',
@@ -2218,6 +2398,7 @@ export const SIMPLE_READONLY_REGEXES: Array<{
     description: 'id (read-only)',
   },
   // Pure string manipulation (no file I/O, arg is a string not a path)
+  // 純粋な文字列操作（ファイル入出力なし。引数はパスではなく文字列として扱われる）
   {
     pattern: /^basename(?:\s+[^<>()$`|{}&;\n\r]*)?$/,
     description: 'basename',
@@ -2228,6 +2409,7 @@ export const SIMPLE_READONLY_REGEXES: Array<{
   },
 
   // Simple text processing (output to stdout only, low-risk flag sets)
+  // 単純なテキスト処理（出力は標準出力のみ。フラグも低リスクなものだけ）
   {
     pattern: /^tr(?:\s+[^<>()$`|{}&;\n\r]*)?$/,
     description: 'tr (read-only)',
@@ -2242,6 +2424,7 @@ export const SIMPLE_READONLY_REGEXES: Array<{
   },
 
   // Version checking - exact match only for security
+  // バージョン確認 — 安全のため完全一致のみ
   { pattern: /^node -v$/, description: 'node -v' },
   { pattern: /^node --version$/, description: 'node --version' },
   { pattern: /^python --version$/, description: 'python --version' },

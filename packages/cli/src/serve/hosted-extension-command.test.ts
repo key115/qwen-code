@@ -12,6 +12,22 @@ import type { ManagedToolStage } from '@qwen-code/qwen-code-core/managed-runtime
 import type { HostedWorkspaceBroker } from './hosted-workspace-broker.js';
 import { expandHostedExtensionCommand } from './hosted-extension-command.js';
 
+// 【補足】このファイルの役割: hosted-extension-command.ts の expandHostedExtensionCommand を検証する。
+// 拡張機能のスラッシュコマンドのテンプレート（`{{args}}` / `$ARGUMENTS` / `${extensionPath}` /
+// `!{Shell}` / `@{ファイル}`）を Managed Session 上で展開する処理で、主な検証観点は次の 3 つ。
+// 1. ユーザー引数をテンプレートとして再解釈しない（`$&` 等の置換パターンも文字どおりに残す）
+// 2. Shell に埋め込む引数をクォートしてシェルインジェクションを防ぐ
+// 3. 各ステップを tool_stage レコードに記録し、再展開時に二重実行しない（durable / 再開可能）
+// 呼び出し元は hosted-workspace-tool-turn.ts と hosted-runtime-recovery.ts。
+
+// 【補足】テスト用の依存一式を組み立てるフィクスチャ。prompt はコマンドのテンプレート文字列。
+// - bytes / publish / read: Session のリソースストアをメモリ上の Map で模擬（digest は実際に SHA-256 を計算）
+// - records / commitExtensionRecord: tool_stage レコードの権威ストアを模擬。コミットごとに revision を +1
+// - control（broker.extensionCommand）: ランタイムでのツール実行。常に 'RESULT' を返して成功する
+// - decide: 権限判定。常に許可し、呼び出し引数を記録して検証に使う
+// - options.args: シェルインジェクションを狙った文字列。実行されてはいけない例として使う
+// as unknown as で型を強制しているのは、テストに必要なメンバーだけを持つ部分的なモックのため。
+
 function fixture(prompt: string) {
   const bytes = new Map<string, Buffer>();
   const records = new Map<
@@ -120,6 +136,10 @@ function fixture(prompt: string) {
 }
 
 describe('Hosted durable command expansion', () => {
+  // 【補足】JavaScript の String.prototype.replace では置換文字列中の `$$` `$&` `` $` `` `$'` が
+  // 特殊パターンとして解釈される。引数にこれらを含めても文字どおり展開されること、
+  // またプレースホルダー風の文字列を引数に渡しても再展開されないことを確認する。
+  // 埋め込みが無いテンプレートなので、権限判定（decide）もランタイム実行（control）も起きない。
   it.each([
     'ordinary input',
     '$$',
@@ -141,6 +161,9 @@ describe('Hosted durable command expansion', () => {
     },
   );
 
+  // 【補足】`@{...}` のファイルパスに引数を埋め込んだ場合も、引数中の `$&` や `${extensionPath}` は
+  // 置換されずに残ること。テンプレート側の `${extensionPath}` だけが extension://sample に変わり、
+  // read_file として 1 回だけ権限判定・実行されることを確認する。
   it('keeps argument text literal when expanding a hosted file path', async () => {
     const context = fixture('@{${extensionPath}/ctx-{{args}}.md}');
     context.options.args = '$& ${extensionPath}';
@@ -167,6 +190,8 @@ describe('Hosted durable command expansion', () => {
     );
   });
 
+  // 【補足】埋め込みの無いテンプレートでは、危険な文字列を含む引数もただのテキストとして
+  // 埋め込まれるだけで、ランタイム側の処理は一切起動しないことを確認する。
   it('expands pure prompt arguments without starting Runtime work', async () => {
     const context = fixture('Review {{args}}');
     const prompt = await expandHostedExtensionCommand(context.options);
@@ -175,6 +200,10 @@ describe('Hosted durable command expansion', () => {
     expect(context.control).not.toHaveBeenCalled();
   });
 
+  // 【補足】`!{...}` 内のクォート外の引数がシングルクォートで包まれ、`$(...)` が実行されないこと。
+  // さらに 1 回目の展開で tool_stage レコードが settled（完了）状態・権限記録ありで保存され、
+  // 2 回目の展開ではその記録済み結果を再利用し、control / decide が再度呼ばれないことを確認する
+  // （再開時の二重実行防止）。
   it('escapes arguments inside Shell and reuses the committed result', async () => {
     const context = fixture('Before !{printf %s {{args}}} after');
     expect(await expandHostedExtensionCommand(context.options)).toContain(
@@ -193,6 +222,10 @@ describe('Hosted durable command expansion', () => {
     expect(context.decide).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】Shell テンプレート中の `${extensionPath}` は環境変数 `${QWEN_EXTENSION_ROOT}` に変わるが、
+  // 引数として渡された `${extensionPath} $ARGUMENTS` は書き換えずにクォートされることを確認する。
+  // プレースホルダーの位置（クォート外 / シングルクォート内 / ダブルクォート内）ごとに
+  // エスケープ方法が異なる（ダブルクォート内では `$` をバックスラッシュでエスケープ）。
   it.each([
     { placeholder: '{{args}}', expected: "'${extensionPath} $ARGUMENTS'" },
     { placeholder: "'{{args}}'", expected: "'${extensionPath} $ARGUMENTS'" },
@@ -214,6 +247,9 @@ describe('Hosted durable command expansion', () => {
     },
   );
 
+  // 【補足】1 回目の実行結果が outcome_unknown（実行されたか不明。例: 通信断）の場合は展開が失敗し、
+  // 再展開時には同じステップを再 execute せず、status 問い合わせで結果を取りに行くことを確認する。
+  // 副作用のある Shell を二重実行しないための重要な挙動。
   it('queries an unknown original step without dispatching it again', async () => {
     const context = fixture('!{pwd}');
     context.control.mockResolvedValueOnce({
@@ -233,6 +269,8 @@ describe('Hosted durable command expansion', () => {
     expect(context.decide).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ダブルクォート内の `{{args}}` では、引数中の `$(` がバックスラッシュでエスケープされ
+  // コマンド置換として評価されないことを確認する。
   it('keeps quoted Shell placeholders literal', async () => {
     const context = fixture('!{printf "%s" "{{args}}"}');
     await expandHostedExtensionCommand(context.options);

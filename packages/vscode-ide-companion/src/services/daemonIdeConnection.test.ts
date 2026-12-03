@@ -18,6 +18,26 @@ import {
 } from './daemonIdeConnection.js';
 import { logger } from '../utils/logger.js';
 
+// 【補足】このファイルの役割: DaemonIdeConnection（daemonIdeConnection.ts）のユニットテスト。
+// DaemonIdeConnection は、CLI を子プロセス + 標準入出力で動かす AcpConnection の代わりに、
+// HTTP デーモン（qwen serve）のセッションへ接続する試作（spike）の接続クラス。
+// プロンプト送信は HTTP、エージェントからの通知はイベントストリーム（session.events()）で受け取り、
+// 「イベントポンプ」が 1 件ずつ取り出して onSessionUpdate / onPermissionRequest などへ振り分ける。
+// 本物のデーモンには接続せず、sessionFactory に偽のセッション（FakeSession）を返させ、
+// イベントは EventQueue（テスト側から push できる非同期イテレーター）で流し込む。
+// 主な検証観点:
+//   - 接続（URL 検証・並行 connect の直列化）とイベントの転送、lastEventId（再送位置）の更新
+//   - ツール実行の許可要求 / ユーザーへの質問への応答（不正・失敗時は安全側の「キャンセル」）
+//   - session_died やストリーム終了・失敗を切断として通知すること
+
+// 【補足】テスト用のイベントキュー。AsyncGenerator を自前実装し、`for await (const e of queue)` で
+// 読めるようにしている。動作:
+//   - next(): 溜まっているイベントがあれば返す。なければ Promise を作って待機者（waiters）に積み、
+//     push() されるまで待つ（= ネットワークからの到着待ちを再現）
+//   - push(): 待機者がいればその Promise を即 resolve、いなければ events に溜める
+//   - close(): ストリーム終了（done: true）を待機者全員に返す
+//   - fail(): 以後の next() をエラーにし、待機者全員を reject する（= 通信断を再現）
+// Java の BlockingQueue を非同期（Promise）で作ったようなもの。
 class EventQueue implements AsyncGenerator<DaemonIdeEvent> {
   private events: DaemonIdeEvent[] = [];
   private waiters: Array<{
@@ -81,6 +101,8 @@ class EventQueue implements AsyncGenerator<DaemonIdeEvent> {
   }
 }
 
+// 【補足】偽のデーモンセッション。prompt / cancel / setModel / respondToPermission はモック関数にして、
+// 「どの引数で呼ばれたか」を検証できるようにする。
 interface FakeSession extends DaemonIdeSessionClient {
   prompt: ReturnType<typeof vi.fn>;
   cancel: ReturnType<typeof vi.fn>;
@@ -88,6 +110,9 @@ interface FakeSession extends DaemonIdeSessionClient {
   respondToPermission: ReturnType<typeof vi.fn>;
 }
 
+// 【補足】偽セッションを作る。events() は渡された EventQueue を返し、中断シグナル（AbortSignal）が
+// abort されたらキューを閉じる。disconnect() 時に AbortController でストリーム購読を止める
+// 本物の振る舞いを再現するため。prompt は既定で「end_turn（正常終了）」を返す。
 function createFakeSession(
   events: EventQueue,
   sessionId = 'session-1',
@@ -109,6 +134,10 @@ function createFakeSession(
   };
 }
 
+// 【補足】非同期に処理されるイベントの結果を待つヘルパー。assertion が成功するまで、
+// setTimeout(0) でイベントループを 1 周ずつ譲りながら最大 20 回試す。それでも失敗したら
+// 最後のエラーを投げる。イベントポンプは別の非同期処理として動くので、push 直後には
+// まだ結果が出ていないことがあるため必要になる。
 async function waitFor(assertion: () => void): Promise<void> {
   let lastError: unknown;
   for (let i = 0; i < 20; i += 1) {
@@ -124,6 +153,11 @@ async function waitFor(assertion: () => void): Promise<void> {
 }
 
 describe('DaemonIdeConnection', () => {
+  // 【補足】接続の基本動作。確認すること:
+  //   - sessionFactory に正規化した URL（末尾に / が付く）と接続パラメーターが渡る
+  //   - events() は lastEventId=10 から再開（resume: true）するよう購読される
+  //     （切断前に受信済みのイベントは再送されず、続きから受け取れる）
+  //   - session_update イベントが onSessionUpdate に転送され、lastEventId が 11 に進む
   it('connects through a daemon session factory and forwards session updates', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -169,6 +203,9 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】connect() が同時に 2 回呼ばれても、順番に処理（直列化）されることを確認する。
+  // 1 回目のセッションを放置（orphan）したまま 2 回目が上書きすると、1 回目のイベント購読が
+  // 止まらずに残ってしまう。最終的には 2 回目のセッション（session-2）が有効になる。
   it('serializes concurrent connects without orphaning the first session', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -199,6 +236,8 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】直列化の待ち行列で前の connect() が失敗しても、後ろの connect() は巻き添えにならずに
+  // 実行され成功することを確認する（失敗した Promise を待ち行列に残すと、以後ずっと失敗し続ける）。
   it('proceeds with a second connect after the first one fails', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events, 'session-2');
@@ -228,6 +267,12 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】プロンプト送信の検証。順に:
+  //   1. 文字列 → [{ type: 'text' }] に包んで送り、完了後 onEndTurn('end_turn')
+  //   2. ContentBlock 配列（画像リンク付き）→ そのまま送る
+  //   3. submittedPrompt 付き → `_meta['qwen.submittedPrompt']` に原文を載せる
+  //   4. 送信失敗 → 例外を呼び出し元に伝え、onEndTurn('error') で UI の「応答中」表示を解除させる
+  // 第 2 引数の AbortSignal は、cancelSession() で送信中のリクエストを中断するためのもの。
   it('sends prompts through the bound daemon session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -285,6 +330,10 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】ツール実行の許可要求（permission_request イベント）の正常系。UI（onPermissionRequest）が
+  // 選んだ optionId を、要求 ID（requestId）付きで respondToPermission() に返すことを確認する。
+  // `satisfies RequestPermissionResponse` は「この値がその型に適合するか」をコンパイル時に検査する
+  // TypeScript 4.9 以降の構文（`as` と違い、値の型を変えずにチェックだけ行う）。
   it('responds to daemon permission requests with the selected option id', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -332,6 +381,11 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】許可要求を「キャンセル」で返すケースを 3 つ確認する:
+  //   1. onPermissionRequest 未設定（既定のハンドラー）→ cancelled
+  //   2. UI が拒否（reject_once）を選んだ → selected ではなく cancelled として返す
+  //   3. UI が要求に存在しない optionId（stale-option: 古い選択肢など）を返した → cancelled
+  // 不明な状態で「許可」してしまうのは危険なので、すべて安全側（キャンセル）に倒している。
   it('cancels permission requests by default and for reject options', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -398,6 +452,9 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】UI 側のハンドラーが例外を投げた場合も、応答しないまま放置せず cancelled を返し、
+  // 警告ログを出すことを確認する。応答しないとエージェントが許可待ちのまま止まってしまう。
+  // logger.warn は spyOn で出力を抑止しつつ呼び出し内容を検証する。
   it('cancels permission requests when the handler throws', async () => {
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const events = new EventQueue();
@@ -447,6 +504,8 @@ describe('DaemonIdeConnection', () => {
     warn.mockRestore();
   });
 
+  // 【補足】UI が optionId を含まない結果（{}）を返した場合、選択肢の kind（allow_once）から
+  // 勝手に「許可」を推測したりせず、cancelled を返すことを確認する。
   it('cancels permission requests when no option id is preferred', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -487,6 +546,9 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】ユーザーが許可ダイアログに答えない（永遠に resolve しない Promise）間に disconnect() しても、
+  // その回答を待たずに切断が完了することを確認する。Promise.race で 50ms のタイムアウトと競わせ、
+  // 'disconnected' が先に来ることを検証している。切断後は応答も送らない。
   it('disconnects without waiting for an in-flight permission callback', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -528,6 +590,12 @@ describe('DaemonIdeConnection', () => {
     expect(connection.isConnected).toBe(false);
   });
 
+  // 【補足】エージェントからユーザーへの質問（AskUserQuestion ツール）は、kind が 'ask_user_question' の
+  // 許可要求として届き、rawInput.questions に質問内容が入っている。これは onAskUserQuestion へ回し、
+  //   1. 正しい選択 → selected + 回答（answers）を返す
+  //   2. 空の optionId → cancelled
+  //   3. 存在しない optionId → cancelled
+  // となることを確認する。
   it('forwards ask-user-question answers and cancels invalid selections', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -607,6 +675,10 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】質問かどうかは toolCall.kind で判定し、rawInput に questions があるかどうかでは判定しない
+  // ことを確認する。通常のツール（kind: 'edit'）の入力に偽の questions を仕込まれても、
+  // 通常の許可 UI（onPermissionRequest）が使われる。【推測】入力内容で UI を切り替えると、
+  // 許可ダイアログを質問ダイアログに見せかけて承認させるような悪用が可能になってしまう。
   it('does not route non-question permission requests through ask-user-question UI', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -664,6 +736,7 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】必要な項目（toolCall や options）が欠けた不正な許可要求は、応答せずに無視する。
   it('ignores malformed permission events', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -687,6 +760,8 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】応答の中断（cancelSession）とモデル変更（setModel）が、デーモンセッションの
+  // 対応するメソッドへそのまま委譲されることを確認する。
   it('forwards cancel and model changes to the daemon session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -707,6 +782,9 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】デーモン側でセッションのエージェントが終了した（session_died イベント）場合は、
+  // 終了理由付きで onDisconnected を呼び、接続状態を false にする。
+  // 第 1 引数（終了コード）は子プロセスではないので null になる。
   it('surfaces session_died as a disconnect', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -734,6 +812,9 @@ describe('DaemonIdeConnection', () => {
     events.close();
   });
 
+  // 【補足】再送（replay）された古いイベントには、別セッションの session_died が含まれることがある。
+  // セッション ID が現在のものと違う、または ID が無い不正なイベントでは切断扱いにしない。
+  // ただし lastEventId は進める（処理済みとして扱い、次回の再送対象から外すため）。
   it('ignores stale session_died events from another session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events, 'session-current');
@@ -772,6 +853,9 @@ describe('DaemonIdeConnection', () => {
     await connection.disconnect();
   });
 
+  // 【補足】許可要求への応答送信（respondToPermission）自体が失敗した場合は、lastEventId を進めない。
+  // 進めてしまうと再接続時にこの許可要求が再送されず、エージェントが応答待ちのまま止まるため。
+  // 進めなければ、再接続後に同じ要求がもう一度届き、改めて応答できる。
   it('does not advance replay state when permission responses fail', async () => {
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const events = new EventQueue();
@@ -818,6 +902,10 @@ describe('DaemonIdeConnection', () => {
     warn.mockRestore();
   });
 
+  // 【補足】イベントストリームが途切れたときの通知を 2 パターン確認する:
+  //   - 通信エラーで失敗（fail）→ onDisconnected(null, 'daemon_error') と警告ログ
+  //   - ストリームが正常に終わった（close）→ onDisconnected(null, 'stream_ended')
+  // どちらでも接続状態は false になり、UI は再接続などの対応を取れる。
   it('surfaces event stream failures and normal stream completion', async () => {
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const failedEvents = new EventQueue();
@@ -858,6 +946,10 @@ describe('DaemonIdeConnection', () => {
     warn.mockRestore();
   });
 
+  // 【補足】UI 側のイベントハンドラー（onSessionUpdate）が例外を投げても、イベントポンプは止まらず、
+  // 警告ログ（セッション ID・イベント種別・イベント ID 付き）を出して lastEventId を進める。
+  // 1 件の表示エラーで以後のイベントがすべて届かなくなるのを防ぐため。
+  // （上の許可応答の失敗とは違い、【推測】こちらは再送しても同じ例外になるだけなので進める。）
   it('continues after handler failures while advancing replay state', async () => {
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const events = new EventQueue();
@@ -901,6 +993,12 @@ describe('DaemonIdeConnection', () => {
     warn.mockRestore();
   });
 
+  // 【補足】接続先 URL のセキュリティ検証。デーモンはローカル専用なので、
+  //   - http / https 以外のスキーム（file: など）は拒否
+  //   - URL に資格情報（user:pass@）が含まれていれば拒否
+  //   - ループバックアドレス（127.0.0.1 / localhost など）以外のホストは拒否
+  //     （許可するアドレスは packages/cli/src/serve/loopback-binds.ts と揃えてある）
+  // とする。外部ホストへ接続させられると、プロンプトやトークンが第三者に送られる危険がある。
   it('validates daemon base URLs before connecting', async () => {
     const connection = new DaemonIdeConnection();
     await expect(

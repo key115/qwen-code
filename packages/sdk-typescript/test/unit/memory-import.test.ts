@@ -18,6 +18,18 @@ import {
 } from '../../src/daemon/index.js';
 import type { DaemonTransport } from '../../src/daemon/DaemonTransport.js';
 
+// 【補足】このファイルの役割: DaemonClient のワークスペース単位 API のうち「メモリーインポート」
+// （他ツール、例えば Codex の MEMORY.md などをプレビューし、選んだセクションを Qwen Code のメモリーへ
+// バッチで取り込む機能）の REST 呼び出しを検証する。
+// 主な検証点:
+// - 各操作（preview/submit/list/status/source/cancel/retry）が正しい HTTP メソッド・パス・ヘッダーで送られること。
+// - デーモンが 'memory_import_v1' 機能（capability）を持たない場合は DaemonCapabilityMissingError になること。
+// - パス中の ID が 1 つずつ URL エンコードされること、HTTP エラーが加工されずに伝わること。
+// - 送信応答を失っても再送しない（二重取り込み防止）こと。
+// 実際の通信はせず、fetch をモック（vi.fn）に差し替えて送信内容を検査する。
+
+// 【補足】以下はテスト用の固定データ（フィクスチャ）。取り込み元ファイル、プレビュー結果
+// （セクション一覧とトークン見積もり）、バッチタスク、送信リクエストの典型的な形を表す。
 const source: DaemonMemoryImportSource = {
   version: 1,
   source: 'codex',
@@ -72,16 +84,21 @@ const task: DaemonMemoryImportTask = {
   usage: { modelCalls: 0, reservedTokens: 0 },
   budget: { maxCalls: 32, maxReservedTokens: 512_000 },
 };
+// 【補足】idempotencyKey（冪等キー）は同じ取り込み要求を何度送ってもデーモン側で 1 回分として扱うための値。
 const request: DaemonMemoryImportRequest = {
   source,
   selection: [{ id: section.id, scope: 'project' }],
   idempotencyKey: 'stable-request-key',
 };
 
+// 【補足】JSON ボディを持つ fetch の Response を作るヘルパー。
 function json(body: unknown, status = 200, headers?: HeadersInit): Response {
   return new Response(JSON.stringify(body), { status, headers });
 }
 
+// 【補足】テーブル駆動テスト用の操作一覧。各要素は「SDK メソッドの呼び方（invoke）」と
+// 「期待される HTTP メソッド・パス（/memory/import 以降）・ボディ・応答」の組。
+// POST 系は第 2 引数 'ui-1' がクライアント ID（X-Qwen-Client-Id ヘッダー）として送られる。
 const operations: Array<{
   name: string;
   method: string;
@@ -147,6 +164,12 @@ const operations: Array<{
 ];
 
 describe('workspace memory import', () => {
+  // 【補足】fetch が 2 系統あることに注意:
+  // - transportFetch: ACP トランスポート経由。capabilities（機能一覧）の確認だけに使われる。
+  // - restFetch: DaemonClient に渡した通常の fetch。メモリーインポート本体の REST 呼び出しに使われる。
+  // 「capabilities 確認 1 回 + REST 1 回」であること、URL がワークスペース ID（空白は %20）を含むこと、
+  // Bearer トークン・クライアント ID・Content-Type が正しく付くことを検証する。
+  // $name は it.each のオブジェクト形式で、各要素の name プロパティがテスト名に入る。
   it.each(operations)(
     '$name uses authenticated native REST for the selected workspace',
     async (operation) => {
@@ -199,6 +222,8 @@ describe('workspace memory import', () => {
     },
   );
 
+  // 【補足】capabilities に 'memory_import_v1' が無い古いデーモンでは、本体リクエストを送らずに
+  // （fetch は capabilities の 1 回だけ）DaemonCapabilityMissingError で失敗することを確認する。
   it.each(operations)(
     '$name rejects an unsupported daemon',
     async (operation) => {
@@ -218,6 +243,8 @@ describe('workspace memory import', () => {
     },
   );
 
+  // 【補足】'/'、'?'、'#'、空白、非 ASCII 文字を含む ID が、パスのセグメントごとに
+  // encodeURIComponent 相当でエンコードされること（URL 構造を壊したりパスを乗っ取ったりしないこと）を確認する。
   it('encodes workspace, batch, and section identifiers independently', async () => {
     const fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -237,6 +264,8 @@ describe('workspace memory import', () => {
     );
   });
 
+  // 【補足】デーモンが返した HTTP エラー（ステータス・ボディ・503 の Retry-After）が DaemonHttpError に
+  // そのまま保持され、別経路への代替（fallback）や再試行をしない（fetch は capabilities + 1 回の計 2 回）ことを検証する。
   it.each([
     [400, 'memory_import_rejected'],
     [404, 'memory_import_not_found'],
@@ -270,6 +299,9 @@ describe('workspace memory import', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】送信後に接続が切れて応答を受け取れなかった場合（デーモン側では受理済みかもしれない）でも、
+  // SDK が自動で再送したり idempotencyKey を作り直したりしないことを確認する。
+  // 勝手に再送すると取り込みが二重に実行されうるため、再試行の判断は呼び出し側に委ねる設計。
   it('does not resubmit or replace the key after losing a submission response', async () => {
     const failure = new TypeError('Connection lost after acceptance');
     const fetch = vi.fn(

@@ -10,12 +10,25 @@ import * as os from 'os';
 import { promises as fs } from 'node:fs';
 import { OpenAILogger, resolveOpenAILogDir } from './openaiLogger.js';
 
+// 【補足】このファイルの役割: openaiLogger.ts の OpenAILogger（LLM API へのリクエスト/レスポンスを
+// 1 回ごとに JSON ファイルへ保存するデバッグ用ロガー）の単体テスト。
+// 本番では core/loggingContentGenerator/loggingContentGenerator.ts が new OpenAILogger(...) して使う。
+// モックは使わず、実際に一時ディレクトリへファイルを書いて検証する。主な検証内容:
+//   - ログディレクトリの解決（未指定時は <cwd>/logs/openai、相対パス、~ 展開）
+//   - ログファイル名の形式（promptId に応じたサフィックス）と JSON の中身（request/response/error/context）
+//   - エラーからのリクエスト ID 抽出（問い合わせ時の追跡用）
+//   - 既存ログの一覧取得（新しい順・件数制限）と読み込み
+// 以下はテストを簡潔にするためのヘルパー群。
+
 const chatRequest = (model = 'gpt-4') => ({
   model,
   messages: [{ role: 'user', content: 'test' }],
 });
 const chatResponse = () => ({ id: 'test-id', choices: [] });
 // Log file name: timestamp, 8-hex id, then the optional prompt-id suffix.
+// ログファイル名の形式: タイムスタンプ、16 進 8 桁の ID、その後に任意の prompt-id サフィックス。
+// 【補足】例: openai-2025-01-01T12-34-56.789Z-1a2b3c4d-side-query-session-title.json
+// String.raw を使うのは、\d などのバックスラッシュをエスケープせずに正規表現を書くため。
 const logName = (suffix = '') =>
   new RegExp(
     String.raw`openai-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z-[a-f0-9]{8}${suffix}\.json`,
@@ -28,6 +41,7 @@ const exists = (p: string) =>
 const readLog = async (logPath: string) =>
   JSON.parse(await fs.readFile(logPath, 'utf-8'));
 
+// 【補足】ロガーを生成し、initialize()（ログディレクトリの作成）まで済ませて返す。
 async function initLogger(dir?: string, cwd?: string) {
   const logger = new OpenAILogger(dir, cwd);
   await logger.initialize();
@@ -36,6 +50,8 @@ async function initLogger(dir?: string, cwd?: string) {
 
 // Logs one interaction through a freshly initialized logger (chat request
 // and response unless given).
+// 新しく初期化したロガーで 1 回分のやり取りをログに書く（指定が無ければ既定のチャットリクエスト/レスポンス）。
+// 戻り値は書き込んだログファイルのパス。
 async function logOnce(opts: {
   dir?: string;
   cwd?: string;
@@ -57,6 +73,8 @@ const logTestPair = (dir: string | undefined, cwd?: string) =>
   });
 
 // Logs `n` interactions 10ms apart so each file gets a distinct timestamp.
+// 各ファイルのタイムスタンプが異なるよう、10ms 間隔で `n` 回分のやり取りをログに書く。
+// 【補足】「新しい順に並ぶか」のテストで、ファイル名の時刻が同一だと順序が決まらないため。
 async function logSeries(logger: OpenAILogger, n: number) {
   const files: string[] = [];
   for (let i = 0; i < n; i++) {
@@ -78,6 +96,8 @@ describe('OpenAILogger', () => {
   const createdDirs: string[] = [];
   const testHomeDir = path.join(os.tmpdir(), 'openai-logger-home');
 
+  // 【補足】HOME 環境変数をテスト用ディレクトリに差し替え、~ 展開先が実際のホームを汚さないようにする。
+  // afterEach で作成したディレクトリを削除し、cwd と HOME を元に戻す。
   beforeEach(() => {
     originalCwd = process.cwd();
     originalHome = process.env['HOME'];
@@ -100,6 +120,7 @@ describe('OpenAILogger', () => {
         await fs.rm(dir, { recursive: true, force: true });
       } catch {
         // Ignore cleanup errors
+        // 後片付けのエラーは無視する
       }
     });
 
@@ -115,6 +136,9 @@ describe('OpenAILogger', () => {
   describe('constructor', () => {
     // The private logDir is not observable here; these only check construction.
     // ('should expand ~ to home directory' duplicated the '~/' row exactly.)
+    // private な logDir はここからは観測できないので、生成できることだけを確認する。
+    // （以前の 'should expand ~ to home directory' は '~/' の行と完全に重複していた。）
+    // 【補足】it.each は表形式のパラメータ化テスト（JUnit の @ParameterizedTest に相当）。%s に第 1 要素が入る。
     it.each([
       [
         'should use default directory when no custom directory is provided',
@@ -131,6 +155,7 @@ describe('OpenAILogger', () => {
       expect(new OpenAILogger(dir)).toBeInstanceOf(OpenAILogger);
     });
 
+    // 【補足】ディレクトリ解決ロジックは resolveOpenAILogDir() として単体で呼べるので、こちらで実際の値を検証する。
     it('should resolve OpenAI log directories without constructing a logger', () => {
       const customCwd = path.join(testTempDir, 'project-root');
 
@@ -174,6 +199,11 @@ describe('OpenAILogger', () => {
       expect(await exists(logPath)).toBe(true);
     });
 
+    // 【補足】promptId に応じたファイル名サフィックスのテスト。どの種類の LLM 呼び出しのログかを
+    // ファイル名だけで判別できるようにするための仕組み:
+    //   - 内部サイドクエリ（'side-query:...'）→ 記号を '-' に置換したサフィックス
+    //   - 通常のユーザークエリ / メインセッション → サフィックス無し
+    //   - サブエージェント（'<sessionId>#<agent名>#N'）→ '-subagent-<agent名>'（セッション ID は含めない）
     it('should include sanitized internal prompt id suffix when provided', async () => {
       const logPath = await logOnce({
         dir: testTempDir,
@@ -220,6 +250,7 @@ describe('OpenAILogger', () => {
       });
     });
 
+    // 【補足】promptId の先頭 UUID 部分から sessionId を導出し、ログの context に記録すること。
     it.each([
       ['should derive session id from bare UUID prompt ids', ''],
       [
@@ -257,6 +288,7 @@ describe('OpenAILogger', () => {
       expect(logContent.system).toHaveProperty('nodeVersion');
     });
 
+    // 【補足】エラー付き（レスポンス無し）でログを書き、その JSON を読み戻すヘルパー。
     const logError = async (request: object, error: Error) =>
       readLog(
         await (
@@ -273,6 +305,8 @@ describe('OpenAILogger', () => {
       expect(logContent.response).toBeNull();
     });
 
+    // 【補足】リクエスト ID はプロバイダーへの問い合わせ時に必要。OpenAI SDK のエラーは requestID
+    // プロパティに、他のプロバイダー（DashScope 等）はエラーメッセージ内の JSON（request_id）に持つ。両方から拾えること。
     it('should log request id from OpenAI API errors', async () => {
       const error = Object.assign(new Error('Server error'), {
         requestID: 'req-server-123',
@@ -364,7 +398,7 @@ describe('OpenAILogger', () => {
       const files = await logSeries(logger, 3);
 
       const retrievedFiles = await logger.getLogFiles();
-      expect(retrievedFiles[0]).toBe(files[2]); // Most recent first
+      expect(retrievedFiles[0]).toBe(files[2]); // Most recent first （最新のものが先頭）
       expect(retrievedFiles[1]).toBe(files[1]);
       expect(retrievedFiles[2]).toBe(files[0]);
     });
@@ -403,6 +437,9 @@ describe('OpenAILogger', () => {
     });
   });
 
+  // 【補足】コンストラクタ第 2 引数 cwd のテスト。デーモン等で process.cwd() とプロジェクトの
+  // ルートが異なる場合でも、ログをプロジェクト配下に置けるようにするための引数。
+  // 絶対パスや ~ 始まりの指定では cwd は無視される。
   describe('cwd parameter', () => {
     it('should use provided cwd for default log directory instead of process.cwd()', async () => {
       const customCwd = path.join(testTempDir, 'project-root');
@@ -446,6 +483,8 @@ describe('OpenAILogger', () => {
 
     // Also covers the former 'path resolution > should resolve relative paths
     // based on current working directory' (an exact duplicate).
+    // 以前の 'path resolution > should resolve relative paths based on current working directory'
+    // （完全な重複だった）もこのテストで兼ねている。
     it('should fall back to process.cwd() when cwd is not provided', async () => {
       const logPath = await logTestPair('test-relative-logs');
       const expectedDir = path.resolve(process.cwd(), 'test-relative-logs');

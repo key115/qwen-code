@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: channel.ts（リリースチャネル判定）の単体テスト。
+// package.json の version を見て、STABLE（例: 1.0.0）/ NIGHTLY（-nightly を含む）/ PREVIEW（-preview を含む）を判定する。
+// チャネルは更新通知や機能の出し分けに使われる【推測】。
+// 重要な仕様: package.json が見つからない・version が無い場合は「開発ビルド」とみなして NIGHTLY 扱いになる。
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import {
   ReleaseChannel,
@@ -16,11 +20,13 @@ import {
 } from './channel.js';
 import * as packageJson from './package.js';
 
+// 【補足】package.json の読み込み（getPackageJson）をモックし、各テストで任意の version を返させる。
 vi.mock('./package.js', () => ({
   getPackageJson: vi.fn(),
 }));
 
 describe('channel', () => {
+  // 【補足】モックの戻り値をリセットし、channel.ts 内部の cwd ごとのキャッシュもクリアしてテスト間の影響を消す。
   beforeEach(() => {
     vi.resetAllMocks();
     _clearCache();
@@ -51,6 +57,7 @@ describe('channel', () => {
       await expect(isStable('/test/dir')).resolves.toBe(false);
     });
 
+    // 【補足】package.json が無い / version が無い場合は NIGHTLY 扱いなので、isStable は false になる。
     it('should return false if package.json is not found', async () => {
       vi.spyOn(packageJson, 'getPackageJson').mockResolvedValue(undefined);
       await expect(isStable('/test/dir')).resolves.toBe(false);
@@ -89,6 +96,7 @@ describe('channel', () => {
       await expect(isNightly('/test/dir')).resolves.toBe(false);
     });
 
+    // 【補足】package.json が無い / version 未定義なら NIGHTLY とみなすため true になる（isStable・isPreview とは逆）。
     it('should return true if package.json is not found', async () => {
       vi.spyOn(packageJson, 'getPackageJson').mockResolvedValue(undefined);
       await expect(isNightly('/test/dir')).resolves.toBe(true);
@@ -188,6 +196,8 @@ describe('channel', () => {
     });
   });
 
+  // 【補足】メモ化（memoization: 結果のキャッシュ）の検証。同じ cwd なら何回判定しても package.json は 1 回しか読まず、
+  // cwd が違えば別々に読むことを確認する。
   describe('memoization', () => {
     it('should only call getPackageJson once for the same cwd', async () => {
       const spy = vi

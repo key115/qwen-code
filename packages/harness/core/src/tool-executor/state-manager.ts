@@ -12,6 +12,21 @@
  * Success/Error/Cancelled and publishes snapshots for UI streaming.
  * Waiting calls carry `confirmationDetails` and a `correlationId` shared
  * with the CLI permission queue that resolves the user decision.
+ *
+ * 日本語
+ * ツール呼び出しのライフサイクル状態の管理と、スナップショットの配信。
+ *
+ * Validating（検証中）→ Scheduled（予約済み）→ AwaitingApproval（承認待ち）→ Executing（実行中）→
+ * Success / Error / Cancelled（成功・失敗・キャンセル）の遷移を追跡し、UI へのストリーミング用に
+ * スナップショットを配信する。承認待ちの呼び出しは `confirmationDetails` と `correlationId` を持ち、
+ * この ID は、ユーザーの判断を確定させる CLI 側の権限確認キューと共有される。
+ *
+ * 【補足】このファイルの役割: ToolCallStateManager は状態機械（state machine）として、各ツール呼び出しの
+ * 現在状態を Map で保持し、状態が変わるたびに ToolCallSnapshotPublisher 経由で全呼び出しの一覧を配信する。
+ * - 生成元: streaming/streaming-tool-executor.ts と packages/harness/core/src/codemode/scope.ts。
+ * - 配信先: CLI の UI（ツール実行中の表示・承認ダイアログ）や SDK のイベントストリーム。
+ * - 状態オブジェクトは不変（immutable）扱いで、遷移のたびにスプレッド構文で新しいオブジェクトを作って置き換える
+ *   （React の UI が参照の変化で再描画を判断できるようにするため）。
  */
 
 import {
@@ -49,14 +64,21 @@ import { runLogger } from '../utils/runLogger.js';
 
 /**
  * Handler for terminal tool calls.
+ * （終端状態（成功・失敗・キャンセル）に達したツール呼び出しを受け取るハンドラー）
  */
 export type TerminalCallHandler = (call: CompletedToolCall) => void;
 
 /**
  * Manages the state of tool calls.
  * Publishes state changes through ToolCallSnapshotPublisher.
+ * （ツール呼び出しの状態を管理し、状態変化を ToolCallSnapshotPublisher 経由で配信する）
  */
 export class ToolCallStateManager {
+  // 【補足】内部状態:
+  // - activeCalls: 進行中（および終端に達したが未確定）の呼び出し。キーは callId。
+  // - _completedBatch: finalizeCall() で確定した終端状態の呼び出し。clearBatch() まで保持する。
+  // - callOrder / nextCallOrder: 追加された順番。スナップショットをモデルの出力順に並べるために使う。
+  // - monotonicStarts: 経過時間計測用の単調増加クロック（performance.now()）の開始値。
   private readonly activeCalls = new Map<string, ToolCall>();
   private _completedBatch: CompletedToolCall[] = [];
   private readonly callOrder = new Map<string, number>();
@@ -79,6 +101,10 @@ export class ToolCallStateManager {
   /**
    * Directly adds a tool call to activeCalls.
    * The STE manages its own concurrency, so there is no queue layer.
+   *
+   * 日本語
+   * ツール呼び出しを activeCalls に直接追加する。
+   * 同時実行数は STE（StreamingToolExecutor）自身が管理するため、ここにはキューの層がない。
    */
   addActiveCall(call: ToolCall): void {
     if (!this.callOrder.has(call.request.callId)) {
@@ -109,6 +135,12 @@ export class ToolCallStateManager {
 
   /**
    * Updates the status of a tool call with specific auxiliary data required for certain states.
+   *
+   * 日本語
+   * ツール呼び出しの状態を更新する。状態によっては、必要な補助データを一緒に渡す。
+   * 【補足】TypeScript のオーバーロード宣言（Java のメソッドオーバーロードに近いが、実装は最後の 1 つだけ）。
+   * 状態ごとに必要な data の型をコンパイル時に強制する。例: Success / Error は ToolCallResponseInfo 必須、
+   * AwaitingApproval は correlationId と確認ダイアログの内容が必須。
    */
   updateStatus(
     callId: string,
@@ -147,6 +179,8 @@ export class ToolCallStateManager {
     if (!call) return;
     // Completed calls can remain here until ordered result finalization. Late
     // output/PID updates must not restart their progress or heartbeat.
+    // 完了した呼び出しは、順序どおりの結果確定までここに残ることがある。遅れて届いた出力や PID の更新で、
+    // 進捗表示やハートビートを再開させてはならない（終端状態 → Executing への逆戻りを防ぐ）。
     if (this.isTerminalCall(call) && status === CoreToolCallStatus.Executing) {
       return;
     }
@@ -157,6 +191,8 @@ export class ToolCallStateManager {
     this.emitUpdate();
   }
 
+  // 【補足】終端状態に達した呼び出しを activeCalls から _completedBatch へ移し、onTerminalCall を通知する。
+  // 観察者（observer）の例外は握りつぶしてログだけ出す（1 つの購読者の不具合で実行全体を止めないため）。
   finalizeCall(callId: string): void {
     const call = this.activeCalls.get(callId);
     if (!call) return;
@@ -178,6 +214,7 @@ export class ToolCallStateManager {
     }
   }
 
+  // 【補足】承認ダイアログでユーザーが引数を編集した場合などに、引数と invocation を差し替える。
   updateArgs(
     callId: string,
     newArgs: Record<string, unknown>,
@@ -204,6 +241,7 @@ export class ToolCallStateManager {
     this.emitUpdate();
   }
 
+  // 【補足】確定済み＋進行中の全呼び出しを、追加順（callOrder）で並べた配列を返す。UI 表示の順序を安定させる。
   getSnapshot(): ToolCall[] {
     return [
       ...this._completedBatch,
@@ -229,6 +267,10 @@ export class ToolCallStateManager {
    * Clears all active calls. Used by the STE batch path to clean up
    * after the batch completes, since the STE manages its own lifecycle
    * and doesn't go through finalizeCall().
+   *
+   * 日本語
+   * 進行中の呼び出しをすべて消去する。STE のバッチ経路が、バッチ完了後の後始末に使う。
+   * STE は自分でライフサイクルを管理しており、finalizeCall() を通らないため。
    */
   clearActiveCalls(): void {
     if (this.activeCalls.size === 0) return;
@@ -243,6 +285,7 @@ export class ToolCallStateManager {
 
   /**
    * 按调用 ID 移除退场批次的状态，不制造新的工具终态。
+   * （退場するバッチの状態を呼び出し ID 単位で取り除く。新たな終端状態は作らない）
    */
   removeCalls(callIds: ReadonlySet<string>): void {
     let changed = false;
@@ -267,6 +310,7 @@ export class ToolCallStateManager {
     return [...this._completedBatch];
   }
 
+  // 【補足】現在のスナップショットを配信する。購読側の例外はログのみ（状態管理を壊さないため）。
   private emitUpdate() {
     const snapshot = this.getSnapshot();
 
@@ -298,6 +342,8 @@ export class ToolCallStateManager {
     );
   }
 
+  // 【補足】状態遷移の振り分け。補助データを実行時にも検証し、不正なら例外を投げる
+  // （オーバーロードの型チェックはコンパイル時だけなので、unknown 経由の呼び出しに備える）。
   private transitionCall(
     call: ToolCall,
     newStatus: Status,
@@ -366,6 +412,8 @@ export class ToolCallStateManager {
         return this.toExecuting(call, auxiliaryData);
       }
       default: {
+        // 【補足】網羅性チェック（exhaustiveness check）。Status に新しい値が増えて case が漏れると、
+        // ここで never 型への代入がコンパイルエラーになり、追加忘れに気付ける。
         const exhaustiveCheck: never = newStatus;
         return exhaustiveCheck;
       }
@@ -376,12 +424,14 @@ export class ToolCallStateManager {
     data: unknown,
   ): data is Partial<ExecutingToolCall> {
     // A partial can be an empty object, but it must be a non-null object.
+    // 部分オブジェクト（Partial）は空でもよいが、null ではないオブジェクトである必要がある。
     return typeof data === 'object' && data !== null;
   }
 
   // --- Transition Helpers ---
+  // --- 状態遷移のヘルパー ---
 
-  /** Extracts `startTime` from a ToolCall if present, else undefined. */
+  /** Extracts `startTime` from a ToolCall if present, else undefined. （ToolCall に `startTime` があれば取り出し、無ければ undefined を返す） */
   private getStartTime(call: ToolCall): number | undefined {
     return 'startTime' in call ? call.startTime : undefined;
   }
@@ -389,6 +439,11 @@ export class ToolCallStateManager {
   /**
    * Keep wall-clock timestamps for correlation, but measure elapsed time with
    * a monotonic clock. Clock corrections can make endTime - startTime differ.
+   *
+   * 日本語
+   * 壁時計（wall-clock）のタイムスタンプは相関付けのために残しつつ、経過時間は単調増加クロック
+   * （monotonic clock）で測る。システム時刻の補正（NTP 同期など）があると endTime - startTime が
+   * 実際の経過時間とずれることがあるため。
    */
   private getTerminalTiming(call: ToolCall): {
     durationMs?: number;
@@ -411,6 +466,11 @@ export class ToolCallStateManager {
   /**
    * Ensures the tool call has an associated tool and invocation before
    * transitioning to states that require them.
+   *
+   * 日本語
+   * ツール定義と invocation が必要な状態へ遷移する前に、それらが存在することを保証する。
+   * 【補足】戻り値型 `asserts call is ...` はアサーション関数（assertion function）の宣言で、
+   * この呼び出しの後では call が tool と invocation を必ず持つ型として扱われる（例外を投げなければ）。
    */
   private validateHasToolAndInvocation(
     call: ToolCall,
@@ -502,6 +562,9 @@ export class ToolCallStateManager {
     };
   }
 
+  // 【補足】キャンセル状態を作る。reason が文字列（理由のみ）か、ToolCallResponseInfo（応答付き）かで分岐する。
+  // 承認待ちで編集系ツールがキャンセルされた場合は、確認ダイアログに出していた差分（diff）情報を
+  // toolUseResult として残し、UI が「何をしようとしていたか」を表示できるようにする。
   private toCancelled(
     call: ToolCall,
     reason: string | ToolCallResponseInfo,
@@ -529,6 +592,7 @@ export class ToolCallStateManager {
           originalContent: details.originalContent,
           newContent: details.newContent,
           // Derive stats from the patch if they aren't already present
+          // 差分統計（追加・削除行数）が無ければパッチから算出する
           diffStat: details.diffStat ?? getDiffStatFromPatch(details.fileDiff),
         };
       }
@@ -598,6 +662,8 @@ export class ToolCallStateManager {
   private toValidating(call: ToolCall): ValidatingToolCall {
     // Validating does not require invocation — it may not exist yet
     // when the STE path creates a pending placeholder before build().
+    // Validating では invocation は不要。STE の経路では build() の前に保留中のプレースホルダーを作るため、
+    // この時点ではまだ invocation が存在しないことがある。
     if (!('tool' in call && call.tool)) {
       throw new Error(
         `Invalid state transition: cannot transition to ${CoreToolCallStatus.Validating} without tool (callId: ${call.request.callId})`,
@@ -615,6 +681,8 @@ export class ToolCallStateManager {
     };
   }
 
+  // 【補足】実行中状態への遷移。ライブ出力・PID・進捗などは、新しい値があればそれを、無ければ直前の値を引き継ぐ
+  // （出力の更新だけ届いたときに PID などが消えないようにするため）。
   private toExecuting(call: ToolCall, data?: unknown): ExecutingToolCall {
     this.validateHasToolAndInvocation(call, CoreToolCallStatus.Executing);
     const execData = data as Partial<ExecutingToolCall> | undefined;

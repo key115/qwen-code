@@ -13,6 +13,16 @@ import { MessageImpl } from '../domain/impl/message/message-impl.js';
  *
  * Default-value logic lives here, keeping {@link MessageImpl} empty after
  * construction.
+ *
+ * 日本語
+ * スタンプから、全フィールドを埋めた Message を組み立てる。
+ *
+ * 既定値のロジックはここに置き、MessageImpl は生成直後は空のままにしておく。
+ *
+ * 【補足】このファイルの役割: Message 生成の唯一の窓口。session-factory.ts / turn-factory.ts、
+ * およびトランスクリプト読み込み側（infra/reader 配下）から呼ばれる。
+ * 既定値: uuid/sessionId は ''、parent は null（ルート）、timestamp は現在時刻、role は 'user'、
+ * isMeta/isSidechain は false。
  */
 export function buildMessage(stamp: MessageStamp): Message {
   const message = new MessageImpl();

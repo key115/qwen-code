@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: displayUtils.ts の getStatusColor()（数値をしきい値で
+// 緑/黄/赤の色に振り分ける関数）と、統計画面で使うしきい値定数の単体テスト。
+// getStatusColor は StatsDisplay.tsx・ToolStatsDisplay.tsx・StatsSessionTab.tsx などで
+// ツール成功率・ユーザー承認率・キャッシュ効率の色付けに使われる。
+// 期待値は theme（semantic-colors.ts）の値と比較するので、テーマの色そのものが変わっても壊れない。
+
 import { describe, it, expect } from 'vitest';
 import {
   getStatusColor,
@@ -18,6 +24,8 @@ import { theme } from '../semantic-colors.js';
 
 describe('displayUtils', () => {
   describe('getStatusColor', () => {
+    // 【補足】green/yellow/red の 3 段階しきい値を渡した場合。各境界値（80, 50, 20）と
+    // その 1 つ下の値をテストして、比較が「以上（>=）」であることを確かめている。
     describe('with red threshold', () => {
       const thresholds = {
         green: 80,
@@ -40,6 +48,7 @@ describe('displayUtils', () => {
         expect(getStatusColor(20, thresholds)).toBe(theme.status.error);
       });
 
+      // 【補足】red 未満でも、defaultColor を指定しなければ結局エラー色になる（フォールバック）。
       it('should return error for values < red threshold', () => {
         expect(getStatusColor(19, thresholds)).toBe(theme.status.error);
         expect(getStatusColor(0, thresholds)).toBe(theme.status.error);
@@ -52,6 +61,8 @@ describe('displayUtils', () => {
       });
     });
 
+    // 【補足】red を省略した 2 段階の場合（red は省略可能プロパティ `red?: number`）。
+    // yellow 未満はすべて defaultColor（未指定ならエラー色）になる。
     describe('when red threshold is not provided', () => {
       const thresholds = {
         green: 80,
@@ -70,6 +81,8 @@ describe('displayUtils', () => {
     });
   });
 
+  // 【補足】しきい値定数（%）の値を固定するテスト。値を変えると統計画面の色分けが変わるため、
+  // 意図しない変更をここで検知する。
   describe('Threshold Constants', () => {
     it('should have the correct values', () => {
       expect(TOOL_SUCCESS_RATE_HIGH).toBe(95);

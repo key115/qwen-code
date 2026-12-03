@@ -21,10 +21,25 @@
 //! 子を終了させ、ハンドルを外部に提供しないため、待機後に要求を送って同じ確認を
 //! 行う。クラッシュしていれば EOF に達し、`recv()` の中でパニックになる。
 
+// 【補足】このファイルの役割: cua-driver（AI エージェントに画面操作ツールを提供する MCP サーバー）の
+// 「セッション」と「エージェントカーソル」まわりの結合テスト。
+// - 実際にビルド済みバイナリを子プロセスとして起動し、標準入出力で JSON-RPC を直接やり取りする。
+//   低レベルクライアント RawDriver は crates/cua-driver-testkit/src/raw.rs にある。
+// - バイナリが未ビルドなら RawDriver::spawn* が None を返し、各テストは `let Some(..) else { return; }`
+//   で何もせず終了する（＝失敗ではなくスキップ扱い）。
+// - 「セッション」は start_session ツールで宣言する名前付きの作業単位で、カーソルの表示/非表示や
+//   動きのパラメーターはセッションごとに独立して持つ、という仕様をここで確認している。
+// - `#![cfg(...)]` はファイル全体を macOS / Windows でだけコンパイルする指定
+//   （Linux ではこのテスト群自体が存在しない扱いになる）。
+
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
 use cua_driver_testkit::RawDriver;
 
+// 【補足】オーバーレイ（画面上にエージェントのカーソルを描く透明ウィンドウ）付きでドライバーを起動する共通ヘルパー。
+// 環境変数で権限モードを unrestricted にし、承認（approval）プロンプトも迂回させている。
+// これが無いと move_cursor などの操作系ツールが権限チェックで拒否され、カーソル挙動そのものを検証できない。
+// あくまでテスト用の設定で、テストプロセス自身の環境変数は変更せず子プロセスにだけ渡す。
 fn spawn_unrestricted_with_overlay() -> Option<RawDriver> {
     RawDriver::spawn_with_overlay_and_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
@@ -58,6 +73,8 @@ fn concurrent_clients() {
         }));
 
         let resp = d.recv();
+        // 【補足】応答の id が送った要求の id と一致すること（JSON-RPC の対応付け）と、
+        // initialize の結果に protocolVersion（MCP のプロトコル版）が含まれることを確認する。
         assert_eq!(resp["id"], (i + 1) as i64);
         assert!(
             resp["result"]["protocolVersion"].is_string(),
@@ -147,6 +164,9 @@ fn concurrent_multi_driver_isolation() {
     child_a.recv();
     child_b.recv();
 
+    // 【補足】A は alpha、B は beta というセッションを宣言し、A だけカーソルを有効・B は無効にする。
+    // その後それぞれの状態を読み戻し、別プロセスの設定が混ざっていないこと（プロセス間の分離）を確かめる。
+    // `!x.as_bool().unwrap_or(false)` は「isError が無い、または false なら成功」という判定の定型句。
     child_a.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"start_session","arguments":{"session":"alpha"}}
@@ -242,6 +262,13 @@ fn concurrent_multi_driver_isolation() {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn session_owned_cursor_state_is_independent() {
+    // 【補足】1 つのドライバープロセスの中で、2 つのセッションのカーソル状態が互いに干渉しないことを確認する。
+    // 手順:
+    //   1. agent1 / agent2 の 2 セッションを start_session で作る
+    //   2. agent1 だけ動きのパラメーター（spring）を変え、agent2 だけカーソルを非表示（enabled=false）にする
+    //   3. 両方の状態を取得し、agent1 は enabled=true のまま、agent2 は false になっていること、
+    //      テーマは両方とも既定値 cua.default のままであることを検証する
+    // 状態がプロセス全体で共有されていると、agent2 の非表示が agent1 にも波及してしまう。それを防ぐための回帰テスト。
     let Some(mut driver) = spawn_unrestricted_with_overlay() else {
         return;
     };

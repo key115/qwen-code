@@ -29,7 +29,17 @@ import {
   FatalToolExecutionError,
 } from './errors.js';
 
+// 【補足】このファイルの役割: errors.ts（エラー関連の共通ユーティリティ）のテスト。
+// 対象: cause / AggregateError をたどる情報収集、getErrorMessage、中断判定（isAbortError / isCancellationError）、
+// 認証エラー判定（isAuthenticationError。MCP サーバーの OAuth 再認証フローの起点になる）、
+// HTTP 応答エラーを専用クラスに変換する toFriendlyError、テレメトリ用の型名取得 getErrorType。
+// errors.ts の関数はエージェントループ・ツール実行・MCP クライアントなど core 全体から使われる。
+
+// 【補足】「エラーグラフ」= cause（原因）と AggregateError.errors（複数エラーの束）でつながったエラーの木構造。
 describe('error graph collection', () => {
+  // 【補足】ネットワークエラーは undici → fetch → SDK と何重にも包まれ、本当の原因（ECONNREFUSED 等）が
+  // 奥に隠れることが多い。木全体を幅優先でたどり、message / code / name を漏れなく集められることを確認する。
+  // 期待する順序: 自身 → cause → AggregateError の各要素。
   it('collects metadata from causes and AggregateError branches', () => {
     const nested = Object.assign(new Error('nested'), {
       name: 'NestedError',
@@ -52,6 +62,8 @@ describe('error graph collection', () => {
   });
 });
 
+// 【補足】getErrorMessage() は任意の値（unknown）から表示用メッセージ文字列を取り出す。
+// TypeScript の catch 節の変数は unknown 型（Java と違い Error 以外も throw できる）なので、この種の関数が必須。
 describe('getErrorMessage', () => {
   it('should return plain error message', () => {
     expect(getErrorMessage(new Error('plain error'))).toBe('plain error');
@@ -62,6 +74,8 @@ describe('getErrorMessage', () => {
     expect(getErrorMessage(123)).toBe('123');
   });
 
+  // 【補足】HTTP クライアント（Gaxios 形式）のエラー { response: { data: { error } } } は、
+  // toFriendlyError で専用エラーに変換された上で、その message が返る。
   it('should handle structured HTTP errors via toFriendlyError', () => {
     const error = {
       response: {
@@ -77,6 +91,9 @@ describe('getErrorMessage', () => {
   });
 });
 
+// 【補足】isAbortError() は AbortController.abort() で発生した中断エラーかを判定する。
+// name が 'AbortError' の Error / DOMException だけが対象で、同じ name を持つ普通のオブジェクトは対象外。
+// 中断はユーザー操作（Esc / Ctrl+C）由来なので、エラー表示やリトライの対象から外すのに使われる。
 describe('isAbortError', () => {
   it('should return true for AbortError', () => {
     const error = new Error('Aborted');
@@ -100,6 +117,9 @@ describe('isAbortError', () => {
   });
 });
 
+// 【補足】isCancellationError() は isAbortError() より広い「キャンセル」判定。
+// (1) cause の奥の AbortError、(2) ホスト（IDE 連携などの呼び出し側）が返す "cancelled/canceled by user" という文言、
+// (3) 渡された AbortSignal が既に中断済み、のいずれかなら true。英米の綴り違い（cancelled / canceled）両方に対応する。
 describe('isCancellationError', () => {
   it('detects direct and wrapped AbortErrors', () => {
     const abortError = new Error('aborted');
@@ -134,6 +154,8 @@ describe('isCancellationError', () => {
   });
 });
 
+// 【補足】isAuthenticationError() は 401（認証が必要）系のエラーかを判定する。MCP サーバー接続で
+// true になると OAuth 認証フローに進むため、誤判定（偽陽性）も見逃し（偽陰性）も問題になる。
 describe('isAuthenticationError', () => {
   it('should detect error with code: 401 property (MCP SDK style)', () => {
     const error = { code: 401, message: 'Unauthorized' };
@@ -145,6 +167,8 @@ describe('isAuthenticationError', () => {
     expect(isAuthenticationError(error)).toBe(true);
   });
 
+  // 【補足】MCP SDK の UnauthorizedError は name を設定しない（'Error' のまま）ため、
+  // コンストラクタ名（クラス名）で判定できることを確認する。
   it('should detect an MCP SDK UnauthorizedError by constructor name', () => {
     const SdkUnauthorizedError = class UnauthorizedError extends Error {};
     const error = new SdkUnauthorizedError('Unauthorized');
@@ -154,6 +178,8 @@ describe('isAuthenticationError', () => {
     expect(isAuthenticationError(error)).toBe(true);
   });
 
+  // 【補足】バンドル（esbuild）時の minify でクラス名が 'sW' のように短縮されても判定できること。
+  // クラス名に頼らず instanceof（プロトタイプチェーン）で SDK のクラスを判定する必要がある理由を示すテスト。
   it('should detect an MCP SDK UnauthorizedError after class-name minification', () => {
     class sW extends McpSdkUnauthorizedError {}
     const error = new sW();
@@ -163,6 +189,8 @@ describe('isAuthenticationError', () => {
     expect(isAuthenticationError(error)).toBe(true);
   });
 
+  // 【補足】'Unauthorized' という単語だけでは認証エラーとみなさない（誤って OAuth フローを始めないため）。
+  // 一方、下のテストのように "401" という数値を含むメッセージは認証エラーとみなす。
   it('should not treat a plain Unauthorized message as an authentication error', () => {
     expect(isAuthenticationError(new Error('Unauthorized'))).toBe(false);
   });
@@ -190,6 +218,10 @@ describe('isAuthenticationError', () => {
   });
 });
 
+// 【補足】toFriendlyError() は HTTP クライアント（Gaxios = Google の HTTP ライブラリ）形式のエラー
+// { response: { data: { error: { code, message, details? } } } } を、ステータスに応じた専用クラスに変換する。
+// 400 → BadRequestError、401 → UnauthorizedError、403 → ForbiddenError（規約違反なら AccountSuspendedError）。
+// 変換できない場合は元のオブジェクトをそのまま（同一参照で）返す。
 describe('toFriendlyError', () => {
   it('should return BadRequestError for 400', () => {
     const error = {
@@ -240,6 +272,9 @@ describe('toFriendlyError', () => {
     expect((result as ForbiddenError).message).toBe('Forbidden');
   });
 
+  // 【補足】403 で details に reason='TOS_VIOLATION'（利用規約違反）がある場合だけ AccountSuspendedError にし、
+  // 異議申し立て URL（appeal_url）とリンク文言を取り出す。AccountSuspendedError は ForbiddenError のサブクラス。
+  // 続く 2 テストは、メッセージが似ていても details が無い／reason が違う場合は通常の ForbiddenError になることの確認。
   it('should return AccountSuspendedError for 403 with TOS_VIOLATION reason in details', () => {
     const error = {
       response: {
@@ -316,6 +351,7 @@ describe('toFriendlyError', () => {
     expect(result).not.toBeInstanceOf(AccountSuspendedError);
   });
 
+  // 【補足】response.data が JSON 文字列のままの場合も解析して変換する。
   it('should parse stringified JSON data', () => {
     const error = {
       response: {
@@ -332,6 +368,8 @@ describe('toFriendlyError', () => {
     expect((result as BadRequestError).message).toBe('Parsed Message');
   });
 
+  // 【補足】ここから下は変換できないケース。data 無し・error 無し・code/message 欠落・未対応コード（500）・
+  // そもそも Gaxios 形式でない普通の Error は、すべて元の値をそのまま返す（toBe で同一参照を確認）。
   it('should return original error if response data is undefined', () => {
     const error = {
       response: {
@@ -396,6 +434,8 @@ describe('toFriendlyError', () => {
   });
 });
 
+// 【補足】getErrorType() はエラーの「型名」を返す（テレメトリやログでエラーの種類を集計するため【推測】）。
+// name が設定されていればそれを、汎用の 'Error' ならコンストラクタ名を使い、Error でなければ 'unknown'。
 describe('getErrorType', () => {
   it('should return error name for standard errors', () => {
     expect(getErrorType(new Error('test'))).toBe('Error');
@@ -403,6 +443,8 @@ describe('getErrorType', () => {
     expect(getErrorType(new SyntaxError('test'))).toBe('SyntaxError');
   });
 
+  // 【補足】Fatal*Error は CLI を特定の終了コードで終わらせるための致命的エラー群（errors.ts で定義）。
+  // 独自エラークラスでもそれぞれのクラス名が返ること。
   it('should return constructor name for custom errors', () => {
     expect(getErrorType(new FatalAuthenticationError('test'))).toBe(
       'FatalAuthenticationError',
@@ -436,6 +478,8 @@ describe('getErrorType', () => {
     expect(getErrorType(undefined)).toBe('unknown');
   });
 
+  // 【補足】クラス名と this.name が違う場合は、明示的に設定された name を優先すること
+  // （例: クラス _GaxiosError でも name='GaxiosError' なら 'GaxiosError'）。
   it('should use explicitly set error names', () => {
     class _GaxiosError extends Error {
       constructor(message: string) {

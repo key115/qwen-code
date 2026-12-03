@@ -15,6 +15,31 @@
  * so the skill runs it before posting: the one step of that path a machine
  * should own.
  *
+ * 日本語
+ * `/verify-pr` のラウンド成果物に、公開担当（publisher）と同じ整合性ルールを適用する。
+ *
+ * CI の公開ジョブはこのファイルを信頼済みチェックアウトから実行し、このチェックが
+ * 拒否する判定（verdict）は信用しない。そのため `fail: 7` を含む `merge-ready`
+ * レポートは「使える構造化判定なし」に格下げされる。ローカルのラウンドには
+ * publisher がいないので、スキルが投稿前にこれを実行する。その経路のうち
+ * 機械が担うべき唯一のステップである。
+ *
+ * 【補足】このファイルの役割: `/verify-pr`（PR を AI エージェントが実際に動かして検証する
+ * スキル、.qwen/skills/verify-pr/SKILL.md）が出力するラウンド成果物ディレクトリ
+ * （report.md / verdict.txt / assertions.json / boundary.json など）を検査するリンター兼ゲート。
+ * 主な検査対象:
+ *   1. 成果物の存在と形式（verdict の値、assertions の数値整合、gates、failures 台帳）
+ *   2. 信頼できない PR コードをどこで実行したかの宣言（boundary.json）と、その裏付け
+ *      （コンテナならゲート記録＋nonce、VM/waived なら承認記録とホスト側スナップショット）
+ *   3. 投稿前ガード（verify-pr-guard.mjs が書いた verdict）の鮮度と一致
+ *   4. report.md / comment.md の書式（見出し、フッター、Boundary 開示）
+ * 呼び出し元: SKILL.md の手順、CI の公開ジョブ（.github/workflows/qwen-triage.yml）、
+ * verify-pr-vm-local.mjs など。GUARD_VERDICT_SCHEMA は verify-pr-guard.mjs が import する。
+ * テストは scripts/tests/verify-pr-check.test.js。
+ *
+ * 使い方: 上記。<artifact-dir> はラウンド成果物ディレクトリ。
+ * 終了コード: 0 = エラーなし（警告は出る場合あり）、1 = エラーあり、2 = 使い方の誤り。
+ *
  * Usage:
  *   node scripts/verify-pr-check.mjs <artifact-dir>
  *
@@ -48,14 +73,29 @@ import { isDeepStrictEqual } from 'node:util';
 import { isEntryPoint } from './lib/entry-point.js';
 
 export const VERDICTS = ['merge-ready', 'findings', 'blocked', 'inconclusive'];
+// 【補足】verdict.txt に書ける判定値。merge-ready = マージ可、findings = 指摘あり、
+// blocked = マージ不可の問題、inconclusive = 検証環境の問題などで結論が出せない。
 
 /**
  * How the round isolated the untrusted PR code. `container` is a
  * credential-free boundary the isolation gate passed; `waived` is a
  * maintainer's explicit decision to run on the host, recorded so a host
  * round is a visible exception instead of a silent default.
+ *
+ * 日本語
+ * ラウンドが信頼できない PR コードをどう隔離したか。`container` は隔離ゲートを
+ * 通過した認証情報なしの境界、`waived` はメンテナーがホストで実行すると明示的に
+ * 決めたもので、ホスト実行が黙ったデフォルトではなく目に見える例外になるよう記録する。
+ * 【補足】microvm / vm はハードウェア仮想化による隔離（VM 経路の verify-pr-vm-*.mjs）。
  */
 export const BOUNDARY_MODES = ['container', 'microvm', 'vm', 'waived'];
+// 【補足】以下は信頼分類とその判定に使う定数群:
+//   PR_TRUST_LEVELS: PR 作者の信頼度（ローカル所有者 / コラボレーター / 外部 / 不明）
+//   EXECUTION_CLASSES: 実行環境の隔離クラス（ハードウェア隔離 / 信頼済み共有カーネル＝コンテナ）
+//   HARDWARE_BACKENDS / LIGHTWEIGHT_BACKENDS: 各クラスに属するバックエンド名
+//   *_SCHEMA: ホスト側が書く JSON 記録のスキーマ識別子
+//   DEFAULT_GUARD_MAX_AGE_SEC / MAX_GUARD_AGE_SEC: ガード判定の有効期限（既定 10 分、上限 1 日）
+//   GUARD_FUTURE_SKEW_MS: 未来の時刻を許容する時計ずれ（60 秒）
 export const PR_TRUST_LEVELS = [
   'local-owner',
   'collaborator',
@@ -76,6 +116,12 @@ const GUARD_ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
  * Who caused a failed assertion. `pr` is the only one that can stamp a defect
  * on the PR: an `environment` red belongs in an expected-red assertion once an
  * A/A control proves both arms fail, and a `harness` fault is `inconclusive`.
+ *
+ * 日本語
+ * 失敗したアサーションの原因が誰か。PR に欠陥の烙印を押せるのは `pr` だけ。
+ * `environment` による失敗は、A/A 対照実験（変更前後の両方で失敗することの確認）で
+ * 証明できれば「想定内の失敗（expected-red）」アサーションに入れるべきもので、
+ * `harness`（検証用の仕組み側）の不具合は `inconclusive` とする。
  */
 export const ATTRIBUTIONS = ['pr', 'harness', 'environment'];
 
@@ -84,22 +130,45 @@ export const ATTRIBUTIONS = ['pr', 'harness', 'environment'];
  * test suite into its own counts. The four such rounds among 18 recent CI
  * artifacts (3918 to 7737) each counted whole workspace suites; one counted
  * them again for every mutant run, so 7737 held a few dozen checks of its own.
+ *
+ * 日本語
+ * アサーション数がこれを超えると、そのラウンドはほぼ確実に既存のテストスイートを
+ * 自分のカウントに含めてしまっている。最近の CI 成果物 18 件のうちそうしたラウンド
+ * 4 件（3918〜7737 件）はどれもワークスペースのスイート全体を数えており、1 件は
+ * ミュータント実行のたびに数え直していたので、7737 件中ラウンド自身のチェックは数十件だった。
  */
 const SUITE_SIZED_TOTAL = 1000;
 
+// 【補足】KEBAB_PNG: evidence/ 内の証拠画像名（kebab-case.png）、OID: 7〜40 桁の Git コミット ID。
 const KEBAB_PNG = /^[a-z0-9]+(?:-[a-z0-9]+)*\.png$/;
 const OID = /^[0-9a-f]{7,40}$/;
 // GFM renders an ATX heading indented up to three spaces as a heading too
 // (four spaces become a code block), so the indent is part of the shape,
 // not a way around it.
+// （日本語）GFM（GitHub Flavored Markdown）では 3 スペースまでインデントした ATX 見出し
+// （`#` で始まる見出し）も見出しとして描画される（4 スペースはコードブロックになる）ので、
+// インデントは見出しの形の一部であり、検出を逃れる手段にはならない。
 const HEADING = /^ {0,3}#{1,6}\s/;
 // A heading is a short title; past this it is a paragraph wearing a heading's
 // font size. GitHub renders an H1 at 2em, so a long heading line is a wall of
 // giant text however well-formed the Markdown is.
+// （日本語）見出しは短いタイトルである。これを超える長さは見出しの文字サイズを
+// 借りた段落にすぎない。GitHub は H1 を 2em で描画するので、長い見出し行は
+// Markdown として正しくても巨大な文字の壁になる。
 const HEADING_TITLE_MAX = 120;
+// 【補足】comment.md 末尾に必須の帰属フッター（例: `_— <誰か> via Qwen Code /verify-pr (v1.2.3; skill 0123456789ab)_`）。
 const FOOTER =
   /^_— .+ via Qwen Code \/verify-pr \(v[^;]+; skill [0-9a-f]{12}\)_$/;
 
+// 【補足】--help の本文。このチェッカーの仕様書を兼ねている。要約:
+//   - 必須成果物（report.md / verdict.txt / assertions.json）の存在と形式
+//   - merge-ready なのに失敗がある、findings/blocked なのに PR 起因の失敗がない、などの矛盾検出
+//   - mutations.json の「コミットごとにミューテーションした」主張の網羅性
+//   - boundary.json（実行場所の宣言）とその裏付け（ゲート記録・承認・ホスト側コンテキスト）
+//   - --context: ホストが保持する PR スナップショット。PR が書き換え可能なツリー内のものは拒否し、
+//     --context-sha256 で内容をバイト単位で固定する
+//   - --guard: verify-pr-guard.mjs の判定記録。--require-guard で必須化（フェイルクローズ）
+//   - 警告のみ: レポート冒頭の書式、evidence/ の PNG 欠如、Boundary 開示の不足など
 const HELP = `Usage: node scripts/verify-pr-check.mjs [--context <snapshot>] [--context-root <pr-clone>] [--context-sha256 <digest>] [--execution-record <record>] [--execution-record-sha256 <digest>] [--guard <verdict>] [--guard-sha256 <digest>] [--guard-max-age-sec <sec>] [--require-guard] [--publish-lane] <artifact-dir>
 
 Checks a local round against the rules the CI publisher enforces:
@@ -187,9 +256,21 @@ Exit codes: 0 no errors, 1 errors found, 2 usage.
 // instead of crashing with EISDIR before any check runs — but an unreadable
 // artifact is NOT an absent one: main() reports it as an error, so a damaged
 // mutations.json or comment.md cannot silently drop its check.
+//
+// 日本語
+// 成果物ディレクトリは、ラウンドが実行した PR コードから書き込み可能なので、
+// パスがディレクトリだったり読めなかったりすることがある。チェックが始まる前に
+// EISDIR でクラッシュするのではなく、番兵値（sentinel）に格下げする。ただし
+// 「読めない成果物」は「存在しない成果物」ではない。main() はそれをエラーとして
+// 報告するので、壊された mutations.json や comment.md がチェックを黙って
+// すり抜けることはない。
+// 【補足】`\u0000` で始まる文字列は通常のファイル内容と衝突しない目印として使っている。
 const UNREADABLE = '\u0000unreadable';
 // Artifacts are reports and JSON, never bulk data; a PR-planted sparse file
 // of arbitrary size must not be read whole into memory (R12 deferred).
+// （日本語）成果物はレポートと JSON であり大量データではない。PR が仕込んだ任意サイズの
+// スパースファイルを丸ごとメモリに読み込んではならない（R12 は見送り）。
+// 【補足】「R12」「R17-1」などはレビューラウンドの指摘番号と思われる【推測】。
 const MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
 function readIfExists(path) {
   // lstat, not existsSync + readFileSync: a FIFO blocks open(2) forever with
@@ -197,6 +278,14 @@ function readIfExists(path) {
   // the synchronous error the catch below relies on. A non-regular file in
   // this PR-writable tree is a refusal, not a hang. A symlink is non-regular
   // too: it can point outside the tree, so it is refused rather than followed.
+  //
+  // 日本語
+  // existsSync + readFileSync ではなく lstat を使う。書き手のいない FIFO は open(2) で
+  // 永遠にブロックし、/dev/zero へのシンボリックリンクは終わりなく読めてしまう。
+  // どちらも下の catch が頼りにする同期エラーを起こさない。PR が書き換え可能な
+  // このツリーでは、通常ファイル以外は（ハングではなく）拒否とする。シンボリック
+  // リンクも通常ファイル以外であり、ツリー外を指せるので辿らずに拒否する。
+  // 【補足】戻り値: 存在しない → null、読めない/大きすぎる → UNREADABLE、読めた → 文字列。
   let st;
   try {
     st = lstatSync(path);
@@ -216,10 +305,19 @@ function readIfExists(path) {
 // discriminating trust root (R17-1, deferred Windows drive-root case). '/' is
 // also a valid root spelling on Windows (where sep is '\\'), so accept it on
 // every platform, not only where it equals sep (R6-1).
+//
+// 日本語
+// ファイルシステムのルートは、そのボリューム上のすべてのパスを含む（POSIX では '/'、
+// Windows では 'C:\' のようなドライブルート）。どちらも識別力のある信頼ルート
+// （trust root）として使わせず、フェイルクローズしなければならない（R17-1、
+// 見送っていた Windows ドライブルートのケース）。'/' は Windows（sep が '\\'）でも
+// 有効なルート表記なので、sep と一致する環境だけでなく全プラットフォームで受け付ける（R6-1）。
 export function isFilesystemRoot(root) {
   return root === sep || root === '/' || /^[A-Za-z]:[\\/]$/.test(root);
 }
 
+// 【補足】macOS / Windows はファイル名の大文字小文字を区別しないのが既定なので、
+// パス比較の前に小文字化する。realpathSync.native はシンボリックリンクを解決した実体パスを返す。
 const CASE_INSENSITIVE_FS =
   process.platform === 'darwin' || process.platform === 'win32';
 const normalizeFsPath = (p) => (CASE_INSENSITIVE_FS ? p.toLowerCase() : p);
@@ -230,6 +328,15 @@ const realPath = (p) => realpathSync.native(p);
 // '//', which silently disabled the refusal for a round dir directly under a
 // root-level tmp/ (R17-1). Both the --context refusal and the --context-root
 // containment test use this so the two stay consistent.
+//
+// 日本語
+// ルートを考慮した包含判定。ファイルシステムのルートはすべてのパスを含むので、
+// '//' と比較するのではなくフェイルクローズしなければならない。実在のパスは '//' で
+// 始まらないため、ルート直下の tmp/ にあるラウンドディレクトリでは拒否が黙って
+// 無効になっていた（R17-1）。--context の拒否と --context-root の包含判定の両方が
+// これを使い、2 つの判定が食い違わないようにしている。
+// 【補足】例: withinRoot('/a/b', '/a/b/c') → true、withinRoot('/a/b', '/a/bc') → false
+// （末尾に sep を付けて比較するので接頭辞の偶然一致を防ぐ）。
 function withinRoot(root, p) {
   if (isFilesystemRoot(root)) return true;
   const normRoot = normalizeFsPath(root);
@@ -240,7 +347,7 @@ function withinRoot(root, p) {
   );
 }
 
-/** OIDs are quoted at every length from 7 to 40; compare by prefix. */
+/** OIDs are quoted at every length from 7 to 40; compare by prefix. （OID は 7〜40 桁のどの長さでも引用されるので、接頭辞で比較する） */
 function sameCommit(a, b) {
   return a.startsWith(b) || b.startsWith(a);
 }
@@ -257,6 +364,23 @@ function sameCommit(a, b) {
  * machine-checkable is the claim against the list the round itself supplies —
  * plus the one incomplete list that would otherwise pass every check, the
  * empty one.
+ *
+ * 日本語
+ * カバレッジの主張は列挙可能な集合に対する全称命題なので、信じるのではなく
+ * その集合と突き合わせて確認しなければならない。あるラウンドは「前回ラウンド以降の
+ * すべての本番コミットを個別にミューテーションした」と書いたが、2 つのコミットに
+ * 行がなく、自己監査でしか見つからなかった。
+ *
+ * 列挙はこのスクリプトではなく、ラウンド内の `git log --no-merges
+ * <previous>..<head> --not <target>` から得る。リポジトリを持たないチェッカーには
+ * 導出できないので、不完全なリストを防ぐのはスキルのルールの役目である。
+ * 機械的に確認できるのは、ラウンド自身が提供したリストに対する主張と、
+ * それ以外のすべてのチェックを通ってしまう唯一の不完全リスト、つまり空リストである。
+ *
+ * 【補足】mutations.json の想定形:
+ *   { "coverageClaim": "per-commit", "productionCommits": ["abc1234", ...],
+ *     "rows": [{ "commit": "abc1234", ... }, ...] }
+ * coverageClaim が "per-commit" でなければ何も検査しない。戻り値は { errors: string[] }。
  */
 export function checkMutationCoverage(text) {
   const errors = [];
@@ -291,6 +415,8 @@ export function checkMutationCoverage(text) {
   }
   // An empty enumeration is the cheapest way to make the claim uncheckable:
   // "every commit was mutated" is vacuously true over no commits at all.
+  // （日本語）空の列挙は主張を検証不能にする最も安上がりな方法である。
+  // 「すべてのコミットをミューテーションした」はコミットが 0 件なら空虚に真になる。
   if (commits.length === 0) {
     errors.push(
       'mutations.json claims per-commit coverage over an empty productionCommits list: a claim over an empty set is vacuously true, so enumerate the commits (git log --no-merges <previous>..<head> --not <target>) or drop the claim',
@@ -319,6 +445,13 @@ export function checkMutationCoverage(text) {
  * isolation gate, no waiver, and no boundary line in the report — the rule
  * existed only as prose. The declaration is the artifact that makes the
  * exception visible; the checker refuses a round without one.
+ *
+ * 日本語
+ * 信頼できない PR コードを実行しながら実行場所を宣言しないラウンドは、境界内で
+ * 実行したラウンドとまったく同じに見える。PR #16866 のローカルラウンド 2 回は、
+ * 隔離ゲートも免除（waiver）もレポートの境界行もなしに、メンテナーのホスト上で
+ * 全テストを実行した。ルールは文章として存在するだけだった。宣言は例外を
+ * 目に見えるようにする成果物であり、チェッカーは宣言のないラウンドを拒否する。
  */
 // A container declaration must be backed by a gate record: the record is
 // written by verify-pr-prepare.mjs --require-isolation (gate
@@ -327,6 +460,15 @@ export function checkMutationCoverage(text) {
 // the publish job passes. The record lives in the PR-writable artifact
 // tree and the flag is argv, so this corroborates an operator who ran the
 // gate — it is not proof against a round that forges both.
+//
+// 日本語
+// container 宣言はゲート記録に裏付けられていなければならない。記録は
+// verify-pr-prepare.mjs --require-isolation（gate "require-isolation"）が書く。
+// CI の公開ジョブは独自の "ci-lane" 記録を書き、その値は公開ジョブが渡すフラグ
+// --publish-lane の下でのみ認められる。記録は PR が書き換え可能な成果物ツリーにあり、
+// フラグは argv なので、これはゲートを実行した運用者の裏付けにはなるが、両方を
+// 偽造するラウンドに対する証明にはならない。
+// 【補足】戻り値はエラーメッセージの配列（空なら OK）。
 function gateRecordErrors(gateText, { publishLane = false } = {}) {
   if (gateText === null || gateText === undefined || gateText.trim() === '') {
     return [
@@ -356,6 +498,12 @@ function gateRecordErrors(gateText, { publishLane = false } = {}) {
   // from a bare host), the credential-free attestation, and the signal list.
   // The CI publisher's ci-lane record is exempt — the publish job writes it
   // inside the lane it owns.
+  //
+  // 日本語
+  // container の主張には、PR の内容が残せる 2 キーだけのファイルではなく、ゲート
+  // 自身が確かめた事実が必要: 観測された境界マーカー（自分で選んだ container= 文字列
+  // では本物のコンテナと素のホストを区別できない）、認証情報なしの証明、シグナル一覧。
+  // CI publisher の ci-lane 記録は免除する。公開ジョブが自分の管理するレーン内で書くため。
   if (gate.gate !== 'ci-lane') {
     const observed = Array.isArray(gate.observed) ? gate.observed : [];
     if (observed.length === 0) {
@@ -392,6 +540,30 @@ function gateRecordErrors(gateText, { publishLane = false } = {}) {
  * empty dirs cannot stall the check (R3-3, R4-4). Returns { found, bounded } so
  * the caller can tell "no marker" from "stopped at the bound" (R4-1). The
  * plaintext lives only container-local, so a host battery cannot produce a match.
+ *
+ * 日本語
+ * ラウンドのログに、値の sha256 がゲート記録のハッシュと等しい
+ * `container-nonce: <値>` 行があるかを返す（R16-1）。ラウンドディレクトリを走査し、
+ * 宣言とゲート記録そのもの、トップレベルのバイナリ `evidence/` サブツリー
+ * （スキルの PNG 成果物は nonce を含まず、そこにバイト予算を使うと大きな証拠を持つ
+ * 正当なラウンドを拒否してしまう — R3-1。ネストした evidence という名前のディレクトリは
+ * 走査する — R4-5）、通常ファイル以外（シンボリックリンクは辿らない）を除外する。
+ * これが唯一の権威ある照合器である（step-7 のシェルはもう再実装していない、R1-2/R2-6）。
+ * そのため各ログを丸ごと読み、前の出力の後ろにあるマーカーやチャンク境界を
+ * またぐマーカーも見つける（部分行はキャリーを上限で切る前に走査する、R3-3）。
+ * 一方で全体の作業量は制限する: 使い回す 1 つの作業バッファ（R2-5）、合計バイト予算、
+ * ディレクトリも数える訪問エントリ上限。これにより PR が仕込んだ改行なしの巨大
+ * ファイルや大量の空ファイル、空ディレクトリの森でチェックが止まることはない
+ * （R3-3、R4-4）。戻り値 { found, bounded } により、呼び出し元は「マーカーなし」と
+ * 「上限で停止」を区別できる（R4-1）。平文の nonce はコンテナ内にしか存在しないので、
+ * ホストで実行したテストでは一致を作れない。
+ *
+ * 【補足】nonce（一度きりの乱数）の仕組み:
+ *   1. コンテナ内で隔離ゲートが乱数 nonce を作り、平文は $HOME/.qwen-verify-nonce に、
+ *      sha256 だけを boundary-gate.json の nonceSha256 に記録する
+ *   2. テスト実行（battery）がログに `container-nonce: <平文>` を出力する
+ *   3. この関数がログを探し、平文の sha256 が記録と一致すれば「本当にコンテナ内で実行した」と判断する
+ * ホスト上の実行では平文を知り得ないので、一致を偽造できない。
  */
 function nonceLogMatches(roundDir, expected) {
   const CHUNK_BYTES = 1024 * 1024;
@@ -399,12 +571,17 @@ function nonceLogMatches(roundDir, expected) {
   // The carry is capped to bound the per-chunk concatenation (a no-newline file
   // would otherwise grow it quadratically), but the partial line is SCANNED
   // before capping so a marker at its head is never lost (R3-3).
+  // （日本語）キャリー（チャンクをまたいだ未完了行）はチャンクごとの連結量を抑えるために
+  // 上限を設ける（改行のないファイルだと二乗的に増えるため）。ただし部分行は上限で
+  // 切る前に走査するので、先頭にあるマーカーが失われることはない（R3-3）。
+  // 【補足】CHUNK_BYTES=1MiB ずつ読み、全体で TOTAL_BUDGET=64MiB、MAX_ENTRIES=2万件まで。
   const CARRY_CAP = 256;
   const MAX_ENTRIES = 20000;
   const buf = Buffer.alloc(CHUNK_BYTES);
   let budget = TOTAL_BUDGET;
   let visited = 0;
   let bounded = false;
+  // 【補足】テキストの各行から `container-nonce: <値>` を探し、値の sha256 が期待値と一致するか。
   const matches = (text) => {
     for (const line of text.split('\n')) {
       const match = /container-nonce:[ \t]*(\S+)/.exec(line);
@@ -417,6 +594,7 @@ function nonceLogMatches(roundDir, expected) {
     }
     return false;
   };
+  // 【補足】ディレクトリを再帰的に走査し、一致が見つかったら true を返して即終了する。
   const walk = (d) => {
     let entries;
     try {
@@ -436,6 +614,10 @@ function nonceLogMatches(roundDir, expected) {
         // evidence is still scanned, so a log there is not silently lost
         // (R4-5). Directories count against the entry cap so a planted forest
         // of empty dirs cannot make the walk unbounded (R4-4).
+        // （日本語）バイト予算から免除するのはトップレベルの evidence/（スキルのバイナリ
+        // PNG 成果物）だけ。ネストした evidence という名前のディレクトリは走査するので、
+        // そこにあるログが黙って失われることはない（R4-5）。ディレクトリもエントリ上限に
+        // 数えるので、仕込まれた空ディレクトリの森で走査が無制限になることはない（R4-4）。
         if (d === roundDir && entry.name === 'evidence') continue;
         visited++;
         if (walk(p)) return true;
@@ -456,6 +638,8 @@ function nonceLogMatches(roundDir, expected) {
         continue;
       }
       try {
+        // 【補足】ファイルを CHUNK_BYTES ずつ読み、最後の改行までを行単位で照合し、
+        // 改行以降の未完了部分（partial）は次のチャンクに持ち越す（carry）。
         let carry = '';
         let pos = 0;
         while (budget > 0) {
@@ -467,6 +651,9 @@ function nonceLogMatches(roundDir, expected) {
           // The budget can exhaust on the LAST file, where no next entry would
           // trip the loop-top check; record the bound here so the caller can
           // tell exhaustion from a genuine absence (R4-1).
+          // （日本語）予算は最後のファイルで尽きることがあり、その場合はループ先頭の
+          // チェックに引っかかる次のエントリがない。ここで上限到達を記録し、呼び出し元が
+          // 予算切れと本当の不在を区別できるようにする（R4-1）。
           if (budget <= 0) bounded = true;
           const text = carry + buf.toString('utf8', 0, n);
           const lastNl = text.lastIndexOf('\n');
@@ -484,6 +671,7 @@ function nonceLogMatches(roundDir, expected) {
         if (carry && matches(carry)) return true;
       } catch {
         // An unreadable file is skipped, not a crash out of the check.
+        // 読めないファイルはスキップする。チェック全体をクラッシュさせない。
       } finally {
         closeSync(fd);
       }
@@ -501,6 +689,15 @@ function nonceLogMatches(roundDir, expected) {
  * the round dir (the checker is the authoritative enforcement point, not the
  * shell recipe). A missing/invalid gate is left to gateRecordErrors; the
  * ci-lane record the publish job writes is exempt.
+ *
+ * 日本語
+ * コンテナ nonce による裏付け（R16-1 / D17-1 / D17-2）。ゲート記録は nonce の
+ * ハッシュだけを持ち平文は持たない。mode:"container" の宣言は、ラウンドのログ行が
+ * そのハッシュに一致しない限り拒否する。ラウンドディレクトリに対して実行する
+ * （権威ある強制ポイントはシェルのレシピではなくこのチェッカー）。ゲート記録が
+ * 無い/不正な場合は gateRecordErrors に任せる。公開ジョブが書く ci-lane 記録は免除。
+ * 【補足】JSON が壊れている等の場合に空配列を返すのは、そのエラーを別の関数
+ * （checkBoundary / gateRecordErrors）が報告するので二重報告を避けるため。
  */
 export function containerNonceErrors(boundaryText, gateText, roundDir) {
   let boundary;
@@ -554,6 +751,11 @@ export function containerNonceErrors(boundaryText, gateText, roundDir) {
 // the maintainer's approval comment on the PR or an issue. The capture
 // groups let the checker compare the target against the round's own
 // coordinates when they are available.
+//
+// 日本語
+// 免除（waiver）の承認は自由記述ではなく、読者が開けるパーマリンクでなければならない:
+// PR または Issue 上のメンテナーの承認コメント。キャプチャグループにより、
+// チェッカーは利用可能ならリンク先をラウンド自身の座標（owner/repo/番号）と比較できる。
 const APPROVAL_PERMALINK =
   /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)#issuecomment-\d+$/;
 
@@ -562,6 +764,12 @@ const APPROVAL_PERMALINK =
 // skill's own tokens or a wholly-<…> value — not any angle brackets: a
 // maintainer written as the standard git identity `Name <email>` is a
 // filled-in value, not a placeholder.
+//
+// 日本語
+// スキルのテンプレート文字列は <プレースホルダー> の形をしている。それが残っている
+// 宣言は埋められずにコピーされたものだ。判定の手がかりはスキル自身のトークンか、
+// 値全体が <…> であること。山括弧があるだけでは判定しない。標準的な git の
+// 識別子 `Name <email>` で書かれたメンテナー名は記入済みの値であり、プレースホルダーではない。
 const TEMPLATE_TOKENS = [
   '<maintainer>',
   '<why this round may run outside a boundary>',
@@ -575,6 +783,13 @@ const TEMPLATE_TOKENS = [
 // body excludes '@' so a filled git identity whose local part starts with a
 // token word ("Name <repo@example.com>") is not accused — the skill's
 // placeholders never carry an address.
+//
+// 日本語
+// 他は埋まった値の中にテンプレートトークンが残っていても、それはプレースホルダーである。
+// "node:22-bookworm, <network policy>, credential-free mount" はイメージを編集していても
+// 外向き通信（egress）ポリシーが未記入のままだ。本体から '@' を除外しているので、
+// ローカル部がトークン語で始まる git 識別子（"Name <repo@example.com>"）を誤検出しない。
+// スキルのプレースホルダーがアドレスを含むことはない。
 const TEMPLATE_TOKEN_RE =
   /<(?:image|network(?: policy)?|credential-free mount|maintainer|permalink|why|round-dir|owner|repo)\b[^>@]*>/i;
 const placeholder = (value) =>
@@ -583,6 +798,8 @@ const placeholder = (value) =>
     TEMPLATE_TOKENS.some((token) => value.includes(token)) ||
     TEMPLATE_TOKEN_RE.test(value));
 
+// 【補足】SHA256_RE: 64 桁の16進 sha256、FULL_OID_RE: 40 桁の完全なコミット ID、
+// ISO_TIMESTAMP_RE: タイムゾーン付き ISO 8601 時刻（Z または +09:00 形式）。
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const FULL_OID_RE = /^[0-9a-f]{40}$/;
 const ISO_TIMESTAMP_RE =
@@ -601,6 +818,17 @@ function parseIsoTimestamp(value) {
  * a self-contradictory classification (e.g. `prTrust: "external"` or non-empty
  * `escalationReasons` paired with `executionClass: "trusted-shared-kernel"`)
  * cannot pass the publication gate even if the upstream classifier were faulty.
+ *
+ * 日本語
+ * ホスト側スナップショットの `trustClassification` オブジェクトを独立に検算する。
+ * 自己矛盾した分類（例: `prTrust: "external"` や空でない `escalationReasons` と
+ * `executionClass: "trusted-shared-kernel"` の組み合わせ）が、上流の分類器に
+ * 不具合があったとしても公開ゲートを通過しないようにする。
+ *
+ * 【補足】戻り値 { errors, requiredExecutionClass }。requiredExecutionClass は
+ * 「この PR に必要な実行クラス」で、外部/不明の作者・エスカレーション理由あり・
+ * エラーありのいずれかなら 'hardware-isolated'（VM 必須）になる。
+ * tc が undefined（分類なし）の場合は要求なし（null）。後続の実行記録チェックで使われる。
  */
 export function checkTrustClassification(tc, expectedHead = null) {
   if (tc === undefined) {
@@ -657,6 +885,18 @@ export function checkTrustClassification(tc, expectedHead = null) {
 /**
  * Validates the host-held execution-record.json that replaces guest
  * self-certification for microVM and provider-VM rounds (D9/D10).
+ *
+ * 日本語
+ * microVM・プロバイダー VM のラウンドで、ゲスト（VM 内）の自己申告の代わりとなる、
+ * ホストが保持する execution-record.json を検証する（D9/D10）。
+ *
+ * 【補足】VM 内のコードは信頼できないので、「どこで何を実行したか」はホスト側の
+ * スーパーバイザーが記録する。ここでは次を確認する:
+ *   1. --execution-record-sha256 とのバイト一致（すり替え検出）
+ *   2. スキーマ・必須フィールドの存在と形式（40 桁 OID、64 桁 sha256 等）
+ *   3. ホスト側 --context の repo/pr/head/base/コンテキスト digest と一致すること
+ *   4. backend と executionClass の整合、要求された実行クラスを満たすこと
+ * 戻り値 { errors, record }。
  */
 export function checkExecutionRecord(
   text,
@@ -727,6 +967,8 @@ export function checkExecutionRecord(
   }
   // Without host-held coordinates the record cannot be anchored to this
   // round; refuse rather than accept a self-consistent forged record.
+  // （日本語）ホスト保持の座標がなければ記録をこのラウンドに結び付けられない。
+  // 自己矛盾のない偽造記録を受け入れるのではなく拒否する。
   if (
     !coordinates ||
     typeof coordinates.owner !== 'string' ||
@@ -801,6 +1043,9 @@ export function checkExecutionRecord(
     );
   }
 
+  // 【補足】分割代入（destructuring）で parsed から 3 つのフィールドを取り出す。
+  // 以下、信頼度・実行クラス・バックエンドの組み合わせが矛盾していないかを確認する
+  // （例: 外部作者の PR なのにコンテナ実行、hardware-isolated なのに backend が container 等）。
   const { prTrust, executionClass, backend } = parsed;
   if (!PR_TRUST_LEVELS.includes(prTrust)) {
     errors.push(
@@ -845,6 +1090,9 @@ export function checkExecutionRecord(
     );
   }
 
+  // 【補足】ここからは「後片付けが完了したか」の確認。出力が完了し、VM が破棄され
+  // （teardownStatus/destroyedAt）、ディスクが消去され、トークンが失効していないと公開できない。
+  // VM 内に残った状態や認証情報が漏れるのを防ぐため。
   if (parsed.outputStatus !== 'complete') {
     errors.push(
       `execution-record.json outputStatus must be "complete" before publish (got ${JSON.stringify(parsed.outputStatus)})`,
@@ -882,6 +1130,11 @@ export function checkExecutionRecord(
     );
   }
 
+  // 【補足】バックエンド別の追加検証。
+  //   firecracker / vfkit（ローカル microVM）: カーネル・rootfs イメージの digest、
+  //     ワーカープロセスの PID と実行ファイル、終了済み（workerExitEvidence が absent）であること
+  //   provider-vm（クラウド VM）: 割り当て ID・新規ディスク ID、runId/head への結び付け、
+  //     インスタンス終了とディスク削除
   if (backend === 'firecracker' || backend === 'vfkit') {
     for (const digestField of ['kernelDigest', 'rootfsDigest']) {
       if (
@@ -951,6 +1204,15 @@ export function checkExecutionRecord(
   return { errors, record: parsed };
 }
 
+// 【補足】boundary.json（信頼できない PR コードをどこで実行したかの宣言）を検証する。
+// 戻り値は { errors }。モード別の要件:
+//   - container: detail（イメージ・ネットワークポリシー）が記入済み、ゲート記録が有効
+//     （gateRecordErrors）、executionClass が trusted-shared-kernel と矛盾しない
+//   - microvm / vm(provider-vm): ホストの execution-record が必須で、backend・runId 等が一致
+//   - waived / vm: メンテナー名（by）・理由（reason）、vm は attestation、
+//     local-trust 以外は承認コメントのパーマリンク（このラウンドの PR を指すこと）
+// 引数 coordinates はホスト側 --context から得た { owner, repo, number }。
+// 呼び出し元は main()。テンプレートのプレースホルダーが残っていないかも確認する。
 export function checkBoundary(
   text,
   gateText = null,
@@ -1091,6 +1353,11 @@ export function checkBoundary(
   // A waived host round and an attested VM both run outside an observed
   // container boundary, so both need the maintainer's recorded approval.
   // The VM additionally records what the operator attested (nothing mounted).
+  //
+  // 日本語
+  // 免除されたホストラウンドも、証明付きの VM も、観測されたコンテナ境界の外で
+  // 実行されるので、どちらもメンテナーの承認記録が必要。VM はさらに運用者が
+  // 証明した内容（何もマウントしていないこと）を記録する。
   if ((parsed.mode === 'waived' || parsed.mode === 'vm') && executionRecord) {
     return {
       errors: [
@@ -1130,6 +1397,9 @@ export function checkBoundary(
   // A local trusted-head declaration has no public comment permalink. Its
   // host-held executionApproval record is mandatory at the CLI check below;
   // this pure shape check does not admit that record on its own.
+  // （日本語）ローカルの信頼済み head の宣言には公開コメントのパーマリンクがない。
+  // そのホスト保持の executionApproval 記録は下の CLI チェック（executionApprovalErrors）で
+  // 必須とされる。この純粋な形式チェックだけでその記録を受け入れることはしない。
   if (approvalMode && parsed.source !== 'local-trust') {
     const match = APPROVAL_PERMALINK.exec(parsed.approval ?? '');
     if (!match) {
@@ -1141,6 +1411,8 @@ export function checkBoundary(
     }
     // The permalink is the declaration's only machine-checkable element: it
     // must cite this round's PR, not any comment on any repository.
+    // （日本語）パーマリンクは宣言の中で唯一機械的に確認できる要素であり、任意の
+    // リポジトリの任意のコメントではなく、このラウンドの PR を指していなければならない。
     if (
       coordinates &&
       (match[1].toLowerCase() !== coordinates.owner.toLowerCase() ||
@@ -1156,10 +1428,22 @@ export function checkBoundary(
   }
   // `by` is a recorded claim, not an identity the checker can verify; the
   // approval permalink and the maintainer's review are the enforcement there.
+  // （日本語）`by` は記録された主張にすぎず、チェッカーが検証できる身元ではない。
+  // そこを担保するのは承認パーマリンクとメンテナーのレビューである。
   return { errors: [] };
 }
 
-/** Validates a VM/host declaration against prepare's host-held approval. */
+/** Validates a VM/host declaration against prepare's host-held approval. （VM/ホスト実行の宣言を、prepare がホスト側に保持する承認と照合する） */
+// 【補足】verify-pr-prepare.mjs は VM/ホスト実行を承認すると、ホスト側の --context
+// スナップショットに executionApproval を書く。ここでは PR 側の boundary.json が
+// その承認と完全一致（deep equal）するかを確認し、PR 側だけの記録や形だけの免除を拒否する。
+// 手順:
+//   1. スナップショットに承認があるのに boundary.json が空/コンテナ系 → 矛盾としてエラー
+//   2. vm/waived 宣言なら --context と --context-sha256 による内容固定を必須とする
+//   3. 承認オブジェクトの必須フィールド・head(40桁)・round・権限（admin/maintain/write）を検証
+//   4. source が local-trust ならローカルの信頼根拠（自分の PR 等）、
+//      comment なら承認コメントのパーマリンクとメタデータを検証
+//   5. 宣言と承認の一致、PR の head との一致を確認
 export function executionApprovalErrors(
   boundaryText,
   snapshot,
@@ -1248,6 +1532,12 @@ export function executionApprovalErrors(
       'executionApproval must carry non-empty mode/source/by/basis/permission/head/reason, a valid round and permission, and VM attestation',
     ];
   }
+  // 【補足】source 別の検証。
+  //   local-trust: GitHub コメントなしでローカル判断した信頼。basis ごとに条件がある:
+  //     own-pr = 承認者自身の PR（by == 作者）、same-repository = フォークでない PR、
+  //     external-fork = フォークからの PR で作者が承認者と別人
+  //   comment: メンテナーの承認コメント。パーマリンク、コメント ID、本文の sha256、
+  //     登録時の nonce（UUID 形式）が揃っていること
   if (approval.source === 'local-trust') {
     const snapshotAuthorLogin =
       typeof snapshot?.author?.login === 'string' &&
@@ -1296,6 +1586,8 @@ export function executionApprovalErrors(
       'executionApproval mode/head does not match the declaration and trusted headRefOid; a moved head needs a fresh approval',
     );
   }
+  // 【補足】isDeepStrictEqual は Node.js 標準のオブジェクト深い比較（Java の Objects.deepEquals に近い）。
+  // PR 側の boundary.json がホストの承認から 1 文字でも変わっていれば拒否する。
   if (!isDeepStrictEqual(approval, declared)) {
     errors.push(
       'boundary.json differs from the host-held executionApproval; restore the declaration prepare wrote instead of editing the PR-side copy',
@@ -1306,6 +1598,8 @@ export function executionApprovalErrors(
 
 // GitHub renders CRLF and LF identically, so a Windows-authored artifact
 // must not fail the line-anchored checks on a stray \r.
+// （日本語）GitHub は CRLF と LF を同じように描画するので、Windows で作成された成果物が
+// 行頭/行末に依存するチェックで余計な \r のせいで失敗してはならない。
 function normalizeNewlines(text) {
   return text.replace(/\r\n?/g, '\n');
 }
@@ -1316,6 +1610,13 @@ function normalizeNewlines(text) {
  * which GitHub renders as a single giant H1 — structurally valid Markdown,
  * visually a wall of bold text. A heading carrying the verdict, or any
  * over-long heading in the lead, is that defect's shape.
+ *
+ * 日本語
+ * 判定行は普通の段落にする。PR #15984 の 3 ラウンドは
+ * `# PR … — **Verdict: …** — <判定の段落全体>` を 1 行で書き始め、GitHub は
+ * それを 1 つの巨大な H1 として描画した。Markdown として構造上は正しいが、見た目は
+ * 太字の壁になる。判定を含む見出しや、冒頭の長すぎる見出しがその欠陥の形である。
+ * 【補足】警告（warnings）のみを返し、エラーにはしない。report.md と comment.md に適用。
  */
 function leadShapeWarnings(text, verdict, label) {
   const first = text.split('\n').find((line) => line.trim() !== '');
@@ -1331,6 +1632,18 @@ function leadShapeWarnings(text, verdict, label) {
  * The Methodology must OPEN with the Boundary line, not merely mention the
  * rule somewhere: a bare token search passes a report that discusses the
  * requirement while reporting nothing about where the PR code actually ran.
+ *
+ * 日本語
+ * Methodology（方法論）セクションは、どこかでルールに触れるだけでなく、Boundary 行で
+ * 始まらなければならない。単純なトークン検索だと、要件について論じているだけで
+ * PR コードが実際にどこで動いたかを何も報告していないレポートが通ってしまう。
+ *
+ * 【補足】処理の流れ:
+ *   1. コードフェンス（``` / ~~~）の中を除いた本文行（prose）を作る
+ *   2. Methodology の見出し/ラベルを探す（ATX、Setext、太字、番号付きなど様々な書き方に対応）
+ *   3. その直後（または同じ行）の `**Boundary.**` 行を取り出す
+ *   4. 内容が空・プレースホルダーでないか、boundary.json のモードと矛盾しないかを確認
+ * 戻り値は警告メッセージの配列。
  */
 function boundaryLineWarnings(text, label, boundaryMode = null) {
   const lines = text.split('\n');
@@ -1340,6 +1653,10 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
   // fenced example neither satisfies the disclosure nor accuses a real
   // Methodology that follows it. Track ``` / ~~~ fences (a closing run is the
   // same character, at least as long, with nothing after it).
+  // （日本語）コードフェンス内の Methodology 見出しや Boundary 開示はコピーされた
+  // テンプレートであり、ラウンド自身の宣言ではない。本文だけを走査することで、
+  // フェンス内の例が開示要件を満たしたり、後続の本物の Methodology を誤って責めたりしない。
+  // ``` / ~~~ のフェンスを追跡する（閉じフェンスは同じ文字で、同じ長さ以上、後ろに何もない行）。
   const prose = [];
   let fence = null;
   for (const line of lines) {
@@ -1368,6 +1685,14 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
   // Strip the outer heading marker before the list marker so an ATX heading
   // that itself carries a number ("## 8. Methodology") normalises fully
   // (R12 deferred); a single fixed order missed the nested shape.
+  //
+  // 日本語
+  // レポートが Methodology ラベルを包む様々な形（引用、リストマーカー、ATX の #、
+  // 太字/斜体）を剥がした後の先頭語でラベルを探す。これにより太字だけの
+  // "**Methodology**" や Setext 見出しも、手で列挙した ATX/番号付きの形と同様に見つかる。
+  // リストマーカーより先に外側の見出しマーカーを剥がすので、番号を含む ATX 見出し
+  // （"## 8. Methodology"）も完全に正規化される（R12 は見送り）。固定の順序 1 つでは
+  // 入れ子の形を取りこぼしていた。
   const normalize = (line) =>
     line
       .trim()
@@ -1382,6 +1707,7 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
     const trimmed = line.trim();
     const isList = /^(?:[-*]\s+|\d+\.\s+)/.test(trimmed);
     // Headings (ATX/Setext) and the bold numbered label are always sections.
+    // 見出し（ATX/Setext）と太字の番号付きラベルは常にセクションとみなす。
     if (
       !isList ||
       /\*\*Methodology/i.test(trimmed) ||
@@ -1392,12 +1718,16 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
     // A bare list bullet ("− Methodology", "1. Methodology") is a section
     // only when the Boundary line follows it; otherwise it is a table-of-
     // contents entry and must not claim the section (R11 deferred).
+    // （日本語）装飾のないリスト項目（"− Methodology"、"1. Methodology"）は、直後に
+    // Boundary 行が続く場合だけセクションとみなす。そうでなければ目次の項目であり、
+    // セクションを名乗ってはならない（R11 は見送り）。
     const next = prose.slice(i + 1).find((l) => l.trim() !== '');
     return !!next && next.trim().startsWith(token);
   };
   let idx = prose.findIndex((line, i) => isMethodology(line, i));
   if (idx === -1) {
     // Setext form: a "Methodology" line underlined by === or ---.
+    // Setext 形式: "Methodology" 行の下に === または --- の下線がある形。
     idx = prose.findIndex(
       (line, i) =>
         /^Methodology\s*$/i.test(line.trim()) &&
@@ -1407,6 +1737,9 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
   // A Setext underline (=== / ---) belongs to the heading, not the body:
   // skip it when looking for the first line after the Methodology opening,
   // or a valid Setext heading is accused of missing its Boundary line.
+  // （日本語）Setext の下線（=== / ---）は本文ではなく見出しの一部。Methodology の
+  // 開始後の最初の行を探す際はそれを飛ばす。さもないと正しい Setext 見出しが
+  // Boundary 行の欠如で責められてしまう。
   const setext =
     idx !== -1 && /^(?:={3,}|-{3,})\s*$/.test((prose[idx + 1] ?? '').trim());
   const warnings = [];
@@ -1417,12 +1750,17 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
     );
     // Still police the disclosure: fall back to the first Boundary line so
     // an empty or template disclosure is reported even without the section.
+    // （日本語）それでも開示内容は取り締まる。最初の Boundary 行にフォールバックし、
+    // セクションがなくても空やテンプレートの開示を報告する。
     boundaryLine =
       prose.find((line) => line.trim().startsWith(token))?.trim() ?? null;
   } else {
     // The label line may carry the Boundary line on the same line, with only
     // a separator between ("8. **Methodology** — **Boundary.** …"); a prose
     // mention ("we discuss the **Boundary.** rule") is not a declaration.
+    // （日本語）ラベル行の同じ行に区切り文字だけを挟んで Boundary 行がある場合もある
+    // （"8. **Methodology** — **Boundary.** …"）。文中での言及
+    // （"we discuss the **Boundary.** rule"）は宣言ではない。
     const opening = prose[idx].trim();
     if (
       /(?:#{1,6}\s+|\d+\.\s+)?\*{0,2}Methodology\*{0,2}\s*(?:[—:-]\s*)?\*\*Boundary\.\*\*/i.test(
@@ -1449,6 +1787,12 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
     // form the label precedes it. The recorded mode is authoritative: a
     // container claim contradicted by waiver/VM prose is flagged, but a
     // truthful waiver phrased without the "waiv" stem is not accused.
+    //
+    // 日本語
+    // 開示は何かを述べていなければならず、記録された宣言と矛盾してはならない。
+    // 内容はトークンの後ろの部分（同じ行の形ではラベルがその前にある）。記録された
+    // モードが正となる。waiver/VM を語る文章で否定される container の主張は警告するが、
+    // "waiv" という語幹を使わずに書かれた正直な waiver は責めない。
     const content = boundaryLine
       .slice(boundaryLine.indexOf(token) + token.length)
       .trim();
@@ -1461,6 +1805,10 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
     // container report may say "not a VM" or "no VM used" without claiming
     // a VM boundary. The abbreviated "VM" needs an execution preposition;
     // the full phrase "virtual machine" is specific enough on its own.
+    // （日本語）単語そのものではなく、waiver/VM を肯定する主張を探す。正直なコンテナの
+    // レポートは "not a VM" や "no VM used" と書くかもしれず、それは VM 境界の主張ではない。
+    // 略語 "VM" には実行を表す前置詞（in/on/inside 等）を要求し、
+    // "virtual machine" という完全な語句はそれだけで十分具体的とみなす。
     if (
       boundaryMode === 'container' &&
       (/\bwaived\b/i.test(content) ||
@@ -1476,6 +1824,10 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
     // for a positive container signal (an image, a network policy), not the
     // bare word "container": a truthful "no container was used" must not be
     // accused, and a waiver phrased without the "waiv" stem is not flagged.
+    // （日本語）waiver/VM はコンテナランタイムを名指しする文章と矛盾する。単語
+    // "container" ではなく、コンテナを肯定するシグナル（イメージ名 node:22 等、
+    // ネットワークポリシー --network none）を探す。正直な「コンテナは使っていない」を
+    // 責めてはならないし、"waiv" の語幹なしで書かれた waiver も警告しない。
     if (
       (boundaryMode === 'waived' ||
         boundaryMode === 'vm' ||
@@ -1490,12 +1842,14 @@ function boundaryLineWarnings(text, label, boundaryMode = null) {
   return warnings;
 }
 
+// 【補足】ガード判定の時刻文字列（UTC の ISO 8601）を検証してミリ秒に変換する。不正なら null。
 function parseGuardTimestamp(value) {
   if (typeof value !== 'string' || !GUARD_ISO_UTC_RE.test(value)) return null;
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) return null;
   // Reject calendar rollovers such as 2026-02-31T00:00:00Z that V8 silently
   // parses into March.
+  // （日本語）2026-02-31T00:00:00Z のような暦の繰り上がり（V8 は黙って 3 月として解釈する）を拒否する。
   if (!new Date(ms).toISOString().startsWith(value.slice(0, 19))) return null;
   return ms;
 }
@@ -1505,6 +1859,16 @@ function parseGuardTimestamp(value) {
  * before local publication. Fails closed on dirty verdicts, moved heads,
  * non-OPEN PR states, PR/repo mismatches, missing timestamps, inverted order,
  * or stale captures so reviews or pushes arriving mid-round cannot be skipped.
+ *
+ * 日本語
+ * ローカル公開の前に、ホストが保持する `verify-pr-guard.mjs --compare --out` の
+ * 判定記録を検証する。dirty な判定、動いた head、OPEN 以外の PR 状態、PR/リポジトリの
+ * 不一致、時刻の欠落、順序の逆転、古い取得のいずれでもフェイルクローズし、
+ * ラウンドの途中で届いたレビューや push が見落とされないようにする。
+ *
+ * 【補足】時刻の検査: start ≤ now ≤ compared の順序、未来の時刻は GUARD_FUTURE_SKEW_MS
+ * まで許容、now と compared はどちらも maxAgeSec（既定 600 秒）以内であること。
+ * nowMs を引数で受け取るのはテストで現在時刻を固定するため。戻り値はエラー配列。
  */
 export function checkGuardVerdict(
   rawText,
@@ -1649,6 +2013,18 @@ export function checkGuardVerdict(
  * writes the declaration after the round finishes: a round's own pre-finish
  * self-check (which a base-pinned skill still instructs) must not see a
  * false error for a file only the later job writes.
+ *
+ * 日本語
+ * 読み込み済みの成果物に対する純粋な（副作用のない）チェック。`files` は生のテキスト
+ * または null を持ち、`evidence` は evidence/ 配下の PNG ファイル名の一覧。
+ * `publisherOwnsBoundary` は CI の入口経路を示す。そこでは公開ジョブがラウンド終了後に
+ * 宣言を書くので、ラウンド自身の終了前セルフチェック（base に固定されたスキルが
+ * まだ指示している）が、後のジョブしか書かないファイルについて誤ったエラーを見ないようにする。
+ *
+ * 【補足】ファイル I/O は main() 側で済ませ、この関数は文字列だけを受け取るので
+ * テストしやすい。戻り値は { errors, warnings, counts, verdict }。主な検査順:
+ *   1. 必須成果物の有無 → 2. verdict の値 → 3. assertions.json の数値と gates/failures 台帳
+ *   → 4. verdict と失敗数の矛盾 → 5. mutations / boundary / 実行記録 → 6. レポート書式の警告
  */
 export function checkArtifacts({
   files,
@@ -1672,6 +2048,7 @@ export function checkArtifacts({
   for (const name of ['report.md', 'verdict.txt', 'assertions.json']) {
     const key = name.split('.')[0];
     // An unreadable artifact is reported as unreadable, not also as missing.
+    // 読めない成果物は「読めない」として報告し、「存在しない」とは二重に報告しない。
     if (unreadableKeys.has(key)) continue;
     const text = files[key];
     if (text === null || text === undefined) {
@@ -1709,6 +2086,9 @@ export function checkArtifacts({
     // JSON.parse('null') succeeds, and the publisher's jq requires
     // type == "object": without this branch a null or array artifact skips
     // every count check and still reads as evidence.
+    // （日本語）JSON.parse('null') は成功し、publisher の jq は type == "object" を要求する。
+    // この分岐がないと null や配列の成果物がすべての件数チェックをすり抜け、
+    // それでも証拠として読まれてしまう。
     if (
       parsedOk &&
       (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
@@ -1717,6 +2097,11 @@ export function checkArtifacts({
         'assertions.json must be an object with pass, fail and total',
       );
     } else if (parsedOk) {
+      // 【補足】assertions.json の想定形:
+      //   { "pass": 10, "fail": 1, "total": 11,
+      //     "failures": [{ "id": "...", "attribution": "pr" }],   // 任意: 失敗の原因台帳
+      //     "gates": [{ "suite": "core", "pass": 100, "fail": 0 }] } // 任意: 既存テストの結果
+      // total == pass + fail、total > 0、failures の件数 == fail を要求する。
       const fields = ['pass', 'fail', 'total'];
       const valid = fields.every(
         (field) => Number.isInteger(parsed?.[field]) && parsed[field] >= 0,
@@ -1765,16 +2150,24 @@ export function checkArtifacts({
         // Gate counts are the repo's existing tests, kept apart so that
         // pass/fail/total measure what this round wrote. The messages carry
         // no suite name: the publisher forwards error lines to its log.
+        // （日本語）gates の件数はリポジトリの既存テストであり、pass/fail/total がこの
+        // ラウンドが書いたものを測るように分けておく。メッセージにスイート名を含めないのは、
+        // publisher がエラー行をそのままログに転送するため。
         const gates = parsed.gates;
         // The safe-integer ceiling keeps parity with the publisher's jq:
         // a JSON literal like 1e309 parses to Infinity here, while jq
         // clamps it to a finite double that would otherwise pass.
+        // （日本語）安全な整数の上限（Number.MAX_SAFE_INTEGER = 2^53-1）で publisher の jq と
+        // 挙動を揃える。1e309 のような JSON リテラルはここでは Infinity になるが、
+        // jq は有限の double に丸めるので、上限がないとそちらでは通ってしまう。
         const isCount = (value) =>
           Number.isInteger(value) &&
           value >= 0 &&
           value <= Number.MAX_SAFE_INTEGER;
         // Blank means JSON whitespace only: trim() and jq's \S disagree on
         // U+0085 and U+FEFF.
+        // （日本語）「空白のみ」は JSON の空白文字だけを指す。trim() と jq の \S は
+        // U+0085 と U+FEFF の扱いが食い違うため、正規表現で明示的に判定する。
         const gatesValid =
           Array.isArray(gates) &&
           gates.every(
@@ -1793,6 +2186,8 @@ export function checkArtifacts({
         }
         // Only recorded results silence the size warning: an empty list, or
         // entries that count nothing, moved no suite out of the counts.
+        // （日本語）サイズ警告を黙らせるのは記録された結果だけ。空のリストや何も
+        // 数えていないエントリは、どのスイートもカウントから外していない。
         const gateResults = gatesValid
           ? gates.reduce((sum, gate) => sum + gate.pass + gate.fail, 0)
           : 0;
@@ -1815,6 +2210,12 @@ export function checkArtifacts({
   // red is environmental, and nothing said how to count it afterwards. A round
   // booked the same host red twice — head and its base control — and published
   // `findings` while its own verdict line said neither reason was a PR defect.
+  //
+  // 日本語
+  // 文章では半分しか教えていなかった数え方のルール: A/A 対照実験はその失敗が
+  // 環境起因であることを証明するが、その後どう数えるかは何も書かれていなかった。
+  // あるラウンドは同じホスト起因の失敗を（head とその base 対照で）2 回数え、
+  // 自身の判定行ではどちらの理由も PR の欠陥ではないと書きながら `findings` を公開した。
   if (counts && counts.fail > 0) {
     const plural = counts.fail === 1 ? '' : 's';
     if (attributions === null && !ledgerPresent) {
@@ -1832,6 +2233,12 @@ export function checkArtifacts({
     }
   }
 
+  // 【補足】ここから boundary 関連。手順:
+  //   1. trustClassification（ホスト側の信頼分類）から必要な実行クラスを決める
+  //   2. 実行記録（execution-record.json）があれば sha256 を計算して checkExecutionRecord で検証
+  //   3. VM 必須なのに boundary.json が container なら拒否
+  //   4. checkBoundary で宣言そのものを検証（CI 経路では一部をエラーではなく警告に格下げ）
+  // `errors.push(...arr)` はスプレッド構文で配列の全要素を追加する（Java の addAll 相当）。
   errors.push(...checkMutationCoverage(files.mutations).errors);
   let effectiveRequiredClass = requiredExecutionClass;
   if (trustClassification !== undefined) {
@@ -1889,6 +2296,7 @@ export function checkArtifacts({
       }
     } catch {
       // Malformed boundary.json is reported by checkBoundary below.
+      // 壊れた boundary.json は下の checkBoundary が報告する。
     }
   }
 
@@ -1898,6 +2306,7 @@ export function checkArtifacts({
     files.boundary.trim() === '';
   if (unreadableKeys.has('boundary')) {
     // The declaration itself is unreadable; already reported.
+    // 宣言自体が読めない。既に報告済み。
   } else if (publisherOwnsBoundary && boundaryAbsent && !executionRecord) {
     warnings.push(
       'boundary.json is absent on the CI entry path ($QWEN_VERIFY_CONTEXT): the publish job (CI lane) or the host check step (container recipe) writes the declaration before the verdict is trusted',
@@ -1906,6 +2315,9 @@ export function checkArtifacts({
     // An unreadable gate record is reported separately, but it must not
     // suppress the declaration's own defects (R12 deferred). Its gate-missing
     // error would duplicate the unreadable report, so drop that one error.
+    // （日本語）読めないゲート記録は別途報告されるが、それで宣言自身の欠陥を
+    // 抑止してはならない（R12 は見送り）。ゲート欠如のエラーは「読めない」報告と
+    // 重複するので、その 1 件だけを取り除く。
     const gateUnreadable = unreadableKeys.has('boundaryGate');
     const boundaryErrors = checkBoundary(files.boundary, files.boundaryGate, {
       publishLane,
@@ -1921,6 +2333,10 @@ export function checkArtifacts({
     // round-authored container declaration whose gate run has not happened
     // yet is the same expected gap as an absent declaration, not a refusal
     // the round can clear — the publish job writes its own ci-lane record.
+    // （日本語）ゲート記録も publisher が所有する。CI の入口経路では、ゲート実行が
+    // まだ行われていないラウンド作成の container 宣言は、宣言がない場合と同じ
+    // 想定内の欠落であり、ラウンドが解消できる拒否ではない。公開ジョブが自身の
+    // ci-lane 記録を書く。
     const gateAbsent =
       files.boundaryGate === null ||
       files.boundaryGate === undefined ||
@@ -1943,6 +2359,8 @@ export function checkArtifacts({
   // The report's Boundary disclosure is compared against the recorded
   // mode when a usable declaration exists; on the CI entry path the
   // publish job writes it later, so there is nothing to compare yet.
+  // （日本語）レポートの Boundary 開示は、使える宣言があれば記録されたモードと比較する。
+  // CI の入口経路では公開ジョブが後で書くので、まだ比較対象がない。
   let boundaryMode = null;
   let boundaryBackend = null;
   if (files.boundary && files.boundary.trim() !== '') {
@@ -1959,6 +2377,7 @@ export function checkArtifacts({
       }
     } catch {
       // checkBoundary already reports the invalid JSON.
+      // 不正な JSON は checkBoundary が既に報告している。
     }
   }
 
@@ -1970,6 +2389,9 @@ export function checkArtifacts({
   // Disclose the coordinate-check downgrade: a waiver/vm whose approval
   // permalink was only shape-checked (no trusted repo/pr coordinates) must
   // not read as "the approval was compared against this PR".
+  // （日本語）座標チェックの格下げを開示する。承認パーマリンクが形式チェックだけ
+  // （信頼できる repo/pr の座標がない）だった waiver/vm を、「承認をこの PR と照合した」と
+  // 読ませてはならない。
   if (
     !publisherOwnsBoundary &&
     (boundaryMode === 'waived' ||
@@ -1981,6 +2403,8 @@ export function checkArtifacts({
     );
   }
 
+  // 【補足】レポートの冒頭 10 行に記載されるべき head。ホスト側 --context の head を優先し、
+  // なければ実行記録の head を使う。
   const effectiveHead =
     expectedHead ??
     (FULL_OID_RE.test(executionRecord?.headRefOid ?? '')
@@ -2019,6 +2443,12 @@ export function checkArtifacts({
   // publish paths append it at comment time), so this is the only artifact
   // where the footer's presence is checkable. The workflow assembles its own
   // body and never writes this file, so its absence is not a defect.
+  //
+  // 日本語
+  // comment.md はローカルラウンドが投稿する本文そのもので、レポート内容＋帰属フッター。
+  // report.md には意図的にフッターがない（どちらの公開経路もコメント時に付け足す）ので、
+  // フッターの有無を確認できる成果物はこれだけ。ワークフローは独自に本文を組み立て、
+  // このファイルを書かないので、存在しなくても欠陥ではない。
   if (files.comment && files.comment.trim() !== '') {
     const comment = normalizeNewlines(files.comment);
     warnings.push(...leadShapeWarnings(comment, verdict, 'comment.md'));
@@ -2047,6 +2477,12 @@ export function checkArtifacts({
   return { errors, warnings, counts, verdict };
 }
 
+// 【補足】CLI のエントリポイント。戻り値が終了コード。流れ:
+//   1. 引数の解析と組み合わせの検証（sha256 だけ渡して対象ファイルがない等は 2）
+//   2. 成果物ディレクトリの各ファイルを readIfExists で読む（読めない物は unreadableKeys へ）
+//   3. --context（ホスト側 PR スナップショット）の安全性確認と sha256 照合、座標・head の取得
+//   4. checkArtifacts / executionApprovalErrors / containerNonceErrors / checkGuardVerdict を実行
+//   5. エラーと警告を出力して 0/1 を返す
 function main(argv) {
   if (argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(HELP);
@@ -2145,6 +2581,9 @@ function main(argv) {
       // The CI publish job's flag: honors the ci-lane gate record the job
       // writes itself. An argv claim, not an authenticated identity — a
       // local shell passing it makes an operator claim, not proof.
+      // （日本語）CI 公開ジョブ用のフラグ: ジョブ自身が書く ci-lane ゲート記録を認める。
+      // argv による主張であり認証された身元ではない。ローカルのシェルがこれを渡すのは
+      // 運用者の主張にすぎず、証明ではない。
       publishLane = true;
     } else if (arg.startsWith('-')) {
       process.stderr.write(`verify-pr check: unknown option ${arg}\n\n${HELP}`);
@@ -2188,6 +2627,9 @@ function main(argv) {
     process.stderr.write(`verify-pr check: ${dir} does not exist\n`);
     return 1;
   }
+  // 【補足】ここからパスの正規化。Windows では \ と / の両方を区切りとして扱い、
+  // 末尾の区切りを取り除いた上で realpath（シンボリックリンク解決済みの実体パス）を求める。
+  // ディレクトリ名が pr<番号>-verify-<時刻> 形式なら PR 番号を取り出す（dirPrNumber）。
   const PATH_SEP_RE = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
   const TRAILING_PATH_SEP_RE =
     process.platform === 'win32' ? /[\\/]+$/ : /\/+$/;
@@ -2215,6 +2657,19 @@ function main(argv) {
   // (2) every traversed "tmp" container (case-insensitive on darwin/win32)
   // whose subtree encloses canonicalDir or whose direct symlink child targets
   // canonicalDir.
+  //
+  // 日本語
+  // OS の生のパスを、シンボリックリンクや .. を字句的に畳み込まずに 1 回辿り、次を観測する:
+  // (1) 経路上のシンボリックリンクのどれかが直接 canonicalDir に解決されたか
+  // （<symlink>、<symlink>/.、<symlink>/evidence/.. を塞ぐ）、
+  // (2) 辿った "tmp" コンテナ（darwin/win32 では大文字小文字を区別しない）のうち、
+  // その配下に canonicalDir を含むもの、または直下のシンボリックリンクが canonicalDir を指すもの。
+  //
+  // 【補足】目的は「PR のコードが書き換え可能なツリー（信頼ルート、trust root）」を正しく
+  // 求めること。例えば <clone>/tmp/pr123-verify-xxx が成果物ディレクトリなら、PR クローン
+  // <clone> 全体が書き換え可能なので <clone> を信頼ルートに含める。--context の
+  // スナップショットがこのルート内にあれば「PR が偽造できる」として拒否する（後段）。
+  // シンボリックリンクで経路を偽装されても見逃さないよう、1 セグメントずつ lstat して辿る。
   const inspectArtifactPath = () => {
     try {
       const roots = new Set([canonicalDir]);
@@ -2266,6 +2721,9 @@ function main(argv) {
         const norm = normalizeFsPath(resolved);
         return norm === normCanonicalParent || norm === normCanonicalDir;
       };
+      // 【補足】startPath から親方向に登り、最初に見つかった "tmp" ディレクトリについて
+      // 信頼ルートを roots に追加する。/tmp などシステムの tmp は、成果物ディレクトリが
+      // その直下にある場合だけ（ファイルシステムルートを含めて）追加する。
       const encloseInnermostTmp = (startPath) => {
         let probe = startPath;
         while (probe && !isFilesystemRoot(probe)) {
@@ -2279,6 +2737,8 @@ function main(argv) {
             // Skip a "tmp" subdirectory that lives inside canonicalDir itself
             // (e.g. <round>/tmp/..), and continue climbing to the enclosing
             // clone's tmp container.
+            // （日本語）canonicalDir 自身の中にある "tmp" サブディレクトリ（例: <round>/tmp/..）は
+            // 飛ばし、外側のクローンの tmp コンテナまで登り続ける。
             if (withinRoot(canonicalDir, cloneReal)) {
               const next = dirname(probe);
               if (next === probe) break;
@@ -2301,6 +2761,9 @@ function main(argv) {
             // Non-system "tmp" container (e.g. <clone>/tmp): always enclose its
             // parent clone root (<clone>), even if <clone>/tmp is a symlink to
             // /tmp, /var/tmp, or inside canonicalDir.
+            // （日本語）システム以外の "tmp" コンテナ（例: <clone>/tmp）: <clone>/tmp が
+            // /tmp や /var/tmp、canonicalDir 内へのシンボリックリンクであっても、
+            // 親のクローンルート（<clone>）を常に含める。
             roots.add(cloneReal);
             try {
               const tmpReal = realPath(probe);
@@ -2312,6 +2775,7 @@ function main(argv) {
               }
             } catch {
               // Unresolvable symlink target still keeps cloneReal enclosed.
+              // 解決できないリンク先でも cloneReal は含めたままにする。
             }
             return;
           }
@@ -2321,6 +2785,9 @@ function main(argv) {
         }
       };
 
+      // 【補足】パスのセグメントを 1 つずつ処理するループ。シンボリックリンクに出会ったら
+      // そのリンク先のセグメントをキューの先頭に差し込んで辿り続ける（OS の名前解決を自前で再現）。
+      // 40 ホップを超えたらループとみなして中止する（Linux の ELOOP と同じ上限）。
       while (queue.length > 0) {
         const part = queue.shift();
         if (part === '.') continue;
@@ -2346,6 +2813,9 @@ function main(argv) {
           // Anchor the current path domain at the symlink itself before
           // crossing it; looking up the innermost tmp ancestor from `cur`
           // avoids dead-end decoy/tmp/.. pollution.
+          // （日本語）リンクを越える前に、現在のパス領域をリンク自身に固定（anchor）する。
+          // `cur` から最も内側の tmp 祖先を探すことで、行き止まりの decoy/tmp/.. による
+          // 汚染を避ける。
           anchorPaths.push(cur);
           try {
             const linkTargetReal = realPath(cur);
@@ -2354,6 +2824,7 @@ function main(argv) {
             }
           } catch {
             // Broken intermediate link will fail below when traversed.
+            // 途中の壊れたリンクは、下で辿る際に失敗する。
           }
           const target = readlinkSync(cur);
           if (isAbsolute(target)) {
@@ -2385,6 +2856,9 @@ function main(argv) {
   // A --context-root must resolve to a directory containing the artifact
   // dir; a root no path can be inside would disable the refusal entirely
   // (R15 R14-1). Validate it whenever supplied, not only with --context.
+  // （日本語）--context-root は成果物ディレクトリを含むディレクトリに解決されなければ
+  // ならない。どのパスも中に入り得ないルートでは拒否が完全に無効になる（R15 R14-1）。
+  // --context と一緒の時だけでなく、指定されたら常に検証する。
   if (contextRoot) {
     let realRoot;
     try {
@@ -2399,6 +2873,9 @@ function main(argv) {
     // PR-writable tree; it is a usage error, not a trust root (R2-2). Reject
     // it here even without --context, where the in-context refusal below is
     // never reached.
+    // （日本語）'/' のルートはすべてのパスを含むので、PR が書き換え可能なツリーを
+    // 識別できない。それは信頼ルートではなく使い方の誤り（R2-2）。下の --context 内の
+    // 拒否には到達しないので、--context がなくてもここで拒否する。
     if (isFilesystemRoot(realRoot)) {
       process.stderr.write(
         `verify-pr check: --context-root ${contextRoot} is a filesystem root, which cannot discriminate the PR-writable tree — pass the PR clone path\n\n${HELP}`,
@@ -2416,6 +2893,9 @@ function main(argv) {
   // Read every artifact from canonicalDir (OS-resolved realpath) rather than
   // lexically-collapsed path.join(dir, ...) so symlink/.. paths never split
   // trust-root derivation from artifact reads.
+  // （日本語）すべての成果物は、字句的に畳み込んだ path.join(dir, ...) ではなく
+  // canonicalDir（OS が解決した realpath）から読む。こうすればシンボリックリンクや ..
+  // を含むパスで、信頼ルートの導出と成果物の読み込みが食い違うことはない。
   const files = {
     report: readIfExists(join(canonicalDir, 'report.md')),
     verdict: readIfExists(join(canonicalDir, 'verdict.txt')),
@@ -2427,6 +2907,8 @@ function main(argv) {
   };
   // An unreadable artifact is a refusal, not an absent one: a damaged
   // mutations.json must not silently drop its coverage check.
+  // （日本語）読めない成果物は「存在しない」ではなく拒否である。壊された
+  // mutations.json がカバレッジチェックを黙ってすり抜けてはならない。
   const ARTIFACT_NAMES = {
     report: 'report.md',
     verdict: 'verdict.txt',
@@ -2446,6 +2928,9 @@ function main(argv) {
       // Keep the key out of the "is missing" branch downstream: the file is
       // present but unreadable, and telling the author to write a file that
       // is already there conflates the two cases the sentinel separates.
+      // （日本語）このキーを後段の「存在しない」分岐から外す。ファイルは存在するが
+      // 読めないのであり、既にあるファイルを書けと作者に伝えると、番兵値で区別した
+      // 2 つのケースを混同してしまう。
       unreadableKeys.add(key);
       files[key] = null;
     }
@@ -2457,6 +2942,8 @@ function main(argv) {
     // A PR-writable path named evidence may be a regular file or
     // unreadable: that is a refusal like the other artifacts, not a
     // crash out of the CLI.
+    // （日本語）PR が書き換え可能な evidence という名前のパスは通常ファイルだったり
+    // 読めなかったりする。それは他の成果物と同じく拒否であり、CLI のクラッシュではない。
     try {
       evidence = readdirSync(evidenceDir).filter((name) =>
         name.toLowerCase().endsWith('.png'),
@@ -2473,6 +2960,10 @@ function main(argv) {
   // has to cite the head it verified — not merely some 40-hex token, which a
   // base OID satisfies. A snapshot that exists but cannot be read is reported
   // rather than silently downgrading the check.
+  // （日本語）ラウンド自身のスナップショットがある場合、レポートは検証した head を
+  // 引用しなければならない。単に 40 桁の16進トークンなら何でもよいわけではない
+  // （base の OID でも満たせてしまう）。存在するが読めないスナップショットは、
+  // チェックを黙って格下げするのではなく報告する。
   let expectedHead = null;
   let snapshotWarning = null;
   let snapshotPath = null;
@@ -2481,6 +2972,10 @@ function main(argv) {
   // the artifact directory is writable by the PR code the round executed,
   // so its own context.json must not supply the coordinates that judge its
   // waiver. Without a trusted snapshot only the URL shape is checkable.
+  // （日本語）waiver の承認パーマリンクは、座標がホスト保持の --context スナップショット
+  // から来た場合に限りラウンドの座標と照合する。成果物ディレクトリはラウンドが実行した
+  // PR コードから書き込み可能なので、その中の context.json が自分の waiver を裁く座標を
+  // 提供してはならない。信頼できるスナップショットがなければ URL の形しか確認できない。
   const coordinatesFrom = (snapshot) => {
     const repoMatch =
       typeof snapshot?.repo === 'string'
@@ -2492,6 +2987,9 @@ function main(argv) {
     // directory's basename: the round controls that name, so a fallback to
     // it would let the round satisfy "this PR" by naming its directory after
     // the PR whose comment it cites.
+    // （日本語）番号は信頼できるスナップショットから取り、成果物ディレクトリの basename
+    // からは決して取らない。その名前はラウンドが制御するので、そこにフォールバックすると、
+    // 引用するコメントの PR 名でディレクトリを命名するだけで「この PR」を満たせてしまう。
     const number =
       pr ??
       (Number.isInteger(snapshot?.number) && snapshot.number > 0
@@ -2501,6 +2999,8 @@ function main(argv) {
       ? { owner: repoMatch[1], repo: repoMatch[2], number }
       : null;
   };
+  // 【補足】信頼ルートを決める。ホストが --context-root で明示したらそれを、なければ
+  // inspectArtifactPath() が成果物ディレクトリのパスから導出したルート群を使う。
   const deriveTrustRoots = () => {
     if (contextRoot) {
       try {
@@ -2529,6 +3029,14 @@ function main(argv) {
     // the round dir misses both a symlink and the sibling), and read through
     // the same lstat guard so a FIFO/symlink refuses instead of hanging or
     // being followed (R12-1).
+    //
+    // 日本語
+    // ホスト保持のスナップショット: PR クローンは読み書き可能でマウントされるので、
+    // ラウンドはその中の任意のパス（成果物ディレクトリも、prepare が表示する兄弟の
+    // tmp/verify-context も）に書ける。実パス（REAL path）がクローンの作業ツリー内の
+    // どこかに入る --context は拒否する（ラウンドディレクトリの字句的な接頭辞では、
+    // シンボリックリンクも兄弟ディレクトリも見逃す）。読み込みにも同じ lstat ガードを使い、
+    // FIFO やシンボリックリンクはハングしたり辿られたりせずに拒否される（R12-1）。
     let realContext;
     try {
       realContext = realPath(contextPath);
@@ -2552,6 +3060,24 @@ function main(argv) {
     // --context-root was validated above (contains the artifact dir). The
     // fallback root is the clone root for a pr<n>-verify-<ts> dir under tmp/
     // (the tmp container's parent), or the dir itself for a plain fixture.
+    //
+    // 日本語
+    // 信頼ルートは PR が書き換え可能なツリー内の git 状態からではなく、必ずホストから
+    // 得なければならない。ラウンドはその状態を制御できる（成果物ディレクトリで
+    // `git init` したり .git を壊したりできる）ので、そこからルートを導出すると
+    // ラウンドが自分の waiver を裁けてしまう（R14-1）。ホストは PR クローンのパスを
+    // --context-root で渡し、それは成果物ディレクトリを含むディレクトリに解決されなければ
+    // ならない（どのパスも中に入り得ないルートでは拒否が無効になる）。フラグがなければ、
+    // 成果物ディレクトリ自身のパスから導出したルートにフォールバックする。そのパスは
+    // ラウンドではなく（ホスト側の）prepare が決めたもの。tmp/ 配下の pr<n>-verify-<ts>
+    // ディレクトリは読み書き可能なクローン内にあるので、書き込み可能なルートは
+    // クローンルート（tmp コンテナの親）であり、tmp/ 配下だけでなくクローン内のどこに
+    // 仕込まれたスナップショットもカバーする（R15 R14-1）。単純なフィクスチャの
+    // ディレクトリはそれ自体がルート。シンボリックリンクのディレクトリ（macOS の TMPDIR）でも
+    // 一貫して比較できるよう、両側とも実パスに解決する。
+    // --context-root は上で検証済み（成果物ディレクトリを含む）。フォールバックの
+    // ルートは、tmp/ 配下の pr<n>-verify-<ts> ならクローンルート（tmp コンテナの親）、
+    // 単純なフィクスチャならディレクトリ自身。
     const derivedRoots = deriveTrustRoots();
     if (derivedRoots.error) {
       process.stderr.write(`verify-pr check: ${derivedRoots.error}\n`);
@@ -2569,6 +3095,14 @@ function main(argv) {
     // needs no walk of the PR-writable tree, so an unreadable subdirectory or
     // a source outside the artifact dir cannot hide the alias (R1-1, R1-2).
     // Only check when the path test did not already refuse.
+    //
+    // 日本語
+    // ハードリンクは PR が書き換え可能なファイルに、信頼ルートの外の 2 つ目の名前を
+    // 与える。realpath では元の名前は見えないが、ホストが新しく書いたコピーはリンク数が
+    // ちょうど 1 なので、1 を超えるリンク数は、ラウンドが制御しうる別の名前と inode を
+    // 共有していることを意味する（R17-1）。PR が書き換え可能なツリーを走査する必要が
+    // ないので、読めないサブディレクトリや成果物ディレクトリ外の元ファイルでも
+    // 別名を隠せない（R1-1、R1-2）。パスのテストでまだ拒否されていない時だけ確認する。
     let contextIsAlias = false;
     let contextLinks = 0;
     if (!insideByPath) {
@@ -2580,12 +3114,16 @@ function main(argv) {
         }
       } catch {
         // A missing/unreadable context is reported by the head-OID check below.
+        // 存在しない/読めない context は下の head OID チェックで報告される。
       }
     }
     if (insideByPath || contextIsAlias) {
       // One sentence per cause: for an alias or a '/' trust root the path is
       // demonstrably outside the worktree, so the path-inside wording would
       // be false and its remedy unreachable (R1-4).
+      // （日本語）原因ごとに 1 文。別名（ハードリンク）や '/' の信頼ルートの場合、パスは
+      // 明らかに作業ツリーの外なので、「内側にある」という文言は誤りで、その対処法も
+      // 実行できない（R1-4）。
       let reason;
       if (contextIsAlias) {
         reason = `--context ${contextPath} is a hard link (${contextLinks} names) to a file the round can write; copy it instead of linking it, so the coordinates judging the waiver come from a host-held copy the round never saw`;
@@ -2596,6 +3134,11 @@ function main(argv) {
         // PR clone can contain it, so the remedy is to move it, not to pass
         // --context-root (which would only trade this refusal for a containment
         // error, R1-4).
+        // （日本語）ここに来るのは導出されたルートだけ。明示的にファイルシステムルートを
+        // --context-root に渡した場合は包含ゲートで既に使い方の誤りになっている（R2-2）。
+        // 成果物ディレクトリがルート直下の tmp/ にあり、どの PR クローンもそれを含められない
+        // ので、対処法は --context-root を渡すこと（この拒否を包含エラーに置き換えるだけ、
+        // R1-4）ではなく、ディレクトリを移動すること。
         reason = `--context ${contextPath} cannot be trusted: the artifact dir sits directly under a root-level tmp/, so the derived trust root is '${matchedRoot}', which contains every path — move the artifact dir out of root-level tmp/ (no PR clone can contain it)`;
       } else {
         reason = `--context must not point inside the PR-writable worktree (${contextPath}): it cannot judge its own waiver — pass a host-held copy the round never saw`;
@@ -2608,6 +3151,10 @@ function main(argv) {
     // provenance proof. A path outside the root and a single link can both be
     // arranged by the round, but the bytes prepare wrote cannot be forged
     // without matching this digest. Refuse on mismatch or an unverifiable read.
+    // （日本語）内容の固定（R2-1）: prepare がホスト側で計算したダイジェストが出所の証明に
+    // なる。ルート外のパスやリンク数 1 はどちらもラウンドが用意できるが、prepare が
+    // 書いたバイト列はこのダイジェストに一致させない限り偽造できない。
+    // 不一致や検証不能な読み込みでは拒否する。
     if (contextSha) {
       if (snapshotText === null || snapshotText === UNREADABLE) {
         process.stderr.write(
@@ -2628,6 +3175,8 @@ function main(argv) {
     } else {
       // Disclose that provenance was never bound, rather than letting a clean
       // path/link check read as proof the host wrote the snapshot (deferred).
+      // （日本語）出所が固定されていないことを開示する。パス/リンクのチェックが通った
+      // だけで、ホストがスナップショットを書いた証明と読まれないようにする（見送り）。
       snapshotWarning = `--context ${contextPath} has no --context-sha256 binding; provenance rests on the path/link checks alone — pass the digest prepare printed to bind the snapshot's bytes`;
     }
     if (snapshotText !== null && snapshotText !== UNREADABLE) {
@@ -2659,6 +3208,7 @@ function main(argv) {
         }
       } catch {
         // Reported below; never falls back to the writable artifact copy.
+        // 下で報告する。書き込み可能な成果物側のコピーには決してフォールバックしない。
       }
     }
     if (!expectedHead) {
@@ -2671,6 +3221,11 @@ function main(argv) {
     // The eighth read from the PR-writable directory gets the same lstat
     // guard as the other seven: a planted FIFO at context.json must refuse
     // with a warning, not block open(2) forever (R11-3).
+    // （日本語）PR が書き換え可能なディレクトリからの 8 番目の読み込みにも、他の 7 つと
+    // 同じ lstat ガードを適用する。context.json に仕込まれた FIFO は open(2) で永遠に
+    // ブロックするのではなく、警告付きで拒否されなければならない（R11-3）。
+    // 【補足】--context がない場合は、成果物内の context.json や兄弟の verify-context/pr<n>.json
+    // を読むが、これらは信頼できないので head の照合（警告レベル）にしか使わない。
     snapshotPath = join(canonicalDir, 'context.json');
     let snapshotText = readIfExists(snapshotPath);
     if (snapshotText === null && dirPrNumber) {
@@ -2693,12 +3248,20 @@ function main(argv) {
         }
         // No coordinates from the artifact's own context.json: it is
         // PR-writable, so it cannot be the input that judges the waiver.
+        // （日本語）成果物自身の context.json からは座標を取らない。PR が書き換え可能なので、
+        // waiver を裁く入力にはなれない。
       } catch {
         snapshotWarning = `snapshot ${snapshotPath} is unreadable; the head-OID check fell back to presence-only`;
       }
     }
   }
 
+  // 【補足】--execution-record（VM のホスト側実行記録）も --context と同じ手順で安全性を確認する:
+  //   1. 実パスが PR 書き換え可能ツリー（信頼ルート）内なら拒否
+  //   2. ハードリンク（nlink != 1）なら拒否
+  //   3. readIfExists で読み（シンボリックリンク/FIFO/巨大ファイルは拒否）
+  //   4. --execution-record-sha256 があればバイト一致を確認、なければ警告
+  // 下の --guard も同じパターンで処理する。
   let executionRecordText = null;
   let executionRecordWarning = null;
   if (executionRecordPath) {
@@ -2729,6 +3292,7 @@ function main(argv) {
         }
       } catch {
         // Missing/unreadable record is refused below.
+        // 存在しない/読めない記録は下で拒否する。
       }
     }
     if (execInsideByPath || execIsAlias) {
@@ -2768,6 +3332,9 @@ function main(argv) {
 
   // Refuse a guest-planted execution-record.json inside the PR-writable artifact dir (D5/D9).
   // Only ENOENT confirms absence; EACCES/ENOTDIR must fail closed.
+  // （日本語）PR が書き換え可能な成果物ディレクトリ内に、ゲスト（VM 内）が仕込んだ
+  // execution-record.json があれば拒否する（D5/D9）。「存在しない」と確定できるのは
+  // ENOENT だけで、EACCES/ENOTDIR はフェイルクローズしなければならない。
   const plantedExecRecordPath = join(canonicalDir, 'execution-record.json');
   try {
     lstatSync(plantedExecRecordPath);
@@ -2784,6 +3351,8 @@ function main(argv) {
 
   // Refuse a guest-planted guard-verdict.json inside the PR-writable artifact dir.
   // Only ENOENT confirms absence; EACCES/ENOTDIR must fail closed.
+  // （日本語）PR が書き換え可能な成果物ディレクトリ内に、ゲストが仕込んだ
+  // guard-verdict.json があれば拒否する。ENOENT 以外（権限エラー等）はフェイルクローズ。
   const plantedGuardPath = join(canonicalDir, 'guard-verdict.json');
   try {
     lstatSync(plantedGuardPath);
@@ -2829,6 +3398,7 @@ function main(argv) {
         }
       } catch {
         // Missing/unreadable verdict is refused below.
+        // 存在しない/読めない判定記録は下で拒否する。
       }
     }
     if (guardInsideByPath || guardIsAlias) {
@@ -2877,6 +3447,10 @@ function main(argv) {
   // The CI entry path is defined by $QWEN_VERIFY_CONTEXT; there the publish
   // job owns the declaration, so an absent boundary.json is a warning for
   // the round's own pre-finish self-check, not an error it cannot clear.
+  // （日本語）CI の入口経路は $QWEN_VERIFY_CONTEXT で定義される。そこでは公開ジョブが
+  // 宣言を所有するので、boundary.json がないことはラウンド自身の終了前セルフチェックに
+  // とって警告であり、ラウンドが解消できないエラーではない。
+  // 【補足】`!!x` は値を真偽値に変換するイディオム（環境変数が設定されていれば true）。
   const publisherOwnsBoundary = !!process.env.QWEN_VERIFY_CONTEXT;
   const result = checkArtifacts({
     files,
@@ -2906,12 +3480,18 @@ function main(argv) {
     }
   } catch {
     // The artifact-shape check reports malformed declarations.
+    // 壊れた宣言は成果物の形式チェックが報告する。
   }
   if (contextPath && executionMode && !coordinates) {
     result.errors.push(
       `boundary.json mode ${executionMode} needs trusted repo and positive PR coordinates in --context (a valid owner/repo slug and pr/number); neither the artifact basename nor artifact context.json can supply missing identity`,
     );
   }
+  // 【補足】ホスト側の座標がある場合の追加の結び付け確認:
+  //   - 事前承認（executionApproval）付きなら、成果物内の context.json も同じ PR を指すこと
+  //   - 成果物ディレクトリが本物のディレクトリ（シンボリックリンクでない）であること
+  //   - ディレクトリ名 pr<N>-verify-* の N がホスト側の PR 番号と一致すること
+  // これにより、別の PR 用の承認を別ラウンドのディレクトリに使い回す（replay）攻撃を防ぐ。
   if (contextPath && coordinates) {
     const preflightBound = trustedSnapshot?.executionApproval !== undefined;
     if (preflightBound) {
@@ -2928,6 +3508,7 @@ function main(argv) {
           });
         } catch {
           // An unusable artifact-only context supplies no trusted coordinates.
+          // 使えない成果物側の context は信頼できる座標を提供しない。
         }
       }
       if (!artifactCoordinates) {
@@ -2956,6 +3537,7 @@ function main(argv) {
         !rootStat.isSymbolicLink();
     } catch {
       // The real-directory refusal below also covers an unreadable root.
+      // 下の「本物のディレクトリ」拒否は読めないルートもカバーする。
     }
     if (!realArtifactDirectory) {
       result.errors.push(
@@ -2986,6 +3568,15 @@ function main(argv) {
   // (R2-7) can switch the binding off for a require-isolation container claim.
   // publisherOwnsBoundary still governs the absent-declaration tolerance in
   // checkArtifacts; it does not exempt the nonce binding.
+  //
+  // 日本語
+  // コンテナ nonce による裏付け（R16-1）はテスト実行のログを走査するためにラウンド
+  // ディレクトリを必要とするので、checkArtifacts ではなくここに置く。これは無条件に
+  // 実行される: 免除の根拠はフラグではなく記録そのもの。containerNonceErrors は
+  // 公開ジョブが書く ci-lane 記録やコンテナ以外のモードには [] を返すので、
+  // --publish-lane フラグ（R1-7）も $QWEN_VERIFY_CONTEXT（R2-7）も、require-isolation の
+  // コンテナ主張に対する結び付けを無効にできない。publisherOwnsBoundary は
+  // checkArtifacts での宣言欠如の許容を制御するだけで、nonce の結び付けは免除しない。
   result.errors.push(
     ...containerNonceErrors(files.boundary, files.boundaryGate, canonicalDir),
   );
@@ -3006,6 +3597,8 @@ function main(argv) {
       }),
     );
   }
+  // 【補足】最終出力の組み立て。読めない成果物のエラーと各種警告は先頭に置き（unshift）、
+  // `warn` / `error` 行と最後の ok/failed 集計行を stdout に出す。エラー 0 件なら終了コード 0。
   result.errors.push(...guardErrors);
   result.errors.unshift(...unreadableErrors);
   if (guardWarning) result.warnings.unshift(guardWarning);
@@ -3025,6 +3618,7 @@ function main(argv) {
   return result.errors.length === 0 ? 0 : 1;
 }
 
+// 【補足】直接実行された時だけ main() を動かす（テストや verify-pr-guard.mjs からの import 時は動かない）。
 if (isEntryPoint(import.meta.url, process.argv[1])) {
   process.exitCode = main(process.argv.slice(2));
 }

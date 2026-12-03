@@ -8,15 +8,30 @@
 import { describe, it, expect } from 'vitest';
 import { scanShellShape, analyzeShellCommand } from './shellCommandAnalysis.js';
 
+// 【補足】このファイルの役割: shellCommandAnalysis.ts（シェルコマンドの構造解析）のテスト。
+// シェル権限ルールには `Bash(npm test:*)` のようなプレフィックス／ワイルドカードの allow ルールがある。
+// しかし `npm test && rm -rf x` のように後ろに別コマンドを連結されると、プレフィックス一致だけで
+// 危険なコマンドまで許可されてしまう。そこで解析結果の blocksBroadAllow が true のときは、
+// 「プレフィックス／ワイルドカードの allow を全文には当てはめない（完全一致ルールは可）」という扱いになる。
+// - scanShellShape(): 引用符やエスケープを考慮しながら 1 文字ずつ走査する同期スキャナー。
+//   区切り記号・パイプ・コマンド置換・サブシェル・eval 系を検出し、トップレベルの区間（segment）に分割する
+// - analyzeShellCommand(): スキャナーと構文木パーサーの結果を統合し、実行される区間（executableSegments）を返す
+// 呼び出し元: shellPermissions.ts（権限判定）や dangerousRemoval.ts（危険な削除の検出）など。
+
 // ============================================================================
 // scanShellShape — boundary detection
+// scanShellShape — 境界（コマンドの区切りや入れ子実行）の検出
 // ============================================================================
 
 describe('scanShellShape', () => {
   // --------------------------------------------------------------------------
   // Boundary-positive: should set blocksBroadAllow = true
+  // 境界あり: blocksBroadAllow = true になるべきケース
   // --------------------------------------------------------------------------
 
+  // 【補足】&&, ||, ;, 改行, &（バックグラウンド）, |, |&, $( ), バッククォート, <( ) / >( )（プロセス置換）,
+  // 裸のサブシェル ( ), 代入中のコマンド置換 —— いずれも「別のコマンドが実行されうる境界」なので検出する。
+  // 二重引用符の中でも $( ) とバッククォートは展開されるため検出対象になる点に注意。
   describe('boundary-positive cases', () => {
     it('detects && separator', () => {
       const r = scanShellShape('cd /tmp && rm -rf x');
@@ -115,8 +130,12 @@ describe('scanShellShape', () => {
 
   // --------------------------------------------------------------------------
   // Boundary-negative: should NOT set blocksBroadAllow = true
+  // 境界なし: blocksBroadAllow = true にしてはいけないケース
   // --------------------------------------------------------------------------
 
+  // 【補足】誤検知の防止。単一引用符内はすべてリテラル、バックスラッシュでエスケープされた記号もリテラル、
+  // 二重引用符内の | && ; もリテラル、`\` + 改行は行継続であって区切りではない。
+  // 誤検知すると、普通のコマンドまでプレフィックス allow ルールが効かなくなり確認ダイアログが増える。
   describe('boundary-negative cases', () => {
     it('simple command', () => {
       const r = scanShellShape('ls -la');
@@ -179,6 +198,8 @@ describe('scanShellShape', () => {
     it('bash array assignment FOO=(a b c) does not trigger process substitution', () => {
       // FOO=( looks like =( but is preceded by identifier chars — it's an
       // array assignment, not zsh process substitution.
+      // FOO=( は =( に見えるが、前に識別子の文字が付いているので bash の配列代入であり、
+      // zsh のプロセス置換 =( ) ではない。
       const r = scanShellShape('FOO=(a b c) echo ok');
       expect(r.features.hasProcessSubstitution).toBe(false);
     });
@@ -186,8 +207,12 @@ describe('scanShellShape', () => {
 
   // --------------------------------------------------------------------------
   // Segment splitting
+  // 区間（segment）への分割
   // --------------------------------------------------------------------------
 
+  // 【補足】トップレベルの演算子でだけ分割し、引用符・$( )・バッククォート・サブシェル・プロセス置換の内側や
+  // エスケープされた記号では分割しないこと。各区間は前後の空白を除き、空の区間は捨てる。
+  // 分割後の各区間に対して個別に権限ルールを照合するので、分割の正確さが判定の正確さに直結する。
   describe('segment splitting', () => {
     it('splits on &&', () => {
       const r = scanShellShape('cd x && npm test');
@@ -287,8 +312,12 @@ describe('scanShellShape', () => {
 
   // --------------------------------------------------------------------------
   // Eval-like builtins
+  // eval 系の組み込みコマンド
   // --------------------------------------------------------------------------
 
+  // 【補足】eval / source / . / exec / trap は文字列やファイルの中身をコードとして実行するため、
+  // 中身を静的に検証できない。コマンドの先頭（環境変数代入の後や絶対パス指定、2 つ目以降の区間も含む）にあれば検出する。
+  // 引数として "eval" という単語が出てくるだけ（echo eval）なら検出しない。
   describe('eval-like builtins', () => {
     it('detects eval as first token', () => {
       const r = scanShellShape('eval "rm -rf x"');
@@ -341,6 +370,7 @@ describe('scanShellShape', () => {
 
     it('does not trigger for eval inside arguments', () => {
       // "echo eval" — eval is not the command, it's an argument
+      // "echo eval" の eval はコマンドではなく引数にすぎない
       const r = scanShellShape('echo eval');
       expect(r.features.hasEvalLikeBuiltin).toBe(false);
     });
@@ -355,8 +385,11 @@ describe('scanShellShape', () => {
 
 // ============================================================================
 // analyzeShellCommand — integration
+// analyzeShellCommand — スキャナーとパーサーを組み合わせた統合テスト
 // ============================================================================
 
+// 【補足】executableSegments には、トップレベルの区間に加えて、パーサーが利用可能なら
+// コマンド置換の内側など入れ子の実行区間も含まれうる。ここでは主要なフィールドが一貫していることを確認する。
 describe('analyzeShellCommand', () => {
   it('returns correct analysis for simple command', () => {
     const a = analyzeShellCommand('ls -la');
@@ -378,6 +411,7 @@ describe('analyzeShellCommand', () => {
     expect(a.blocksBroadAllow).toBe(true);
     expect(a.topLevelSegments).toEqual(['echo $(rm -rf x)']);
     // The parser may or may not extract "rm -rf x" depending on availability
+    // パーサーが利用可能かどうかで "rm -rf x" が抽出されるかは変わる（そのためここでは外側の区間だけを確認している）
     expect(a.executableSegments).toContain('echo $(rm -rf x)');
   });
 
@@ -408,6 +442,7 @@ describe('analyzeShellCommand', () => {
 
   it('deduplicates executable segments', () => {
     // If scanner and parser return the same segment, it should appear once
+    // スキャナーとパーサーが同じ区間を返した場合でも、結果には 1 回だけ現れるべき（重複判定の防止）
     const a = analyzeShellCommand('cd /tmp && rm -rf x');
     const counts = new Map<string, number>();
     for (const seg of a.executableSegments) {

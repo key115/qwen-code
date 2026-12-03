@@ -9,13 +9,37 @@
 //   existing plain-object style attribute when present.
 // - Anything that cannot be judged safely is reported as MANUAL and left
 //   unchanged (per tag, or for the whole file).
+//
+// 日本語
+// ink-to-opentui.mjs — ink の JSX を opentui の JSX へ書き換える保守的なコードモッド（純粋な Node 実装）。
+//
+// - 既定はドライラン: ファイルごとの変更計画を表示するだけで何も書き込まない。
+// - --apply を付けると、変更のあるファイルをその場で書き換える。
+// - <Box>/<Text> を <box>/<text> に名前変更する。
+// - 既知のスタイル系 props を style={{...}} に移し、既に素のオブジェクトの style 属性があれば
+//   そこへマージする。
+// - 安全に判断できないものはすべて MANUAL（手動対応）として報告し、変更しない
+//   （タグ単位、またはファイル全体で）。
+//
+// 【補足】このファイルの役割: CLI の TUI（端末 UI）を ink（React の端末向けレンダラー）から
+// OpenTUI へ移行するための一回限りの補助ツール。本番コードからは使われず、開発者が
+// `node scripts/codemod/ink-to-opentui.mjs [--apply] <ファイルかディレクトリ>` で手動実行する。
+// テスト: scripts/codemod/codemod.test.mjs（transformSource() を直接検証）。
+// 仕組みの全体像:
+//  1. buildMask(): 文字列・テンプレート本文・コメント・正規表現リテラルを「コードではない」と印付けする
+//     （TypeScript パーサを使わず、文字単位の簡易字句解析で済ませている）
+//  2. transformSource(): コード部分の `<Box` / `<Text` と閉じタグを探し、parseOpenTag() で属性を解析
+//  3. 開きタグと閉じタグをスタックで対応付け、タグごとに planStyleCollection() で style への移動計画を作る
+//  4. 編集箇所（開始・終了位置と置換文字列）を位置順に並べ、元のソースに一括適用する
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// 【補足】名前変更の対応表（ink のコンポーネント名 → opentui の組み込み要素名）。
 const TAGS = { Box: 'box', Text: 'text' };
 
+// 【補足】style={{...}} に集約する対象の props 名。これ以外の props はそのまま残す。
 const STYLE_PROPS = new Set([
   'flexDirection',
   'padding',
@@ -32,6 +56,7 @@ const STYLE_PROPS = new Set([
   'flexShrink',
 ]);
 
+// 【補足】ディレクトリ走査時に入らないディレクトリ（依存物・ビルド成果物など）。
 const SKIP_DIRS = new Set([
   'node_modules',
   '.git',
@@ -46,6 +71,7 @@ const IDENT = /[A-Za-z0-9_$]/;
 const IDENT_START = /[A-Za-z_$]/;
 const isIdentStart = (c) => c !== undefined && IDENT_START.test(c);
 
+// 【補足】文字位置 idx が何行目か（1 始まり）を返す。MANUAL 報告の行番号表示に使う。
 function lineOf(src, idx) {
   let line = 1;
   for (let i = 0; i < idx && i < src.length; i++) {
@@ -57,6 +83,14 @@ function lineOf(src, idx) {
 // Builds a code mask over the source: code[i] === 1 means real code,
 // 0 means string/template body/comment. comment[i] === 1 marks comments.
 // Template literal interpolations are treated as code.
+//
+// 日本語
+// ソース全体に対する「コードマスク」を作る: code[i] === 1 は実際のコード、
+// 0 は文字列・テンプレートの本文・コメントを意味する。comment[i] === 1 はコメントの印。
+// テンプレートリテラルの埋め込み式（${...}）はコードとして扱う。
+// 【補足】Uint8Array は 0/1 フラグを詰めた軽量な配列（Java の byte[] に相当）。
+// 文字列中の "<Box" やコメント中のタグを誤って書き換えないために、この後の処理はすべて
+// code[i] が 1 の位置だけを対象にする。
 function buildMask(src) {
   const n = src.length;
   const code = new Uint8Array(n).fill(1);
@@ -70,6 +104,14 @@ function buildMask(src) {
   // scanRegex, mask past the tag, and swallow everything up to the next
   // stray '/'. A regex literal after a comparison operator (`a < /re/`) is
   // not a shape real code writes.
+  //
+  // 日本語
+  // '<' と '>' は意図的に含めていない: JSX を含むソースでは、閉じタグの直後の '/'（`</View> ... /`）や
+  // 開き括弧の直後の '/' が scanRegex を開始させ、タグを越えてマスクし、次の迷子の '/' まで
+  // すべて飲み込んでしまうため。比較演算子の後の正規表現リテラル（`a < /re/`）は
+  // 実際のコードが書く形ではない。
+  // 【補足】'/' が「割り算」か「正規表現の始まり」かは直前の文字で決まる（JS 字句解析の有名な難所）。
+  // この集合の文字の直後なら正規表現とみなす。
   const REGEX_PRECEDING = new Set([
     '(',
     ',',
@@ -90,6 +132,7 @@ function buildMask(src) {
     '~',
     '^',
   ]);
+  // 【補足】これらのキーワードの直後の '/' も正規表現の開始とみなす（例: `return /x/.test(s)`）。
   const REGEX_KEYWORDS = new Set([
     'return',
     'typeof',
@@ -114,6 +157,8 @@ function buildMask(src) {
     }
   };
 
+  // 【補足】' または " で始まる文字列リテラルを読み飛ばしてマスクする。\ によるエスケープは
+  // 次の 1 文字ごと飛ばす。改行で終わる（閉じ忘れ）場合もそこで打ち切る。
   function scanString(quote) {
     const start = i;
     i++;
@@ -135,6 +180,8 @@ function buildMask(src) {
     wordBuf = '';
   }
 
+  // 【補足】テンプレートリテラル（`...`）の本文を読む。${ に出会ったら scanInterp() で
+  // 埋め込み式をコードとして読み、対応する } で本文に戻る（ネストしたテンプレートにも対応）。
   function scanTemplateBody() {
     while (i < n) {
       const c = src[i];
@@ -161,6 +208,7 @@ function buildMask(src) {
     }
   }
 
+  // 【補足】${ ... } の中身を読む。中の { } の深さを数え、深さ 0 の } で埋め込み式の終わりとする。
   function scanInterp() {
     let depth = 0;
     while (i < n) {
@@ -198,6 +246,7 @@ function buildMask(src) {
     }
   }
 
+  // 【補足】// 行コメント または /* */ ブロックコメントを読み飛ばし、コメントとして印を付ける。
   function scanComment() {
     const start = i;
     if (src[i + 1] === '/') {
@@ -210,11 +259,14 @@ function buildMask(src) {
     mask(start, i, true);
   }
 
+  // 【補足】現在位置の '/' が正規表現リテラルの開始になり得るか（直前のキーワード／記号で判定）。
   function regexAllowed() {
     if (wordBuf !== '') return REGEX_KEYWORDS.has(wordBuf);
     return REGEX_PRECEDING.has(lastCodeChar);
   }
 
+  // 【補足】正規表現リテラル /.../flags を読む。文字クラス [...] 内の '/' は終端とみなさない。
+  // 同じ行で閉じなければ正規表現ではなかった（割り算だった）とみなし、位置を戻して false を返す。
   function scanRegex() {
     const start = i;
     i++;
@@ -253,6 +305,8 @@ function buildMask(src) {
     return true;
   }
 
+  // 【補足】メインループ。1 文字ずつ見て、文字列・テンプレート・コメント・正規表現を振り分ける。
+  // それ以外の文字では、正規表現判定用に「直前の識別子（wordBuf）」と「直前の非空白文字」を更新する。
   while (i < n) {
     const c = src[i];
     if (c === "'" || c === '"') {
@@ -291,6 +345,8 @@ function buildMask(src) {
 }
 
 // Returns the index of the '}' matching the '{' at openIdx, or -1.
+// （openIdx の '{' に対応する '}' の位置を返す。見つからなければ -1。）
+// 【補足】マスク（code）が 0 の位置（文字列内の { } など）は数えない。
 function scanBalanced(src, code, openIdx) {
   let depth = 0;
   for (let i = openIdx; i < src.length; i++) {
@@ -306,6 +362,16 @@ function scanBalanced(src, code, openIdx) {
 
 // Parses the opening tag that starts with '<' at lt. Returns
 // { name, nameEnd, attrs, selfClosing, end } or { name, nameEnd, error }.
+//
+// 日本語
+// lt の位置の '<' から始まる開きタグを解析する。成功時は
+// { name, nameEnd, attrs, selfClosing, end }、失敗時は { name, nameEnd, error } を返す。
+// 【補足】attrs の各要素は属性の種類（kind）ごとに形が違う:
+//  - 'string'  : name="値"   … valueStart/valueEnd（引用符を含む範囲）
+//  - 'expr'    : name={式}   … innerStart/innerEnd（{ } の内側の範囲）
+//  - 'boolean' : name だけ    （例: <Box wrap>）
+//  - 'spread'  : {...props}
+// 各要素の start/end は元ソース上の位置で、後で属性をそのまま切り出して再利用するために使う。
 function parseOpenTag(src, code, comment, lt) {
   const n = src.length;
   let i = lt + 1;
@@ -314,6 +380,8 @@ function parseOpenTag(src, code, comment, lt) {
   const nameEnd = i;
   const attrs = [];
 
+  // 【補足】空白とコメントを読み飛ばし、次のコード文字に着いたら true。
+  // 文字列（マスクされたが comment ではない位置）に当たったら false（タグ内に想定外の文字列）。
   const skipInsignificant = () => {
     while (i < n) {
       if (code[i]) {
@@ -436,6 +504,12 @@ function parseOpenTag(src, code, comment, lt) {
 }
 
 // Inspects an existing style object literal interior [start, end).
+//
+// 日本語
+// 既存の style オブジェクトリテラルの内側 [start, end) を調べる。
+// キー一覧 { keys } を返す。内側がマージするには危険すぎる場合は { error } を返す。
+// 【補足】「キー: 値」の並びとして素直に読める場合だけ受け付ける。スプレッド（...）・コメント・
+// 計算プロパティなどがあれば error にし、呼び出し元はそのタグを MANUAL 扱いにする。
 // Returns { keys } or { error } when the interior is too risky to merge.
 function analyzeStyleObject(src, code, comment, start, end) {
   const keys = [];
@@ -525,6 +599,17 @@ function analyzeStyleObject(src, code, comment, start, end) {
 
 // Builds the style-collection plan for one opening tag, or null when there
 // is nothing safe to collect (pushing a MANUAL note when applicable).
+//
+// 日本語
+// 1 つの開きタグについて、スタイル集約の計画を作る。安全に集約できるものが無ければ null を返す
+// （該当する場合は MANUAL のメモを notes に追加する）。
+// 【補足】戻り値 { slotIdx, remove, styleText, count }:
+//  - slotIdx  : 新しい style={{...}} を置く属性の位置（既存 style があればそこ、無ければ最初のスタイル prop）
+//  - remove   : 削除する属性の位置の集合（集約した prop のうち slotIdx 以外）
+//  - styleText: 書き出す `style={{ ... }}` の文字列
+// 例: <Box padding={1} flexDirection="row"> → <box style={{ padding: 1, flexDirection: "row" }}>
+// MANUAL になる例: スプレッド属性あり、同じ prop が重複、style 属性が複数、値なしの boolean prop、
+// 既存 style が素のオブジェクトでない、既存 style と同じキーがある、など。
 function planStyleCollection(src, code, comment, open, notes) {
   const attrs = open.attrs;
   const collectedIdx = [];
@@ -567,6 +652,12 @@ function planStyleCollection(src, code, comment, open, notes) {
       // entities; JS re-parses escapes and keeps entities literal), so a
       // value carrying either marker cannot be copied verbatim into the
       // generated style object.
+      //
+      // 日本語
+      // JSX の文字列属性と、それを貼り付ける先の JS 文字列リテラルとでは、'\' のエスケープと
+      // '&…;' のエンティティの解釈が正反対である（JSX は単独のバックスラッシュを文字どおり残して
+      // エンティティをデコードし、JS はエスケープを解釈し直してエンティティを文字どおり残す）。
+      // そのため、どちらかの記号を含む値は生成する style オブジェクトにそのままコピーできない。
       const inner = raw.length >= 2 ? raw.slice(1, -1) : '';
       if (inner.includes('\\') || inner.includes('&')) {
         return manual(
@@ -629,6 +720,8 @@ function planStyleCollection(src, code, comment, open, notes) {
   };
 }
 
+// 【補足】計画（plan）に従って開きタグを組み立て直す。削除対象の属性は落とし、slotIdx の位置に
+// style={{...}} を入れ、その他の属性は元のソース文字列をそのまま使う。タグ名は TAGS で小文字名に変換。
 function renderOpenTag(src, open, plan) {
   const parts = [];
   open.attrs.forEach((a, idx) => {
@@ -645,6 +738,10 @@ function renderOpenTag(src, open, plan) {
 
 // Transforms one source string. Returns
 // { output, changed, notes: [{line, msg}], stats: {box, text, propsCollected, styleTags} }.
+// （1 つのソース文字列を変換する。戻り値は
+// { output, changed, notes: [{line, msg}], stats: {box, text, propsCollected, styleTags} }。）
+// 【補足】エクスポートされた中心関数で、codemod.test.mjs から直接テストされる。
+// 解析できないタグや対応の取れない閉じタグがあれば、bail() でファイル全体を変更せずに返す。
 export function transformSource(src) {
   const { code, comment } = buildMask(src);
   const notes = [];
@@ -661,6 +758,9 @@ export function transformSource(src) {
     stats: zeroStats(),
   });
 
+  // 【補足】手順 1: コード部分を走査して、対象タグ（Box/Text）の開き・閉じイベントを位置順に集める。
+  // 直前が識別子文字の '<' は比較演算子やジェネリクス（例: Array<Box>）なので除外する。
+  // <Box.Item> のようなメンバー要素は自動変換せず MANUAL として記録する。
   const n = src.length;
   const events = [];
   for (let k = 0; k < n; k++) {
@@ -700,6 +800,8 @@ export function transformSource(src) {
     events.push({ type: 'open', name: nm, start: k, ...parsed });
   }
 
+  // 【補足】手順 2: スタックで開きタグと閉じタグを対応付け、要素（open/close の組）の一覧を作る。
+  // 自己終了タグ（<Box />）は閉じタグ無しの要素になる。
   const stack = [];
   const elements = [];
   for (const ev of events) {
@@ -722,6 +824,8 @@ export function transformSource(src) {
     return bail(`unclosed <${top.name}> — file left unchanged`, top.start);
   }
 
+  // 【補足】手順 3: 要素ごとに編集を作る。スタイル集約できるなら開きタグ全体を置き換え、
+  // できなければタグ名部分だけを置き換える。閉じタグはタグ名部分（"</" の後ろ）だけを置き換える。
   const stats = zeroStats();
   const edits = [];
   for (const el of elements) {
@@ -752,6 +856,8 @@ export function transformSource(src) {
     else stats.text++;
   }
 
+  // 【補足】手順 4: 編集を開始位置順に並べ、元ソースの「編集の間の部分」と置換文字列を順につなげる。
+  // 編集範囲が重なっていたら（本来起きない）安全のため変更せずに終える。
   edits.sort((a, b) => a.start - b.start);
   let out = '';
   let last = 0;
@@ -765,6 +871,8 @@ export function transformSource(src) {
   return { output: out, changed: out !== src, notes, stats };
 }
 
+// 【補足】引数のファイル／ディレクトリから .tsx/.jsx ファイルを集める（重複除去、隠しディレクトリと
+// SKIP_DIRS は除外）。存在しないパスは例外。
 function collectFiles(targets) {
   const out = [];
   const seen = new Set();
@@ -806,6 +914,8 @@ function usage() {
   ].join('\n');
 }
 
+// 【補足】CLI のエントリー。引数を解析し、各ファイルに transformSource() を適用して結果を表示し、
+// --apply のときだけ書き込む。引数エラーは終了コード 2、読み書きエラーがあれば終了コード 1。
 function main() {
   const args = process.argv.slice(2);
   let apply = false;
@@ -894,6 +1004,7 @@ function main() {
   if (ioError) process.exitCode = 1;
 }
 
+// 【補足】`node ink-to-opentui.mjs` として直接実行されたときだけ main() を呼ぶ（import 時は実行しない）。
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href

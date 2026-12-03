@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// SDK パッケージが配布する実行ファイル `qwen-serve-mcp`（serve-bridge の bin）が、
+// 起動可能な形でビルドされることを検証する回帰テスト。具体的には先頭行にだけ
+// hashbang（`#!/usr/bin/env node`）があり、2 行目に重複していないこと、
+// `node --check` で構文エラーにならないことを確認する。
+// ビルド設定は scripts/serve-bridge-bin-build-options.js を共有して使い、
+// 実際のビルド（scripts/build.js）と同じ条件で esbuild を走らせる。
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
@@ -24,6 +31,11 @@ const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 // Derived from the manifest rather than restated: against a stale hardcoded
 // path, `existsSync` below would read relocation of the bin output as a
 // clean tree and silently skip the `dist/` case forever.
+//
+// 日本語
+// bin のパスはハードコードせず package.json（マニフェスト）から導出する。古いパスを直書きしていると、
+// bin の出力先が移動したときに下の `existsSync` が「dist/ が無いきれいなツリー」と誤認し、
+// dist/ のケースを永遠に黙ってスキップしてしまうため。
 const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8')) as {
   bin: Record<string, string>;
 };
@@ -42,6 +54,19 @@ const shippedBinPath = join(rootDir, pkg.bin['qwen-serve-mcp']);
  * banner regression publishes. So pin the bytes here instead — build the bin
  * with the build script's own options and assert on the output, which reds on
  * a banner regression whatever happens to `assertExecutableBin`.
+ *
+ * 日本語
+ * `@qwen-code/sdk@0.1.8` では `qwen-serve-mcp` が起動不能な状態で出荷された。esbuild の
+ * `banner` 設定が、エントリポイント自身が持つ hashbang の上に 2 つ目の `#!/usr/bin/env node`
+ * を積み、それがバンドルの 2 行目に来てしまったためである。node が取り除くのは最初の
+ * hashbang 行だけなので、`node <file>` でもシバン経由でも
+ * `SyntaxError: Invalid or unexpected token` で落ちた。
+ *
+ * `scripts/build.js` はビルド時にこれをガードしているが、ガードはそれ自体が残っていて初めて
+ * 意味がある。ガードを無効化（エラーを握りつぶす、throw を警告に変える、呼び出しを消す）
+ * されても、このリポジトリの全テストは緑のまま次のバナー退行が公開されてしまう。そこで
+ * ここでバイト列を固定する。ビルドスクリプトと同じオプションで bin をビルドし、その出力を
+ * 検証することで、`assertExecutableBin` がどうなっていてもバナー退行で赤になるようにする。
  */
 describe('serve-bridge bin artifact', () => {
   const readLines = (filePath: string) =>
@@ -54,6 +79,13 @@ describe('serve-bridge bin artifact', () => {
     // os.tmpdir() declares a module goal, so `node --check` below would lean
     // on module-syntax detection — default-enabled only from Node 22.7, while
     // the package supports >=22.0.0. Declare the goal instead.
+    //
+    // 日本語
+    // バンドルは ESM だが、配布名 `bin.js` を保つ必要がある（`bin.qwen-serve-mcp` が `.js` を指すため）。
+    // また os.tmpdir() より上にモジュール種別を宣言する package.json が無いので、下の
+    // `node --check` はモジュール構文の自動判定に頼ることになる。この自動判定は Node 22.7 以降で
+    // しか既定有効でない一方、パッケージは >=22.0.0 をサポートする。そこで "type": "module" を
+    // 明示的に宣言しておく。
     writeFileSync(join(outDir, 'package.json'), '{"type": "module"}\n');
     const outfile = join(outDir, 'bin.js');
     try {
@@ -75,6 +107,12 @@ describe('serve-bridge bin artifact', () => {
   // root `prepare` script, so this runs in CI; it is skipped rather than
   // failed on a tree whose `dist/` was cleaned, or installed with
   // `QWEN_SKIP_PREPARE`.
+  //
+  // 日本語
+  // 第二の防衛線。共有オプションではなく呼び出し側でバナーが追加された場合をカバーする。
+  // `npm ci` はルートの `prepare` スクリプトで全ワークスペースをビルドするので CI ではこのテストが走る。
+  // `dist/` が消されたツリーや `QWEN_SKIP_PREPARE` でインストールしたツリーでは、失敗ではなく
+  // スキップとする（it.skipIf は条件が真ならテストをスキップする vitest の API）。
   it.skipIf(!existsSync(shippedBinPath))(
     'ships that same shape in dist/',
     () => {

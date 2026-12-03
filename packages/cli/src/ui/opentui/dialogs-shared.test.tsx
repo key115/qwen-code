@@ -8,12 +8,23 @@
 /**
  * Hook-level tests for useDialogSelect: the numeric quick-select timer
  * lifecycle and the resyncKey cursor re-sync.
+ *
+ * 日本語
+ * useDialogSelect フック単位のテスト: 数字キーによるクイック選択（quick-select）のタイマーの
+ * ライフサイクルと、resyncKey によるカーソル位置の再同期。
  */
 
+// 【補足】このファイルの役割: dialogs-shared.tsx の共有ダイアログ部品（DialogSelect コンポーネントと
+// useDialogSelect フック、幅計算 dialogAreaWidth / dialogContentWidth）を検証する。
+// useDialogSelect は OpenTUI 版の各種選択ダイアログ（モデル選択・権限のスコープ選択・拡張機能など）で共通に使う
+// 「矢印キーで移動・Enter で確定・数字キーで直接選択」のロジック。Ink 版 RadioButtonSelect の挙動（ink parity）に揃えている。
+// 主な観点: 数字選択のタイマー（vi.useFakeTimers で時間を進める）、描画されていない行を確定しないこと、
+// 1 回のキーバッチ内でのカーソル移動、無効（disabled）行の扱い、項目リスト変更時のカーソル追従。
 import React from 'react';
 import { act, render, renderHook } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+// 【補足】useKeyboard のモックが登録したハンドラーの配列。テストでは最後に登録されたもの（最新のレンダー）を呼ぶ。
 const handlers = vi.hoisted(
   () => [] as Array<(key: { name: string; sequence?: string }) => void>,
 );
@@ -29,6 +40,8 @@ vi.mock('@opentui/react', async () => ({
   },
 }));
 
+// 【補足】OpenTUI の JSX ランタイムの代用品。<box>/<text> を div/span にし、id を data-id 属性に残す
+// （スクリーンリーダー用の id で選択状態を確認するため）。
 const runtime = vi.hoisted(() => ({
   async build() {
     const React = await import('react');
@@ -53,6 +66,7 @@ vi.mock('@opentui/react/jsx-dev-runtime', () => runtime.build());
 
 // theme.ts builds a SyntaxStyle at module scope; the native FFI is
 // unavailable in the test runtime.
+// 日本語: theme.ts はモジュール読み込み時に SyntaxStyle を作るが、テスト環境ではネイティブ FFI が使えないためスタブにする。
 vi.mock('@opentui/core', () => ({
   SyntaxStyle: { fromStyles: () => ({}) },
   MouseButton: { LEFT: 0 },
@@ -66,6 +80,7 @@ import {
 } from './dialogs-shared.js';
 import { NUMBER_SELECT_TIMEOUT_MS } from './dialogs-core.js';
 
+// 【補足】ダイアログ領域の幅: 端末幅から左右 2 桁ずつの余白を引き、最大 100 桁に制限する。
 describe('dialogAreaWidth', () => {
   it('leaves room for the two-column margins ink puts around every popup', () => {
     expect(dialogAreaWidth(100)).toBe(96);
@@ -83,6 +98,9 @@ describe('dialogContentWidth', () => {
     // 92 is the rule width ink's model dialog measures at a 100-column
     // terminal, and a full-width rule has to be spelled out to it because
     // OpenTUI has no single-sided border to draw one with.
+    // 日本語
+    // 92 は、Ink 版のモデル選択ダイアログが 100 桁の端末で測る罫線の幅。OpenTUI には片側だけの枠線が無いため、
+    // 横幅いっぱいの罫線は文字で明示的に描く必要があり、その幅を正しく求める必要がある。
     expect(dialogContentWidth(100)).toBe(92);
     expect(dialogContentWidth(120)).toBe(96);
     expect(dialogContentWidth(4)).toBe(0);
@@ -94,6 +112,7 @@ const items = Array.from({ length: 15 }, (_, i) => ({
   value: `item-${i}`,
 }));
 
+// 【補足】最新のハンドラーに 1 キーを送るヘルパー（1 キーごとに再レンダーされる）。
 const press = (key: { name: string; sequence?: string }) => {
   const handler = handlers[handlers.length - 1];
   if (!handler) throw new Error('no keyboard handler registered');
@@ -101,7 +120,7 @@ const press = (key: { name: string; sequence?: string }) => {
 };
 
 /** One React batch: the renderer delivers a burst of keys to the handler
- *  registered by the last render, with no re-render in between. */
+ *  registered by the last render, with no re-render in between. （1 回の React バッチ: レンダラーはまとめて届いたキーを最後のレンダーで登録されたハンドラーに渡し、キーの間に再レンダーは入らない） */
 const pressBatched = (keys: Array<{ name: string; sequence?: string }>) => {
   const handler = handlers[handlers.length - 1];
   if (!handler) throw new Error('no keyboard handler registered');
@@ -110,6 +129,8 @@ const pressBatched = (keys: Array<{ name: string; sequence?: string }>) => {
   });
 };
 
+// 【補足】数字キーによるクイック選択。1 桁押すとすぐには確定せず、2 桁目を待つタイマー（NUMBER_SELECT_TIMEOUT_MS）を
+// 仕掛け、タイムアウトで確定（flush）する。フェイクタイマーで時間を進めて挙動を確認する。
 describe('useDialogSelect numeric quick-select', () => {
   beforeEach(() => {
     handlers.length = 0;
@@ -136,11 +157,13 @@ describe('useDialogSelect numeric quick-select', () => {
     );
     // Row 5 is beyond the three-row window: the keystroke is ignored entirely
     // rather than committing a row the user was never shown.
+    // 日本語: 5 行目は 3 行のウィンドウの外。ユーザーに一度も見せていない行を確定しないよう、このキー入力は丸ごと無視する。
     press({ name: '5', sequence: '5' });
     expect(onSelect).not.toHaveBeenCalled();
     expect(result.current.activeIndex).toBe(0);
 
     // A row inside the window still quick-selects.
+    // 日本語: ウィンドウ内の行なら引き続きクイック選択できる。
     press({ name: '3', sequence: '3' });
     expect(onSelect).toHaveBeenCalledWith('item-2');
   });
@@ -151,6 +174,11 @@ describe('useDialogSelect numeric quick-select', () => {
     // guard that tests every PREFIX against the window refuses the leading 1
     // (row one is not painted) and clears the buffer, so the row can never be
     // typed; only a completed number is tested.
+    // 日本語
+    // 15 行を 3 行のウィンドウで表示し、11〜13 行目までスクロールした状態。描画されたラベルは 11. 12. 13. なので、
+    // 12 と打てば 12 行目を選ばなければならない。すべての「接頭辞（prefix）」をウィンドウと照合する方式だと、
+    // 先頭の 1（1 行目は描画されていない）を拒否してバッファを消してしまい、その行を永遠に打てなくなる。
+    // そのため照合するのは打ち終えた数字だけにする。
     const onSelect = vi.fn();
     const { result } = renderHook(() =>
       useDialogSelect({ items, numbers: true, maxItemsToShow: 3, onSelect }),
@@ -162,6 +190,7 @@ describe('useDialogSelect numeric quick-select', () => {
     press({ name: '1', sequence: '1' });
     // The prefix's own row (1) is unpainted, so the highlight must not move
     // and no flush is armed — but the buffer survives for the next digit.
+    // 日本語: 接頭辞 1 の行は描画されていないのでハイライトは動かず、確定タイマーも仕掛けない。ただし次の桁のためにバッファは残す。
     expect(result.current.activeIndex).toBe(12);
     press({ name: '2', sequence: '2' });
 
@@ -174,6 +203,10 @@ describe('useDialogSelect numeric quick-select', () => {
     // prefix. With no expiry the buffer outlives the keystroke sequence, and
     // a 1 pressed a minute later completes 11 — committing a row the second
     // keystroke never addressed.
+    // 日本語
+    // 同じく 11〜13 行目までスクロールした状態。先頭の 1 は描画されていない 1 行目を指すので、接頭辞としてだけ保持される。
+    // 有効期限がないとバッファがキー入力の一連の流れより長生きし、1 分後に押した 1 で 11 が成立してしまう
+    // （2 回目のキー入力が意図していない行を確定してしまう）。
     const onSelect = vi.fn();
     const { result } = renderHook(() =>
       useDialogSelect({ items, numbers: true, maxItemsToShow: 3, onSelect }),
@@ -199,6 +232,7 @@ describe('useDialogSelect numeric quick-select', () => {
     press({ name: '1', sequence: '1' });
     // '12' addresses row twelve, outside the three-row window: the buffer
     // resets and the pending timer must not fire a stale commit.
+    // 日本語: '12' は 12 行目を指し 3 行のウィンドウの外。バッファはリセットされ、保留中のタイマーが古い確定を実行してはならない。
     press({ name: '2', sequence: '2' });
     act(() => {
       vi.advanceTimersByTime(NUMBER_SELECT_TIMEOUT_MS + 10);
@@ -212,6 +246,7 @@ describe('useDialogSelect numeric quick-select', () => {
     press({ name: '1', sequence: '1' });
     // '19' is out of range: the buffer resets and the pending timer must
     // not fire a stale commit of the pre-digit highlight.
+    // 日本語: '19' は範囲外。バッファはリセットされ、保留中のタイマーが数字入力前のハイライトを確定してはならない。
     press({ name: '9', sequence: '9' });
     act(() => {
       vi.advanceTimersByTime(NUMBER_SELECT_TIMEOUT_MS + 10);
@@ -224,6 +259,9 @@ describe('useDialogSelect numeric quick-select', () => {
     // resize inside the timeout window can leave the highlight unpainted,
     // and the flush would then commit it with no row on screen to show for
     // the choice.
+    // 日本語
+    // 数字キーは、入力された時点のウィンドウを前提に確定タイマーを仕掛けている。タイムアウトまでの間に
+    // リサイズでハイライト行が描画されなくなると、画面に表示されていない選択を確定してしまう。
     const onSelect = vi.fn();
     const { rerender } = renderHook(
       ({ maxItemsToShow }: { maxItemsToShow: number }) =>
@@ -238,6 +276,8 @@ describe('useDialogSelect numeric quick-select', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
+  // 【補足】React の StrictMode は開発時にエフェクトを 2 回実行する。タイマーが二重に仕掛けられて onSelect が 2 回呼ばれないことを確認する。
+  // （R2-1 などはレビュー指摘の番号と思われる【推測】）
   it('fires onSelect exactly once on the timeout flush (R2-1, StrictMode)', () => {
     const onSelect = vi.fn();
     const Wrapper = ({ children }: { children: React.ReactNode }) => (
@@ -255,6 +295,8 @@ describe('useDialogSelect numeric quick-select', () => {
   });
 });
 
+// 【補足】1 回のキーバッチ（再レンダーなし）の中でもカーソル位置が正しく更新されることの検証。
+// 実装側は ref で最新のカーソル位置を持ち、state の反映を待たずに次のキーを処理する。
 describe('useDialogSelect cursor within one key batch', () => {
   beforeEach(() => {
     handlers.length = 0;
@@ -265,6 +307,10 @@ describe('useDialogSelect cursor within one key batch', () => {
     // arrows to reach either: highlightIndex fires onHighlight, and on a
     // highlight-driven step like the scope one that alone retargets what the
     // next Enter writes.
+    // 日本語
+    // 表示行数 0 の予算では Enter を拒否するが、矢印キーで移動できる描画済みの行もない。highlightIndex は
+    // onHighlight を呼ぶので、スコープ選択のようにハイライトに連動するステップでは、それだけで次の Enter が
+    // 書き込む対象が変わってしまう。
     const onHighlight = vi.fn();
     const { result } = renderHook(() =>
       useDialogSelect({
@@ -304,6 +350,10 @@ describe('useDialogSelect cursor within one key batch', () => {
     // while `scrollOffset` stays at the value this render painted with, and
     // no render happens between the keys, so Enter would commit a row the
     // screen never showed as highlighted.
+    // 日本語
+    // 描画行は 1 行で、↓ を押し続けた状態。バーストではカーソルは ref を通じて更新されるが、`scrollOffset` は
+    // このレンダーで描画したときの値のまま。キーの間にレンダーが入らないので、Enter は画面上で一度も
+    // ハイライト表示されなかった行を確定してしまう。それを拒否すること。
     const onSelect = vi.fn();
     renderHook(() =>
       useDialogSelect({
@@ -323,12 +373,15 @@ describe('useDialogSelect cursor within one key batch', () => {
   });
 });
 
+// 【補足】setActiveIndex（Ink の SET_ACTIVE_INDEX と同等）の検証。プログラムからの直接指定では無効行にも移動できるが、
+// 矢印キー相当の highlightIndex は無効行を飛ばす。無効行で Enter を押しても何も起きない。
 describe('useDialogSelect setActiveIndex (ink SET_ACTIVE_INDEX parity)', () => {
   beforeEach(() => {
     handlers.length = 0;
   });
 
   it('labels a real disabled row and keeps Enter a no-op on it', () => {
+    // 【補足】見出し（Marketplaces）のような無効行が、スクリーンリーダー用の id で「無効」と表示されることも確認する。
     const mixed = [
       { key: 'heading', value: 'Marketplaces', disabled: true },
       { key: 'live', value: 'Add new' },
@@ -379,6 +432,7 @@ describe('useDialogSelect setActiveIndex (ink SET_ACTIVE_INDEX parity)', () => {
     expect(result.current.activeIndex).toBe(0);
     // A one-row step toward the disabled row must not get stuck — ink's
     // SET_ACTIVE_INDEX accepts any in-range index.
+    // 日本語: 無効行へ 1 行ずつ移動する操作が止まってはならない。Ink の SET_ACTIVE_INDEX は範囲内のどの位置も受け付ける。
     act(() => result.current.setActiveIndex(1));
     expect(result.current.activeIndex).toBe(1);
     act(() => result.current.setActiveIndex(2));
@@ -399,6 +453,8 @@ describe('useDialogSelect setActiveIndex (ink SET_ACTIVE_INDEX parity)', () => {
   });
 });
 
+// 【補足】resyncKey: ダイアログ内の表示（ビュー）が切り替わったことを示すキー。値が変わったときだけ initialIndex を
+// 再適用し、同じキーでの再レンダーではユーザーが動かしたカーソルを保持する。
 describe('useDialogSelect resyncKey', () => {
   beforeEach(() => {
     handlers.length = 0;
@@ -417,6 +473,7 @@ describe('useDialogSelect resyncKey', () => {
     expect(result.current.activeIndex).toBe(1);
 
     // The user moves within the re-synced view; same key must not reset.
+    // 日本語: ユーザーが再同期後のビュー内で移動した場合、同じキーのままならリセットしてはならない。
     press({ name: 'down' });
     expect(result.current.activeIndex).toBe(2);
     rerender({ resyncKey: 'scope-select', initialIndex: 1 });
@@ -433,13 +490,16 @@ describe('useDialogSelect resyncKey', () => {
         { initialProps: { resyncKey: 'mount' } },
       );
       // Arm a digit flush in the first view.
+      // 日本語: 最初のビューで数字の確定タイマーを仕掛ける。
       press({ name: '1', sequence: '1' });
       // Tab to another view before the flush timeout fires.
+      // 日本語: タイムアウト前に Tab で別のビューへ切り替える。
       rerender({ resyncKey: 'scope-select' });
       act(() => {
         vi.advanceTimersByTime(NUMBER_SELECT_TIMEOUT_MS + 10);
       });
       // The stale flush must not commit a selection in the new view.
+      // 日本語: 古い確定タイマーが新しいビューで選択を確定してはならない。
       expect(onSelect).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
@@ -447,6 +507,8 @@ describe('useDialogSelect resyncKey', () => {
   });
 });
 
+// 【補足】項目リストが変わったときのカーソル再同期（Ink の INITIALIZE と同等）。
+// アクティブな項目を key で追いかけ、その key が消えたら初期位置へ戻す。
 describe('useDialogSelect items re-sync (ink INITIALIZE parity)', () => {
   beforeEach(() => {
     handlers.length = 0;
@@ -466,9 +528,11 @@ describe('useDialogSelect items re-sync (ink INITIALIZE parity)', () => {
 
     // Uninstalling the last row: the cursor's item key is gone, ink falls
     // back to the initial index instead of stranding it past the end.
+    // 日本語: 最後の行をアンインストールした場合。カーソルの項目の key が消えるので、Ink は末尾の外に取り残さず初期位置へ戻す。
     rerender({ items: items.slice(0, 2) });
     expect(result.current.activeIndex).toBe(0);
     // Enter on the clamped cursor still selects a real row.
+    // 日本語: 戻ったカーソルで Enter を押しても実在する行が選ばれる。
     press({ name: 'return' });
     expect(onSelect).toHaveBeenCalledWith('item-0');
   });
@@ -484,6 +548,7 @@ describe('useDialogSelect items re-sync (ink INITIALIZE parity)', () => {
     expect(result.current.activeIndex).toBe(1);
 
     // item-1 moves to the front; the cursor follows the item, not the slot.
+    // 日本語: item-1 が先頭へ移動する。カーソルは位置（スロット）ではなく項目を追いかける。
     rerender({ items: [items[1]!, items[0]!, items[2]!] });
     expect(result.current.activeIndex).toBe(0);
   });
@@ -498,6 +563,7 @@ describe('useDialogSelect items re-sync (ink INITIALIZE parity)', () => {
     press({ name: 'down' });
     expect(result.current.activeIndex).toBe(1);
 
+    // 【補足】配列が新しく作り直されても、同じ位置に同じ key があればカーソル位置はそのまま。
     rerender({ items: [...items.slice(0, 3)] });
     expect(result.current.activeIndex).toBe(1);
   });

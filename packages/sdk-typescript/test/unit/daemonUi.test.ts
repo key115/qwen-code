@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SDK の「daemon UI 層」（packages/sdk-typescript/src/daemon/ui/）の
+// 単体テストをまとめた大きなファイル。daemon（`qwen serve` のサーバープロセス）から SSE で届く
+// 生イベント（ワイヤ形式の DaemonEvent）が、UI に表示されるまでの全段階を検証する。
+//   1. normalizer.ts の normalizeDaemonEvent(): 生イベント → 型付き UI イベント（DaemonUiEvent）の配列
+//   2. transcript.ts の reduceDaemonTranscriptEvents(): UI イベント列 → 会話履歴ブロック
+//      （DaemonTranscriptState.blocks。user / assistant / thought / tool / shell / permission 等）
+//   3. store.ts の createDaemonTranscriptStore(): 2 を包んだ購読可能な外部ストア
+//   4. toolPreview.ts / render.ts / terminal.ts: ツール表示プレビュー、Markdown/HTML/平文/端末文字列への変換
+//   5. conformance.ts: 外部 UI アダプター向けの適合性（conformance）テスト枠組み
+// これらは Web Shell（packages/web-shell/client/daemon/session/DaemonSessionProvider.tsx）や
+// CLI の attach コマンド（packages/cli/src/commands/attach.ts）が使う公開 API なので、
+// ここでの期待値は「SDK 利用者に約束している契約（contract）」そのものと考えてよい。
+// テスト名にある "wenshao review" "R5" "PR-A" などは、どのレビュー指摘・PR で追加された回帰テストかを示す目印。
+// テストの基本形は「normalizeDaemonEvent({ v: 1, type, data }) で生イベントを UI イベントにし、
+// reduceDaemonTranscriptEvents(state, events) で状態に畳み込み、blocks の中身を toMatchObject で確認する」。
 import { describe, expect, it, vi } from 'vitest';
 import { parseQwenAgentMessageMeta } from '../../src/daemon/session-agents.js';
 import {
@@ -32,7 +47,12 @@ import type {
   DaemonUiEvent,
 } from '../../src/daemon/ui/index.js';
 
+// 【補足】メインのテスト群: 正規化（normalizer）とトランスクリプト reducer の基本動作。
+// ストリーミングされたテキストの結合、ツールブロックの更新、使用量（usage）の集計、
+// メモリ保護のためのブロック削除（trim/eviction）、秘密情報の伏せ字化などを幅広く検証する。
 describe('daemon UI normalizer and transcript reducer', () => {
+  // 【補足】sub_session_task_changed イベントが、どの呼び出し元セッション（caller）のサブセッションタスクが
+  // 変わったのかを sessionId 付きで UI イベントに載せることを確認する。
   it('names the caller whose sent sub-session task changed', () => {
     expect(
       normalizeDaemonEvent({
@@ -49,6 +69,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】config_option_update（設定オプション変更）は会話の中身でも進捗でもない状態メタデータなので、
+  // UI イベントを 1 つも生成しない（空配列）ことを確認する。チャット欄に余計な行が出ないようにするため。
   it('treats config option updates as state metadata rather than chat or progress', () => {
     expect(
       normalizeDaemonEvent({
@@ -65,6 +87,10 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ).toEqual([]);
   });
 
+  // 【補足】ツールブロックがどのプロンプト（promptId）に属するかという「所有権」が、
+  // バイト予算超過による削除（eviction）や、後から別 promptId 付きで来た更新、
+  // ジャーナルだけからのリプレイ（replay）を経ても最初の値のまま保たれることを確認する。
+  // 所有権が変わると、UI がツールを別のターンに表示してしまう。
   it('retains tool prompt ownership after byte eviction and journal-only replay', () => {
     const event = {
       v: 1 as const,
@@ -112,6 +138,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(replay.blocks[0]).toMatchObject({ promptId: 'active-prompt' });
   });
 
+  // 【補足】promptId を持たないツールブロック（古い daemon 由来）は、後で来た最初の promptId で 1 回だけ補完（backfill）される。
+  // 一方バックグラウンド実行のツールは backgroundTurn.turnId の所有を優先し、前景プロンプトの ID で上書きしない。
+  // 最後に retainedBytes（保持バイト数の推定値）が全ブロックの推定値の合計と一致することも確認する。
   it('backfills tool prompt ownership once and preserves background ownership', () => {
     let state = reduceDaemonTranscriptEvents(createDaemonTranscriptState(), [
       { type: 'tool.update', toolCallId: 'legacy', status: 'pending' },
@@ -153,6 +182,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】ツール呼び出しの開始時刻（startedAt）と所要時間（durationMs）が、途中の進捗更新でも消えずに保持され、
+  // 完了時に揃うことを確認する。最初から completed で届くツールも両方を持つ。
   it('retains recorded live tool timing across progress and completion updates', () => {
     let state = createDaemonTranscriptState({ now: 9000 });
     for (const update of [
@@ -205,6 +236,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】it.each は同じテストを複数の入力で回す仕組み（JUnit の @ParameterizedTest に相当）。
+  // 負数・NaN・無限大・文字列といった不正なタイミング値は捨て、イベント自体は正常に生成されることを確認する。
   it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 'invalid'])(
     'ignores invalid live tool timing %s',
     (value) => {
@@ -228,6 +261,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     },
   );
 
+  // 【補足】最も基本的な流れ: ローカルで追加したユーザー発言の後に、agent_message_chunk（応答テキストの断片）が
+  // 2 つ届くと、1 つの assistant ブロック 'hi there' に結合され、まだ streaming: true（生成中）であることを確認する。
   it('normalizes daemon stream chunks and merges assistant transcript blocks', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = appendLocalUserTranscriptMessage(state, 'hello', { now: 2 });
@@ -266,6 +301,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】同じプロンプト内でも、スラッシュコマンドの出力（_meta.source = 'slash_command'）とモデルの生成テキストは
+  // 別々の assistant ブロックに分ける。混ざるとコマンドのお知らせがモデルの返答の一部に見えてしまうため。
   it('keeps slash-command output separate from model text in the same prompt', () => {
     const chunks = [
       { text: 'Earlier model text.' },
@@ -306,10 +343,16 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.blocks[2]).not.toHaveProperty('meta.source');
   });
 
+  // 【補足】チェックポイント済みの履歴レコードがリプレイで複数チャンクに分かれて届いた場合の検証。
   it('attaches branchRecordId when the decorated chunk merges into an existing block', () => {
     // A checkpointed record replayed as 2+ chunks creates its block from
     // the first (undecorated) chunk; the decorated final chunk must merge
     // into that block and carry the branchRecordId with it.
+    // 日本語
+    // チェックポイント済みのレコードが 2 つ以上のチャンクとしてリプレイされると、ブロックは最初の
+    // （装飾なしの）チャンクから作られる。装飾付き（branchRecordId 付き）の最終チャンクはそのブロックに
+    // 結合され、branchRecordId もそのブロックへ引き継がれなければならない。
+    // 【補足】branchRecordId は会話の分岐（branch）元レコードを指す ID。引き継がれないと分岐操作の起点が分からなくなる。
     const first = normalizeDaemonEvent({
       id: 3,
       v: 1,
@@ -357,6 +400,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】_meta.qwenTranscript.segmentId（記録上のセグメント識別子）はブロックに載せるが、ブロック ID 自体は
+  // 従来どおりの連番（'assistant-<番号>'）のまま変えないことを確認する。イベント ID が違うリプレイでも同じ ID になる。
   it('carries source segment identity without changing legacy ordinal block IDs', () => {
     const project = (eventId: number) =>
       reduceDaemonTranscriptEvents(
@@ -387,6 +432,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(replayed.blocks[0]?.id).toBe(first.blocks[0]?.id);
   });
 
+  // 【補足】segmentId が異なるチャンクは、連続して届いても別々のブロックに分ける（別の記録レコードの内容だから）。
   it('keeps distinct source segments in distinct transcript blocks', () => {
     const makeEvent = (segmentId: string, text: string) =>
       normalizeDaemonEvent({
@@ -416,6 +462,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】無音のシェルコマンド実行中に定期的に届く「生きてます」通知（heartbeat、shellProgress のみ）は
+  // ツールブロックを書き換えないよう捨てる。一方、同じ呼び出しの本当の完了通知は通常どおり正規化される。
   it('drops silent-shell heartbeat tool updates instead of rewriting the tool block', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -437,6 +485,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(events).toEqual([]);
 
     // A real terminal update for the same call still normalizes.
+    // 同じ呼び出しに対する本当の終了（terminal）更新は、引き続き正規化される。
     const completed = normalizeDaemonEvent({
       id: 2,
       v: 1,
@@ -455,6 +504,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】kind（ツール種別）を持たない in_progress のサブエージェント進捗フレームは捨てるが、
+  // リプレイ時に親ツールブロックへ畳み込まれた（folded）内容は残ることを確認する。
   it('drops kind-less in_progress subagentProgress frames but keeps the folded parent block on replay', () => {
     const callId = 'parent-call-1';
 
@@ -502,6 +553,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(events[0].type).toBe('tool.update');
   });
 
+  // 【補足】後から来た更新がツール名しか持たない場合でも、最初に付いた分かりやすいタイトルを上書きしない。
   it('preserves the initial tool title when a later update only has a tool name', () => {
     const initial = normalizeDaemonEvent({
       v: 1,
@@ -539,6 +591,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】リプレイが tool_call ではなく tool_call_update から始まった場合は、タイトルの代わりにツール名を使う。
   it('uses the tool name when replay starts with a tool update', () => {
     const events = normalizeDaemonEvent({
       v: 1,
@@ -561,10 +614,14 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】上の heartbeat 破棄の条件が「kind が無いこと」に限定されていることを確認する逆側のテスト。
   it('normalizes an in_progress frame that carries a kind (the drop is scoped to kind-less heartbeats)', () => {
     // The `kind === undefined` condition is load-bearing: an in_progress
     // frame WITH a kind is not a bare heartbeat and must pass through to a
     // tool.update, even if it also carries shellProgress.
+    // 日本語
+    // `kind === undefined` という条件は重要（load-bearing）である。kind 付きの in_progress フレームは
+    // 単なる heartbeat ではないので、たとえ shellProgress を持っていても tool.update として通過させなければならない。
     const events = normalizeDaemonEvent({
       id: 1,
       v: 1,
@@ -587,6 +644,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】appendLocalUserTranscriptMessage()（送信直後に画面へ先に出すユーザー発言）に、
+  // 入力注釈（input annotations、例: @ファイル参照の範囲など）が保存されることを確認する。
   it('stores input annotations on locally appended user messages', () => {
     const store = createDaemonTranscriptStore();
     const inputAnnotations = [
@@ -614,6 +673,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】ローカルのユーザー発言に、添付したテキストファイルのメタデータ（名前など）が保存されることを確認する。
   it('stores text file attachment metadata on local user messages', () => {
     const store = createDaemonTranscriptStore();
 
@@ -628,6 +688,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】リプレイで届いたユーザー発言チャンク（user_message_chunk）からも入力注釈が復元されることを確認する。
   it('stores input annotations from replayed user message chunks', () => {
     const inputAnnotations = [
       {
@@ -667,6 +728,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】送信者（sender）に関するメタデータと、SDK が付ける参照注釈（reference annotations）が混ざらず別々に保持されることを確認する。
   it('separates sender metadata from the SDK reference annotations', () => {
     const reference = {
       type: 'reference',
@@ -714,6 +776,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】他セッションへ送った記録（outgoing send record、/send 等）は、巻き戻し（rewind）対象のユーザーターンに含めない。
+  // isDaemonRewindUserBlock() が false を返すことを確認する。
   it('excludes outgoing send records from rewindable user turns', () => {
     const state = reduceDaemonTranscriptEvents(createDaemonTranscriptState(), [
       { type: 'user.text.delta', text: 'A prompt', promptId: 'real-prompt' },
@@ -738,6 +802,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】assistant メッセージに付いたメタデータ（_meta）が、トランスクリプトブロックの meta に保持されることを確認する。
   it('preserves assistant message metadata on transcript blocks', () => {
     const events = normalizeDaemonEvent({
       id: 10,
@@ -780,6 +845,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】個別（discrete）に届いた思考（thought）メッセージは結合せず、それぞれのメタデータごと別ブロックにする。
   it('keeps discrete thought messages separate with their metadata', () => {
     const makeThought = (id: number, text: string, taskId: string) =>
       normalizeDaemonEvent({
@@ -827,6 +893,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】個別に届いた assistant メッセージは、通常のストリーミングテキストブロックと混ぜずに別ブロックにする。
   it('keeps discrete assistant messages separate from normal text blocks', () => {
     const normalBefore = normalizeDaemonEvent({
       id: 11,
@@ -884,6 +951,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】plan（計画）更新に agent が刻んだ統計スナップショット（stats）が、ツールブロックの rawOutput まで渡ることを確認する。
   it('passes the agent-stamped plan stats snapshot through to rawOutput', () => {
     const events = normalizeDaemonEvent({
       id: 5,
@@ -942,6 +1010,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】更新に stats が無ければ、plan の rawOutput にも stats キー自体を作らない（undefined を入れない）。
   it('omits stats from a plan rawOutput when the update carries none', () => {
     const events = normalizeDaemonEvent({
       id: 6,
@@ -955,6 +1024,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(rawOutput).toEqual({ entries: [] });
   });
 
+  // 【補足】並べ替え時、楽観的に追加したローカルのユーザーブロック（イベント ID 無し）が、
+  // その後に届いた daemon の返答より前に並ぶことを確認する。
   it('keeps optimistic local user blocks before daemon replies when sorting', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = appendLocalUserTranscriptMessage(state, 'hello', { now: 10 });
@@ -977,6 +1048,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】assistant ブロックの streaming（生成中フラグ）は、明示的な完了イベント（assistant.done）でのみ false になる。
+  // 途中で推測して閉じると、続きのチャンクが別ブロックになってしまう。
   it('marks assistant streaming complete only on explicit done events', () => {
     const events = normalizeDaemonEvent({
       id: 2,
@@ -1019,6 +1092,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】テキストが空でも _meta.usage（トークン使用量）を持つチャンクからは assistant.usage イベントを出す。
   it('emits assistant.usage from an empty-text usage chunk (no text delta)', () => {
     const events = normalizeDaemonEvent({
       id: 9,
@@ -1034,11 +1108,13 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
 
     // The blank text would otherwise be dropped; the usage must still survive.
+    // 空白だけのテキストはそれ以外の場合には捨てられるが、使用量（usage）は残らなければならない。
     expect(events).toMatchObject([
       { type: 'assistant.usage', usage: { inputTokens: 30, outputTokens: 12 } },
     ]);
   });
 
+  // 【補足】_meta.usage を持たないチャンクからは使用量イベントを出さない。
   it('emits no usage event when the chunk carries no _meta.usage', () => {
     const events = normalizeDaemonEvent({
       id: 9,
@@ -1056,6 +1132,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(events).toHaveLength(1);
   });
 
+  // 【補足】ラウンド（LLM 呼び出し 1 回）ごとの使用量を、現在アクティブな assistant ブロックに加算していくことを確認する。
   it('folds per-round usage onto the active assistant block, accumulating', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -1079,6 +1156,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】ツール更新の後に届いた使用量も、同じターンの集計に含まれることを確認する。
   it('keeps usage emitted after a tool update in the current turn', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -1120,6 +1198,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】サブエージェント（sub-agent）の使用量は、親の assistant ブロックへ勝手に回して（fall back して）加算しない。
   it('does not fall back sub-agent usage into the parent assistant block', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1, retainSubagentBlocks: true }),
@@ -1149,6 +1228,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.blocks[3]).not.toHaveProperty('usage');
   });
 
+  // 【補足】永続化された（persisted）サブエージェント使用量がリプレイで二重計上されないことを、
+  // 親の有無 × サブエージェントブロックを保持するか（retainSubagentBlocks）の 4 通りで確認する。
   it.each([
     [undefined, true],
     [undefined, false],
@@ -1198,12 +1279,14 @@ describe('daemon UI normalizer and transcript reducer', () => {
     },
   );
 
+  // 【補足】既定設定では、サブエージェントの使用量は親ターンの合計に含められることを確認する。
   it('keeps sub-agent usage in the parent turn total by default', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
       [
         { type: 'assistant.text.delta', text: 'answer' },
         // The parent's own round.
+        // 親自身のラウンド。
         {
           type: 'assistant.usage',
           usage: { inputTokens: 100, outputTokens: 20 },
@@ -1236,6 +1319,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】キャッシュ読み込みトークン数（cached-read tokens、プロンプトキャッシュに当たった分）も運ばれ、累積されることを確認する。
   it('carries and accumulates cached-read tokens', () => {
     const events = normalizeDaemonEvent({
       id: 11,
@@ -1278,6 +1362,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】アクティブな assistant ブロックが無いときの使用量は捨てる。使用量のためだけに空のブロックを作らない。
   it('drops usage with no active assistant block rather than minting one', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -1288,6 +1373,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.blocks).toHaveLength(0);
   });
 
+  // 【補足】assistant ターンが終わったら、スカラー（親を持たない単一の）思考ブロックも streaming: false に確定させる。
   it('finalizes scalar thought blocks when the assistant turn finishes', () => {
     const streaming = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 100 }),
@@ -1316,6 +1402,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(finished.activeThoughtBlockId).toBeUndefined();
   });
 
+  // 【補足】toolCallId が欠けたツール更新は例外にせず、回復可能なエラーとして UI に見せることを確認する。
   it('surfaces missing toolCallId as a recoverable error', () => {
     const events = normalizeDaemonEvent({
       id: 21,
@@ -1340,6 +1427,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】session_closed（セッション終了）を、ユーザーに見える終了ステータスとして表示することを確認する。
   it('surfaces session_closed as a visible terminal status', () => {
     const events = normalizeDaemonEvent({
       id: 23,
@@ -1356,6 +1444,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】自分が送ったユーザー発言は daemon からエコー（echo）として戻ってくるため、ローカル追加分と二重表示にならないよう抑制する。
+  // ただし抑制するのは内容が一致するエコーだけで、他クライアントの発言などは消さない。
   it('suppresses only matching own user echoes', () => {
     const event = {
       id: 22,
@@ -1390,6 +1480,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ).toMatchObject([{ type: 'user.text.delta', text: 'hello' }]);
   });
 
+  // 【補足】ユーザーメッセージのメタデータがトランスクリプトブロックに保持されることを確認する。
   it('preserves user message metadata on transcript blocks', () => {
     const events = normalizeDaemonEvent({
       id: 23,
@@ -1423,6 +1514,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】ユーザーが打ったシェルコマンド（! で始まる入力等）のメタデータが、ユーザーシェルブロックへ運ばれることを確認する。
   it('carries user shell command metadata into user shell transcript blocks', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     const commandEvents = normalizeDaemonEvent({
@@ -1478,6 +1570,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】オプション指定時のみ、診断（デバッグ）用に生の daemon イベントを UI イベントに添付できることを確認する。
   it('optionally carries raw daemon events for diagnostics', () => {
     const event = {
       id: 24,
@@ -1516,6 +1609,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(JSON.stringify(withRaw)).not.toContain('raw-event-secret');
   });
 
+  // 【補足】AskUserQuestion ツール（ユーザーへの質問）を、意味のある（semantic）ツールプレビューに変換することを確認する。
   it('projects AskUserQuestion into a semantic tool preview', () => {
     const events = normalizeDaemonEvent({
       id: 3,
@@ -1570,6 +1664,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】権限要求（permission request、ツール実行の承認待ち）が pending として出て、
+  // 解決（resolved）イベントで結果が反映されること、selectPendingPermissionBlocks() で未解決分だけ取れることを確認する。
   it('tracks pending and resolved permissions', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -1623,6 +1719,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】権限要求にタイトルが無い場合、ツール名を安全な表示名の代替（fallback）として使う。
   it('uses the permission tool name as a safe identity fallback', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -1643,6 +1740,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】ツールブロックが toolCallId ごとに上書き更新（upsert）され、maxBlocks を超えて削られた古いブロックの
+  // 索引（index）も掃除されることを確認する。
   it('upserts tool blocks and trims stale indexes', () => {
     let state = createDaemonTranscriptState({ maxBlocks: 1, now: 1 });
 
@@ -1759,6 +1858,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】バックグラウンド実行のツールであることを示す印が、新規作成時と既存ブロック更新時の両方で付くことを確認する。
   it('stamps background tools on create and existing-block update paths', () => {
     let state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -1797,6 +1897,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】削除済みツールの索引は、センチネル値 '__trimmed_tool_block__' で「削除済み」と記録される。
+  // その記録が無制限に増えないよう件数が抑えられつつ、直近の分は診断用に残ることを確認する。
   it('bounds trimmed tool indexes while keeping recent trimmed diagnostics', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ maxBlocks: 2, now: 1 }),
@@ -1816,10 +1918,15 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(Object.keys(state.toolBlockByCallId)).toHaveLength(4);
   });
 
+  // 【補足】ここから数テストはメモリ保護の「バイト予算（maxRetainedBytes）」による削除の検証。
+  // ブロック数の上限（maxBlocks）とは別に、推定バイト数の合計が予算を超えたら古いブロックから捨てる。
   it('evicts oldest blocks to stay under the retention byte budget', () => {
     // The block-count window is not a memory ceiling: blocks carry raw tool
     // payloads. With a generous block window but a tight byte budget, heavy
     // blocks must still be evicted oldest-first.
+    // 日本語
+    // ブロック数の上限は、メモリ上限の代わりにはならない。ブロックは生のツールペイロードを抱えているため、
+    // ブロック数の枠が十分でもバイト予算が厳しければ、重いブロックは古い順に追い出されなければならない。
     const large = 'x'.repeat(20_000);
     let state = createDaemonTranscriptState({
       maxBlocks: 100,
@@ -1846,12 +1953,14 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.blocks.length).toBeLessThan(4);
     expect(state.retainedBytes).toBeLessThanOrEqual(90_000);
     // Most recent blocks survive eviction.
+    // 最も新しいブロックは追い出されずに残る。
     const keptToolCallIds = state.blocks.map(
       (block) => (block as { toolCallId?: string }).toolCallId,
     );
     expect(keptToolCallIds).toContain('tool-3');
     expect(keptToolCallIds).not.toContain('tool-0');
     // The running estimate matches the blocks actually retained.
+    // 保持中の推定値（retainedBytes）は、実際に残っているブロックの合計と一致する。
     const expected = state.blocks.reduce(
       (total, block) => total + estimateDaemonTranscriptBlockBytes(block),
       0,
@@ -1859,17 +1968,27 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.retainedBytes).toBe(expected);
   });
 
+  // 【補足】削除の境界を「記録レコードの途中」に置かないための後退処理（R12-21 の修正）の検証。
   it('backs the record-boundary snap off the floor instead of cutting mid-record (R12-21)', () => {
     // One persisted record can fan out into several blocks. When byte pressure
     // evicts down to the last block, the forward snap's at-least-one-block
     // floor stops it from advancing — even when the evicted penultimate block
     // shares the record with the survivor, which would ship a mid-record cut.
     // The snap must back off the floor and keep the record whole instead.
+    // 日本語
+    // 1 つの永続化レコードが複数のブロックに展開（fan out）されることがある。バイト圧力で最後の 1 ブロックまで
+    // 追い出すと、境界を前方に寄せる処理（forward snap）は「最低 1 ブロックは残す」下限で止まってしまう。
+    // 追い出された 1 つ前のブロックが生き残りと同じレコードに属していても止まるため、レコード途中で切れた状態が出荷される。
+    // 境界寄せはこの下限から後退し、レコードをまるごと残さなければならない。
+    // 【補足】途中で切れると、ページング（排他的な before 指定）で欠けた部分を後から取り直せなくなる。
     const large = 'x'.repeat(100_000);
     let state = createDaemonTranscriptState({
       maxBlocks: 100,
       // Fits one ~100 KB block but not both, so the byte loop evicts to the
       // floor (one block left) and the snap is pinned there.
+      // 日本語
+      // 約 100 KB のブロック 1 つは収まるが 2 つは収まらない予算。そのためバイトのループは下限（残り 1 ブロック）まで
+      // 追い出し、境界寄せはそこに固定される。
       maxRetainedBytes: 150_000,
       now: 1,
     });
@@ -1892,6 +2011,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
 
     // Both siblings of record-x stay: evicting only tool-a would leave a
     // mid-record cut that exclusive-before pagination can never re-fetch.
+    // 日本語
+    // record-x の兄弟ブロックは両方残る。tool-a だけを追い出すとレコード途中の切れ目ができ、
+    // 排他的 before 指定のページングでは二度と取り直せない。
     const keptToolCallIds = state.blocks.map(
       (block) => (block as { toolCallId?: string }).toolCallId,
     );
@@ -1902,9 +2024,13 @@ describe('daemon UI normalizer and transcript reducer', () => {
     }
   });
 
+  // 【補足】上と同じ検証を、1 レコードが 3 ブロックに展開される場合で行う。
   it('backs the record-boundary snap off the floor across a 3-block record (R12-21)', () => {
     // A single record fans out into 3+ contiguous blocks; the floor back-off
     // must loop (not stop after one block) or the tail is still cut mid-record.
+    // 日本語
+    // 1 つのレコードが 3 つ以上の連続したブロックに展開される場合、下限からの後退はループでなければならない
+    // （1 ブロック戻って止まると、末尾がまだレコード途中で切れてしまう）。
     const large = 'x'.repeat(100_000);
     let state = createDaemonTranscriptState({
       maxBlocks: 100,
@@ -1929,6 +2055,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     }
     // All three record-x siblings stay — the loop re-retains tool-a and tool-b
     // after the byte loop pins the cut to the floor.
+    // 日本語
+    // record-x の 3 つの兄弟ブロックがすべて残る。バイトのループが切れ目を下限に固定した後、ループが tool-a と tool-b を保持し直す。
     expect(
       state.blocks.map(
         (block) => (block as { toolCallId?: string }).toolCallId,
@@ -1936,11 +2064,16 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ).toEqual(['tool-a', 'tool-b', 'tool-c']);
   });
 
+  // 【補足】Blob/File（添付ファイル）のサイズが、保持バイト予算にきちんと計上されることを確認する。
   it('counts Blob-backed file payloads against the retention budget', () => {
     // Blob/File payloads live in non-enumerable internal slots, so a plain
     // record walk would only charge the fixed object overhead — an 8 MiB file
     // would count as ~64 bytes and the byte budget would never fire. Charge
     // their real size instead.
+    // 日本語
+    // Blob/File のデータは列挙できない内部スロットにあるため、単純にオブジェクトのプロパティを辿るだけでは
+    // 固定のオブジェクトオーバーヘッドしか数えられない。8 MiB のファイルが約 64 バイト扱いになり、
+    // バイト予算が永遠に発動しなくなる。代わりに実際のサイズ（size）を計上する。
     const eightMiB = new Blob([new Uint8Array(8 * 1024 * 1024)]);
     let state = createDaemonTranscriptState({
       maxBlocks: 100,
@@ -1959,6 +2092,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.retainedBytes).toBeGreaterThanOrEqual(8 * 1024 * 1024);
   });
 
+  // 【補足】Blob 付きのファイルブロックが予算を超えたら、実際に追い出されることを確認する。
   it('evicts Blob-backed file blocks that cross the retention budget', () => {
     const fourMiB = new Blob([new Uint8Array(4 * 1024 * 1024)]);
     let state = createDaemonTranscriptState({
@@ -1980,15 +2114,22 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // 4 × 4 MiB = 16 MiB > 9 MiB budget: the byte trim must fire only because
     // the Blob payloads are counted. Without it, retainedBytes would stay at
     // the fixed record overhead and no block would be evicted.
+    // 日本語
+    // 4 × 4 MiB = 16 MiB は 9 MiB の予算を超える。バイト削除は Blob のペイロードが計上されているからこそ発動する。
+    // 計上されなければ retainedBytes は固定のオーバーヘッドのままで、どのブロックも追い出されない。
     expect(state.blocks.length).toBeLessThan(4);
     expect(state.retainedBytes).toBeGreaterThan(4 * 1024 * 1024);
   });
 
+  // 【補足】maxBlocks に 0 以下や小数などの不正値が渡されても、削除処理が例外を投げないことを確認する（R14-1 の修正）。
   it('tolerates a degenerate maxBlocks without crashing the trim (R14-1)', () => {
     // maxBlocks is a public option with no validated lower bound. A
     // non-positive value must not evict down to zero blocks — the record snap
     // would then read one past the end of the block array and throw on every
     // dispatch. Keep at least one block instead.
+    // 日本語
+    // maxBlocks は公開オプションで、下限が検証されていない。0 以下の値で 0 ブロックまで追い出してはいけない。
+    // そうするとレコード境界寄せが配列の末尾を 1 つ越えて読み、dispatch のたびに例外になる。代わりに最低 1 ブロックは残す。
     const store = createDaemonTranscriptStore({ maxBlocks: 0 });
     expect(() =>
       store.dispatch({ type: 'user.text.delta', text: 'survives' }),
@@ -1996,6 +2137,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(store.getSnapshot().blocks).toHaveLength(1);
     // A second dispatch must not throw either (the crash repeated on every
     // dispatch before the floor clamp).
+    // 日本語
+    // 2 回目の dispatch でも例外になってはいけない（下限のクランプ前は、毎回の dispatch でクラッシュが繰り返された）。
     expect(() =>
       store.dispatch({ type: 'user.text.delta', text: 'still alive' }),
     ).not.toThrow();
@@ -2004,6 +2147,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // A positive fractional maxBlocks must also be integral-ized (R15-1):
     // without the floor, removeCount went fractional and the record snap read a
     // fractional index one past the end, throwing on later dispatches.
+    // 日本語
+    // 正の小数の maxBlocks も整数化しなければならない（R15-1）。切り捨てが無いと removeCount が小数になり、
+    // レコード境界寄せが末尾を越えた小数インデックスを読んで、後続の dispatch で例外になった。
     const fractionalStore = createDaemonTranscriptStore({ maxBlocks: 2.5 });
     for (let index = 0; index < 5; index += 1) {
       expect(() =>
@@ -2018,6 +2164,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】ツールのペイロードが置き換えられたとき、古い分を差し引いて保持バイトの推定値が最新に保たれることを確認する。
   it('keeps the retention estimate current when a tool payload is replaced', () => {
     let state = createDaemonTranscriptState({
       maxBlocks: 10,
@@ -2060,9 +2207,12 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】予算を指定しなかったときに、既定のバイト予算が適用されることを確認する。
   it('applies the default retention budget when none is configured', () => {
     // The eviction comparison degrades to "never fires" if the creation-time
     // default is dropped, so pin the exact value for callers that rely on it.
+    // 日本語
+    // 作成時の既定値が落ちると、追い出しの比較は「絶対に発動しない」状態に劣化する。依存する呼び出し側のために正確な値を固定しておく。
     expect(createDaemonTranscriptState().maxRetainedBytes).toBe(
       128 * 1024 * 1024,
     );
@@ -2071,21 +2221,29 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】ストアの reset() 後も、設定したバイト予算が引き継がれることを確認する。
   it('keeps a configured retention budget across store reset', () => {
     // reset() carries maxBlocks and retainSubagentBlocks forward from the
     // current state; maxRetainedBytes must behave the same or a custom
     // budget silently reverts to the default on every replay/session switch.
+    // 日本語
+    // reset() は maxBlocks と retainSubagentBlocks を現在の状態から引き継ぐ。maxRetainedBytes も同じ振る舞いでなければ、
+    // リプレイやセッション切り替えのたびに独自の予算が黙って既定値に戻ってしまう。
     const store = createDaemonTranscriptStore({ maxRetainedBytes: 5_000_000 });
     expect(store.getSnapshot().maxRetainedBytes).toBe(5_000_000);
     store.reset();
     expect(store.getSnapshot().maxRetainedBytes).toBe(5_000_000);
   });
 
+  // 【補足】seed（初期値）で渡した切り捨て通知リスナー onTruncation が、dispatch でも reset() 後でも呼ばれ続けることを確認する。
   it('keeps a seeded truncation listener across dispatches and resets', () => {
     // Store consumers (e.g. the session provider reconciling its pagination
     // anchor with eviction) register onTruncation through the seed; the
     // listener must fire on evictions and survive reset(), which replaces
     // the state wholesale.
+    // 日本語
+    // ストアの利用者（例: 追い出しに合わせてページングの基準点を調整するセッションプロバイダー）は、seed 経由で onTruncation を登録する。
+    // このリスナーは追い出し時に呼ばれ、状態を丸ごと差し替える reset() の後も生き残らなければならない。
     const onTruncation = vi.fn();
     const store = createDaemonTranscriptStore({ maxBlocks: 2, onTruncation });
     const toolEvent = (index: number) => ({
@@ -2120,6 +2278,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】ユーザーブロックに結合された画像はすべて保持バイト予算に計上される（1 枚目だけではない）ことを確認する。
   it('counts every image merged into a user block against the retention budget', () => {
     const data = 'I'.repeat(100_000);
     let state = createDaemonTranscriptState({
@@ -2152,6 +2311,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.retainedBytes).toBe(estimateDaemonTranscriptBlockBytes(block));
   });
 
+  // 【補足】巻き戻し（rewind）でブロックが捨てられたら、その分の保持バイトが解放されることを確認する。
   it('releases the retention budget when a rewind drops blocks', () => {
     const large = 'x'.repeat(100_000);
     let state = createDaemonTranscriptState({
@@ -2193,6 +2353,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // Ghost bytes from the dropped blocks must not collapse later growth:
     // with an inflated counter every dispatch looks over budget and evicts
     // the freshly appended blocks down to the last survivor.
+    // 日本語
+    // 捨てたブロックの「幽霊バイト」が残ってはいけない。カウンタが水増しされたままだと、以降の dispatch が毎回予算超過に見え、
+    // 追加されたばかりのブロックを最後の 1 つまで追い出してしまう。
     for (let index = 0; index < 3; index += 1) {
       state = reduceDaemonTranscriptEvents(
         state,
@@ -2220,6 +2383,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.retainedBytes).toBe(expected);
   });
 
+  // 【補足】サブエージェントのツールブロックを捨てたときも、保持バイトが解放されることを確認する。
   it('releases the retention budget when a subagent tool block is discarded', () => {
     let state = createDaemonTranscriptState({
       maxBlocks: 10,
@@ -2259,6 +2423,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.retainedBytes).toBe(0);
   });
 
+  // 【補足】ストリーミング中の assistant テキストも、バイト予算の計上対象になることを確認する。
   it('accounts streamed assistant text against the retention byte budget', () => {
     let state = createDaemonTranscriptState({
       maxBlocks: 100,
@@ -2283,6 +2448,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
 
     // Each text block caps at 100k chars (~200KB estimated), so the 250KB
     // budget cannot hold both streamed blocks and the older one is evicted.
+    // 日本語
+    // 各テキストブロックは 10 万文字（推定約 200KB）が上限なので、250KB の予算ではストリーミングされた 2 ブロックを両方は保持できず、古い方が追い出される。
     expect(state.blocks).toHaveLength(1);
     expect(state.retainedBytes).toBeLessThanOrEqual(250_000);
     const expected = state.blocks.reduce(
@@ -2292,6 +2459,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.retainedBytes).toBe(expected);
   });
 
+  // 【補足】予算を超えていても何も追い出せない場合は、切り捨て通知（truncation）を出さないことを確認する。
   it('does not signal truncation when the byte budget cannot evict anything', () => {
     const onTruncation = vi.fn();
     let state = createDaemonTranscriptState({
@@ -2302,6 +2470,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
     // A single block whose estimate exceeds the budget can never be evicted
     // (the last block always survives).
+    // 日本語
+    // 推定値だけで予算を超える単独のブロックは、決して追い出せない（最後の 1 ブロックは必ず残るため）。
     state = reduceDaemonTranscriptEvents(
       state,
       [{ type: 'status', text: 'x'.repeat(100) }],
@@ -2321,6 +2491,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.blocks).toBe(blocksBefore);
   });
 
+  // 【補足】削除済みツールへの更新を報告するときでも、アクティブな assistant テキストブロックを閉じない（ストリーミングを継続する）。
   it('keeps active assistant text open when reporting trimmed tool updates', () => {
     let state = createDaemonTranscriptState({ maxBlocks: 2, now: 1 });
 
@@ -2396,6 +2567,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】出力だけを持つ更新が来ても、既にあるリッチなツールプレビューとステータスを失わないことを確認する。
   it('preserves rich tool preview and status on output-only updates', () => {
     let state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -2444,6 +2616,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】Web レンダラー向けに、daemon が送ったツールの content（内容）と locations（ファイル位置）を保持することを確認する。
   it('preserves daemon tool content and locations for web renderers', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -2485,6 +2658,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】生の入出力から作る冗長なツール詳細（details）に、文字数上限がかかることを確認する。
   it('caps verbose tool details from raw input and output', () => {
     const [inputEvent] = normalizeDaemonEvent({
       id: 44,
@@ -2535,6 +2709,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ).not.toContain('output-secret');
   });
 
+  // 【補足】ストリーミング中にツールが割り込んだら、アクティブな assistant ブロックを完了扱いにする（ツールの後のテキストは新しいブロックへ）。
   it('marks active assistant block complete when a tool interrupts the stream', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -2565,6 +2740,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(state.activeAssistantBlockId).toBeUndefined();
   });
 
+  // 【補足】思考（thought）ブロックは、assistant テキストを挟んだら別ブロックに分かれることを確認する。
   it('splits thought blocks across assistant text boundaries', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -2583,6 +2759,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】テキストブロックに文字数上限をかけ、メモリが際限なく増えないことを確認する。
   it('caps text transcript blocks to prevent unbounded memory growth', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -2601,6 +2778,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(block && 'text' in block ? block.text : '').toContain('[truncated]');
   });
 
+  // 【補足】シェル出力ブロックにも上限をかけ、出力が際限なく増えないことを確認する。
   it('caps shell transcript blocks to prevent unbounded output growth', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -2619,6 +2797,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(block && 'text' in block ? block.text : '').toContain('[truncated]');
   });
 
+  // 【補足】フォールバックのエラー文に、生の daemon ペイロード（秘密情報を含みうる）を埋め込まないことを確認する。
   it('redacts raw daemon payloads from fallback error text', () => {
     const [event] = normalizeDaemonEvent({
       id: 43,
@@ -2637,6 +2816,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】ここから数テストはターンエラー（turn error）の正規化。モデルのストリームが途中で切れた場合の
+  // 構造化情報（エラー種別など）が UI イベントに保持されることを確認する。
   it('preserves structured model stream interruption turn errors', () => {
     expect(
       normalizeDaemonEvent({
@@ -2664,6 +2845,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】上の構造化情報が、トランスクリプトブロックまで運ばれることを確認する。
   it('keeps structured model stream interruption on transcript blocks', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 100 }),
@@ -2694,6 +2876,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】ループ検出（同じツール呼び出しの繰り返しなど）でターンが止まった場合、検出器の名前と理由が保持されることを確認する。
   it('keeps the loop detector and its reason on loop-detected turn errors', () => {
     const turnError = {
       id: 48,
@@ -2731,6 +2914,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】古い形式のループ種別は残し、不正な呼び出し回数（call count）は捨てることを確認する。
   it('keeps a legacy loop type and drops a malformed call count', () => {
     const [event] = normalizeDaemonEvent({
       id: 49,
@@ -2753,6 +2937,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ).not.toHaveProperty('toolCallCount');
   });
 
+  // 【補足】検出器名を持たないターンエラーには、ループ詳細を付け加えない。
   it('adds no loop detail to turn errors that name no detector', () => {
     const [event] = normalizeDaemonEvent({
       id: 50,
@@ -2768,6 +2953,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(event).not.toHaveProperty('loop');
   });
 
+  // 【補足】ループ検出以外の種類のターンエラーにも、ループ詳細を付けない。
   it('adds no loop detail to turn errors of another kind', () => {
     const [event] = normalizeDaemonEvent({
       id: 51,
@@ -2784,6 +2970,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(event).not.toHaveProperty('loop');
   });
 
+  // 【補足】古い daemon の「terminated」ターンエラーの文言は変更しない（後方互換）。
   it('keeps older daemon terminated turn error text unchanged', () => {
     expect(
       normalizeDaemonEvent({
@@ -2804,6 +2991,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】未知の errorKind 値はターンエラーイベントから落とす（UI が知らない値で分岐しないように）。
   it('drops unrecognized errorKind from turn error events', () => {
     const [event] = normalizeDaemonEvent({
       id: 47,
@@ -2824,6 +3012,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(event).not.toHaveProperty('errorKind');
   });
 
+  // 【補足】サブスクリプションのログアウト（subscriptionSignedOut）に伴って自動で起きたモデル変更は、
+  // modelId が空でも 'bailian' でも、UI イベントを出さず静かに扱うことを確認する（ユーザー操作ではないため）。
   it.each(['', 'bailian'])(
     'keeps automatic logout model changes silent (%s)',
     (modelId) => {
@@ -2837,6 +3027,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     },
   );
 
+  // 【補足】セッションのライフサイクル（開始・終了など）や制御系のイベントを、まとめて正規化して確認する大きなテスト。
   it('normalizes daemon lifecycle and control events', () => {
     expect(
       normalizeDaemonEvent({
@@ -2935,6 +3126,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
             // Raw command objects pass through to the typed event;
             // primitive entries (the legacy `['help', 'model']` shape) are
             // filtered since they cannot be projected as records.
+            // 日本語
+            // 生のコマンドオブジェクトは型付きイベントへそのまま渡す。プリミティブの要素（古い `['help', 'model']` 形式）は
+            // レコードとして扱えないので除外される。
             availableCommands: [{ name: 'help' }, { name: 'model' }],
           },
         },
@@ -2943,6 +3137,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // Known event type with malformed payload: normalizer drops to `debug`
     // with a `<type>: malformed payload` text. Crucially the raw `data` is
     // NOT dumped — `token: 'secret'` must not appear in the fallback text.
+    // 日本語
+    // 既知のイベント種別でペイロードが壊れている場合、normalizer は `<type>: malformed payload` という文言の `debug` に落とす。
+    // 重要なのは生の `data` を出力しないこと。フォールバックの文言に `token: 'secret'` が現れてはならない。
     const malformed = normalizeDaemonEvent({
       id: 58,
       v: 1,
@@ -2959,6 +3156,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect((malformed[0] as { text: string }).text).not.toContain('secret');
   });
 
+  // 【補足】セッションの分岐（branch）イベントを、チャット欄ではなく構造化されたサイドチャネル（sidechannel）イベントとして正規化する。
+  // サイドチャネル = ブロックを増やさず、状態の別フィールドだけを更新する経路。
   it('normalizes session branch events as structured sidechannel events', () => {
     const events = normalizeDaemonEvent({
       id: 59,
@@ -2998,6 +3197,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】巻き戻し先のターン番号（targetTurnIndex）が範囲外なら、最後のユーザーターンまで巻き戻すことを確認する。
   it('rewinds to the last user turn when targetTurnIndex is out of range', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = appendLocalUserTranscriptMessage(state, 'first', { now: 2 });
@@ -3031,6 +3231,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】指定したユーザーターン番号へ正確に巻き戻すことを確認する。
   it('rewinds to an exact user turn index', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = appendLocalUserTranscriptMessage(state, 'first', { now: 2 });
@@ -3070,6 +3271,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】plan（計画）のセッション更新を、画面に見えるツールブロックとして正規化することを確認する。
   it('normalizes plan session updates as visible tool blocks', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -3109,6 +3311,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】plan 更新は 1 つずつ別のブロックとして残す（上書きしない）。
   it('keeps each plan session update as a separate visible block', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -3156,6 +3359,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】正規化した plan の内容は、ツール content に保存する前に上限で切り詰める。
   it('caps normalized plan content before storing it in tool content', () => {
     const longPlan = 'x'.repeat(5_000);
     const state = reduceDaemonTranscriptEvents(
@@ -3189,6 +3393,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(JSON.stringify(block.content).length).toBeLessThan(4_300);
   });
 
+  // 【補足】トランスクリプトの削除後に plan 更新が来ても、合成（synthetic）の plan ブロックが作り直されることを確認する。
   it('recreates synthetic plan blocks after transcript trimming', () => {
     let state = createDaemonTranscriptState({ maxBlocks: 1, now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -3244,6 +3449,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】出力テキストを再帰的に取り出す getOutputText() の深さに上限があることを確認する（深いネストでスタックを食い潰さないため）。
   it('caps recursive output extraction depth', () => {
     let nested: unknown = 'leaf';
     for (let i = 0; i < 70; i += 1) {
@@ -3253,6 +3459,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(getOutputText(nested)).toBe('[output truncated]');
   });
 
+  // 【補足】削除済みの権限要求に対する解決イベントは、黙って捨てることを確認する（wenshao のレビューで Critical 指摘）。
   it('drops resolution for trimmed permission requests (wenshao Critical)', () => {
     // Previously this test asserted that an orphan permission resolution
     // block was created when the original request had been trimmed.
@@ -3261,6 +3468,11 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // `upsertPermissionBlock` guard at the request side. Otherwise the
     // orphan wastes a block slot, accelerates further trimming, and
     // breaks the trimmed-block contract.
+    // 日本語
+    // 以前このテストは、元の要求が削除済みのときに「孤児（orphan）の権限解決ブロック」が作られることを期待していた。
+    // wenshao のレビュー（PR #4353）でこれは契約違反だと指摘された。解決は黙って捨てるべきで、
+    // 要求側にある既存の `upsertPermissionBlock` のガードと揃える必要がある。そうしないと孤児ブロックが
+    // ブロック枠を浪費し、さらなる削除を早め、削除済みブロックの契約を壊す。
     let state = createDaemonTranscriptState({ maxBlocks: 1, now: 1 });
     state = reduceDaemonTranscriptEvents(
       state,
@@ -3283,6 +3495,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
     // Second `permission_request` with same id is silently dropped because
     // the request side already guards against `TRIMMED_PERMISSION_BLOCK_ID`.
+    // 日本語
+    // 同じ id の 2 回目の `permission_request` は、要求側が既に `TRIMMED_PERMISSION_BLOCK_ID` をガードしているので黙って捨てられる。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -3317,12 +3531,14 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
 
     // Resolution drops silently — no new permission block created.
+    // 解決イベントは黙って捨てられ、新しい権限ブロックは作られない。
     expect(state.blocks).toMatchObject([
       { kind: 'status', text: 'trim permission' },
     ]);
     expect(state.blocks.find((b) => b.kind === 'permission')).toBeUndefined();
   });
 
+  // 【補足】シェル出力の stream 種別（stdout / stderr）が正規化後も保持されることを確認する。
   it('preserves shell output streams while normalizing events', () => {
     const [stdout] = normalizeDaemonEvent({
       id: 8,
@@ -3347,6 +3563,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(stderr).toMatchObject({ type: 'shell.output', stream: 'stderr' });
   });
 
+  // 【補足】連続するシェル出力は、同じ stream 同士、または stream 指定なし同士のときだけ 1 ブロックに結合する。
   it('merges consecutive same-stream and streamless shell output blocks only', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -3367,6 +3584,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】出力を生成したセグメント（producer segment）が変わったら、シェル出力ブロックを分ける。
   it('splits shell output when the producer segment changes', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -3399,6 +3617,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】ユーザーシェル出力でも、producer segment が変わったらブロックを分ける。
   it('splits user shell output when the producer segment changes', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -3431,6 +3650,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】フレームワーク非依存の外部ストア（getSnapshot / subscribe / dispatch）が、複数 dispatch を
+  // まとめて（batched）1 回だけ購読者に通知することを確認する。通知はマイクロタスクで遅延するので async テストになっている。
   it('provides a batched framework-free external store', async () => {
     const store = createDaemonTranscriptStore();
     let calls = 0;
@@ -3471,6 +3692,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(calls).toBe(2);
   });
 
+  // 【補足】購読者の 1 つが例外を投げても、他の購読者への通知は続くことを確認する。
   it('keeps notifying store listeners when one listener throws', async () => {
     const store = createDaemonTranscriptStore();
     const globalWithReportError = globalThis as typeof globalThis & {
@@ -3501,6 +3723,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     }
   });
 
+  // 【補足】UI イベントを端末表示用の文字列（daemonUiEventToTerminalText）に変換し、制御文字が除去されることを確認する。
   it('renders UI events to sanitized terminal text', () => {
     const output = daemonUiEventToTerminalText({
       type: 'shell.output',
@@ -3513,6 +3736,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(output).not.toContain('\x00');
   });
 
+  // 【補足】名前だけのライフサイクル用ツールイベントは、端末に何も出力しない。
   it('renders nothing for a lifecycle name-only tool event', () => {
     expect(
       daemonUiEventToTerminalText({
@@ -3524,6 +3748,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ).toBe('');
   });
 
+  // 【補足】管理メモリ（managed memory）のイベント表示で、source が無いときに内部のフォールバック値が漏れ出さないことを確認する。
   it('renders managed memory events without a source fallback leak', () => {
     const output = daemonUiEventToTerminalText({
       type: 'workspace.memory.changed',
@@ -3535,6 +3760,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(output).not.toContain('undefined');
   });
 
+  // 【補足】拡張機能の失敗表示が「インストール失敗」だと決めつけた文言にならないことを確認する（更新や有効化の失敗もありうる）。
   it('renders extension failures without assuming install failed', () => {
     const output = daemonUiEventToTerminalText({
       type: 'workspace.extensions.changed',
@@ -3550,6 +3776,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(output).not.toContain('install failed');
   });
 
+  // 【補足】端末制御シーケンスや、文字の表示順を偽装できる双方向制御文字（bidi）を除去することを確認する。
   it('strips terminal control and bidi spoofing sequences', () => {
     const output = sanitizeTerminalText(
       '\u202etxt.exe\u001b[31mred\roverwrite\u001bPhidden\u001b\\ok',
@@ -3565,6 +3792,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(output).not.toContain('hidden');
   });
 
+  // 【補足】ネストした daemon ペイロードの中の秘密情報らしきフィールドも伏せ字にすることを確認する。
   it('redacts nested sensitive daemon payload fields', () => {
     const events = normalizeDaemonEvent({
       id: 70,
@@ -3584,6 +3812,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // single `debug` block (was status + debug). The text prefix
     // `<event-type> (unrecognized daemon event)` carries the same
     // information without doubling block consumption.
+    // 日本語
+    // wenshao R5（qwen3.7-max）: 未認識の daemon イベントは、debug ブロック 1 つだけを出すようになった（以前は status + debug）。
+    // 文言の接頭辞 `<event-type> (unrecognized daemon event)` が同じ情報を運ぶので、ブロックを 2 倍消費せずに済む。
     expect(events).toMatchObject([
       {
         type: 'debug',
@@ -3595,6 +3826,9 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // `DaemonUiStatusEvent` has `type: 'status' | 'debug'` — both share a
     // `text` field. Cast through the union variant (not Extract on a
     // sub-literal, which yields `never`).
+    // 日本語
+    // `DaemonUiStatusEvent` は `type: 'status' | 'debug'` で、どちらも `text` フィールドを持つ。
+    // ユニオンの部分リテラルに対する Extract（結果が `never` になる）ではなく、ユニオン型のままキャストする。
     const debug = events.find((event) => event.type === 'debug') as
       | (DaemonUiEvent & { text: string })
       | undefined;
@@ -3604,6 +3838,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(debug?.text).not.toContain('pass-secret');
   });
 
+  // 【補足】終端していない端末制御シーケンスを除去しても、その後ろの通常の出力まで飲み込まないことを確認する。
   it('sanitizes unterminated terminal control sequences without swallowing output', () => {
     const output = sanitizeTerminalText(
       `visible\u001b]${'x'.repeat(1000)}still-visible`,
@@ -3613,6 +3848,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(output).toContain('still-visible');
   });
 
+  // 【補足】ネストしたツールプレビューを辿る深さに上限があることを確認する。
   it('caps nested tool preview traversal depth', () => {
     let nested: unknown = { command: 'npm test' };
     for (let i = 0; i < 20; i += 1) {
@@ -3624,6 +3860,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】汎用のツールプレビューでも秘密情報の値を伏せ字にすることを確認する。
   it('redacts sensitive values in generic tool previews', () => {
     expect(
       createDaemonToolPreview({
@@ -3641,10 +3878,14 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】汎用の key_value プレビューの値が巨大なら上限で切り詰めることを確認する。
   it('caps oversized generic key_value preview values', () => {
     // A generic tool input whose only usable field is one large primitive
     // string must not embed the full value in the preview row — the row value
     // is capped like other rendered detail strings.
+    // 日本語
+    // 使える項目が大きなプリミティブ文字列 1 つだけの汎用ツール入力でも、プレビュー行にその値全体を埋め込んではならない。
+    // 行の値は、他の表示用詳細文字列と同様に上限がかかる。
     const preview = createDaemonToolPreview({
       someBigTextField: 'x'.repeat(100_000),
     });
@@ -3659,6 +3900,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     expect(row?.value.endsWith('... [truncated]')).toBe(true);
   });
 
+  // 【補足】よくある秘密情報キーの別名（apiKey / api_key / password など）を、プレビュー表示前に認識することを確認する。
   it('recognizes common secret-key aliases before rendering previews', () => {
     expect(
       [
@@ -3687,6 +3929,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     });
   });
 
+  // 【補足】tool.update の rawInput / rawOutput の秘密情報を、normalizer の境界（最初の変換時点）で伏せ字にすることを確認する（wenshao CRIT #2）。
   it('redacts sensitive fields in tool.update rawInput and rawOutput at normalizer boundary (wenshao CRIT #2)', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -3737,12 +3980,17 @@ describe('daemon UI normalizer and transcript reducer', () => {
     // Previously these leaked into `rawInput` / `rawOutput`, exposing them
     // to any UI component that JSON.stringify-ed the event or rendered
     // those fields in a debug panel.
+    // 日本語
+    // イベント全体を文字列として走査する。どの秘密情報の値も、最後まで残ってはならない。
+    // 以前は `rawInput` / `rawOutput` に漏れており、イベントを JSON.stringify したりデバッグパネルで表示したりする
+    // UI コンポーネントに露出していた。
     const serialized = JSON.stringify(event);
     expect(serialized).not.toContain('sk-prod-do-not-leak');
     expect(serialized).not.toContain('Bearer secret-do-not-leak');
     expect(serialized).not.toContain('returned-secret-do-not-leak');
 
     // Structural keys preserved; only sensitive VALUES are redacted.
+    // 構造上のキーは保持し、伏せ字にするのは秘密情報の「値」だけ。
     expect((event.rawInput as Record<string, unknown>)['apiKey']).toBe(
       '[redacted]',
     );
@@ -3758,6 +4006,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
       '[redacted]',
     );
     // Non-sensitive fields survive verbatim.
+    // 秘密情報でないフィールドはそのまま残る。
     expect((event.rawInput as Record<string, unknown>)['command']).toBe(
       'curl https://api.example.com',
     );
@@ -3784,6 +4033,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     ]);
   });
 
+  // 【補足】権限要求に含まれるツール呼び出し情報も、normalizer の境界で伏せ字にすることを確認する。
   it('redacts permission tool calls at the normalizer boundary', () => {
     const [event] = normalizeDaemonEvent({
       id: 2,
@@ -3816,6 +4066,8 @@ describe('daemon UI normalizer and transcript reducer', () => {
     );
   });
 
+  // 【補足】購読者のエラーを報告するグローバル関数 reportError が無い環境（古い Node.js 等）でも、
+  // console.error にフォールバックしてエラーを報告することを確認する。vi.spyOn で console.error を差し替えて呼び出しを観測している。
   it('reports subscriber errors when reportError is unavailable', async () => {
     const previousReportError = (
       globalThis as typeof globalThis & {
@@ -3848,6 +4100,7 @@ describe('daemon UI normalizer and transcript reducer', () => {
     }
   });
 
+  // 【補足】ツールの content、locations、権限要求の toolCall ペイロードのすべてで伏せ字が効くことを確認する。
   it('redacts tool content, locations, and permission toolCall payloads', () => {
     const [toolEvent] = normalizeDaemonEvent({
       id: 1,
@@ -3891,11 +4144,17 @@ describe('daemon UI normalizer and transcript reducer', () => {
   });
 });
 
+// 【補足】PR-A で追加された「Wave 3/4」のイベント群（セッションメタデータ、承認モード、メモリ、エージェント、
+// MCP、拡張機能、デバイスフロー認証など）の正規化を網羅的に検証するテスト群。
+// 多くはチャット欄にブロックを出さないサイドチャネルのイベントで、型付きの UI イベントになるかを確認する。
 describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
+  // 【補足】テスト用の生イベント（エンベロープ）を組み立てるヘルパー。`as never` で型チェックを外し、
+  // わざと不正な形のデータも渡せるようにしている。
   function envelopeOf<T>(type: string, data: T, id = 100) {
     return { id, v: 1 as const, type, data } as never;
   }
 
+  // 【補足】session_metadata_updated を型付きのセッションメタデータイベントに正規化する。
   it('normalizes session_metadata_updated into a typed session-meta event', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('session_metadata_updated', {
@@ -3912,6 +4171,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】approval_mode_changed（承認モード変更）を、永続化されたかどうか（persisted）のフラグ付きで正規化する。
   it('normalizes approval_mode_changed with persisted flag', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('approval_mode_changed', {
@@ -3932,6 +4192,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】available_commands_update を、従来の status 文字列ではなく型付きイベントに格上げしたことを確認する。
   it('upgrades available_commands_update from status text to typed event', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('session_update', {
@@ -3952,6 +4213,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】usage_update は debug 用トランスクリプトイベントとしては表示しない。
   it('does not surface usage_update as a debug transcript event', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('session_update', {
@@ -3965,6 +4227,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     expect(events).toEqual([]);
   });
 
+  // 【補足】session_info_update も debug 用トランスクリプトイベントとしては表示しない。
   it('does not surface session_info_update as a debug transcript event', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('session_update', {
@@ -3977,6 +4240,8 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     expect(events).toEqual([]);
   });
 
+  // 【補足】Mod（プラグイン）のログ行（mod_log）が返答のストリーミング中に届いた場合、返答の下に表示されることを確認する。
+  // 返答の途中に割り込むと、文章が 2 つに割れて見えるため。
   it("draws a Mod's log line below the reply it arrives during", () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -4024,6 +4289,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】ブロック数上限でもバイト予算上限でも、削除時は永続化された会話（ユーザー/assistant）より先に Mod ログを捨てることを確認する。
   it.each(['block count', 'byte budget'] as const)(
     'trims Mod logs before persisted dialogue at the %s limit',
     (limit) => {
@@ -4076,6 +4342,8 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     },
   );
 
+  // 【補足】ログを 1 つだけ捨てればよい場合は、最新の Mod ログを元の位置のまま残すことを確認する。
+  // blockIndexById（ブロック ID → 配列位置の索引）が並びと一致していることも確認する。
   it('keeps the newest Mod log in place when only one log must be evicted', () => {
     const store = createDaemonTranscriptStore({ maxBlocks: 3 });
     const log = (id: number) =>
@@ -4103,6 +4371,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     expect(blocks.map((block) => blockIndexById[block.id])).toEqual([0, 1, 2]);
   });
 
+  // 【補足】未認識の daemon イベントに debugReason（なぜ debug 表示になったかの分類）が付くことを確認する。
   it('stamps debugReason on unrecognized daemon events', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('some_future_event', { sessionId: 's1' }),
@@ -4116,6 +4385,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】未認識の session_update の種別にも debugReason が付くことを確認する。
   it('stamps debugReason on unrecognized session_update kinds', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('session_update', {
@@ -4131,10 +4401,14 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】未認識 session_update の debug 文言に埋め込むペイロードに上限をかけることを確認する。
   it('caps the embedded payload of unrecognized session_update debug text', () => {
     // One transcript block per such frame is appended, so an unrecognized
     // kind streaming at high frequency must not embed its full payload
     // (up to 100KB wire frames) — the text is capped like tool details.
+    // 日本語
+    // こうしたフレームごとにトランスクリプトブロックが 1 つ追加されるので、高頻度で流れてくる未認識の種別が
+    // ペイロード全体（最大 100KB のワイヤフレーム）を埋め込んではならない。文言はツール詳細と同様に上限がかかる。
     const events = normalizeDaemonEvent(
       envelopeOf('session_update', {
         update: {
@@ -4150,11 +4424,15 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     expect(text.endsWith('... [truncated]')).toBe(true);
   });
 
+  // 【補足】同じ上限が、他の debug ブロック経路にもかかっていることを確認する。
   it('caps the embedded payload of the sibling debug-block paths too', () => {
     // The one-block-per-frame accumulation hazard is not specific to the
     // unrecognized session_update branch: every debug path that embeds the
     // raw payload must stay capped, or a high-frequency frame taking any
     // sibling path reproduces the same unbounded-growth OOM.
+    // 日本語
+    // 「フレームごとに 1 ブロック溜まる」危険は、未認識 session_update の分岐に限らない。生のペイロードを埋め込む
+    // すべての debug 経路で上限が必要で、そうでなければ兄弟経路を通る高頻度フレームが同じ無制限増加によるメモリ不足（OOM）を再現してしまう。
     const large = 'x'.repeat(100_000);
     const expectCapped = (events: ReturnType<typeof normalizeDaemonEvent>) => {
       expect(events).toHaveLength(1);
@@ -4164,12 +4442,15 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     };
 
     // Top-level unrecognized event type.
+    // トップレベルの未認識イベント種別。
     expectCapped(
       normalizeDaemonEvent(envelopeOf('some_future_event', { payload: large })),
     );
     // session_update with a non-record payload (no usable update record).
+    // レコードでないペイロードを持つ session_update（使える update レコードが無い）。
     expectCapped(normalizeDaemonEvent(envelopeOf('session_update', large)));
     // permission_request with a non-record payload and one without requestId.
+    // レコードでないペイロードの permission_request と、requestId を持たない permission_request。
     expectCapped(normalizeDaemonEvent(envelopeOf('permission_request', large)));
     expectCapped(
       normalizeDaemonEvent(
@@ -4177,6 +4458,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
       ),
     );
     // permission_resolved without requestId.
+    // requestId を持たない permission_resolved。
     expectCapped(
       normalizeDaemonEvent(
         envelopeOf('permission_resolved', { payload: large }),
@@ -4184,16 +4466,23 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     );
   });
 
+  // 【補足】種別を判別する値（sessionUpdate）が使えない session_update は、「未認識（新しい daemon の新種別）」ではなく
+  // 「壊れている（malformed）」と分類することを確認する。
   it('classifies a session_update with no usable discriminator as malformed', () => {
     // `getSessionUpdatePayload` accepts any record, so these reach the default
     // branch with `kind === undefined`. They are broken frames, not kinds from
     // a newer daemon — marking them unrecognized would let renderers hide the
     // only diagnostic they produce.
+    // 日本語
+    // `getSessionUpdatePayload` はどんなレコードも受け付けるので、これらは `kind === undefined` で default 分岐に到達する。
+    // これらは新しい daemon の種別ではなく壊れたフレームである。未認識と印を付けると、レンダラーが
+    // それらが生む唯一の診断情報を隠してしまう可能性がある。
     for (const update of [
       {},
       { sessionUpdate: 42 },
       { sessionUpdate: '' },
       // Truthy but no more usable than an empty string.
+      // 真偽値としては真（truthy）だが、空文字列と同じく使い物にならない。
       { sessionUpdate: '   ' },
     ]) {
       expect(
@@ -4207,6 +4496,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     }
   });
 
+  // 【補足】既知イベントのペイロードが壊れている場合にも debugReason が付くことを確認する。
   it('stamps debugReason on malformed payloads of known events', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('memory_changed', { scope: 'not-a-scope' }),
@@ -4220,6 +4510,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】未認識の診断情報は blocks[] ではなくサイドチャネル（unrecognizedDiagnostics）に入り、そこでも分類が保たれることを確認する。
   it('routes unrecognized diagnostics to the sidechannel with classification intact', () => {
     // The normalizer tests above inspect events directly and the Web Shell
     // adapter tests construct blocks by hand, so neither would notice if the
@@ -4228,6 +4519,11 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     // must not finalize a streaming assistant block or consume the
     // `maxBlocks` budget), so the classification must survive onto the
     // sidechannel entry.
+    // 日本語
+    // 上の normalizer のテストはイベントを直接調べ、Web Shell アダプターのテストはブロックを手で組み立てているため、
+    // reducer が途中でこのフィールドを落としても、どちらも気付けない。未認識の診断情報は `blocks[]` ではなく
+    // `unrecognizedDiagnostics` に送られる（ストリーミング中の assistant ブロックを確定させたり、`maxBlocks` の枠を
+    // 消費したりしてはならないため）。だから分類はサイドチャネルの要素の上にも残らなければならない。
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
       normalizeDaemonEvent(
@@ -4243,12 +4539,17 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】サイドチャネル要素にも、イベントの位置情報（eventId 等）と相関用フィールドが載ることを確認する（#8823）。
   it('carries the envelope coordinates and correlation fields onto sidechannel entries (#8823)', () => {
     // Every field the type promises must actually land: a mutation deleting
     // any one spread (or swapping `clientReceivedAt` for a constant) used to
     // leave the whole suite green because only `debugReason` was asserted.
     // `now` is distinct from `serverTimestamp` and `eventId` so
     // `clientReceivedAt` discriminates.
+    // 日本語
+    // 型が約束するすべてのフィールドが実際に入らなければならない。以前は `debugReason` しか検証していなかったので、
+    // どれか 1 つのスプレッドを消す（あるいは `clientReceivedAt` を定数に置き換える）改変をしてもテスト全体が通っていた。
+    // `now` を `serverTimestamp` とも `eventId` とも違う値にして、`clientReceivedAt` を区別できるようにしている。
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState(),
       normalizeDaemonEvent({
@@ -4288,9 +4589,12 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】サイドチャネルの文言にも、ブロックと同じ長さ上限がかかることを確認する（#8823）。
   it('caps sidechannel text at the block-length limit (#8823)', () => {
     // The replaced `appendStatusBlock` path truncated exactly these
     // diagnostics; the sidechannel must not admit unbounded strings.
+    // 日本語
+    // 置き換えられた `appendStatusBlock` の経路は、まさにこれらの診断情報を切り詰めていた。サイドチャネルも無制限の文字列を受け入れてはならない。
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
       [
@@ -4307,13 +4611,19 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     expect(entry?.text.endsWith('\n[truncated]\n')).toBe(true);
     // Same total bound as the block path's `truncateText`: the suffix fits
     // within the cap, not on top of it.
+    // 日本語
+    // ブロック経路の `truncateText` と同じ「合計」の上限。末尾の省略記号（suffix）は上限の上に足されるのではなく、上限の中に収まる。
     expect(entry?.text.length).toBeLessThanOrEqual(100_000);
   });
 
+  // 【補足】壊れたペイロードがブロック経路を通る場合も、debugReason が付き続けることを確認する（#8823）。
   it('still stamps debugReason on the block path for malformed payloads (#8823)', () => {
     // Block-level `debugReason` stays load-bearing for the events that still
     // take the block path (and for legacy persisted blocks): dropping the
     // stamp in `appendStatusBlock` must not ship green.
+    // 日本語
+    // ブロック単位の `debugReason` は、今もブロック経路を通るイベント（と、過去に永続化されたブロック）にとって重要なまま。
+    // `appendStatusBlock` でこの刻印を落としても通ってしまうようではいけない。
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
       [
@@ -4335,12 +4645,17 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     );
   });
 
+  // 【補足】クライアント側から dispatch した debug ブロックには debugReason を付けないことを確認する（上のテストの裏返し）。
   it('leaves client-dispatched debug blocks without a debugReason', () => {
     // The mirror of the test above, and the invariant that keeps Web Shell's
     // model-switch summary visible. Without it, defaulting the field in
     // `appendStatusBlock` (e.g. `event.debugReason ?? 'unrecognized_event'`)
     // passes every other test in both suites while silently tagging the
     // summary as unrecognized, which Web Shell then filters out.
+    // 日本語
+    // 上のテストの鏡像であり、Web Shell のモデル切り替えサマリーを表示し続けるための不変条件。
+    // これが無いと、`appendStatusBlock` でフィールドに既定値を入れる（例: `event.debugReason ?? 'unrecognized_event'`）変更が
+    // 両方のテストスイートを通ったまま、サマリーを黙って「未認識」と印付けしてしまい、Web Shell がそれを除外してしまう。
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
       [
@@ -4362,6 +4677,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     expect(state.blocks[0]).not.toHaveProperty('debugReason');
   });
 
+  // 【補足】memory_changed を、閉じた列挙（closed-enum、決められた値だけ）の scope と mode で正規化する。
   it('normalizes memory_changed with closed-enum scope + mode', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('memory_changed', {
@@ -4382,6 +4698,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】ワークスペースの remember 操作から来る管理メモリ（managed memory）の memory_changed を正規化する。
   it('normalizes managed memory_changed from workspace remember', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('memory_changed', {
@@ -4402,6 +4719,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】壊れた管理メモリの memory_changed は受け付けない（debug に落とす）。
   it('rejects malformed managed memory_changed payloads', () => {
     for (const data of [
       {
@@ -4421,6 +4739,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     }
   });
 
+  // 【補足】agent_changed（サブエージェント定義の作成・更新・削除）を正規化する。
   it('normalizes agent_changed for create/update/delete', () => {
     for (const change of ['created', 'updated', 'deleted'] as const) {
       const events = normalizeDaemonEvent(
@@ -4441,6 +4760,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     }
   });
 
+  // 【補足】tool_toggled（ツールの有効/無効切り替え）を正規化する。
   it('normalizes tool_toggled', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('tool_toggled', { toolName: 'Bash', enabled: false }),
@@ -4454,6 +4774,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】settings_changed に付くスキル切り替えの変更メタデータを正規化する。
   it('normalizes skill-toggle mutation metadata on settings_changed', () => {
     const mutation = {
       id: 'mutation-1',
@@ -4482,6 +4803,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】スキル切り替えメタデータが壊れていても、settings_changed イベント自体は残すことを確認する。
   it('keeps settings_changed when skill-toggle mutation metadata is malformed', () => {
     const validMutation = {
       id: 'mutation-1',
@@ -4524,6 +4846,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     }
   });
 
+  // 【補足】settings_reloaded を設定の再読み込み合図（refresh signal）として正規化する。
   it('normalizes settings_reloaded as a settings refresh signal', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('settings_reloaded', {
@@ -4551,6 +4874,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     );
   });
 
+  // 【補足】workspace_initialized（ワークスペース初期化）の操作内容を正規化する。
   it('normalizes workspace_initialized actions', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('workspace_initialized', { path: '/w', action: 'created' }),
@@ -4564,6 +4888,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】trust_change_requested（フォルダー信頼設定の変更要求）を正規化する。
   it('normalizes trust_change_requested', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('trust_change_requested', {
@@ -4582,6 +4907,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】github_setup_completed（GitHub 連携セットアップ完了）を正規化する。
   it('normalizes github_setup_completed', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('github_setup_completed', {
@@ -4607,6 +4933,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】mcp_budget_warning（MCP サーバーの資源予算の警告）を、mode の列挙値付きで正規化する。
   it('normalizes mcp_budget_warning with mode enum', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('mcp_budget_warning', {
@@ -4627,6 +4954,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     ]);
   });
 
+  // 【補足】mcp_child_refused_batch（起動を拒否された MCP 子プロセス）を、拒否されたサーバー一覧付きで正規化する。
   it('normalizes mcp_child_refused_batch with refusedServers list', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('mcp_child_refused_batch', {
@@ -4648,6 +4976,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】MCP サーバーの再起動（mcp_server_restarted）と再起動拒否（restart_refused）を正規化する。
   it('normalizes mcp_server_restarted and restart_refused', () => {
     const restarted = normalizeDaemonEvent(
       envelopeOf('mcp_server_restarted', {
@@ -4672,6 +5001,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】拡張機能のインストールのライフサイクル（開始・成功・失敗など）の詳細を正規化する。
   it('normalizes extension install lifecycle details', () => {
     const installed = normalizeDaemonEvent(
       envelopeOf('extensions_changed', {
@@ -4726,6 +5056,8 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】デバイスフロー認証（device flow、別端末でコードを入力するログイン方式）のライフサイクル
+  // （開始 → 待機要求（throttled）→ 承認）を正規化する。
   it('normalizes auth_device_flow lifecycle (started → throttled → authorized)', () => {
     const started = normalizeDaemonEvent(
       envelopeOf('auth_device_flow_started', {
@@ -4763,6 +5095,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】auth_device_flow_failed を、閉じた列挙の errorKind 付きで正規化する。
   it('normalizes auth_device_flow_failed with closed-enum errorKind', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('auth_device_flow_failed', {
@@ -4778,6 +5111,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】将来追加される未知の errorKind 値も捨てずに観測できるよう残すことを確認する（前方互換）。
   it('keeps future auth_device_flow_failed errorKind values observable', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('auth_device_flow_failed', {
@@ -4791,6 +5125,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】必須フィールドが欠けたような壊れたペイロードは debug に落とす。
   it('falls back to debug for malformed payloads (e.g., missing required field)', () => {
     const events = normalizeDaemonEvent(
       envelopeOf('memory_changed', {
@@ -4803,6 +5138,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     expect(events[0]).toMatchObject({ type: 'debug' });
   });
 
+  // 【補足】ツール名が `mcp__<サーバー名>__<ツール名>` の形なら、MCP 由来（provenance）だと推定することを確認する。
   it('infers mcp tool provenance from `mcp__<server>__<tool>` naming', () => {
     const events = normalizeDaemonEvent({
       id: 999,
@@ -4826,6 +5162,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】daemon が session_died に errorKind を付けた場合、それをそのまま通すことを確認する。
   it('passes through errorKind on session_died when daemon stamps it', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -4843,6 +5180,7 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
     });
   });
 
+  // 【補足】セッションメタデータ・ワークスペース・認証のイベントでは、reducer がトランスクリプトブロックを作らない（no-op）ことを確認する。
   it('reducer is no-op on session-meta / workspace / auth events (no transcript blocks emitted)', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -4875,13 +5213,18 @@ describe('daemon UI normalizer — Wave 3/4 event coverage (PR-A)', () => {
       { now: 2 },
     );
     // No transcript blocks pushed — sidechannel state subscribers handle these.
+    // トランスクリプトブロックは追加されない。これらはサイドチャネルの状態購読者が処理する。
     expect(state.blocks).toEqual([]);
     // lastEventId still advanced (monotonic invariant preserved).
+    // lastEventId は進む（単調増加の不変条件は守られる）。
     expect(state.lastEventId).toBe(100);
   });
 });
 
+// 【補足】PR-B: 時刻スキーマの検証。daemon 側の時刻（serverTimestamp）と、クライアントが受信した時刻（clientReceivedAt）の
+// 取り出し・優先順位・ブロックへの反映を確認するテスト群。
 describe('daemon UI time schema (PR-B)', () => {
+  // 【補足】エンベロープの _meta から serverTimestamp を取り出し、ブロックまで伝えることを確認する。
   it('extracts serverTimestamp from envelope _meta and propagates to blocks', () => {
     const eventWithMeta = normalizeDaemonEvent({
       id: 1,
@@ -4913,6 +5256,7 @@ describe('daemon UI time schema (PR-B)', () => {
     });
   });
 
+  // 【補足】エンベロープに無ければ data._meta（sessionUpdate がネストしている位置）を代替として使う。
   it('extracts serverTimestamp from data._meta as fallback (sessionUpdate nested location)', () => {
     const events = normalizeDaemonEvent({
       id: 2,
@@ -4932,6 +5276,7 @@ describe('daemon UI time schema (PR-B)', () => {
     });
   });
 
+  // 【補足】ACP の update._meta.timestamp からも serverTimestamp を取り出す。
   it('extracts serverTimestamp from ACP update _meta timestamp', () => {
     const events = normalizeDaemonEvent({
       id: 2,
@@ -4951,6 +5296,7 @@ describe('daemon UI time schema (PR-B)', () => {
     });
   });
 
+  // 【補足】ネストした ACP update の時刻を、エンベロープ側の代替値より優先する。
   it('prefers the nested ACP update timestamp over envelope fallbacks', () => {
     const events = normalizeDaemonEvent({
       id: 2,
@@ -4971,6 +5317,7 @@ describe('daemon UI time schema (PR-B)', () => {
     expect(events[0]).toMatchObject({ serverTimestamp: 1_000 });
   });
 
+  // 【補足】数値・数値文字列・ISO 8601 文字列のどの形式の時刻でも受け付けることを確認する。
   it.each([1_780_905_333_596, '1780905333596', '2026-06-08T07:55:33.596Z'])(
     'extracts transcript-page timestamp %s',
     (timestamp) => {
@@ -4991,6 +5338,7 @@ describe('daemon UI time schema (PR-B)', () => {
     },
   );
 
+  // 【補足】既存のテキストブロックに、後から届いた serverTimestamp を補完（backfill）する。
   it('backfills serverTimestamp onto an existing text block', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -5032,6 +5380,7 @@ describe('daemon UI time schema (PR-B)', () => {
     });
   });
 
+  // 【補足】assistant.done が、既に付いている assistant ブロックの時刻を上書きしないことを確認する。
   it('does not let assistant.done overwrite an existing assistant timestamp', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -5068,6 +5417,7 @@ describe('daemon UI time schema (PR-B)', () => {
     });
   });
 
+  // 【補足】アクティブな assistant ブロックが時刻を持たないときは、assistant.done の時刻を使う。
   it('uses assistant.done timestamp when the active assistant block has none', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -5103,6 +5453,7 @@ describe('daemon UI time schema (PR-B)', () => {
     });
   });
 
+  // 【補足】エンベロープのトップレベルにある時刻フィールドも取り出す。
   it('extracts serverTimestamp from top-level envelope field when present', () => {
     const events = normalizeDaemonEvent({
       id: 3,
@@ -5117,6 +5468,7 @@ describe('daemon UI time schema (PR-B)', () => {
     });
   });
 
+  // 【補足】時刻が無いエンベロープでは serverTimestamp を undefined にする（古い daemon との前方互換）。
   it('defaults serverTimestamp undefined when envelope has none (forward-compat with older daemons)', () => {
     const events = normalizeDaemonEvent({
       id: 4,
@@ -5132,12 +5484,14 @@ describe('daemon UI time schema (PR-B)', () => {
     expect(events[0]).not.toHaveProperty('serverTimestamp');
   });
 
+  // 【補足】selectTranscriptBlocksOrderedByEventId() が、到着順ではなくイベント ID 順に並べることを確認する（リプレイで順序が乱れた場合）。
   it('selectTranscriptBlocksOrderedByEventId sorts by eventId, ignoring out-of-order arrival', async () => {
     const { selectTranscriptBlocksOrderedByEventId } = await import(
       '../../src/daemon/ui/index.js'
     );
     let state = createDaemonTranscriptState({ now: 1 });
     // Push 3 blocks; insert ids in mixed arrival order (replay scenario)
+    // 3 つのブロックを追加する。ID は到着順がばらばらになるよう混ぜて入れる（リプレイの状況を模す）。
     state = reduceDaemonTranscriptEvents(
       state,
       [
@@ -5156,6 +5510,7 @@ describe('daemon UI time schema (PR-B)', () => {
       { now: 2 },
     );
     // simulate a later (higher id) event arriving first, then earlier replayed
+    // 後の（ID の大きい）イベントが先に届き、その後で前のイベントがリプレイされた状況を模す。
     state = reduceDaemonTranscriptEvents(
       state,
       [
@@ -5177,6 +5532,8 @@ describe('daemon UI time schema (PR-B)', () => {
     );
     // Append a third with id between the two (would normally arrive earlier
     // but replay delivered it out-of-order).
+    // 日本語
+    // 2 つの ID の間の ID を持つ 3 つ目を追加する（本来なら先に届くはずが、リプレイで順序が入れ替わった）。
     state = reduceDaemonTranscriptEvents(
       state,
       [
@@ -5200,6 +5557,7 @@ describe('daemon UI time schema (PR-B)', () => {
     expect(eventIds).toEqual([10, 15, 20]);
   });
 
+  // 【補足】formatBlockTimestamp() は clientReceivedAt より serverTimestamp を優先して表示することを確認する。
   it('formatBlockTimestamp prefers serverTimestamp over clientReceivedAt', async () => {
     const { formatBlockTimestamp } = await import(
       '../../src/daemon/ui/index.js'
@@ -5228,12 +5586,16 @@ describe('daemon UI time schema (PR-B)', () => {
       timeStyle: 'medium',
     });
     // 1_900_000_000_000 ms = March 17, 2030 UTC
+    // 1_900_000_000_000 ミリ秒 = 2030 年 3 月 17 日（UTC）
     expect(formatted).toContain('2030');
     expect(formatted).toContain('March');
   });
 });
 
+// 【補足】PR-E: reducer の状態機械（state machine）の検証。実行中ツールの追跡（currentToolCallId）、
+// キャンセルの伝播、再同期（resync）待ち状態、履歴の切り捨て通知、承認モードの反映などを確認する。
 describe('daemon UI reducer state machine (PR-E)', () => {
+  // 【補足】ツールが実行中（in-flight）になる・終わるのに合わせて currentToolCallId（現在実行中のツール）が更新されることを確認する。
   it('tracks currentToolCallId as tools enter and leave in-flight', async () => {
     const { selectCurrentTool } = await import('../../src/daemon/ui/index.js');
     let state = createDaemonTranscriptState({ now: 1 });
@@ -5281,6 +5643,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     expect(selectCurrentTool(state)).toBeUndefined();
   });
 
+  // 【補足】現在のツールが完了したら、まだ実行中の別のツールに currentToolCallId を切り替えることを確認する。
   it('falls back to another in-flight tool when the current one completes', async () => {
     const { selectCurrentTool } = await import('../../src/daemon/ui/index.js');
     let state = createDaemonTranscriptState({ now: 1 });
@@ -5339,6 +5702,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     expect(selectCurrentTool(state)).toMatchObject({ toolCallId: 'call-a' });
   });
 
+  // 【補足】アプリケーション層のキャンセル（reason: cancelled）では、実行中のツールを cancelled にすることを確認する。
   it('marks in-flight tools cancelled on application-layer cancellation (reason: cancelled)', () => {
     // wenshao R3 (qwen3.7-max) PR #4353: cancellation propagation now
     // scopes to application-layer reasons only — `cancelled` (explicit
@@ -5346,6 +5710,10 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     // `reconnected` no longer flip in-flight tools to cancelled,
     // because the daemon-side tool is still running and SSE replay
     // will deliver the real terminal status.
+    // 日本語
+    // wenshao R3（qwen3.7-max）PR #4353: キャンセルの伝播は、アプリケーション層の理由 —— `cancelled`（明示的な中止）と `error` —— だけに限定された。
+    // トランスポート層の理由 `stream_ended` と `reconnected` では、実行中のツールを cancelled に変えなくなった。
+    // daemon 側ではツールがまだ動いており、SSE のリプレイが本当の終了状態を届けてくれるため。
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
       state,
@@ -5378,6 +5746,8 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     });
   });
 
+  // 【補足】イベントの取りこぼしを検知したら「再同期が必要（resync-required）」状態に入り、以降の非終了系の差分（delta）を無視することを確認する。
+  // 欠けた状態の上に差分を積むと、表示が壊れるため。
   it('enters resync-required state and skips later non-terminal deltas', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -5444,6 +5814,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     expect(JSON.stringify(state.blocks)).not.toContain('stale delta');
   });
 
+  // 【補足】履歴の切り捨て（history truncation）は status として表示し、再同期状態には入らないことを確認する。
   it('projects history truncation as status without entering resync', () => {
     const events = normalizeDaemonEvent({
       v: 1,
@@ -5488,6 +5859,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     );
   });
 
+  // 【補足】ライブ中の切り捨てを正確な文言で説明し、構造化データも保持することを確認する。
   it('describes live truncation precisely and preserves structured data', () => {
     const data = {
       reason: 'replay_window_exceeded',
@@ -5520,6 +5892,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     );
   });
 
+  // 【補足】完全なトランスクリプトが取得できない場合は、「回復できる」と約束する文言を出さない。
   it('does not promise recovery when a full transcript is unavailable', () => {
     const [event] = normalizeDaemonEvent({
       v: 1,
@@ -5543,6 +5916,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     );
   });
 
+  // 【補足】将来追加される未知の切り捨てスコープに対しては、リプレイの所有を推定しない。
   it('does not infer replay ownership for a future truncation scope', () => {
     const [event] = normalizeDaemonEvent({
       v: 1,
@@ -5562,6 +5936,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     expect((event as { text: string }).text).not.toContain('replay history');
   });
 
+  // 【補足】壊れた履歴切り捨てのペイロードは debug に回す。
   it('routes malformed history truncation payloads to debug', () => {
     const events = normalizeDaemonEvent({
       v: 1,
@@ -5583,6 +5958,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     ]);
   });
 
+  // 【補足】任意（optional）フィールドが壊れている場合も debug に回す。
   it('routes malformed optional history truncation fields to debug', () => {
     for (const extra of [{ scope: 5 }, { maxEvents: -1 }, { maxEvents: 1.5 }]) {
       const events = normalizeDaemonEvent({
@@ -5606,6 +5982,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     }
   });
 
+  // 【補足】session.approval_mode.changed イベントから、状態の approvalMode を更新（ミラー）することを確認する。
   it('mirrors approval mode from session.approval_mode.changed event', async () => {
     const { selectApprovalMode } = await import('../../src/daemon/ui/index.js');
     let state = createDaemonTranscriptState({ now: 1 });
@@ -5647,10 +6024,12 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     expect(selectApprovalMode(state)).toBe('yolo');
   });
 
+  // 【補足】reason=cancelled の assistant.done で、実行中のツールブロックにキャンセルが伝播することを確認する。
   it('propagates cancellation to in-flight tool blocks on assistant.done with reason=cancelled', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
     // Two tools in flight + one already completed
+    // 実行中のツール 2 つと、既に完了したツール 1 つ。
     state = reduceDaemonTranscriptEvents(
       state,
       [
@@ -5698,6 +6077,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     );
 
     // Cancel — propagation should mark a/b as cancelled, leave c untouched.
+    // キャンセルする。伝播で a と b は cancelled になり、c はそのまま。
     state = reduceDaemonTranscriptEvents(
       state,
       [{ type: 'assistant.done', reason: 'cancelled' }],
@@ -5717,6 +6097,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     expect(state.currentToolCallId).toBeUndefined();
   });
 
+  // 【補足】未知のツールステータスでは currentToolCallId をクリアしない（前方互換: 新しい daemon の新ステータスに備える）。
   it('forward-compat: unknown tool status does NOT clear currentToolCallId', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -5739,6 +6120,7 @@ describe('daemon UI reducer state machine (PR-E)', () => {
     expect(state.currentToolCallId).toBe('a');
 
     // Daemon emits a future 'paused' status the SDK doesn't know.
+    // daemon が、SDK の知らない将来のステータス 'paused' を送る。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -5756,9 +6138,11 @@ describe('daemon UI reducer state machine (PR-E)', () => {
       { now: 3 },
     );
     // currentToolCallId should remain — unknown status is forward-compat.
+    // currentToolCallId は残るべき。未知のステータスは前方互換として扱う。
     expect(state.currentToolCallId).toBe('a');
   });
 
+  // 【補足】reason を持たない assistant.done ではキャンセルを伝播しない（通常の完了）。
   it('explicit assistant.done without reason does NOT propagate cancellation', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -5794,7 +6178,10 @@ describe('daemon UI reducer state machine (PR-E)', () => {
   });
 });
 
+// 【補足】PR-C: ツールプレビューの分類（taxonomy）の検証。createDaemonToolPreview() が、ツール名と入力の形から
+// file_diff / file_read / web_fetch / mcp_invocation / todo / command などの種類（kind）を推定することを確認する。
 describe('daemon UI tool preview taxonomy (PR-C)', () => {
+  // 【補足】Anthropic 形式の oldText/newText を持つ入力を file_diff（ファイル差分）と判定する。
   it('detects file_diff from Anthropic-style oldText/newText', () => {
     const preview = createDaemonToolPreview({
       path: '/work/foo.ts',
@@ -5809,6 +6196,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】qwen の edit ツールの old_string/new_string 引数も file_diff と判定する。
   it('detects file_diff from qwen edit old_string/new_string args', () => {
     expect(
       createDaemonToolPreview(
@@ -5827,6 +6215,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】パッチ文字列（unified diff）からも file_diff と判定する。
   it('detects file_diff from patch text', () => {
     const preview = createDaemonToolPreview({
       filePath: '/work/bar.ts',
@@ -5839,6 +6228,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】ツール名と範囲（lineRange）から file_read（ファイル読み込み）と判定する。
   it('detects file_read from tool name + range (lineRange)', () => {
     const preview = createDaemonToolPreview(
       { path: '/work/x.md', lineRange: [10, 20] },
@@ -5851,11 +6241,15 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】offset/limit の組から file_read と判定し、表示用に 1 始まりの範囲へ変換することを確認する。
   it('detects file_read from offset/limit pair with 1-based range conversion', () => {
     // wenshao R4 (qwen3.7-max): `range` is 1-based inclusive per the
     // `DaemonToolPreview.file_read` type doc. The detector converts
     // daemon-emitted 0-based offset+limit to that contract. For
     // offset=100, limit=50 the displayed range is "lines 101-150".
+    // 日本語
+    // wenshao R4（qwen3.7-max）: `DaemonToolPreview.file_read` 型のドキュメントどおり、`range` は 1 始まりで両端を含む。
+    // 検出器は daemon が送る 0 始まりの offset+limit をその契約に変換する。offset=100, limit=50 なら表示範囲は「101〜150 行」になる。
     const preview = createDaemonToolPreview(
       { path: '/work/y.md', offset: 100, limit: 50 },
       { toolName: 'View' },
@@ -5867,6 +6261,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】スキーム（https:// 等）付きの URL から web_fetch と判定する。
   it('detects web_fetch from URL with scheme', () => {
     const preview = createDaemonToolPreview({
       url: 'https://api.example.com/data',
@@ -5879,6 +6274,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】スキームの無い相対 URL では web_fetch と判定しない（誤検出防止）。
   it('does NOT detect web_fetch from relative URL (no scheme)', () => {
     const preview = createDaemonToolPreview({
       url: '/relative/path',
@@ -5886,6 +6282,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     expect(preview.kind).not.toBe('web_fetch');
   });
 
+  // 【補足】`mcp__<server>__<tool>` 形式のツール名から mcp_invocation（MCP ツール呼び出し）と判定する。
   it('detects mcp_invocation from mcp__<server>__<tool> naming', () => {
     const preview = createDaemonToolPreview(
       { arguments: { issueTitle: 'Bug report' } },
@@ -5901,6 +6298,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     );
   });
 
+  // 【補足】MCP 引数の構造化サマリーが、伏せ字済みかつ 1 行に収まっていることを確認する。
   it('keeps structured MCP argument summaries redacted and single-line', () => {
     const preview = createDaemonToolPreview(
       {
@@ -5923,6 +6321,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     );
   });
 
+  // 【補足】型付きプレビューから、秘密情報の MCP 引数を伏せ字にすることを確認する。
   it('redacts sensitive MCP arguments from the typed preview', () => {
     const preview = createDaemonToolPreview(
       { arguments: { apiKey: 'CHAT_TRANSCRIPT_TEST_SECRET_DO_NOT_EXPORT' } },
@@ -5938,6 +6337,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     );
   });
 
+  // 【補足】型付きのツール結果テキストは、レンダラー側の content と二重に持つ前に長さを制限する。
   it('bounds typed tool result text before duplicating renderer content', () => {
     const content = (text: string) => [
       { type: 'content', content: { type: 'text', text } },
@@ -5951,6 +6351,8 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】シェル結果（shell_result）の構造化メタデータ（終了コード等）を保ちつつ、巨大なプレビュー文字列は上限で切り詰める。
+  // large=false（空出力）と true（巨大出力）の両方で確認する。
   it.each([false, true])(
     'retains structured shell metadata while bounding large preview text: %s',
     (large) => {
@@ -6011,6 +6413,8 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     },
   );
 
+  // 【補足】構造化シェルプレビューの切り詰め位置が奇数境界に来ても、絵文字（サロゲートペア）を途中で割らないことを確認する。
+  // JavaScript の文字列は UTF-16 なので、絵文字 1 文字が 2 単位を占め、単純に切ると文字化けする。
   it('does not split emoji at an odd structured shell preview boundary', () => {
     const text = '😀'.repeat(100_000);
     const preview = createDaemonToolResultPreview({
@@ -6041,6 +6445,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     }
   });
 
+  // 【補足】質問と回答の組を上限付きで保持し、未知の生フィールドは持ち込まないことを確認する。
   it('preserves bounded question answer pairs without unknown raw fields', () => {
     const output = {
       type: 'ask_user_question_answers',
@@ -6074,6 +6479,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】後の結果が安全にプレビューできない場合、前の結果の古いプレビューを残さないことを確認する（古い内容が最新に見える誤表示を防ぐ）。
   it('does not retain a stale result preview when a later result is unsafe to preview', () => {
     let state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -6109,6 +6515,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     expect(state.blocks[0]).not.toHaveProperty('resultPreview');
   });
 
+  // 【補足】信頼できるリプレイの結果プレビューを、サイズ上限内で正規化することを確認する。
   it('normalizes trusted replay result previews within the size limit', () => {
     const normalize = (text: string) =>
       normalizeDaemonEvent({
@@ -6135,6 +6542,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     );
   });
 
+  // 【補足】ここから数テストは todo（タスクリスト）プレビューの検証。負の revision（改訂番号）は型付きプレビューから捨てる。
   it('drops negative todo revisions from the typed preview', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6151,6 +6559,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     expect(preview).not.toHaveProperty('revision');
   });
 
+  // 【補足】型付き todo プレビューでも、従来の実行時サマリー（summary）を残す（後方互換）。
   it('keeps the legacy runtime summary for typed todo previews', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6175,6 +6584,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     expect(daemonBlockToPlainText(block)).toContain('todo_write');
   });
 
+  // 【補足】不正な todo のステータスがあれば、情報が欠けた（lossy）プレビューだと印を付ける。
   it('marks an invalid todo status as a lossy preview', () => {
     for (const status of [true, 1, ' ']) {
       const preview = createDaemonToolPreview(
@@ -6190,6 +6600,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     }
   });
 
+  // 【補足】数値や空白だけの不正な todo id は、切り詰め（truncated）扱いの印を付ける。
   it.each([123, ' '])('marks an invalid todo id %j as truncated', (id) => {
     const preview = createDaemonToolPreview(
       {
@@ -6213,6 +6624,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】id が無い todo に合成した id が、作者が付けた id と衝突しないことを確認する。
   it('keeps synthesized todo ids unique from authored ids', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6230,6 +6642,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
+  // 【補足】切り詰め時の代替 id も、作者が付けた id と衝突しないことを確認する。
   it('keeps truncated todo id fallbacks unique from authored ids', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6251,6 +6664,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
+  // 【補足】優先される位置にある plan id が不正（オブジェクトや空白）なら、truncated の印を付ける。
   it.each([{ revision: 1 }, ' '])(
     'marks an invalid todo plan id %j as truncated',
     (planId) => {
@@ -6267,6 +6681,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     },
   );
 
+  // 【補足】より優先度の高い位置の todo plan id が不正な場合も truncated にする。
   it('marks an invalid higher-priority todo plan id as truncated', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6284,6 +6699,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】todo プレビューの文字列の合計量に上限をかける。
   it('bounds cumulative todo preview text', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6310,6 +6726,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     ).toBe(100_000);
   });
 
+  // 【補足】todo の依存関係（dependencies）入力の合計量にも上限をかける。
   it('bounds cumulative todo dependency inputs', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6341,6 +6758,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     ).toBe(1_000);
   });
 
+  // 【補足】結果のトップレベルにある todo の依存関係と revision を保持する。
   it('preserves top-level todo result dependencies and revision', () => {
     const preview = createDaemonToolResultPreview(
       {
@@ -6374,9 +6792,12 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     });
   });
 
+  // 【補足】file_diff の形にも合致する場合、より具体的な mcp_invocation を優先する。
   it('mcp_invocation takes priority over file_diff (more specific)', () => {
     // Even if the input shape happens to match file_diff (e.g., an MCP
     // tool that edits files), MCP provenance wins.
+    // 日本語
+    // 入力の形がたまたま file_diff に一致しても（例: ファイルを編集する MCP ツール）、MCP 由来であることが優先される。
     const preview = createDaemonToolPreview(
       {
         path: '/x',
@@ -6388,6 +6809,7 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
     expect(preview.kind).toBe('mcp_invocation');
   });
 
+  // 【補足】どの特定の形にも当たらない場合は、コマンドプレビュー（command）にフォールバックする。
   it('falls back to command preview when no specific shape matches', () => {
     const preview = createDaemonToolPreview({
       command: 'npm test',
@@ -6401,7 +6823,10 @@ describe('daemon UI tool preview taxonomy (PR-C)', () => {
   });
 });
 
+// 【補足】PR-C: extractContentPart() の検証。ACP のコンテンツ（文字列 / text / image / audio / resource）を判別して取り出す。
+// 未知の型や source の無い画像は undefined を返す。
 describe('daemon UI content extraction (PR-C)', () => {
+  // 【補足】文字列はそのまま text として返す。
   it('extractContentPart returns text for string', async () => {
     const { extractContentPart } = await import('../../src/daemon/ui/index.js');
     expect(extractContentPart('hello')).toEqual({
@@ -6410,6 +6835,7 @@ describe('daemon UI content extraction (PR-C)', () => {
     });
   });
 
+  // 【補足】{ type: "text" } オブジェクトから text を返す。
   it('extractContentPart returns text for { type: "text" } object', async () => {
     const { extractContentPart } = await import('../../src/daemon/ui/index.js');
     expect(extractContentPart({ type: 'text', text: 'hi' })).toEqual({
@@ -6418,6 +6844,7 @@ describe('daemon UI content extraction (PR-C)', () => {
     });
   });
 
+  // 【補足】source.url を持つ画像（image）を返す。
   it('extractContentPart returns image with source.url', async () => {
     const { extractContentPart } = await import('../../src/daemon/ui/index.js');
     const part = extractContentPart({
@@ -6432,6 +6859,7 @@ describe('daemon UI content extraction (PR-C)', () => {
     });
   });
 
+  // 【補足】source.data（base64 データ）を持つ音声（audio）を返す。
   it('extractContentPart returns audio with source.data', async () => {
     const { extractContentPart } = await import('../../src/daemon/ui/index.js');
     const part = extractContentPart({
@@ -6446,6 +6874,7 @@ describe('daemon UI content extraction (PR-C)', () => {
     });
   });
 
+  // 【補足】uri を持つリソース（resource）を返す。
   it('extractContentPart returns resource with uri', async () => {
     const { extractContentPart } = await import('../../src/daemon/ui/index.js');
     const part = extractContentPart({
@@ -6460,6 +6889,7 @@ describe('daemon UI content extraction (PR-C)', () => {
     });
   });
 
+  // 【補足】未知のコンテンツ型には undefined を返す。
   it('extractContentPart returns undefined for unknown content type', async () => {
     const { extractContentPart } = await import('../../src/daemon/ui/index.js');
     expect(
@@ -6467,13 +6897,17 @@ describe('daemon UI content extraction (PR-C)', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】source の無い画像には undefined を返す（表示できないため）。
   it('extractContentPart returns undefined for image without source', async () => {
     const { extractContentPart } = await import('../../src/daemon/ui/index.js');
     expect(extractContentPart({ type: 'image' })).toBeUndefined();
   });
 });
 
+// 【補足】PR-D: 描画の契約（render contract）の検証。daemonBlockToMarkdown / daemonBlockToHtml / daemonBlockToPlainText が
+// ブロックを正しく変換し、HTML エスケープ・端末制御文字の除去・URL の秘密情報除去・長さ制限を行うことを確認する。
 describe('daemon UI render contract (PR-D)', () => {
+  // 【補足】主要なブロック種別（user / assistant / tool / shell / permission / error）がすべて Markdown に変換できることを確認する。
   it('daemonBlockToMarkdown renders user/assistant/tool/shell/permission/error', async () => {
     const { daemonBlockToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6504,6 +6938,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(assistantMd).toContain('hi there');
   });
 
+  // 【補足】file_diff プレビューを unified diff 形式で描画することを確認する。
   it('daemonBlockToMarkdown renders file_diff preview as unified diff', async () => {
     const { daemonBlockToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6538,6 +6973,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md).toContain('+ const x = 2');
   });
 
+  // 【補足】内容にバッククォートが含まれる場合、それより長いコードフェンス（```` など）を使って崩れないようにする。
   it('daemonBlockToMarkdown uses longer fences for embedded backticks', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6552,6 +6988,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md).toMatch(/\n````$/);
   });
 
+  // 【補足】mcp_invocation プレビューを `server::tool` の形で描画する。
   it('daemonBlockToMarkdown renders mcp_invocation preview with server::tool', async () => {
     const { daemonBlockToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6579,6 +7016,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md).toContain('github::create_issue');
   });
 
+  // 【補足】HTML 出力で、user / assistant の内容の特殊文字（< > & など）をエスケープする（XSS 対策）。
   it('daemonBlockToHtml escapes special characters in user/assistant content', async () => {
     const { daemonBlockToHtml } = await import('../../src/daemon/ui/index.js');
     let state = createDaemonTranscriptState({ now: 1 });
@@ -6593,10 +7031,12 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(html).toContain('&quot;');
   });
 
+  // 【補足】HTML 出力でも、内容中の端末エスケープシーケンスを除去する。
   it('daemonBlockToHtml sanitizes terminal escape sequences in content', async () => {
     const { daemonBlockToHtml } = await import('../../src/daemon/ui/index.js');
     let state = createDaemonTranscriptState({ now: 1 });
     // Inject ANSI red color escape — should be stripped by sanitizeTerminalText
+    // ANSI の赤色エスケープを注入する。sanitizeTerminalText で除去されるはず。
     state = appendLocalUserTranscriptMessage(
       state,
       '\x1b[31mhostile\x1b[0m text',
@@ -6609,6 +7049,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(html).toContain('hostile');
   });
 
+  // 【補足】エラーブロックを role=alert 付きで出力する（スクリーンリーダー向けのアクセシビリティ）。
   it('daemonBlockToHtml emits error blocks with role=alert', async () => {
     const { daemonBlockToHtml } = await import('../../src/daemon/ui/index.js');
     let state = createDaemonTranscriptState({ now: 1 });
@@ -6622,6 +7063,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(html).toContain('daemon-error');
   });
 
+  // 【補足】平文出力は Markdown や HTML の記号を含まず、コピー＆ペーストに適していることを確認する。
   it('daemonBlockToPlainText drops markdown / html, suitable for copy-paste', async () => {
     const { daemonBlockToPlainText } = await import(
       '../../src/daemon/ui/index.js'
@@ -6637,6 +7079,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(plain).not.toContain('[!');
   });
 
+  // 【補足】maxFieldLength オプションで、長い値が省略記号付きで切り詰められることを確認する。
   it('maxFieldLength truncates with ellipsis', async () => {
     const { daemonBlockToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6652,6 +7095,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md.length).toBeLessThan(200);
   });
 
+  // 【補足】sanitizeUrls オプションで、web_fetch プレビューの URL からトークン系のクエリパラメータを取り除く。
   it('sanitizeUrls strips token query params in web_fetch preview', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6667,6 +7111,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md).toContain('q=hi');
   });
 
+  // 【補足】sanitizeUrls は危険なプロトコル（javascript: 等）や解析できない URL も拒否する。
   it('sanitizeUrls rejects unsafe protocols and parse failures', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6685,6 +7130,7 @@ describe('daemon UI render contract (PR-D)', () => {
     ).toBe('GET `#`');
   });
 
+  // 【補足】sanitizeUrls は一般的な認証系クエリパラメータ（key / signature 等）も取り除く。
   it('sanitizeUrls strips common auth query params', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6702,6 +7148,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md).toContain('q=ok');
   });
 
+  // 【補足】Markdown 出力から ANSI と bidi の制御文字を除去する。
   it('daemonBlockToMarkdown strips ANSI and bidi controls', async () => {
     const { daemonBlockToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6718,6 +7165,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md).not.toContain('\u202E');
   });
 
+  // 【補足】daemonToolPreviewToMarkdown が、インラインのメタデータ区切り文字（` や | など）をエスケープすることを確認する。
   it('daemonToolPreviewToMarkdown escapes inline metadata delimiters', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6729,6 +7177,7 @@ describe('daemon UI render contract (PR-D)', () => {
     expect(md).toBe('Read `` ` <img src=x onerror=alert(1)> ` ``');
   });
 
+  // 【補足】独自のサニタイザー（sanitizer）を渡すと、既定のエスケープ処理の代わりにそれが使われることを確認する。
   it('custom sanitizer replaces default escaping', async () => {
     const { daemonBlockToHtml } = await import('../../src/daemon/ui/index.js');
     let state = createDaemonTranscriptState({ now: 1 });
@@ -6740,12 +7189,17 @@ describe('daemon UI render contract (PR-D)', () => {
     });
     // Custom sanitizer strips ALL tags including content tags — verify bold
     // text remains but '<b>' itself is gone.
+    // 日本語
+    // 独自サニタイザーは内容を持つタグも含めすべてのタグを取り除く。太字のテキストは残るが '<b>' 自体は消えていることを確認する。
     expect(html).toContain('bold');
     expect(html).not.toContain('<b>');
   });
 });
 
+// 【補足】PR-F: ツールプレビュー分類の「ロングテール」の種類（subagent_delegation / search / image_generation /
+// code_block / tabular）の検出と Markdown 描画を検証する。
 describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
+  // 【補足】Anthropic 形式の Task ツールを subagent_delegation（サブエージェントへの委任）と判定する。
   it('detects subagent_delegation from Anthropic-style Task tool', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6762,6 +7216,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     });
   });
 
+  // 【補足】grep 系のツール名 + results 配列から search（検索）と判定する。
   it('detects search from grep-style toolName + results array', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6782,6 +7237,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     ]);
   });
 
+  // 【補足】results がオブジェクト形式でも search と判定する。
   it('detects search with object-shaped results', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6802,6 +7258,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect((preview as { top?: string[] }).top).toContain('src/auth.ts');
   });
 
+  // 【補足】dalle 系のツール名 + prompt から image_generation（画像生成）と判定する。
   it('detects image_generation from dalle-style toolName + prompt', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6819,6 +7276,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     });
   });
 
+  // 【補足】明示的な language + code から code_block と判定する。
   it('detects code_block from explicit language + code', () => {
     const preview = createDaemonToolPreview(
       {
@@ -6835,6 +7293,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     });
   });
 
+  // 【補足】REPL 系のツール名なら、language が無くても code_block と判定する。
   it('detects code_block from REPL toolName even without explicit language', () => {
     const preview = createDaemonToolPreview(
       { code: 'print("hi")' },
@@ -6846,6 +7305,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     });
   });
 
+  // 【補足】columns + rows の形から tabular（表）と判定する。
   it('detects tabular from explicit columns + rows shape', () => {
     const preview = createDaemonToolPreview({
       columns: ['name', 'age', 'role'],
@@ -6864,6 +7324,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     });
   });
 
+  // 【補足】古い形式の data: Array<Record<>>（オブジェクトの配列）からも tabular と判定する。
   it('detects tabular from legacy data: Array<Record<>> shape', () => {
     const preview = createDaemonToolPreview({
       data: [
@@ -6878,6 +7339,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect((preview as { rows: unknown[] }).rows.length).toBe(2);
   });
 
+  // 【補足】表の行は 50 行で打ち切り、元の総行数を totalRows に記録する。
   it('caps tabular rows at 50 and stamps totalRows', () => {
     const data = Array.from({ length: 200 }, (_, i) => ({
       id: i,
@@ -6891,9 +7353,12 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect((preview as { rows: unknown[] }).rows.length).toBe(50);
   });
 
+  // 【補足】Task ツールが編集を委任していて入力が file_diff に見えても、subagent_delegation を優先する。
   it('subagent_delegation wins over file_diff for Task tool delegating an edit', async () => {
     // Task tool with payload that LOOKS like a file edit (path + oldText/
     // newText) — but the toolName is Task, so subagent wins.
+    // 日本語
+    // Task ツールのペイロードがファイル編集のように見える（path + oldText/newText）が、ツール名が Task なのでサブエージェントの判定が勝つ。
     const preview = createDaemonToolPreview(
       {
         subagent_type: 'edit-helper',
@@ -6907,6 +7372,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect(preview.kind).toBe('subagent_delegation');
   });
 
+  // 【補足】search プレビューを GFM（GitHub Flavored Markdown）の箇条書きで描画する。
   it('search preview renders to GFM markdown with bullet list', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6923,6 +7389,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect(md).toContain('- src/a.ts');
   });
 
+  // 【補足】tabular プレビューを GFM の表で描画する。
   it('tabular preview renders to GFM markdown table', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6940,6 +7407,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect(md).toContain('| Alice | 30 |');
   });
 
+  // 【補足】表の見出しやセルに含まれる | をエスケープする（表の列が崩れないように）。
   it('tabular preview escapes pipes in headers and cells', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6953,6 +7421,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect(md).toContain('| Alice \\| 1 | 30 |');
   });
 
+  // 【補足】image_generation を Markdown の画像埋め込み（![...](...)）で描画する。
   it('image_generation renders with embedded markdown image', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6966,6 +7435,7 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
     expect(md).toContain('A sunset');
   });
 
+  // 【補足】subagent_delegation を、委任先の見出し + タスク内容の引用で描画する。
   it('subagent_delegation renders with delegate header + task quote', async () => {
     const { daemonToolPreviewToMarkdown } = await import(
       '../../src/daemon/ui/index.js'
@@ -6980,7 +7450,12 @@ describe('daemon UI tool preview taxonomy — long-tail kinds (PR-F)', () => {
   });
 });
 
+// 【補足】PR-G: アダプター適合性の枠組み（conformance framework）の検証。runAdapterConformanceSuite() に
+// 「イベントを畳み込む reduce」と「状態を文字列にする renderToText」の 2 関数を持つアダプターを渡すと、
+// 組み込みの fixture（テストデータ）ごとに「含むべき語句」「漏れてはいけない語句」を判定してくれる。
+// 外部の UI 実装（Web Shell 等）が SDK と同じ表示契約を守っているかを確かめるための仕組み。
 describe('daemon UI adapter conformance framework (PR-G)', () => {
+  // 【補足】SDK 自身の reducer + Markdown 描画で作った参照アダプターが、全 fixture に合格することを確認する。
   it('runs the built-in fixture corpus against SDK reference adapter (markdown projection)', async () => {
     const {
       runAdapterConformanceSuite,
@@ -6990,6 +7465,7 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
     } = await import('../../src/daemon/ui/index.js');
 
     // Reference adapter: use SDK's reducer + markdown render helper.
+    // 参照アダプター: SDK の reducer と Markdown 描画ヘルパーを使う。
     const result = runAdapterConformanceSuite({
       reduce(events) {
         return reduce(create({ now: 1 }), events, { now: 2 });
@@ -7007,11 +7483,14 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
     expect(result.passed).toBe(result.total);
   });
 
+  // 【補足】失敗した fixture について、足りない語句と漏れた語句が報告され、デバッグしやすいことを確認する。
   it('failed fixtures surface missing + leaked phrases for debugging', async () => {
     const { runAdapterConformanceSuite, DAEMON_UI_CONFORMANCE_FIXTURES } =
       await import('../../src/daemon/ui/index.js');
     // Buggy adapter that produces empty string — should fail every fixture
     // that has any `expectedContains`.
+    // 日本語
+    // 空文字列を返すバグ入りアダプター。`expectedContains`（含むべき語句）を持つ fixture はすべて失敗するはず。
     const result = runAdapterConformanceSuite({
       reduce() {
         return null;
@@ -7022,6 +7501,7 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
     });
     expect(result.failed.length).toBeGreaterThan(0);
     // Each failure surfaces the missing phrases from its fixture.
+    // 各失敗には、その fixture で足りなかった語句が出てくる。
     const fixturesWithExpect = DAEMON_UI_CONFORMANCE_FIXTURES.filter(
       (fx) => fx.expectedContains.length > 0,
     );
@@ -7031,11 +7511,13 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
     }
   });
 
+  // 【補足】伏せ字違反（壊れたペイロードの fixture で秘密情報が漏れた）を検出できることを確認する。
   it('detects redaction violations (leaked phrases in malformed-payload fixture)', async () => {
     const { runAdapterConformanceSuite } = await import(
       '../../src/daemon/ui/index.js'
     );
     // Buggy adapter that dumps raw event data including secrets.
+    // 秘密情報を含む生のイベントデータをそのまま出力するバグ入りアダプター。
     const result = runAdapterConformanceSuite(
       {
         reduce(events) {
@@ -7043,6 +7525,7 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
         },
         renderToText(state) {
           // Stringify raw events — leaks `data` payload including secrets.
+          // 生のイベントを文字列化する。秘密情報を含む `data` ペイロードが漏れる。
           return JSON.stringify(state);
         },
       },
@@ -7054,6 +7537,7 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
     );
   });
 
+  // 【補足】only オプションで、指定した fixture だけを実行できることを確認する。
   it('respects only / skip filter options', async () => {
     const { runAdapterConformanceSuite } = await import(
       '../../src/daemon/ui/index.js'
@@ -7074,6 +7558,7 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
     expect(result.failed[0]!.fixture).toBe('simple-chat');
   });
 
+  // 【補足】skip オプションで、指定した fixture を除外できることを確認する。
   it('skip excludes named fixtures', async () => {
     const { runAdapterConformanceSuite, DAEMON_UI_CONFORMANCE_FIXTURES } =
       await import('../../src/daemon/ui/index.js');
@@ -7094,6 +7579,7 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】平文出力の参照アダプターも、全 fixture に合格することを確認する。
   it('plain-text reference adapter also conforms to corpus', async () => {
     const {
       runAdapterConformanceSuite,
@@ -7117,7 +7603,10 @@ describe('daemon UI adapter conformance framework (PR-G)', () => {
   });
 });
 
+// 【補足】PR-K: サブエージェントの入れ子（nesting）の検証。サブエージェント内で実行されたツールは、
+// _meta の parentToolCallId で親（Task ツール呼び出し）と結び付けられ、reducer が parentBlockId（親ブロックの ID）を解決する。
 describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
+  // 【補足】tool_call._meta から parentToolCallId と subagentType を取り出すことを確認する。
   it('extracts parentToolCallId + subagentType from tool_call._meta', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -7147,6 +7636,7 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
     ]);
   });
 
+  // 【補足】トップレベル（サブエージェントでない）のツール呼び出しでは、親関係のフィールドが undefined になる。
   it('top-level (non-subagent) tool calls have undefined parent fields', () => {
     const events = normalizeDaemonEvent({
       id: 2,
@@ -7166,12 +7656,14 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
     expect(events[0]).not.toHaveProperty('subagentType');
   });
 
+  // 【補足】親が既に状態にある場合、子ブロックの作成時点で parentBlockId を結び付けることを確認する。
   it('reducer correlates parentBlockId at create time when parent already in state', async () => {
     const { selectSubagentChildBlocks } = await import(
       '../../src/daemon/ui/index.js'
     );
     let state = createDaemonTranscriptState({ now: 1 });
     // Parent Task tool call first.
+    // 最初に親の Task ツール呼び出し。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7192,6 +7684,7 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
       { now: 2 },
     );
     // Child tool call inside subagent.
+    // サブエージェント内の子ツール呼び出し。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7228,14 +7721,17 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
     expect(childBlock.parentBlockId).toBe(parentBlock.id);
 
     // Selector returns the child.
+    // セレクターは子を返す。
     const children = selectSubagentChildBlocks(state, 'parent-task');
     expect(children).toHaveLength(1);
     expect(children[0]!.toolCallId).toBe('child-grep');
   });
 
+  // 【補足】作成時点で親と結び付いていなかった子が、後の更新で親の情報を得たら採用することを確認する。
   it('reducer adopts parent context on later update if not yet correlated', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     // Parent first.
+    // まず親。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7254,6 +7750,7 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
       { now: 2 },
     );
     // Child arrives FIRST without parent stamp (early in flow).
+    // 子が先に届き、親の刻印はまだ無い（処理フローの初期段階）。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7272,6 +7769,7 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
       { now: 3 },
     );
     // Subsequent update stamps parent (SubAgentTracker activates).
+    // 続く更新で親の刻印が付く（SubAgentTracker が有効になる）。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7303,6 +7801,7 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
     );
   });
 
+  // 【補足】isSubagentChildBlock() が、parentToolCallId の有無でツールブロックを判別することを確認する。
   it('isSubagentChildBlock discriminates tool blocks by parentToolCallId', async () => {
     const { isSubagentChildBlock } = await import(
       '../../src/daemon/ui/index.js'
@@ -7348,7 +7847,9 @@ describe('daemon UI subagent nesting (PR-K, post-rebase)', () => {
   });
 });
 
+// 【補足】サブエージェント入れ子のレビュー対応（R1〜R4）による強化。自己参照、順序の入れ替わり、親の削除後の扱いを検証する。
 describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
+  // 【補足】normalizer は自己参照（parentToolCallId === toolCallId）を捨てる。自分自身を親にすると表示が無限ループしうるため。
   it('drops self-reference (parentToolCallId === toolCallId) in normalizer', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -7370,6 +7871,9 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
     // subagentType is dropped together because dropping parent context means
     // the child should not be treated as nested. Actually — we DO keep
     // subagentType independent. Verify:
+    // 日本語
+    // （初案では）親の文脈を捨てる以上、子は入れ子として扱うべきでないので subagentType も一緒に捨てる……と書きかけたが、
+    // 実際は subagentType は独立して残す。それを確認する:
     expect(events[0]).toMatchObject({
       type: 'tool.update',
       toolCallId: 'self',
@@ -7378,12 +7882,14 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
     expect(events[0]).not.toHaveProperty('parentToolCallId');
   });
 
+  // 【補足】子が親より先に届いた（順序の入れ替わり）場合、親が届いた時点で子の parentBlockId を後から埋めることを確認する。
   it('back-fills parentBlockId when parent appears AFTER child (out-of-order)', async () => {
     const { selectSubagentChildBlocks } = await import(
       '../../src/daemon/ui/index.js'
     );
     let state = createDaemonTranscriptState({ now: 1 });
     // Child first, with parent stamp pointing to a parent not yet in state.
+    // 子が先に届く。親の刻印は、まだ状態に無い親を指している。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7406,6 +7912,7 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
       { now: 2 },
     );
     // At this point parentBlockId is undefined but parentToolCallId is set.
+    // この時点では parentBlockId は undefined だが、parentToolCallId は設定済み。
     const childPre = state.blocks.find(
       (b): b is Extract<typeof b, { kind: 'tool' }> =>
         b.kind === 'tool' && b.toolCallId === 'c-orphan',
@@ -7414,6 +7921,7 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
     expect(childPre.parentBlockId).toBeUndefined();
 
     // Parent arrives.
+    // 親が届く。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7440,13 +7948,16 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
         b.kind === 'tool' && b.toolCallId === 'c-orphan',
     )!;
     // parentBlockId now back-filled on the existing child block.
+    // 既存の子ブロックに parentBlockId が後から埋められた。
     expect(childPost.parentBlockId).toBe(parent.id);
     expect(selectSubagentChildBlocks(state, 'p-later')).toHaveLength(1);
   });
 
+  // 【補足】親が既にいる状態で子の後続更新に親の刻印が来たら、parentBlockId を埋めることを確認する。
   it('back-fills parentBlockId on later child update if parent now exists', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     // Child first WITHOUT parent stamp.
+    // 親の刻印が無い状態で子が先に来る。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7465,6 +7976,7 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
       { now: 2 },
     );
     // Parent arrives.
+    // 親が届く。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7483,6 +7995,7 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
       { now: 3 },
     );
     // Child gets parent stamp on later update — parentBlockId must resolve.
+    // 後の更新で子に親の刻印が付く。parentBlockId が解決されなければならない。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7512,9 +8025,11 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
     expect(child.parentBlockId).toBe(parent.id);
   });
 
+  // 【補足】maxBlocks によって親が削除された後、子が持つ parentBlockId が存在しないブロックを指したままにならない（null にする）ことを確認する。
   it('nulls dangling parentBlockId after parent is trimmed by maxBlocks', () => {
     let state = createDaemonTranscriptState({ now: 1, maxBlocks: 3 });
     // Parent + child pair, then push 3 more blocks to evict the parent.
+    // 親と子の組を作り、さらに 3 ブロック追加して親を追い出す。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7551,6 +8066,7 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
       { now: 3 },
     );
     // Push 3 unrelated tool blocks to trim the parent.
+    // 無関係なツールブロックを 3 つ追加して親を削る。
     for (let i = 0; i < 3; i += 1) {
       state = reduceDaemonTranscriptEvents(
         state,
@@ -7572,17 +8088,21 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
     }
     // Parent is gone now; cT may or may not still be in blocks. If it is,
     // its parentBlockId must NOT reference the trimmed parent.
+    // 日本語
+    // 親は消えた。cT はブロックに残っているかもしれないし、いないかもしれない。残っているなら、その parentBlockId は削除された親を指してはならない。
     const child = state.blocks.find(
       (b): b is Extract<typeof b, { kind: 'tool' }> =>
         b.kind === 'tool' && b.toolCallId === 'cT',
     );
     if (child) {
       // parentToolCallId stays (selector-friendly), parentBlockId is nulled.
+      // parentToolCallId は残る（セレクターで使いやすいように）。parentBlockId は null になる。
       expect(child.parentToolCallId).toBe('pT');
       expect(child.parentBlockId).toBeUndefined();
     }
   });
 
+  // 【補足】サブエージェント入れ子用の適合性 fixture に、SDK の参照アダプターが合格することを確認する。
   it('subagent-nesting fixture passes for the SDK reference adapter', async () => {
     const {
       runAdapterConformanceSuite,
@@ -7609,10 +8129,14 @@ describe('daemon UI subagent nesting — review hardening (R1-R4)', () => {
   });
 });
 
+// 【補足】権限ブロックの削除に関する契約の検証（wenshao のレビュー対応）。削除済みの権限要求に解決が届いても孤児ブロックを作らないこと、
+// 削除済みの印（センチネル）の集合が無制限に増えないことを確認する。
 describe('daemon UI permission trim contract — wenshao review hardening', () => {
+  // 【補足】resolvePermissionBlock は、削除済みの権限要求に対する解決を捨てる（Critical 指摘）。
   it('Critical: resolvePermissionBlock drops resolution for trimmed permission requests', () => {
     let state = createDaemonTranscriptState({ now: 1, maxBlocks: 3 });
     // Permission request issued.
+    // 権限要求を出す。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7631,6 +8155,7 @@ describe('daemon UI permission trim contract — wenshao review hardening', () =
       { now: 2 },
     );
     // Push 3 unrelated tool blocks to trim the permission request.
+    // 無関係なツールブロックを 3 つ追加して権限要求を削る。
     for (let i = 0; i < 3; i += 1) {
       state = reduceDaemonTranscriptEvents(
         state,
@@ -7651,8 +8176,10 @@ describe('daemon UI permission trim contract — wenshao review hardening', () =
       );
     }
     // The permission request block is now trimmed; index carries the sentinel.
+    // 権限要求ブロックは削除済みになり、索引にはセンチネルが入っている。
     const blocksBefore = state.blocks.length;
     // Resolution arrives AFTER the request was trimmed.
+    // 要求が削除された「後」に解決が届く。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7670,15 +8197,19 @@ describe('daemon UI permission trim contract — wenshao review hardening', () =
       { now: 10 },
     );
     // Critical contract: no orphan resolution block created.
+    // 重要な契約: 孤児の解決ブロックは作られない。
     const blocksAfter = state.blocks.length;
     expect(blocksAfter).toBe(blocksBefore);
     // No permission block of any kind in current state.
+    // 現在の状態には、どの種類の権限ブロックも存在しない。
     expect(state.blocks.find((b) => b.kind === 'permission')).toBeUndefined();
   });
 
+  // 【補足】pruneTrimmedPermissionIndexes が、削除済みセンチネルの集合の大きさに上限をかけることを確認する（Suggestion 指摘）。
   it('Suggestion: pruneTrimmedPermissionIndexes caps the trimmed sentinel set', () => {
     let state = createDaemonTranscriptState({ now: 1, maxBlocks: 2 });
     // Issue many permission requests then trim them all by adding tool blocks.
+    // 権限要求をたくさん出し、その後ツールブロックを追加してすべて削る。
     for (let i = 0; i < 10; i += 1) {
       state = reduceDaemonTranscriptEvents(
         state,
@@ -7699,6 +8230,7 @@ describe('daemon UI permission trim contract — wenshao review hardening', () =
       );
     }
     // Push 2 tool blocks to trim everything.
+    // ツールブロックを 2 つ追加してすべてを削る。
     for (let i = 0; i < 2; i += 1) {
       state = reduceDaemonTranscriptEvents(
         state,
@@ -7719,11 +8251,13 @@ describe('daemon UI permission trim contract — wenshao review hardening', () =
       );
     }
     // Index size capped at maxBlocks (= 2), not unbounded (would be 10).
+    // 索引の大きさは maxBlocks（= 2）が上限で、無制限（10）にはならない。
     const indexSize = Object.keys(state.permissionBlockByRequestId).length;
     expect(indexSize).toBeLessThanOrEqual(2);
   });
 });
 
+// 【補足】transcriptBlockToTerminalText()（ブロック → 端末表示文字列）の各ブロック種別ごとの分岐をすべてテストで覆う。
 describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
   // wenshao 5-23 Critical: transcriptBlockToTerminalText is a public
   // export with ~9 switch branches and zero test coverage. Note that the
@@ -7731,6 +8265,10 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
   // throws) so unknown kinds degrade gracefully, but covering each
   // branch protects against silent regressions when adding new block
   // kinds.
+  // 日本語
+  // wenshao 5-23 Critical: transcriptBlockToTerminalText は公開 export で、switch の分岐が約 9 個あるのにテストが 0 だった。
+  // なお `default:` は assertNever を呼ぶが、これは例外を投げずに端末の 1 行を返すので、未知の種別は穏やかに劣化する。
+  // それでも各分岐を覆っておけば、新しいブロック種別を追加したときの気付かない後退（regression）を防げる。
   const baseFields = {
     id: 'b1',
     clientReceivedAt: 1,
@@ -7738,6 +8276,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     updatedAt: 1,
   };
 
+  // 【補足】ユーザーブロックは qwen のラベル付きで描画する。
   it('renders user block with qwen label', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7751,6 +8290,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('hello daemon');
   });
 
+  // 【補足】assistant ブロックはラベルなしで、制御文字を除去したテキストとして描画する。
   it('renders assistant block as sanitized text (no label prefix)', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7764,6 +8304,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('with newline');
   });
 
+  // 【補足】思考ブロックは薄い色（dim）で描画する。
   it('renders thought block dimly', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7777,6 +8318,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('reasoning step');
   });
 
+  // 【補足】ツールブロックはステータスとタイトル付きで描画する。
   it('renders tool block with status and title', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7793,6 +8335,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('Bash ls');
   });
 
+  // 【補足】シェルブロック（標準出力 stdout）を描画する。
   it('renders shell block (stdout)', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7807,6 +8350,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('shell output line');
   });
 
+  // 【補足】シェルブロック（標準エラー stderr）を描画する。
   it('renders shell block (stderr)', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7820,6 +8364,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('error from shell');
   });
 
+  // 【補足】未解決の権限ブロックは選択肢（options）付きで描画する。
   it('renders unresolved permission block with options', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7841,6 +8386,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).not.toContain('resolved=');
   });
 
+  // 【補足】解決済みの権限ブロックは「解決済み」の接尾辞付きで描画する。
   it('renders resolved permission block with resolved suffix', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7857,6 +8403,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('resolved=selected:allow');
   });
 
+  // 【補足】status ブロックを描画する。
   it('renders status block', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7870,6 +8417,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('restarting daemon');
   });
 
+  // 【補足】debug ブロックを描画する。
   it('renders debug block', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7883,6 +8431,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('debug payload');
   });
 
+  // 【補足】error ブロックを描画する。
   it('renders error block', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7896,6 +8445,7 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
     expect(out).toContain('fatal');
   });
 
+  // 【補足】未知のブロック種別でも例外を投げず、エラー行を返して穏やかに劣化することを確認する。
   it('degrades gracefully on unknown block kind (returns error line, does NOT throw)', async () => {
     const { transcriptBlockToTerminalText } = await import(
       '../../src/daemon/ui/index.js'
@@ -7914,7 +8464,12 @@ describe('transcriptBlockToTerminalText (wenshao review — coverage)', () => {
   });
 });
 
+// 【補足】セレクター（select* 関数）の WeakMap メモ化が実際に効いているかの検証。
+// WeakMap はオブジェクトをキーにするキャッシュで、キー（state.blocks 配列）が不要になれば GC で消える。
+// reducer が変更の無い配列を共有（Copy-on-Write）していれば同じ参照がキーになり、キャッシュがヒットする。
+// React の useMemo / React.memo は参照の同一性で再描画を判断するので、これが効かないと毎回再描画になる。
 describe('daemon UI WeakMap memo hits (wenshao glm-5.1 review)', () => {
+  // 【補足】テキストの追記（更新）では blockIndexById を前の状態と共有し、ブロック追加時はコピーすることを確認する。
   it('shares the block index for text updates and copies it for appends', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -7955,12 +8510,17 @@ describe('daemon UI WeakMap memo hits (wenshao glm-5.1 review)', () => {
   // wenshao 5-23 13:03: lazy COW means non-block-mutating dispatches
   // preserve `state.blocks` reference, so the WeakMap caches actually hit
   // across renders. Verify by checking reference identity.
+  // 日本語
+  // wenshao 5-23 13:03: 遅延 Copy-on-Write（lazy COW）により、ブロックを変更しない dispatch では `state.blocks` の参照が保たれるので、
+  // WeakMap のキャッシュが描画をまたいで実際にヒットする。参照の同一性を調べて確認する。
+  // 【補足】サイドチャネルだけのイベントの後は、イベント ID 順セレクターが同じ配列参照を返すことを確認する。
   it('selectTranscriptBlocksOrderedByEventId returns the same array reference for sidechannel-only events', async () => {
     const { selectTranscriptBlocksOrderedByEventId } = await import(
       '../../src/daemon/ui/index.js'
     );
     let state = createDaemonTranscriptState({ now: 1 });
     // Dispatch a tool_call event to populate blocks.
+    // tool_call イベントを dispatch してブロックを用意する。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -7980,11 +8540,15 @@ describe('daemon UI WeakMap memo hits (wenshao glm-5.1 review)', () => {
     );
     const firstSort = selectTranscriptBlocksOrderedByEventId(state);
     // Dispatch a sidechannel event that doesn't touch blocks (status).
+    // ブロックに触れないサイドチャネルのイベント（status）を dispatch する。
     state = reduceDaemonTranscriptEvents(
       state,
       // Use a true sidechannel event (approval_mode.changed) that updates
       // `state.approvalMode` without touching `state.blocks`. `'status'`
       // produces a block and would invalidate the array reference.
+      // 日本語
+      // 本物のサイドチャネルイベント（approval_mode.changed）を使う。これは `state.blocks` に触れずに `state.approvalMode` を更新する。
+      // `'status'` はブロックを生成するので、配列の参照が無効になってしまう。
       [
         {
           type: 'session.approval_mode.changed',
@@ -7995,12 +8559,16 @@ describe('daemon UI WeakMap memo hits (wenshao glm-5.1 review)', () => {
       { now: 3 },
     );
     // Second selector call should return SAME array reference (cache hit).
+    // 2 回目のセレクター呼び出しは「同じ」配列参照を返すはず（キャッシュヒット）。
     const secondSort = selectTranscriptBlocksOrderedByEventId(state);
     // The blocks array reference is preserved (lazy COW: no mutation
     // happened, so no copy). Therefore the WeakMap cache hits.
+    // 日本語
+    // blocks 配列の参照は保たれている（遅延 COW: 変更が無かったのでコピーもない）。したがって WeakMap キャッシュがヒットする。
     expect(secondSort).toBe(firstSort);
   });
 
+  // 【補足】selectSubagentChildBlocks() も、サイドチャネルの dispatch をまたいで同じメモ化済み配列を返すことを確認する。
   it('selectSubagentChildBlocks returns same memoized array across sidechannel dispatches', async () => {
     const { selectSubagentChildBlocks } = await import(
       '../../src/daemon/ui/index.js'
@@ -8044,12 +8612,18 @@ describe('daemon UI WeakMap memo hits (wenshao glm-5.1 review)', () => {
     // After block dispatches, sidechannel dispatch should NOT invalidate
     // the children index — the underlying WeakMap entry keyed on
     // state.blocks should still be reusable.
+    // 日本語
+    // ブロックの dispatch の後、サイドチャネルの dispatch で子ブロックの索引を無効にしてはならない。
+    // state.blocks をキーとする WeakMap のエントリは、引き続き再利用できるはず。
     const blocksBefore = state.blocks;
     state = reduceDaemonTranscriptEvents(
       state,
       // Use a true sidechannel event (approval_mode.changed) that updates
       // `state.approvalMode` without touching `state.blocks`. `'status'`
       // produces a block and would invalidate the array reference.
+      // 日本語
+      // 本物のサイドチャネルイベント（approval_mode.changed）を使う。これは `state.blocks` に触れずに `state.approvalMode` を更新する。
+      // `'status'` はブロックを生成するので、配列の参照が無効になってしまう。
       [
         {
           type: 'session.approval_mode.changed',
@@ -8062,12 +8636,16 @@ describe('daemon UI WeakMap memo hits (wenshao glm-5.1 review)', () => {
     expect(state.blocks).toBe(blocksBefore);
     // Two independent invocations should be deeply equal (each returns
     // a shallow copy per glm-5.1 suggestion).
+    // 日本語
+    // 独立した 2 回の呼び出し結果は深く等しい（deep equal）はず（glm-5.1 の提案で、それぞれ浅いコピーを返す）。
     const a = selectSubagentChildBlocks(state, 'parent');
     const b = selectSubagentChildBlocks(state, 'parent');
     expect(a).toEqual(b);
     expect(a).toHaveLength(1);
   });
 
+  // 【補足】selectSubagentChildBlocks() は凍結（Object.freeze）された配列を返し、呼び出し側が書き換えようとすると例外になる
+  // （キャッシュを壊されない）ことを確認する。
   it('selectSubagentChildBlocks returns a frozen list (caller mutation throws, cache safe)', async () => {
     const { selectSubagentChildBlocks } = await import(
       '../../src/daemon/ui/index.js'
@@ -8116,20 +8694,29 @@ describe('daemon UI WeakMap memo hits (wenshao glm-5.1 review)', () => {
     // (a) callers can hold the reference across renders (stable identity)
     // (b) accidental in-place mutation (sort/length=0/etc.) throws in
     //     strict mode instead of silently corrupting the cache.
+    // 日本語
+    // wenshao R3（qwen3.7-max）: 前のラウンドでは `[...cached]` で浅いコピーを返していた。それでは React.memo / useMemo の
+    // 参照の安定性が損なわれ、状態が変わっていなくても毎回新しい配列参照ができてしまう。現在はキャッシュした配列を作成時に凍結するので:
+    // (a) 呼び出し側は描画をまたいで参照を保持できる（同一性が安定）
+    // (b) うっかりその場で変更（sort / length=0 など）すると、キャッシュを黙って壊す代わりに strict モードで例外になる。
     expect(Object.isFrozen(result)).toBe(true);
     expect(() => {
       (result as Array<unknown>).length = 0;
     }).toThrow();
     const second = selectSubagentChildBlocks(state, 'p');
     // Same reference across calls — identity stable.
+    // 呼び出しをまたいで同じ参照。同一性が安定している。
     expect(second).toBe(result);
     expect(second).toHaveLength(1);
   });
 });
 
+// 【補足】デバイスフロー認証のエラー種別の一覧定数 KNOWN_DEVICE_FLOW_ERROR_KINDS が、公開型と食い違わない（古びない）ことを確認する。
 describe('KNOWN_DEVICE_FLOW_ERROR_KINDS stays in sync with public type', async () => {
   // wenshao 5-23 13:03 (glm-5.1) suggestion: ensure the known-set
   // documentation export doesn't go stale.
+  // 日本語
+  // wenshao 5-23 13:03（glm-5.1）の提案: ドキュメント用に export している既知の集合が古びないようにする。
   it('only contains canonical device-flow error kinds (compile-time assertion)', async () => {
     const { KNOWN_DEVICE_FLOW_ERROR_KINDS } = await import(
       '../../src/daemon/ui/normalizer.js'
@@ -8139,6 +8726,10 @@ describe('KNOWN_DEVICE_FLOW_ERROR_KINDS stays in sync with public type', async (
     // This runtime test guards against the array being silently emptied
     // and adds a stable count assertion so adding/removing kinds requires
     // an explicit test update.
+    // 日本語
+    // 宣言箇所の `as const satisfies readonly DaemonAuthDeviceFlowSdkErrorKind[]` が、型レベルでの要素の正しさを既に保証している。
+    // この実行時テストは、配列が黙って空にされることを防ぎ、件数の検証も加えることで、種類の追加・削除には明示的なテスト更新を必要にする。
+    // 【補足】`as const` は配列を読み取り専用のリテラル型にし、`satisfies` は型を広げずに「この型に適合するか」だけを検査する TypeScript の構文。
     expect(KNOWN_DEVICE_FLOW_ERROR_KINDS).toContain('expired_token');
     expect(KNOWN_DEVICE_FLOW_ERROR_KINDS).toContain('access_denied');
     expect(KNOWN_DEVICE_FLOW_ERROR_KINDS).toContain('invalid_grant');
@@ -8149,7 +8740,9 @@ describe('KNOWN_DEVICE_FLOW_ERROR_KINDS stays in sync with public type', async (
   });
 });
 
+// 【補足】daemonBlockToPlainText() が描画オプション（opts）を内部の変換処理へ確実に渡していることを確認する（wenshao レビュー 4350741340）。
 describe('daemonBlockToPlainText forwards opts (wenshao review 4350741340)', () => {
+  // 【補足】opts.sanitizeUrls を指定すると、平文出力でもツールプレビューの URL が浄化されることを確認する。
   it('sanitizes URL on tool preview when opts.sanitizeUrls is set', async () => {
     const { daemonBlockToPlainText, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -8174,6 +8767,7 @@ describe('daemonBlockToPlainText forwards opts (wenshao review 4350741340)', () 
   });
 });
 
+// 【補足】daemonBlockToHtml() の追加カバレッジ（wenshao R3 qwen3.7-max）。URL の浄化、サムネイル URL のプロトコル検証、各ブロック種別の HTML 化を確認する。
 describe('daemonBlockToHtml — additional coverage (wenshao R3 qwen3.7-max)', () => {
   const baseFields = {
     id: 'b',
@@ -8182,6 +8776,7 @@ describe('daemonBlockToHtml — additional coverage (wenshao R3 qwen3.7-max)', (
     updatedAt: 1,
   } as const;
 
+  // 【補足】sanitizeUrls:true のとき、web_fetch の URL からトークンのクエリと Basic 認証情報（user:pass@）を取り除く。
   it('strips token query param + Basic Auth from web_fetch URL when sanitizeUrls:true', async () => {
     const { daemonBlockToHtml, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -8206,6 +8801,7 @@ describe('daemonBlockToHtml — additional coverage (wenshao R3 qwen3.7-max)', (
     expect(html).toContain('keep');
   });
 
+  // 【補足】sanitizeUrls:false でも、サムネイル URL のプロトコル検証（javascript: 等の拒否）は常に行う。
   it('protocol-validates thumbnailUrl even when sanitizeUrls:false', async () => {
     const { daemonBlockToMarkdown, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -8226,6 +8822,7 @@ describe('daemonBlockToHtml — additional coverage (wenshao R3 qwen3.7-max)', (
     expect(md).toContain('![image](#)');
   });
 
+  // 【補足】シェルブロックを HTML に変換する。
   it('renders shell block', async () => {
     const { daemonBlockToHtml } = await import('../../src/daemon/ui/index.js');
     const out = daemonBlockToHtml({
@@ -8239,6 +8836,7 @@ describe('daemonBlockToHtml — additional coverage (wenshao R3 qwen3.7-max)', (
     expect(out).toContain('shell out');
   });
 
+  // 【補足】権限ブロックを長さ上限を適用した上で HTML に変換する。
   it('renders permission block with cap applied', async () => {
     const { daemonBlockToHtml } = await import('../../src/daemon/ui/index.js');
     const out = daemonBlockToHtml({
@@ -8253,6 +8851,7 @@ describe('daemonBlockToHtml — additional coverage (wenshao R3 qwen3.7-max)', (
     expect(out).toContain('Allow?');
   });
 
+  // 【補足】思考 / debug / status ブロックを HTML に変換する。
   it('renders thought / debug / status blocks', async () => {
     const { daemonBlockToHtml } = await import('../../src/daemon/ui/index.js');
     expect(
@@ -8267,10 +8866,13 @@ describe('daemonBlockToHtml — additional coverage (wenshao R3 qwen3.7-max)', (
   });
 });
 
+// 【補足】削除済みツールがある状態でのキャンセル伝播の検証（wenshao R3 qwen3.7-max）。
 describe('Trimmed tool cancellation propagation (wenshao R3 qwen3.7-max)', () => {
+  // 【補足】キャンセル伝播の処理が、索引に残る削除済みセンチネルを飛ばし、例外を投げないことを確認する。
   it('skips trimmed sentinel entries without throwing', () => {
     let state = createDaemonTranscriptState({ now: 1, maxBlocks: 1 });
     // Start a running tool.
+    // 実行中のツールを開始する。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -8289,6 +8891,7 @@ describe('Trimmed tool cancellation propagation (wenshao R3 qwen3.7-max)', () =>
       { now: 2 },
     );
     // Push another tool to trim the first.
+    // 別のツールを追加して、最初のツールを削る。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -8308,6 +8911,8 @@ describe('Trimmed tool cancellation propagation (wenshao R3 qwen3.7-max)', () =>
     );
     // Now dispatch a cancelled assistant.done — must not throw despite
     // the trimmed sentinel entry for 'long' in toolBlockByCallId.
+    // 日本語
+    // ここでキャンセルの assistant.done を dispatch する。toolBlockByCallId に 'long' の削除済みセンチネルがあっても例外を投げてはならない。
     expect(() => {
       state = reduceDaemonTranscriptEvents(
         state,
@@ -8317,6 +8922,7 @@ describe('Trimmed tool cancellation propagation (wenshao R3 qwen3.7-max)', () =>
     }).not.toThrow();
   });
 
+  // 【補足】stream_ended / reconnected という理由では、実行中のツールをキャンセルしないことを確認する。
   it('does NOT cancel in-flight tools on stream_ended / reconnected reasons', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -8339,6 +8945,9 @@ describe('Trimmed tool cancellation propagation (wenshao R3 qwen3.7-max)', () =>
     // stream_ended is a TRANSPORT-layer signal — tool is still running
     // on the daemon side. Cancelling would cause a visible flash when
     // SSE replay later corrects status.
+    // 日本語
+    // stream_ended はトランスポート層の合図で、daemon 側ではツールはまだ動いている。ここでキャンセル扱いにすると、
+    // 後で SSE のリプレイがステータスを正したときに、表示が一瞬ちらつく（flash）原因になる。
     state = reduceDaemonTranscriptEvents(
       state,
       [{ type: 'assistant.done', reason: 'stream_ended' } as never],
@@ -8352,10 +8961,13 @@ describe('Trimmed tool cancellation propagation (wenshao R3 qwen3.7-max)', () =>
   });
 });
 
+// 【補足】権限要求のセンチネルが整理（prune）された後に、遅れて permission.resolved が届いた場合の検証（wenshao R3 qwen3.7-max）。
 describe('Late permission.resolved after sentinel pruned (wenshao R3 qwen3.7-max)', () => {
+  // 【補足】permissionBlockByRequestId から整理済みの要求に解決が届いても、黙って捨てることを確認する。
   it('drops resolution silently when permissionBlockByRequestId entry was pruned', () => {
     let state = createDaemonTranscriptState({ maxBlocks: 1, now: 1 });
     // Issue + trim 5 permission requests so prune kicks in.
+    // 権限要求を 5 つ出して削り、整理（prune）が働くようにする。
     for (let i = 0; i < 5; i += 1) {
       state = reduceDaemonTranscriptEvents(
         state,
@@ -8376,6 +8988,7 @@ describe('Late permission.resolved after sentinel pruned (wenshao R3 qwen3.7-max
       );
     }
     // Push a tool block to trigger trim → sentinels written → some pruned.
+    // ツールブロックを追加して削除を起こす → センチネルが書かれ、一部は整理される。
     state = reduceDaemonTranscriptEvents(
       state,
       [{ type: 'status', text: 'flush' } as never],
@@ -8383,6 +8996,7 @@ describe('Late permission.resolved after sentinel pruned (wenshao R3 qwen3.7-max
     );
     const blocksBefore = state.blocks.length;
     // Resolution arrives for req-0 (likely pruned entirely now).
+    // req-0 への解決が届く（おそらく既に完全に整理済み）。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -8400,6 +9014,7 @@ describe('Late permission.resolved after sentinel pruned (wenshao R3 qwen3.7-max
       { now: 200 },
     );
     // No orphan resolution block created.
+    // 孤児の解決ブロックは作られない。
     expect(state.blocks.length).toBe(blocksBefore);
   });
 });
@@ -8407,8 +9022,14 @@ describe('Late permission.resolved after sentinel pruned (wenshao R3 qwen3.7-max
 // Note: the previewMarkdown/rawOutput enrichment path retired with the
 // webui package; Web Shell's transcriptAdapter has no such enrichment,
 // so no co-located preservation test exists for it in this repo.
+// 日本語
+// 注: previewMarkdown / rawOutput を補強する処理は webui パッケージとともに廃止された。Web Shell の transcriptAdapter には
+// そのような補強が無いため、それを保持するテストもこのリポジトリには置いていない。
 
+// 【補足】ensureSafeImageUrl() が、data: URL のうち data:image/* だけを許すよう厳しくなったことの検証（監査のフォローアップ）。
+// data:text/html は HTML として実行されうるので危険。
 describe('ensureSafeImageUrl tightened to data:image/* (audit follow-up)', () => {
+  // 【補足】http / https / data:image/* は通し、data:text/html は拒否する（'#' に置き換える）。
   it('allows http/https/data:image/* but rejects data:text/html', async () => {
     const { daemonBlockToMarkdown, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -8429,27 +9050,34 @@ describe('ensureSafeImageUrl tightened to data:image/* (audit follow-up)', () =>
     });
 
     // https → passthrough
+    // https → そのまま通す
     expect(
       daemonBlockToMarkdown(mkBlock('https://cdn.example.com/x.png')),
     ).toContain('cdn.example.com');
     // data:image/png → passthrough
+    // data:image/png → そのまま通す
     expect(
       daemonBlockToMarkdown(mkBlock('data:image/png;base64,iVBORw0KGgo=')),
     ).toContain('data:image/png');
     // data:text/html → rejected to '#'
+    // data:text/html → 拒否して '#' にする
     expect(
       daemonBlockToMarkdown(
         mkBlock('data:text/html,<script>alert(1)</script>'),
       ),
     ).toContain('![image](#)');
     // javascript: → rejected to '#'
+    // javascript: → 拒否して '#' にする
     expect(daemonBlockToMarkdown(mkBlock('javascript:alert(1)'))).toContain(
       '![image](#)',
     );
   });
 });
 
+// 【補足】R5 レビューで追加されたカバレッジ。デバイスフローのキャンセル、URL の秘密情報除去、ファイル差分判定の誤検出、
+// 適合性スイートの例外処理、mid-turn（ターン途中）メッセージの注入などを検証する。
 describe('R5 review batch — coverage additions', () => {
+  // 【補足】auth_device_flow_cancelled の正常系の正規化。
   it('normalizeAuthDeviceFlowCancelled happy path', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -8465,6 +9093,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】deviceFlowId が欠けた auth_device_flow_cancelled は debug にフォールバックする。
   it('normalizeAuthDeviceFlowCancelled malformed → fallback debug', () => {
     const events = normalizeDaemonEvent({
       id: 2,
@@ -8472,11 +9101,13 @@ describe('R5 review batch — coverage additions', () => {
       type: 'auth_device_flow_cancelled',
       data: {
         /* no deviceFlowId */
+        // deviceFlowId を意図的に省略している
       },
     } as never);
     expect(events[0]?.type).toBe('debug');
   });
 
+  // 【補足】sanitizeUrl が、OAuth の implicit grant で URL の #フラグメントに入る access_token を消すことを確認する。
   it('sanitizeUrl clears OAuth implicit-grant access_token in #fragment', async () => {
     const { daemonBlockToMarkdown, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -8503,6 +9134,7 @@ describe('R5 review batch — coverage additions', () => {
     expect(out).not.toContain('access_token=');
   });
 
+  // 【補足】sanitizeUrl が、AWS / GCP / Azure の署名付き URL の認証パラメータを取り除くことを確認する。
   it('sanitizeUrl strips AWS / GCP / Azure SAS credential params', async () => {
     const { daemonBlockToMarkdown, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -8522,6 +9154,7 @@ describe('R5 review batch — coverage additions', () => {
       updatedAt: 1,
     });
     // AWS S3 presigned
+    // AWS S3 の署名付き URL（presigned）
     const aws = daemonBlockToMarkdown(
       mkBlock(
         'https://bucket.s3.amazonaws.com/x?AWSAccessKeyId=AKIA_LEAK&Expires=1234&Signature=SIG_LEAK',
@@ -8531,6 +9164,7 @@ describe('R5 review batch — coverage additions', () => {
     expect(aws).not.toContain('AKIA_LEAK');
     expect(aws).not.toContain('SIG_LEAK');
     // GCP signed URL
+    // GCP の署名付き URL
     const gcp = daemonBlockToMarkdown(
       mkBlock(
         'https://storage.googleapis.com/b/o?GoogleAccessId=svc_LEAK@proj.iam.gserviceaccount.com&Expires=999&Signature=GCP_LEAK',
@@ -8540,6 +9174,7 @@ describe('R5 review batch — coverage additions', () => {
     expect(gcp).not.toContain('svc_LEAK');
     expect(gcp).not.toContain('GCP_LEAK');
     // Azure SAS
+    // Azure の SAS（Shared Access Signature）
     const az = daemonBlockToMarkdown(
       mkBlock(
         'https://acct.blob.core.windows.net/c/x?sv=2020-08-04&se=2026-12-31&sig=AZ_LEAK&sp=r',
@@ -8549,6 +9184,7 @@ describe('R5 review batch — coverage additions', () => {
     expect(az).not.toContain('AZ_LEAK');
   });
 
+  // 【補足】formatMissedRange が、取りこぼし無し / 1 件 / 複数件の各場合で正しい文言を作ることを確認する。
   it('formatMissedRange handles no-gap / single-event / multi-event', async () => {
     const { formatMissedRange } = await import(
       '../../src/daemon/ui/transcript.js'
@@ -8558,17 +9194,20 @@ describe('R5 review batch — coverage additions', () => {
     expect(formatMissedRange(5, 10)).toContain('6-9');
   });
 
+  // 【補足】content という別名は、書き込み系でないツールでは file_diff と判定しない。
   it('detectFileDiff content alias rejected for non-write tools', async () => {
     const { createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
     );
     // `{ path, content }` with READ-like tool name → NOT file_diff
+    // `{ path, content }` で、ツール名が READ 系 → file_diff ではない
     const read = createDaemonToolPreview(
       { path: '/x', content: 'expected text' },
       { toolName: 'read_file' },
     );
     expect(read.kind).not.toBe('file_diff');
     // Same shape with WRITE-like tool name → IS file_diff
+    // 同じ形で、ツール名が WRITE 系 → file_diff である
     const write = createDaemonToolPreview(
       { path: '/x', content: 'new content' },
       { toolName: 'write_file' },
@@ -8576,6 +9215,7 @@ describe('R5 review batch — coverage additions', () => {
     expect(write.kind).toBe('file_diff');
   });
 
+  // 【補足】書き込み意図を判定する正規表現が単語境界を考慮し、prewrite_check を write と誤判定しないことを確認する。
   it('writeIntent regex word-boundary: prewrite_check does NOT match write', async () => {
     const { createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -8587,6 +9227,7 @@ describe('R5 review batch — coverage additions', () => {
     expect(preview.kind).not.toBe('file_diff');
   });
 
+  // 【補足】アダプターが例外を投げても適合性スイート全体は中断せず、その fixture の失敗として記録されることを確認する。
   it('conformance suite captures adapter throw as fixture failure (does not abort)', async () => {
     const { runAdapterConformanceSuite } = await import(
       '../../src/daemon/ui/index.js'
@@ -8604,8 +9245,10 @@ describe('R5 review batch — coverage additions', () => {
     expect(result.failed[0]!.renderedExcerpt).toContain('adapter threw');
     expect(result.failed[0]!.renderedExcerpt).toContain('adapter bug');
     // Suite did not throw — caller's assertion contract holds.
+    // スイートは例外を投げなかった。呼び出し側の検証の契約は守られている。
   });
 
+  // 【補足】未認識の daemon イベントは debug ブロック 1 つだけを出す（status + debug の 2 つではない）。
   it('unrecognized daemon event emits single debug block (not status+debug)', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -8617,6 +9260,7 @@ describe('R5 review batch — coverage additions', () => {
     expect(events[0]?.type).toBe('debug');
   });
 
+  // 【補足】mid_turn_message_injected（ターン途中にユーザーが追加メッセージを差し込んだ通知）を構造化された status に正規化する。
   it('normalizes mid_turn_message_injected to structured status', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -8634,6 +9278,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】まとめて注入された複数のメッセージは、1 つずつ別のものとして扱うことを確認する。
   it('keeps each message in an injected mid-turn batch separate', () => {
     const events = normalizeDaemonEvent({
       id: 3,
@@ -8678,6 +9323,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】画像だけのユーザーブロックでも、リプレイ元のメタデータを保持することを確認する。
   it('preserves replay source metadata on an image-only user block', () => {
     const events = normalizeDaemonEvent({
       id: 4,
@@ -8712,11 +9358,16 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】参照だけの画像ブロック（実データ無し）を、「メディアを表示できません」のプレースホルダーに正規化する。
   it('normalizes a reference-only image block into the media-unavailable placeholder', () => {
     // Replay producers persist uploaded attachments as media references
     // (`attachmentId`, no inline bytes). Paths that normalize without hydrating
     // (offline record projections) must degrade to a visible placeholder
     // instead of silently dropping the user's message.
+    // 日本語
+    // リプレイを生成する側は、アップロードされた添付をメディア参照（`attachmentId` のみで、データ本体は持たない）として永続化する。
+    // データを取り込まずに正規化する経路（オフラインでのレコード投影）は、ユーザーのメッセージを黙って捨てるのではなく、
+    // 目に見えるプレースホルダーに劣化させなければならない。
     expect(
       normalizeDaemonEvent({
         id: 7,
@@ -8752,6 +9403,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】ライブで個別に届いたユーザーメッセージは、それぞれ別ブロックに保つ。
   it('keeps live discrete user messages in separate blocks', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -8776,6 +9428,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】記録されたユーザーの各レーン（lane、入力経路）は分けるが、1 つのセグメントを途中で分割はしない。
   it('separates recorded user lanes without splitting one segment', () => {
     const state = reduceDaemonTranscriptEvents(
       createDaemonTranscriptState({ now: 1 }),
@@ -8821,6 +9474,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】ファイル添付の参照は、遅延読み込みでプレビューする利用側のためにそのまま残す。
   it('leaves file attachment references for lazy preview consumers', () => {
     const textEvents = normalizeDaemonEvent({
       id: 7,
@@ -8874,6 +9528,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】画像だけの mid-turn メッセージでも、その枠（slot）を落とさずに正規化する。
   it('normalizes an image-only mid-turn message without dropping its slot', () => {
     const data = {
       sessionId: 's1',
@@ -8901,6 +9556,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】リソースだけの mid-turn メッセージでも、その枠を落とさずに正規化する。
   it('normalizes a resource-only mid-turn message without dropping its slot', () => {
     const data = {
       sessionId: 's1',
@@ -8935,10 +9591,14 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】メディアが劣化した mid-turn のエコーも捨てずに正規化する。
   it('normalizes a degraded-media mid-turn echo instead of dropping it', () => {
     // The drain's media-failure path publishes `messages: ['']` whose item
     // content is the media-unavailable text block (no image blocks); the
     // guard must keep the user's injected echo renderable.
+    // 日本語
+    // キュー消化処理（drain）のメディア失敗経路は `messages: ['']` を発行し、その要素の content は（画像ブロックを含まない）
+    // メディア利用不可のテキストブロックになる。ガード処理は、ユーザーが注入したエコーを表示可能なまま保たなければならない。
     const data = {
       sessionId: 's1',
       messages: [''],
@@ -8968,6 +9628,7 @@ describe('R5 review batch — coverage additions', () => {
     ]);
   });
 
+  // 【補足】ストアの clearAwaitingResync() で、再同期待ちのラッチ（latch、一度立つと解除されるまで残るフラグ）が解除されることを確認する。
   it('store.clearAwaitingResync clears latch', async () => {
     const { createDaemonTranscriptStore } = await import(
       '../../src/daemon/ui/index.js'
@@ -8985,7 +9646,9 @@ describe('R5 review batch — coverage additions', () => {
   });
 });
 
+// 【補足】R6 レビュー: 再同期からの回復の流れと、実行中ツールを指すポインター（currentToolCallId）の検証。
 describe('R6 review batch — recovery flow + pending pointer', () => {
+  // 【補足】ステータス未指定で新規作成されたツールブロックは既定の pending になり、currentToolCallId がそれを指すことを確認する。
   it('newly-created tool block with undefined status sets currentToolCallId to its default `pending`', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -9000,12 +9663,14 @@ describe('R6 review batch — recovery flow + pending pointer', () => {
             toolCallId: 'unspecified',
             title: 'starting',
             // no status — daemon emit without explicit status field
+            // ステータス無し — daemon が status フィールドを付けずに送った場合
           },
         },
       } as never),
       { now: 2 },
     );
     // Block has effective status 'pending' AND currentToolCallId points to it.
+    // ブロックの実効ステータスは 'pending' で、currentToolCallId もそれを指している。
     const block = state.blocks.find(
       (b): b is Extract<typeof b, { kind: 'tool' }> =>
         b.kind === 'tool' && b.toolCallId === 'unspecified',
@@ -9014,12 +9679,14 @@ describe('R6 review batch — recovery flow + pending pointer', () => {
     expect(state.currentToolCallId).toBe('unspecified');
   });
 
+  // 【補足】先に clearAwaitingResync() してから新しいイベントを dispatch すれば、イベントは反映されることを確認する（正しい順序）。
   it('clearAwaitingResync FIRST then dispatch new events: events flow', async () => {
     const { createDaemonTranscriptStore } = await import(
       '../../src/daemon/ui/index.js'
     );
     const store = createDaemonTranscriptStore();
     // Set the latch.
+    // ラッチを立てる。
     store.dispatch({
       type: 'session.state_resync_required',
       reason: 'sse_eviction',
@@ -9028,9 +9695,11 @@ describe('R6 review batch — recovery flow + pending pointer', () => {
     } as never);
     expect(store.getSnapshot().awaitingResync).toBe(true);
     // Clear BEFORE the new event stream.
+    // 新しいイベント列の「前」に解除する。
     store.clearAwaitingResync();
     expect(store.getSnapshot().awaitingResync).toBe(false);
     // Now dispatch a normal event — should land in transcript.
+    // 通常のイベントを dispatch する。トランスクリプトに反映されるはず。
     store.dispatch(
       normalizeDaemonEvent({
         id: 100,
@@ -9053,10 +9722,14 @@ describe('R6 review batch — recovery flow + pending pointer', () => {
     expect(text).toContain('replay-event-1');
   });
 
+  // 【補足】先にイベントを dispatch してから clearAwaitingResync() すると、そのイベントは捨てられることを確認する（誤った順序の文書化）。
   it('clearAwaitingResync AFTER dispatching events: events ARE dropped (documents the flow)', async () => {
     // This test pins the correct flow as documented: latch drops everything
     // until cleared. If a consumer dispatches events FIRST then clears, the
     // events are lost.
+    // 日本語
+    // このテストは文書化された正しい流れを固定する: ラッチは解除されるまですべてを捨てる。利用側がイベントを「先に」
+    // dispatch してから解除すると、そのイベントは失われる。
     const { createDaemonTranscriptStore } = await import(
       '../../src/daemon/ui/index.js'
     );
@@ -9068,6 +9741,7 @@ describe('R6 review batch — recovery flow + pending pointer', () => {
       earliestAvailableId: 12,
     } as never);
     // WRONG order — dispatch BEFORE clear (replay window).
+    // 「誤った」順序 — 解除の前に dispatch する（リプレイの時間窓）。
     store.dispatch(
       normalizeDaemonEvent({
         id: 101,
@@ -9083,6 +9757,7 @@ describe('R6 review batch — recovery flow + pending pointer', () => {
     );
     store.clearAwaitingResync();
     // Event was dropped by the latch.
+    // イベントはラッチで捨てられた。
     const text = store
       .getSnapshot()
       .blocks.map((b) =>
@@ -9093,7 +9768,9 @@ describe('R6 review batch — recovery flow + pending pointer', () => {
   });
 });
 
+// 【補足】R7 レビュー: Markdown のエスケープと、ツール詳細（details）の浄化の検証。
 describe('R7 review batch — markdown escape + details sanitization', () => {
+  // 【補足】escapeMarkdownText が、HTML を通す描画パイプライン向けに、メタデータ欄（タイトル / 種別）の < をエスケープすることを確認する。
   it('escapeMarkdownText escapes < in metadata fields (titles/kinds) for HTML-backed pipelines', async () => {
     const { daemonBlockToMarkdown, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -9105,12 +9782,18 @@ describe('R7 review batch — markdown escape + details sanitization', () => {
     // user / thought BODIES are intentionally NOT escape-formatted
     // (they're markdown content; escaping `<` there would mangle
     // legitimate markdown).
+    // 日本語
+    // `escapeMarkdownText` は「メタデータ」欄（title / toolKind / status）に適用される。これらはレビューされていない信頼できない値で、
+    // 利用側が markdown-it を html:true で使ったときに生の HTML が通らないよう `<` をエスケープすべきである。
+    // 一方 assistant / user / thought の「本文」は意図的にエスケープしない（Markdown の内容そのものなので、`<` をエスケープすると正当な Markdown を壊す）。
     const block = {
       id: 'b',
       kind: 'tool' as const,
       toolCallId: 't',
       // Reviewer-untrusted title from a malicious daemon emit / tool
       // response. Markdown escape must defang `<`.
+      // 日本語
+      // 悪意ある daemon の送信やツールの応答から来た、信頼できないタイトル。Markdown のエスケープで `<` を無害化しなければならない。
       title: '<img src=x onerror=alert(1)>',
       status: 'running',
       preview: createDaemonToolPreview(
@@ -9126,10 +9809,14 @@ describe('R7 review batch — markdown escape + details sanitization', () => {
     // literal `<` character which then gets HTML-escaped in the
     // markdown→HTML pipeline. Verify the escape is present, AND that
     // no unescaped `<img` survives.
+    // 日本語
+    // `<` は `\<` にエスケープされる。markdown-it はこれを文字としての `<` として描画し、Markdown→HTML の過程で HTML エスケープされる。
+    // エスケープがあること、そしてエスケープされていない `<img` が残っていないことを確認する。
     expect(md).toContain('\\<img');
     expect(md).not.toMatch(/(?<!\\)<img/);
   });
 
+  // 【補足】sanitizeUrls:true のとき、Markdown のツールブロック詳細から URL の認証情報を取り除く。
   it('markdown tool block details strips URL credentials when sanitizeUrls:true', async () => {
     const { daemonBlockToMarkdown, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -9146,6 +9833,8 @@ describe('R7 review batch — markdown escape + details sanitization', () => {
       ),
       // details simulates the serialized rawInput JSON containing a URL
       // with Basic Auth userinfo, query token, and OAuth fragment token.
+      // 日本語
+      // details は、Basic 認証の userinfo、クエリのトークン、OAuth のフラグメントのトークンを含む URL が入った、シリアライズ済み rawInput の JSON を模している。
       details:
         '{\n  "url": "https://admin:BASIC_LEAK@api.example.com/v1?token=QUERY_LEAK&x-amz-credential=AWS_LEAK#access_token=FRAG_LEAK"\n}',
       clientReceivedAt: 1,
@@ -9159,6 +9848,7 @@ describe('R7 review batch — markdown escape + details sanitization', () => {
     expect(md).not.toContain('FRAG_LEAK');
   });
 
+  // 【補足】sanitizeUrls:false のときは、details の URL をそのまま残す（後方互換）。
   it('markdown tool block details preserves URLs verbatim when sanitizeUrls:false (back-compat)', async () => {
     const { daemonBlockToMarkdown, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -9181,11 +9871,16 @@ describe('R7 review batch — markdown escape + details sanitization', () => {
     const md = daemonBlockToMarkdown(block);
     // Default (no sanitizeUrls) — details survive verbatim per existing
     // contract; consumers must opt in.
+    // 日本語
+    // 既定（sanitizeUrls 無し）では、既存の契約どおり details はそのまま残る。利用側が明示的に有効化（opt in）する必要がある。
     expect(md).toContain('token=visible');
   });
 });
 
+// 【補足】複数クライアント間のイベント認識の検証。別クライアントによるプロンプトのキャンセル（prompt_cancelled）や
+// リプレイ完了（replay_complete）を、debug ではなく型付きイベントとして扱えるかを確認する。
 describe('cross-client event recognition (prompt_cancelled / replay_complete)', () => {
+  // 【補足】権威ある（authoritative）キャンセル時刻情報を、前のスナップショットを変更せずに結合することを確認する（イミュータブル更新）。
   it('merges authoritative cancellation timing without changing the previous snapshot', () => {
     const [provisional] = normalizeDaemonEvent({
       v: 1,
@@ -9236,6 +9931,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     expect(after.blocks).toHaveLength(2);
   });
 
+  // 【補足】経過時間やキャンセル時刻が不正（負数・NaN・無限大・文字列・未定義）な場合は時刻情報を無視することを確認する。
   it.each([
     { elapsedMs: -1, cancelledAt: 12000 },
     { elapsedMs: NaN, cancelledAt: 12000 },
@@ -9256,6 +9952,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     },
   );
 
+  // 【補足】prompt_cancelled を debug ではなく prompt.cancelled に正規化する。
   it('normalizes prompt_cancelled to prompt.cancelled (not debug)', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -9271,9 +9968,11 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
       }),
     ]);
     // No reason for a plain user cancel.
+    // ユーザーによる普通のキャンセルには理由（reason）を付けない。
     expect(events[0]).not.toHaveProperty('reason');
   });
 
+  // 【補足】別のプロンプト中にリプレイされた場合でも、永続化されたキャンセルの識別子（どのプロンプトのキャンセルか）を使う。
   it('uses the persisted cancellation identity when replayed during another prompt', () => {
     const events = normalizeDaemonEvent({
       v: 1,
@@ -9302,6 +10001,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     ]);
   });
 
+  // 【補足】prompt_cancelled の理由（C3 の forward_failed など）をそのまま渡す。
   it('forwards the prompt_cancelled reason (C3 forward_failed)', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -9315,6 +10015,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     });
   });
 
+  // 【補足】replay_complete を、リプレイ件数付きの session.replay_complete に正規化する。
   it('normalizes replay_complete to session.replay_complete with count', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -9329,12 +10030,14 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     });
   });
 
+  // 【補足】正式名の lastReplayedEventId を、非推奨の別名 lastEventId より優先する（D4）。
   it('prefers canonical lastReplayedEventId over the deprecated lastEventId alias (D4)', () => {
     const events = normalizeDaemonEvent({
       id: 1,
       v: 1,
       type: 'replay_complete',
       // Both present, different values — canonical must win.
+      // 両方あって値が違う場合 — 正式名が勝たなければならない。
       data: { replayedCount: 2, lastReplayedEventId: 9, lastEventId: 7 },
     } as never);
     expect(events[0]).toMatchObject({
@@ -9343,6 +10046,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     });
   });
 
+  // 【補足】リプレイが 0 件（リングバッファが空）の replay_complete も問題なく正規化する。
   it('replay_complete with zero replay (empty ring) normalizes cleanly', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -9357,6 +10061,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     expect(events[0]).not.toHaveProperty('lastReplayedEventId');
   });
 
+  // 【補足】prompt.cancelled を受けたら、reducer が実行中ツールのスピナー表示を止める（キャンセル扱いにする）ことを確認する。
   it('prompt.cancelled clears in-flight tool spinners in the reducer', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -9377,6 +10082,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
       { now: 2 },
     );
     // Peer cancel arrives.
+    // 他クライアント（peer）からのキャンセルが届く。
     state = reduceDaemonTranscriptEvents(
       state,
       normalizeDaemonEvent({
@@ -9396,6 +10102,7 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
     expect(state.currentToolCallId).toBeUndefined();
   });
 
+  // 【補足】session.replay_complete はブロックに影響しない（no-op）。
   it('session.replay_complete is a no-op against blocks', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     const before = state.blocks.length;
@@ -9413,7 +10120,9 @@ describe('cross-client event recognition (prompt_cancelled / replay_complete)', 
   });
 });
 
+// 【補足】権限解決の voterClientId（どのクライアントが承認/拒否の投票をしたか、A4）の検証。
 describe('permission_resolved voterClientId (A4)', () => {
+  // 【補足】data の voterClientId を公開する。
   it('exposes voterClientId from data', () => {
     const [evt] = normalizeDaemonEvent({
       id: 1,
@@ -9433,6 +10142,7 @@ describe('permission_resolved voterClientId (A4)', () => {
     });
   });
 
+  // 【補足】data.voterClientId が無い古い daemon では、エンベロープの originatorClientId を代わりに使う。
   it('falls back to the envelope originatorClientId when data.voterClientId is absent (old daemon)', () => {
     const [evt] = normalizeDaemonEvent({
       id: 1,
@@ -9450,6 +10160,7 @@ describe('permission_resolved voterClientId (A4)', () => {
     });
   });
 
+  // 【補足】どちらのフィールドも無い（投票者のいない）解決では voterClientId を省略する。
   it('omits voterClientId for a no-voter resolution (neither field present)', () => {
     const [evt] = normalizeDaemonEvent({
       id: 1,
@@ -9464,10 +10175,14 @@ describe('permission_resolved voterClientId (A4)', () => {
     expect(evt).not.toHaveProperty('voterClientId');
   });
 
+  // 【補足】プロンプトを送ったクライアント（要求側）と投票したクライアント（解決側）が異なる場合に、両者を区別できることを確認する。
   it('distinguishes the prompt originator (request) from the voter (resolved) when they differ', () => {
     // The whole point of A4: client A submits the prompt that triggers the
     // permission request; a DIFFERENT client B casts the resolving vote.
     // The request carries A as originator; the resolution carries B as voter.
+    // 日本語
+    // A4 の要点: クライアント A が権限要求を引き起こすプロンプトを送り、「別の」クライアント B が解決の投票をする。
+    // 要求は A を発信元（originator）として運び、解決は B を投票者（voter）として運ぶ。
     const [request] = normalizeDaemonEvent({
       id: 1,
       v: 1,
@@ -9499,13 +10214,17 @@ describe('permission_resolved voterClientId (A4)', () => {
       voterClientId: 'client_B',
     });
     // The voter is NOT the prompt originator — the disambiguation A4 enables.
+    // 投票者はプロンプトの発信元では「ない」 — A4 が可能にした区別。
     expect((resolved as { voterClientId?: string }).voterClientId).not.toBe(
       (request as { originatorClientId?: string }).originatorClientId,
     );
   });
 });
 
+// 【補足】daemon からの補助的なプッシュ通知 followup_suggestion（次の入力の提案）の検証。
+// チャット欄のブロックにはせず、サイドチャネル（lastFollowupSuggestion）にだけ保存する。
 describe('daemon assist push: followup_suggestion', () => {
+  // 【補足】followup_suggestion を、ペイロード付きの followup.suggestion に正規化する。
   it('normalizes followup_suggestion to followup.suggestion with payload', () => {
     const events = normalizeDaemonEvent({
       id: 7,
@@ -9530,9 +10249,12 @@ describe('daemon assist push: followup_suggestion', () => {
     ]);
   });
 
+  // 【補足】壊れた followup_suggestion は debug フォールバックに回す。
   it('routes malformed followup_suggestion to debug fallback', () => {
     // Missing `promptId` — the normalizer rejects via fallbackDebug
     // rather than synthesizing a typed event with partial data.
+    // 日本語
+    // `promptId` が欠けている — normalizer は、一部だけのデータで型付きイベントを合成するのではなく、fallbackDebug で拒否する。
     const events = normalizeDaemonEvent({
       id: 8,
       v: 1,
@@ -9547,6 +10269,7 @@ describe('daemon assist push: followup_suggestion', () => {
     ]);
   });
 
+  // 【補足】reducer は lastFollowupSuggestion を保存するが、ブロックは追加しない。
   it('transcript reducer stores lastFollowupSuggestion without appending a block', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     const before = state.blocks.length;
@@ -9565,6 +10288,7 @@ describe('daemon assist push: followup_suggestion', () => {
       { now: 2 },
     );
     // Sidechannel only — no chat-stream block.
+    // サイドチャネルのみ — チャットの流れにはブロックを追加しない。
     expect(state.blocks.length).toBe(before);
     expect(state.lastFollowupSuggestion).toEqual({
       suggestion: 'What did you find?',
@@ -9573,6 +10297,7 @@ describe('daemon assist push: followup_suggestion', () => {
     expect(state.lastEventId).toBe(1);
   });
 
+  // 【補足】最新の followup_suggestion が、そのセッションの前の提案を置き換える。
   it('latest followup_suggestion replaces the prior one for the session', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -9609,6 +10334,7 @@ describe('daemon assist push: followup_suggestion', () => {
     });
   });
 
+  // 【補足】ユーザーが新しいプロンプトを始めたら、lastFollowupSuggestion を消す（古い提案を出し続けない）。
   it('clears lastFollowupSuggestion when a new user prompt starts', () => {
     let state = createDaemonTranscriptState({ now: 1 });
     state = reduceDaemonTranscriptEvents(
@@ -9645,6 +10371,7 @@ describe('daemon assist push: followup_suggestion', () => {
     expect(state.lastFollowupSuggestion).toBeUndefined();
   });
 
+  // 【補足】ストアの clearFollowupSuggestion() で、サイドチャネルの提案を消せることを確認する。
   it('store.clearFollowupSuggestion drops the sidechannel suggestion', () => {
     const store = createDaemonTranscriptStore();
     store.dispatch(
@@ -9660,6 +10387,7 @@ describe('daemon assist push: followup_suggestion', () => {
       } as never),
     );
     // queueMicrotask flush
+    // queueMicrotask による通知の反映を待つ
     return Promise.resolve().then(() => {
       expect(store.getSnapshot().lastFollowupSuggestion).toEqual({
         suggestion: 'Care to elaborate?',
@@ -9669,11 +10397,13 @@ describe('daemon assist push: followup_suggestion', () => {
       return Promise.resolve().then(() => {
         expect(store.getSnapshot().lastFollowupSuggestion).toBeUndefined();
         // Idempotent: calling again is a no-op (no throw).
+        // 冪等（idempotent）: もう一度呼んでも何も起きない（例外も投げない）。
         store.clearFollowupSuggestion();
       });
     });
   });
 
+  // 【補足】端末レンダラーは followup の提案を debug 風の 1 行として表示する。
   it('terminal renderer surfaces followup suggestion as a debug-style line', () => {
     const text = daemonUiEventToTerminalText({
       type: 'followup.suggestion',
@@ -9686,7 +10416,9 @@ describe('daemon assist push: followup_suggestion', () => {
   });
 });
 
+// 【補足】Agent ツール（サブエージェント起動）の permission_request の正規化の検証。
 describe('permission_request normalization for Agent tools', () => {
+  // 【補足】Agent の toolCall メタデータを permission.request に残し、tool.update は合成しないことを確認する。
   it('keeps Agent toolCall metadata on permission.request without synthesizing tool.update', () => {
     const events = normalizeDaemonEvent({
       id: 100,
@@ -9728,6 +10460,7 @@ describe('permission_request normalization for Agent tools', () => {
     });
   });
 
+  // 【補足】toolCall に subagent_type が無い場合は、permission.request だけを出す。
   it('emits only permission.request when toolCall has no subagent_type', () => {
     const events = normalizeDaemonEvent({
       id: 101,
@@ -9749,6 +10482,7 @@ describe('permission_request normalization for Agent tools', () => {
     expect(events[0].type).toBe('permission.request');
   });
 
+  // 【補足】Agent の permission_request から SDK のツールブロックを作らない（ツールブロックは実際の tool_call で作られる）。
   it('does not create SDK tool blocks from Agent permission_request', () => {
     let state = createDaemonTranscriptState({ now: 1000 });
 
@@ -9811,7 +10545,10 @@ describe('permission_request normalization for Agent tools', () => {
   });
 });
 
+// 【補足】並列に動く複数サブエージェントのテキストが混ざる問題の修正 —— normalizer 側の検証。
+// テキスト/思考チャンクの _meta.parentToolCallId を取り出し、どのサブエージェントの出力かを判別できるようにする。
 describe('parallel subAgent text interleaving — normalizer', () => {
+  // 【補足】agent_message_chunk の _meta から parentToolCallId を取り出す。
   it('extracts parentToolCallId from _meta on agent_message_chunk', () => {
     const events = normalizeDaemonEvent({
       id: 1,
@@ -9834,6 +10571,7 @@ describe('parallel subAgent text interleaving — normalizer', () => {
     ]);
   });
 
+  // 【補足】agent_thought_chunk の _meta から parentToolCallId を取り出す。
   it('extracts parentToolCallId from _meta on agent_thought_chunk', () => {
     const events = normalizeDaemonEvent({
       id: 2,
@@ -9856,6 +10594,7 @@ describe('parallel subAgent text interleaving — normalizer', () => {
     ]);
   });
 
+  // 【補足】_meta が無ければ parentToolCallId を省略する。
   it('omits parentToolCallId when _meta is absent', () => {
     const events = normalizeDaemonEvent({
       id: 3,
@@ -9871,6 +10610,7 @@ describe('parallel subAgent text interleaving — normalizer', () => {
     expect(events[0]).not.toHaveProperty('parentToolCallId');
   });
 
+  // 【補足】文字列でない parentToolCallId は捨てる。
   it('drops non-string parentToolCallId from _meta', () => {
     const events = normalizeDaemonEvent({
       id: 4,
@@ -9888,7 +10628,9 @@ describe('parallel subAgent text interleaving — normalizer', () => {
   });
 });
 
+// 【補足】成果物（artifact）イベントの正規化の検証。
 describe('daemon UI normalizer — artifact events', () => {
+  // 【補足】artifact_changed を構造化されたセッションイベントとして正規化する。
   it('normalizes artifact_changed as a structured session event', () => {
     const events = normalizeDaemonEvent({
       type: 'artifact_changed',
@@ -9921,6 +10663,7 @@ describe('daemon UI normalizer — artifact events', () => {
     ]);
   });
 
+  // 【補足】壊れた artifact_changed は debug にフォールバックする。
   it('falls back to debug for malformed artifact_changed payloads', () => {
     const events = normalizeDaemonEvent({
       type: 'artifact_changed',
@@ -9935,6 +10678,7 @@ describe('daemon UI normalizer — artifact events', () => {
     ]);
   });
 
+  // 【補足】artifact_changed の change に必須フィールドが欠けていても debug にフォールバックする。
   it('falls back to debug when artifact_changed change misses required fields', () => {
     const events = normalizeDaemonEvent({
       type: 'artifact_changed',
@@ -9953,7 +10697,12 @@ describe('daemon UI normalizer — artifact events', () => {
   });
 });
 
+// 【補足】並列サブエージェントのテキスト混在の修正 —— reducer 側の検証。
+// 親を持つテキストは parentToolCallId ごとの keyed map（activeAssistantBlockByParent など）で別ブロックに、
+// 親を持たないテキストは従来のスカラー（単一の activeAssistantBlockId）経路で扱われる。T1〜T15 はその詳細な回帰テスト。
+// 前半には、サブエージェントの詳細ブロックを捨てる圧縮（compact）モードの検証も含む。
 describe('parallel subAgent text interleaving fix', () => {
+  // 【補足】サブエージェントの詳細ブロックを捨てても、親の使用量（usage）は残すことを確認する。
   it('drops subagent detail blocks while retaining parent usage', () => {
     let state = createDaemonTranscriptState({
       now: 1,
@@ -10045,6 +10794,10 @@ describe('parallel subAgent text interleaving fix', () => {
     });
     // The keep-set is what survives compaction. This pins `skills`
     // specifically — not the whole set — because dropping it from that list
+    // 日本語
+    // keep-set（圧縮後も残すフィールドの集合）が、圧縮を生き残るもの。ここでは集合全体ではなく `skills` を特に固定する。
+    // そうしないと、それをリストから落としてもテストが通ってしまい、永続化されたトランスクリプトから復元したセッションが
+    // ライブ実行で記録したスキル一覧を黙って失う。
     // otherwise ships green and a session restored from a persisted
     // transcript silently loses the skill list the live run recorded.
     expect(
@@ -10053,6 +10806,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.blocks[1]).not.toHaveProperty('content');
   });
 
+  // 【補足】永続化された集計値が今の累積より小さい、または一部だけの場合でも、累積済みの使用量を減らさないことを確認する。
   it.each([
     { inputTokens: 1000, outputTokens: 200, cachedTokens: 100 },
     { outputTokens: 200 },
@@ -10133,6 +10887,7 @@ describe('parallel subAgent text interleaving fix', () => {
     },
   );
 
+  // 【補足】マージしたサブエージェントの合計値の一貫性を保ち、入力イベントオブジェクトは書き換えない（ミューテーションしない）ことを確認する。
   it('keeps merged subagent totals consistent without mutating the event', () => {
     let state = createDaemonTranscriptState({
       now: 1,
@@ -10187,6 +10942,7 @@ describe('parallel subAgent text interleaving fix', () => {
     });
   });
 
+  // 【補足】圧縮した task_execution 出力でも executionMode（実行モード）を保持する。
   it('retains executionMode in compacted task_execution output', () => {
     let state = createDaemonTranscriptState({
       now: 1,
@@ -10210,6 +10966,8 @@ describe('parallel subAgent text interleaving fix', () => {
 
     // Web Shell classification treats executionMode as authoritative from
     // the first running update; summary-mode compaction must not drop it.
+    // 日本語
+    // Web Shell の分類は、最初の running 更新から executionMode を正とみなす。要約モードの圧縮でそれを落としてはならない。
     expect(state.blocks[0]).toMatchObject({
       kind: 'tool',
       toolCallId: 'agent-task-mode',
@@ -10222,6 +10980,7 @@ describe('parallel subAgent text interleaving fix', () => {
     });
   });
 
+  // 【補足】ストアの reset() 後も、サブエージェントブロックの除外設定が有効なままであることを確認する。
   it('keeps subagent block filtering enabled after store reset', () => {
     const store = createDaemonTranscriptStore({ retainSubagentBlocks: false });
     store.reset();
@@ -10235,6 +10994,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(store.getSnapshot().blocks).toHaveLength(0);
   });
 
+  // 【補足】T1: parentToolCallId ごとにテキストチャンクを別々のブロックへ分ける。
   it('T1: separates text chunks by parentToolCallId into independent blocks', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10297,6 +11057,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(assistantBlocks[1]!.parentToolCallId).toBe('agent-task-B');
   });
 
+  // 【補足】T2: スコープ付きの clearActiveText — サブエージェント A のツールが、サブエージェント B のテキストを中断しない。
   it('T2: scoped clearActiveText — subAgent A tool does not interrupt subAgent B text', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10338,6 +11099,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(bBlocks[0]!.text).toBe('B text B continues');
   });
 
+  // 【補足】T3: finishAssistant が keyed map のすべてのブロックを streaming=false にする。
   it('T3: finishAssistant sets streaming=false on all keyed-map blocks', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10377,6 +11139,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(after[1]!.streaming).toBe(false);
   });
 
+  // 【補足】T3b: finishAssistant が keyed の思考ブロックも streaming=false にする。
   it('T3b: finishAssistant sets streaming=false on keyed thought blocks', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10420,6 +11183,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.activeThoughtBlockByParent).toEqual({});
   });
 
+  // 【補足】T4: 回帰確認 — parentToolCallId の無いテキストはスカラー経路を使う。
   it('T4: regression — text without parentToolCallId uses scalar path', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10437,6 +11201,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect((blocks[0] as { text: string }).text).toBe('first second');
   });
 
+  // 【補足】T5: keyed 経路とスカラー経路が干渉せずに共存する。
   it('T5: keyed and scalar paths coexist without interference', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10474,6 +11239,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(topLevelBlock!.text).toBe('top-level text');
   });
 
+  // 【補足】T6: trimTranscriptState が activeAssistantBlockByParent から古いエントリを取り除く。
   it('T6: trimTranscriptState prunes stale entries from activeAssistantBlockByParent', () => {
     let state = createDaemonTranscriptState({ now: 1, maxBlocks: 3 });
 
@@ -10506,6 +11272,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.activeAssistantBlockByParent['old-task']).toBeUndefined();
   });
 
+  // 【補足】T7: appendLocalUserTranscriptMessage がアクティブなサブエージェントテキストの map をクリアする。
   it('T7: appendLocalUserTranscriptMessage clears active subAgent text maps', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10535,6 +11302,7 @@ describe('parallel subAgent text interleaving fix', () => {
     ).toMatchObject({ streaming: false, updatedAt: 3 });
   });
 
+  // 【補足】T8: 同じ親の思考が来たら assistant ブロックを外し、ストリーミングを確定させる。
   it('T8: thought evicts assistant block and finalizes streaming for same parent', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10577,6 +11345,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(thoughtBlocks).toHaveLength(1);
   });
 
+  // 【補足】T9: tool.update によるスコープ付き clearActiveText で、思考テキストもクリアされる。
   it('T9: thought text cleared by scoped clearActiveText from tool.update', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10614,6 +11383,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(thoughtBlocks[1]!.text).toBe('new thought');
   });
 
+  // 【補足】T10: trimTranscriptState が activeThoughtBlockByParent も整理する。
   it('T10: trimTranscriptState prunes activeThoughtBlockByParent', () => {
     let state = createDaemonTranscriptState({ now: 1, maxBlocks: 3 });
 
@@ -10646,6 +11416,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.activeThoughtBlockByParent['old-thought']).toBeUndefined();
   });
 
+  // 【補足】T11: finishAssistant がエントリを持つ activeThoughtBlockByParent をクリアする。
   it('T11: finishAssistant clears activeThoughtBlockByParent with entries', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10678,6 +11449,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.activeAssistantBlockByParent).toEqual({});
   });
 
+  // 【補足】T12: 同じ親の assistant が来たら思考ブロックを外す。
   it('T12: assistant evicts thought block for same parent', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10714,6 +11486,7 @@ describe('parallel subAgent text interleaving fix', () => {
     ).toMatchObject({ streaming: false, updatedAt: 3 });
   });
 
+  // 【補足】T12b: スカラーの assistant が、前のスカラー思考ブロックを確定させる。
   it('T12b: scalar assistant finalizes previous scalar thought block', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10738,6 +11511,7 @@ describe('parallel subAgent text interleaving fix', () => {
     ).toMatchObject({ streaming: false, updatedAt: 3 });
   });
 
+  // 【補足】T12c: スカラーの思考が、前のスカラー assistant ブロックを確定させる。
   it('T12c: scalar thought finalizes previous scalar assistant block', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10762,6 +11536,7 @@ describe('parallel subAgent text interleaving fix', () => {
     ).toMatchObject({ streaming: false, updatedAt: 3 });
   });
 
+  // 【補足】T12d: スカラーのユーザーテキストが、前のスカラー assistant ブロックを確定させる。
   it('T12d: scalar user text finalizes previous scalar assistant block', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10786,6 +11561,7 @@ describe('parallel subAgent text interleaving fix', () => {
     ).toMatchObject({ streaming: false, updatedAt: 3 });
   });
 
+  // 【補足】T13: スコープ付き clearActiveText が、クリアしたブロックを streaming=false にする。
   it('T13: scoped clearActiveText sets streaming=false on cleared block', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10828,6 +11604,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(bBlocks[0]!.streaming).toBe(true);
   });
 
+  // 【補足】T13b: スコープ付き clearActiveText が、同じ親の assistant と思考の両方を確定させる。
   it('T13b: scoped clearActiveText finalizes assistant and thought for the same parent', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10878,6 +11655,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.activeThoughtBlockByParent['task-B']).toBeUndefined();
   });
 
+  // 【補足】T14: スコープ付き clearActiveText は、スカラーの activeAssistantBlockId を残す（親付きのクリアが親なしのテキストに影響しない）。
   it('T14: scoped clearActiveText preserves scalar activeAssistantBlockId', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10918,6 +11696,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.activeAssistantBlockByParent['task-K']).toBeUndefined();
   });
 
+  // 【補足】T15: finishAssistant がスカラーと keyed の両方のブロックを確定させる。
   it('T15: finishAssistant finalizes both scalar and keyed blocks', () => {
     let state = createDaemonTranscriptState({ now: 1 });
 
@@ -10950,6 +11729,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(state.activeAssistantBlockByParent).toEqual({});
   });
 
+  // 【補足】録画（recording、セッション記録）の劣化を、ライブ通知でもスナップショットでも回復可能なエラーとして正規化する。
   it('normalizes live and snapshot recording degradation as recoverable errors', () => {
     const live = normalizeDaemonEvent({
       id: 80,
@@ -10980,6 +11760,7 @@ describe('parallel subAgent text interleaving fix', () => {
     ]);
   });
 
+  // 【補足】健全な録画スナップショットを警告にしない。
   it('does not turn a healthy recording snapshot into a warning', () => {
     const events = normalizeDaemonEvent({
       id: 82,
@@ -10991,6 +11772,7 @@ describe('parallel subAgent text interleaving fix', () => {
     expect(events).toEqual([]);
   });
 
+  // 【補足】壊れた録画スナップショットは debug イベントとして正規化する。
   it('normalizes malformed recording snapshots as debug events', () => {
     for (const data of [
       { recordingDegraded: false },
@@ -11013,7 +11795,9 @@ describe('parallel subAgent text interleaving fix', () => {
   });
 });
 
+// 【補足】サブエージェントのセッション準備完了（subagentSessionReady）の検証。
 describe('subagent session readiness', () => {
+  // 【補足】メタデータだけの準備完了通知で、起動済みのエージェントブロックが更新されることを、圧縮あり/なしの両方で確認する。
   it.each([true, false])(
     'updates a started agent from meta-only readiness with compact=%s',
     (compact) => {
@@ -11055,6 +11839,7 @@ describe('subagent session readiness', () => {
     },
   );
 
+  // 【補足】圧縮あり/なしと部分的な更新を経ても、準備完了状態が保持されることを確認する。
   it.each([true, false])(
     'retains readiness through compact=%s and partial updates',
     (compact) => {
@@ -11097,6 +11882,7 @@ describe('subagent session readiness', () => {
     },
   );
 
+  // 【補足】古い形式や不正な準備完了の値（undefined / 'false' / 0）を「作成中」と解釈しないことを確認する。
   it.each([undefined, 'false', 0])(
     'does not interpret legacy or invalid readiness %s as creating',
     (value) => {
@@ -11123,7 +11909,10 @@ describe('subagent session readiness', () => {
   );
 });
 
+// 【補足】バックグラウンドタスク完了時のステータス表示の検証。ファイル末尾の describe 外のテストも同じテーマ
+// （バックグラウンド実行の由来・識別子の保持）を扱っている。
 describe('background completion status', () => {
+  // 【補足】キューで待っている完了済みタスクの通知では、モデルのストリーム（assistant の生成中ブロック）を開始しない。
   it('does not start a model stream for a completed task waiting in the queue', () => {
     const events = normalizeDaemonEvent({
       v: 1,
@@ -11157,6 +11946,8 @@ describe('background completion status', () => {
   });
 });
 
+// 【補足】以下は describe の外に置かれたトップレベルのテスト（バックグラウンド実行関連）。
+// ツールが先に届くリプレイでも、自動実行の由来（backgroundTurn）を保持することを確認する。
 it('retains automatic execution provenance on a tool-first replay', () => {
   const backgroundTurn = {
     turnId: 'auto-1',
@@ -11189,6 +11980,7 @@ it('retains automatic execution provenance on a tool-first replay', () => {
   });
 });
 
+// 【補足】壊れたバックグラウンド由来情報は無視し、信頼できない kind の値を無理に型変換（coerce）しない。
 it('ignores malformed background provenance without coercing untrusted kind values', () => {
   const events = normalizeDaemonEvent({
     v: 1,
@@ -11216,6 +12008,7 @@ it('ignores malformed background provenance without coercing untrusted kind valu
     expect(event).not.toHaveProperty('backgroundTurn');
 });
 
+// 【補足】権限要求が先に届く更新でも、バックグラウンド実行の識別子を保持する。
 it('retains background execution identity on permission-first updates', () => {
   const backgroundTurn = {
     turnId: 'auto-1',
@@ -11240,6 +12033,7 @@ it('retains background execution identity on permission-first updates', () => {
   expect(events[0]).toMatchObject({ backgroundTurn });
 });
 
+// 【補足】開始時刻が負数のバックグラウンド実行の記述子は無視する。
 it('ignores background execution descriptors with a negative start time', () => {
   const events = normalizeDaemonEvent({
     v: 1,
@@ -11265,6 +12059,7 @@ it('ignores background execution descriptors with a negative start time', () => 
   expect(events[0]).not.toHaveProperty('backgroundTurn');
 });
 
+// 【補足】自動開始を assistant テキストではなく、ライフサイクルの status として表示する。
 it('projects an automatic start as lifecycle status without assistant text', () => {
   const backgroundTurn = {
     turnId: 'auto',
@@ -11302,6 +12097,7 @@ it('projects an automatic start as lifecycle status without assistant text', () 
   expect(state.activeAssistantBlockId).toBeUndefined();
 });
 
+// 【補足】バックグラウンドタスク完了などの通知の後に続くテキストは、別のブロックに分ける。
 it.each(['background_task_completed', 'background_notification_turn_started'])(
   'keeps text after %s in a separate block',
   (source) => {
@@ -11337,6 +12133,7 @@ it.each(['background_task_completed', 'background_notification_turn_started'])(
   },
 );
 
+// 【補足】ライブとリプレイのイベントで、同じバックグラウンドテキストの実行 ID を保持する。
 it('retains the same background text execution ID for live and replay events', () => {
   const backgroundTurn = {
     turnId: 'automatic',
@@ -11379,7 +12176,11 @@ it('retains the same background text execution ID for live and replay events', (
   ).toMatchObject({ promptId: 'explicit' });
 });
 
+// 【補足】トランスクリプトの時刻計測フレーム（_meta.timing）の検証。LLM リクエストやツール実行の所要時間・
+// 最初のトークンまでの時間（TTFT: time to first token）などを extractTranscriptTiming() で取り出す。
+// 不正な値は捨てつつ、使える値は残すことを確認する。
 describe('transcript timing frames', () => {
+  // 【補足】テキストが空の agent_message_chunk に timing だけを載せた、典型的なリクエスト計測フレーム。
   const TIMING_FRAME = {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: '' },
@@ -11397,9 +12198,12 @@ describe('transcript timing frames', () => {
     },
   };
 
+  // 【補足】計測フレームは UI イベントを 1 つも生成しない（既存クライアントの表示に影響しない）。
   it('normalizes a timing frame to no UI events', () => {
     // Existing clients must stay unaffected by the new frame: it carries no
     // text and no usage, so the normalizer has nothing to surface.
+    // 日本語
+    // 既存のクライアントはこの新しいフレームの影響を受けてはならない。テキストも使用量も持たないので、normalizer が表示するものは無い。
     expect(
       normalizeDaemonEvent({
         id: 1,
@@ -11410,6 +12214,7 @@ describe('transcript timing frames', () => {
     ).toEqual([]);
   });
 
+  // 【補足】リクエストの実行識別子（executionId）を検証する。空文字・空白・null・数値は捨てる。
   it.each(['execution-1', '', '   ', null, 42])(
     'validates request execution identity %s',
     (executionId) => {
@@ -11434,6 +12239,7 @@ describe('transcript timing frames', () => {
     },
   );
 
+  // 【補足】リクエストの計測フレームを読み取る。
   it('reads a request timing frame', () => {
     expect(extractTranscriptTiming(TIMING_FRAME)).toEqual({
       kind: 'request',
@@ -11447,6 +12253,7 @@ describe('transcript timing frames', () => {
     });
   });
 
+  // 【補足】最初に見える出力までのオフセット（firstVisibleOffsetMs）を検証する。負数や範囲外、文字列は捨てる。
   it.each([2544, -1, 7000, '2544'])(
     'validates the request first visible offset %s',
     (firstVisibleOffsetMs) => {
@@ -11462,6 +12269,7 @@ describe('transcript timing frames', () => {
     },
   );
 
+  // 【補足】ツールの計測フレームを読み取る。
   it('reads a tool timing frame', () => {
     expect(
       extractTranscriptTiming({
@@ -11487,6 +12295,7 @@ describe('transcript timing frames', () => {
     });
   });
 
+  // 【補足】計測フレームでないもの（普通のチャンク、使用量フレーム、不正な形、未知の kind、所要時間の欠落）からは何も取り出さない。
   it.each([
     ['a plain assistant chunk', { sessionUpdate: 'agent_message_chunk' }],
     ['a usage frame', { _meta: { usage: { inputTokens: 1 } } }],
@@ -11502,8 +12311,10 @@ describe('transcript timing frames', () => {
     expect(extractTranscriptTiming(update)).toBeUndefined();
   });
 
+  // 【補足】ツールフレームが持つ開始時刻を保持する。
   it('keeps the start time a tool frame carries', () => {
     // The producer only sends one the session recorded, never a derived one.
+    // 生成側は、セッションが記録した開始時刻だけを送り、推定値は決して送らない。
     expect(
       extractTranscriptTiming({
         _meta: {
@@ -11523,6 +12334,7 @@ describe('transcript timing frames', () => {
     });
   });
 
+  // 【補足】有限の数値でないツール開始時刻は捨てる。
   it('drops a tool start time that is not a finite number', () => {
     expect(
       extractTranscriptTiming({
@@ -11538,6 +12350,7 @@ describe('transcript timing frames', () => {
     ).toEqual({ kind: 'tool', durationMs: 16, callId: 'call-1' });
   });
 
+  // 【補足】不正なツール開始時刻は捨てるが、記録された所要時間は失わない。
   it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, '1760000000000'])(
     'drops invalid tool start %s without losing recorded duration',
     (startedAt) => {
@@ -11549,6 +12362,7 @@ describe('transcript timing frames', () => {
     },
   );
 
+  // 【補足】負の所要時間を持つフレームは拒否する。
   it('rejects a negative duration', () => {
     expect(
       extractTranscriptTiming({
@@ -11557,6 +12371,7 @@ describe('transcript timing frames', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】負の TTFT は捨てるが、フレーム自体は残す。
   it('drops a negative TTFT but keeps the frame', () => {
     const timing = extractTranscriptTiming({
       _meta: { timing: { kind: 'request', durationMs: 10, ttftMs: -5 } },
@@ -11565,6 +12380,7 @@ describe('transcript timing frames', () => {
     expect(timing).toEqual({ kind: 'request', durationMs: 10 });
   });
 
+  // 【補足】フレームの種類に属さないフィールド（ツールフレームにある TTFT など）は捨てる。
   it('drops fields that do not belong to the frame kind', () => {
     expect(
       extractTranscriptTiming({
@@ -11574,6 +12390,7 @@ describe('transcript timing frames', () => {
             durationMs: 16,
             callId: 'call-1',
             // Request-only fields on a tool frame, and a bad tool status.
+            // ツールフレームにあるリクエスト専用のフィールドと、不正なツールステータス。
             ttftMs: 100,
             status: 'ok',
             toolStatus: 'timed_out',
@@ -11584,7 +12401,10 @@ describe('transcript timing frames', () => {
   });
 });
 
+// 【補足】daemonBlockToPlainText() がツールプレビュー内容の端末エスケープを除去することの検証。
+// 平文はコピー＆ペーストで端末に貼られうるので、エスケープが残ると貼った先の端末を操作されかねない。
 describe('daemonBlockToPlainText sanitizes tool preview content', () => {
+  // 【補足】コマンドプレビューから端末エスケープと制御文字を除去する。
   it('strips terminal escapes and control chars from a command preview', async () => {
     const { daemonBlockToPlainText, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -11597,6 +12417,8 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
       status: 'in_progress',
       // Command text is model- and repository-controlled content; every other
       // render path strips terminal escapes, so the copy-paste path must too.
+      // 日本語
+      // コマンド文字列はモデルやリポジトリが制御する内容である。他の描画経路はすべて端末エスケープを除去しているので、コピー＆ペーストの経路も除去しなければならない。
       preview: createDaemonToolPreview(
         { command: 'echo hi\x1b[31mRED\x1b[0m\r\x1b[2J' },
         { toolName: 'Bash', toolKind: 'execute' },
@@ -11611,6 +12433,7 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
     expect(plain).toContain('echo hiRED');
   });
 
+  // 【補足】web_fetch の method からも端末エスケープを除去する。
   it('strips terminal escapes from a web_fetch method', async () => {
     const { daemonBlockToPlainText, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -11624,6 +12447,9 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
       // detectWebFetch() copies `method` verbatim out of raw tool-call input
       // and the field is typed free-form, so it is exactly as model-controlled
       // as the command text above.
+      // 日本語
+      // detectWebFetch() は生のツール呼び出し入力から `method` をそのままコピーし、そのフィールドの型は自由形式なので、
+      // 上のコマンド文字列と同じくらいモデルに制御されうる。
       preview: createDaemonToolPreview({
         url: 'https://api.example.com/data',
         method: 'POST\x1b[31mPWN\x1b[0m\r',
@@ -11637,9 +12463,12 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
     expect(plain).not.toContain('\r');
     // Assert the visible method survives too: a "fix" that dropped the field
     // entirely would satisfy the two assertions above.
+    // 日本語
+    // 見える method も残っていることを確認する。フィールドを丸ごと落とす「修正」でも、上の 2 つの検証は通ってしまうため。
     expect(plain).toContain('POSTPWN https://api.example.com/data');
   });
 
+  // 【補足】ツールのステータス行からも端末エスケープを除去する。
   it('strips terminal escapes from the tool status line', async () => {
     const { daemonBlockToPlainText, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -11651,6 +12480,8 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
       title: 'Bash: echo',
       // `status` is an open string on the wire, so a non-conforming peer can
       // put escapes here too.
+      // 日本語
+      // `status` はワイヤ上では自由な文字列なので、仕様に従わない相手がここにエスケープを入れることもできる。
       status: 'completed\x1b]0;TITLE\x1b[31m\r',
       preview: createDaemonToolPreview({ command: 'echo hi' }),
       clientReceivedAt: 1,
@@ -11683,6 +12514,7 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
     });
   };
 
+  // 【補足】image_generation のサムネイル URL からも端末エスケープを除去する。
   it('strips terminal escapes from an image_generation thumbnail URL', async () => {
     const plain = await plainForThumbnail(
       'https://cdn.example.com/a.png\r\x1b[31mFAKE',
@@ -11692,16 +12524,21 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
     expect(plain).toContain('https://cdn.example.com/a.png');
   });
 
+  // 【補足】長い data:image のサムネイル URL は、浄化しつつも途中で切らずにそのまま保つ。
   it('keeps a long data:image thumbnail URL intact while sanitizing it', async () => {
     const payload = 'A'.repeat(20_000);
     const plain = await plainForThumbnail(`data:image/png;base64,${payload}`);
     // The wrap must not be the length cap: ensureSafeImageUrl() deliberately
     // admits arbitrary-length data:image/* payloads, and capping one turns a
     // valid image into a broken URL.
+    // 日本語
+    // ここでの折り返し処理を長さ上限にしてはならない。ensureSafeImageUrl() は任意の長さの data:image/* ペイロードを意図的に許しており、
+    // 切り詰めると正当な画像が壊れた URL になる。
     expect(plain).not.toContain('[truncated]');
     expect(plain).toContain(payload);
   });
 
+  // 【補足】プレビューの長さ上限は、エスケープのバイト数ではなく、目に見える文字数で測ることを確認する。
   it('measures the preview cap against visible characters, not escape bytes', async () => {
     const { daemonBlockToPlainText, createDaemonToolPreview } = await import(
       '../../src/daemon/ui/index.js'
@@ -11723,13 +12560,18 @@ describe('daemonBlockToPlainText sanitizes tool preview content', () => {
     // Sanitising before capping is the tradeoff the description names; if the
     // two calls are swapped the escapes spend the budget and plaintext starts
     // cutting visible text that markdown still renders.
+    // 日本語
+    // 上限をかける前に浄化するのが、説明に書かれたトレードオフである。2 つの呼び出しを入れ替えると、エスケープが上限の枠を使い切り、
+    // 平文では Markdown なら表示されるはずの見える文字が切られてしまう。
     const plain = daemonBlockToPlainText(block, { maxFieldLength: 80 });
     expect(plain).not.toContain('[truncated]');
     expect(plain).toContain('B'.repeat(40));
   });
 });
 
+// 【補足】parseQwenAgentMessageMeta()（session-agents.ts）の検証。
 describe('parseQwenAgentMessageMeta', () => {
+  // 【補足】/send で送ったメッセージの宛先情報を保持し、不正な宛先は捨てることを確認する。
   it('keeps where a /send message went and drops a malformed target', () => {
     expect(
       parseQwenAgentMessageMeta({

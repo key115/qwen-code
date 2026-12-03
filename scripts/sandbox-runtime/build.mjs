@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 内部ランタイム・ツールサンドボックスの受け入れ検証に使う「候補（candidate）」
+// インストール一式をビルドする。使い方: `node scripts/sandbox-runtime/build.mjs /absolute/empty/installation`
+// （手順の全体像は scripts/sandbox-runtime/README.md）。
+// 手順:
+//   1. launcher.mjs を入口に、CLI と core の「実際の TypeScript ソース」を esbuild で 1 つの launcher.mjs にバンドルする。
+//   2. サンドボックス内で使う bwrap relay / ファイル worker を別ファイルとしてバンドルする。
+//   3. verify.mjs と source-manifest.mjs をコピーし、入力ソース・テストスクリプト・出力物のハッシュと
+//      Git リビジョン/dirty 状態を manifest.json に記録する。
+// verify.mjs は検証前にこの manifest と手元ソースを突き合わせ、別のソースからのビルドを検証してしまう事故を防ぐ。
+
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { wasmLoader } from 'esbuild-plugin-wasm';
@@ -20,10 +30,16 @@ if (!output || !path.isAbsolute(output))
 await fs.mkdir(output, { recursive: true });
 if ((await fs.readdir(output)).length)
   throw new Error('Artifact directory must be empty');
+// 【補足】ESM ファイルでは require が使えないため createRequire で作る（下の require.resolve 用）。
 const require = createRequire(import.meta.url);
 const coreExports = JSON.parse(
   await fs.readFile(path.join(root, 'packages/core/package.json'), 'utf8'),
 ).exports;
+// 【補足】`@qwen-code/qwen-code-core`（およびサブパス）の import を、ビルド済み dist ではなく
+// packages/core/src 配下の .ts ソースへ解決する関数。packages/core/package.json の exports
+// （サブパスごとの公開先対応表）を読み、`./dist/src/xxx.js` → `./src/xxx.ts` に書き換える。
+// 例: `@qwen-code/qwen-code-core/utils/debugLogger.js` → packages/core/src/utils/debugLogger.ts
+// これにより、古い dist が残っていても「今のソース」を検証できる。
 const coreSource = (specifier) => {
   const key =
     specifier === '@qwen-code/qwen-code-core'
@@ -40,6 +56,11 @@ const coreSource = (specifier) => {
       .replace(/\.js$/, '.ts'),
   );
 };
+// 【補足】2 回の esbuild 呼び出しで共有する設定。本番の CLI バンドル設定（esbuild.config.js）に
+// 近づけるため、ネイティブモジュールの external 指定、shim の注入、__dirname の置換、
+// 依存パッケージの alias、WASM 読み込みなどを揃えている。
+// - external: ネイティブ/任意依存はバンドルせず実行時に解決する。
+// - define: ビルド時の文字列置換。CLI_VERSION は内部テスト用であることが分かる値に固定。
 const common = {
   absWorkingDir: root,
   bundle: true,
@@ -73,6 +94,7 @@ const common = {
     punycode: require.resolve('punycode/'),
   },
   plugins: [
+    // 【補足】esbuild プラグイン: core パッケージの import をすべて coreSource() でソースへ向ける。
     {
       name: 'actual-core-source',
       setup(b) {
@@ -82,6 +104,8 @@ const common = {
         );
       },
     },
+    // 【補足】`xxx.wasm?binary` 形式の import を、ファイルのバイト列（Uint8Array）として埋め込むプラグイン。
+    // 独自 namespace を使い、onLoad で binary ローダーを適用する。
     {
       name: 'wasm-binary',
       setup(b) {
@@ -119,9 +143,12 @@ for (const file of Object.keys({
   ...result.metafile.inputs,
   ...workers.metafile.inputs,
 })) {
+  // 【補足】wasm-binary 名前空間の仮想パスは実ファイルパスではないためハッシュ対象から外す。
   if (file.startsWith('wasm-binary:')) continue;
   inputs[file] = await hashFile(path.resolve(root, file));
 }
+// 【補足】バンドルに含まれないが検証結果に影響するもの（このディレクトリのスクリプト・README、
+// ルートの package.json / lockfile / tsconfig、scripts/tests の sandbox-runtime テスト）も入力として記録する。
 for (const name of (await fs.readdir(source))
   .filter((name) => name.endsWith('.mjs') || name === 'README.md')
   .sort()) {
@@ -152,6 +179,7 @@ await fs.copyFile(
   path.join(source, 'source-manifest.mjs'),
   path.join(output, 'source-manifest.mjs'),
 );
+// 【補足】出力物すべてのハッシュ。verify.mjs が実行前後に再計算して改ざん・変更がないか確認する。
 const artifacts = {};
 for (const file of await fs.readdir(output))
   artifacts[file] = await hashFile(path.join(output, file));
@@ -170,6 +198,7 @@ await fs.writeFile(
     2,
   ),
 );
+// 【補足】manifest 自体のハッシュも標準出力に出し、証跡（evidence）として保存できるようにする。
 const manifestSha256 = await hashFile(manifestPath);
 if (sourceIdentity.dirty)
   console.warn('WARNING: candidate built from a dirty worktree.');

@@ -10,6 +10,14 @@ import type { PromptBundle } from '../../../prompts/types.js';
 
 /**
  * Returns the description for `Write`.
+ *
+ * 日本語
+ * `Write`（ファイル新規作成・上書きツール）の説明文を返す。
+ * 【補足】このファイルの役割:
+ * bundle が 'lean' なら短縮版、それ以外（'full'）なら詳しい版を返す。
+ * 既存ファイルを上書きすること、作業ディレクトリ外の既存ファイルは先に Read していないと失敗すること、
+ * 部分的な変更には差分だけ送れる Edit ツールを優先することを LLM に伝えている。
+ * 呼び出し元: model-family-sets/core-tool-set.ts の CORE_TOOL_SET.Write ほか、tools/write-file.ts。
  */
 export function getWriteFileDescription(
   bundle: PromptBundle = 'full',

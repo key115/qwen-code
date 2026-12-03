@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: WriteFileTool（LLM がファイルを新規作成・全体上書きするツール、名前は Write）のテスト。
+// 対象は packages/harness/core/src/tools/write-file.ts。Write ツールの最重要の安全策は
+// 「既存ファイルは、先に Read で全体を読んでいて、かつその後に外部で変更されていない場合だけ上書きを許す」
+// という read-before-write 検証。LLM が中身を知らないまま（または古い内容を前提に）上書きして
+// ユーザーの変更を消してしまう事故を防ぐ。読んだ内容は fileReadState（FileStateCache）に記録される。
+// 主な検証項目:
+//   1. 相対パスの解決（セッション / サブエージェントごとの CWD 基準）と、権限チェック対象パスの固定
+//   2. read-before-write: 未読・部分読み・外部変更（staleness）の拒否と、内容が同じなら mtime 変化を許容
+//   3. 会話の再開（resume）や圧縮（compact）後に、記録から復元した読み込み状態でも同じ判定になること
+//   4. フック（PreToolUse / PostToolUse）が入力や出力を書き換えた場合の扱い
+//   5. 実行結果（LLM 向けメッセージ・差分表示・fileWrite 情報）、エラー種別、改行コード / BOM / 権限 / シンボリックリンクの保持
+// テストは os.tmpdir() 配下の実ディレクトリに実際にファイルを書く（ファイルシステムはモックしない）。
+
 import { AlreadyReadFileAttachment } from '../attachments/models/file-attachments.js';
 import { FileAttachment } from '../attachments/models/file-attachments.js';
 import { createPermissionManager } from '../test-utils/config.js';
@@ -15,6 +28,7 @@ import {
   createToolFileStateCache,
   getFileStateResult,
 } from '../utils/fileStateCache.js';
+// 【補足】テスト全体で共有する「読み込み済みファイルの状態キャッシュ」。各テスト前に clear() される。
 const fileReadState = createToolFileStateCache();
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
@@ -49,6 +63,8 @@ import {
   WRITE_FILE_TOOL_NAME,
 } from './tool-names.js';
 
+// 【補足】ワークスペースルート / 計画ファイル（plan mode）用ディレクトリ / 自動メモリ用ディレクトリ。
+// beforeEach で作成し afterEach で削除する。
 const rootDir = path.resolve(os.tmpdir(), 'gemini-cli-test-root');
 const plansDir = path.resolve(os.tmpdir(), 'gemini-cli-test-plans');
 const memoryDir = path.resolve(
@@ -61,12 +77,17 @@ const memoryDir = path.resolve(
 );
 
 // --- MOCKS ---
+// （ここからモック定義）
+// 【補足】JIT コンテキスト（パスに応じてスキルや AGENTS.md を遅延読み込みする仕組み）は本テストの対象外なので無効化する。
 vi.mock('./jit-context.js', () => ({
   activateConditionalSkillsForPath: vi.fn(),
   discoverJitContext: vi.fn().mockResolvedValue(undefined),
 }));
 
 // Mock Config
+// Config（設定オブジェクト）のモック。Write ツールが参照するメソッドだけを最小限用意している。
+// 【補足】ファイル操作は本物の StandardFileSystemService を使う。getPermissionMode / isPlanMode などは
+// vi.fn() にしておき、テストごとに戻り値を切り替えられるようにしている。
 const fsService = new StandardFileSystemService();
 let mockConfig: Config;
 const mockConfigInternal = {
@@ -106,10 +127,17 @@ const mockConfigInternal = {
 };
 
 // --- END MOCKS ---
+// （モック定義ここまで）
 
 /**
  * Helper: seed the FileStateCache so that the write tool's
  * read-before-write validation passes for an existing file.
+ *
+ * 日本語
+ * ヘルパー: FileStateCache に「読み込み済み」の記録を入れておき、既存ファイルに対する
+ * Write ツールの read-before-write 検証が通るようにする。
+ * 【補足】timestamp に現在の mtime を入れる＝「最後に読んだ時点からファイルは変わっていない」状態を作る。
+ * offset / limit が undefined なのは「ファイル全体を読んだ」ことを表す。
  */
 function seedFileStateCache(filePath: string, content: string): void {
   const fileStat = fs.statSync(filePath);
@@ -123,6 +151,9 @@ function seedFileStateCache(filePath: string, content: string): void {
 }
 
 describe('WriteFileTool', () => {
+  // 【補足】シェルで cd した後の相対パスは、そのセッションの CWD（sub/）基準で解決されること。
+  // build() 時点で解決したパスに固定（pin）されるので、実行前に CWD が戻っても書き込み先は sub/note.txt のまま。
+  // ディレクトリを指すパスは検証エラーになることも確認する。
   it('validates and writes relative paths under the session cwd after cd', async () => {
     const child = path.join(fs.realpathSync(rootDir), 'sub');
     fs.mkdirSync(child);
@@ -147,6 +178,8 @@ describe('WriteFileTool', () => {
     expect(fs.existsSync(path.join(rootDir, 'note.txt'))).toBe(false);
   });
 
+  // 【補足】サブエージェント（runWithCwdOverride）や別セッション（second）の CWD はそれぞれ独立し、
+  // 相対パスの解決結果が互いに影響しないこと。
   it('keeps writes in an agent cwd independent of another session', () => {
     const second = { ...mockConfig } as Config;
     initializeShellSession(second, plansDir);
@@ -165,6 +198,9 @@ describe('WriteFileTool', () => {
     );
   });
 
+  // 【補足】build() は params.file_path 自体を絶対パスに書き換えて固定する。そのため承認待ちの間に CWD が変わっても、
+  // 権限チェック（deny ルール Edit(/sub/**)）は実際に書き込む sub/note.txt に対して行われ、拒否されること。
+  // パスが固定されないと「チェックしたパス」と「書き込むパス」がずれる TOCTOU 的な抜け穴になる。
   it('checks permissions against the pinned child file even if cwd changes before approval', async () => {
     const child = path.join(fs.realpathSync(rootDir), 'sub');
     fs.mkdirSync(child);
@@ -200,6 +236,10 @@ describe('WriteFileTool', () => {
     expect(fs.existsSync(input.file_path)).toBe(false);
   });
 
+  // 【補足】会話履歴から読み込み状態を復元する際、1 つのメッセージに複数の Read 結果があるのに
+  // 出力置換情報（readOutputReplacement）が無関係なファイルを指している、という壊れたメタデータの場合は、
+  // どのファイルも「読み込み済み」とは見なさず Write を拒否すること（安全側に倒す）。
+  // その後に本物の Read を行えば Write できることも確認する。
   it('refuses Write recovery after restoring malformed multi-result replacement metadata', async () => {
     const { restoreToolFileReadState } = await import(
       '../attachments/transcript-state.js'
@@ -275,6 +315,12 @@ describe('WriteFileTool', () => {
     expect(fs.readFileSync(files[1], 'utf8')).toBe('replacement');
   });
 
+  // 【補足】PostToolUse フックが Read の出力を差し替えた（updatedToolOutput）場合、LLM は本当のファイル内容を
+  // 見ていないので、その Read は「部分読み」扱いとなり Write の根拠にならないこと。
+  // この扱いがスケジューラーでの結果変換 → 履歴メッセージ化 → JSON 保存 → 再開（resume）を経ても保たれ、
+  // SDK 向け出力には内部用フィールド readOutputReplacement が漏れないことを確認する。
+  // 差し替え値は文字列・空文字・別ファイルを指すオブジェクトの 3 パターン。
+  // 【補足】テスト内の `await import(...)` は動的 import。必要なモジュールをこのテストの中でだけ読み込んでいる。
   it.each([
     '1\tvisible',
     '',
@@ -338,6 +384,8 @@ describe('WriteFileTool', () => {
       expect(read.readOutputReplacement).toBe(file);
       expect(isFullFileRead(live.fileReadState.get(file)!)).toBe(false);
       // The original request can differ from the actual invocation after PreToolUse.
+      // PreToolUse フックを経た後は、元のリクエストと実際の呼び出し内容が異なることがある。
+      // 【補足】そのため request.args は 'original.txt' とし、復元時にこちらのパスが誤って既読扱いされないことを確認する。
       const request = {
         callId: 'r',
         name: 'Read',
@@ -416,6 +464,9 @@ describe('WriteFileTool', () => {
     },
   );
 
+  // 【補足】Jupyter Notebook（.ipynb）を範囲指定で Read した記録が、再開（resume）・圧縮（compact）・
+  // 遅延圧縮（deferred compact。復元用の添付を後から履歴に足す）の後にも復元され、
+  // NotebookEdit ツールでセル編集ができることを確認する。
   it.each(['resume', 'compact', 'deferred compact'])(
     'restores Notebook Read for NotebookEdit after %s',
     async (mode) => {
@@ -575,9 +626,13 @@ describe('WriteFileTool', () => {
     },
   );
 
+  // 【補足】テスト対象のツールと外部用一時ディレクトリ。beforeEach で毎回作り直す。
   let tool: WriteFileTool;
   let tempDir: string;
 
+  // 【補足】PreToolUse フックが Read の入力を書き換え（limit: 1 を追加）て範囲を絞った場合、
+  // 再開後もその範囲（offset 1, limit 1）が記録として復元され、isPartialView ではない範囲読みとして扱われること。
+  // ファイルが変更されていなければ Write が許可されることを確認する。
   it('restores a hook-narrowed range across resume and allows Write while unchanged', async () => {
     const { ReadFileTool } = await import('./read-file.js');
     const { createAttachmentContext } = await import(
@@ -687,6 +742,9 @@ describe('WriteFileTool', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('replacement');
   });
 
+  // 【補足】@メンションでファイルを添付した際、大きすぎて内容が途中で切り詰められた（truncated）場合は、
+  // LLM は全体を見ていないので全体上書きを拒否すること。生の添付・再開後・再添付後・
+  // 旧形式の「既読」通知（AlreadyReadFileAttachment）・その通知だけが残った履歴、のどの状態でも同じ判定になること。
   it('refuses a full overwrite after a real truncated file attachment', async () => {
     const { createAttachmentContext } = await import(
       '../attachments/get-attachments.js'
@@ -772,6 +830,7 @@ describe('WriteFileTool', () => {
     }
   });
 
+  // 【補足】復元された部分読みの記録があっても、その後に本物の全体 Read を行えば記録が置き換わり、Write できること。
   it('allows Write after a real full Read replaces a restored partial baseline', async () => {
     const { ReadFileTool } = await import('./read-file.js');
     const { createAttachmentContext } = await import(
@@ -814,6 +873,9 @@ describe('WriteFileTool', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('replacement');
   });
 
+  // 【補足】Write の復旧ポリシー: 読み込み記録がまったく無い（missing）既存ファイルでも、Read 権限が自動許可されている
+  // 状況なら上書きを認める（write-file.ts の prepareWrite() の例外条件）。一方、部分読み（partial）・
+  // 古い記録（stale）・Notebook（.ipynb は例外の対象外）の場合は拒否し、元の内容を残すこと。
   it.each(['missing', 'partial', 'stale', 'notebook'])(
     'applies Write recovery policy for %s',
     async (kind) => {
@@ -867,6 +929,10 @@ describe('WriteFileTool', () => {
     },
   );
 
+  // 【補足】起動オプション --tools で Bash と Write だけを有効にした（Read ツールが無い）場合:
+  //   1. 新規ファイルは読まずに作成できる
+  //   2. 既存ファイルは未読なので拒否される（--tools は「使えるツールの指定」であって安全検証の免除ではない）
+  //   3. Bash の `cat` で読んだこと（recordShellFileReads で記録）は既読として扱われ、上書きできる
   it('keeps --tools Bash Write as availability-only for guarded writes', async () => {
     const permission = createPermissionManager({
       cwd: rootDir,
@@ -929,10 +995,12 @@ describe('WriteFileTool', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     // Create a unique temporary directory for files created outside the root
+    // ワークスペースルート外に作るファイル用に、一意な一時ディレクトリを作成する
     tempDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'write-file-test-external-'),
     );
     // Ensure the rootDir and plansDir for the tool exists
+    // ツールが使う rootDir と plansDir（とメモリ用ディレクトリ）が存在するようにする
     if (!fs.existsSync(rootDir)) {
       fs.mkdirSync(rootDir, { recursive: true });
     }
@@ -950,6 +1018,8 @@ describe('WriteFileTool', () => {
       getProjectMemoryTempDir: vi.fn().mockReturnValue(memoryDir),
     };
 
+    // 【補足】mockConfigInternal を土台に、ワークスペース判定（isPathAllowed / validatePathAccess）を
+    // 本物に近い形で実装した Config を組み立てる。`this: Config` は TS で this の型を明示する書き方。
     mockConfig = {
       ...mockConfigInternal,
       getWorkspaceContext: () => workspaceContext,
@@ -975,20 +1045,24 @@ describe('WriteFileTool', () => {
     } as unknown as Config;
 
     // Reset mocks before each test
+    // 各テストの前にモックの戻り値を既定値へ戻す
     mockConfigInternal.getPermissionMode.mockReturnValue('default');
     mockConfigInternal.setPermissionMode.mockClear();
     mockConfigInternal.isPlanMode.mockReturnValue(false);
     mockConfigInternal.isAutoMemoryUserScopeEnabled.mockReturnValue(false);
 
+    // 【補足】このテスト用 Config を「シェルセッション」として登録し、CWD を rootDir にする（相対パス解決の基準）。
     initializeShellSession(mockConfig, rootDir);
     tool = new WriteFileTool(mockConfig);
 
     // Clear the file state cache before each test
+    // 各テストの前に、読み込み状態キャッシュを空にする
     fileReadState.clear();
   });
 
   afterEach(() => {
     // Clean up the temporary directories
+    // 一時ディレクトリを後片付けする
     if (fs.existsSync(tempDir)) {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -1004,6 +1078,8 @@ describe('WriteFileTool', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】build()（パラメータ検証と呼び出しオブジェクト = invocation の生成）と、権限確認前の事前検証
+  // validateBeforePermission() のテスト。未読・部分読み・外部変更の拒否もここで確認する。
   describe('build', () => {
     it('should return an invocation for a valid absolute path within root', () => {
       const params = {
@@ -1033,6 +1109,10 @@ describe('WriteFileTool', () => {
       };
       // Path boundary is decided by the permission pipeline, not the tool's
       // parameter self-check. build() no longer rejects out-of-workspace paths.
+      //
+      // 日本語
+      // パスがワークスペース境界内かどうかは、ツール自身のパラメータ検証ではなく権限パイプラインが判断する。
+      // build() はもうワークスペース外のパスを拒否しない。
       expect(() => tool.build(params)).not.toThrow();
     });
 
@@ -1054,7 +1134,7 @@ describe('WriteFileTool', () => {
       const params = {
         file_path: dirAsFilePath,
         content: null,
-      } as unknown as WriteFileToolParams; // Intentionally non-conforming
+      } as unknown as WriteFileToolParams; // Intentionally non-conforming （わざと型に合わない値にしている）
       expect(() => tool.build(params)).toThrow('params/content must be string');
     });
 
@@ -1068,6 +1148,9 @@ describe('WriteFileTool', () => {
       expect(() => tool.build(params)).toThrow(`Missing or empty "file_path"`);
     });
 
+    // 【補足】一度も読んでいない既存ファイルへの上書きは、実行時に拒否され、ファイル内容は変わらないこと。
+    // 次のテストは同じ判定が権限確認ダイアログの前（validateBeforePermission）でも行われること。
+    // 事前に弾くことで、ユーザーに承認させた後で失敗する無駄を防ぐ。
     it('should reject unread writes at execution without changing the file', async () => {
       const filePath = path.join(rootDir, 'unread-file.txt');
       fs.writeFileSync(filePath, 'existing content');
@@ -1116,6 +1199,7 @@ describe('WriteFileTool', () => {
       fs.writeFileSync(filePath, 'existing content', 'utf8');
 
       // Seed cache with isPartialView = true
+      // isPartialView = true（一部しか見ていない）の記録をキャッシュに入れる
       const fileStat = fs.statSync(filePath);
       fileReadState.set(filePath, {
         content: 'existing content',
@@ -1140,9 +1224,10 @@ describe('WriteFileTool', () => {
       fs.writeFileSync(filePath, 'original content', 'utf8');
 
       // The file contents, not only its mtime, changed after the cached read.
+      // キャッシュに記録した読み込みの後で、mtime だけでなくファイル内容そのものが変わった状況。
       fileReadState.set(filePath, {
         content: 'original content',
-        timestamp: 0, // Very old timestamp
+        timestamp: 0, // Very old timestamp （非常に古いタイムスタンプ）
         offset: undefined,
         limit: undefined,
       });
@@ -1177,6 +1262,7 @@ describe('WriteFileTool', () => {
     it('should allow write to new file without read', () => {
       const filePath = path.join(rootDir, 'brand-new-file.txt');
       // File does not exist, no read required
+      // ファイルが存在しないので、事前の Read は不要
       const params = {
         file_path: filePath,
         content: 'new content',
@@ -1186,6 +1272,8 @@ describe('WriteFileTool', () => {
     });
   });
 
+  // 【補足】execute()（実際の書き込み）の結果検証。llmContent = LLM に返す文、returnDisplay = UI に表示する差分、
+  // fileWrite = 書き込みの記録（元の内容・AI の提案・実際に書いた内容）、toolUseResult = 構造化された結果。
   describe('execute', () => {
     const abortSignal = new AbortController().signal;
 
@@ -1205,6 +1293,8 @@ describe('WriteFileTool', () => {
       expect(writtenContent).toBe(content);
     });
 
+    // 【補足】既存内容の読み取り（readFileWithMetadata）が失敗した場合、書き込まずに FILE_WRITE_FAILURE を返すこと。
+    // 最後に chmod で権限を戻しているのは、afterEach の削除を失敗させないため。
     it('should return error if readOriginalContent returns an error during execute', async () => {
       const filePath = path.join(rootDir, 'execute_error_file.txt');
       const params = { file_path: filePath, content: 'test content' };
@@ -1238,12 +1328,14 @@ describe('WriteFileTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // Simple create message
+      // 簡潔な「作成しました」メッセージ
       expect(result.llmContent).toContain('File created successfully at:');
       expect(result.llmContent).toContain('no need to read it back');
       expect(result.toolUseResult).toMatchObject({ content, filePath });
       expect(fs.existsSync(filePath)).toBe(true);
       const writtenContent = await fsService.readTextFile(filePath);
       // Raw content written as-is, no correction
+      // 内容は LLM による補正なしで、そのまま書き込まれる
       expect(writtenContent).toBe(content);
       const display = result.returnDisplay as FileDiff;
       expect(display.fileName).toBe('execute_new_file.txt');
@@ -1267,6 +1359,7 @@ describe('WriteFileTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // Simple update message
+      // 簡潔な「更新しました」メッセージ
       expect(result.llmContent).toContain('has been updated successfully.');
       expect(result.llmContent).toContain('no need to read it back');
       expect(result.toolUseResult).toMatchObject({
@@ -1275,6 +1368,7 @@ describe('WriteFileTool', () => {
       });
       const writtenContent = await fsService.readTextFile(filePath);
       // Raw content written, no correction
+      // 補正なしの内容がそのまま書き込まれる
       expect(writtenContent).toBe(proposedContent);
       expect(result.fileWrite).toEqual({
         filePath,
@@ -1293,6 +1387,9 @@ describe('WriteFileTool', () => {
       );
     });
 
+    // 【補足】ユーザーが承認ダイアログで内容を編集した場合（modified_by_user）、fileWrite には AI の提案と
+    // 実際に書いた内容を区別して記録すること。また LLM は自分の提案と違う内容になったと知る必要があるため、
+    // 「読み直し不要（no need to read it back）」のヒントは付けないこと。
     it('keeps the AI proposal separate from user-modified written content', async () => {
       const filePath = path.join(rootDir, 'execute_user_modified.txt');
       const initialContent = 'Initial content.';
@@ -1321,6 +1418,9 @@ describe('WriteFileTool', () => {
       expect(result.llmContent).not.toContain('no need to read it back');
     });
 
+    // 【補足】呼び出しごとに渡されたキャッシュ（ctx.fileReadState）を更新し、グローバル側は更新しないこと。
+    // フックが書き込みパラメータを変更した場合は、LLM が見ていない内容が書かれたので
+    // contentNotInModelContext=true とし、「読み直し不要」の代わりに「フックが変更した」旨を伝えること。
     it.each([false, true])(
       'uses the invocation cache for feedback (input modified by hook=%s)',
       async (inputModifiedByHook) => {
@@ -1352,6 +1452,8 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】書き込み自体は成功したが、その直後の stat（mtime 取得）に失敗した場合は、成功は維持しつつ
+    // 読み込み状態を記録せず「読み直し不要」のヒントも出さないこと（正確な mtime が無いと後の staleness 判定ができないため）。
     it('keeps write success without the hint if post-write stat fails', async () => {
       const filePath = path.join(rootDir, 'stat-feedback.txt');
       const stat = vi.spyOn(fsPromises, 'stat');
@@ -1378,6 +1480,8 @@ describe('WriteFileTool', () => {
       }
     });
 
+    // 【補足】書き込み後のファイル変更フック（fireFileChangedEvent）中に別の処理が読み込み状態を置き換えた場合、
+    // 書き込み結果はその新しい状態に結び付けず、上書きもしないこと。
     it('does not bind a write result to a state replaced before feedback is built', async () => {
       const filePath = path.join(rootDir, 'replaced-feedback.txt');
       let laterState: ReturnType<typeof fileReadState.get>;
@@ -1400,6 +1504,9 @@ describe('WriteFileTool', () => {
       expect(fileReadState.get(filePath)).toBe(laterState);
     });
 
+    // 【補足】PostToolUse フック（例: フォーマッター）が書き込み直後に内容を変え、しかも mtime を元に戻した場合でも、
+    // 内容の変化を検出して「読み直し不要」のヒントを取り下げ、「フックがファイルを変更した」通知を出すこと。
+    // mtime だけで判断していると、LLM が古い内容を正しいと思い込んでしまう。
     it('withdraws a real Write hint when PostToolUse changes content but preserves mtime', async () => {
       const filePath = path.join(rootDir, 'post-hook-feedback.txt');
       vi.spyOn(mockConfig, 'getHookSystem').mockReturnValue({
@@ -1436,6 +1543,7 @@ describe('WriteFileTool', () => {
       expect(result.toolUseResult).toMatchObject({ content: 'written' });
     });
 
+    // 【補足】親ディレクトリが無ければ自動で作成してから書き込むこと。
     it('should create directory if it does not exist', async () => {
       const dirPath = path.join(rootDir, 'new_dir_for_write');
       const filePath = path.join(dirPath, 'file_in_new_dir.txt');
@@ -1452,6 +1560,8 @@ describe('WriteFileTool', () => {
       expect(fs.readFileSync(filePath, 'utf8')).toBe(content);
     });
 
+    // 【補足】modified_by_user が true のときだけ「ユーザーが content を変更した」旨を LLM に伝えること。
+    // `$testCase` はパラメータオブジェクトの値をテスト名に埋め込む vitest の記法。
     it.each([
       {
         modified_by_user: true,
@@ -1500,6 +1610,8 @@ describe('WriteFileTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // LLM gets simple "File created" message, not a diff
+      // LLM には差分ではなく、簡潔な「File created」メッセージだけを返す
+      // 【補足】書いた内容は LLM 自身が知っているので、差分を返すとトークンの無駄になる。
       expect(result.llmContent).toContain('File created successfully at:');
       expect(result.llmContent).not.toContain('Here is the updated code:');
     });
@@ -1517,6 +1629,7 @@ describe('WriteFileTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // LLM gets simple "updated successfully" message, not a diff
+      // LLM には差分ではなく、簡潔な「updated successfully」メッセージだけを返す
       expect(result.llmContent).toContain('has been updated successfully.');
       expect(result.llmContent).not.toContain('Here is the updated code:');
     });
@@ -1531,6 +1644,8 @@ describe('WriteFileTool', () => {
       await invocation.execute(abortSignal);
 
       // Verify the cache was updated with the written content
+      // 書き込んだ内容でキャッシュが更新されたことを確認する
+      // 【補足】これにより、続けて同じファイルを Write / Edit するときに再度 Read する必要がなくなる。
       const fileStateCache = fileReadState;
       const cachedState = fileStateCache.get(filePath);
       expect(cachedState).toBeDefined();
@@ -1540,6 +1655,8 @@ describe('WriteFileTool', () => {
     });
   });
 
+  // 【補足】ワークスペース境界の検証は build() ではなく権限パイプラインの責務になったことの確認。
+  // build() はワークスペース外や plans ディレクトリから抜け出すパスでも例外にしない。
   describe('workspace boundary validation', () => {
     it('should validate paths are within workspace root', () => {
       const params = {
@@ -1555,6 +1672,7 @@ describe('WriteFileTool', () => {
         content: 'test content',
       };
       // Boundary enforcement moved to the permission pipeline.
+      // 境界の強制は権限パイプラインに移った。
       expect(() => tool.build(params)).not.toThrow();
     });
 
@@ -1572,9 +1690,11 @@ describe('WriteFileTool', () => {
         content: 'malicious',
       };
       // Boundary enforcement moved to the permission pipeline.
+      // 境界の強制は権限パイプラインに移った。
       expect(() => tool.build(params)).not.toThrow();
     });
 
+    // 【補足】UNC パス（Windows のネットワーク共有 \\server\share）は、検証段階でファイルシステムに問い合わせないこと。
     it.each([
       ['forward slashes', '//network-share/output.txt'],
       ['backslashes', '\\\\server\\share\\file.txt'],
@@ -1585,12 +1705,21 @@ describe('WriteFileTool', () => {
         // writes. Validation returning null is the proof that it never stat'ed
         // the path — that call is the SMB handshake this change exists to
         // avoid, and reaching it would have produced a validation error.
+        //
+        // 日本語
+        // 可否の判断は権限レイヤーの役目で、そこでネットワーク上への書き込みは拒否される。
+        // 検証が null を返すことが、パスを stat しなかった証拠になる。その stat こそが
+        // この変更で避けたい SMB ハンドシェイク（ネットワーク接続。遅延や認証情報の送出を招く）であり、
+        // もし到達していれば検証エラーになっていたはず。
         const params = { file_path: filePath, content: 'test' };
         expect(tool.validateToolParams(params)).toBeNull();
       },
     );
   });
 
+  // 【補足】書き込み失敗時の errno（EACCES = 権限なし、ENOSPC = 空き容量なし、EISDIR = ディレクトリ、その他）に応じて、
+  // 適切な ToolErrorType と読みやすいメッセージを返すこと。writeTextContent をモックして失敗を発生させる。
+  // EISDIR のケースでは existsSync を差し替え、「新規ファイル」として書き込みに進ませている。
   describe('specific error types for write failures', () => {
     const abortSignal = new AbortController().signal;
 
@@ -1682,9 +1811,15 @@ describe('WriteFileTool', () => {
     );
   });
 
+  // 【補足】「読み込み状態の検証の一貫性（parity）」のテスト群。ReadFileTool が記録した状態と、
+  // Write 側の検証（事前検証 validateBeforePermission と実行時 execute の両方）が同じ判断になることを確認する。
+  // 大きなファイルの Read では、メモリ節約のためキャッシュの content を空にし（compaction）、
+  // 代わりに内容のフィンガープリント（指紋 = ハッシュ等）で同一性を判定する点がポイント。
   describe('read-state validation parity', () => {
     const signal = new AbortController().signal;
 
+    // 【補足】Read は既定で最大 2000 行（1 ページ）まで読む。2000 行以下なら全体読みとして Write を許可し
+    // （mtime を進めても内容の指紋が一致すれば OK）、2001 行なら部分読み（isPartialView）として拒否すること。
     it.each([1999, 2000, 2001])(
       'preserves default-page write guards after cache compaction (%i lines)',
       async (totalLines) => {
@@ -1701,6 +1836,7 @@ describe('WriteFileTool', () => {
         const baseline = fileReadState.get(file)!;
         expect(baseline.content).toBe('');
         // Exercise the fingerprint path as well as the unchanged-mtime path.
+        // mtime が変わらない経路だけでなく、フィンガープリント（内容の指紋）で照合する経路も通す。
         if (totalLines <= 2000) {
           fs.utimesSync(file, new Date(), new Date(baseline.timestamp + 2000));
         }
@@ -1728,6 +1864,7 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】1 行が非常に長い大きなファイルを全体 Read した後（キャッシュ content は空に圧縮）でも、Write は許可されること。
     it.each([undefined, 100])(
       'allows Write after a full Read compacts a large file (limit=%s)',
       async (limit) => {
@@ -1751,6 +1888,8 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】圧縮済みの全体 Read の後、mtime が変わった場合は指紋で内容を照合し、本当に変わっていれば
+    // FILE_UNEXPECTEDLY_MODIFIED で拒否、内容が同じなら許可すること。
     it.each([false, true])(
       'checks content fingerprints after a compacted full Read (changed=%s)',
       async (changed) => {
@@ -1782,6 +1921,7 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】offset / limit を明示した範囲 Read でも、ファイルが変わっていなければ Write を許可すること。
     it.each([1, 2])(
       'allows Write after an unchanged explicit range Read (offset=%s)',
       async (offset) => {
@@ -1806,6 +1946,8 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】範囲 Read の記録では全体の内容を照合できないため、mtime が変わったら（事前検証の前でも後でも）
+    // 変更ありとして拒否すること。
     it.each([false, true])(
       'rechecks a compacted explicit-range baseline when mtime changes (after preflight=%s)',
       async (afterPreflight) => {
@@ -1846,6 +1988,8 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】BOM（\uFEFF、ファイル先頭の文字コード識別子）付き・CRLF 改行のファイル。キャッシュには BOM を除き
+    // LF に正規化した内容が入る。内容が同じなら mtime が変わっても許可し、書き込み時は元の CRLF を維持すること。
     it.each([false, true])(
       'accepts unchanged BOM content (touch after build=%s)',
       async (touchAfterBuild) => {
@@ -1872,6 +2016,7 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】逆に BOM 付きファイルの内容が実際に外部で変わった場合は拒否すること。
     it('rejects changed BOM content after a full Read', async () => {
       const file = path.join(rootDir, 'bom-changed.txt');
       fs.writeFileSync(file, '\uFEFForiginal\r\ncontent');
@@ -1887,6 +2032,7 @@ describe('WriteFileTool', () => {
       expect(result.error).toBeDefined();
     });
 
+    // 【補足】全体 Read 後に mtime だけが変わった（内容は同じ）場合は許可し、CRLF 改行も維持すること。
     it.each([undefined, 100])(
       'accepts mtime-only changes before build after a full Read (limit=%s)',
       async (limit) => {
@@ -1907,6 +2053,7 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】CRLF の内容を書き込んだ後も、キャッシュには正規化された内容が記録され、続く Write が通ること。
     it('keeps a normalized read state after writing CRLF content', async () => {
       const file = path.join(rootDir, 'write-crlf-state.txt');
       expect(
@@ -1923,6 +2070,7 @@ describe('WriteFileTool', () => {
       ).not.toThrow();
     });
 
+    // 【補足】limit: 1 の部分 Read は、ファイルが変わっていなくても全体読みとは見なさず、mtime 変化時は拒否すること。
     it('does not treat an unchanged partial Read as a complete file', async () => {
       const file = path.join(rootDir, 'partial-read.txt');
       fs.writeFileSync(file, 'first\nsecond\nthird');
@@ -1938,6 +2086,7 @@ describe('WriteFileTool', () => {
       expect(fs.readFileSync(file, 'utf8')).toBe('first\nsecond\nthird');
     });
 
+    // 【補足】内容照合のためのファイル読み取りに失敗したら、安全側に倒して書き込みを拒否すること（fail closed）。
     it('fails closed when full-content verification cannot read the file', async () => {
       const file = path.join(rootDir, 'verification-error.txt');
       fs.writeFileSync(file, 'original');
@@ -1960,6 +2109,9 @@ describe('WriteFileTool', () => {
       expect(fs.readFileSync(file, 'utf8')).toBe('original');
     });
 
+    // 【補足】ファイル履歴（巻き戻し用のバックアップ。fileHistory.trackEdit）を記録している最中に、
+    // 外部でファイルが作成・変更された場合も検出して上書きしないこと。
+    // 元々ファイルが無かった場合は FILE_WRITE_FAILURE、あった場合は FILE_UNEXPECTEDLY_MODIFIED になる。
     it.each([false, true])(
       'preserves a file changed during history work (initially missing=%s)',
       async (missing) => {
@@ -1992,6 +2144,7 @@ describe('WriteFileTool', () => {
       },
     );
 
+    // 【補足】履歴記録中に mtime だけが変わった（内容は同じ）場合は、書き込みを許可すること。
     it('allows an mtime-only change during history work after a full Read', async () => {
       const file = path.join(rootDir, 'history-touch.txt');
       fs.writeFileSync(file, 'original');
@@ -2020,6 +2173,8 @@ describe('WriteFileTool', () => {
     });
   });
 
+  // 【補足】二段階目の鮮度（staleness）チェック。build()（承認前）の後、execute() までの間に
+  // 外部でファイルが変更される競合（レースコンディション）を、実行直前にもう一度確認して防ぐ。
   describe('second staleness check in execute', () => {
     const abortSignal = new AbortController().signal;
 
@@ -2034,6 +2189,11 @@ describe('WriteFileTool', () => {
 
       // Simulate external modification after validation but before execute:
       // Update the file on disk so its mtime is newer than the cached timestamp.
+      //
+      // 日本語
+      // 検証後・実行前に外部で変更された状況を再現する:
+      // ディスク上のファイルを更新し、mtime をキャッシュのタイムスタンプより新しくする。
+      // 【補足】50ms 待つのは、ファイルシステムの mtime 分解能で同じ時刻にならないようにするため。
       await new Promise((resolve) => setTimeout(resolve, 50));
       fs.writeFileSync(filePath, 'externally modified content', 'utf8');
 
@@ -2052,10 +2212,15 @@ describe('WriteFileTool', () => {
 
       const params = { file_path: filePath, content: 'updated content' };
       // Build while cache is fresh (validation passes)
+      // キャッシュが新しいうちに build する（検証は通る）
       const invocation = tool.build(params);
 
       // Now simulate: between validation and execute, the file was "touched"
       // but content is unchanged. Update mtime to be newer than cached timestamp.
+      //
+      // 日本語
+      // 次に、検証と実行の間にファイルが「touch」されたが内容は変わっていない状況を再現する。
+      // mtime をキャッシュのタイムスタンプより新しくする。
       await new Promise((resolve) => setTimeout(resolve, 50));
       fs.writeFileSync(filePath, content, 'utf8');
 
@@ -2063,19 +2228,25 @@ describe('WriteFileTool', () => {
 
       // Second staleness check compares content for full reads; content matches,
       // so the write should succeed.
+      //
+      // 日本語
+      // 二段階目のチェックは、全体読みの場合は内容を比較する。内容が一致するので書き込みは成功するはず。
       expect(result.llmContent).toContain('has been updated successfully.');
       expect(result.error).toBeUndefined();
     });
   });
 
+  // 【補足】改行コードの扱い: 既存ファイルの CRLF は維持し（LLM は LF で書いてくるため変換する）、
+  // 新規ファイルは LF のまま書くこと。Windows ユーザーのファイルを勝手に LF に変えて差分だらけにしないため。
   describe('encoding and line ending preservation', () => {
     const abortSignal = new AbortController().signal;
 
     it('should preserve CRLF line endings for existing files', async () => {
       const filePath = path.join(rootDir, 'crlf_file.txt');
       // Write a file with CRLF endings directly (raw bytes)
+      // CRLF 改行のファイルを直接（生バイトで）書き込む
       fs.writeFileSync(filePath, 'line1\r\nline2\r\nline3\r\n', 'utf8');
-      seedFileStateCache(filePath, 'line1\nline2\nline3\n'); // LF-normalized in cache
+      seedFileStateCache(filePath, 'line1\nline2\nline3\n'); // LF-normalized in cache （キャッシュには LF に正規化した内容が入る）
 
       const params = {
         file_path: filePath,
@@ -2086,6 +2257,7 @@ describe('WriteFileTool', () => {
 
       expect(result.error).toBeUndefined();
       // Read back raw bytes to verify CRLF was preserved
+      // 生のバイトを読み戻して、CRLF が維持されたことを確認する
       const rawContent = fs.readFileSync(filePath, 'utf8');
       expect(rawContent).toBe('new line1\r\nnew line2\r\nnew line3\r\n');
     });
@@ -2103,10 +2275,13 @@ describe('WriteFileTool', () => {
       const rawContent = fs.readFileSync(filePath, 'utf8');
       expect(rawContent).toBe('line1\nline2\nline3\n');
       // No CRLF should be introduced
+      // CRLF が混入していないこと
       expect(rawContent).not.toContain('\r\n');
     });
   });
 
+  // 【補足】計画モード（plan mode）では通常、書き込みは計画ファイル（plans ディレクトリ）へ振り替えられる。
+  // ただし自動メモリ用ディレクトリへの書き込みは例外として本来のパスに書き込み、同名の計画ファイルは変更しないこと。
   describe('plan mode memory writes', () => {
     const abortSignal = new AbortController().signal;
 
@@ -2133,6 +2308,9 @@ describe('WriteFileTool', () => {
     });
   });
 
+  // 【補足】アトミック書き込み（一時ファイルに書いてから rename で置き換える方式）でも、
+  // シンボリックリンクを壊さずリンク先の実ファイルを更新すること、元のファイル権限（実行ビット）を保つことを確認する。
+  // 素朴に rename すると、リンクが通常ファイルに置き換わったり権限が既定値に戻ったりする。
   describe('atomic write and symlink handling', () => {
     const abortSignal = new AbortController().signal;
 
@@ -2151,8 +2329,10 @@ describe('WriteFileTool', () => {
 
       expect(result.error).toBeUndefined();
       // Target file should have the new content
+      // リンク先のファイルが新しい内容になっていること
       expect(fs.readFileSync(targetPath, 'utf8')).toBe(content);
       // Symlink should still exist
+      // シンボリックリンクがそのまま残っていること
       expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
     });
 
@@ -2169,6 +2349,7 @@ describe('WriteFileTool', () => {
       expect(result.error).toBeUndefined();
       const stats = fs.statSync(filePath);
       // Check that execute permission is preserved (0o755 & 0o111 = 0o111)
+      // 実行権限が保たれていることを確認する（0o755 & 0o111 = 0o111）
       expect(stats.mode & 0o111).toBe(0o111);
     });
   });

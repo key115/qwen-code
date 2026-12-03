@@ -12,7 +12,21 @@ import {
   readProcStartToken,
 } from './process-liveness.js';
 
-/** A PID that is essentially certain not to be running. */
+// 【補足】このファイルの役割: process-liveness.ts（「この PID のプロセスはまだ生きているか」
+// 「記録したプロセスと今その PID で動いているプロセスは同一か」を判定するユーティリティ）の単体テスト。
+// 本番では services/session-registry.ts（実行中セッションの登録簿）などが、死んだセッションの記録を
+// 掃除（sweep）する際に使う。判定を誤ると「生きているセッションの記録を消す」事故になるため、
+// 迷ったら「生きている」側に倒す方針を多くのテストで固定している。
+// 主な検証:
+//   - isPidAlive: process.kill(pid, 0) の結果の解釈（EPERM/EACCES は他ユーザーのプロセス＝生存、
+//     ESRCH は不在）と、終了済みだが回収されていないゾンビ（状態 Z）を死亡扱いにすること
+//   - readProcStartToken: /proc/<pid>/stat の 22 番目のフィールド（起動時刻）と boot_id から
+//     「<boot_id>:<起動時刻>」のトークンを作る。PID が再利用されても別プロセスだと見分けるため
+//   - readPidNamespaceId / isSameProcess
+// /proc は Linux 固有なので、多くのテストは withFakeProc() で fs と process.platform を偽装し、
+// どの OS の CI でもパーサーを検証できるようにしている。
+
+/** A PID that is essentially certain not to be running. （まず確実に動いていない PID） */
 const DEAD_PID = 0x7ffffffe;
 
 const FAKE_BOOT_ID = '1e0d09fd-4d0b-4b9d-9d1b-2f0c1a3b4c5d';
@@ -27,12 +41,25 @@ const BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
  * of field 22 in a real line is also a plain integer — so reading the
  * wrong index off a real process still yields something that looks like a
  * valid token.
+ *
+ * 日本語
+ * 人工的に作った `/proc/<pid>/stat` の 1 行。
+ *
+ * `readProcStartToken` のフィールド位置の計算は、偽物を使わないとテストできない: 本物の `/proc` の
+ * エントリに「')' を含む comm」「数値でないフィールド 22」「boot id の欠如」を持たせることはできず、
+ * しかも本物の行ではフィールド 22 の前後もすべてただの整数なので、誤った位置を読んでも
+ * 有効なトークンらしきものが得られてしまう。
+ * 【補足】stat の形式は「pid (comm) state ppid ...」。comm はプロセス名で、空白や ')' を含み得るため、
+ * 最後の ')' を基準に後ろのフィールドを数える必要がある。
  */
 function statLine(comm: string, startTime: string, state = 'S'): string {
   // Fields 3..22. Once the parenthesised `comm` is stripped, field N sits
   // at index N - 3, so `startTime` (field 22, `starttime`) is the
   // twentieth entry. The neighbours are deliberately distinct values so an
   // off-by-one read is visible. Field 3 is the process state.
+  // フィールド 3〜22。括弧付きの `comm` を取り除くと、フィールド N は添字 N - 3 に位置するので、
+  // `startTime`（フィールド 22、`starttime`）は 20 番目の要素になる。前後の値はわざと異なる値にして、
+  // 1 つずれた読み取りが分かるようにしている。フィールド 3 はプロセスの状態（S=スリープ、Z=ゾンビ など）。
   // prettier-ignore
   const fields = [
     state, '1', '2', '3', '4', '-1', '4194304', '100', '0', '200',
@@ -53,6 +80,12 @@ interface FakeProc {
  * Load a fresh copy of the module with `/proc` served out of `files` and
  * the platform forced to Linux, so the parser is exercised on every CI
  * runner rather than only the Linux one.
+ *
+ * 日本語
+ * `/proc` の内容を `files` から返し、プラットフォームを Linux に偽装した状態で、モジュールを新しく
+ * 読み込み直す。これにより Linux の CI ランナーだけでなく、すべてのランナーでパーサーが検証される。
+ * 【補足】戻り値の reads には読まれたパスが記録されるので、「何回 /proc を読んだか」も検証できる。
+ * vi.resetModules() で以前読み込んだモジュール（とその内部キャッシュ）を捨ててから動的 import している。
  */
 async function withFakeProc(
   files: Record<string, string>,
@@ -110,6 +143,10 @@ describe('isPidAlive', () => {
   // process owned by another user is alive, and calling it dead would let
   // one user's sweep delete another user's registry record. The test suite
   // cannot rely on such a process existing, so the errno is injected.
+  // このヘルパーが単純な try/catch でないのは、まさに EPERM のためである: 他のユーザーが所有するプロセスは
+  // 生きており、それを死亡と判定すると、あるユーザーの掃除処理が別ユーザーの登録簿の記録を消してしまう。
+  // テスト環境にそうしたプロセスが存在するとは限らないので、エラーコードを注入している。
+  // 【補足】process.kill(pid, 0) はシグナルを送らず「送れるか」だけを確認する慣用句。
   it('treats EPERM — another user’s process — as alive', () => {
     vi.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('operation not permitted'), {
@@ -130,6 +167,8 @@ describe('isPidAlive', () => {
     // The kernel permission-checks signal 0 regardless of the target's
     // state, so a cross-user zombie reaches the EPERM catch; without the
     // zombie check there it stays listed until its parent reaps it.
+    // カーネルは対象の状態にかかわらずシグナル 0 の権限チェックを行うので、他ユーザーのゾンビは
+    // EPERM の catch に到達する。そこでゾンビ判定をしないと、親プロセスが回収するまで一覧に残り続ける。
     const { mod } = await withFakeProc({
       '/proc/4242/stat': statLine('qwen', '987654', 'Z'),
     });
@@ -144,6 +183,8 @@ describe('isPidAlive', () => {
   // On Windows the "process exists but is owned by another user" errno is
   // EACCES, not EPERM; missing it there would let a sweep delete a live
   // session's record.
+  // Windows では「プロセスは存在するが他ユーザーの所有」のエラーコードは EPERM ではなく EACCES である。
+  // これを見落とすと、掃除処理が生きているセッションの記録を消してしまう。
   it('treats EACCES — Windows’ other-user errno — as alive', () => {
     vi.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('access denied'), { code: 'EACCES' });
@@ -157,6 +198,10 @@ describe('isPidAlive', () => {
     // already exited, so without the Z check the record stays listed for
     // the parent's whole lifetime. The comm carries a ')' so the
     // lastIndexOf(')') anchoring is part of what this test pins.
+    // ゾンビも kill(pid, 0) には応答する: 親が回収するまで PID は存在し続けるからだ。既に終了したことを
+    // 証明できるのは /proc/<pid>/stat の状態フィールドだけなので、Z の判定が無いと親プロセスが生きている
+    // 間ずっと記録が一覧に残る。comm に ')' を含めているので、lastIndexOf(')') を基準にする処理も
+    // このテストで固定される。
     const { mod } = await withFakeProc({
       '/proc/4242/stat': statLine('we ) ird', '987654', 'Z'),
     });
@@ -169,6 +214,8 @@ describe('isPidAlive', () => {
     // state field, and a comm tail starting with 'Z' then marks a live
     // process as a zombie — the sweep would delete a live session's
     // record.
+    // 「最初の」')' を基準にすると comm の残りを状態フィールドとして解釈してしまい、comm の後半が 'Z' で
+    // 始まると生きているプロセスをゾンビと判定する。すると掃除処理が生きているセッションの記録を消してしまう。
     const { mod } = await withFakeProc({
       '/proc/4242/stat': statLine('a)Zx', '987654'),
     });
@@ -176,6 +223,7 @@ describe('isPidAlive', () => {
     expect(mod.isPidAlive(4242)).toBe(true);
   });
 
+  // 【補足】/proc が読めない場合（コンテナ内など）は、kill の結果どおり「生存」とみなす（安全側）。
   it('keeps a live process whose /proc state cannot be read', async () => {
     const { mod } = await withFakeProc({});
     vi.spyOn(process, 'kill').mockImplementation(() => true);
@@ -192,6 +240,8 @@ describe('readProcStartToken', () => {
     }
     // <boot_id>:<starttime> — the boot id is what keeps a record from a
     // previous boot from matching a recycled PID.
+    // 形式は <boot_id>:<starttime>。boot id があるおかげで、前回の起動時の記録が、再利用された PID に一致してしまうことを防げる。
+    // 【補足】starttime は「OS 起動からの経過 tick 数」なので、再起動をまたぐと同じ値になり得る。
     expect(token).toMatch(/^[0-9a-f-]+:\d+$/i);
   });
 
@@ -210,6 +260,8 @@ describe('readProcStartToken', () => {
       [BOOT_ID_PATH]: `${FAKE_BOOT_ID}\n`,
       // A `comm` holding both a space and a ')' — legal, and fatal to any
       // parser that splits the whole line or anchors on the first ')'.
+      // 空白と ')' の両方を含む `comm`。これは正当な値であり、行全体を空白で分割するパーサーや
+      // 最初の ')' を基準にするパーサーにとっては致命的。
       '/proc/4242/stat': statLine('we ) ird', '987654'),
     });
     expect(mod.readProcStartToken(4242)).toBe(`${FAKE_BOOT_ID}:987654`);
@@ -223,6 +275,7 @@ describe('readProcStartToken', () => {
     });
     // Without the `commEnd === -1` bail this counts from the start of the
     // line and confidently returns field 20 as if it were starttime.
+    // `commEnd === -1` で打ち切る処理が無いと、行頭から数えてしまい、フィールド 20 を starttime だと思い込んで返してしまう。
     expect(mod.readProcStartToken(4242)).toBeNull();
   });
 
@@ -237,6 +290,8 @@ describe('readProcStartToken', () => {
   it('returns null rather than a bare tick count when the boot id is unreadable', async () => {
     // Two token shapes on one machine would let a reader that has the boot
     // id "mismatch" a live session recorded without it and sweep it.
+    // 1 台のマシン上に 2 種類の形式のトークンが混在すると、boot id を読めたプロセスが、boot id 無しで
+    // 記録された生きているセッションを「不一致」と判定して掃除してしまう。
     const { mod } = await withFakeProc({
       '/proc/4242/stat': statLine('qwen', '987654'),
     });
@@ -251,6 +306,7 @@ describe('readProcStartToken', () => {
     expect(mod.readProcStartToken(4242)).toBeNull();
   });
 
+  // 【補足】boot_id は OS 起動中は不変なので、一度読めたらキャッシュして使い回す（記録の数だけ読まない）。
   it('reads the boot id once however many records are checked', async () => {
     const { mod, reads } = await withFakeProc({
       [BOOT_ID_PATH]: `${FAKE_BOOT_ID}\n`,
@@ -268,6 +324,9 @@ describe('readProcStartToken', () => {
     // concurrent sweep — are fd-pressure moments. Caching a transient
     // EMFILE as a permanent null would silently disable PID-reuse
     // protection for the whole process lifetime.
+    // 最初に読む 2 つのタイミング（起動時の登録と、最初の並行掃除）は、どちらもファイル記述子が逼迫しやすい。
+    // 一時的な EMFILE（開けるファイル数の上限超過）を恒久的な null としてキャッシュすると、プロセスが
+    // 生きている間ずっと PID 再利用の保護が気付かれずに無効になってしまう。
     const files: Record<string, string> = {
       '/proc/4242/stat': statLine('qwen', '987654'),
     };
@@ -283,6 +342,7 @@ describe('readProcStartToken', () => {
     const { mod, reads } = await withFakeProc({
       [BOOT_ID_PATH]: `${FAKE_BOOT_ID}\n`,
       // Planted so a missing pid guard would find something to return.
+      // PID の妥当性チェックが無ければ、何か返せるものが見つかってしまうように仕込んでおく。
       '/proc/0/stat': statLine('qwen', '111'),
       '/proc/1.5/stat': statLine('qwen', '222'),
     });
@@ -293,6 +353,8 @@ describe('readProcStartToken', () => {
   });
 });
 
+// 【補足】PID 名前空間（コンテナごとに PID の番号体系が分かれる仕組み）の識別子として、
+// /proc/self/ns/pid の inode 番号を返す。別コンテナの同じ PID 番号を同一プロセスと誤認しないために使う。
 describe('readPidNamespaceId', () => {
   it('returns the PID namespace inode on Linux', async () => {
     const { mod } = await withFakeProc({});
@@ -310,6 +372,8 @@ describe('readPidNamespaceId', () => {
   });
 });
 
+// 【補足】isSameProcess(pid, 記録済みトークン): PID が生きていて、かつトークンが一致（または比較不能）なら同一とみなす。
+// トークンが無い古い記録や、今はトークンを読めない場合は、生きていれば同一扱い（安全側）。
 describe('isSameProcess', () => {
   it('is false for a dead pid regardless of token', () => {
     expect(isSameProcess(DEAD_PID, null)).toBe(false);
@@ -328,6 +392,8 @@ describe('isSameProcess', () => {
 
   // Only Linux produces a token to disagree with; elsewhere this is a
   // visible skip rather than a test that passes without asserting.
+  // 不一致になり得るトークンを生成するのは Linux だけ。それ以外では、何も検証せずに通るテストではなく、
+  // skip されたことが見える形にしている。
   it.runIf(process.platform === 'linux')(
     'rejects a live pid whose token has changed',
     () => {
@@ -341,6 +407,8 @@ describe('isSameProcess', () => {
     // /proc unreadable in a container, or the boot id missing: a record
     // that carries a token must still count as live, because deleting a
     // running session's record is the worse of the two failures.
+    // コンテナ内で /proc が読めない、または boot id が無い場合: トークン付きの記録でも生存として数えなければ
+    // ならない。2 種類の失敗のうち、実行中のセッションの記録を消してしまう方がより悪いからである。
     const { mod } = await withFakeProc({});
     expect(mod.isSameProcess(process.pid, 'a-token-we-cannot-compare')).toBe(
       true,
@@ -354,6 +422,10 @@ describe('isSameProcess', () => {
     // pins the liveness-before-token ordering: a regression that
     // compares tokens first (or folds the two /proc reads into one and
     // drops the Z exclusion) keeps the zombie listed.
+    // ゾンビの /proc/<pid>/stat は親が回収するまで元の starttime のまま残るので、記録済みトークンとは一致し続ける。
+    // これを検出できるのは生存確認（Z の除外付き）だけ。このテストは「生存確認 → トークン比較」の順序を固定する:
+    // 先にトークンを比較する（あるいは 2 回の /proc 読み取りを 1 回にまとめて Z の除外を落とす）ような
+    // 退行があると、ゾンビが一覧に残ってしまう。
     const { mod } = await withFakeProc({
       [BOOT_ID_PATH]: `${FAKE_BOOT_ID}\n`,
       '/proc/4242/stat': statLine('qwen', '987654', 'Z'),

@@ -18,7 +18,21 @@ import type { Config } from '../../../config/config.js';
 import type { HookSystem } from '../../../hooks/hookSystem.js';
 import type { McpToolContext } from '../../../hooks/types.js';
 
+// 【補足】このファイルの役割: mcp-call-tool.ts の McpCallTool（メタツール mcp_call）の単体テスト。
+// 遅延（lazy）モードでは各 MCP ツールを LLM に直接宣言しない代わりに、LLM は
+// `mcp_call({ toolName: 'mcp__<サーバー>__<ツール>', arguments: {...} })` で目的のツールを呼ぶ。
+// McpCallTool は名前から実ツールを解決し、接続準備（prepareLazyMcpTool）→ 実ツールの build → execute と
+// 中継する「代理（プロキシ）」の役割。検証している観点:
+//   1. 中継結果と、テレメトリ（利用状況計測）用のメタデータ（result.data の mcp_* 項目）
+//      成功 / 対象なし / マネージャーなし / サーバーエラー / 引数不正 / タイムアウト / 通信エラー を区別する
+//   2. 実行記録（extensionExecutionRawRecord）やフック（PostToolUse）に渡す帰属情報
+//      （どのプラグイン・サーバーのツールが実際に呼ばれたか）が正しいこと
+//   3. 破壊的か（isDestructive）、並行実行可能か（isConcurrencySafe）、auto モード分類器への入力
+//      （toClassifierInput）を、実ツールに委譲すること。委譲しないと権限判定や並列実行が誤る
+//   4. キャンセル（AbortError）は失敗として分類せずそのまま伝播させること
 
+// 【補足】遅延モードで発見済みのツール 1 件を表すテスト用の型（本物の LazyMcpToolEntry 相当の最小形）。
+// tool の各メソッドは vi.fn() で、戻り値の差し替えや呼び出し検証に使う。
 interface FakeEntry {
   qualifiedName: string;
   serverName: string;
@@ -41,6 +55,9 @@ interface BuiltInvocation {
   execute: ReturnType<typeof vi.fn>;
 }
 
+// 【補足】'mcp__weather__forecast' のような修飾名（qualified name）からサーバー名とツール名を切り出し、
+// FakeEntry と、build が返す呼び出しオブジェクト（invocation）を作るヘルパー。
+// options で破壊的か・並行安全か・分類器入力・実行結果・権限チェック結果・出所（source）を指定できる。
 function fakeEntry(
   qualifiedName: string,
   options: {
@@ -52,11 +69,19 @@ function fakeEntry(
      * Override the underlying tool's checkPermissions return value. Defaults
      * to a passthrough result so existing tests that don't care about
      * permission delegation behave like the real DiscoveredMCPTool.
+     *
+     * 日本語
+     * 実ツールの checkPermissions の戻り値を上書きする。既定は passthrough（判定を上位に委ねる）なので、
+     * 権限の委譲を気にしない既存テストは本物の DiscoveredMCPTool と同じように振る舞う。
      */
     checkPermissionsResult?: unknown;
     /**
      * Source of the entry — defaults to `'client'`. Use `'auth'` to model an
      * OAuth `authenticate` pseudo-tool routed through the lazy meta path.
+     *
+     * 日本語
+     * エントリの出所。既定は `'client'`。`'auth'` は、遅延メタツール経由で呼ばれる
+     * OAuth 認証用の疑似ツール `authenticate` を表すときに使う。
      */
     source?: 'client' | 'sdk' | 'auth';
   } = {},
@@ -102,6 +127,9 @@ function fakeEntry(
   return { entry, invocation };
 }
 
+// 【補足】McpCallTool が参照する Config の最小形を作る。getMcpClientManager() は
+// 遅延ツールの一覧取得・名前検索・接続準備（prepareLazyMcpTool。ここでは何もせずそのまま返す）を提供する。
+// サーバー設定は weather（command: 'node'）固定で、フックに渡す command 情報の検証に使われる。
 function makeFakeConfig(entries: FakeEntry[]): {
   getMcpServers: () => Record<string, { command: string }>;
   getMcpClientManager: () => {
@@ -128,6 +156,10 @@ function makeFakeConfig(entries: FakeEntry[]): {
 }
 
 describe('mcp_call tool', () => {
+  // 【補足】接続準備で実体が別のツール（recovered サーバー）に差し替わった場合、実行記録（rawRecord）には
+  // 元の候補ではなく「実際に呼ばれた準備済みツール」のプラグイン名・マーケット情報・サーバー名を記録すること。
+  // Object.defineProperty で、FakeEntry の型に無いプロパティ（pluginName 等）を後付けしている。
+  // executeWithContext! の `!` は「optional メソッドだが必ず存在する」という非 null アサーション。
   it('captures the prepared target and selected outcome in the outer invocation raw record', async () => {
     const original = fakeEntry('mcp__weather__forecast').entry;
     Object.defineProperty(
@@ -164,6 +196,8 @@ describe('mcp_call tool', () => {
       mcpServerResponded: true, mcpSemanticSuccess: true,
     });
   });
+  // 【補足】準備が失敗したら、実ツールが不明なので選んだ候補の所有者（selected-owner）を記録に残す。
+  // 準備が成功してプラグインに属さない単独ツールに差し替わったら、所有者は空文字にクリアする。
   it.each([true, false])(
     'keeps the selected owner on preparation failure and clears it for a standalone recovered tool (failure=%s)',
     async (failed) => {
@@ -197,6 +231,10 @@ describe('mcp_call tool', () => {
     },
   );
 
+  // 【補足】テレメトリ用に「呼んだツールが、そのセッション内で最初に mcp_list 検索したとき何位に出ていたか」
+  // （mcp_list_rank）と、最初の成功呼び出しまでに何回探索したか（mcp_discovery_ops）を記録する。
+  // 検索の並び順が実用的かを計測するための仕組み。セッション ID ごとに独立して記録されることも確認する
+  // （'other' セッションでは順位情報が付かない）。
   it('reports the rank its target had in the earliest mcp_list search of the session', async () => {
     const issue = fakeEntry('mcp__github__create_issue').entry;
     const file = fakeEntry('mcp__github__get_file').entry;
@@ -223,10 +261,13 @@ describe('mcp_call tool', () => {
     expect(await call('ranked', issue.qualifiedName)).toMatchObject({
       mcp_list_rank: 1,
       // Effort before the session's first successful call: both listings.
+      // セッション初の成功呼び出しまでに要した手間: 2 回の一覧検索の両方
       mcp_discovery_ops: 2,
       mcp_discovery_same_turn: true,
     });
     // The earliest search that returned a tool decides its rank.
+    // ツールを返した最も早い検索での順位がそのツールの順位になる
+    // 【補足】get_file は 1 回目（'issue'）の検索で 2 位に出ているので、2 回目の検索結果ではなく 2 位が記録される。
     expect(await call('ranked', file.qualifiedName)).toMatchObject({
       mcp_list_rank: 2,
     });
@@ -238,7 +279,17 @@ describe('mcp_call tool', () => {
     );
   });
 
+  // 【補足】フック（ユーザー定義のスクリプトをツール実行前後に走らせる仕組み）の PostToolUse /
+  // PostToolUseFailure イベントに、mcp_call 自体ではなく「実際に呼ばれた MCP ツール」の情報
+  // （server_name / tool_name / command / plugin）を渡すことを検証する。
   describe('lazy Post MCP context', () => {
+    // 【補足】成功・サーバーエラー（isError）・通信エラー（例外）の 3 パターン。
+    // 1. 本物の DiscoveredMCPTool を作り、FakeEntry の build をそれに委譲させる
+    // 2. plugin.version を後から 2.0.0 に書き換えても、生成時点の 1.2.3 が使われる（値のコピーを保持している）
+    // 3. PreToolUse 評価 → executeToolWithHooks で本番と同じ経路で実行する
+    // 4. 成功なら PostToolUse、失敗なら PostToolUseFailure だけが 1 回呼ばれ、MCP 文脈が正しいこと
+    //    （MCP 文脈の引数位置は成功時 4 番目、失敗時 5 番目）
+    // 5. PreToolUse には MCP 文脈を渡さず、結果オブジェクトにも内部用の mcpHookContext が漏れないこと
     it.each(['success', 'server-error', 'transport-error'] as const)(
       'captures actual target attribution for %s without adding inner events',
       async (outcome) => {
@@ -342,6 +393,8 @@ describe('mcp_call tool', () => {
       },
     );
 
+    // 【補足】準備済みツールにプラグイン情報が無い（undefined）、またはバージョンが空の場合、
+    // 別の情報源から推測して埋めたりせず、空文字のまま渡すこと。`%j` はテスト名に値を JSON で埋め込む指定。
     it.each([
       undefined,
       { marketItemId: 'weather', displayName: 'weather-plugin', version: '' },
@@ -402,6 +455,8 @@ describe('mcp_call tool', () => {
       },
     );
   });
+  // 【補足】JSON スキーマの oneOf（文字列または数値）を持つ引数が、数値・文字列どちらでも検証を通り、
+  // 型を変えずにそのまま MCP サーバーへ送られること（callTool の引数を厳密に検証）。
   it.each([123, '123'])(
     'dispatches a valid oneOf value %j through the lazy path',
     async (value) => {
@@ -446,6 +501,8 @@ describe('mcp_call tool', () => {
     },
   );
 
+  // 【補足】基本の正常系。arguments が実ツールの build に、AbortSignal が execute にそのまま渡り、
+  // 実ツールの結果（llmContent / returnDisplay）を返すこと。data には成功を示すテレメトリ項目が付く。
   it('successfully invokes a known tool and returns its result', async () => {
     const { entry, invocation } = fakeEntry('mcp__weather__forecast', {
       executeResult: {
@@ -495,6 +552,7 @@ describe('mcp_call tool', () => {
       mcp_server_responded: false,
     });
     // Should not have attempted to dispatch through the unrelated entry.
+    // 無関係なエントリ経由で呼び出そうとしていないこと
     expect(entry.tool.build).not.toHaveBeenCalled();
   });
 
@@ -525,6 +583,9 @@ describe('mcp_call tool', () => {
     });
   });
 
+  // 【補足】実ツールの結果の isError / mcpMeta / data を失わずに引き継ぎ、そのうえで「通信は成功したが
+  // サーバーが処理上のエラーを返した」（server_error）と分類すること。
+  // dispatch_success=送信できた、server_responded=応答があった、semantic_success=内容として成功、の 3 段階で区別する。
   it('preserves underlying result metadata and classifies server semantic errors', async () => {
     const { entry } = fakeEntry('mcp__db__query');
     const underlyingData = { provider_trace_id: 'trace-1' };
@@ -554,6 +615,7 @@ describe('mcp_call tool', () => {
     });
   });
 
+  // 【補足】実ツールの build が引数検証で例外を投げたら、送信せず invalid_tool_arguments と分類する。
   it('classifies underlying argument validation without dispatching', async () => {
     const { entry } = fakeEntry('mcp__db__query');
     entry.tool.build.mockImplementation(() => {
@@ -572,6 +634,8 @@ describe('mcp_call tool', () => {
     });
   });
 
+  // 【補足】タイムアウトの判定はエラーメッセージの文字列ではなく、構造化された code（ETIMEDOUT）で行う。
+  // メッセージ文言は環境やライブラリで変わり得るため、文字列一致に頼ると誤分類する。
   it('classifies structured timeouts without matching error text', async () => {
     const { entry } = fakeEntry('mcp__db__query');
     const timeout = Object.assign(new Error('request failed'), {
@@ -615,6 +679,10 @@ describe('mcp_call tool', () => {
     });
   });
 
+  // 【補足】MCP SDK が投げる SdkError（RequestTimeout / ConnectionClosed）を本物の DiscoveredMCPTool が
+  // 正規化した結果を、mcp_call 経由でもそのまま保つこと。error には MCP_TOOL_ERROR とメッセージ、
+  // data にはエラーコード付きの分類が入り、isError / mcpResult は設定しない（サーバー応答が無いため）。
+  // 配列の各要素 [ラベル, エラー, 期待分類] がテスト関数の引数に分割代入される。
   it.each([
     [
       'SDK timeout',
@@ -658,6 +726,9 @@ describe('mcp_call tool', () => {
     },
   );
 
+  // 【補足】接続準備の失敗が `new Error('connection failed', { cause })` のように原因（cause）を
+  // 包んでいる場合、原因側のメッセージやコード（ETIMEDOUT）まで辿って診断情報・分類に使うこと。
+  // 準備に失敗したので実ツールの execute は呼ばれない。
   it('preserves cause diagnostics when connection preparation fails', async () => {
     const { entry, invocation } = fakeEntry('mcp__db__query');
     const config = makeFakeConfig([entry]);
@@ -682,6 +753,8 @@ describe('mcp_call tool', () => {
     expect(invocation.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】ユーザーによる中断（AbortError）はエラー結果に変換せず、同じ例外オブジェクトのまま投げ直すこと。
+  // 上位のスケジューラーが「キャンセルされた」と正しく扱えるようにするため。
   it('propagates cancellation without classifying it as a transport failure', async () => {
     const { entry, invocation } = fakeEntry('mcp__db__query');
     const error = new DOMException('cancelled', 'AbortError');
@@ -699,6 +772,7 @@ describe('mcp_call tool', () => {
     expect(() => tool.build({ toolName: '' })).toThrow(/toolName/);
   });
 
+  // 【補足】arguments は JSON オブジェクトでなければならない。文字列や配列は build 時点でスキーマ検証により例外になる。
   it('rejects non-object arguments at build time', () => {
     const config = makeFakeConfig([]) as never;
     const tool = new McpCallTool(config);
@@ -718,6 +792,8 @@ describe('mcp_call tool', () => {
     ).toThrow(/arguments/);
   });
 
+  // 【補足】isDestructive（破壊的操作か）は権限確認の要否に影響する。mcp_call 自体は汎用なので、
+  // 呼び先の実ツールに問い合わせた結果を返す必要がある。
   it('delegates isDestructive to the resolved underlying tool', () => {
     const { entry: safe } = fakeEntry('mcp__safe__read');
     const { entry: dangerous } = fakeEntry('mcp__danger__delete', {
@@ -732,9 +808,11 @@ describe('mcp_call tool', () => {
       tool.isDestructive({ toolName: 'mcp__danger__delete', arguments: {} }),
     ).toBe(true);
     // Underlying is consulted with the actual arguments object.
+    // 実ツールには実際の arguments オブジェクトを渡して問い合わせていること
     expect(dangerous.tool.isDestructive).toHaveBeenCalledWith({});
   });
 
+  // 【補足】【推測】未知のツールは実行時に「見つからない」エラーになるだけなので、ここでは非破壊扱いで問題ない。
   it('falls back to non-destructive when the underlying tool is unknown', () => {
     const { entry } = fakeEntry('mcp__weather__forecast');
     const config = makeFakeConfig([entry]) as never;
@@ -749,6 +827,12 @@ describe('mcp_call tool', () => {
     // isConcurrencySafe=true through DiscoveredMCPTool — without explicit
     // delegation here, mcp_call would force them into serial batches and
     // silently regress eager-mode behavior.
+    //
+    // 日本語
+    // 読み取り専用の MCP ツール（例: `readOnlyHint: true`）は DiscoveredMCPTool を通じて
+    // isConcurrencySafe=true を公開する。ここで明示的に委譲しないと、mcp_call はそれらを
+    // 直列実行のバッチに押し込んでしまい、eager モード（直接登録）のときの挙動から気付かれないまま劣化する。
+    // 【補足】isConcurrencySafe=true のツール呼び出しは、同じターン内で他の呼び出しと並列実行される。
     const { entry: serial } = fakeEntry('mcp__write__createFile');
     const { entry: concurrent } = fakeEntry('mcp__weather__forecast', {
       isConcurrencySafe: true,
@@ -770,6 +854,7 @@ describe('mcp_call tool', () => {
     expect(concurrent.tool.isConcurrencySafe).toHaveBeenCalledWith({});
   });
 
+  // 【補足】不明なら安全側（並列にしない）に倒す。
   it('falls back to non-concurrent when the underlying tool is unknown', () => {
     const { entry } = fakeEntry('mcp__weather__forecast');
     const config = makeFakeConfig([entry]) as never;
@@ -779,6 +864,9 @@ describe('mcp_call tool', () => {
     ).toBe(false);
   });
 
+  // 【補足】toClassifierInput は auto モードで「このツール呼び出しを自動承認してよいか」を判定する
+  // 分類器（classifier）に渡す要約。mcp_call 経由であること（via_meta_tool）と修飾名を付けたうえで、
+  // 実ツール自身の分類器入力を underlying に入れる。これにより分類器は本当の呼び先を見て判断できる。
   it('produces a classifier input that delegates to the underlying tool when resolvable', () => {
     const innerClassifier = {
       mcp_server: 'weather',
@@ -814,9 +902,11 @@ describe('mcp_call tool', () => {
     expect(out['qualified_tool_name']).toBe('mcp__missing__tool');
     expect(out['arguments']).toBe('{"a":1}');
     // No `underlying` key when resolution fails.
+    // 解決に失敗したときは `underlying` キーを含めない（代わりに引数を JSON 文字列で入れる）
     expect(out['underlying']).toBeUndefined();
   });
 
+  // 【補足】長い引数を途中で切り詰めないこと。切り詰めると末尾に危険な内容を隠して分類器をすり抜けられるため。
   it('keeps long meta-only arguments whole', () => {
     const config = makeFakeConfig([]) as never;
     const tool = new McpCallTool(config);

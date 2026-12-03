@@ -17,11 +17,26 @@ import { fileExists } from './fileUtils.js';
 import { execCommand, isCommandAvailable } from './shell-utils.js';
 import path from 'node:path';
 
+// 【補足】このファイルの役割: ripgrepUtils.ts の単体テスト。
+// ripgrepUtils.ts は高速 grep ツール ripgrep（rg）の「どのバイナリを使うか」の選択と実行を担うモジュールで、
+// packages/core/src/tools/ripGrep.ts（LLM が呼ぶ grep ツール）や config/config.ts、
+// packages/cli/src/ui/commands/doctorChecks.ts（/doctor の診断）から使われる。
+// 主な検証対象:
+//   1. getBuiltinRipgrep: OS/CPU ごとの同梱バイナリ（vendor/ripgrep/<arch>-<platform>/rg）のパス
+//   2. resolveRipgrep / canUseRipgrep: PATH 上の rg を優先し、壊れていれば同梱版へフォールバックする選択ロジックとキャッシュ
+//   3. 同梱バイナリの実行権限（exec bit）の自己修復
+//   4. runRipgrep: 終了コードの解釈、スレッド生成失敗（EAGAIN）時の 1 スレッドでの再試行、途中で切れた出力の扱い
+// child_process・fs/promises・fileUtils・shell-utils はすべてモックにし、実際に rg を起動せずに分岐を網羅している。
+// Java でいえば Mockito で外部コマンド実行クラスを差し替えて、選択ロジックだけを検証するイメージ。
+
 const childProcessMock = vi.hoisted(() => ({
   execFile: vi.fn(),
   systemProbe: vi.fn(),
 }));
 
+// 【補足】execFile を 2 種類のモックに振り分ける。引数が `rg ... -`（標準入力を検索する形）なら
+// PATH 上の rg が正しく動くかを確かめる「システムプローブ」用の systemProbe、それ以外は通常の検索実行用の execFile。
+// 振り分けることで、プローブと本番の検索の呼び出し回数・引数を別々に検証できる。
 vi.mock('node:child_process', () => ({
   execFile: (...args: unknown[]) =>
     (args[0] === 'rg' && Array.isArray(args[1]) && args[1].at(-1) === '-'
@@ -41,6 +56,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     stat: fsPromisesMock.stat,
     chmod: fsPromisesMock.chmod,
     // The module under test uses the default import shape.
+    // テスト対象のモジュールは default import の形（`import fs from 'node:fs/promises'`）で使っている。
+    // 【補足】そのため名前付きエクスポートと default の両方にモックを入れておく必要がある。
     default: {
       ...actual,
       stat: fsPromisesMock.stat,
@@ -54,6 +71,8 @@ type RipgrepTestError = Error & {
   signal?: string | null;
 };
 
+// 【補足】child_process のエラーを模したオブジェクトを作る。code は終了コード（数値）やエラーコード（'ENOENT' など文字列）、
+// signal はプロセスを止めたシグナル（タイムアウト時は 'SIGTERM'）。
 function createExecError(
   message: string,
   props: Partial<Pick<RipgrepTestError, 'code' | 'signal'>> = {},
@@ -61,6 +80,8 @@ function createExecError(
   return Object.assign(new Error(message), props);
 }
 
+// 【補足】1 回分の rg 実行の振る舞いを指定する型。order はコールバックと 'error' イベントの発生順を表し、
+// 'error-only' は起動自体に失敗した（コールバックが呼ばれない）ケース、'callback-then-error' は両方届くケース。
 type RipgrepAttempt = {
   error?: RipgrepTestError;
   stdout?: string;
@@ -72,6 +93,9 @@ type RipgrepAttempt = {
 const execFile = childProcessMock.execFile;
 const { systemProbe } = childProcessMock;
 
+// 【補足】システムプローブのモック実装。既定では rg の --json 出力の「match」行を返し、終了コード 0 で close する。
+// 実際の rg は標準入力に 'qwen-ripgrep-probe' を流して検索させるため、stdin.end も用意している。
+// queueMicrotask で非同期にコールバックを呼び、本物の子プロセスと同じく呼び出し後に結果が届く形にしている。
 function stubSystemProbe(
   output = '{"type":"match","data":{"lines":{"text":"qwen-ripgrep-probe\\n"}}}\n',
   error: RipgrepTestError | null = null,
@@ -87,6 +111,8 @@ function stubSystemProbe(
   });
 }
 
+// 【補足】次の 1 回の execFile 呼び出し（mockImplementationOnce）の結果を設定する。
+// 複数回呼べば、1 回目・2 回目…の結果を順に積める（再試行のテストで使う）。
 function mockRipgrepAttempt(options: RipgrepAttempt): void {
   const { error = null, stdout = '', stderr = '', spawnError } = options;
   const order = options.order ?? 'callback-only';
@@ -122,6 +148,9 @@ vi.mock('./shell-utils.js', () => ({
 
 // Stubs whether the bundled binary exists (left alone when omitted) and
 // whether `rg` is on PATH.
+//
+// 日本語
+// 同梱バイナリが存在するか（省略時は変更しない）と、`rg` が PATH 上にあるかをスタブする。
 function stubInstall(opts: { builtin?: boolean; system: boolean }) {
   if (opts.builtin !== undefined) {
     vi.mocked(fileExists).mockResolvedValue(opts.builtin);
@@ -132,6 +161,7 @@ function stubInstall(opts: { builtin?: boolean; system: boolean }) {
   });
 }
 
+// 【補足】以下はよく使うエラー・引数の生成ヘルパー。jsonArgs の '--threads 4' は、EAGAIN 時に '1' へ書き換えて再試行する対象。
 const exitError = (code: number) => createExecError('Command failed', { code });
 const timeoutError = () =>
   createExecError('Command timed out', { signal: 'SIGTERM' });
@@ -146,7 +176,10 @@ const abortedSignal = () => {
 };
 const jsonArgs = () => ['--json', '--threads', '4', '.'];
 // What the single-thread EAGAIN retry must run instead of jsonArgs().
+// EAGAIN 時の 1 スレッドでの再試行が、jsonArgs() の代わりに実行しなければならない引数。
 const oneThreadArgs = ['--json', '--threads', '1', '.'];
+// 【補足】rg がワーカースレッドを作れなかったときの stderr（os error 11 = EAGAIN、一時的なリソース不足）。
+// コンテナなどでスレッド数制限に当たると出る。
 const THREAD_EAGAIN_STDERR =
   'rg: failed to create worker thread: Resource temporarily unavailable (os error 11)\n';
 const onBuiltin = (recovery: Record<string, unknown>) => ({
@@ -155,6 +188,8 @@ const onBuiltin = (recovery: Record<string, unknown>) => ({
 });
 
 describe('ripgrepUtils', () => {
+  // 【補足】各テスト前に、モジュール内のキャッシュ（選択結果）とすべてのモックを初期状態に戻す。
+  // 選択結果はプロセス内でキャッシュされるため、リセットしないと前のテストの選択が残ってしまう。
   beforeEach(() => {
     _resetRipgrepUtilsCachesForTest();
     vi.mocked(fileExists).mockReset();
@@ -167,6 +202,10 @@ describe('ripgrepUtils', () => {
     fsPromisesMock.chmod.mockReset();
     // Default to the source-tree state (0755) so tests that are not about the
     // exec-bit heal keep selecting the bundled binary as before.
+    //
+    // 日本語
+    // 既定はソースツリーの状態（0755）にしておき、実行権限の修復を扱わないテストでは
+    // これまでどおり同梱バイナリが選ばれるようにする。
     fsPromisesMock.stat.mockResolvedValue({ mode: 0o100755 });
     fsPromisesMock.chmod.mockResolvedValue(undefined);
     vi.mocked(execCommand).mockResolvedValue({
@@ -176,9 +215,15 @@ describe('ripgrepUtils', () => {
     });
     // Default PATH has no rg so tests that only stub the bundled binary keep
     // selecting it. Cases that need a system rg call stubInstall().
+    //
+    // 日本語
+    // 既定の PATH には rg が無いので、同梱バイナリだけをスタブするテストではそれが選ばれ続ける。
+    // システムの rg が必要なケースは stubInstall() を呼ぶ。
     stubInstall({ system: false });
   });
 
+  // 【補足】process.platform / process.arch を Object.defineProperty で一時的に書き換え、
+  // OS・CPU ごとに正しい同梱バイナリのパスが返る（未対応の組み合わせは null）ことを確認する。
   describe('getBuiltinRipgrep', () => {
     const { platform: originalPlatform, arch: originalArch } = process;
     const setPlatform = (platform: string, arch: string) => {
@@ -245,6 +290,9 @@ describe('ripgrepUtils', () => {
     });
   });
 
+  // 【補足】resolveRipgrep(useBuiltin) が「system（PATH 上の rg）」「builtin（同梱版）」のどちらを選ぶかを検証する。
+  // PATH 上の rg を優先し、無ければ同梱版。useBuiltin=false なら同梱版は一切見ない。
+  // useBuiltin の true/false で選択結果を別々にキャッシュすることも確認している。
   describe('resolveRipgrep', () => {
     it('prefers PATH rg over the bundled binary when both exist', async () => {
       stubInstall({ builtin: true, system: true });
@@ -332,6 +380,12 @@ describe('ripgrepUtils', () => {
 
   // A published tarball ships every `vendor/ripgrep/*/rg` as 0644 (#12679),
   // so the bundled binary cannot be spawned until something restores the bit.
+  //
+  // 日本語
+  // 公開された tarball はすべての `vendor/ripgrep/*/rg` をパーミッション 0644 で同梱している（#12679）ため、
+  // 誰かが実行ビットを戻すまで同梱バイナリを起動できない。
+  // 【補足】そこで最初の選択時に stat でモードを調べ、実行ビットが無ければ chmod 0755 で修復する。
+  // 修復は 1 回だけ（キャッシュ）、Windows ではモードビットが意味を持たないのでスキップする。
   describe('bundled ripgrep exec bit', () => {
     const originalPlatform = process.platform;
     const originalArch = process.arch;
@@ -428,12 +482,16 @@ describe('ripgrepUtils', () => {
     });
   });
 
+  // 【補足】runRipgrep の実行結果の解釈を検証する。rg の終了コードは 0=一致あり、1=一致なし、2=エラー。
+  // ただし終了コード 1 でも stderr に出力があれば（権限エラーなど）一致なしとは扱わない。
+  // 戻り値の incomplete は「出力が途中で切れた可能性がある」、recovery は再試行の有無や失敗の種類（failureKind）を表す。
   describe('runRipgrep', () => {
     beforeEach(() => {
       vi.mocked(fileExists).mockResolvedValue(true);
     });
 
     // A thread-EAGAIN first attempt (stderr given) followed by a clean retry.
+    // 1 回目はスレッドの EAGAIN で失敗し（stderr を指定）、続く再試行は正常に終わる。
     const mockEagainThenSuccess = (stderr: string) => {
       mockRipgrepAttempt({ error: exitError(2), stderr });
       mockRipgrepAttempt({ stdout: 'file.ts:1:needle\n' });
@@ -500,6 +558,7 @@ describe('ripgrepUtils', () => {
       });
     });
 
+    // 【補足】EAGAIN が確認できたら '--threads 1' で再試行することと、呼び出し元の args 配列自体は書き換えない（コピーする）ことを確認する。
     it('retries a confirmed internal thread EAGAIN with one thread', async () => {
       mockEagainThenSuccess(THREAD_EAGAIN_STDERR);
 
@@ -555,6 +614,7 @@ describe('ripgrepUtils', () => {
       expect(result.stdout).toBe('file.ts:1:partial');
     });
 
+    // 【補足】プロセスの起動そのものが EAGAIN で失敗した場合は rg 内部のスレッド問題ではないので再試行しない。
     it('does not retry a spawn EAGAIN because ripgrep never started', async () => {
       const error = createExecError('spawn EAGAIN', { code: 'EAGAIN' });
       mockRipgrepAttempt({ spawnError: error, order: 'error-only' });
@@ -570,6 +630,7 @@ describe('ripgrepUtils', () => {
       });
     });
 
+    // 【補足】ユーザーがキャンセル（AbortSignal）した場合は、stderr に EAGAIN があっても再試行しない。
     it('does not retry canceled execution even when stderr mentions thread EAGAIN', async () => {
       const error = abortError();
       mockRipgrepAttempt({ error, stderr: THREAD_EAGAIN_STDERR });
@@ -651,6 +712,9 @@ describe('ripgrepUtils', () => {
 
     // A failure that cut the output short: the possibly incomplete last line
     // is dropped and the result is flagged.
+    //
+    // 日本語
+    // 出力が途中で打ち切られた失敗: 不完全かもしれない最後の行は捨て、結果に印（incomplete）を付ける。
     async function expectPartialOutputDropped(
       error: RipgrepTestError,
       failureKind: string,
@@ -679,6 +743,7 @@ describe('ripgrepUtils', () => {
       await expectPartialOutputDropped(error, 'max_buffer');
     });
 
+    // 【補足】コールバックと 'error' イベントが両方届いても、1 回の試行の結果は 1 度だけ確定する（二重処理しない）ことを確認する。
     it('settles one attempt once when callback and error event both arrive', async () => {
       mockRipgrepAttempt({
         error: exitError(2),
@@ -700,6 +765,9 @@ describe('ripgrepUtils', () => {
     });
   });
 
+  // 【補足】canUseRipgrep は「rg が使えるか」を実際にプローブして判定する。PATH 上の rg が壊れていれば
+  // 同梱版（--version で確認）へフォールバックし、結果はキャッシュして再プローブしない。
+  // キャンセル時の後始末（プローブの子プロセスを SIGKILL し、終了を待ってから reject）や、並行呼び出しも検証する。
   describe('canUseRipgrep builtin fallback', () => {
     const systemWorks = () => stubInstall({ builtin: true, system: true });
     const systemFailsBuiltinWorks = () => {
@@ -718,6 +786,8 @@ describe('ripgrepUtils', () => {
       expect(execCommand).not.toHaveBeenCalled();
     });
 
+    // 【補足】プローブ中にキャンセルされたら、子プロセスを SIGKILL し、それが実際に終了するまで Promise を確定させない
+    // （settled が false のまま）ことを確認する。終了前に返すと、子プロセスが残ったまま次の処理が進んでしまうため。
     it('waits for probe exit after cancellation without starting a fallback process', async () => {
       stubInstall({ builtin: true, system: true });
       const controller = new AbortController();
@@ -753,6 +823,8 @@ describe('ripgrepUtils', () => {
       expect(fileExists).not.toHaveBeenCalled();
     });
 
+    // 【補足】プローブの具体的な引数も固定値で検証する: 標準入力の 'qwen-ripgrep-probe' を正規表現で検索させ、
+    // JSON の match 行が返れば「正しく動く rg」と判定する。5 秒でタイムアウトし SIGKILL する。
     it('uses PATH rg when it is healthy even if the bundled binary also exists', async () => {
       systemWorks();
 
@@ -817,6 +889,9 @@ describe('ripgrepUtils', () => {
 
       // PATH rg is preferred, so its failure is the root cause even after the
       // bundled probe that ran after it.
+      //
+      // 日本語
+      // PATH の rg が優先されるので、その後に同梱版のプローブが走っても、根本原因は PATH の rg の失敗である。
       await expect(canUseRipgrep(true)).rejects.toThrow('system rg broken');
       expect(execCommand).toHaveBeenCalledWith(
         getBuiltinRipgrep(),
@@ -859,6 +934,7 @@ describe('ripgrepUtils', () => {
       vi.mocked(execCommand).mockRejectedValue(new Error('bundled rg broken'));
 
       // Bundled binary fails and there is no system rg to fall back to.
+      // 同梱バイナリが失敗し、フォールバック先のシステム rg も無い。
       await expect(canUseRipgrep(true)).rejects.toThrow('bundled rg broken');
     });
 

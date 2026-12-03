@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-harness-model.ts の runHostedHarnessTextTurn()（Hosted Harness の
+// 1 ターン分のモデル対話ループ）と、createHostedLoopFireClassifier()（ループ発火時の再審査用分類器）、
+// applyHostedPublicChildModelPin()（子エージェントのモデル経路の固定）を検証するユニットテスト。
+// 本物の LLM や設定ファイルは使わず、loadCliConfig をモックして「偽の Config」（下の config() ヘルパー）を
+// 返させ、sendMessageStream が返すイベント列（LlmEventType）を自由に差し替えてモデルの応答を再現する。
+// 主な検証観点:
+//   1. 個人メモリの想起・フック（UserPromptSubmit / SessionStart / Stop / MessageDisplay 等）の発火順と効果
+//   2. 権限分類器（classifier）に渡すユーザー意図からフック注入や圧縮要約などの「偽の権威」を除外すること
+//   3. ターン途中に届いたユーザーガイダンス（userMessages キュー）の FIFO 確定と継続
+//   4. モデル経路（route / providerPin / endpointDigest）のずれを検知してフェイルクローズすること
+//   5. 履歴の復元（圧縮スナップショット、キャンセル済みプロンプトの除外）、ツールラウンドの再開と回復
+//   6. モデル API エラーのコード化、トークン使用量・コンテキスト窓の記録、テキスト差分ストリーミングの撤回
+// 呼び出し元の本番コード: packages/cli/src/serve/hosted-harness-session/turn.ts、takeover-routes.ts など。
 import {
   LlmEventType,
   CompressionStatus,
@@ -54,6 +67,10 @@ import { HostedToolRecoveryRequiredError } from './hosted-workspace-tool-turn.js
 import { ManagedSessionRecordError } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-records.js';
 import type { PublicChildModelRoute } from '@qwen-code/qwen-code-core/managed-runtime/managed-child-operations.js';
 
+// 【補足】vi.hoisted() は vi.mock() より先に評価される（Vitest が import より上に巻き上げる）共有状態。
+// vi.mock のファクトリはモジュール読み込み時に実行されるため、通常の変数はまだ初期化されておらず参照できない。
+// state.config には各テストの config() ヘルパーが作った偽の Config を入れ、モックした loadCliConfig が返す。
+// getSettingsStopHookBlockingCap は settings.json の stopHookBlockingCap（Stop フックの連続ブロック上限）を差し替える。
 const state = vi.hoisted(() => ({
   getSettingsStopHookBlockingCap: vi.fn<() => number | undefined>(),
   config: undefined as unknown as {
@@ -65,6 +82,8 @@ const state = vi.hoisted(() => ({
     };
   },
 }));
+// 【補足】設定読み込み（loadSettings）をモックし、ユーザー/プロジェクト/システムのフック設定を空にする。
+// 実ファイルシステム上の settings.json に依存せず、Stop フック上限だけをテストから制御できるようにする。
 vi.mock('../config/settings.js', () => ({
   loadSettings: () => ({
     merged: { stopHookBlockingCap: state.getSettingsStopHookBlockingCap() },
@@ -73,10 +92,14 @@ vi.mock('../config/settings.js', () => ({
     getProjectHooks: () => undefined,
   }),
 }));
+// 【補足】loadCliConfig をモックし、本物の Config 構築（認証・ツール登録・MCP 等）を丸ごと省略する。
+// 何が渡されたか（argv や第 10 引数の toolInvocationGuard 等）は vi.mocked(loadCliConfig).mock.calls で検証できる。
 vi.mock('../config/config.js', () => ({
   loadCliConfig: vi.fn(async () => state.config),
 }));
 
+// 【補足】全テスト共通の最小入力。各テストは `{ ...input, ... }`（スプレッド構文。Java のビルダーで
+// 一部フィールドだけ上書きするイメージ）で必要な項目だけ差し替えて runHostedHarnessTextTurn に渡す。
 const input = {
   sessionId: '22222222-2222-4222-8222-222222222222',
   cwd: '/workspace',
@@ -86,6 +109,11 @@ const input = {
   signal: new AbortController().signal,
 };
 
+// 【補足】偽の Config を組み立てて state.config に入れるテスト用ヘルパー。
+// events: sendMessageStream（モデルへの送信）が毎回 yield するイベント列。これでモデル応答を台本化する。
+// 戻り値は各モックの参照（requests = 実際にモデルへ送った Part 配列の記録、sendOptions = 送信オプション、
+// shutdown = ターン終了時の後始末 など）で、テスト側から呼び出し回数・引数を検証するのに使う。
+// ツールレジストリには最初 run_shell_command だけが登録されており、Hosted では除去（unregisterTool）される想定。
 function config(
   events: Array<{
     type: LlmEventType;
@@ -173,6 +201,9 @@ function config(
   };
 }
 
+// 【補足】Hosted のフックセッション（HostedHookSession）の偽物を作るヘルパー。
+// events: カタログ上「登録済み」とみなすフックイベント名。fire はフック発火のモック（既定は何も返さない）、
+// hasCompletedOccurrence は「その発生（occurrence）は既に完了済みか」を返すモックで、再開時の二重実行防止の検証に使う。
 function hostedHooks(events: HookEventName[] = []) {
   const fire = vi.fn<HostedHookSession['fire']>().mockResolvedValue(undefined);
   const hasCompletedOccurrence = vi.fn().mockReturnValue(false);
@@ -187,6 +218,8 @@ function hostedHooks(events: HookEventName[] = []) {
   return { session, fire, hasCompletedOccurrence };
 }
 
+// 【補足】コア側（ネイティブ）のフック入力（HookInput）の最小形を作る。managedHookDispatcher.execute() に
+// 直接渡して、コア内部からのフック発火が Hosted 側へ正しく中継されるかを検証するために使う。
 function nativeInput(event: HookEventName): HookInput {
   return {
     session_id: input.sessionId,
@@ -197,9 +230,14 @@ function nativeInput(event: HookEventName): HookInput {
   };
 }
 
+// 【補足】runHostedHarnessTextTurn の「モデルとの境界」（入力の加工、フック、分類器、経路固定、履歴復元、
+// ツールラウンド、エラー処理、出力ストリーミング）をまとめて検証する中心的な describe。
 describe('Hosted Harness model boundary', () => {
   beforeEach(() => vi.clearAllMocks());
 
+  // 【補足】個人メモリ（memory.recall）は UserPromptSubmit フックで書き換えられる前の「元の入力 'hello'」で想起し、
+  // 結果はシステム指示（setUserMemory）ではなくリクエスト本文にデータとして埋め込むことを検証する。
+  // メモリ内容は外部由来で信頼できない（untrusted）ため、システム指示側に混ぜると権威を持ってしまうのを防ぐ意図。
   it('recalls personal memory from original user input and injects it as request data', async () => {
     const model = config([{ type: LlmEventType.Finished }]);
     const hooks = hostedHooks([HookEventName.UserPromptSubmit]);
@@ -238,6 +276,8 @@ describe('Hosted Harness model boundary', () => {
     );
   });
 
+  // 【補足】userPrompt: false（ループの tick など人間以外が発した自動入力）では、メモリ想起も UserPromptSubmit フックも
+  // 行わないことを検証する。人間の入力向けの処理を自動入力に適用すると余計な副作用が出るため。
   it('skips prompt hooks and memory recall for automated input', async () => {
     config([{ type: LlmEventType.Finished }]);
     const recall = vi.fn();
@@ -254,6 +294,8 @@ describe('Hosted Harness model boundary', () => {
     );
   });
 
+  // 【補足】クラッシュ後の再開（ツール結果から / 保存済みモデルリクエストから）では、入力は既に受理済みなので
+  // メモリ想起を再実行しないことを検証する。'model' の場合は Turn.prototype.run をスパイして再生（replay）を偽装する。
   it.each(['tool-results', 'model'] as const)(
     'does not recall accepted input again when resuming %s',
     async (kind) => {
@@ -300,6 +342,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】ターン途中に追加されたユーザーメッセージ（ガイダンス）ごとに、そのメッセージ自身の ID と元テキストで
+  // メモリ想起し、想起結果をそのメッセージの Part に追記して commit することを検証する。
   it('recalls personal memory for each queued input using its accepted identity and original text', async () => {
     config([{ type: LlmEventType.Finished }]);
     const recall = vi.fn(
@@ -331,6 +375,8 @@ describe('Hosted Harness model boundary', () => {
     ]);
   });
 
+  // 【補足】modelScope.diagnosticsEnabled（診断用キャプチャ）が有効でも、永続化用の prepareModel が無い場合は
+  // スナップショット上限 maxSnapshotBytes を 0（キャプチャしない）にし、prepareModel がある場合だけ実サイズを使うことを検証する。
   it.each([false, true])(
     'borrows diagnostics-only preparation while preserving durable capture (%s)',
     async (durable) => {
@@ -357,6 +403,11 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】権限分類器（classifyAction、Auto モードでツール呼び出しの可否を判定する LLM）に渡す会話には、
+  // 「本物のユーザーが書いた文」だけを含めることを検証するセキュリティ上重要なテスト。
+  // 除外されるもの: フックが注入した文、圧縮要約、他エージェント（peer）由来の合成入力、除外済みプロンプト、
+  // 添付ファイル本文、アシスタント（モデル）の発言。これらが混ざると、プロンプトインジェクションで分類器を騙せてしまう。
+  // classifierUserText（プロンプト ID → 元のユーザー文のマップ）に載っている文だけが「ユーザー意図」として扱われる。
   it('classifies final call input using original user intent without Hook or compression instructions', async () => {
     config([
       { type: LlmEventType.Content, value: 'done' },
@@ -476,6 +527,8 @@ describe('Hosted Harness model boundary', () => {
     }
   });
 
+  // 【補足】人間の元プロンプトが無い自動ウェイク（classifierUserText が空）では、分類器を呼ばずに
+  // shouldBlock + unavailable を返し、人間の承認にフォールバックすることを検証する（判断材料が無いので自動許可しない）。
   it('falls back to human approval for an Auto wake without an original human prompt', async () => {
     config([
       { type: LlmEventType.Content, value: 'done' },
@@ -518,6 +571,8 @@ describe('Hosted Harness model boundary', () => {
     }
   });
 
+  // 【補足】/loop の tick（定期実行）の中でループを再登録（arm）する場合、その tick のプロンプトが
+  // classifierUserText に載っていれば分類器で審査して許可できること、ターン終了時に分類器がクリアされることを検証する。
   it('vets a loop arm on a tick whose prompt is in the classifier user-text map', async () => {
     config([
       { type: LlmEventType.Content, value: 'done' },
@@ -540,6 +595,7 @@ describe('Hosted Harness model boundary', () => {
         prompt: '/loop check the deploy',
         // The fired tick's own prompt, as the host user-text map now carries
         // it for a loop input.
+        // 発火した tick 自身のプロンプト。ループ入力については、ホストのユーザー文マップが現在これを持っている。
         classifierUserText: async () =>
           new Map([[input.promptId, '/loop check the deploy']]),
         setLoopClassifier: (value) => {
@@ -563,12 +619,15 @@ describe('Hosted Harness model boundary', () => {
       expect(classify).toHaveBeenCalled();
       // The classifier is cleared when the turn ends, so a later turn cannot
       // arm against this finished turn's closure.
+      // ターン終了時に分類器はクリアされる。これにより、後のターンが終了済みのこのターンのクロージャを使ってループを登録することはできない。
       expect(cleared).toBe(true);
     } finally {
       classify.mockRestore();
     }
   });
 
+  // 【補足】ユーザー文のマップにプロンプトが無い（＝人間の意図を確認できない）場合は、分類器を呼ばずに
+  // ループ登録を拒否することを検証する（フェイルクローズ）。
   it('refuses a loop arm when the tick prompt is absent from the user-text map', async () => {
     config([
       { type: LlmEventType.Content, value: 'done' },
@@ -606,6 +665,8 @@ describe('Hosted Harness model boundary', () => {
     }
   });
 
+  // 【補足】キューに溜まったガイダンスは先入れ先出し（FIFO）で commit され、すべての commit がモデル送信より前に
+  // 完了することを検証する。最後のガイダンス 'second' が今回のリクエスト本文になり、'hello' と 'first' は履歴側に入る。
   it('commits queued guidance in FIFO order before requesting the model', async () => {
     const model = config([{ type: LlmEventType.Finished, value: {} }]);
     const commit = vi.fn().mockResolvedValue(undefined);
@@ -640,6 +701,8 @@ describe('Hosted Harness model boundary', () => {
     );
   });
 
+  // 【補足】モデルが最終回答を生成している最中にガイダンスが届いた場合、まず最終回答を commitAssistant で確定し、
+  // その後ガイダンスを commit して 2 回目のモデル送信を行う（ターンを継続する）ことを検証する。
   it('continues after final output when guidance arrived during generation', async () => {
     const model = config([{ type: LlmEventType.Finished, value: {} }]);
     const commitAssistant = vi.fn().mockResolvedValue(undefined);
@@ -670,6 +733,8 @@ describe('Hosted Harness model boundary', () => {
     );
   });
 
+  // 【補足】MessageDisplay フックが出力を非表示（suppressOutput）にした場合、遅れて届いたガイダンスでターンが
+  // 継続しても、確定するアシスタント出力は空（[]）にして非表示の内容を漏らさないことを検証する。
   it('keeps suppressed output private when late guidance continues the Turn', async () => {
     config([{ type: LlmEventType.Finished }]);
     const hooks = hostedHooks([HookEventName.MessageDisplay]);
@@ -698,6 +763,8 @@ describe('Hosted Harness model boundary', () => {
     expect(commitAssistant).toHaveBeenCalledWith([], expect.any(String));
   });
 
+  // 【補足】ガイダンスの永続化（commit）が ManagedSessionRecordError で失敗し、保存されたか不明な状態では、
+  // モデルへ送信せずにエラーで止まることを検証する（保存できていない入力にモデルが応答すると整合性が崩れる）。
   it('does not dispatch a model request after uncertain guidance persistence', async () => {
     const model = config([{ type: LlmEventType.Finished, value: {} }]);
     const failed = new ManagedSessionRecordError('receipt unavailable');
@@ -720,6 +787,9 @@ describe('Hosted Harness model boundary', () => {
     expect(model.sendMessageStream).not.toHaveBeenCalled();
   });
 
+  // 【補足】子エージェントのモデル経路（publicChildModelRoute）が現在の実行環境と一致すれば switchModel せずにそのまま使い、
+  // providerPin（プロバイダー設定のハッシュ）がずれていれば HostedModelUnavailableError でモデル送信前に失敗することを検証する。
+  // 経路のずれ（drift）を黙認すると、親と別のエンドポイント・認証情報でモデルを呼んでしまう恐れがあるため。
   it('keeps the immutable default runtime model and fails closed on route drift', async () => {
     const model = config([
       { type: LlmEventType.Content, value: 'done' },
@@ -763,6 +833,12 @@ describe('Hosted Harness model boundary', () => {
     expect(model.sendMessageStream).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ホストのモデルレジストリが空（getAllConfiguredModels が []）でも、セッション固有のモデル設定（modelConfig）
+  // から子エージェント用の経路を継承できることを、複数シナリオで検証する。
+  //   - same / explicit-*: 親ターンで捕捉した経路（または agent ツールで明示指定して解決した経路）で子ターンが成功する
+  //   - legacy-explicit-same: modelConfig 無しの旧方式でも明示解決した経路に origin が付く
+  //   - endpoint-drift / provider-pin-drift / model-id-drift: 経路の一部がずれたら子ターンは送信前に失敗する
+  // 手順: (1) 親ターンを実行し onPreparedRequest で経路を捕捉 → (2) その経路を publicChildModelRoute にして子ターンを実行。
   it.each([
     'same',
     'explicit-inherit',
@@ -911,6 +987,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】同じモデル ID でもエンドポイントが複数ある場合、endpointDigest（baseUrl の SHA-256）が一致する
+  // 登録済みモデルを選び、その registryBaseUrl をキーに switchModel することを検証する。
   it('restores a configured endpoint by exact route and uses its registry key', async () => {
     config([]);
     const endpoint = 'https://second.test/v1';
@@ -943,6 +1021,9 @@ describe('Hosted Harness model boundary', () => {
     });
   });
 
+  // 【補足】ツール結果からの再開（Runtime continue）で、実際に使われた経路（フォールバック先）が
+  // 事前の経路と違う場合の扱いを検証する。child=false: 実経路をフォールバック選択子で解決して子経路として記録する。
+  // child=true: 子ターン自身が固定経路と違う経路で動いたので HostedModelUnavailableError で失敗する。
   it.each([false, true])(
     'checks actual routes after Runtime continue without model recovery capture (child=%s)',
     async (child) => {
@@ -1027,6 +1108,10 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】フォールバック先モデルの経路を、固定された元（origin）の経路から隔離されたランタイムフレーム
+  // （runWithRuntimeContentGenerator が AsyncLocalStorage で用意する、そのターン専用の content generator）で
+  // 組み立て直すことを検証する。origin か target の設定（コンテキスト窓やサンプリング設定）がずれていれば失敗する。
+  // 最後に getRuntimeContentGenerator() が undefined であること（フレームがターン外へ漏れていないこと）も確認する。
   it.each(['same', 'origin-drift', 'target-drift'])(
     'rebuilds a fallback from its pinned origin in an isolated runtime frame (%s)',
     async (scenario) => {
@@ -1132,6 +1217,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】UserPromptSubmit フックがガイダンスのテキストを書き換えても、添付されたファイル内容（attachments）は
+  // 失わずにテキストの後ろへ残すことを検証する。
   it('keeps queued file content when a prompt Hook replaces guidance text', async () => {
     const model = config([{ type: LlmEventType.Finished }]);
     const hook = hostedHooks([HookEventName.UserPromptSubmit]);
@@ -1173,6 +1260,8 @@ describe('Hosted Harness model boundary', () => {
     ]);
   });
 
+  // 【補足】画像を含む添付（attachmentParts）は、テキストに埋め込むのではなく本物の Part（inlineData）として
+  // モデルに渡し、フックはテキスト部分だけを差し替えることを検証する。
   it('passes attachments as real model parts while a prompt Hook only replaces the text', async () => {
     const model = config([
       { type: LlmEventType.Content, value: 'done' },
@@ -1205,6 +1294,8 @@ describe('Hosted Harness model boundary', () => {
     ]);
   });
 
+  // 【補足】選択中のモデルが画像入力非対応（getEffectiveInputModalities().image が false）の場合、今回の添付にも
+  // 過去の履歴にも画像があれば HostedImageInputUnsupportedError で送信前に拒否し、Config は後始末することを検証する。
   it.each([false, true])(
     'refuses image input on a text-only selected model, including image history (history=%s)',
     async (history) => {
@@ -1233,6 +1324,13 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】ツール実行を含むターンで「最終出力の確定（completeFinalOutput）」を「ファイル系ツール結果の消費
+  // （consumeResults）」より先に行う順序を、成功・失敗の各シナリオで検証する。
+  //   - success: 'output' → 'consume' の順で両方成功
+  //   - lost-output: 出力確定が通常エラーで失敗 → ツール回復が必要（HostedToolRecoveryRequiredError）
+  //   - round-limit: ラウンド上限（1）に達して 2 回目の送信をせず回復要求で終わる
+  //   - persistence-* / recovery-consume: 永続化/回復エラーはそのまま呼び出し元へ伝播する
+  // prepareModel の (round, pendingToolResults) が [0,false] → [1,true] となることで、2 回目がツール結果の送信と分かる。
   it.each([
     'success',
     'lost-output',
@@ -1402,6 +1500,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】旧来の固定上限（16 ラウンド）を超えても、設定上限が無制限（-1）または十分大きい（18）なら
+  // 17 回のツール呼び出しを経て 18 ラウンド目で回答できることを検証する。
   it.each([-1, 18])(
     'continues beyond sixteen rounds with limit %s',
     async (limit) => {
@@ -1454,6 +1554,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】回復（再開）時のラウンド番号 initialRound が既に上限に達していれば、モデルへ送らずに
+  // HostedModelRoundLimitError で終わることを検証する。
   it('honors the configured limit at a recovered model round before sending again', async () => {
     const model = config([]);
     state.config['getMaxSessionTurns'] = () => 20;
@@ -1464,6 +1566,7 @@ describe('Hosted Harness model boundary', () => {
     expect(model.shutdown).toHaveBeenCalledOnce();
   });
 
+  // 【補足】コア側が MaxSessionTurns イベントを返した場合も、汎用エラーではなく HostedModelRoundLimitError に分類することを検証する。
   it('classifies the native configured session limit without a generic failure', async () => {
     const model = config([{ type: LlmEventType.MaxSessionTurns }]);
     await expect(runHostedHarnessTextTurn(input)).rejects.toBeInstanceOf(
@@ -1472,6 +1575,9 @@ describe('Hosted Harness model boundary', () => {
     expect(model.shutdown).toHaveBeenCalledOnce();
   });
 
+  // 【補足】Hosted ではハーネスのホスト上でローカルツールを実行させないため、ツールなしのテキストターンでは
+  // 登録済みツール（run_shell_command）を除去し、loadCliConfig を safeMode・チャット記録なし・
+  // toolInvocationGuard で全拒否・LSP 無効で呼ぶことを検証する。
   it('removes local tools before a text model request', async () => {
     const hooks = config([
       { type: LlmEventType.Content, value: 'hello back' },
@@ -1502,6 +1608,8 @@ describe('Hosted Harness model boundary', () => {
     expect(args?.[9]?.lspDisabled).toBe(true);
   });
 
+  // 【補足】戻り値の parts は思考（thought）や画像も含めた完全なものだが、プロバイダー履歴の配列/オブジェクトとは
+  // 別のコピー（エイリアスしない）であることを検証する。呼び出し側が結果を書き換えても履歴が壊れないようにするため。
   it('returns complete no-tool model Parts without aliasing provider history', async () => {
     const model = config([
       { type: LlmEventType.Content, value: 'answer' },
@@ -1525,6 +1633,8 @@ describe('Hosted Harness model boundary', () => {
     ]);
   });
 
+  // 【補足】履歴の復元時、思考（thought）しか無い回答とそれに対応するユーザー入力のペアは除外し、
+  // 見える回答があるペアは残すことを検証する。元の history 配列は変更しない（非破壊）ことも確認する。
   it('omits a thought-only answer and its prompt while retaining a visible answered pair', async () => {
     const model = config([{ type: LlmEventType.Finished }]);
     const unanswered = [{ text: 'unanswered' }];
@@ -1564,6 +1674,8 @@ describe('Hosted Harness model boundary', () => {
     expect(history[3]!.message!.parts).toEqual(visible);
   });
 
+  // 【補足】チャット圧縮（chat_compression）レコードがあれば圧縮後の履歴を復元に使い、圧縮履歴の「生の末尾（raw tail）」に
+  // 含まれているキャンセル済みプロンプト（excludedPromptIds）は promptIds の対応付けを使って除外することを検証する。
   it('restores the compressed snapshot and excludes a cancelled prompt embedded in its raw tail', async () => {
     const model = config([{ type: LlmEventType.Finished }]);
     const history: ChatRecord[] = [
@@ -1614,6 +1726,9 @@ describe('Hosted Harness model boundary', () => {
     expect(JSON.stringify(restored)).not.toContain('cancelled secret');
   });
 
+  // 【補足】キャンセルされたプロンプトに属するツール呼び出し・ツール結果・キュー経由のガイダンスも、次のプロンプトの
+  // 直前まで圧縮履歴から取り除くことを検証する（ガイダンスに promptId の印が付いていてもいなくても）。
+  // SessionStart フックに渡す messages も同じ除外済み履歴になること、元の history を変更しないことも確認する。
   it.each([false, true])(
     'excludes cancelled compressed tools and guidance through the next prompt (guidance marked=%s)',
     async (marked) => {
@@ -1731,6 +1846,9 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】ツールラウンドの途中で回復した場合に、圧縮スナップショットの前後関係（スナップショットに現在の呼び出しを含むか、
+  // 保持中の操作があるか）にかかわらず、圧縮を保ちつつ保留中のツール応答を履歴とリクエストに二重に入れないことを検証する。
+  // 履歴の各要素に付く promptId メタデータ（getApiHistoryPromptId）が保持されることも確認する。
   it.each([
     { currentSnapshot: false, retainedOperation: false },
     { currentSnapshot: true, retainedOperation: false },
@@ -1856,6 +1974,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】ツールなしのターンで、プロバイダー履歴に「モデルの回答」が取れない（空・ユーザー発言だけ・parts 無し）場合は、
+  // 不完全な結果を返さず 'Hosted model output is unavailable.' で失敗し、Config を後始末することを検証する。
   it.each([
     { history: [] },
     { history: [{ role: 'user', parts: [{ text: input.prompt }] }] },
@@ -1869,6 +1989,7 @@ describe('Hosted Harness model boundary', () => {
     expect(model.shutdown).toHaveBeenCalledOnce();
   });
 
+  // 【補足】toolTurn が無い（ツール実行先が無い）ターンでモデルがツール呼び出しを要求したら、実行せずに拒否することを検証する。
   it('rejects a model tool request without executing it', async () => {
     const hooks = config([{ type: LlmEventType.ToolCallRequest }]);
     await expect(runHostedHarnessTextTurn(input)).rejects.toThrow(
@@ -1877,6 +1998,8 @@ describe('Hosted Harness model boundary', () => {
     expect(hooks.shutdown).toHaveBeenCalledOnce();
   });
 
+  // 【補足】継続でない再試行（Retry, isContinuation: false）やモデルフォールバックが起きたら、それ以前の途中出力は
+  // 捨てて最後の試行の出力だけを結果にすることを検証する。
   it('discards abandoned output after a fresh retry or model fallback', async () => {
     const model = config([
       { type: LlmEventType.Content, value: 'first attempt' },
@@ -1898,6 +2021,7 @@ describe('Hosted Harness model boundary', () => {
     });
   });
 
+  // 【補足】フォールバック無しで、新規の再試行だけでも途中出力が捨てられることを検証する。
   it('discards abandoned output after a fresh retry alone', async () => {
     config([
       { type: LlmEventType.Content, value: 'first attempt' },
@@ -1910,6 +2034,8 @@ describe('Hosted Harness model boundary', () => {
     });
   });
 
+  // 【補足】継続型の再試行（isContinuation: true、途中から続きを生成する）では出力を連結して残し、
+  // 途中でチャット圧縮イベントが来てもエラーにしないことを検証する。
   it('keeps output across a continuation and accepts chat compaction', async () => {
     config([
       { type: LlmEventType.Content, value: 'first' },
@@ -1923,6 +2049,7 @@ describe('Hosted Harness model boundary', () => {
     });
   });
 
+  // 【補足】ターン終了時の Config 後始末（shutdown）が失敗しても、既に得られた回答は捨てずに返すことを検証する。
   it('keeps a completed answer when config cleanup fails', async () => {
     const hooks = config([
       { type: LlmEventType.Content, value: 'answer' },
@@ -1934,6 +2061,8 @@ describe('Hosted Harness model boundary', () => {
     });
   });
 
+  // 【補足】ワークスペースのコンテキスト（QWEN.md 等のプロジェクト指示）を、initialize の後に setUserMemory で注入し、
+  // システム指示を再生成（refreshSystemInstruction）してからモデルへ送る、という順序を検証する。
   it('injects the Workspace context fetched before the turn', async () => {
     const order: string[] = [];
     const hooks = config([
@@ -1942,6 +2071,8 @@ describe('Hosted Harness model boundary', () => {
     ]);
     // initialize() runs a safe-mode memory refresh that clears user memory,
     // so the injection must come after it.
+    // initialize() はセーフモードのメモリ再読み込みを行い、ユーザーメモリを消してしまう。
+    // そのため注入はその後に行わなければならない。
     hooks.initialize.mockImplementation(async () => {
       order.push('initialize');
     });
@@ -1969,9 +2100,13 @@ describe('Hosted Harness model boundary', () => {
     expect(hooks.setUserMemory).toHaveBeenCalledWith('project rules');
     // setUserMemory only writes the field; without the refresh the cached
     // system instruction still carries the pre-injection prompt.
+    // setUserMemory はフィールドに書き込むだけ。再生成（refresh）しないと、キャッシュされたシステム指示には
+    // 注入前のプロンプトが残ったままになる。
     expect(order).toEqual(['initialize', 'inject', 'refresh', 'request']);
   });
 
+  // 【補足】ツール実行（例: QWEN.md の読み込み）によってワークスペースのコンテキストが変わった場合、
+  // 次のモデル送信の前に注入とシステム指示の再生成をやり直すことを検証する（'inject' → 'refresh' → 'request'）。
   it('picks up the Workspace context a tool batch fetched, on the next request', async () => {
     const order: string[] = [];
     let context: string | undefined;
@@ -2054,6 +2189,9 @@ describe('Hosted Harness model boundary', () => {
     ]);
   });
 
+  // 【補足】ラウンドごとにツール一覧（declarations）が変わる場合、名前の集合が変わったときだけシステム指示を再生成し、
+  // 並び順が変わっただけでは再生成しないことを検証する。refreshes は各送信時点の再生成回数の累計。
+  // あわせてツールスナップショット、agent ツールの到達可否（setPromptAgentReachable）、コンテキスト変更も同時に反映されることを確認する。
   it('refreshes changed tool names and context together without refreshing for reordered names', async () => {
     const model = config([]);
     const names = [
@@ -2144,6 +2282,7 @@ describe('Hosted Harness model boundary', () => {
     );
   });
 
+  // 【補足】システム指示の再生成に失敗したら、古いプロンプトのままモデルへ送らずに失敗し、後始末することを検証する。
   it('does not send a fresh model request if prompt synchronization fails', async () => {
     const model = config([]);
     model.refreshSystemInstruction.mockRejectedValue(
@@ -2156,6 +2295,7 @@ describe('Hosted Harness model boundary', () => {
     expect(model.shutdown).toHaveBeenCalledOnce();
   });
 
+  // 【補足】SessionStart フックが既に完了済み（hasCompletedOccurrence が true）なら、後続ターンでは再発火しないことを検証する。
   it('does not reapply a completed SessionStart on later turns', async () => {
     const model = config([{ type: LlmEventType.Finished }]);
     const hooks = hostedHooks();
@@ -2172,6 +2312,12 @@ describe('Hosted Harness model boundary', () => {
   // Stage 4 S5 pre-check (#18149): a resumed native batch must not reapply
   // startup Hooks. Their rewrite reached only the live request; the resumed
   // rounds see the Prompt the Harness committed, which is the accepted text.
+  // 日本語
+  // Stage 4 S5 の事前確認（#18149）: 再開したネイティブバッチで起動系フックを再適用してはならない。
+  // フックによる書き換えは実際に送ったライブのリクエストにだけ届いたもので、再開後のラウンドが見るのは
+  // ハーネスが確定したプロンプト（受理されたテキスト）である。
+  // 【補足】前半でライブ実行時にフックの書き換えが効くことを確認し、後半でツール結果から再開したとき
+  // フックが再発火せず、復元履歴にも書き換え後の文が入らないことを検証する。
   it('resumes tool results without refiring startup Hooks or reapplying their rewrite', async () => {
     const hooks = hostedHooks([
       HookEventName.SessionStart,
@@ -2267,6 +2413,9 @@ describe('Hosted Harness model boundary', () => {
       expect(restored).not.toContain(text);
   });
 
+  // 【補足】Config 初期化中にコアが発火する InstructionsLoaded フックは、認証（refreshAuth）が済むまで保留し、
+  // その後 SessionStart → InstructionsLoaded → UserPromptSubmit の順で発火すること、ネイティブ入力のフィールド
+  // （file_path 等）が保たれることを検証する。フックの実行にモデルが必要な場合があるため、認証前には動かせない。
   it('defers initialization InstructionsLoaded until authentication, preserving native fields', async () => {
     const model = config([{ type: LlmEventType.Finished }]);
     const hooks = hostedHooks([HookEventName.InstructionsLoaded]);
@@ -2311,6 +2460,9 @@ describe('Hosted Harness model boundary', () => {
     });
   });
 
+  // 【補足】コア内部の圧縮処理が発火する PreCompact / PostCompact フックを、managedHookDispatcher 経由で
+  // Hosted のフックセッションに中継することを検証する。Stop のように Hosted 側で明示的に発火するイベントは
+  // hasHooksForEvent で false を返し、コアからの二重発火を防ぐ。
   it('routes real native compaction callbacks through the managed dispatcher', async () => {
     const model = config([]);
     const hooks = hostedHooks([
@@ -2350,6 +2502,8 @@ describe('Hosted Harness model boundary', () => {
     ).toEqual([HookEventName.PreCompact, HookEventName.PostCompact]);
   });
 
+  // 【補足】ツール回復後に同じ InstructionsLoaded が（タイムスタンプ違いで）再度発生しても、発生 ID（occurrence）は
+  // 同一と判定され、完了済みなので再発火しないことを検証する。タイムスタンプを ID に含めると重複実行してしまう。
   it('keeps InstructionsLoaded occurrence identity after tool recovery and skips its completed effects', async () => {
     const hooks = hostedHooks([HookEventName.InstructionsLoaded]);
     const fields = {
@@ -2398,6 +2552,8 @@ describe('Hosted Harness model boundary', () => {
     ).toBe(false);
   });
 
+  // 【補足】トークン予算（TurnBudget、プロンプト中の '+5k' のような指定）を、フック書き換え前の元プロンプトで
+  // 起動系フックより前に開き、メインのモデル試行の使用量を同じスコープで記録することを検証する。
   it('opens the shared budget before startup Hooks and persists main usage in the same scope', async () => {
     const model = config([
       {
@@ -2446,6 +2602,8 @@ describe('Hosted Harness model boundary', () => {
     expect(model.requests[0]).toEqual([{ text: 'rewritten +10k' }]);
   });
 
+  // 【補足】モデル API のエラーを HTTP ステータスごとに安全なエラーコード（model_rate_limited 等）へ変換し、
+  // メッセージには '[API Error: ...]' 形式の診断を残すことを検証する。制御プレーンが原因を判別できるようにするため。
   it.each([
     [401, 'model_authentication_failed'],
     [402, 'model_payment_required'],
@@ -2472,6 +2630,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】プロバイダーの request id をエラーメッセージと StopFailure フックの error_details に含めることを検証する。
+  // 障害調査時にプロバイダー側のログと突き合わせられるようにするため。
   it('carries the provider request id into the rejection and StopFailure error_details', async () => {
     const requestId = 'a30a1854-1925-4da8-8803-73fee2865116';
     config([
@@ -2503,6 +2663,8 @@ describe('Hosted Harness model boundary', () => {
     );
   });
 
+  // 【補足】使用量の記録には、プロバイダーが返した contextWindowSize ではなく、Config で解決したコンテキスト窓（8192）を
+  // 載せること、元の usageMetadata オブジェクトは書き換えない（コピーする）ことを検証する。
   it('records the resolved context capacity alongside provider prompt usage without mutating it', async () => {
     const reported = {
       promptTokenCount: 1_234,
@@ -2534,6 +2696,8 @@ describe('Hosted Harness model boundary', () => {
     expect(reported.contextWindowSize).toBe(17);
   });
 
+  // 【補足】準備済みリクエストの providerPin が現在の設定と一致するときだけ、その設定のコンテキスト窓を記録することを検証する。
+  // 一致しなければ別モデルの窓を誤って記録しかねないので省略する。
   it.each([true, false])(
     'uses the active window only when the prepared route pin matches (%s)',
     async (matchingRoute) => {
@@ -2585,6 +2749,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】準備済み経路の無いままモデルフォールバックした場合、主モデルの試行は失敗として閉じ、フォールバック先の
+  // 使用量にはコンテキスト窓を載せない（どの窓か確定できないため）ことを検証する。
   it('omits the active model window after a fallback without a prepared route', async () => {
     config([
       { type: LlmEventType.ModelFallback, toModel: 'fallback-model' },
@@ -2623,6 +2789,8 @@ describe('Hosted Harness model boundary', () => {
     expect(complete).toHaveBeenCalledWith(true, [{ promptTokenCount: 7 }]);
   });
 
+  // 【補足】Config のコンテキスト窓が不明・不正な値（0、負数、小数、安全な整数範囲外、NaN、Infinity）のときは、
+  // プロバイダーのメタデータ（123）を信用して代用せず、記録から省くことを検証する。
   it.each([undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity])(
     'omits an unknown or invalid context capacity instead of trusting provider metadata (%s)',
     async (contextWindowSize) => {
@@ -2649,6 +2817,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】前半: プロバイダーの失敗は StopFailure フックで報告する。後半: フック回復が必要なエラー
+  // （HostedHookRecoveryRequiredError）はプロバイダー障害ではないので StopFailure を発火せずにそのまま伝播することを検証する。
   it('reports provider failure through StopFailure and leaves Hook recovery failures untouched', async () => {
     config([
       {
@@ -2686,6 +2856,8 @@ describe('Hosted Harness model boundary', () => {
     ).toBe(false);
   });
 
+  // 【補足】MessageDisplay フックが回答を非表示（suppressOutput）にした場合、テキストも parts も空で返し、
+  // 差分ストリーミング（textDeltas.delta）も一切出さないことを検証する。フックカタログは ensureReady 後に読めるよう細工している。
   it.each([false, true])(
     'suppresses text and Parts when MessageDisplay hides the answer (tools=%s)',
     async (withTools) => {
@@ -2738,6 +2910,8 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】Stop フックが 1 回目の回答をブロック（decision: 'block'）して再生成させる場合、破棄される下書きを
+  // ストリーミングせずにバッファし、受理された最終回答だけを返すことを検証する。
   it('buffers discarded Stop drafts until the final answer is accepted', async () => {
     const model = config([]);
     const hooks = hostedHooks([HookEventName.Stop]);
@@ -2777,6 +2951,7 @@ describe('Hosted Harness model boundary', () => {
     expect(model.sendMessageStream).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】出力に影響するフック（Stop / MessageDisplay）が登録されていなければ、テキストをそのまま逐次ストリーミングすることを検証する。
   it('streams text when the Hook catalog has no output policy', async () => {
     config([
       { type: LlmEventType.Content, value: 'answer' },
@@ -2795,6 +2970,8 @@ describe('Hosted Harness model boundary', () => {
     expect(textDeltas.delta).toHaveBeenCalledExactlyOnceWith('answer');
   });
 
+  // 【補足】ツール結果から再開する際、プロンプトフック実行器（setPromptHookRunner）を設定してから
+  // resumeHookResults でフック後のツール結果を再構築し、それをモデルに送ることを検証する（順序が逆だとフックが実行できない）。
   it('reconstructs after-Hook tool results after installing the authorized prompt runner', async () => {
     const model = config([{ type: LlmEventType.Finished }]);
     const responses: Part[] = [
@@ -2832,6 +3009,8 @@ describe('Hosted Harness model boundary', () => {
     expect(toolTurn.consumeResults).toHaveBeenCalledOnce();
   });
 
+  // 【補足】Stop フックの入力 stop_hook_active は「直前に Stop フックが継続を要求したか」を表す。通常のツールラウンドを
+  // 挟んでも、最初の Stop は false（まだ Stop による継続中ではない）で発火することを検証する。
   it('keeps the first Stop inactive after ordinary tool rounds', async () => {
     const model = config([]);
     const hooks = hostedHooks();
@@ -2883,6 +3062,12 @@ describe('Hosted Harness model boundary', () => {
     ).toEqual([false]);
   });
 
+  // 【補足】Stop フックのブロック（decision / stopReason の 2 形式）による継続の連鎖が、ツール実行中の再起動を
+  // またいでも復元されることを検証する。
+  //   1. 1 回目: モデル試行 ID 'turn:model-1' で Stop がブロック → 継続ラウンドでツール呼び出し → ツール実行中に再起動（例外）
+  //   2. 2 回目: getStopContinuationOccurrences が「model-1 の Stop は継続を起こした」と返すので、
+  //      再開後の Stop は stop_hook_active: true で、永続的な試行 ID 'turn:model-3' を発生 ID に使って発火する。
+  // 試行 ID を永続化しておかないと、再起動のたびに連鎖が途切れ、Stop フックの上限判定が効かなくなる。
   it.each(['decision', 'stopReason'] as const)(
     'uses durable model attempt identities and restores a Stop %s block chain across a tool restart',
     async (kind) => {
@@ -2986,6 +3171,9 @@ describe('Hosted Harness model boundary', () => {
     },
   );
 
+  // 【補足】フックに渡す messages の中身を検証する。モデル初期化前（UserPromptSubmit）はセッションの会話記録から
+  // user / model の発言だけを抜き出し（system レコードや metadata は含めない）、初期化後のネイティブフック（PreCompact）と
+  // Stop フックにはライブ履歴を渡す。後からライブ履歴を書き換えても渡した値は変わらない（コピー済み）ことも確認する。
   it('provides only Session conversation messages before model initialization and live history for native and Stop Hooks', async () => {
     const model = config([]);
     const hooks = hostedHooks([HookEventName.PreCompact]);
@@ -3049,6 +3237,8 @@ describe('Hosted Harness model boundary', () => {
     ]);
   });
 
+  // 【補足】ツール実行中のフック用に setMessagesProvider でライブ履歴の取得関数を設定し、ターンが（例外で）終わったら
+  // undefined にクリアすることを検証する。クリアしないと、終了済みターンの履歴が後のフックに見えてしまう。
   it('installs live messages for tool callbacks and clears the provider when the turn exits', async () => {
     const hooks = hostedHooks();
     const model = config([]);
@@ -3096,6 +3286,9 @@ describe('Hosted Harness model boundary', () => {
     );
   });
 
+  // 【補足】ツール実行後のフック（PostToolUse 等）が停止を要求した（hookStopReason がセットされた）場合、
+  // 次のモデル送信をせずにその理由をターンの結果として返すことを検証する（通常実行と再開の両方）。
+  // ツール結果の消費（consumeResults）や Stop フックは行わず、元のツール結果オブジェクトも書き換えない。
   it.each([false, true])(
     'settles a post-tool Hook stop before another model request (resume=%s)',
     async (resume) => {
@@ -3166,6 +3359,9 @@ describe('Hosted Harness model boundary', () => {
   );
 });
 
+// 【補足】ここからは describe 外のトップレベルのテスト（Stop フックの継続と上限に関するもの）。
+// ツール結果から再開したターンで Stop フックが継続を要求した場合、回復済みのツール結果を先に 1 回だけ消費してから
+// Stop を発火し、継続ラウンドでは二度と消費しないことを検証する（順序: model → consume → stop → model → stop）。
 it.each(['decision', 'stopReason'] as const)(
   'consumes recovered tool results before Stop %s continuation without consuming them twice',
   async (kind) => {
@@ -3223,6 +3419,7 @@ it.each(['decision', 'stopReason'] as const)(
   },
 );
 
+// 【補足】Stop フックが block 無しで continue: false を返したら、継続せずにターンを終えることを検証する。
 it('ends the turn when a Stop hook returns continue: false without a block', async () => {
   const model = config([{ type: LlmEventType.Finished }]);
   const hooks = hostedHooks();
@@ -3239,6 +3436,8 @@ it('ends the turn when a Stop hook returns continue: false without a block', asy
   ).toHaveLength(1);
 });
 
+// 【補足】Stop フックが additionalContext を返したら、その文を次のリクエストとしてモデルに送り、ターンを継続することを検証する。
+// 2 回目の Stop は stop_hook_active: true（継続中）で発火する。
 it('continues the turn with a Stop hook additionalContext', async () => {
   const model = config([{ type: LlmEventType.Finished }]);
   const hooks = hostedHooks();
@@ -3265,6 +3464,10 @@ it('continues the turn with a Stop hook additionalContext', async () => {
   ).toEqual([false, true]);
 });
 
+// 【補足】Stop フックによる継続回数の上限（cap）を検証する。上限は環境変数 STOP_HOOK_BLOCK_CAP_ENV が
+// settings.json の stopHookBlockingCap より優先される（block の場合は env=2, settings=3 → 2 が使われる）。
+// 各行: [継続の種類, 開始ラウンド, 保存済みの継続ラウンド, 期待する stop_hook_active の並び]。
+// 保存済みの継続（再開前に既に使った分）も上限に数えるため、activeFlags の長さ＝モデル送信回数が変わる。
 it.each([
   ['block', 0, undefined, [false, true]],
   ['additionalContext', 0, undefined, [false, true]],
@@ -3326,6 +3529,8 @@ it.each([
   },
 );
 
+// 【補足】継続上限に達した Stop フックの実行中にキャンセル（AbortSignal の abort）された場合、上限処理で握りつぶさず
+// キャンセル理由をそのまま reject として伝播し、MessageDisplay も発火しないことを検証する。
 it('propagates cancellation from a Stop hook at the continuation cap', async () => {
   config([{ type: LlmEventType.Finished }]);
   const hooks = hostedHooks();
@@ -3356,6 +3561,8 @@ it('propagates cancellation from a Stop hook at the continuation cap', async () 
   ).toBe(false);
 });
 
+// 【補足】ターン途中に届いたユーザーガイダンスは新しい依頼とみなし、Stop フックの継続上限を数え直す（リセットする）ことを検証する。
+// 上限 2 の下で: hello → Stop 継続 → ガイダンス → Stop 継続、と 4 回送信され、stop_hook_active も false/true を 2 回繰り返す。
 it('gives queued user guidance a fresh Stop hook cap', async () => {
   const model = config([{ type: LlmEventType.Finished }]);
   const hooks = hostedHooks();
@@ -3404,9 +3611,13 @@ it('gives queued user guidance a fresh Stop hook cap', async () => {
   ).toEqual([false, true, false, true]);
 });
 
+// 【補足】保存済みリクエストからの再開（replay）と、公開済みのストリーミング出力の撤回（retract）を検証する describe。
 describe('Hosted Harness resume and retraction', () => {
   beforeEach(() => vi.clearAllMocks());
 
+  // 【補足】保存済みの準備済みリクエスト（resumeModel.prepared）を Turn.run で変更せずにそのまま再送し、
+  // 再送中はシステム指示を作り直さない（作り直すと保存時と違うリクエストになる）ことを検証する。
+  // その後の新規ラウンドでは、現在のツール一覧でスナップショットとシステム指示を同期し直す。
   it('replays a saved request unchanged and synchronizes the next fresh model round', async () => {
     const model = config([
       { type: LlmEventType.Content, value: 'answer' },
@@ -3485,6 +3696,7 @@ describe('Hosted Harness resume and retraction', () => {
     }
   });
 
+  // 【補足】config() の簡易版。モデルの最終 parts（modelParts）を固定し、送信リクエストと送信オプション（types）を記録する。
   function configWithTools(
     events: Array<{
       type: LlmEventType;
@@ -3537,6 +3749,8 @@ describe('Hosted Harness resume and retraction', () => {
     return { requests, types };
   }
 
+  // 【補足】ジャーナル（永続化済み記録）にあるツール結果から再開する場合、ツールを再実行せず、その結果を
+  // SendMessageType.ToolResult としてモデルへ送り、結果の消費は 1 回だけ行うことを検証する。
   it('resumes from journaled tool results as a tool-result request', async () => {
     const resumeParts = [
       {
@@ -3574,6 +3788,8 @@ describe('Hosted Harness resume and retraction', () => {
     expect(toolTurn.execute).not.toHaveBeenCalled();
   });
 
+  // 【補足】既にクライアントへ公開（delta）した途中出力がある状態で新規再試行が起きたら、再試行の出力を公開する前に
+  // retract で撤回することを検証する。撤回しないと、古い途中出力と新しい出力がくっついた文章になってしまう（#13319）。
   it('retracts a published model attempt before the replay resumes', async () => {
     const model = config([
       { type: LlmEventType.Content, value: 'orphaned prefix' },
@@ -3592,6 +3808,8 @@ describe('Hosted Harness resume and retraction', () => {
     expect(textDeltas.retract).toHaveBeenCalledOnce();
     // The replay's text is published under the fresh identity only after the
     // retraction, so the orphaned prefix never glues into it (#13319).
+    // 再試行（replay）のテキストは、撤回の後にだけ新しい ID で公開される。そのため取り残された途中出力が
+    // それにくっつくことは決してない（#13319）。
     expect(textDeltas.retract.mock.invocationCallOrder[0]).toBeLessThan(
       textDeltas.delta.mock.invocationCallOrder[1],
     );
@@ -3599,11 +3817,15 @@ describe('Hosted Harness resume and retraction', () => {
     // replay the original request, or the retry has nothing clean to publish
     // over the retracted prefix. Deleting this option silently regresses to
     // the glued transcript (#13319).
+    // この送信は継続型の回復（途中から続きを生成する方式）を使わないよう指定している。配信後に途切れた場合は元のリクエストを
+    // 再送しなければならず、そうしないと撤回した途中出力の上にきれいに公開できるものが無くなる。
+    // このオプションを消すと、くっついたトランスクリプトに黙って退行してしまう（#13319）。
     expect(model.sendOptions[0]).toMatchObject({
       retractDeliveredOutputOnRetry: true,
     });
   });
 
+  // 【補足】モデルフォールバック時も、新規再試行と同様に公開済みの途中出力を撤回することを検証する。
   it('retracts a published model fallback before the fallback resumes', async () => {
     config([
       { type: LlmEventType.Content, value: 'orphaned prefix' },
@@ -3622,6 +3844,7 @@ describe('Hosted Harness resume and retraction', () => {
     expect(textDeltas.retract).toHaveBeenCalledOnce();
   });
 
+  // 【補足】継続型の再試行では、公開済みの途中出力は撤回せずに続きを連結することを検証する。
   it('keeps the text buffer across a continuation retry', async () => {
     config([
       { type: LlmEventType.Content, value: 'published prefix' },
@@ -3640,6 +3863,7 @@ describe('Hosted Harness resume and retraction', () => {
     expect(textDeltas.retract).not.toHaveBeenCalled();
   });
 
+  // 【補足】未公開の途中出力でも、新規再試行では捨てられることを検証する。
   it('still discards an unpublished abandoned attempt', async () => {
     config([
       { type: LlmEventType.Content, value: 'first attempt' },
@@ -3657,9 +3881,11 @@ describe('Hosted Harness resume and retraction', () => {
     ).resolves.toMatchObject({ text: 'final answer' });
     // retract() is a no-op when nothing is published, but the stream owns
     // that decision: the turn still defers to it.
+    // 何も公開されていなければ retract() は何もしない。だがその判断はストリーム側が持つので、ターンは常に retract を呼んで委ねる。
     expect(textDeltas.retract).toHaveBeenCalledOnce();
   });
 
+  // 【補足】Content イベントの各チャンクを、届いた順にそのまま delta で逐次公開することを検証する（まとめて送らない）。
   it('commits every Content chunk through the delta stream as it arrives', async () => {
     config([
       { type: LlmEventType.Content, value: 'chunk one' },
@@ -3681,6 +3907,9 @@ describe('Hosted Harness resume and retraction', () => {
   });
 });
 
+// 【補足】ここからはトップレベルの、エージェント定義のモデル固定（pin）とシステム指示の組み立てに関するテスト。
+// エージェント定義のモデル ID に一致する登録済みモデルが 1 つだけなら、その registryBaseUrl を使って
+// switchModel（キャッシュ済み認証情報を必須）し、認証を更新することを検証する。
 it('uses the unique configured route for a definition model', async () => {
   const mocks = config([{ type: LlmEventType.Finished }]);
   const switchModel = vi.fn(async () => undefined);
@@ -3708,6 +3937,8 @@ it('uses the unique configured route for a definition model', async () => {
   expect(mocks.refreshAuth).toHaveBeenCalled();
 });
 
+// 【補足】ターンで受理されたモデル選択（modelSelection）があればエージェント定義のモデルより優先して使い、
+// 元のエージェント定義オブジェクトは書き換えないことを検証する。
 it('uses the accepted Turn model selection while retaining the original Agent definition', async () => {
   config([{ type: LlmEventType.Finished }]);
   const switchModel = vi.fn(async () => undefined);
@@ -3732,6 +3963,8 @@ it('uses the accepted Turn model selection while retaining the original Agent de
   expect(agentDefinition.model.id).toBe('original');
 });
 
+// 【補足】モデルが見つからない、または同じ ID が複数の認証方式で登録されていて曖昧な場合は、Config 初期化や
+// 推論リクエストを一切行わずに model_unavailable で失敗することを検証する。
 it.each([
   { models: [] },
   {
@@ -3766,6 +3999,8 @@ it('refuses an unauthenticated pinned model before inference', async () => {
   // The matched model exists and is unambiguous, but switching to it fails
   // (for example missing credentials): the Turn must fail with
   // model_unavailable and zero inference requests, per design §5.6.
+  // 一致するモデルは存在し曖昧でもないが、そのモデルへの切り替えに失敗する（例えば認証情報が無い）場合、
+  // ターンは model_unavailable で失敗し、推論リクエストは 0 件でなければならない（設計書 §5.6）。
   const mocks = config([]);
   state.config['getAllConfiguredModels'] = () => [
     { id: 'pinned', authType: 'openai' },
@@ -3788,6 +4023,8 @@ it('refuses an unauthenticated pinned model before inference', async () => {
   expect(mocks.requests).toHaveLength(0);
 });
 
+// 【補足】初期段階でモデルが使えずに失敗した後、Config の後始末（shutdown）自体も失敗した場合でも、
+// 後始末のエラーで上書きせず HostedModelUnavailableError を返すことを検証する。
 it('preserves model_unavailable when early config cleanup fails', async () => {
   const mocks = config([]);
   state.config['getAllConfiguredModels'] = () => [];
@@ -3811,6 +4048,7 @@ it('preserves model_unavailable when early config cleanup fails', async () => {
   expect(mocks.requests).toHaveLength(0);
 });
 
+// 【補足】setUserMemory に渡す文字列で、エージェント指示が「# Agent instructions」見出し付きでプロジェクトコンテキストより前に来ることを検証する。
 it('keeps agent instructions ahead of refreshed project context', async () => {
   const mocks = config([{ type: LlmEventType.Finished }]);
   await runHostedHarnessTextTurn({
@@ -3823,6 +4061,9 @@ it('keeps agent instructions ahead of refreshed project context', async () => {
   );
 });
 
+// 【補足】システム指示（ユーザーメモリ部分）の構成順序 Agent → Extension → Skill → Plan → Todo → Workspace を、
+// ツール実行で Todo が変わった後のラウンドでも保つこと、古い Todo が残らないことを検証する。
+// observed には各モデル送信時点で最後に setUserMemory された文字列が入る。
 it('preserves pinned instruction sources when Todo changes after a tool batch', async () => {
   const mocks = config([]);
   const observed: string[] = [];
@@ -3900,6 +4141,8 @@ it('preserves pinned instruction sources when Todo changes after a tool batch', 
   expect(observed[1]).not.toContain('TODO_FIRST');
 });
 
+// 【補足】スキルは制御プレーンが公開したカタログ（HostedSkillCatalog）だけをシステム指示で案内し、ホスト側の
+// スキル探索（SkillManager）は skipSkillManager で無効のままにすることを検証する。ホストのローカルスキルを混ぜないため。
 it('advertises only the published Skill catalog while keeping host Skill discovery disabled', async () => {
   const mocks = config([{ type: LlmEventType.Finished }]);
   await runHostedHarnessTextTurn({
@@ -3921,6 +4164,9 @@ it('advertises only the published Skill catalog while keeping host Skill discove
   expect(mocks.refreshSystemInstruction).toHaveBeenCalled();
 });
 
+// 【補足】プロンプト中の明示的なスキル指定（'/review /testing /review ...'、重複は 1 回）を、最初のモデル送信の前に
+// クライアント発の skill ツール呼び出しとして実行し、その結果をツール結果としてモデルへ送ることを検証する。
+// 履歴には元のプロンプトと添付がそのまま残る。initialRound（再開時のラウンド番号）が setModelRound に反映されることも確認する。
 it.each([undefined, 3])(
   'loads explicit Skills before the first model request and preserves the task and attachments (initial round: %s)',
   async (initialRound) => {
@@ -3975,6 +4221,7 @@ it.each([undefined, 3])(
   },
 );
 
+// 【補足】継続（再開）時は保存済みのスキル結果を使い、カタログが更新されていてもスキルを読み込み直さない（ツールを再実行しない）ことを検証する。
 it('uses saved Skill results on continuation without loading the selection again', async () => {
   const mocks = config([{ type: LlmEventType.Finished }]);
   const result: Part[] = [
@@ -4005,6 +4252,8 @@ it('uses saved Skill results on continuation without loading the selection again
   expect(mocks.requests[0]).toEqual(result);
 });
 
+// 【補足】ループ（定期ウェイクアップ）の発火時に、指示内容を再審査する分類器 createHostedLoopFireClassifier の検証。
+// 発火ごとに短命な Config を作るので、beforeEach で initialize / refreshAuth / shutdown だけを持つ最小の偽 Config を用意する。
 describe('createHostedLoopFireClassifier', () => {
   const initialize = vi.fn(async () => undefined);
   const refreshAuth = vi.fn(async () => undefined);
@@ -4025,6 +4274,8 @@ describe('createHostedLoopFireClassifier', () => {
     reason: 'loop fire-time sentinel re-review',
   };
 
+  // 【補足】セッションのモデル設定（modelConfig）を loadCliConfig の modelConfiguration に渡し、環境既定ではなく
+  // セッションが実際に使うモデルで分類することを検証する。
   it('classifies on the Session model (M6)', async () => {
     const classify = vi.spyOn(classifier, 'classifyAction').mockResolvedValue({
       shouldBlock: false,
@@ -4047,6 +4298,7 @@ describe('createHostedLoopFireClassifier', () => {
     expect(classify).toHaveBeenCalledOnce();
   });
 
+  // 【補足】分類器のサイドクエリ（本題とは別の LLM 呼び出し）が動くよう、Config の initialize と refreshAuth を必ず呼ぶことを検証する。
   it('initializes and refreshes auth so the side query has a live model (D1)', async () => {
     vi.spyOn(classifier, 'classifyAction').mockResolvedValue({
       shouldBlock: false,
@@ -4063,10 +4315,13 @@ describe('createHostedLoopFireClassifier', () => {
     expect(verdict.allowed).toBe(true);
     // loadCliConfig alone leaves no content generator; without initialize +
     // refreshAuth the side query always reports unavailable (the dead gate).
+    // loadCliConfig だけでは content generator が作られない。initialize + refreshAuth が無いと、サイドクエリは常に
+    // unavailable を報告する（審査ゲートが機能しない状態）。
     expect(initialize).toHaveBeenCalledOnce();
     expect(refreshAuth).toHaveBeenCalledWith('test-auth', true);
   });
 
+  // 【補足】セッションのモデル設定が無い場合、モデルターンと同じくエージェント定義のモデルに固定（switchModel）することを検証する。
   it('pins the definition model when there is no modelConfig digest (R9-1)', async () => {
     const switchModel = vi.fn(async () => undefined);
     state.config['getAllConfiguredModels'] = () => [
@@ -4089,6 +4344,8 @@ describe('createHostedLoopFireClassifier', () => {
     expect(verdict.allowed).toBe(true);
     // With no digest the fire must pin the definition model exactly like the
     // turn does; reverting the pin to undefined leaves switchModel uncalled.
+    // ダイジェストが無い場合、発火時もターンとまったく同じように定義のモデルを固定しなければならない。
+    // pin を undefined に戻してしまうと switchModel が呼ばれなくなる（このテストが検知する）。
     expect(switchModel).toHaveBeenCalledWith(
       'test-auth',
       'definition-model',
@@ -4096,6 +4353,8 @@ describe('createHostedLoopFireClassifier', () => {
     );
   });
 
+  // 【補足】Config の構築に失敗した場合は「拒否」ではなく「一時的に利用不可（unavailable）」として返すことを検証する。
+  // 拒否扱いにするとループが終了してしまうが、利用不可なら何もしない tick で生き残り、後で再試行できる。
   it('a classifier that cannot be built reports unavailable, not a denial (M12)', async () => {
     vi.mocked(loadCliConfig).mockRejectedValueOnce(new Error('config boom'));
     const classifyFire = createHostedLoopFireClassifier({
@@ -4107,6 +4366,7 @@ describe('createHostedLoopFireClassifier', () => {
     expect(verdict.unavailable).toBe(true);
   });
 
+  // 【補足】構築失敗の原因を stderr（writeStderrLineSafe）に出力することを検証する。
   it('logs the cause when the fire classifier cannot be built (N-3)', async () => {
     const log = vi
       .spyOn(stdioHelpers, 'writeStderrLineSafe')
@@ -4119,9 +4379,11 @@ describe('createHostedLoopFireClassifier', () => {
     const verdict = await classifyFire(fireInput);
     expect(verdict.unavailable).toBe(true);
     // A persistent build/auth failure must be diagnosable, not silent (N-3).
+    // 構築や認証の恒常的な失敗は、黙って繰り返すのではなく診断できなければならない（N-3）。
     expect(log).toHaveBeenCalledWith(expect.stringContaining('config boom'));
   });
 
+  // 【補足】分類器の呼び出し自体は成功しても、結果が unavailable なら allowed: false かつ unavailable: true をそのまま伝えることを検証する。
   it('forwards the classifier unavailable flag on the success path (M13)', async () => {
     vi.spyOn(classifier, 'classifyAction').mockResolvedValue({
       shouldBlock: false,
@@ -4141,9 +4403,13 @@ describe('createHostedLoopFireClassifier', () => {
   });
 });
 
+// 【補足】統合エージェントループ（isUnifiedAgentLoopEnabled('hosted') が true のとき、core/agent-loop.ts の
+// 共有関数 runModelRound を使う新方式）へ移行しても、従来（legacy）の Hosted 独自ループと同じ結果になる
+// （パリティ）ことを検証する describe。各テストは同じイベント列で旧方式（off）と新方式（on）を実行し、結果を比較する。
 describe('Hosted model-round-only migration parity (#17248)', () => {
   beforeEach(() => vi.clearAllMocks());
 
+  // 【補足】設定 off では runModelRound を使わず、on では 1 回使い、テキスト・送信リクエスト・送信オプションが一致することを検証する。
   it('runs the shared round with the setting on and matches the legacy text round', async () => {
     const events = [
       { type: LlmEventType.Content, value: 'hello ' },
@@ -4171,6 +4437,7 @@ describe('Hosted model-round-only migration parity (#17248)', () => {
     expect(on.sendOptions).toEqual(off.sendOptions);
   });
 
+  // 【補足】新規再試行で途中出力を捨てる挙動が新旧で一致することを検証する。
   it('retracts the abandoned prefix on a non-continuation retry, as the legacy path', async () => {
     const events = [
       { type: LlmEventType.Content, value: 'orphan' },
@@ -4193,6 +4460,7 @@ describe('Hosted model-round-only migration parity (#17248)', () => {
     expect(on.requests).toEqual(off.requests);
   });
 
+  // 【補足】継続型の再試行で途中出力を連結して残す挙動が新旧で一致することを検証する。
   it('keeps the published prefix on a continuation retry, as the legacy path', async () => {
     const events = [
       { type: LlmEventType.Content, value: 'keep' },
@@ -4215,6 +4483,7 @@ describe('Hosted model-round-only migration parity (#17248)', () => {
     expect(on.requests).toEqual(off.requests);
   });
 
+  // 【補足】永続フィード（textDeltas）への delta 公開と retract（撤回）の回数・内容が新旧で一致することを検証する。
   it('observes the durable-feed retraction on a non-continuation retry, as the legacy path', async () => {
     const events = [
       { type: LlmEventType.Content, value: 'orphan' },
@@ -4253,6 +4522,8 @@ describe('Hosted model-round-only migration parity (#17248)', () => {
     expect(onDeltas.delta.mock.calls).toEqual(offDeltas.delta.mock.calls);
   });
 
+  // 【補足】準備済みリクエストからの回復再開（resumeModel）も新方式の共有ラウンドを通り、旧方式と同じ引数で
+  // Turn.run による再送（replay）が行われることを検証する。
   it('runs a prepared-recovery resume through the shared round, as the legacy path', async () => {
     const prepared = {
       request: { model: 'saved-model', config: {}, contents: [] },
@@ -4293,6 +4564,9 @@ describe('Hosted model-round-only migration parity (#17248)', () => {
       // Both arms must replay the persisted prepared request, not build a fresh
       // one: same model, empty contents, the turn signal, and the saved request
       // as the fourth argument. Dropping or substituting it turns these red.
+      // 新旧どちらも、新しいリクエストを組み立てるのではなく永続化済みの準備済みリクエストを再送しなければならない。
+      // つまり同じモデル、空の contents、ターンの signal、そして 4 番目の引数として保存済みリクエスト。
+      // これを落としたり差し替えたりすると、以下のアサーションが失敗する。
       expect(replay.mock.calls[1]).toEqual(replay.mock.calls[0]);
       expect(replay.mock.calls[0][0]).toBe('saved-model');
       expect(replay.mock.calls[0][1]).toEqual([]);

@@ -18,6 +18,22 @@
 //! `tests/fixtures/build/linux.sh` でビルドしたフィクスチャーが必要。
 //! 標準のテスト環境では上記の Cargo コマンドでこのターゲットを実行する。
 
+// 【補足】このファイルの役割:
+// - Linux の GTK3 製テストアプリ（PyGObject で書かれた fixture）を相手に、cua-driver の各操作
+//   （クリック・文字入力・値設定・キー・ホットキー・スクロール・ドラッグ・ポップオーバー等）を
+//   「AX 指定 / 座標（PX）指定」×「前面 / 背面配信」の組み合わせで網羅的に検証する E2E テスト。
+// - 構成:
+//   1. 共通ヘルパー（launch / snapshot / element_index / element_rect / wait_for_state など）
+//   2. 個別シナリオのテスト（終了済みアプリの拒否、query による絞り込み、修飾キー付きクリック、
+//      古い element_token の拒否、メニュー呼び出し、AX ツリー、verify_state）
+//   3. 「カタログ」: Operation（何をするか）と CatalogRow（どの指定方法・配信方式・経路で行うか）の表を
+//      catalog_test! マクロで 1 行 = 1 テスト関数に展開する。
+// - 合否は「アプリ自身が画面に表示する状態文字列」（例: counter=1、mirror=ax-typed）で判定する。
+//   fixture は自分の状態をラベルとして AT-SPI ツリーに出すので、ツリーを読めば状態が分かる。
+// - 背面配信でフォーカスが必要な操作（キー入力等）は、X11 では「正直に拒否する」のが仕様。
+//   その場合は拒否コード background_unavailable と「アプリ状態が変わっていないこと」を検証する。
+// - `--test-threads=1` で直列実行するのは、すべてのテストが同じデスクトップを奪い合うため。
+
 #![cfg(target_os = "linux")]
 
 use std::process::{Command, Stdio};
@@ -42,6 +58,10 @@ fn harness_exe() -> std::path::PathBuf {
     harness_app("harness-gtk3", "CuaTestHarness.Gtk3")
 }
 
+// 【補足】GTK3 アプリを起動し、タイトル "CuaTestHarness GTK3" のウィンドウが出るまで（最大 12 秒）待つ。
+// 見つかった PID を reaper に登録して後始末対象にし、AT-SPI ツリーの構築を待つため 500ms 置いてから返す。
+// fixture は Python スクリプトなので、起動した子プロセスとウィンドウの PID が一致しない可能性に備えて
+// track_pid でも登録している【推測】。
 fn launch(driver: &mut McpDriver) -> (u32, u64) {
     let exe = harness_exe();
     assert!(exe.exists(), "required GTK3 harness is missing: {exe:?}");
@@ -86,6 +106,8 @@ fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
     )
 }
 
+// 【補足】ツリーのテキストから、name を含む要素行の [index] を探す。Linux には AutomationId 相当が無いため
+// fixture はシナリオ ID（例: btn-increment）をアクセシブル名にしており、名前の部分一致で探せる。
 fn element_index(state: &ToolResponse, name: &str) -> u64 {
     ax::element_index_containing(state.tree_text(), name).unwrap_or_else(|| {
         panic!(
@@ -95,6 +117,9 @@ fn element_index(state: &ToolResponse, name: &str) -> u64 {
     })
 }
 
+// 【補足】element_token は「どのスナップショットのどの要素か」を 1 つの文字列で表す識別子。
+// snapshot_id + element_index の組の代わりに click などへ渡せる。構造化結果の elements 配列から
+// element_index が一致する要素を探して取り出す。
 fn element_token(state: &ToolResponse, name: &str) -> String {
     let index = element_index(state, name);
     state.structured()["elements"]
@@ -109,6 +134,12 @@ fn element_token(state: &ToolResponse, name: &str) -> String {
         .to_owned()
 }
 
+// 【補足】座標（PX）指定の操作用に、要素の矩形をスクリーンショット画像上の座標 (x, y, 幅, 高さ) に変換する。
+// 1. AT-SPI が報告する要素の frame（画面座標）を取り出す。
+// 2. list_windows からウィンドウの画面上の位置と大きさを得る。
+// 3. 倍率 = 画像サイズ / ウィンドウサイズ を求め、(要素位置 - ウィンドウ位置) × 倍率 で画像座標にする。
+// 4. 要素の中心が画像内に収まっていることを確認する（外れていればクリック位置が誤っている）。
+// click ツールなどの x/y は「スクリーンショット上の座標」で指定する契約なので、この変換が必要。
 fn element_rect(
     driver: &mut McpDriver,
     pid: u32,
@@ -165,6 +196,9 @@ fn element_rect(
     (x, y, width, height)
 }
 
+// 【補足】ツリーに状態文字列 expected（例: "counter=1"）が現れるまで最大 4 秒ポーリングする。
+// 失敗時は、ツリー全文ではなく "=" や "MARKER" を含む行（＝fixture の状態表示）だけを抜き出して
+// エラーメッセージにし、原因を読みやすくしている。
 fn wait_for_state(driver: &mut McpDriver, pid: u32, window_id: u64, expected: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut last = String::new();
@@ -183,6 +217,8 @@ fn wait_for_state(driver: &mut McpDriver, pid: u32, window_id: u64, expected: &s
     panic!("fixture state never contained {expected:?}; final state: {relevant}");
 }
 
+// 【補足】"scroll_offset=" のような key の直後に続く数字を読み取る。例: "scroll_offset=42 ..." → Some(42)。
+// `?` 演算子は「None なら即 None を返す」の省略記法（Java の Optional チェーンに近い）。
 fn state_number(text: &str, key: &str) -> Option<u64> {
     let start = text.find(key)? + key.len();
     let digits = text[start..]
@@ -192,6 +228,8 @@ fn state_number(text: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+// 【補足】key の数値が 0 より大きくなるまで待つ。スクロール量やドラッグ量は環境（DPI・速度）で
+// 正確な値が変わるため、「動いたかどうか」だけを判定する。
 fn wait_for_positive_state(driver: &mut McpDriver, pid: u32, window_id: u64, key: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut last = String::new();
@@ -205,6 +243,9 @@ fn wait_for_positive_state(driver: &mut McpDriver, pid: u32, window_id: u64, key
     panic!("fixture state {key:?} never became positive; final tree:\n{last}");
 }
 
+// 【補足】ポップオーバーの中身（目印 POPOVER_MARKER_v1）がアクセシビリティツリーに現れることを確認する。
+// GTK のポップオーバーはメインウィンドウ内に出る場合と別ウィンドウとして出る場合があるため、
+// メインウィンドウと、同じ PID の他のウィンドウの両方を最大 4 秒探す。
 fn assert_popover_marker(driver: &mut McpDriver, pid: u32, main_window_id: u64) {
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
@@ -234,6 +275,8 @@ fn assert_popover_marker(driver: &mut McpDriver, pid: u32, main_window_id: u64) 
     panic!("GTK3 popover opened but POPOVER_MARKER_v1 was not exposed");
 }
 
+// 【補足】全テスト共通の実行枠。ソースからビルドしたドライバーを起動 → アプリ起動 → （背面配信以外なら）
+// 録画開始 → 本体実行。背面配信ケースの録画は run_with_background_oracles が監視ウィンドウ設置後に始める。
 fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation) {
     let cell_id = case.cell_id.clone();
     let delivery = case.delivery;
@@ -248,6 +291,13 @@ fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut McpDriver) -> Obser
     });
 }
 
+// 【補足】終了したアプリ（古い PID / window_id）を指定したときの挙動を確認する。
+// 1. アプリを起動してスナップショットが取れることを確認 → kill_app ツールで終了させる。
+// 2. list_windows からその PID のウィンドウが消えるまで最大 5 秒待つ。
+// 3. 古い PID で get_window_state すると "stale or no longer running" エラーになり、しかも 1 秒未満で
+//    返ること（タイムアウトまで待たされない＝fail fast）を確認する。
+// 4. アプリを再起動すると、新しい PID でツリーが正常に取れること（ドライバー内部のキャッシュ等が
+//    古い対象に引きずられず回復すること）を確認する。
 #[test]
 #[ignore]
 fn harness_gtk3_rejects_exited_target_and_recovers_with_fresh_app() {
@@ -328,6 +378,10 @@ fn harness_gtk3_rejects_exited_target_and_recovers_with_fresh_app() {
     });
 }
 
+// 【補足】get_window_state の query 引数で要素を絞り込めることを確認する。
+// 返された要素数（returned_element_count）が elements 配列の長さと一致し、全要素数（total_element_count）
+// より少ない（＝実際に絞り込まれた）こと、絞り込み後も btn-increment の element_token が取れることを検証する。
+// LLM に渡すツリーを小さくしてトークン（コンテキスト）を節約するための機能。
 #[test]
 #[ignore]
 fn harness_gtk3_query_projects_structured_elements() {
@@ -374,6 +428,9 @@ fn harness_gtk3_query_projects_structured_elements() {
     );
 }
 
+// 【補足】修飾キー付きクリック（Ctrl+クリック）で複数選択できることを確認する。
+// alpha を普通にクリック → selection=alpha、beta を Ctrl 付きでクリック → selection=alpha,beta。
+// 修飾キーが届かないと beta だけの選択に置き換わるので検出できる。経路は X11 の XTest（前面配信）。
 #[test]
 #[ignore]
 fn harness_gtk3_modified_click_preserves_selection() {
@@ -428,6 +485,10 @@ fn harness_gtk3_modified_click_preserves_selection() {
     });
 }
 
+// 【補足】古いスナップショットの element_token を使った操作は拒否されることを確認する。
+// 1 回目のスナップショットでトークンを取得 → もう一度スナップショットを取る（トークンが古くなる）→
+// 古いトークンで click → refusal.code が stale_element_token で拒否され、counter=0 のまま（誤操作なし）。
+// UI が変わった後に古い番号で別の要素を押してしまう事故を防ぐための仕様。
 #[test]
 #[ignore]
 fn harness_gtk3_stale_element_token_fails_closed() {
@@ -464,6 +525,10 @@ fn harness_gtk3_stale_element_token_fails_closed() {
     );
 }
 
+// 【補足】invoke_menu（メニュー階層をパスで指定して実行するツール）を確認する。
+// 存在しないパス ["Window","Arrange","Missing"] はエラーになり、アプリ状態は menu_action=none のまま。
+// 正しいパスでは成功し、effect が "unverifiable"（ドライバー側では効果を確認できない、という正直な申告）
+// を返しつつ、アプリ側の状態が menu_action=window_arrange_left に変わることを確認する。
 #[test]
 #[ignore]
 fn harness_gtk3_invoke_menu_live_path() {
@@ -508,6 +573,10 @@ fn harness_gtk3_invoke_menu_live_path() {
     );
 }
 
+// 【補足】カタログで実行する操作の種類。Rust の enum は各バリアントがフィールドを持てる
+// （Java の sealed interface + record の組み合わせに近い）。target は操作対象の要素名、
+// expected は操作後にツリーに現れるべき状態文字列、state_key は「0 より大きくなるべき」数値の名前。
+// Scroll の pixel=true は座標指定、false は AX 要素指定。
 #[derive(Clone, Copy, Debug)]
 enum Operation {
     AxClick {
@@ -557,6 +626,8 @@ enum Operation {
     },
 }
 
+// 【補足】カタログの 1 行 = 1 テストケース。action はレポート上の操作名、targeting/delivery/route は
+// 「どう指定し、どう届け、ドライバー内部でどの経路を通るはずか」の宣言、operation は実際に行う操作。
 #[derive(Clone, Copy, Debug)]
 struct CatalogRow {
     action: &'static str,
@@ -566,6 +637,8 @@ struct CatalogRow {
     operation: Operation,
 }
 
+// 【補足】「拒否が正しく行われた」ことの確認。応答がエラーかつ code=background_unavailable で、
+// 200ms 待った後もツリー全体が操作前（before）と完全に同じ＝拒否したのに裏で一部実行されていないこと。
 fn assert_refusal_without_mutation(
     response: &ToolResponse,
     before: &str,
@@ -591,6 +664,13 @@ fn assert_refusal_without_mutation(
     );
 }
 
+// 【補足】カタログ 1 行分の操作を実行し、結果を検証する。戻り値は「拒否された（true）か、届いた（false）か」。
+// 1. 操作前のスナップショットを取り、ツリーが空でないことを確認する。
+// 2. operation の種類ごとに、対応するツール（click / type_text / set_value / double_click / right_click /
+//    press_key / hotkey / scroll / drag）を組み立てて呼ぶ。AX 系は element_index + snapshot_id、
+//    PX 系は element_rect で求めた要素中心の座標を渡す。
+// 3. expect_refusal なら拒否と無変化を確認して true、そうでなければ成功と期待状態への変化を確認して false。
+// Scroll / Drag / Popover は判定方法が異なるので、それぞれの分岐内で検証して早期 return する。
 fn invoke_operation(
     row: CatalogRow,
     pid: u32,
@@ -815,6 +895,12 @@ fn invoke_operation(
     false
 }
 
+// 【補足】そのカタログ行で「拒否（background_unavailable）されるのが正しい」かを決める。
+// - 前面配信なら拒否されない。
+// - 背面の左シングルクリックは AT-SPI アクションに切り替わって届くので拒否されない（下の英語コメント参照）。
+// - 背面のキー入力・ホットキーは常に拒否（キーボードフォーカスを奪わずには届けられないため）。
+// - X11 で、実ポインター入力が使えない環境では、ポインター依存の操作（座標クリック・座標スクロール・
+//   ドラッグ・座標での文字入力）も拒否される。
 fn row_expects_refusal(row: CatalogRow) -> bool {
     if row.delivery != Delivery::Background {
         return false;
@@ -856,6 +942,12 @@ fn row_expects_refusal(row: CatalogRow) -> bool {
     false
 }
 
+// 【補足】カタログ 1 行を E2E ケースとして実行する。
+// 1. 拒否が期待されるかを判定し、ケース宣言を作る（拒否が期待される場合は expecting_refusal で
+//    「BackgroundUnavailable で拒否されれば合格」という契約に変える）。
+// 2. 背面配信なら run_with_background_oracles（前面監視付き）で操作を実行し、拒否されたら
+//    Observation::refused、届いたら delivered として報告する。
+// 3. 前面配信ならそのまま実行し、拒否されないこと（assert!(!...)）を確認する。
 fn run_catalog_row(row: CatalogRow) {
     let expect_refusal = row_expects_refusal(row);
     let route = row.route;
@@ -904,6 +996,8 @@ fn run_catalog_row(row: CatalogRow) {
     });
 }
 
+// 【補足】AT-SPI ツリーの読み取りテスト。操作対象となる全コントロール名と、fixture の初期状態表示
+// （counter=0、agreed=False など）がすべてツリーに含まれることを確認する。カタログテストの前提条件にあたる。
 #[test]
 #[ignore]
 fn harness_gtk3_ax_tree() {
@@ -950,6 +1044,9 @@ fn harness_gtk3_ax_tree() {
     );
 }
 
+// 【補足】verify_state ツールで期待状態（ウィンドウ存在、btn-increment が有効、chk-agree が未選択）を宣言し、
+// 連続 2 サンプルで安定して満たされること（satisfied・stable・samples>=2）と、最終状態の PNG 画像が
+// 証跡として付くことを確認する。harness_swiftui_test.rs の同名テストと同じ契約を GTK3 で検証している。
 #[test]
 #[ignore]
 fn harness_gtk3_verify_state() {
@@ -1020,6 +1117,11 @@ fn harness_gtk3_verify_state() {
     );
 }
 
+// 【補足】`macro_rules!` は Rust の宣言的マクロ（コンパイル時のコード生成）。
+// catalog_test!(関数名, 行) と書くと、#[test] #[ignore] 付きの関数 `関数名` が生成され、
+// 中で run_catalog_row(行) を呼ぶ。同じ形のテスト関数を大量に手書きしないための仕組み。
+// 以下の各行の読み方: 例えば harness_gtk3_left_click_px_background は
+// 「座標指定・背面配信の左クリック。期待経路は AT-SPI アクション（自動昇格）。結果 clicks=1 になる」。
 macro_rules! catalog_test {
     ($name:ident, $row:expr) => {
         #[test]

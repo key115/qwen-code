@@ -6,7 +6,16 @@ import path from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 
+// 【補足】このファイルの役割: UniFFI で生成された Node 向けバインディング（`@qwen-code/cua-sdk`）が、
+// 実際の Rust ネイティブライブラリを読み込んで動くことを確かめる統合テスト。3 つのテスト:
+//   1. EmbeddedCuaDriverHost が起動した偽ドライバーの専用ソケットに CuaDriver.connect() でつながること。
+//   2. 生成バインディングの各メソッド（verifyState / click など）が、Rust 側で JSON リクエストに変換されて
+//      デーモン（test/native-daemon-fixture.mjs）へ正しく送られ、レスポンスが型付きオブジェクトに戻ること。
+//   3. CuaDriver.create() でデーモン無しの「同一プロセス実行（Embedded モード）」ができること。
+// ネイティブライブラリが無い環境ではスキップ（CI で必須にしたい場合は下の CUA_DRIVER_REQUIRE_UNIFFI を使う）。
+
 const testDirectory = path.dirname(fileURLToPath(import.meta.url))
+// 【補足】ライブラリ名・.native/ 配下のディレクトリ名は src/native-assets.ts の nativeTarget() と同じ規則。
 const libraryName =
   process.platform === "darwin"
     ? "libcua_driver_sdk.dylib"
@@ -23,6 +32,8 @@ const library = process.env.QWEN_CUA_SDK_NATIVE_DIR
   ? path.resolve(process.env.QWEN_CUA_SDK_NATIVE_DIR, libraryName)
   : path.resolve(testDirectory, "../.native", nativeKey, libraryName)
 
+// 【補足】CUA_DRIVER_REQUIRE_UNIFFI=1 のとき、ライブラリが無ければスキップではなく即失敗させる。
+// ネイティブビルドを行う CI ジョブで、ステージ漏れによりテストが「全部スキップで成功」してしまうのを防ぐため。
 if (process.env.CUA_DRIVER_REQUIRE_UNIFFI === "1" && !existsSync(library)) {
   throw new Error(`required staged UniFFI library is missing: ${library}`)
 }
@@ -32,6 +43,9 @@ test(
   { skip: process.platform === "win32" || !existsSync(library), timeout: 10_000 },
   async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "cua-driver-embedded-sdk-"))
+    // 【補足】ファイル名にわざと空白を含め、パスのクォート処理が正しいかも確かめている【推測】。
+    // 中身は electron-main-fixture.mjs と同じ形式の偽ドライバー（--socket で待ち受け、metadata と
+    // ツール一覧に固定値で応答し、標準入力が閉じたら終了する）。
     const binaryPath = path.join(directory, "fake cua-driver")
     writeFileSync(
       binaryPath,
@@ -93,11 +107,17 @@ test(
   async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "cua-driver-node-ffi-"))
     const socketPath = path.join(directory, "driver.sock")
+    // 【補足】偽デーモンを現在の Node（process.execPath）で起動する。stdio の 4 番目に "ipc" を指定すると
+    // 親子間で process.send() / "message" イベントによるメッセージ送受信ができる。
     const fixture = spawn(
       process.execPath,
       [path.join(testDirectory, "native-daemon-fixture.mjs"), socketPath],
       { stdio: ["ignore", "inherit", "inherit", "ipc"] },
     )
+    // 【補足】2 段階の Promise:
+    //   readyPromise: 偽デーモンが待ち受けを開始した（{ ready: true } を受信した）時点で解決。
+    //   requestsPromise: その後、デーモンが受け取ったリクエストを 2 件集めた時点で解決。
+    // 先にリスナーを登録しておくことで、メッセージの取りこぼし（競合）を防ぐ。
     const readyPromise = new Promise((resolve, reject) => {
       fixture.on("error", reject)
       fixture.on("message", (message) => {
@@ -132,6 +152,9 @@ test(
         VerifyStateInput,
         WindowPredicate,
       } = sdk
+      // 【補足】公開 API の範囲確認: 旧 MCP ファサード（StdioMcpTransport）は公開されておらず、
+      // 内部用サブパス（/sdk, /native）は package.json の exports に無いので import できないこと
+      // （ERR_PACKAGE_PATH_NOT_EXPORTED）。内部構造に依存した利用を防ぐ。
       assert.equal("StdioMcpTransport" in sdk, false)
       await assert.rejects(
         import("@qwen-code/cua-sdk/sdk"),
@@ -141,6 +164,7 @@ test(
         import("@qwen-code/cua-sdk/native"),
         error => error?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED",
       )
+      // 【補足】デーモン互換接続でドライバーを作り、主要メソッドがすべて関数として生えていることを確認する。
       const driver = CuaDriver.connect(socketPath)
       const expectedMethods = [
         "startSession",
@@ -165,6 +189,8 @@ test(
         expectedMethods.every((name) => typeof driver[name] === "function"),
         true,
       )
+      // 【補足】UniFFI のレコード型は `Xxx.new({...})` で生成する。Rust の u64 は JS の BigInt
+      // （`123n` のように末尾 n を付けたリテラル）で渡す。
       const verificationResult = await driver.verifyState(
         VerifyStateInput.new({
           pid: 123n,
@@ -193,6 +219,11 @@ test(
       await requestsPromise
       driver.uniffiDestroy()
 
+      // 【補足】レスポンス側の検証: verify_state の結果は verification に、click の結果は action に入り、
+      // もう一方は undefined になること（旧形式の verified フィールドは無いこと）。
+      // リクエスト側の検証: JS の camelCase（windowId, timeoutMs）が Rust 経由で snake_case
+      // （window_id, timeout_ms）の JSON になり、BigInt が数値に、enum が文字列（"desktop", "left"）に
+      // 変換され、client_kind に "typescript_sdk" が付くこと。
       assert.equal(verificationResult.text, "node ffi")
       assert.equal(verificationResult.images[0].mimeType, "image/png")
       assert.equal(verificationResult.action, undefined)
@@ -222,12 +253,16 @@ test(
         count: 1,
       })
     } finally {
+      // 【補足】テストが途中で失敗しても偽デーモンと一時ディレクトリを必ず片付ける。
       fixture.kill()
       rmSync(directory, { recursive: true, force: true })
     }
   },
 )
 
+// 【補足】CuaDriver.create(undefined) はデーモンにつながず、このプロセス内で Rust ランタイムを動かす。
+// そのため socketPath は空文字、metadata の pid は自プロセスの PID、embedded は true になる。
+// shutdown() 後は isAvailable() が false になることも確認する。Windows でも実行される（ソケット不要のため）。
 test(
   "generated Node SDK can own the runtime in process",
   { skip: !existsSync(library), timeout: 10_000 },

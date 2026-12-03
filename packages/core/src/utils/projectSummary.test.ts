@@ -15,6 +15,12 @@ import {
   saveWelcomeBackRestartChoice,
 } from './projectSummary.js';
 
+// 【補足】このファイルの役割: projectSummary.ts の単体テスト。前回のセッションで保存された
+// プロジェクト要約（<cwd>/.qwen/PROJECT_SUMMARY.md）を読み、起動時の「おかえりなさい（Welcome Back）」
+// ダイアログに出す情報（残タスク数など）を作る処理と、ユーザーの選択の保存を検証する。
+// 本番では packages/cli/src/ui/hooks/useWelcomeBack.ts から呼ばれる。
+// process.chdir() で一時ディレクトリに移動し、実ファイルを読み書きして確かめる。
+
 describe('projectSummary', () => {
   let testDir: string;
   let originalCwd: string;
@@ -36,6 +42,9 @@ describe('projectSummary', () => {
     });
   });
 
+  // 【補足】要約の Markdown から「## Current Plan」のタスク行（[TODO] / [IN PROGRESS] / [DONE]）を数え、
+  // 未完了のものを pendingTasks として返す。summaryFingerprint（ファイルの更新時刻:サイズ 形式）は、
+  // 要約が更新されたかを判定し、同じ要約に対してダイアログを繰り返し出さないために使う。
   it('includes a summary fingerprint when a project summary exists', async () => {
     await fs.mkdir(path.join(testDir, '.qwen'), { recursive: true });
     await fs.writeFile(
@@ -69,6 +78,8 @@ describe('projectSummary', () => {
     ]);
   });
 
+  // 【補足】ダイアログでユーザーが「やり直す（restart）」を選んだことを、要約の fingerprint と一緒に
+  // プロジェクト単位で保存・読み出し・削除できること。
   it('persists and clears the project-scoped welcome back restart choice', async () => {
     await saveWelcomeBackRestartChoice('summary-fingerprint');
 

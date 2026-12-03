@@ -6,8 +6,20 @@ import { CopyButton, MarkdownText } from './Components';
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 import React from 'react';
 
+// 【補足】このファイルの役割: インサイト画面のうち、LLM による「定性分析」（qualitative）を表示する
+// セクション群のコンポーネント。App.tsx の InsightApp から、表示条件を満たすものだけが呼ばれる。
+// - AtAGlance: 冒頭の概要（うまくいっている点 / 妨げ / すぐ試せること / 野心的なワークフロー）。
+// - NavToc: ページ内目次。
+// - ProjectAreas / InteractionStyle / ImpressiveWorkflows / FrictionPoints: 各分析とその集計グラフ。
+// - Improvements: QWEN.md（プロジェクト用の指示ファイル）への追記案、試すべき機能、新しい使い方の提案。
+//   コピーボタンで Qwen Code にそのまま貼り付けられるプロンプトを提供する。
+// - FutureOpportunities / MemorableMoment: 今後の可能性と、印象的だった瞬間。
+// データ（QualitativeData の各フィールド）は CLI 側（packages/cli/src/services/insight/）が LLM に生成させたもの。
+// フィールド名がスネークケース（whats_working 等）なのは LLM の JSON 出力形式に合わせているため【推測】。
+
 // -----------------------------------------------------------------------------
 // Qualitative Insight Components
+// 定性分析（qualitative insight）のコンポーネント群
 // -----------------------------------------------------------------------------
 
 function hasMeaningfulText(value: unknown): value is string {
@@ -28,6 +40,8 @@ export function AtAGlance({
   qualitative: QualitativeData;
   targetSections: AtAGlanceTargetSections;
 }) {
+  // 【補足】4 つの観点を定義し、本文が空のものは除外する。showLink は、リンク先セクションが
+  // 実際に表示される場合だけ「〜へ →」リンクを出すためのフラグ（App.tsx から渡される）。
   const { atAGlance } = qualitative;
   if (!atAGlance) return null;
 
@@ -119,6 +133,8 @@ export function ProjectAreas({
   const { projectAreas } = qualitative;
 
   // Convert topTools (array of tuples) to object for chart if needed
+  // 必要なら topTools（タプルの配列）をグラフ用のオブジェクトに変換する
+  // 【補足】例: [['read_file', 10], ['shell', 5]] → { read_file: 10, shell: 5 }
   const topToolsObj = Array.isArray(topTools)
     ? Object.fromEntries(topTools)
     : topTools;
@@ -224,6 +240,8 @@ export function ImpressiveWorkflows({
 }) {
   const impressiveWorkflows = qualitative?.impressiveWorkflows;
 
+  // 【補足】allowedKeys は、集計に含まれうるキーのうちグラフに出してよいものの許可リスト。
+  // LLM が想定外のラベルを返してもグラフに紛れ込まないようにしている。
   return (
     <>
       <h2
@@ -295,6 +313,8 @@ export function ImpressiveWorkflows({
 }
 
 // Format label for display (capitalize and replace underscores with spaces)
+// 表示用にラベルを整形する（単語の先頭を大文字にし、アンダースコアを空白に置き換える）
+// 【補足】例: 'fast_accurate_search' → 'Fast Accurate Search'。'unclear_from_transcript' だけは 'Unclear' に短縮する。
 function formatLabel(label: string) {
   if (label === 'unclear_from_transcript') {
     return 'Unclear';
@@ -306,6 +326,9 @@ function formatLabel(label: string) {
 }
 
 // Horizontal Bar Chart Component
+// 横棒グラフのコンポーネント
+// 【補足】{ ラベル: 件数 } を受け取り、0 や非有限値を除外 → 許可リストで絞り込み → 件数の降順に並べ替え →
+// 上位 10 件だけを、最大値を 100% とした横棒で表示する。スタイルはインライン指定で、外部 CSS に依存しない。
 function HorizontalBarChart({
   data,
   title,
@@ -320,6 +343,7 @@ function HorizontalBarChart({
   if (!data || Object.keys(data).length === 0) return null;
 
   // Filter and sort entries
+  // 項目を絞り込んで並べ替える
   let entries = Object.entries(data).filter(
     ([, count]) => Number.isFinite(count) && count !== 0,
   );
@@ -329,6 +353,7 @@ function HorizontalBarChart({
   entries.sort((a, b) => b[1] - a[1]);
 
   // Limit to at most 10 items
+  // 最大 10 件に制限する
   entries = entries.slice(0, 10);
 
   if (entries.length === 0) return null;
@@ -451,6 +476,8 @@ export function FrictionPoints({
 }) {
   const frictionPoints = qualitative?.frictionPoints;
 
+  // 【補足】JSX 内コメント「Facets Data Charts」の訳: セッションごとの分類（facet）データから作るグラフ。
+  // 摩擦（つまずき）の種類と、モデルが推定したユーザー満足度を横棒グラフで表示する。
   return (
     <>
       <h2
@@ -531,6 +558,11 @@ export function FrictionPoints({
 }
 
 // Qwen.md Additions Section Component
+// QWEN.md への追記案セクションのコンポーネント
+// 【補足】LLM が提案した QWEN.md 追記案を一覧表示する。各案にチェックボックスがあり（初期状態は全部オン）、
+// 「Copy All Checked」でチェックされた案だけを空行区切りで連結してクリップボードにコピーする。個別コピーも可能。
+// additions の型 `NonNullable<NonNullable<QualitativeData['improvements']>['Qwen_md_additions']>` は、
+// improvements の Qwen_md_additions フィールドの型から null/undefined を取り除いたもの（型の取り出しを 2 段階で行っている）。
 function QwenMdAdditionsSection({
   additions,
 }: {
@@ -623,6 +655,9 @@ export function Improvements({
 
   if (!hasFeatureSuggestions && !hasUsagePatterns) return null;
 
+  // 【補足】JSX 内コメントの訳: 「QWEN.md Additions」= QWEN.md への追記案、「Features to Try」= 試すべき機能。
+  // 前半（section-features）は追記案と機能紹介、後半（section-patterns）は新しい使い方の提案で、
+  // それぞれ中身があるときだけ表示する。
   return (
     <>
       {hasFeatureSuggestions && (

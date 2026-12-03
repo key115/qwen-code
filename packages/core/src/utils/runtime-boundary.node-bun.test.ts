@@ -18,6 +18,25 @@
  * Without Bun on PATH (or with BUN_TEST_BIN pointing at nothing) the Bun leg
  * is skipped rather than failing — pinning the *shipped* Bun version belongs
  * to the standalone packaging acceptance, not this regression.
+ *
+ * 日本語
+ * ランタイム境界（runtime boundary）に対する、同一フィクスチャを使ったランタイム横断の回帰テスト。
+ *
+ * 1 つのフィクスチャスクリプトを Node インタープリターと Bun（`bun` バイナリがある場合）の両方で
+ * 子プロセスとして起動し、子の観測可能な振る舞いが一致することを検証する。対象は、stdio 上の
+ * JSON のフレーミング（1 行 1 JSON）、終了コードの伝播、SIGTERM の処理、Node の IPC チャネル、
+ * そしてエントリー/ワーカーの経路が依存するインタープリターのフラグ（`--expose-gc`、
+ * `--input-type=commonjs --eval`）である。
+ *
+ * スイート自体は vitest/Node 上で動き、Bun 側は単に `bun` バイナリを子として起動するだけなので、
+ * Bun のテストランナーへの移行は伴わない。PATH に Bun が無い（または BUN_TEST_BIN が何も指していない）
+ * 場合、Bun 側は失敗ではなくスキップされる。*出荷する* Bun のバージョンの固定はスタンドアロン
+ * パッケージングの受け入れテストの役割であり、この回帰テストの役割ではない。
+ *
+ * 【補足】このファイルの役割: Qwen Code は Node だけでなく Bun でビルドした単体バイナリとしても配布されうるため、
+ * 子プロセスを起動する箇所（例: packages/cli/src/serve/managed-stdio-supervisor.ts の
+ * `--input-type=commonjs --eval`、packages/cli/src/utils/processUtils.ts の `--expose-gc` 付き再起動）が
+ * どちらのランタイムでも同じように動くことを保証する。Java でいえば「異なる JVM 実装で同じ挙動になるか」の互換テストに近い。
  */
 
 import { once } from 'node:events';
@@ -30,6 +49,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // argv[2] contract: 'exit' (default) exits 0 after printing the identity
 // line, 'exit:<code>' exits with that code, 'stay' keeps the event loop
 // alive (for signal tests). A child with an IPC channel always stays alive.
+//
+// 日本語
+// argv[2] の取り決め: 'exit'（既定）は識別情報の行を出力した後に 0 で終了し、'exit:<code>' はその
+// コードで終了し、'stay' はイベントループを生かし続ける（シグナルのテスト用）。IPC チャネルを持つ子は常に生き続ける。
+// 【補足】フィクスチャは文字列として一時ディレクトリの fixture.js に書き出され、node / bun で実行される。
+// 出力する JSON 1 行（runtime・バージョン・process.send の有無・gc の型）が各テストの観測対象になる。
 const fixtureSource = `
 process.on('SIGTERM', () => {
   process.stdout.write(JSON.stringify({ got: 'SIGTERM' }) + '\\n');
@@ -62,11 +87,14 @@ if (mode === 'stay' || typeof process.send === 'function') {
 }
 `;
 
+// 【補足】`--eval` で直接評価させる 1 行スクリプト。ファイルを介さず実行できることの確認に使う。
 const evalFixtureSource = `console.log(JSON.stringify({ eval: true, runtime: process.isBun ? 'bun' : 'node' }));`;
 
 describe('runtime boundary: same fixture under node and bun', () => {
   let tempRoot: string;
   let fixturePath: string;
+  // 【補足】bun が使えるかを describe 定義時に同期的に確認し、使える場合だけテスト対象ランタイムに 'bun' を加える。
+  // runtimes 配列は下の it.each に渡され、ランタイムごとに同じテストが展開される。
   const bunBin = process.env['BUN_TEST_BIN'] ?? 'bun';
   const bunVersionResult = spawnSync(bunBin, ['--version'], {
     encoding: 'utf8',
@@ -82,6 +110,9 @@ describe('runtime boundary: same fixture under node and bun', () => {
       ? bunBin
       : (process.env['NODE_TEST_BIN'] ?? process.execPath);
 
+  // 【補足】子プロセスの 'close' イベントを待つヘルパー。events.once() を AbortSignal.timeout で打ち切れるようにし、
+  // 戻り値は [終了コード, シグナル名]。stdout/stderr のストリームエラーも child の 'error' に転送して、
+  // once() が reject されるようにしている（転送しないとエラーが握りつぶされてタイムアウトまで待つことになる）。
   const waitForClose = (
     child: ReturnType<typeof spawn>,
     timeout = 5000,
@@ -97,6 +128,8 @@ describe('runtime boundary: same fixture under node and bun', () => {
       });
   };
 
+  // 【補足】テスト後の後始末。まだ生きている子は SIGKILL で確実に止め、パイプと IPC チャネルを閉じる。
+  // これが無いと子プロセスやハンドルが残り、vitest が終了しない・他テストに干渉するといった問題が起きる。
   const cleanupChild = async (
     child: ReturnType<typeof spawn>,
   ): Promise<void> => {
@@ -118,6 +151,9 @@ describe('runtime boundary: same fixture under node and bun', () => {
     }
   };
 
+  // 【補足】子の stdout から改行区切りの行を集め、最初の完全な 1 行（識別情報の JSON）が揃った時点で resolve する。
+  // チャンク（data イベント）は行の途中で切れることがあるため、末尾の未完成部分を pending に保持して次のチャンクと連結する。
+  // 5 秒のタイムアウトや、行が出る前の close/エラーでは reject する。
   const collectIdentityLines = async (
     child: ReturnType<typeof spawn>,
   ): Promise<string[]> => {
@@ -156,6 +192,7 @@ describe('runtime boundary: same fixture under node and bun', () => {
     });
   };
 
+  // 【補足】テストごとに一時ディレクトリを作ってフィクスチャを書き出し、終了後に削除する。
   beforeEach(() => {
     tempRoot = mkdtempSync(path.join(tmpdir(), 'runtime-boundary-test-'));
     fixturePath = path.join(tempRoot, 'fixture.js');
@@ -166,6 +203,8 @@ describe('runtime boundary: same fixture under node and bun', () => {
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  // 【補足】it.each(runtimes) は配列の要素ごとに同じテストを生成する（'%s' がランタイム名に置換される）。
+  // ここでは子が stdout に出す JSON から、実際に意図したランタイムで動いたことを確認する。
   it.each(runtimes)(
     '%s: reports runtime identity over the stdio protocol',
     { timeout: 30_000 },
@@ -197,6 +236,8 @@ describe('runtime boundary: same fixture under node and bun', () => {
     },
   );
 
+  // 【補足】SIGTERM を送ると子のハンドラーが動き、{ got: 'SIGTERM' } を出力して正常終了（コード 0、シグナルなし）
+  // することを確認する。Windows には POSIX シグナルが無いためスキップする。
   it.each(runtimes)(
     '%s: delivers SIGTERM to a handler and exits gracefully',
     { skip: process.platform === 'win32', timeout: 30_000 },
@@ -220,6 +261,8 @@ describe('runtime boundary: same fixture under node and bun', () => {
     },
   );
 
+  // 【補足】stdio に 'ipc' を加えると親子間で child.send()/process.send() によるメッセージ通信ができる。
+  // 子 'ready' → 親 'ping' → 子 'pong' → 親 'shutdown' → 子終了、という往復が Bun でも同じに動くかを確認する。
   it.each(runtimes)(
     '%s: round-trips messages over the Node IPC channel',
     { timeout: 30_000 },
@@ -246,6 +289,8 @@ describe('runtime boundary: same fixture under node and bun', () => {
     },
   );
 
+  // 【補足】--expose-gc を付けると globalThis.gc が関数として使える。CLI のエントリーは
+  // メモリ管理のためにこのフラグ付きで子を再起動するので、その前提が成り立つことを確認する。
   it.each(runtimes)(
     '%s: exposes gc under --expose-gc (entry child contract)',
     { timeout: 30_000 },
@@ -261,6 +306,7 @@ describe('runtime boundary: same fixture under node and bun', () => {
     },
   );
 
+  // 【補足】フックのスーパーバイザーなどが使う「CommonJS としてスクリプト文字列を直接評価する」起動方法の確認。
   it.each(runtimes)(
     '%s: runs --input-type=commonjs --eval (hook supervisor contract)',
     { timeout: 30_000 },
@@ -279,6 +325,7 @@ describe('runtime boundary: same fixture under node and bun', () => {
     },
   );
 
+  // 【補足】Bun 側が実際に実行されたことと、そのバージョンをログに残すためのテスト（Bun が無ければスキップ）。
   it.skipIf(!bunAvailable)(
     `bun leg records interpreter version: ${bunVersion || 'unavailable'}`,
     { timeout: 30_000 },

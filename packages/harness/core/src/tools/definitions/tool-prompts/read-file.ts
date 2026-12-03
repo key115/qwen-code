@@ -9,6 +9,15 @@ import type { PromptBundle } from '../../../prompts/types.js';
 
 /**
  * Returns the description for `Read`.
+ *
+ * 日本語
+ * `Read`（ファイル読み取りツール）の説明文を返す。
+ * 【補足】このファイルの役割:
+ * bundle が 'lean' なら短縮版、それ以外（'full'）なら詳しい版の説明文を返す。
+ * 説明している主な仕様: file_path は絶対パス、既定で先頭から 2000 行まで、出力は `cat -n` 形式
+ * （行番号 + タブ + 本文）、画像・PDF（10 ページ超は pages 指定必須、1 回 20 ページまで）・Jupyter Notebook も読める、
+ * 編集直後の再読み込みは不要（失敗していれば Edit/Write がエラーを返すため）。
+ * 呼び出し元: model-family-sets/core-tool-set.ts の CORE_TOOL_SET.Read、tools/read-file.ts。
  */
 export function getReadFileDescription(bundle: PromptBundle = 'full'): string {
   if (bundle === 'lean') {

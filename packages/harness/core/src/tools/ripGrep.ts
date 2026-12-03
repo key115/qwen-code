@@ -41,7 +41,19 @@ import {
 import { truncateString } from '../utils/textUtils.js';
 import { DEFAULT_GREP_HEAD_LIMIT } from './search-result-limits.js';
 
+// 【補足】このファイルの役割: Grep ツール（モデルがファイル内容を正規表現で検索するためのツール）の実装。
+// 内部では高速検索ツール ripgrep（rg）を子プロセスとして実行する（utils/ripgrep.ts の ripGrep()）。
+// 処理の流れ（executeGrep）:
+//   1. 検索ルートを解決し、存在・種類（ファイル/ディレクトリ）を確認
+//   2. モデルの引数（pattern / glob / type / output_mode / -A,-B,-C など）を rg のコマンドライン引数に変換
+//   3. 管理者ポリシーで Read に「ask（確認）」ルールがある場合は、内容を読む前に対象ファイル一覧の読み取りを確認
+//   4. rg を実行し、結果を絶対パスに揃え、Read の deny ルールに当たるファイルの結果を除外
+//   5. 出力モード別（files_with_matches / content / count）に整形し、head_limit / offset でページング
+// ツール定義は末尾の RipGrepTool（defineDeclarativeTool で宣言的に定義）。ツールレジストリから登録される。
+// 結果件数の既定上限は search-result-limits.ts の DEFAULT_GREP_HEAD_LIMIT（250）。
+
 // VCS directories to exclude from searches
+// 検索から除外するバージョン管理システム（VCS）のディレクトリ
 const VCS_DIRECTORIES_TO_EXCLUDE = [
   '.git',
   '.svn',
@@ -51,10 +63,14 @@ const VCS_DIRECTORIES_TO_EXCLUDE = [
   '.sl',
 ];
 
+// 【補足】構造化結果（toolUseResult。UI や SDK 向けの JSON）の最大文字数と、余裕を持たせた目標文字数。
+// 数値リテラルの `_` は桁区切り（Java と同じ）。
 const GREP_STRUCTURED_RESULT_MAX_CHARS = 20_000;
 const GREP_STRUCTURED_RESULT_TARGET_CHARS =
   GREP_STRUCTURED_RESULT_MAX_CHARS - 512;
 
+// 【補足】ToolResult を組み立てる共通関数。llmContent はモデルに返すテキスト、returnDisplay は UI 表示用、
+// toolUseResult はサイズ制限をかけた構造化データ。limit/offset が適用されていれば truncated=true にする。
 function grepToolResult(
   llmContent: string,
   toolUseResult: GrepResult,
@@ -72,6 +88,12 @@ function grepToolResult(
   };
 }
 
+// 【補足】構造化結果を JSON 化したときの長さが上限に収まるよう段階的に縮める。手順:
+//   1. そのまま収まればそのまま返す
+//   2. content を上限の半分に切り詰め、収まれば返す
+//   3. まだ大きければ、filenames の件数を半分ずつ減らし、それが 0 になったら content の長さを半分ずつ減らす
+//   4. それでも収まらなければ content を空、filenames を空にした最小形を返す
+// モデルに渡す llmContent とは別物で、こちらは UI や記録用のデータが肥大化しないための保険。
 function boundGrepToolUseResult(result: GrepResult): GrepResult {
   if (safeJsonStringify(result).length <= GREP_STRUCTURED_RESULT_MAX_CHARS) {
     return result;
@@ -146,91 +168,115 @@ function boundGrepToolUseResult(result: GrepResult): GrepResult {
 
 /**
  * Parameters for the GrepTool.
+ *
+ * 日本語
+ * GrepTool のパラメータ。モデルが JSON で渡してくる引数の型。
+ * 【補足】'-B' のようにハイフン付きのプロパティ名は、ripgrep / Claude Code 互換の引数名に合わせたもの。
+ * 実際の JSON スキーマは definitions/coreTools.ts の CORE_TOOL_SET.GrepRipgrep に定義されている。
  */
 export interface RipGrepToolParams {
   /**
    * The regular expression pattern to search for in file contents
+   * （ファイル内容から検索する正規表現パターン）
    */
   pattern: string;
 
   /**
    * File or directory to search in (rg PATH). Defaults to the current working directory.
+   * （検索対象のファイルまたはディレクトリ（rg の PATH 引数）。省略時は現在の作業ディレクトリ）
    */
   path?: string;
 
   /**
    * Glob pattern to filter files (e.g. "*.js", "*.{ts,tsx}") - maps to rg --glob
+   * （対象ファイルを絞り込むグロブパターン。rg の --glob に対応）
    */
   glob?: string;
 
   /**
    * Output mode: "content" shows matching lines, "files_with_matches" shows file paths,
    * "count" shows match counts. Defaults to "files_with_matches".
+   * （出力モード: "content"＝一致した行を表示、"files_with_matches"＝一致したファイルのパスを表示、
+   *   "count"＝ファイルごとの一致数を表示。省略時は "files_with_matches"）
    */
   output_mode?: 'content' | 'files_with_matches' | 'count';
 
   /**
    * Number of lines to show before each match (rg -B).
    * Requires output_mode: "content", ignored otherwise.
+   * （各一致の前に表示する行数（rg -B）。output_mode が "content" のときのみ有効、それ以外では無視）
    */
   '-B'?: number;
 
   /**
    * Number of lines to show after each match (rg -A).
    * Requires output_mode: "content", ignored otherwise.
+   * （各一致の後に表示する行数（rg -A）。output_mode が "content" のときのみ有効）
    */
   '-A'?: number;
 
   /**
    * Alias for context.
+   * （context の別名）
    */
   '-C'?: number;
 
   /**
    * Number of lines to show before and after each match (rg -C).
    * Requires output_mode: "content", ignored otherwise.
+   * （各一致の前後に表示する行数（rg -C）。output_mode が "content" のときのみ有効）
    */
   context?: number;
 
   /**
    * Show line numbers in output (rg -n).
    * Requires output_mode: "content", ignored otherwise. Defaults to true.
+   * （出力に行番号を表示する（rg -n）。output_mode が "content" のときのみ有効。省略時は true）
    */
   '-n'?: boolean;
 
   /**
    * Case insensitive search (rg -i)
+   * （大文字小文字を区別しない検索（rg -i））
    */
   '-i'?: boolean;
 
   /**
    * File type to search (rg --type). Common types: js, py, rust, go, java, etc.
+   * （検索するファイル種別（rg --type）。よく使う種別: js, py, rust, go, java など）
    */
   type?: string;
 
   /**
    * Limit output to first N lines/entries.
    * Defaults to 250 when unspecified. Pass 0 for unlimited.
+   * （出力を先頭 N 行/件に制限する。省略時は 250。0 を渡すと無制限）
    */
   head_limit?: number;
 
   /**
    * Skip first N lines/entries before applying head_limit. Defaults to 0.
+   * （head_limit を適用する前に先頭 N 行/件を読み飛ばす。省略時は 0。ページングに使う）
    */
   offset?: number;
 
   /**
    * Enable multiline mode where . matches newlines and patterns can span lines
    * (rg -U --multiline-dotall). Default: false.
+   * （複数行モード: `.` が改行にも一致し、パターンが行をまたげる（rg -U --multiline-dotall）。既定は false）
    */
   multiline?: boolean;
+  // 【補足】'-o': 一致した部分だけを出力する（rg -o）。content モードのときだけ有効。
   '-o'?: boolean;
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
+// （補助的な関数）
 // ---------------------------------------------------------------------------
 
+// 【補足】offset 件読み飛ばした後、最大 limit 件を取り出す（limit 未指定なら既定 250、0 なら無制限）。
+// 実際に切り捨てが起きたときだけ appliedLimit を返し、モデルへの「まだ続きがある」表示に使う。
 function applyHeadLimit<T>(
   items: T[],
   limit: number | undefined,
@@ -247,6 +293,7 @@ function applyHeadLimit<T>(
   };
 }
 
+// 【補足】ページング情報の文字列を作る。例: "limit: 250, offset: 100"。何も適用されていなければ空文字列。
 function formatLimitInfo(
   appliedLimit: number | undefined,
   appliedOffset: number | undefined,
@@ -263,11 +310,18 @@ function toRelativePath(absPath: string, basePath: string): string {
 
 // ---------------------------------------------------------------------------
 // Result processors (extracted from GrepToolInvocation private methods)
+// （結果の整形処理。もとは GrepToolInvocation の private メソッドだったものを切り出した）
 // ---------------------------------------------------------------------------
 
 /**
  * Process results for files_with_matches mode (default).
  * Uses Promise.allSettled for concurrent stat to sort by mtime.
+ *
+ * 日本語
+ * files_with_matches モード（既定）の結果を処理する。
+ * 更新時刻（mtime）で並べ替えるため、Promise.allSettled で stat を並行実行する。
+ * 【補足】最近更新されたファイルほど今の作業に関係が深い可能性が高いので、新しい順に並べてモデルに見せる。
+ * Promise.allSettled は Promise.all と違い、一部が失敗しても全体を失敗にせず各結果の成否を返す。
  */
 async function processFilesWithMatchesResults(
   results: string[],
@@ -285,6 +339,7 @@ async function processFilesWithMatchesResults(
   }
 
   // Convert to absolute paths
+  // 絶対パスに変換する
   const absPaths = results.map((resultPath) =>
     path.isAbsolute(resultPath)
       ? resultPath
@@ -292,6 +347,7 @@ async function processFilesWithMatchesResults(
   );
 
   // A single ENOENT (file deleted between ripgrep scan and stat) won't reject the whole batch
+  // ripgrep の走査から stat までの間にファイルが削除されて 1 件 ENOENT になっても、全体は失敗させない
   const statResults = await Promise.allSettled(
     absPaths.map((p) => fsPromises.stat(p)),
   );
@@ -305,6 +361,7 @@ async function processFilesWithMatchesResults(
   });
 
   // Sort by mtime descending (most recent first)
+  // mtime の降順（新しいものが先）に並べる。同時刻ならパス名順で安定させる
   filesWithMtime.sort(
     (a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path),
   );
@@ -341,6 +398,13 @@ async function processFilesWithMatchesResults(
 
 /**
  * Process results for content mode (raw relativized lines).
+ *
+ * 日本語
+ * content モードの結果を処理する（各行のパスを相対パスにしてそのまま出す）。
+ * 【補足】入力の各行は「ファイルパス + '\0' + "行番号:内容" または "行番号-内容"」の形
+ * （decodeSearchContent() が rg の --json 出力から生成。':' は一致行、'-' は前後の文脈行）。
+ * ディレクトリ検索なら「相対パス:行番号:内容」に、単一ファイル検索ならパスを付けずに出力する。
+ * showLineNumbers が false なら行番号部分を取り除く。
  */
 function processContentResults(
   results: string[],
@@ -363,6 +427,7 @@ function processContentResults(
 
   // Apply head_limit first — relativize is per-line work, so
   // avoid processing lines that will be discarded.
+  // 先に head_limit を適用する — 相対パス化は行ごとの処理なので、捨てられる行を処理しないようにする。
   const { items: limitedResults, appliedLimit } = applyHeadLimit(
     results,
     headLimit,
@@ -412,6 +477,11 @@ function processContentResults(
 
 /**
  * Process results for count mode (-c flag, parse path:count format).
+ *
+ * 日本語
+ * count モード（-c フラグ）の結果を処理する。"パス:件数" 形式を解析する。
+ * 【補足】表示する行は head_limit/offset で絞るが、合計件数（totalMatches / fileCount）は全行から集計する。
+ * パスにコロンが含まれうるため、lastIndexOf(':') で最後のコロンを区切りとみなす。
  */
 function processCountResults(
   results: string[],
@@ -430,6 +500,7 @@ function processCountResults(
   }
 
   // Apply head_limit first to avoid relativizing entries that will be discarded
+  // 捨てられるエントリを相対パス化しないよう、先に head_limit を適用する
   const { items: limitedResults, appliedLimit } = applyHeadLimit(
     results,
     headLimit,
@@ -438,6 +509,7 @@ function processCountResults(
 
   const finalCountLines = limitedResults.map((line) => {
     // Lines have format: /absolute/path:count
+    // 各行の形式: /絶対パス:件数
     const colonIndex = line.lastIndexOf(':');
     if (colonIndex > 0) {
       const filePath = line.substring(0, colonIndex);
@@ -483,6 +555,7 @@ function processCountResults(
 
 // ---------------------------------------------------------------------------
 // Read-deny result filtering
+// （Read の deny ルールによる結果の除外）
 // ---------------------------------------------------------------------------
 
 /**
@@ -493,6 +566,17 @@ function processCountResults(
  * before the last colon), so an entry is filtered exactly when the tool
  * already treats that prefix as the entry's file path. Lines whose path
  * cannot be determined pass through untouched.
+ *
+ * 日本語
+ * Read の deny（拒否）ルールに該当するファイルの結果エントリを取り除く。
+ *
+ * パスの取り出し方は各モードの結果処理と同じにしてある（files_with_matches: 行全体、content: 最初のコロンより前、
+ * count: 最後のコロンより前）。そのため、ツールが既にその接頭辞をエントリのファイルパスとして扱っているときに
+ * 限って、そのエントリが除外される。パスを判定できない行はそのまま通す。
+ *
+ * 【注意: 実装との差異】content モードでは、実装は最初のコロンではなく区切り文字 '\0'（NUL）の位置で
+ * パスを取り出している（decodeSearchContent() の出力形式に合わせたもの）。
+ * 【補足】これがないと、例えば `.env` の Read を deny していても Grep 経由で中身が見えてしまう。
  */
 function filterDeniedGrepResults(
   results: string[],
@@ -521,13 +605,18 @@ function filterDeniedGrepResults(
 
 // ---------------------------------------------------------------------------
 // Core execute function
+// （中核となる実行関数）
 // ---------------------------------------------------------------------------
 
-/** Resolve the search root without modifying the model input. */
+/** Resolve the search root without modifying the model input. （モデルの入力を書き換えずに検索ルートを解決する。） */
+// 【補足】executeGrep() と getDescription() の両方がこの関数で解決し、表示と実際の検索対象を一致させる。
+// 解決規則は utils/searchPaths.ts の resolveSearchRoot()（権限チェック側と共通の方針）。
 export function grepGetPath(params: RipGrepToolParams): string {
   return resolveSearchRoot(params.path, getCwd());
 }
 
+// 【補足】Grep ツールの本体。RipGrepTool の execute として登録される。
+// ctx（ToolUseContext）には中断シグナル（ctx.signal）や、サブエージェント実行時の権限コンテキスト（agentLoopContext）が入る。
 async function executeGrep(
   params: RipGrepToolParams,
   ctx: ToolUseContext,
@@ -535,12 +624,17 @@ async function executeGrep(
 ): Promise<ToolResult> {
   try {
     // Resolve once for this execution using the same root policy as permission checks.
+    // 権限チェックと同じルート解決方針で、この実行用に 1 回だけ解決する。
     const searchDirAbs = grepGetPath(params);
     let isDirectory: boolean | undefined;
 
     // Check existence and type asynchronously.
     // SECURITY: skipped for network and device shapes — stat on those can block
     // on an SMB timeout, and ripgrep reports an unusable path on its own.
+    // 存在と種類を非同期で確認する。
+    // セキュリティ: ネットワークパスやデバイスパスの形では省略する — それらへの stat は SMB のタイムアウトで
+    // 長時間ブロックしうるし、使えないパスなら ripgrep 自身が報告するため。
+    // 【補足】この場合 isDirectory は undefined のまま（種類不明）になり、後段の分岐で扱いが変わる。
     if (!isFsTouchUnsafePath(searchDirAbs)) {
       try {
         const stats = await fsPromises.stat(searchDirAbs);
@@ -590,6 +684,10 @@ async function executeGrep(
     }
 
     // Build ripgrep arguments
+    // ripgrep の引数を組み立てる
+    // 【補足】args は本検索用、readListArgs は「検索対象になるファイル一覧」だけを得るための引数（--files）。
+    // 両者に同じ除外・絞り込み条件（VCS ディレクトリ、type、glob、カスタム除外）を入れて一致させる。
+    // --hidden は隠しファイル（.github 等）も検索対象にする指定。
     const args = ['--hidden'];
     const readListArgs = ['--files', '--hidden', '--null'];
 
@@ -598,6 +696,7 @@ async function executeGrep(
       readListArgs.push('--glob', `!${dir}`);
     }
 
+    // 【補足】1 行が 500 文字を超える行（圧縮済み JS 等）は内容を出力しない。結果の肥大化を防ぐ。
     args.push('--max-columns', '500');
 
     if (params.multiline) {
@@ -616,6 +715,9 @@ async function executeGrep(
 
     if (params['-o'] && outputMode === 'content') args.push('-o');
 
+    // 【補足】content モードでは --json で構造化出力を受け取り（後で decodeSearchContent() で復号）、
+    // 行番号は常に取得しておき、表示するかどうかは showLineNumbers で後から決める。
+    // それ以外のモードは --null（パス区切りに NUL を使う）で、パスに改行やコロンが含まれても正しく分割できるようにする。
     const showLineNumbers = params['-n'] !== false;
     args.push(outputMode === 'content' ? '--json' : '--null');
     if (outputMode === 'content') {
@@ -637,6 +739,7 @@ async function executeGrep(
       }
     }
 
+    // 【補足】パターンが '-' で始まると rg がオプションと誤解するので、-e で明示的にパターンとして渡す。
     if (params.pattern.startsWith('-')) {
       args.push('-e', params.pattern);
     } else {
@@ -648,6 +751,8 @@ async function executeGrep(
       readListArgs.push('--type', params.type);
     }
 
+    // 【補足】glob は空白区切りで複数指定でき、さらに波括弧を含まないものはカンマでも分割する。
+    // 例: "*.ts,*.tsx" → ['*.ts', '*.tsx']、"*.{ts,tsx}" → そのまま（波括弧内のカンマは rg のグロブ構文）。
     if (params.glob) {
       const globPatterns: string[] = [];
       const rawPatterns = params.glob.split(/\s+/);
@@ -666,6 +771,9 @@ async function executeGrep(
       }
     }
 
+    // 【補足】設定のカスタム除外パターンを rg の否定グロブ（!pattern）に変換する。
+    // '/' 始まりはルート相対、それ以外はどの階層にも一致するよう `**/` を前置する。
+    // `getCustomExcludes?.()` はメソッドが存在する場合だけ呼ぶオプショナルコール。
     const ignorePatterns = config.getCustomExcludes?.() ?? [];
     for (const ignorePattern of ignorePatterns) {
       const rgIgnorePattern = ignorePattern.startsWith('/')
@@ -676,10 +784,17 @@ async function executeGrep(
     }
 
     // A literal file name may start with '-', so terminate option parsing.
+    // ファイル名が '-' で始まることもあるので、ここでオプション解析を終了させる（`--`）。
     args.push('--');
 
     // Network/device targets have unknown type: pass them intact to ripgrep
     // rather than assuming a directory and using a possible file as cwd.
+    // ネットワーク/デバイスの対象は種類が不明: ディレクトリだと決めつけて、ファイルかもしれないものを cwd に
+    // 使うのではなく、そのまま ripgrep に渡す。
+    // 【補足】まとめると:
+    //   - 種類不明 → cwd は現在の作業ディレクトリ、対象は絶対パスそのもの
+    //   - ディレクトリ → cwd をそのディレクトリにし、対象は '.'
+    //   - ファイル → cwd を親ディレクトリにし、対象はファイル名
     const executionCwd =
       isDirectory === undefined
         ? getCwd()
@@ -693,6 +808,9 @@ async function executeGrep(
           ? '.'
           : path.basename(searchDirAbs);
 
+    // 【補足】管理者（managed）ポリシーに Read ツールの ask ルールがあるかを調べる。
+    // ある場合、検索で内容を読む前に「どのファイルを読むことになるか」を列挙してユーザー確認を取る必要がある。
+    // サブエージェント実行中は ctx.agentLoopContext の権限設定を優先する。
     const permission = (ctx.agentLoopContext ?? config).permission;
     const readAsk = permission?.getManagedRules()?.ask.some((rule) =>
         toolNameMatchesRule(
@@ -703,6 +821,11 @@ async function executeGrep(
     if (readAsk && permission) {
       // List names using the same type/glob/exclusion filters. Confirm the
       // protected candidates before ripgrep reads any content.
+      // 同じ type/glob/除外フィルタでファイル名を列挙する。ripgrep が内容を読む前に、
+      // 保護対象の候補について確認を取る。
+      // 【補足】手順: (1) rg --files で候補一覧を取得（途中で欠けたら安全のためエラー）
+      // (2) deny ルールに当たるものは候補から外す（どうせ結果から除外されるため）
+      // (3) confirmManagedSearchRead() で残りを確認し、拒否されたらその結果を返して終了
       let complete = true;
       const candidates =
         isDirectory === false
@@ -753,6 +876,9 @@ async function executeGrep(
     }
 
     // Execute ripgrep
+    // ripgrep を実行する
+    // 【補足】files_with_matches モードでは --null を付けているので出力区切りは NUL、それ以外は改行。
+    // タイムアウト（RipgrepTimeoutError）はモデル向けのエラー結果に変換し、それ以外の例外は外側の catch へ投げる。
     let results: string[];
     try {
       results = await ripGrep(
@@ -779,6 +905,8 @@ async function executeGrep(
       throw error;
     }
 
+    // 【補足】rg の生出力をモード別に復号する（utils/searchOutput.ts）。content は --json の解析、
+    // count は rg の "パス\0件数" を "パス:件数" に変換、files_with_matches は NUL 区切りのパスを分解。
     results =
       outputMode === 'content'
         ? decodeSearchContent(results, {
@@ -794,6 +922,8 @@ async function executeGrep(
           ? decodeSearchCounts(results)
           : decodeSearchPaths(results);
 
+    // 【補足】各エントリのファイルパス部分を executionCwd 基準の絶対パスに揃える。
+    // '--' は content モードで文脈ブロックの区切りを示す行なのでそのまま残す。
     results = results.map((entry) => {
       if (outputMode === 'content' && entry === '--') return entry;
       const separator =
@@ -805,6 +935,7 @@ async function executeGrep(
       if (separator < 0) return entry;
       const file = entry.slice(0, separator);
       // Do not collapse a UNC spelling into a local path on POSIX hosts.
+      // POSIX ホスト上で UNC 形式のパス（\\server\share）をローカルパスに潰してしまわないようにする。
       const absoluteFile = isFsTouchUnsafePath(file)
         ? file
         : path.resolve(executionCwd, file);
@@ -816,6 +947,11 @@ async function executeGrep(
     // per-mode processors so denied entries don't consume the head_limit /
     // offset quota. Only deny rules apply — ask rules are interactive
     // decisions and must not silently shrink search results.
+    // 直接 Read したら拒否されるエントリを隠す。これは結果のフィルタリングであって権限の判定ではない:
+    // 検索自体は許可されたままである。モード別の整形処理より前に実行し、拒否されたエントリが head_limit /
+    // offset の枠を消費しないようにする。適用するのは deny ルールだけ — ask ルールは対話的な判断であり、
+    // 黙って検索結果を減らしてはならない。
+    // 【補足】除外後、連続したり先頭・末尾に残ったりした '--' 区切り行も取り除いている。
     const denyResultFilter = createReadDenyResultFilter(
       config.permission && {
         rules: config.permission.getRules(),
@@ -842,6 +978,7 @@ async function executeGrep(
     }
 
     // Process results by output mode
+    // 出力モードに応じて結果を整形する
     if (outputMode === 'content') {
       return processContentResults(
         results,
@@ -879,10 +1016,21 @@ async function executeGrep(
 
 // ---------------------------------------------------------------------------
 // Tool definition
+// （ツール定義）
 // ---------------------------------------------------------------------------
 
 /**
  * Implementation of the Grep tool logic using defineDeclarativeTool.
+ *
+ * 日本語
+ * defineDeclarativeTool を使った Grep ツールの実装。
+ * 【補足】クラスを書く代わりに、名前・説明・スキーマ・検証・実行関数をオブジェクトで渡して定義する方式（define-tool.ts）。
+ * - description / parameterSchema: definitions/coreTools.ts の定義を共有（`!` は undefined でないことの表明）
+ * - programmatic: Code Mode（スクリプトからのツール呼び出し）用の入出力契約
+ * - maxResultSizeChars: モデルに返す結果の最大文字数
+ * - isConcurrencySafe: 読み取り専用なので他のツールと並行実行してよい
+ * - validateParams: NUL 文字を含む文字列引数や、負数・非整数の head_limit / offset を拒否する
+ * - getDescription: UI に表示する "'pattern' in glob within path" 形式の説明文
  */
 export const RipGrepTool = defineDeclarativeTool<
   RipGrepToolParams,

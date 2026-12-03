@@ -8,7 +8,20 @@
 /**
  * Full tool manifest — the single, unified tool set for all models.
  * Includes complete descriptions and schemas for auditing in one place.
+ *
+ * 日本語
+ * 完全なツール一覧（マニフェスト）。すべてのモデルで共通に使う、単一の統一ツールセット。
+ * 監査（レビュー）しやすいよう、説明文とスキーマをすべて 1 か所にまとめている。
  */
+
+// 【補足】このファイルの役割:
+// CORE_TOOL_SET は「ツール名 → FunctionDeclaration（LLM に渡すツール定義）」の対応表。
+// 型 CoreToolSet（../types.ts）で全キーが必須なので、ツールを足し忘れるとコンパイルエラーになる。
+// - 値が関数のもの（Bash / ExitPlanMode / Skill）は、実行時の状態で内容が変わる、または遅延生成したいもの。
+// - 説明文本体は tool-prompts/*.ts、名前定数は base-declarations.ts、Edit のスキーマは edit-parameters.ts。
+// 利用例: tools/read-file.ts、tools/enter-plan-mode.ts、tools/ripGrep.ts（GrepRipgrep）などが
+// coreTools.ts 経由で import し、各ツールクラスの description / parameterSchema に使う。
+// スナップショットテスト ../coreToolsModelSnapshots.test.ts が内容の意図しない変更を検出する。
 
 import type { CoreToolSet } from '../types.js';
 import { EDIT_PARAMETER_SCHEMA } from '../edit-parameters.js';
@@ -27,10 +40,12 @@ import {
   SLEEP_MAX_DURATION_MS,
   ENTER_PLAN_MODE_TOOL_NAME,
   // Shared parameter names
+  // 共有パラメータ名
   PARAM_FILE_PATH,
   PARAM_DIR_PATH,
   PARAM_PATTERN,
   // Grep/glob parameter names (ripgrep variant)
+  // Grep/Glob のパラメータ名（ripgrep 版）
   GLOB_PARAM_PATH,
   GREP_PARAM_PATH,
   GREP_PARAM_GLOB,
@@ -46,12 +61,14 @@ import {
   GREP_PARAM_OFFSET,
   GREP_PARAM_MULTILINE,
   // Legacy grep parameter names (non-ripgrep grep_search variant)
+  // 旧形式の grep パラメータ名（ripgrep を使わない grep_search 版）
   GREP_PARAM_INCLUDE_PATTERN,
   GREP_PARAM_EXCLUDE_PATTERN,
   GREP_PARAM_NAMES_ONLY,
   GREP_PARAM_MAX_MATCHES_PER_FILE,
   GREP_PARAM_TOTAL_MAX_MATCHES,
   // Tool-specific parameter names
+  // ツール固有のパラメータ名
   READ_FILE_PARAM_OFFSET,
   READ_FILE_PARAM_LIMIT,
   READ_FILE_PARAM_PAGES,
@@ -92,6 +109,10 @@ import {
   getEnterPlanModeDescription,
 } from '../tool-prompts/index.js';
 
+// 【補足】AskUserQuestion と AskUserQuestionAsync で共有する「質問配列」の JSON Schema。
+// 構造: questions（1〜4 件）→ 各 question は question（質問文）/ header（12 文字以内のラベル）/
+// options（2〜4 個の選択肢。各選択肢は label / description / 任意の preview）/ multiSelect（複数選択可か）。
+// 「その他（Other）」の選択肢は UI 側が自動で付けるので、LLM には含めないよう説明している。
 const ASK_USER_QUESTIONS_SCHEMA = {
   type: 'array',
   description: 'Questions to ask the user (1-4 questions)',
@@ -207,6 +228,8 @@ export const CORE_TOOL_SET: CoreToolSet = {
     },
   },
 
+  // 【補足】Grep は ripgrep を使わない旧実装用、GrepRipgrep は ripgrep 版（tools/ripGrep.ts が使用）。
+  // どちらも LLM から見えるツール名は 'Grep'。
   Grep: {
     name: GREP_TOOL_NAME,
     description: getGrepLegacyDescription(),
@@ -360,6 +383,7 @@ export const CORE_TOOL_SET: CoreToolSet = {
     },
   },
 
+  // 【補足】Bash は OS や PTY 機能フラグで説明が変わるため、呼ばれるたびに生成する関数にしている。
   Bash: () => getShellDeclaration(),
 
   Edit: {
@@ -501,6 +525,8 @@ The agent did not use the todo list because this task could be completed by a ti
       additionalProperties: false,
       properties: {
         [ASK_USER_PARAM_QUESTIONS]: ASK_USER_QUESTIONS_SCHEMA,
+        // 【補足】answers / annotations は LLM が埋めるものではなく、ユーザーが UI（権限確認コンポーネント）で
+        // 回答した結果を引数に書き戻すための欄。
         [ASK_USER_PARAM_ANSWERS]: {
           type: 'object',
           description: 'User answers collected by the permission component',

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: editor.ts（外部エディタ連携）の単体テスト。
+// エージェントがファイル編集を提案したとき、ユーザーは VS Code / Vim / Emacs 等の外部エディタで差分（diff）を開いて
+// 内容を修正できる（tools/modifiable-tool.ts から openDiff が呼ばれる）。このファイルでは次を検証する:
+// - hasValidEditorCommand(Async): エディタのコマンドが PATH 上にあるか（Linux 等は `command -v`、Windows は `where.exe`）
+// - getDiffCommand: エディタごとの diff 起動コマンドと引数
+// - openDiff: GUI エディタは spawn（非同期）、端末エディタは spawnSync（端末を占有）で起動し、終了を UI に通知する
+// - isEditorAvailable(Async) / resolveEditorAsync: 利用可否の判定と、使えない場合の UI へのエディタ選択要求
 import {
   vi,
   describe,
@@ -28,6 +35,8 @@ import { coreEvents, CoreEvent } from './events.js';
 import { exec, execSync, spawn, spawnSync } from 'node:child_process';
 import { runLogger } from './runLogger.js';
 
+// 【補足】child_process をまるごとモックし、実際にエディタやコマンドを起動しない。
+// spawnSync は既定で「成功（status: 0）」を返す。
 vi.mock('child_process', () => ({
   exec: vi.fn(),
   execSync: vi.fn(),
@@ -35,6 +44,8 @@ vi.mock('child_process', () => ({
   spawnSync: vi.fn(() => ({ error: null, status: 0 })),
 }));
 
+// 【補足】process.platform は読み取り専用なので Object.defineProperty で上書きし、Linux / Windows の分岐を切り替える。
+// テストの前後で必ず元の値に戻し、他のテストへ影響しないようにしている。
 const originalPlatform = process.platform;
 
 describe('editor utils', () => {
@@ -57,6 +68,8 @@ describe('editor utils', () => {
   });
 
   describe('hasValidEditorCommand', () => {
+    // 【補足】エディタ種別ごとに、Linux/macOS で探すコマンド名と Windows で探すコマンド名の一覧。
+    // 複数ある場合は先頭から順に探す（例: zed は zed → zeditor）。
     const testCases: Array<{
       editor: EditorType;
       commands: string[];
@@ -86,11 +99,14 @@ describe('editor utils', () => {
       { editor: 'hx', commands: ['hx'], win32Commands: ['hx'] },
     ];
 
+    // 【補足】for ループで各エディタについて同じ形のテストを動的に生成している（パラメータ化テストの一種）。
     for (const { editor, commands, win32Commands } of testCases) {
       describe(`${editor}`, () => {
         // Non-windows tests
+        // Windows 以外でのテスト
         it(`should return true if first command "${commands[0]}" exists on non-windows`, () => {
           Object.defineProperty(process, 'platform', { value: 'linux' });
+          // 【補足】execSync の戻り値をモックし、コマンドが見つかった状態を再現する。throw させると「見つからない」状態になる。
           (execSync as Mock).mockReturnValue(
             Buffer.from(`/usr/bin/${commands[0]}`),
           );
@@ -105,9 +121,9 @@ describe('editor utils', () => {
             Object.defineProperty(process, 'platform', { value: 'linux' });
             (execSync as Mock)
               .mockImplementationOnce(() => {
-                throw new Error(); // first command not found
+                throw new Error(); // first command not found （1 つ目のコマンドは見つからない）
               })
-              .mockReturnValueOnce(Buffer.from(`/usr/bin/${commands[1]}`)); // second command found
+              .mockReturnValueOnce(Buffer.from(`/usr/bin/${commands[1]}`)); // second command found （2 つ目のコマンドは見つかる）
             expect(hasValidEditorCommand(editor)).toBe(true);
             expect(execSync).toHaveBeenCalledTimes(2);
           });
@@ -116,13 +132,14 @@ describe('editor utils', () => {
         it(`should return false if none of the commands exist on non-windows`, () => {
           Object.defineProperty(process, 'platform', { value: 'linux' });
           (execSync as Mock).mockImplementation(() => {
-            throw new Error(); // all commands not found
+            throw new Error(); // all commands not found （どのコマンドも見つからない）
           });
           expect(hasValidEditorCommand(editor)).toBe(false);
           expect(execSync).toHaveBeenCalledTimes(commands.length);
         });
 
         // Windows tests
+        // Windows でのテスト
         it(`should return true if first command "${win32Commands[0]}" exists on windows`, () => {
           Object.defineProperty(process, 'platform', { value: 'win32' });
           (execSync as Mock).mockReturnValue(
@@ -142,11 +159,11 @@ describe('editor utils', () => {
             Object.defineProperty(process, 'platform', { value: 'win32' });
             (execSync as Mock)
               .mockImplementationOnce(() => {
-                throw new Error(); // first command not found
+                throw new Error(); // first command not found （1 つ目のコマンドは見つからない）
               })
               .mockReturnValueOnce(
                 Buffer.from(`C:\\Program Files\\...\\${win32Commands[1]}`),
-              ); // second command found
+              ); // second command found （2 つ目のコマンドは見つかる）
             expect(hasValidEditorCommand(editor)).toBe(true);
             expect(execSync).toHaveBeenCalledTimes(2);
           });
@@ -155,7 +172,7 @@ describe('editor utils', () => {
         it(`should return false if none of the commands exist on windows`, () => {
           Object.defineProperty(process, 'platform', { value: 'win32' });
           (execSync as Mock).mockImplementation(() => {
-            throw new Error(); // all commands not found
+            throw new Error(); // all commands not found （どのコマンドも見つからない）
           });
           expect(hasValidEditorCommand(editor)).toBe(false);
           expect(execSync).toHaveBeenCalledTimes(win32Commands.length);
@@ -164,6 +181,8 @@ describe('editor utils', () => {
     }
   });
 
+  // 【補足】getDiffCommand: GUI エディタは「--wait --diff 旧 新」で起動する（--wait でエディタを閉じるまで待つ）。
+  // どのコマンドも見つからない場合は、一覧の最後のコマンド名をそのまま使う（フォールバック）。
   describe('getDiffCommand', () => {
     const guiEditors: Array<{
       editor: EditorType;
@@ -192,6 +211,7 @@ describe('editor utils', () => {
 
     for (const { editor, commands, win32Commands } of guiEditors) {
       // Non-windows tests
+      // Windows 以外でのテスト
       it(`should use first command "${commands[0]}" when it exists on non-windows`, () => {
         Object.defineProperty(process, 'platform', { value: 'linux' });
         (execSync as Mock).mockReturnValue(
@@ -209,9 +229,9 @@ describe('editor utils', () => {
           Object.defineProperty(process, 'platform', { value: 'linux' });
           (execSync as Mock)
             .mockImplementationOnce(() => {
-              throw new Error(); // first command not found
+              throw new Error(); // first command not found （1 つ目のコマンドは見つからない）
             })
-            .mockReturnValueOnce(Buffer.from(`/usr/bin/${commands[1]}`)); // second command found
+            .mockReturnValueOnce(Buffer.from(`/usr/bin/${commands[1]}`)); // second command found （2 つ目のコマンドは見つかる）
 
           const diffCommand = getDiffCommand('old.txt', 'new.txt', editor);
           expect(diffCommand).toEqual({
@@ -224,7 +244,7 @@ describe('editor utils', () => {
       it(`should fall back to last command "${commands[commands.length - 1]}" when none exist on non-windows`, () => {
         Object.defineProperty(process, 'platform', { value: 'linux' });
         (execSync as Mock).mockImplementation(() => {
-          throw new Error(); // all commands not found
+          throw new Error(); // all commands not found （どのコマンドも見つからない）
         });
 
         const diffCommand = getDiffCommand('old.txt', 'new.txt', editor);
@@ -235,6 +255,7 @@ describe('editor utils', () => {
       });
 
       // Windows tests
+      // Windows でのテスト
       it(`should use first command "${win32Commands[0]}" when it exists on windows`, () => {
         Object.defineProperty(process, 'platform', { value: 'win32' });
         (execSync as Mock).mockReturnValue(
@@ -252,11 +273,11 @@ describe('editor utils', () => {
           Object.defineProperty(process, 'platform', { value: 'win32' });
           (execSync as Mock)
             .mockImplementationOnce(() => {
-              throw new Error(); // first command not found
+              throw new Error(); // first command not found （1 つ目のコマンドは見つからない）
             })
             .mockReturnValueOnce(
               Buffer.from(`C:\\Program Files\\...\\${win32Commands[1]}`),
-            ); // second command found
+            ); // second command found （2 つ目のコマンドは見つかる）
 
           const diffCommand = getDiffCommand('old.txt', 'new.txt', editor);
           expect(diffCommand).toEqual({
@@ -269,7 +290,7 @@ describe('editor utils', () => {
       it(`should fall back to last command "${win32Commands[win32Commands.length - 1]}" when none exist on windows`, () => {
         Object.defineProperty(process, 'platform', { value: 'win32' });
         (execSync as Mock).mockImplementation(() => {
-          throw new Error(); // all commands not found
+          throw new Error(); // all commands not found （どのコマンドも見つからない）
         });
 
         const diffCommand = getDiffCommand('old.txt', 'new.txt', editor);
@@ -280,6 +301,8 @@ describe('editor utils', () => {
       });
     }
 
+    // 【補足】端末エディタ（vim / neovim）は -d で差分モードを開き、左（旧ファイル）を読み取り専用にし、
+    // ハイライト・タブライン・ステータスラインで操作方法を表示し、保存時（BufWritePost）に全終了（wqa）するよう -c で設定する。
     const terminalEditors: Array<{
       editor: EditorType;
       command: string;
@@ -316,6 +339,7 @@ describe('editor utils', () => {
       });
     }
 
+    // 【補足】Emacs は ediff を --eval で呼ぶため、ファイル名中の " や \ を Lisp 文字列としてエスケープする必要がある。
     it('should return the correct command for emacs with escaped paths', () => {
       const command = getDiffCommand(
         'old file "quote".txt',
@@ -339,6 +363,7 @@ describe('editor utils', () => {
       });
     });
 
+    // 【補足】未対応のエディタ名なら null を返す。@ts-expect-error は「次の行は型エラーになるはず」と宣言して、わざと不正な値を渡すための指示。
     it('should return null for an unsupported editor', () => {
       // @ts-expect-error Testing unsupported editor
       const command = getDiffCommand('old.txt', 'new.txt', 'foobar');
@@ -346,6 +371,8 @@ describe('editor utils', () => {
     });
   });
 
+  // 【補足】openDiff の検証。GUI エディタは spawn で別プロセスとして起動し、close / error イベントを待つ。
+  // spawn の戻り値は on() だけを持つ偽オブジェクトで、on('close', cb) が呼ばれたら即座に cb(終了コード) を呼んで終了を再現する。
   describe('openDiff', () => {
     const guiEditors: EditorType[] = [
       'vscode',
@@ -372,6 +399,8 @@ describe('editor utils', () => {
           {
             // A GUI diff tool gets no terminal — this path does not enter the
             // alt screen, so inherited output would corrupt the live frame.
+            // （日本語）GUI の差分ツールには端末を渡さない。この経路は代替画面（alt screen）に入らないので、
+            // 出力を継承（inherit）すると表示中の TUI 画面が崩れてしまう。そのため stdout は無視し、stderr だけ pipe で受け取る。
             stdio: ['ignore', 'ignore', 'pipe'],
             shell: process.platform === 'win32',
           },
@@ -380,6 +409,7 @@ describe('editor utils', () => {
         expect(mockSpawnOn).toHaveBeenCalledWith('error', expect.any(Function));
       });
 
+      // 【補足】起動自体に失敗（error イベント）したら Promise を reject する。
       it(`should reject if spawn for ${editor} fails`, async () => {
         const mockError = new Error('spawn error');
         const mockSpawnOn = vi.fn((event, cb) => {
@@ -394,6 +424,7 @@ describe('editor utils', () => {
         );
       });
 
+      // 【補足】エディタが非 0 で終了しても例外にはせず、警告ログを残して正常終了扱いにする。
       it(`should resolve and log warning if ${editor} exits with non-zero code`, async () => {
         const warnSpy = vi
           .spyOn(runLogger, 'warn')
@@ -409,10 +440,13 @@ describe('editor utils', () => {
         expect(warnSpy).toHaveBeenCalledWith(`${editor} exited with code 1`);
       });
 
+      // 【補足】非 0 終了時の stderr は端末に直接出さず（TUI が崩れるため）、警告ログに含めることを確認する。
       it(`should log ${editor}'s stderr with a non-zero exit instead of printing it to the terminal`, async () => {
         const warnSpy = vi.spyOn(runLogger, 'warn').mockImplementation(() => {});
         // openDiff registers the stderr 'data' handler before 'close', so the
         // handler is available by the time the mock fires the exit.
+        // （日本語）openDiff は 'close' より前に stderr の 'data' ハンドラーを登録するので、
+        // モックが終了イベントを発火する時点ではハンドラーが利用可能になっている。
         let stderrHandler: ((chunk: Buffer) => void) | undefined;
         (spawn as Mock).mockReturnValue({
           stderr: {
@@ -434,6 +468,8 @@ describe('editor utils', () => {
         );
       });
 
+      // 【補足】成功・失敗・起動エラーのいずれでも ExternalEditorClosed イベントを emit し、UI（TUI）に再描画などの後処理をさせる。
+      // isTerminal: false は GUI エディタだったことを表す。
       it(`should emit ExternalEditorClosed when ${editor} exits successfully`, async () => {
         const emitSpy = vi.spyOn(coreEvents, 'emit');
         const mockSpawnOn = vi.fn((event, cb) => {
@@ -483,6 +519,7 @@ describe('editor utils', () => {
         });
       });
 
+      // 【補足】Node.js では起動失敗時に error → close の順で両方が発火しうる。それでも閉じた通知は 1 回だけにすることを確認する。
       it(`should only emit ExternalEditorClosed once when ${editor} fires both error and close`, async () => {
         const emitSpy = vi.spyOn(coreEvents, 'emit');
         const callbacks: Record<string, (arg: unknown) => void> = {};
@@ -495,6 +532,7 @@ describe('editor utils', () => {
 
         const promise = openDiff('old.txt', 'new.txt', editor);
         // Simulate Node.js behavior: error fires first, then close.
+        // Node.js の挙動を再現する: 先に error、続いて close が発火する。
         callbacks['error'](new Error('spawn error'));
         callbacks['close'](1);
 
@@ -506,6 +544,7 @@ describe('editor utils', () => {
       });
     }
 
+    // 【補足】端末エディタは spawnSync + stdio: 'inherit' で起動し、編集が終わるまで同期的に端末を明け渡す。
     const terminalEditors: EditorType[] = ['vim', 'neovim', 'emacs', 'hx'];
 
     for (const editor of terminalEditors) {
@@ -522,6 +561,7 @@ describe('editor utils', () => {
       });
     }
 
+    // 【補足】対応エディタでない場合は差分を開かず、「No diff tool available」のエラーログを出す。
     it('should log an error if diff command is not available', async () => {
       const consoleErrorSpy = vi
         .spyOn(runLogger, 'error')
@@ -534,6 +574,7 @@ describe('editor utils', () => {
     });
   });
 
+  // 【補足】isEditorAvailable: 未指定・空文字・不正な種別は false、それ以外はコマンドの存在確認の結果を返す。
   describe('isEditorAvailable', () => {
     it('should return false for undefined editor', () => {
       expect(isEditorAvailable(undefined)).toBe(false);
@@ -581,6 +622,9 @@ describe('editor utils', () => {
   });
 
   // Helper to create a mock exec that simulates async behavior
+  // 非同期動作を再現する exec のモックを作るヘルパー
+  // 【補足】exec(cmd, callback) 形式のコールバックを、implementation(cmd) が true なら成功、false なら「Command not found」エラーで呼ぶ。
+  // 非同期版（...Async）の関数は exec を使うため、こちらでモックする。
   const mockExecAsync = (implementation: (cmd: string) => boolean): void => {
     (exec as unknown as Mock).mockImplementation(
       (
@@ -609,6 +653,7 @@ describe('editor utils', () => {
       expect(await hasValidEditorCommandAsync('vim')).toBe(false);
     });
 
+    // 【補足】zed は zed → zeditor の順に探し、2 つ目だけ存在しても true になることを確認する。
     it('should check zed and zeditor commands in order', async () => {
       Object.defineProperty(process, 'platform', { value: 'linux' });
       mockExecAsync((cmd) => cmd.includes('zeditor'));
@@ -645,6 +690,9 @@ describe('editor utils', () => {
     });
   });
 
+  // 【補足】resolveEditorAsync: 優先エディタが使えればそれを返し、使えない/未設定なら RequestEditorSelection を emit して
+  // UI でユーザーに選ばせ、EditorSelected イベントで結果を受け取る（cli の ui/hooks/useEditorSettings.ts 側が応答する）。
+  // テストでは setTimeout(0) で「後から UI が選択結果を返す」状況を再現している。
   describe('resolveEditorAsync', () => {
     it('should return the preferred editor when available', async () => {
       mockExecAsync((cmd) => cmd.includes('vim'));
@@ -669,6 +717,7 @@ describe('editor utils', () => {
       const resolvePromise = resolveEditorAsync(undefined);
 
       // Simulate UI selection
+      // UI での選択を再現する
       setTimeout(
         () => coreEvents.emit(CoreEvent.EditorSelected, { editor: 'vim' }),
         0,
@@ -683,6 +732,7 @@ describe('editor utils', () => {
       const resolvePromise = resolveEditorAsync(undefined);
 
       // Simulate UI cancellation (exit dialog)
+      // UI でのキャンセル（ダイアログを閉じる）を再現する
       setTimeout(
         () => coreEvents.emit(CoreEvent.EditorSelected, { editor: undefined }),
         0,
@@ -692,6 +742,7 @@ describe('editor utils', () => {
       expect(result).toBeUndefined();
     });
 
+    // 【補足】AbortSignal で中断された場合は、選択を待たずに undefined を返す。
     it('should return undefined when abort signal is triggered', async () => {
       const controller = new AbortController();
       const resolvePromise = resolveEditorAsync(undefined, controller.signal);

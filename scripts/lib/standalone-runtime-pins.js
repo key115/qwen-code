@@ -4,11 +4,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スタンドアロン版の回帰テストで使う Node/Bun の
+// バージョンと、その配布アーカイブの期待ダイジェストを 1 か所で固定する定数モジュール。
+// scripts/test-standalone-runtimes.mjs がダウンロード URL の組み立てと、
+// scripts/lib/runtime-archive-cache.js の fetchVerifiedArchive() での検証に使う。
+
 // The runtimes the standalone regression runs under, and the published
 // digests of their archives: the Node SHASUMS256.txt entry and the npm
 // `dist.integrity` of @oven/bun-*. Pinning them lets CI verify an archive,
 // downloaded or cached, without first fetching checksum metadata from the
 // network. A version bump replaces every digest of that runtime.
+//
+// 日本語
+// スタンドアロン版の回帰テストを実行するランタイム（Node と Bun）のバージョンと、
+// その配布アーカイブの公開ダイジェスト（ハッシュ値）。Node は SHASUMS256.txt の
+// 該当エントリ（SHA-256 の16進）、Bun は npm パッケージ @oven/bun-* の
+// `dist.integrity`（SRI 形式の sha512-<base64>）を記録している。ここで固定しておけば、
+// CI はダウンロードしたものもキャッシュ済みのものも、先にネットワークから
+// チェックサム情報を取得せずに検証できる。バージョンを上げるときは、
+// そのランタイムのダイジェストをすべて差し替えること。
+// 【補足】scripts/test-standalone-runtimes.mjs と scripts/lib/runtime-archive-cache.js
+// （fetchVerifiedArchive の期待値として）参照される。キーは `${process.platform}-${process.arch}` 形式。
 export const NODE_VERSION = '24.19.0';
 export const BUN_VERSION = '1.4.4';
 

@@ -6,6 +6,15 @@ import path from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 
+// 【補足】このファイルの役割: macOS で「クリップボード（NSPasteboard）が取得できない」状況でも、
+// CUA ドライバーの生成・再接続がクラッシュせず、クリップボード操作だけがエラー結果になり、
+// クリップボードが使えるようになれば回復することを確かめる macOS 専用テスト。
+// 仕組み:
+//   1. test/native-macos-pasteboard-fixture.m（Objective-C）を clang で動的ライブラリにコンパイルする。
+//      これは NSPasteboard.generalPasteboard をすり替え、環境変数 CUA_TEST_NIL_PASTEBOARD=1 なら nil を、
+//      それ以外なら一意名のプライベートなペーストボードを返す（利用者の本物のクリップボードは触らない）。
+//   2. DYLD_INSERT_LIBRARIES でそのライブラリを子プロセスの Node に注入し、下の script を実行する。
+// 【補足】ネイティブライブラリの場所。環境変数があればそれを、無ければソースチェックアウトの .native/ を使う。
 const nativeRoot = process.env.QWEN_CUA_SDK_NATIVE_DIR
   ? path.resolve(process.env.QWEN_CUA_SDK_NATIVE_DIR)
   : fileURLToPath(new URL("../.native/darwin-universal/", import.meta.url))
@@ -32,6 +41,16 @@ test(
       )
       assert.equal(compile.status, 0, compile.stderr || compile.error?.message)
 
+      // 【補足】子プロセスで実行する ESM スクリプト（文字列なので中身は変更しないこと）。検証内容:
+      //   1. ComputerUse（computer-use/index.js の高水準 API）が nil ペーストボードでも create / reconnect /
+      //      close でき、再接続で connectionGeneration が 2 に増えること。
+      //   2. CuaDriver でセッションを開始し、clipboardRead / clipboardWrite が例外ではなく
+      //      isError: true と "clipboard is unavailable" の結果を返すこと。
+      //   3. 環境変数を "0" に切り替えると（フィクスチャが毎回 getenv で確認するため）回復し、
+      //      マルチバイト文字・絵文字を含むテキストや、PNG 画像・ファイル URL の書き込み／読み出しができること。
+      //      （スクリプト内の英語コメント "The fixture returns a private named pasteboard, never the user's." の訳:
+      //      このときフィクスチャが返すのはプライベートな名前付きペーストボードで、利用者のものでは決してない。）
+      // ${JSON.stringify(...)} で、テスト側で決めたパスを JS の文字列リテラルとして安全に埋め込んでいる。
       const script = `
         import assert from "node:assert/strict";
         import { ComputerUse } from ${JSON.stringify(new URL("../computer-use/index.js", import.meta.url).href)};
@@ -80,6 +99,8 @@ test(
           driver.uniffiDestroy();
         }
       `
+      // 【補足】`--input-type=module -e` で文字列を ESM として実行する。DYLD_INSERT_LIBRARIES は macOS の
+      // 動的リンカーに追加ライブラリを先読みさせる仕組みで、子プロセスにだけフィクスチャを効かせる。
       const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
         encoding: "utf8",
         timeout: 30_000,

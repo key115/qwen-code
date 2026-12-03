@@ -14,15 +14,31 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: fetch.ts（proxiedFetch / withFetchTimeouts。LLM API や MCP サーバーへの
+// HTTP 通信の共通入口）を、Node.js ではなく Bun ランタイム上で動かす結合テスト。
+// CLI は Bun でバンドル・実行される場合があり、Bun の fetch は Node.js（undici）と内部実装が異なるため、
+// 「レスポンス本文（body）のキャンセルが下の HTTP 接続まで確実に閉じるか」を実際に確かめる。
+// 仕組み: テストスクリプト文字列を一時ファイルに書き出し、`bun run` で別プロセスとして実行し、
+// 標準出力に成功マーカー（cancel-and-discovery-ok:<status>）が出るかで判定する。
+// bun コマンドが無い環境では describe.skipIf でテストごとスキップされる。
+
+// 【補足】promisify はコールバック形式の関数を Promise を返す関数に変換する Node.js のユーティリティ。
 const execFileAsync = promisify(execFile);
+// 【補足】`bun --version` が成功するかで Bun の有無を判定する（同期実行。テスト定義時に 1 回だけ評価）。
 const BUN_AVAILABLE =
   spawnSync('bun', ['--version'], { stdio: 'ignore' }).status === 0;
+// 【補足】ESM では __dirname が無いので、import.meta.url（このファイルの file:// URL）から
+// パッケージルート（packages/harness/core）を求める。
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../..',
 );
 // The script runs from a temp dir, so resolve the client from this package.
 // require resolves the CJS build; the ESM build sits next to it.
+//
+// 日本語
+// スクリプトは一時ディレクトリから実行されるので、MCP クライアントのパスはこのパッケージ基準で解決しておく。
+// require.resolve は CJS ビルドのパスを返すが、ESM ビルド（index.mjs）はその隣にある。
 const mcpClientModule = path.join(
   path.dirname(
     createRequire(import.meta.url).resolve('@modelcontextprotocol/client'),
@@ -32,7 +48,21 @@ const mcpClientModule = path.join(
 
 // Exercise the actual fetch module with Bun's native response streams. A mock
 // body that ignores AbortSignal cannot reproduce the abort-before-cancel race.
+//
+// 日本語
+// 実際の fetch モジュールを Bun ネイティブのレスポンスストリームで動かす。AbortSignal を無視する
+// モックの body では、「キャンセルより先に abort が走る」という競合状態（race）を再現できないため。
 describe.skipIf(!BUN_AVAILABLE)('Bun response body cancellation', () => {
+  // 【補足】HTTP 200 と 202（MCP の Streamable HTTP で通知への応答に使われる Accepted）の両方で検証する。
+  // スクリプト内の手順:
+  //   1. /cancel: ヘッダーだけ返して本文を開いたままにするレスポンスを body.cancel() し、
+  //      サーバー側で接続が閉じられた（cancelledBodies が増えた）ことを確認する。
+  //   2. /complete: 空本文を最後まで読んでから cancel しても問題ないこと。
+  //   3. MCP クライアント（StreamableHTTPClientTransport）の fetch に proxiedFetch を使い、
+  //      initialize → notifications/initialized → tools/list のツール探索が完了すること。
+  //      initialized 通知への応答本文は開きっぱなしにして、クライアントがそれをキャンセルできるかを見る。
+  //   4. 未処理の Promise 拒否（unhandledRejection）が 1 件も無いこと。
+  // 環境変数のプロキシ設定を空にするのは、ローカルサーバー（127.0.0.1）への通信がプロキシ経由にならないようにするため。
   it.each([200, 202])(
     'cancels HTTP %i bodies and completes MCP tool discovery',
     async (status) => {
@@ -64,6 +94,9 @@ describe.skipIf(!BUN_AVAILABLE)('Bun response body cancellation', () => {
   );
 });
 
+// 【補足】Bun で実行するテストスクリプトのソースコードを文字列として組み立てる。
+// テンプレートリテラル内の ${...} はこの時点で埋め込まれる（ステータスコードやモジュールの絶対パス）。
+// 文字列の中身は実行時の値なので、ここにはコメントを追加しない（中の // コメントも文字列の一部）。
 function buildScript(status: number): string {
   return `
 import assert from 'node:assert/strict';

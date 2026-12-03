@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: complete-task.ts の CompleteTaskTool（complete_task ツール）のテスト。
+// complete_task はサブエージェントが「タスク完了」と最終結果を親に提出するためのツールで、
+// agents/agent-setup.ts で new CompleteTaskTool(definition.outputConfig, definition.processOutput) として登録される。
+// 2 つのモードを検証する:
+// - outputConfig なし: 引数は文字列 result のみ。
+// - outputConfig あり: zod スキーマから JSON Schema を生成し、構造化された出力（例: my_output オブジェクト）を受け取る。
 import { describe, it, expect, beforeEach } from 'vitest';
 import { CompleteTaskTool } from './complete-task.js';
 import { z } from 'zod';
@@ -45,6 +51,8 @@ describe('CompleteTaskTool', () => {
       expect(result).toContain("must have required property 'result'");
     });
 
+    // 【補足】JSON Schema 上は空白だけの文字列も「文字列」として通ってしまうため、
+    // ツール側で追加チェックし、モデルに「結果を書いて呼び直せ」と伝えるエラーを返すことを確認する。
     it('should fail validation if result is only whitespace', () => {
       const result = tool.validateToolParams({ result: '   ' });
       expect(result).toContain(
@@ -52,6 +60,8 @@ describe('CompleteTaskTool', () => {
       );
     });
 
+    // 【補足】build() で引数検証済みの呼び出し（invocation）を作り、execute() に中断シグナル（AbortSignal）を渡して実行する。
+    // data は親エージェント側が読む結果、returnDisplay は UI 表示用の文字列。
     it('should execute and return correct data', async () => {
       const invocation = tool.build({ result: 'Success message' });
       const result = await invocation.execute(new AbortController().signal);
@@ -63,6 +73,11 @@ describe('CompleteTaskTool', () => {
       expect(result.returnDisplay).toBe('Result submitted and task completed.');
     });
 
+    // 【補足】巨大な結果（60,000 文字）を提出した場合:
+    // - data.submittedOutput（親に渡す本体）は切り詰めずに全量を保持する。
+    // - toolUseResult.payload（トランスクリプト記録や外部送信用の構造化ペイロード）は
+    //   'output truncated' 付きで短く切り詰められる。
+    // これが無いとセッション記録や SDK への送信が肥大化する。
     it('should bound structured payload while preserving submitted output data', async () => {
       const largeOutput = 'x'.repeat(60_000);
       const invocation = tool.build({ result: largeOutput });
@@ -79,6 +94,9 @@ describe('CompleteTaskTool', () => {
     });
   });
 
+  // 【補足】outputConfig 指定時。zod（実行時バリデーション用のスキーマライブラリ）で出力の型を定義し、
+  // それがツールの引数スキーマ（parametersJsonSchema）に変換されることを検証する。
+  // CompleteTaskTool<typeof schema> はジェネリクスにスキーマの型を渡し、processOutput の引数型を推論させている。
   describe('Structured Configuration (with outputConfig)', () => {
     const schema = z.object({
       report: z.string(),
@@ -136,6 +154,7 @@ describe('CompleteTaskTool', () => {
       expect(result).toContain('must be number');
     });
 
+    // 【補足】processOutput が無い場合、構造化出力はインデント 2 の JSON 文字列に変換されて親に渡る。
     it('should execute and return structured data', async () => {
       const outputValue = { report: 'Final findings', score: 42 };
       const invocation = tool.build({ my_output: outputValue });
@@ -147,6 +166,8 @@ describe('CompleteTaskTool', () => {
       );
     });
 
+    // 【補足】processOutput（出力を文字列に整形する任意の関数）があれば、JSON 化の代わりにその戻り値が使われる。
+    // z.infer<typeof schema> は zod スキーマから TypeScript の型を取り出す書き方。
     it('should use processOutput if provided', async () => {
       const processOutput = (val: z.infer<typeof schema>) =>
         `Score was ${val.score}`;

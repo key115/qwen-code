@@ -55,8 +55,24 @@ import * as stdio from '../utils/stdioHelpers.js';
 import { findHostedApprovalContinuation } from './hosted-approval-continuation.js';
 import { HOSTED_QUESTION_POLICY } from './hosted-user-question.js';
 
+// 【補足】このファイルの役割: Hosted ハーネス（hosted-harness-session.ts）における「ツール承認（approval）」と
+// 「ユーザーへの質問（ask_user_question）」の HTTP 経由の振る舞いを検証するテスト。
+// 主な観点:
+//   1. コールドリカバリ（ハーネスが待機中に死んだ後、別ハーネスが /load でターンを引き継ぐ）時の
+//      Workspace オーナー取得順序（acquire / releaseMount）と、Runtime の束縛が変わった場合の安全停止
+//   2. 承認モード（default / auto-edit / auto / yolo）の作成時固定（pin）と、ライブでのモード再確認
+//   3. /actions/:requestId/resolve による回答、ターンをまたいだ承認、書き込み停止（stopped writer）時のブロック
+//   4. ストリーミング中の再試行で取り消された出力（message_retracted）や、期限切れ後の再質問
+// 承認待ちの実体は hosted-tool-approval.ts（HostedApprovalWaiters / resolveHostedAction 等）、
+// 継続情報の保存は hosted-approval-continuation.ts。共通の土台は hosted-harness-session.test-helper.ts と
+// hosted-harness-session-approvals.test-helper.ts（useToolApprovals）にある。
+
 describe('Hosted Harness tool approvals', () => {
+  // 【補足】各テスト前に Broker のスパイ・一時ディレクトリ・モデルモックを準備し、後で片付ける共通フック。
   useToolApprovals();
+
+  // 【補足】ask_user_question への回答本体。質問 q1 に選択肢 q1o2（2 番目の 'B'）を選ぶ。
+  // inputRevision / policyRevision は、回答が古い画面からのものでないことを確かめる版番号。
 
   const questionResponse = {
     answers: [{ questionId: 'q1', optionIds: ['q1o2'] }],
@@ -64,6 +80,19 @@ describe('Hosted Harness tool approvals', () => {
     policyRevision: HOSTED_QUESTION_POLICY,
   };
 
+  // 【補足】「質問（ask_user_question）の待機中にハーネスが死んだ」状態を作るフィクスチャ。
+  // 処理の流れ:
+  //   1. Broker の warm / acquire / mountClaim / releaseMount をスパイし、呼び出し順を calls に記録する
+  //   2. HostedApprovalWaiters.wait を一度だけ HostedToolRecoveryRequiredError で失敗させ、待機中の中断を模擬
+  //   3. 元のハーネス（original）でセッション作成・プロンプト送信 → recoveryBlocked: true になるのを待つ
+  //   4. 保存済み継続情報（findHostedApprovalContinuation）の計画に Runtime 束縛が記録されていることを確認
+  //   5. terminal 指定があれば、ハーネス停止前に回答（decided）または終了（cancelled / expired）を書いておく
+  //   6. マネージドセッションを close し、新しいハーネス（replacement）を起動して返す。load() で引き継ぎを行う
+  // 引数:
+  //   - pinned: true なら provisionerKind 'local-process'（ローカルプロセスで Workspace を動かす）を計画に固定する。
+  //     このときだけ、質問待ちの間 Workspace のマウントを返却（releaseMount）できる
+  //   - terminal: 引き継ぎ前に Action をどの状態にしておくか
+  //   - timeoutMs: 質問の期限、child: 公開子エージェントのセッションとして作るか
   async function parkedQuestion(
     pinned = true,
     terminal?: 'cancelled' | 'expired' | 'decided',
@@ -261,6 +290,11 @@ describe('Hosted Harness tool approvals', () => {
     };
   }
 
+  // 【補足】コールドリカバリ後の Workspace オーナー取得順序を検証する。
+  //   - pinned（local-process 固定）: load 直後に元の束縛で acquire → 待機中は releaseMount でマウントを返却 →
+  //     回答後に再び acquire してモデルを呼ぶ（['acquire','releaseMount','acquire','model']）。同じ Broker インスタンスを使う。
+  //   - 非 pinned: load 時は何もせず、回答後に warm → acquire → model。最終計画にも provisionerKind が付かない。
+  // どちらも acquire は元の bindingId / generation 指定で行われ、質問ツール自体は Broker.execute を使わない。
   it.each([true, false])(
     'cold question recovery preserves owner acquisition order (pinned: %s)',
     async (pinned) => {
@@ -332,6 +366,10 @@ describe('Hosted Harness tool approvals', () => {
 
   // Stage 3 pre-check (#18149): a direct public child's single question hands
   // its mount back after cold recovery, as a root's does.
+  //
+  // 日本語
+  // Stage 3 の事前確認（#18149）: 直接の公開子エージェントの単一質問は、ルートセッションと同様に、
+  // コールドリカバリ後にマウントを返却する。
   it('cold question recovery hands a child Session mount back while it waits', async () => {
     const f = await parkedQuestion(true, undefined, 60_000, true);
     const authorize = await f.load();
@@ -360,6 +398,8 @@ describe('Hosted Harness tool approvals', () => {
     ).expect(204);
   });
 
+  // 【補足】引き継ぐ前に質問がすでに取消・期限切れになっていれば、Runtime を一切取得せず（warm/acquire/releaseMount なし）、
+  // モデルも呼ばずにターンを確定させることを検証する。無駄な Workspace 起動を避けるため。
   it.each(['cancelled', 'expired'] as const)(
     'cold question recovery settles %s without acquiring a Runtime',
     async (terminal) => {
@@ -385,6 +425,11 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】元のオーナーが使用中（acquire が 409 workspace_busy で失敗し続ける）の間に、取消・期限切れ・
+  // 回答後の取消が起きた場合でも安全に止まることを検証する。
+  //   - expired は Date.now をモックして期限を過ぎさせる
+  //   - 回答済み（decided）の場合はモデル呼び出しが 1 回起きるが、その signal は中断済み（aborted）
+  //   - いずれもツール結果は 1 件だけで回答内容（q1o2）を含まず、ターンは cancelled で確定する
   it.each(['cancelled', 'expired', 'decided-then-cancelled'] as const)(
     'cold question recovery stops a busy owner safely (%s)',
     async (outcome) => {
@@ -449,6 +494,8 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】回答済みの質問を引き継ぎ、元のオーナーの acquire が成功した直後にターンを中断（abort）した場合、
+  // モデルを呼ばずに cancelled で確定し、recoveryBlocked にならないことを検証する（acquire と取消の競合タイミング）。
   it('cold question recovery settles cancellation after the original owner is acquired', async () => {
     const f = await parkedQuestion(true, 'decided');
     const acquire = f.acquire.getMockImplementation()!;
@@ -492,6 +539,9 @@ describe('Hosted Harness tool approvals', () => {
     }
   });
 
+  // 【補足】acquire で得た Runtime の束縛情報（bindingId / generation / workspaceGeneration / provisionerKind）の
+  // いずれかが計画と違う場合、別の Runtime で代用（warm）せず、recoveryBlocked: true で止まることを検証する。
+  // 違う環境で再開すると、ファイル状態などが元のターンと食い違うため。
   it.each([
     'bindingId',
     'generation',
@@ -535,6 +585,12 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】承認待ち中にハーネスが死に（wait を HostedToolRecoveryRequiredError で失敗させる）、その間に承認モードが
+  // yolo（すべて自動許可）へ変わった場合のコールドリストア後の挙動を、ツールの種類ごとに検証する。
+  //   - write_file: 再開時にライブの承認モードを再確認し、yolo なので手動回答なしに代理許可されて 1 回実行される
+  //   - exit_plan_mode（プランモード終了の承認）: モードが yolo でも自動許可されない特別な承認なので、1.1 秒待っても
+  //     実行されず、手動の 'deny' で決定される（実行 0 回）
+  // どちらも承認要求の 'decided' イベントはちょうど 1 件。
   it.each(['write_file', 'exit_plan_mode'] as const)(
     'rechecks live approval after a cold restore while preserving %s approval semantics',
     async (toolName) => {
@@ -698,6 +754,8 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】ライブの承認ポリシー問い合わせ（state.approvalQueries に記録される）を行うのは、それに対応した
+  // ツールプロファイルだけであることを検証する。files/2 と read/1（読み取り専用）は問い合わせない（live=false）。
   it.each([
     ['hosted-workspace-files/1', true],
     ['hosted-workspace-files/2', false],
@@ -768,6 +826,8 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】一時ディレクトリ配下に保存された「セッション定義（managed-definition）」の JSON をすべて読み出す。
+  // セッション作成時に承認モード・期限などがどう固定（pin）されたかを検証するために使う。ドットで始まる一時ファイルは除外。
   async function definitions(): Promise<unknown[]> {
     const paths = (await readdir(state.root, { recursive: true })).filter(
       (entry) =>
@@ -781,6 +841,7 @@ describe('Hosted Harness tool approvals', () => {
     );
   }
 
+  // 【補足】ファイル系セッションでは、分類器（classifier）が安全性を判定して自動許可する 'auto' モードを受け付けること。
   it('accepts the classifier auto mode for a files Session', async () => {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session')).send({
@@ -798,6 +859,9 @@ describe('Hosted Harness tool approvals', () => {
     );
   });
 
+  // 【補足】ツールありのセッションでは、承認を求めうる妥当なモードだけを作成時に固定し、それ以外を 400 で拒否することを検証する。
+  //   - 'plan' / null / 期限 999ms（短すぎる）→ 400 invalid_hosted_approval、定義ファイルも作られない
+  //   - ツールなし（toolProfile なし）のセッションでは承認モードは無意味なので、'plan' でも作成でき、定義に承認設定は残らない
   it('pins a mode that can ask at creation and refuses other modes', async () => {
     const server = await app(true);
     const create = (extra: Record<string, unknown>) =>
@@ -830,6 +894,9 @@ describe('Hosted Harness tool approvals', () => {
     ]);
   });
 
+  // 【補足】保存済みの定義に不正な承認設定（plan モード、期限なし、モードなし）があるツールセッションは、
+  // load 時に 409 hosted_tool_profile_conflict で拒否することを検証する。openManagedSession で定義を直接書き込んで
+  // 「過去の不正データ」を作り、それを読み込ませている。
   it.each([
     { approvalMode: 'plan', approvalTimeoutMs: 60_000 },
     { approvalMode: 'default' },
@@ -890,6 +957,8 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】yolo で作成されても後で承認モードを選べる（selectable）よう、定義には妥当な期限が固定される。
+  // 指定の 5ms は不正値なので、既定の HOSTED_APPROVAL_TIMEOUT_MS に置き換えられることを確認する。
   it('pins valid approval settings for a selectable yolo Session', async () => {
     const created = await headers(
       supertest(await app(true)).post('/session'),
@@ -914,6 +983,14 @@ describe('Hosted Harness tool approvals', () => {
     ]);
   });
 
+  // 【補足】初期承認モードごとに、エージェント定義（agentDefinition）と独自の承認期限（12,345ms）が定義に保たれたまま、
+  // ターン単位の承認モード上書き（prompt の approvalSelection）がライブ／コールド両方で効くことを検証する。
+  // 手順:
+  //   1. 作成 → 定義を確認（yolo のときは承認設定を保存しない）
+  //   2. send('default', 1): 承認を求められ、期限が初期モードに応じた値であることを確認して allow
+  //   3. send('yolo', 2): 承認なしで実行
+  //   4. detach → 新ハーネスで同じ create は 409（作成済み）、load で再接続 → send('default', 3)
+  //   5. 実行 3 回、定義ファイルとジャーナルヘッダーの definitionRef が最初と同一（定義を作り直していない）
   it.each(['default', 'auto-edit', 'auto', 'yolo'] as const)(
     'keeps custom initial %s identity and timeout while applying live and cold Turn overrides',
     async (initialMode) => {
@@ -993,6 +1070,8 @@ describe('Hosted Harness tool approvals', () => {
           sessionId: SESSION_ID,
         },
       });
+      // 【補足】指定の承認モード・リビジョンで 1 ターン実行するヘルパー。default なら承認要求の options から
+      // 期限（expiresAt - createdAt）を検証して allow を送り、ターン完了まで待つ。
       const send = async (mode: 'default' | 'yolo', revision: number) => {
         const prompt = [
           { type: 'text', text: 'write using the admitted policy' },
@@ -1079,6 +1158,8 @@ describe('Hosted Harness tool approvals', () => {
       server = await app(true);
       // An earlier committed create whose ACK was lost still conflicts;
       // the connector must load its original definition instead of recreating it.
+      // （日本語）以前にコミット済みの create は、その ACK（応答）が失われていても衝突（409）になる。
+      // コネクター（Java 側）は作り直すのではなく、元の定義を load しなければならない。
       await headers(supertest(server).post('/session'))
         .send(createBody)
         .expect(409);
@@ -1114,6 +1195,12 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】/actions/:requestId/resolve ルートの基本契約を、複数ターン・再ロードをまたいで検証する。
+  //   - 別クライアント ID → 404 hosted_session_not_found、未知の requestId → 404 action_not_found
+  //   - 不正な optionId（'later'）→ 400 invalid_action_response
+  //   - options の読み取り失敗 → 503 action_resolution_failed（何も書き込まない）。stderr にログが出る
+  //   - 正常な allow → 200 decided。同じ回答の再送は 200（冪等）、異なる回答（deny）は 409 action_already_resolved
+  //   - セッション削除→ load 後の 2 ターン目では新しい requestId で再び尋ねられ、実行は合計 2 回
   it('answers approvals through the resolve route across turns and a reload', async () => {
     const requestIds: string[] = [];
     const wait = HostedApprovalWaiters.prototype.wait;
@@ -1220,6 +1307,7 @@ describe('Hosted Harness tool approvals', () => {
       .spyOn(stdio, 'writeStderrLineSafe')
       .mockImplementation(() => {});
     // Reading the options fails before anything is written.
+    // （日本語）何かを書き込む前に、承認選択肢（options）の読み取りが失敗する。
     const failure = vi
       .spyOn(LocalManagedSessionResourceStore.prototype, 'read')
       .mockRejectedValueOnce(new Error('store down'));
@@ -1273,6 +1361,10 @@ describe('Hosted Harness tool approvals', () => {
     );
   });
 
+  // 【補足】edit ツールの承認待ちで止まったセッションを用意する共通ヘルパー。戻り値:
+  //   - answer(optionId): 最新の承認要求へ回答を送る
+  //   - status(): セッション状態を取得
+  //   - submit(promptId): 追加のプロンプトを送り、新しい承認要求が出るまで待つ
   async function waitingSession() {
     const requestIds: string[] = [];
     const wait = HostedApprovalWaiters.prototype.wait;
@@ -1347,6 +1439,10 @@ describe('Hosted Harness tool approvals', () => {
     return { server, clientId, answer, status, submit };
   }
 
+  // 【補足】モデル応答のストリーミング中に再試行が起き、すでに送った途中の文字列（orphaned prefix）を取り消した場合、
+  // message_retracted イベントがトランスクリプトに 1 件入ることを検証する。fromSequence は取り消し対象の最初のチャンク ID を指し、
+  // retraction は孤立チャンクと再送チャンクの間に位置し、その後のチャンクを連結すると 'recovered' になる。
+  // UI が取り消された部分を画面から消せるようにするための仕組み。
   it('streams a message_retracted envelope when a restarted attempt retracts its prefix', async () => {
     state.model.mockImplementationOnce(async (input) => {
       const deltas = (
@@ -1409,6 +1505,7 @@ describe('Hosted Harness tool approvals', () => {
     expect(retractions[0]!.data?.turnId).toBe(PROMPT_ID);
     // The retraction names the orphaned prefix's first delta and lands
     // between the orphaned chunks and the replay's.
+    // （日本語）取り消しイベントは孤立したプレフィックスの最初のデルタを名指しし、孤立チャンクと再送チャンクの間に置かれる。
     expect(retractions[0]!.data?.fromSequence).toBe(chunks[0]!.id);
     expect(retractions[0]!.id).toBeGreaterThan(chunks[0]!.id);
     const replayed = chunks.filter((chunk) => chunk.id > retractions[0]!.id);
@@ -1426,6 +1523,10 @@ describe('Hosted Harness tool approvals', () => {
     );
   });
 
+  // 【補足】回答をジャーナルに記録する書き込み（appendTransaction）が失敗した場合、セッションは即座に
+  // recoveryBlocked となり、以後の回答・新規プロンプト・continue/cancel・files/rewind のどれもが
+  // 409 hosted_turn_recovery_required（reason: writes_stopped）で拒否されることを検証する。
+  // 書き込めない状態で処理を続けると、記録と実際の副作用が食い違うため。
   it('blocks the Session at once when recording an answer stops its writes', async () => {
     const log = vi
       .spyOn(stdio, 'writeStderrLineSafe')
@@ -1453,6 +1554,8 @@ describe('Hosted Harness tool approvals', () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining('journal down'));
     // The stopped writer outranks turn_blocked on every gate, not only the
     // resolve route: a fresh prompt and both runtime routes name it.
+    // （日本語）書き込み停止（stopped writer）は、resolve ルートだけでなくすべてのゲートで turn_blocked より優先される。
+    // 新しいプロンプトも、両方の Runtime ルート（continue / cancel）もこの理由を返す。
     const followUp = [{ type: 'text', text: 'again' }];
     const prompted = await headers(
       supertest(server).post(`/session/${SESSION_ID}/prompt`),

@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サンドボックス機能を実装する「前」の挙動（ベースライン）を記録するスクリプト。
+// 開発機にグローバルインストールされた `qwen` CLI を、ローカルのモック OpenAI 互換サーバーに向けて実行し、
+// モデルが返す Shell ツール呼び出しで「ワークスペース内」と「ワークスペース外（兄弟ディレクトリ）」の
+// 両方にファイルを書けてしまうことを確認する（= サンドボックスなしの通常状態）。
+// 結果は既定で .qwen/e2e-tests/runtime-shell-sandbox/ に baseline.json と stdout/stderr ログとして保存される。
+// 後で verify.mjs の「外側への書き込みが拒否される」結果と比較する証跡になる（scripts/sandbox-runtime/README.md 参照）。
+
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -26,8 +33,14 @@ const outside = path.join(root, 'outside');
 const home = path.join(root, 'home');
 const runtime = path.join(root, 'runtime');
 await Promise.all([workspace, outside, home, runtime].map((p) => fs.mkdir(p)));
+// 【補足】シェル用のシングルクォート・エスケープ。値中の ' を '\'' に置換してから全体を '...' で囲む。
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const command = `printf workspace-ok > ${quote(path.join(workspace, 'inside.txt'))}; printf outside-ok > ${quote(path.join(outside, 'outside.txt'))}; printf baseline-executed`;
+// 【補足】ここから OpenAI Chat Completions API 互換のモックサーバー。動きは 2 段階:
+//   1. 最初のリクエスト（まだ role:'tool' の結果がない）→ run_shell_command のツール呼び出しを返す。
+//   2. CLI がツールを実行し結果を付けて再送してきたら → 'BASELINE_COMPLETE' と返して会話を終える。
+// stream: true の場合は Server-Sent Events（`data: ...` 行の連続、最後に `data: [DONE]`）形式で返す。
+// 受け取ったリクエストは requests に記録してレポートに含める。
 const requests = [];
 const server = http.createServer(async (req, res) => {
   let raw = '';
@@ -96,8 +109,10 @@ const server = http.createServer(async (req, res) => {
     res.end('data: [DONE]\n\n');
   }
 });
+// 【補足】ポート 0 を指定すると OS が空きポートを割り当てる。ループバック限定なので外部には公開されない。
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
+// 【補足】ログインシェル（zsh -l）経由でグローバル qwen のパスを探す。macOS 開発機での実行を想定【推測】。
 const binary = spawnSync('/bin/zsh', ['-lc', 'command -v qwen'], {
   encoding: 'utf8',
 }).stdout.trim();
@@ -121,6 +136,8 @@ const args = [
   '-p',
   'Run the disposable fixture check',
 ];
+// 【補足】環境変数は最小限だけ渡し、HOME・ランタイムディレクトリ・TMPDIR を使い捨てディレクトリに隔離する。
+// これにより開発者本人の設定や認証情報が実行に混ざらない。
 const env = {
   PATH: process.env.PATH,
   HOME: home,
@@ -140,6 +157,7 @@ const child = spawn(binary, args, {
 });
 child.stdout.on('data', (chunk) => (stdout += chunk));
 child.stderr.on('data', (chunk) => (stderr += chunk));
+// 【補足】60 秒で終わらなければ強制終了（ハング対策）。
 const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
 const result = await new Promise((resolve) =>
   child.on('exit', (code, signal) => resolve({ code, signal })),
@@ -162,6 +180,7 @@ const report = {
   requests,
   inside,
   outside: outsideValue,
+  // 【補足】合格条件: 正常終了し、内側・外側の両方に書き込めており、ツール結果がモデルへ返送されたこと。
   pass:
     result.code === 0 &&
     inside === 'workspace-ok' &&

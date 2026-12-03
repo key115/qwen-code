@@ -5,6 +5,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ChatPane（1 つのデーモンセッションに対応するチャット画面ペイン）の単体テスト。
+// ChatPane 本体は components/ChatPane.tsx で、SplitView.tsx（分割ビューの各ペイン）、
+// artifacts/SessionPanel.tsx、artifacts/SideTaskPanel.tsx（サイドタスク表示）から使われる。
+// テストの基本構造:
+//   1. デーモン SDK のフック（useConnection / useActions / useStreamingState 等）を vi.mock で差し替え、
+//      ファイル先頭のモジュール変数（connectionState・streamingStateValue・pendingPermission など）を
+//      各テストが書き換えることで「接続中/応答中/承認待ち」などの状態を自由に作る。
+//   2. ChatEditor・TranscriptViewport・ToolApproval などの子コンポーネントも軽量なスタブに置き換え、
+//      受け取った props を latestXxxProps 変数に記録する。テストはその props（コールバック）を直接呼んで
+//      「ユーザーが送信した」「承認ボタンを押した」などの操作を再現する。
+//   3. デーモンへの呼び出し（sendPrompt・setApprovalMode・controlGoal 等）は vi.fn() で、
+//      呼ばれたか・どの引数か・呼ばれていないかを検証する。
+// 主な検証テーマ: プロンプト送信とキュー、/goal 制御、/plan とプランモード、承認モード/モデル切替、
+// 承認ダイアログ表示中の入力欄の扱い、失敗プロンプトの再送表示、セッション切替時の古い非同期結果の破棄 など。
 import * as messageDeletion from '../utils/message-deletion';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, forwardRef, useImperativeHandle } from 'react';
@@ -30,8 +44,12 @@ import {
   type WebShellCustomization,
 } from '../customization';
 
+// 【補足】React の act() を警告なしで使うための jsdom 向けフラグ。テスト環境であることを React に伝える。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】vi.hoisted() は、vi.mock のファクトリ（ファイル先頭へ巻き上げ=hoist される）から参照できるよう
+// 変数自体も巻き上げて初期化するための仕組み。ここではセッションカタログ（サイドバーのセッション一覧）の
+// コントローラをモックし、プロンプト受理やターン完了の通知が届くかを後で検証する。
 const catalogController = vi.hoisted(() => ({
   invalidateWorkspace: vi.fn(),
   sessionCreated: vi.fn(),
@@ -41,6 +59,10 @@ const catalogController = vi.hoisted(() => ({
   turnCompleted: vi.fn(),
 }));
 
+// 【補足】以下はモック関数から参照される「可変のテスト状態」。beforeEach で毎回初期化され、
+// 各テストがここを書き換えてから render() することで ChatPane が読む接続状態・ストリーミング状態・
+// 承認待ちリクエストなどを再現する。latestXxx 系はスタブ子コンポーネントが最後に受け取った props の記録。
+// （直下の eslint-disable は、テスト用モックの型を緩く書くために any を許可している）
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let connectionState: any;
 let streamingStateValue: string;
@@ -78,6 +100,8 @@ let latestMonitorDetailsOnOpen:
       status: 'completed';
     }) => Promise<boolean>)
   | undefined;
+// 【補足】sendPrompt に渡された onAdmitted（デーモンがプロンプトを受理した時のコールバック）を保存しておき、
+// テストが任意のタイミングで「受理された」を再現できるようにする。
 let sendPromptAdmit: (() => void) | undefined;
 const clearFollowup = vi.fn();
 const insertText = vi.fn();
@@ -100,6 +124,8 @@ const controlGoal = vi.fn();
 const readAttachment = vi.fn();
 const getContextUsage = vi.fn();
 const loadSession = vi.fn(async () => {});
+// 【補足】useActions() が返すデーモン操作一式のモック。ChatPane はこのオブジェクト経由でデーモンに
+// プロンプト送信・承認応答・キャンセル・モード/モデル変更・ゴール制御などを要求する。
 const daemonActions = {
   getContext: vi.fn(),
   refreshModels: vi.fn().mockResolvedValue(undefined),
@@ -121,6 +147,7 @@ const daemonActions = {
   readAttachment,
   getContextUsage,
 };
+// 【補足】useQueuedPrompts（応答中に送られたプロンプトを溜めるキュー）のモック関数群。
 const enqueuePrompt = vi.fn(() => true);
 const removeQueuedPrompt = vi.fn();
 const editQueuedPrompt = vi.fn();
@@ -129,12 +156,16 @@ const editLastQueuedPrompt = vi.fn(() => false);
 const clearQueuedPrompts = vi.fn(() => false);
 let queuedPromptsMock: any[] = [];
 let queuedTextsMock: string[] = [];
+// 【補足】ownerVersion はセッション所有者（owner）の世代番号。下の ownerGuard.capture() で取った世代と
+// 現在の世代を比べ、テストが ownerVersion を進めると「セッションが入れ替わった」状態を再現できる。
 let ownerVersion = 0;
 
 const latestComposerCoreOptions = vi.hoisted(() => ({
   current: null as Record<string, unknown> | null,
 }));
 
+// 【補足】ワークスペース設定 API（承認モードの許可リストなどを読む）と、サブスクリプション（ログイン）関連の
+// 操作のモック。分割ペインは自分のワークスペース（workspaceCwd）の設定を読むため workspaceByCwd を経由する。
 const paneSettings = vi.fn(async () => ({ v: 1, settings: [] }));
 const workspaceByCwd = vi.fn(() => ({ workspaceSettings: paneSettings }));
 const paneWorkspaceClient = { workspaceByCwd, sessionStatus: vi.fn() };
@@ -150,6 +181,8 @@ const ownerGuard = {
   },
 };
 
+// 【補足】デーモン React SDK 全体のモック。各フックは上で定義したテスト状態をそのまま返すので、
+// テストは変数を書き換えるだけで ChatPane に見える世界を変えられる。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   DAEMON_APPROVAL_MODES,
   useActions: () => daemonActions,
@@ -197,6 +230,8 @@ vi.mock('../session-catalog/session-catalog-hooks', () => ({
   useDaemonActivePromptBridge: () => sessionHasActivePromptValue,
 }));
 
+// 【補足】キューフックのモック。ChatPane から渡された引数（ディスパッチ可否判定、ストリーミング状態、
+// アクティブプロンプト有無）を変数に記録し、テストで「正しい状態が渡っているか」を検証できるようにする。
 vi.mock('../hooks/useQueuedPrompts', () => ({
   useQueuedPrompts: (args: {
     getPromptDispatchError?: (text: string) => string | undefined;
@@ -230,6 +265,10 @@ vi.mock('../hooks/useAnimationFrameTranscriptBlocks', () => ({
   // Fresh array per call, like the previous inline literal: consumers memo
   // on `blocks` identity, and the mocked extractPendingPermission reads a
   // mutable test variable that must be re-read on every render.
+  // 日本語
+  // 以前のインライン配列リテラルと同様、呼び出しごとに新しい配列を返す。利用側は `blocks` の参照同一性で
+  // メモ化しており、モック化した extractPendingPermission はテストの可変変数を読むので、
+  // 描画のたびに読み直させる必要がある。
   useAnimationFrameTranscriptSnapshot: () => ({
     blocks: (transcriptBlocksMock.length > 0
       ? transcriptBlocksMock
@@ -238,10 +277,13 @@ vi.mock('../hooks/useAnimationFrameTranscriptBlocks', () => ({
   }),
 }));
 
+// 【補足】トランスクリプトから「承認待ちのリクエスト」を取り出す関数を、テスト変数 pendingPermission を
+// 返すだけのモックにする。これで承認ダイアログの表示/非表示をテストから直接切り替えられる。
 vi.mock('../adapters/transcriptAdapter', () => ({
   extractPendingPermission: () => pendingPermission,
 }));
 
+// 【補足】モニター詳細コンテキストのプロバイダーをモックし、ChatPane が渡す onOpen コールバックを取得する。
 vi.mock('../monitorDetailsContext', async () => {
   const React = await import('react');
   return {
@@ -255,6 +297,9 @@ vi.mock('../monitorDetailsContext', async () => {
   };
 });
 
+// 【補足】トランスクリプト表示のスタブ。受け取った props を記録し、data-* 属性（承認有無・応答中・
+// ファイル変更一覧など）として DOM に出す。ボタンはターン出力・添付・レビューを開く操作を模擬する。
+// forwardRef + useImperativeHandle で、ChatPane が ref 経由で呼ぶ scrollToBottom を差し替えている。
 let latestTranscriptViewportProps: Record<string, any> = {};
 let latestDaemonStatusCards: DaemonStatusCardRenderers | undefined;
 vi.mock('./TranscriptViewport', () => ({
@@ -338,6 +383,7 @@ vi.mock('./TranscriptViewport', () => ({
     );
   }),
 }));
+// 【補足】ストリーミング状態表示のスタブ。経過時間の起点（startedAt）とアクティブプロンプト有無を属性で出す。
 vi.mock('./StreamingStatus', () => ({
   StreamingStatus: (props: any) => (
     <div
@@ -349,6 +395,10 @@ vi.mock('./StreamingStatus', () => ({
     />
   ),
 }));
+// 【補足】入力欄のコアフック useComposerCore のモック。importOriginal で本物のモジュールを読み込み、
+// フック本体だけを差し替える。Proxy（JavaScript の動的プロキシ。Java の java.lang.reflect.Proxy に近い）を
+// 使い、定義していないプロパティにアクセスされたら何もしない関数（noop）を返すので、
+// ChatPane が使う多数のメソッドを個別に書かずに済む。渡されたオプションは latestComposerCoreOptions に記録。
 vi.mock('../hooks/useComposerCore', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../hooks/useComposerCore')>();
@@ -400,6 +450,9 @@ vi.mock('../hooks/useComposerCore', async (importOriginal) => {
   };
 });
 
+// 【補足】入力欄 ChatEditor のスタブ。onSubmit 等の props を latestOnSubmit / latestChatEditorProps に記録し、
+// ボタンで送信・キャンセル・モード/モデル選択を模擬、span で props の値（応答中か、現在モードなど）を表示する。
+// renderRealChatEditor が true のテストでは本物の ChatEditor を描画する。
 vi.mock('./ChatEditor', () => ({
   ChatEditor: forwardRef(function MockChatEditor(props: any, ref: any) {
     latestOnSubmit = props.onSubmit;
@@ -462,6 +515,7 @@ vi.mock('./ChatEditor', () => ({
     );
   }),
 }));
+// 【補足】キュー表示のスタブ。途中ターンでの操作可否フラグを data-* 属性で出す。
 vi.mock('./QueuedPromptDisplay', () => ({
   QueuedPromptDisplay: (props: any) => (
     <div
@@ -475,6 +529,7 @@ vi.mock('./QueuedPromptDisplay', () => ({
     </div>
   ),
 }));
+// 【補足】ツール承認ダイアログのスタブ。props を記録し、クリックで「proceed（続行）」を選んだことにする。
 vi.mock('./messages/ToolApproval', () => ({
   ToolApproval: (props: ToolApprovalTestProps) => {
     latestToolApprovalProps = props;
@@ -493,6 +548,7 @@ vi.mock('./messages/ToolApproval', () => ({
     );
   },
 }));
+// 【補足】AskUserQuestion（モデルからユーザーへの質問カード）のスタブ。renderRealAskUserQuestion が true なら本物を描画。
 vi.mock('./messages/AskUserQuestion', () => ({
   AskUserQuestion: (props: any) => {
     latestAskUserQuestionProps = props;
@@ -511,6 +567,8 @@ vi.mock('./messages/AskUserQuestion', () => ({
   },
 }));
 
+// 【補足】vi.importActual でモックを通さない本物のコンポーネントを取得しておく（上のスタブから切り替えて使う）。
+// ChatPane 本体は、全モックの登録後に動的 import（トップレベル await）で読み込む。
 const RealChatEditor = (
   await vi.importActual<typeof import('./ChatEditor')>('./ChatEditor')
 ).ChatEditor;
@@ -525,6 +583,8 @@ let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 const EMPTY_CUSTOMIZATION: WebShellCustomization = {};
 
+// 【補足】各テストの前に全テスト状態とモックを既定値へ戻す。既定は「接続済み・sess-1・アイドル・承認待ちなし・
+// ユーザーメッセージ 1 件」。テスト間で状態が漏れると結果が順序依存になるため、ここで網羅的に初期化している。
 beforeEach(() => {
   subscriptionActions.getSubscriptionConfig.mockReset();
   subscriptionActions.getSubscriptionConfig.mockResolvedValue({
@@ -547,6 +607,9 @@ beforeEach(() => {
     catchingUp: false,
     // A loaded session normally carries a Goal snapshot; tests that exercise
     // the hydration window set it back to undefined.
+    // 日本語
+    // 読み込み済みセッションは通常ゴール（Goal）のスナップショットを持つ。ハイドレーション（読み込み途中）の
+    // 期間を検証するテストは、これを undefined に戻して使う。
     goalState: { v: 2, activity: 'idle', goal: null },
   };
   streamingStateValue = 'idle';
@@ -625,6 +688,8 @@ afterEach(() => {
   container = null;
 });
 
+// 【補足】ChatPane をカスタマイズ設定（WebShellCustomizationProvider）と i18n（英語）で包んで新規描画するヘルパー。
+// rerender は同じ root に props を変えて再描画する（テスト変数を書き換えた後の再評価に使う）。
 function render(
   props: Record<string, unknown> = {},
   customization: WebShellCustomization = EMPTY_CUSTOMIZATION,
@@ -658,7 +723,10 @@ function rerender(
   );
 }
 
+// 【補足】ペイン内での /logout（サブスクリプションのサインアウト）の扱い。ACP プロンプトとしてモデルに送らず、
+// ペイン自身のワークスペースでローカルに処理されることを検証する。
 describe('pane subscription logout', () => {
+  // 【補足】サインイン済みで /logout を送ると、sendPrompt やキューを使わずにサインアウトとモデル一覧の再読み込みが走ること。
   it('handles logout in the pane workspace without sending an ACP prompt', async () => {
     daemonActions.getContext.mockResolvedValue({
       state: { _meta: { authType: 'qwen-subscription' } },
@@ -686,6 +754,7 @@ describe('pane subscription logout', () => {
     ]);
   });
 
+  // 【補足】応答中（busy）のペインでは /logout を受け付けず（false を返し）、サインアウトもキュー投入もしないこと。
   it('keeps a busy pane from signing out or queuing logout', async () => {
     streamingStateValue = 'responding';
     render();
@@ -697,6 +766,7 @@ describe('pane subscription logout', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】`/plan /logout` は「プランモードで '/logout' という本文を送る」意味であり、アカウント操作と誤認しないこと。
   it('does not treat a plan prompt as an account command', async () => {
     subscriptionActions.getSubscriptionConfig.mockResolvedValue({
       enabled: true,
@@ -713,6 +783,8 @@ describe('pane subscription logout', () => {
   });
 });
 
+// 【補足】data-testid で要素を取るヘルパーと、外から resolve/reject できる Promise（deferred）を作るヘルパー。
+// deferred は「非同期処理が完了する前」の状態を作り、途中でセッション切替などを起こすテストで多用する。
 function testid(id: string): HTMLElement | null {
   return container!.querySelector(`[data-testid="${id}"]`);
 }
@@ -727,7 +799,11 @@ function deferred<T>() {
   return { promise, reject, resolve };
 }
 
+// 【補足】ChatPane のメインテスト群。表示・ゴール制御・送信/キュー・承認・モード/モデル切替などを網羅する。
 describe('ChatPane', () => {
+  // 【補足】ファイル変更一覧が「実行スコープ（ワークツリーやワークスペース）」内のファイルだけに絞られることを検証。
+  // summary: sessionSummary から worktree を得る / metadata: sessionStatus API で取得する /
+  // withheld-cwd: cwd が伏せられている場合、の 3 パターン。スコープ外のファイルが混ざると誤ったレビュー対象になる。
   it.each(['summary', 'metadata', 'withheld-cwd'])(
     'keeps file changes in their execution scope (%s)',
     async (mode) => {
@@ -775,6 +851,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】レビューパネルを開く時、スコープで絞った changes とは別に、絞る前の全変更（unfilteredChanges）も渡すこと。
   it('keeps the unfiltered review snapshot when opening a filtered review', async () => {
     connectionState.workspaceCwd = '/w';
     messagesState = [
@@ -813,6 +890,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】showSessionDetails=false の時、タイトルは表示するが詳細ツールチップ（popover）の起点にしないこと。
   it('keeps the title without a details tooltip when details are disabled', () => {
     render({
       title: 'Hidden details',
@@ -832,6 +910,8 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】コンテキスト使用量の操作（圧縮可否など）をペインの所有者単位で親に登録し、承認待ち中や応答中は
+  // canCompress=false に更新され、再登録時/アンマウント時に古い登録を解除（cleanup）することを検証。
   it('publishes owner-specific context controls and withdraws them on unmount', () => {
     connectionState.commands = [
       { name: 'compress', source: 'builtin-command' },
@@ -880,6 +960,8 @@ describe('ChatPane', () => {
     expect(cleanups.at(-1)).toHaveBeenCalledOnce();
   });
 
+  // 【補足】コンテキスト圧縮（/compress 送信）の前に、前回のフォローアップ提案をクリアし onBeforeContextCompress を
+  // 呼ぶこと。invocationCallOrder で呼び出し順序まで確認している。
   it('clears the previous follow-up before submitting context compression', async () => {
     connectionState.commands = [
       { name: 'compress', source: 'builtin-command' },
@@ -914,6 +996,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】isActive（選択中ペイン）は data-pane-active / aria-current で表し、「実行中かどうか」とは独立していること。
   it('exposes the selected pane without confusing it with a running session', () => {
     const props = { isActive: true };
     render(props);
@@ -928,6 +1011,8 @@ describe('ChatPane', () => {
     expect(testid('chat-pane')?.hasAttribute('aria-current')).toBe(false);
   });
 
+  // 【補足】非表示（hidden）のペインでも、ツール承認や質問の待ち状態を onApprovalChange で親に通知し、
+  // アンマウント時に false で取り消すこと。親はこれで「どのペインが入力待ちか」を示せる。
   it('reports tool and question waiting state while hidden and clears it on unmount', () => {
     const onApprovalChange = vi.fn();
     const props = { hidden: true, onApprovalChange };
@@ -966,6 +1051,9 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】タイトルにホバーすると詳細ポップオーバー（ワークスペース名・ブランチ・実行中・更新日時）を出し、
+  // 入力欄のフォーカスを奪わず、ペインが非表示になったら閉じることを検証。偽タイマー（vi.useFakeTimers）で
+  // ホバー遅延 300ms を進めている。
   it.each([
     [false, '2026-01-02T00:00:00Z'],
     [true, '2026-01-02T00:00:00Z'],
@@ -1041,6 +1129,8 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】ワークフロータスクのポーリング可否は、UI 設定（sessionWorkflowEnabled）ではなくデーモンが
+  // 対応しているか（supportedCommands.workflowsEnabled）で決まること。
   it('polls workflow tasks from the daemon capability, not the UI setting', async () => {
     connectionState.supportedCommands = { workflowsEnabled: true };
     messagesState = [
@@ -1071,6 +1161,7 @@ describe('ChatPane', () => {
     expect(getTasks).not.toHaveBeenCalled();
   });
 
+  // 【補足】/goal は添付（画像・ファイル・入力注釈）を扱えないので、添付付きならエラーにして下書きを残す（false を返す）こと。
   it.each([
     [
       'images',
@@ -1122,10 +1213,13 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】ホスト（埋め込み先アプリ）のスラッシュコマンドハンドラが /goal を横取りできること。
   it('lets the host slash handler intercept /goal before the control plane', () => {
     // The prop contract says the host handler runs before Web Shell handles a
     // slash command; the main composer honours that for /goal, so the pane has
     // to as well or an override silently applies on one surface only.
+    // ホストのハンドラは Web Shell がスラッシュコマンドを処理する前に実行される、というのが props の契約。
+    // メイン入力欄は /goal でもそれに従うので、ペインも従わないと、上書き処理が片方の画面にだけ黙って効くことになる。
     const onSlashCommand = vi.fn(() => true);
     render({ onSlashCommand, onOpenGoals: vi.fn() });
     let returned: boolean | undefined;
@@ -1143,6 +1237,8 @@ describe('ChatPane', () => {
   it('does not swallow a bare /goal when the pane has no goals view', () => {
     // The side-task pane passes no `onOpenGoals`; consuming the text there
     // opens nothing and shows nothing.
+    // サイドタスクのペインは `onOpenGoals` を渡さない。そこでテキストを消費しても、何も開かず何も表示されない。
+    // （だから引数なしの /goal は消費せず、エラーを報告して false を返す）
     const onError = vi.fn();
     render({ onError });
     let returned: boolean | undefined;
@@ -1158,6 +1254,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】目的（objective）なしの `/goal set` はエラー報告し、入力を消費しないこと。
   it('reports an objective-less /goal set without consuming it', () => {
     const onError = vi.fn();
     render({ onError, onOpenGoals: vi.fn() });
@@ -1178,6 +1275,8 @@ describe('ChatPane', () => {
   it('offers Insert only while a turn is running', () => {
     // `insertQueuedPrompt` no-ops at idle, so the affordance has to disappear
     // with it rather than render a button that does nothing.
+    // `insertQueuedPrompt` はアイドル時には何もしないので、その操作ボタンも一緒に消えなければならない。
+    // 押しても何も起きないボタンを描画してはいけない。
     queuedPromptsMock = [{ id: 1, text: 'held while the Goal runs' } as never];
     connectionState.goalState = {
       v: 2,
@@ -1220,6 +1319,9 @@ describe('ChatPane', () => {
     // keeps the text in the composer. Without the same ordering here the branch
     // consumes the text, writes a transcript entry, and only then fails inside
     // `requireSessionForAction` — the typed control is gone.
+    // App.tsx はスラッシュコマンド処理より前に「接続が壊れている」ガードを適用し、テキストを入力欄に残す。
+    // ここで同じ順序にしないと、分岐がテキストを消費してトランスクリプトに記録し、その後で
+    // `requireSessionForAction` の中で失敗する — ユーザーが入力した操作が失われてしまう。
     const onError = vi.fn();
     connectionState = { ...connectionState, status: 'error' };
     render({ onError });
@@ -1235,6 +1337,8 @@ describe('ChatPane', () => {
     expect(appendLocalUserMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】ゴール制御（一時停止など）の実行中に別クライアントがゴールを置き換えても、制御ボタンはロックされたままで
+  // 二重送信できないこと。完了後にロックが外れることも確認する。
   it('keeps goal controls locked when the goal is replaced mid-control', async () => {
     const goalA = {
       v: 2 as const,
@@ -1275,6 +1379,7 @@ describe('ChatPane', () => {
     await vi.waitFor(() => expect(controlGoal).toHaveBeenCalledOnce());
 
     // Another client replaces the goal while the pause is still in flight.
+    // 一時停止の要求がまだ処理中の間に、別のクライアントがゴールを置き換える。
     act(() => {
       connectionState = { ...connectionState, goalState: goalB };
       rerender();
@@ -1294,6 +1399,7 @@ describe('ChatPane', () => {
     ).toBe(false);
   });
 
+  // 【補足】ゴール制御の前に行う最新スナップショット取得（getGoal）が進行中の間も、制御ボタンをロックすること。
   it('locks goal controls while the current snapshot refresh is in flight', async () => {
     const current = {
       v: 2 as const,
@@ -1338,9 +1444,12 @@ describe('ChatPane', () => {
     expect(controlGoal).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】onOpenGoals が渡されていればゴール表示ストリップに「Goals ページを開く」ボタンを出すこと。
   it('renders the Goals-page affordance in the pane strip when wired', () => {
     // Split-view panes reach the Goals page through this forward; deleting
     // the `onOpenGoals={onOpenGoals}` line must turn this case red.
+    // 分割ビューのペインは、この受け渡しを通じて Goals ページへ行ける。`onOpenGoals={onOpenGoals}` の行を
+    // 消したら、このケースは失敗しなければならない。
     const onOpenGoals = vi.fn();
     connectionState.goalState = {
       v: 2 as const,
@@ -1367,6 +1476,7 @@ describe('ChatPane', () => {
     expect(onOpenGoals).toHaveBeenCalledOnce();
   });
 
+  // 【補足】Goals 画面を持たないペインでは移動ボタンを出さないが、ストリップ自体と制御ボタンは残すこと。
   it('hides the Goals-page affordance in a pane without the Goals surface', () => {
     connectionState.goalState = {
       v: 2 as const,
@@ -1390,6 +1500,7 @@ describe('ChatPane', () => {
     ).toBeNull();
     // The strip itself still renders — only the navigation affordance is
     // absent, so the pane keeps its controls.
+    // ストリップ自体は描画される — 無いのはナビゲーション用のボタンだけなので、ペインは制御ボタンを保てる。
     expect(
       container!.querySelector('[data-testid="goal-status-strip"]'),
     ).not.toBeNull();
@@ -1399,6 +1510,9 @@ describe('ChatPane', () => {
     // `expectedGoalId`/`expectedRevision` must come from the getGoal round trip,
     // not from the possibly-stale snapshot in connection state, or every
     // control races the daemon's CAS.
+    // `expectedGoalId`/`expectedRevision` は getGoal で取り直した値から作らなければならない。接続状態に
+    // ある古いかもしれないスナップショットから作ると、すべての制御がデーモン側の CAS（Compare-And-Swap:
+    // 期待値と一致した時だけ更新する楽観的排他制御）と競合してしまう。
     const stale = {
       v: 2 as const,
       activity: 'running' as const,
@@ -1440,6 +1554,7 @@ describe('ChatPane', () => {
     });
 
     // `/goal set` maps to a versioned replace against the same fresh snapshot.
+    // `/goal set` も同じ最新スナップショットに対する、リビジョン付きの置き換え要求になる。
     act(() => {
       latestOnSubmit!('/goal set ship the other thing');
     });
@@ -1457,9 +1572,12 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】ゴール編集ダイアログを開いたままセッションが変わったら、ダイアログを閉じること。
   it('closes the pane Goal edit dialog when its session changes', async () => {
     // Left open, the dialog re-syncs its textarea from the new session's
     // objective and the user edits that Goal believing it is the old one.
+    // 開いたままだと、ダイアログは新しいセッションの目的でテキストエリアを再同期し、ユーザーは
+    // 古いゴールを編集しているつもりで別のゴールを編集してしまう。
     const goalA = {
       v: 2 as const,
       activity: 'running' as const,
@@ -1502,6 +1620,8 @@ describe('ChatPane', () => {
     expect(document.querySelector('textarea')).toBeNull();
   });
 
+  // 【補足】最新スナップショット取得中にペインのセッションが変わったら（ownerVersion を進めて再現）、
+  // 取得完了後もゴール制御を送らず、エラーも報告しないこと。
   it('does not dispatch a Goal control after the pane session changes during refresh', async () => {
     const current = {
       v: 2 as const,
@@ -1539,9 +1659,12 @@ describe('ChatPane', () => {
     expect(controlGoal).not.toHaveBeenCalled();
     // The operation was dropped on purpose; reporting it would show a failure
     // toast for a control the user's own session switch cancelled.
+    // この操作は意図的に破棄されたもの。報告すると、ユーザー自身のセッション切替で取り消された操作に対して
+    // 失敗のトースト通知を出してしまう。
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じセッションへ再接続（reattach）した場合は、処理中（busy）状態がきちんと解除されること。
   it('releases Goal control busy state after a same-session reattach', async () => {
     const current = {
       v: 2 as const,
@@ -1583,6 +1706,7 @@ describe('ChatPane', () => {
     ).toBe(false);
   });
 
+  // 【補足】編集中にゴールが消えた場合、「ゴールはもう存在しない」という具体的なエラーを報告すること。
   it('reports an edit failure after the edited Goal disappears', async () => {
     const current = {
       v: 2 as const,
@@ -1636,11 +1760,14 @@ describe('ChatPane', () => {
       // The guard that produces this message is the only protection the
       // pause/resume/clear flows have against dereferencing a null goal, so
       // pin the message rather than "some Error".
+      // このメッセージを出すガードは、一時停止/再開/消去の各フローが null のゴールを参照してしまうのを防ぐ唯一の
+      // 防御なので、「何らかの Error」ではなくメッセージそのものを固定する。
       expect.objectContaining({ message: 'The goal is no longer available.' }),
       'Failed to edit the goal',
     );
   });
 
+  // 【補足】セッション変更後に古いゴール編集が成功（resolve）/失敗（reject）しても、結果を無視すること。
   it.each(['resolve', 'reject'] as const)(
     'ignores a stale Goal edit %s after the pane session changes',
     async (outcome) => {
@@ -1721,6 +1848,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】同じセッション内でゴールが置き換えられた場合、古いゴールに対する編集は拒否されること。
   it('rejects a Goal edit when the same session replaces the goal', async () => {
     const goalA = {
       v: 2 as const,
@@ -1772,6 +1900,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】読み取り専用（readOnly）では、ツール承認は可能だがキューの編集操作は隠すこと。
   it('read-only allows tool approvals and hides queue mutations', () => {
     pendingPermission = { id: 'perm-1', toolName: 'write_file', rawInput: {} };
     queuedPromptsMock = [
@@ -1788,6 +1917,7 @@ describe('ChatPane', () => {
     expect(testid('pane-queue')).toBeNull();
   });
 
+  // 【補足】読み取り専用では停止状態の表示は保ちつつ、「再開」ボタンは出さないこと。
   it('read-only keeps the stopped status without offering resume', () => {
     connectionState.runtimeStopped = true;
     render({ readOnly: true });
@@ -1796,6 +1926,7 @@ describe('ChatPane', () => {
     expect(stopped?.querySelector('button')).toBeNull();
   });
 
+  // 【補足】ペイン内のモニター詳細を、共有の右パネルで開けること。
   it('opens a pane monitor in the shared right panel', async () => {
     connectionState.capabilities = {
       features: ['session_monitor_tool_correlation'],
@@ -1842,6 +1973,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】別ペインのセッション向けに返ってきたモニターは開かないこと（セッションの取り違え防止）。
   it('does not open a monitor returned for another pane session', async () => {
     connectionState.capabilities = {
       features: ['session_monitor_tool_correlation'],
@@ -1870,6 +2002,7 @@ describe('ChatPane', () => {
     expect(onOpenMonitor).not.toHaveBeenCalled();
   });
 
+  // 【補足】カスタマイズで指定した入力欄フッターが、ペインのエディタ直後に描画されること。
   it('renders the custom composer footer directly after the pane editor', () => {
     const footerProps: WebShellComposerToolbarRenderInfo[] = [];
     const ComposerFooter = (props: WebShellComposerToolbarRenderInfo) => {
@@ -1892,6 +2025,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】フッターがペイン単位の状態（応答中など）の変化に合わせて更新されること。
   it('updates the custom composer footer with pane-scoped state', () => {
     const footerProps: WebShellComposerToolbarRenderInfo[] = [];
     const ComposerFooter = (props: WebShellComposerToolbarRenderInfo) => {
@@ -1928,6 +2062,7 @@ describe('ChatPane', () => {
     expect(footerProps.at(-1)?.disabled).toBe(true);
   });
 
+  // 【補足】承認待ちの間はペインの入力欄（エディタとストリーミング表示）を隠すこと。
   it('hides the pane composer while an approval is pending', () => {
     pendingPermission = { id: 'perm-1', toolName: 'write_file', rawInput: {} };
     render();
@@ -1935,6 +2070,7 @@ describe('ChatPane', () => {
     expect(latestToolApprovalProps?.showBrowserNotifications).toBe(true);
     // The streaming status and the editor share the approval-hidden wrapper,
     // so neither lingers below the dialog.
+    // ストリーミング表示とエディタは「承認中は隠す」ラッパーを共有しているので、どちらもダイアログの下に残らない。
     expect(testid('pane-streaming')?.parentElement?.className).toContain(
       'composerHidden',
     );
@@ -1944,6 +2080,7 @@ describe('ChatPane', () => {
     ).toContain('composerHidden');
   });
 
+  // 【補足】プラン承認時は、デーモンが報告したプラン実行ポリシー（planExecutionMode）だけを使うこと。
   it.each([undefined, 'yolo'])(
     'uses only the reported Plan execution policy for approval: %s',
     (planExecutionMode) => {
@@ -1962,6 +2099,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】プラン承認中は入力欄を隠し、承認が解決したら元に戻すこと。
   it('hides the composer during plan approval and restores it after resolution', () => {
     connectionState.currentMode = 'plan';
     connectionState.planExecutionMode = 'default';
@@ -1985,6 +2123,7 @@ describe('ChatPane', () => {
     expect(testid('pane-approval')).toBeNull();
   });
 
+  // 【補足】承認が解決した後にペインの入力欄が復帰すること。
   it('restores the pane composer after the approval resolves', () => {
     pendingPermission = { id: 'perm-1', toolName: 'write_file', rawInput: {} };
     render();
@@ -2002,6 +2141,7 @@ describe('ChatPane', () => {
     ).not.toContain('composerHidden');
   });
 
+  // 【補足】フッターが未指定、または null を返す場合は余計な DOM を追加しないこと。
   it('adds no composer footer DOM when omitted or returning null', () => {
     render();
     const composer = container!.querySelector('[data-web-shell-composer]');
@@ -2018,18 +2158,22 @@ describe('ChatPane', () => {
     ).toHaveLength(children.length);
   });
 
+  // 【補足】ここからはヘッダー・ツールバー・ワークスペース表示・音声入力（Voice）の紐付けなど表示系のテスト。
+  // セッションのトランスクリプトとヘッダーのラベルが描画されること。
   it('renders the session transcript and header label', () => {
     render({ title: 'Refactor core' });
     expect(testid('pane-messages')?.textContent).toBe('1');
     expect(container!.textContent).toContain('Refactor core');
   });
 
+  // 【補足】他のパネルに埋め込まれた（embedded）場合は自分のヘッダー枠を出さないこと。
   it('omits its frame header when embedded in another panel', () => {
     render({ title: 'Side task', embedded: true });
     expect(container!.querySelector('header')).toBeNull();
     expect(testid('pane-messages')).not.toBeNull();
   });
 
+  // 【補足】利用できないモデル一覧を入力欄（モデルピッカー）へ渡すこと。
   it('threads unavailable models onto its composer', () => {
     const unavailableModels = [
       { id: 'qwen-max', label: 'Qwen Max', tooltip: 'Need Pro' },
@@ -2042,6 +2186,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】モデルピッカーの内容は、そのペインと接続中のデーモンに限定されること。
   it('scopes model picker content to its own pane and connected daemon', () => {
     connectionState.currentModel = 'pane-model';
     render({ workspaceCwd: '/pane-workspace' });
@@ -2069,6 +2214,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】Plan の項目は明示的に有効化された時だけ表示し、無効化されたら消すこと。
   it('shows the Plan entry only when explicitly enabled and hides it on removal', () => {
     render();
     expect(latestChatEditorProps.visibleToolbarActions).not.toContain('plan');
@@ -2078,6 +2224,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.visibleToolbarActions).not.toContain('plan');
   });
 
+  // 【補足】ワークスペースが 1 つだけのデーモンでは、ツールバーにワークスペースチップを出さないこと。
   it('adds no workspace toolbar chip on a single-workspace daemon', () => {
     render({ title: 'Refactor core', workspaceCwd: '/w' });
     expect(latestChatEditorProps.visibleToolbarActions).toContain('addMenu');
@@ -2087,6 +2234,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.workspaceName).toBeUndefined();
   });
 
+  // 【補足】ホストの @ メンション用 props を ChatEditor へそのまま流さないこと。
   it('does not thread host at mention props onto ChatEditor', () => {
     render(
       { title: 'Refactor core' },
@@ -2107,6 +2255,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.builtinAtProviders).toBeUndefined();
   });
 
+  // 【補足】分割表示ではワークスペースをヘッダーに出し、ツールバーのチップは埋め込み時だけ出すこと。
   it('keeps the workspace in the split header and only shows the toolbar chip when embedded', () => {
     connectionState.capabilities = {
       features: [],
@@ -2123,6 +2272,7 @@ describe('ChatPane', () => {
       ],
     };
     // The split view hands each pane its own workspace explicitly.
+    // 分割ビューは各ペインに、それぞれのワークスペースを明示的に渡す。
     render({ title: 'Add pagination', workspaceCwd: '/work/api' });
     expect(latestChatEditorProps.visibleToolbarActions).not.toContain(
       'workspace',
@@ -2142,9 +2292,13 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.workspaceTitle).toBe('/work/api');
     // The chip carries the pane's stable accent color (api is the 2nd workspace
     // → the 2nd palette color) so it stays distinct when it collapses to an icon.
+    // チップにはペイン固有の安定したアクセント色が付く（api は 2 番目のワークスペース → パレットの 2 番目の色）。
+    // これにより、チップがアイコンに縮んでも区別がつく。
     expect(latestChatEditorProps.workspaceColor).toBe('green');
   });
 
+  // 【補足】分割ペインの音声入力（Voice）は、接続中のセカンダリワークスペースとそのリビジョンに紐付けること。
+  // 以下の Voice 系テストは、音声入力の結果が別のワークスペースへ送られないことを保証する。
   it('binds split Voice to the connected secondary workspace and revision', () => {
     connectionState.workspaceCwd = '/work/api';
     connectionState.capabilities = {
@@ -2183,6 +2337,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】ワークスペース一覧が無い旧来の構成では、Voice をプライマリワークスペースに紐付けること。
   it('binds split Voice to the legacy primary workspace without a workspace list', () => {
     connectionState.capabilities = {
       features: ['voice_transcribe'],
@@ -2199,6 +2354,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】承認待ちの間も、動作中の Voice の所有者（owner）を変えないこと。
   it('keeps an active split Voice owner stable while approval is pending', () => {
     connectionState.capabilities = {
       features: ['voice_transcribe'],
@@ -2218,6 +2374,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.voiceStatusRevision).toBe(voiceStatusRevision);
   });
 
+  // 【補足】Voice は、マージ済みの登録ワークスペース一覧を使うこと。
   it('uses the merged registered workspace list for split Voice', () => {
     connectionState.workspaceCwd = '/work/locked';
     connectionState.capabilities = {
@@ -2249,6 +2406,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】ワークスペースが一致しない時や非表示の時は、Voice を無効にする（fail closed: 安全側に倒す）こと。
   it('fails closed on split workspace mismatch and while hidden', () => {
     connectionState.workspaceCwd = '/work/api';
     connectionState.capabilities = {
@@ -2267,6 +2425,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.voiceTarget).toBeUndefined();
   });
 
+  // 【補足】複数ワークスペースのデーモンでは、ペインのヘッダーにワークスペース名タグを出すこと。
   it('surfaces the workspace in the pane header on a multi-workspace daemon', () => {
     connectionState.capabilities = {
       features: [],
@@ -2286,12 +2445,15 @@ describe('ChatPane', () => {
     // The header tag (always visible at the top, unlike the composer chip that
     // collapses on a narrow split) names the workspace and carries its full cwd
     // in a hover tooltip.
+    // ヘッダーのタグ（狭い分割表示で縮む入力欄のチップと違い、常に上部に表示される）はワークスペース名を示し、
+    // ホバー時のツールチップに完全な cwd を持つ。
     const tag = container!.querySelector('[data-web-shell-pane-workspace]');
     expect(tag).not.toBeNull();
     expect(tag!.textContent).toContain('Payments API');
     expect(tag!.getAttribute('title')).toBe('/work/api');
   });
 
+  // 【補足】ワークスペースが 1 つだけならヘッダーのタグを出さないこと。
   it('omits the header workspace tag on a single-workspace daemon', () => {
     render({ title: 'Refactor core', workspaceCwd: '/w' });
     expect(
@@ -2299,6 +2461,7 @@ describe('ChatPane', () => {
     ).toBeNull();
   });
 
+  // 【補足】ペインで読み込んだ成果物（artifacts）を、外側のパネルの所有者へ報告すること。
   it('reports loaded pane artifacts to the outer panel owner', async () => {
     const onPaneArtifactsChange = vi.fn();
     connectionState.capabilities = { features: ['session_artifacts'] };
@@ -2323,6 +2486,7 @@ describe('ChatPane', () => {
     ]);
   });
 
+  // 【補足】ターン出力を開く要求に、ペイン自身のセッション識別情報を付けること（どのセッションの出力か判別するため）。
   it('stamps its session identity on turn-output open requests', () => {
     const onRightPanelOpen = vi.fn();
     render({ onRightPanelOpen });
@@ -2343,6 +2507,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】添付のプレビュー前に、ペインのセッション経由でデーモンの添付を読み込むこと。
   it('reads daemon attachments through the pane session before previewing', async () => {
     const onRightPanelOpen = vi.fn();
     render({ onRightPanelOpen });
@@ -2366,6 +2531,8 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】ここからはプロンプト送信の経路（直接送信/キュー投入/スラッシュコマンド）のテスト。
+  // アイドル時は直接送信し、ペインがすぐ読み込み中状態に入ること。
   it('sends an idle prompt directly so the pane enters loading immediately', () => {
     render();
     act(() =>
@@ -2384,6 +2551,7 @@ describe('ChatPane', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】ゴール状態がまだハイドレーション中でも、アイドルなら直接送信すること。
   it('sends an idle prompt while the Goal state is still hydrating', () => {
     connectionState = { ...connectionState, goalState: undefined };
     render();
@@ -2398,6 +2566,7 @@ describe('ChatPane', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】ハイドレーション中でもセッションがアクティブ（実行中）ならキューに入れること。
   it('inserts a hydrating prompt while the session is active', () => {
     connectionState = { ...connectionState, goalState: undefined };
     streamingStateValue = 'responding';
@@ -2415,6 +2584,7 @@ describe('ChatPane', () => {
     expect(queuedPromptSessionHasActivePrompt).toBe(false);
   });
 
+  // 【補足】最初のストリームイベントがペインに届く前（送信直後）でも、次のプロンプトはキューに入れること。
   it('inserts a prompt before the first stream event reaches the pane', () => {
     sessionHasActivePromptValue = true;
     render();
@@ -2448,6 +2618,7 @@ describe('ChatPane', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】アクティブなゴールが既知でも、アイドル時は直接送信すること。
   it('sends an idle prompt when an active Goal is known', () => {
     connectionState.goalState = {
       v: 2,
@@ -2485,6 +2656,7 @@ describe('ChatPane', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】ゴール状態のハイドレーション中は、転送されるスラッシュコマンドをブロックすること（アイドル/応答中の両方）。
   it.each(['idle', 'responding'] as const)(
     'blocks a forwarded slash command while Goal state is hydrating (%s)',
     (streamingState) => {
@@ -2503,6 +2675,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】ホストがスラッシュコマンドを処理した場合、ペインは何もしないこと。
   it('lets the host handle a slash command', () => {
     const onSlashCommand = vi.fn(() => true);
     render({ onSlashCommand });
@@ -2522,6 +2695,7 @@ describe('ChatPane', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】ホストが処理しなかったスラッシュコマンドはデーモンへ転送すること。
   it('forwards a slash command the host does not handle', () => {
     const onSlashCommand = vi.fn();
     render({ onSlashCommand });
@@ -2539,6 +2713,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】実行中のペインでは、転送するスラッシュコマンドをキューに入れること。
   it('queues a forwarded slash command while the pane is running', () => {
     streamingStateValue = 'responding';
     const onSlashCommand = vi.fn();
@@ -2561,6 +2736,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】切断中でもホストはスラッシュコマンドを処理できること。
   it('lets the host handle a slash command while the pane is disconnected', () => {
     connectionState.status = 'disconnected';
     const onSlashCommand = vi.fn(() => true);
@@ -2574,6 +2750,7 @@ describe('ChatPane', () => {
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】ホストのスラッシュハンドラが例外を投げたら報告し、既定の処理を続けること。
   it('reports a host slash command error and continues default handling', () => {
     const error = new Error('host handler exploded');
     const onSlashCommand = vi.fn(() => {
@@ -2598,6 +2775,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】`/usr/...` のような絶対パスをスラッシュコマンドとして扱わないこと。
   it('does not treat an absolute path as a slash command', () => {
     const onSlashCommand = vi.fn(() => true);
     render({ onSlashCommand });
@@ -2615,6 +2793,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】アイドル時の送信は、デーモンが受理（admission）して初めて確定（commit: 入力欄クリアなど）すること。
   it('commits an idle prompt only after daemon admission', () => {
     render();
     const commit = vi.fn();
@@ -2633,6 +2812,7 @@ describe('ChatPane', () => {
     expect(clearFollowup).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ワークスペースが一致しない場合、プロンプト受理をカタログ（セッション一覧）に帰属させないこと。
   it('does not attribute prompt admission across a workspace mismatch', () => {
     connectionState.workspaceCwd = '/other';
     render({ workspaceCwd: '/w' });
@@ -2645,6 +2825,7 @@ describe('ChatPane', () => {
     expect(catalogController.promptAdmitted).not.toHaveBeenCalled();
   });
 
+  // 【補足】所有するワークスペースが無い場合はカタログを更新しないこと。
   it('does not update a catalog without an owning workspace', () => {
     connectionState.workspaceCwd = undefined;
     render();
@@ -2668,6 +2849,7 @@ describe('ChatPane', () => {
     expect(catalogController.turnCompleted).not.toHaveBeenCalled();
   });
 
+  // 【補足】アイドル時の送信で画像も一緒に転送すること。
   it('forwards images with an idle prompt', () => {
     const images = [{ data: 'image-data', media_type: 'image/png' }];
     render();
@@ -2683,6 +2865,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】画像だけのプロンプトも送信でき、最初のテキストでセッション名を付ける資格は保たれること。
   it('submits image-only prompts and preserves first-text naming eligibility', () => {
     const images = [{ data: 'image-data', media_type: 'image/png' }];
     const onFirstPromptAdmitted = vi.fn();
@@ -2709,6 +2892,7 @@ describe('ChatPane', () => {
     expect(onFirstPromptAdmitted).toHaveBeenCalledWith('name this task');
   });
 
+  // 【補足】アイドル時の送信で入力注釈（@ メンション等）も転送すること。
   it('forwards composer annotations with an idle prompt', () => {
     const inputAnnotations = [
       {
@@ -2734,6 +2918,7 @@ describe('ChatPane', () => {
     });
   });
 
+  // 【補足】ペインが実行中ならプロンプトをキューに入れること。
   it('queues a prompt while the pane is already running', () => {
     streamingStateValue = 'responding';
     render();
@@ -2756,6 +2941,7 @@ describe('ChatPane', () => {
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】サイドタスクの最初のテキストプロンプトがキューから受理された時に、名前を付けること。
   it('names a side task when its first text prompt is admitted from the queue', () => {
     streamingStateValue = 'responding';
     const onFirstPromptAdmitted = vi.fn();
@@ -2774,6 +2960,7 @@ describe('ChatPane', () => {
     expect(onFirstPromptAdmitted).toHaveBeenCalledWith('name this queued task');
   });
 
+  // 【補足】ペインのターンが完了したら、所有カタログを再同期すること。
   it('resynchronizes the owning catalog when a pane turn completes', () => {
     streamingStateValue = 'responding';
     render();
@@ -2787,6 +2974,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】外側のセッションが担当しているターン完了を、ペインが重複して通知しないこと。
   it('does not duplicate turn completion owned by the outer session', () => {
     streamingStateValue = 'responding';
     render({ reportCatalogTurnCompletion: false });
@@ -2797,6 +2985,7 @@ describe('ChatPane', () => {
     expect(catalogController.turnCompleted).not.toHaveBeenCalled();
   });
 
+  // 【補足】別ワークスペースのターン完了をこのペインに帰属させないこと。
   it('does not attribute a completed pane turn to a different workspace', () => {
     streamingStateValue = 'responding';
     render();
@@ -2808,6 +2997,7 @@ describe('ChatPane', () => {
     expect(catalogController.turnCompleted).not.toHaveBeenCalled();
   });
 
+  // 【補足】ターン途中でペインの識別情報が判明した場合も、それを取り込むこと。
   it('captures a pane identity that becomes available mid-turn', () => {
     connectionState.sessionId = undefined;
     streamingStateValue = 'responding';
@@ -2824,6 +3014,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】ターン途中でペインのワークスペースが判明した場合も、それを取り込むこと。
   it('captures a pane workspace that becomes available mid-turn', () => {
     connectionState.workspaceCwd = undefined;
     streamingStateValue = 'responding';
@@ -2845,6 +3036,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】キュー投入時にも入力注釈を転送すること。
   it('forwards composer annotations with a queued prompt', () => {
     streamingStateValue = 'responding';
     const inputAnnotations = [
@@ -2874,6 +3066,7 @@ describe('ChatPane', () => {
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】キュー投入時にも画像を転送すること。
   it('forwards images with a queued prompt', () => {
     streamingStateValue = 'responding';
     const images = [{ data: 'image-data', media_type: 'image/png' }];
@@ -2892,6 +3085,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】実行中なら画像だけのプロンプトもキューに入れること。
   it('queues an image-only prompt while the pane is already running', () => {
     streamingStateValue = 'responding';
     const images = [{ data: 'image-data', media_type: 'image/bmp' }];
@@ -2913,6 +3107,7 @@ describe('ChatPane', () => {
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】切断中でもセッションがあれば送信すること（再接続処理に任せる）。
   it('submits while disconnected when a session exists', () => {
     connectionState.status = 'disconnected';
     render();
@@ -2926,6 +3121,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】切断中かつセッションが無ければ送信しないこと。
   it('does not submit without a session while disconnected', () => {
     connectionState.status = 'disconnected';
     connectionState.sessionId = undefined;
@@ -2938,6 +3134,8 @@ describe('ChatPane', () => {
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】ここからは送信失敗時の扱い。送信結果が不確か（受理開始後に切断など）な場合、ペインをロックせず、
+  // メッセージ単位の「再送」表示を付けること。
   it('marks an uncertain idle prompt for message-level resend without locking the pane', async () => {
     const onError = vi.fn();
     const onImageIngestionNotice = vi.fn();
@@ -3010,6 +3208,7 @@ describe('ChatPane', () => {
     warn.mockRestore();
   });
 
+  // 【補足】再送表示はストリーミング中は隠し、アシスタントの返信や promptId（デーモン受理の印）が届いたら自動で消すこと。
   it('hides the resend indicator during streaming and auto-clears on reply or promptId', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     sendPrompt.mockImplementationOnce(async (_text, options) => {
@@ -3026,6 +3225,7 @@ describe('ChatPane', () => {
     expect(testid('pane-failed-prompt-retry')).not.toBeNull();
 
     // Background notification must not clear the indicator.
+    // バックグラウンド通知では再送表示を消してはいけない。
     blocksState = [
       { id: 'u-stream', kind: 'user', text: 'hi' },
       {
@@ -3054,6 +3254,7 @@ describe('ChatPane', () => {
     expect(testid('pane-failed-prompt-retry')).toBeNull();
 
     // Also auto-clears when an assistant reply lands.
+    // アシスタントの返信が届いた時にも自動で消える。
     sendPrompt.mockImplementationOnce(async (_text, options) => {
       blocksState = [{ id: 'u-reply', kind: 'user', text: 'hi again' }];
       options?.onAdmissionStarted?.();
@@ -3073,6 +3274,7 @@ describe('ChatPane', () => {
     warn.mockRestore();
   });
 
+  // 【補足】受理後に起きたターンエラーは「結果不明」扱いにしないこと。
   it('does not mark a turn error unknown after admission', async () => {
     const onError = vi.fn();
     let rejectTurn!: (error: unknown) => void;
@@ -3104,6 +3306,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】413（リクエストが大きすぎる）など明確な拒否の後は、ペインを編集可能なまま保つこと。
   it('keeps the pane editable after a definite 413 rejection', async () => {
     const onError = vi.fn();
     sendPrompt.mockImplementationOnce(async () => {
@@ -3129,6 +3332,7 @@ describe('ChatPane', () => {
     expect(retry?.getAttribute('data-failed-status')).toBe('failed');
   });
 
+  // 【補足】トランスクリプトにブロックが追加されないまま拒否された場合、下書きを入力欄に残すこと。
   it('keeps the draft in the composer when rejection occurs without an appended block', async () => {
     const onError = vi.fn();
     sendPrompt.mockRejectedValueOnce(
@@ -3151,6 +3355,8 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.disabled).toBe(false);
   });
 
+  // 【補足】ここからは承認ダイアログ関連。ペインの承認はクリック操作のみで、グローバルなキーボードショートカットを
+  // 奪わないこと（複数ペインが同時に表示されるため）。
   it('keeps pane approvals click-only (no global keyboard shortcuts)', () => {
     pendingPermission = { id: 'perm-1', toolName: 'write_file', rawInput: {} };
     render();
@@ -3159,6 +3365,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】プラン終了（exit-plan）の承認に、このペインのワークフロー設定を渡すこと。
   it('passes this pane workflow to its exit-plan approval', () => {
     messagesState = [
       {
@@ -3231,6 +3438,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】Session Workflow が無効なら、プラン終了承認はテキストのみ（ワークフロー選択なし）にすること。
   it('keeps the exit-plan approval text-only when Session Workflow is off', () => {
     messagesState = [
       {
@@ -3262,12 +3470,14 @@ describe('ChatPane', () => {
     expect(testid('tool-approval')?.getAttribute('data-plan-todos')).toBe('[]');
   });
 
+  // 【補足】ストリーミング状態が入力欄の isRunning に反映されること。
   it('reflects streaming state on the composer', () => {
     streamingStateValue = 'responding';
     render();
     expect(testid('pane-running')?.textContent).toBe('true');
   });
 
+  // 【補足】ツール承認を描画し、承認操作が submitPermission で解決されること。
   it('renders a tool approval and resolves it via submitPermission', () => {
     pendingPermission = {
       id: 'perm-1',
@@ -3287,6 +3497,7 @@ describe('ChatPane', () => {
     expect(submitPermission).toHaveBeenCalledWith('perm-1', 'proceed');
   });
 
+  // 【補足】AskUserQuestion 型の許可要求は、ツール承認ではなく質問カードに振り分けること。
   it('routes an AskUserQuestion permission to the AskUserQuestion overlay', () => {
     pendingPermission = {
       id: 'ask-1',
@@ -3297,13 +3508,17 @@ describe('ChatPane', () => {
     // Like the tool-approval path, a pane's question must not auto-grab focus —
     // several panes can show at once and stealing focus would yank it from the
     // pane the user is in.
+    // ツール承認と同様、ペインの質問は自動でフォーカスを奪ってはいけない — 複数のペインが同時に表示されうるので、
+    // フォーカスを奪うとユーザーが操作中のペインから引きはがしてしまう。
     expect(testid('ask-approval')?.getAttribute('data-keyboard-active')).toBe(
       'false',
     );
     // AskUserQuestion is not a tool approval, so MessageList gets no inline one.
+    // AskUserQuestion はツール承認ではないので、MessageList にインラインの承認は渡らない。
     expect(testid('pane-messages')?.getAttribute('data-approval')).toBe('no');
   });
 
+  // 【補足】ヘッダーの閉じるボタンで onClose が呼ばれること。
   it('invokes onClose from the header close button', () => {
     const onClose = vi.fn();
     render({ onClose });
@@ -3314,6 +3529,7 @@ describe('ChatPane', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ペイン所有者の承認モードを入力欄に渡し、ターン実行中でも変更できること。
   it('passes this pane owner mode and allows changing it while a turn is active', async () => {
     connectionState.workflowMode = {
       requested: true,
@@ -3338,6 +3554,7 @@ describe('ChatPane', () => {
     expect(cancel).not.toHaveBeenCalled();
   });
 
+  // 【補足】ペインの所有者が変わった後に、失敗したモード変更を報告しないこと。
   it('does not publish a failed mode action after the pane owner changes', async () => {
     const failure = deferred<void>();
     setWorkflowMode.mockReturnValueOnce(failure.promise);
@@ -3349,6 +3566,7 @@ describe('ChatPane', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】推論強度（reasoning effort）の保存（persist）は、スタンドアロンのセッションでは行わないこと。
   it.each([false, true])(
     'keeps reasoning persistence scoped with standalone=%s',
     async (standalone) => {
@@ -3365,12 +3583,15 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】ここからはヘッダーの最大化/復元ボタン、ホスト提供のヘッダー操作、キャンセル、キュー操作の受け渡しなど。
+  // onToggleMaximize が無ければ最大化ボタンを出さないこと。
   it('renders no maximize toggle without onToggleMaximize', () => {
     render({ onClose: () => {} });
     expect(container!.querySelector('[aria-label="Maximize pane"]')).toBeNull();
     expect(container!.querySelector('[aria-label="Restore pane"]')).toBeNull();
   });
 
+  // 【補足】最大化ボタンで onToggleMaximize が呼ばれ、aria-pressed（押下状態）が付くこと。
   it('invokes onToggleMaximize from the header maximize button', () => {
     const onToggleMaximize = vi.fn();
     render({ onToggleMaximize });
@@ -3380,6 +3601,7 @@ describe('ChatPane', () => {
     expect(maximizeBtn).not.toBeNull();
     expect(maximizeBtn!.querySelector('.lucide-expand')).not.toBeNull();
     // A toggle button always exposes its pressed state; not maximized here.
+    // トグルボタンは常に押下状態を公開する。ここでは最大化されていない。
     expect(maximizeBtn!.getAttribute('aria-pressed')).toBe('false');
     act(() =>
       maximizeBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true })),
@@ -3387,6 +3609,7 @@ describe('ChatPane', () => {
     expect(onToggleMaximize).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】最大化中は「復元」ボタンを表示すること。
   it('shows the restore affordance while maximized', () => {
     render({ onToggleMaximize: () => {}, isMaximized: true });
     const restoreBtn = container!.querySelector('[aria-label="Restore pane"]');
@@ -3394,9 +3617,11 @@ describe('ChatPane', () => {
     expect(restoreBtn!.querySelector('.lucide-shrink')).not.toBeNull();
     expect(restoreBtn!.getAttribute('aria-pressed')).toBe('true');
     // The label flips to "restore" — no stale "maximize" affordance remains.
+    // ラベルが「restore」に切り替わり、古い「maximize」ボタンは残らない。
     expect(container!.querySelector('[aria-label="Maximize pane"]')).toBeNull();
   });
 
+  // 【補足】ホストが提供するヘッダー操作が、ペインのセッションを対象に描画されること。
   it('renders host header actions scoped to the pane session', () => {
     const renderHeaderActions = vi.fn(
       (info: { sessionId: string; workspaceCwd?: string }) => (
@@ -3419,6 +3644,7 @@ describe('ChatPane', () => {
     expect(testid('pane-header-actions')).not.toBeNull();
   });
 
+  // 【補足】入力欄のキャンセル操作で、実行中のターンを取り消すこと。
   it('cancels the active turn via the composer cancel action', () => {
     render();
     act(() =>
@@ -3429,6 +3655,7 @@ describe('ChatPane', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】空白だけのプロンプトは送信しないこと。
   it('does not send a whitespace-only prompt', () => {
     render();
     let returned: boolean | undefined;
@@ -3440,6 +3667,7 @@ describe('ChatPane', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】キュー済みプロンプトとその編集操作を、ペインのエディタへ渡すこと。
   it('passes queued prompts and queue editing controls to the pane editor', () => {
     queuedPromptsMock = [{ id: 1, text: 'queued next' }];
     queuedTextsMock = ['queued next'];
@@ -3454,6 +3682,7 @@ describe('ChatPane', () => {
     expect(clearQueuedPrompts).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】途中ターンでのキュー変更は、デーモンが対応を公開している時だけ有効にすること。
   it('enables mid-turn queue mutations only when advertised', () => {
     queuedPromptsMock = [{ id: 1, text: 'queued next' }];
     connectionState.capabilities = {
@@ -3464,12 +3693,14 @@ describe('ChatPane', () => {
     expect(testid('pane-queue')?.dataset.canMutateMidTurn).toBe('true');
   });
 
+  // 【補足】対応が公開されていなければ、途中ターンでのキュー変更を無効にすること。
   it('disables mid-turn queue mutations when not advertised', () => {
     queuedPromptsMock = [{ id: 1, text: 'queued next' }];
     render();
     expect(testid('pane-queue')?.dataset.canMutateMidTurn).toBe('false');
   });
 
+  // 【補足】キューの「今すぐ送信」は、対応が公開されている時だけ提供すること。
   it('offers send-now on queued rows only when advertised', () => {
     queuedPromptsMock = [{ id: 1, text: 'queued next' }];
     render();
@@ -3483,6 +3714,7 @@ describe('ChatPane', () => {
     expect(sendQueuedPromptNow).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】フォローアップ提案（次の入力候補）をペインのエディタへ渡すこと。
   it('passes follow-up suggestions to the pane editor', () => {
     render();
     expect(testid('pane-followup')?.textContent).toBe('next idea');
@@ -3493,6 +3725,7 @@ describe('ChatPane', () => {
     expect(insertText).toHaveBeenCalledWith('test suggestion');
   });
 
+  // 【補足】ペインの接続が切れたら、接続喪失のバナーを出すこと。
   it('surfaces a connection-loss banner when the pane connection drops', () => {
     connectionState.error = 'socket closed';
     render();
@@ -3500,11 +3733,13 @@ describe('ChatPane', () => {
     expect(container!.textContent).toContain('socket closed');
   });
 
+  // 【補足】接続が正常なら接続バナーを出さないこと。
   it('shows no connection banner when the connection is healthy', () => {
     render();
     expect(container!.textContent).not.toContain('Connection lost');
   });
 
+  // 【補足】ストリーミングの経過時間は、アクティブなターン（最後のユーザーメッセージ時刻）を起点にすること。
   it('anchors the streaming timer to the active turn (last user message time)', () => {
     streamingStateValue = 'responding';
     messagesState = [
@@ -3514,11 +3749,13 @@ describe('ChatPane', () => {
     ];
     render();
     // The most recent user turn (2000), not "now" or an earlier one.
+    // 最新のユーザーターン（2000）が起点。「現在時刻」や、それより前のターンではない。
     expect(testid('pane-streaming')?.getAttribute('data-started-at')).toBe(
       '2000',
     );
   });
 
+  // 【補足】アイドル時は明示的な開始時刻を渡さないこと。
   it('passes no explicit start time while idle', () => {
     streamingStateValue = 'idle';
     render();
@@ -3527,6 +3764,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】サーバーからユーザーメッセージのエコーがまだ届いていない間は、ローカルの送信時刻を起点にすること。
   it('uses this local send clock while the server user echo has not arrived', () => {
     streamingStateValue = 'waiting';
     messagesState = [
@@ -3541,6 +3779,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】ここからは入力欄の機能やコンテキスト使用量の表示。対話用の入力欄コントロールを有効にすること。
   it('enables the interactive composer controls', () => {
     connectionState.tokenCount = 1200;
     connectionState.contextWindow = 8192;
@@ -3562,6 +3801,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】ペインのセッションが利用不能になったら、古いコンテキスト情報とその操作を出さないこと。
   it('suppresses stale context and its action after a pane session becomes unavailable', () => {
     connectionState.status = 'disconnected';
     connectionState.sessionId = null;
@@ -3573,6 +3813,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.onShowContextUsage).toBeUndefined();
   });
 
+  // 【補足】接続がエラー状態の間も、古いコンテキスト情報を出さないこと。
   it('suppresses stale context while the pane connection is in error', () => {
     connectionState.status = 'error';
     connectionState.sessionId = 'sess-1';
@@ -3584,6 +3825,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.onShowContextUsage).toBeUndefined();
   });
 
+  // 【補足】入力欄の詳細表示を、ペインのセッションと操作で開くこと（スナップショットは追加しない）。
   it('opens composer details with the pane session and actions without adding a snapshot', () => {
     const onOpenContextUsage = vi.fn();
     render({ onOpenContextUsage });
@@ -3603,6 +3845,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.contextUsageControls.canCompress).toBe(false);
   });
 
+  // 【補足】埋め込まれたサイドタスクのコンテキストは読み取り専用で、詳細の復旧経路を持たないこと。
   it('keeps embedded side-task context read-only without a detail recovery path', () => {
     connectionState.commands = [
       { name: 'compress', source: 'builtin-command' },
@@ -3613,6 +3856,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.contextUsageControls).toBeUndefined();
   });
 
+  // 【補足】ローカルのコンテキストグループは、結果が確定するまで削除できない状態に保つこと。
   it('keeps the local context group unavailable for deletion until its result settles', async () => {
     let resolve!: (value: unknown) => void;
     getContextUsage.mockReturnValueOnce(
@@ -3636,6 +3880,7 @@ describe('ChatPane', () => {
     begin.mockRestore();
   });
 
+  // 【補足】アイドル/応答中のどちらでも、このペインのセッションのコンテキスト使用量を表示すること。
   it.each(['idle', 'responding'])(
     'shows context usage for this pane session while %s',
     async (state) => {
@@ -3668,6 +3913,8 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】ここからはモデル管理ポリシー（ホストがモデル追加を禁止する設定など）のテスト。
+  // モデル設定コマンドを動的に隠しつつ、モデル選択やセッション系のコマンドは残すこと。
   it('hides model setup dynamically while preserving model and session commands', () => {
     connectionState.commands = [
       { name: 'auth', description: 'Configure models' },
@@ -3688,6 +3935,7 @@ describe('ChatPane', () => {
     expect(names()).toContain('auth');
   });
 
+  // 【補足】モデル設定コマンドの拒否は、ホストのハンドラが処理を断った後にだけ行うこと（busy の有無の両方）。
   it.each([false, true])(
     'refuses model setup only after the host handler declines (busy=%s)',
     (busy) => {
@@ -3718,6 +3966,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】無効化されたモデル設定コマンドでも、ホストが引き受けて処理できること。
   it.each([false, true])(
     'lets the host take over a disabled model setup command (busy=%s)',
     (busy) => {
@@ -3745,6 +3994,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】保持された（古い）送信コールバックからでも、現在のモデル管理ポリシーが使われること。
   it('uses current model management policy in a retained submit callback', () => {
     const onSlashCommand = vi.fn(() => false);
     render({ onSlashCommand });
@@ -3760,6 +4010,7 @@ describe('ChatPane', () => {
       expect(retainedSubmit('/auth')).toBe(true);
     });
     // The host saw the command first and declined; the policy refused it.
+    // ホストが先にコマンドを見て処理を断り、その後ポリシーが拒否した。
     expect(onSlashCommand).toHaveBeenCalledWith({
       command: 'auth',
       args: '',
@@ -3769,6 +4020,7 @@ describe('ChatPane', () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】スラッシュメニューに、ペインのセッション自身のコマンドを並べること。
   it("lists the pane session's own commands in the slash menu", () => {
     connectionState.commands = [
       { name: 'clear', description: 'Clear', source: 'builtin-command' },
@@ -3777,10 +4029,13 @@ describe('ChatPane', () => {
     render();
     // Local commands are merged with daemon commands; 'clear' is deduplicated,
     // 'compress' is daemon-only — so the count is localCount + 1.
+    // ローカルコマンドはデーモンのコマンドとマージされる。'clear' は重複排除され、'compress' はデーモン側のみに
+    // あるので、件数は「ローカルの件数 + 1」になる。
     const count = Number(testid('pane-commands')?.textContent);
     expect(count).toBeGreaterThan(30);
   });
 
+  // 【補足】ペインのセッションのスキル一覧を、追加メニューへ渡すこと。
   it("passes the pane session's skills to the add menu", () => {
     connectionState.skills = ['review'];
     connectionState.commands = [
@@ -3802,6 +4057,7 @@ describe('ChatPane', () => {
     ]);
   });
 
+  // 【補足】内部用のモデルは入力欄から隠し、それ以外にはラベルを付けること。
   it('hides internal composer models and labels the rest', () => {
     connectionState.models = [
       { id: 'coder-model(qwen-oauth)', label: 'Coder' },
@@ -3812,6 +4068,8 @@ describe('ChatPane', () => {
     expect(models.map((m: { id: string }) => m.id)).toEqual(['qwen-max']);
   });
 
+  // 【補足】ここからはプランモード（Plan: 実行前に計画を立てて承認を受けるモード）と承認モードの連携。
+  // Plan がアクティブな間も実行時の承認モード（%s）を選択状態に保ち、完了後に復元すること。
   it.each(['default', 'auto-edit', 'auto', 'yolo'])(
     'keeps %s selected while Plan is active and restores it on completion',
     (mode) => {
@@ -3828,6 +4086,8 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】モード変更要求の処理中は、同じティック（同期処理の同じ周回）でのプラン引き継ぎ承認をブロックし、
+  // 要求が確定した後は承認できること。モード変更とプラン承認が競合すると、意図しないモードで実行されうるため。
   it('blocks same-tick plan handoff during a mode request and permits approval after it settles', async () => {
     connectionState.currentMode = 'plan';
     pendingPermission = {
@@ -3858,6 +4118,7 @@ describe('ChatPane', () => {
     expect(submitPermission).toHaveBeenCalledOnce();
   });
 
+  // 【補足】デーモンが正式にプランモード終了を報告するまでプラン引き継ぎを保留し、その間は許可応答や Plan の変更をブロックすること。
   it('holds plan handoff until authoritative mode exit, blocking permission and Plan changes', async () => {
     connectionState.currentMode = 'plan';
     connectionState.planExecutionMode = 'yolo';
@@ -3907,6 +4168,7 @@ describe('ChatPane', () => {
     expect(setApprovalMode).toHaveBeenCalledWith('yolo', { planMode: true });
   });
 
+  // 【補足】失敗時や所有者の入れ替え時には、プラン引き継ぎのロックを解放すること。
   it('releases plan handoff on failure and owner replacement', async () => {
     connectionState.currentMode = 'plan';
     pendingPermission = {
@@ -3936,6 +4198,7 @@ describe('ChatPane', () => {
     expect(latestChatEditorProps.modeControlsDisabled).toBe(false);
   });
 
+  // 【補足】Plan 中に実行時の権限（承認モード）を変えても、保留中のプランを承認したことにはならないこと。
   it('changes execution permission during Plan without approving the pending plan', async () => {
     connectionState.currentMode = 'plan';
     connectionState.planExecutionMode = 'default';
@@ -3952,6 +4215,7 @@ describe('ChatPane', () => {
     expect(submitPermission).not.toHaveBeenCalled();
   });
 
+  // 【補足】モード変更要求の処理中は /plan 系コマンドを入力欄に保持し、完了後に受け付けること。
   it.each(['/plan', '/plan on', '/plan off', '/plan exit'])(
     'retains %s during a pending mode request and accepts it after completion',
     async (command) => {
@@ -3988,6 +4252,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】切断中かつセッションが無い時は、/plan 系コマンドを消費しないこと。
   it.each(['/plan', '/plan on', '/plan off'])(
     'does not consume %s while disconnected without a session',
     (command) => {
@@ -4003,6 +4268,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】/plan プロンプトの準備中はコンテキスト圧縮をブロックし、成功・失敗・所有者交代のいずれでもゲートを解放すること。
   it.each(['success', 'failure', 'replacement'])(
     'blocks compression while preparing a /plan prompt and releases the gate after %s',
     async (outcome) => {
@@ -4046,6 +4312,7 @@ describe('ChatPane', () => {
     },
   );
 
+  // 【補足】Plan の適用後、/plan プロンプトを通常の受理コールバック経由で送ること。
   it('sends /plan prompts through normal admission callbacks after applying Plan', async () => {
     const firstPrompt = vi.fn();
     const commit = vi.fn();
@@ -4077,6 +4344,7 @@ describe('ChatPane', () => {
     );
   });
 
+  // 【補足】/plan プロンプトの受理が不確かな場合も、ロックせずメッセージの再送表示へ回復すること。
   it('recovers an uncertain /plan prompt admission onto the message resend indicator without locking', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     sendPrompt.mockImplementationOnce(async (_text, options) => {
@@ -4116,6 +4384,7 @@ describe('ChatPane', () => {
     warn.mockRestore();
   });
 
+  // 【補足】準備済みの /plan プロンプトを、入れ替わった別の所有者へ送らないこと。
   it('does not send a prepared /plan prompt into a replacement owner', async () => {
     const prepared = deferred<{ mode: string }>();
     setApprovalMode.mockReturnValueOnce(prepared.promise);
@@ -4132,6 +4401,7 @@ describe('ChatPane', () => {
     expect(sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】選んだ承認モードが「このペイン」のセッションに適用されること（他ペインには影響しない）。
   it("drives THIS pane's approval mode when one is picked", () => {
     render();
     act(() =>
@@ -4142,6 +4412,7 @@ describe('ChatPane', () => {
     expect(setApprovalMode).toHaveBeenCalledWith('yolo', { planMode: false });
   });
 
+  // 【補足】選んだモデルが「このペイン」のセッションに適用されること。
   it("switches THIS pane's model when one is picked", () => {
     render();
     act(() =>
@@ -4152,6 +4423,7 @@ describe('ChatPane', () => {
     expect(setModel).toHaveBeenCalledWith('gpt-x');
   });
 
+  // 【補足】ペインのセッションの現在モードと現在モデルを入力欄に反映すること。
   it("reflects the pane session's current mode and model", () => {
     connectionState.currentMode = 'auto-edit';
     connectionState.currentModel = 'qwen-max';
@@ -4160,12 +4432,14 @@ describe('ChatPane', () => {
     expect(testid('pane-model')?.textContent).toBe('qwen-max');
   });
 
+  // 【補足】未設定なら既定モードと空のモデルにフォールバックすること。
   it('falls back to the default mode and empty model when unset', () => {
     render();
     expect(testid('pane-mode')?.textContent).toBe('default');
     expect(testid('pane-model')?.textContent).toBe('');
   });
 
+  // 【補足】モデル切替の失敗を onError で報告すること。
   it('reports a failed model switch to onError', async () => {
     const onError = vi.fn();
     setModel.mockRejectedValueOnce(new Error('switch failed'));
@@ -4180,6 +4454,7 @@ describe('ChatPane', () => {
     expect(onError).toHaveBeenCalled();
   });
 
+  // 【補足】承認モード切替の失敗を onError で報告すること。
   it('reports a failed approval mode switch to onError', async () => {
     const onError = vi.fn();
     setApprovalMode.mockRejectedValueOnce(new Error('mode switch failed'));
@@ -4194,6 +4469,7 @@ describe('ChatPane', () => {
     expect(onError).toHaveBeenCalled();
   });
 
+  // 【補足】不正な承認モードはデーモンを呼ばずに拒否すること。
   it('rejects an invalid approval mode without calling the daemon', () => {
     const onError = vi.fn();
     render({ onError });
@@ -4206,6 +4482,7 @@ describe('ChatPane', () => {
     expect(onError).toHaveBeenCalled();
   });
 
+  // 【補足】ペインを yolo（全自動承認）に切り替えたら、保留中のツール呼び出しを自動承認すること。
   it('auto-approves a pending tool call when the pane switches to yolo', async () => {
     pendingPermission = {
       id: 'perm-yolo',
@@ -4226,6 +4503,7 @@ describe('ChatPane', () => {
     expect(submitPermission).toHaveBeenCalledWith('perm-yolo', 'allow-1');
   });
 
+  // 【補足】名前付きサブセッションの承認は、yolo に切り替えても保留のままにすること。
   it('keeps a named sub-session approval pending when switching to yolo', async () => {
     pendingPermission = {
       id: 'perm-sub-session',
@@ -4244,6 +4522,7 @@ describe('ChatPane', () => {
     expect(submitPermission).not.toHaveBeenCalled();
   });
 
+  // 【補足】ホストの @ メンション候補プロバイダーが、ペインの ChatEditor（本物）から解決されること。
   it('resolves host at mention providers through a pane ChatEditor', () => {
     renderRealChatEditor = true;
     const atProviders = [
@@ -4266,7 +4545,10 @@ describe('ChatPane', () => {
   });
 });
 
+// 【補足】デーモンのキープアライブ（#9487）: ストリームが一時的に無音でも、デーモン側にアクティブな
+// プロンプトがあれば「実行中」として扱うことの検証。
 describe('ChatPane daemon keep-alive (#9487)', () => {
+  // 【補足】デーモンのアクティブプロンプトフラグを、ストリーミング表示と入力欄の両方へ渡すこと。
   it('passes the daemon active-prompt flag to the indicator and composer', () => {
     streamingStateValue = 'idle';
     sessionHasActivePromptValue = true;
@@ -4277,9 +4559,12 @@ describe('ChatPane daemon keep-alive (#9487)', () => {
     expect(status!.getAttribute('data-has-active-prompt')).toBe('true');
     // The stop/cancel affordance stays available during the silent gap:
     // the daemon still has an active prompt, so cancel genuinely works.
+    // 停止/キャンセルのボタンは無音の間も使える状態にする。デーモンにはまだアクティブなプロンプトがあるので、
+    // キャンセルは実際に効く。
     expect(testid('pane-running')!.textContent).toBe('true');
   });
 
+  // 【補足】デーモンにアクティブなプロンプトが無ければ、ペインはアイドルのままであること。
   it('keeps the pane idle without a daemon active prompt', () => {
     streamingStateValue = 'idle';
     sessionHasActivePromptValue = false;
@@ -4291,7 +4576,11 @@ describe('ChatPane daemon keep-alive (#9487)', () => {
   });
 });
 
+// 【補足】会話の継続（中断されたプロンプトの再開）に失敗した時のエラー表示。本物の
+// createDaemonSessionActions を使い、SDK のリクエストとフックの状態配信だけを模擬する。
 describe('ChatPane continuation errors', () => {
+  // 【補足】現在の所有者の継続失敗はバナーとインラインエラーで見せ、所有者が入れ替わった後の古い失敗は
+  // 報告しない（エラーが別セッションへ漏れない）ことを、所有者の入れ替えあり/なしで検証。
   it.each([false, true])(
     'keeps a current continuation failure visible and isolates old owners (replace owner: %s)',
     async (replaceOwner) => {
@@ -4319,6 +4608,9 @@ describe('ChatPane continuation errors', () => {
       };
       // Actual action + actual ChatPane/Banner; only SDK request and hook state
       // delivery are simulated. No SSE frames or provider replay are invented.
+      // 日本語
+      // 実際のアクション（actions）と実際の ChatPane/バナーを使う。模擬するのは SDK のリクエストとフックの状態配信だけ。
+      // SSE フレームやプロバイダーの再生などは捏造しない。
       const actions = createDaemonSessionActions({
         getPromptStatus: () => 'idle',
         store: { getSnapshot: () => ({ activeAssistantBlockId: undefined }) },
@@ -4400,6 +4692,8 @@ describe('ChatPane continuation errors', () => {
   );
 });
 
+// 【補足】以下はトップレベルのテスト（describe の外）。ワークスペースのランタイム停止時の扱いなど。
+// 停止したペインは自動で再読み込みせず、ユーザーが明示的に「再開」を押した時だけ loadSession すること。
 it('requires an explicit resume for a stopped pane', async () => {
   connectionState.runtimeStopped = true;
   connectionState.status = 'disconnected';
@@ -4419,6 +4713,7 @@ it('requires an explicit resume for a stopped pane', async () => {
   });
 });
 
+// 【補足】履歴の読み込み中もエディタは編集可能に保ち、送信（submit）だけを読み込み完了まで保留すること。
 it('keeps the pane editor available while deferring sends until history loads', async () => {
   connectionState.loadingTranscript = true;
   render();
@@ -4440,11 +4735,13 @@ it('keeps the pane editor available while deferring sends until history loads', 
   );
 });
 
+// 【補足】ランタイム停止中は送信を遮断し、その理由（ACP の容量確保のため停止した）を通知すること。
 it('fences pane submits while the runtime is stopped and says why', async () => {
   connectionState.runtimeStopped = true;
   connectionState.status = 'disconnected';
   // The parked state retains sessionId, so the status-based submit guard
   // alone does not catch this.
+  // 停止（parked）状態でも sessionId は保持されるので、ステータスに基づく送信ガードだけではこれを防げない。
   connectionState.sessionId = 'stopped';
   const notice = vi.fn();
   render({ onImageIngestionNotice: notice });
@@ -4458,6 +4755,7 @@ it('fences pane submits while the runtime is stopped and says why', async () => 
   );
 });
 
+// 【補足】/plan のモード切替を待っている間にランタイムが停止したら、保留していたプロンプトを送らないこと。
 it('does not submit a deferred /plan prompt after the runtime stops', async () => {
   const prepared = deferred<{ mode: string }>();
   setApprovalMode.mockReturnValueOnce(prepared.promise);
@@ -4468,6 +4766,8 @@ it('does not submit a deferred /plan prompt after the runtime stops', async () =
   expect(setApprovalMode).toHaveBeenCalledOnce();
   // The runtime stops while the plan-mode switch is still in flight; the
   // deferred continuation must re-check the fence before submitting.
+  // プランモードへの切替がまだ処理中の間にランタイムが停止する。保留していた続き処理は、送信前に
+  // この遮断（fence）を再確認しなければならない。
   connectionState = {
     ...connectionState,
     runtimeStopped: true,
@@ -4478,6 +4778,7 @@ it('does not submit a deferred /plan prompt after the runtime stops', async () =
   expect(sendPrompt).not.toHaveBeenCalled();
 });
 
+// 【補足】`/plan /auth` のように書き換えられたアカウント系コマンドは、モードを変更する前にブロックすること。
 it.each(['/auth', '/login', '/connect'])(
   'blocks rewritten /plan %s before changing mode',
   (command) => {
@@ -4504,6 +4805,7 @@ it.each(['/auth', '/login', '/connect'])(
     );
   },
 );
+// 【補足】非同期のプラン準備が終わった後に、モデル管理ポリシーを再チェックすること。
 it('rechecks model policy after asynchronous plan preparation', async () => {
   const prepared = deferred<{ mode: string }>();
   setApprovalMode.mockReturnValueOnce(prepared.promise);
@@ -4526,6 +4828,7 @@ it('rechecks model policy after asynchronous plan preparation', async () => {
     'Adding models is disabled by the host.',
   );
 });
+// 【補足】モデル設定が無効でも、停止したペインの下書きは保持すること。
 it('preserves a stopped pane draft even when model setup is disabled', () => {
   connectionState.runtimeStopped = true;
   const notice = vi.fn();
@@ -4542,6 +4845,8 @@ it('preserves a stopped pane draft even when model setup is disabled', () => {
   );
   expect(sendPrompt).not.toHaveBeenCalled();
 });
+// 【補足】/auth の表示と実行可否は、読み込まれたコマンドの出所（builtin/project/存在しない）で決まること。
+// project 由来の auth だけが表示される。
 it.each(['builtin-command', 'project', 'missing'])(
   'uses loaded %s identity for the auth menu and dispatch',
   async (source) => {
@@ -4549,6 +4854,8 @@ it.each(['builtin-command', 'project', 'missing'])(
       { name: 'clear', source: 'builtin-command' },
       // A ready snapshot without any auth entry (disabled list, SSH
       // whitelist) must fail closed exactly like the builtin identity does.
+      // 準備済みのスナップショットに auth のエントリが一切無い場合（無効化リストや SSH のホワイトリスト）も、
+      // 組み込み（builtin）の識別情報と全く同じく、安全側に倒して拒否（fail closed）しなければならない。
       ...(source === 'missing' ? [] : [{ name: 'auth', source }]),
     ];
     render({ modelManagement: { allowAdd: false } });
@@ -4563,6 +4870,8 @@ it.each(['builtin-command', 'project', 'missing'])(
   },
 );
 
+// 【補足】承認モードの許可リスト（ホストやワークスペース設定で選べるモードを制限する機能）のテスト。
+// beforeEach でワークスペース単位の設定 API を使える能力（capabilities）を有効にしている。
 describe('pane approval mode allowlist', () => {
   beforeEach(() => {
     connectionState.capabilities = {
@@ -4570,6 +4879,7 @@ describe('pane approval mode allowlist', () => {
     };
   });
 
+  // 【補足】ホストの許可リストが、分割ペインと埋め込みサイドタスクの入力欄に適用されること。
   it('applies host choices to split and embedded side-task composers', async () => {
     connectionState.currentMode = 'yolo';
     render({ embedded: true }, { allowedApprovalModes: ['default', 'auto'] });
@@ -4591,6 +4901,7 @@ describe('pane approval mode allowlist', () => {
     expect(setApprovalMode).not.toHaveBeenCalled();
   });
 
+  // 【補足】直接選んだモードが許可リストに無ければ、onError で報告すること。
   it('reports when a directly selected mode is not offered', () => {
     const onError = vi.fn();
     render({ onError }, { allowedApprovalModes: ['default', 'auto'] });
@@ -4604,6 +4915,7 @@ describe('pane approval mode allowlist', () => {
     );
   });
 
+  // 【補足】許可リストがあっても、plan は非対応として報告し続けること。
   it('keeps reporting plan as unsupported when an allowlist is set', async () => {
     const onError = vi.fn();
     render({ onError }, { allowedApprovalModes: ['auto'] });
@@ -4622,6 +4934,7 @@ describe('pane approval mode allowlist', () => {
     );
   });
 
+  // 【補足】ペインは自分のワークスペースの設定を読み、ワークスペースが変わったら古い選択肢を捨てること。
   it('reads its own workspace settings and drops old choices on workspace change', async () => {
     paneSettings.mockResolvedValueOnce({
       v: 1,
@@ -4655,6 +4968,7 @@ describe('pane approval mode allowlist', () => {
     expect(latestChatEditorProps.availableModes).toEqual(['default']);
   });
 
+  // 【補足】ペインが別ワークスペースへ移った後に届いた古い応答は無視すること（非同期の競合対策）。
   it('ignores an older workspace response after the pane has moved', async () => {
     const old = deferred<Awaited<ReturnType<typeof paneSettings>>>();
     paneSettings.mockReturnValueOnce(old.promise);
@@ -4682,6 +4996,7 @@ describe('pane approval mode allowlist', () => {
     expect(latestChatEditorProps.availableModes).toEqual(['auto']);
   });
 
+  // 【補足】スタンドアロンのペインではプライマリの設定を読まず、ワークスペース指定の読み込みが失敗したら選択肢を空にすること。
   it('does not read primary settings for standalone panes or failed qualified reads', async () => {
     connectionState.sessionContext = { kind: 'standalone' };
     render();
@@ -4694,15 +5009,19 @@ describe('pane approval mode allowlist', () => {
     });
     expect(workspaceByCwd).toHaveBeenCalledOnce();
     // A failed scoped read fails closed rather than offering every mode.
+    // ワークスペース指定の読み込みが失敗したら、全モードを提示するのではなく安全側（空）に倒す。
     expect(latestChatEditorProps.availableModes).toEqual([]);
   });
 });
 
+// 【補足】ペインで報告された成果物（artifacts）の登録（R6-1）。
 describe('pane reported-artifact registration (R6-1)', () => {
   it('registers reported artifacts for the pane session under its own provider', async () => {
     // Split panes and side tasks render ChatPane under their own
     // DaemonSessionProvider, so App's single registration mount (main
     // session only) must not be the only registration site.
+    // 分割ペインやサイドタスクは、それぞれ専用の DaemonSessionProvider の下で ChatPane を描画する。
+    // そのため App の単一の登録マウント（メインセッション専用）だけを登録箇所にしてはいけない。
     connectionState.sessionId = 'sess-pane';
     connectionState.capabilities = { features: ['session_artifacts'] };
     transcriptBlocksMock = [
@@ -4738,7 +5057,11 @@ describe('pane reported-artifact registration (R6-1)', () => {
   });
 });
 
+// 【補足】ChatSurface への統合（slice 4）。ChatPane が共通の chat-core/ChatSurface を通して描画・操作を
+// 委譲していること（質問への回答/却下、応答中フラグ、送信時のスクロール、キャンセル、エラー報告）を検証する。
 describe('ChatPane ChatSurface convergence (slice 4)', () => {
+  // 【補足】ChatSurface 経由で描画し、AskUserQuestion の回答と却下が正しいコントローラ経路で送られ、
+  // isResponding が伝わり、送信時にトランスクリプトが最下部へスクロールすること。
   it('renders through ChatSurface, routes AskUserQuestion submit and dismiss, forwards isResponding, and scrolls transcript on submit', async () => {
     streamingStateValue = 'responding';
     pendingPermission = {
@@ -4766,6 +5089,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     expect(latestChatEditorProps.workspaceFeaturesEnabled).toBe(true);
 
     // Submit answers through ChatSurface -> controller.respondQuestion.
+    // 回答の送信は ChatSurface -> controller.respondQuestion を通る。
     await act(async () => {
       const ok = await latestAskUserQuestionProps.onConfirm(
         'ask-1',
@@ -4779,6 +5103,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     });
 
     // Dismissing a fresh question routes through controller.respondApproval.
+    // 新しい質問の却下は controller.respondApproval を通る。
     pendingPermission = {
       id: 'ask-2',
       options: [
@@ -4800,6 +5125,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     expect(submitPermission).toHaveBeenCalledWith('ask-2', 'reject-once');
 
     // Submitting a prompt calls scrollToBottom through ChatSurface.transcriptRef.
+    // プロンプト送信時は ChatSurface.transcriptRef 経由で scrollToBottom が呼ばれる。
     pendingPermission = null;
     streamingStateValue = 'idle';
     rerender();
@@ -4809,6 +5135,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     expect(transcriptScrollToBottom).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】読み取り専用ではエディタを隠すが、入力欄の状態表示（status chrome）はマウントしたまま承認中の非表示制御も保つこと。
   it('keeps composer status chrome mounted and approval-hidden while hiding the editor in readOnly mode', () => {
     connectionState.runtimeStopped = true;
     render({ readOnly: true });
@@ -4833,6 +5160,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     );
   });
 
+  // 【補足】respondToPermission が false を返したら、ExitPlanMode の引き継ぎロックを解放すること。
   it('releases ExitPlanMode handoff lock when respondToPermission returns false', async () => {
     connectionState.currentMode = 'plan';
     connectionState.planExecutionMode = 'yolo';
@@ -4856,6 +5184,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     expect(latestChatEditorProps.modeControlsDisabled).toBe(false);
   });
 
+  // 【補足】許可応答の失敗やモードロックの原因を、onError へ元の原因のまま 1 回だけ報告する（二重報告しない）こと。
   it('preserves original permission failure and mode-lock causes in onError without double reporting', async () => {
     const onError = vi.fn();
     connectionState.currentMode = 'plan';
@@ -4872,6 +5201,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     render({ onError });
 
     // Same-tick mode lock surfaces the localized mode.changePending error once.
+    // 同じティックのモードロックは、ローカライズされた mode.changePending エラーとして 1 回だけ表に出る。
     await act(async () => {
       latestChatEditorProps.onSelectMode('yolo');
       await expect(
@@ -4893,6 +5223,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     onError.mockClear();
 
     // Transport failure surfaces the original daemon error once.
+    // 通信（transport）の失敗は、デーモンの元のエラーとして 1 回だけ表に出る。
     const transportErr = new Error('daemon says: plan mode changed');
     respondToPermission.mockRejectedValueOnce(transportErr);
     await act(async () => {
@@ -4909,6 +5240,8 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     // Mount the real AskUserQuestion card: a failed dismissal must report the
     // original cause exactly once (no double report from card + pane) and leave
     // no stale record for a subsequent tool-approval refusal.
+    // 本物の AskUserQuestion カードをマウントする。却下に失敗したら元の原因をちょうど 1 回だけ報告し
+    // （カードとペインの両方から二重に報告しない）、後続のツール承認の拒否に古い記録を残さないこと。
     onError.mockClear();
     renderRealAskUserQuestion = true;
     pendingPermission = {
@@ -4941,6 +5274,8 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
 
     // Next tool-approval refusal (returning false with no thrown cause) must
     // surface the generic approval-rejection fallback, not the stale dismissErr.
+    // 次のツール承認の拒否（例外なしで false を返す）は、古い dismissErr ではなく汎用の「承認拒否」の
+    // フォールバックメッセージを出さなければならない。
     onError.mockClear();
     renderRealAskUserQuestion = false;
     pendingPermission = {
@@ -4963,6 +5298,8 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     );
   });
 
+  // 【補足】停止ボタンは ChatSurface の controller.cancel() を通り、キャンセル失敗の原因を 1 回だけ報告し、
+  // アンマウント後に遅れて届いたエラーは報告しないこと。
   it('routes Stop through ChatSurface controller.cancel(), preserving the cancel cause once and suppressing late errors after unmount', async () => {
     const onError = vi.fn();
     streamingStateValue = 'responding';
@@ -4982,11 +5319,13 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     expect(onError).toHaveBeenCalledWith(cancelErr, 'Failed to cancel request');
 
     // Controller phase returns to idle when streaming stops.
+    // ストリーミングが止まると、コントローラのフェーズはアイドルに戻る。
     streamingStateValue = 'idle';
     rerender({ onError });
     expect(latestTranscriptViewportProps.isResponding).toBe(false);
 
     // A late cancel failure settling after unmount must not report an error.
+    // アンマウント後に遅れて確定したキャンセル失敗では、エラーを報告してはいけない。
     onError.mockClear();
     streamingStateValue = 'responding';
     rerender({ onError });
@@ -5011,6 +5350,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】停止が成功した場合、キャンセルはちょうど 1 回だけ送られ、エラーは報告されないこと。
   it('sends exactly one cancel and reports no error when Stop resolves', async () => {
     const onError = vi.fn();
     streamingStateValue = 'responding';
@@ -5028,6 +5368,7 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じティックで 2 回の停止がどちらも失敗した場合、それぞれの原因を FIFO（先入れ先出し）順で報告すること。
   it('preserves FIFO error causes when two concurrent Stop attempts reject in the same tick', async () => {
     const onError = vi.fn();
     streamingStateValue = 'responding';
@@ -5079,6 +5420,8 @@ describe('ChatPane ChatSurface convergence (slice 4)', () => {
     );
   });
 
+  // 【補足】テストごとに TranscriptViewport のキャプチャがリセットされ、DaemonTranscriptViewport と
+  // DAEMON_STATUS_CARD_RENDERERS が TranscriptViewport に配線されていること。
   it('resets viewport captures between tests and wires DaemonTranscriptViewport and DAEMON_STATUS_CARD_RENDERERS into TranscriptViewport', () => {
     expect(
       latestTranscriptViewportProps.sessionViewportComponent,

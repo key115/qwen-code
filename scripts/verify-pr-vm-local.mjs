@@ -22,7 +22,41 @@
  *
  * Never silently downgrades `hardware-isolated` to `container` or bare `host`,
  * and never accepts model API keys on CLI argv.
+ *
+ * 日本語
+ * ローカルマシン上で、ハードウェア分離（hardware-isolated: microVM）された `/verify-pr` を
+ * 1 コマンドで実行するオーケストレーター（Phase 3B）。
+ *
+ * ホスト側が持つ既存の検証部品を端から端までつなぐ:
+ *   1. `discoverLocalVmDefaults()` + `probeHostCapabilities()` + `selectBackend()`
+ *      （既定のバイナリ/イメージを探し、ホストの能力を調べ、バックエンドを選ぶ）
+ *   2. `verify-pr-prepare.mjs --execution microvm --context-out <host-path>`
+ *      （PR 情報を集めたコンテキストスナップショットをホスト側に作る）
+ *   3. `verify-pr-guard.mjs --snapshot`（開始時点の PR 状態を記録）
+ *   4. `runHardwareRound({ stageAssets: true, runChecker: true, verifyLivePid: true })`
+ *      — Firecracker+jailer（Linux）または Seatbelt で閉じ込めた vfkit（macOS）を起動し、
+ *      NIC（ネットワークカード）を持たない VM 内で、vsock のポート 52/53/54 経由で
+ *      ゲスト側の `qwen` CLI ワークロードを動かす。終了後 VM を破棄し、ホスト側にだけ
+ *      `execution-record.json` と `boundary.json (mode: "microvm")` を書き、
+ *      `verify-pr-check.mjs` を実行する。
+ *   5. `verify-pr-guard.mjs --snapshot`（終了時）+ `--compare`
+ *      （実行中に PR へ新しい push 等がなかったか比較）
+ *
+ * `hardware-isolated` を `container` や素の `host` 実行へ黙ってダウングレードすることは決してなく、
+ * モデルの API キーをコマンドライン引数（argv）で受け取ることも決してない。
  */
+
+// 【補足】このファイルの役割:
+// verify-pr スキル（.qwen/skills/verify-pr/SKILL.md）が、信頼済みクローン上の
+// `scripts/verify-pr-vm-local.mjs` を `--preflight`（準備確認）や PR 番号付きで呼び出す。
+// 信頼できない PR のコードを、ホストから強く隔離された microVM の中で `qwen` に検証させるのが目的。
+// 実際の VM 起動・入出力・後片付けは ./verify-pr-vm-runner.mjs の runHardwareRound() が担当し、
+// このファイルは「引数解析 → 認証情報解決 → 事前確認 → prepare → guard → ラウンド実行 → guard 比較」
+// という全体の段取りと、各段階での失敗の返し方（{ ok:false, stage, errors }）を担当する。
+// 関連: ./verify-pr-vm-host.mjs（ホスト能力の調査）、./verify-pr-vm-dep-gateway.mjs（依存取得ゲートウェイ）、
+// テスト: scripts/tests/verify-pr-vm-local.test.js。
+// 【補足】API キーを argv で受け取らないのは、ps コマンド等で他ユーザーから見えたり、
+// シェル履歴に残ったりするのを防ぐため。
 
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -59,6 +93,9 @@ import {
   selectBackend,
 } from './verify-pr-vm-runner.mjs';
 
+// 【補足】同じ scripts/ ディレクトリにある補助スクリプトの絶対パス。
+// `new URL('./x', import.meta.url)` は ESM で「このファイルからの相対パス」を得る定番の書き方
+// （CommonJS の __dirname の代わり）。子プロセス `node <script>` として起動するのに使う。
 const PREPARE_SCRIPT = fileURLToPath(
   new URL('./verify-pr-prepare.mjs', import.meta.url),
 );
@@ -66,6 +103,10 @@ const GUARD_SCRIPT = fileURLToPath(
   new URL('./verify-pr-guard.mjs', import.meta.url),
 );
 
+// 【補足】入力検証用の正規表現と既定値。
+// - MIN_FSIZE_BYTES / FSIZE_HEADROOM_BYTES: Firecracker の jailer に渡す「書き込めるファイルサイズ上限」
+//   （rlimit fsize）。rootfs のコピーより小さいと VM が起動できないため、rootfs サイズ + 1GiB 以上、最低 4GiB にする。
+// - HASH_CHUNK_BYTES: 大きな rootfs をメモリに全部載せずに SHA-256 を計算するための読み込み単位。
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}$/;
@@ -109,6 +150,8 @@ the environment or store it in a mode-600 file at --api-key-file /
 REVIEW_OPENAI_KEY_FILE (default: ~/.config/qwen-verify/review-openai-key).
 `;
 
+// 【補足】`--help` で表示する使い方の文字列（上）。
+// 【補足】正の整数かを検証する。例外を投げず { value, error } を返す（呼び出し側で opts.error に積む方式）。
 function parsePositiveInt(label, raw) {
   if (!/^[1-9]\d*$/.test(String(raw))) {
     return { value: null, error: `${label} must be a positive integer` };
@@ -120,6 +163,14 @@ function parsePositiveInt(label, raw) {
   return { value: num, error: null };
 }
 
+// 【補足】コマンドライン引数を解析して opts オブジェクトを返す。
+// エラーは例外ではなく opts.error に文字列で入れて即 return する（main() が exit 2 にする）。
+// 処理の流れ:
+//   1. 1 つずつ引数を見て対応するフィールドに格納（値を取るフラグは take() で次の要素を読む）
+//   2. `--api-key` は値に関係なく即拒否（キーを argv に載せさせないため）
+//   3. --preflight ならここで終了（PR 番号などは不要）
+//   4. 通常実行では PR 番号・--repo・--pr-clone を必須とし、
+//      --skip-prepare と --context/--context-sha256 の組み合わせ整合性を確認する
 export function parseLocalCliArgs(argv) {
   const opts = {
     help: false,
@@ -159,6 +210,8 @@ export function parseLocalCliArgs(argv) {
     error: null,
   };
 
+  // 【補足】フラグの次の要素を値として取り出す。値が無い・空・別のフラグ（--で始まる）なら
+  // opts.error を設定して null を返す。呼び出し側は値を使ったあと i += 1 で読み飛ばす。
   const take = (flag, idx) => {
     const val = argv[idx + 1];
     if (val === undefined || val.trim() === '' || val.startsWith('--')) {
@@ -379,6 +432,8 @@ export function parseLocalCliArgs(argv) {
     opts.error = '--pr-clone <dir> is required';
     return opts;
   }
+  // 【補足】--skip-prepare は「既に作ったコンテキストを使う」モード。改ざん検知のため、
+  // パスと期待 SHA-256 の両方を必須にする。逆に prepare する場合にこれらを渡すのは矛盾なので拒否。
   if (opts.skipPrepare) {
     if (!opts.contextPath || !opts.contextSha256) {
       opts.error =
@@ -397,6 +452,12 @@ export function parseLocalCliArgs(argv) {
   return opts;
 }
 
+// 【補足】ファイルの SHA-256 をチャンク（256KiB）単位で計算する。安全のため次を強制する:
+//   - O_NOFOLLOW: シンボリックリンクなら開かない（ELOOP → 「symlink 不可」エラーに変換）
+//   - O_NONBLOCK: FIFO（名前付きパイプ）などで open がブロックし続けるのを防ぐ
+//   - 開いた fd に対して fstat し、通常ファイルかつハードリンク数 1 であることを確認
+// 「確認したパス」と「読んだ実体」がすり替えられる TOCTOU（検査と使用の時間差）攻撃を避けるため、
+// パスではなく開いた fd に対して検査している。戻り値は { sha256, bytes }。
 function sha256ChunkedSingleLinkFile(filePath, label) {
   let fd;
   try {
@@ -433,6 +494,10 @@ function sha256ChunkedSingleLinkFile(filePath, label) {
   }
 }
 
+// 【補足】VM のゴールデンイメージ（kernel / rootfs / initramfs）が使える状態かを調べる。
+// 例外は投げず { ok, reason, path, bytes } を返し、reason（例: "rootfs-symlink-refused"）は
+// preflight の missing 一覧にそのまま積まれる。symlink・非通常ファイル・ハードリンク・空ファイルを拒否する。
+// ok のときの path は realpath 済みの実体パス。
 function inspectRegularAsset(filePath, label) {
   if (!filePath) return { ok: false, reason: `${label}-missing`, bytes: 0 };
   const abs = resolve(filePath);
@@ -468,6 +533,20 @@ function inspectRegularAsset(filePath, label) {
 /**
  * Resolves upstream URL, model identifier, and host-only API key from explicit
  * options, environment variables, or a mode-600 key file.
+ *
+ * 日本語
+ * 上流（upstream）モデル API の URL、モデル識別子、そしてホスト側だけで保持する API キーを、
+ * 明示オプション・環境変数・パーミッション 600 のキーファイルのいずれかから決定する。
+ *
+ * 【補足】優先順位:
+ *   - URL: 引数 upstreamUrl → REVIEW_OPENAI_BASE_URL → OPENAI_BASE_URL（http/https のみ）
+ *   - モデル: 引数 model → QWEN_VERIFY_MODEL → OPENAI_MODEL（MODEL_ID_RE で形式チェック）
+ *   - キー: 環境変数 REVIEW_OPENAI_API_KEY → キーファイル（apiKeyFile → REVIEW_OPENAI_KEY_FILE →
+ *     ~/.config/qwen-verify/review-openai-key）の 1 行目
+ * キーファイルは symlink 不可・通常ファイル・グループ/他者が読めない（mode & 0o077 === 0）ことを要求する。
+ * 戻り値の apiKeySource はキーの出どころ（値そのものではない）で、ログに出しても安全な情報。
+ * ここで得た apiKey は VM には渡らず、ホスト側のモデルプロキシ（runHardwareRound の modelProxy）
+ * だけが使う。ゲスト VM はキーを知らないままプロキシ経由で LLM を呼ぶ。
  */
 export function resolveLocalModelCredentials({
   upstreamUrl = null,
@@ -580,6 +659,10 @@ export function resolveLocalModelCredentials({
   }
 }
 
+// 【補足】verify-pr-prepare.mjs が標準出力に書く人間向けのサマリー
+// （例: "  context /path/pr123.json"、"  context-sha256 <64桁hex>"）から、
+// コンテキストファイルのパス・ハッシュ・成果物ディレクトリ・実行モードを抜き出す。
+// 行頭が空白で始まる「キー 値」形式を前提にしており、見つからない項目は null のまま。
 export function parsePrepareOutput(stdout) {
   const out = {
     contextPath: null,
@@ -603,6 +686,20 @@ export function parsePrepareOutput(stdout) {
 /**
  * Probes local host hardware capabilities, discovers default binaries and
  * golden assets, and checks readiness for a hardware-isolated microVM round.
+ *
+ * 日本語
+ * ローカルホストのハードウェア能力を調べ、既定のバイナリとゴールデンイメージ（golden assets）を探し、
+ * ハードウェア分離 microVM ラウンドを実行できる状態かを確認する。
+ *
+ * 【補足】手順:
+ *   1. discoverLocalVmDefaults(): firecracker/jailer/vfkit や kernel/rootfs の既定パスを探す
+ *   2. probeCapabilities(): /dev/kvm が使えるか、vfkit/Seatbelt が使えるか等を実際に調べる
+ *   3. selectBackend(): hardware-isolated を満たすバックエンド（firecracker / vfkit）を選ぶ
+ *   4. kernel・rootfs（vfkit なら initramfs も）が使えるファイルかを検査する
+ * 足りないものは missing 配列に理由文字列で積み、ready = missing が空かつバックエンド決定済み。
+ * 引数の多くは既定値付きで、テストからプラットフォームや probe 関数を差し替えられるようにしている
+ * （依存性注入: Java のコンストラクタインジェクションに近い使い方）。
+ * `--preflight` 実行時（main）と runLocalMicrovmRound() の手順 2 から呼ばれる。
  */
 export function preflightLocalMicrovm({
   platform = process.platform,
@@ -665,6 +762,8 @@ export function preflightLocalMicrovm({
     providerConfigured: false,
   });
 
+  // 【補足】バックエンドを選べなかった場合、原因が分かるよう probe が挙げた理由も
+  // プラットフォームごとに「firecracker:…」「vfkit:…」の形で追加する。
   const missing = [];
   if (selection.error || !selection.backend) {
     missing.push(selection.error ?? 'no hardware-isolated backend available');
@@ -686,6 +785,8 @@ export function preflightLocalMicrovm({
   const rootfsCheck = inspectRegularAsset(defaults.rootfsPath, 'rootfs');
   if (!rootfsCheck.ok) missing.push(rootfsCheck.reason);
 
+  // 【補足】initramfs は macOS の vfkit では必須。firecracker では任意なので、
+  // 指定があれば検査はするが、不備があっても missing には積まない。
   let initramfsCheck = { ok: true, reason: null, path: null, bytes: 0 };
   if (selection.backend === 'vfkit') {
     initramfsCheck = inspectRegularAsset(defaults.initramfsPath, 'initramfs');
@@ -720,6 +821,8 @@ export function preflightLocalMicrovm({
   };
 }
 
+// 【補足】子プロセスを同期実行する既定の実装。runLocalMicrovmRound() の runCommand 引数で
+// テスト用のスタブに差し替えられる。出力は最大 32MiB まで受け取る。
 function defaultRunCommand(cmd, args, options = {}) {
   return spawnSync(cmd, args, {
     encoding: 'utf8',
@@ -728,6 +831,14 @@ function defaultRunCommand(cmd, args, options = {}) {
   });
 }
 
+// 【補足】candidatePath が parentReal（realpath 済みのディレクトリ）と同じか、その配下かを判定する。
+// 用途: 出力先や jail ディレクトリ等が PR クローンの中に置かれていないことの確認。
+// PR クローンの中身は信頼できないコードが触れうる場所なので、ホスト専用ファイルをそこに置くと
+// 改ざんや情報漏えいの危険がある。
+// まだ存在しないパスにも対応するため:
+//   1. 存在する祖先ディレクトリまでさかのぼり、残りのパス要素を suffix に貯める
+//   2. 存在する祖先だけ realpath（シンボリックリンク解決）して suffix をつなぎ直す
+//   3. 生のパスと正規化後のパスの両方で前方一致を確認する（symlink 経由のすり抜け防止）
 function isSameOrInside(parentReal, candidatePath) {
   const abs = resolve(candidatePath);
   let cursor = abs;
@@ -753,6 +864,8 @@ function isSameOrInside(parentReal, candidatePath) {
   );
 }
 
+// 【補足】子プロセス（prepare / guard）に渡す環境変数からモデル API キーを取り除く。
+// これらのツールはキーを必要としないので、最小権限の原則で渡さない。
 function stripModelKeyEnv(env) {
   const clean = { ...env };
   delete clean.REVIEW_OPENAI_API_KEY;
@@ -760,6 +873,7 @@ function stripModelKeyEnv(env) {
   return clean;
 }
 
+// 【補足】UTC の "YYYYMMDD-HHMMSS" 形式文字列を作る（実行ディレクトリ名に使う）。
 function formatTimestamp(now = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return (
@@ -772,6 +886,19 @@ function formatTimestamp(now = new Date()) {
  * Runs a complete local hardware-isolated `/verify-pr` round:
  * preflight -> prepare (--execution microvm) -> guard start ->
  * runHardwareRound (+ verify-pr-check) -> guard compare.
+ *
+ * 日本語
+ * ローカルでハードウェア分離された `/verify-pr` を 1 ラウンド完全に実行する:
+ * preflight → prepare（--execution microvm）→ guard 開始 →
+ * runHardwareRound（+ verify-pr-check）→ guard 比較。
+ *
+ * 【補足】戻り値は常にオブジェクトで、失敗時も例外ではなく
+ * `{ ok: false, stage: '<失敗した段階>', errors: [...], elapsedMs }` を返す。
+ * stage は 'validate' / 'credentials' / 'preflight' / 'prepare' / 'select-backend' /
+ * 'guard-start' / 'round' / 'guard-compare' / 'complete' のいずれか。
+ * 成功時は verdict（判定結果）、レポート/コメントのパス、実行記録などを含む。
+ * 引数の後半（runCommand, probeCapabilities, runRound, launchBackend, applyChown など）は
+ * テスト用の差し替え口。async 関数なので Promise を返す（runRound が非同期のため）。
  */
 export async function runLocalMicrovmRound({
   pr,
@@ -825,6 +952,7 @@ export async function runLocalMicrovmRound({
   const errors = [];
 
   // 1. Validate PR clone and model credentials before any side effects.
+  // 1. 副作用（ディレクトリ作成や子プロセス起動）を起こす前に、PR クローンとモデル認証情報を検証する。
   const absClone = resolve(prClone);
   if (!existsSync(absClone) || !lstatSync(absClone).isDirectory()) {
     return {
@@ -854,6 +982,8 @@ export async function runLocalMicrovmRound({
     };
   }
 
+  // 【補足】前回ラウンドのレポート（任意）。再検証時に「前回からの差分」をゲストに伝えるため読む。
+  // PR クローン外にあること・symlink でない通常ファイル・4MiB 以下であることを確認してから読み込む。
   let previousReport = null;
   if (previousReportPath) {
     const prevAbs = resolve(previousReportPath);
@@ -896,6 +1026,7 @@ export async function runLocalMicrovmRound({
   }
 
   // 2. Host preflight (never silently downgrades).
+  // 2. ホストの事前確認（決して黙ってダウングレードしない）。準備不足なら stage:'preflight' で失敗を返す。
   const preflight = preflightLocalMicrovm({
     platform,
     arch,
@@ -930,6 +1061,8 @@ export async function runLocalMicrovmRound({
   }
 
   // Pin golden rootfs digest if a manifest provided imageSha256.
+  // マニフェストに imageSha256 があれば、ゴールデン rootfs のハッシュを照合して固定（pin）する。
+  // 【補足】rootfs がすり替えられていれば、改ざんされたゲスト OS で検証してしまうのを防ぐ。
   if (preflight.assets.expectedRootfsSha256) {
     try {
       const actualRootfs = sha256ChunkedSingleLinkFile(
@@ -959,6 +1092,13 @@ export async function runLocalMicrovmRound({
   }
 
   // 3. Allocate private host directories outside the PR clone.
+  // 3. PR クローンの外側に、ホスト専用の非公開ディレクトリを確保する。
+  // 【補足】
+  //   - runId: "p<PR番号>-<ランダム6桁hex>"（jail パスやソケット名に使うので 32 文字以内に切る）
+  //   - runRoot: 既定は ~/.cache/qwen-verify/microvm-pr<n>-<時刻>-<乱数>（--out-dir で変更可）
+  //   - jail ベース: Linux は /tmp/qc-vm-jail、macOS は $TMPDIR/qc-vm。UNIX ソケットのパス長制限
+  //     （約 104〜108 バイト）に収めるため短いパスにしている
+  //   - どれも PR クローン内なら拒否し、作成したディレクトリは 0700（所有者のみ）にする
   let resolvedHome = homeDir;
   if (resolvedHome === null) {
     try {
@@ -1008,6 +1148,11 @@ export async function runLocalMicrovmRound({
   const realRunRoot = realpathSync(runRoot);
   const hostToolEnv = stripModelKeyEnv(env);
 
+  // 【補足】runRoot 配下のサブディレクトリ:
+  //   context/  prepare が作るコンテキスト JSON
+  //   launcher/ VM 起動用のファイル（runHardwareRound が使用）
+  //   vault/    ゲストから回収した成果物（verdict.txt / report.md / comment.md など）
+  //   guard/    guard のスナップショット（start.json / now.json）
   const contextDir = join(realRunRoot, 'context');
   const launcherDir = join(realRunRoot, 'launcher');
   const vaultDir = join(realRunRoot, 'vault');
@@ -1018,6 +1163,10 @@ export async function runLocalMicrovmRound({
   }
 
   // 4. Host prepare (--execution microvm) or validate pre-prepared host context.
+  // 4. ホスト側で prepare（--execution microvm）を実行するか、事前に用意されたコンテキストを検証する。
+  // 【補足】--skip-prepare 時は渡されたファイルのハッシュを自分で計算し、期待値と一致しなければ中止。
+  // 通常時は verify-pr-prepare.mjs を PR クローンを cwd にして実行し、その出力から
+  // コンテキストのパスとハッシュを読み取る（parsePrepareOutput）。
   let activeContextPath;
   let activeContextSha256;
   if (skipPrepare) {
@@ -1098,6 +1247,9 @@ export async function runLocalMicrovmRound({
     activeContextSha256 = parsedPrep.contextSha256;
   }
 
+  // 【補足】コンテキストスナップショットを読み、検証に必要な base/head のコミット ID があるか確認する。
+  // executionApproval（ホスト上で直接実行する承認情報）が含まれていれば、microvm モードと
+  // 矛盾する（別モードで prepare された）ので拒否する。
   let snapshot;
   try {
     snapshot = JSON.parse(readFileSync(activeContextPath, 'utf8'));
@@ -1128,6 +1280,8 @@ export async function runLocalMicrovmRound({
     };
   }
 
+  // 【補足】prepare が PR の信頼度から決めた実行クラス（無ければ hardware-isolated）で、
+  // preflight で選んだバックエンドが本当に使えるかを改めて確認する。
   const executionClass =
     snapshot.trustClassification?.executionClass ?? 'hardware-isolated';
   const backendChoice = selectBackend({
@@ -1150,6 +1304,9 @@ export async function runLocalMicrovmRound({
   }
 
   // 5. Pre-publish guard start snapshot.
+  // 5. 公開前ガード（pre-publish guard）の開始時スナップショットを取る。
+  // 【補足】検証中に PR へ新しいコミットやコメントが来ると、結果が古い head に対するものになる。
+  // 開始時と終了時の PR 状態を比べ、変化があれば結果を「dirty」として扱うための記録。
   const guardStartPath = join(guardDir, 'start.json');
   const guardNowPath = join(guardDir, 'now.json');
   if (!skipGuard) {
@@ -1179,9 +1336,16 @@ export async function runLocalMicrovmRound({
   }
 
   // 6. Build launch plan with short socket paths and execute hardware round.
+  // 6. 短いソケットパスで起動計画（launch plan）を作り、ハードウェアラウンドを実行する。
+  // 【補足】vsock ポートの割り当て（ゲスト ⇔ ホストの通信路。VM には NIC が無いのでこれが唯一の経路）:
+  //   52: ゲストからの結果出力の回収 / 53: ホストからの入力（リポジトリ・コンテキスト）配信 /
+  //   54: モデルプロキシ（LLM 呼び出し）/ 55: 依存パッケージ取得ゲートウェイ（有効時のみ）
+  // 【推測】52〜54 の用途は runner 側の vsockPort / inputVsockPort / modelVsockPort の名前から判断。
   mkdirSync(resolvedJailBase, { recursive: true, mode: 0o755 });
   const realJailBase = realpathSync(resolvedJailBase);
 
+  // 【補足】依存取得ゲートウェイは明示的に有効化したときだけ使う（オプトイン）。
+  // 関連オプションのどれかが指定されていれば有効とみなす。
   const depEnabled = Boolean(
     enableDepGateway ||
       depGatewayOptions ||
@@ -1189,6 +1353,11 @@ export async function runLocalMicrovmRound({
       (Array.isArray(depAllowedHosts) && depAllowedHosts.length > 0),
   );
 
+  // 【補足】バックエンドごとに起動計画を組み立てる。
+  //   - firecracker（Linux/KVM）: jailer で chroot・非 root UID/GID・rlimit を掛けて起動する。
+  //     bootArgs の init=/opt/poc/init がゲスト内の最初のプロセス、qwen.workload_timeout で
+  //     ゲスト側ワークロードの制限時間を渡す。
+  //   - vfkit（macOS）: Seatbelt プロファイル（vfkit.sb）で閉じ込め、カーネル等は jail 配下へコピーして使う。
   let plan;
   let backendVersion;
   if (backendChoice.backend === 'firecracker') {
@@ -1247,6 +1416,10 @@ export async function runLocalMicrovmRound({
     backendVersion = preflight.probe.vfkit?.vfkitVersion ?? 'vfkit';
   }
 
+  // 【補足】依存取得ゲートウェイの設定を組み立てる。既定のミラー一覧（DEFAULT_ALLOWED_MIRRORS）を基に、
+  // --dep-npm-mirror があれば npm ミラーを差し替える（https のみ、URL に認証情報埋め込み禁止）。
+  // ゲートウェイは許可リスト（allowlist）のホストにしか接続しないので、リダイレクト先 CDN 等は
+  // --dep-allow-host で追加する。
   let resolvedDepGateway = null;
   if (depEnabled) {
     const mirrors = {
@@ -1299,6 +1472,8 @@ export async function runLocalMicrovmRound({
     };
   }
 
+  // 【補足】root で firecracker を使うときだけ、jail に置くファイルの所有者を VMM 用の
+  // 非 root UID/GID に chown する（非 root の VMM プロセスが読めるようにするため）。
   const effectiveApplyChown =
     applyChown !== null
       ? applyChown
@@ -1306,6 +1481,12 @@ export async function runLocalMicrovmRound({
         typeof process.getuid === 'function' &&
         process.getuid() === 0;
 
+  // 【補足】ラウンド本体（verify-pr-vm-runner.mjs の runHardwareRound）を実行する。主な引数:
+  //   - approvedRoots: ホストが書き込んでよいディレクトリの上限（この外への書き込みは拒否される）
+  //   - stageAssets: ゴールデン kernel/rootfs を jail 内へコピーして使う（元ファイルは変更しない）
+  //   - roundInput: ゲストに渡すリポジトリと base/head コミット、前回レポート
+  //   - modelProxy: ホスト側の LLM プロキシ設定（API キーはここにだけ渡る）
+  //   - collectorOptions: ゲストからの結果受信の待ち時間（ワークロード制限時間 + 120 秒以上）
   const roundResult = await runRound({
     contextPath: activeContextPath,
     contextSha256: activeContextSha256,
@@ -1358,6 +1539,9 @@ export async function runLocalMicrovmRound({
   }
 
   // 7. Pre-publish guard end snapshot & compare.
+  // 7. 公開前ガードの終了時スナップショットを取り、開始時と比較する。
+  // 【補足】guardStatus は 'skipped'（--skip-guard）/ 'clean'（変化なし）/ 'dirty'（変化あり or 失敗）。
+  // ラウンドが失敗していても guard は実行する（状況を報告に含めるため）。
   let guardStatus = 'skipped';
   let guardOutput = '';
   if (!skipGuard) {
@@ -1408,6 +1592,9 @@ export async function runLocalMicrovmRound({
     }
   }
 
+  // 【補足】vault から判定結果を読み、最終結果オブジェクトを組み立てる。
+  // ok はラウンド成功かつ guard が clean/skipped のときだけ true。
+  // stage は失敗箇所: ラウンドは成功したが guard が dirty なら 'guard-compare'。
   const verdictPath = join(vaultDir, 'verdict.txt');
   const reportPath = join(vaultDir, 'report.md');
   const commentPath = join(vaultDir, 'comment.md');
@@ -1450,6 +1637,9 @@ export async function runLocalMicrovmRound({
   };
 }
 
+// 【補足】CLI のエントリーポイント。戻り値は終了コード:
+//   0 = 成功（preflight なら ready）、1 = 失敗（未準備・ラウンド失敗・例外）、2 = 引数エラー。
+// 結果は JSON で標準出力に書く（呼び出し元のスキルがそれを読む）。
 async function main(argv) {
   const opts = parseLocalCliArgs(argv);
   if (opts.help) {
@@ -1525,6 +1715,9 @@ async function main(argv) {
   }
 }
 
+// 【補足】直接実行されたときだけ main を動かす（テストから import されたときは動かない）。
+// process.exit() ではなく process.exitCode を設定するのは、標準出力の書き込みが
+// 終わる前にプロセスが強制終了されるのを避けるため。
 if (isEntryPoint(import.meta.url, process.argv[1])) {
   main(process.argv.slice(2)).then(
     (code) => {

@@ -17,6 +17,13 @@
 use cua_driver_testkit::{Driver, McpDriver, RawDriver};
 use std::collections::BTreeSet;
 
+// 【補足】このファイルの役割: tools/list で公開される各ツールの inputSchema（JSON Schema 形式の引数定義）が、
+// 決められた形を保っているかを確認する。LLM はこのスキーマを読んで引数を組み立てるため、
+// フィールドや列挙値（enum）が消えると、エージェントはその機能を使えなくなる（コードは動いても「見えない」状態）。
+// 【注意: 実装との差異】冒頭の説明は「ツールは呼び出さない」とあるが、下の
+// legacy_page_mutation_requires_unrestricted_launch_and_operator_opt_in と linux_cursor_motion_knobs_are_applied は
+// 実際に tools/call でツールを呼び出している。スキーマだけを見るのは tools_list_schema_shape のみ。
+
 #[test]
 fn tools_list_schema_shape() {
     //! `type_text_chars` is an accepted-but-deprecated invoke alias that stays
@@ -40,6 +47,9 @@ fn tools_list_schema_shape() {
         .as_array()
         .expect("tools array");
 
+    // 【補足】2 つの小さなヘルパー（クロージャ。Java のラムダに相当し、外側の tools を参照できる）。
+    // - properties(name): 指定ツールの inputSchema.properties を返す。見つからなければ panic。
+    // - enum_contains(schema, v): スキーマの enum 配列に v が含まれるか。
     let properties = |name: &str| {
         &tools
             .iter()
@@ -126,6 +136,13 @@ fn tools_list_schema_shape() {
         }
     }
 
+    // 【補足】delivery_mode（background=前面に出さず裏で入力 / foreground=前面に出して入力）を受け付けるツールの確認。
+    // 次の 3 つが「完全に同じ集合」であることを求める:
+    //   1. DELIVERY_MODE_TOOLS（このテストの期待リスト）
+    //   2. inputSchema に delivery_mode フィールドを持つツール
+    //   3. capabilities に input.delivery_mode を宣言するツール
+    // スキーマと機能宣言がずれると、機能宣言で振り分ける利用側が「使えないツールを選ぶ」「使えるのに選ばない」事故を起こす。
+    // BTreeSet はソート済み集合（Java の TreeSet 相当）。assert_eq! で比較したとき差分が読みやすい。
     const DELIVERY_MODE_TOOLS: &[&str] = &[
         "click",
         "double_click",
@@ -196,6 +213,8 @@ fn tools_list_schema_shape() {
         properties("set_config")["capture_scope"].is_null(),
         "persistent set_config.capture_scope must remain retired"
     );
+    // 【補足】新方式: 操作ごとに scope（window=対象ウィンドウだけ / desktop=デスクトップ全体）を指定できることの確認。
+    // 一方、設定として永続化する set_config.capture_scope は廃止済みで、復活していないことを上で確認している。
     for action in [
         "click",
         "type_text",
@@ -276,6 +295,13 @@ fn tools_list_schema_shape() {
     }
 }
 
+// 【補足】page ツールの enable_javascript_apple_events（ブラウザに AppleScript からの JavaScript 実行を許可させる、
+// ブラウザ設定を書き換える危険な旧操作）が、多段の関門を通らないと実行されないことを確認する。
+// 1. 既定の起動では「requires unrestricted mode」で拒否される（信頼された起動設定が必要だと分かるメッセージ）。
+// 2. unrestricted + 危険承認 + 旧機能有効化の 3 つの環境変数を付けて起動しても、
+//    user_has_confirmed_enabling=false のままなら「ユーザー確認が必要」で拒否される。
+// 3. そのとき「disabled by default」が出ないこと＝デーモンが起動時の環境変数を確かに読んでいることも確認する。
+// 内側の { ... } ブロックは、最初の driver をブロック終了時に drop（プロセス終了）させるためのスコープ。
 #[test]
 fn legacy_page_mutation_requires_unrestricted_launch_and_operator_opt_in() {
     let args = serde_json::json!({
@@ -319,6 +345,8 @@ fn legacy_page_mutation_requires_unrestricted_launch_and_operator_opt_in() {
     );
 }
 
+// 【補足】Linux 専用。スキーマに載っているカーソル動作パラメーター（ベジェ曲線の膨らみ arc_size、ばね係数 spring、
+// 移動時間など）が、宣言だけでなく実際に受け付けられて設定値として反映されることを、応答の structuredContent で確認する。
 #[test]
 #[cfg(target_os = "linux")]
 fn linux_cursor_motion_knobs_are_applied() {

@@ -6,6 +6,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スタンドアロン版インストーラーのリリース成果物（各プラットフォーム向け
+// アーカイブ + SHA256SUMS）が揃っていて、ハッシュが一致することを検証する CLI。
+// - --dir: ローカルの dist/standalone ディレクトリを検証（余分なファイルや欠落も検出）
+// - --base-url: 公開済みのリリース URL から SHA256SUMS と各アーカイブをダウンロードしてハッシュを検証
+// - --list-release-asset-paths: 検証後、アップロード対象のファイルパスを 1 行ずつ出力
+// 呼び出し元: package.json の `verify:installation-release`、.github/workflows/sync-release-to-oss.yml
+// （OSS へのアップロード前後の検証）。テストは scripts/tests/install-script.test.js。
+// --base-url は外部から与えられる URL なので、https 限定・プライベートネットワーク禁止・リダイレクト禁止
+// といった SSRF（サーバー側リクエスト偽造）対策をしている。
+
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,10 +32,13 @@ import {
   sha256File,
 } from './release-script-utils.js';
 
+// 【補足】ESM には CommonJS の __filename / __dirname が無いので、import.meta.url から自前で作る定石。
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
+// 【補足】期待するアーカイブ名の一覧。'node' ランタイム版が通常リリース、'bun' 版は OpenTUI プレビュー
+// （--include-opentui-preview 指定時のみ期待する）。
 const EXPECTED_STANDALONE_ARCHIVE_NAMES =
   standaloneArchiveNamesFromReleaseTargets('node');
 const OPENTUI_PREVIEW_ARCHIVE_NAMES =
@@ -34,10 +47,16 @@ const OPENTUI_PREVIEW_ARCHIVE_NAMES =
 // Hosted installer scripts are served from a separate endpoint and are
 // intentionally not part of this set; they have their own staging path in
 // `package:hosted-installation`.
+//
+// 日本語
+// インストーラーの連鎖処理が GitHub Release 内に存在すると想定しているリリース成果物。
+// ホスト型のインストーラースクリプトは別のエンドポイントから配信されるので、意図的にこの集合には
+// 含めていない。それらは `package:hosted-installation` に独自のステージング経路を持つ。
 const EXPECTED_RELEASE_ASSET_NAMES = [
   ...EXPECTED_STANDALONE_ARCHIVE_NAMES,
   'SHA256SUMS',
 ];
+// 【補足】リモート取得 1 件あたりのタイムアウト（30 秒）。`30_000` の `_` は数値の桁区切り（Java と同じ書き方）。
 const REMOTE_FETCH_TIMEOUT_MS = 30_000;
 
 // Mirrors `build-standalone-release.js`'s archive-name derivation via the
@@ -45,6 +64,12 @@ const REMOTE_FETCH_TIMEOUT_MS = 30_000;
 // aligned across the two scripts: any new platform/extension or preview flavor
 // landing there has to be reflected here before a new target ships, otherwise
 // the verify and the build will disagree on expected filenames.
+//
+// 日本語
+// `build-standalone-release.js` のアーカイブ名の導出を、共有ヘルパー standaloneArchiveName() を介して
+// そのままなぞる。リリース対象とフレーバーは 2 つのスクリプト間で揃えておく必要がある。あちらに
+// 新しいプラットフォーム/拡張子やプレビューのフレーバーが加わったら、新しいターゲットを出荷する前に
+// ここにも反映しなければならない。さもないと、検証とビルドで期待するファイル名が食い違ってしまう。
 function standaloneArchiveNamesFromReleaseTargets(runtime) {
   return RELEASE_TARGETS.map(({ qwenTarget }) =>
     standaloneArchiveName(qwenTarget, runtime),
@@ -57,6 +82,8 @@ function standaloneArchiveNames({ includeOpentuiPreview = false } = {}) {
     : EXPECTED_STANDALONE_ARCHIVE_NAMES;
 }
 
+// 【補足】parseArgs()（release-script-utils.js）に渡す引数定義。type: 'value' は値を取るオプション、
+// 'flag' は真偽値のスイッチ。
 const ARG_DEFS = {
   '--dir': { key: 'dir', type: 'value' },
   '--base-url': { key: 'baseUrl', type: 'value' },
@@ -79,6 +106,7 @@ if (isMainModule(import.meta.url)) {
   }
 }
 
+// 【補足】引数に応じて 3 つのモード（一覧出力 / リモート検証 / ローカル検証）のどれか 1 つを実行する。
 async function main() {
   const args = parseArgs(process.argv.slice(2), ARG_DEFS);
   if (args.help) {
@@ -132,6 +160,11 @@ Options:
 `);
 }
 
+// 【補足】ローカルのリリースディレクトリを検証する手順:
+// 1. SHA256SUMS を読み、期待するアーカイブ名とエントリが過不足なく一致するか確認
+// 2. ディレクトリ内に想定外のファイルが無いか確認（誤って余計なものをアップロードしないため）
+// 3. 各アーカイブが通常ファイルとして存在し（シンボリックリンク不可）、SHA-256 が一致するか確認
+// 問題があれば fail() で例外を投げる。
 async function verifyReleaseDirectory(dir, options = {}) {
   const { silent = false, archiveNames = EXPECTED_STANDALONE_ARCHIVE_NAMES } =
     options;
@@ -171,6 +204,9 @@ async function verifyReleaseDirectory(dir, options = {}) {
   }
 }
 
+// 【補足】公開済みのリリース URL を検証する。SHA256SUMS をダウンロードしてエントリを確認し、
+// 各アーカイブをダウンロードしながらハッシュを計算して照合する。
+// fetchImpl はテストで fetch を差し替えるための注入ポイント。ログ用の URL は認証情報やクエリを伏せる。
 async function verifyReleaseBaseUrl(baseUrl, options = {}) {
   const {
     fetchImpl = fetch,
@@ -206,6 +242,7 @@ function readReleaseChecksums(dir) {
   return parseSha256Sums(fs.readFileSync(checksumPath, 'utf8'));
 }
 
+// 【補足】SHA256SUMS のエントリが、期待するアーカイブ名と「過不足なく」一致することを確認する。
 function assertExpectedChecksumEntries(
   checksums,
   expectedArchives = EXPECTED_STANDALONE_ARCHIVE_NAMES,
@@ -235,6 +272,9 @@ function releaseAssetPaths(
   );
 }
 
+// 【補足】各リモートアーカイブのハッシュを検証する。1 件失敗しても止めずに全件の失敗理由を集め、
+// 最後にまとめて報告する。全件失敗の場合は「--base-url 自体が間違っている」可能性が高いので、
+// 個別の理由ではなくその旨を示すメッセージにする。
 async function assertRemoteAssetChecksums(
   normalizedBaseUrl,
   checksums,
@@ -276,6 +316,9 @@ async function assertRemoteAssetChecksums(
   );
 }
 
+// 【補足】URL のレスポンス本文をストリームのまま SHA-256 ハッシュに流し込み、16 進文字列で返す。
+// 大きなアーカイブを全部メモリに載せないためにストリーム処理（pipeline）を使う。
+// Readable.fromWeb は fetch の Web ストリームを Node.js のストリームに変換する。
 async function fetchSha256(url, fetchImpl) {
   const displayUrl = redactUrlForLog(url);
   const response = await fetchWithTimeout(fetchImpl, url);
@@ -294,6 +337,7 @@ async function fetchSha256(url, fetchImpl) {
   return hash.digest('hex');
 }
 
+// 【補足】fail() のメッセージ先頭の "ERROR: " を取り除き、まとめ表示用の短い理由にする。
 function formatErrorReason(reason) {
   if (reason instanceof Error) {
     return reason.message.replace(/^ERROR:\s*/, '');
@@ -313,6 +357,9 @@ async function fetchText(url, fetchImpl) {
   return response.text();
 }
 
+// 【補足】タイムアウト付きの fetch。redirect: 'manual' でリダイレクトを自動追従しない
+// （検証済みの https 公開ホストから、プライベートネットワーク等へ誘導されるのを防ぐため）。
+// AbortSignal.timeout() は指定時間後に自動で中断する中断シグナル（AbortSignal）を作る。
 function fetchWithTimeout(fetchImpl, url, options = {}) {
   return fetchImpl(url, {
     ...options,
@@ -327,6 +374,9 @@ function assertNotRedirectResponse(response, displayUrl) {
   }
 }
 
+// 【補足】--base-url を検証・正規化する: 有効な URL か、https か、プライベート/予約済みホストでないかを確認し、
+// URL 内の認証情報（user:pass@）を除去し、末尾を "/" にそろえる（new URL(相対名, base) で正しく連結するため。
+// 末尾 "/" が無いと最後のパス要素が置き換えられてしまう）。
 function normalizeHttpsBaseUrl(baseUrl) {
   let parsed;
   try {
@@ -349,6 +399,8 @@ function normalizeHttpsBaseUrl(baseUrl) {
   return parsed.toString();
 }
 
+// 【補足】ログに出す URL から認証情報・クエリ文字列・フラグメント（トークンが含まれ得る部分）を取り除く。
+// URL として解析できない場合、秘密が含まれていそうな文字（@ ? #）があれば丸ごと伏せる。
 function redactUrlForLog(url) {
   try {
     const parsed = new URL(url);
@@ -365,6 +417,9 @@ function redactUrlForLog(url) {
   }
 }
 
+// 【補足】ホスト名がプライベート/予約済み（localhost、ループバック、RFC1918、リンクローカル等）なら true。
+// SSRF 対策として、IPv4 を IPv6 に埋め込んだ表記（::ffff:127.0.0.1 や ::7f00:1 など）による
+// すり抜けも IPv4 に戻して判定する。ドメイン名（コロンもドットの数値形式でもないもの）は DNS 解決せずに許可する。
 function isPrivateOrReservedHost(hostname) {
   const normalized = hostname
     .toLowerCase()
@@ -391,6 +446,7 @@ function isPrivateOrReservedHost(hostname) {
   }
 
   // IPv4-compatible IPv6 (deprecated RFC 4291 §2.5.5.1): ::x.x.x.x or ::HHHH:HHHH
+  // IPv4 互換 IPv6（RFC 4291 §2.5.5.1 で非推奨）: ::x.x.x.x または ::HHHH:HHHH 形式
   const compatIpv4 = ipv4FromCompatibleIpv6(normalized);
   if (compatIpv4) {
     return isPrivateOrReservedIpv4(compatIpv4);
@@ -399,6 +455,7 @@ function isPrivateOrReservedHost(hostname) {
   return isPrivateOrReservedIpv6(normalized);
 }
 
+// 【補足】"a.b.c.d" 形式なら 4 つの数値の配列、そうでなければ null を返す。
 function parseIpv4Octets(value) {
   const parts = value.split('.');
   if (parts.length !== 4 || !parts.every((part) => /^\d+$/.test(part))) {
@@ -412,6 +469,9 @@ function parseIpv4Octets(value) {
   return octets;
 }
 
+// 【補足】IPv4 のプライベート/予約済み範囲の判定。0/8（このネットワーク）、10/8・172.16/12・192.168/16（プライベート）、
+// 127/8（ループバック）、100.64/10（キャリアグレード NAT）、169.254/16（リンクローカル。クラウドのメタデータ API を含む）、
+// 192.0.0/24・192.0.2/24・198.51.100/24・203.0.113/24（予約・文書用）、198.18/15（ベンチマーク用）、224 以上（マルチキャスト等）。
 function isPrivateOrReservedIpv4(value) {
   const octets = parseIpv4Octets(value);
   if (!octets) {
@@ -436,6 +496,7 @@ function isPrivateOrReservedIpv4(value) {
   );
 }
 
+// 【補足】IPv4 射影 IPv6（::ffff:a.b.c.d）から IPv4 部分を取り出す。該当しなければ null。
 function ipv4FromMappedIpv6(value) {
   const match = value.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(.+)$/i);
   if (!match) {
@@ -449,6 +510,8 @@ function ipv4FromMappedIpv6(value) {
 
   // Node.js normalizes IPv4-mapped IPv6 to hex form. Handle both 2-part
   // (::ffff:7f00:1) and 3-part (::ffff:0:7f00:1) representations.
+  // 日本語: Node.js は IPv4 射影 IPv6 を 16 進表記に正規化する。2 要素（::ffff:7f00:1）と
+  // 3 要素（::ffff:0:7f00:1）の両方の表記を扱う。
   const hexParts = suffix.split(':');
   if (
     (hexParts.length !== 2 && hexParts.length !== 3) ||
@@ -458,6 +521,7 @@ function ipv4FromMappedIpv6(value) {
   }
 
   // For 3 parts like "0:7f00:1", skip the leading zero segment.
+  // "0:7f00:1" のような 3 要素の場合は、先頭のゼロのセグメントを読み飛ばす。
   const relevantParts =
     hexParts.length === 3
       ? hexParts[0] === '0'
@@ -467,6 +531,7 @@ function ipv4FromMappedIpv6(value) {
   if (!relevantParts) {
     return null;
   }
+  // 【補足】16 ビット × 2 を 8 ビット × 4 に分解して IPv4 の文字列にする（例: 7f00:1 → 127.0.0.1）。
   const high = Number.parseInt(relevantParts[0], 16);
   const low = Number.parseInt(relevantParts[1], 16);
   return `${(high >> 8) & 255}.${high & 255}.${(low >> 8) & 255}.${low & 255}`;
@@ -474,8 +539,11 @@ function ipv4FromMappedIpv6(value) {
 
 // Detect IPv4-compatible IPv6 addresses (::x.x.x.x or ::HHHH:HHHH form).
 // These are deprecated (RFC 4291) but Node.js URL parser still accepts them.
+// 日本語: IPv4 互換 IPv6 アドレス（::x.x.x.x または ::HHHH:HHHH 形式）を検出する。
+// これらは非推奨（RFC 4291）だが、Node.js の URL パーサーは今でも受け付ける。
 function ipv4FromCompatibleIpv6(value) {
   // Must start with :: but NOT ::ffff: (already handled by ipv4FromMappedIpv6)
+  // :: で始まる必要があるが、::ffff: は除く（ipv4FromMappedIpv6 で処理済み）
   if (!value.startsWith('::') || /^::ffff:/i.test(value)) {
     return null;
   }
@@ -485,11 +553,13 @@ function ipv4FromCompatibleIpv6(value) {
   }
 
   // Dotted-quad form: ::169.254.169.254
+  // ドット区切り 4 つ組の形式: ::169.254.169.254
   if (parseIpv4Octets(suffix)) {
     return suffix;
   }
 
   // Hex form: ::a9fe:a9fe (two hex groups encoding 4 IPv4 octets)
+  // 16 進形式: ::a9fe:a9fe（2 つの 16 進グループで IPv4 の 4 オクテットを表す）
   const hexParts = suffix.split(':');
   if (
     hexParts.length !== 2 ||
@@ -502,6 +572,8 @@ function ipv4FromCompatibleIpv6(value) {
   return `${(high >> 8) & 255}.${high & 255}.${(low >> 8) & 255}.${low & 255}`;
 }
 
+// 【補足】IPv6 のプライベート/予約済み判定: 未指定（::）、ループバック（::1）、
+// ユニークローカル（fc00::/7）、リンクローカル（fe80::/10）。
 function isPrivateOrReservedIpv6(value) {
   if (value === '::' || value === '::1' || value === '0:0:0:0:0:0:0:1') {
     return true;
@@ -518,6 +590,7 @@ function isPrivateOrReservedIpv6(value) {
   );
 }
 
+// 【補足】テスト（scripts/tests/install-script.test.js 等）から使うためのエクスポート。
 export {
   EXPECTED_STANDALONE_ARCHIVE_NAMES,
   EXPECTED_RELEASE_ASSET_NAMES,

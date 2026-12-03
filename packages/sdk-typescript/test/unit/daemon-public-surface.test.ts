@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SDK の公開エントリ（'@qwen-code/sdk' = src/index.ts、および
+// '@qwen-code/sdk/daemon' = src/daemon/index.ts）から、daemon 関連の値・型が漏れなく
+// export され続けていることを固定する「公開 API 表面（public surface）」のテスト。
+// SDK は src/daemon/index.ts（サブバレル）→ src/index.ts（トップレベル）の 2 段で再 export しているため、
+// 片方にだけ追加して公開漏れになる事故が起きやすい。それを次の 2 つの仕組みで防ぐ:
+//   1. 型のみの import（import type）: 公開されていない名前があると tsc がコンパイルエラーにする。
+//      このファイルは tsconfig.test-fence.json で npm run typecheck の対象に入っている。
+//   2. 実行時のアサーション（typeof X === 'function' や配列の内容比較）: vitest は esbuild で
+//      型を消して実行するため、型だけのチェックはテスト実行では効かない。値として確認できるものは実行時にも確認する。
+// expectTypeOf<...>() は型レベルの検査（toEqualTypeOf は型が完全一致、not.toBeNever は型が存在すること）。
 import { describe, it, expect, expectTypeOf } from 'vitest';
 import type { DaemonContinueSessionResult } from '../../src/daemon/index.js';
 import * as Public from '../../src/index.js';
@@ -21,6 +31,12 @@ import {
 // build, which is the regression fence for the kind of "exists in
 // `src/daemon/index.ts` but not re-exported by the published entry"
 // gap that two-layer SDK re-exports are easy to drift on.
+//
+// 日本語
+// 型のみの import も公開エントリを検査する役目を持つ: `src/index.ts` に存在しない名前があれば
+// tsc のコンパイルエラーになり、テストスイートがビルドできなくなる。これは
+// 「`src/daemon/index.ts` には存在するが、公開エントリから再 export されていない」という、
+// 2 段構えの SDK 再 export で起きがちなずれ（drift）に対する退行防止の柵（fence）になっている。
 import type {
   DaemonClient,
   CreateStandaloneSessionOptions,
@@ -210,6 +226,8 @@ import type {
   DaemonUnrecognizedDiagnosticReason as DaemonEntryUnrecognizedDiagnosticReason,
 } from '../../src/daemon/index.js';
 
+// 【補足】以下は「ルート（'@qwen-code/sdk'）と daemon サブパスの両方から、同一の型として
+// 取得できること」を確認する検査群。toEqualTypeOf で両エントリの型が完全一致することを見ている。
 it('exports hook page contracts from the root and daemon entry points', () => {
   expectTypeOf<
     Public.DaemonSessionTurnIndexEntry['historyPromptId']
@@ -224,6 +242,8 @@ it('exports hook page contracts from the root and daemon entry points', () => {
   >().toEqualTypeOf<Promise<Public.DaemonSessionTurnHooksPage>>();
 });
 
+// 【補足】Extract<Union, {type:'zip-file'}> が never になること＝旧来の DaemonSkillInstallSource には
+// zip-file を追加していない（既存の型を広げて互換性を壊していない）ことを確認している。
 it('exports native Skill archive contracts without widening legacy runtime sources', () => {
   expect(Public.DaemonSkillInstallError).toBe(
     DaemonPublic.DaemonSkillInstallError,
@@ -280,6 +300,8 @@ describe('memory import public types', () => {
   });
 });
 
+// 【補足】resource_link は ACP のコンテンツブロックの一種（ファイル等への参照）。
+// 判別用の type: 'resource_link' と、null を許すメタデータ群が型として保たれていることを確認する。
 describe('resource-link public surface', () => {
   it('keeps the ACP discriminator and nullable metadata in the daemon API', () => {
     const resourceLink: DaemonResourceLink = {
@@ -309,6 +331,8 @@ describe('resource-link public surface', () => {
   });
 });
 
+// 【補足】古い daemon は eventEpoch を返さない。SDK の型ではオプショナル（string | undefined）にして
+// 新しい SDK から古い daemon へ接続しても型・実行時ともに問題ないことを確認する（後方互換性）。
 describe('continuation compatibility', () => {
   it('accepts an older daemon response without an event epoch', () => {
     const accepted: DaemonContinueSessionResult = {
@@ -343,7 +367,14 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // branch on `scope === 'workspace'`; without this pinning the
     // export could silently drop on a future barrel reshuffle (same
     // failure mode caught for PR-21 auth surface).
+    //
+    // 日本語
+    // `isWorkspaceScopedBudgetEvent` を SDK の公開 API として固定する（レビュー指摘への対応）。
+    // PR 説明とイベントの JSDoc で、利用者に `scope === 'workspace'` の分岐にはこのヘルパーを使うよう
+    // 案内している。ここで固定しないと、将来バレルを組み替えた際に気付かれず export が消える恐れがある
+    // （PR-21 の認証 API で実際に起きたのと同じ失敗パターン）。
     expect(typeof Public.isWorkspaceScopedBudgetEvent).toBe('function');
+    // 【補足】逆方向の検査: 内部用の変換関数が誤って公開エントリに出ていないこと。
     expect('projectChatRecordsToDaemonTranscript' in Public).toBe(false);
     expect(Public.STANDALONE_SESSIONS_CAPABILITY).toBe(
       'standalone_sessions_v1',
@@ -395,6 +426,12 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // Pin the user-facing contract: `import { asKnownDaemonEvent }
     // from '@qwen-code/sdk'` must work end-to-end via the published
     // entry, not just exist as a re-export inside src/daemon/index.ts.
+    //
+    // 日本語
+    // 利用者向けの契約を固定する: `import { asKnownDaemonEvent } from '@qwen-code/sdk'` が
+    // 公開エントリ経由で最初から最後まで動くこと。src/daemon/index.ts 内で再 export されているだけでは不十分。
+    // 【補足】asKnownDaemonEvent は型の付いていない DaemonEvent を、type による判別ユニオン
+    // （discriminated union）の既知イベント型へ絞り込む（narrow）関数。未知のイベントなら undefined を返す。
     const evt: DaemonEvent = {
       id: 1,
       v: 1,
@@ -415,6 +452,11 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // The runtime expectations below document the surface set the
     // SDK promises to ship and give tooling that ignores type-only
     // imports a runtime assertion trail.
+    //
+    // 日本語
+    // ファイル先頭の型のみの import は、これらの名前が src/index.ts に無ければコンパイルできない。
+    // 以下の実行時の期待値は、SDK が配布を約束している API 一覧を文書化するとともに、
+    // 型のみの import を無視するツールに対しても実行時のアサーションの痕跡を残す役割がある。
     expectTypeOf<KnownDaemonEvent>().not.toBeNever();
     expectTypeOf<DaemonSessionEvent>().not.toBeNever();
     expectTypeOf<DaemonControlEvent>().not.toBeNever();
@@ -522,6 +564,11 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // sub-barrel and is re-exported at the top-level. Without this
     // assertion a future barrel reshuffle could silently drop the
     // result type SDK consumers need to type `client.recapSession`.
+    //
+    // 日本語
+    // #4175 の追加対応: recap（セッション要約）の結果型は daemon サブバレルにあり、トップレベルから再 export されている。
+    // このアサーションが無いと、将来のバレル組み替えで、利用者が `client.recapSession` の戻り値に
+    // 型を付けるのに必要な結果型が気付かれず消える恐れがある。
     expectTypeOf<DaemonSessionRecapResult>().not.toBeNever();
     expectTypeOf<DaemonModRow>().not.toBeNever();
     expectTypeOf<DaemonModRowAnswer>().not.toBeNever();
@@ -540,6 +587,11 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // Batch Skill toggle surface: type-only imports are erased at vitest
     // runtime, so the prototype check is the fence that actually executes
     // here; the shape assertions pin the contract for any tsc pass.
+    //
+    // 日本語
+    // スキルの一括有効化／無効化 API: 型のみの import は vitest 実行時には消えるため、
+    // 実際に実行される柵は prototype のチェック（メソッドが存在するか）。
+    // 型の形のアサーションは tsc での型チェック時に契約を固定する。
     expect(typeof Public.DaemonClient.prototype.setWorkspaceSkillsEnabled).toBe(
       'function',
     );
@@ -614,6 +666,8 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     >();
     // `GET /daemon/status` report surface (PR 5174 client coverage): the
     // envelope plus the sub-shapes UI dashboards need to type against.
+    // `GET /daemon/status` のステータスレポート API（PR 5174 のクライアント対応）: 外側の構造と、
+    // UI ダッシュボードが型付けに使う内側の部分型を固定する。
     expectTypeOf<DaemonStatusReport>().not.toBeNever();
     expectTypeOf<DaemonLogMode>().not.toBeNever();
     expectTypeOf<DaemonLogHealth>().not.toBeNever();
@@ -710,6 +764,8 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     expectTypeOf<DaemonStatusReportSession>().not.toBeNever();
   });
 
+  // 【補足】複数ワークスペースのセッション一覧を 1 リクエストでまとめて取得する API の型を固定する。
+  // 結果はワークスペースごとに成功ページかエラーのどちらか（ユニオン型）になる。
   it('exposes batched session catalogs at the public entry', () => {
     expect(typeof Public.DaemonClient.prototype.listSessionsCatalog).toBe(
       'function',
@@ -757,6 +813,11 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // A consumer built against an older SDK would reject a kind it has
     // never seen and lose the turn, so every kind the daemon can emit has
     // to be listed here as well as in the type.
+    //
+    // 日本語
+    // 古い SDK でビルドされた利用者は、見たことのない kind を拒否してそのターンを失ってしまう。
+    // そのため daemon が送出し得るすべての kind を、型だけでなくここ（パーサーの許可リスト）にも列挙しておく必要がある。
+    // 【補足】最後の 'something-else' のように未知の kind は undefined（解析失敗）になることも確認している。
     for (const kind of [
       'agent',
       'monitor',
@@ -789,6 +850,11 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // erased). The type shape assertions pin the wire contract via the
     // package typecheck, which compiles this file through
     // tsconfig.test-fence.json — the default tsconfig excludes test/.
+    //
+    // 日本語
+    // prototype のチェックは vitest 上で実行される（型のみの import は消えるため）。
+    // 型の形のアサーションは、パッケージの typecheck がこのファイルを tsconfig.test-fence.json 経由で
+    // コンパイルすることでワイヤ契約を固定する。既定の tsconfig は test/ を対象外にしている。
     expect(
       typeof Public.DaemonClient.prototype.getWorkspaceSessionLiveState,
     ).toBe('function');
@@ -849,6 +915,8 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     >();
   });
 
+  // 【補足】daemon 再起動後に中断されたセッションを一覧・まとめて再開する API の型を固定する。
+  // confirmToolTurn は、ツール実行途中で止まったターンを再開してよいかの明示的な確認フラグ。
   it('exposes the restart recovery batch surface', () => {
     expect(typeof Public.DaemonClient.prototype.getRestartRecoveries).toBe(
       'function',
@@ -885,6 +953,12 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // the published `src/index.ts`, so SDK consumers got
     // `undefined` for everything except `client.auth.start()`
     // (which traveled through the already-exported `DaemonClient`).
+    //
+    // 日本語
+    // PR #4255 のレビュー指摘: 認証（デバイスフロー）関連の API は `src/daemon/index.ts` からは再 export されていたが、
+    // 公開エントリ `src/index.ts` からは一度も export されていなかった。そのため SDK 利用者には
+    // `client.auth.start()`（既に export 済みの `DaemonClient` 経由で届いていた）以外がすべて `undefined` に見えていた。
+    // 【補足】デバイスフロー（device flow）は、ブラウザで別途コードを入力してログインする OAuth の方式。
     expect(typeof Public.DaemonAuthFlow).toBe('function');
     expect(typeof Public.reduceDaemonAuthEvent).toBe('function');
     expect(typeof Public.reduceDaemonAuthEvents).toBe('function');
@@ -901,12 +975,22 @@ describe('public SDK entry — typed daemon event surface (#4217)', () => {
     // that bumps the serve list without touching the SDK list fails
     // here instead of shipping a typed-on-server-but-unknown-on-SDK
     // mismatch.
+    //
+    // 日本語
+    // SDK 側の `DAEMON_ERROR_KINDS` は、サーバー側 `acp-bridge/src/status.ts` の `SERVE_ERROR_KINDS` を
+    // 手作業で写したもの。T2.9 で 2 種類が追加された（POST /session/:id/prompt の 504 に対応する
+    // `prompt_deadline_exceeded` と、SSE の終端フレーム client_evicted に対応する `writer_idle_timeout`）。
+    // 将来サーバー側の一覧だけを増やして SDK 側を更新しない PR が、
+    // 「サーバーでは型付きなのに SDK では未知」という不整合を出荷せず、ここで失敗するように固定する。
     expect(Public.DAEMON_ERROR_KINDS).toContain('prompt_deadline_exceeded');
     expect(Public.DAEMON_ERROR_KINDS).toContain('writer_idle_timeout');
     expect(Public.DAEMON_ERROR_KINDS).toContain('restore_timeout');
   });
 });
 
+// 【補足】実行時に MCP サーバーが追加／削除されたときの daemon イベントについて、
+// 既知イベント一覧への登録と、asKnownDaemonEvent で正しい型に絞り込めることを確認する（drift の保険）。
+// 一覧から漏れると、SDK はこのイベントを「未知」として扱い、UI に反映されなくなる。
 describe('mcp_server_added event drift insurance', () => {
   it('is exported in DAEMON_KNOWN_EVENT_TYPE_VALUES', () => {
     expect(DAEMON_KNOWN_EVENT_TYPE_VALUES).toContain('mcp_server_added');
@@ -963,6 +1047,9 @@ describe('mcp_server_removed event drift insurance', () => {
   });
 });
 
+// 【補足】実行時の MCP サーバー追加／削除 API のリクエスト・結果型が、想定どおりのオブジェクトを
+// 受け入れることを確認する（代入できなければ tsc エラー）。
+// 'add soft-refuse' は追加を拒否せず「スキップした」と返すケース（例: ツール数の予算超過の警告のみ）。
 describe('runtime MCP add/remove SDK types', () => {
   it('request type compiles', () => {
     const req: DaemonRuntimeMcpAddRequest = {
@@ -1019,6 +1106,15 @@ describe('daemon UI debug-reason public surface', () => {
     // The union therefore ships as a closed enum value — matching
     // DAEMON_ERROR_KINDS and friends — and the runtime assertion below is
     // what actually fails if the re-export is dropped or the members drift.
+    //
+    // 日本語
+    // 型だけのガードではここは守れない: vitest は esbuild でトランスパイルし、`export type` を検査せずに消す。
+    // さらにこのパッケージの tsconfig は `test/` を除外しているので、このファイルを型チェックするものが無い。
+    // そこでこのユニオン型は、DAEMON_ERROR_KINDS 等と同様に閉じた列挙の「値」としても配布しており、
+    // 再 export が消えたりメンバーがずれたりしたときに実際に失敗するのは、下の実行時アサーションである。
+    // 【注意: 実装との差異】現在は tsconfig.test-fence.json がこのファイルを含んでおり、
+    // `npm run typecheck`（tsc --noEmit -p tsconfig.test-fence.json）で型チェックされる。
+    // 「何も型チェックしない」という記述は test-fence 導入前の状況と思われる【推測】。
     expect(DAEMON_UI_DEBUG_REASONS).toEqual([
       'unrecognized_event',
       'unrecognized_session_update',
@@ -1035,6 +1131,11 @@ describe('unrecognized-diagnostic sidechannel public surface (#8823)', () => {
     // Same esbuild-erasure hazard as DAEMON_UI_DEBUG_REASONS: the router
     // keys on this array at runtime, so it must ship as a value, and the
     // subset must stay inside the parent union.
+    //
+    // 日本語
+    // DAEMON_UI_DEBUG_REASONS と同じく esbuild による型消去の危険がある: ルーター（振り分け処理）は
+    // 実行時にこの配列をキーにするので値として配布しなければならず、またこの部分集合は
+    // 親のユニオン型の範囲内に留まっていなければならない。
     expect(DAEMON_UI_UNRECOGNIZED_DIAGNOSTIC_REASONS).toEqual([
       'unrecognized_event',
       'unrecognized_session_update',
@@ -1055,6 +1156,14 @@ describe('unrecognized-diagnostic sidechannel public surface (#8823)', () => {
     // (finalizing the streaming block, consuming the maxBlocks budget)
     // while renderers hide the resulting block: the #8823 symptoms,
     // invisible until usage-loss reports arrive.
+    //
+    // 日本語
+    // ルーターが判定に使うのは配列への所属だが、Web Shell はデバッグ用ブロックを `unrecognized_` という
+    // 接頭辞で非表示にしている。したがって DAEMON_UI_DEBUG_REASONS にその接頭辞で追加した理由は、
+    // 必ず振り分け対象の部分集合にも加えなければならない。そうしないと、そのフレームは
+    // `appendStatusBlock` に流れ（ストリーミング中のブロックを確定させ、maxBlocks の上限枠を消費する）、
+    // しかもできたブロックはレンダラーで非表示になる。これが #8823 の症状で、
+    // 「表示が消えた」という利用者からの報告が来るまで気付けない。
     for (const reason of DAEMON_UI_DEBUG_REASONS) {
       if (!reason.startsWith('unrecognized_')) continue;
       expect(DAEMON_UI_UNRECOGNIZED_DIAGNOSTIC_REASONS).toContain(reason);
@@ -1065,6 +1174,11 @@ describe('unrecognized-diagnostic sidechannel public surface (#8823)', () => {
     // The PR's Risk & Scope points adapters at `@qwen-code/sdk/daemon`; an
     // export missing from the barrel is a compile error for every consumer,
     // so pin reachability the way DAEMON_UI_DEBUG_REASONS is pinned.
+    //
+    // 日本語
+    // PR の「リスクと影響範囲」では、アダプター群が `@qwen-code/sdk/daemon` を参照するとしている。
+    // バレルから export が欠ければすべての利用者でコンパイルエラーになるので、
+    // DAEMON_UI_DEBUG_REASONS と同じやり方で到達可能性を固定する（上限値 50 も含めて）。
     expect(typeof selectUnrecognizedDiagnostics).toBe('function');
     expect(UNRECOGNIZED_DIAGNOSTICS_LIMIT).toBe(50);
     expectTypeOf<DaemonEntryUnrecognizedDiagnostic>().toHaveProperty(
@@ -1081,6 +1195,13 @@ describe('task executionMode guard public surface', () => {
     // them, and a widened or narrowed literal set silently re-routes live
     // vs recorded classification. Pin the runtime behavior here the way
     // DAEMON_UI_DEBUG_REASONS pins its closed union.
+    //
+    // 日本語
+    // webui の投影処理（`projectSubagentToolUpdate`）と web-shell のアダプター（`daemonToolBlockToToolCall`）は
+    // どちらもこのガードを @qwen-code/sdk/daemon から import している。再 export が消えれば両者でコンパイルエラーになり、
+    // 許可するリテラルの集合が広がったり狭まったりすると、「ライブ実行」と「記録済み」の分類が気付かれず変わってしまう。
+    // そこで DAEMON_UI_DEBUG_REASONS が閉じたユニオンを固定するのと同じ方法で、実行時の振る舞いを固定する。
+    // 【補足】fail-closed = 不明な値（'detached'、undefined、数値、オブジェクト等）はすべて false として安全側に倒す。
     expect(typeof isTaskExecutionMode).toBe('function');
     expect(isTaskExecutionMode('foreground')).toBe(true);
     expect(isTaskExecutionMode('background')).toBe(true);
@@ -1092,6 +1213,8 @@ describe('task executionMode guard public surface', () => {
   });
 });
 
+// 【補足】ステータスレポートに後から追加された負荷制御（load admission）の情報が、
+// オプショナル（undefined 許容）として定義されていること＝古い daemon と互換を保つ追加であることを確認する。
 it('mirrors runtime.loadAdmission as an additive optional member', () => {
   expectTypeOf<DaemonStatusReport['runtime']['loadAdmission']>().toEqualTypeOf<
     | {

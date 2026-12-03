@@ -9,6 +9,16 @@
  * @fileoverview `/run-skill-generator` bundled skill — authors or improves
  * a per-project run skill that documents verified build, launch, runtime
  * driving, and troubleshooting steps.
+ *
+ * 日本語
+ * `/run-skill-generator` バンドルスキル。検証済みのビルド・起動・実行時の操作・トラブルシューティング手順を
+ * 記したプロジェクト専用の run スキルを作成、または改善する。
+ *
+ * 【補足】このファイルの役割: `<設定ディレクトリ>/skills/run-<ユニット名>/` に SKILL.md と、必要なら
+ * アプリを操作するドライバースクリプト（driver.mjs 等）を作らせる指示文を提供する。ここで作られた
+ * run-* スキルは、/run（run.ts）や /verify（verify.ts）が最初に探して使う。
+ * allowedTools にシェルとファイル書き込みツールを入れているのは、実際に起動を試しスキルファイルを書くため。
+ * index.ts の initBundledSkills() から登録される。プロンプト文字列の中身は実行時の値なので変更しない。
  */
 
 import {
@@ -267,6 +277,7 @@ Stop and reconsider if:
   simple, or you ran the test suite and called it done.
 `;
 
+// 【補足】disableModelInvocation: true なので、ユーザーが明示的に /run-skill-generator と打ったときだけ使われる。
 export function registerRunSkillGeneratorSkill(
   registrar: BundledSkillRegistrar,
   shellToolName: string = SHELL_TOOL_NAME,

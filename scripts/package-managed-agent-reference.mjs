@@ -1,5 +1,13 @@
 #!/usr/bin/env node
 
+// 【補足】このファイルの役割: Managed Agent の「リファレンス配布物」
+// （qwen-managed-agent-reference-<version>.tar.gz）を作る。中身は Spring Boot の
+// サーバー JAR、起動スクリプト（bin/）、設定例（config/）、systemd のユニットファイル、
+// ドキュメント、manifest.json（互換性情報）、SHA256SUMS（チェックサム）。
+// .github/workflows/release-managed-agent-reference.yml から
+// `--version <実験的 semver> --source-revision <SHA> --output <ディレクトリ>` で呼ばれる。
+// 同じ入力からは常に同じバイト列のアーカイブができる（決定的＝deterministic）ように、
+// タイムスタンプ・所有者・パーミッションを固定している。
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import {
@@ -30,6 +38,10 @@ import {
   migrationVersion,
 } from './flyway-migration-utils.js';
 
+// 【補足】VERSION_PATTERN はプレリリース部（-alpha.1 など）を必須とする semver。
+// 「実験的（experimental）」な配布物であることをバージョン形式で強制している。
+// REVISION_PATTERN は小文字 40 桁の git コミット SHA。
+// 下の 3 つは Java のパッケージ名（管理コマンドのクラス名を組み立てるため）。
 const DISTRIBUTION_NAME = 'qwen-managed-agent-reference';
 const PRERELEASE_IDENTIFIER =
   '(?:0|[1-9]\\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)';
@@ -45,6 +57,11 @@ const WORKSPACE_RUNTIME = 'com.alibaba.qwen.code.managedagent.maintenance';
 // The offline maintenance entry points, each a main class in the server jar.
 // bin/qwen-managed-agent-admin runs them through Spring Boot's
 // PropertiesLauncher, so the distribution ships no jar per command.
+// オフラインのメンテナンス用エントリーポイント。それぞれがサーバー JAR 内の main クラス。
+// bin/qwen-managed-agent-admin は Spring Boot の PropertiesLauncher を使ってこれらを
+// 実行するので、配布物にはコマンドごとの JAR を含めない。
+// 【補足】各要素は [サブコマンド名, main クラスの完全修飾名, ヘルプ用の説明] の 3 つ組。
+// Object.freeze で実行時の変更を禁止している（Java の Collections.unmodifiableList に近い）。
 export const ADMIN_COMMANDS = Object.freeze([
   [
     'storage-registration',
@@ -89,6 +106,9 @@ async function sha256(file) {
     .digest('hex');
 }
 
+// 【補足】match: 正規表現の最初のキャプチャグループを返す（なければ例外）。
+// uniqueMatch: g フラグ付きパターンでちょうど 1 か所だけ一致することを要求する
+// （複数あるとどれが本物か分からないため例外にする）。
 function match(text, pattern, label) {
   const result = text.match(pattern);
   if (!result) throw new Error(`Cannot read ${label}.`);
@@ -103,6 +123,9 @@ function uniqueMatch(text, pattern, label) {
   return results[0][1];
 }
 
+// 【補足】TypeScript ソースから `/* */` と `//` のコメントを取り除いた文字列を返す
+// （ブロックコメント内の改行は残し、行の構造を保つ）。コメント内に書かれた例示コードに
+// 誤って正規表現が一致しないようにするため。文字列リテラル内の `//` は考慮しない簡易実装。
 function withoutComments(text) {
   let output = '';
   let block = false;
@@ -127,6 +150,7 @@ function withoutComments(text) {
   return output;
 }
 
+// 【補足】pom.xml から、指定 artifactId の直後にある <version> の値を読み取る。
 async function pomVersion(file, artifactId) {
   const text = await readFile(file, 'utf8');
   return match(
@@ -138,6 +162,8 @@ async function pomVersion(file, artifactId) {
   );
 }
 
+// 【補足】Flyway のマイグレーションバージョン（"1.10" のようなドット区切りの数値）を
+// 数値として比較する。文字列比較だと "1.10" < "1.9" になってしまうため。
 function compareMigrationVersions(left, right) {
   const a = left.split('.').map(Number);
   const b = right.split('.').map(Number);
@@ -148,6 +174,8 @@ function compareMigrationVersions(left, right) {
   return 0;
 }
 
+// 【補足】Flyway マイグレーションファイル（V<version>__*.sql 等）を走査し、
+// 最小と最新のバージョンを返す。manifest.json の databaseSchema に記録する。
 function migrationRange(root) {
   const versions = LOCATIONS.flatMap(({ dir, suffix }) =>
     migrationFiles(
@@ -160,6 +188,8 @@ function migrationRange(root) {
   return { minimum: versions[0], latest: versions.at(-1) };
 }
 
+// 【補足】ディレクトリ配下のファイルを再帰的に列挙し、POSIX 形式の相対パスを
+// ソートして返す（ソートはアーカイブとチェックサムの順序を決定的にするため）。
 async function listFiles(directory, prefix = '') {
   const files = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -175,6 +205,7 @@ async function listFiles(directory, prefix = '') {
   return files.sort();
 }
 
+// 【補足】`sha256sum` 互換形式（"<hash>  <path>"）のチェックサムファイルを書く／検証する。
 async function writeChecksums(directory, files, destination) {
   const lines = [];
   for (const relative of files) {
@@ -196,6 +227,7 @@ async function verifyChecksums(directory, checksumFile) {
 }
 
 // What the archive ships from the repository, and under which name.
+// アーカイブがリポジトリから同梱するドキュメントと、アーカイブ内での名前の対応表。
 export const DOCUMENTATION = Object.freeze([
   ['docs/users/managed-agent-reference-deployment.md', 'docs/deployment.md'],
   [
@@ -228,6 +260,16 @@ export const DOCUMENTATION = Object.freeze([
  * documents, so a link written against the repository would name a file the
  * archive does not have. Every other link is left as written: a URL or an
  * anchor names no shipped path, and an absolute path is the reader's own.
+ *
+ * 日本語
+ * `source` から同梱するドキュメントの本文 `text` について、同梱される別のドキュメントへの
+ * 各リンクを、アーカイブ内での名前を指すように書き換えたものを返す。アーカイブでは
+ * ドキュメント名が変わるので、リポジトリ基準で書かれたリンクのままだと、アーカイブに
+ * 存在しないファイルを指してしまう。それ以外のリンクは書かれたまま残す: URL やアンカーは
+ * 同梱物のパスを指しておらず、絶対パスは読み手自身の環境のものだからである。
+ * 【補足】例: docs/users/managed-agent-reference-deployment.md 内の
+ * `](managed-agent-configuration-reference.md#db)` は `](configuration.md#db)` になる。
+ * 正規表現は Markdown のリンク `](target#anchor)` を捕まえる。
  */
 export function shippedDocumentLinks(
   text,
@@ -240,6 +282,7 @@ export function shippedDocumentLinks(
     /\]\(([^()\s#]+)(#[^()\s]*)?\)/g,
     (link, target, anchor = '') => {
       // path.posix.join would read it as relative.
+      // path.posix.join に渡すと相対パスとして扱われてしまうので、絶対パスはそのまま返す。
       if (target.startsWith('/')) {
         return link;
       }
@@ -262,6 +305,11 @@ async function copy(root, stage, source, destination) {
 
 // Every launcher reads config/application.yml the same way, so the
 // operator's configuration cannot depend on which one they ran.
+// どの起動スクリプトも config/application.yml を同じ方法で読むので、運用者の設定が
+// どのスクリプトを実行したかによって変わることはない。
+// 【補足】これは POSIX sh のスクリプト文字列。SPRING_CONFIG_ADDITIONAL_LOCATION が
+// 未設定なら config/application.yml を Spring の追加設定ファイルとして指定する。
+// `\${...}` は JS のテンプレート置換を避けて、sh の変数展開をそのまま出力するためのエスケープ。
 const LAUNCHER_PREAMBLE = `#!/usr/bin/env sh
 set -eu
 base="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -272,6 +320,9 @@ if [ -f "$config" ] && [ -z "\${SPRING_CONFIG_ADDITIONAL_LOCATION:-}" ]; then
 fi
 `;
 
+// 【補足】launcher: サーバー起動用 bin/qwen-managed-agent-server の内容（java -jar で起動）。
+// adminLauncher: bin/qwen-managed-agent-admin の内容。サブコマンド名を case 文で
+// main クラスに対応付け、PropertiesLauncher の -Dloader.main で起動するクラスを切り替える。
 function launcher(jar) {
   return `${LAUNCHER_PREAMBLE}exec java -jar "$base/lib/${jar}" "$@"
 `;
@@ -307,6 +358,10 @@ exec java "-Dloader.main=$main" -cp "$base/lib/${jar}" \\
 
 // A renamed or removed entry point fails packaging instead of shipping a
 // command that cannot start.
+// エントリーポイントの名前が変わったり削除されたりした場合は、起動できないコマンドを
+// 配布するのではなく、パッケージングを失敗させる。
+// 【補足】ADMIN_COMMANDS の各クラスの Java ソースが存在し、
+// `public static void main(String` を含むかを確認する。
 async function verifyAdminCommands(root) {
   for (const [name, main] of ADMIN_COMMANDS) {
     const source = path.join(
@@ -326,6 +381,12 @@ async function verifyAdminCommands(root) {
   }
 }
 
+// 【補足】決定的な tar.gz を作る:
+// 1. 全ファイルのパーミッション（bin/ は 755、他は 644）と更新日時（1970-01-01）を固定。
+// 2. 所有者を root(0) に固定して ustar 形式で tar を作る（GNU tar と bsdtar で
+//    オプション名が違うので、`tar --version` で判別する）。
+// 3. gzip ヘッダーの mtime も 0 にして圧縮する。
+// ファイル順は listFiles のソート順。これで誰がいつビルドしても同じハッシュになる。
 async function createDeterministicArchive(output, rootName, stage, archive) {
   const files = await listFiles(stage);
   const timestamp = new Date(0);
@@ -365,6 +426,17 @@ async function createDeterministicArchive(output, rootName, stage, archive) {
   }
 }
 
+// 【補足】配布物作成のメイン処理。流れ:
+// 1. バージョンとソースリビジョンの形式を検証し、出力先の古い成果物を削除する。
+// 2. pom.xml、package.json、API 契約ドキュメント、TypeScript/Java のソース、
+//    application.yml から、互換性情報と既定値を読み取る。
+// 3. 安全上重要な既定値（公開 Shell が無効、Hosted lifecycle v2 のプロファイル）が
+//    想定どおりかを検証し、違えば失敗させる。
+// 4. JAR、設定例、systemd ファイル、bin スクリプト、ドキュメント（リンク書き換え）を
+//    ステージングディレクトリにコピーし、起動スクリプトを生成する。
+// 5. manifest.json と SHA256SUMS を作って検証し、決定的なアーカイブを作る。
+// 6. アーカイブに必須ファイルが入っているか確認し、外側の SHA256SUMS.txt を作る。
+// 戻り値はアーカイブ・分離マニフェスト・チェックサムのパスと manifest オブジェクト。
 export async function createReferenceDistribution({
   repoRoot,
   outputDirectory,
@@ -446,11 +518,15 @@ export async function createReferenceDistribution({
     withoutComments(hostedHarnessContract),
     // The default may wrap across lines (Prettier splits a long `??`), so allow
     // an optional newline between the operator and the literal.
+    // 既定値は複数行に折り返されることがある（Prettier が長い `??` を分割する）ので、
+    // 演算子とリテラルの間に改行があってもよいようにしている。
     /^[ \t]*process\.env\[HOSTED_LIFECYCLE_V2_PROFILES_ENV\][ \t]*\?\?[ \t]*\r?\n?[ \t]*'([^'\r\n]*)'[ \t]*$/gm,
     'Hosted lifecycle v2 profile default',
   );
   // D3: ordinary files closes on v2 too, so the reference distribution advertises
   // files alongside canonical Shell by default; external-files keeps v1.
+  // D3: 通常のファイル機能も v2 で完結するので、リファレンス配布物は既定で、正規の
+  // Shell と並んで files も公開（advertise）する。external-files は v1 のまま。
   if (
     lifecycleV2ProfilesDefault !==
     'hosted-workspace-files/1,hosted-workspace-shell/1'
@@ -622,6 +698,7 @@ export async function createReferenceDistribution({
     `${rootName}/bin/qwen-managed-agent-server`,
     `${rootName}/bin/qwen-managed-agent-admin`,
     // The two launchers exec these modules.
+    // 2 つの起動スクリプトはこれらのモジュールを exec する。
     `${rootName}/bin/qwen-managed-agent-bootstrap`,
     `${rootName}/bin/qwen-managed-agent-bootstrap.mjs`,
     `${rootName}/bin/qwen-managed-agent-upgrade`,
@@ -645,6 +722,8 @@ export async function createReferenceDistribution({
   return { archive, detachedManifest, detachedChecksums, manifest };
 }
 
+// 【補足】CLI 入口。node:util の parseArgs で引数を読み、カレントディレクトリを
+// リポジトリルートとして配布物を作り、生成したファイルのパスを出力する。
 async function main() {
   const { values } = parseArgs({
     options: {

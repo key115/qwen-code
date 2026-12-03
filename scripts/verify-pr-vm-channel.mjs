@@ -25,7 +25,39 @@
  *   4. `fetchRoundInputFromSocket()`, `materializeTwoOidWorktrees()`, and
  *      `startLoopbackToUdsBridge()` — pure Node client/bridge helpers for
  *      guest verification and unit/integration testing.
+ *
+ * 日本語
+ * ネットワークインターフェース（NIC）を持たない、ハードウェア分離された `/verify-pr` 用
+ * microVM 向けに、「ホスト → ゲストへの読み取り専用の入力チャネル」と
+ * 「ループバック（127.0.0.1）→ モデルプロキシへのブリッジ」を提供する（設計 D2/D3/D4/D8）。
+ *
+ *   1. `createRoundInputBundle()` — 信頼できるホスト側チェックアウトから、明示的に指定した
+ *      2 つのコミット OID（`baseRefOid`, `headRefOid`）だけを、使い捨ての読み取り専用
+ *      alternates リポジトリ経由で単独の git bundle に詰める。ホストのリポジトリを変更せず、
+ *      他のブランチ・設定・シークレットも漏らさない。
+ *   2. `buildInputManifest()` — 正規形の `verify-pr-input-v1` マニフェストを組み立てる。
+ *      中身はラウンドごとのエントロピー（乱数）、bundle のダイジェストとサイズ、
+ *      一時的なモデルプロキシ用 bearer 認証情報（本物の上流 API キーは含めない）。
+ *      決定的な（同じ入力なら同じ値になる）`trustedInputDigest` を返す。
+ *   3. `startInputServer()` — ラウンドごとに作るプライベートな Unix ドメインソケット
+ *      （既定では virtio-vsock のポート 53 に対応）で `GET manifest\n` と `GET bundle\n`
+ *      を配信する。読み取り回数の上限、`token.json` による即時失効（revocation）、
+ *      dev/ino 比較と libuv の `uv_pipe_close()` によるソケットすり替え対策を行う。
+ *   4. `fetchRoundInputFromSocket()`、`materializeTwoOidWorktrees()`、
+ *      `startLoopbackToUdsBridge()` — ゲスト側の検証や単体/結合テストで使う、
+ *      純粋な Node 製のクライアント/ブリッジ補助関数。
  */
+
+// 【補足】このファイルの役割:
+// `/verify-pr`（PR を隔離 microVM 内で検証する仕組み）のうち、ホスト → ゲスト間の
+// 「入力の受け渡し」を担う。ゲスト VM はネットワークを持たないため、PR のコード（git bundle）と
+// メタデータ（マニフェスト）は vsock（ホストとゲストを結ぶ仮想ソケット）越しに Unix ソケットで渡す。
+// 主な利用元: scripts/verify-pr-vm-runner.mjs / scripts/verify-pr-vm-local.mjs（ホスト側で
+// bundle 作成・サーバー起動）、テストは scripts/tests/verify-pr-vm-channel.test.js。
+// 関連: scripts/verify-pr-model-proxy.mjs（トークン失効判定）、
+// scripts/verify-pr-vm-collector.mjs（ゲスト → ホストの結果回収側）。
+// 【補足】安全設計の要点: ゲストは信頼しない前提。ゲストに渡すのは検証に必要な最小限の
+// データだけで、本物の API キーや GitHub トークンは決して渡さない（FORBIDDEN_MANIFEST_KEYS 参照）。
 
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -57,6 +89,11 @@ import { TextDecoder } from 'node:util';
 import { isTokenFileRevoked } from './verify-pr-model-proxy.mjs';
 import { validateSocketPathLength } from './verify-pr-vm-collector.mjs';
 
+// 【補足】以下は公開定数（他スクリプトやテストから import される）。
+// - *_VSOCK_PORT: ゲストから見た vsock ポート番号。53=入力チャネル、54=モデルプロキシ、
+//   55=依存パッケージ取得ゲートウェイ（scripts/verify-pr-vm-dep-gateway.mjs）。
+// - DEFAULT_MAX_*: 悪意ある/巨大な PR によるメモリ・ディスク枯渇を防ぐための上限値。
+// - DEFAULT_MAX_INPUT_READS: 1 ラウンド中に manifest/bundle を読める合計回数の上限。
 export const INPUT_SCHEMA_VERSION = 'verify-pr-input-v1';
 export const DEFAULT_INPUT_VSOCK_PORT = 53;
 export const DEFAULT_MODEL_VSOCK_PORT = 54;
@@ -72,12 +109,23 @@ export const DEFAULT_MAX_PREVIOUS_REPORT_CHARS = 48 * 1024;
 export const DEFAULT_MAX_PR_COMMITS = 100;
 // Above this payload budget, `git bundle create` writes straight to the output
 // file instead of being captured in one spawnSync stdout Buffer.
+// （訳）bundle の上限がこの値を超える場合、`git bundle create` の出力を spawnSync の stdout
+// Buffer に一括で取り込まず、出力ファイルへ直接書き込む（メモリを大量に確保しないため）。
 export const IN_MEMORY_BUNDLE_CAP_BYTES = 128 * 1024 * 1024;
 
 // Child-process writer for the streaming branch: it caps the file at
 // `maxBundleBytes + 1`, kills the generator once the cap is crossed, and
 // forwards generator stderr. Exit code 42 means the budget was crossed; 43
 // means the output write failed.
+//
+// 日本語
+// ストリーミング経路で使う子プロセス用の書き込みスクリプト。出力ファイルを
+// `maxBundleBytes + 1` バイトで打ち切り、上限を超えたら生成側（git）を kill し、
+// git の stderr はそのまま転送する。終了コード 42 は「上限超過」、43 は「書き込み失敗」。
+// 【補足】これは文字列のソースコードで、`node -e` で別プロセスとして実行される
+// （createRoundInputBundle() 内の spawnSync 参照）。spawnSync は同期 API なので、
+// ストリームを途中で打ち切る処理を親プロセス内で書けない。そのため子 Node プロセスに任せている。
+// CommonJS の require を使っているのは `node -e` の既定が CommonJS だから。
 const CAPPED_BUNDLE_WRITER_SOURCE = `
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -146,6 +194,10 @@ const PYTHON_ONLY_BLANKS = new Set([
 ]);
 
 // Match Python's blank credentials as well as JavaScript trim() semantics.
+// （訳）JavaScript の trim() だけでなく、Python 側の「空白とみなす文字」でも空と判定する。
+// 【補足】ゲスト側（Python 製の scripts/verify-pr-vm-guest-runner.py）と判定をそろえるため。
+// Python の str.strip() は \x1c〜\x1f や \x85 も空白扱いするが JS の trim() はしないので、
+// その差分を PYTHON_ONLY_BLANKS で補っている。
 function isBlankCredential(value) {
   for (const character of value) {
     if (character.trim() !== '' && !PYTHON_ONLY_BLANKS.has(character)) {
@@ -155,6 +207,8 @@ function isBlankCredential(value) {
   return true;
 }
 
+// 【補足】マニフェストに絶対に含めてはならないキー（本物の API キー・上流 URL・GitHub トークン）。
+// ゲストは信頼できない PR コードを実行するので、これらが渡ると漏洩につながる。
 const FORBIDDEN_MANIFEST_KEYS = new Set([
   'apiKey',
   'api_key',
@@ -165,6 +219,9 @@ const FORBIDDEN_MANIFEST_KEYS = new Set([
   'GITHUB_TOKEN',
 ]);
 
+// 【補足】git 実行時に必ず先頭へ付ける `-c` 設定群。フック・fsmonitor・認証ヘルパー・
+// file:// プロトコル・LFS フィルタなど、リポジトリ側設定経由で任意コマンドが走る経路を無効化する。
+// これがないと、細工された .git/config やフックでホスト上のコードが実行される恐れがある。
 const HARDENED_GIT_PREFIX = [
   '-c',
   'core.hooksPath=/dev/null',
@@ -184,6 +241,8 @@ const HARDENED_GIT_PREFIX = [
   'filter.lfs.clean=',
 ];
 
+// 【補足】正規表現が「文字列全体」に一致するかを確認する。`$` は末尾の改行の直前にも
+// 一致し得るため、一致部分が value と完全に等しいことまで確かめている。
 function matchesExactPattern(regex, value) {
   return typeof value === 'string' && regex.exec(value)?.[0] === value;
 }
@@ -200,6 +259,8 @@ function assertPositiveSafeInt(label, value) {
   }
 }
 
+// 【補足】ファイルを 256KiB ずつ読みながら SHA-256 を計算する（巨大な bundle を
+// 丸ごとメモリに載せないため）。ダイジェストと総バイト数を返す。
 function sha256FileChunked(filePath) {
   const hash = createHash('sha256');
   const fd = openSync(filePath, 'r');
@@ -218,6 +279,10 @@ function sha256FileChunked(filePath) {
   return { digest: hash.digest('hex'), bytes: total };
 }
 
+// 【補足】HARDENED_GIT_PREFIX 付きで git を同期実行し、stdout を返す。
+// GIT_TERMINAL_PROMPT=0 で認証プロンプト待ちのハングを防ぎ、GIT_CONFIG_NOSYSTEM=1 で
+// システム全体の gitconfig を読ませない。maxBuffer 超過（ENOBUFS）は bundle サイズ上限エラーとして
+// 呼び出し元に分かる形で投げ直す。終了コードが 0 以外なら例外。
 function runHardenedGit(
   args,
   {
@@ -241,6 +306,7 @@ function runHardenedGit(
   if (res.error) {
     if (res.error.code === 'ENOBUFS') {
       // Preserve the public bundle-budget error while keeping the cause.
+      // （訳）公開仕様としての「bundle サイズ超過」エラー文言を保ちつつ、元の原因（cause）も残す。
       const error = new Error(
         `ENOBUFS: bundle size or diagnostic output exceeds allowed range (1..${payloadLimit})`,
       );
@@ -262,6 +328,23 @@ function runHardenedGit(
  * Packages ONLY `baseRefOid` and `headRefOid` from a trusted host checkout
  * into a standalone git bundle without mutating `repoDir` or leaking other
  * branches, stashes, tags, or `.git/config` credentials.
+ *
+ * 日本語
+ * 信頼できるホスト側チェックアウトから `baseRefOid` と `headRefOid` だけを単独の git bundle に
+ * まとめる。`repoDir` は一切変更せず、他のブランチ・stash・タグ・`.git/config` 内の認証情報も漏らさない。
+ *
+ * 【補足】処理の流れ:
+ *   1. 引数検証（OID は 40 桁小文字 16 進、上限値は正の整数）。outPath がシンボリックリンクや
+ *      ディレクトリなら拒否（リンク先の上書き攻撃を防ぐ）。
+ *   2. 両 OID が実在するコミットか `git cat-file -t` で確認。
+ *   3. 一時ディレクトリに空の bare リポジトリを作り、`objects/info/alternates` に元リポジトリの
+ *      objects を登録（オブジェクトをコピーせず参照だけする）。`refs/verify/base`・`refs/verify/head`
+ *      の 2 つの ref だけを書き込むので、bundle に入るのはこの 2 コミットから辿れる履歴のみ。
+ *   4. `git bundle create -` で bundle を生成。上限が小さければメモリに取り込み、大きければ
+ *      CAPPED_BUNDLE_WRITER_SOURCE の子プロセスでファイルへストリーム書き込み。
+ *   5. SHA-256 とサイズを計算し、0 バイトや上限超過ならエラー。
+ *   6. 一時ファイルを rename で本来のパスへ置く（アトミックに置換）。一時 bare リポジトリは必ず削除。
+ * 戻り値: `{ bundlePath, bundleSha256, bundleBytes }`。buildInputManifest() に渡される想定。
  */
 export function createRoundInputBundle({
   repoDir,
@@ -351,6 +434,7 @@ export function createRoundInputBundle({
       const bundleBytes = runHardenedGit(bundleArgs, {
         // Bound stderr within the total spawnSync cap without enlarging the
         // payload.
+        // （訳）bundle 本体の上限は増やさずに、stderr 分（64KiB）だけ spawnSync 全体の上限に余裕を持たせる。
         maxBuffer: maxBundleBytes + 64 * 1024,
         payloadLimit: maxBundleBytes,
         encoding: null,
@@ -361,6 +445,9 @@ export function createRoundInputBundle({
       // and kills the generator, so transient disk use is bounded by the
       // budget instead of the produced bundle. Exit 42 lets the explicit size
       // check below raise the public budget error.
+      // （訳）上限付きの子プロセス経由でストリーム書き込みする。書き込み側は maxBundleBytes + 1 で
+      // 止めて生成側を kill するため、一時的なディスク使用量は実際の bundle サイズではなく上限値で抑えられる。
+      // 終了コード 42 は、下の明示的なサイズチェックで公開仕様のサイズ超過エラーを出させるために使う。
       const res = spawnSync(
         process.execPath,
         [
@@ -404,6 +491,8 @@ export function createRoundInputBundle({
     if (bytes === 0 || bytes > maxBundleBytes) {
       // Noisy diagnostics may avoid a native ENOBUFS while the payload still
       // exceeds its own cap; preserve the public budget error in either case.
+      // （訳）診断出力が多いとネイティブの ENOBUFS が起きずに本体だけ上限を超えることがある。
+      // どちらの経路でも同じ公開仕様のサイズ超過エラーを返す。
       const cause = new Error(`bundle byte budget ${maxBundleBytes} exceeded`);
       cause.code = bytes > maxBundleBytes ? 'ENOBUFS' : 'EMPTY_BUNDLE';
       const error = new Error(
@@ -425,6 +514,7 @@ export function createRoundInputBundle({
         unlinkSync(tmpOut);
       } catch {
         // Ignore cleanup error.
+        // （訳）後始末の失敗は無視する（元のエラーを優先して投げるため）。
       }
     }
     throw error;
@@ -435,6 +525,8 @@ export function createRoundInputBundle({
   }
 }
 
+// 【補足】UTF-8 のバイト数で maxBytes 以内に切り詰め、末尾に `...[truncated]` を付ける。
+// 文字列でなければ空文字を返す。PR 本文など長文をゲストへ渡す前のサイズ制限に使う。
 function truncateWithMarker(text, maxBytes) {
   if (typeof text !== 'string') return '';
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
@@ -442,6 +534,9 @@ function truncateWithMarker(text, maxBytes) {
   const suffixBytes = Buffer.byteLength(suffix, 'utf8');
   const keepBytes = Math.max(0, maxBytes - suffixBytes);
   // Slice on UTF-8 byte budget without splitting a surrogate pair or multi-byte char.
+  // （訳）サロゲートペアやマルチバイト文字を途中で切らないよう、1 文字ずつ UTF-8 バイト数を数えて切る。
+  // 【補足】`for...of` は文字列をコードポイント単位で回す（Java の codePoints() に近い）。
+  // ch.length は UTF-16 単位の長さ（サロゲートペアなら 2）なので slice の位置計算に使える。
   let used = 0;
   let endIdx = 0;
   for (const ch of text) {
@@ -457,6 +552,13 @@ function truncateWithMarker(text, maxBytes) {
  * Extracts only guest-safe PR metadata fields from a host context snapshot,
  * stripping host-only fields (such as `trustClassification`,
  * `executionApproval`, and host paths) and bounding large prose payloads.
+ *
+ * 日本語
+ * ホスト側の PR コンテキスト（スナップショット）から、ゲストに渡して安全なメタデータだけを抜き出す。
+ * ホスト専用の項目（`trustClassification`、`executionApproval`、ホスト上のパスなど）は除き、
+ * 長文（本文・前回レポート）はサイズ上限で切り詰める。
+ * 【補足】許可するのは PR_CONTEXT_ALLOWED_KEYS の項目（number/title/body/author/commits/
+ * previousReport）のみの「許可リスト方式」。未知のフィールドは自動的に落ちる。
  */
 export function sanitizePrContextForGuest(
   snapshot,
@@ -532,6 +634,12 @@ export function sanitizePrContextForGuest(
   return out;
 }
 
+// 【補足】buildInputManifest() に渡された prContext を厳密に検証し、正規化したコピーを返す。
+// sanitizePrContextForGuest() が「切り詰めて抜き出す」寛容な処理なのに対し、こちらは
+// 許可外のキーや型違いがあれば onInvalid(フィールド名) を呼んで拒否する厳格な処理。
+// 秘密情報キー（FORBIDDEN_MANIFEST_KEYS）は onInvalid とは別に必ず例外にする。
+// 【補足】onInvalid は呼び出し側から渡されるコールバックで、例外を投げる想定
+// （戻ってくると後続の処理が続いてしまうため）。
 function validatePrContextObject(prContext, onInvalid) {
   if (!prContext || typeof prContext !== 'object' || Array.isArray(prContext)) {
     onInvalid('prContext');
@@ -608,6 +716,10 @@ function validatePrContextObject(prContext, onInvalid) {
   return normalized;
 }
 
+// 【補足】依存パッケージ取得ゲートウェイ（scripts/verify-pr-vm-dep-gateway.mjs、vsock 55）への
+// 接続情報 `{ port, token, nonce, routes }` を検証する。routes はゲストが使ってよい
+// レジストリ経路名（例: npm）の一覧で、1〜16 個・小文字英数とハイフンのみ。
+// port の上限 0xfffffffe は vsock ポート番号（32 ビット、0xffffffff は予約）に合わせたもの【推測】。
 function validateDepGatewayObject(depGateway, onInvalid) {
   if (
     !depGateway ||
@@ -661,6 +773,19 @@ function validateDepGatewayObject(depGateway, onInvalid) {
 /**
  * Builds the canonical read-only input manifest delivered to the guest over
  * vsock port 53. Rejects any accidental upstream secret fields.
+ *
+ * 日本語
+ * vsock ポート 53 経由でゲストへ渡す、正規形の読み取り専用入力マニフェストを組み立てる。
+ * 上流の秘密情報フィールドが誤って含まれていたら拒否する。
+ *
+ * 【補足】
+ * - entropyHex: ラウンドごとの 32 バイト乱数。省略時はここで生成。毎回異なる値を入れることで、
+ *   ゲスト側の結果を「このラウンドの入力」に結び付け、使い回し（リプレイ）を見分けられるようにする。
+ * - modelProxy: ゲストが LLM を呼ぶためのローカルプロキシの接続情報。token/nonce はラウンド限りの
+ *   使い捨て値で、本物の上流 API キーではない（キーはホスト側のプロキシだけが持つ）。
+ * - 戻り値の trustedInputDigest は manifestBytes（整形済み JSON + 改行）の SHA-256。
+ *   ホストは後で結果回収時（scripts/verify-pr-vm-collector.mjs）にこの値で入力の同一性を照合する。
+ * - `...(cond ? { key } : {})` はスプレッド構文で「条件を満たすときだけプロパティを追加する」書き方。
  */
 export function buildInputManifest({
   runId,
@@ -777,6 +902,10 @@ export function buildInputManifest({
   return { manifest, manifestBytes, trustedInputDigest };
 }
 
+// 【補足】自分が作ったソケットファイルだけを削除する。lstat の dev/ino（デバイス番号と
+// inode 番号）が listen 時に記録した値と一致する場合のみ unlink し、別物にすり替わっていたら
+// 削除せず identityChanged=true を返す（他人が置いたファイルを誤って消さないため）。
+// 例外は投げず `{ ok, identityChanged, error }` の結果オブジェクトで返す。
 function removeOwnedInputSocket(socketPath, identity) {
   let st;
   try {
@@ -820,6 +949,25 @@ function removeOwnedInputSocket(socketPath, identity) {
  * Wire protocol (one request per connection, strictly read-only):
  *   Client -> `GET manifest\n`  |  `GET bundle\n`
  *   Host   -> `OK <byteLength>\n<rawBytes>`  |  `ERR <reason>\n`
+ *
+ * 日本語
+ * プライベートな Unix ドメインソケット（Firecracker なら `v.sock_53`、vfkit なら `in.sock`）上で、
+ * ホスト側の読み取り専用入力サーバーを起動する。
+ *
+ * 通信プロトコル（1 接続につき 1 リクエスト、完全に読み取り専用）:
+ *   クライアント -> `GET manifest\n` または `GET bundle\n`
+ *   ホスト       -> `OK <バイト長>\n<生データ>` または `ERR <理由>\n`
+ *
+ * 【補足】主な防御:
+ *   - maxReads: 成功した配信の合計回数の上限（超えたら ERR）。
+ *   - tokenFile: model proxy の token.json が失効済みなら配信を拒否（ラウンド終了後の読み出しを防ぐ）。
+ *   - commandTimeoutMs / maxCommandBytes: コマンド行を送らない・長すぎる接続を切る。
+ *   - maxConcurrent: 同時処理数の上限。
+ *   - bundle は起動時に 1 度だけ open して fd を保持し、配信は常にその fd から読む
+ *     （パスのすり替えに影響されない）。
+ *   - vmmUid/vmmGid: ソケットの所有者を VMM（Firecracker 等）の実行ユーザーにして、そのユーザーだけが接続できるようにする。
+ * 戻り値はサーバー操作用オブジェクト（後半の return 参照）。呼び出し元は
+ * scripts/verify-pr-vm-runner.mjs など。
  */
 export function startInputServer({
   socketPath,
@@ -875,6 +1023,14 @@ export function startInputServer({
   // read-only fd for the lifetime of the server. Keeping the inode pinned in
   // the kernel prevents the filesystem from reusing its inode number after an
   // unlink+recreate replacement (fstatSync(bundleFd).nlink drops to 0).
+  //
+  // 日本語
+  // 検証済みの bundle を O_NOFOLLOW | O_NONBLOCK で 1 度だけ open し、その読み取り専用 fd を
+  // サーバーの存続期間中ずっと保持する。inode がカーネル内で確保されたままになるため、
+  // 削除→再作成によるすり替えが起きても同じ inode 番号が再利用されない
+  // （すり替えられた場合は fstatSync(bundleFd).nlink が 0 になるので検出できる）。
+  // 【補足】O_NOFOLLOW はシンボリックリンクを辿らない指定。nlink !== 1（ハードリンクが他にもある）
+  // ファイルも拒否し、別名経由で内容を書き換えられる余地をなくしている。
   const preStat = lstatSync(bundlePath);
   if (
     preStat.isSymbolicLink() ||
@@ -893,6 +1049,9 @@ export function startInputServer({
   let bundleFd = openSync(bundlePath, openFlags);
   let activeReads = 0;
   let closeFdPending = false;
+  // 【補足】bundle fd を閉じる。非同期 read が実行中（activeReads > 0）なら即座には閉じず、
+  // closeFdPending を立てて最後の read 完了時に閉じる（読み取り中の fd を閉じると
+  // 別ファイルが同じ fd 番号を再利用し、誤ったデータを読む恐れがあるため）。
   const closeBundleFd = () => {
     if (bundleFd === null) return;
     if (activeReads > 0) {
@@ -906,6 +1065,7 @@ export function startInputServer({
       closeSync(fd);
     } catch {
       // Already closed.
+      // （訳）すでに閉じられている。
     }
   };
   let bundleIdentity;
@@ -931,6 +1091,9 @@ export function startInputServer({
       ? manifestBytes
       : Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
+  // 【補足】配信/拒否の件数統計。テストや実行ログでどの理由で拒否されたかを確認するのに使う。
+  // openSockets は全接続（close 時に一括破棄するため）、inFlightSockets は処理中の接続
+  // （maxConcurrent の判定用）。
   const stats = {
     servedManifest: 0,
     servedBundle: 0,
@@ -947,6 +1110,12 @@ export function startInputServer({
   // Drain unread client bytes so close() never turns into an RST, and force a
   // full close shortly after the write side flushes: Apple VZ / vfkit vsock
   // bridges do not forward a one-way SHUT_WR half-close as guest EOF.
+  //
+  // 日本語
+  // クライアントから届いた未読バイトを読み捨てて、close() が RST（強制切断）にならないようにする。
+  // さらに書き込み側のフラッシュ完了（finish）から少し後（150ms）に完全に close する。
+  // Apple Virtualization（VZ）/ vfkit の vsock ブリッジは、片方向の半クローズ（SHUT_WR）を
+  // ゲスト側の EOF として伝えないため、完全に閉じないとゲストが応答の終わりを検知できない。
   const scheduleCloseAfterFinish = (socket) => {
     socket.resume();
     let guard = null;
@@ -972,6 +1141,12 @@ export function startInputServer({
   // response starts, and the forced close above is gated on `finish`, which a
   // backpressured stream never reaches. Node resets this idle timer on I/O, so
   // a slow-but-progressing transfer is not cut.
+  //
+  // 日本語
+  // 受信側が読み取りを止めた相手への対策。コマンド用タイマーは応答開始前に解除され、
+  // 上の強制 close は `finish` を待つが、バックプレッシャーで詰まったストリームは finish に
+  // 到達しない。そこでアイドルタイムアウトを設定する。Node は I/O のたびにこのタイマーを
+  // リセットするので、遅くても進んでいる転送は切られない。
   const armTransferIdleTimeout = (socket) => {
     socket.setTimeout(transferIdleTimeoutMs, () => {
       socket.setTimeout(0);
@@ -983,12 +1158,22 @@ export function startInputServer({
   // turn unread client bytes into an immediate RST/EPIPE. Release the
   // concurrency slot immediately so a half-closed socket cannot falsely reject
   // the next sequential request under maxConcurrent=1.
+  //
+  // 日本語
+  // 拒否メッセージをきちんと送り切ってから閉じ、未読のクライアントデータが原因で
+  // カーネルが即座に RST/EPIPE を返さないようにする。同時実行枠はすぐに解放するので、
+  // 半クローズ状態のソケットが残っていても、maxConcurrent=1 のとき次の順次リクエストを
+  // 誤って「混雑（busy）」で拒否しない。
   const endAndClose = (socket, message) => {
     inFlightSockets.delete(socket);
     socket.end(message);
     scheduleCloseAfterFinish(socket);
   };
 
+  // 【補足】保持している bundle fd から、位置指定 read（pread 相当）で 64KiB ずつ読む
+  // Readable ストリームを作る。fs.createReadStream(path) を使わないのは、パスを開き直すと
+  // すり替え後のファイルを読んでしまうため。Readable の read() はストリームが
+  // 「次のデータが欲しい」ときに呼ばれ、push(null) で終端を通知する（Java の InputStream と違い pull + push 型）。
   const createPinnedBundleStream = (fd, totalBytes) => {
     let offset = 0;
     const chunkBytes = 64 * 1024;
@@ -1025,6 +1210,13 @@ export function startInputServer({
     });
   };
 
+  // 【補足】接続ごとの処理。流れ:
+  //   1. 閉鎖中または同時実行数が上限なら `ERR busy`。
+  //   2. commandTimeoutMs 以内に改行で終わるコマンド行が届かなければ `ERR timeout`。
+  //   3. コマンド行を受け取ったら、トークン失効 → 読み取り回数上限の順にチェック。
+  //   4. `GET manifest` ならメモリ上のマニフェストを、`GET bundle` なら fd と現在のパスの
+  //      両方が起動時と同じファイルか（dev/ino/サイズ/nlink）を再確認してから送る。
+  // allowHalfOpen: true は、クライアントが送信側を閉じても（EOF）こちらからの応答は送れるようにする設定。
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     openSockets.add(socket);
     socket.once('error', () => {
@@ -1090,6 +1282,8 @@ export function startInputServer({
       clearTimeout(timer);
       const line = buf.subarray(0, nl).toString('utf8').replace(/\r$/, '');
 
+      // 【補足】トークン失効チェックは接続ごとに毎回行う（ライブ失効）。ラウンド終了時に
+      // ホストが token.json を失効させると、その後の読み出しは即座に拒否される。
       if (tokenFile !== null && isTokenFileRevoked(tokenFile)) {
         stats.rejectedRevoked += 1;
         endAndClose(socket, 'ERR token-revoked\n');
@@ -1168,6 +1362,9 @@ export function startInputServer({
     });
   });
 
+  // 【補足】listen 完了で resolve する Promise。呼び出し元は `await server.ready` で待つ。
+  // listen 直後にソケットファイルの dev/ino を記録し（後の安全な削除用）、権限を 0600 にして、
+  // 指定があれば所有者を VMM ユーザーへ変更する。失敗時は自分のソケットだけを片付けて reject。
   const ready = new Promise((resolveReady, rejectReady) => {
     server.once('error', (err) => {
       closeBundleFd();
@@ -1197,6 +1394,8 @@ export function startInputServer({
     });
   });
 
+  // 【補足】サーバーを停止する。全接続を破棄し、自分のソケットファイルを安全に削除し、
+  // bundle fd を閉じる。複数回呼んでも安全（2 回目以降は何もしない）。
   async function close() {
     if (closed) {
       return { ok: true, identityChanged: false, error: null };
@@ -1213,6 +1412,9 @@ export function startInputServer({
     if (server.listening) {
       if (cleanup.identityChanged) {
         // Avoid libuv uv_pipe_close() blind-unlinking the replacement entry.
+        // （訳）libuv の uv_pipe_close() が、すり替えられた別のファイルを確認なしに unlink しないようにする。
+        // 【補足】Node の server.close() は内部でソケットパスを unlink する。パスが別物に
+        // 置き換わっている場合は close せず unref（イベントループの終了を妨げないようにするだけ）に留める。
         server.unref();
       } else {
         await new Promise((done) => {
@@ -1232,6 +1434,14 @@ export function startInputServer({
   };
 }
 
+// 【補足】入力サーバーへ接続して 1 コマンドを送り、`OK <長さ>\n<本体>` 形式の応答を受け取る
+// クライアント側の関数。ゲスト側の取得処理やテストから使われる。
+// - outFilePath を指定すると本体をファイルへストリーム書き込み（巨大な bundle 用）、
+//   指定しなければメモリ上の Buffer として返す（マニフェスト用）。
+// - 受信しながら SHA-256 を計算し、宣言長を超えたり足りなかったりしたら失敗にする。
+// - ws.write() が false（書き込みバッファ満杯）を返したら client.pause() し、'drain' で再開する
+//   （バックプレッシャー制御）。
+// - settled フラグで resolve/reject が 1 回だけ呼ばれることを保証する。
 function fetchOneFramedItem(
   socketPath,
   command,
@@ -1258,6 +1468,8 @@ function fetchOneFramedItem(
       client.setTimeout(0);
       if (ws) {
         // Cleanup must not run before a pending asynchronous open completes.
+        // （訳）書き込みストリームの非同期 open が完了する前に後始末を走らせてはならない
+        // （そのため 'close' を待ってから reject する）。
         ws.once('close', () => rejectFetch(err));
         ws.destroy();
       } else {
@@ -1270,6 +1482,7 @@ function fetchOneFramedItem(
       client.setTimeout(0);
       if (ws) {
         // A write error may arrive after the end() completion callback.
+        // （訳）書き込みエラーは end() の完了コールバックより後に届くことがあるので、'close' まで待って成功とする。
         ws.once('close', () => {
           if (settled) return;
           settled = true;
@@ -1384,6 +1597,9 @@ function fetchOneFramedItem(
   });
 }
 
+// 【補足】ゲスト側で受け取ったマニフェストの形を厳密に検証する（未知のフィールドがあれば拒否）。
+// ホスト側の buildInputManifest() と同じ規則で再検証することで、チャネル途中での改ざんや
+// スキーマの食い違いを早期に検出する（fail-closed: 疑わしければ処理を止める）。
 function assertInputManifestShape(manifest) {
   function invalid(field) {
     throw new Error(`input-client: invalid manifest field: ${field}`);
@@ -1470,6 +1686,17 @@ function assertInputManifestShape(manifest) {
  * Fetches `manifest` and `bundle` from a host input server UDS, verifies
  * `bundleSha256` and `bundleBytes` fail-closed, and writes `manifest.json`,
  * `round.bundle`, and `entropy.hex` into `outDir`.
+ *
+ * 日本語
+ * ホストの入力サーバー（UDS）から `manifest` と `bundle` を取得し、`bundleSha256` と
+ * `bundleBytes` を fail-closed で（一致しなければ必ず失敗として）照合したうえで、
+ * `outDir` に `manifest.json`・`round.bundle`・`entropy.hex` を書き出す。
+ *
+ * 【補足】手順:
+ *   1. manifest を取得し、厳格な UTF-8 デコード（fatal: true）と JSON.parse、形の検証を行う。
+ *   2. bundle を一時ファイルへ取得し、サイズとハッシュがマニフェストと一致するか確認。
+ *   3. 3 ファイルとも一時名で書いてから rename で本来の名前へ移す。途中で失敗したら、
+ *      一時ファイルとすでに移したファイルの両方を消して「中途半端な出力」を残さない。
  */
 export async function fetchRoundInputFromSocket({
   socketPath,
@@ -1543,6 +1770,7 @@ export async function fetchRoundInputFromSocket({
         unlinkSync(tmpPath);
       } catch {
         // Ignore cleanup error.
+        // （訳）後始末の失敗は無視する（元のエラーを優先して投げるため）。
       }
     }
     for (const outputPath of promoted) {
@@ -1550,6 +1778,7 @@ export async function fetchRoundInputFromSocket({
         unlinkSync(outputPath);
       } catch {
         // Ignore cleanup error.
+        // （訳）後始末の失敗は無視する（元のエラーを優先して投げるため）。
       }
     }
     throw error;
@@ -1567,6 +1796,16 @@ export async function fetchRoundInputFromSocket({
  * Materializes `baseRefOid` and `headRefOid` into two isolated directories
  * strictly from a local `round.bundle` (no host `.git` sharing, hooks and
  * filters disabled) and verifies both checked-out HEAD OIDs.
+ *
+ * 日本語
+ * ローカルの `round.bundle` だけを使って（ホストの `.git` は共有せず、フックとフィルタは無効）、
+ * `baseRefOid` と `headRefOid` をそれぞれ別のディレクトリに展開し、チェックアウト後の
+ * HEAD の OID が期待どおりかを確認する。
+ *
+ * 【補足】base と head は差分比較などで別々に使われるため、両ディレクトリが同一または
+ * 入れ子（一方が他方の中）になっていないことを、パスの相対関係と dev/ino（シンボリックリンク等の
+ * 別名対策）の両面で確認してから展開する。各ディレクトリでは git init → bundle unbundle →
+ * detached checkout → rev-parse HEAD で検証、の順に処理する。
  */
 export function materializeTwoOidWorktrees({
   bundlePath,
@@ -1644,6 +1883,13 @@ export function materializeTwoOidWorktrees({
  * Transparent loopback TCP -> UDS tunnel used inside a NIC-less environment
  * so standard HTTP/OpenAI clients can reach a Unix-socket model proxy via
  * `http://127.0.0.1:<port>`.
+ *
+ * 日本語
+ * NIC のない環境の中で使う、ループバック TCP → Unix ドメインソケット（UDS）の透過トンネル。
+ * これにより、通常の HTTP / OpenAI 互換クライアントが `http://127.0.0.1:<port>` 宛てに通信するだけで、
+ * Unix ソケット上のモデルプロキシに到達できる。
+ * 【補足】TCP 接続 1 本ごとに UDS 接続を 1 本張り、pipe で双方向にバイト列を中継するだけ
+ * （HTTP の中身は解釈しない）。listenPort=0 なら OS が空きポートを割り当て、戻り値の port で分かる。
  */
 export async function startLoopbackToUdsBridge({
   upstreamSocketPath,

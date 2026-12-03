@@ -29,6 +29,19 @@
 //! ローカルでは `packages/cua-driver/tests/fixtures/build/macos.sh`
 //! によるビルド後、上記の Cargo コマンドで実行する。
 
+// 【補足】このファイルの役割:
+// - macOS 専用の E2E テスト。SwiftUI 製テストアプリを起動し、cua-driver が macOS のアクセシビリティ
+//   API（AX API）経由で「読む（ツリー取得・状態検証）」「操作する（クリック・値設定）」を正しく行えるか確かめる。
+// - 各テストは共通の流れ（run_case）で動く:
+//   1. 権限付与済みのインストール済みデーモンにプロキシ接続する McpDriver を作る
+//   2. テストアプリを起動し、タイトルからウィンドウ ID を探す
+//   3. 前面配信なら録画開始（背面配信は run_with_background_oracles 内で開始する）
+//   4. テスト本体を実行し、Observation（どの判定項目に合格したか）を返す
+// - 操作の基本パターン: get_window_state でツリーと snapshot_id を取得 → 目的要素の
+//   element_index を ID から引く → click / set_value に snapshot_id と element_index を渡す →
+//   少し待ってツリーを再取得し、アプリ側の表示（"counter=1" など）が変わったことを確認する。
+// - `#[ignore]` 付きのため通常の cargo test では実行されない。
+
 #![cfg(target_os = "macos")]
 
 use std::path::PathBuf;
@@ -44,6 +57,9 @@ use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
 
+// 【補足】テストアプリの実行ファイルパス。環境変数 HARNESS_SWIFTUI_APP で .app バンドルの場所を
+// 上書きでき（CI で別の場所にビルドした場合など）、無ければ標準の配置場所を使う。
+// macOS のアプリは「XXX.app/Contents/MacOS/実行ファイル」というディレクトリ構造になっている。
 fn harness_exe() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_SWIFTUI_APP") {
         let pb = PathBuf::from(p).join("Contents/MacOS/CuaTestHarness.SwiftUI");
@@ -57,6 +73,9 @@ fn harness_exe() -> PathBuf {
     )
 }
 
+// 【補足】起動したテストアプリを保持し、スコープを抜けると Drop で kill する（RAII）。
+// launch() 後の 900ms 待機は、ウィンドウと AX ツリーが作られるまでの猶予。
+// Drop 後の 200ms 待機は、次のテストが起動する前に OS 側のウィンドウ破棄を落ち着かせるため【推測】。
 struct Harness {
     _app: Child,
     pid: u32,
@@ -85,6 +104,8 @@ impl Drop for Harness {
     }
 }
 
+// 【補足】アクセシビリティツリーのみ（capture_mode: "ax"）でウィンドウ状態を取得する。
+// 応答には要素一覧（[index] と id=... を含むテキスト）と、後続の操作に渡す snapshot_id が入る。
 fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
     driver.call(
         "get_window_state",
@@ -96,6 +117,10 @@ fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolRe
     )
 }
 
+// 【補足】全テスト共通の実行枠。ケース宣言 case を execute_case に渡し、ドライバー起動・アプリ起動・
+// ウィンドウ探索をしてからテスト本体 test(pid, window_id, driver) を呼ぶ。
+// 背面配信（Background）のケースでは、前面監視ウィンドウを置いてから録画したいので、ここでは録画を始めない。
+// `impl FnOnce(...)` は「1 回だけ呼べるクロージャ（ラムダ）」を受け取る引数型。
 fn run_case(
     case: cua_driver_testkit::e2e::CaseSpec,
     test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation,
@@ -117,6 +142,8 @@ fn run_case(
     });
 }
 
+// 【補足】前面配信（ウィンドウを前面に出して操作してよい）ケースの実行枠。
+// 本体が panic せず終われば、アプリ状態（FixtureState）の検証に合格したとみなす。
 fn run_foreground_case(action: &str, test: impl FnOnce(u32, u64, &mut McpDriver)) {
     run_case(
         native_foreground_case("swiftui", action, Targeting::Ax, DriverRoute::MacosAxAction),
@@ -127,6 +154,10 @@ fn run_foreground_case(action: &str, test: impl FnOnce(u32, u64, &mut McpDriver)
     );
 }
 
+// 【補足】背面配信（ユーザーの前面作業を邪魔せずに操作する）ケースの実行枠。
+// run_with_background_oracles が前面監視ウィンドウ（sentinel）で対象を覆った状態で本体を実行し、
+// フォーカスを奪っていない・入力が漏れていない・カーソルが動いていない等の判定結果（passed）を返す。
+// それにアプリ状態（FixtureState）を加えて Observation とする。
 fn run_background_case(
     action: &str,
     route: DriverRoute,
@@ -149,6 +180,8 @@ fn run_background_case(
     );
 }
 
+// 【補足】スモークテスト（最低限動くかの確認）。AX ツリーが空でなく、操作対象の主要ボタン・入力欄の
+// ID がすべて見え、本文テキストの目印も含まれていることを確認する。これが通らないと他のテストも無意味。
 #[test]
 #[ignore]
 fn harness_swiftui_smoke() {
@@ -199,6 +232,11 @@ fn harness_swiftui_smoke() {
     );
 }
 
+// 【補足】verify_state ツール（期待する UI 状態を宣言し、満たされるまで待って検証する）を確認する。
+// 期待値: ウィンドウが存在／"Increment" ボタンが存在して有効／"I agree" 要素が存在して未選択。
+// stable_samples: 2 は「連続 2 回のサンプルで条件を満たす」ことを要求し、一瞬だけ満たした状態を
+// 成功扱いしないための設定。結果が satisfied・stable=true・samples>=2 で、最終状態の PNG 画像
+// （エージェントが目視確認に使う証跡）が付いていることまで検証する。
 #[test]
 #[ignore]
 fn harness_swiftui_verify_state() {
@@ -269,6 +307,8 @@ fn harness_swiftui_verify_state() {
     );
 }
 
+// 【補足】背面配信のクリック。"btn-increment" に AX の press アクション（座標クリックではなく
+// アクセシビリティ API でボタンを押す）を背面モードで送り、表示が counter=0 → counter=1 になることを確認する。
 #[test]
 #[ignore]
 fn harness_swiftui_counter_background() {
@@ -307,6 +347,9 @@ fn harness_swiftui_counter_background() {
     );
 }
 
+// 【補足】背面配信の値設定。TextField（txt-input）に AX の値設定で "swiftui-cua" を書き込み、
+// その内容がツリーに現れる（ミラー表示の Text 等に反映される）ことを確認する。キー入力を使わないので
+// フォーカス移動なしで入力できる経路（MacosAxValue）の検証になる。
 #[test]
 #[ignore]
 fn harness_swiftui_set_value_background() {
@@ -350,6 +393,14 @@ fn harness_swiftui_set_value_background() {
 /// ポップオーバーを開くボタンをクリックし、フィクスチャー自身の状態が
 /// 変わることを確認する。一時ウィンドウを AX から見つけられるかは
 /// 別途観測し、操作が正しく届いたかを独立して判断できるようにする。
+///
+/// 【補足】判定の考え方:
+/// 1. 開く前: ポップオーバー本体の目印 POPOVER_MARKER_v1 が無く、アプリの状態表示が popover_open=false。
+/// 2. トリガーボタンを前面モードで press する。
+/// 3. 最大 3 秒、メインウィンドウの popover_open=true を待つ（これが合否の本体）。
+///    同時に、同じ PID の別ウィンドウ（ポップオーバーは一時的な別ウィンドウとして出る）も走査して目印を探す。
+/// 4. 目印が見つからなくても失敗にはせず警告ログだけ出す。macOS の AX では一時パネルが列挙されない
+///    ことがあり、それは「操作が届かなかった」こととは別問題なので合否を分けている。
 #[test]
 #[ignore]
 fn harness_swiftui_popover_foreground() {

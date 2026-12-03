@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Workflow ツール用スクリプトの書き方（API、注意点、再開、例）を説明する
+// 参照スキル workflow-authoring を登録する。本文は workflows/workflow-prompts.ts の
+// getWorkflowAuthoringReference() から取得する。説明文にあるとおり、このスキルを読み込むこと自体は
+// ワークフローの実行許可にはならない。index.ts の initBundledSkills() から登録される。
 import type { BundledSkillRegistrar } from './index.js';
 import {
   getWorkflowAuthoringReference,

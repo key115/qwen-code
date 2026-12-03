@@ -53,6 +53,12 @@
 //! 統合テストで確認する必要がある。ここで検証するのは、それらの管理機構が
 //! 依存するフックが両方の終了経路で実行されるという、共通の取り決めまで。
 
+// 【補足】このファイルの役割（要約）: cua_driver_core::session のセッション管理 API
+// （touch_session / end_session / evict_idle / register_session_end_hook など）の結合テスト。
+// 「明示的な終了」と「アイドル TTL（一定時間操作が無いと自動回収）」のどちらの経路でも、
+// セッション終了フックが 1 回ずつ確実に呼ばれ、カーソル・設定・記録が漏れなく片付くことを保証する。
+// これが崩れると、エージェントの作業終了後も画面上にカーソルが残ったり、記録が止まらなかったりする。
+// 用語: tombstone（墓標）＝終了済みとして記録し、その ID での操作を拒否する印。revive_session で解除できる。
 use cua_driver_core::session::{
     active_session_count, end_session, evict_idle, is_session_ended, register_session_end_hook,
     revive_session, touch_session,
@@ -74,6 +80,10 @@ use std::time::Duration;
 /// 自分の ID を返す」という検証が不安定になる。そこで回収を行うテスト同士を直列化し、
 /// 各テストが扱ったセッションを自分で確実に回収できるようにする。いずれかの
 /// テストがパニックになっても、ロックの汚染で後続のテストが止まらないようにする。
+// 【補足】OnceLock は「初回アクセス時に 1 度だけ初期化される static」（Java の遅延初期化シングルトンに相当）。
+// Rust の Mutex は、ロック保持中のスレッドが panic すると「汚染（poisoned）」状態になり以後の lock() が Err を返す。
+// into_inner() で中身を取り出して無視することで、1 つのテスト失敗が他のテストを巻き添えにしないようにしている。
+// 戻り値の MutexGuard は、テスト関数の `_guard` 変数がスコープを抜けるとき自動でロックを解放する。
 fn eviction_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -86,6 +96,7 @@ fn eviction_lock() -> MutexGuard<'static, ()> {
 ///
 /// このバイナリ内の全テストがプロセス共通のセッション状態を共有する。
 /// 各テストで一意のセッション ID を使い、フックはその ID だけを対象にする。
+// 【補足】例: "test-lifecycle-idle-12345-0"。プロセス ID と連番を含めて、並列実行や再実行でも衝突しないようにする。
 fn unique_id(tag: &str) -> String {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -123,6 +134,10 @@ impl Disposal {
     ///
     /// macOS 用クレートと serve 層がそれぞれ登録する仕組みにならい、
     /// `sid` に対して三つの独立した後片付け用フックを登録する。
+        // 【補足】Arc<AtomicUsize> はスレッド間で共有できる参照カウント付きの原子的カウンター
+        // （Java の AtomicInteger を共有参照で持つイメージ）。フックのクロージャー（move で値を取り込む無名関数）に
+        // clone した Arc を渡し、テスト側も同じカウンターを読めるようにしている。
+        // フックはプロセス全体で共有されるので、`got == want` で自分のセッション ID の時だけ数える。
     fn wire(sid: &str) -> Self {
         let cursor_removed = Arc::new(AtomicUsize::new(0));
         let config_cleared = Arc::new(AtomicUsize::new(0));
@@ -257,6 +272,8 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     end_session(&sid);
 }
 
+// 【補足】25ms 待ってから TTL 5ms で回収するので、このセッションは確実に「アイドル」と判定される。
+// 自動回収経路でも end_session と同じ後片付け（フック呼び出し）が行われ、2 回目の回収では重複しないことを確認する。
 /// Idle-TTL auto-eviction disposes a session the SAME way `end_session` does:
 /// every cleanup hook fires — not merely that the id left the activity map.
 ///
@@ -298,6 +315,8 @@ fn idle_ttl_eviction_disposes_like_end_session() {
     disposal.assert_fully_disposed_once("idle-TTL eviction is idempotent");
 }
 
+// 【補足】40ms 放置した idle と、回収直前に触った fresh を用意し、TTL 10ms の回収で idle だけが消えることを確認する。
+// 時間差を大きく取っているのは、CI の遅延でテストが不安定（flaky）にならないようにするため。
 /// A just-touched session survives a short-TTL sweep that evicts an idle sibling:
 /// guards against the sweep being over-eager (reaping live sessions).
 ///

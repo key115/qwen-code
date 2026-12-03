@@ -4,11 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./github-prs.ts（GitHub CLI `gh` を子プロセスで呼び、PR の一覧・詳細・
+// 変更ファイル・作成、デフォルトブランチ、リモート URL の正規化などを行うモジュール）のユニットテスト。
+// - 本体の主な呼び出し元: packages/cli/src/serve/routes/workspace-github-prs.ts（daemon の PR パネル）、
+//   packages/cli/src/serve/server/pr-watch-observation.ts（PR 状態の監視）、
+//   packages/cli/src/ui/commands/pr-command.ts（/pr コマンド）、packages/core/src/tools/shell.ts。
+// - node:child_process の execFile をモックし、gh / git の出力（stdout / stderr / 終了エラー）を自由に再現する。
+//   git ルートの判定は実ファイル（一時ディレクトリの .git）で行う。
+// - 検証の中心は次の 3 点:
+//   1. gh の JSON 出力を daemon 向けの形に正しく変換すること（parse* 系の純粋関数）
+//   2. どの引数・cwd・環境変数で gh を起動するか（他リポジトリへの誤誘導や機密の漏えいを防ぐ）
+//   3. 失敗を例外ではなく kind 付きの値（not_a_repo / cli_unavailable / failed など）で返すこと
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】execFile を空の vi.fn() に置き換える。各テストで mockExec 系ヘルパーにより応答を設定する。
 vi.mock('node:child_process', () => ({
   execFile: vi.fn(),
 }));
@@ -17,6 +29,10 @@ vi.mock('node:child_process', () => ({
 // the error accessSync throws, and the path it throws for, instead of
 // relying on chmod. The path is compared as given: the view passes `cwd`
 // to accessSync unchanged.
+// root ユーザーはどのディレクトリにも入れてしまうので、入れないディレクトリが必要なテストは chmod に頼らず、
+// accessSync が投げるエラーと、それを投げる対象パスを設定する。パスは与えられたまま比較する:
+// PR 詳細取得（view）は `cwd` を加工せずに accessSync へ渡すため。
+// 【補足】CI のコンテナは root で動くことが多く、chmod で権限を外してもアクセスできてしまう。
 const fsControl = vi.hoisted(() => ({
   accessError: undefined as NodeJS.ErrnoException | undefined,
   accessPath: undefined as string | undefined,
@@ -28,6 +44,8 @@ vi.mock('node:fs', async (importOriginal) => {
     // Refuses only the search (X_OK) check of the one path the test names,
     // so a check for another mode or of another directory passes and the
     // test notices.
+    // テストが指定した 1 つのパスの検索（X_OK: ディレクトリに入る権限）チェックだけを拒否する。
+    // そのため別のモードや別のディレクトリをチェックしている実装なら通ってしまい、テストがそれに気づける。
     accessSync: (...args: Parameters<typeof actual.accessSync>) => {
       const mode = args[1] ?? actual.constants.F_OK;
       if (
@@ -71,6 +89,7 @@ const mockExecFile = vi.mocked(execFile);
 type ExecCallback = (err: Error | null, stdout: string, stderr: string) => void;
 
 /** Answers every execFile call via `respond` (callback, args, options). */
+// （すべての execFile 呼び出しに `respond`（コールバック、引数、オプション）で応答する）
 function mockExec(
   respond: (cb: ExecCallback, args: unknown, opts: unknown) => void,
 ) {
@@ -83,6 +102,7 @@ function mockExec(
 }
 
 /** Succeeds with `stdout`; with `expectArgs`, each call asserts its args. */
+// （`stdout` を返して成功する。`expectArgs` を指定すると、各呼び出しの引数も検証する）
 function mockStdout(stdout: string, expectArgs?: string[]) {
   mockExec((cb, args) => {
     if (expectArgs) expect(args).toEqual(expectArgs);
@@ -90,6 +110,7 @@ function mockStdout(stdout: string, expectArgs?: string[]) {
   });
 }
 
+// 【補足】payload を JSON 文字列にして gh の成功出力として返す。
 function mockGhSuccess(payload: unknown, expectArgs?: string[]) {
   mockStdout(JSON.stringify(payload), expectArgs);
 }
@@ -99,6 +120,12 @@ function mockGhSuccess(payload: unknown, expectArgs?: string[]) {
  * `code`, `signal` and `killed` — by default those of a plain `exit 1` — and
  * the stderr only as the callback's third argument, since execFile's error
  * has no `stderr` property of its own.
+ *
+ * 日本語
+ * execFile のコールバックと同じ形で失敗させる: `code`・`signal`・`killed` を持つ Error(`message`)
+ * （既定値は普通の `exit 1` のもの）を返し、stderr はコールバックの 3 番目の引数としてだけ渡す。
+ * execFile のエラーオブジェクト自体は `stderr` プロパティを持たないため。
+ * 【補足】`{ stderr = '', ...fields }` は分割代入で stderr を取り出し、残りを fields にまとめる構文。
  */
 function mockExecError(
   message: string,
@@ -121,10 +148,14 @@ function mockExecError(
 }
 
 /** Gives each test a fresh temp dir (and, by default, reset mocks). */
+// （各テストに新しい一時ディレクトリを用意する。既定ではモックもリセットする）
+// 【補足】describe 内で呼ぶと beforeEach / afterEach が登録される。戻り値の tmp.dir は beforeEach で
+// 毎回差し替わるので、テストの中で（実行時に）参照すること。
 function useTmpDir(prefix: string, { resetMocks = true } = {}) {
   const tmp = {
     dir: '',
     /** Makes the temp dir a git repository root and returns it. */
+    // （一時ディレクトリを git リポジトリのルートにして、そのパスを返す）
     repo: () => {
       fs.mkdirSync(path.join(tmp.dir, '.git'));
       return tmp.dir;
@@ -140,6 +171,8 @@ function useTmpDir(prefix: string, { resetMocks = true } = {}) {
   return tmp;
 }
 
+// 【補足】`gh pr list --json ...` が返す 1 件分の PR オブジェクト（GitHub API の生の形）を作る。
+// overrides で一部のフィールドだけ上書きできる。statusCheckRollup は CI チェック結果の一覧。
 function ghPrEntry(overrides: Record<string, unknown> = {}) {
   return {
     number: 1,
@@ -157,6 +190,9 @@ function ghPrEntry(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】parseGhPrList: `gh pr list` の JSON 配列を daemon 用の GitHubPullRequest[] に変換する。
+// 大文字の列挙値（APPROVED 等）を小文字に、ISO 日時を UNIX 秒に、CI 結果を 1 つの要約値に変換し、
+// 更新日時の新しい順に並べる。
 describe('parseGhPrList', () => {
   const parse = (...entries: unknown[]) =>
     parseGhPrList(JSON.stringify(entries));
@@ -185,6 +221,8 @@ describe('parseGhPrList', () => {
     });
   });
 
+  // 【補足】レビュー判定: APPROVED → approved、CHANGES_REQUESTED → changes_requested、
+  // REVIEW_REQUIRED → review_required、空文字（レビュー不要）→ null。
   it('maps every review decision variant', () => {
     const result = parse(
       ghPrEntry({ number: 1, reviewDecision: 'APPROVED' }),
@@ -201,6 +239,11 @@ describe('parseGhPrList', () => {
   });
 
   it.each([
+    // 【補足】CI チェックの集約（aggregateChecks）の規則。statusCheckRollup には 2 種類の要素がある:
+    // CheckRun（GitHub Actions 等。status と conclusion を持つ）と StatusContext（旧来のコミットステータス。state を持つ）。
+    // - 失敗系（FAILURE / CANCELLED / ERROR）が 1 つでもあれば failing
+    // - 未完了（IN_PROGRESS / PENDING / EXPECTED など）があれば pending
+    // - 成功・スキップ・中立（NEUTRAL）だけなら passing、空なら none
     ['failing', [{ __typename: 'CheckRun', conclusion: 'FAILURE' }]],
     ['failing', [{ __typename: 'CheckRun', conclusion: 'CANCELLED' }]],
     ['failing', [{ __typename: 'StatusContext', state: 'ERROR' }]],
@@ -241,6 +284,7 @@ describe('parseGhPrList', () => {
     expect(result[0]?.checks).toBe('failing');
   });
 
+  // 【補足】番号の無い壊れたエントリは捨て、作者や日時が欠けていても既定値（空文字・null・0）で補う。
   it('drops entries without a numeric PR number and tolerates missing fields', () => {
     const result = parse(
       { title: 'no number' },
@@ -260,6 +304,7 @@ describe('parseGhPrList', () => {
     );
   });
 
+  // 【補足】state が MERGED / CLOSED ならそれを使い、OPEN のときだけ isDraft を見て open / draft を決める。
   it('maps the gh state field to merged/closed, falling back to isDraft', () => {
     const result = parse(
       ghPrEntry({ number: 1, state: 'MERGED' }),
@@ -276,6 +321,8 @@ describe('parseGhPrList', () => {
   });
 });
 
+// 【補足】fetchGitHubPullRequests(cwd, env?, options?): git ルートで `gh pr list` を実行し、PR 一覧を返す。
+// daemon の PR パネルの一覧表示に使われる。
 describe('fetchGitHubPullRequests', () => {
   const tmp = useTmpDir('github-prs-test-');
 
@@ -311,6 +358,8 @@ describe('fetchGitHubPullRequests', () => {
         // The full field set must request `state` too: a non-slim
         // `--state all` query without it maps every merged/closed PR as
         // open/draft.
+        // 完全版のフィールド指定には `state` も含めなければならない。それが無い（軽量版でない）
+        // `--state all` のクエリでは、マージ済み／クローズ済みの PR がすべて open/draft と判定されてしまう。
         expect.stringMatching(/reviewDecision.*state/),
       ],
       expect.objectContaining({ cwd: dir, timeout: 10_000 }),
@@ -329,6 +378,8 @@ describe('fetchGitHubPullRequests', () => {
     expect(mockExecFile.mock.calls[0]?.[0]).toBe(binary);
   });
 
+  // 【補足】PATH の相対要素 'bin' が、このプロセスではなく gh を起動する cwd（git ルート）基準で解決されることの確認。
+  // fakeGh（このファイル後半で定義。function 宣言は巻き上げられるので前方から呼べる）は空の gh ファイルを置くだけ。
   it('forwards the spawn directory when resolving gh', async () => {
     const dir = tmp.repo();
     fakeGh(path.join(dir, 'bin'));
@@ -340,6 +391,8 @@ describe('fetchGitHubPullRequests', () => {
 
     // Literal, not the widened matcher: the fallback would satisfy that too,
     // and this case exists to tell "child PATH resolved" from "fallback won".
+    // 緩いマッチャーではなく文字列リテラルで比べる: フォールバックでもそのマッチャーは満たされてしまうが、
+    // このケースは「子プロセスの PATH で解決できた」と「フォールバックが選ばれた」を見分けるためにある。
     expect(mockExecFile.mock.calls[0]?.[0]).toBe('gh');
   });
 
@@ -356,9 +409,14 @@ describe('fetchGitHubPullRequests', () => {
 
     // The route redacts this exact value: it names the host's HOME and may
     // contain spaces, which a token sweep cannot own.
+    // ルート（daemon の HTTP ルート）はまさにこの値を伏せ字にする: ホストの HOME を含み、空白を含むことも
+    // あるので、トークン単位の一括置換では扱いきれない。
+    // 【補足】そのため失敗結果に binary フィールドとして絶対パスを別途載せ、ルート側で確実に除去できるようにしている。
     expect(result).toMatchObject({ kind: 'failed', binary });
   });
 
+  // 【補足】slim: true では PR 監視等に必要な最小限のフィールド（number,url,headRefName,state）だけを要求し、
+  // 応答サイズと GitHub API の負荷を抑える。state / limit も指定どおりに渡る。
   it('uses slim fields and the requested state/limit when asked', async () => {
     const dir = tmp.repo();
     mockGhSuccess([ghPrEntry({ state: 'MERGED' })]);
@@ -390,12 +448,15 @@ describe('fetchGitHubPullRequests', () => {
     );
   });
 
+  // 【補足】以下は失敗時のメッセージ整形（ghErrorMessage）の検証。UI に表示されるので、
+  // 原因が分かり、かつ内部情報（コマンドライン全体など）を漏らさない文言にする。
   it('returns cli_unavailable when gh is not installed', async () => {
     mockExecError('spawn gh ENOENT', { code: 'ENOENT' });
     const result = await fetchGitHubPullRequests(tmp.repo());
     expect(result).toEqual({ kind: 'cli_unavailable' });
   });
 
+  // 【補足】タイムアウト（killed: true）なら Node の汎用メッセージではなく「10 秒でタイムアウト」と明示する。
   it('names the timeout when gh is killed after the deadline', async () => {
     mockExecError('Command failed: gh pr list --state open', {
       killed: true,
@@ -410,6 +471,7 @@ describe('fetchGitHubPullRequests', () => {
     });
   });
 
+  // 【補足】stderr の改行は空白に置き換えて 1 行にする（UI の 1 行表示向け）。
   it('returns failed with a single-line stderr message when gh exits non-zero', async () => {
     mockExecError('exit 1', { stderr: 'gh: not logged in\nRun gh auth login' });
     const result = await fetchGitHubPullRequests(tmp.repo());
@@ -420,6 +482,8 @@ describe('fetchGitHubPullRequests', () => {
     });
   });
 
+  // 【補足】stderr が空なら、引数列を含む Node のメッセージ（"Command failed: gh pr list ..."）ではなく、
+  // 終了コードやシグナルを説明する文言にする。
   it('names the exit, not the argv, when gh fails with nothing on stderr', async () => {
     const dir = tmp.repo();
     mockExecError('Command failed: gh pr list --state open --limit 100', {
@@ -440,6 +504,7 @@ describe('fetchGitHubPullRequests', () => {
     });
   });
 
+  // 【補足】maxBuffer 超過のような Node 側の失敗では、gh の stderr（進捗表示など無関係な内容）より Node のメッセージが正しい原因。
   it("keeps Node's message for its own failures even when gh wrote stderr", async () => {
     mockExecError('stdout maxBuffer length exceeded', {
       code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
@@ -455,6 +520,8 @@ describe('fetchGitHubPullRequests', () => {
     const dir = tmp.repo();
     // Push the absolute path beyond the 512-char display cap; core must not
     // cut it off before the route redacts it.
+    // 絶対パスを 512 文字の表示上限より後ろに押し出す。ルートが伏せ字にする前に、core 側で切り捨ててはならない。
+    // 【補足】先に切り詰めるとパスの一部だけが残り、ルート側の伏せ字処理で一致しなくなって漏えいする恐れがある。
     mockExecError('exit 1', { stderr: `${'x'.repeat(600)} ${dir} denied` });
 
     const result = await fetchGitHubPullRequests(dir);
@@ -473,6 +540,9 @@ describe('fetchGitHubPullRequests', () => {
   });
 });
 
+// 【補足】aggregateChecks: statusCheckRollup（CI チェック結果の配列）を 'none' | 'pending' | 'passing' | 'failing' の
+// 1 つに集約する。大文字・小文字の違い、空文字の conclusion、__typename が無い要素も扱えることを確認する。
+// STALE・ACTION_REQUIRED・STARTUP_FAILURE・TIMED_OUT も「失敗」扱い（成功とは言えない状態）。
 describe('aggregateChecks', () => {
   it.each([
     [undefined, 'none'],
@@ -481,6 +551,7 @@ describe('aggregateChecks', () => {
     [[{ __typename: 'CheckRun', conclusion: 'skipped' }], 'passing'],
     [[{ __typename: 'CheckRun', conclusion: null }], 'pending'],
     // gh prints an unset conclusion as an empty string.
+    // gh は未設定の conclusion を空文字として出力する。
     [
       [{ __typename: 'CheckRun', status: 'IN_PROGRESS', conclusion: '' }],
       'pending',
@@ -515,6 +586,9 @@ describe('aggregateChecks', () => {
   it('counts every run, including a failed attempt a rerun superseded', () => {
     // Attempts of one check are not told from runs of other triggers (gh
     // exports no trigger, app or workflow id): every run counts.
+    // 1 つのチェックの再試行と、別のトリガーによる実行とは見分けられない（gh はトリガー・アプリ・
+    // ワークフローの ID を出力しない）。そのためすべての実行を数える。
+    // 【補足】結果として、再実行で成功しても以前の失敗が残っていれば failing になる（安全側に倒す設計）。
     const run = (conclusion: string, extra = {}) => ({
       __typename: 'CheckRun',
       name: 'build',
@@ -529,10 +603,12 @@ describe('aggregateChecks', () => {
       ]),
     ).toBe('failing');
     // A later run its `if:` skipped does not hide the failure either.
+    // `if:` 条件でスキップされた後の実行も、失敗を隠さない。
     expect(aggregateChecks([run('FAILURE'), run('SKIPPED')])).toBe('failing');
   });
 });
 
+// 【補足】`gh pr view --json ...` が返す 1 PR 分の詳細（GitHub API の生の形）を作るヘルパー。
 function ghPrView(overrides: Record<string, unknown> = {}) {
   return {
     url: 'https://github.com/o/r/pull/7',
@@ -547,6 +623,8 @@ function ghPrView(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】parseGhPrView: PR 詳細を PR 監視（packages/cli/src/serve/server/pr-watch-observation.ts）用の形に変換する。
+// headRefOid → headSha、mergeable / state を小文字化し、CI の集約結果と失敗したチェック名の一覧を作る。
 describe('parseGhPrView', () => {
   const parse = (overrides: Record<string, unknown> = {}) =>
     parseGhPrView(JSON.stringify(ghPrView(overrides)));
@@ -572,6 +650,8 @@ describe('parseGhPrView', () => {
     expect(parse({ state }).state).toBe(expected);
   });
 
+  // 【補足】GitHub はマージ可否をまだ計算中だと UNKNOWN を返す。判定できない値はプロパティごと省き、
+  // 「マージ可能」と誤表示しないようにする。
   it('maps CONFLICTING and leaves UNKNOWN or anything else absent', () => {
     expect(parse({ mergeable: 'CONFLICTING' }).mergeable).toBe('conflicting');
     expect(parse({ mergeable: 'mergeable' }).mergeable).toBe('mergeable');
@@ -581,6 +661,11 @@ describe('parseGhPrView', () => {
     }
   });
 
+  // 【補足】失敗したチェック名の一覧（failingChecks）の作り方:
+  // 1. CheckRun は name（workflowName があれば "Nightly / zeta" のように前置）、StatusContext は context を名前にする
+  // 2. rollup の出現順、同じ名前は 1 回だけ
+  // 3. 名前が空の失敗は checks の集約には数えるが一覧には出さない。null や文字列などのゴミは無視
+  // 4. 最大 GITHUB_PR_VIEW_FAILING_CHECKS_MAX（20）件まで
   it('names the failing checks as GitHub labels them, in rollup order, once each, capped', () => {
     const view = parse({
       statusCheckRollup: [
@@ -596,6 +681,7 @@ describe('parseGhPrView', () => {
         { __typename: 'CheckRun', name: 'e2e', conclusion: null },
         { __typename: 'CheckRun', conclusion: 'FAILURE' },
         // Failing but nameless: they count towards `checks`, unnamed.
+        // 失敗しているが名前が無いもの: `checks` の集約には数えるが、名前は出さない。
         { __typename: 'CheckRun', name: '', conclusion: 'FAILURE' },
         { __typename: 'StatusContext', context: '', state: 'FAILURE' },
         {
@@ -618,6 +704,7 @@ describe('parseGhPrView', () => {
     ]);
 
     // Nameless failures alone still fail the head, with nothing to name.
+    // 名前の無い失敗だけでも、その先頭コミットは失敗扱いになる。ただし挙げる名前は無い。
     for (const entry of [
       { __typename: 'CheckRun', name: '', conclusion: 'FAILURE' },
       { __typename: 'StatusContext', context: '', state: 'FAILURE' },
@@ -633,6 +720,8 @@ describe('parseGhPrView', () => {
     }
 
     // The cap is pinned, not derived from the constant it is checked by.
+    // 上限値は、検証に使う定数から導くのではなく、値そのものを固定して確認する。
+    // 【補足】定数を誤って変更しても、定数基準の比較だと気づけないため。
     expect(GITHUB_PR_VIEW_FAILING_CHECKS_MAX).toBe(20);
     const many = parse({
       statusCheckRollup: Array.from(
@@ -649,6 +738,7 @@ describe('parseGhPrView', () => {
     );
   });
 
+  // 【補足】aggregateChecks と同じく、再実行で成功しても以前の失敗は残し、その名前も挙げる。
   it('keeps a failed attempt a rerun superseded, and names it', () => {
     const view = parse({
       statusCheckRollup: [
@@ -670,6 +760,7 @@ describe('parseGhPrView', () => {
     expect(view.failingChecks).toEqual(['CI / build']);
   });
 
+  // 【補足】conclusion が数値など、gh が出力し得ない型の要素は無視し、詳細取得全体は失敗させない。
   it('drops entries gh would never print instead of failing the view', () => {
     const view = parse({
       statusCheckRollup: [
@@ -688,6 +779,7 @@ describe('parseGhPrView', () => {
   });
 
   it.each([
+    // 【補足】必須項目（url / headRefOid）が無い、または state が想定外（DRAFT は state ではなく isDraft で表される）の場合は例外。
     ['[]', 'expected a JSON object'],
     ['null', 'expected a JSON object'],
     [JSON.stringify(ghPrView({ url: '' })), 'missing url'],
@@ -698,10 +790,15 @@ describe('parseGhPrView', () => {
   });
 });
 
+// 【補足】fetchGitHubPullRequestView(url, cwd, env?): PR の URL を指定して `gh pr view` を実行する。
+// PR 監視（packages/cli/src/serve/server/pr-watch-observation.ts）で、紐付いた PR の状態・CI・マージ可否を取得する。
+// URL は外部入力なので、gh に渡す前に厳密に検証・正規化し（pullRequestViewUrl）、
+// cwd も「存在するディレクトリで入れる」ことを事前に確認する。どちらも不正なら gh を起動しない。
 describe('fetchGitHubPullRequestView', () => {
   const tmp = useTmpDir('github-pr-view-test-');
   const url = 'https://github.com/o/r/pull/7';
   /** An env whose PATH resolves gh, so no fallback binary is reported. */
+  // （PATH で gh を解決できる環境変数。これを使えばフォールバックのバイナリは報告されない）
   const ghOnPath = () => ({
     PATH: path.dirname(fakeGh(path.join(tmp.dir, 'bin'))),
   });
@@ -735,12 +832,16 @@ describe('fetchGitHubPullRequestView', () => {
       expect.any(Function),
     );
     // ghEnv strips repository selectors: only the URL names the PR.
+    // ghEnv はリポジトリを選択する変数（GH_REPO 等）を取り除く: PR を指定するのは URL だけ。
     const options = mockExecFile.mock.calls[0]?.[2] as {
       env: Record<string, string | undefined>;
     };
     expect(options.env).not.toHaveProperty('GH_REPO');
   });
 
+  // 【補足】各要素は「入力 URL」と「gh に実際に渡す再構築後の URL」の組。認証情報（user:pw）・/files などの後続パス・
+  // クエリ・フラグメント・.diff/.patch 拡張子・末尾スラッシュ・先頭ゼロを取り除き、スキームとホストは小文字化する。
+  // URL から必要な部分だけを組み立て直すことで、gh に余計な情報や細工を渡さない。
   it.each([
     [
       'https://user:pw@github.com:8443/o/r/pull/7/files?x=1#y',
@@ -768,6 +869,8 @@ describe('fetchGitHubPullRequestView', () => {
     ]);
   });
 
+  // 【補足】拒否されるべき入力: `-R` / `--repo=...` のようなオプション（引数インジェクション）、番号だけ、スキームなし、
+  // http(s) 以外、issues の URL、大文字の PULL、0 番、数字以外、エンコードされたスラッシュ（%2F）、桁あふれする番号。
   it.each([
     '-R',
     '--repo=o/r',
@@ -785,6 +888,7 @@ describe('fetchGitHubPullRequestView', () => {
     'https://github.com/o/r/pull/99999999999999999999',
   ])('refuses %s without spawning gh', async (bad) => {
     // A spawn would succeed, so a missing guard fails fast instead of hanging.
+    // gh の起動自体は成功するよう設定しておく。そうすればガードが欠けていてもハングせず、すぐにテストが失敗する。
     mockGhSuccess(ghPrView());
     expect(pullRequestViewUrl(bad)).toBeUndefined();
     const result = await fetchGitHubPullRequestView(bad, tmp.dir);
@@ -796,6 +900,9 @@ describe('fetchGitHubPullRequestView', () => {
     expect(mockExecFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】以下 4 件は cwd の事前検査。存在しない・ファイル・ファイルの下・シンボリックリンクのループ・
+  // 入る権限が無い、をそれぞれ別の reason（cwd_missing / cwd_unusable）とメッセージで報告する。
+  // spawn の失敗（ENOENT）は「gh が無い」と区別できないため、事前に調べて原因を正しく伝える【推測】。
   it('refuses a working directory that is a file without spawning gh', async () => {
     const file = path.join(tmp.dir, 'file');
     fs.writeFileSync(file, '');
@@ -837,10 +944,12 @@ describe('fetchGitHubPullRequestView', () => {
   });
 
   // Creating a symlink needs a privilege Windows runners may lack.
+  // シンボリックリンクの作成には、Windows のランナーには無いかもしれない権限が必要。
   it.skipIf(process.platform === 'win32')(
     'names a working directory that cannot be inspected, without spawning gh',
     async () => {
       const loop = path.join(tmp.dir, 'loop');
+      // 【補足】自分自身を指すシンボリックリンク。stat すると ELOOP（リンクの循環）になる。
       fs.symlinkSync(loop, loop);
       mockGhSuccess(ghPrView());
       expect(await fetchGitHubPullRequestView(url, loop)).toEqual({
@@ -854,6 +963,8 @@ describe('fetchGitHubPullRequestView', () => {
 
   it('names a working directory that cannot be entered, without spawning gh', async () => {
     mockGhSuccess(ghPrView());
+    // 【補足】ファイル冒頭の node:fs モックを使い、このディレクトリへの X_OK チェックだけを EACCES で失敗させる。
+    // finally で必ず元に戻し、他のテストへ影響させない。
     fsControl.accessError = Object.assign(new Error('permission denied'), {
       code: 'EACCES',
     });
@@ -880,6 +991,7 @@ describe('fetchGitHubPullRequestView', () => {
     await fetchGitHubPullRequestView(url, tmp.dir, { PATH: 'bin', HOME: home });
 
     // Literal: the fallback would also match a looser matcher.
+    // 文字列リテラルで比べる: フォールバックでも緩いマッチャーには一致してしまうため。
     expect(mockExecFile.mock.calls[0]?.[0]).toBe('gh');
   });
 
@@ -890,6 +1002,7 @@ describe('fetchGitHubPullRequestView', () => {
     });
   });
 
+  // 【補足】gh の失敗は reason: 'gh_failed' で stderr をそのまま、タイムアウトは reason: 'timed_out' で報告する。
   it("passes gh's stderr through and names the view command on a timeout", async () => {
     const env = ghOnPath();
     mockExecError('Command failed', {
@@ -932,6 +1045,8 @@ describe('fetchGitHubPullRequestView', () => {
 
   it('fails on output it cannot parse without naming the binary', async () => {
     // A fallback binary is in play, so only the parse path can omit it.
+    // フォールバックのバイナリが使われている状況なので、binary を省けるのは解析失敗の経路だけ。
+    // 【補足】解析失敗は gh の起動とは無関係なので、バイナリのパスを結果に含める必要がない。
     const home = path.join(tmp.dir, 'home');
     fakeGh(path.join(home, '.local', 'bin'));
     mockStdout('not json');
@@ -944,6 +1059,9 @@ describe('fetchGitHubPullRequestView', () => {
   });
 });
 
+// 【補足】parseGhPrFiles: `gh pr view --json files,additions,deletions,headRefOid,changedFiles` の出力を
+// 変更ファイル一覧（PR の差分パネル用）に変換する。一覧は上限 GITHUB_PR_FILES_MAX 件で切り、
+// 表示しきれない件数を hiddenCount で返す。合計の追加/削除数は PR 全体の値を優先する。
 describe('parseGhPrFiles', () => {
   const ghPrFiles = (overrides: Record<string, unknown> = {}) => ({
     files: [
@@ -988,6 +1106,9 @@ describe('parseGhPrFiles', () => {
     // gh itself caps the files array (100 rows on current CLI) well below
     // GITHUB_PR_FILES_MAX, so the hidden count must come from changedFiles,
     // not from the parsed row count. Reproduces a 165-file PR listing 100.
+    // gh 自身が files 配列を GITHUB_PR_FILES_MAX よりずっと少ない件数（現行の CLI では 100 行）で打ち切るので、
+    // 隠れた件数は解析した行数からではなく changedFiles から求めなければならない。
+    // 165 ファイルの PR で 100 件しか一覧に出なかった事例を再現する。
     const files = Array.from({ length: 100 }, (_, i) => ({
       path: `src/f${i}.ts`,
       additions: 1,
@@ -999,12 +1120,14 @@ describe('parseGhPrFiles', () => {
     expect(result.additions).toBe(12291);
   });
 
+  // 【補足】PR 全体の合計が無い場合は、各ファイルの行数を合計して補う。
   it('sums parsed rows when gh omits the PR-wide totals', () => {
     const result = parse({ additions: undefined, deletions: undefined });
     expect(result.additions).toBe(10);
     expect(result.deletions).toBe(7);
   });
 
+  // 【補足】null やパスの無い行は捨て、負数・数値以外の行数は 0 に正規化する。
   it('skips malformed rows and normalizes negative or non-numeric counts', () => {
     const result = parse({
       files: [
@@ -1036,6 +1159,8 @@ describe('parseGhPrFiles', () => {
   });
 });
 
+// 【補足】fetchGitHubPullRequestFiles(cwd, number, env?, repo?): PR 番号を指定して変更ファイル一覧を取得する
+// （daemon の PR 差分パネル用）。repo を渡すと `--repo` で別リポジトリ（fork 元や GitHub Enterprise）の PR を指定できる。
 describe('fetchGitHubPullRequestFiles', () => {
   const tmp = useTmpDir('github-prs-files-');
 
@@ -1044,6 +1169,7 @@ describe('fetchGitHubPullRequestFiles', () => {
     expect(result).toEqual({ kind: 'not_a_repo' });
   });
 
+  // 【補足】PR 番号は正の整数のみ。0・負数・小数・NaN は gh を起動する前に拒否する。
   it('rejects a non-positive or non-integer number before spawning', async () => {
     const repo = tmp.repo();
     for (const bad of [0, -1, 1.5, Number.NaN]) {
@@ -1082,6 +1208,7 @@ describe('fetchGitHubPullRequestFiles', () => {
     });
   });
 
+  // 【補足】repo は "owner/repo"、"host/owner/repo"（Enterprise）、"host:port/owner/repo" の形を受け付ける。
   it('resolves the number in the bound PR repository via --repo', async () => {
     const repo = tmp.repo();
     mockGhSuccess({ files: [], additions: 0, deletions: 0, changedFiles: 0 }, [
@@ -1142,6 +1269,8 @@ describe('fetchGitHubPullRequestFiles', () => {
     expect(result).toMatchObject({ kind: 'ok' });
   });
 
+  // 【補足】`-` で始まる値（gh のオプションとして解釈される引数インジェクション）、要素数の過不足、
+  // 空白、URL 形式、不正なポートなどは invalid_repo として gh を起動せずに拒否する。
   it('rejects a malformed repo slug before spawning gh', async () => {
     const repo = tmp.repo();
     for (const bad of [
@@ -1237,6 +1366,7 @@ describe('fetchGitHubPullRequestFiles', () => {
     expect(seen.env).toBeDefined();
     expect(seen.env?.['GH_TOKEN']).toBe('workspace-token');
     // ghEnv strips repository selectors: only --repo names the repository.
+    // ghEnv はリポジトリを選択する変数を取り除く: リポジトリを指定するのは --repo だけ。
     expect(seen.env).not.toHaveProperty('GH_REPO');
   });
 
@@ -1256,6 +1386,8 @@ describe('fetchGitHubPullRequestFiles', () => {
 
   it('fails on output it cannot parse without naming the binary', async () => {
     // A fallback binary is in play, so only the parse path can omit it.
+    // フォールバックのバイナリが使われている状況なので、binary を省けるのは解析失敗の経路だけ。
+    // 【補足】解析失敗は gh の起動とは無関係なので、バイナリのパスを結果に含める必要がない。
     const repo = tmp.repo();
     const home = path.join(tmp.dir, 'home');
     fakeGh(path.join(home, '.local', 'bin'));
@@ -1269,6 +1401,10 @@ describe('fetchGitHubPullRequestFiles', () => {
   });
 });
 
+// 【補足】createGitHubPullRequest(cwd, { title, body? }, env?): `gh pr create` で PR を作成し、出力された URL から番号を得る。
+// gh は内部で `git push` も行うため、git の接続設定（SSH 鍵・プロキシ・CA 証明書）は引き継ぎつつ、
+// 操作対象リポジトリをすり替える変数（GIT_DIR / GIT_WORK_TREE / GH_REPO 等）は除去する必要がある。
+// resetMocks: false なので、モックの呼び出し履歴は必要なテストで mockClear() する。
 describe('createGitHubPullRequest', () => {
   const tmp = useTmpDir('github-prs-create-', { resetMocks: false });
   afterEach(() => {
@@ -1276,6 +1412,7 @@ describe('createGitHubPullRequest', () => {
   });
 
   /** Answers gh pr create with the PR `url`; `seen.env` is the env gh got. */
+  // （gh pr create に PR の `url` を返して応答する。`seen.env` には gh に渡された環境変数が入る）
   const answerWithUrl = (url: string) => {
     const seen: { env?: Record<string, string | undefined> } = {};
     mockExec((cb, _args, opts) => {
@@ -1303,6 +1440,7 @@ describe('createGitHubPullRequest', () => {
     expect(seen.env).not.toHaveProperty('GIT_WORK_TREE');
   });
 
+  // 【補足】PR 作成は push を伴い時間がかかるので、他の gh 呼び出し（10 秒）より長い 30 秒のタイムアウトを使う。
   it('gives gh pr create its longer 30 s timeout', async () => {
     mockExecFile.mockClear();
     const dir = tmp.repo();
@@ -1356,6 +1494,7 @@ describe('createGitHubPullRequest', () => {
     expect(seen.env).not.toHaveProperty('GH_REPO');
   });
 
+  // 【補足】Node のエラーメッセージにはコマンドライン（PR のタイトル・本文）が含まれるので、それを報告に使わない。
   it("reports gh's stderr, not Node's argv, when gh pr create fails", async () => {
     const dir = tmp.repo();
     mockExecError('Command failed: gh pr create --title My PR --body draft', {
@@ -1373,6 +1512,7 @@ describe('createGitHubPullRequest', () => {
     });
   });
 
+  // 【補足】stderr が空でも、引数列（本文に機密が含まれ得る）ではなく終了コードだけを報告する。
   it('does not report the PR title and body when gh pr create fails silently', async () => {
     const dir = tmp.repo();
     mockExecError('Command failed: gh pr create --title My PR --body secret', {
@@ -1390,6 +1530,9 @@ describe('createGitHubPullRequest', () => {
     });
   });
 
+  // 【補足】XDG_CONFIG_HOME は gh の認証情報の場所だが、git の設定ファイル（$XDG_CONFIG_HOME/git/config）の
+  // 場所でもある。そこで GH_CONFIG_DIR に変換して gh の認証だけ引き継ぎ、XDG_CONFIG_HOME 自体は渡さない。
+  // GIT_SSL_CAINFO のような接続設定は残し、GIT_DIR のような囮は除去する。
   it('uses XDG gh credentials without exposing XDG git config to subprocesses', async () => {
     const dir = tmp.repo();
     let seenEnv: Record<string, string | undefined> | undefined;
@@ -1419,10 +1562,14 @@ describe('createGitHubPullRequest', () => {
     expect(seenEnv).not.toHaveProperty('GIT_DIR');
   });
 
+  // 【補足】GIT_SSH_COMMAND / GIT_SSH / GIT_ASKPASS / SSH_ASKPASS は push 時の認証手段なので残し、GIT_DIR は除去する。
   it("preserves the caller SSH transport for gh pr create's internal git push", async () => {
     // gh shells out to `git push` for the head branch; the scrubbed env
     // must re-apply the remote-transport keys the way gitRemoteEnv does for
     // a direct push, or the push authenticates with the wrong key/proxy.
+    // gh は head ブランチのために内部で `git push` を実行する。除去済みの環境変数には、gitRemoteEnv が直接の push に
+    // 対して行うのと同じように、リモート接続用のキーを適用し直さなければならない。そうしないと push が間違った
+    // 鍵やプロキシで認証してしまう。
     const dir = tmp.repo();
     let seenEnv: Record<string, string | undefined> | undefined;
     mockExecFile.mockImplementation(
@@ -1456,6 +1603,9 @@ describe('createGitHubPullRequest', () => {
   });
 });
 
+// 【補足】normalizeRemoteToWebUrl: git のリモート URL（https / scp 形式 `user@host:path` / ssh://）を
+// ブラウザで開ける https の Web URL に変換する（.git を除去）。UI のリンク表示やリポジトリの同一性判定に使う。
+// ssh のポートは Web のポートではないので捨て、http(s) のポートは Web のポートそのものなので残す。
 describe('normalizeRemoteToWebUrl', () => {
   it('normalizes https remotes, stripping .git', () => {
     expect(normalizeRemoteToWebUrl('https://github.com/o/r.git')).toBe(
@@ -1490,6 +1640,8 @@ describe('normalizeRemoteToWebUrl', () => {
   it('keeps an explicit http(s) port', () => {
     // An https remote's port IS the web port: a self-hosted
     // `https://ghe.corp:8443/team/repo.git` must link on 8443, not 443.
+    // https のリモートのポートは、そのまま Web のポートである: セルフホストの
+    // `https://ghe.corp:8443/team/repo.git` は 443 ではなく 8443 にリンクしなければならない。
     expect(normalizeRemoteToWebUrl('https://ghe.corp:8443/team/repo.git')).toBe(
       'https://ghe.corp:8443/team/repo',
     );
@@ -1504,6 +1656,7 @@ describe('normalizeRemoteToWebUrl', () => {
     );
   });
 
+  // 【補足】git:// プロトコルなど、Web URL に変換できないものは undefined。
   it('rejects garbage and non-http protocols', () => {
     expect(normalizeRemoteToWebUrl('not a url')).toBeUndefined();
     expect(normalizeRemoteToWebUrl('git://github.com/o/r')).toBeUndefined();
@@ -1515,11 +1668,16 @@ describe('normalizeRemoteToWebUrl', () => {
     // it matches the scp shape with the drive letter as "host" and would
     // otherwise fabricate https://c//src/origin. Real hostnames are never
     // a single character; drive letters always are.
+    // `git clone C:\\src\\origin.git` を実行すると、リモートとしてドライブのパスが残る。これはドライブ文字を
+    // 「ホスト」とみなせば scp 形式に一致してしまい、放っておくと https://c//src/origin をでっち上げてしまう。
+    // 実在のホスト名が 1 文字であることはなく、ドライブ文字は常に 1 文字。
     expect(normalizeRemoteToWebUrl('C:\\src\\origin.git')).toBeUndefined();
     expect(normalizeRemoteToWebUrl('D:/repos/origin.git')).toBeUndefined();
   });
 });
 
+// 【補足】repoKeyFromWebUrl: Web URL（リポジトリまたは PR の URL）から "host/owner/repo" 形式のキーを作る。
+// 異なる表記の URL が同じリポジトリかを比較するための正規化キーなので、小文字化し www. を取り除く。
 describe('repoKeyFromWebUrl', () => {
   it('extracts host/owner/repo from web and PR URLs', () => {
     expect(repoKeyFromWebUrl('https://github.com/o/r')).toBe('github.com/o/r');
@@ -1537,11 +1695,14 @@ describe('repoKeyFromWebUrl', () => {
   it('canonicalizes a www. host prefix', () => {
     // An origin remote spelled with www. must key identically to gh's own
     // page URLs or the repo gate never matches them.
+    // www. 付きで書かれた origin リモートも、gh 自身が返すページ URL と同じキーにならなければならない。
+    // そうでないと、リポジトリの照合（gate）が一致しなくなる。
     expect(repoKeyFromWebUrl('https://www.github.com/o/r')).toBe(
       'github.com/o/r',
     );
   });
 
+  // 【補足】javascript: のような危険なスキームや、owner/repo が揃わない URL は undefined。
   it('returns undefined for non-http URLs and missing path segments', () => {
     expect(repoKeyFromWebUrl('javascript:alert(1)')).toBeUndefined();
     expect(repoKeyFromWebUrl('https://github.com/o')).toBeUndefined();
@@ -1549,6 +1710,8 @@ describe('repoKeyFromWebUrl', () => {
   });
 });
 
+// 【補足】fetchRemoteWebUrl(cwd): `git remote get-url origin` を実行し、normalizeRemoteToWebUrl で Web URL に変換する。
+// 失敗（リポジトリ外・origin が無い）はすべて undefined。
 describe('fetchRemoteWebUrl', () => {
   const tmp = useTmpDir('github-prs-remote-');
 
@@ -1569,6 +1732,7 @@ describe('fetchRemoteWebUrl', () => {
 });
 
 /** Creates `<dir>/gh` and returns its path. */
+// （`<dir>/gh` という空ファイルを作り、そのパスを返す。resolveGhBinary は存在確認しかしないので中身は不要）
 function fakeGh(dir: string): string {
   fs.mkdirSync(dir, { recursive: true });
   const binary = path.join(dir, 'gh');
@@ -1576,6 +1740,9 @@ function fakeGh(dir: string): string {
   return binary;
 }
 
+// 【補足】resolveGhBinary(env, cwd) の実ファイルを使ったテスト（フォールバック候補の順序は
+// github-prs.gh-binary.test.ts で existsSync をモックして検証している）。
+// 戻り値が 'gh' なら「PATH で解決できた」、絶対パスなら「フォールバック先を使う」。
 describe('resolveGhBinary', () => {
   const tmp = useTmpDir('github-prs-gh-binary-');
 
@@ -1584,6 +1751,8 @@ describe('resolveGhBinary', () => {
     fakeGh(binDir);
     // A fallback that exists on the host must not outrank PATH. Creating one
     // makes "PATH wins" observable regardless of this machine's installs.
+    // ホストに存在するフォールバック候補が PATH より優先されてはならない。候補を実際に作っておくことで、
+    // このマシンに何がインストールされているかに関係なく「PATH が勝つ」ことを観測できる。
     fakeGh(path.join(tmp.dir, 'home', '.local', 'bin'));
     expect(
       resolveGhBinary(
@@ -1602,12 +1771,16 @@ describe('resolveGhBinary', () => {
     fakeGh(path.join(cwd, 'bin'));
     // The fallback is the discriminator: reaching it means the relative entry
     // was probed under this process's cwd instead of the spawn directory.
+    // フォールバック先が判別の決め手: それに到達したなら、相対要素が spawn 先のディレクトリではなく、
+    // このプロセスの cwd を基準に調べられたということ。
     fakeGh(path.join(tmp.dir, 'home', '.local', 'bin'));
     expect(
       resolveGhBinary({ PATH: 'bin', HOME: path.join(tmp.dir, 'home') }, cwd),
     ).toBe('gh');
   });
 
+  // 【補足】PATH 先頭の空要素（区切り文字で始まる PATH）は、POSIX の規則では「カレントディレクトリ」を意味する。
+  // それが子プロセスの cwd 基準で解決されることを確認する。
   it('resolves an empty PATH component against the child directory', () => {
     const cwd = path.join(tmp.dir, 'repo2');
     fs.mkdirSync(cwd, { recursive: true });
@@ -1628,6 +1801,8 @@ describe('resolveGhBinary', () => {
     // A daemon launched by launchd inherits `/usr/bin:/bin:…` — no
     // package-manager bin dir — so a bare name would fail with ENOENT and
     // every gh consumer would silently degrade.
+    // launchd が起動した daemon は `/usr/bin:/bin:…` を引き継ぎ、パッケージマネージャーの bin ディレクトリを含まない。
+    // そのため素の名前では ENOENT で失敗し、gh を使うすべての機能が黙って劣化してしまう。
     const binary = fakeGh(path.join(tmp.dir, 'home', '.local', 'bin'));
     expect(
       resolveGhBinary(
@@ -1641,6 +1816,11 @@ describe('resolveGhBinary', () => {
   });
 });
 
+// 【補足】fetchCurrentBranchPullRequest(cwd, env?): 現在のブランチに紐づく PR を `gh pr view` で調べる。
+// 結果は { status: 'pr' | 'none' | 'error' } の 3 種類。シェルツール（packages/core/src/tools/shell.ts）が
+// コマンド実行前後で比較し、そのコマンドで作られた PR をセッションに紐付ける（attribution）判断に使う。
+// 「PR が無いと証明できた（none）」と「分からない（error）」を厳密に区別し、分からない場合は
+// 紐付けない側に倒す（fail closed）ことが重要。
 describe('fetchCurrentBranchPullRequest', () => {
   const tmp = useTmpDir('github-prs-branch-pr-');
 
@@ -1687,6 +1867,8 @@ describe('fetchCurrentBranchPullRequest', () => {
     // A retry that resolves the branch's existing PR must never bind on a
     // shape the caller cannot gate on — an unparseable pre-state is an
     // error, not a proved absence.
+    // ブランチの既存 PR を解決する再試行は、呼び出し側が判定に使えない形のまま紐付けてはならない。
+    // 解析できない事前状態はエラーであって、「存在しない」ことの証明ではない。
     const dir = tmp.repo();
     mockGhSuccess({ number: 77, url: 'https://github.com/o/r/pull/77' });
     expect(await fetchCurrentBranchPullRequest(dir)).toEqual({
@@ -1705,6 +1887,8 @@ describe('fetchCurrentBranchPullRequest', () => {
   it('reports none when gh proves the branch has no PR', async () => {
     // gh exits non-zero with a characteristic message when the branch
     // simply has no PR — a proved absence, distinct from a fetch failure.
+    // ブランチに PR が無いだけのとき、gh は特徴的なメッセージとともに非ゼロで終了する。
+    // これは「存在しない」ことの証明であり、取得の失敗とは区別される。
     mockExecError('exit code 1', {
       stderr: 'no pull requests found for branch "feat/x"',
     });
@@ -1717,6 +1901,8 @@ describe('fetchCurrentBranchPullRequest', () => {
     // Timeouts, rate limits, and auth failures prove nothing about the
     // branch's PRs; the attribution gate must decline on them instead of
     // reading them as "no prior PR".
+    // タイムアウト、レート制限、認証失敗は、ブランチの PR について何も証明しない。紐付けのゲートは
+    // これらを「以前の PR は無い」と読むのではなく、紐付けを見送らなければならない。
     mockExecError('network timeout', {
       killed: true,
       code: null,
@@ -1732,6 +1918,9 @@ describe('fetchCurrentBranchPullRequest', () => {
     // may clone the repo into the working dir and resolve its existing PR
     // post-run — so the pre-state fails closed instead of reading as
     // "no prior PR".
+    // リポジトリが無いことは、ブランチの PR について何も証明しない。ゲートを通過したコマンドが作業ディレクトリに
+    // リポジトリを clone し、実行後にその既存 PR を解決することもあり得る。そのため事前状態は
+    // 「以前の PR は無い」と読むのではなく、安全側（fail closed）で失敗させる。
     expect(await fetchCurrentBranchPullRequest(tmp.dir)).toEqual({
       status: 'error',
     });
@@ -1739,6 +1928,9 @@ describe('fetchCurrentBranchPullRequest', () => {
   });
 });
 
+// 【補足】fetchPullRequestByReference(cwd, ref): 番号（"77"）または URL で指定された PR を `gh pr view` で解決する。
+// /pr コマンド（packages/cli/src/ui/commands/pr-command.ts）等でユーザーが指定した PR をセッションに紐付けるときに使う。
+// 失敗理由は reason（failed / unavailable / timeout）で区別する。
 describe('fetchPullRequestByReference', () => {
   const tmp = useTmpDir('github-prs-by-ref-');
 
@@ -1773,10 +1965,12 @@ describe('fetchPullRequestByReference', () => {
     expect(mockExecFile).toHaveBeenCalledTimes(1);
     // findGitRoot must walk the subdirectory up to the repo root, not spawn
     // gh in the subdirectory itself.
+    // findGitRoot はサブディレクトリからリポジトリのルートまで遡らなければならず、サブディレクトリ自体で gh を起動してはならない。
     const opts = mockExecFile.mock.calls[0][2] as { cwd: string };
     expect(opts.cwd).toBe(repo);
   });
 
+  // 【補足】URL 指定ならそのまま gh に渡す（Enterprise のホストでもよい）。
   it('passes a URL reference through unchanged', async () => {
     const url = 'https://github.example.com/o/r/pull/5';
     mockGhSuccess({ number: 5, url, state: 'MERGED' }, [
@@ -1822,6 +2016,8 @@ describe('fetchPullRequestByReference', () => {
   it('classifies a missing working directory as failed without spawning gh', async () => {
     // A missing cwd spawns the same ENOENT as a missing binary; the
     // pre-check keeps 'unavailable' meaning "gh is not installed".
+    // cwd が存在しないと、バイナリが無い場合と同じ ENOENT が spawn で発生する。事前チェックにより、
+    // 'unavailable' は「gh がインストールされていない」という意味だけを保つ。
     mockGhSuccess({
       number: 77,
       url: 'https://github.com/o/r/pull/77',
@@ -1829,6 +2025,7 @@ describe('fetchPullRequestByReference', () => {
     });
     // Outside any repository so findGitRoot cannot resolve the missing cwd
     // up to an existing parent repo.
+    // リポジトリの外に置くことで、findGitRoot が存在しない cwd を既存の親リポジトリまで遡って解決できないようにする。
     const missing = path.join(os.tmpdir(), 'github-prs-by-ref-missing-cwd');
     expect(await fetchPullRequestByReference(missing, '77')).toEqual({
       status: 'error',
@@ -1843,6 +2040,10 @@ describe('fetchPullRequestByReference', () => {
     // caller-named cwd BEFORE that resolution, or a bare number binds the
     // ancestor repo's PR (a checkout the session never referenced) and
     // returns success. Reordering the check back after findGitRoot reds this.
+    // findGitRoot は祖先の .git しか調べないので、残っているリポジトリの下で削除された cwd はそのリポジトリへ解決されてしまう。
+    // 事前チェックは、その解決より「前に」、呼び出し側が指定した cwd に対して行わなければならない。さもないと素の番号が
+    // 祖先リポジトリの PR（セッションが一度も参照していないチェックアウト）に紐付き、成功を返してしまう。
+    // チェックを findGitRoot の後ろに戻すと、このテストは失敗する。
     const repo = tmp.repo();
     const gone = path.join(repo, 'vendor', 'libfoo');
     mockGhSuccess({
@@ -1864,6 +2065,10 @@ describe('fetchPullRequestByReference', () => {
     // mutant is reverting the pre-check's subject to the resolved root
     // (viewWorkingDirectoryProblem(runDir)); a mere reorder that keeps cwd as
     // the subject survives.
+    // 同じ根本原因の別の形: 存在はするが、残っているリポジトリの下の通常ファイルである cwd。findGitRoot は依然として
+    // 祖先に解決するので、事前チェックは呼び出し側が指定したパスそのものを拒否しなければならない。このテストで
+    // 検出できる変異は、事前チェックの対象を解決後のルートに戻すこと（viewWorkingDirectoryProblem(runDir)）。
+    // 対象を cwd のまま順序だけ入れ替えた変異は、このテストでは検出されない（上のテストが検出する）。
     const repo = tmp.repo();
     const filePath = path.join(repo, 'not-a-dir');
     fs.writeFileSync(filePath, 'x');
@@ -1879,6 +2084,7 @@ describe('fetchPullRequestByReference', () => {
     expect(mockExecFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】未知の state や解析できない出力は、成功扱いにせず failed とする（fail closed）。
   it('fails closed on an unrecognizable state', async () => {
     mockGhSuccess({
       number: 77,
@@ -1899,6 +2105,7 @@ describe('fetchPullRequestByReference', () => {
     });
   });
 
+  // 【補足】URL は自分でリポジトリを指定しているので、git リポジトリ外でも gh を起動してよい（cwd はそのまま）。
   it('still spawns gh outside a git repository (a URL names its own repo)', async () => {
     mockGhSuccess({
       number: 5,
@@ -1920,6 +2127,8 @@ describe('fetchPullRequestByReference', () => {
   });
 });
 
+// 【補足】fetchCurrentBranchName(cwd): `git branch --show-current` で現在のブランチ名を得る。
+// detached HEAD では空文字が出力されるので undefined、git の失敗も undefined。
 describe('fetchCurrentBranchName', () => {
   const tmp = useTmpDir('github-prs-branch-name-');
 
@@ -1943,6 +2152,9 @@ describe('fetchCurrentBranchName', () => {
   });
 });
 
+// 【補足】fetchAttributionRepoKeys(cwd, env?): `gh repo view --json url,parent` で、このリポジトリのキー（resolved）と、
+// fork なら fork 元のキー（parent）を "host/owner/repo" 形式で返す。PR を紐付けてよいリポジトリかの判定に使う
+// （fork から fork 元へ出した PR も対象にするため parent も必要）。
 describe('fetchAttributionRepoKeys', () => {
   const tmp = useTmpDir('github-prs-repo-keys-');
 
@@ -1987,6 +2199,9 @@ describe('fetchAttributionRepoKeys', () => {
   it('fails closed when gh cannot answer', async () => {
     // An unresolvable pre-run identity must decline attribution, not read
     // as "any repo may bind".
+    // 実行前のリポジトリの同一性が解決できない場合は、紐付けを見送らなければならない。
+    // 「どのリポジトリでも紐付けてよい」と読んではならない。
+    // 【補足】空オブジェクト {} を返すことで、呼び出し側の照合が何にも一致しなくなる。
     const dir = tmp.repo();
     mockExecError('network timeout', {
       killed: true,

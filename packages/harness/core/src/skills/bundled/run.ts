@@ -9,6 +9,15 @@
  * @fileoverview `/run` bundled skill — launches and drives the project's
  * application so the user (or model) can observe code changes in the
  * running system rather than just in tests.
+ *
+ * 日本語
+ * `/run` バンドルスキル。プロジェクトのアプリケーションを起動して操作し、ユーザー（またはモデル）が
+ * テストの中だけでなく、実際に動いているシステム上でコード変更の効果を観察できるようにする。
+ *
+ * 【補足】このファイルの役割: 「テストやユニット関数呼び出しではなく、実アプリを起動して触る」ための
+ * 手順をモデルに指示するプロンプト（RUN_PROMPT）を提供する。まずプロジェクト独自の run-* スキル
+ * （/run-skill-generator で作るもの）を探し、無ければ CLI/サーバー/TUI/GUI などの種類別パターンに従わせる。
+ * index.ts の initBundledSkills() から登録される。RUN_PROMPT の中身は実行時の値なので変更しない。
  */
 
 import { SHELL_TOOL_NAME } from '../../tools/tool-names.js';
@@ -79,6 +88,9 @@ recommend \`/run-skill-generator\` in your report so that work gets
 captured as a project skill. If it just worked, don't.
 `;
 
+// 【補足】disableModelInvocation: false なので、「アプリを動かして確認して」と頼まれたときなどに
+// モデルが自発的に使える。allowedTools はシェルツールのみ（アプリの起動・操作に使う）。
+// 引数があれば「User Request」節（何を観察したいか）として末尾に付け足す。
 export function registerRunSkill(
   registrar: BundledSkillRegistrar,
   shellToolName: string = SHELL_TOOL_NAME,

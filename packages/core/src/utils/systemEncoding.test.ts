@@ -9,6 +9,18 @@ import { execSync } from 'node:child_process';
 import * as os from 'node:os';
 import { detect as chardetDetect } from 'chardet';
 
+// 【補足】このファイルの役割: systemEncoding.ts（シェルコマンドの出力バイト列を正しい文字コードで
+// デコードするための文字コード判定ユーティリティ）の単体テスト。シェルツールの出力が
+// Windows の CP-866 や GBK などで返ってきても文字化けしないようにするのが目的。
+// 判定順序（getCachedEncodingForBuffer）は次のとおりで、テストはこの順序を固定している:
+//   1. バイト列が正しい UTF-8 なら 'utf-8'
+//   2. OS の文字コード（Windows は chcp、Unix は LC_ALL/LC_CTYPE/LANG または locale charmap）が
+//      UTF-8 以外で、TextDecoder が扱えるラベルならそれを使う（結果はキャッシュ）
+//   3. chardet ライブラリでバイト列から推定（キャッシュしない）
+//   4. すべて失敗したら 'utf-8'
+// 【補足】vi.mock でモジュールごと差し替える。vi.mock の呼び出しは vitest によってファイル先頭へ
+// 巻き上げ（hoist）られるので、下の import は差し替え済みのモックを受け取る。
+// 実際に chcp / locale コマンドを実行したり OS 種別に依存したりせず、各分岐を再現できる。
 vi.mock('child_process');
 vi.mock('os');
 vi.mock('chardet');
@@ -21,10 +33,10 @@ import {
   resetEncodingCache,
 } from './systemEncoding.js';
 
-/** Bytes that are NOT valid UTF-8, so the UTF-8-first check fails. */
+/** Bytes that are NOT valid UTF-8, so the UTF-8-first check fails. （UTF-8 として不正なバイト列。最初の UTF-8 判定をわざと失敗させ、後段の判定を通すために使う） */
 const notUtf8 = (...bytes: number[]) => Buffer.from(bytes);
 
-/** Makes a mocked call (execSync or chardet) throw `message`. */
+/** Makes a mocked call (execSync or chardet) throw `message`. （モック化した execSync や chardet が `message` の例外を投げるようにする） */
 function throwOnCall(
   mock: { mockImplementation(fn: () => never): unknown },
   message: string,
@@ -39,18 +51,20 @@ describe('Shell Command Processor - Encoding Functions', () => {
   let mockedOsPlatform: ReturnType<typeof vi.mocked<() => string>>;
   let mockedChardetDetect: ReturnType<typeof vi.mocked<typeof chardetDetect>>;
 
-  /** System encoding while `chcp` / `locale charmap` prints `output`. */
+  /** System encoding while `chcp` / `locale charmap` prints `output`. （`chcp` / `locale charmap` が `output` を出力する状況でのシステム文字コードを返す） */
   const encodingFromExec = (output: string) => {
     mockedExecSync.mockReturnValue(output);
     return getSystemEncoding();
   };
 
-  /** Sets locale variables, then reads the system encoding. */
+  /** Sets locale variables, then reads the system encoding. （ロケール環境変数を設定してからシステム文字コードを読む） */
   const encodingWithEnv = (env: Record<string, string>) => {
     Object.assign(process.env, env);
     return getSystemEncoding();
   };
 
+  // 【補足】システム文字コードはモジュール内にキャッシュされるため、resetEncodingCache() で
+  // 毎回消してテスト間の干渉を防ぐ。ロケール環境変数も消して実行環境の影響を排除する。
   beforeEach(() => {
     mockedExecSync = vi.mocked(execSync);
     mockedOsPlatform = vi.mocked(os.platform);
@@ -59,6 +73,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
     resetEncodingCache();
 
     // Clear environment variables that might affect tests
+    // テストに影響し得る環境変数を消す
     delete process.env['LC_ALL'];
     delete process.env['LC_CTYPE'];
     delete process.env['LANG'];
@@ -69,6 +84,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
     resetEncodingCache();
   });
 
+  // 【補足】Windows のコードページ番号（chcp の出力）を、TextDecoder が受け付ける WHATWG の
+  // 文字コードラベルへ変換する対応表のテスト。例: 932 → 'shift_jis'、65001 → 'utf-8'。
   describe('windowsCodePageToEncoding', () => {
     it('should map common Windows code pages correctly', () => {
       expect(windowsCodePageToEncoding(866)).toBe('ibm866');
@@ -85,6 +102,10 @@ describe('Shell Command Processor - Encoding Functions', () => {
     it('should return null for DOS code pages TextDecoder does not support (437/850/852)', () => {
       // WHATWG has no cp437/cp850/cp852; returning null lets callers fall
       // back to chardet/UTF-8 instead of throwing in `new TextDecoder(...)`.
+      //
+      // 日本語
+      // WHATWG 仕様には cp437/cp850/cp852 が無い。null を返すことで、呼び出し側が
+      // `new TextDecoder(...)` で例外を出す代わりに chardet / UTF-8 へフォールバックできる。
       expect(windowsCodePageToEncoding(437)).toBe(null);
       expect(windowsCodePageToEncoding(850)).toBe(null);
       expect(windowsCodePageToEncoding(852)).toBe(null);
@@ -101,6 +122,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】chardet による推定のラッパー。結果を小文字に正規化し、例外・null・文字列以外の
+  // 戻り値はすべて null（推定不能）として扱うことを確認する。
   describe('detectEncodingFromBuffer', () => {
     const detect = () =>
       detectEncodingFromBuffer(Buffer.from('test content', 'utf8'));
@@ -137,6 +160,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】Windows では chcp コマンドの出力（"Active code page: 65001" など）を解析する。
+  // 出力形式の揺れ・余分な空白・コマンド失敗・数値でない値・未知のコードページを扱う。
   describe('getSystemEncoding - Windows', () => {
     beforeEach(() => {
       mockedOsPlatform.mockReturnValue('win32');
@@ -175,6 +200,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】Unix 系では環境変数 LC_ALL > LC_CTYPE > LANG の優先順で "en_US.UTF-8" の "." 以降を読み、
+  // どれも無ければ locale charmap コマンドを実行する。
   describe('getSystemEncoding - Unix-like', () => {
     beforeEach(() => {
       mockedOsPlatform.mockReturnValue('linux');
@@ -213,6 +240,10 @@ describe('Shell Command Processor - Encoding Functions', () => {
     it('should return null for a locale label TextDecoder cannot decode (LANG=C)', () => {
       // 'c' is not a valid WHATWG encoding label; handing it to consumers
       // that call `new TextDecoder(encoding)` would throw RangeError.
+      //
+      // 日本語
+      // 'c' は有効な WHATWG 文字コードラベルではない。これを `new TextDecoder(encoding)` を呼ぶ
+      // 利用側に渡すと RangeError が発生してしまう。
       expect(encodingWithEnv({ LANG: 'C' })).toBe(null);
     });
 
@@ -239,6 +270,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】実際にシェル出力のデコードで使われる getCachedEncodingForBuffer() の判定順序と
+  // キャッシュ方針（システム文字コードはキャッシュ、chardet の結果はバッファごとに毎回推定）を確認する。
   describe('getEncodingForBuffer', () => {
     beforeEach(() => {
       mockedOsPlatform.mockReturnValue('linux');
@@ -246,6 +279,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
 
     it('should return utf-8 for valid UTF-8 buffers regardless of system encoding', () => {
       // System encoding is GBK, but buffer is valid UTF-8
+      // システム文字コードは GBK だが、バッファは正しい UTF-8
       mockedOsPlatform.mockReturnValue('win32');
       mockedExecSync.mockReturnValue('Active code page: 936');
 
@@ -255,6 +289,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
 
     it('should return utf-8 for pure ASCII buffers', () => {
       // ASCII is valid UTF-8 — should return utf-8 immediately
+      // ASCII は正しい UTF-8 なので、すぐに utf-8 を返すべき
       const buffer = Buffer.from('hello world');
       expect(getCachedEncodingForBuffer(buffer)).toBe('utf-8');
     });
@@ -265,6 +300,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
       expect(getCachedEncodingForBuffer(buffer)).toBe('utf-8');
 
       // Changing the environment must not affect the cached result
+      // 環境変数を変えてもキャッシュ済みの結果には影響しないこと
       process.env['LANG'] = 'fr_FR.ISO-8859-1';
       expect(getCachedEncodingForBuffer(buffer)).toBe('utf-8');
     });
@@ -302,13 +338,14 @@ describe('Shell Command Processor - Encoding Functions', () => {
       mockedOsPlatform.mockReturnValue('win32');
       mockedExecSync.mockReturnValue('Active code page: 1252');
       // Non-UTF-8 bytes fall through to system encoding detection
+      // UTF-8 でないバイト列は、システム文字コードの判定へ進む
       const buffer = notUtf8(0x80, 0x81, 0x82);
       expect(getCachedEncodingForBuffer(buffer)).toBe('windows-1252');
     });
 
     it('should prioritize UTF-8 detection over Windows system encoding', () => {
       mockedOsPlatform.mockReturnValue('win32');
-      mockedExecSync.mockReturnValue('Active code page: 936'); // GBK
+      mockedExecSync.mockReturnValue('Active code page: 936'); // GBK （簡体字中国語の文字コード）
       mockedChardetDetect.mockReturnValue('UTF-8');
       expect(getCachedEncodingForBuffer(Buffer.from('test'))).toBe('utf-8');
     });
@@ -320,30 +357,44 @@ describe('Shell Command Processor - Encoding Functions', () => {
       mockedChardetDetect
         .mockReturnValueOnce('ISO-8859-1')
         .mockReturnValueOnce('UTF-16');
-      mockedExecSync.mockClear(); // drop calls from earlier setup or tests
+      mockedExecSync.mockClear(); // drop calls from earlier setup or tests （それ以前のセットアップやテストでの呼び出し記録を消す）
 
       const result1 = getCachedEncodingForBuffer(notUtf8(0x80, 0x81));
       const result2 = getCachedEncodingForBuffer(notUtf8(0x82, 0x83));
 
       // System encoding is only a fallback after UTF-8 and chardet both fail;
       // chardet returns results here, so execSync may not be called.
+      //
+      // 日本語
+      // システム文字コードは UTF-8 判定と chardet の両方が失敗した後のフォールバックにすぎない。
+      // ここでは chardet が結果を返すので、execSync は呼ばれないこともある。
+      // 【注意: 実装との差異】下の describe('detection order') が示すとおり、現在の実装は
+      // 「UTF-8 → システム文字コード → chardet」の順なので、このコメントの順序説明は古い可能性がある
+      // （このテストではシステム文字コード取得が失敗するため、どちらの順序でも結果は同じ）。
       expect(result1).toBe('iso-8859-1');
       expect(result2).toBe('utf-16');
 
       // A third call shows chardet runs every time (not cached)
+      // 3 回目の呼び出しで、chardet が毎回実行される（キャッシュされない）ことを示す
       mockedChardetDetect.mockReturnValueOnce('UTF-32');
       expect(getCachedEncodingForBuffer(notUtf8(0x84, 0x85))).toBe('utf-32');
     });
   });
 
+  // 【補足】issue #8278 の回帰テスト。以前は chardet を先に使っていたため、Windows の CP-866
+  // （ロシア語などのキリル文字）出力を chardet が windows-1252 と誤判定し文字化けしていた。
+  // UTF-8 でないバイト列では「UTF-8 以外のシステムコードページ」を chardet より優先すること、
+  // そして返すラベルは必ず TextDecoder で使える値であることを確認する。
   describe('detection order (issue #8278)', () => {
     it('should prefer a non-UTF-8 system code page over chardet for non-UTF-8 bytes (CP-866 regression)', () => {
       mockedOsPlatform.mockReturnValue('win32');
       mockedExecSync.mockReturnValue('Active code page: 866');
       // chardet misclassifies CP-866 Cyrillic as windows-1252 (see issue table)
+      // chardet は CP-866 のキリル文字を windows-1252 と誤判定する（issue の表を参照）
       mockedChardetDetect.mockReturnValue('windows-1252');
 
       // "Ощибка" in CP-866 (verified via TextDecoder('ibm866') on Node 24)
+      // CP-866 で表した "Ощибка"（Node 24 の TextDecoder('ibm866') で確認済み）
       const buffer = Buffer.from([0x8e, 0xe9, 0xa8, 0xa1, 0xaa, 0xa0]);
       const result = getCachedEncodingForBuffer(buffer);
 
@@ -353,11 +404,13 @@ describe('Shell Command Processor - Encoding Functions', () => {
 
     it('should fall through to chardet (never an undecodable label) on Unix when LANG=C', () => {
       mockedOsPlatform.mockReturnValue('linux');
-      process.env['LANG'] = 'C'; // 'c' is not a valid TextDecoder label
+      process.env['LANG'] = 'C'; // 'c' is not a valid TextDecoder label （'c' は TextDecoder の有効なラベルではない）
       // chardet misclassifies CP-866 Cyrillic as windows-1252 (see issue table)
+      // chardet は CP-866 のキリル文字を windows-1252 と誤判定する（issue の表を参照）
       mockedChardetDetect.mockReturnValue('windows-1252');
 
       // "Ощибка" in CP-866 (verified via TextDecoder('ibm866') on Node 24)
+      // CP-866 で表した "Ощибка"（Node 24 の TextDecoder('ibm866') で確認済み）
       const buffer = Buffer.from([0x8e, 0xe9, 0xa8, 0xa1, 0xaa, 0xa0]);
       const result = getCachedEncodingForBuffer(buffer);
 
@@ -365,6 +418,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
       expect(result).toBe('windows-1252');
       // Consumers call `new TextDecoder(encoding)` unguarded in places
       // (decodeBufferedOutput); the returned label must always be valid.
+      // 利用側は例外処理なしで `new TextDecoder(encoding)` を呼ぶ箇所がある（decodeBufferedOutput）ため、
+      // 返すラベルは常に有効でなければならない。
       expect(() => new TextDecoder(result)).not.toThrow();
       expect(mockedChardetDetect).toHaveBeenCalledWith(buffer);
     });
@@ -374,7 +429,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
       mockedExecSync.mockReturnValue('Active code page: 65001'); // UTF-8
       mockedChardetDetect.mockReturnValue('windows-1251');
 
-      const buffer = Buffer.from([0x80, 0x81, 0x82]); // not valid UTF-8
+      // 【補足】システムが UTF-8 なのにバイト列が UTF-8 でない場合、システム文字コードは役に立たないので chardet に任せる。
+      const buffer = Buffer.from([0x80, 0x81, 0x82]); // not valid UTF-8 （UTF-8 として不正）
       const result = getCachedEncodingForBuffer(buffer);
 
       expect(result).toBe('windows-1251');
@@ -384,14 +440,16 @@ describe('Shell Command Processor - Encoding Functions', () => {
     it('should gracefully fall back to UTF-8 (never throw) when chcp=437, which TextDecoder does not support', () => {
       mockedOsPlatform.mockReturnValue('win32');
       mockedExecSync.mockReturnValue('Active code page: 437');
-      mockedChardetDetect.mockReturnValue(null); // even chardet gives up
+      mockedChardetDetect.mockReturnValue(null); // even chardet gives up （chardet も推定をあきらめる）
 
-      const buffer = Buffer.from([0x80, 0x81, 0x82]); // not valid UTF-8
+      const buffer = Buffer.from([0x80, 0x81, 0x82]); // not valid UTF-8 （UTF-8 として不正）
       const encoding = getCachedEncodingForBuffer(buffer);
 
       expect(encoding).toBe('utf-8');
       // Consumers call `new TextDecoder(encoding)` unguarded in places
       // (decodeBufferedOutput); the returned label must always be valid.
+      // 利用側は例外処理なしで `new TextDecoder(encoding)` を呼ぶ箇所がある（decodeBufferedOutput）ため、
+      // 返すラベルは常に有効でなければならない。
       expect(() => new TextDecoder(encoding)).not.toThrow();
     });
 
@@ -403,6 +461,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】win32 以外（macOS / FreeBSD / 未知の OS）はすべて Unix 系として環境変数を読むことを確認。
   describe('Cross-platform behavior', () => {
     it.each([
       ['should work correctly on macOS', 'darwin'],
@@ -415,6 +474,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】空バッファ・1MB の大きなバッファ・多言語や絵文字を含む UTF-8 でも問題なく utf-8 になることを確認。
   describe('Edge cases and error handling', () => {
     it('should handle empty buffer gracefully', () => {
       mockedOsPlatform.mockReturnValue('linux');

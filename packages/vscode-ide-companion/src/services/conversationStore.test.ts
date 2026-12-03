@@ -13,6 +13,21 @@ import * as atomicWriter from '@qwen-code/qwen-code-core/atomicFileWrite';
 import type * as vscode from 'vscode';
 import { ConversationStore, type Conversation } from './conversationStore.js';
 
+// 【補足】このファイルの役割: ConversationStore（conversationStore.ts）のユニットテスト。
+// ConversationStore は VS Code 拡張のチャット画面の会話履歴を、拡張専用ストレージの
+// conversations/ ディレクトリへ「1 会話 = 1 JSON ファイル（ファイル名は ID の SHA-256）」で保存する。
+// 利用元は webview/providers/WebViewProvider.ts や MessageHandler.ts。
+// このテストは実ファイルシステム（OS の一時ディレクトリ）を使い、次の観点を検証する:
+//   - 旧形式（VS Code の globalState に全会話を保存）からファイルへの移行と、失敗時の安全性
+//   - メッセージ 0 件の下書き（draft）はファイルを作らないこと
+//   - 複数インスタンスからの同時更新が直列化され、取りこぼしが無いこと
+//   - 書き込み・リネーム失敗時に既存データを壊さないこと、壊れた JSON を上書きしないこと
+// fs の障害（ディスクフル等）は vi.spyOn で特定の呼び出しだけ失敗させて再現している。
+
+// 【補足】本物の node:fs/promises をそのまま再エクスポートするだけのモック。
+// ESM のモジュール名前空間オブジェクトのプロパティは書き換え不可なので、そのままでは
+// vi.spyOn(fs, 'link') などで差し替えられない。vi.mock を通すと差し替え可能なオブジェクトになり、
+// テストごとに特定の関数だけ失敗させられるようになる。下の atomicFileWrite も同じ目的。
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs/promises')>()),
 }));
@@ -26,8 +41,10 @@ vi.mock(
   }),
 );
 
+// 【補足】テストごとに作る一時ディレクトリ（拡張の globalStorageUri の代わり）。
 let directory: string;
 
+// 【補足】ユーザーメッセージ 1 件を持つ会話のテストデータを作る。
 function conversation(id = 'session-1'): Conversation {
   return {
     id,
@@ -38,6 +55,8 @@ function conversation(id = 'session-1'): Conversation {
   };
 }
 
+// 【補足】会話 ID から保存先ファイルパスを計算する（本体と同じ規則: SHA-256 の 16 進文字列 + .json）。
+// テスト側でファイルを直接読んだり壊したりするために使う。
 function filePath(id: string): string {
   return path.join(
     directory,
@@ -46,6 +65,13 @@ function filePath(id: string): string {
   );
 }
 
+// 【補足】偽の vscode.ExtensionContext を作り、ConversationStore を生成する。
+//   - globalState は Map で再現。legacy を渡すと旧形式の 'conversations' キーに会話配列を入れておく
+//   - 'qwenCodeInfoMessageShown' は移行と無関係なフラグで、移行後も消えないことの確認に使う
+//   - get/update で structuredClone（深いコピー）するのは、本物の globalState が
+//     値をシリアライズして保存するのを真似て、参照の共有による誤検出を防ぐため
+// 戻り値の context を使って new ConversationStore(context) し直すと、
+// 「拡張を再起動して読み直した」状況を再現できる。
 function createStore(legacy?: Conversation[]) {
   const state = new Map<string, unknown>([['qwenCodeInfoMessageShown', true]]);
   if (legacy) state.set('conversations', structuredClone(legacy));
@@ -73,6 +99,10 @@ describe('ConversationStore', () => {
     await fs.rm(directory, { recursive: true, force: true });
   });
 
+  // 【補足】旧形式からの移行の正常系。メッセージのある会話はファイルへ書き出され、
+  // 移行完了後に globalState の 'conversations' キーだけが 1 回削除される（他のフラグは残る）。
+  // 新しいインスタンス（再起動相当）からもファイル経由で読めることを確認する。
+  // 空の会話（messages: []）も一覧には含まれる。
   it('migrates existing records and preserves flags', async () => {
     const saved = conversation();
     const { store, context, state, update } = createStore([
@@ -96,6 +126,12 @@ describe('ConversationStore', () => {
     ).toEqual(saved);
   });
 
+  // 【補足】移行の途中失敗と再試行。手順:
+  //   1. fs.link（一時ファイルを本来の名前で公開する操作）を 2 件目だけ「disk full」で失敗させる
+  //   2. 移行はエラーになり、旧データ（globalState）は消されずに残る。1 件目のファイルだけ出来ている
+  //   3. 1 件目のファイルを「別ウィンドウが更新した新しい内容」に書き換えてから再実行する
+  //   4. 再移行では既存ファイル（新しい内容）を旧データで上書きせず、残りを移行して旧キーを消す
+  // 旧データを先に消すとデータ消失、既存ファイルを上書きすると他ウィンドウの更新が失われるため重要。
   it('retains legacy data on migration failure and retries without replacing newer files', async () => {
     const first = conversation('first');
     const second = conversation('second');
@@ -124,6 +160,8 @@ describe('ConversationStore', () => {
     expect(state.has('conversations')).toBe(false);
   });
 
+  // 【補足】移行先に壊れた JSON ファイルが既にある場合は、エラーにして旧データを残す
+  // （壊れたファイルを正しいものとみなして旧データを消すと、会話が失われるため）。
   it('keeps legacy messages when a migration destination is corrupt', async () => {
     const { store, state } = createStore([conversation()]);
     await fs.mkdir(path.join(directory, 'conversations'));
@@ -132,6 +170,9 @@ describe('ConversationStore', () => {
     expect(state.get('conversations')).toEqual([conversation()]);
   });
 
+  // 【補足】ファイルへの書き出しは成功したが、globalState の旧キー削除（update）が失敗したケース。
+  // 次回アクセスで再試行して旧キーを消せること、その際ファイルは既にあるので
+  // 再書き込み（writeFile）は 1 回しか起きないことを確認する。
   it('can retry when clearing the legacy key fails', async () => {
     const { store, update, state } = createStore([conversation()]);
     const write = vi.spyOn(fs, 'writeFile');
@@ -145,6 +186,9 @@ describe('ConversationStore', () => {
     expect(write).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】旧形式にあった「メッセージ 0 件の会話」に、移行後にメッセージを追加できること。
+  // 空会話も移行時にファイルへ書き出されるので、下書き扱いで消えたりせず、
+  // 後から追記した内容が再起動後（新しいインスタンス）でも読めることを確認する。
   it('preserves an empty legacy session for messages after upgrading', async () => {
     const record = { ...conversation(), messages: [] };
     const { store, context, state } = createStore([record]);
@@ -155,6 +199,10 @@ describe('ConversationStore', () => {
     ).toEqual(expect.objectContaining({ messages: conversation().messages }));
   });
 
+  // 【補足】下書き（draft）の扱い。新規会話を何度作っても、保持されるのは最新の空の下書き 1 件だけで、
+  // ディスクには何も書かれない（空ファイルが溜まるのを防ぐ）。最初のメッセージを追加した時点で
+  // ファイルへ保存される。1MB の大きなメッセージでも globalState（update）は使わず
+  // ファイルに保存されることも確認している（globalState は大きなデータに不向き）。
   it('keeps only the current empty draft and persists its first message on disk', async () => {
     const { store, context, update } = createStore();
     for (let i = 0; i < 10; i++) await store.createConversation();
@@ -180,6 +228,10 @@ describe('ConversationStore', () => {
     ).toEqual([1024 * 1024, 4]);
   });
 
+  // 【補足】並行更新の直列化。別々の ConversationStore インスタンス（サイドバーとエディタタブの
+  // チャット画面を想定）から同じ会話へ Promise.all で同時に追記しても、両方のメッセージが
+  // 順番どおり残ること（後勝ちで片方が消えない）を確認する。
+  // また無関係な会話 'other' のファイルは触られない（stat の結果が変わらない）ことも見る。
   it('updates only the selected conversation and serializes concurrent store mutations', async () => {
     const { store, context } = createStore();
     await store.upsertConversation(conversation('other'));
@@ -206,6 +258,12 @@ describe('ConversationStore', () => {
     expect(await fs.stat(filePath('other'))).toEqual(otherBefore);
   });
 
+  // 【補足】既存会話の上書きはアトミック書き込み（atomicWriteFile: 一時ファイルに書いてから
+  // rename で置き換える方式）で行う。それを 1 回だけ失敗させ、
+  //   - 元のファイル内容がそのまま残る（中途半端な内容にならない）
+  //   - 一時ファイルのゴミが残らない（ディレクトリ内は 1 ファイルのみ）
+  //   - その後の再試行は成功する
+  // ことを確認する。
   it('preserves the previous disk record and can retry after a failed atomic replacement', async () => {
     const { store } = createStore();
     await store.upsertConversation(conversation());
@@ -234,6 +292,9 @@ describe('ConversationStore', () => {
     );
   });
 
+  // 【補足】replaceMessages() は渡された配列をコピーして保存するので、呼び出し側が後から
+  // 配列の中身を書き換えても保存内容に影響しない。存在しない会話には false を返す。
+  // `'user' as const` はリテラル型 'user' として扱わせる指定（string に広がると型エラーになるため）。
   it('replaces messages without retaining caller references', async () => {
     const { store } = createStore([conversation()]);
     const replacement = [
@@ -247,6 +308,9 @@ describe('ConversationStore', () => {
     expect(await store.replaceMessages('missing', [])).toBe(false);
   });
 
+  // 【補足】会話 ID の付け替え。チャット画面では仮 ID（draft）で会話を始め、CLI 側で
+  // セッション ID が確定した後に本来の ID へリネームする。メッセージと「現在の会話 ID」が
+  // 新 ID に引き継がれること、同じ ID へのリネームは成功扱い、存在しない ID は false を確認する。
   it('renames a persisted ID, preserving messages and current ID', async () => {
     const { store } = createStore([conversation('draft')]);
     store.setCurrentConversationId('draft');
@@ -262,6 +326,8 @@ describe('ConversationStore', () => {
     expect(await store.renameConversationId('missing', 'new')).toBe(false);
   });
 
+  // 【補足】リネームの安全性。リネーム先 ID が既に存在するなら上書きせず false を返す。
+  // 新ファイルの公開（fs.link）が失敗した場合は例外になり、元の会話も現在の会話 ID も変わらない。
   it('does not overwrite an existing rename target or remove the source on failure', async () => {
     const { store } = createStore([
       conversation('source'),
@@ -285,6 +351,10 @@ describe('ConversationStore', () => {
     expect(store.getCurrentConversationId()).toBe('source');
   });
 
+  // 【補足】it.each は同じテストを引数を変えて繰り返す（JUnit の @ParameterizedTest に相当）。
+  // リネーム後の後片付け（一時ファイル .tmp の削除 / 旧 ID ファイルの削除）が失敗しても、
+  // 新 ID での保存は完了しているのでリネームは成功扱いにする。後片付けの失敗は警告ログだけで済ませる。
+  // 旧ファイルの削除に失敗した場合は、旧 ID の会話がそのまま読める状態で残る。
   it.each(['temporary', 'source'])(
     'completes an ID rename when %s file cleanup fails',
     async (failure) => {
@@ -313,6 +383,10 @@ describe('ConversationStore', () => {
     },
   );
 
+  // 【補足】2 つの観点を検証する:
+  //   - 空の下書きをリネームしてもファイルは作られない（メモリ上の ID が変わるだけ）
+  //   - ID に '../../escape' のようなパス文字が含まれても、ファイル名は ID のハッシュなので
+  //     conversations/ ディレクトリの外にファイルが作られない（パストラバーサル対策）
   it('renames an empty draft without persisting it and keeps ID paths contained', async () => {
     const { store } = createStore();
     const draft = await store.createConversation();
@@ -329,6 +403,9 @@ describe('ConversationStore', () => {
     ]);
   });
 
+  // 【補足】upsert（無ければ作成、あれば更新）と削除の検証。保存後に呼び出し側のオブジェクトを
+  // 書き換えても保存内容は変わらないこと、削除すると現在の会話 ID もクリアされること、
+  // 存在しない ID の削除はエラーにならないことを確認する。
   it('upserts and deletes persisted conversations', async () => {
     const { store, context } = createStore();
     const record = conversation();
@@ -347,6 +424,11 @@ describe('ConversationStore', () => {
     await store.deleteConversation('missing');
   });
 
+  // 【補足】truncateFromUserTurn(id, n) は n 番目（0 始まり）のユーザー発言以降を削除する
+  // （過去の発言を編集して再送信する機能で使う）。例: [user0, asst, user1, asst] で n=1 → [user0, asst]。
+  //   - 存在しないターン番号（4）や存在しない会話は false
+  //   - n=0（最初の発言から巻き戻し）ではメッセージ 0 件になるが、ファイルは削除せず空のまま残る。
+  //     残しておかないと、直後に replaceMessages() で元に戻す（ロールバック）ことができない
   it('truncates user turns and preserves an empty persisted record for first-turn rollback', async () => {
     const record = conversation();
     record.messages.push(
@@ -372,6 +454,8 @@ describe('ConversationStore', () => {
     expect(await store.truncateFromUserTurn('missing', 0)).toBe(false);
   });
 
+  // 【補足】ファイルが壊れた JSON になっている場合、「履歴なし」とみなして新しい内容で
+  // 上書きすると元の会話を復旧できなくなる。そこでエラーにし、ファイルは壊れたまま残すことを確認する。
   it('reports corrupt JSON instead of overwriting it with empty history', async () => {
     const { store } = createStore([conversation()]);
     await store.getConversation('session-1');

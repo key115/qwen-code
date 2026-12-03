@@ -8,6 +8,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import process from 'node:process';
 import type { HeapInfo } from 'node:v8';
 
+// 【補足】このファイルの役割: memoryDiagnostics.ts の collectMemoryDiagnostics のテスト。
+// この関数は Node.js プロセスのメモリ状況（ヒープ使用量、V8 統計、RSS、開いているハンドル・ファイル
+// ディスクリプタ数など）を集め、メモリリークの兆候（risks）を判定してレポートにする。
+// 呼び出し元は services/memoryDiagnosticsDumper.ts や CLI の /doctor コマンド（cli/src/ui/commands/doctorCommand.ts）。
+// 長時間動くエージェントのメモリリーク調査用なので、
+//   - 計測値の取り出し・単位変換が正しいこと
+//   - 各リスク判定のしきい値（誤検知しない／見逃さない）
+//   - 一部の計測（プローブ）が使えない OS でも失敗せず null や 0 で続行すること
+//   - 遅いプローブを待つ前に独立したプローブを並行して開始すること
+// を検証する。実際のプロセス値は環境で変わるため、各計測関数（probe）はオプションで差し替え可能になっており、
+// テストでは固定値を返す関数を注入している（依存性注入: DI）。
+
+// 【補足】vi.hoisted で、vi.mock のファクトリ（ファイル先頭へ巻き上げられて先に実行される）からも
+// 参照できるモックを作る。debugLogger.debug の呼び出しで「プローブが使えなかった」ことのログを検証する。
 const debugLogger = vi.hoisted(() => ({
   debug: vi.fn(),
 }));
@@ -23,7 +37,8 @@ import {
 
 const MB = 1024 * 1024;
 
-/** memoryUsage probe; defaults are the small baseline heap most cases use. */
+/** memoryUsage probe; defaults are the small baseline heap most cases use. （memoryUsage プローブ。既定値は、ほとんどのケースで使う小さな基準ヒープ） */
+// 【補足】引数で一部の値だけ上書きできる「関数を返す関数」。Partial<T> は全プロパティ省略可能な型。
 const memoryUsage =
   (overrides: Partial<NodeJS.MemoryUsage> = {}) =>
   () => ({
@@ -35,7 +50,7 @@ const memoryUsage =
     ...overrides,
   });
 
-/** heapStatistics probe matching the baseline memoryUsage by default. */
+/** heapStatistics probe matching the baseline memoryUsage by default. （既定では基準の memoryUsage と整合する値を返す heapStatistics プローブ。v8.getHeapStatistics() の代わり） */
 const heapStatistics =
   (overrides: Partial<HeapInfo> = {}) =>
   (): HeapInfo => ({
@@ -56,7 +71,7 @@ const heapStatistics =
     ...overrides,
   });
 
-/** resourceUsage probe: 10/20 CPU time, the given maxRSS, all counters 0. */
+/** resourceUsage probe: 10/20 CPU time, the given maxRSS, all counters 0. （resourceUsage プローブ: CPU 時間は 10/20、maxRSS は引数の値、他のカウンタはすべて 0） */
 const resourceUsage = (maxRSS: number) => () => ({
   userCPUTime: 10,
   systemCPUTime: 20,
@@ -76,6 +91,8 @@ const resourceUsage = (maxRSS: number) => () => ({
   involuntaryContextSwitches: 0,
 });
 
+// 【補足】子プロセスを含むプロセスツリー全体の RSS を返すプローブの固定値。
+// unavailable / unavailableAsync は「この OS では使えない」プローブを模して例外を投げる。
 const processTree = () => ({
   rootPid: 123,
   processCount: 3,
@@ -88,7 +105,9 @@ const unavailable = () => {
 };
 const unavailableAsync = async () => unavailable();
 
-/** Collects with the baseline heap probes unless `options` overrides them. */
+/** Collects with the baseline heap probes unless `options` overrides them. （`options` で上書きしない限り、基準のヒーププローブで収集する） */
+// 【補足】withRisk(type) は「risks 配列に指定 type のリスクが含まれる」ことを表すマッチャー。
+// `.not.toEqual(withRisk(...))` で「含まれない」ことの検証にも使う。
 const collect = (options: MemoryDiagnosticsOptions = {}) =>
   collectMemoryDiagnostics({
     memoryUsage: memoryUsage(),
@@ -105,6 +124,10 @@ describe('collectMemoryDiagnostics', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】全プローブに値を与えた総合テスト。各値がレポートの所定の項目に入ること、
+  // maxRSS が KiB からバイトへ換算されること、時系列データが無いので memoryGrowthRate 項目が無いことを確認。
+  // 値は意図的に「危険」な設定（ヒープ上限ぎりぎり、切り離されたコンテキスト 1 個、ハンドル 300、
+  // fd 501、malloc 80MB）にしており、5 種類のリスクがすべて検出されることも確認する。
   it('captures memory, V8, resource, handle, fd, smaps, and risk data', async () => {
     const diagnostics = await collect({
       now: () => new Date('2026-05-01T10:00:00.000Z'),
@@ -228,6 +251,9 @@ describe('collectMemoryDiagnostics', () => {
         used_heap_size: 1_600,
         // 32 MB malloced, well above 2× the tiny heap but below the 64 MB
         // floor — should not flag as a leak indicator.
+        // malloc 済みメモリは 32 MB。小さなヒープの 2 倍は優に超えるが、64 MB の下限値には届かないので、
+        // リーク兆候として検出してはいけない。
+        // 【補足】比率だけで判定すると小さなプロセスで誤検知するため、絶対量の下限も設けている。
         malloced_memory: 32 * MB,
         peak_malloced_memory: 32 * MB,
         total_available_size: 400,
@@ -250,6 +276,8 @@ describe('collectMemoryDiagnostics', () => {
     expect(diagnostics.analysis.risks).not.toEqual(withRisk('active-handles'));
   });
 
+  // 【補足】process.resourceUsage().maxRSS は KiB 単位で返るため、他の値と揃えてバイトに換算し、
+  // 元の値（maxRSSRaw）と単位（maxRSSUnit）も残すことを確認。
   it('normalizes resourceUsage maxRSS from KiB to bytes', async () => {
     const diagnostics = await collect({
       resourceUsage: resourceUsage(4_096),
@@ -272,6 +300,9 @@ describe('collectMemoryDiagnostics', () => {
     expect(diagnostics.processTree).toEqual(processTree());
   });
 
+  // 【補足】/proc を持たない macOS や Windows では fd 数や smaps_rollup（Linux 固有のメモリ詳細）が取れない。
+  // そうしたプローブが例外を投げても全体は失敗せず、該当項目が null になり、
+  // 原因をデバッグログに残すことを確認する。診断機能自体が落ちると調査ができなくなるため。
   it('treats unsupported optional probes as unavailable instead of failing', async () => {
     const diagnostics = await collect({
       heapSpaceStatistics: unavailable,
@@ -316,6 +347,10 @@ describe('collectMemoryDiagnostics', () => {
     expect(diagnostics.analysis.risks).toEqual([]);
   });
 
+  // 【補足】既定のプローブは Node.js の非公開 API（process._getActiveHandles / _getActiveRequests）を使う。
+  // 将来の Node.js で消えた場合を想定してそれらを一時的に undefined にし、0 件として扱いつつ
+  // デバッグログを残すことを確認する。finally で必ず元に戻し、他のテストへ影響させない。
+  // `typeof process & {...}` は交差型（intersection type）で、process の型に非公開メソッドの定義を足している。
   it('logs unavailable Node.js internal active probes before returning zero counts', async () => {
     const internals = process as typeof process & {
       _getActiveHandles?: () => unknown[];
@@ -343,6 +378,10 @@ describe('collectMemoryDiagnostics', () => {
     }
   });
 
+  // 【補足】プローブを 1 つずつ順番に await すると、遅いもの（fd 数の取得など）の分だけ全体が遅くなる。
+  // fd 数のプローブを「外から resolve するまで終わらない Promise」にしておき、
+  // マイクロタスク 1 回分（await Promise.resolve()）進めた時点で、他のプローブ（smaps・ヒープ空間）が
+  // 既に開始済みであることを確認する。つまり実装が並行に開始してから待っていることの検証。
   it('starts independent optional probes before awaiting slow probes', async () => {
     let resolveFileDescriptors: ((count: number) => void) | undefined;
     const fileDescriptors = new Promise<number>((resolve) => {
@@ -381,6 +420,10 @@ describe('collectMemoryDiagnostics', () => {
     expect(diagnostics.analysis.risks).toEqual(withRisk('active-requests'));
   });
 
+  // 【補足】以下 2 つは RSS（プロセス全体の物理メモリ）と JS ヒープの差に関する判定。
+  // Node.js は JS ヒープ以外にもコード・ネイティブライブラリ等で数十 MB を使うので、
+  // RSS 50MB 程度の通常の差は native-memory-pressure にしない。一方、RSS 800MB に対してヒープ 50MB のような
+  // 大きな差は rss-heap-gap として検出し、メッセージに RSS 値を含めること。
   it('does not flag native pressure from normal RSS overhead alone', async () => {
     const diagnostics = await collect({
       memoryUsage: memoryUsage({

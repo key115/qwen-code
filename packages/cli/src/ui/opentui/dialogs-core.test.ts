@@ -176,10 +176,10 @@ describe('regionListWindow (the rows a region-mounted list pays for itself)', ()
 
   it('subtracts the chrome and pays the scroll arrows out of the window', () => {
     // 15 - 8 = 7 rows left; the window is a strict subset with more than two
+    // rows to spare, so two of them buy the ▲/▼ affordance.
     // 日本語
     // 15 − 8 = 7 行が残る。窓は全件の一部（strict subset）で、2 行より多く余裕があるので、
     // そのうち 2 行を ▲/▼ 表示に使う（結果としてリスト項目は 5 件）。
-    // rows to spare, so two of them buy the ▲/▼ affordance.
     expect(regionListWindow(15, { fixed: 8 }, 20, 10)).toEqual({
       maxItemsToShow: 5,
       showScrollArrows: true,

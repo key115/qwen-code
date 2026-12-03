@@ -8,6 +8,11 @@
 //
 // 日本語
 // 修正。すべてのインポートより前、ファイルの先頭で NO_COLOR を解除する。
+// 【補足】このファイルの役割: theme-manager.ts のシングルトン themeManager（テーマの登録・切り替え・
+// 自動判定・ファイルからのカスタムテーマ読み込みを担う）の単体テスト。
+// NO_COLOR 環境変数があると getActiveTheme() が常に 'NoColor' テーマを返すため、
+// CI 環境などで NO_COLOR が設定されていてもテストが成立するよう最初に消している。
+// fs / os / 端末テーマ検出モジュールはモックに置き換え、実ファイルや実端末に依存しないようにする。
 if (process.env['NO_COLOR'] !== undefined) {
   delete process.env['NO_COLOR'];
 }
@@ -38,6 +43,7 @@ vi.mock('./detect-terminal-theme.js', () => ({
   detectTerminalThemeAsync: vi.fn(async () => 'dark'),
 }));
 
+// 【補足】settings.json の customThemes に書かれる想定の、全必須色を持つ有効なカスタムテーマ定義。
 const validCustomTheme: CustomTheme = {
   type: 'custom',
   name: 'MyCustomTheme',
@@ -61,6 +67,13 @@ describe('ThemeManager', () => {
     // Reset themeManager state. themeManager is a module-level singleton,
     // so the cached async auto-detection result would otherwise leak across
     // tests and make ordering load-bearing.
+    //
+    // 日本語
+    // themeManager の状態をリセットする。themeManager はモジュールレベルのシングルトンなので、
+    // こうしないと非同期の自動判定結果のキャッシュがテスト間で漏れ、テストの実行順序に
+    // 結果が依存してしまう。
+    // 【補足】cachedAutoDetection は private 相当のフィールドなので、`as unknown as {...}` で
+    // 型を一時的に偽ってテストから直接書き換えている（Java のリフレクションで private を触るのに近い）。
     themeManager.loadCustomThemes({});
     themeManager.setActiveTheme(DEFAULT_THEME.name);
     (
@@ -112,6 +125,8 @@ describe('ThemeManager', () => {
     expect(themeManager.getTheme('MyCustomTheme')).toBeDefined();
   });
 
+  // 【補足】内部状態が未登録のテーマを指していても、getActiveTheme() は既定テーマへ戻して
+  // UI の描画が壊れないようにすることを確認する。
   it('should fall back to default theme if active theme is invalid', () => {
     (themeManager as unknown as { activeTheme: unknown }).activeTheme = {
       name: 'NonExistent',
@@ -131,6 +146,9 @@ describe('ThemeManager', () => {
     }
   });
 
+  // 【補足】テーマ名に AUTO_THEME_NAME（自動）を指定すると、端末背景の検出結果に応じて
+  // 'Qwen Dark' / 'Qwen Light' を選ぶ。同期版 detectTerminalTheme と、起動時に使う非同期版
+  // detectTerminalThemeAsync（OSC 11 問い合わせを含む）の両方の経路を検証する。
   describe('auto theme detection', () => {
     it('should select Qwen Dark when terminal is detected as dark', () => {
       vi.mocked(detectModule.detectTerminalTheme).mockReturnValue('dark');
@@ -168,6 +186,7 @@ describe('ThemeManager', () => {
 
     it('should reuse the async-detected value when auto is re-selected', async () => {
       // Startup: async probe (e.g. OSC 11) reports light.
+      // 起動時: 非同期の検出（例: OSC 11）がライトと報告する。
       vi.mocked(detectModule.detectTerminalThemeAsync).mockResolvedValue(
         'light',
       );
@@ -175,12 +194,19 @@ describe('ThemeManager', () => {
       expect(themeManager.getActiveTheme().name).toBe('Qwen Light');
 
       // User switches to another theme via /theme.
+      // ユーザーが /theme で別のテーマに切り替える。
       themeManager.setActiveTheme('Ayu');
       expect(themeManager.getActiveTheme().name).toBe('Ayu');
 
       // Switching back to Auto must not regress: even if the sync detector
       // disagrees (OSC 11 is unavailable in-session), the cached async
       // result wins so the preview stays consistent with startup.
+      //
+      // 日本語
+      // 自動（Auto）に戻したときに結果が退行してはならない。セッション中は OSC 11 が使えず
+      // 同期版の検出結果が食い違っても、キャッシュされた非同期結果を優先し、
+      // プレビューが起動時と一致したままになるようにする。
+      // 【補足】最後の not.toHaveBeenCalled() で、同期検出がそもそも呼ばれていないことまで確認している。
       vi.mocked(detectModule.detectTerminalTheme).mockReturnValue('dark');
       themeManager.setActiveTheme(AUTO_THEME_NAME);
       expect(themeManager.getActiveTheme().name).toBe('Qwen Light');
@@ -188,6 +214,10 @@ describe('ThemeManager', () => {
     });
   });
 
+  // 【補足】setActiveTheme() にファイルパスを渡すと JSON ファイルからテーマを読み込める。
+  // セキュリティ上、ホームディレクトリ配下（ここではモックの '/home/user'）のファイルだけを許可し、
+  // それ以外や '/home/user-evil' のような「接頭辞だけ一致する兄弟パス」は読み込み自体を拒否することを検証する。
+  // realpathSync はシンボリックリンク解決の代わりに入力パスをそのまま返すようモックしている。
   describe('when loading a theme from a file', () => {
     const mockThemePath = './my-theme.json';
     const mockTheme: CustomTheme = {

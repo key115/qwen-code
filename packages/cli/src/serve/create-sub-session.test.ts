@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: create-sub-session.ts（デーモンがサブセッションを生成・実行し結果を返す
+// 「サブセッションランチャー」）の単体テスト。
+// - 本物の ACP ブリッジ（AcpSessionBridge、子プロセスの qwen エージェントと話す層）の代わりに、
+//   makeFakeBridge() が呼び出し内容を配列に記録するだけの偽物（fake）を作り、ランチャーがブリッジに
+//   「何を・どの順で」頼んだかを検査する。実際に LLM やプロセスは起動しない。
+// - 主な describe:
+//   1. 'sub-session launcher' … 同一ワークスペース内での起動（'sent' / 'first-turn' モード、上限、
+//      ロールバック、完了通知、親セッションの復元など）
+//   2. 'sub-sessions in another workspace' … 別ワークスペースへの委譲と承認モード（approval mode）の扱い
+//   3. 'sub-session workspace index' … createSubSessionWorkspaceIndex() による宛先ワークスペース解決
+//   4. 'following up a sub-session' … 既存サブセッションへの追加プロンプト（フォローアップ）
+// - 本番の呼び出し元: packages/cli/src/serve/run-qwen-serve.ts（ランチャー生成）、
+//   packages/cli/src/serve/routes/session.ts（人による `/send`）、core の create_sub_session ツール。
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -37,18 +50,26 @@ import * as worktreeSessionService from '@qwen-code/qwen-code-core/services/work
 import { SessionArchiveCoordinator } from './server/session-archive.js';
 import type { WorkspaceRuntime } from './workspace-registry.js';
 
-/** Captures the launcher's operator-facing stderr output. */
+/** Captures the launcher's operator-facing stderr output. （ランチャーが運用者向けに出す標準エラー出力を捕捉する） */
+// 【補足】vi.hoisted() の中身は vi.mock() と同様にファイル先頭へ巻き上げられ、import より先に実行される。
+// vi.mock() のファクトリ関数から参照する変数は、こうして先に作っておかないと「未初期化」エラーになる。
+// - stderrLines: ランチャーが運用者向けに標準エラーへ書いた行を溜める配列（警告文の検査用）。
+// - updateSessionOrganization: セッションをグループに割り当てる処理のモック（スケジュールタスク用）。
 const { stderrLines, updateSessionOrganization } = vi.hoisted(() => ({
   stderrLines: [] as string[],
   updateSessionOrganization: vi.fn().mockResolvedValue(undefined),
 }));
+// 【補足】標準エラー出力を実際には書かず stderrLines に溜めるよう差し替える。
 vi.mock('../utils/stdioHelpers.js', () => ({
   writeStderrLine: (line: string) => stderrLines.push(line),
 }));
+// 【補足】セッションのグループ割り当てサービスを、上の updateSessionOrganization だけを持つ偽物に差し替える。
 vi.mock('./session-organization-helpers.js', () => ({
   createSessionOrganizationService: () => ({ updateSessionOrganization }),
 }));
 
+// 【補足】テスト対象は、vi.mock() の差し替えが有効になった後で読み込む必要があるので、静的 import ではなく
+// トップレベル await の動的 import（`await import(...)`）で取得している。
 const {
   createSubSessionLauncher,
   createSubSessionWorkspaceIndex,
@@ -58,6 +79,11 @@ const {
   MAX_TRACKED_SPAWNED_SESSIONS,
 } = await import('./create-sub-session.js');
 
+// 【補足】偽ブリッジの subscribeEvents() が流すイベントの形。以下の 3 つはそのイベントを作るヘルパー:
+// - chunk(): エージェントの応答テキスト片（agent_message_chunk）
+// - turnComplete(): ターン正常終了（stopReason 既定は 'end_turn'）。promptId でどのプロンプトの完了かを示す
+// - turnError(): ターンがエラーで終了
+// ランチャーは promptId を照合して「自分が送ったプロンプトの完了」だけを拾うので、各ヘルパーは promptId を取る。
 type FakeEvent = { v: 1; type: string; data: unknown };
 
 const chunk = (text: string): FakeEvent => ({
@@ -81,7 +107,18 @@ const turnError = (promptId: string, message: string): FakeEvent => ({
 
 /** A fake bridge whose `subscribeEvents` yields a scripted stream (built from
  * the captured promptId) and can optionally block until the abort signal fires
- * — used to exercise the timeout and concurrency-cap paths. */
+ * — used to exercise the timeout and concurrency-cap paths.
+ *
+ * 日本語
+ * `subscribeEvents` が台本どおりのイベント列（捕捉した promptId から組み立てる）を流し、必要なら
+ * 中断シグナル（AbortSignal）が発火するまでブロックし続ける偽ブリッジ。タイムアウトや同時実行数上限の
+ * 経路を試すために使う。
+ *
+ * 【補足】戻り値は `bridge`（AcpSessionBridge として渡す偽物）と、ランチャーからの呼び出しを記録する配列群:
+ * spawns（セッション生成）、prompts（送ったプロンプト）、names（タイトル更新）、closes / kills（終了）、
+ * relocations（cwd 変更）、resumes（復元）、notifications（親への完了通知）、operations（呼び出し順序の
+ * 記録）など。テストはこれらを expect で検査して「ランチャーがブリッジに何を頼んだか」を確かめる。
+ * opts の各項目は、失敗や特殊状態（親セッションの回収済み、close のハング等）を再現するためのスイッチ。 */
 function makeFakeBridge(opts?: {
   events?: (promptId: string) => FakeEvent[];
   blockAfterEvents?: boolean;
@@ -90,46 +127,53 @@ function makeFakeBridge(opts?: {
   modelApplied?: boolean;
   permissionPolicy?: AcpSessionBridge['permissionPolicy'];
   /** Simulate a persisted parent that the idle reaper removed before the
-   * sent-mode worker completes. `resumeSession` makes it live again. */
+   * sent-mode worker completes. `resumeSession` makes it live again.
+   * （sent モードの処理が終わる前に、アイドル回収（idle reaper）で閉じられた永続化済みの親セッションを
+   * 再現する。`resumeSession` を呼ぶと再び稼働状態になる） */
   reapedParentSessionId?: string;
   reapedParentAttached?: boolean;
   reapedParentHasActivePrompt?: boolean;
   reapedParentCurrentCwd?: string;
   /** Make `resumeSession` throw for the reaped parent even though it exists,
-   * exercising recovery failure after the directory was materialized. */
+   * exercising recovery failure after the directory was materialized.
+   * （回収済みの親が存在していても `resumeSession` を失敗させ、ディレクトリを実体化した後の復元失敗を試す） */
   resumeSessionRejects?: string;
   killSessionResult?: boolean;
   /** Return a different cwd for this session to exercise fail-closed
-   * isolated-parent recovery. */
+   * isolated-parent recovery.
+   * （このセッションに対しては違う cwd を返し、隔離された親の復元が安全側に失敗（fail closed）するかを試す） */
   rejectRelocationForSessionId?: string;
   /** How the orphan-cleanup `closeSession` fails, if at all. A real bridge can
    * throw synchronously (e.g. an unknown session id hits an assertion before
-   * the first await), which must not clobber the launch error. */
+   * the first await), which must not clobber the launch error.
+   * （孤児になった子を片付ける `closeSession` をどう失敗させるか。本物のブリッジは同期的に例外を
+   * 投げることがある（例: 最初の await より前に未知のセッション ID でアサーションに当たる）が、
+   * それで元の起動エラーが上書きされてはならない） */
   closeSessionFails?: 'sync' | 'async' | 'not-found';
   closeSessionHangs?: boolean;
-  /** Accepted acknowledgements returned by successive completion deliveries. */
+  /** Accepted acknowledgements returned by successive completion deliveries. （完了通知を送るたびに返す受理結果の列。false で「未受理→再送」を再現） */
   notificationAcks?: boolean[];
   beforeNotificationAck?: () => Promise<void>;
   canAcceptBackgroundNotifications?: boolean;
-  /** Persisted parent lineage for callers restored after a daemon restart. */
+  /** Persisted parent lineage for callers restored after a daemon restart. （デーモン再起動後に復元された呼び出し元の、永続化された親子関係） */
   restoredCallerParents?: Readonly<Record<string, string>>;
   callerSourceTypes?: Readonly<Record<string, string>>;
-  /** Effective approval modes reported by the live ACP session. */
+  /** Effective approval modes reported by the live ACP session. （稼働中の ACP セッションが報告する実効の承認モード） */
   approvalModes?: Record<string, string>;
   defaultMode?: string;
   beforeModeChange?: () => Promise<void>;
   beforeQueuedDispatch?: () => Promise<void>;
   beforePromptDispatch?: () => void;
   sessionExecution?: Record<string, BridgeSessionExecutionSnapshot>;
-  /** Sessions this bridge does not hold live (`getSessionSummary` throws). */
+  /** Sessions this bridge does not hold live (`getSessionSummary` throws). （このブリッジが稼働状態で保持していないセッション。`getSessionSummary` が例外を投げる） */
   notLive?: readonly string[];
-  /** Sessions `resumeSession` restores (besides the reaped parent). */
+  /** Sessions `resumeSession` restores (besides the reaped parent). （回収済みの親以外に `resumeSession` が復元できるセッション） */
   resumable?: readonly string[];
-  /** Live `sourceId` by session. */
+  /** Live `sourceId` by session. （セッションごとの稼働中の `sourceId`） */
   sourceIds?: Readonly<Record<string, string>>;
-  /** The id `resumeSession` reports for a requested spelling. */
+  /** The id `resumeSession` reports for a requested spelling. （要求された表記に対して `resumeSession` が返す正規の ID） */
   resumedAs?: Readonly<Record<string, string>>;
-  /** Live `displayName` by session. */
+  /** Live `displayName` by session. （セッションごとの稼働中の表示名） */
   titles?: Readonly<Record<string, string>>;
 }) {
   const closedSessions = new Set<string>();
@@ -191,6 +235,9 @@ function makeFakeBridge(opts?: {
   let n = 0;
   let parentRestored = false;
   let notificationAttempt = 0;
+  // 【補足】セッションごとの承認モードと、その変更回数（リビジョン）。changeApprovalMode() でモードを変えると
+  // リビジョンが進み、captureSessionApprovalModeGuard() が返すチェック関数が「委譲中にモードが変わった」
+  // として例外を投げるようになる。テストからも fake.changeApprovalMode() で外部からの変更を再現できる。
   const approvalModes = new Map(Object.entries(opts?.approvalModes ?? {}));
   const approvalRevisions = new Map<string, number>();
   const changeApprovalMode = (id: string, mode: string) => {
@@ -234,6 +281,8 @@ function makeFakeBridge(opts?: {
       changeApprovalMode(sessionId, mode);
       return { sessionId, mode, previous: 'auto', persisted: false };
     },
+    // 【補足】閉じたセッションや notLive に挙げたセッションは「稼働していない」として SessionNotFoundError を
+    // 投げる（本物のブリッジと同じ振る舞い）。それ以外は opts から親 ID・sourceType 等を返す。
     getSessionSummary: (sessionId: string) => {
       if (closedSessions.has(sessionId))
         throw new SessionNotFoundError(sessionId);
@@ -259,6 +308,8 @@ function makeFakeBridge(opts?: {
     },
     hasSessionOrPendingRegistration: (sessionId: string) =>
       !closedSessions.has(sessionId),
+    // 【補足】子セッションの生成。呼び出し内容を spawns に記録し、`sub-1`, `sub-2`, … と連番の ID を返す。
+    // モデル指定があり opts.modelApplied が与えられていれば、モデル適用の成否も返す。
     spawnOrAttach: async (req: {
       workspaceCwd: string;
       sessionScope?: 'single' | 'thread';
@@ -286,6 +337,8 @@ function makeFakeBridge(opts?: {
     getSessionLastEventId: () => 0,
     getSessionPendingPermissionIds: () => opts?.pendingPermissionIds ?? [],
     getSessionEventEpoch: () => 'fake-epoch',
+    // 【補足】停止済みセッションの復元。resumable に挙げたものは復元成功、reapedParentSessionId の親は
+    // opts に応じて復元（失敗・既存の稼働プロンプトありなども再現可能）、それ以外は SessionNotFoundError。
     resumeSession: async (req: {
       sessionId: string;
       workspaceCwd: string;
@@ -353,11 +406,19 @@ function makeFakeBridge(opts?: {
     },
     // Present so a rollback mark cannot fail silently inside its swallowing
     // catch — the production bridge always implements it.
+    // ロールバック時の「カタログ変更済み」マークが、例外を握りつぶす catch の中で黙って失敗しないように
+    // 用意している。本番のブリッジは必ずこのメソッドを実装している。
     markSessionCatalogChanged: vi.fn(),
     detachClient: async (sessionId: string, clientId?: string) => {
       operations.push(`detach:${sessionId}`);
       detaches.push({ sessionId, ...(clientId ? { clientId } : {}) });
     },
+    // 【補足】プロンプト送信。ctx のコールバックで送信の各段階をランチャーに知らせる:
+    // 1. onPromptAdmitted … キューに受け付けられた（sendPromptRejects 指定時は呼ばない）
+    // 2. （beforeQueuedDispatch があれば、それを待ってから）dispatch() を実行
+    // 3. dispatch 内で中断シグナル・assertCanDispatch を確認し、onPromptWriteStarted → 記録 → onPromptDispatched
+    // 本物では ACP への書き込みが始まった時点で取り消せなくなるため、ランチャーはこれらの段階で
+    // ロールバックしてよいかを判断する。
     sendPrompt: (
       sessionId: string,
       req: { prompt: Array<{ type: string; text?: string }>; _meta?: unknown },
@@ -402,6 +463,7 @@ function makeFakeBridge(opts?: {
         }
         ctx?.onPromptDispatched?.();
         // Never resolves — the first-turn result comes from the event stream.
+        // 決して解決しない Promise を返す — first-turn の結果はイベントストリームから得るため。
         return new Promise(() => {});
       };
       if (!opts?.sendPromptRejects) ctx?.onPromptAdmitted?.();
@@ -424,6 +486,8 @@ function makeFakeBridge(opts?: {
       }
       return Promise.resolve();
     },
+    // 【補足】親セッションへの完了通知（バックグラウンドタスク通知）。親が回収済みでまだ復元されていなければ
+    // SessionNotFoundError、notificationAcks で「未受理（accepted: false）」も再現できる。
     enqueueBackgroundNotification: async (
       sessionId: string,
       notification: {
@@ -443,6 +507,11 @@ function makeFakeBridge(opts?: {
       if (accepted) notifications.push({ sessionId, notification });
       return { sessionId, accepted };
     },
+    // 【補足】`async *` は非同期ジェネレーター（async generator）で、`for await` で 1 件ずつイベントを取り出せる。
+    // - 回収済みの親を購読した場合: 届いた完了通知を表示する応答と、通知ターン完了イベントを流し、
+    //   終了時（finally）に parentObserverClosures へ記録する（親の自動継続ターンを最後まで見届けたかの確認用）。
+    // - それ以外: opts.events の台本を流し、blockAfterEvents なら中断シグナルが来るまで待ち続ける
+    //   （「ターンがいつまでも終わらない」状況を作り、タイムアウトや同時実行枠の保持を試す）。
     async *subscribeEvents(
       sessionId: string,
       o?: { signal?: AbortSignal; lastEventId?: number },
@@ -495,6 +564,8 @@ function makeFakeBridge(opts?: {
     },
   };
   return {
+    // 【補足】`as unknown as T` は一度 unknown を経由して任意の型に見せかける二段階の型アサーション。
+    // 偽物は AcpSessionBridge の一部のメソッドしか持たないので、こうしないとコンパイルが通らない。
     bridge: bridge as unknown as AcpSessionBridge,
     spawns,
     prompts,
@@ -518,6 +589,8 @@ function makeFakeBridge(opts?: {
   };
 }
 
+// 【補足】同一ワークスペース内でのサブセッション起動を検証するテスト群。各テストの前に、モックの記録を
+// リセットして前のテストの影響を受けないようにしている。
 describe('sub-session launcher', () => {
   const WS = '/tmp/ws';
 
@@ -526,6 +599,8 @@ describe('sub-session launcher', () => {
     updateSessionOrganization.mockClear();
   });
 
+  // 【補足】'sent' モードの基本動作: スレッドスコープで子を生成し、プロンプトを送り、即座に ID を返すこと。
+  // 加えて、同時実行枠を保持するためのバックグラウンド購読が 1 回始まっていることを確認する。
   it('sent: spawns a thread-scoped session, dispatches, returns the id (background subscribe holds slot)', async () => {
     const fake = makeFakeBridge();
     const launcher = createSubSessionLauncher({
@@ -542,17 +617,23 @@ describe('sub-session launcher', () => {
 
     expect(res).toEqual({ sessionId: 'sub-1' });
     // The caller's session id is threaded through as the sub-session's parent.
+    // 呼び出し元のセッション ID が、サブセッションの親 ID としてそのまま引き継がれる。
     expect(fake.spawns).toEqual([
       { workspaceCwd: WS, sessionScope: 'thread', parentSessionId: 'caller-1' },
     ]);
     expect(fake.prompts[0]!.text).toBe('do the thing');
     // A tool-made session is titled like any other: no thread glyph.
+    // ツールが作ったセッションも他と同じようにタイトルが付く（スレッドを示す記号は付けない）。
     expect(fake.names[0]!.displayName).toBe('my task');
     expect(fake.names[0]!.titleSource).toBe('auto');
     // 'sent' returns immediately but starts a background subscription to hold
     // the concurrency slot until the sub-session's turn finishes (so the cap
     // stays meaningful). The subscription is fire-and-forget — the launch
     // result is already returned before any events are consumed.
+    // 日本語
+    // 'sent' はすぐに戻るが、サブセッションのターンが終わるまで同時実行枠を保持するために
+    // バックグラウンドの購読を始める（そうしないと上限が意味をなさない）。購読は送りっぱなしで、
+    // イベントを 1 件も消費する前に起動結果は返されている。
     expect(fake.subscribeCalls()).toBe(1);
   });
 
@@ -560,6 +641,9 @@ describe('sub-session launcher', () => {
     // The parent lineage is what lets a rehydrated daemon reconnect a
     // sub-session to the caller that spawned it — the launcher forwards
     // `callerSessionId` verbatim as `parentSessionId` on the spawn.
+    // 日本語
+    // 親子関係（lineage）があるからこそ、再起動して状態を復元したデーモンがサブセッションを生成元の
+    // 呼び出し元へ結び直せる — ランチャーは `callerSessionId` をそのまま生成時の `parentSessionId` として渡す。
     const fake = makeFakeBridge();
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
@@ -575,6 +659,8 @@ describe('sub-session launcher', () => {
     expect(fake.spawns[0]!.parentSessionId).toBe('caller-42');
   });
 
+  // 【補足】スケジュールタスクの実行（sourceId が `scheduled_task_run:` で始まる）では、タイトルを階層化せず
+  // そのまま付け、sourceType / sourceId（どのタスクの実行か）を子セッションに記録することを確認する。
   it('keeps scheduled-task run titles flat and persists their attribution', async () => {
     const fake = makeFakeBridge();
     const launcher = createSubSessionLauncher({
@@ -598,11 +684,14 @@ describe('sub-session launcher', () => {
     expect(fake.names[0]?.displayName).toBe('Hourly review');
     expect(fake.names[0]?.titleSource).toBe('auto');
     // A scheduled run has no sender, so it is not input to the target.
+    // スケジュール実行には送り主がいないので、宛先にとって「ユーザー入力」としては扱わない。
     expect(fake.promptContexts).toEqual([
       { userPrompt: undefined, promptSource: undefined },
     ]);
   });
 
+  // 【補足】groupId 付きのスケジュール実行は、生成した子を指定グループへ割り当て、セッション一覧（カタログ）の
+  // 変更を通知すること（markSessionCatalogChanged）を確認する。
   it('assigns a scheduled-task run session to its selected group', async () => {
     const fake = makeFakeBridge();
     const launcher = createSubSessionLauncher({
@@ -626,6 +715,9 @@ describe('sub-session launcher', () => {
     expect(fake.bridge.markSessionCatalogChanged).toHaveBeenCalled();
   });
 
+  // 【補足】グループ割り当てが、ランチャーに渡した runtimeBaseDir（そのワークスペースの実行時データ置き場）の
+  // 中で行われることを確認する。モック内で Storage.getRuntimeBaseDir() を記録し、正しい保存先に切り替わった
+  // 状態で呼ばれたかを見ている。別の場所に書くと UI からグループが見えなくなる。
   it('assigns the selected group inside the resolved runtime storage', async () => {
     const fake = makeFakeBridge();
     const runtimeBaseDir = path.resolve('/tmp/scheduled-task-runtime');
@@ -652,6 +744,8 @@ describe('sub-session launcher', () => {
     expect(assignedRuntimeBaseDir).toBe(runtimeBaseDir);
   });
 
+  // 【補足】グループ割り当ては付随的な処理なので、失敗しても（group_not_found）起動自体は成功し、
+  // 失敗は stderr に警告として出るだけであることを確認する。
   it('still launches when scheduled-task group assignment fails', async () => {
     const fake = makeFakeBridge();
     updateSessionOrganization.mockRejectedValueOnce(
@@ -679,6 +773,11 @@ describe('sub-session launcher', () => {
     );
   });
 
+  // 【補足】プロンプトの受け付け（admission）に失敗したら起動を失敗させ、後始末として
+  // 1. 子セッションを閉じる 2. 正しい runtimeBaseDir の中でトランスクリプトを削除する
+  // 3. カタログ変更を 1 回だけ通知する 4. グループ割り当ては行わない
+  // ことを確認する。SessionService.prototype.removeSession を vi.spyOn で差し替え、実ファイルは消さない。
+  // `try/finally` で mockRestore() し、他のテストへスパイが漏れないようにしている。
   it('rejects a scheduled-task run when prompt admission fails', async () => {
     const fake = makeFakeBridge({
       sendPromptRejects: 'child disappeared during init',
@@ -718,6 +817,9 @@ describe('sub-session launcher', () => {
     }
   });
 
+  // 【補足】隔離ワークスペース（isolatedWorkspace: セッションごとに専用ディレクトリを作る構成）で受け付けに
+  // 失敗した場合、close ではなく kill で子を止め、トランスクリプトと空の専用ディレクトリの両方を片付けることを
+  // 確認する。
   it('removes an isolated transcript when prompt admission fails', async () => {
     const fake = makeFakeBridge({
       sendPromptRejects: 'child disappeared during init',
@@ -763,6 +865,8 @@ describe('sub-session launcher', () => {
     }
   });
 
+  // 【補足】スケジュール実行で指定モデルが適用できなかった（modelApplied: false）場合は、別モデルで勝手に
+  // 走らせず、プロンプトを送る前に失敗させて子とトランスクリプトを片付けることを確認する。
   it('rejects a scheduled-task run when its selected model is not applied', async () => {
     const fake = makeFakeBridge({ modelApplied: false });
     const runtimeBaseDir = path.resolve('/tmp/scheduled-task-runtime');
@@ -805,6 +909,7 @@ describe('sub-session launcher', () => {
     }
   });
 
+  // 【補足】上の対になるケース: モデルが適用できれば通常どおり起動し、何も閉じない。
   it('runs a scheduled-task child when its selected model is applied', async () => {
     const fake = makeFakeBridge({ modelApplied: true });
     const launcher = createSubSessionLauncher({
@@ -827,6 +932,8 @@ describe('sub-session launcher', () => {
     expect(fake.closes).toEqual([]);
   });
 
+  // 【補足】スケジュール実行以外（sourceId が通常の値）では、モデル選択に失敗しても既定モデルのまま
+  // 起動を続けることを確認する。モデル必須なのはスケジュールタスクだけという仕様の確認。
   it('keeps a non-scheduled sub-session on the default model when selection fails', async () => {
     const fake = makeFakeBridge({ modelApplied: false });
     const launcher = createSubSessionLauncher({
@@ -849,6 +956,9 @@ describe('sub-session launcher', () => {
     expect(fake.closes).toEqual([]);
   });
 
+  // 【補足】ロールバック中に closeSession が応答しない（ハングする）場合でも、ウォッチドッグ（監視タイマー）が
+  // 一定時間後に打ち切って起動を失敗として確定させることを確認する。vi.useFakeTimers() で時計を偽物にし、
+  // advanceTimersByTimeAsync() で時間を進めて検証する（実際に何十秒も待たない）。
   it('bounds rollback when a spawned child does not answer close', async () => {
     vi.useFakeTimers();
     const fake = makeFakeBridge({
@@ -884,6 +994,8 @@ describe('sub-session launcher', () => {
 
       // The watchdog strictly outlasts the agent-side close timeout: an equal
       // bound would let it win the race and skip the transcript cleanup.
+      // ウォッチドッグの待ち時間は、エージェント側の close タイムアウトより厳密に長い。同じ長さだと
+      // ウォッチドッグが先に勝ってしまい、トランスクリプトの削除が飛ばされることがあるため。
       await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000);
       expect(settled).toBe(false);
       await vi.advanceTimersByTimeAsync(30_000);
@@ -898,6 +1010,8 @@ describe('sub-session launcher', () => {
       expect(fake.closes).toEqual(['sub-1']);
       // The watchdog path forces the session down and still removes the
       // orphaned transcript rather than leaking it.
+      // ウォッチドッグの経路ではセッションを強制終了（kill）し、それでも孤児になったトランスクリプトを
+      // 放置せず削除する。
       expect(fake.kills).toEqual(['sub-1']);
       expect(removeSession).toHaveBeenCalledWith('sub-1');
     } finally {
@@ -906,6 +1020,8 @@ describe('sub-session launcher', () => {
     }
   });
 
+  // 【補足】隔離ワークスペース構成でモデル適用に失敗した場合も、子を kill し、正しい runtimeBaseDir の中で
+  // トランスクリプトを削除し、カタログ変更を 1 回通知することを確認する。
   it('removes an isolated scheduled-task transcript in its runtime', async () => {
     const fake = makeFakeBridge({ modelApplied: false });
     const runtimeBaseDir = path.resolve('/tmp/scheduled-task-runtime');
@@ -947,6 +1063,13 @@ describe('sub-session launcher', () => {
     }
   });
 
+  // 【補足】呼び出し元が standalone セッション（プロジェクトに属さない Live 会話。
+  // conversations/standalone-session-service.ts が管理）の場合、ランチャーは自分でブリッジの spawnOrAttach /
+  // sendPrompt を呼ばず、standalone サービスの createChildWithInitialPrompt() に子の生成と最初のプロンプト送信を
+  // 任せることを確認する。
+  // - 子の ID はランチャーが UUID で採番してサービスに渡す（正規表現で 36 文字の UUID 形式を確認）。
+  // - 完了監視の購読は、サービスが返した lastEventId（37）から始める（それ以前のイベントを取りこぼさず、
+  //   重複もしないため）。
   it('routes a standalone caller through the managed standalone child service', async () => {
     const fake = makeFakeBridge({
       callerSourceTypes: { 'caller-standalone': 'standalone' },
@@ -1020,6 +1143,10 @@ describe('sub-session launcher', () => {
     ]);
   });
 
+  // 【補足】standalone サービスがモデル適用失敗（code: 'model_selection_failed'）で例外を投げたとき、ランチャーが
+  // そのエラーを別のものに包み直さず、code ごと呼び出し元へ伝えることを確認する。スケジュール実行の
+  // sourceType / sourceId もサービスへ渡されていることを検査する。
+  // `Object.assign(new Error(...), {...})` は Error オブジェクトに独自プロパティを足す書き方。
   it('preserves standalone scheduled-task model selection failures', async () => {
     const fake = makeFakeBridge({
       callerSourceTypes: { 'caller-standalone': 'standalone' },
@@ -1083,6 +1210,8 @@ describe('sub-session launcher', () => {
     expect(fake.prompts).toEqual([]);
   });
 
+  // 【補足】standalone の first-turn モードでは、サービスが採番した promptId（managedPromptId）の完了イベントで
+  // 結果を確定させ、そこまでのテキスト（'managed result'）を返すことを確認する。
   it('returns a standalone first turn correlated to the managed prompt', async () => {
     let managedPromptId = '';
     const fake = makeFakeBridge({
@@ -1143,6 +1272,8 @@ describe('sub-session launcher', () => {
     expect(fake.prompts).toEqual([]);
   });
 
+  // 【補足】standalone の子で最初のターンが失敗した場合、ランチャー自身は kill / close / 空ディレクトリ削除を
+  // 一切行わないことを確認する。後始末は standalone サービスの責務で、二重に片付けると状態が壊れるため。
   it('leaves standalone child cleanup to the managed service after dispatch failure', async () => {
     const fake = makeFakeBridge({
       callerSourceTypes: { 'caller-standalone': 'standalone' },
@@ -1197,6 +1328,12 @@ describe('sub-session launcher', () => {
     expect(discarded).toEqual([]);
   });
 
+  // 【補足】大文字の UUID で指定された standalone の親が回収済みだった場合の完了通知の流れを確認する:
+  // 1. standalone サービスの resume() で親を復元し、continueSession() のコールバック内で通知する
+  // 2. そのとき親側ブリッジ（ownerBridge）への問い合わせはすべて正規化した小文字の ID で行われる
+  // 3. 親の観測（subscribeEvents）が失敗したら stderr に「could not be observed」と子の ID を出す
+  // ownerBridge は `...fake.bridge`（スプレッド構文でプロパティを複製）に一部メソッドを上書きした偽物で、
+  // 呼ばれた ID を observedSessionIds に記録する。
   it('observes recovered standalone completion with the canonical parent id', async () => {
     const parentSessionId = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
     const canonicalParentSessionId = parentSessionId.toLowerCase();
@@ -1293,6 +1430,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】first-turn モードの基本動作: 応答の断片（'Hello ', 'world'）を turn_complete まで連結して返し、
+  // model 指定が生成時の modelServiceId として渡ることを確認する。
   it('first-turn: accumulates chunk text until turn_complete and returns it', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('Hello '), chunk('world'), turnComplete(pid)],
@@ -1315,6 +1454,7 @@ describe('sub-session launcher', () => {
       stopReason: 'end_turn',
     });
     // model flows through as modelServiceId on the spawn.
+    // model は生成時の modelServiceId としてそのまま渡る。
     expect(fake.spawns[0]).toEqual({
       workspaceCwd: WS,
       sessionScope: 'thread',
@@ -1324,6 +1464,11 @@ describe('sub-session launcher', () => {
     expect(fake.subscribeCalls()).toBe(1);
   });
 
+  // 【補足】2 点を確認する:
+  // 1. first-turn のプロンプトは「呼び出し元セッションからのユーザー入力」（userPrompt: true と送り主の
+  //    sessionId / workspaceCwd を持つ promptSource）として送られる
+  // 2. フック（hook: ユーザーが設定する前処理スクリプト）がプロンプトをブロックした場合
+  //    （turn_complete に promptBlocked: true）、stopReason が 'blocked' として報告される
   it('first-turn: sends the prompt as input from the caller and reports a hook block', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [
@@ -1364,6 +1509,9 @@ describe('sub-session launcher', () => {
     ]);
   });
 
+  // 【補足】バックグラウンドタスクの完了通知など、UI 表示用に挿入された文章（_meta.source で識別）は
+  // サブセッションの「回答」ではないので first-turn の結果から除外されることを、3 種類の source について確認する。
+  // 結果は前後の通常チャンクだけを連結した 'answer tail' になる。
   it.each([
     'background_task_completed',
     'background_notification',
@@ -1400,6 +1548,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】ターンがエラーで終わった場合、それまでの部分テキストとエラーメッセージの両方を結果に含め、
+  // stopReason を 'error' にすることを確認する。呼び出し元のモデルが失敗理由を知れるようにするため。
   it('first-turn: reports turn_error with the partial text and error stopReason', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('partial'), turnError(pid, 'model exploded')],
@@ -1419,6 +1569,8 @@ describe('sub-session launcher', () => {
     expect(res.result).toContain('model exploded');
   });
 
+  // 【補足】4 万文字の応答は上限で切り詰められ、'truncated' の印が付くことを確認する。呼び出し元の
+  // コンテキストウィンドウ（モデルが一度に扱えるトークン量）を巨大な結果で溢れさせないため。
   it('first-turn: truncates an over-long result', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('x'.repeat(40_000)), turnComplete(pid)],
@@ -1436,6 +1588,8 @@ describe('sub-session launcher', () => {
     expect(res.result).toContain('truncated');
   });
 
+  // 【補足】ターンが終わらない（blockAfterEvents）とき、firstTurnTimeoutMs（ここでは 60ms）で打ち切って
+  // 部分テキストと stopReason 'timeout' を返すことを確認する。
   it('first-turn: times out (returns partial text + timeout stopReason)', async () => {
     const fake = makeFakeBridge({
       events: () => [chunk('slow...')],
@@ -1455,12 +1609,16 @@ describe('sub-session launcher', () => {
     expect(res.result).toContain('slow...');
   });
 
+  // 【補足】同じ呼び出し元から上限＋1 件を同時に起動すると、超過した 1 件だけが「cap」エラーで拒否され、
+  // しかも子セッションを生成する前に拒否されること（生成数がちょうど上限）を確認する。
+  // 暴走したエージェントが子を無制限に作るのを防ぐ仕組み。Promise.allSettled() は全 Promise の成否を
+  // まとめて待つ（1 つが失敗しても他を待ち続ける）。
   it('caps concurrent first-turn runs per caller, rejecting the overflow without spawning', async () => {
     const fake = makeFakeBridge({ blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
       boundWorkspace: WS,
-      firstTurnTimeoutMs: 80, // held runs settle via timeout so the test ends
+      firstTurnTimeoutMs: 80, // held runs settle via timeout so the test ends （枠を保持し続ける実行はタイムアウトで決着するので、テストが終われる）
     });
 
     const promises = [];
@@ -1480,15 +1638,18 @@ describe('sub-session launcher', () => {
       /cap/i,
     );
     // The overflow was rejected BEFORE spawning — exactly cap sessions spawned.
+    // 超過分は生成「前」に拒否された — 生成されたセッション数はちょうど上限と同じ。
     expect(fake.spawns).toHaveLength(MAX_CONCURRENT_SUB_SESSIONS_PER_CALLER);
   });
 
+  // 【補足】ランチャーのオプション maxConcurrentPerCaller で呼び出し元ごとの上限（ここでは 2）を変えられ、
+  // エラーメッセージにもその値（'cap 2'）が出ることを確認する。
   it('honors a custom per-caller cap from launcher options', async () => {
     const fake = makeFakeBridge({ blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
       boundWorkspace: WS,
-      firstTurnTimeoutMs: 80, // held runs settle via timeout so the test ends
+      firstTurnTimeoutMs: 80, // held runs settle via timeout so the test ends （枠を保持し続ける実行はタイムアウトで決着するので、テストが終われる）
       maxConcurrentPerCaller: 2,
     });
 
@@ -1511,6 +1672,7 @@ describe('sub-session launcher', () => {
     expect(fake.spawns).toHaveLength(2);
   });
 
+  // 【補足】ブリッジがまだ無い（getBridge() が undefined: 起動途中や停止後）なら起動を拒否することを確認する。
   it('rejects when the bridge is unavailable', async () => {
     const launcher = createSubSessionLauncher({
       getBridge: () => undefined,
@@ -1525,6 +1687,7 @@ describe('sub-session launcher', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】stop()（デーモン終了時）の後は新しい起動を 'shutting down' で拒否し、子を作らないことを確認する。
   it('rejects new launches after stop()', async () => {
     const fake = makeFakeBridge();
     const launcher = createSubSessionLauncher({
@@ -1546,6 +1709,9 @@ describe('sub-session launcher', () => {
     // blockAfterEvents keeps the subscription alive so the turnError race
     // is the only way to settle — proving the rejection short-circuits the
     // 5-min timeout instead of silently timing out.
+    // 日本語
+    // blockAfterEvents で購読を生かし続けるので、決着する手段は送信失敗との競争（race）だけになる —
+    // 送信の失敗が 5 分のタイムアウトを待たずに即座に結果を確定させる（黙ってタイムアウトしない）ことを証明する。
     const fake = makeFakeBridge({
       sendPromptRejects: 'API 429 rate limit',
       events: () => [],
@@ -1554,7 +1720,7 @@ describe('sub-session launcher', () => {
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
       boundWorkspace: WS,
-      firstTurnTimeoutMs: 60_000, // would wait 1 min without the race
+      firstTurnTimeoutMs: 60_000, // would wait 1 min without the race （競争の仕組みが無ければ 1 分待つことになる）
     });
     await expect(
       launcher.launch({
@@ -1565,6 +1731,8 @@ describe('sub-session launcher', () => {
     ).rejects.toThrow(/dispatch failed.*API 429/i);
     // The session was already spawned when the dispatch failed — close it so it
     // doesn't linger in the bridge's pool while launch() reports failure.
+    // 送信が失敗した時点でセッションは既に生成済み — launch() が失敗を報告している間にブリッジの
+    // セッションプールに残り続けないよう、閉じる。
     expect(fake.closes).toEqual(['sub-1']);
   });
 
@@ -1572,6 +1740,10 @@ describe('sub-session launcher', () => {
     // Orphan cleanup runs inside the launcher's catch block. A synchronous
     // throw there would escape and replace the real failure ('API 429') with
     // the cleanup failure — the caller would be told the wrong thing.
+    // 日本語
+    // 孤児の後始末はランチャーの catch ブロック内で動く。そこで同期的に例外が投げられると外へ漏れ、本当の
+    // 失敗（'API 429'）が後始末の失敗に置き換わってしまう — 呼び出し元に誤った理由が伝わる。
+    // 【補足】close の失敗の仕方（同期 throw / 非同期 reject）の両方をループで試している。
     for (const closeSessionFails of ['sync', 'async'] as const) {
       const fake = makeFakeBridge({
         sendPromptRejects: 'API 429 rate limit',
@@ -1600,6 +1772,11 @@ describe('sub-session launcher', () => {
     // so every slot stays held. Releasing at drain *start* instead of drain
     // *end* would silently admit the overflow launch below — that is exactly
     // the "cap is a no-op for sent mode" bug this guards.
+    // 日本語
+    // turn_complete が来ずストリームがブロックする: すべてのドレイン（drain: 子のイベントを最後まで読み切る
+    // バックグラウンド処理）が実行中のままなので、すべての枠が保持されたままになる。枠をドレインの「終了時」では
+    // なく「開始時」に解放してしまうと、下の上限超過の起動が黙って通ってしまう — それこそがこのテストで防ぐ
+    // 「sent モードでは上限が効かない」バグ。
     const fake = makeFakeBridge({ events: () => [], blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
@@ -1620,13 +1797,17 @@ describe('sub-session launcher', () => {
       }),
     ).rejects.toThrow(/cap/i);
     // Rejected before spawning — exactly cap sessions exist.
+    // 生成前に拒否されている — セッションはちょうど上限の数だけ存在する。
     expect(fake.spawns).toHaveLength(MAX_CONCURRENT_SUB_SESSIONS_PER_CALLER);
-    launcher.stop(); // unblock the drains so the test leaves nothing pending
+    launcher.stop(); // unblock the drains so the test leaves nothing pending （ドレインのブロックを解き、保留中の処理を残さない）
   });
 
   it('sent mode: releases the slot once the drain sees turn_complete', async () => {
     // blockAfterEvents keeps the stream open past the scripted events, so the
     // ONLY way a drain can end is by matching its own turn_complete promptId.
+    // 日本語
+    // blockAfterEvents で台本のイベントの後もストリームを開いたままにするので、ドレインが終われる「唯一の」方法は
+    // 自分の promptId の turn_complete に一致することだけになる。
     const fake = makeFakeBridge({
       events: (pid) => [turnComplete(pid)],
       blockAfterEvents: true,
@@ -1643,6 +1824,7 @@ describe('sub-session launcher', () => {
       });
     }
     // Drains are fire-and-forget; let them observe turn_complete and release.
+    // ドレインは送りっぱなしで動くので、turn_complete を観測して枠を解放するまで待つ。
     await vi.waitFor(() =>
       expect(fake.subscribeCalls()).toBe(
         MAX_CONCURRENT_SUB_SESSIONS_PER_CALLER,
@@ -1650,6 +1832,8 @@ describe('sub-session launcher', () => {
     );
     await new Promise((r) => setTimeout(r, 10));
     // All slots freed — a launch beyond the cap now succeeds.
+    // すべての枠が解放された — 上限を超える起動が今度は成功する。
+    // 【補足】notifySentCompletion を指定していないので、親への完了通知は送られない（notifications が空）。
     const fresh = await launcher.launch({
       prompt: 'after-drain',
       completion: 'sent',
@@ -1660,6 +1844,10 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】notifySentCompletion: true（Live Voice 等）の sent モードで、子の結果が親セッションへタスク通知として
+  // 届くことを確認する。重要なのはプロンプトインジェクション対策: 子の応答に `</task-notification>` のような
+  // タグを偽装した文字列が入っていても、モデル向けテキスト（modelText）では `&lt;` 等に XML エスケープされ、
+  // 通知の構造を偽造できない。表示用テキストには子セッションへのリンク（qwen-session://）が入る。
   it('sent mode: returns the bounded result to the parent as a safe task notification', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [
@@ -1702,6 +1890,11 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】人が画面から `/send` で別セッションへメッセージを送る launchForPerson() の流れを確認する:
+  // 1. 呼び出し元のトランスクリプトに「別セッションへ送った」という外部レコード（kind: 'agent_mention'）を残す。
+  //    モデル向けの文面は `<sent-message ...>` タグで囲まれ、本文は XML エスケープされる
+  // 2. 宛先の返答は、呼び出し元への完了通知として届き、呼び出し元のモデルが「相手が何と言ったか」を人に伝える
+  //    ターンを起こす（label は「ワークスペース名 · タイトル」）
   it("records a person's send in the caller and returns the reply as a turn to pass on", async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('done <b>'), turnComplete(pid)],
@@ -1742,6 +1935,8 @@ describe('sub-session launcher', () => {
     ]);
     // The reply starts a turn in which the caller's model tells the person
     // what the target said, named by where it came from.
+    // 返答は、呼び出し元のモデルが「宛先が何と言ったか」を出どころ（どのセッションか）を明示して人に伝える
+    // ターンを開始する。
     expect(fake.notifications[0]).toMatchObject({
       sessionId: 'parent-1',
       notification: {
@@ -1765,6 +1960,7 @@ describe('sub-session launcher', () => {
     expect(modelText).not.toContain('<session-link>');
 
     // The target's transcript names who sent it, and its title has no glyph.
+    // 宛先のトランスクリプトには送り主が記録され（inputAnnotations の source）、タイトルに記号は付かない。
     expect(fake.promptMetas).toEqual([
       {
         inputAnnotations: [
@@ -1783,6 +1979,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】宛先セッションが権限確認（permission_request: ツール実行の許可待ち）を 2 件出し、両方とも解決
+  // （permission_resolved）された後は、送信タスクの「入力待ち」表示（waitingForInput）が false に戻ることを
+  // 確認する。listOutgoing() は呼び出し元の画面に「送信中のタスク一覧」を出すための API。
   it('stops marking a send as waiting once the permission is resolved', async () => {
     const fake = makeFakeBridge({
       events: () => [
@@ -1802,6 +2001,7 @@ describe('sub-session launcher', () => {
       prompt: 'research it',
     });
     // Started, waiting, and not waiting only after the second resolution.
+    // ワークスペースイベントは「開始」「入力待ち」「2 件目が解決されて入力待ち解除」の 3 回だけ出る。
     await vi.waitFor(() => expect(fake.workspaceEvents).toHaveLength(3));
     expect(launcher.listOutgoing('parent-1')[0]).toMatchObject({
       status: 'running',
@@ -1810,6 +2010,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】権限確認が未解決の間は waitingForInput: true になり、デーモン停止（stop()）後は
+  // 'cancelled' かつ入力待ちでない状態に落ち着くことを確認する。
   it('marks a listed send as waiting while its target has a pending permission', async () => {
     const fake = makeFakeBridge({
       events: () => [
@@ -1841,6 +2043,10 @@ describe('sub-session launcher', () => {
     );
   });
 
+  // 【補足】既存セッション 'target' に、もともと承認待ち（pendingPermissionIds）があり、送ったプロンプトが
+  // その後ろで待たされている場合、ドレインのタイムアウト（sentModeDrainTimeoutMs: 10ms）を過ぎても
+  // タスクを失敗扱いにせず「実行中・入力待ち」として表示し続けることを確認する。人の承認を待っているだけなので
+  // 勝手に打ち切ってはいけないため。
   it('keeps a send queued behind an existing approval visible past the drain timeout', async () => {
     const fake = makeFakeBridge({
       pendingPermissionIds: ['already-pending'],
@@ -1868,6 +2074,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】一覧に表示できる送信タスク数の上限（MAX_OUTGOING_PER_CALLER）を超える `/send` は、宛先を起動する前に
+  // 'Too many outgoing sub-sessions' で拒否されることを確認する。同時実行数の上限はわざと大きくして、
+  // この表示上限だけが効く状況を作っている。
   it('rejects sends beyond the visible task limit before launching the target', async () => {
     const fake = makeFakeBridge({ blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
@@ -1892,6 +2101,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】呼び出し元に残す送信記録の表示テキストは長さ上限で切り詰めるが、絵文字のような
+  // サロゲートペア（UTF-16 で 2 単位を使う文字）を途中で切らないことを確認する。JavaScript の文字列長は
+  // UTF-16 の単位数なので、素朴に slice すると壊れた文字が残る。宛先へ送るプロンプト本体は切り詰めない。
   it('bounds a Unicode send record in UTF-16 without splitting characters', async () => {
     const fake = makeFakeBridge({ blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
@@ -1908,6 +2120,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】人の `/send`（byPerson: true）は呼び出し元のタスク一覧に載り、ターン完了で 'completed' と
+  // 終了時刻が付くこと、変化のたびに 'sub_session_task_changed' イベントが出ること、他の呼び出し元の一覧には
+  // 出ないことを確認する。
   it("lists a reported send as the caller's task until its turn settles", async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('done'), turnComplete(pid)],
@@ -1943,6 +2158,7 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】実行中の送信タスクは、デーモン停止で 'cancelled' に確定することを確認する。
   it('settles a listed send as cancelled when the daemon stops', async () => {
     const fake = makeFakeBridge({
       events: () => [chunk('working')],
@@ -1963,6 +2179,8 @@ describe('sub-session launcher', () => {
     );
   });
 
+  // 【補足】モデルが create_sub_session ツールで起動したもの（launch()）は、ツール自身が結果を表示するので
+  // 送信タスク一覧には載せず、イベントも出さないことを確認する（二重表示の防止）。
   it("does not list a launch the caller's tool reports itself", async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('done'), turnComplete(pid)],
@@ -1981,6 +2199,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】上限＋1 件の送信を順に完了させると、最も古い完了済みの 1 件が一覧から捨てられ、新しいものが
+  // 残ることを確認する。`.at(-1)` は配列の最後の要素を取る書き方。
   it('keeps the newest sends per caller, dropping settled ones first', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('done'), turnComplete(pid)],
@@ -2013,6 +2233,11 @@ describe('sub-session launcher', () => {
     // only of those yields an empty label -- which the receiving gate rejects
     // as invalid params. The acceptance wait treats that as retryable and
     // gives up 30 minutes later, so the parent's completion turn never runs.
+    // 日本語
+    // `subSessionName` は双方向テキスト（bidi）制御文字や制御文字を取り除いて前後の空白も削るので、それだけで
+    // できた名前は空のラベルになる -- 受け取り側のゲートはそれを不正なパラメータとして拒否する。受理待ちは
+    // それを再試行可能と見なして 30 分後に諦めるため、親の完了ターンが永遠に走らない。
+    // 【補足】そのため空になる名前のときは label 自体を付けないことを確認する。
     const fake = makeFakeBridge({
       events: (pid) => [chunk('Result.'), turnComplete(pid)],
     });
@@ -2040,6 +2265,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】`&`, `<` などを大量に含む結果は、XML エスケープで文字数が膨らむ。エスケープ後の最終テキストを
+  // 32768 文字以内に収めつつ、`&amp;` のようなエンティティを途中で切らない（正規表現で、正しいエンティティ以外の
+  // `&` が残っていないことを確認）、末尾の閉じタグも壊さないことを検証する。
   it('sent mode: bounds the final escaped XML without cutting an entity', async () => {
     const expansionHeavyResult = '&/<'.repeat(15_000);
     const fake = makeFakeBridge({
@@ -2068,6 +2296,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】親が最初の完了通知を受理しなかった（accepted: false）場合、受理されるまで再送する
+  // （ここでは 2 回目で受理）ことを確認する。通知が失われると親の自動継続ターンが起きないため。
   it('sent mode: retries until the parent durably accepts the completion', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2092,6 +2322,10 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】子の実行中に親がアイドル回収で閉じられていた場合でも、
+  // 1. resumeSession() で親を復元し 2. 完了通知を届け 3. 通知による親の自動継続ターンが終わるまで
+  // 親を購読して生かし続ける（parentObserverClosures に記録される）
+  // ことを確認する。非隔離構成なので cwd の移動（relocation）は起きない。
   it('sent mode: restores a reaped parent and keeps it alive through the automatic continuation', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2124,12 +2358,19 @@ describe('sub-session launcher', () => {
       },
     });
     // Child completion + parent notification/continuation observer.
+    // 購読は 2 回: 子の完了監視と、親の通知・継続ターンの観測。
     expect(fake.subscribeCalls()).toBe(2);
     expect(stderrLines).toEqual([]);
     expect(fake.relocations).toEqual([]);
     launcher.stop();
   });
 
+  // 【補足】隔離ワークスペース構成で、回収済みの親に完了を届ける正しい手順と順序を operations で確認する:
+  // 1. 子用ディレクトリを実体化（materialize）→ 子の cwd をそこへ移動（change）
+  // 2. 親へ通知 → 親が回収済みで失敗（SessionNotFoundError）
+  // 3. 親用ディレクトリを実体化 → 親を復元（resume）→ 親の cwd を専用ディレクトリへ移動 → 再度通知
+  // 親を共有のワークスペースルートのまま再開させると、隔離（会話ごとに専用ディレクトリ）が崩れるため、
+  // 通知より先に移動させる必要がある。
   it('sent mode: relocates a reaped isolated parent before delivering its automatic continuation', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2189,6 +2430,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】復元した親の cwd 移動が拒否された（別の cwd が返った）場合は、その親を kill して元に戻し、
+  // 未使用の専用ディレクトリを捨て、通知は届けずに stderr へ「completion could not be returned」を出すことを
+  // 確認する。違うディレクトリで親を動かすより、安全側に失敗（fail closed）させる設計。
   it('sent mode: rolls back a restored isolated parent when relocation is rejected', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2230,6 +2474,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】復元しようとした親が既に別クライアントに接続済みで稼働中のプロンプトを持ち、しかも cwd が
+  // ワークスペースのルート（隔離されていない場所）だった場合、通知は届けず、他人が使っている親を kill せずに
+  // 自分の接続（recovery-client）だけを切り離す（detach）ことを確認する。
   it('sent mode: rejects an active restored parent at the Conversations root without killing it', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2266,6 +2513,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】上の対になるケース: 稼働中の親の現在の cwd が期待する専用ディレクトリと一致していれば
+  // （cwd の「証明」がある）、そのまま再利用して通知を届けることを確認する。
   it('sent mode: reuses an active restored parent only with matching cwd proof', async () => {
     const parentCwd = `${WS}/conversation-parent-reaped`;
     const fake = makeFakeBridge({
@@ -2299,6 +2548,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】親の復元（resumeSession）自体が失敗したら、そのために作った専用ディレクトリを捨て、
+  // stderr に失敗を出すことを確認する。復元できていないので kill / detach は行わない。
   it('sent mode: discards the materialized directory when restoring a reaped isolated parent fails', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2341,6 +2592,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】復元時に既に他クライアントが接続していた親で cwd 移動が拒否された場合、kill / close はせず
+  // 自分の接続だけを切り離し、未使用ディレクトリを捨てることを確認する（他人のセッションを壊さない）。
   it('sent mode: detaches an attached parent and discards its unused directory when relocation is rejected', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2379,6 +2632,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】接続ゼロの親を kill しようとして拒否された（killSessionResult: false）場合でも、未使用の
+  // 専用ディレクトリは捨てることを確認する（ディレクトリのリーク防止）。
   it('sent mode: discards an unused directory when zero-attach reap is rejected', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [chunk('durable result'), turnComplete(pid)],
@@ -2412,6 +2667,8 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】sent モードでは起動はすでに成功を返しているので、その後のプロンプト送信失敗は例外ではなく、
+  // 親への 'failed' 通知（失敗理由入り）として伝えることを確認する。
   it('sent mode: reports dispatch rejection to the parent as failed', async () => {
     const fake = makeFakeBridge({
       sendPromptRejects: 'provider unavailable',
@@ -2444,6 +2701,10 @@ describe('sub-session launcher', () => {
     // Spawn succeeded but materializing the isolated workspace fails before any
     // prompt is dispatched → the rollback kills the fresh session, removes its
     // transcript, and that persisted removal must advance the catalog clock.
+    // 日本語
+    // 生成は成功したが、プロンプト送出前に隔離ワークスペースの実体化が失敗する → ロールバックで生成直後の
+    // セッションを kill し、トランスクリプトを削除する。その永続化された削除はカタログの時計（リビジョン）を
+    // 進めなければならない（UI のセッション一覧に削除が反映されるように）。
     const fake = makeFakeBridge();
     const discarded: string[] = [];
     const removeSpy = vi
@@ -2482,14 +2743,19 @@ describe('sub-session launcher', () => {
     // Bridge teardown / WS drop: the subscription ends with no turn_complete and
     // no deadline passed. Reading `ac.signal.aborted` here would always say
     // "timeout" — the cleanup `finally` aborts that controller unconditionally.
+    // 日本語
+    // ブリッジの終了や WebSocket の切断: 購読が turn_complete も無く、期限も過ぎないまま終わる。ここで
+    // `ac.signal.aborted` を見て判断すると常に「timeout」になってしまう — 後始末の `finally` がその
+    // AbortController を無条件に中断するため。
+    // 【補足】そのため stopReason は 'incomplete'（未完了）として区別して報告されることを確認する。
     const fake = makeFakeBridge({
       events: () => [chunk('partial')],
-      blockAfterEvents: false, // stream ends on its own
+      blockAfterEvents: false, // stream ends on its own （ストリームが自然に終わる）
     });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
       boundWorkspace: WS,
-      firstTurnTimeoutMs: 60_000, // nowhere near firing
+      firstTurnTimeoutMs: 60_000, // nowhere near firing （発火するにはほど遠い長さ）
     });
     const res = await launcher.launch({
       prompt: 'x',
@@ -2504,6 +2770,10 @@ describe('sub-session launcher', () => {
     // 30 min of model compute and a bridge session went nowhere. `log.debug` is
     // a no-op unless a debug log session is active, so without this the hang
     // leaves no trace anywhere.
+    // 日本語
+    // 30 分ぶんのモデル計算とブリッジのセッションが成果なく終わった。`log.debug` はデバッグログのセッションが
+    // 有効でない限り何もしないので、これ（stderr への出力）が無いとハングの痕跡がどこにも残らない。
+    // 【補足】タイムアウト後は枠が解放され、同じ呼び出し元から再び起動できることも確認する。
     const fake = makeFakeBridge({ events: () => [], blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
@@ -2522,6 +2792,7 @@ describe('sub-session launcher', () => {
     expect(line).toContain('sub-1');
     expect(line).toMatch(/may still be running/i);
     // The slot is freed, so a fresh launch from the same caller succeeds.
+    // 枠が解放されたので、同じ呼び出し元からの新しい起動が成功する。
     await launcher.launch({
       prompt: 'y',
       completion: 'sent',
@@ -2535,6 +2806,11 @@ describe('sub-session launcher', () => {
     // authenticate as "a session on this channel" — all of a workspace's
     // sessions share one child process. A caller rotating ids never trips the
     // per-caller bucket; this backstop does not depend on the id being honest.
+    // 日本語
+    // 呼び出し元ごとの上限は `callerSessionId` を信用しているが、ブリッジはそれを「このチャネル上のどれかの
+    // セッション」としか認証できない — ワークスペースの全セッションが 1 つの子プロセスを共有しているため。
+    // ID を毎回変える呼び出し元は呼び出し元ごとの枠に引っかからない。ワークスペース全体の上限という
+    // 最後の防波堤（backstop）は、ID が正直であることに依存しない。
     const fake = makeFakeBridge({ events: () => [], blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
@@ -2544,7 +2820,7 @@ describe('sub-session launcher', () => {
       await launcher.launch({
         prompt: `p${i}`,
         completion: 'sent',
-        callerSessionId: `rotated-${i}`, // a fresh bucket every time
+        callerSessionId: `rotated-${i}`, // a fresh bucket every time （毎回新しい呼び出し元ごとの枠になる）
       });
     }
     await expect(
@@ -2558,6 +2834,7 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】オプション maxConcurrentTotal でワークスペース全体の上限（ここでは 3）を変えられることを確認する。
   it('honors a custom workspace-wide cap from launcher options', async () => {
     const fake = makeFakeBridge({ events: () => [], blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
@@ -2569,7 +2846,7 @@ describe('sub-session launcher', () => {
       await launcher.launch({
         prompt: `p${i}`,
         completion: 'sent',
-        callerSessionId: `rotated-${i}`, // a fresh bucket every time
+        callerSessionId: `rotated-${i}`, // a fresh bucket every time （毎回新しい呼び出し元ごとの枠になる）
       });
     }
     await expect(
@@ -2583,6 +2860,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】全体上限に MAX_TRACKED_SPAWNED_SESSIONS（生成済み ID を覚えておける件数）より大きい値を指定しても、
+  // その件数に切り詰められることを確認する。覚えきれない数の子を許すと、下の深さ 1 制限（自分が生成した
+  // セッションかの判定）が漏れるため。
   it('clamps the total cap to the tracked-id set size', async () => {
     const fake = makeFakeBridge({ events: () => [], blockAfterEvents: true });
     const launcher = createSubSessionLauncher({
@@ -2611,6 +2891,9 @@ describe('sub-session launcher', () => {
     // Every daemon session wires a spawner, sub-sessions included, and each
     // gets its own cap-sized bucket. Without this gate one prompt fans out
     // capⁿ.
+    // 日本語
+    // デーモンのすべてのセッション（サブセッションも含む）に生成機能が配線され、それぞれが上限ぶんの枠を
+    // 持つ。この制限が無いと、1 つのプロンプトが「上限の n 乗」個に増殖（fan out）する。
     const fake = makeFakeBridge({ events: (pid) => [turnComplete(pid)] });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
@@ -2625,6 +2908,7 @@ describe('sub-session launcher', () => {
     expect(first.sessionId).toBe('sub-1');
 
     // 'sub-1' is now a known sub-session — it may not spawn further ones.
+    // 'sub-1' は既知のサブセッションになった — これ以上サブセッションを生成できない。
     await expect(
       launcher.launch({
         prompt: 'nested',
@@ -2633,9 +2917,11 @@ describe('sub-session launcher', () => {
       }),
     ).rejects.toThrow(/nesting/i);
     // Rejected before spawning: still exactly one session.
+    // 生成前に拒否されたので、セッションはまだちょうど 1 つ。
     expect(fake.spawns).toHaveLength(1);
 
     // A sibling top-level caller is unaffected.
+    // 別のトップレベルの呼び出し元は影響を受けない。
     const sibling = await launcher.launch({
       prompt: 'other top level',
       completion: 'sent',
@@ -2645,6 +2931,9 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】デーモン再起動後は「自分が生成した ID」の記憶が消えるが、永続化された親 ID（parentSessionId）を
+  // 持つセッションはサブセッションと判断して生成を拒否することを確認する（再起動しても効く深さ 1 制限）。
+  // 親を持たないセッションは通常どおり起動できる。
   it('refuses to spawn from a restored sub-session (durable depth-1 gate)', async () => {
     const fake = makeFakeBridge({
       events: (pid) => [turnComplete(pid)],
@@ -2673,10 +2962,12 @@ describe('sub-session launcher', () => {
     launcher.stop();
   });
 
+  // 【補足】first-turn の待機中に stop() が呼ばれたら、それまでの部分テキストと stopReason 'shutdown' を返す
+  // ことを確認する（例外にせず、呼び出し元に中断理由を伝える）。
   it('stop() mid-first-turn returns stopReason "shutdown"', async () => {
     const fake = makeFakeBridge({
       events: () => [chunk('partial')],
-      blockAfterEvents: true, // holds until signal aborts
+      blockAfterEvents: true, // holds until signal aborts （中断シグナルが来るまで保持し続ける）
     });
     const launcher = createSubSessionLauncher({
       getBridge: () => fake.bridge,
@@ -2689,6 +2980,7 @@ describe('sub-session launcher', () => {
       callerSessionId: 'c',
     });
     // Let the launch start and subscribe, then stop.
+    // 起動処理が購読を始めるまで少し待ってから停止する。
     await new Promise((r) => setTimeout(r, 10));
     launcher.stop();
     const res = await promise;
@@ -2697,6 +2989,13 @@ describe('sub-session launcher', () => {
   });
 });
 
+// 【補足】ワークスペース A のセッションが、ワークスペース B でサブセッションを動かす「ワークスペース間委譲」を
+// 検証するテスト群。デーモンは複数のワークスペース（それぞれ別の ACP 子プロセス＝ブリッジ）を持てるので、
+// A のランチャーが B のランチャーへ処理を渡す。主な論点:
+// - 承認モード（approval mode: ツール実行をどこまで自動許可するか。DEFAULT < AUTO_EDIT < YOLO 等）を
+//   委譲先でも呼び出し元より緩くしない
+// - 宛先は信頼済み（trusted）ワークスペースに限る
+// - 同時実行枠を送信元・宛先の両方で数え、失敗時は両方とも解放する
 describe('sub-sessions in another workspace', () => {
   const WS_A = '/tmp/ws-a';
   const WS_B = '/tmp/ws-b';
@@ -2705,9 +3004,15 @@ describe('sub-sessions in another workspace', () => {
     stderrLines.length = 0;
   });
 
-  /** A caller launcher in A wired to a target launcher in B. */
+  // 【補足】twoWorkspaces(): 2 つのワークスペース A（呼び出し元）と B（宛先）を用意するテスト用の組み立て関数。
+  // - a / b: それぞれの偽ブリッジ。呼び出し元セッション 'caller' の承認モードは既定 'default'、
+  //   B で生成される子の既定モードは 'yolo'（最も緩い）にして、モードを絞る処理が働くかを試しやすくしている。
+  // - launcherA の resolveWorkspace(): WS_B を指定すれば launcherB を、WS_A なら自分自身を返し、
+  //   それ以外は 'refused'（未登録）を返す。本番では createSubSessionWorkspaceIndex() が担う役割。
+  // - retireTarget(): B のランタイムが停止（ワークスペース削除や再起動）した状況を再現する。
+  /** A caller launcher in A wired to a target launcher in B. （A の呼び出し元ランチャーを B の宛先ランチャーにつないだもの） */
   function twoWorkspaces(opts?: {
-    /** `null` leaves the mode out of the live context status. */
+    /** `null` leaves the mode out of the live context status. （`null` なら稼働中のコンテキスト状態にモードを含めない＝モード不明を再現） */
     callerMode?: string | null;
     childMode?: string | null;
     callerTrusted?: boolean;
@@ -2811,6 +3116,10 @@ describe('sub-sessions in another workspace', () => {
     };
   }
 
+  // 【補足】呼び出し元と宛先の承認モードの組み合わせのうち、安全に合成できないもの（AUTO が絡む一部、
+  // および DEFAULT の呼び出し元に AUTO の宛先）は 'Cannot combine caller approval mode' で拒否し、
+  // プロンプトを送らず生成済みの子を閉じることを確認する。モードの合成規則は create-sub-session.ts の
+  // 承認モード決定処理を参照。モデルが緩いワークスペース経由で権限を広げる「権限昇格」を防ぐため。
   it.each([
     ['auto-edit', 'auto'],
     ['auto', 'auto-edit'],
@@ -2835,6 +3144,8 @@ describe('sub-sessions in another workspace', () => {
 
   it("a person's send starts the target in its own mode", async () => {
     // The tool refuses this pair; a person could type into B directly.
+    // ツールならこの組み合わせを拒否するが、人は B に直接入力することもできる（だから人の `/send` は許可する）。
+    // 【補足】そのため宛先のモードを変更せず（modeChanges が空）、宛先自身のモード 'auto' のまま送る。
     const { a, b, launcherA } = twoWorkspaces({
       callerMode: 'auto-edit',
       childMode: 'auto',
@@ -2860,6 +3171,8 @@ describe('sub-sessions in another workspace', () => {
     expect(a.externalRecords).toHaveLength(1);
   });
 
+  // 【補足】別ワークスペースへの `/send` は、宛先 B ではなく呼び出し元 A のランチャーのタスク一覧に載ることを
+  // 確認する（呼び出し元の画面に表示するため）。
   it("lists a send to another workspace on the caller's launcher", async () => {
     const { a, launcherA, launcherB } = twoWorkspaces();
     await launcherA.launchForPerson({
@@ -2877,6 +3190,7 @@ describe('sub-sessions in another workspace', () => {
     expect(a.workspaceEvents).toHaveLength(2);
   });
 
+  // 【補足】登録されていない（索引に無い）ワークスペースへの送信は拒否され、何も生成されないことを確認する。
   it("refuses a person's send to a workspace the index does not name", async () => {
     const { b, launcherA } = twoWorkspaces();
     await expect(
@@ -2889,6 +3203,11 @@ describe('sub-sessions in another workspace', () => {
     expect(b.spawns).toEqual([]);
   });
 
+  // 【補足】別ワークスペースでの first-turn の基本形を確認する:
+  // 1. resolveDestination() で宛先と世代（workspaceGeneration）を取得（この時点では何も生成しない）
+  // 2. 子は A ではなく B のブリッジで生成され、親 ID は呼び出し元
+  // 3. 呼び出し元・子それぞれの実際の承認モードを ACP セッションから問い合わせ、子（yolo）を呼び出し元に
+  //    合わせて 'default' へ絞ってからプロンプトを送る（expectedApprovalMode でも送信時に再確認）
   it('first-turn: runs in the target workspace and returns its result', async () => {
     const { a, b, launcherA } = twoWorkspaces();
     const binding = launcherA.resolveDestination('caller', WS_B);
@@ -2915,6 +3234,7 @@ describe('sub-sessions in another workspace', () => {
       }),
     ]);
     // B defaults to yolo. The caller and child modes come from the ACP sessions.
+    // B の既定は yolo。呼び出し元と子のモードは ACP セッションから取得する。
     expect(a.bridge.getSessionContextStatus).toHaveBeenCalledWith('caller');
     expect(b.bridge.getSessionContextStatus).toHaveBeenCalledWith('sub-1');
     expect(b.modeChanges).toEqual([{ sessionId: 'sub-1', mode: 'default' }]);
@@ -2927,6 +3247,7 @@ describe('sub-sessions in another workspace', () => {
     ]);
   });
 
+  // 【補足】宛先の既定モード（plan）のほうが呼び出し元（yolo）より厳しければ、モードを変更しないことを確認する。
   it('keeps the target default when it is already the stricter mode', async () => {
     const { b, launcherA } = twoWorkspaces({
       callerMode: 'yolo',
@@ -2942,6 +3263,8 @@ describe('sub-sessions in another workspace', () => {
     expect(b.modeChanges).toEqual([]);
   });
 
+  // 【補足】別ワークスペースでの sent モードの完了通知は、宛先 B ではなく呼び出し元が属する A のブリッジ経由で
+  // 届くこと、リンクに宛先ワークスペースのパスが含まれることを確認する。
   it('sent: tells the caller on its own bridge when the turn finishes', async () => {
     const { a, b, launcherA } = twoWorkspaces();
     const res = await launcherA.launch({
@@ -2965,6 +3288,8 @@ describe('sub-sessions in another workspace', () => {
     expect(b.notifications).toEqual([]);
   });
 
+  // 【補足】呼び出し元 A は動いたまま宛先 B のランタイムだけが停止した場合、実行中の sent タスクは
+  // 'cancelled' として呼び出し元へ通知されることを確認する。
   it('cancels a sent launch when only the destination runtime stops', async () => {
     const { a, b, launcherA, retireTarget } = twoWorkspaces({
       events: () => [],
@@ -2983,6 +3308,10 @@ describe('sub-sessions in another workspace', () => {
     expect(a.notifications[0]?.notification.status).toBe('cancelled');
   });
 
+  // 【補足】同一ワークスペース（A）・別ワークスペース（B）のどちらでも、sent モードの launch() は
+  // プロンプトが ACP へ実際に送出されるまで（beforeQueuedDispatch で保留中は）完了しないことを確認する。
+  // `let dispatch!: () => void` の `!` は「後で必ず代入される」とコンパイラに伝える明確な代入アサーション。
+  // `void launch.then(...)` の void は Promise を待たないことを明示する書き方。
   it.each([
     [WS_A, 'generation-a'],
     [WS_B, 'generation-b'],
@@ -3011,6 +3340,9 @@ describe('sub-sessions in another workspace', () => {
     expect(target.prompts).toHaveLength(1);
   });
 
+  // 【補足】受け付け後にキュー内で送出が拒否された場合、子を閉じ、未使用のサブセッション記録を削除
+  // （removeUnusedSubSession）し、送信元・宛先の両方の枠（上限はどちらも 1）を解放することを確認する。
+  // 解放されていれば 2 回目の起動が成功する（sub-2）。
   it('rolls back a named sent child rejected after admission and releases both slots', async () => {
     const removeUnusedSubSession = vi
       .spyOn(SessionService.prototype, 'removeUnusedSubSession')
@@ -3050,6 +3382,9 @@ describe('sub-sessions in another workspace', () => {
     }
   });
 
+  // 【補足】キュー内で送出が保留されたまま sentModeDispatchTimeoutMs（25ms）を過ぎたら 'dispatch timed out' で
+  // 失敗させ、両方の枠を解放することを確認する。保留が後から解けても、期限切れの sub-1 にはプロンプトを書かず
+  // 未使用記録として片付け、sub-2 だけに送られる。
   it('times out before a queued sent prompt writes and releases both caps', async () => {
     let resume!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -3096,6 +3431,9 @@ describe('sub-sessions in another workspace', () => {
     }
   });
 
+  // 【補足】ACP への書き込みが始まった（onPromptWriteStarted）後でタイムアウトした場合は、プロンプトが
+  // 届いている可能性があるので子を閉じず記録も消さず、「受け取ったかもしれない」というエラーを返すことを
+  // 確認する。実行中かもしれない処理の記録を消してしまうのを避けるため。
   it('preserves the child when a timed-out write may have reached ACP', async () => {
     const { b, launcherA } = twoWorkspaces({ sentModeDispatchTimeoutMs: 25 });
     vi.spyOn(b.bridge, 'sendPrompt').mockImplementationOnce(
@@ -3126,6 +3464,8 @@ describe('sub-sessions in another workspace', () => {
     }
   });
 
+  // 【補足】送出失敗の時点で別のクライアントが子に接続していた（clientCount: 2）なら、他人が使い始めた
+  // セッションなので close / kill しないことを確認する。
   it('leaves a child open if another client has attached before dispatch fails', async () => {
     const { b, launcherA } = twoWorkspaces({
       beforeQueuedDispatch: () =>
@@ -3150,6 +3490,15 @@ describe('sub-sessions in another workspace', () => {
     expect(b.kills).toEqual([]);
   });
 
+  // 【補足】宛先の ACP プロセスが委譲前に終了した場合のロールバックで、「起動時の記録しかない未使用の
+  // トランスクリプト」だけを削除し、少しでも利用・編集の痕跡があるものは残すことを、実ファイルを使って
+  // 状態ごとに確認する。
+  // - 削除されるのは 'startup'（親子関係の記録のみ）、'auto title'（自動タイトルのみ）、
+  //   'empty PR binding'（空の PR 紐付け）の 3 つだけ。
+  // - それ以外（手動タイトル、グループ整理済み、PR 紐付けあり、ユーザー発言あり、書きかけの行、別の書き手が
+  //   使用中、アーカイブ復元中、ブリッジ登録待ち、ランタイム停止済み、読めない設定ファイル等）は
+  //   判断できない／利用されているので残し、カタログ変更も通知しない。
+  // 誤ってユーザーのデータを消すより、ゴミを残すほうを選ぶ設計の確認。
   it.each([
     'startup',
     'auto title',
@@ -3393,6 +3742,9 @@ describe('sub-sessions in another workspace', () => {
     },
   );
 
+  // 【補足】子の承認モードを変更している最中に宛先ランタイムが停止したら、プロンプトを送らずに子を閉じ、
+  // 'no longer active' で失敗させることを確認する。2 つの Promise（modeChangeStarted / modeChangeReleased）で
+  // 「変更開始を待つ → 停止させる → 変更を完了させる」という順序を正確に作っている。
   it('rolls back a child when the target stops during initialization', async () => {
     let markModeChangeStarted!: () => void;
     const modeChangeStarted = new Promise<void>((resolve) => {
@@ -3425,6 +3777,10 @@ describe('sub-sessions in another workspace', () => {
     expect(b.closes).toEqual(['sub-1']);
   });
 
+  // 【補足】プロンプトがキューで待っている間に、呼び出し元または子の承認モードが変わった（リビジョンが進んだ）
+  // 場合、送出直前の再確認で 'approval mode changed during delegation' として拒否し、子を閉じることを確認する。
+  // 委譲時に決めたモードの前提が崩れたまま実行させないため。`as const` は配列をリテラル型の読み取り専用
+  // タプルとして扱わせる指定。
   it.each(['caller', 'child'] as const)(
     'refuses dispatch when the %s approval revision changes in the queue',
     async (changedSession) => {
@@ -3449,6 +3805,8 @@ describe('sub-sessions in another workspace', () => {
     },
   );
 
+  // 【補足】呼び出し元がバックグラウンド通知を受け取れない（チャット記録が無効など）場合、別ワークスペースへの
+  // sent は完了を返す手段が無いので生成前に拒否し、結果をその場で待つ first-turn なら許可することを確認する。
   it('requires recording for remote sent but permits waiting for the first turn', async () => {
     const { b, launcherA } = twoWorkspaces({
       canAcceptBackgroundNotifications: false,
@@ -3468,6 +3826,11 @@ describe('sub-sessions in another workspace', () => {
     ).resolves.toMatchObject({ result: 'from b' });
   });
 
+  // 【補足】別ワークスペースの sent では、
+  // 1. 宛先 B の枠（上限 1）は完了通知の配達を待たずに解放される（2 件目も B で起動できる）
+  // 2. 一方、配達待ちの完了通知は送信元 A の枠（上限 2）で数えられ、溜まりすぎると
+  //    'Too many pending cross-workspace completions' で拒否される
+  // ことを確認する。acknowledge() で親の受理を保留→解除して状況を作っている。
   it('releases target slots before delivery and bounds pending notices at the source', async () => {
     let acknowledge!: () => void;
     const acknowledged = new Promise<void>((resolve) => {
@@ -3505,6 +3868,8 @@ describe('sub-sessions in another workspace', () => {
     });
   });
 
+  // 【補足】workspace に自分自身（WS_A）を指定した場合は委譲せずローカルで実行し（sameWorkspace: true）、
+  // 承認モードの変更も行わないことを確認する。
   it('runs locally when the named workspace is the caller own', async () => {
     const { a, b, launcherA } = twoWorkspaces();
     expect(launcherA.resolveDestination('caller', WS_A)).toMatchObject({
@@ -3527,6 +3892,9 @@ describe('sub-sessions in another workspace', () => {
     expect(a.modeChanges).toEqual([]);
   });
 
+  // 【補足】同じパス（WS_A）でも、索引が返すランチャーが自分とは別物（ランタイムが置き換わった後など）なら
+  // 「同じワークスペース」とはみなさない（sameWorkspace: false）ことを確認する。パスではなくランチャーの
+  // 同一性で判定している。
   it('distinguishes the current launcher from a replaced launcher under the same selector', () => {
     const { launcherA } = twoWorkspaces({ replaceOwnLauncher: true });
     expect(launcherA.resolveDestination('caller', WS_A)).toMatchObject({
@@ -3536,6 +3904,9 @@ describe('sub-sessions in another workspace', () => {
     });
   });
 
+  // 【補足】requiresYolo（ツール側が「呼び出し元が YOLO だから人への承認確認を省いた」ことを示すフラグ
+  // 【推測】）付きの起動は、呼び出し元の「現在の」モードが YOLO でなければ 'requires one-time approval' で拒否し、
+  // 何も生成しないことを、同一・別ワークスペースの両方で確認する。YOLO に変えれば成功する。
   it.each([
     [WS_A, 'generation-a'],
     [WS_B, 'generation-b'],
@@ -3564,6 +3935,8 @@ describe('sub-sessions in another workspace', () => {
     },
   );
 
+  // 【補足】requiresAutoMode も同様に、呼び出し元が AUTO のときだけ通ることを確認する。フラグが無い通常の
+  // 起動は DEFAULT でも成功する。
   it('rejects an automatic launch when AUTO is no longer effective', async () => {
     const { a, b, launcherA } = twoWorkspaces();
     const request = {
@@ -3592,6 +3965,12 @@ describe('sub-sessions in another workspace', () => {
     launcherA.stop();
   });
 
+  // 【補足】本物の CreateSubSessionTool と PermissionManager（ask ルールで別ワークスペースへの委譲に確認を要求）
+  // を使った結合寄りのテスト:
+  // 1. 人が確認ダイアログで「今回だけ許可（ProceedOnce）」した起動は、直前に呼び出し元が DEFAULT に変わっても
+  //    成功する（人の承認が根拠なので YOLO 免除フラグを付けない）
+  // 2. しかしその後の requiresYolo 付きの起動は、YOLO でないので拒否される
+  // config は必要なメソッドだけを持つ偽物を `as unknown as Config` で型変換している。
   it('allows a human approval to survive a subsequent DEFAULT launch', async () => {
     const { a, b, launcherA } = twoWorkspaces({ callerMode: 'yolo' });
     const pm = new PermissionManager({
@@ -3649,6 +4028,8 @@ describe('sub-sessions in another workspace', () => {
     launcherA.stop();
   });
 
+  // 【補足】YOLO 免除付きの起動がキューで待っている間に呼び出し元が DEFAULT に変わったら、送出時の再確認で
+  // 'approval mode changed' として拒否し、プロンプトを送らないことを確認する（起動時だけでなく送出直前にも検査）。
   it('rechecks the YOLO waiver at dispatch in a named local workspace', async () => {
     let markQueued!: () => void;
     let releaseDispatch!: () => void;
@@ -3678,6 +4059,9 @@ describe('sub-sessions in another workspace', () => {
     expect(a.prompts).toEqual([]);
   });
 
+  // 【補足】次の 3 つの場合は何も生成せずに拒否することを確認する:
+  // 未登録のワークスペース / 呼び出し元のワークスペースが信頼されていない / 呼び出し元自身がサブセッション
+  // （深さ 1 制限）。`_label` の先頭アンダースコアは「使わない引数」の慣習。
   it.each([
     [
       'an unknown workspace',
@@ -3714,6 +4098,7 @@ describe('sub-sessions in another workspace', () => {
     },
   );
 
+  // 【補足】呼び出し元の承認モードが取得できない・未知の値の場合は、安全に合成できないので生成前に拒否する。
   it.each([null, 'unrecognized'])(
     'refuses a missing or unknown caller approval mode (%s)',
     async (callerMode) => {
@@ -3731,6 +4116,7 @@ describe('sub-sessions in another workspace', () => {
     },
   );
 
+  // 【補足】子の承認モードが取得できない場合は、生成済みの子をプロンプト送信前に閉じて失敗させる。
   it('rolls the child back when it cannot read the child approval mode', async () => {
     const { b, launcherA } = twoWorkspaces({ childMode: null });
     await expect(
@@ -3746,6 +4132,7 @@ describe('sub-sessions in another workspace', () => {
     expect(b.closes).toEqual(['sub-1']);
   });
 
+  // 【補足】standalone セッション（プロジェクトに属さない Live 会話）からは別ワークスペースへ委譲できない。
   it('refuses a standalone caller', async () => {
     const { b, launcherA } = twoWorkspaces({
       callerSourceTypes: { caller: 'standalone' },
@@ -3762,6 +4149,8 @@ describe('sub-sessions in another workspace', () => {
     expect(b.spawns).toEqual([]);
   });
 
+  // 【補足】宛先側が Live 会話用（isolatedWorkspace 構成）のランチャーなら、launchForRemoteCaller()（他ワークスペース
+  // からの受け口）を拒否することを確認する。
   it('a Live conversation target refuses a caller from another workspace', async () => {
     const live = makeFakeBridge();
     const target = createSubSessionLauncher({
@@ -3785,6 +4174,7 @@ describe('sub-sessions in another workspace', () => {
     expect(live.spawns).toEqual([]);
   });
 
+  // 【補足】呼び出し元側が Live 会話用のランチャーの場合も、別ワークスペースへの委譲は拒否する。
   it('refuses a Live conversation caller', async () => {
     const fake = makeFakeBridge();
     const launcher = createSubSessionLauncher({
@@ -3809,6 +4199,8 @@ describe('sub-sessions in another workspace', () => {
     expect(fake.spawns).toEqual([]);
   });
 
+  // 【補足】A から B に委譲されて生まれた子（sub-1）は、B のランチャー上でもサブセッションとして記憶され、
+  // さらに委譲・生成しようとすると深さ 1 制限で拒否されることを確認する（ワークスペースをまたいでも制限が効く）。
   it('a child started from another workspace cannot delegate again', async () => {
     const { b, launcherA, launcherB } = twoWorkspaces();
     await launcherA.launch({
@@ -3829,6 +4221,11 @@ describe('sub-sessions in another workspace', () => {
   });
 });
 
+// 【補足】createSubSessionWorkspaceIndex()（ワークスペース ID またはパスから、信頼済みワークスペースの
+// ランチャーを引く索引）のテスト群。
+// - runtime(): ワークスペースのランタイム（WorkspaceRuntime）の最小限の偽物を作る。
+// - indexOf(): 偽のレジストリ（registry）から索引を作り、各ランタイムにランチャーを登録する。
+//   `registry as never` は型検査を黙らせるための変換（偽物が本物の型を満たさないため）。
 describe('sub-session workspace index', () => {
   const runtime = (
     workspaceCwd: string,
@@ -3862,6 +4259,7 @@ describe('sub-session workspace index', () => {
     return { index, launchers };
   }
 
+  // 【補足】信頼済みワークスペースは ID（'id-ws-b'）でもパス（'/tmp/ws-b'）でも同じランチャーに解決できる。
   it('resolves a trusted workspace by id or by path', () => {
     const { index, launchers } = indexOf([
       runtime('/tmp/ws-a', true),
@@ -3877,11 +4275,16 @@ describe('sub-session workspace index', () => {
     });
   });
 
+  // 【補足】'.' のような相対指定を、デーモンのカレントディレクトリ基準で解釈しないことを確認する。
+  // モデルが曖昧な指定で意図しないワークスペースを選ぶのを防ぐため。
   it('does not interpret a relative selector against the daemon cwd', () => {
     const { index } = indexOf([runtime(process.cwd(), true)]);
     expect(index.resolve('.')).toMatchObject({ kind: 'refused' });
   });
 
+  // 【補足】解決結果はパスではなく「その時点のランタイム」に結び付く。同じパスでランタイムが置き換わる
+  // （runtimes[0] を新しいものに差し替え、ランチャー未登録）と、以前の解決結果の assertCurrent() は
+  // 'no longer active' を投げ、新しい解決も拒否されることを確認する。
   it('binds the launcher to its runtime rather than the workspace path', () => {
     const runtimes = [runtime('/tmp/ws-a', true)];
     const { index } = indexOf(runtimes);
@@ -3893,6 +4296,9 @@ describe('sub-session workspace index', () => {
     expect(index.resolve('/tmp/ws-a')).toMatchObject({ kind: 'refused' });
   });
 
+  // 【補足】ユーザーが承認した時点の宛先ランタイムと、実行時のランタイムが違う（同じ ID のまま新しいブリッジに
+  // 置き換わった）場合、workspaceGeneration（世代）の不一致で 'Request approval again' として拒否し、
+  // 新しいランタイムでは何も起動しないことを確認する。承認した相手と違う相手で実行させないため。
   it('requires renewed approval when a runtime is replaced under the same selector', async () => {
     const callerCwd = '/tmp/ws-a';
     const targetCwd = '/tmp/ws-b';
@@ -3930,6 +4336,8 @@ describe('sub-session workspace index', () => {
     expect(replacement.prompts).toEqual([]);
   });
 
+  // 【補足】未登録・未信頼のワークスペースを拒否するとき、理由文に「使えるワークスペース」（表示名とパス）を
+  // 列挙することを確認する。モデルが正しい宛先を選び直せるようにするため。未信頼の ws-b は候補に出ない。
   it('refuses an unknown or untrusted workspace and lists the ones that can be named', () => {
     const { index } = indexOf([
       runtime('/tmp/ws-a', true, 'Main'),
@@ -3948,12 +4356,19 @@ describe('sub-session workspace index', () => {
   });
 });
 
+// 【補足】既存のサブセッション（新規生成ではなく sessionId を指定）に追加のプロンプトを送る
+// 「フォローアップ」のテスト群。
+// - ownChild(): 呼び出し元 'caller' を親に持つ子 'kid' がいる状況を作る。既定のイベント台本には、
+//   自分以外のプロンプトの応答（'earlier turn ', 'someone else '）を混ぜ、自分の promptId の応答
+//   （'follow-up answer'）だけを結果にすることを試せるようにしている。
+// - followUp(): 'kid' へ「and now?」を送るヘルパー。
+// - archiveCoordinator: アーカイブ処理との排他制御用（アーカイブ中のセッションには送らない）。
 describe('following up a sub-session', () => {
   const WS = '/tmp/ws';
   const WS_B = '/tmp/ws-b';
   const archiveCoordinator = new SessionArchiveCoordinator();
   const getArchiveCoordinator = () => archiveCoordinator;
-  /** A chunk stamped with the prompt that produced it, as the bridge does. */
+  /** A chunk stamped with the prompt that produced it, as the bridge does. （ブリッジと同様に、それを生んだプロンプトの ID を刻印した応答チャンク） */
   const chunkFor = (promptId: string, text: string): FakeEvent =>
     ({ ...chunk(text), promptId }) as FakeEvent;
 
@@ -3985,6 +4400,7 @@ describe('following up a sub-session', () => {
         opts?.events ??
         ((pid) => [
           // A turn already running on the session must not be read as ours.
+          // セッション上で既に走っているターンの出力を、自分の結果として読んではならない。
           chunk('earlier turn '),
           chunkFor('other-prompt', 'someone else '),
           chunkFor(pid, 'follow-up answer'),
@@ -4011,6 +4427,8 @@ describe('following up a sub-session', () => {
       callerSessionId: 'caller',
     });
 
+  // 【補足】フォローアップの first-turn の基本動作: 新規生成せず子を復元（resume）してプロンプトを積み、
+  // 自分の promptId の応答だけを返し、読み終えたら復元時に接続したクライアントを切り離すことを確認する。
   it('first-turn: queues the prompt on its own sub-session and returns only that turn', async () => {
     const { fake, launcher } = ownChild();
     const res = await followUp(launcher);
@@ -4032,15 +4450,21 @@ describe('following up a sub-session', () => {
     ]);
     // Same workspace: the session keeps its own mode, as a new local
     // sub-session does.
+    // 日本語
+    // 同じワークスペースなので、新しいローカルのサブセッションと同様、セッションは自分のモードを保つ。
     expect(fake.modeChanges).toEqual([]);
     // Its name is the one it was given when it was created.
+    // 名前は作られたときに付けられたものから変えない。
     expect(fake.names).toEqual([]);
     // The client the resume attached is let go once the turn is read.
+    // 復元時に接続したクライアントは、ターンを読み終えたら解放する。
     expect(fake.detaches).toEqual([
       { sessionId: 'kid', clientId: 'follow-up-1' },
     ]);
   });
 
+  // 【補足】sent のフォローアップは、同じ子への複数回の送信を区別できるよう `kid:<promptId>` という
+  // タスク ID で報告・通知されることを確認する。
   it('sent: reports each follow-up under its own task id', async () => {
     const { fake, launcher } = ownChild();
     const res = await followUp(launcher, 'sent');
@@ -4058,6 +4482,7 @@ describe('following up a sub-session', () => {
     );
   });
 
+  // 【補足】呼び出し元が完了通知を受け取れないなら、子を復元する前に拒否する（無駄に起こさない）。
   it('sent: refuses before touching the session when the caller cannot take the completion', async () => {
     const { fake, launcher } = ownChild({
       canAcceptBackgroundNotifications: false,
@@ -4068,6 +4493,9 @@ describe('following up a sub-session', () => {
     expect(fake.resumes).toEqual([]);
   });
 
+  // 【補足】稼働していない（回収済みの）子については、保存されたトランスクリプトの作成時メタデータから
+  // 親 ID を読み、呼び出し元の子であることを確認してから復元することを確認する。ID は大文字小文字を無視して
+  // 保存名（storedId）を探すが、復元には正規化した小文字 ID を使う。
   it('reads the lineage of a reaped sub-session from its transcript', async () => {
     const sessionId = 'abcdef00-0000-4000-8000-000000000001';
     const storedId = sessionId.toUpperCase();
@@ -4101,6 +4529,10 @@ describe('following up a sub-session', () => {
     }
   });
 
+  // 【補足】稼働していない子が git worktree（同じリポジトリの別作業ディレクトリ）上のセッションだった場合、
+  // worktree の記録（sidecar ファイル）が有効でも壊れていても、復元前に「先に宛先の worktree セッションを
+  // 開いて」と拒否することを確認する。デーモンが勝手に worktree の作業ディレクトリを決めて復元すると、
+  // 違う場所でコマンドが走る危険があるため。タイトルの `$state` は it.each のオブジェクト引数のプロパティ参照。
   it.each([
     {
       state: 'valid' as const,
@@ -4158,6 +4590,9 @@ describe('following up a sub-session', () => {
     },
   );
 
+  // 【補足】稼働中の worktree セッションへのフォローアップのテスト群。worktreeTarget() は一時ディレクトリに
+  // ワークスペース・worktree・その下の src を実際に作り、子 'kid' の実行状況（execution: ワークスペースの cwd と
+  // 実効 cwd）を操作できる偽ブリッジとランチャーを返す。queued を渡すと送出をその Promise まで保留できる。
   describe('worktree targets', () => {
     async function worktreeTarget(queued?: Promise<void>) {
       const root = await mkdtemp(path.join(tmpdir(), 'qwen-follow-up-'));
@@ -4215,6 +4650,9 @@ describe('following up a sub-session', () => {
       };
     }
 
+    // 【補足】稼働中のメタデータ、または旧来の sidecar ファイルによって worktree セッションだと分かる子に対し、
+    // 実効 cwd がまだ worktree 内に戻っていない（ワークスペースのルートのまま）なら、ツール・人の送信の両方を
+    // 'has not restored its worktree directory' で拒否する。cwd が worktree 内（nestedCwd）になれば成功する。
     it.each(['live metadata', 'legacy sidecar'])(
       'requires a restored cwd for a live target identified by %s',
       async (source) => {
@@ -4249,6 +4687,9 @@ describe('following up a sub-session', () => {
       },
     );
 
+    // 【補足】フォローアップがキューで待っている間に、直前のターンが cwd を変えた・sidecar を作った
+    // （＝worktree の状態が変わった）場合、送出時の再確認で失敗させ、'failed' として呼び出し元に通知することを
+    // 確認する。受け付け時と実行時で作業場所が食い違ったまま実行させないため。
     it.each(['changes cwd', 'creates a sidecar'])(
       'fails a queued follow-up if the preceding turn %s',
       async (change) => {
@@ -4295,6 +4736,8 @@ describe('following up a sub-session', () => {
     );
   });
 
+  // 【補足】モデルのツールは、別のセッションが作ったセッション（親が 'someone-else'）にもフォローアップできる。
+  // その際、相手の親子関係・sourceType・承認モードは書き換えないこと、自分自身への送信は拒否することを確認する。
   it('the tool may follow up a session another session started', async () => {
     const { fake, launcher } = ownChild({
       parent: 'someone-else',
@@ -4305,6 +4748,7 @@ describe('following up a sub-session', () => {
       result: 'follow-up answer',
     });
     // The session keeps its own lineage and its own mode.
+    // セッションは自分の親子関係と自分のモードを保つ。
     expect(fake.resumes).toEqual([
       expect.objectContaining({
         sessionId: 'kid',
@@ -4319,6 +4763,9 @@ describe('following up a sub-session', () => {
     expect(fake.resumes).toHaveLength(1);
   });
 
+  // 【補足】同じワークスペースでも、相手（yolo）が呼び出し元（auto-edit）より緩いモードなら、モデルの
+  // フォローアップを 'Follow-up requires a compatible approval mode' で拒否することを確認する（緩いセッションを
+  // 踏み台にした権限昇格の防止）。拒否しても、復元で接続したクライアントは切り離す。
   it('refuses to prompt a less restrictive session in the same workspace', async () => {
     const { fake, launcher } = ownChild({
       parent: 'someone-else',
@@ -4334,6 +4781,8 @@ describe('following up a sub-session', () => {
     ]);
   });
 
+  // 【補足】人の `/send` は、相手のモードが緩くても（yolo）呼び出し元以外の任意のセッションに送れることを確認する。
+  // 人なら相手の画面に直接入力もできるので、モードの制限はかけない。自分自身への送信だけは拒否する。
   it("a person's send may name any session but the caller", async () => {
     const { fake, launcher } = ownChild({
       parent: 'someone-else',
@@ -4347,6 +4796,7 @@ describe('following up a sub-session', () => {
     });
     expect(res.sessionId).toBe('kid');
     // The session keeps its own lineage.
+    // セッションは自分の親子関係を保つ。
     expect(fake.resumes).toEqual([
       expect.objectContaining({
         sessionId: 'kid',
@@ -4365,6 +4815,9 @@ describe('following up a sub-session', () => {
     ).rejects.toThrow('A session cannot send a message to itself.');
   });
 
+  // 【補足】サブセッション自身（親を持つ 'caller'）からは、モデルのツールによる生成は深さ 1 制限で拒否されるが、
+  // 人の `/send` なら新しいセッションを起動できることを確認する。制限は自動的な増殖を防ぐためのもので、
+  // 人の操作は対象外。
   it("a person's send works from a sub-session's page", async () => {
     const fake = makeFakeBridge({
       restoredCallerParents: { caller: 'grandparent' },
@@ -4388,6 +4841,9 @@ describe('following up a sub-session', () => {
     launcher.stop();
   });
 
+  // 【補足】稼働しておらず保存先でも見つからない ID（'/' を含む不正な形も）は、トランスクリプトのメタデータを
+  // 読む前に拒否し、「別ワークスペースなら workspace も指定して」と案内することを確認する。不正な ID で
+  // ファイルパスを組み立てないため。
   it('refuses an unresolved ID before reading transcript metadata', async () => {
     const sessionId = 'unknown/child';
     const fake = makeFakeBridge({ notLive: [sessionId] });
@@ -4411,6 +4867,7 @@ describe('following up a sub-session', () => {
     }
   });
 
+  // 【補足】大文字で渡された UUID も小文字に正規化してから稼働中の子を探すことを確認する。
   it('normalizes a UUID before looking up the live child', async () => {
     const sessionId = 'abcdef00-0000-4000-8000-000000000001';
     const fake = makeFakeBridge({
@@ -4430,6 +4887,8 @@ describe('following up a sub-session', () => {
     expect(fake.resumes[0]?.sessionId).toBe(sessionId);
   });
 
+  // 【補足】対象セッションがアーカイブ処理中（runExclusiveMany で排他ロックを保持中）なら、復元もキュー投入も
+  // せずに拒否することを確認する。アーカイブ中のセッションを起こして状態を壊さないため。
   it('refuses a follow-up during archive before restoring or queueing', async () => {
     const coordinator = new SessionArchiveCoordinator();
     const fake = makeFakeBridge({
@@ -4448,6 +4907,7 @@ describe('following up a sub-session', () => {
     });
   });
 
+  // 【補足】自分自身へのフォローアップは、復元・送信・close のいずれも行わずに拒否する。
   it('refuses the caller itself, and touches nothing', async () => {
     const { fake, launcher } = ownChild();
     await expect(followUp(launcher, 'first-turn', 'caller')).rejects.toThrow(
@@ -4458,6 +4918,7 @@ describe('following up a sub-session', () => {
     expect(fake.closes).toEqual([]);
   });
 
+  // 【補足】Live 会話用（isolatedWorkspace 構成）のランチャーからはフォローアップできない。
   it('refuses a follow-up from a Live conversation caller', async () => {
     const fake = makeFakeBridge({
       restoredCallerParents: { kid: 'caller' },
@@ -4477,6 +4938,8 @@ describe('following up a sub-session', () => {
     expect(fake.resumes).toEqual([]);
   });
 
+  // 【補足】要求した ID の表記（'KID'）とブリッジが復元後に返した正規の ID（'kid'）が違う場合、接続の切り離しは
+  // 正規の ID で行うことを確認する。要求時の表記のまま detach すると、接続が解放されずに残ってしまう。
   it('releases the client under the id the bridge resumed', async () => {
     const fake = makeFakeBridge({
       restoredCallerParents: { KID: 'caller' },
@@ -4498,11 +4961,14 @@ describe('following up a sub-session', () => {
     ]);
   });
 
+  // 【補足】別ワークスペースへのフォローアップが送出前にモードの組み合わせで拒否された場合も、復元時に接続した
+  // クライアントは正規の ID で切り離し、既存セッションは閉じないことを確認する。
   it('releases the client when a follow-up in another workspace is refused before dispatch', async () => {
     const a = makeFakeBridge({ approvalModes: { caller: 'auto-edit' } });
     const b = makeFakeBridge({
       restoredCallerParents: { KID: 'caller' },
       // An `auto` session cannot take a prompt from an `auto-edit` caller.
+      // `auto` のセッションは `auto-edit` の呼び出し元からプロンプトを受け取れない。
       approvalModes: { kid: 'auto' },
       resumable: ['KID'],
       resumedAs: { KID: 'kid' },
@@ -4540,6 +5006,10 @@ describe('following up a sub-session', () => {
     expect(b.detaches).toEqual([{ sessionId: 'kid', clientId: 'follow-up-1' }]);
   });
 
+  // 【補足】相手が別のターンを実行中（busy）でも、sent のフォローアップはキューに積んだ時点で戻ることを確認する。
+  // 送出時には呼び出し元に合わせた 'default' で実行され（expectedApprovalMode）、送出前の相手のモード 'yolo' が
+  // approvalModeBeforeStart として渡る。セッション自体のモード変更（modeChanges）は行わない。
+  // 【推測】ブリッジはそのターンだけ委譲されたモードで実行し、元のモードを保つ。
   it('sent: returns once a follow-up is queued on a busy session in another workspace', async () => {
     let releaseQueue!: () => void;
     const queue = new Promise<void>((resolve) => (releaseQueue = resolve));
@@ -4549,6 +5019,7 @@ describe('following up a sub-session', () => {
       approvalModes: { kid: 'yolo' },
       resumable: ['kid'],
       // The session is busy: this prompt starts only once its turn ends.
+      // セッションは使用中: このプロンプトは実行中のターンが終わってから始まる。
       beforeQueuedDispatch: () => queue,
       events: (pid) => [chunkFor(pid, 'later'), turnComplete(pid)],
     });
@@ -4593,6 +5064,8 @@ describe('following up a sub-session', () => {
     });
   });
 
+  // 【補足】キューで待っている間に呼び出し元または相手の承認モードが変わったら、送出せずに 'failed' として
+  // 通知することを確認する（受け付け時の前提が崩れたまま実行させない）。
   it.each(['caller', 'kid'])(
     'sent: reports a queued follow-up as failed when the mode of %s changes',
     async (sessionId) => {
@@ -4624,6 +5097,9 @@ describe('following up a sub-session', () => {
     },
   );
 
+  // 【補足】キュー待ちのまま sentModeDrainTimeoutMs（10ms）を過ぎて 'failed' と報告されたフォローアップは、
+  // 後で前のターンが終わっても送出されないことを確認する。失敗と報告したものが後から実行されると、
+  // 呼び出し元の認識と食い違うため。
   it('sent: an expired follow-up cannot dispatch after the previous turn', async () => {
     let releaseQueue!: () => void;
     const queue = new Promise<void>((resolve) => (releaseQueue = resolve));
@@ -4643,6 +5119,7 @@ describe('following up a sub-session', () => {
     });
     const result = await followUp(launcher, 'sent');
     // Prompt completion does not hold the shared archive lock.
+    // プロンプトの完了待ちは、共有のアーカイブロックを保持し続けない（排他ロックをすぐ取得できる）。
     await coordinator.runExclusiveMany(['kid'], async () => {});
     await vi.waitFor(() => expect(fake.notifications).toHaveLength(1));
     expect(fake.notifications[0]?.notification).toMatchObject({
@@ -4654,6 +5131,10 @@ describe('following up a sub-session', () => {
     expect(fake.prompts).toEqual([]);
   });
 
+  // 【補足】ACP への書き込みが始まった後でタイムアウトした場合、呼び出し元には 'failed' と報告するが、
+  // 送出用の中断シグナルは中断せず、期限（deadlineMs）も付けない — つまりプロンプトは相手の FIFO（先入れ先出しの
+  // キュー）に残ったままになることを確認する。書き込み途中で中断すると ACP の通信が壊れる恐れがあるため【推測】。
+  // `const [, , signal, context] = ...` は配列の分割代入で、先頭 2 つを読み飛ばしている。
   it('sent: timing out after the ACP write starts leaves the prompt in the FIFO', async () => {
     const fake = makeFakeBridge({
       restoredCallerParents: { kid: 'caller' },
@@ -4687,6 +5168,8 @@ describe('following up a sub-session', () => {
     expect(signal?.aborted).not.toBe(true);
   });
 
+  // 【補足】フォローアップ（既存セッションの再利用）で送信に失敗しても、そのセッションは他人の作業を含む
+  // 既存のものなので close / kill せず、自分の接続だけを切り離すことを確認する。
   it('never closes a reused session when the launch fails', async () => {
     const { fake, launcher } = ownChild({ sendPromptRejects: 'queue full' });
     await expect(followUp(launcher)).rejects.toThrow('queue full');
@@ -4697,6 +5180,10 @@ describe('following up a sub-session', () => {
     ]);
   });
 
+  // 【補足】宛先が consensus 承認ポリシー（接続中の全クライアントの合意で権限を承認する方式）のワークスペースなら、
+  // 同一/別ワークスペース × 新規/既存セッションの 4 通りすべてで、人の `/send` は 'Open or start the destination
+  // session' で、モデルのフォローアップは 'does not support tool follow-ups' で拒否し、何の記録も残さないことを
+  // 確認する。送り手が合意の輪に加われず権限確認が成立しないため。
   it.each([
     { targetWorkspace: undefined, sessionId: undefined },
     { targetWorkspace: undefined, sessionId: 'kid' },
@@ -4765,11 +5252,14 @@ describe('following up a sub-session', () => {
     },
   );
 
+  // 【補足】別ワークスペースの子へのフォローアップは、子のモードが後から緩められていても（yolo）、
+  // 呼び出し元に合わせた委譲モード 'default' で実行されることを確認する。モード変更は永続化しない。
   it('follows up a sub-session in another workspace under the delegated mode', async () => {
     const a = makeFakeBridge({ approvalModes: { caller: 'default' } });
     const b = makeFakeBridge({
       restoredCallerParents: { kid: 'caller' },
       // Someone loosened the child since it was created.
+      // 子は作られた後で誰かにモードを緩められている。
       approvalModes: { kid: 'yolo' },
       resumable: ['kid'],
       events: (pid) => [chunkFor(pid, 'from b'), turnComplete(pid)],
@@ -4818,6 +5308,11 @@ describe('following up a sub-session', () => {
       }),
     ]);
   });
+  // 【補足】同じ子に対して、
+  // 1. 人の `/send` は相手自身のモード（yolo）のまま実行し、返答は呼び出し元へ「ws-b · Kid title」の
+  //    ラベルで届く（送信記録は呼び出し元 A 側にだけ残る）
+  // 2. 続くモデルのフォローアップは、呼び出し元に合わせた 'default' で実行する
+  // という違いを確認する。人とモデルで信頼の扱いが異なることの検証。
   it("a person's send keeps the target's mode; the model's next follow-up does not", async () => {
     const a = makeFakeBridge({ approvalModes: { caller: 'default' } });
     const b = makeFakeBridge({
@@ -4853,6 +5348,7 @@ describe('following up a sub-session', () => {
     });
     expect(sent).toMatchObject({ sessionId: 'kid', workspaceCwd: WS_B });
     // The reply comes back to the caller, named by the target's title.
+    // 返答は呼び出し元に戻り、宛先のタイトルで名前が付けられる。
     await vi.waitFor(() => expect(a.notifications).toHaveLength(1));
     expect(a.notifications[0]).toMatchObject({
       sessionId: 'caller',

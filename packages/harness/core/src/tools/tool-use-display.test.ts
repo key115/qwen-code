@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: tool-use-display.ts の getToolUseDisplayMetadata() のテスト。
+// ツール呼び出しを UI（ツール呼び出しのヘッダー行など）に表示するための
+// { displayName（表示名）, description（短い説明）, displayTitle（任意の見出し） } を、
+// ツール名と入力引数から組み立てる関数を検証する。重要な観点:
+//   - 生の入力（スクリプト本文・メッセージ本文・長い説明など）をそのまま表示しない（情報漏れ・表示崩れ防止）
+//   - ファイルパスは targetDir（作業ディレクトリ）からの相対パス、外部のホーム配下は ~ 付きで表示
+//   - 未知のツールは名前と JSON 化した引数にフォールバック
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   EDIT_DISPLAY_NAME,
@@ -27,6 +34,7 @@ describe('getToolUseDisplayMetadata', () => {
     ['CodeMode', { code: '', description: '  ' }, 'Execute script'],
     ['CodeModeWait', { cell_id: 'internal-cell-id' }, 'Wait for script'],
     ['CodeModeWait', { cell_id: 'internal-cell-id', cancel: true }, 'Cancel script'],
+  // 【補足】↑ CodeMode のスクリプト本文やセル ID は表示せず、固定文言か（空白を除いた）description を出す。
   ])('summarizes %s without exposing raw input', (tool, input, description) => {
     expect(getToolUseDisplayMetadata(tool, input)).toEqual({
       displayName: 'CodeMode',
@@ -50,6 +58,7 @@ describe('getToolUseDisplayMetadata', () => {
     ['empty', { task_id: '' }],
     ['non-string', { task_id: { value: 'lin' } }],
   ])(
+    // 【補足】上の 3 ケース（task_id が無い・空・文字列でない）では、入力を表示せず固定文言 'Stopping task' にする。
     'does not expose raw TaskStop input when task_id is %s',
     (_label, input) => {
       expect(getToolUseDisplayMetadata(TASK_STOP_TOOL_NAME, input)).toEqual({
@@ -59,6 +68,7 @@ describe('getToolUseDisplayMetadata', () => {
     },
   );
 
+  // 【補足】SendMessage の宛先や本文はヘッダーに出さない（description は空文字）。
   it('does not expose SendMessage payloads in tool display metadata', () => {
     expect(
       getToolUseDisplayMetadata(SEND_MESSAGE_TOOL_NAME, {
@@ -105,6 +115,7 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】Read の offset/limit は「lines 4-5」のような行範囲表記になる（offset 4 から 2 行）。
   it('renders file paths relative to the target directory when provided', () => {
     expect(
       getToolUseDisplayMetadata(
@@ -136,6 +147,7 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】未知のツールは引数を JSON 文字列で表示。空の引数なら空文字（'{}' は出さない）。
   it('falls back to raw tool name and args for unknown tools', () => {
     expect(getToolUseDisplayMetadata('custom_tool', { foo: 'bar' })).toEqual({
       displayName: 'custom_tool',
@@ -148,6 +160,7 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】シェルは description（説明）を説明欄に、command（コマンド本体）を displayTitle に出す。
   it('projects shell input without using invocation display fields', () => {
     expect(
       getToolUseDisplayMetadata(SHELL_TOOL_NAME, {
@@ -161,6 +174,7 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】保存済みの古い履歴にある旧パラメータ名 is_background からもバックグラウンド表示を復元する。
   it('restores the background marker from persisted legacy shell input', () => {
     expect(
       getToolUseDisplayMetadata(SHELL_TOOL_NAME, {
@@ -175,6 +189,7 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】新旧両方の名前があれば、現行の run_in_background を優先する。
   it('prefers the current shell background parameter when both names exist', () => {
     expect(
       getToolUseDisplayMetadata(SHELL_TOOL_NAME, {
@@ -190,6 +205,8 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】ワークフローの表示の優先順: scriptPath（ファイル） > script（インライン） > name。
+  // インラインスクリプトの本文は表示しない。
   it('projects workflow input as dynamic workflow metadata', () => {
     expect(
       getToolUseDisplayMetadata(WORKFLOW_TOOL_NAME, {
@@ -240,6 +257,7 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】mcp__jetbrains__execute_terminal_command は「ツール名 (サーバー名 MCP Server)」と表示する。
   it('projects MCP tool names and command titles from tool input', () => {
     expect(
       getToolUseDisplayMetadata('mcp__jetbrains__execute_terminal_command', {
@@ -276,6 +294,7 @@ describe('getToolUseDisplayMetadata', () => {
     });
   });
 
+  // 【補足】TODO の本文は出さず、件数だけの要約にする。配列でない不正な入力には汎用の文言を出す。
   it('maps TodoWrite to a compact parameter summary', () => {
     expect(
       getToolUseDisplayMetadata(WRITE_TODOS_TOOL_NAME, {
@@ -313,6 +332,8 @@ describe('getToolUseDisplayMetadata', () => {
   });
 });
 
+// 【補足】作業ディレクトリ外のパス表示のテスト。os.homedir() をスパイで固定のホームディレクトリに差し替え、
+// 実行環境のユーザー名に依存せず ~ 置換を検証する（Windows / それ以外で値を切り替える）。
 describe('getToolUseDisplayMetadata - workspace path display', () => {
   const mockHomeDir =
     process.platform === 'win32' ? 'C:\\Users\\testuser' : '/Users/testuser';

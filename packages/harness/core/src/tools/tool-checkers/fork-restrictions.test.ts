@@ -5,8 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: fork-restrictions.ts の buildForkCheckerMap() のテスト。
+// 「フォーク（fork）」とはメインの会話から派生してバックグラウンドで動くエージェント
+// （例: 記憶を整理する autoDream）のこと。フォークには「どのツールか」ではなく
+// 「どの呼び出しか」で絞る特別な制約が必要で、そのためのチェッカー表（Map）を作るのが buildForkCheckerMap。
+// 例（dream 型フォーク）: どこでも読める / シェルは読み取り専用コマンドのみ / 書き込みはメモリディレクトリ内だけ。
+// 表に無いツールは使えない（check() ヘルパーは 'absent' を返す）。
 import { describe, expect, it, vi } from 'vitest';
 import { isPowerShellReadOnly } from '../shell-permissions/powerShellPermissions.js';
+// 【補足】PowerShell の読み取り専用判定（isPowerShellReadOnly）をモックし、テストごとに戻り値を指定する。
+// 実際の判定は PowerShell のパーサー等に依存するため、テストでは判定結果だけ差し替えて
+// 「判定結果がフォークの許可/拒否に正しく反映されるか」に集中する。
+// vi.mock は import より前に巻き上げ（hoist）されるので、上の import もモック版を受け取る。
 vi.mock('../shell-permissions/powerShellPermissions.js', () => ({
   isPowerShellReadOnly: vi.fn(),
   checkPowerShellPermission: vi.fn().mockResolvedValue({ kind: 'allow' }),
@@ -29,6 +39,8 @@ import {
 const CWD = '/repo';
 const MEMORY_DIR = '/user/.qwen/projects/project/memory';
 
+// 【補足】ルールが空のチェックコンテキスト。rulesForTool はツール単位（toolLevel）と
+// 引数付き（toolDetailLevel）のルールに分けて持つ構造。
 function context(): ToolCheckContext<ToolPermissionReason> {
   return {
     mode: PermissionModes.Default,
@@ -43,6 +55,8 @@ function context(): ToolCheckContext<ToolPermissionReason> {
   };
 }
 
+// 【補足】Map からツールのチェッカーを取り出して実行する。登録が無ければ { kind: 'absent' } を返す
+// （`as const` でリテラル型 'absent' に固定）。フォークでは「登録なし = 使用不可」を意味する。
 async function check(
   map: Map<string, HostToolChecker>,
   toolName: string,
@@ -55,6 +69,7 @@ async function check(
   return checker.check(input, context());
 }
 
+// 【補足】autoDream 相当の設定: 読み取り無制限・シェルは読み取り専用・書き込みは MEMORY_DIR のみ。
 describe('buildForkCheckerMap — dream-shaped fork', () => {
   const map = buildForkCheckerMap({
     unrestrictedRead: true,
@@ -154,6 +169,7 @@ describe('buildForkCheckerMap — dream-shaped fork', () => {
     expect(result.kind).toBe('deny');
   });
 
+  // 【補足】`../` を使ったディレクトリトラバーサル（パスを遡って外に出る攻撃）でも拒否されることを確認。
   it('denies a write that escapes the directory by traversal', async () => {
     const result = await check(map, WRITE_FILE_TOOL_NAME, {
       file_path: `${MEMORY_DIR}/../../../etc/passwd`,
@@ -180,6 +196,8 @@ describe('buildForkCheckerMap — dream-shaped fork', () => {
   });
 });
 
+// 【補足】フォーク自身が持つルール（session ソースの deny）は、フォーク用の緩い許可
+// （読み取り無制限・書き込み許可ディレクトリ）より優先されることを確認する。
 describe('buildForkCheckerMap — fork-owned rules', () => {
   it('keeps an explicit fork-owned deny for an unrestricted read tool', async () => {
     const map = buildForkCheckerMap({ unrestrictedRead: true });
@@ -252,6 +270,9 @@ describe('buildForkCheckerMap — fork-owned rules', () => {
   });
 });
 
+// 【補足】内部パス（projectStorageDir='/runtime'）が注入されても、フォークの読み書き範囲
+// （readWriteDirectories: /runtime/inside）が広がらないことを確認する。
+// 通常なら内部パスは自動許可だが、閉じ込め（confinement）中はその範囲内でのみ有効。
 describe('fork injected paths', () => {
   it('uses injected paths inside confinement without widening its roots', async () => {
     const map = buildForkCheckerMap({

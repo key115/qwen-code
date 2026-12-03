@@ -14,6 +14,21 @@
  * frame parses, which token a connection presents, what a receipt says — is
  * exercised here with one side from each. A failure means one of them, or
  * the page, is wrong.
+ *
+ * 日本語
+ * peer エンドポイントを、同じプロトコルの Qwen Code 自身の実装と、双方向で突き合わせるテスト。
+ *
+ * `@qwen-code/sdk/peer` は Qwen Code セッションとコードを一切共有しておらず、セッション間プロトコルの
+ * 仕様ページ（cross-session protocol page）だけを元に書かれている。そのため両者の食い違いが起こりうる箇所
+ * ——レコードの形、どの条件で生存中と見なすか、フレームの解析方法、接続時に提示するトークン、
+ * 受領通知（receipt）の内容——のすべてを、片側ずつ別の実装にしてここで実行する。
+ * 失敗したら、どちらかの実装か、あるいは仕様ページが間違っている。
+ *
+ * 【補足】このファイルの役割: 互換性（conformance）テスト。SDK 側（src/peer/）と、Qwen Code 本体側
+ * （packages/core/src/ipc/ の peer-frames.ts・uds-inbox.ts・uds-client.ts 等、
+ * packages/core/src/services/session-registry.ts）を同じテスト内で直接 import し、
+ * 「SDK のエンドポイント ⇔ 本物の Qwen Code セッション」の送受信、および各関数の出力が一致することを確かめる。
+ * 環境変数 QWEN_HOME を一時ディレクトリに向け、本体側の登録簿も同じ場所を見るようにしている。
  */
 
 import * as fs from 'node:fs';
@@ -38,6 +53,9 @@ import {
 import { boundSessionName } from '../../../src/peer/label.js';
 import { makeTempRoot, noUnixSockets } from './helpers.js';
 
+// 【補足】Qwen Code 本体側の受信箱（inbox）に届いたものの記録。auth は接続の認証種別
+// （'peer' = 通常の peer トークン、'controller' = ユーザーが発行した制御者トークン）、
+// controller は制御者として認められた場合のその情報。
 interface CoreArrival {
   frame: coreFrames.PeerFrame;
   auth?: string;
@@ -50,6 +68,8 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
   let savedHome: string | undefined;
   const cleanups: Array<() => Promise<unknown>> = [];
 
+  // 【補足】QWEN_HOME を退避して一時ディレクトリに差し替え、本体側登録簿の内部状態もリセットする。
+  // afterEach では、登録した後片付け処理（cleanups）を登録と逆順に実行してから環境変数を元に戻す。
   beforeEach(() => {
     root = makeTempRoot();
     home = path.join(root, 'home');
@@ -66,6 +86,8 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】SDK 側の PeerEndpoint をテスト向け設定で起動する。closeOnExit/keepAlive を false にして、
+  // プロセス終了フックやイベントループの保持をせず、テスト終了時に close() で確実に片付ける。
   async function startEndpoint(
     options: Partial<sdk.PeerEndpointOptions> = {},
   ): Promise<sdk.PeerEndpoint> {
@@ -81,7 +103,9 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     return endpoint;
   }
 
-  /** A session registered and listening the way a hosted Qwen Code session is. */
+  /** A session registered and listening the way a hosted Qwen Code session is. （実際の Qwen Code セッションと同じ方法で登録・待ち受けするセッション） */
+  // 【補足】本体側の API で「登録簿への登録 → 受信箱の起動 → レコードへソケットパスとトークンを追記」を行い、
+  // 届いたフレームを arrivals に記録する。resolveController を渡すと制御者トークンの検証も有効になる。
   async function startCoreSession(
     options: Pick<coreInbox.PeerInboxOptions, 'resolveController'> = {},
   ) {
@@ -116,6 +140,7 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     return { inbox: inbox!, token, arrivals, slot: registration.slot };
   }
 
+  // 【補足】SDK エンドポイントが本体側の一覧（生存セッション・メッセージ可能な相手）に kind: 'external' として載ること。
   it('is listed and reached by a Qwen Code session', async () => {
     const endpoint = await startEndpoint();
 
@@ -138,6 +163,8 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     ]);
   });
 
+  // 【補足】SDK → 本体の方向。SDK から送ったフレームを本体が正しく解析でき（返信先 from と replyToken を含む）、
+  // 本体が返した受領通知 'held'（保留）を SDK の awaitReceipt で受け取れることを確認する。
   it('lists and reaches a Qwen Code session, which reads its frame and answers', async () => {
     const core = await startCoreSession();
     const endpoint = await startEndpoint();
@@ -179,6 +206,8 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     });
   });
 
+  // 【補足】本体は複数メッセージの破棄（dropped）を 1 通の受領通知にまとめる（droppedMsgIds に残りの ID を列挙）。
+  // SDK がこの「畳み込まれた」通知を展開し、3 通すべての受領を 'dropped' として確定させることを確認する。
   it('settles a burst from one folded drop receipt written by a Qwen Code session', async () => {
     const core = await startCoreSession();
     const receipts: sdk.PeerReceipt[] = [];
@@ -215,6 +244,8 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     );
   });
 
+  // 【補足】本体 → SDK の方向。本体の sendToPeer で送ったメッセージが SDK の onMessage に届き、
+  // SDK が自動で返す 'delivered'（配達済み）の受領通知を本体側が受け取れることを確認する。
   it('receives what a Qwen Code session sends, and its receipt reads back there', async () => {
     const core = await startCoreSession();
     const messages: sdk.PeerInboundMessage[] = [];
@@ -253,6 +284,9 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     });
   });
 
+  // 【補足】ユーザーが発行（mint）した制御者トークン（peer-controllers.json に登録）を提示した場合だけ、
+  // 本体側で信頼された制御者（controller）として扱われること。制御者は通常の peer より強い権限を持つため、
+  // 偽造トークンで成りすませないことが重要。
   it('is recognised as a trusted controller only with a token the user minted', async () => {
     const grants = path.join(home, 'peer-controllers.json');
     const { token } = await coreControllers.addPeerController(
@@ -266,6 +300,9 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
 
     const trusted = await startEndpoint({ controllerToken: token });
     // Holding the token is not presenting it.
+    // トークンを持っているだけでは提示したことにならない。
+    // 【補足】controller: true を指定した送信だけが制御者トークンを提示する。最後の forged（偽造トークン）の
+    // 送信は本体側で拒否され、100ms 待っても arrivals が増えないことで「届かない」ことを確かめている。
     await trusted.send({ to: 'core-tui', content: 'plain' });
     await vi.waitFor(() => expect(core.arrivals).toHaveLength(1));
     expect(core.arrivals[0]).toMatchObject({ auth: 'peer' });
@@ -285,6 +322,10 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     expect(core.arrivals).toHaveLength(2);
   });
 
+  // 【補足】フレーム解析の差分テスト（differential test）。正常・境界・異常な入力行を多数用意し、
+  // SDK の parsePeerFrame と本体の parsePeerFrame が 1 行ずつ完全に同じ結果（null を含む）を返すことを確認する。
+  // 例: msgV のバージョン違い、msgId の長さ上限（64 文字）・予約語 'all'・不正文字、role が user 以外、
+  // droppedMsgIds の上限超過や不正要素、JSON でない行など。認証行の解析・組み立ても同様に比較する。
   it('parses every line the way a Qwen Code session does', () => {
     const user = (overrides: Record<string, unknown> = {}) =>
       JSON.stringify({
@@ -358,6 +399,7 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     ];
     for (const line of lines) {
       // The line rides along so a failure names the input that diverged.
+      // 入力行も一緒に比較対象へ含めておき、失敗時にどの入力で食い違ったかが分かるようにする。
       expect({ line, parsed: sdk.parsePeerFrame(line) }).toEqual({
         line,
         parsed: coreFrames.parsePeerFrame(line),
@@ -379,6 +421,8 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     expect(sdk.buildAuthLine('tok')).toBe(coreFrames.buildAuthLine('tok'));
   });
 
+  // 【補足】フレームの組み立ても一致すること。ただし毎回新しく採番される msgId と、
+  // 人間向けの説明文（reason）は実装ごとに違ってよいので、固定値に置き換えてから比較する。
   it('builds frames a Qwen Code session builds, up to the fresh id and the prose', () => {
     const fields = {
       content: 'hello',
@@ -411,6 +455,11 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     );
   });
 
+  // 【補足】登録簿ディレクトリに、生存・死亡・ファイル名不一致・PID 名前空間違い・新しいスキーマ版・
+  // PID 再利用（プロセス開始時刻違い）などの紛らわしいレコードを直接書き込み（plant）、
+  // SDK と本体が「生存中のセッション」として同じものを選ぶことを確認する。
+  // 結果として残るのは自分自身・live-minted・odd-kind の 3 件だけ。
+  // dead の pid（2^22 + 11）は通常の PID 上限を超える、存在しないプロセスの番号として使っている【推測】。
   it('judges the registry directory the way a Qwen Code session does', async () => {
     const endpoint = await startEndpoint();
     const dir = path.join(home, 'sessions');
@@ -476,6 +525,7 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
       a.sessionId.localeCompare(b.sessionId);
     const fromSdk = (await sdk.readLiveSessionRecords(dir)).sort(bySession);
     // Read second: a Qwen Code session also clears away the dead record.
+    // 本体側は 2 番目に読む。Qwen Code セッションは死んだレコードの削除も行うため（先に読むと SDK 側の入力が変わる）。
     const fromCore = (await coreRegistry.listLiveSessions()).sort(bySession);
 
     expect(fromSdk).toEqual(fromCore);
@@ -484,6 +534,10 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     );
   });
 
+  // 【補足】プロセス識別（開始トークン・PID 名前空間・同一プロセス判定）と、表示名の正規化
+  // （改行・制御文字・双方向テキスト制御文字・ゼロ幅文字・絵文字・長さ上限の扱い）、参照 ID（ref）、
+  // cwd からのセッション名導出が、意地悪な入力（awkward）でも両実装で一致することを確認する。
+  // 表示名の正規化は、他セッションの表示を偽装する文字（例: U+202E の右から左への上書き）を除くための安全対策。
   it('derives identity, names and refs the way a Qwen Code session does', async () => {
     expect(readProcStartToken(process.pid)).toBe(
       coreLiveness.readProcStartToken(process.pid),
@@ -526,6 +580,9 @@ describe.skipIf(noUnixSockets)('peer endpoint ↔ Qwen Code session', () => {
     expect(record?.name).toBe(boundSessionName(longName));
   });
 
+  // 【補足】仕様ページで公開されている定数（プロトコル版、フレーム最大長、タイムアウト、同時接続数、
+  // ソケットパス長、セッション名長、スキーマ版）が両実装で同じ値であること。
+  // ソケット候補パスに含まれるランダムな nonce（16 桁の 16 進数）は比較前に固定文字列へ置き換える。
   it('agrees on every limit the protocol page publishes', () => {
     expect(sdk.PEER_FRAME_VERSION).toBe(coreFrames.PEER_FRAME_VERSION);
     expect(sdk.MAX_FRAME_CHARS).toBe(coreFrames.MAX_FRAME_BYTES);

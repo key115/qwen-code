@@ -15,8 +15,19 @@
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
+// 【補足】このファイルの役割: MCP（Model Context Protocol）クライアントとドライバー間の最初のやり取りと、
+// ツール一覧の「形式上の約束」を守っているかを確認する。MCP は JSON-RPC 2.0 の上に乗ったプロトコルで、
+// クライアント（Qwen Code などの AI エージェント）は次の順でサーバーと話す:
+//   1. initialize（プロトコルバージョンやサーバー情報を交換）
+//   2. notifications/initialized（通知。id が無いので応答は来ない）
+//   3. tools/list（使えるツールの名前・説明・引数スキーマを取得）→ 以後 tools/call でツールを実行
+// ここが壊れるとエージェントはドライバーを一切使えなくなるため、最も基礎的な回帰テストに当たる。
+// RawDriver::spawn() はバイナリ未ビルドなら None を返し、各テストは let-else で何もせず終了する。
+
 use cua_driver_testkit::RawDriver;
 
+// 【補足】上記 1〜3 の流れを一通り実行し、各応答の jsonrpc/id/serverInfo とツール名を確認したうえで、
+// 未知のメソッドには JSON-RPC 標準のエラーコード -32601（Method not found）が返ることを確認する。
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn initialize_handshake() {
@@ -107,6 +118,8 @@ fn all_expected_tools_registered() {
     let tools = resp["result"]["tools"].as_array().expect("tools array");
     let names: std::collections::HashSet<&str> =
         tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    // 【補足】ツールを誤って登録し忘れる（あるいは削除する）と、それを前提にしたエージェントの手順が動かなくなる。
+    // ここでは「最低限これだけは必ずある」ことを確認しており、一覧に余分なツールがあっても失敗にはしない。
 
     // Baseline roster that must be registered on every platform. (The old
     // Windows mirror additionally listed type_text_chars + screenshot, which
@@ -308,6 +321,9 @@ fn tools_list_includes_capability_and_schema_versions() {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn tools_call_unknown_tool() {
+    // 【補足】存在しないツールを呼んだときの振る舞い。MCP では「ツール実行の失敗」は JSON-RPC の error ではなく、
+    // result.isError=true の通常応答として返す約束になっている。こうするとエラー内容が LLM に見え、
+    // LLM が別のツールを選び直すなど自分で回復できる（JSON-RPC error だとクライアント側で処理が止まりやすい）。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -337,6 +353,9 @@ fn page_unknown_action_error() {
     //!
     //! 共通の `page` ツールが登録され、未知のアクションを
     //! 理由の分かるエラーで拒否することを確認する。
+    // 【補足】pid=1 / window_id=0 はダミー値。実在しない対象でも、エラー文に「unknown action」が含まれ、
+    // 何が誤りかが分かることを確認している（LLM が誤りを自己修正しやすくするため）。
+    // 【推測】アクション名の検証が対象ウィンドウの解決より先に行われる前提のテスト。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };

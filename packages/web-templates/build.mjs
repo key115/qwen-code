@@ -60,6 +60,8 @@ const runBuild = async (asset) => {
   });
 };
 
+// 【補足】process.execPath は今動いている node 実行ファイルのパス。各アセットの build.mjs を
+// そのディレクトリを cwd として実行する。Promise.all で並列実行し、1 つでも失敗すれば全体が失敗する。
 console.log('Building web-templates...');
 await Promise.all(assetBuilds.map((asset) => runBuild(asset)));
 console.log('Successfully built all web-templates.');

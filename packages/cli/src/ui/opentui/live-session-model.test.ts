@@ -8,7 +8,26 @@
  * Fold tests for the premature-done fix: `segment-end` (core `finished`)
  * closes the streaming assistant block but keeps tools running and the turn
  * in flight; only `done` settles open tools.
+ *
+ * 日本語
+ * 「早すぎる完了（premature done）」修正のための畳み込み（fold）テスト。`segment-end`（core の `finished`）は
+ * ストリーミング中のアシスタント発話ブロックを閉じるが、ツールは実行中のまま、ターンも進行中のまま残す。
+ * 開いているツールを確定させるのは `done` だけである。
  */
+
+// 【補足】このファイルの役割: live-session-model.ts の foldLiveEvent() などのテスト。
+// foldLiveEvent(items, event) は「現在の表示アイテム配列」と「ストリームイベント 1 件」から次の配列を返す
+// 純粋関数（React の reducer、あるいは Java の Stream.reduce に渡す関数に近い）。
+// イベントは event-adapter.ts が core（LLM 応答・ツール実行）のストリームから作り、
+// live-turn.ts がターン中に 1 件ずつ畳み込んで画面のトランスクリプトを更新する。
+// 検証の観点:
+//   - テキスト/思考（thinking）のストリーミング差分の連結と、ブロックの開始・終了
+//   - ツールカードの状態遷移（実行中 → 承認待ち → 承認/拒否 → 完了/スキップ）
+//   - サブエージェント（task）カード、リトライのカウントダウン、エラー/警告/情報行
+//   - 各アイテムに紐づく「正規（canonical）履歴」（ink 版と共通の HistoryItem）の生成。
+//     これはチェックポイント保存・巻き戻し・セッション再開で使うため、表示と別に正しさが必要。
+//   - ゴールカードの説明文生成（describeGoalCard / describeLegacyGoalCard）
+// 多くのテストは「元の配列を変更せず新しい配列を返す（イミュータブル）」前提で toBe（同一参照）も使う。
 
 import { describe, it, expect, vi } from 'vitest';
 import {
@@ -28,6 +47,8 @@ import { ToolCallStatus } from '../types.js';
 import { projectHistoryToStreamEvents } from './item-projection.js';
 import type { HistoryItem as CanonicalHistoryItem } from '../types.js';
 
+// 【補足】以下はテスト用の初期アイテムを作るヘルパー。
+// assistant: ストリーミング中（streaming: true）のアシスタント発話ブロック。
 const assistant = (text: string): LiveHistoryItem => ({
   kind: 'assistant',
   id: 'as1',
@@ -35,6 +56,7 @@ const assistant = (text: string): LiveHistoryItem => ({
   streaming: true,
 });
 
+// 【補足】runningTool: 実行中（done: false）のツールカード。
 const runningTool = (id = 'tool1'): LiveToolItem => ({
   kind: 'tool',
   id,
@@ -44,12 +66,19 @@ const runningTool = (id = 'tool1'): LiveToolItem => ({
   done: false,
 });
 
+// 【補足】waitingTool: ユーザーの承認待ち（confirm: 'pending'）のツールカード。
+// `...runningTool(id)` はスプレッド構文で、オブジェクトのフィールドをコピーしてから confirm を追加している。
 const waitingTool = (id = 'tool1'): LiveToolItem => ({
   ...runningTool(id),
   confirm: 'pending',
 });
 
+// 【補足】ユーザー発話アイテムの同一性（重複排除と、同じ履歴 ID による上書き）の検証。
 describe('identified user history', () => {
+  // 【補足】スラッシュコマンド '/x' は最初「モデル未送信」として記録され、その後コマンドがプロンプトを
+  // モデルへ送ると同じ historyId で sentToModel: true として再度届く。間に info 行が挟まっていても、
+  // 新しい行を追加せず元の行をその場で更新する（表示 ID も維持）ことを確認する。
+  // canonicalPending: false は正規履歴アイテムが確定済みであることを示す。
   it('updates an invocation in place even after its command output', () => {
     let items = foldLiveEvent([], {
       type: 'user',
@@ -86,6 +115,8 @@ describe('identified user history', () => {
     expect(items[1]).toMatchObject({ kind: 'info', text: 'Preparing' });
   });
 
+  // 【補足】同じ文言でも promptId が違えば別のターンなので 2 行残す。同じ promptId の繰り返し（エコー）は
+  // 無視し、配列をそのまま（同一参照 toBe）返す。
   it('retains equal text from distinct turns but deduplicates a repeated echo', () => {
     let items = foldLiveEvent([], {
       type: 'user',
@@ -104,6 +135,9 @@ describe('identified user history', () => {
   });
 });
 
+// 【補足】segment-end: LLM の 1 回の応答（ストリーム）が終わったことを示す。ただしツール呼び出しがあれば
+// その実行と次の LLM 呼び出しが続くので、ターン自体はまだ終わっていない。
+// ここでツールまで完了扱いにしてしまうのが「早すぎる完了」バグだった。
 describe('foldLiveEvent segment-end (finished parity)', () => {
   it('closes the streaming assistant block', () => {
     const items = foldLiveEvent([assistant('hello')], { type: 'segment-end' });
@@ -124,6 +158,7 @@ describe('foldLiveEvent segment-end (finished parity)', () => {
     expect(items[0]).toMatchObject({ done: false, confirm: 'pending' });
   });
 
+  // 【補足】閉じたブロックに追記せず、次のテキスト差分（delta）は新しいアシスタントブロックとして始まる。
   it('lets the next text delta start a fresh assistant block', () => {
     let items = foldLiveEvent([assistant('first')], { type: 'segment-end' });
     items = foldLiveEvent(items, { type: 'text', delta: 'second' });
@@ -136,6 +171,8 @@ describe('foldLiveEvent segment-end (finished parity)', () => {
   });
 });
 
+// 【補足】tool-description: スケジューラがツール呼び出しの説明文（例: 「./pkg で npm test を実行」）を
+// 計算し終えたときに届く。既存のツールカードに上書きで付け加える。
 describe('foldLiveEvent tool-description (invocation getDescription, R1-104)', () => {
   it('overlays the real description onto the running tool item', () => {
     const items = foldLiveEvent([runningTool('t9')], {
@@ -151,6 +188,7 @@ describe('foldLiveEvent tool-description (invocation getDescription, R1-104)', (
     });
   });
 
+  // 【補足】対応するカードが無い呼び出し ID の説明は捨てる（新しいカードを勝手に作らない）。
   it('ignores descriptions for unknown call ids', () => {
     const items = foldLiveEvent([runningTool('t1')], {
       type: 'tool-description',
@@ -163,7 +201,10 @@ describe('foldLiveEvent tool-description (invocation getDescription, R1-104)', (
   });
 });
 
+// 【補足】done: ターン全体の終了（ユーザーの中断を含む）。まだ開いているものをすべて確定させる。
 describe('foldLiveEvent done (turn end)', () => {
+  // 【補足】結果が届かないまま終わったツールは「skipped（スキップ）」として完了扱いにする。
+  // これが無いと実行中スピナーが永遠に回り続ける。
   it('settles open tools as skipped at true turn end', () => {
     const items = foldLiveEvent([runningTool()], { type: 'done' });
     expect(items[0]).toMatchObject({
@@ -173,12 +214,15 @@ describe('foldLiveEvent done (turn end)', () => {
     });
   });
 
+  // 【補足】承認待ちのままターンが終わった（例: Esc で中断）ツールは拒否扱いにする。
   it('marks pending approvals rejected', () => {
     const items = foldLiveEvent([waitingTool()], { type: 'done' });
     expect(items[0]).toMatchObject({ done: true, confirm: 'rejected' });
   });
 });
 
+// 【補足】confirm-resolved: ユーザーが承認ダイアログで承認/拒否したことを反映する。
+// この時点ではまだツールは完了していない（done: false）。実行結果は別のイベントで届く。
 describe('foldLiveEvent confirm-resolved (outcome parity, R1-18)', () => {
   it('records a rejected resolution and clears the pending marker', () => {
     const items = foldLiveEvent([waitingTool()], {
@@ -198,6 +242,7 @@ describe('foldLiveEvent confirm-resolved (outcome parity, R1-18)', () => {
     expect(items[0]).toMatchObject({ confirm: 'approved', done: false });
   });
 
+  // 【補足】既に決着済み（approved）のカードに後から届いた解決イベントは無視する（状態を巻き戻さない）。
   it('leaves an already-resolved card untouched', () => {
     const items = foldLiveEvent([{ ...waitingTool(), confirm: 'approved' }], {
       type: 'confirm-resolved',
@@ -208,6 +253,8 @@ describe('foldLiveEvent confirm-resolved (outcome parity, R1-18)', () => {
   });
 });
 
+// 【補足】tool-queued: 承認済みだが、同じバッチ内に他の承認待ちがあるため開始を待っている状態。
+// ink と同じく実行中ではなく待機中の記号で描くために queued フラグを持つ。
 describe('foldLiveEvent tool-queued (approved but not started)', () => {
   it('records the queued status and clears it again', () => {
     const queued = foldLiveEvent([{ ...waitingTool(), confirm: 'approved' }], {
@@ -234,6 +281,9 @@ describe('foldLiveEvent tool-queued (approved but not started)', () => {
   });
 });
 
+// 【補足】サブエージェント（Task ツールで起動される子エージェント）の進捗カード。
+// task-start でカードを開き、task-progress で進捗行を追加し、task-end でカードを取り除く
+// （完了後の結果はツールカード側に表示されるため）。
 describe('foldLiveEvent task card (subagent roster parity)', () => {
   const started = foldLiveEvent([assistant('hi')], {
     type: 'task-start',
@@ -255,6 +305,7 @@ describe('foldLiveEvent task card (subagent roster parity)', () => {
     });
   });
 
+  // 【補足】カードが消え、task-start 時に閉じられたアシスタントブロック（streaming: false）だけが残る。
   it('drops the card once the subagent settles', () => {
     const items = foldLiveEvent(started, { type: 'task-end', id: 's1' });
     expect(items).toEqual([{ ...assistant('hi'), streaming: false }]);
@@ -269,7 +320,12 @@ describe('foldLiveEvent task card (subagent roster parity)', () => {
   });
 });
 
+// 【補足】ユーザー発話イベントの扱い。promptId（どのプロンプトか）と sentToModel（モデルに送ったか）を
+// アイテムに保持し、ink の addItem と同じ重複排除ルールに従うことを検証する。
 describe('foldLiveEvent user (promptId/sentToModel parity)', () => {
+  // 【補足】長い貼り付けは表示上 '[Pasted Content 1200 chars]' というプレースホルダーになり、
+  // 実際の本文は recallText（履歴呼び出し用）に入る。表示が同じでも本文が違えば別の発話として残し、
+  // 本文まで同じ場合だけ重複として捨てることを確認する。
   it('preserves separate recall content when displayed paste placeholders match', () => {
     const event = {
       type: 'user',
@@ -294,6 +350,7 @@ describe('foldLiveEvent user (promptId/sentToModel parity)', () => {
     });
   });
 
+  // 【補足】ユーザー行の追加時に、直前のストリーミング中のアシスタントブロックは閉じられる。
   it('carries promptId and sentToModel onto the user item (R1-16)', () => {
     const items = foldLiveEvent([assistant('hi')], {
       type: 'user',
@@ -314,6 +371,8 @@ describe('foldLiveEvent user (promptId/sentToModel parity)', () => {
   it('collapses the same user text folded twice in a row', () => {
     // ink's addItem drops a user item identical to its predecessor; steering
     // the same text twice mid-turn reaches this fold as two events.
+    // ink の addItem は直前と同一のユーザーアイテムを捨てる。ターン途中で同じ文言で 2 回ステアリング
+    // （実行中のエージェントへの追加指示）すると、この畳み込みには 2 つのイベントとして届く。
     const steer = {
       type: 'user',
       text: 'continue',
@@ -342,6 +401,7 @@ describe('foldLiveEvent user (promptId/sentToModel parity)', () => {
   });
 });
 
+// 【補足】画像イベントは独立した image アイテムとして追加し、直前のアシスタントブロックを閉じる。
 describe('foldLiveEvent image', () => {
   it('pushes an image item and closes the streaming assistant', () => {
     const items = foldLiveEvent([assistant('caption')], {
@@ -359,6 +419,9 @@ describe('foldLiveEvent image', () => {
   });
 });
 
+// 【補足】思考（thinking / reasoning）テキストと通常テキストが交互に届く場合の検証。
+// 推論モデルは「考える → 答える → また考える」と出力することがあり、ブロックの区切りを誤ると
+// 思考が回答に混ざったり、ストリーミング表示が閉じないまま残ったりする。
 describe('foldLiveEvent thinking (interleaved thought bursts)', () => {
   it('settles the trailing streaming assistant before a second thought burst', () => {
     let items = foldLiveEvent([], { type: 'text', delta: 'answer start' });
@@ -382,6 +445,9 @@ describe('foldLiveEvent thinking (interleaved thought bursts)', () => {
     // Adapter sequence for text → thought → text (thoughtClosed resets so
     // the second burst is a fresh thinking block): `done` settles only the
     // last item, so the first assistant block must already be closed.
+    // テキスト → 思考 → テキスト に対するアダプターのイベント列（thoughtClosed がリセットされるので
+    // 2 回目の思考は新しい思考ブロックになる）: `done` は最後のアイテムしか確定させないので、
+    // 最初のアシスタントブロックは既に閉じていなければならない。
     let items = foldLiveEvent([], { type: 'text', delta: 'before' });
     items = foldLiveEvent(items, { type: 'thinking', delta: 'think' });
     items = foldLiveEvent(items, { type: 'thinking-end' });
@@ -394,6 +460,8 @@ describe('foldLiveEvent thinking (interleaved thought bursts)', () => {
   });
 });
 
+// 【補足】ファイル編集ツールの結果として、構造化された差分（diff）をツールカードに保存する。
+// 文字列出力（output）には手を付けず、描画側が色付き diff として表示する。
 describe('foldLiveEvent tool-result diff', () => {
   it('stores the structured diff without touching text output', () => {
     let items = foldLiveEvent([], {
@@ -417,6 +485,8 @@ describe('foldLiveEvent tool-result diff', () => {
     });
   });
 
+  // 【補足】画像などを外部のビジョンモデルへ送った場合の「データが外部へ出た」旨の開示文をカードに保持する。
+  // プライバシー上、ユーザーに必ず見せる必要がある情報。
   it('carries the vision-bridge egress disclosure onto the tool item (R2-3)', () => {
     let items = foldLiveEvent([], {
       type: 'tool-start',
@@ -439,6 +509,7 @@ describe('foldLiveEvent tool-result diff', () => {
   });
 });
 
+// 【補足】シェルコマンドの出力を、ANSI エスケープ（色・太字など）を解釈済みのトークン格子（grid）として保存する。
 describe('foldLiveEvent tool-result ansi', () => {
   it('stores the structured token grid without touching text output', () => {
     let items = foldLiveEvent([], {
@@ -482,6 +553,9 @@ describe('foldLiveEvent tool-result ansi', () => {
     // the grid with a plain string, and ToolCardBody prefers the grid
     // unconditionally — a stale one would hide the notice for good, including
     // in the settled card.
+    // ANSI 出力をストリーミングした後にバイナリ検出に引っかかったシェル実行は、格子をプレーンな文字列に
+    // 置き換える。ToolCardBody は無条件に格子を優先するので、古い格子が残ると、確定後のカードも含めて
+    // その通知が永久に隠れてしまう。
     const grid = [
       [
         {
@@ -520,6 +594,7 @@ describe('foldLiveEvent tool-result ansi', () => {
   });
 });
 
+// 【補足】会話履歴の圧縮結果は独立した compaction アイテムとして追加する。
 describe('foldLiveEvent compaction', () => {
   it('pushes the compression row as its own history item', () => {
     const compression = {
@@ -540,7 +615,10 @@ describe('foldLiveEvent compaction', () => {
   });
 });
 
+// 【補足】info 行（情報メッセージ）の追加と、それに対応する正規履歴アイテムの自動生成を検証。
 describe('foldLiveEvent info (chat_compressed parity)', () => {
+  // 【補足】historyId が無いイベントでも、正規履歴アイテム（id は自動採番）が作られる。
+  // historyIsSynthetic を指定した場合だけその分類が残ることを確認する。
   it('preserves meaningful classification without a canonical history id', () => {
     expect(
       foldLiveEvent([], {
@@ -591,6 +669,8 @@ describe('foldLiveEvent info (chat_compressed parity)', () => {
   });
 });
 
+// 【補足】エラー・警告・リトライ・ゴール・Stop フックなどのステータス行。ink の StatusMessage と同じく、
+// それぞれ独立した行として追加し、直前のストリーミング中のブロックを閉じる。
 describe('foldLiveEvent status rows (ink StatusMessage parity)', () => {
   it('pushes an error row carrying the retry hint', () => {
     const items = foldLiveEvent([assistant('x')], {
@@ -607,6 +687,8 @@ describe('foldLiveEvent status rows (ink StatusMessage parity)', () => {
     });
   });
 
+  // 【補足】リトライ（API のレート制限などで待ってから再試行する）行は、カウントダウン描画のため
+  // 開始時刻 startedAt を持つ。リトライ行は一時表示なので正規履歴アイテムを持たない点にも注目。
   it('pushes a warning row and a retry row as their own items', () => {
     let items = foldLiveEvent([], {
       type: 'warning',
@@ -643,6 +725,7 @@ describe('foldLiveEvent status rows (ink StatusMessage parity)', () => {
     ]);
   });
 
+  // 【補足】2 回目のリトライは行を増やさず、同じ行を新しい試行回数・待ち時間で置き換える。
   it('restarts the countdown in place on a second retry event', () => {
     let items = foldLiveEvent([], {
       type: 'retry-countdown',
@@ -677,9 +760,11 @@ describe('foldLiveEvent status rows (ink StatusMessage parity)', () => {
     items = foldLiveEvent(items, { type: 'retry-countdown-clear' });
     expect(items).toEqual([]);
     // No retry row → no-op.
+    // リトライ行が無ければ何もしない。
     expect(foldLiveEvent(items, { type: 'retry-countdown-clear' })).toEqual([]);
   });
 
+  // 【補足】リトライが諦められてエラーになった場合、カウントダウン行は消してからエラー行を出す。
   it('clears the retry row before pushing an error item (ink handleErrorEvent)', () => {
     let items = foldLiveEvent([], {
       type: 'retry-countdown',
@@ -750,6 +835,7 @@ describe('foldLiveEvent status rows (ink StatusMessage parity)', () => {
     ]);
   });
 
+  // 【補足】離席中の要約・アドバイザー・Arena の各カードが、ストリームを閉じてから構造のまま追加されること。
   it('pushes the U-34 command cards structurally, settling the stream first', () => {
     const agent = {
       label: 'left',
@@ -811,6 +897,8 @@ describe('foldLiveEvent status rows (ink StatusMessage parity)', () => {
   });
 });
 
+// 【補足】tool-output: 実行中ツール（主にシェル）の途中出力。差分ではなく「その時点の全出力のスナップショット」が
+// 届くので、追記ではなく置き換える。
 describe('foldLiveEvent tool-output', () => {
   const started = () =>
     foldLiveEvent([], {
@@ -838,6 +926,7 @@ describe('foldLiveEvent tool-output', () => {
     });
   });
 
+  // 【補足】最終結果（tool-result）がストリーミング済みの出力と同じ内容なら、2 回表示しない。
   it('holds one copy when the result repeats the streamed output', () => {
     let items = foldLiveEvent(started(), {
       type: 'tool-output',
@@ -856,6 +945,9 @@ describe('foldLiveEvent tool-output', () => {
   });
 });
 
+// 【補足】リトライ時の扱い。通常の（最初からやり直す）リトライでは、失敗した試行で途中まで
+// ストリーミングされた回答や開いたままのツールは捨てる（再試行で同じ内容がもう一度届くため、残すと二重になる）。
+// 続きから再開する継続リトライ（isContinuation: true）では、既に受け取った内容を残して確定させる。
 describe('foldLiveEvent retry-countdown fresh restart (ink parity)', () => {
   it('discards a trailing streaming assistant on a fresh retry', () => {
     const items = foldLiveEvent([assistant('half')], {
@@ -895,6 +987,8 @@ describe('foldLiveEvent retry-countdown fresh restart (ink parity)', () => {
     });
   });
 
+  // 【補足】直前に出したエラー行（例: API 429）は、リトライのカウントダウン行で置き換える
+  // （自動で再試行されるのにエラーが残ると、ユーザーが失敗したと誤解するため）。
   it('supersedes a just-pushed error row with the countdown', () => {
     let items = foldLiveEvent([], {
       type: 'error',
@@ -916,6 +1010,7 @@ describe('foldLiveEvent retry-countdown fresh restart (ink parity)', () => {
   });
 });
 
+// 【補足】旧形式のゴールカード（/goal コマンドの kind 形式）は legacy フィールドに入れて goal アイテムとして追加する。
 describe('foldLiveEvent goal-legacy (/goal command parity)', () => {
   it('pushes a legacy goal card with the kind-form fields', () => {
     const items = foldLiveEvent([assistant('g')], {
@@ -941,12 +1036,16 @@ describe('foldLiveEvent goal-legacy (/goal command parity)', () => {
   });
 });
 
+// 【補足】describeGoalCard: ゴールのスナップショットから、カードに表示するアイコン・色・タイトル・
+// サブタイトル（ターン数・経過時間・トークン使用量）を決める。ink の GoalStateCard と同じ表示になることを検証する。
 describe('describeGoalCard (ink GoalStateCard)', () => {
   const snap = (
     goal: Record<string, unknown> | null,
     activity = 'idle',
   ): GoalSnapshotLike => ({ goal, activity }) as GoalSnapshotLike;
 
+  // 【補足】ゴールの全状態（active / paused / blocked / usage_limited / complete）と、
+  // active 中の活動状態（idle / verifying / running）ごとのアイコン・色・タイトル。
   it('renders every lifecycle state', () => {
     expect(
       describeGoalCard(snap({ objective: 'o', status: 'active' })),
@@ -1010,6 +1109,8 @@ describe('describeGoalCard (ink GoalStateCard)', () => {
     ).toMatchObject({ subtitle: '2 turns · 1m 1s' });
   });
 
+  // 【補足】予算（上限）がある場合は「使用量/上限」の形で表示する。単数形（1 turn）の扱いも確認。
+  // 列は [ターン数, ターン上限, 経過ミリ秒, 時間上限ミリ秒, 期待するサブタイトル]。
   it.each([
     [3, 20, 723_000, 1_800_000, '3/20 turns · 12m 3s/30m'],
     [1, 20, 0, undefined, '1/20 turns'],
@@ -1033,6 +1134,7 @@ describe('describeGoalCard (ink GoalStateCard)', () => {
     },
   );
 
+  // 【補足】まだ 1 ターンも消費していなければ、上限があってもサブタイトルは出さない（null）。
   it('hides unused turn and active-time budgets', () => {
     expect(
       describeGoalCard(
@@ -1076,6 +1178,7 @@ describe('describeGoalCard (ink GoalStateCard)', () => {
     ).toMatchObject({ subtitle: '1 turn · 900 tokens' });
   });
 
+  // 【補足】トークン使用量が未報告（tokensUsed が無い）なら、上限があっても使用量は表示しない。
   it('says nothing about spend before a turn has billed', () => {
     expect(
       describeGoalCard(
@@ -1089,6 +1192,7 @@ describe('describeGoalCard (ink GoalStateCard)', () => {
     ).toMatchObject({ subtitle: '2 turns' });
   });
 
+  // 【補足】判定理由（lastReason）は、実行中（running）には出さず、完了・停止時や検証中だけ出す。
   it('shows the reason only off-active or verifying', () => {
     expect(
       describeGoalCard(
@@ -1100,13 +1204,16 @@ describe('describeGoalCard (ink GoalStateCard)', () => {
     ).toMatchObject({ reason: undefined });
   });
 
+  // 【補足】ゴールが無い（null）とき、原因がクリア操作なら「クリアされた」表示、それ以外は非表示。
   it('clears only on cause=clear and hides otherwise', () => {
     expect(describeGoalCard(snap(null), 'clear')).toEqual({ state: 'cleared' });
     expect(describeGoalCard(snap(null))).toEqual({ state: 'hidden' });
   });
 });
 
+// 【補足】旧形式（kind 形式）のゴールカードの表示内容を決める関数の検証。
 describe('describeLegacyGoalCard (ink kind form)', () => {
+  // 【補足】checking（条件を満たしたか判定中）では、タイトルにターン番号を入れ、判定理由の前後空白を除去する。
   it('renders the checking form with turn label and judge reason', () => {
     expect(
       describeLegacyGoalCard({
@@ -1161,6 +1268,7 @@ describe('describeLegacyGoalCard (ink kind form)', () => {
       lastCheck: 'done',
     });
     // Non-terminal kinds never show lastCheck.
+    // 終端でない種別（set など）は lastCheck を決して表示しない。
     expect(
       describeLegacyGoalCard({
         kind: 'set',
@@ -1171,6 +1279,8 @@ describe('describeLegacyGoalCard (ink kind form)', () => {
   });
 });
 
+// 【補足】アシスタントブロックのタイムスタンプ。セッション再開時の再生では記録時刻を使い、
+// ライブ時は畳み込んだ時刻を使う。ブロックの時刻は最初の差分の時刻で固定する。
 describe('foldLiveEvent assistant timestamps (#76)', () => {
   const stampOf = (items: readonly LiveHistoryItem[]): number | undefined =>
     (items[0] as LiveAssistantItem).timestamp;
@@ -1212,6 +1322,11 @@ describe('foldLiveEvent assistant timestamps (#76)', () => {
   });
 });
 
+// 【補足】再生時、1 件の正規履歴アイテムから複数の表示アイテム（例: テキスト + 画像）が展開（fanout）される。
+// それらすべてが同じ元アイテム（canonicalHistoryItem）を参照し、更新時には元アイテムの展開分だけが
+// 置き換わる（後続のアイテムには影響しない）ことを検証する。
+// 【補足】toBe で参照の同一性まで確認しているのは、コピーではなく元オブジェクトを共有していることが
+// 後で正規履歴を再構築する際の重複排除に使われるため【推測】。
 describe('replayed canonical source ownership', () => {
   it('keeps text and image fanout owned by the original complete source', () => {
     const source: CanonicalHistoryItem = {
@@ -1230,6 +1345,8 @@ describe('replayed canonical source ownership', () => {
       true,
     );
   });
+  // 【補足】canonical-history-replace イベントでホストが元アイテム（id 91）を更新した場合、
+  // 置き換わるのは id 91 由来の表示アイテムだけで、後続（id 92）は同じオブジェクトのまま（toBe）残る。
   it('replaces only the original source fanout without replacing its successor', () => {
     const source: CanonicalHistoryItem = { id: 91, type: 'info', text: 'old' };
     const next: CanonicalHistoryItem = {
@@ -1254,12 +1371,18 @@ describe('replayed canonical source ownership', () => {
   });
 });
 
+// 【補足】チェックポイント（巻き戻し用の保存点）のための正規履歴の保持を検証。
+// snapshotCanonicalHistory(items) は表示アイテム列から、保存・巻き戻しに使う正規履歴（ink 互換の HistoryItem 配列）を
+// 再構築する。表示上の分割や省略があっても、元の履歴が過不足なく 1 件ずつ復元されなければならない。
+// canonicalOnly は「画面には出さないが正規履歴を保持するためだけのアイテム」を表す。
 describe('canonical source retention for checkpoints', () => {
+  // 【補足】正規履歴 → イベント列 → 表示アイテム列、という再開時と同じ経路を通すヘルパー。
   const replay = (history: CanonicalHistoryItem[]) =>
     projectHistoryToStreamEvents(history, {}).reduce<
       readonly LiveHistoryItem[]
     >((items, event) => foldLiveEvent(items, event), []);
 
+  // 【補足】テキストと画像の 2 行に展開されても、スナップショットでは元の 1 件（同一参照）に戻ること。
   it('retains one exact source across assistant text and image fanout', () => {
     const source: CanonicalHistoryItem = {
       id: 101,
@@ -1274,6 +1397,8 @@ describe('canonical source retention for checkpoints', () => {
     expect(snapshotCanonicalHistory(items)[0]).toBe(source);
   });
 
+  // 【補足】ライブ時は連続するテキスト差分を 1 ブロックに連結するが、再生時は元アイテムが別なら連結しない
+  // （連結すると保存し直したときに 2 件が 1 件にまとまってしまう）。
   it('does not merge adjacent streaming text from distinct canonical sources', () => {
     const first: CanonicalHistoryItem = {
       id: 102,
@@ -1299,6 +1424,9 @@ describe('canonical source retention for checkpoints', () => {
     expect(snapshotCanonicalHistory(items)).toEqual([first, second]);
   });
 
+  // 【補足】空テキストのように表示する行が無いアイテムでも、canonicalOnly の info アイテムとして正規履歴を保持する。
+  // その際 historyIsSynthetic: false を付け、ライブターンの巻き戻し処理（合成された info 行を探して消す）に
+  // 誤って消されないようにする。比較用に、ホスト由来の canonical-history イベントは合成扱いになることも確認している。
   it('retains zero-render source without a visible row', () => {
     const source: CanonicalHistoryItem = {
       id: 104,
@@ -1314,6 +1442,7 @@ describe('canonical source retention for checkpoints', () => {
       historyIsSynthetic: false,
     });
     // The existing live-turn rollback scans info.historyIsSynthetic.
+    // 既存のライブターンのロールバック処理は info.historyIsSynthetic を走査する。
     const synthetic = foldLiveEvent([], {
       type: 'canonical-history',
       canonicalHistoryItem: { id: 109, type: 'info', text: '' },
@@ -1330,6 +1459,8 @@ describe('canonical source retention for checkpoints', () => {
     ).toBe(false);
   });
 
+  // 【補足】元アイテムが「テキスト + 画像」から「テキストのみ」に更新された場合、古い画像行も含めて
+  // 展開分をすべて置き換え、表示位置（後続アイテムより前）は保つ。
   it('replaces all old fanout on host update while retaining transcript position', () => {
     const before: CanonicalHistoryItem = {
       id: 105,
@@ -1363,6 +1494,8 @@ describe('canonical source retention for checkpoints', () => {
     ).toEqual(['updated']);
   });
 
+  // 【補足】スナップショットは渡された配列だけから作られる（グローバルな状態を持たない）ことの確認。
+  // セッションのリセットや別セッションへの切り替え後に、古い履歴が混ざらないため。
   it('keeps reset and rollback snapshots local to their actual item arrays', () => {
     const original: CanonicalHistoryItem = {
       id: 107,
@@ -1378,12 +1511,16 @@ describe('canonical source retention for checkpoints', () => {
     expect(snapshotCanonicalHistory(saved)).toEqual([original]);
   });
 
+  // 【補足】正規履歴を持たない確定済みの行があれば、黙って欠落させずに例外を投げる（fail closed）。
+  // 欠けたまま保存すると巻き戻し後の会話履歴が壊れるため、早期に検出する方針。
   it('fails closed on a committed row whose native source has not been wired', () => {
     expect(() => snapshotCanonicalHistory([assistant('unowned')])).toThrow(
       'missing canonical assistant',
     );
   });
 
+  // 【補足】history-expanded（折りたたまれた再開履歴の展開）後は suppressOnRestore（再開時非表示）を外して保存する。
+  // ただし元のオブジェクトは書き換えない（イミュータブル）ことも確認する。
   it('captures expanded history without restoring its old suppression flag', () => {
     const source: CanonicalHistoryItem = {
       id: 109,
@@ -1400,10 +1537,19 @@ describe('canonical source retention for checkpoints', () => {
   });
 });
 
+// 【補足】ライブ（その場で生成された）イベントから正規履歴アイテムを組み立てる処理の検証。
+// 再生時と違い元アイテムが無いので、foldLiveEvent が ink 版と同じ形の HistoryItem を自前で作る。
 describe('native canonical checkpoint source', () => {
+  // 【補足】確定済み（canonicalPending でない）アイテムだけからスナップショットを作るヘルパー。
+  // ストリーミング中のアイテムは内容が未確定なので保存対象外。
   const committed = (items: readonly LiveHistoryItem[]) =>
     snapshotCanonicalHistory(items.filter((item) => !item.canonicalPending));
 
+  // 【補足】ink と同じ正規化ルールで履歴を作ることの確認:
+  //   - 最初のアシスタント出力は type 'gemini'、画像を挟んだ後の続きは 'gemini_content'（継続）になる
+  //   - 先頭の改行（'\nfirst'）は除去され、タイムスタンプは最初の差分のものを使う
+  //   - 画像は base64 データをそのまま保持する
+  //   - ストリーミング中は確定しない（最初の committed は user 1 件のみ）
   it('keeps raw text, image bytes, continuation types and the first timestamp', () => {
     let items = foldLiveEvent([], {
       type: 'user',
@@ -1449,6 +1595,8 @@ describe('native canonical checkpoint source', () => {
     ]);
   });
 
+  // 【補足】1 アイテムあたりのインライン画像には上限（MAX_INLINE_IMAGES_PER_ITEM = 4）がある。
+  // 6 枚届いた場合は 4 枚を保持し、超過分（2 枚）は omittedImageCount として 1 回だけ記録する。
   it('retains image overflow count once per canonical source', () => {
     let items = foldLiveEvent([], { type: 'user', text: 'images' });
     for (let i = 0; i < 6; i++)
@@ -1473,6 +1621,10 @@ describe('native canonical checkpoint source', () => {
     ).toEqual(['raw-0', 'raw-1', 'raw-2', 'raw-3']);
   });
 
+  // 【補足】思考ブロックの所要時間（durationMs）を記録する。Date.now を vi.spyOn でモックし、
+  // 開始 1000ms → 終了 1250ms で 250ms になることを確認する（実時間に依存しないテストにするため）。
+  // 確定前のアイテム（pending）のオブジェクトは書き換えず、新しいオブジェクトを作ることも確認する。
+  // try/finally の mockRestore は、他のテストに Date.now のモックを残さないための後片付け。
   it('keeps completed thought duration and does not mutate the pending source', () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
     try {
@@ -1498,6 +1650,9 @@ describe('native canonical checkpoint source', () => {
     }
   });
 
+  // 【補足】各種イベント（info, error, compaction, arena など）から作る正規履歴アイテムが、表示用の文字列ではなく
+  // 元の構造化フィールドを保持していることを、[入力イベント, 期待する正規アイテム] の表で一括検証する。
+  // 例: OpenTUI の 'compaction' は ink の 'compression'、'user-shell' は 'user_shell' に対応する。
   it('preserves native structural fields instead of reconstructing display strings', () => {
     const agent = {
       label: 'left',
@@ -1581,6 +1736,8 @@ describe('native canonical checkpoint source', () => {
       ]);
   });
 
+  // 【補足】OpenTUI 側で採番する正規履歴 ID は負数で、既存（再開時に復元した）最小 ID よりさらに小さくする。
+  // ホスト（ink 互換の履歴管理）が採番する正の ID と衝突させないため。
   it('allocates negative IDs below restored native IDs without host collisions', () => {
     expect(
       allocateCanonicalHistoryId([
@@ -1592,10 +1749,13 @@ describe('native canonical checkpoint source', () => {
   });
 });
 
+// 【補足】正規履歴の区切り（1 回の LLM 応答の終わり、ツール群の終端状態）の扱いを検証。
 describe('canonical response and terminal boundaries', () => {
   const committed = (items: readonly LiveHistoryItem[]) =>
     snapshotCanonicalHistory(items.filter((item) => !item.canonicalPending));
 
+  // 【補足】ユーザー発話が 1 つでも、ツール呼び出しを挟んで LLM が複数回応答すれば、segment-end ごとに
+  // 別の 'gemini' アイテムとして記録する（ink 版の履歴構造と同じ）。
   it('starts a new gemini after actual finished without requiring another user', () => {
     let items = foldLiveEvent([], { type: 'user', text: 'one user' });
     items = foldLiveEvent(items, {
@@ -1616,6 +1776,8 @@ describe('canonical response and terminal boundaries', () => {
     ]);
   });
 
+  // 【補足】画像の上限カウントは応答ごとにリセットされる。前の応答で 4 枚使っていても、
+  // 次の応答の画像は省略されずに保持される。
   it('resets the image cap after actual finished and preserves the next raw image', () => {
     let items = foldLiveEvent([], { type: 'user', text: 'one user' });
     for (let i = 0; i < 4; i++)
@@ -1645,6 +1807,9 @@ describe('canonical response and terminal boundaries', () => {
     ).toBe(false);
   });
 
+  // 【補足】思考中に別のアイテム（info や承認ダイアログ confirm）が割り込むと、その時点で思考ブロックを
+  // 確定し所要時間を記録する。一方、再生された思考アイテムは保存済みの durationMs（789）を書き換えず、
+  // 元オブジェクトをそのまま参照し続ける。
   it('settles native thought duration after a canonical-source branch, preserving replay duration', () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
     try {
@@ -1695,6 +1860,8 @@ describe('canonical response and terminal boundaries', () => {
     }
   });
 
+  // 【補足】テスト用のツール群（tool_group）の正規アイテム。2 つの read_file 呼び出しが Pending 状態。
+  // args や images は後で「同じ参照のまま引き継がれるか」を確認するために入れている。
   const rawGroup = (): Extract<
     CanonicalHistoryItem,
     { type: 'tool_group' }
@@ -1714,6 +1881,8 @@ describe('canonical response and terminal boundaries', () => {
       images: [{ mimeType: 'image/png', data: 'original-tool-image' }],
     })),
   });
+  // 【補足】2 つのツールカードを開始し、tool-history（pending: true）でスケジューラの正規アイテムを
+  // 先行して紐付けた状態を作る。
   const pendingCards = (
     group: Extract<CanonicalHistoryItem, { type: 'tool_group' }>,
   ) => {
@@ -1736,6 +1905,11 @@ describe('canonical response and terminal boundaries', () => {
     });
   };
 
+  // 【補足】ユーザーが拒否した場合などスケジューラから最終の tool-history が来ず、tool-end だけが届くケース。
+  // 手順:
+  //   1. 1 つ目が終わっても 2 つ目が Pending なので、グループはまだ未確定（canonicalPending）
+  //   2. 2 つ目も終わると、各ツールの状態を Canceled / Error に更新した新しいグループで確定する
+  //   3. 元の group オブジェクトは変更されず、args や images は同じ参照を引き継ぐ（無駄なコピーをしない）
   it('settles a pre-published group when rejection supplies only tool-end events', () => {
     const group = rawGroup();
     let items = pendingCards(group);
@@ -1775,6 +1949,8 @@ describe('canonical response and terminal boundaries', () => {
     expect(expected.tools[0].images).toBe(group.tools[0].images);
   });
 
+  // 【補足】スケジューラから既に終端状態（Success）の正規アイテムが届いていれば、その後に届いた tool-end
+  // （cancelled）による代替情報で上書きしない。本物の情報源を優先する。
   it('does not replace an already-terminal real scheduler source with fallback metadata', () => {
     const group = rawGroup();
     const terminal = {

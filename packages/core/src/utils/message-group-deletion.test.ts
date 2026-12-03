@@ -24,6 +24,26 @@ import {
   parseMessageGroupTranscript,
 } from './message-group-deletion.js';
 
+// 【補足】このファイルの役割: message-group-deletion.ts のテスト。
+// 会話記録（トランスクリプト。ChatRecord の列）を「メッセージグループ」（ユーザーの 1 入力と、
+// それに続くモデル応答・ツール呼び出し/結果・付随する system 記録のまとまり）に分け、指定グループを削除する処理を検証する。
+// 呼び出し元は services/chatRecordingService.ts の getMessageGroups() / deleteMessageGroups()（UI からの
+// 「この会話ターンを消す」操作）。
+// 記録は uuid / parentUuid でつながる木構造（巻き戻しや分岐がある）なので、単純に行を消すと
+// 履歴が壊れる。そこで多くのテストは「削除後の記録から復元したモデル入力（API 履歴）」まで確認している:
+//   - buildApiHistoryFromConversation: 記録から LLM に送る履歴（Content[]）を再構築する（セッション再開時に使用）
+//   - prepareTranscriptRecords: 有効な分岐（active branch）だけを取り出す
+// 重要な観点:
+//   1. 親子リンクの付け替え（削除された記録をまたいで残る祖先につなぎ直す）
+//   2. 会話圧縮（chat_compression）チェックポイント内に保存された履歴コピーの整合
+//   3. 判定が曖昧な古い形式（promptId が無い等）の記録は、誤削除を避けるため例外で拒否する
+//   4. ファイル履歴スナップショット（ファイル編集の巻き戻し用）、メモリカタログ等のスナップショットの扱い
+// 【補足】各テストの第 3 引数 anchor は、削除後の末尾に追加される system 記録。最後のターンを消しても
+// 「どの分岐が有効か」が曖昧にならないよう、有効分岐の末端を明示する役割を持つ。
+
+// 【補足】テスト用の ChatRecord を作るヘルパー。type が 'system' 以外なら、uuid を本文にした
+// message（assistant なら role: 'model'、それ以外は 'user'）を付ける。extra で任意項目を上書きできる。
+// 条件付きスプレッド `...(cond ? {...} : {})` は「条件を満たすときだけプロパティを足す」TypeScript/JS の定番の書き方。
 function record(
   uuid: string,
   parentUuid: string | null,
@@ -50,6 +70,8 @@ function record(
   };
 }
 
+// 【補足】ユーザー入力の記録。promptId は API 呼び出し用 ID（api-xxx）、daemonPromptId はデーモン側
+// （Web UI 等のクライアントとの通信）で使うプロンプト ID（daemon-xxx）。削除結果では両方が別々に返る。
 function user(id: string, parent: string | null): ChatRecord {
   return record(id, parent, 'user', {
     promptId: `api-${id}`,
@@ -59,7 +81,9 @@ function user(id: string, parent: string | null): ChatRecord {
 
 const anchor = record('anchor', null);
 
-/** The system record `recordMemoryCatalogSnapshot` writes. */
+/** The system record `recordMemoryCatalogSnapshot` writes. （`recordMemoryCatalogSnapshot` が書き込む system 記録） */
+// 【補足】メモリカタログ（利用可能なメモリファイル一覧）のスナップショット。message を持ち、
+// partMetadata の印によりセッション復元時にモデル履歴へ再挿入される。
 function snapshot(id: string, parent: string | null, text: string): ChatRecord {
   return record(id, parent, 'system', {
     subtype: 'memory_catalog_snapshot',
@@ -73,6 +97,9 @@ function snapshot(id: string, parent: string | null, text: string): ChatRecord {
 }
 
 describe('message group deletion', () => {
+  // 【補足】基本ケース: u1→a1→u2→a2→u3→a3 から、連続していない u1 と u3 のターンを削除する。
+  // 残った u2 は親（a1）が消えたので parentUuid が null に、anchor は a2 の後ろにつながる。
+  // 削除されたプロンプト ID（daemon 側・API 側）が結果として返り、復元される API 履歴が u2, a2 だけになることを確認。
   it('deletes nonconsecutive complete turns and repairs only removed edges', () => {
     const records = [
       user('u1', null),
@@ -104,6 +131,9 @@ describe('message group deletion', () => {
     ).toEqual(['u2', 'a2']);
   });
 
+  // 【補足】巻き戻し（rewind）で old のターンは放棄され、new のターンが有効分岐になっている状態。
+  // new を削除しても、放棄済みの old の履歴が「生き返って」有効分岐になってはいけない。
+  // 有効分岐は rewind → anchor のみ（＝空の会話）となり、API 履歴も空になること。
   it('retains the active empty branch instead of reviving abandoned history', () => {
     const records = [
       user('old', null),
@@ -130,6 +160,7 @@ describe('message group deletion', () => {
     ).toEqual([]);
   });
 
+  // 【補足】唯一のターンを削除しても anchor だけが残り、セッションとして読み込める（グループ 0 件）こと。
   it('keeps an empty session loadable after deleting its only turn', () => {
     const { records: kept } = deleteTranscriptMessageGroups(
       [user('only', null), record('reply', 'only', 'assistant')],
@@ -140,6 +171,12 @@ describe('message group deletion', () => {
     expect(getTranscriptMessageGroups(kept)).toEqual([]);
   });
 
+  // 【補足】u1 を削除すると、a1 にぶら下がっていた生成 UI の状態保存（card-save）や成果物イベント
+  // （session_artifact_event）が有効分岐から辿れなくなる。その場合、実装は新しいルート記録を作って付け替える。
+  // 確認すること:
+  //   - 新しいルートの cwd / gitBranch は anchor（サブディレクトリ）ではなく元の記録のもの（ワークスペースの帰属を保つ）
+  //   - 有効分岐が [新ルート, u2, a2, anchor] になる
+  //   - 生成 UI の状態と、有効だった成果物（放棄分岐の abandoned-artifact 以外）が引き続き有効と判定される
   it('preserves workspace ownership and active artifacts when saved state needs a new root', () => {
     const artifact = (id: string, parent: string | null) =>
       record(id, parent, 'system', {
@@ -183,6 +220,11 @@ describe('message group deletion', () => {
     ]);
   });
 
+  // 【補足】会話圧縮（chat_compression）記録は compressedHistory（圧縮後の履歴の全コピー）と、
+  // 各要素がどのプロンプト由来かを示す promptIds、ディレクトリ情報メッセージの位置 directoryContextIndices を持つ。
+  // u2 のターン（インデックス 3, 4）を削除すると、後ろの lastContext の位置は 7 → 5 にずれる。
+  // その位置の付け替えが正しく行われ、復元した API 履歴が期待どおりで、ターン中断（interruption）と
+  // 誤判定されないことを確認する。
   it('remaps directory context identities across a deleted checkpoint turn', () => {
     const u1 = user('u1', null);
     const a1 = record('a1', 'u1', 'assistant');
@@ -242,6 +284,9 @@ describe('message group deletion', () => {
     expect(detectTurnInterruption(restored).kind).toBe('none');
   });
 
+  // 【補足】圧縮記録の compressedHistory は [要約, 了承応答, 生の履歴コピー...] の形。
+  // u1 を削除すると生のコピー（u1, a1）は取り除くが、要約文（u1 の内容を含みうる）は再生成できないので変更しない。
+  // 圧縮後に追加された u3 も同時に削除し、復元される API 履歴が [要約, 了承, u2, a2] になることを確認する。
   it('preserves the summary and prunes raw copies and tools from every compression checkpoint', () => {
     const summary: Content = {
       role: 'user',
@@ -300,6 +345,8 @@ describe('message group deletion', () => {
     ).toEqual(['unchanged summary remembers u1', 'Acknowledged', 'u2', 'a2']);
   });
 
+  // 【補足】圧縮で既に要約に置き換えられた（モデル入力には生で残っていない）ターンを削除するケース。
+  // 元の記録は消えるが、モデルに送る履歴は削除前と完全に同じで、圧縮記録の中身も同一オブジェクトのまま（toBe）であること。
   it('deletes compressed-away original history without changing model input', () => {
     const compression = record('compression', 'a1', 'system', {
       subtype: 'chat_compression',
@@ -330,6 +377,9 @@ describe('message group deletion', () => {
     expect(kept[0]?.systemPayload).toBe(compression.systemPayload);
   });
 
+  // 【補足】スラッシュコマンド（/model など）の入力とその結果表示（slash_command 記録）は同じグループになる。
+  // ただしコマンドの「効果」を表す記録（ここでは session_model = モデル切り替え）はグループに含めず、
+  // 表示を削除しても設定変更自体は残る（削除で勝手にモデルが戻るとユーザーが混乱するため）。
   it('groups slash command results and preserves their settings and compression effects', () => {
     const records = [
       user('command', null),
@@ -363,6 +413,8 @@ describe('message group deletion', () => {
     });
   });
 
+  // 【補足】turn_attempt はターン受付時に書かれるメタデータ記録。ユーザー入力より前にあっても、
+  // promptId が一致するユーザー入力のグループに含められること（グループの代表 ID はユーザー入力の uuid）。
   it('joins turn admission metadata to its persisted user group', () => {
     const records = [
       record('attempt', null, 'system', {
@@ -383,6 +435,8 @@ describe('message group deletion', () => {
     ]);
   });
 
+  // 【補足】同じ API promptId で再試行・続行した場合（daemonPromptId は別）、新しいグループにせず元のグループに含める。
+  // グループ削除時には再試行分の daemonPromptId もまとめて削除結果に返す。
   it('keeps retries and continuations in their original group', () => {
     const records = [
       user('user', null),
@@ -411,6 +465,10 @@ describe('message group deletion', () => {
     expect(result.deletedPromptIds).toEqual(['daemon-user', 'daemon-retry']);
   });
 
+  // 【補足】ターンの途中に割り込んだ通知（notification。例: バックグラウンドタスク完了の知らせ）は
+  // ユーザーのターンには属さないので残す。一方、そのターンのツール呼び出し・結果・応答はすべて削除する。
+  // deliveredTurn: true の通知とそれに対する応答（background-reply）は独立したターンとして残る。
+  // 削除後の有効分岐に欠落（gaps）が無いことも確認する。
   it('keeps injected notices but deletes all replies and tools of the interrupted ordinary group', () => {
     const records = [
       user('user', null),
@@ -444,6 +502,8 @@ describe('message group deletion', () => {
     expect(prepareTranscriptRecords(kept).gaps).toEqual([]);
   });
 
+  // 【補足】圧縮履歴の中に promptId が null のユーザー入力（注入された入力）があり、それがどのターンに
+  // 属するか判断できない場合は、誤って他人のターンを消さないよう例外で拒否する。
   it('rejects compressed input with ambiguous injected-turn ownership', () => {
     const prompt = user('user', null);
     const compression = record('compression', 'user', 'system', {
@@ -467,6 +527,12 @@ describe('message group deletion', () => {
     ).toThrow('injected input ownership');
   });
 
+  // 【補足】ファイル履歴スナップショット（file_history_snapshot。ファイル編集前のバックアップで、巻き戻しや差分表示に使う）の扱い。
+  // ターン a, b, c がそれぞれファイル a.txt の v1, v2, v3 のバックアップを持つ。
+  //   1. b を削除 → 巻き戻し先としての b（api-b）は消えるが、a の「変更後」の差分の終点は
+  //      本来の次の版 v2 のまま保たれる（diffAfterBackups）
+  //   2. さらに c を削除しても、a の差分の終点は v2 のまま変わらない
+  // SessionFileHistoryAccumulator は記録列からファイル履歴の状態を再構築するクラス（セッション復元時に使う）。
   it('persists original diff endpoints without retaining deleted rewind identities', () => {
     const snapshot = (promptId: string, version: number) => ({
       promptId,
@@ -514,6 +580,11 @@ describe('message group deletion', () => {
     ).toBe(2);
   });
 
+  // 【補足】ストリーミング応答は同じ uuid の記録が複数行（思考 thought 部分と回答部分など）に分かれて保存されることがある。
+  //   - 同じ uuid の断片は同じグループとして扱い、別グループ削除時は両方とも残す
+  //   - そのグループを削除するときは全断片を消す
+  //   - 断片同士で parentUuid が食い違う場合は、記録が不完全（incomplete）として解析時に拒否する
+  // parseMessageGroupTranscript は JSONL テキスト（1 行 1 JSON、末尾改行あり）を解析・検証する関数。
   it('accepts complete fragments and deletes every selected physical fragment', () => {
     const question = user('u', null);
     const first = record('a', 'u', 'assistant', {
@@ -555,6 +626,9 @@ describe('message group deletion', () => {
     ).toThrow('incomplete');
   });
 
+  // 【補足】異常系: 存在しないグループ ID、末尾改行が無い（書き込み途中の可能性がある）JSONL、
+  // 存在しない親を指す記録、自分自身を親にする循環を拒否すること。
+  // また snapshot（記録内容のハッシュ）が内容の違いで変わることも確認する。
   it('rejects unknown groups and incomplete or cyclic history', () => {
     expect(() =>
       deleteTranscriptMessageGroups([user('u1', null)], ['missing'], anchor),
@@ -573,6 +647,10 @@ describe('message group deletion', () => {
     );
   });
 
+  // 【補足】snapshot は「一覧を取得してから削除要求するまでに記録が変わっていないか」の確認（楽観的排他制御）に使う。
+  // バックグラウンドで自動追記される記録（UI テレメトリ、自動生成タイトル）で値が変わると、ユーザーが何もしていないのに
+  // 削除が conflict で失敗してしまうため、これらは snapshot 計算から除外する。
+  // 一方、手動のタイトル変更・新しいユーザー入力・圧縮・巻き戻しは会話構造に関わるので snapshot を変えること。
   it('ignores background metrics and automatic titles in snapshots while retaining conversation and control changes', () => {
     const first = user('first', null);
     const telemetry = record('metrics', 'first', 'system', {
@@ -613,6 +691,10 @@ describe('message group deletion', () => {
     ).not.toBe(before);
   });
 
+  // 【補足】以下の一連のテストは、圧縮記録に「どの要素がどのターン由来か」の確かな情報が無いときに
+  // 削除を拒否することを確認する（推測で削除すると、モデルに送る履歴から無関係な内容を消してしまう恐れがある）。
+  // このテスト: promptIds が無い（JSON 履歴から復元された古い形式の）圧縮記録。summaryPrefixLength
+  // （先頭の要約部分の長さ）があっても無くても、生の入力の帰属が判断できないので拒否する。
   it('rejects identity-less raw checkpoints after JSON history restoration', () => {
     const original = user('original', null);
     const compression = record('compression', 'original', 'system', {
@@ -645,6 +727,8 @@ describe('message group deletion', () => {
     ).toThrow('no reliable raw input identities');
   });
 
+  // 【補足】promptIds が一部だけ埋まっている（old 由来の要素が null）場合、old の削除は帰属不明として拒否するが、
+  // 帰属が確かな fresh の削除は許可する。
   it('rejects partial identities that hide a restored raw prefix', () => {
     const old = user('old', null);
     const fresh = user('fresh', 'old');
@@ -672,6 +756,8 @@ describe('message group deletion', () => {
     ).not.toThrow();
   });
 
+  // 【補足】削除対象ターンのツール呼び出し（call-id）が、要約部分（summaryPrefixLength の範囲）にコピーされている場合。
+  // 要約部分は書き換えない方針なので、ツール呼び出しだけが残り対応する結果が消える不整合な履歴になる。そのため拒否する。
   it('rejects selected raw tools copied into the generated summary prefix', () => {
     const original = user('original', null);
     const call = record('call', 'original', 'assistant', {
@@ -706,6 +792,8 @@ describe('message group deletion', () => {
     ).toThrow('tool call retained');
   });
 
+  // 【補足】表示だけのスラッシュコマンド（モデル入力に入らない）は、帰属情報の無い圧縮記録より前にあっても
+  // モデル履歴に影響しないので削除してよい。
   it('allows deleting display-only commands before identity-less checkpoints', () => {
     const command = user('command', null);
     const result = record('result', 'command', 'system', {
@@ -736,6 +824,8 @@ describe('message group deletion', () => {
     ).not.toThrow();
   });
 
+  // 【補足】promptId を持たない古い形式（legacy）のユーザー入力で、後ろに圧縮記録があるものは削除を拒否する。
+  // 1 つ目は圧縮記録が放棄された分岐にある場合、2 つ目は有効分岐にある場合。どちらも帰属が判断できない。
   it('rejects unidentified removed ancestors of abandoned compression checkpoints', () => {
     const legacy = record('legacy', null, 'user');
     const compression = record('compression', 'legacy', 'system', {
@@ -782,6 +872,13 @@ describe('message group deletion', () => {
       // The snapshot is written during the turn whose durable request appended
       // it to the model history. Keeping the record after the turn is gone
       // would replay it onto an earlier turn on restore.
+      //
+      // 日本語
+      // このスナップショットは、それをモデル履歴に追加した（永続化された）リクエストのターンの最中に書き込まれる。
+      // ターンを消した後もこの記録を残すと、セッション復元時に 1 つ前のターンへ再適用されてしまう。
+      // 【補足】it.each で memory_catalog_snapshot と permission_context_snapshot（権限状態のスナップショット）の
+      // 両方について、ターンと一緒に削除され、復元した履歴に内容（'catalog A'）が残らないことを確認する。
+      // `as const` は配列を読み取り専用のリテラル型にし、subtype を string ではなく具体的な 2 値の型として扱わせる。
       const records = [
         user('u1', null),
         record('a1', 'u1', 'assistant'),
@@ -807,6 +904,8 @@ describe('message group deletion', () => {
     },
   );
 
+  // 【補足】スナップショットは書き込まれたターンのグループに属するので、後のターン（u2）を削除しても
+  // 前のターン（u1）のスナップショット s1 は残ること。
   it('keeps an earlier turn’s catalog snapshot when a later turn is deleted', () => {
     const records = [
       user('u1', null),
@@ -834,6 +933,9 @@ describe('message group deletion', () => {
   });
 });
 
+// 【補足】promptId は「セッション ID + ######## + 連番」の形式で、再開時は記録から次の連番を計算する
+// （computeInitialTurnFromHistory）。全ターンを削除してユーザー記録が無くなっても、anchor に最後の promptId を
+// 引き継ぐことでカウンタ 42 が保たれ、再開後に同じ promptId が再利用されない（ID の衝突を防ぐ）ことを確認する。
 it('preserves the prompt counter after deleting all groups and restarting', () => {
   const first = user('first', null);
   first.promptId = `${first.sessionId}########41`;

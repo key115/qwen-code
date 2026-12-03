@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サブエージェントが「タスク完了」を宣言し、最終結果を親（オーケストレーター）へ
+// 返すための complete_task ツール。agents/agent-setup.ts でサブエージェントのツール一覧に追加される。
+// - outputConfig あり: Zod スキーマで型付けされた構造化出力（outputName という名前の引数）を要求する。
+// - outputConfig なし: 自由記述の文字列 result を要求する。
+// サブエージェントのループはこのツールが呼ばれた（data.taskCompleted が true）ことで終了を判断する。
+// Zod は TypeScript のスキーマ検証ライブラリで、Java の Bean Validation に近い役割を持つ。
+
 import { MODEL_ONLY_HINTS } from '../codemode/types.js';
 import {
   BaseDeclarativeTool,
@@ -25,6 +32,11 @@ import { boundedProducerPayload } from './producer-result-bounds.js';
 /**
  * Tool for signaling task completion and optionally returning structured output.
  * This tool is specifically designed for use in subagent loops.
+ *
+ * 日本語
+ * タスク完了を通知し、必要に応じて構造化出力を返すためのツール。
+ * サブエージェントのループ専用に設計されている。
+ * 【補足】ジェネリクス TOutput は出力スキーマ（Zod 型）。`= z.ZodTypeAny` は既定の型引数（Java にはない機能）。
  */
 export class CompleteTaskTool<
   TOutput extends z.ZodTypeAny = z.ZodTypeAny,
@@ -49,6 +61,8 @@ export class CompleteTaskTool<
     );
   }
 
+  // 【補足】ツールの引数 JSON スキーマを作る。outputConfig があれば Zod スキーマから変換し、
+  // なければ必須の文字列プロパティ result を 1 つ持つスキーマを返す。
   private static buildParameterSchema(
     outputConfig?: OutputConfig<z.ZodTypeAny>,
   ): unknown {
@@ -72,6 +86,8 @@ export class CompleteTaskTool<
     };
   }
 
+  // 【補足】引数の検証。構造化出力は Zod の safeParse（例外を投げずに結果を返す検証）で確認し、
+  // 失敗時はエラー内容をモデルへ返して再試行させる。result 方式では空文字も不可。
   protected override validateToolParamValues(
     params: Record<string, unknown>,
   ): string | null {
@@ -140,6 +156,7 @@ export class CompleteTaskInvocation<
       outputValue = this.params[this.outputConfig.outputName];
       if (this.processOutput) {
         // We validated the params in validateToolParamValues, so safe to cast
+        // validateToolParamValues で検証済みなので、この型キャストは安全
         submittedOutput = this.processOutput(outputValue as z.infer<TOutput>);
       } else {
         submittedOutput =
@@ -155,6 +172,9 @@ export class CompleteTaskInvocation<
           : JSON.stringify(outputValue, null, 2);
     }
 
+    // 【補足】モデルへは短い完了文だけを返し、提出内容本体は data.submittedOutput（親エージェントへの受け渡し用）と
+    // toolUseResult.payload（サイズ上限付き: boundedProducerPayload）に入れる。
+    // `satisfies PayloadResult` は「型に適合するか検査するが、推論される型は変えない」TypeScript の構文。
     const returnDisplay = this.outputConfig
       ? 'Output submitted and task completed.'
       : 'Result submitted and task completed.';

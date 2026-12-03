@@ -19,9 +19,25 @@ import type { TurnStamp } from './turn-stamp.js';
  *
  * All fields are optional so that callers with partial data (e.g. daemon
  * RPC-loaded JSONL entries) can still construct a Session projection.
+ *
+ * 日本語
+ * Session 集約を組み立てる、または特定するためのスタンプ。
+ *
+ * Session を作るすべての経路で使う唯一の外部 DTO:
+ * - `SessionManager.create` は識別子/起点/場所のフィールドを初期コンテキストとして使う。省略分は既定値。
+ * - `SessionManager.loadByStamp` は、指定 ID のセッションがキャッシュにもディスクにも無いときの
+ *   フォールバックとして、スタンプ全体を使う。
+ * - `SessionManager.load*` 系はデータフィールドを無視し、ディスクから射影する。
+ *
+ * 部分的なデータしか持たない呼び出し側（例: デーモンの RPC で読み込まれた JSONL エントリー）でも
+ * Session の射影を作れるよう、全フィールドを任意にしている。
+ *
+ * 【補足】このファイルの役割: factory/session-factory.ts の buildSession() への入力。
+ * 各セクション見出しの「used by ...」は、そのフィールドをどの操作が参照するかを示す。
  */
 export interface SessionStamp {
   // ── Identity / origin (used by create and loadByStamp) ──
+  // ── 識別子 / 起点（create と loadByStamp が使う） ──
   readonly sessionId?: string;
   readonly remoteId?: string;
   readonly entrypoint?: string;
@@ -29,6 +45,7 @@ export interface SessionStamp {
   readonly userType?: string;
 
   // ── Location (used by create and loadByStamp) ──
+  // ── 場所（create と loadByStamp が使う） ──
   readonly projectDir?: string;
   readonly sessionPath?: string;
   readonly cwd?: string;
@@ -37,10 +54,12 @@ export interface SessionStamp {
   readonly directories?: readonly string[];
 
   // ── Time (used by loadByStamp) ──
+  // ── 時刻（loadByStamp が使う） ──
   readonly startedAt?: string;
   readonly updatedAt?: string;
 
   // ── Catalog metadata (used by loadByStamp) ──
+  // ── カタログ用メタデータ（loadByStamp が使う） ──
   readonly tag?: string;
   readonly summary?: string;
   readonly lastPrompt?: string;
@@ -48,6 +67,7 @@ export interface SessionStamp {
   readonly aiTitle?: string;
 
   // ── Presentation / addressing (used by loadByStamp) ──
+  // ── 表示 / 指し示し（loadByStamp が使う） ──
   readonly index?: number;
   readonly isCurrentSession?: boolean;
   readonly transcriptProjectDir?: string;
@@ -62,11 +82,13 @@ export interface SessionStamp {
   readonly searchableContent?: string;
 
   // ── Statistics (used by loadByStamp) ──
+  // ── 統計（loadByStamp が使う） ──
   readonly fileSize?: number;
 
   // ── Domain children (used by loadByStamp) ──
-  /** Flat message chain, in chain order. */
+  // ── 子要素（loadByStamp が使う） ──
+  /** Flat message chain, in chain order. （平坦なメッセージチェーン。チェーン順） */
   readonly messages?: readonly MessageStamp[];
-  /** All turns of the active chain, in chain order. */
+  /** All turns of the active chain, in chain order. （アクティブチェーンの全ターン。チェーン順） */
   readonly turns?: readonly TurnStamp[];
 }

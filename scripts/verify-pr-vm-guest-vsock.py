@@ -13,6 +13,30 @@ Subcommands:
                     bounded collector (default port=52) using its exact frame
                     protocol.
 """
+# 日本語（上の docstring の訳）
+# NIC（ネットワークカード）を持たない `/verify-pr` 用 microVM のための、外部依存ゼロの最小構成な
+# ゲスト側 AF_VSOCK（および Unix ソケット）ブリッジ。
+#
+# サブコマンド:
+#   fetch-inputs      ホストの入力ポート（既定は vsock CID=2 port=53）から manifest.json と
+#                     round.bundle を取得し、SHA-256 を検証する（不一致なら失敗させる fail-closed）。
+#   model-bridge      ループバック TCP（127.0.0.1:<port>）で待ち受け、各接続をホストのモデル
+#                     プロキシ（既定 port=54）へ透過的に中継する。
+#   upload-artifacts  成果物ディレクトリ内の通常ファイルを、ホストのサイズ上限付きコレクター
+#                     （既定 port=52）へ、そのコレクターが期待するフレームプロトコルどおりに送る。
+#
+# 【補足】このファイルの役割:
+#   PR 検証（/verify-pr）を「ネットワークを持たない microVM」の中で安全に実行するための、
+#   ゲスト（VM 内）側の通信ヘルパー。VM は外部ネットワークに出られないため、ホストとのやり取りは
+#   すべて vsock（VM とホスト間専用のソケット。CID=2 がホストを指す）経由で行う。
+#   - 呼び出し元: scripts/verify-pr-vm-guest-runner.py（VM 内の PID 1 ランナー）がこのモジュールを
+#     読み込み cmd_fetch_inputs() などを直接呼ぶ。ゴールデンイメージには
+#     scripts/verify-pr-vm-image.mjs が同梱する。
+#   - 対向（ホスト側）: scripts/verify-pr-vm-channel.mjs / verify-pr-vm-runner.mjs が入力配信・
+#     モデルプロキシ・成果物コレクターを提供する。
+#   - テスト: scripts/tests/verify-pr-vm-guest-runner.test.js などは --unix で Unix ソケットに
+#     差し替えて、VM なしで本スクリプトを実行する。
+#   Python 標準ライブラリだけで書かれているのは、VM イメージに追加パッケージを入れずに済ませるため。
 
 import argparse
 import hashlib
@@ -27,11 +51,16 @@ import struct
 import sys
 import threading
 
+# 【補足】upload-artifacts の最初に交わすハンドシェイク文字列。ゲストが GREETING を送り、
+# ホストのコレクターが ACK を返したら接続確立とみなす。
 GREETING = b"guest-vsock-ready"
 ACK = b"host-vsock-ack"
+# 【補足】各種サイズ上限。悪意ある（または壊れた）ホスト応答でゲストのメモリやディスクを
+# 食い潰さないための防御。MAX_BUNDLE_BYTES は --max-bundle-bytes で指定できる値の上限（天井）。
 MAX_MANIFEST_BYTES = 256 * 1024
 DEFAULT_MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 MAX_BUNDLE_BYTES = DEFAULT_MAX_BUNDLE_BYTES
+# 【補足】model-bridge で同時に中継する接続数の上限。超えた接続は即座に閉じる。
 MAX_BRIDGE_CONNECTIONS = 64
 CHUNK_SIZE = 64 * 1024
 # Host collector defaults: maxChunkBytes=2048, maxFrameBytes=4096.
@@ -39,6 +68,9 @@ CHUNK_SIZE = 64 * 1024
 UPLOAD_CHUNK_SIZE = 2048
 
 
+# 【補足】ホスト側エンドポイントへ接続する。--unix 指定時は Unix ソケット（テスト用）、
+# それ以外は vsock（cid, port）に接続する。Java の Socket に相当するが、アドレスファミリーを
+# 切り替えている点が異なる。
 def connect_endpoint(args, timeout=15.0):
     if args.unix:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -53,6 +85,8 @@ def connect_endpoint(args, timeout=15.0):
     return sock
 
 
+# 【補足】ちょうど n バイト受信するまで recv を繰り返す。TCP/vsock の recv は要求より少ない
+# バイト数を返すことがあるため、このループが必要。途中で EOF なら例外。
 def recv_exact(sock, n):
     out = bytearray()
     while len(out) < n:
@@ -63,6 +97,8 @@ def recv_exact(sock, n):
     return bytes(out)
 
 
+# 【補足】改行（\n）までの 1 行ヘッダーを 1 バイトずつ読む。max_len を超えたら異常とみなす
+# （ヘッダーと本文の境界を読み過ぎないよう、あえて 1 バイト単位で読んでいる）。
 def recv_line(sock, max_len=256):
     out = bytearray()
     while len(out) <= max_len:
@@ -75,6 +111,15 @@ def recv_line(sock, max_len=256):
     raise ValueError("header line exceeded maximum length")
 
 
+# 【補足】ホストの入力ポートから 1 項目（manifest または bundle）を取得する共通処理。
+# プロトコル:
+#   1. ゲストが "GET manifest\n" のようなコマンド行を送る。
+#   2. ホストは "OK <バイト数>\n" または "ERR <理由>\n" を返す。
+#   3. OK の場合、宣言されたバイト数ちょうどの本文が続く。
+#   4. ゲストは書き込み側を閉じ（SHUT_WR）、余分なバイトが来ないこと（EOF）を確認する。
+# 本文は受信しながら SHA-256 を計算する。out_file 指定時はファイルへ書き（大きな bundle 用）、
+# 未指定ならメモリ上の bytes として返す（小さな manifest 用）。
+# 戻り値: (サイズ, SHA-256 の16進文字列, 本文 bytes または None)
 def fetch_framed_item(args, command, max_bytes, out_file=None):
     with connect_endpoint(args) as sock:
         sock.sendall(f"{command}\n".encode("ascii"))
@@ -85,6 +130,7 @@ def fetch_framed_item(args, command, max_bytes, out_file=None):
         if match is None:
             raise RuntimeError(f"malformed host header: {header!r}")
         expected = int(match[1])
+        # 【補足】宣言サイズが上限を超える場合は受信前に拒否する（巨大データによる資源枯渇を防ぐ）。
         if expected < 0 or expected > max_bytes:
             raise RuntimeError(f"declared size {expected} exceeds max {max_bytes}")
 
@@ -105,6 +151,7 @@ def fetch_framed_item(args, command, max_bytes, out_file=None):
                 sock.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
+            # 【補足】宣言サイズより後ろにデータが続くのはプロトコル違反なので失敗させる。
             trailing = sock.recv(1)
             if trailing:
                 raise RuntimeError("unexpected trailing bytes after declared payload")
@@ -133,6 +180,9 @@ def fetch_framed_item(args, command, max_bytes, out_file=None):
 def positive_safe_integer(value):
     # Numeric spellings such as 4.0 and 4e0 are also integers to the Node client.
     # 4.0 や 4e0 のような数値表記も、Node のクライアントでは整数として扱う。
+    # 【補足】JSON 由来の値が「正の安全な整数」かを判定する。2**53 未満なのは JavaScript の
+    # Number.MAX_SAFE_INTEGER に合わせるため（ホスト側 Node.js と同じ解釈にする）。
+    # bool は type() 判定で除外される（Python では bool が int のサブクラスなので isinstance だと通ってしまう）。
     return (
         type(value) in (int, float)
         and 0 < value < 2**53
@@ -141,6 +191,17 @@ def positive_safe_integer(value):
     )
 
 
+# 【補足】ホストから受け取った manifest.json を厳格に検証する（許可リスト方式）。
+# 未知のフィールド・型違い・形式違いがあれば RuntimeError で即失敗させ、検証済みの値だけを
+# 後続（guest-runner の git 取り込みやモデル接続）に使わせる。数値フィールドは int に正規化して
+# manifest を書き換える点に注意（4.0 → 4）。
+# 主なフィールド:
+#   - baseRefOid / headRefOid: 40 桁の git コミット ID
+#   - bundleSha256 / bundleBytes: 続けて取得する git bundle の完全性チェック用
+#   - entropyHex: 実行ごとの乱数（ゲスト側で entropy.hex として保存）
+#   - modelProxy: LLM へ接続するホスト側プロキシの情報（null ならモデルなし）
+#   - depGateway: 依存パッケージ取得用ゲートウェイ（任意）
+#   - prContext: PR のタイトル・本文・コミット一覧など（任意。LLM に渡す文脈）
 def validate_input_manifest(manifest, max_bundle_bytes=MAX_BUNDLE_BYTES):
     def invalid(field, detail=None):
         suffix = f" ({detail})" if detail else ""
@@ -219,6 +280,8 @@ def validate_input_manifest(manifest, max_bundle_bytes=MAX_BUNDLE_BYTES):
         if not positive_safe_integer(port):
             invalid("modelProxy.port")
         proxy["port"] = int(port)
+        # 【補足】token / nonce は空文字や空白・BOM（﻿）だけの値を拒否する。認証ヘッダーとして
+        # 意味のない値でプロキシに接続しないため。
         for key in ("token", "nonce"):
             if (
                 not isinstance(proxy.get(key), str)
@@ -248,6 +311,7 @@ def validate_input_manifest(manifest, max_bundle_bytes=MAX_BUNDLE_BYTES):
         }:
             invalid("depGateway")
         dep_port = dep_gw.get("port")
+        # 【補足】0xFFFFFFFE より大きいポートは vsock の 32 ビットのポート番号として扱えないため拒否する。
         if not positive_safe_integer(dep_port) or dep_port > 0xFFFFFFFE:
             invalid("depGateway.port")
         dep_gw["port"] = int(dep_port)
@@ -315,6 +379,14 @@ def cmd_fetch_inputs(args):
     # CLI-only flag; the default keeps that path on the guest ceiling.
     # guest-runner は CLI 専用のフラグを含まない独自の Namespace をこのヘルパーに渡す。
     # 既定値により、この経路でもゲスト側の上限を使う。
+    # 【補足】fetch-inputs の本体。処理の流れ:
+    #   1. manifest を取得して validate_input_manifest() で検証する。
+    #   2. bundle（git bundle ファイル）を一時ファイルへ取得し、サイズと SHA-256 を manifest と照合する。
+    #   3. manifest.json / entropy.hex も一時ファイルに書き、パーミッションを 0600 にする。
+    #   4. os.replace() で一時ファイルを正式名へ置き換える（アトミックな昇格）。
+    #   途中で失敗したら一時ファイルと昇格済みファイルを全部消してから例外を再送出する。
+    #   これにより「一部だけ揃った中途半端な入力」が残って後続処理が誤って使うことを防ぐ。
+    #   成功時は検証結果の要約 JSON を 1 行 stdout に出す（guest-runner が読む）。
     max_bundle_bytes = getattr(args, "max_bundle_bytes", DEFAULT_MAX_BUNDLE_BYTES)
     if max_bundle_bytes <= 0:
         raise ValueError(f"--max-bundle-bytes must be positive (got {max_bundle_bytes})")
@@ -386,6 +458,8 @@ def cmd_fetch_inputs(args):
     return 0
 
 
+# 【補足】片方向の中継。src から読んだデータを dst へ書き続け、src が EOF になったら dst の
+# 書き込み側だけを閉じて（半クローズ）相手に終了を伝える。双方向中継は 2 スレッドで実現する。
 def relay_half(src, dst):
     try:
         while True:
@@ -402,6 +476,9 @@ def relay_half(src, dst):
             pass
 
 
+# 【補足】model-bridge で受け付けた 1 クライアント接続を処理する。ホストのモデルプロキシへ
+# 接続し、2 本のスレッドで双方向に中継する。終了時は両ソケットを閉じ、on_done() で
+# アクティブ接続数を減らす（finally なので例外時も必ず減る）。
 def handle_bridge_client(client, args, on_done):
     upstream = None
     try:
@@ -415,6 +492,7 @@ def handle_bridge_client(client, args, on_done):
             t2.start()
             t1.join()
             t2.join()
+        # 【補足】RuntimeError はスレッドを起動できなかった場合（"can't start new thread"）に発生する。
         except RuntimeError:
             # A relay which has already started may be blocked on a peer recv.
             # すでに開始したリレーは、相手側からの受信（recv）を待っている場合がある。
@@ -435,6 +513,13 @@ def handle_bridge_client(client, args, on_done):
         on_done()
 
 
+# 【補足】model-bridge サブコマンド。VM 内の qwen CLI は普通の HTTP(S) 通信で LLM にアクセス
+# したいが、VM にはネットワークがない。そこで 127.0.0.1 に TCP ポートを開き、来た接続を
+# vsock 経由でホストのモデルプロキシへそのまま流す。
+#   - ループバック以外での待ち受けは拒否する（VM 内の他経路へ露出させないため）。
+#   - SIGTERM/SIGINT で stop_event を立て、accept ループ（0.25 秒タイムアウト）から抜ける。
+#   - 実際に割り当てられたポートを JSON 1 行で stdout に出す（--local-port 0 なら OS が自動採番）。
+#   - 同時接続数が MAX_BRIDGE_CONNECTIONS を超えたら追加接続を閉じる（ログは初回のみ）。
 def cmd_model_bridge(args):
     if args.listen not in ("127.0.0.1", "::1", "localhost"):
         raise RuntimeError(
@@ -509,10 +594,16 @@ def cmd_model_bridge(args):
     return 0
 
 
+# 【補足】コレクター向けフレームを送る。形式は「種別 1 バイト + 本文長 4 バイト（ビッグエンディアン）
+# + 本文」。種別: H=ヘッダー, B=ファイル開始（サイズ 8 バイト + 相対パス）, C=データ片,
+# E=ファイル終了（SHA-256）, R=ラウンド終了。
 def send_frame(sock, kind, payload):
     sock.sendall(struct.pack(">cI", kind.encode("ascii"), len(payload)) + payload)
 
 
+# 【補足】アップロード対象を列挙する。直下の通常ファイルと、evidence/・logs/ 直下の通常ファイル
+# だけを対象とする。lstat を使うのでシンボリックリンクは追わず対象外になる（VM 外のファイルを
+# 指すリンク経由で情報を持ち出されることを防ぐ）。名前順に並べて送信順を決定的にしている。
 def collect_regular_files(root_dir):
     files = []
     for entry in sorted(os.listdir(root_dir)):
@@ -529,6 +620,13 @@ def collect_regular_files(root_dir):
     return files
 
 
+# 【補足】upload-artifacts サブコマンド。検証レポートや証跡ファイルをホストへ送る。
+#   1. GREETING/ACK でハンドシェイクし、H フレームで "report-v1" を宣言する。
+#   2. 各ファイルを O_NOFOLLOW で開き（リンクを開かない）、fstat で通常ファイルか再確認する
+#      （列挙後にすり替えられる TOCTOU 対策）。
+#   3. B → C（2048 バイトずつ）→ E（SHA-256）の順にフレームを送る。
+#   4. 最後に R を送り、コレクターの応答が "O" で始まれば成功。
+# ファイルが送信途中で縮んだ場合は、宣言サイズと矛盾するため失敗させる。
 def cmd_upload_artifacts(args):
     files = collect_regular_files(args.dir)
     with connect_endpoint(args, timeout=30.0) as sock:
@@ -553,6 +651,7 @@ def cmd_upload_artifacts(args):
                 digest = hashlib.sha256()
                 remaining = file_size
                 with os.fdopen(fd, "rb") as fp:
+                    # 【補足】fd の所有権は fdopen したファイルオブジェクトへ移ったので、finally で二重 close しないよう -1 にする。
                     fd = -1
                     while remaining > 0:
                         chunk = fp.read(min(UPLOAD_CHUNK_SIZE, remaining))
@@ -577,6 +676,9 @@ def cmd_upload_artifacts(args):
     return 0
 
 
+# 【補足】CLI エントリポイント。サブコマンドごとに接続先の既定ポートが異なる
+# （fetch-inputs=53, model-bridge=54, upload-artifacts=52）。--cid の既定 2 はホストを表す。
+# 例外は __main__ 側で捕まえ、"guest-vsock: <理由>" を stderr に出して終了コード 1 にする。
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Guest vsock bridge for /verify-pr")
     sub = parser.add_subparsers(dest="cmd", required=True)

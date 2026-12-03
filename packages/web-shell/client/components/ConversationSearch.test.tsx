@@ -1,4 +1,11 @@
 // @vitest-environment jsdom
+// 【補足】このファイルの役割: ConversationSearch.tsx（会話内メッセージの全文検索ダイアログ。App.tsx から使われる）のテスト。
+// 主な検証観点:
+// 1. 検索ボタンの表示条件（メッセージ数が threshold を超えたときだけ。未ロードの履歴はデーモンに問い合わせて件数を確定）
+// 2. 検索の実行（250ms のデバウンス、古い検索結果の破棄、失敗時のエラー表示と再試行、切断中は読み込み済み分だけ検索）
+// 3. 結果の選択とスクロール（読み込み済みは scrollToMessage、未ロードの履歴は scrollToSearchHit）と失敗・キャンセル時の扱い
+// 4. キーボード操作（矢印・Enter・Escape・IME 変換確定の Enter・修飾キー付き）と ARIA（combobox / listbox）の対応
+// 5. ライブのメッセージと保存済み履歴の検索結果の重複排除、メモ化されたタイムラインを無駄に再描画しないこと
 import { act, memo, type ComponentProps, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -10,6 +17,12 @@ import {
 import { ConversationSearch } from './ConversationSearch';
 import type { MessageListHandle } from './MessageList';
 
+// 【補足】vi.hoisted() で作ったオブジェクトは vi.mock() のファクトリ（ファイル先頭へ巻き上げられて import より先に実行される）
+// からも参照できる。各テストはこの mocks の中身を書き換えて、トランスクリプト・ナビゲーション状態・ビューポート状態・
+// 履歴検索（scan）の結果を制御する。t は翻訳キーをそのまま返すので、文言はキー名（例: chat.searchFailed）で検証できる。
+// - transcript: 画面に読み込み済みのメッセージ（ライブブロック）
+// - navigation.mode: 履歴ナビゲーションの状態（idle / ready / legacy）。ready のとき履歴検索 API が使える
+// - viewport: revision（履歴の版。変わると検索結果を無効化）と connected（デーモンと接続中か）
 const mocks = vi.hoisted(() => ({
   transcript: { blocks: [] as DaemonTranscriptBlock[] },
   navigation: { mode: 'idle', sessionId: 'session' },
@@ -18,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   subscribe: () => () => {},
   t: (key: string) => key,
 }));
+// 【補足】トランスクリプト取得フック、履歴ナビゲーションストア、i18n をそれぞれモックに差し替える。
 vi.mock('../hooks/useAnimationFrameTranscriptBlocks', () => ({
   useAnimationFrameTranscriptSnapshot: () => mocks.transcript,
 }));
@@ -25,6 +39,8 @@ vi.mock('../daemon/session/DaemonSessionProvider', () => ({
   useDaemonHistoryNavigationStore: () => historyStore,
 }));
 vi.mock('../i18n', () => ({ useI18n: () => ({ t: mocks.t }) }));
+// 【補足】履歴ナビゲーションストアの偽物。scanConversation（保存済み履歴の検索）だけをモック関数 scan で差し替えている。
+// historyStore は vi.mock のファクトリ内から参照されるが、ファクトリはフックが呼ばれたとき（テスト実行時）に評価されるので問題ない。
 const historyStore = {
   subscribe: mocks.subscribe,
   getSnapshot: () => mocks.navigation,
@@ -33,6 +49,9 @@ const historyStore = {
 };
 let root: Root | undefined;
 let container: HTMLDivElement;
+// 【補足】MessageList（メッセージ一覧）が公開する命令的ハンドル（ref 経由で呼ぶメソッド）の偽物。
+// scrollToMessage: 読み込み済みメッセージへスクロール。scrollToSearchHit: 未ロードの履歴を読み込んでからスクロール（非同期）。
+// `as unknown as ...` は、ref の形だけを満たす簡易オブジェクトを props の型として扱わせるための二段キャスト。
 const scrollToMessage = vi.fn(() => true);
 const scrollToSearchHit = vi.fn<
   NonNullable<MessageListHandle['scrollToSearchHit']>
@@ -41,6 +60,7 @@ const props = {
   messageListRef: { current: { scrollToMessage, scrollToSearchHit } },
 } as unknown as ComponentProps<typeof ConversationSearch>;
 
+// 【補足】ユーザー / アシスタントが交互に並ぶ count 件のテスト用メッセージを作る（id は message-0, message-1, ...）。
 function blocks(count: number): DaemonTranscriptBlock[] {
   return Array.from({ length: count }, (_, index) => ({
     id: `message-${index}`,
@@ -52,6 +72,8 @@ function blocks(count: number): DaemonTranscriptBlock[] {
     clientReceivedAt: index,
   }));
 }
+// 【補足】履歴検索の結果（ConversationSearchResult）を作るファクトリ。既定はヒット 0 件・メッセージ数 11・完了（complete: true）。
+// complete: false は「履歴の全ページを走査し終えていない（途中で失敗・打ち切り）」ことを表す。
 function result(
   overrides: Partial<ConversationSearchResult> = {},
 ): ConversationSearchResult {
@@ -64,6 +86,7 @@ function result(
     ...overrides,
   };
 }
+// 【補足】外部から解決できる Promise を作るヘルパー（応答タイミングをテスト側で制御するため）。
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
@@ -71,6 +94,7 @@ function deferred<T>() {
   });
   return { resolve, promise };
 }
+// 【補足】ConversationSearch を（再）描画するヘルパー。extra で props を追加・上書きする。
 async function render(
   extra: Partial<ComponentProps<typeof ConversationSearch>> = {},
 ) {
@@ -78,6 +102,7 @@ async function render(
     root!.render(<ConversationSearch {...props} {...extra} />),
   );
 }
+// 【補足】trigger(): 検索ボタン（無ければ null）。open(): ボタンを押してダイアログを開く。
 function trigger() {
   return container.querySelector<HTMLButtonElement>(
     'button[aria-label="chat.searchConversation"]',
@@ -86,6 +111,9 @@ function trigger() {
 async function open() {
   await act(async () => trigger()!.click());
 }
+// 【補足】検索欄に文字を入力したことにするヘルパー。React は input の value セッターを独自に監視しているため、
+// input.value = ... と直接代入すると変更を検知できない。そこで HTMLInputElement.prototype の本来のセッターを呼んでから
+// input イベントを発火させる（React 製フォームのテストでよく使う手法）。
 async function type(query: string) {
   const input = document.querySelector<HTMLInputElement>(
     'input[type="search"]',
@@ -98,11 +126,13 @@ async function type(query: string) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+// 【補足】検索のデバウンス時間（250ms）だけ偽タイマーを進め、履歴検索を実行させるヘルパー。
 async function debounce() {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(250);
   });
 }
+// 【補足】各テストの前に偽タイマーを有効にし、モックの状態を初期値（読み込み済み 11 件・idle・接続中）に戻す。
 beforeEach(() => {
   vi.useFakeTimers();
   mocks.transcript = { blocks: blocks(11) };
@@ -122,6 +152,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// 【補足】既定のしきい値は 10 件。ツール呼び出しや思考（thought）ブロックはメッセージとして数えないので、
+// 会話 10 件 + ツール + 思考ではボタンを出さず、会話 11 件で初めて出すことを確認する。
 it('shows only above the default threshold, ignoring tool and thought blocks', async () => {
   mocks.transcript = {
     blocks: [
@@ -154,6 +186,8 @@ it('shows only above the default threshold, ignoring tool and thought blocks', a
   await render();
   expect(trigger()).not.toBeNull();
 });
+// 【補足】threshold は「この件数を超えたら表示」。2 件で threshold=2 なら非表示、1 なら表示。
+// threshold=0 でも、メッセージが 0 件なら非表示、1 件あれば表示することを確認する。
 it('honors a custom threshold and zero', async () => {
   mocks.transcript = { blocks: blocks(2) };
   await render({ threshold: 2 });
@@ -167,6 +201,8 @@ it('honors a custom threshold and zero', async () => {
   await render({ threshold: 0 });
   expect(trigger()).not.toBeNull();
 });
+// 【補足】読み込み済みは 2 件だけでも、履歴が使える（ready）なら履歴を問い合わせて件数を確認する。
+// ただし全件は数えず、しきい値を超えるのに必要な 11 件で打ち切る（stopAfterMessages: 11）ことを確認する（無駄な通信を避けるため）。
 it('probes unloaded history only far enough to establish the threshold', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.transcript = { blocks: blocks(2) };
@@ -177,6 +213,11 @@ it('probes unloaded history only far enough to establish the threshold', async (
   );
   expect(trigger()).not.toBeNull();
 });
+// 【補足】件数確認（プローブ）のやり直し条件を確認する:
+// 1. ストリーミング中のテキストが伸びるだけでは再プローブしない（毎チャンク問い合わせるのは無駄）
+// 2. ストリーミングが終わりメッセージの識別情報（sourceRecordIds）が確定したら、件数が同じでも再プローブする
+//    （ライブのメッセージと保存済み履歴が同一だと分かり、重複を除いた件数が 10 に減ってボタンが消える）
+// expect.soft は失敗してもテストを中断せず、後続のアサーションも実行する。
 it('reprobes the threshold when live message identities settle without changing the count', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.transcript = {
@@ -216,6 +257,8 @@ it('reprobes the threshold when live message identities settle without changing 
   expect.soft(mocks.scan).toHaveBeenCalledTimes(2);
   expect(trigger()).toBeNull();
 });
+// 【補足】中国語や正規表現の特殊文字を含む文字列も、正規表現ではなく文字どおりに一致させること、
+// 一致部分が <mark> で強調されること、結果をクリックすると該当メッセージへスクロールしてダイアログが閉じることを確認する。
 it.each(['搜索', '[a.b]'])(
   'matches literal Chinese/code text and navigates to its message: %s',
   async (query) => {
@@ -239,6 +282,9 @@ it.each(['搜索', '[a.b]'])(
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   },
 );
+// 【補足】入力直後は履歴検索せず 250ms 後に実行すること、クエリが変わると前の検索は isCurrent() が false になり、
+// 後から返ってきた古い結果（old result）を表示しないことを確認する。
+// isCurrent はコンポーネントが scanConversation に渡すコールバックで、検索がまだ最新かどうかを問い合わせるのに使われる。
 it('debounces queries and ignores an earlier search after the query changes', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   const old = deferred<ConversationSearchResult>();
@@ -275,6 +321,8 @@ it('debounces queries and ignores an earlier search after the query changes', as
   expect(document.querySelector('ol')?.textContent).not.toContain('old result');
   expect(mocks.scan).toHaveBeenLastCalledWith('new', expect.any(Object));
 });
+// 【補足】履歴検索が失敗したら「一致なし」ではなくエラー（role="alert"）を表示し、再試行ボタンで検索し直せることを確認する。
+// 失敗を「見つからなかった」と誤表示しないための検証。
 it('reports history failure instead of no matches and can retry', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan
@@ -298,6 +346,8 @@ it('reports history failure instead of no matches and can retry', async () => {
   expect(document.querySelector('[role="alert"]')).toBeNull();
   expect(mocks.scan).toHaveBeenCalledTimes(2);
 });
+// 【補足】Escape で検索中の処理を無効化してダイアログを閉じても、入力欄（composer）の未送信の下書きは変わらず、
+// フォームの submit も発生しないことを確認する。
 it('Escape cancels pending search without submitting or changing a composer draft', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   const pending = deferred<ConversationSearchResult>();
@@ -326,6 +376,7 @@ it('Escape cancels pending search without submitting or changing a composer draf
   document.removeEventListener('submit', submit);
   draft.remove();
 });
+// 【補足】コンポーネントがアンマウントされたら、実行中の検索が isCurrent() = false（無効）になることを確認する。
 it('invalidates an in-flight search when the session component unmounts', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan.mockReturnValue(new Promise(() => {}));
@@ -339,6 +390,8 @@ it('invalidates an in-flight search when the session component unmounts', async 
   expect(options.isCurrent()).toBe(false);
 });
 
+// 【補足】未ロードの履歴の結果を選ぶと scrollToSearchHit で移動を試みること、位置の特定に失敗（false）したら
+// ダイアログを開いたままエラーを表示し、もう一度選んで成功したら閉じることを確認する。
 it('navigates to an unloaded historical result and keeps the dialog open on location failure', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   const hit = {
@@ -372,6 +425,7 @@ it('navigates to an unloaded historical result and keeps the dialog open on loca
   );
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
+// 【補足】履歴の revision（版）が変わると検索結果を無効化して件数を再確認し、件数が減ればボタンを隠すことを確認する。
 it('invalidates search and reprobes visibility when the history revision changes', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.transcript = { blocks: blocks(2) };
@@ -383,6 +437,8 @@ it('invalidates search and reprobes visibility when the history revision changes
   expect(trigger()).toBeNull();
   expect(mocks.scan).toHaveBeenCalledTimes(2);
 });
+// 【補足】ダイアログを開いている間は registerInteractionBlocker で入力欄のショートカットをブロックし、
+// 閉じたら戻り値の解除関数（release）を呼ぶことを確認する。
 it('blocks composer shortcuts while open and releases the blocker when closed', async () => {
   const release = vi.fn();
   const register = vi.fn(() => release);
@@ -400,6 +456,8 @@ it('blocks composer shortcuts while open and releases the blocker when closed', 
   expect(release).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】履歴検索は onProgress で途中経過を通知する。後のページで失敗しても、それまでに見つかった結果は残しつつ
+// エラーも表示する（「一致なし」とは表示しない）ことを確認する。
 it('retains progressive matches when a later history page fails', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan.mockImplementation(async (_query, options) => {
@@ -438,6 +496,8 @@ it('retains progressive matches when a later history page fails', async () => {
   );
 });
 
+// 【補足】ダイアログを閉じるとき、本来戻すべきトリガーボタンが消えていたら、ホスト側の onRestoreFocus に
+// フォーカス復元を任せることを確認する（フォーカスが行方不明になるのを防ぐ）。
 it('restores focus through the host when the timeline trigger disappears', async () => {
   const fallback = document.createElement('button');
   document.body.append(fallback);
@@ -464,6 +524,8 @@ it('restores focus through the host when the timeline trigger disappears', async
   }
 });
 
+// 【補足】Safari などの WebKit では、IME（日本語・中国語入力）の変換確定の Enter が isComposing=false・keyCode=229 で届く。
+// これを結果選択の Enter と誤認しないことを確認する（日本語入力ユーザーにとって重要）。
 it('does not select a result on a WebKit IME committing Enter', async () => {
   await render();
   await open();
@@ -486,6 +548,8 @@ it('does not select a result on a WebKit IME committing Enter', async () => {
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 });
 
+// 【補足】一度ボタン表示が確定した後は、オフライン等で不完全な検索結果（件数 0）が返ってもボタンを消さないこと、
+// 再接続したら件数を再確認することを確認する。
 it('preserves the established threshold after an incomplete search and reprobes on reconnect', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.transcript = { blocks: blocks(2) };
@@ -514,6 +578,7 @@ it('preserves the established threshold after an incomplete search and reprobes 
   );
 });
 
+// 【補足】切断中にライブのメッセージが更新されても、件数の再確認（問い合わせ）をせず、確定済みのボタンを維持することを確認する。
 it('keeps the established entry when a disconnected live update would trigger a probe', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.transcript = { blocks: blocks(2) };
@@ -529,6 +594,8 @@ it('keeps the established entry when a disconnected live update would trigger a 
   expect(mocks.scan).not.toHaveBeenCalled();
 });
 
+// 【補足】矢印キーで読み込み済みの結果（3 番目）を選んだ後に履歴の途中結果が届いて一覧が増えても、選択は同じメッセージのまま、
+// Enter でそのメッセージ（message-2）へ移動することを確認する（結果の追加で選択位置がずれないこと）。
 it('keeps the selected live identity and Enter target when historical results arrive', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   const pending = deferred<ConversationSearchResult>();
@@ -582,6 +649,8 @@ it('keeps the selected live identity and Enter target when historical results ar
   expect(scrollToSearchHit).not.toHaveBeenCalled();
 });
 
+// 【補足】エラーではなく成功したが不完全（complete: false）な走査結果の場合も、失敗表示と再試行ボタンを出し、
+// クエリを編集し直さなくても再試行で同じクエリを検索できることを確認する。
 it('retries a successful but incomplete history scan without editing the query', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan
@@ -606,6 +675,8 @@ it('retries a successful but incomplete history scan without editing the query',
   expect(document.querySelector('[role="alert"]')).toBeNull();
 });
 
+// 【補足】アクセシビリティ: 検索欄は role="combobox"、結果一覧は role="listbox" で aria-controls により結び付き、
+// 選択中の項目を aria-activedescendant と aria-selected で示すこと、途中結果が届いても選択項目が 1 つだけ正しく保たれることを確認する。
 it('connects combobox selection to the active listbox option across arrows and progress', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan.mockReturnValue(new Promise(() => {}));
@@ -662,6 +733,7 @@ it('connects combobox selection to the active listbox option across arrows and p
   expect(list!.querySelectorAll('[aria-selected="true"]')).toHaveLength(1);
 });
 
+// 【補足】修飾キー付きの矢印・Enter は検索ダイアログが横取りせず、入力欄本来の動作（テキスト選択など）に任せることを確認する。
 it.each(['metaKey', 'ctrlKey', 'altKey', 'shiftKey'])(
   'leaves %s modified arrows and Enter to the input',
   async (modifier) => {
@@ -689,6 +761,8 @@ it.each(['metaKey', 'ctrlKey', 'altKey', 'shiftKey'])(
   },
 );
 
+// 【補足】切断中は履歴検索をせず「読み込み済みの範囲だけを検索している」と明示し（一致なしとは断言しない）、
+// 再接続したら履歴検索を実行して通常の結果表示に戻ることを確認する。
 it('discloses loaded-only search while disconnected and resumes on reconnect', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.viewport = { revision: 0, connected: false };
@@ -715,6 +789,9 @@ it('discloses loaded-only search while disconnected and resumes on reconnect', a
   );
 });
 
+// 【補足】チャットが非アクティブ（active: false。別の画面に切り替えたなど）になったら、ダイアログを閉じ、
+// 実行中の検索を無効化し、ショートカットのブロックを解除し、フォーカス復元はしないこと、
+// 再び開いたときは検索欄が空になっていることを確認する。
 it('closes and invalidates an in-flight search when chat becomes inactive', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan.mockReturnValue(new Promise(() => {}));
@@ -743,6 +820,7 @@ it('closes and invalidates an in-flight search when chat becomes inactive', asyn
   ).toBe('');
 });
 
+// 【補足】移動処理がキャンセルされた（'cancelled'）場合は、エラーを出さずダイアログを開いたまま操作可能な状態に戻すことを確認する。
 it('keeps the dialog usable without a locate error when navigation is cancelled', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan.mockResolvedValue(
@@ -779,6 +857,8 @@ it('keeps the dialog usable without a locate error when navigation is cancelled'
   );
 });
 
+// 【補足】履歴への移動中にチャットが非アクティブになったら、その移動を無効化（isCurrent() = false）し、
+// 後から失敗が返ってきても、次に開いたときにエラーを表示しないことを確認する。
 it('invalidates a pending historical navigation when chat becomes inactive', async () => {
   mocks.navigation = { mode: 'ready', sessionId: 'session' };
   mocks.scan.mockResolvedValue(
@@ -818,6 +898,8 @@ it('invalidates a pending historical navigation when chat becomes inactive', asy
   expect(document.querySelector('[role="alert"]')).toBeNull();
 });
 
+// 【補足】legacy モード（履歴検索 API が無い古い方式）で切断中は、読み込み済みだけを検索している旨と「一致なし」を表示し、
+// エラーにはしないことを確認する。
 it('reports no matches for legacy loaded-only search without a daemon connection', async () => {
   mocks.navigation = { mode: 'legacy', sessionId: 'session' };
   mocks.viewport = { revision: 0, connected: false };
@@ -835,6 +917,14 @@ it('reports no matches for legacy loaded-only search without a daemon connection
   expect(document.querySelector('[role="alert"]')).toBeNull();
 });
 
+// 【補足】本物の turn-navigation-store を使った結合寄りのテスト。ライブで表示中のメッセージ（まだ保存 ID を持たない
+// 「エコー」）と、保存済み履歴の検索ヒットの重複排除を検証する:
+// 1. 保存済み: u1, a1, u2, pre-tool, a2（u1 と u2 は同じ文言 'Repeated prompt' だが別ターン）
+// 2. ライブ: u2 のエコー（live-user）、pre-tool のエコー、a2、まだ保存されていない新しいユーザー入力（同じ文言）
+// 3. 'Repeated prompt' の検索結果は 3 件（u1、u2 = live-user と同一とみなして 1 件、未保存の新規入力）。
+//    同じ文言でも別ターンのものはまとめない
+// 4. 'Before tool text' はライブのエコーと保存済みが同一なので 1 件
+// recordPromptAdmitted はプロンプト ID と表示ブロックを結び付ける（どのライブブロックがどの保存済みターンかの手がかり）。
 it('merges identity-free live echoes with actual scan hits without merging equal text across turns', async () => {
   const recorded = blocks(5).map((block, index) => ({
     ...block,
@@ -931,6 +1021,8 @@ it('merges identity-free live echoes with actual scan hits without merging equal
   expect(document.querySelectorAll('ol button')).toHaveLength(1);
 });
 
+// 【補足】保存済みのヒットに紐付くライブブロックが、検索語に一致しない、またはメモリから追い出された（evicted）場合でも、
+// 保存済みのヒットを結果に残し、選択すると scrollToSearchHit で移動することを確認する（結果が消えてしまわないこと）。
 it.each(['nonmatching', 'evicted'] as const)(
   'keeps a persisted hit when its linked live block is %s',
   async (liveState) => {
@@ -961,6 +1053,8 @@ it.each(['nonmatching', 'evicted'] as const)(
   },
 );
 
+// 【補足】children として渡すタイムライン（React.memo でメモ化）が、ストリーミングによるテキスト更新や検索欄への入力で
+// 再描画されないことを確認する（検索ボタン要素 action の参照が安定していること = パフォーマンスの検証）。
 it('keeps the memoized timeline unchanged across streaming text and search typing', async () => {
   const timelineRender = vi.fn();
   const Timeline = memo(function Timeline({ action }: { action: ReactNode }) {

@@ -12,6 +12,14 @@ import {
 
 /**
  * Returns the description for `ExitPlanMode`.
+ *
+ * 日本語
+ * `ExitPlanMode`（プランモード終了ツール）の説明文を返す。
+ * 【補足】このファイルの役割:
+ * LLM はプランモード中にプランを「プランファイル」へ書き込み、このツールでユーザーに承認を求める。
+ * プラン本文は引数で渡さずファイルから読まれる点、承認を求めるのに AskUserQuestion を使ってはいけない点、
+ * 単なる調査タスクではこのツールを使わない点を説明している。
+ * 呼び出し元: dynamic-declaration-helpers.ts の EXIT_PLAN_MODE_DECLARATION（モジュール読み込み時に 1 度だけ生成）。
  */
 export function getExitPlanModeDescription(): string {
   return `Use this tool when you are in plan mode and have finished writing your plan to the plan file and are ready for user approval.

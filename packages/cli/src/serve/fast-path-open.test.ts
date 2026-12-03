@@ -9,6 +9,16 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+// 【補足】このファイルの役割: fast-path.ts（`qwen serve` の高速起動経路）のうち、
+// `--open`（起動後にブラウザで Web Shell を開く）と `--open-with-auth`（認証トークン付きで開く）
+// に関する「import の境界」を検証するテスト。
+// 起動を速くするため、重いモジュール（commands/serve.ts、open-with-auth.ts）は必要になるまで
+// 動的 import（`await import(...)`）しない設計になっている。テストでは vi.doMock で
+// それらのモジュールを差し替え、ファクトリ関数が呼ばれた＝import された、というフラグで
+// 「いつ import されたか」を観察する。
+// 実際の HTTP サーバーは起動せず、run-qwen-serve.js の runQwenServe もモックにしている。
+
+// 【補足】テストが書き換える環境変数の元の値を、モジュール読み込み時に保存しておく（afterEach で復元）。
 const originalQwenHome = process.env['QWEN_HOME'];
 const originalSystemSettingsPath =
   process.env['QWEN_CODE_SYSTEM_SETTINGS_PATH'];
@@ -22,6 +32,10 @@ const originalSettingsMarker = process.env['FAST_PATH_OPEN_SETTINGS_MARKER'];
 describe('serve fast path --open import boundary', () => {
   let tempQwenHome: string | undefined;
 
+  // 【補足】一時ディレクトリを QWEN_HOME（設定ファイル等の置き場所）にし、システム設定・
+  // 既定値・信頼済みフォルダ（trusted folders）のパスもその中に向ける。開発者の実際の
+  // ~/.qwen 設定がテスト結果に影響しないよう隔離するため。realpathSync は macOS の
+  // /var → /private/var のようなシンボリックリンクを解決してパス比較を安定させる。
   function useTempQwenHome(): void {
     tempQwenHome = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-fast-path-open-')),
@@ -41,6 +55,9 @@ describe('serve fast path --open import boundary', () => {
     );
   }
 
+  // 【補足】各テスト後の後始末: モックの解除、モジュールキャッシュのリセット
+  // （vi.resetModules — 次のテストの動的 import で再評価させ、doMock を効かせるため）、
+  // 環境変数の復元、一時ディレクトリの削除。
   afterEach(() => {
     vi.restoreAllMocks();
     vi.doUnmock('./run-qwen-serve.js');
@@ -86,6 +103,12 @@ describe('serve fast path --open import boundary', () => {
     }
   });
 
+  // 【補足】`--open` 指定時、ブラウザを開く処理を持つ commands/serve.js は、デーモンの
+  // ランタイム準備完了（runtimeReady が resolve）までは import されないことを検証する。
+  // 手順: runQwenServe が呼ばれる → まだ import されていない → runtimeReady を resolve →
+  // openBrowser が呼ばれ、この時点で import 済みになっている。
+  // deferRuntimeUntilFirstHealth: false は、--open 時はランタイムの起動を
+  // 最初のヘルスチェックまで遅延させない（すぐ起動する）ことを表す。
   it('defers importing the full serve command opener until runtime is ready', async () => {
     useTempQwenHome();
 
@@ -120,6 +143,12 @@ describe('serve fast path --open import boundary', () => {
     // (fast-path-settings.js, run-qwen-serve.js) and fs-bound settings/trust
     // bootstrap; vi.waitFor's 1s default expires under CI contention before
     // the chain reaches the call. Give the poll a real wall-clock budget.
+    //
+    // 日本語
+    // runQwenServe が呼ばれるまでの処理連鎖には、動的 import（fast-path-settings.js、
+    // run-qwen-serve.js）とファイルシステムを使う設定/信頼情報の初期化が含まれる。
+    // vi.waitFor の既定の 1 秒では、CI が混雑していると呼び出しに到達する前に期限切れになる。
+    // そのためポーリングに実時間で十分な猶予（10 秒）を与えている。
     await vi.waitFor(() => expect(runQwenServe).toHaveBeenCalledTimes(1), {
       timeout: 10_000,
     });
@@ -137,6 +166,9 @@ describe('serve fast path --open import boundary', () => {
     expect(serveCommandImported).toBe(true);
   });
 
+  // 【補足】認証なしの `--open` だけなら、open-with-auth.js（認証付きで開く補助モジュール）は
+  // import されないことを検証する。不要なモジュール読み込みで起動が遅くなるのを防ぐ。
+  // runtimeReady は永遠に resolve しない Promise にして、起動後の処理に進ませない。
   it('does not import the authenticated-open helper for bare --open', async () => {
     useTempQwenHome();
 
@@ -161,6 +193,9 @@ describe('serve fast path --open import boundary', () => {
     expect(openWithAuthImported).toBe(false);
   });
 
+  // 【補足】`--open-with-auth` 指定時、applyOpenWithAuth（トークン生成などでオプションを書き換える）が
+  // デーモン起動（runQwenServe）より前に呼ばれ、生成されたトークンが起動時のオプションに
+  // 反映されていることを検証する。順序が逆だと、トークンなしでデーモンが起動してしまう。
   it('applies authenticated open before starting the daemon', async () => {
     useTempQwenHome();
 
@@ -195,6 +230,9 @@ describe('serve fast path --open import boundary', () => {
     );
   });
 
+  // 【補足】settings.json の env セクションに書いた環境変数が、applyOpenWithAuth の実行前に
+  // process.env に読み込まれていることを検証する。applyOpenWithAuth が設定由来の環境変数
+  // （例: QWEN_SERVER_TOKEN）を参照できるようにするための順序保証。
   it('loads settings environment before applying authenticated open', async () => {
     useTempQwenHome();
     fs.writeFileSync(
@@ -229,6 +267,10 @@ describe('serve fast path --open import boundary', () => {
     expect(applyOpenWithAuth).toHaveBeenCalledOnce();
   });
 
+  // 【補足】認証付きオープンの準備が失敗した場合（例: ループバック以外のホスト名）、
+  // ポートを listen する前（runQwenServe を呼ぶ前）にエラーメッセージを stderr に出して
+  // 終了コード 1 で終了することを検証する。process.exit は本当に終了すると
+  // テストランナーごと止まるので、例外を投げるモックに差し替えて観察している。
   it('exits before listen when authenticated-open preparation fails', async () => {
     useTempQwenHome();
 
@@ -259,6 +301,10 @@ describe('serve fast path --open import boundary', () => {
     );
   });
 
+  // 【補足】`--open-with-auth` の場合、ブラウザを開く関数 maybeOpenWebShellBrowser に
+  // 第 2 引数 open=true と第 3 引数 manualFallbackWhenIneligible=true が渡されることを検証する。
+  // 後者は、ブラウザを自動起動できない環境（SSH 先など）でもトークン付き URL を表示して
+  // 手動で開けるようにするためのフラグ（commands/serve.ts の maybeOpenWebShellBrowser 参照）。
   it('forwards authenticated manual fallback to the browser opener', async () => {
     useTempQwenHome();
 
@@ -284,6 +330,8 @@ describe('serve fast path --open import boundary', () => {
     );
   });
 
+  // 【補足】ランタイムの起動が失敗（runtimeReady が reject）した場合、commands/serve.js は
+  // 最後まで import されず、ブラウザも開かず、デーモンを close して終了コード 1 で終了することを検証する。
   it('skips importing the full serve command opener when runtime startup fails', async () => {
     useTempQwenHome();
 

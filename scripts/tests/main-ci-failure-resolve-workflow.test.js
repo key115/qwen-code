@@ -17,6 +17,18 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
+// 【補足】このファイルの役割:
+// GitHub Actions ワークフロー .github/workflows/main-ci-failure-resolve.yml（以下「リゾルバー」）の
+// 契約（contract）を固定するメタテスト。リゾルバーは、main ブランチの CI が緑（成功）に戻ったときに
+// .github/workflows/main-ci-failure-issue.yml（以下「レポーター」）が過去に起票した
+// 「Main CI failed: …」Issue を自動クローズする。
+// テストは 2 段構成:
+//   1. 静的チェック: YAML をパースし、トリガー・if 条件・権限・スクリプト文字列を検証する。
+//   2. リプレイ（replay）: ワークフローの run スクリプトを一時ディレクトリで bash 実行し、
+//      `gh` コマンドを偽物（スタブ）に差し替えて、どの Issue を close したかを記録・検証する。
+// AGENTS.md の規約により、ワークフロー YAML を変更したらこのテストも合わせて更新する必要がある。
+// 【補足】Java でいう JUnit の代わりに vitest を使っている。describe = テストクラス、it = テストメソッドに相当。
+
 const root = resolve(import.meta.dirname, '../..');
 const workflow = readFileSync(
   join(root, '.github/workflows/main-ci-failure-resolve.yml'),
@@ -35,6 +47,10 @@ const script = job.steps.find(
 ).run;
 // Replay uses bash plus jq; the static workflow checks above still run where
 // those documented test prerequisites are absent.
+// リプレイ（実際にスクリプトを再生するテスト）には bash と jq が必要。これらの前提ツールが
+// 無い環境でも、上の静的なワークフロー検査は実行される。
+// 【補足】replayable が false のとき、下の it.skipIf(!replayable) のテストはスキップされる
+// （Windows や jq 未インストール環境で CI を落とさないため）。
 const replayable =
   process.platform !== 'win32' &&
   spawnSync('bash', ['--version']).status === 0 &&
@@ -45,6 +61,10 @@ describe('main CI failure resolver', () => {
     // The reporter files by workflow; a resolver that misses one leaves that
     // family open forever, and a resolver that watches an unfiled workflow
     // would close issues nobody created.
+    // レポーターはワークフロー単位で Issue を起票する。リゾルバーがそのうち 1 つでも監視し漏らすと
+    // そのワークフロー系列の Issue は永遠に開いたままになり、逆にレポーターが起票しない
+    // ワークフローを監視すると、誰も作っていない Issue を閉じようとしてしまう。
+    // 【補足】そのため両 YAML の on.workflow_run.workflows をソートして完全一致させている。
     expect([...yml.on.workflow_run.workflows].sort()).toEqual(
       [...reporter.on.workflow_run.workflows].sort(),
     );
@@ -61,6 +81,15 @@ describe('main CI failure resolver', () => {
     // The dispatch arm mirrors the
     // reporter's: SDK Java runs on dispatch and schedule only, so without it
     // that whole family never retires.
+    // if 式全体を文字列として固定（pin）することで、後から条件の枝が追加されて別の PR 用
+    // ワークフローが通ってしまうのを防ぐ。PR ワークフローのジョブ成功は「main の退行（regression）が
+    // 解消した」証明にはならないため。workflow_dispatch の枝はレポーター側と対になっている:
+    // SDK Java は手動実行（dispatch）とスケジュールでしか走らないので、この枝が無いと
+    // SDK Java 系列の Issue は永遠にクローズされない。
+    // 【補足】GitHub Actions の `${{ ... }}` 式は YAML 上ではただの文字列なので、toBe で完全一致比較できる。
+    // 条件の要約: (リポジトリが本家) かつ (実行結果が success) かつ
+    //   [ main への push / 一部ワークフローの schedule ] または [ main での SDK Java の手動実行 ]
+    //   または [ Managed Agent gate の PR / PR レビュー実行 ]。
     expect(job.if).toBe(
       "${{ github.repository == 'QwenLM/qwen-code' && " +
         "github.event.workflow_run.conclusion == 'success' && " +
@@ -81,6 +110,8 @@ describe('main CI failure resolver', () => {
       issues: 'write',
       'pull-requests': 'read',
     });
+    // 【補足】concurrency をレポーターの起票ジョブと同じにすることで、起票とクローズが同時に走って
+    // 競合（起票直後にクローズされる等）するのを防ぐ。トークンは GITHUB_TOKEN（github.token）を使う。
     expect(job.concurrency).toEqual(reporter.jobs.file_issue.concurrency);
     expect(job.steps[0].env.GH_TOKEN).toBe('${{ github.token }}');
   });
@@ -88,28 +119,52 @@ describe('main CI failure resolver', () => {
   it('closes only issues this run proves are resolved', () => {
     // Age guard: an issue a newer failing run just touched is not covered by
     // this green run.
+    // 経過時間ガード（age guard）: この緑の実行が始まった後に、より新しい失敗実行が更新した
+    // Issue は、この緑の実行ではカバーされない（閉じてはいけない）。
     expect(script).toContain('.updatedAt < $run_started');
     // Per-signature issues are not closed by a green run that skipped the leg
     // they name, so every failing job in the body must be a successful job of
     // this run.
+    // シグネチャ単位の Issue は、それが名指しするジョブ（leg）をスキップした緑の実行では
+    // 閉じない。つまり本文に書かれた失敗ジョブはすべて、この実行で成功したジョブでなければならない。
+    // 【補足】grep -Fxq は「固定文字列・行全体一致・出力なし」で、成功ジョブ一覧ファイルに
+    // そのジョブ名の行があるかを判定する。
     expect(script).toContain('grep -Fxq -- "${job_name}" "${green_jobs}"');
     expect(script).toContain('--reason completed');
     // Closing the whole family on a run with no successful jobs would retire
     // issues a skipped lane never disproved.
+    // 成功ジョブが 1 つも無い実行で系列全体を閉じると、スキップされたレーンが
+    // 実際には「直った」と証明していない Issue まで閉じてしまう。
     expect(script).toContain('recorded no successful jobs; closing nothing');
     // The reporter owns the PAT fallback; the resolver only needs to read its
     // own run and write issues, so it must not add a second copy of that
     // secret path.
+    // PAT（Personal Access Token）へのフォールバックはレポーター側の責務。リゾルバーは自分の実行を
+    // 読み Issue を書くだけなので、そのシークレット経路の 2 つ目のコピーを持ち込んではならない。
+    // 【補足】最後の toContain は、PR ゲート実行時に「その commit が属する PR」を API で調べる経路の存在確認。
     expect(script).not.toContain('CI_DEV_BOT_PAT');
     expect(script).toContain('/commits/${RUN_HEAD_SHA}/pulls');
   });
 
   it('matches the reporter’s title families', () => {
+    // 【補足】レポーターが付ける Issue タイトルの 3 形式（完全一致 / 「— シグネチャ」付き /
+    // 「on コミット」付き）を jq でマッチできることを確認する。形式がずれると対象 Issue を見つけられない。
     expect(script).toContain('(.title == $family)');
     expect(script).toContain('startswith($family + " — ")');
     expect(script).toContain('startswith($family + " on ")');
   });
 
+  // 【補足】リゾルバーの run スクリプトを隔離環境で実行するテスト用ヘルパー。
+  // 手順:
+  //   1. 一時ディレクトリを作り、Issue 一覧（issues.json）、各 Issue の詳細（views/issue-N.json）、
+  //      この実行で成功したジョブ一覧（green-jobs.txt）を書き出す。
+  //   2. bin/gh に偽の gh コマンド（シェルスクリプト）を置き、PATH の先頭に追加する。
+  //      偽 gh は呼ばれた引数を GH_CALL_LOG に追記し、サブコマンドに応じて用意したファイルを返す
+  //      （api …/pulls → PR 関連付けの有無、api → 成功ジョブ、issue list/view → JSON、issue close → 何もしない）。
+  //   3. ワークフローが本番で受け取る環境変数（RUN_ID, RUN_STARTED_AT など）を擬似的に与えて bash 実行する。
+  //   4. 実行結果と gh 呼び出しログを返す。テストはログに 'issue close N' があるかで判定する。
+  // 【補足】引数の `{ issues, ..., runEvent = 'push' }` は分割代入（destructuring）+ デフォルト値。
+  // Java の名前付き引数ビルダーに近い使い方。
   function runResolver({
     issues,
     views,
@@ -183,6 +238,8 @@ describe('main CI failure resolver', () => {
     }
   }
 
+  // 【補足】`gh issue list` が返す 1 件分の Issue（一覧用の簡易形）を作る。updatedAt の既定値は
+  // RUN_STARTED_AT（12:00）より前なので、既定では経過時間ガードを通過する。
   function listedIssue(number, author, updatedAt = '2026-11-26T11:00:00Z') {
     return {
       number,
@@ -192,6 +249,9 @@ describe('main CI failure resolver', () => {
     };
   }
 
+  // 【補足】`gh issue view` が返す詳細形の Issue を作る。本文末尾にレポーターが付ける
+  // HTML コメントのマーカー（qwen-managed-agent-ci-failure:…）を入れ、「レポーター所有の記録」と
+  // 認識させる。overrides で任意のフィールド（state, comments など）を上書きできる（スプレッド構文 `...`）。
   function issueView(number, body, overrides = {}) {
     return {
       number,
@@ -206,6 +266,10 @@ describe('main CI failure resolver', () => {
     };
   }
 
+  // 【補足】検証内容: レポーター（bot）が作った #101 だけを閉じ、人間が作った #102 は
+  // 詳細取得（issue view）すらしないこと。#101 には bot の「失敗ジョブを含まないコメント」と
+  // 人間が書いたマーカー付きコメントがあるが、どちらも「最新の認識可能な記録」としては無視され、
+  // 本文の Linux unit tests が成功ジョブに含まれるので close される。
   it.skipIf(!replayable)(
     'closes only a reporter-owned issue whose latest recognizable record is covered',
     () => {
@@ -240,6 +304,8 @@ describe('main CI failure resolver', () => {
     },
   );
 
+  // 【補足】検証内容: 旧形式（インデント付きの "Failed jobs:" リスト）の Issue でも失敗ジョブ名を
+  // 読み取れること。Windows unit tests はこの実行で成功していないので閉じない。
   it.skipIf(!replayable)(
     'keeps a legacy indented job list open when that job was not green',
     () => {
@@ -260,6 +326,13 @@ describe('main CI failure resolver', () => {
     },
   );
 
+  // 【補足】検証内容: Managed Agent gate（PR 上で走るゲート）の失敗 Issue は、
+  // 「同じ PR」かつ「同じコミット」の緑の実行でしか閉じないこと。4 ケースを順に確認する:
+  //   1. 同じ PR（prAssociation=true）・同じコミット（本文の短縮 SHA で始まる headSha）→ #501 を閉じる
+  //   2. 別 PR（prAssociation=false）→ #502 は閉じない
+  //   3. 同じ PR だがコミットが作り直された（SHA 不一致）→ #503 は閉じない
+  //   4. SHA は一致するが PR 関連付けが無い → #504 は閉じない
+  // 【補足】PR の緑は main の退行解消を意味しないため、無関係な PR で誤って閉じないことが重要。
   it.skipIf(!replayable)(
     'retires a PR gate failure only on the same PR and commit',
     () => {
@@ -327,6 +400,9 @@ describe('main CI failure resolver', () => {
     },
   );
 
+  // 【補足】検証内容: 旧来のワークフロー ID（app/github-actions）が書いた過去形式のレポート
+  // （コミット単位 / シグネチャ単位の 2 種類のマーカー）も、ジョブが成功していれば閉じられること。
+  // it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）で、$name がテスト名に埋め込まれる。
   it.skipIf(!replayable).each([
     { name: 'per-commit', marker: 'qwen-main-ci-failure' },
     { name: 'per-signature', marker: 'qwen-main-ci-failure-sig' },
@@ -350,6 +426,8 @@ describe('main CI failure resolver', () => {
     },
   );
 
+  // 【補足】検証内容: 再発時にレポーターがコメントで追記した失敗ジョブ（macOS unit tests）が
+  // 本文（Linux unit tests）より優先されること。最新の失敗は macOS なので、Linux だけ緑でも閉じない。
   it.skipIf(!replayable)(
     'uses the newest reporter failure comment instead of the stale issue body',
     () => {
@@ -376,6 +454,10 @@ describe('main CI failure resolver', () => {
     },
   );
 
+  // 【補足】検証内容: クローズ直前に Issue の詳細を取り直して状態を再確認すること。
+  //   - #401: 最新の bot コメントがジョブ一覧を含まない（認識できない記録）→ 閉じずにログを出す
+  //   - #402: 詳細の updatedAt が実行開始時刻と同じ（一覧取得後に更新された）→ 閉じない
+  //   - #403: 既に CLOSED → 閉じ直さない
   it.skipIf(!replayable)(
     're-checks issue state before closing and leaves unrecognized records open',
     () => {

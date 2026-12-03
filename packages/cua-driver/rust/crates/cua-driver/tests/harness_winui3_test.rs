@@ -45,6 +45,20 @@ use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
 
+// 【補足】このファイルの役割: WinUI3 製のテストアプリ（test-apps/harness-winui3）を実際に起動し、
+// cua-driver が UI Automation（UIA: Windows 標準のアクセシビリティ API）経由で要素を読み取り・操作できるかを確認する。
+// 共通の流れ（run_case / run_background_case）:
+//   1. ドライバー（McpDriver）を起動 → 2. ハーネスアプリを Job Object 内で起動 → 3. メインウィンドウを探す →
+//   4. UIA ツリーが準備完了になるまで待つ → 5. 各テスト本体で get_window_state（capture_mode="ax"）から
+//      AutomationId（id=...）で要素番号を引き、click / type_text / set_value を delivery_mode="background" で実行 →
+//   6. 再度ツリーを取得し、アプリが表示するミラー文字列（mirror=..., agreed=True, prio=High 等）で結果を判定する。
+// background の各ケースでは、sentinel（前面の監視ウィンドウ）でユーザーの画面を乱していないことも同時に検証する。
+// UIA の「パターン」（Invoke / Toggle / SelectionItem / ExpandCollapse / Value / RangeValue）は、
+// コントロールが提供する操作の種類。ボタンなら Invoke、チェックボックスなら Toggle のように、
+// 座標クリックの代わりにパターンを直接呼ぶことで、ウィンドウを前面に出さずに操作できる。
+// 【注意: 実装との差異】冒頭の説明は CommandBarFlyout を検証対象に挙げているが、このファイルには
+// フライアウトを開くテストは無い（smoke で btn-open-flyout ボタンの存在を確認するだけ）。
+
 /// Resolve the WinUI3 harness exe — the `HARNESS_WINUI3_EXE` override wins (if it
 /// points at an existing file), else the built path under `test-apps/`.
 ///
@@ -83,6 +97,9 @@ fn launch_winui3(driver: &mut McpDriver) -> Option<u32> {
     Some(pid)
 }
 
+// 【補足】WinUI3 のアプリはウィンドウ表示後も UIA ツリーの構築が遅れることがある。
+// 本文マーカー（HARNESS_TEXT_MARKER_v1）とチェックボックス（chk-agreed）がツリーに現れるまで、
+// 最大 20 秒 100ms 間隔でポーリングする。これをしないと、要素が見つからないという不安定な失敗が起こる。
 fn wait_for_winui3_ready(driver: &mut McpDriver, pid: u32, window_id: u64) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -105,6 +122,9 @@ fn wait_for_winui3_ready(driver: &mut McpDriver, pid: u32, window_id: u64) {
     }
 }
 
+// 【補足】全テスト共通の前処理をまとめた実行関数。test クロージャには (pid, window_id, driver) が渡され、
+// Observation（結果）を返す。前面（foreground）や読み取り専用ケースではここで録画を開始するが、
+// background ケースは run_with_background_oracles が sentinel の準備後に録画を始めるため、ここでは開始しない。
 fn run_case(
     case: cua_driver_testkit::e2e::CaseSpec,
     test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation,
@@ -127,6 +147,9 @@ fn run_case(
     });
 }
 
+// 【補足】背面配信ケース用ラッパー。native_background_case で「FixtureState + Focus/ZOrder/NoLeakedInput/Cursor」を
+// 判定項目とするセルを宣言し、本体を run_with_background_oracles の中で実行する。
+// 観測で乱れが見つかれば panic、合格した判定項目に FixtureState（本体内の assert が通ったこと）を加えて結果にする。
 fn run_background_case(
     action: &str,
     route: DriverRoute,
@@ -149,6 +172,8 @@ fn run_background_case(
     );
 }
 
+// 【補足】スモークテスト（最低限動くかの確認）。AX ツリーを取得し、主要ボタンの AutomationId、
+// 本文マーカー、カウンターの初期値 counter=0 が含まれることを確認する。これが通らなければ他のテストも意味がない。
 #[test]
 #[ignore]
 fn harness_winui3_smoke() {
@@ -197,6 +222,10 @@ fn harness_winui3_smoke() {
     );
 }
 
+// 【補足】verify_state ツール（期待する UI 状態を宣言し、満たされるまで待って判定するツール）の検証。
+// ウィンドウの存在、「Increment」ボタンが有効、「I agree」チェックボックスが未選択、の 3 条件を指定し、
+// status=satisfied、stable=true（連続 2 回のサンプルで同じ結果＝一瞬だけ満たしたのではない）、
+// 最終状態の PNG 画像が証跡として返ること、を確認する。
 #[test]
 #[ignore]
 fn harness_winui3_verify_state() {
@@ -267,6 +296,9 @@ fn harness_winui3_verify_state() {
     );
 }
 
+// 【補足】TextBox（txt-input）に背面のまま文字入力し、アプリ側のミラー表示（mirror=winui3-typed）で
+// 実際に値が入ったことを確認する。DriverRoute::UiaValue は「UIA の ValuePattern で値を書く経路」を期待する宣言。
+// snapshot_id を渡すのは、取得時点と違う要素を誤って操作しないため（protocol_element_token_test.rs 参照）。
 #[test]
 #[ignore]
 fn harness_winui3_type_text() {
@@ -299,6 +331,9 @@ fn harness_winui3_type_text() {
     });
 }
 
+// 【補足】XAML Popup（別ウィンドウを持たず、同じ HWND 内に描画されるポップアップ）を開くボタンを背面クリックし、
+// ポップアップの中身（XAML_POPUP_MARKER_v1）が UIA ツリーに現れることを確認する。
+// 別 HWND を持たないため、ウィンドウ単位で探すと見落としやすい。エージェントがポップアップを見失わないための回帰テスト。
 #[test]
 #[ignore]
 fn harness_winui3_xaml_popup_open() {
@@ -449,6 +484,10 @@ fn harness_winui3_radio_select() {
 /// ていれば `detect_cached_actions` が `set_value` を報告するので、Slider の親要素に
 /// ツリーの平坦化リストの `[N]` インデックスが付く。`set_value` は RangeValuePattern も
 /// 使うため、WinUI3 Slider への値の書き込みを一連の操作として確認できる。
+///
+/// 【注意: 実装との差異】前半の「set_value は ValuePatternId だけを照会し、何も設定されないまま終わる」は
+/// 修正前の古い記述。後半の説明とテスト本体（set_value が成功しスライダー値が動くことを assert）のとおり、
+/// 現在は RangeValuePattern へのフォールバックが実装済みである。
 #[test]
 #[ignore]
 fn harness_winui3_slider_set_value() {
@@ -478,6 +517,7 @@ fn harness_winui3_slider_set_value() {
                 serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
             );
             let text = post.text();
+            // 【補足】slider_value= を含む行のうち、初期値 0 のままではない行が 1 つでもあれば「動いた」と判断する。
             let advanced = text
                 .lines()
                 .any(|l| l.contains("slider_value=") && !l.contains("slider_value=0\""));

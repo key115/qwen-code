@@ -10,6 +10,14 @@ import { GREP_TOOL_PREAMBLE } from './grep-common.js';
 
 /**
  * Returns the description for `Grep` (ripgrep variant).
+ *
+ * 日本語
+ * `Grep` ツール（ripgrep 版）の説明文を返す。
+ * 【補足】このファイルの役割: CORE_TOOL_SET.GrepRipgrep（model-family-sets/core-tool-set.ts）の説明文で、
+ * tools/ripGrep.ts のツール定義から使われる。
+ * 出力モード（content / files_with_matches / count）、glob・type による絞り込み、ripgrep の正規表現では
+ * `{` `}` のエスケープが必要なこと、行をまたぐ検索には multiline: true が必要なことを LLM に教えている。
+ * テンプレートリテラル内の `\\s` は、JS の文字列としては `\s`（バックスラッシュ 1 つ + s）になる。
  */
 export function getGrepRipgrepDescription(): string {
   return `A powerful search tool built on ripgrep

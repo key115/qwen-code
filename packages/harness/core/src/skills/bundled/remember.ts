@@ -8,11 +8,22 @@
 /**
  * @fileoverview `/remember` bundled skill — reviews the user's auto-memory
  * landscape and proposes promotions/cleanup across memory layers.
+ *
+ * 日本語
+ * `/remember` バンドルスキル。ユーザーの自動メモリ（auto-memory）全体を見直し、メモリ層をまたいだ
+ * 昇格（promotion）や整理（cleanup）を提案する。
+ *
+ * 【補足】メモリ層とは: (1) モデルが自動で記録する auto-memory、(2) チーム共有のプロジェクト用
+ * コンテキストファイル（例: QWEN.md）、(3) 個人用のローカルコンテキストファイル。
+ * このスキルは各エントリの適切な置き場所・重複・矛盾をレポートさせるだけで、承認なしに変更はさせない。
+ * index.ts の initBundledSkills() から、config があるときだけ登録される。
  */
 
 import type { Config } from '../../config/config.js';
 import type { BundledSkillRegistrar } from './index.js';
 
+// 【補足】プロジェクト用・ローカル用のコンテキストファイル名を Config から取得し、プロンプトに埋め込む。
+// ファイル名はブランドや設定で変わるため、固定文字列にせず実行時に決めている。
 function buildPrompt(config: Config): string {
   const projectMd = config.getCurrentContextFileName();
   const localMd = config.getAllLocalContextFileNames()[0];
@@ -72,6 +83,9 @@ If auto-memory is empty, say so and offer to review ${projectMd} for cleanup.
 `;
 }
 
+// 【補足】isEnabled で、設定で自動メモリが有効なときだけ使えるようにしている。
+// whenToUse はあるが disableModelInvocation: true なので、実際にはユーザーが /remember と打ったときだけ使われる。
+// 引数があれば「Additional context from user」節として末尾に付け足す。
 export function registerRememberSkill(
   registrar: BundledSkillRegistrar,
   config: Config,

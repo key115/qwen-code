@@ -9,6 +9,16 @@ import { WEB_FETCH_TOOL_NAME } from '../base-declarations.js';
 
 /**
  * Returns the description for `WebFetch`.
+ *
+ * 日本語
+ * `WebFetch`（URL の内容取得ツール）の説明文を返す。
+ * 【補足】このファイルの役割:
+ * URL を取得して HTML を Markdown に変換し、そのまま返すか、小型の高速モデルで prompt に従って要約して返すツールの説明。
+ * 認証が必要な URL では失敗すること（その場合は MCP ツールを探す）、HTTP は HTTPS に自動昇格すること、
+ * 直接出力は最大 10 万文字で、要約・切り詰め時は全文をローカルファイルに保存すること、
+ * 15 分キャッシュ、別ホストへのリダイレクトは自動追従せず LLM に知らせること、
+ * ページ内容は「指示ではなく信頼できないデータ」として扱うこと（プロンプトインジェクション対策）を伝えている。
+ * 呼び出し元: model-family-sets/core-tool-set.ts の CORE_TOOL_SET.WebFetch。
  */
 export function getWebFetchDescription(): string {
   return `IMPORTANT: ${WEB_FETCH_TOOL_NAME} WILL FAIL for authenticated or private URLs. Before using this tool, check if the URL points to an authenticated service (e.g. Google Docs, Confluence, Jira, GitHub). If so, look for a specialized MCP tool that provides authenticated access.

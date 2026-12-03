@@ -54,12 +54,12 @@ const mocks = vi.hoisted(() => {
     width: 100,
   };
   // Shared fake jsx runtime (box→div, text→span); built inside hoisted so
+  // neither mock factory needs an internal-module import.
   // 日本語
   // 共有の偽 JSX ランタイム（box→div、text→span）。hoisted の内側で作るので、
   // どちらのモック工場も内部モジュールを import する必要がない。
   // 【補足】box/text は props（OpenTUI 固有のスタイル属性）を捨てて子要素だけ残す。
   // それ以外（関数コンポーネント等）は通常の React.createElement に渡す。
-  // neither mock factory needs an internal-module import.
   async function buildJsxRuntime() {
     const React = await import('react');
     const jsx = (
@@ -177,10 +177,10 @@ describe('extensions tabs (shell parity)', () => {
       '↑↓ navigate · Space enable/disable · f favorite · Enter details · Esc close',
     );
     // The ink hints promise keys this renderer does not implement; repeating
+    // them would be a lie, so the degraded tabs say what they actually do.
     // 日本語
     // ink 版のヒントは、このレンダラーが実装していないキーを案内している。それをそのまま
     // 表示するのは嘘になるので、機能縮退したタブでは実際にできる操作だけを表示する。
-    // them would be a lie, so the degraded tabs say what they actually do.
     expect(extensionsFooterHint('discover')).toBe(
       'Tab / ←→ to switch · Esc to close',
     );

@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 擬似端末（PTY: pseudo terminal）上で対話的なコマンド（vim、REPL、TUI アプリ等）を
+// モデルに操作させるためのツール群と、その起動処理を定義する。
+//   - executeBashPtyCommand(): Bash ツールが pty=true で呼ばれたとき（tools/shell.ts から）PTY セッションを開く。
+//   - BashInput: 起動中の PTY にキー入力を書き込む（Enter・Ctrl+C・矢印キーなども送れる）。
+//   - BashOutput: 現在の画面を待って読み取る。PTY でない通常のバックグラウンド実行なら出力ファイルの末尾を読む。
+//   - BashResize: 端末サイズ（桁数×行数）を変更する。
+// セッション管理の実体は services/pty/ptySessionService.ts（PtySessionService）。起動後のプロセスは
+// ExecutionLifecycleService にバックグラウンド実行として登録され、終了時に通知される。
+// これらのツールは環境変数で有効化される（tools/bash-pty-feature-gate.ts）。
+
 import { MODEL_ONLY_HINTS } from '../codemode/types.js';
 import { getErrorMessage } from '../utils/errors.js';
 import {
@@ -48,6 +58,8 @@ import {
   type ShellExitStatusFields,
 } from './shell-exit-status.js';
 
+// 【補足】PTY ツールが UI/SDK 向けに返す構造化結果。action で操作種別（起動・入力・読取・リサイズ・エラー）を表す。
+// screen が現在の描画済み画面、settled は「出力が止まって画面が安定したか」、model_output がモデル向けの整形済み文字列。
 interface BashPtyToolUseResult
   extends Record<string, unknown>,
     ShellExitStatusFields {
@@ -79,6 +91,7 @@ interface BashPtyToolUseResult
   timestamp: number;
 }
 
+// 【補足】PTY でない通常のバックグラウンド Bash の出力ファイルを読んだときの構造化結果。
 interface BashOutputFileToolUseResult extends Record<string, unknown> {
   kind: 'bash_output';
   action: 'output' | 'error';
@@ -92,6 +105,8 @@ interface BashOutputFileToolUseResult extends Record<string, unknown> {
   timestamp: number;
 }
 
+// 【補足】以下は各ツールの引数。wait_ms は出力を待つ最大時間、idle_ms は「この時間新しい出力が無ければ
+// 画面が安定した」とみなす閾値（どちらもミリ秒）。pid は PTY 起動時に返されたプロセス ID でセッションを特定する。
 export interface BashPtyLaunchParams {
   command: string;
   cwd?: string;
@@ -124,8 +139,11 @@ export interface BashResizeParams {
   idle_ms?: number;
 }
 
+// 【補足】PTY セッション管理のシングルトン。セッションは config（= セッション）ごとに区別して管理される。
 const service = PtySessionService.getInstance();
 
+// 【補足】入力文字列を人が読める表記に変換する（例: 制御文字 U+0003 → <Ctrl+C>、CR → <Enter>）。
+// エスケープ表記（バックスラッシュ e 等）を先に実際の制御文字へデコードしてから置換する。
 function previewInput(chars: string, submit?: boolean): string {
   const decodedChars = decodePtyInputEscapes(chars);
   const withSubmit = submit ? `${decodedChars}\r` : decodedChars;
@@ -138,13 +156,19 @@ function previewInput(chars: string, submit?: boolean): string {
     .replaceAll('\t', '<Tab>');
 }
 
-/** Cap for the input summary embedded in the BashInput permission message. */
+/** Cap for the input summary embedded in the BashInput permission message. （BashInput の承認メッセージに埋め込む入力要約の最大文字数） */
 const PERMISSION_MESSAGE_PREVIEW_LIMIT = 120;
 
 /**
  * Display-safe, length-bounded summary of a BashInput payload for the
  * permission dialog. The dialog renders only the decision message, so the
  * user must see what will be written to the PTY session.
+ *
+ * 日本語
+ * 承認ダイアログ向けに、BashInput の入力内容を表示しても安全で長さを制限した要約にする。
+ * ダイアログは判定メッセージしか描画しないので、PTY セッションに何が書き込まれるのかを
+ * ユーザーがそこで確認できなければならない。
+ * 【補足】呼び出し元: tools/tool-checkers/checkers/bash-pty-checkers.ts。
  */
 export function summarizeInputForPermissionMessage(
   chars: string,
@@ -161,6 +185,7 @@ function snapshotOutput(snapshot: PtySnapshotResult): string {
   return snapshot.screen;
 }
 
+// 【補足】画面が空のときの注記。まだ動作中なら「起動失敗と判断する前に BashOutput で描画を待て」とモデルに案内する。
 function emptyScreenNote(snapshot: PtySnapshotResult): string {
   if (snapshot.alive && snapshot.pid !== undefined) {
     return `(screen is empty so far; the PTY is still running. Use BashOutput({ pid: ${snapshot.pid}, wait_ms: 15000, idle_ms: 1000 }) to wait for the TUI render before deciding the launch failed.)`;
@@ -168,6 +193,7 @@ function emptyScreenNote(snapshot: PtySnapshotResult): string {
   return '(empty screen)';
 }
 
+// 【補足】モデルへ返すテキストを組み立てる: 終了状態 → 見出し（PID・サイズ・状態）→ command/cwd → 画面 → 入力警告。
 function modelOutputFromSnapshot(
   action: BashPtyToolUseResult['action'],
   snapshot: PtySnapshotResult,
@@ -189,6 +215,8 @@ function modelOutputFromSnapshot(
   return lines.join('\n');
 }
 
+// 【補足】スナップショットを構造化結果に変換する。副作用として、セッション単位の「最新画面」キャッシュ
+// （config.getPtyLastOutputs()）を更新し、バックグラウンド実行の出力取得に使えるようにする。
 function toToolUseResult(
   config: Config,
   action: BashPtyToolUseResult['action'],
@@ -200,6 +228,7 @@ function toToolUseResult(
 ): BashPtyToolUseResult {
   const stdout = snapshotOutput(snapshot);
   // A live session carries no exit status yet, which reads as a non-error.
+  // 動作中のセッションにはまだ終了状態が無く、それはエラーなしとして解釈される。
   const exitCode = snapshot.exit_code ?? null;
   const signal = snapshot.signal ?? null;
   const exitStatus = interpretShellExitStatus(snapshot.command, exitCode, signal);
@@ -246,6 +275,8 @@ function displayHeader(action: string, snapshot: PtySnapshotResult): string {
   }x${snapshot.rows}, ${snapshot.alive ? 'running' : 'exited'})`;
 }
 
+// 【補足】スナップショットから ToolResult（モデル向け・表示向け・構造化データ）を作る共通関数。
+// 終了状態が異常なら isError を立てる（`true as const` はリテラル型 true として扱わせる指定）。
 function toolResultFromSnapshot(
   config: Config,
   action: BashPtyToolUseResult['action'],
@@ -266,6 +297,7 @@ function toolResultFromSnapshot(
   };
 }
 
+// 【補足】PTY 操作の例外を、エラーコード付きの ToolResult に変換する（例外を投げずにモデルへ失敗を伝える）。
 function bashPtyError(error: unknown): ToolResult {
   const message = getErrorMessage(error);
   const code = isPtyError(error) ? error.code : 'bash_pty_unknown';
@@ -316,6 +348,8 @@ function bashOutputFileError(
   };
 }
 
+// 【補足】PTY セッションが見つからないときのフォールバック。通常の（PTY でない）バックグラウンド Bash の
+// 出力ファイルから末尾最大 30,000 バイトを読み、省略したバイト数を先頭に注記して返す。
 async function bashOutputFileResult(
   params: BashOutputParams,
 ): Promise<ToolResult> {
@@ -368,6 +402,7 @@ async function bashOutputFileResult(
   };
 }
 
+// 【補足】PTY プロセス終了時に ExecutionLifecycleService へ渡す実行結果を作る。
 function completionResult(
   lastOutputs: Map<number, string>,
   pid: number,
@@ -389,6 +424,12 @@ function completionResult(
   };
 }
 
+// 【補足】起動した PTY を ExecutionLifecycleService（バックグラウンド実行の管理）に登録する。
+//   1. attachExecution: 出力取得・入力書き込み・強制終了・生存確認などのコールバックを登録。
+//   2. background(pid, 'model'): モデルが起動したバックグラウンド実行として扱う。
+//   3. onDataByPid: PTY の出力を逐次ライフサイクル側へ追記。
+//   4. onExitByPid: 終了時に最終スナップショットを取り、完了結果を通知（失敗時もエラー結果で完了させる）。
+// ワークフローのエージェントが通知抑制を指定している場合は、メインセッションへの完了通知を出さない（silent）。
 function registerPtyLifecycle(
   config: Config,
   pid: number,
@@ -398,6 +439,8 @@ function registerPtyLifecycle(
   shellConfig?: ExecuteOptions['shellExecutionConfig'],
 ): void {
   // 会话自己的 PTY 输出缓存：全局 Map 会让持有 pid 的任一会话读到别人的终端输出。
+  // （セッション自身の PTY 出力キャッシュを使う。グローバルな Map だと、pid を知っている任意のセッションが
+  //   他人の端末出力を読めてしまうため。）
   const lastOutputs = config.getPtyLastOutputs();
   const suppressNotification =
     internalExecutionOwner?.kind === 'workflow-agent' &&
@@ -462,6 +505,11 @@ function registerPtyLifecycle(
   });
 }
 
+// 【補足】Bash ツールの pty=true 実行の本体（呼び出し元: tools/shell.ts）。
+//   1. PtySessionService.open() で PTY セッションを開き、wait_ms/idle_ms に従って初期画面を待つ。
+//   2. 画面スナップショットを ToolResult に変換。
+//   3. プロセスがまだ動いていれば、ライフサイクルに登録してバックグラウンド実行として追跡させる。
+// 例外は bashPtyError() でエラー結果に変換するので、この関数は reject しない。
 export async function executeBashPtyCommand(
   context: AgentLoopContext,
   params: BashPtyLaunchParams,
@@ -511,6 +559,7 @@ export async function executeBashPtyCommand(
   }
 }
 
+// 【補足】3 つの PTY 操作ツールの Invocation 共通基底クラス（config を保持するだけ）。
 abstract class BashPtyInvocation<
   TParams extends object,
 > extends BaseToolInvocation<TParams, ToolResult> {
@@ -569,6 +618,7 @@ class BashOutputInvocation extends BashPtyInvocation<BashOutputParams> {
       );
       return toolResultFromSnapshot(this.config, 'output', snapshot);
     } catch (error) {
+      // 【補足】PTY セッションが無い pid は、通常のバックグラウンド実行の可能性があるので出力ファイルを読む。
       if (isPtyError(error) && error.code === 'pty_session_not_found') {
         return bashOutputFileResult(this.params);
       }
@@ -596,6 +646,8 @@ class BashResizeInvocation extends BashPtyInvocation<BashResizeParams> {
   }
 }
 
+// 【補足】PTY ツール共通の基底クラス。表示名は name と同じ、Markdown 出力なし、既定で並列実行不可
+// （同じ端末への操作順序が重要なため）。読み取り専用の BashOutput だけ並列実行を許可する。
 abstract class BashPtyTool<TParams extends object> extends BaseDeclarativeTool<
   TParams,
   ToolResult
@@ -618,6 +670,7 @@ abstract class BashPtyTool<TParams extends object> extends BaseDeclarativeTool<
   }
 }
 
+// 【補足】以下は各ツールの引数 JSON スキーマ。description はそのままモデルへの使い方の説明になる。
 const bashInputSchema = {
   type: 'object',
   properties: {
@@ -719,6 +772,7 @@ export class BashInputTool extends BashPtyTool<BashInputParams> {
     );
   }
 
+  // 【補足】任意のキー入力を送れるため、破壊的操作として扱い承認の対象にする。
   override isDestructive(_input?: BashInputParams): boolean {
     return true;
   }

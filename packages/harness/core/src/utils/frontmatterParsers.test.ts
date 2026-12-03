@@ -19,6 +19,18 @@ import {
   resolveAgentReasoning,
 } from './frontmatterParsers.js';
 
+// 【補足】このファイルの役割: frontmatterParsers.ts の単体テスト。
+// フロントマター（frontmatter）とは、Markdown ファイル先頭の `---` で囲まれた YAML 部分のこと。
+// エージェント定義（.qwen/agents/*.md）やスキル・スラッシュコマンド定義では、ここに
+// tools / effort / description などを書く。YAML は書き方の自由度が高く、同じ意味でも
+// 文字列・配列・数値・真偽値など型がばらつくため、これらの関数で「ゆるく受け取り、厳密な型に正規化」する。
+// 主な呼び出し元: agents/registry/agentLoader.ts（エージェント定義の読み込み）、スキルローダー、
+// CLI の --tools 系オプション解析など。
+// 各テストは純粋関数に値を渡して戻り値を確認するだけで、モックは使っていない。
+
+// 【補足】CLI 引数やフロントマターのツール一覧文字列を分割する。区切りはカンマと空白の両方。
+// 'Agent(worker, researcher)' のような括弧付きの指定（使える子エージェントの限定）は、
+// 括弧内にカンマや空白があっても 1 項目として扱う必要がある点が肝。
 describe('parseToolListFromCLI', () => {
   it('splits by comma', () => {
     expect(parseToolListFromCLI(['Read,Write,Edit'])).toEqual([
@@ -90,6 +102,8 @@ describe('parseToolListFromCLI', () => {
   });
 });
 
+// 【補足】`string | string[]`（YAML で "Read, Write" とも [Read, Write] とも書ける）を統一的に扱う。
+// 未指定（undefined/null）や不正な型・空配列は null を返し、「既定値をどうするか」は呼び出し側に任せる。
 describe('parseToolListString', () => {
   it('returns null for undefined', () => {
     expect(parseToolListString(undefined)).toBeNull();
@@ -141,6 +155,8 @@ describe('parseToolListString', () => {
   });
 });
 
+// 【補足】エージェント定義の tools。未指定なら undefined ＝「親のツールをすべて継承する」という意味になる。
+// 次の parseSlashCommandToolsFromFrontmatter（未指定 → [] ＝ツールなし）と既定値の意味が逆な点に注意。
 describe('parseAgentToolsFromFrontmatter', () => {
   it('returns undefined for undefined (inherit all tools)', () => {
     expect(parseAgentToolsFromFrontmatter(undefined)).toBeUndefined();
@@ -165,6 +181,7 @@ describe('parseAgentToolsFromFrontmatter', () => {
   });
 });
 
+// 【補足】スキル／スラッシュコマンド定義の allowed-tools / tools。未指定なら空配列（追加で許可するツールなし）。
 describe('parseSlashCommandToolsFromFrontmatter', () => {
   it('returns empty array for undefined (no tools)', () => {
     expect(parseSlashCommandToolsFromFrontmatter(undefined)).toEqual([]);
@@ -189,6 +206,9 @@ describe('parseSlashCommandToolsFromFrontmatter', () => {
   });
 });
 
+// 【補足】effort（モデルの推論にかける労力）の解析。'low' 〜 'max' の名前付きレベル（大文字小文字を区別しない、
+// 'off'/'disabled' は 'none' の別名）か、正の整数（thinkingBudget＝思考に使うトークン数として直接使う）を受け付ける。
+// 0 以下・小数・不正な文字列・その他の型は undefined（＝指定なし扱い）。
 describe('parseEffortValue', () => {
   it('returns undefined for undefined', () => {
     expect(parseEffortValue(undefined)).toBeUndefined();
@@ -248,6 +268,7 @@ describe('parseEffortValue', () => {
   });
 });
 
+// 【補足】正の整数のフィールド（例: 最大ターン数など）を、YAML で文字列 "10" と書かれても受け付けて数値化する。
 describe('parsePositiveIntFromFrontmatter', () => {
   it('returns undefined for undefined/null', () => {
     expect(parsePositiveIntFromFrontmatter(undefined)).toBeUndefined();
@@ -278,6 +299,8 @@ describe('parsePositiveIntFromFrontmatter', () => {
   });
 });
 
+// 【補足】description は文字列のはずだが、YAML では `description: 123` や `description: true` が
+// 数値・真偽値として解釈されてしまう。それらを文字列に変換して受け入れ、オブジェクト・配列・空文字は null にする。
 describe('coerceDescriptionToString', () => {
   it('returns null for undefined/null', () => {
     expect(coerceDescriptionToString(undefined)).toBeNull();
@@ -310,6 +333,8 @@ describe('coerceDescriptionToString', () => {
   });
 });
 
+// 【補足】厳格な真偽値解析。true または文字列 "true"（大文字小文字・前後空白は無視）だけが true で、
+// "yes" や 1 なども含めそれ以外はすべて false（誤って機能が有効になるのを防ぐ安全側の設計）。
 describe('parseBooleanFrontmatter', () => {
   it('returns true for true', () => {
     expect(parseBooleanFrontmatter(true)).toBe(true);
@@ -332,6 +357,8 @@ describe('parseBooleanFrontmatter', () => {
   });
 });
 
+// 【補足】名前付き effort レベルを thinkingBudget（思考トークン数）へ変換する対応表の検証。
+// none=0, low=1024, medium=8192, high=24576, xhigh=49152, max=65536。数値はそのまま通す。
 describe('effortToThinkingBudget', () => {
   it('returns undefined for undefined', () => {
     expect(effortToThinkingBudget(undefined)).toBeUndefined();
@@ -352,6 +379,15 @@ describe('effortToThinkingBudget', () => {
   });
 });
 
+// 【補足】エージェント実行時の最終的な推論設定（thinkingBudget と reasoningEffort の組）を決める。
+// 第 1 引数はフロントマターの effort、第 2 引数は settings / modelConfig で設定された thinkingBudget。
+// ルール:
+//   1. 設定側の thinkingBudget があればそれを優先し、effort は budget から逆算する（両者を矛盾させない＝atomically）
+//      例: 'low' + 16384 → budget 16384、effort 'high'
+//   2. なければフロントマターの effort から budget を求める（数値 effort は budget として使い、レベルを逆算）
+//   3. どちらもなければ undefined
+//   4. 負の budget（-1 など、プロバイダー側で「動的に思考量を決める」ことを表す特別値＝sentinel）は
+//      'none' と誤ってラベル付けせず、reasoningEffort を付けない
 describe('resolveAgentReasoning', () => {
   it('preserves a named frontmatter effort', () => {
     expect(resolveAgentReasoning('low', undefined)).toEqual({

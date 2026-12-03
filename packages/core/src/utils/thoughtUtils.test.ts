@@ -14,6 +14,14 @@ import {
   parseThought,
 } from './thoughtUtils.js';
 
+// 【補足】このファイルの役割: thoughtUtils.ts（LLM の「思考（thinking / reasoning）」出力を扱うユーティリティ）の
+// 単体テスト。検証対象は 3 つ:
+//   - parseThought: 思考テキスト "**件名** 本文" を { subject, description } に分解（UI の思考表示用）
+//   - getThoughtSummary: 応答の thought Part から要約を取り出す。OpenAI 推論由来の Part は分解しない
+//   - isResponsesReasoningSignature: thoughtSignature に入った OpenAI Responses API の推論再送用 JSON を
+//     見分ける（他プロバイダーへ送る際に除去するため）
+
+// 【補足】指定した Part 配列を 1 候補として持つ最小限の LLM 応答オブジェクトを作るヘルパー。
 function responseWithParts(parts: Part[]): GenerateContentResponse {
   return {
     candidates: [
@@ -27,6 +35,8 @@ function responseWithParts(parts: Part[]): GenerateContentResponse {
   } as GenerateContentResponse;
 }
 
+// 【補足】it.each にオブジェクト配列を渡し、テスト名の $name に各ケースの name を埋め込んでいる。
+// 最初の **...** だけを件名とし、残りを本文にする。閉じていない・空の ** などの崩れた入力も確認する。
 describe('parseThought', () => {
   it.each([
     {
@@ -99,6 +109,8 @@ describe('parseThought', () => {
   });
 });
 
+// 【補足】OpenAI の推論テキストは独自の書式を持たないため、'**' を件名と解釈せず本文のまま残す
+// （目印付き Part は createOpenAIReasoningThoughtPart で作る）。思考 Part が無い・空なら null。
 describe('getThoughtSummary', () => {
   it('should preserve OpenAI reasoning thought parts as raw descriptions', () => {
     const response = responseWithParts([
@@ -135,6 +147,10 @@ describe('getThoughtSummary', () => {
   });
 });
 
+// 【補足】OpenAI Responses API では、前ターンの推論内容（暗号化済み encrypted_content、または
+// plaintext: true）を次のリクエストで送り返す必要があり、その情報を Part.thoughtSignature に
+// JSON 文字列として格納している。Gemini など他のプロバイダーの thoughtSignature（不透明なトークン）と
+// 区別するための判定で、誤判定すると他プロバイダーに不正なデータを送ったり、必要な署名を落としたりする。
 describe('isResponsesReasoningSignature', () => {
   const replayPayload = JSON.stringify({
     id: 'rs_68c6c0c9ff5c8191a29b2e78c1a40c83',
@@ -163,6 +179,11 @@ describe('isResponsesReasoningSignature', () => {
     // same way `JSON.parse` itself does, so a payload preceded by a newline
     // or spaces is still recognized (and dropped off a foreign wire) rather
     // than forwarded unchanged.
+    //
+    // 日本語
+    // `startsWith('{')` による事前チェックは、`JSON.parse` 自体と同じように先頭の空白を許容しなければ
+    // ならない。そうすれば改行や空白が前に付いたペイロードも認識され、そのまま転送されずに
+    // 他プロバイダー向けの通信から除去される。
     expect(isResponsesReasoningSignature(`\n  ${replayPayload}`)).toBe(true);
   });
 
@@ -178,6 +199,11 @@ describe('isResponsesReasoningSignature', () => {
     // The SDK types thoughtSignature as string, but the value crosses untyped
     // boundaries — persisted-history restore performs no Part shape validation —
     // so treat a non-string as a native opaque token rather than throwing.
+    //
+    // 日本語
+    // SDK の型定義では thoughtSignature は string だが、実際の値は型のない境界をまたいでくる
+    // （保存済み履歴の復元では Part の形を検証しない）。そのため文字列以外が来ても例外にせず、
+    // プロバイダー固有の不透明なトークンとして扱う。
     expect(isResponsesReasoningSignature(undefined)).toBe(false);
     expect(isResponsesReasoningSignature(null)).toBe(false);
     expect(isResponsesReasoningSignature(1)).toBe(false);

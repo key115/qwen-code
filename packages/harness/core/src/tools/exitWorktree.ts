@@ -25,12 +25,25 @@ import {
 import { EXIT_WORKTREE_TOOL_NAME } from './tool-names.js';
 import { ToolErrorType } from './tool-error.js';
 
+// 【補足】このファイルの役割: モデルが呼び出す ExitWorktree ツールの実装。
+// EnterWorktree ツール（または CLI の --worktree オプション）で入った git worktree（同じリポジトリの
+// 別作業ディレクトリ）から抜け、作業ディレクトリを入る前の場所（originalCwd）へ戻す。
+// - action "keep": worktree とブランチをディスクに残したまま抜ける
+// - action "remove": worktree を削除して抜ける（未コミット変更・未プッシュコミットがあれば
+//   discard_changes: true を明示しない限り拒否する）
+// 実際の後始末は services/worktreeSessionService.ts（finalize / leave）に委譲している。
+// ツール登録は config 側のツールレジストリで行われる（【推測】EnterWorktree と対で登録）。
+
+// 【補足】ツールの入力パラメータ（モデルが JSON で渡す引数）の型。
 export interface ExitWorktreeParams {
-  /** “keep” 保留 Worktree；“remove” 删除 Worktree。 */
+  /** “keep” 保留 Worktree；“remove” 删除 Worktree。 （"keep" は worktree を残す、"remove" は worktree を削除する） */
   action: 'keep' | 'remove';
-  /** Worktree 有变更时，删除操作必须显式确认。 */
+  /** Worktree 有变更时，删除操作必须显式确认。 （worktree に変更があるとき、削除には明示的な確認が必要） */
   discard_changes?: boolean;
 }
+
+// 【補足】1 回のツール呼び出しを表すクラス。BaseDeclarativeTool（ツール定義）が
+// createInvocation() でパラメータごとに生成し、execute() で実処理を行う。
 
 class ExitWorktreeInvocation extends BaseToolInvocation<
   ExitWorktreeParams,
@@ -52,6 +65,14 @@ class ExitWorktreeInvocation extends BaseToolInvocation<
       : 'Exiting worktree (keeping)';
   }
 
+  // 【補足】実行の流れ:
+  // 1. アクティブな worktree セッションが無い／元のディレクトリ（originalCwd）が記録されていなければ何もせず終了
+  // 2. remove 指定でも、このセッションが作成した（lifecycle が 'owner'）worktree でなければ削除を拒否
+  // 3. remove かつ discard_changes なしなら、まず inspect で未コミットファイル数・未プッシュコミット数を調べ、
+  //    1 つでもある／確認できない場合は削除を拒否してモデルに再実行の方法を伝える
+  // 4. sessionService.leave() で実際に抜ける（keep / remove）。後始末が部分的に失敗した場合は警告付きで返す
+  // 5. 例外時はセッションを worktree 内に留めたままエラーを返す（調査・再試行できるように）
+  // llmContent はモデルへ返す文、returnDisplay はユーザー画面に出す短い文、toolUseResult は SDK 等向けの構造化データ。
   async execute(_signal: AbortSignal): Promise<ToolResult> {
     const settings = this.config.getWorktreeSettings();
     if (!settings) {
@@ -96,6 +117,7 @@ class ExitWorktreeInvocation extends BaseToolInvocation<
         if (inspection.action !== 'inspect') {
           throw new Error('Worktree inspection returned an invalid result.');
         }
+        // 【補足】null は「git の状態を確認できなかった」という意味。安全側に倒して削除しない。
         if (inspection.changedFiles === null || inspection.commits === null) {
           return this.unverifiedRemovalResult(settings.path);
         }
@@ -130,6 +152,8 @@ class ExitWorktreeInvocation extends BaseToolInvocation<
               force: this.params.discard_changes === true,
             },
       );
+      // 【補足】セッションは元のディレクトリに戻れたが、worktree の後始末（削除やフック実行）が
+      // 一部失敗したケース。成功扱いで返しつつ、要確認であることをメッセージに含める。
       if (result.cleanup?.status === 'partial') {
         const cleanupMessage = result.cleanup.message
           ? ` ${result.cleanup.message}`
@@ -209,6 +233,10 @@ class ExitWorktreeInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】worktreeSessionService に渡す実行コンテキストを作る。
+  // recordWorktreeState はセッションの worktree 状態を Config に記録するコールバック。
+  // removeHookAdapter はフックシステムがある場合のみ設定し、worktree 削除時に
+  // ユーザー定義のフック（WorktreeRemove フック）を実行させる。
   private createContext(): WorktreeSessionContext {
     const hookSystem = this.config.getHookSystem();
     return {
@@ -237,10 +265,15 @@ class ExitWorktreeInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】ツール定義本体。名前・説明文・JSON Schema（モデルに提示する引数仕様）を持ち、
+// 呼び出しごとに ExitWorktreeInvocation を生成する。sessionService はテストで差し替えられるよう
+// コンストラクタ引数（デフォルトはシングルトンの worktreeSessionService）になっている。
 export class ExitWorktreeTool extends BaseDeclarativeTool<
   ExitWorktreeParams,
   ToolResult
 > {
+  // 【補足】MODEL_ONLY_HINTS: このツールはモデルにだけ宣言され、CodeMode のスクリプトからは
+  // 呼べないことを示すヒント（作業ディレクトリを切り替える操作なので。codemode/types.ts 参照）。
   override get exposureHints() {
     return MODEL_ONLY_HINTS;
   }
@@ -278,6 +311,7 @@ export class ExitWorktreeTool extends BaseDeclarativeTool<
     );
   }
 
+  // 【補足】remove は worktree を消す破壊的操作なので true を返す。権限判定や確認ダイアログの判断に使われる。
   override isDestructive(input?: ExitWorktreeParams): boolean {
     return input?.action === 'remove';
   }

@@ -12,6 +12,18 @@ import type { SessionTranscriptWriterImpl } from './session-transcript-writer-im
  *
  * Closing the lease releases the store's reference count; when the count
  * reaches zero the underlying writer is flushed and closed.
+ *
+ * 日本語
+ * 共有されたセッションライター 1 つに対する、呼び出し側所有のリース（貸し出しハンドル）。
+ *
+ * リースを閉じるとストアの参照カウントが 1 減る。カウントが 0 になると、実体のライターが
+ * フラッシュされて閉じられる。
+ *
+ * 【補足】このファイルの役割: 同じセッションを複数箇所が同時に書く場合でも、ファイルへの書き込みは
+ * 1 つの SessionTranscriptWriterImpl に集約し、各呼び出し側には独立した「閉じられるハンドル」を渡すための薄いラッパー。
+ * default-session-transcript-store.ts の acquireWriter() が生成する。
+ * - 自分が close 済みなら、以後の record* は例外（assertActive）。他のリースには影響しない。
+ * - close() は何度呼んでも 1 回しか release しない（参照カウントを二重に減らさない）。
  */
 export class LeasedSessionTranscriptWriter implements SessionTranscriptWriter {
   readonly sessionId: string;
@@ -63,6 +75,8 @@ export class LeasedSessionTranscriptWriter implements SessionTranscriptWriter {
     return this.writer.recordWorkspaceDirectories(directories);
   }
 
+  // 【補足】外部 API から呼ばれる active leaf 記録は「明示的（explicit）」として扱う。
+  // 内部の自動記録と区別する理由は session-transcript-writer-impl.ts の recordActiveLeaf() を参照。
   recordActiveLeaf(leafUuid: string | null): Promise<void> {
     this.assertActive();
     return this.writer.recordActiveLeaf(leafUuid, { explicit: true });

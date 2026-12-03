@@ -9,15 +9,33 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+// 【補足】このファイルの役割: Windows 向け Git Bash 自動準備のバックグラウンド処理と、それを構成する
+// GitBashPreparer / SevenZrPreparer / PrepareManager の結合寄りテスト。
+// 全体の流れ（本番）:
+//   1. CLI 起動時に prepareWindowsEnvironment()（appFramework.ts から）→ scheduleBackgroundPreparation()。
+//   2. 既に有効な Portable Git があれば即 'succeeded'。無ければ状態を 'running' にし、
+//      起動処理の邪魔をしないよう 2 秒（PREPARATION_DELAY_MS）待ってから PrepareManager.prepareAll() を実行。
+//   3. PrepareManager は登録順（7zr → git-bash）に、ロック取得 → ダウンロード（primary → fallback）
+//      → 展開 → 検証 → staging ディレクトリから本番ディレクトリへ rename、を行う。
+//   4. 状態は getGitBashPreparationState() でシェル実行側から参照される。
+// 戻り値の停止関数（stop）は CLI 終了時に呼ばれ、処理を中断し後始末が終わるまで待つ。
+// テストでは偽タイマー（vi.useFakeTimers）で 2 秒の遅延を即座に進め、ダウンロード・展開はモックする。
+
+// 【補足】設定ディレクトリを各テストの一時ディレクトリに向けるため、中身は beforeEach で設定する。
 vi.mock('../paths.js', () => ({
   getConfigHomeDir: vi.fn(),
 }));
+// 【補足】where.exe による実行ファイル探索（システムに git / 7z があるか）をモック化。
+// 既定では空文字（見つからない）を返す。テストによって遅延・失敗させて中断の挙動を確認する。
 vi.mock('../windowsExecutableProbe.js', () => ({
   runWindowsExecutableProbe: vi.fn(async () => ''),
 }));
+// 【補足】本来の validateGitBashInstallation は bash.exe を実際に実行する「機能検証」も行うが、
+// ここで作るファイルは偽物なので、ファイルの存在・サイズだけを見る validateGitBashFiles に差し替える。
 vi.mock('./validation.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./validation.js')>();
   // Installer fixtures contain fake binaries; functional validation has its own tests.
+  // インストーラーのテスト用データは偽のバイナリなので、実行を伴う機能検証は別のテストで行う。
   return {
     ...actual,
     validateGitBashInstallation: actual.validateGitBashFiles,
@@ -38,6 +56,7 @@ import { GitBashPreparer } from './gitBashPreparer.js';
 import { getWindowsEnvironmentUrls } from './urls.js';
 import type { WindowsEnvironmentUrls } from './types.js';
 
+// 【補足】types.ts の CRITICAL_GIT_FILES と同じ内容。展開結果を偽装するときに作る必須ファイル一覧。
 const CRITICAL_GIT_FILES = [
   'bin/bash.exe',
   'usr/bin/msys-2.0.dll',
@@ -50,6 +69,8 @@ describe('scheduleBackgroundPreparation', () => {
   let gitDir: string;
   let stop: (() => Promise<void>) | undefined;
 
+  // 【補足】偽タイマー（fake timers）を有効にすると setTimeout が実時間で進まなくなり、
+  // vi.advanceTimersByTimeAsync() などでテスト側から時間を進められる。
   beforeEach(() => {
     vi.useFakeTimers();
     baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-envprep-'));
@@ -57,6 +78,8 @@ describe('scheduleBackgroundPreparation', () => {
     vi.mocked(getConfigHomeDir).mockReturnValue(baseDir);
   });
 
+  // 【補足】停止関数を必ず呼んで、準備状態の登録（registerGitBashPreparation）を解除する。
+  // 呼ばないと次のテストに前の状態が漏れる（状態はモジュール内のグローバル変数で保持されるため）。
   afterEach(async () => {
     await stop?.();
     stop = undefined;
@@ -65,6 +88,8 @@ describe('scheduleBackgroundPreparation', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】既に有効なインストールがあれば、タイマーを待たず同期的に 'succeeded' になること。
+  // 2 回目以降の起動で即座に bash を使えるようにするため。
   it('sets succeeded immediately when managed Git already validates', () => {
     for (const relPath of CRITICAL_GIT_FILES) {
       const fullPath = path.join(gitDir, relPath);
@@ -90,6 +115,13 @@ describe('scheduleBackgroundPreparation', () => {
     },
   ] satisfies Array<WindowsEnvironmentUrls | undefined>)(
     'installs 7zr before Git with the selected sources (%s)',
+    // 【補足】`satisfies` は「型に合っているか検査するが、推論された型は変えない」TypeScript の演算子。
+    // パラメータ: undefined（既定 URL を使う）と、明示的に渡した URL の 2 パターン。
+    // 検証内容: (1) 7zr → Git の順でダウンロードされる（Git の展開に 7zr が必要なため）、
+    // (2) primary URL が使われる、(3) 完了後 'succeeded' になり git.exe が配置される、
+    // (4) ロックファイルが残っていない（.locks が空）。
+    // Downloader.prototype.download をスパイすると全インスタンスの download が差し替わる。
+    // ダウンロードは 128KB のダミーデータを書くだけ、展開は必須ファイルを作るだけに置き換えている。
     async (sources) => {
       vi.spyOn(SevenZrPreparer.prototype, 'isRequired').mockResolvedValue(true);
       vi.spyOn(GitBashPreparer.prototype, 'isRequired').mockResolvedValue(true);
@@ -125,6 +157,8 @@ describe('scheduleBackgroundPreparation', () => {
     },
   );
 
+  // 【補足】状態遷移 running → succeeded。prepareAll を成功でモックし、保留中のタイマー（2 秒の遅延）を
+  // runOnlyPendingTimersAsync で発火させてから状態を確認する。
   it('transitions from running to succeeded', async () => {
     vi.spyOn(PrepareManager.prototype, 'prepareAll').mockResolvedValue({
       ok: true,
@@ -141,6 +175,8 @@ describe('scheduleBackgroundPreparation', () => {
     });
   });
 
+  // 【補足】状態遷移 running → failed。失敗理由（lastError）が状態に残り、
+  // シェル実行側がユーザーに「なぜ bash が使えないか」を伝えられること。
   it('transitions from running to failed', async () => {
     vi.spyOn(PrepareManager.prototype, 'prepareAll').mockResolvedValue({
       ok: false,
@@ -159,6 +195,10 @@ describe('scheduleBackgroundPreparation', () => {
     });
   });
 
+  // 【補足】2 秒の遅延中に停止関数が呼ばれた（起動直後に CLI 終了）場合:
+  // 状態の promise は ok:false で確定（settle）し、待っている側がハングしない。
+  // その後タイマーを進めても prepareAll（ダウンロード）は開始されない。
+  // `void promise.then(...)` の void は「戻り値の Promise を意図的に待たない」ことを示す慣用句。
   it('settles delayed preparation without starting it during cleanup', async () => {
     const prepare = vi.spyOn(PrepareManager.prototype, 'prepareAll');
     stop = scheduleBackgroundPreparation();
@@ -177,6 +217,9 @@ describe('scheduleBackgroundPreparation', () => {
     expect(prepare).not.toHaveBeenCalled();
   });
 
+  // 【補足】インストール実行中に停止関数を呼んだら、インストーラーが実際に止まる（finish）まで待ってから
+  // 状態登録を解除する（'idle' に戻る）こと。途中で解除すると、書き込み中のファイルやロックが残ったまま
+  // 別処理が走る恐れがある。`let finish!:` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
   it('waits for an active installer to finish before detaching its state', async () => {
     let finish!: () => void;
     vi.spyOn(PrepareManager.prototype, 'prepareAll').mockImplementation(
@@ -194,6 +237,8 @@ describe('scheduleBackgroundPreparation', () => {
     expect(getGitBashPreparationState().status).toBe('idle');
   });
 
+  // 【補足】親の AbortSignal（CLI 起動処理の中断）が abort されたら、停止関数を待たずに即座に
+  // 遅延タイマーを取り消し、中断理由を lastError とした 'failed' にすること。prepareAll は呼ばれない。
   it('cancels the delay as soon as the parent signal aborts, before cleanup', async () => {
     const parent = new AbortController();
     const prepare = vi.spyOn(PrepareManager.prototype, 'prepareAll');
@@ -216,6 +261,9 @@ describe('scheduleBackgroundPreparation', () => {
     });
   });
 
+  // 【補足】インストール実行中に親 signal が abort された場合:
+  // (1) インストーラーに渡された signal も同じ理由（reason）で即 abort される（ダウンロード等を止める）、
+  // (2) 停止関数はインストーラーが実際に終わるまで状態を 'running' のまま保ち、終わってから 'idle' に戻す。
   it('aborts an active installer immediately and waits for it to stop before unregistering', async () => {
     const parent = new AbortController();
     let installerSignal: AbortSignal | undefined;
@@ -242,6 +290,7 @@ describe('scheduleBackgroundPreparation', () => {
     expect(getGitBashPreparationState()).toEqual({ status: 'idle' });
   });
 
+  // 【補足】既に中断済みの signal で呼ばれたら同期的に例外を投げ、状態も登録しない（'idle' のまま）。
   it('rejects an already aborted parent without registering state', () => {
     const parent = new AbortController();
     parent.abort(new Error('already stopped'));
@@ -251,6 +300,8 @@ describe('scheduleBackgroundPreparation', () => {
     expect(getGitBashPreparationState()).toEqual({ status: 'idle' });
   });
 
+  // 【補足】親 signal に登録した 'abort' リスナーを停止時に必ず外すこと（メモリリーク防止）。
+  // 長寿命の signal にリスナーが溜まると、Node.js の MaxListenersExceededWarning の原因にもなる。
   it('removes the parent abort listener during cleanup', async () => {
     const parent = new AbortController();
     const add = vi.spyOn(parent.signal, 'addEventListener');
@@ -265,6 +316,9 @@ describe('scheduleBackgroundPreparation', () => {
     expect(remove).toHaveBeenCalledExactlyOnceWith('abort', handler);
   });
 
+  // 【補足】遅延用タイマーに unref() を呼んでいることの確認。Node.js は保留中のタイマーがあると
+  // プロセスを終了しないが、unref するとそのタイマーだけではプロセスを生かし続けない。
+  // `qwen -p "..."` のような 1 回きりの実行が、準備待ちの 2 秒間無駄に終了を待たないようにするため。
   it('does not keep one-shot processes alive while preparation is delayed', () => {
     const timeout = setTimeout(() => undefined, 2000);
     const unref = vi.spyOn(timeout, 'unref');
@@ -276,7 +330,12 @@ describe('scheduleBackgroundPreparation', () => {
   });
 });
 
+// 【補足】GitBashPreparer（と SevenZrPreparer）単体寄りのテスト。中断・タイムアウト時に
+// fallback URL を試したり中途半端なインストールを残したりしないこと、
+// 「システムに bash があるか」の判定（isRequired）が環境変数をどう扱うかを検証する。
 describe('GitBashPreparer', () => {
+  // 【補足】isRequired() は、これらの環境変数で指定された bash があればシステムの bash を使い
+  // ダウンロード不要と判断する。テスト実行環境の値に影響されないよう、毎回削除して後で復元する。
   const managedEnvNames = [
     ENV_GIT_BASH_PATH,
     ENV_BASH_PATH,
@@ -308,10 +367,20 @@ describe('GitBashPreparer', () => {
 
   it.each(['download', 'probe', 'probe-eof', 'probe-timeout'] as const)(
     'cancels preparation during %s without starting fallback or installing',
+    // 【補足】4 つの段階（stage）で中断・失敗させ、いずれも fallback を試さず、何もインストールせず、
+    // ロックも残さないことを確認する。
+    //   - download:      1 回目のダウンロード中に controller.abort()
+    //   - probe:         展開前の where.exe 7z プローブ中に controller.abort()
+    //   - probe-eof:     プローブが 'Input closed'（AbortError 名の DOMException）で失敗
+    //   - probe-timeout: プローブが TimeoutError で失敗
+    // 手順: 各段階に到達するまで vi.waitFor で待つ → 中断/失敗させる → 完了（settled）を待つ → 結果を検証。
+    // 期待結果: download/probe は AbortError で reject、probe-eof / probe-timeout は ok:false とエラー文言。
+    // finally では、テストが失敗しても保留中の Promise を解決してモックを元に戻す（後続テストへの漏れ防止）。
     async (stage) => {
       const controller = new AbortController();
       const preparer = new GitBashPreparer(tempDir);
       // Exercise the real manager -> download -> extractor -> probe chain.
+      // 本物の manager → download → extractor → probe の連鎖を通して動かす。
       vi.spyOn(preparer, 'isRequired').mockResolvedValue(true);
       let finishDownload!: () => void;
       let finishProbe: ((value: string) => void) | undefined;
@@ -396,6 +465,9 @@ describe('GitBashPreparer', () => {
 
   it.each(['git', '7z'] as const)(
     'does not treat a %s requirement probe timeout as a missing installation',
+    // 【補足】「システムに git / 7z があるか」を調べる where.exe がタイムアウトした場合、
+    // 「無い」と誤判定して数百 MB のダウンロードを始めてはいけない。エラーをそのまま投げ、
+    // download が呼ばれないことを確認する（遅い PC や AV スキャンでプローブが詰まるケースへの対策）。
     async (target) => {
       const error = new DOMException(
         `where.exe ${target} timed out`,
@@ -422,6 +494,8 @@ describe('GitBashPreparer', () => {
     },
   );
 
+  // 【補足】中断やタイムアウトではない通常の失敗（primary サーバーが落ちている等）なら、
+  // fallback URL で再ダウンロードしてインストールを完了すること（download が 2 回呼ばれる）。
   it('retains fallback download and installation after an ordinary primary failure', async () => {
     const download = vi
       .spyOn(Downloader.prototype, 'download')
@@ -444,6 +518,8 @@ describe('GitBashPreparer', () => {
     expect(preparer.isInstalled()).toBe(true);
   });
 
+  // 【補足】7zr.exe のダウンロード途中で中断されたら、書きかけのファイルを消し（tempDir が空）、
+  // fallback も試さないこと。中途半端な 7zr.exe が残ると次回起動時に壊れた展開ツールを使ってしまう。
   it('cleans up a cancelled 7zr download without trying the fallback', async () => {
     const controller = new AbortController();
     const download = vi
@@ -460,6 +536,9 @@ describe('GitBashPreparer', () => {
     expect(fs.readdirSync(tempDir)).toEqual([]);
   });
 
+  // 【補足】環境変数で指定された bash が .cmd などのスクリプトラッパーなら、本物の bash とみなさず
+  // 管理用 Git Bash の準備を必要と判断する（isRequired が true）。ラッパー経由では
+  // シェルツールが正しく動かないことがあるため【推測】。
   it('does not let a script wrapper suppress managed Git Bash preparation', async () => {
     const wrapperPath = path.join(tempDir, 'bash.cmd');
     fs.writeFileSync(wrapperPath, '@echo off');
@@ -470,6 +549,7 @@ describe('GitBashPreparer', () => {
     await expect(preparer.isRequired()).resolves.toBe(true);
   });
 
+  // 【補足】一方、.exe（ネイティブ実行ファイル）なら有効なシステムシェルとして受け入れ、ダウンロード不要とする。
   it('still accepts a native executable as an installed system shell', async () => {
     const nativePath = path.join(tempDir, 'bash.exe');
     fs.writeFileSync(nativePath, 'fake executable');
@@ -481,7 +561,11 @@ describe('GitBashPreparer', () => {
   });
 });
 
+// 【補足】PrepareManager の非同期な振る舞い（ロック待ち中の中断、非同期 isRequired の扱い）のテスト。
 describe('PrepareManager asynchronous requirements', () => {
+  // 【補足】別プロセス（ここでは同一プロセス内の別 LockManager で代用）が git-bash のロックを保持中に、
+  // manager はロック解放をポーリングで待つ。その待機中に中断されたら:
+  // AbortError で終了し、インストールせず、相手のロックファイルを消さないこと。
   it('cancels a lock wait without installing or removing the other owner lock', async () => {
     const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-prep-lock-'));
     const owner = new LockManager(baseDir).acquireLock('git-bash');
@@ -493,7 +577,7 @@ describe('PrepareManager asynchronous requirements', () => {
     const controller = new AbortController();
     try {
       const pending = manager.prepareAll(controller.signal);
-      await Promise.resolve(); // Let the manager enter the lock wait.
+      await Promise.resolve(); // Let the manager enter the lock wait. （マイクロタスクを 1 回進め、manager をロック待ち状態に入らせる）
       controller.abort();
       await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
       expect(prepare).not.toHaveBeenCalled();
@@ -507,6 +591,10 @@ describe('PrepareManager asynchronous requirements', () => {
     }
   });
 
+  // 【補足】isRequired() が Promise を返す（非同期）ことを前提に、await した結果 false なら prepare を呼ばないこと。
+  // もし await し忘れると Promise オブジェクト自体が truthy と評価され、不要なインストールが走ってしまう。
+  // ここでは EnvironmentPreparer インターフェースを満たすオブジェクトリテラルを直接登録している
+  // （TypeScript は構造的型付けなので、Java のように implements 宣言したクラスでなくてもよい）。
   it('does not install a component that an asynchronous probe says is unnecessary', async () => {
     const baseDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'qwen-prep-manager-'),

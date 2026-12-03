@@ -15,10 +15,22 @@ import {
   suggestionForPrefix,
 } from './shellRuleMatching.js';
 
+// 【補足】このファイルの役割: shellRuleMatching.ts（Bash 権限ルール文字列の解釈と照合）の単体テスト。
+// 設定ファイルの権限ルール `Bash(...)` の括弧内（ruleContent）は次の 3 種類に解釈される:
+//   - exact（完全一致）: 'npm install'
+//   - prefix（前方一致、旧来の `:*` 記法）: 'git:*' → git で始まるコマンド全般
+//   - wildcard（glob 風の * ワイルドカード）: 'npm * --save'
+// ここでの解釈を誤ると「許可したつもりのないコマンドが自動実行される」「拒否したはずのコマンドが通る」
+// といった権限の穴になるため、境界ケース（エスケープ \*、末尾の * の扱い、大文字小文字）を細かく固定している。
+// 呼び出し元: shellPermissions.ts の commandMatchesRule()（ルールとコマンドの照合）や、
+// 確認ダイアログで「今後このコマンドを許可」の候補を作る提案生成（suggestion*）から使われる。
+
 describe('shellRuleMatching', () => {
   // ========================================================================
   // permissionRuleExtractPrefix
   // ========================================================================
+  // 【補足】末尾が `:*` のルールから前方一致用のプレフィックスを取り出す関数のテスト。
+  // `:*` で終わらないもの（完全一致・途中に * を含むワイルドカード・空文字）は null を返す。
 
   describe('permissionRuleExtractPrefix', () => {
     it('should extract prefix from legacy :* syntax', () => {
@@ -45,6 +57,11 @@ describe('shellRuleMatching', () => {
   // ========================================================================
   // hasWildcards
   // ========================================================================
+  // 【補足】ルールがワイルドカード（エスケープされていない *）を含むかの判定。
+  // 注意: TypeScript の文字列リテラルでは '\\' が実際のバックスラッシュ 1 文字になる。
+  //   - 'npm \\* --save' は実際には `npm \* --save`（* がエスケープ済み → ワイルドカードではない）
+  //   - 'npm \\\\* --save' は実際には `npm \\* --save`（\\ がバックスラッシュ自体のエスケープで、* は生きている）
+  // 旧来の `:*` 記法は prefix として別扱いするので false になる。
 
   describe('hasWildcards', () => {
     it('should return true for patterns with unescaped *', () => {
@@ -79,6 +96,9 @@ describe('shellRuleMatching', () => {
   // ========================================================================
   // parsePermissionRule
   // ========================================================================
+  // 【補足】ルール文字列を判別共用体（discriminated union。type フィールドで種類を見分けるユニオン型。
+  // Java の sealed interface + record に近い）の ShellPermissionRule に変換する。
+  // 判定順は「`:*` 終端なら prefix」→「未エスケープの * があれば wildcard」→「それ以外は exact」。
 
   describe('parsePermissionRule', () => {
     it('should parse exact match rule', () => {
@@ -110,6 +130,8 @@ describe('shellRuleMatching', () => {
   // ========================================================================
   // matchWildcardPattern
   // ========================================================================
+  // 【補足】ワイルドカードルールとコマンド文字列の照合。内部では正規表現に変換して照合するため、
+  // パターン中の " などの正規表現特殊文字がエスケープされること、\* が文字通りの * として扱われることも確認する。
 
   describe('matchWildcardPattern', () => {
     it('should match simple wildcard', () => {
@@ -141,14 +163,20 @@ describe('shellRuleMatching', () => {
 
     it('should match bare command with trailing wildcard', () => {
       // 'git *' should match bare 'git' (optional trailing args)
+      // 'git *' は引数なしの 'git' にも一致する（末尾の引数は省略可能として扱う）
       expect(matchWildcardPattern('git *', 'git')).toBe(true);
     });
 
     it('should not make trailing wildcard optional for multi-wildcard patterns', () => {
       // '* run *' should NOT match 'npm run' (no trailing arg)
+      // '* run *' は 'npm run'（末尾の引数なし）には一致しない
+      // 【補足】末尾 * を省略可能にする特例は、* が 1 つだけのパターンに限る。複数 * のパターンにまで
+      // 広げると許可範囲が意図より広がるため、あえて制限している。
       expect(matchWildcardPattern('* run *', 'npm run')).toBe(false);
     });
 
+    // 【補足】既定では大文字小文字を区別する。第 3 引数を真にすると区別しない照合になる
+    // （powerShellPermissions.ts が PowerShell のコマンドを照合するときに使う。PowerShell は大文字小文字を区別しないため）。
     it('should be case-sensitive by default', () => {
       expect(matchWildcardPattern('npm *', 'NPM install')).toBe(false);
     });
@@ -175,6 +203,10 @@ describe('shellRuleMatching', () => {
   // ========================================================================
   // Suggestion Generators
   // ========================================================================
+  // 提案（suggestion）生成関数
+  // 【補足】ユーザーに確認ダイアログを出すとき「今後は自動で許可する」選択肢として提示するルール追加案を作る。
+  // 戻り値は PermissionUpdate の配列で、選ばれるとローカル設定（localSettings）の allow にルールが追加される。
+  // exact はコマンドそのまま、prefix は末尾に `:*` を付けた形で保存されることを確認する。
 
   describe('suggestionForExactCommand', () => {
     it('should generate correct permission update', () => {

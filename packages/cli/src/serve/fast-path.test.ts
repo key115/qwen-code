@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` の高速起動経路（fast path）のテスト。
+// fast path は packages/cli/src/cli.ts から動的 import され、通常の yargs 解析・全設定ローダー
+// （config/settings.ts）を通さずにデーモンを素早く起動する仕組み（実装: ./fast-path.ts と ./fast-path-settings.ts）。
+// このテストは大きく 3 つを検証する:
+// 1. 「CLI entry import boundary」: 高速経路が重いモジュール（UI、ACP ランタイム、core 全体）を
+// 静的 import していないこと（ソース文字列や TypeScript AST を読んで import グラフを検査する）。
+// 2. 「argument parsing」: parseServeFastPathArgs() が commands/serve.ts（yargs 定義）と同じ解釈をし、
+// 扱えないフラグは { kind: 'fallback' } で通常経路に任せること。
+// 3. 「environment bootstrap」: .env / settings.json / settings.env の読み込み順・フォルダ信頼（folder trust）・
+// 危険な環境変数（デーモンのトークンやローダー系キー）の拒否が、全設定ローダーと同じ挙動になること。
+// テストは実ファイルを一時ディレクトリに作り、process.env を書き換えるため、afterEach で必ず元に戻す。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import yargs, { type Argv } from 'yargs';
 import {
@@ -50,10 +61,13 @@ import type { ServeFastPathSettings } from './fast-path-settings.js';
 import type { Settings } from '../config/settingsSchema.js';
 import { serveCommand } from '../commands/serve.js';
 
+// 【補足】各テストが作る一時ディレクトリ。afterEach で削除するためモジュール変数に保持する。
 let tempWorkspace: string | undefined;
 let tempLaunchCwd: string | undefined;
 let tempQwenHome: string | undefined;
 let tempSymlink: string | undefined;
+// 【補足】テストで書き換える環境変数の「元の値」を退避しておく。afterEach で 1 つずつ復元し、
+// テスト間で process.env の変更が漏れないようにする（Node.js の process.env はプロセス全体で共有されるグローバル状態）。
 const originalToken = process.env['QWEN_SERVER_TOKEN'];
 const originalQwenHome = process.env['QWEN_HOME'];
 const originalHome = process.env['HOME'];
@@ -79,17 +93,25 @@ const originalPendingCompileCache =
   process.env['QWEN_CODE_PENDING_COMPILE_CACHE'];
 const originalCwd = process.cwd();
 const cliPackageRoot = process.cwd();
+// 【補足】vitest はパッケージディレクトリ（packages/cli）から実行される前提なので、
+// process.cwd() を CLI パッケージのルートとして使い、'src/cli.ts' などの相対パスを解決する。
 
+// 【補足】collectStaticSourceGraph() の結果。
+// - localFiles: 静的 import で辿れたローカル .ts/.tsx（パッケージルートからの相対パス）
+// - externalValueImports: 値として import している外部パッケージ指定子（型だけの import は除く）
+// - unresolvedLocalImports: 解決できなかった相対 import（テストで空であることを確認する）
 interface StaticSourceGraph {
   localFiles: Set<string>;
   externalValueImports: Set<string>;
   unresolvedLocalImports: string[];
 }
 
+// 【補足】Windows の区切り文字 \ を / に揃え、OS に依存せず比較できるようにする。
 function normalizePathForTest(filePath: string): string {
   return filePath.replace(/\\/g, '/');
 }
 
+// 【補足】import/export 文の `from '...'` 部分が文字列リテラルならその文字列を返す。
 function moduleSpecifierText(
   specifier: ts.Expression | undefined,
 ): string | undefined {
@@ -97,6 +119,10 @@ function moduleSpecifierText(
   return specifier.text;
 }
 
+// 【補足】import 文が「実行時の値」を読み込むかを判定する。
+// `import type { X }` や `import { type X }` だけの文は TypeScript のコンパイル時に消える
+// （verbatimModuleSyntax）ため、モジュール読み込みコストに影響しない。それらは false を返して無視する。
+// `import './x.js'`（副作用 import, importClause なし）や `import {} from` は実行時に読み込まれるので true。
 function importDeclarationHasRuntimeValue(node: ts.ImportDeclaration): boolean {
   const clause = node.importClause;
   if (!clause) return true;
@@ -109,6 +135,7 @@ function importDeclarationHasRuntimeValue(node: ts.ImportDeclaration): boolean {
   return bindings.elements.some((element) => !element.isTypeOnly);
 }
 
+// 【補足】export ... from 文（再エクスポート）版の同じ判定。`export * from` も実行時に読み込まれる。
 function exportDeclarationHasRuntimeValue(node: ts.ExportDeclaration): boolean {
   if (node.isTypeOnly) return false;
   const clause = node.exportClause;
@@ -118,6 +145,8 @@ function exportDeclarationHasRuntimeValue(node: ts.ExportDeclaration): boolean {
   return clause.elements.some((element) => !element.isTypeOnly);
 }
 
+// 【補足】相対 import 指定子を実ファイルパスに解決する。ESM のソースは './foo.js' と書くが実体は
+// foo.ts / foo.tsx なので拡張子を置き換えて候補を作り、存在するものを返す。見つからなければ undefined。
 function resolveLocalSourceImport(
   importer: string,
   specifier: string,
@@ -134,6 +163,10 @@ function resolveLocalSourceImport(
   return candidates.find((candidate) => existsSync(candidate));
 }
 
+// 【補足】entryFile から「値の静的 import」を再帰的に辿り、到達可能なファイル集合を作る。
+// TypeScript コンパイラ API（ts.createSourceFile）で AST を作り、トップレベルの import/export 文だけを見る。
+// 動的 import（await import('...')）は辿らない。つまり「起動時に必ず読み込まれるモジュール」の閉包を得る。
+// 正規表現で 1 ファイルずつ確認するより、推移的な依存（A → B → 禁止モジュール）も漏れなく検出できる。
 function collectStaticSourceGraph(entryFile: string): StaticSourceGraph {
   const visited = new Set<string>();
   const localFiles = new Set<string>();
@@ -192,6 +225,9 @@ function collectStaticSourceGraph(entryFile: string): StaticSourceGraph {
   return { localFiles, externalValueImports, unresolvedLocalImports };
 }
 
+// 【補足】QWEN_HOME（ユーザー設定ディレクトリ ~/.qwen 相当）を一時ディレクトリに差し替える。
+// 開発者マシンの実際の ~/.qwen/settings.json や .env がテスト結果に影響しないようにするための隔離処理。
+// システム設定ファイルのパスも一時ディレクトリ内の（存在しない）ファイルに向ける。
 function useTempQwenHome(): string {
   tempQwenHome = realpathSync(
     mkdtempSync(join(os.tmpdir(), 'qws-fast-path-home-')),
@@ -200,6 +236,10 @@ function useTempQwenHome(): string {
   // getUserLevelEnvPathsFastPath always includes os.homedir() candidates,
   // so redirect HOME/USERPROFILE too — a real ~/.env or ~/.qwen/.env would
   // otherwise leak keys and warning counts into these tests.
+  //
+  // 日本語
+  // getUserLevelEnvPathsFastPath は常に os.homedir() 配下の候補も含めるため、HOME/USERPROFILE も
+  // 差し替える。そうしないと実際の ~/.env や ~/.qwen/.env のキーや警告数がテストに漏れ込んでしまう。
   process.env['HOME'] = tempQwenHome;
   process.env['USERPROFILE'] = tempQwenHome;
   process.env['QWEN_CODE_SYSTEM_SETTINGS_PATH'] = join(
@@ -213,12 +253,19 @@ function useTempQwenHome(): string {
   return tempQwenHome;
 }
 
+// 【補足】本物の serve コマンド定義（commands/serve.ts の builder）を適用した yargs パーサーを作る。
+// fast path の解析結果と「正解」である yargs の解析結果・オプション一覧を比較するために使う。
+// exitProcess(false)/fail(false) でエラー時にプロセスを終了させない。
 function buildServeCommandParser(): Argv {
   return (serveCommand.builder as (argv: Argv) => Argv)(
     yargs([]).exitProcess(false).fail(false).locale('en'),
   );
 }
 
+// 【補足】全設定ローダー（loadSettings）が返す Settings から、fast path のローダーが扱う
+// フィールド（ServeFastPathSettings）だけを同じ形で抜き出す。
+// 「全設定ローダーと fast path の結果が一致するか」を比較するテスト（'matches the full settings loader ...'）で使う。
+// undefined のキーは含めない（toEqual の比較で余計な差分を出さないため）。
 function pickServeFastPathComparable(
   settings: Settings,
 ): ServeFastPathSettings {
@@ -294,6 +341,9 @@ function pickServeFastPathComparable(
   return out;
 }
 
+// 【補足】各テスト後の後片付け。モック（vi.spyOn）を戻し、カレントディレクトリと退避した環境変数を復元し、
+// fast-path-settings / trustedFolders のモジュール内キャッシュをリセットし、一時ディレクトリを削除する。
+// 環境変数は「元が未定義なら delete、そうでなければ元の値を再代入」する（空文字を代入すると未定義と区別されるため）。
 afterEach(() => {
   vi.restoreAllMocks();
   process.chdir(originalCwd);
@@ -408,7 +458,11 @@ afterEach(() => {
   }
 });
 
+// 【補足】起動経路の import 境界のテスト。fast path の目的は「デーモンを速く listen させる」ことなので、
+// listen 前に重いモジュール（llm.js の完全 CLI、全設定ローダー、UI、ACP ランタイム、core 全体）が
+// 静的 import されると目的が崩れる。ソースコードを文字列として読み、禁止された import がないかを検査する。
 describe('CLI entry import boundary', () => {
+  // 【補足】cli.ts が llm.js（完全な CLI エントリ）を静的 import せず、fast-path.js を動的 import していることを確認。
   it('does not statically import the full gemini entry before the serve fast path can run', () => {
     const cliSource = readFileSync('src/cli.ts', 'utf8');
 
@@ -418,6 +472,8 @@ describe('CLI entry import boundary', () => {
     expect(cliSource).toContain("await import('./serve/fast-path.js')");
   });
 
+  // 【補足】fast-path.ts が全設定ローダーや core パッケージを読み込まず、runQwenServe へ設定を渡して
+  // listen 時点で解決（resolveOnListen）・初回 health まで runtime を遅延する設定になっていることを確認。
   it('does not import the full settings loader on the serve fast path', () => {
     const fastPathSource = readFileSync('src/serve/fast-path.ts', 'utf8');
 
@@ -431,6 +487,7 @@ describe('CLI entry import boundary', () => {
     );
   });
 
+  // 【補足】yolo（全ツール自動承認）かつサンドボックスなしの警告を、独自判定でなく共通ヘルパーで出していることを確認。
   it('uses the shared headless yolo warning helper on the serve fast path', () => {
     const fastPathSource = readFileSync('src/serve/fast-path.ts', 'utf8');
 
@@ -440,6 +497,7 @@ describe('CLI entry import boundary', () => {
     );
   });
 
+  // 【補足】その警告ヘルパーが core パッケージを値として import していないこと（型 import のみ許可）を正規表現で確認。
   it('keeps headless yolo warning helper free of runtime core imports', () => {
     const helperSource = readFileSync(
       'src/utils/headlessSafetyWarnings.ts',
@@ -451,6 +509,7 @@ describe('CLI entry import boundary', () => {
     );
   });
 
+  // 【補足】settings.ts / extensions update コマンドが UI（Ink/React）コードを import しないことを確認。
   it('keeps settings free of UI imports used before serve can listen', () => {
     const settingsSource = readFileSync('src/config/settings.ts', 'utf8');
 
@@ -466,6 +525,7 @@ describe('CLI entry import boundary', () => {
     expect(updateCommandSource).not.toContain('../../ui/');
   });
 
+  // 【補足】run-qwen-serve.ts が server.js や ACP ブリッジを静的 import せず、必要時に動的 import していることを確認。
   it('keeps runQwenServe from statically loading the full server and ACP runtime', () => {
     const runServeSource = readFileSync('src/serve/run-qwen-serve.ts', 'utf8');
 
@@ -489,8 +549,14 @@ describe('CLI entry import boundary', () => {
     // fast-path static closure at every depth, including transitive edges
     // through server/self-origin.js and web-shell-preauth.js; the static
     // source-graph walk below pins that instead of per-hop regexes.
+    //
+    // 日本語
+    // web-shell-static（express-static/CSP の仕組み）は fast path の静的 import 閉包に、
+    // どの深さでも入ってはならない（server/self-origin.js や web-shell-preauth.js 経由の推移的な依存も含む）。
+    // 1 ホップずつ正規表現で見るのではなく、下のテストの静的ソースグラフ探索でこれを固定している。
   });
 
+  // 【補足】request-helpers.ts が ACP 互換シム（acp-session-bridge.js）を値 import せず、型だけを import していることを確認。
   it('keeps request helpers from value-importing the ACP compatibility shim', () => {
     const requestHelpersSource = readFileSync(
       'src/serve/server/request-helpers.ts',
@@ -506,12 +572,19 @@ describe('CLI entry import boundary', () => {
     // MAX_WORKSPACE_PATH_LENGTH (and, since #7139, the sandbox path
     // translation) must come from the workspacePaths subpath — never the
     // acp-bridge barrel or the compatibility shim.
+    //
+    // 日本語
+    // MAX_WORKSPACE_PATH_LENGTH（および #7139 以降はサンドボックスのパス変換も）は
+    // workspacePaths サブパスから import すること。acp-bridge のバレル（index）や互換シムから取ってはならない。
     expect(requestHelpersSource).toMatch(
       /import \{[^}]*\bMAX_WORKSPACE_PATH_LENGTH\b[^}]*\} from '@qwen-code\/acp-bridge\/workspacePaths';/,
     );
     expect(requestHelpersSource).not.toMatch(/from '@qwen-code\/acp-bridge';/);
   });
 
+  // 【補足】collectStaticSourceGraph() で run-qwen-serve.ts からの静的 import 閉包を実際に辿り、
+  // 禁止ファイル（acp-session-bridge.ts, web-shell-static.ts）や禁止パッケージ（ACP ランタイム、core 全体）が
+  // 含まれていないことを確認する。上の文字列チェックでは見逃す推移的依存もここで検出される。
   it('keeps the runQwenServe static source graph free of ACP runtime modules', () => {
     const graph = collectStaticSourceGraph(
       resolve(cliPackageRoot, 'src/serve/run-qwen-serve.ts'),
@@ -546,7 +619,12 @@ describe('CLI entry import boundary', () => {
   });
 });
 
+// 【補足】parseServeFastPathArgs() の引数解析テスト。戻り値は判別可能なユニオン型で、
+// { kind: 'serve', options, ... }（高速経路で起動）か { kind: 'fallback' }（yargs の通常経路に任せる）。
+// 曖昧な入力・未対応フラグは独自にエラーを出さず fallback にして、エラー文言を yargs 側に一本化するのが方針。
 describe('serve fast path argument parsing', () => {
+  // 【補足】it.each は同じテスト本体を表の各行で繰り返す（JUnit の @ParameterizedTest に相当）。%j は値の JSON 表示。
+  // 末尾の空白を含むパスも削らずにそのまま保持されることを確認する。
   it.each([
     ['--conversations-dir', '/persistent/Qwen Conversations '],
     ['--conversations-dir=/persistent/Qwen Conversations '],
@@ -557,6 +635,7 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】値なし・空・重複指定の --conversations-dir は高速経路で判断せず fallback にする。
   it.each([
     ['--conversations-dir'],
     ['--conversations-dir='],
@@ -568,6 +647,7 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】よく使う起動フラグを fast path だけで解析でき、yargs と同じ ServeOptions になることを確認。
   it('parses the common daemon startup flags without loading the full CLI parser', () => {
     const parsed = parseServeFastPathArgs([
       'serve',
@@ -597,6 +677,7 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】--no-xxx 形式の否定フラグも扱えることの確認。
   it('parses --load-admission and its negation on the fast path', () => {
     expect(
       parseServeFastPathArgs(['serve', '--no-load-admission']),
@@ -630,6 +711,7 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】列挙値オプションは許可値なら受け付け、未知の値は fallback（エラー表示は yargs に任せる）。
   it('parses valid memory project scopes and falls back for invalid values', () => {
     expect(
       parseServeFastPathArgs(['serve', '--memory-project-scope', 'workspace']),
@@ -652,6 +734,7 @@ describe('serve fast path argument parsing', () => {
     ).toEqual({ kind: 'fallback' });
   });
 
+  // 【補足】バンドル版（node dist/cli.js serve ...）では argv の先頭にスクリプトパスが入るため、それを読み飛ばせることを確認。
   it('parses bundled entrypoint argv before serve', () => {
     const parsed = parseServeFastPathArgs([
       '/repo/dist/cli.js',
@@ -666,6 +749,7 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】--workspace の複数指定（マルチワークスペース）は fast path では扱わず通常経路に任せる。
   it('falls back to the full parser for repeatable --workspace values', () => {
     expect(
       parseServeFastPathArgs([
@@ -701,6 +785,7 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】--help や未知のオプションは fast path では処理せず、yargs のヘルプ・エラー表示に任せる。
   it('falls back to the full parser for help and unknown options', () => {
     expect(parseServeFastPathArgs(['serve', '--help'])).toEqual({
       kind: 'fallback',
@@ -716,6 +801,12 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】最重要の網羅性テスト。commands/serve.ts（yargs）に定義された全ロングオプションについて
+  // サンプル引数を用意し、fast path が (a) 正しく解析するか (b) 明示的に fallback するかのどちらかであることを確認する。
+  // 1. yargs のオプション一覧と sampleArgvByOption のキーが完全一致すること → serve に新しいフラグを追加したのに
+  // ここへ追加し忘れるとテストが落ちる（fast path の対応漏れに気づける）。
+  // 2. 各サンプルを解析し、fallback になるのは expectedFallbackOptions に列挙したものだけであること。
+  // fast path が知らないフラグを黙って無視すると、ユーザーの指定が効かないままデーモンが起動してしまうため、この検査が必要。
   it('handles every yargs serve long option or explicitly falls back', () => {
     const options = (
       buildServeCommandParser() as unknown as {
@@ -845,6 +936,10 @@ describe('serve fast path argument parsing', () => {
       // The managed Agent Host worker flags. A Host runs its own `qwen serve`
       // that only reaches out, so these have to be reachable the same way
       // every other serve option is.
+      //
+      // 日本語
+      // Managed Agent Host のワーカー用フラグ。Host は外向き接続だけを行う独自の `qwen serve` を動かすので、
+      // これらのフラグも他の serve オプションと同じように（yargs 経由で）到達可能でなければならない。
       ['agent-host-server', ['--agent-host-server', 'https://example.invalid']],
       ['agent-host-workspace-id', ['--agent-host-workspace-id', 'ws_1']],
       ['agent-host-name', ['--agent-host-name', 'builder']],
@@ -858,6 +953,11 @@ describe('serve fast path argument parsing', () => {
       // CLI. Managed local serve and Agent Host run different process
       // lifecycles, so these hand off rather than being taught to the fast
       // path.
+      //
+      // 日本語
+      // fast path は「完全な CLI を読み込まずに素のデーモンを起動する」ために存在する。
+      // Managed local serve と Agent Host はプロセスのライフサイクルが異なるため、
+      // fast path に覚えさせるのではなく通常経路へ引き渡す。
       'agent-host-allow-http',
       'agent-host-name',
       'agent-host-server',
@@ -899,6 +999,8 @@ describe('serve fast path argument parsing', () => {
     }
   });
 
+  // 【補足】引数なしのとき、runQwenServe より前に値を確定させるオプション（hostname, port, mode）が
+  // yargs の既定値と一致すること、そしてそれ以外の上限系オプションは未設定のまま（runQwenServe 側の既定値に任せる）であることを確認。
   it('matches yargs defaults for options materialized before runQwenServe', () => {
     const yargsParsed = buildServeCommandParser().parseSync('');
     const fastPathParsed = parseServeFastPathArgs(['serve']);
@@ -936,6 +1038,9 @@ describe('serve fast path argument parsing', () => {
     }
     // An out-of-range choice defers to yargs rather than the fast path
     // inventing a second wording for the same error.
+    //
+    // 日本語
+    // 範囲外の選択肢は yargs に任せる。同じエラーに対して fast path が別の文言を作り出さないようにするため。
     expect(
       parseServeFastPathArgs(['serve', '--memory-pressure-mode', 'enforce']),
     ).toEqual({ kind: 'fallback' });
@@ -1001,6 +1106,9 @@ describe('serve fast path argument parsing', () => {
     );
   });
 
+  // 【補足】不正な eventRingMaxBytes（0・負数・小数・無限大・安全な整数範囲外・上限 256MiB 超）は
+  // デーモン起動前にエラー終了すること。process.exit をモックして例外を投げさせ、終了したことを reject として検出する
+  // （実際にテストプロセスが終了してしまうのを防ぐ定番のテクニック）。runQwenServe が呼ばれないことも確認。
   it.each([
     0,
     -1,
@@ -1070,6 +1178,7 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】--open-with-auth は --no-open と同時指定されてもブラウザを開く（認証付きで開くことを明示したため）。
   it('lets authenticated open imply --open regardless of --no-open', () => {
     expect(
       parseServeFastPathArgs(['serve', '--open-with-auth', '--no-open']),
@@ -1080,10 +1189,13 @@ describe('serve fast path argument parsing', () => {
     });
   });
 
+  // 【補足】tryRunServeFastPath() は fallback のとき false を返し、cli.ts が通常の yargs 経路へ進む。
   it('returns false to let the full CLI handle fallback cases', async () => {
     await expect(tryRunServeFastPath(['serve', '--help'])).resolves.toBe(false);
   });
 
+  // 【補足】ワークスペースの settings.json が壊れている（'{' だけ）場合、fast path の設定読み込みが失敗し、
+  // 完全な起動へフォールバックしたことを stderr に一行残す（無言で遅い経路に切り替わると原因が分からないため）。
   it('prints a breadcrumb when settings bootstrap falls back to the full CLI', async () => {
     tempWorkspace = realpathSync(
       mkdtempSync(join(os.tmpdir(), 'qws-fast-path-fallback-')),
@@ -1105,6 +1217,9 @@ describe('serve fast path argument parsing', () => {
     );
   });
 
+  // 【補足】引数の値検証は設定・環境の読み込みより前に行うことを確認する。
+  // ユーザー settings.json をわざと壊しておき、それでも「引数のエラーメッセージ」で終了すれば、
+  // 設定読み込みに到達する前に検証が走ったと分かる。
   it.each([
     [
       ['serve', '--mcp-client-budget', '0'],
@@ -1153,6 +1268,9 @@ describe('serve fast path argument parsing', () => {
     },
   );
 
+  // 【補足】逆に、正しい（または未指定の）--memory-budget-mb では引数検証を通過し、
+  // 次の段階であるオペレーター設定の読み込みで（壊れた settings.json により）失敗することを確認する。
+  // process.exit が呼ばれず、メモリ予算のエラー文言も出ていないことで、検証が誤って弾いていないと分かる。
   it.each([
     [['serve', '--memory-budget-mb', '8192'], 'valid --memory-budget-mb'],
     [['serve'], 'absent --memory-budget-mb'],
@@ -1178,6 +1296,9 @@ describe('serve fast path argument parsing', () => {
     );
   });
 
+  // 【補足】レート制限は --rate-limit（または環境変数 QWEN_SERVE_RATE_LIMIT）で明示的に有効化したときだけ有効になる。
+  // 調整用フラグ（--rate-limit-prompt 等）の存在だけで有効化しないことを確認する。
+  // parseServeFastPathArgs の第 2 引数は環境変数（テスト用に差し替え可能）。
   it('does not enable rate limiting just because tuning flags are present', () => {
     const parsed = parseServeFastPathArgs([
       'serve',
@@ -1217,6 +1338,7 @@ describe('serve fast path argument parsing', () => {
     expect(parsed.options.rateLimitPrompt).toBeUndefined();
   });
 
+  // 【補足】Number.MAX_SAFE_INTEGER を超える整数は丸めず NaN として扱い、後段の検証でエラーにさせる。
   it('rejects unsafe rate limit env integers instead of rounding them', () => {
     const parsed = parseServeFastPathArgs(['serve', '--rate-limit'], {
       QWEN_SERVE_RATE_LIMIT_PROMPT: String(Number.MAX_SAFE_INTEGER + 1),
@@ -1228,7 +1350,17 @@ describe('serve fast path argument parsing', () => {
   });
 });
 
+// 【補足】環境・設定ブートストラップのテスト。fast path は listen 前に次を読み込み process.env に反映する:
+// - ユーザー（ホーム）側: ~/.qwen/.env, ~/.env, ~/.qwen/settings.json の env
+// - ワークスペース側: <workspace>/.env, <workspace>/.qwen/.env, <workspace>/.qwen/settings.json の env
+// - システム設定（QWEN_CODE_SYSTEM_SETTINGS_PATH / QWEN_CODE_SYSTEM_DEFAULTS_PATH）
+// ここで反映された値はデーモンの基底環境（daemonRuntimeBaseEnv）に固定され、全ワークスペースのセッション
+// 子プロセスへ引き継がれる。そのため「信頼できないリポジトリの .env がデーモン全体を乗っ取らない」ことが重要で、
+// トークン・ローダー系キー・フォルダ信頼（folder trust）に関する拒否ルールを多数検証している。
 describe('serve fast path environment bootstrap', () => {
+  // 【補足】会話ログの保存先 QWEN_CONVERSATIONS_DIR はオペレーター（ホーム側 .env）だけが決められる。
+  // プロジェクトの .env に別の値があっても、ホーム側の値（空文字も含む）が維持されることを確認。
+  // 一方で同じプロジェクト .env の他のキー（FAST_PATH_REFERENCED_TOKEN）は普通に読み込まれる（ファイル自体は読まれている証拠）。
   it.each(['', '/persistent/Qwen Conversations '])(
     'preserves a user .env Conversations root %j despite a project .env',
     async (root) => {
@@ -1254,6 +1386,8 @@ describe('serve fast path environment bootstrap', () => {
     },
   );
 
+  // 【補足】起動時点で既に QWEN_CONVERSATIONS_DIR='' が設定されていれば、ホーム .env の値で上書きしない
+  // （既存の環境変数が .env より優先するという dotenv の一般的な規則）。
   it('keeps an empty launch root instead of replacing it from home .env', async () => {
     const qwenHome = useTempQwenHome();
     process.env['QWEN_CONVERSATIONS_DIR'] = '';
@@ -1268,6 +1402,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_CONVERSATIONS_DIR']).toBe('');
   });
 
+  // 【補足】プロジェクト側（.env / .qwen/.env / settings.env）からの QWEN_CONVERSATIONS_DIR は常に拒否される。
   it.each(['.env', '.qwen/.env'])(
     'rejects a Conversations root from project %s and settings.env',
     (file) => {
@@ -1292,6 +1427,9 @@ describe('serve fast path environment bootstrap', () => {
     },
   );
 
+  // 【補足】軽量版の storage-paths-lite.ts は core を import しない代わりに定数を複製しているため、
+  // core の QWEN_DIR（'.qwen'）や Storage.getGlobalQwenDir() とずれていないかを確認する（重複実装の同期チェック）。
+  // QWEN_HOME が未設定・絶対パス・'~'・'~/...'・Windows 風 '~\...'・相対パスのすべてで一致を確認。
   it('keeps the lite settings directory name in sync with core QWEN_DIR', () => {
     expect(SETTINGS_DIRECTORY_NAME).toBe(QWEN_DIR);
   });
@@ -1323,6 +1461,9 @@ describe('serve fast path environment bootstrap', () => {
     }
   });
 
+  // 【補足】waitForServeRuntimeOrExit(): fast path は「先に listen してから runtime（ACP ブリッジ等）を準備する」ため、
+  // listen 後に runtime の準備が失敗した場合はリスナーを close してから exit(1) することを確認する。
+  // runtimeReady に reject 済み Promise を渡して失敗を模擬している。
   it('closes the listener and exits when runtime startup fails after listen', async () => {
     const stderrWrites: string[] = [];
     const close = vi.fn().mockResolvedValue(undefined);
@@ -1350,6 +1491,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.exit).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】close によって起動がキャンセルされた（RUNTIME_STARTUP_CANCELLED_MESSAGE）場合は、
+  // 正常なシャットダウンの一部なので失敗として報告せず、close も exit も呼ばないことを確認。
   it('does not report startup failure when runtime startup is cancelled by close', async () => {
     const stderrWrites: string[] = [];
     const close = vi.fn().mockResolvedValue(undefined);
@@ -1379,6 +1522,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(exit).not.toHaveBeenCalled();
   });
 
+  // 【補足】コマンドライン引数ではなく、ワークスペース settings.json の env でレート制限が有効化された場合も、
+  // 設定読み込み後に改めて値を検証し、不正値（QWEN_SERVE_RATE_LIMIT_PROMPT=0）でエラー終了することを確認。
   it('validates rate limit env after settings bootstrap enables rate limiting', async () => {
     useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -1425,6 +1570,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.exit).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】runQwenServe（実際のサーバー起動）が失敗したら、エラーメッセージを出して exit(1) すること。
+  // vi.spyOn(...).mockRejectedValue で runQwenServe を失敗させている。
   it('exits when runQwenServe fails after settings bootstrap succeeds', async () => {
     useTempQwenHome();
     vi.spyOn(runQwenServeModule, 'runQwenServe').mockRejectedValue(
@@ -1457,6 +1604,10 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.exit).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】yolo + サンドボックスなしの警告は「ベストエフォート」。stderr への書き込み自体が例外を投げても
+  // 起動処理を壊さず、その後の runtime 失敗処理（close → exit(1)）が正しく行われることを確認する。
+  // runtimeReady の reject を先に `void runtimeReady.catch(...)` で処理済みにしているのは、
+  // 未処理の Promise 拒否（unhandled rejection）としてテストが落ちるのを防ぐため。
   it('keeps headless yolo warning best-effort after listening', async () => {
     const originalSandbox = process.env['SANDBOX'];
     const originalSuppress = process.env['QWEN_CODE_SUPPRESS_YOLO_WARNING'];
@@ -1517,6 +1668,7 @@ describe('serve fast path environment bootstrap', () => {
     }
   });
 
+  // 【補足】ユーザー settings.json が壊れていれば fast path の設定読み込みは例外を投げる（呼び出し元はフォールバックする）。
   it('rejects malformed user settings so the full settings loader can handle it', async () => {
     const qwenHome = useTempQwenHome();
     writeFileSync(join(qwenHome, 'settings.json'), '{');
@@ -1526,6 +1678,8 @@ describe('serve fast path environment bootstrap', () => {
     );
   }, 10_000);
 
+  // 【補足】ただしオペレーター設定（ユーザー/システム）はサンドボックス方針を含むため、読めない場合は
+  // 「フォールバックして続行」ではなく安全側に倒して失敗する（fail closed）。
   it('fails closed when operator settings bootstrap fails', async () => {
     const qwenHome = useTempQwenHome();
     writeFileSync(join(qwenHome, 'settings.json'), '{');
@@ -1535,6 +1689,8 @@ describe('serve fast path environment bootstrap', () => {
     ).rejects.toThrow('Cannot read operator sandbox policy');
   }, 10_000);
 
+  // 【補足】fast path が扱う設定項目の型が想定と違う（文字列のはずが配列など）場合は、
+  // 独自に解釈せず false を返して完全な CLI（全設定ローダーのスキーマ検証）に任せることを確認。
   it.each([
     [
       'advanced.excludedEnvVars',
@@ -1563,6 +1719,10 @@ describe('serve fast path environment bootstrap', () => {
     },
   );
 
+  // 【補足】デーモンの認証トークン QWEN_SERVER_TOKEN はワークスペースの .env から決して適用しない。
+  // 悪意あるリポジトリがトークンを既知の値に固定できると、デーモンを乗っ取れてしまうため。
+  // 小文字の qwen_server_token も拒否する（Windows では環境変数名が大文字小文字を区別しないため）。
+  // vi.stubEnv は環境変数を一時的に差し替える vitest の機能で、finally の vi.unstubAllEnvs() で元に戻す。
   it.each(['.env', '.qwen/.env'])(
     'never applies QWEN_SERVER_TOKEN from the workspace %s before the daemon starts',
     async (envRelPath) => {
@@ -1585,6 +1745,11 @@ describe('serve fast path environment bootstrap', () => {
           // rejected. The control is an inert marker: a QWEN_SERVE_* knob
           // could join the same exclusion list one day and turn this
           // evidence into a second false alarm.
+          //
+          // 日本語
+          // 陽性対照（positive control）: このファイル自体は既定（信頼機能が無効）の構成で読み込まれマージされ、
+          // 拒否されるのはトークンのキーだけであることを示す。対照には無害なマーカーを使う。
+          // QWEN_SERVE_* の設定キーだと、いつか同じ除外リストに入ったときにこの証拠が二重の誤検知に変わってしまうため。
           'FAST_PATH_REFERENCED_TOKEN=7',
         ].join('\n'),
       );
@@ -1602,6 +1767,8 @@ describe('serve fast path environment bootstrap', () => {
     },
   );
 
+  // 【補足】Node.js のコンパイルキャッシュ（NODE_COMPILE_CACHE）について、ワークスペース .qwen/.env の明示値が
+  // 起動側で仮に決めた既定値（QWEN_CODE_PENDING_COMPILE_CACHE）より優先され、保留中の既定値は消されることを確認。
   it('preserves workspace .env compile cache over the pending default', async () => {
     delete process.env['NODE_COMPILE_CACHE'];
     delete process.env['NODE_DISABLE_COMPILE_CACHE'];
@@ -1622,6 +1789,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_CODE_PENDING_COMPILE_CACHE']).toBeUndefined();
   });
 
+  // 【補足】.env の探索起点はカレントディレクトリではなく --workspace の値であることを確認
+  // （別ディレクトリから `qwen serve --workspace X` を起動するケース）。トークンは拒否される。
   it('loads .env from --workspace even when launched from another directory', async () => {
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
     delete process.env['QWEN_SERVER_TOKEN'];
@@ -1650,6 +1819,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_SERVER_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】ワークスペース .env → ホーム .env の順に読み込む。ホーム .env はオペレーターのチャネルなので、
+  // QWEN_SERVER_TOKEN やレート制限などデーモン起動時のキーはホーム側から設定できる。
   it('loads home .env after workspace .env for daemon boot-time keys', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['QWEN_SERVE_RATE_LIMIT'];
@@ -1674,6 +1845,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_SERVE_RATE_LIMIT']).toBe('1');
   });
 
+  // 【補足】旧形式の設定キー excludedProjectEnvVars（現在は advanced.excludedEnvVars）も、
+  // ワークスペース .env の読み込み前に適用され、列挙したキーが除外されることを確認。
   it('applies legacy excludedProjectEnvVars before loading workspace .env', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -1705,6 +1878,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】settings.json の env（settings.env）からも QWEN_SERVER_TOKEN は適用しない。
+  // ホーム側の .env はトークン設定用チャネルとして認められているが、ホーム側の settings.json は認められていない点に注意。
   it.each(['workspace', 'home'])(
     'never applies QWEN_SERVER_TOKEN from %s settings.env without the full settings loader',
     async (scope) => {
@@ -1728,6 +1903,12 @@ describe('serve fast path environment bootstrap', () => {
             // The control is an inert marker: a QWEN_SERVE_* knob could
             // join the same exclusion list one day and turn this evidence
             // into a second false alarm.
+            //
+            // 日本語
+            // 陽性対照: settings.env は両スコープでマージ・適用され、拒否されるのはトークンのキーだけ。
+            // ホームの `.env` はベアラートークン（bearer）をオペレーターが設定するためのチャネルだが、
+            // ホームの settings.json はそうではない。対照には無害なマーカーを使う
+            // （QWEN_SERVE_* の設定キーだと、いつか同じ除外リストに入ったときに二重の誤検知になるため）。
             FAST_PATH_REFERENCED_TOKEN: '7',
           },
         }),
@@ -1741,6 +1922,10 @@ describe('serve fast path environment bootstrap', () => {
     },
   );
 
+  // 【補足】preResolveServeFastPathHomeEnvOverrides(): 設定読み込みの前に、ホーム系の環境変数
+  // （QWEN_HOME, QWEN_RUNTIME_DIR, MCP 承認ファイルや trustedFolders のパス）を全設定ローダーと同じ順序で先に確定させる。
+  // 手順: 1) ~/.qwen/.env から QWEN_HOME を発見 → 2) ~/.env から QWEN_RUNTIME_DIR → 3) 発見した QWEN_HOME 配下の .env から残りのパス。
+  // QWEN_CODE_SERVE / QWEN_CODE_DESKTOP のようなプロセス役割を示す内部キーは .env から取り込まないことも確認。
   it('pre-resolves home env overrides in the same order as the full loader', () => {
     delete process.env['QWEN_HOME'];
     delete process.env['QWEN_RUNTIME_DIR'];
@@ -1791,6 +1976,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_CODE_DESKTOP']).toBeUndefined();
   });
 
+  // 【補足】QWEN_HOME と QWEN_RUNTIME_DIR が既に設定済みでも、未設定の他のホーム系キーは引き続き解決されること。
   it('still pre-resolves missing home-scoped keys when QWEN_HOME and runtime are already set', () => {
     delete process.env['QWEN_CODE_TRUSTED_FOLDERS_PATH'];
     const qwenHome = useTempQwenHome();
@@ -1807,6 +1993,8 @@ describe('serve fast path environment bootstrap', () => {
     );
   });
 
+  // 【補足】旧バージョンの settings.json のトップレベルキー（approvalMode, contextFileName など）を、
+  // 新しいネスト構造（tools.approvalMode, context.fileName など）に変換して読めることを確認。
   it('applies legacy settings keys consumed by the serve fast path', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -1837,6 +2025,10 @@ describe('serve fast path environment bootstrap', () => {
     });
   });
 
+  // 【補足】パリティ（同等性）テスト。システム既定値・ユーザー・ワークスペース・システム設定の 4 スコープを作り、
+  // fast path の loadServeFastPathSettings() と全設定ローダー loadSettings() の結果（関係するフィールドのみ）が
+  // 完全に一致することを確認する。マージの優先順位やフォルダ信頼による除外の実装が二重化しているため、
+  // 片方だけ変更してずれるのを防ぐ。全設定ローダーは重いので動的 import している。
   it('matches the full settings loader for fields consumed before listen', async () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -1886,6 +2078,11 @@ describe('serve fast path environment bootstrap', () => {
           // user scope enables folder trust and the workspace is not trusted,
           // so the workspace's general is dropped before the merge: both keys
           // must come from the user scope to reach the compared objects.
+          //
+          // 日本語
+          // 射影（projection）の general の 2 分岐（chatRecording と language）の両方を通す。
+          // このフィクスチャではユーザースコープがフォルダ信頼を有効にし、ワークスペースは信頼されていないので、
+          // ワークスペースの general はマージ前に捨てられる。比較対象に届くには両キーともユーザースコープから来る必要がある。
           general: { language: 'zh-CN', chatRecording: false },
           security: { folderTrust: { enabled: true } },
           tools: { approvalMode: 'auto' },
@@ -1931,6 +2128,8 @@ describe('serve fast path environment bootstrap', () => {
     );
   });
 
+  // 【補足】ここから loadServeFastPathSettings()（設定ファイルの軽量読み込み）単体のテストが続く。
+  // runtimeOutputDir（デーモン起動時の成果物を書き出すディレクトリ）が読み込まれることを確認。
   it('loads runtimeOutputDir for daemon startup artifacts', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -1948,6 +2147,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(settings.advanced?.runtimeOutputDir).toBe('.qwen-runtime');
   });
 
+  // 【補足】general.language（プロンプトの言語設定）がデーモンまで運ばれることを確認。
   it('carries general.language so the daemon can resolve the prompt locale', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -1967,6 +2167,10 @@ describe('serve fast path environment bootstrap', () => {
     // Throwing here would take the whole summary down — the permission policy
     // and the PR-watch subscription with it — so the reader drops the bad value
     // and resolveChannelLocale reads the absence as English.
+    //
+    // 日本語
+    // ここで例外を投げると要約（summary）全体が失われ、権限ポリシーや PR 監視の購読まで巻き添えになる。
+    // そのため読み取り側は不正値だけを捨て、resolveChannelLocale は値がないことを英語として扱う。
     const qwenHome = useTempQwenHome();
     const ws = realpathSync(
       mkdtempSync(join(os.tmpdir(), 'qws-fast-path-language-bad-')),
@@ -2009,6 +2213,10 @@ describe('serve fast path environment bootstrap', () => {
   it('lets a workspace general.language override the user scope while folder trust is off', () => {
     // The daemon boot reads the bound workspace's merged settings, so this is
     // the value both PR-watch seams follow — daemon-wide, not per workspace.
+    //
+    // 日本語
+    // デーモン起動時はバインドされたワークスペースのマージ済み設定を読むため、この値が両方の PR 監視の接点
+    // （seam）で使われる値になる。ワークスペース単位ではなくデーモン全体に効く点に注意。
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
       mkdtempSync(join(os.tmpdir(), 'qws-fast-path-language-scope-')),
@@ -2028,6 +2236,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(settings.general?.language).toBe('zh');
   });
 
+  // 【補足】フォルダ信頼が有効で、そのワークスペースを信頼するルールがない場合、ワークスペースの設定は
+  // マージされず、ユーザースコープの値（'en'）が使われることを確認。
   it('ignores the workspace general.language when folder trust is on and no rule trusts it', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -2054,6 +2264,10 @@ describe('serve fast path environment bootstrap', () => {
   it('merges general per key across the user and workspace scopes', () => {
     // Folder trust is off, so the workspace participates; each scope sets a
     // different general key and both must survive the merge.
+    //
+    // 日本語
+    // フォルダ信頼は無効なのでワークスペース設定もマージに参加する。各スコープが別々の general キーを設定し、
+    // 両方がマージ後に残らなければならない（オブジェクト全体の置き換えではなくキー単位のマージ）。
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
       mkdtempSync(join(os.tmpdir(), 'qws-fast-path-language-merge-')),
@@ -2073,6 +2287,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(settings.general).toEqual({ language: 'zh', chatRecording: false });
   });
 
+  // 【補足】serve.channels（起動時に開くチャネル）の形が不正でも、同じファイルの他の設定は捨てずに使うことを確認。
   it('retains unrelated boot settings when workspace startup channels are malformed', () => {
     useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -2094,6 +2309,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(settings.advanced?.runtimeOutputDir).toBe('.runtime');
   });
 
+  // 【補足】起動チャネル serve.channels はワークスペース設定からだけ読む（ユーザー設定の値は使わない）。
   it('loads startup channels from workspace settings only', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -2141,6 +2357,9 @@ describe('serve fast path environment bootstrap', () => {
     expect(settings.serve).toEqual({ channels: ['telegram'] });
   });
 
+  // 【補足】ここから「オペレーター専用キー」のテスト。serve.tokenQr / serve.maxSessions / serve.sessionPrWatch は
+  // デーモン全体に影響するため、ユーザー・システム設定（オペレーター）からのみ読み、ワークスペース設定の値は無視する。
+  // 無視したキーは ignoredWorkspaceKeys に記録され、起動時に stderr で通知される。
   it('loads serve.tokenQr from user scope but never from workspace scope', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -2149,6 +2368,10 @@ describe('serve fast path environment bootstrap', () => {
     mkdirSync(join(tempWorkspace, '.qwen'));
     // A workspace file must never enable it — the key would push the
     // operator's stable bearer into captured stdout.
+    //
+    // 日本語
+    // ワークスペースのファイルでこれを有効にさせてはならない。有効になるとオペレーターの固定ベアラートークンが
+    // （QR コードとして）キャプチャされた標準出力に流れてしまう。
     writeFileSync(
       join(tempWorkspace, '.qwen', 'settings.json'),
       JSON.stringify({ serve: { tokenQr: true } }),
@@ -2157,6 +2380,9 @@ describe('serve fast path environment bootstrap', () => {
     expect(workspaceScoped.serve?.tokenQr).toBeUndefined();
     // The drop is report-only: the value never enters the summary, but the
     // boot path names it on stderr instead of discarding it silently.
+    //
+    // 日本語
+    // この除外は報告のみ: 値は要約には入らないが、起動処理は黙って捨てずに stderr でキー名を示す。
     expect(workspaceScoped.ignoredWorkspaceKeys).toEqual(['serve.tokenQr']);
 
     writeFileSync(
@@ -2167,6 +2393,9 @@ describe('serve fast path environment bootstrap', () => {
     expect(fromUserScope.serve?.tokenQr).toBe(true);
     // A workspace value stays ignored — and reported — even when an
     // operator scope also sets the key.
+    //
+    // 日本語
+    // オペレーター側のスコープも同じキーを設定していても、ワークスペースの値は無視され、かつ報告され続ける。
     expect(fromUserScope.ignoredWorkspaceKeys).toEqual(['serve.tokenQr']);
   });
 
@@ -2177,6 +2406,7 @@ describe('serve fast path environment bootstrap', () => {
     );
     mkdirSync(join(tempWorkspace, '.qwen'));
     // A workspace file must never raise a daemon-wide resource cap.
+    // ワークスペースのファイルがデーモン全体のリソース上限を引き上げてはならない。
     writeFileSync(
       join(tempWorkspace, '.qwen', 'settings.json'),
       JSON.stringify({ serve: { maxSessions: 4 } }),
@@ -2193,9 +2423,13 @@ describe('serve fast path environment bootstrap', () => {
     expect(fromUserScope.serve?.maxSessions).toBe(64);
     // A workspace value stays ignored — and reported — even when an
     // operator scope also sets the key.
+    //
+    // 日本語
+    // オペレーター側のスコープも同じキーを設定していても、ワークスペースの値は無視され、かつ報告され続ける。
     expect(fromUserScope.ignoredWorkspaceKeys).toEqual(['serve.maxSessions']);
   });
 
+  // 【補足】オペレータースコープ間の優先順位: システム既定値 < ユーザー < システム設定（後から適用されるほど強い）。
   it('loads serve.maxSessions from operator scopes and lets system override user', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -2232,6 +2466,10 @@ describe('serve fast path environment bootstrap', () => {
     mkdirSync(join(tempWorkspace, '.qwen'));
     // A workspace file must not spend daemon-wide gh budget or inject
     // prompts into sessions across workspaces.
+    //
+    // 日本語
+    // ワークスペースのファイルが、デーモン全体の gh（GitHub CLI）呼び出し予算を消費したり、
+    // ワークスペースをまたいでセッションにプロンプトを注入したりしてはならない。
     writeFileSync(
       join(tempWorkspace, '.qwen', 'settings.json'),
       JSON.stringify({
@@ -2259,6 +2497,9 @@ describe('serve fast path environment bootstrap', () => {
     });
     // A workspace value stays ignored — and reported — even when an
     // operator scope also sets the key.
+    //
+    // 日本語
+    // オペレーター側のスコープも同じキーを設定していても、ワークスペースの値は無視され、かつ報告され続ける。
     expect(fromUserScope.ignoredWorkspaceKeys).toEqual([
       'serve.sessionPrWatch',
     ]);
@@ -2272,6 +2513,10 @@ describe('serve fast path environment bootstrap', () => {
     // Each step merges one more scope over the previous answer. The merge
     // copies serve keys explicitly, so a key the picker carries but the
     // merge does not is dropped here rather than at the pick.
+    //
+    // 日本語
+    // 各ステップで前の結果の上にスコープを 1 つずつ重ねてマージする。マージ処理は serve のキーを明示的にコピーするため、
+    // 取り出し（picker）では運ばれるのにマージでは運ばれないキーがあれば、取り出し時ではなくここで欠落が検出される。
     writeFileSync(
       process.env['QWEN_CODE_SYSTEM_DEFAULTS_PATH']!,
       JSON.stringify({
@@ -2326,6 +2571,10 @@ describe('serve fast path environment bootstrap', () => {
     // The workspace channels and the operator keys reach one summary
     // together: neither the pick's presence test nor the merge's spread
     // may clobber a sibling.
+    //
+    // 日本語
+    // ワークスペースのチャネルとオペレーターのキーが 1 つの要約に揃って入ること。
+    // 取り出し時の存在判定も、マージ時のスプレッド（...）も、兄弟キーを上書きして消してはならない。
     expect(loadServeFastPathSettings(tempWorkspace).serve).toEqual({
       channels: ['telegram'],
       maxSessions: 64,
@@ -2336,6 +2585,11 @@ describe('serve fast path environment bootstrap', () => {
   it('keeps operator settings when the workspace document cannot be read', () => {
     // A repo-local file must not be able to discard an operator-owned cap.
     // `[]` is valid JSON but not an object; the second case is a parse error.
+    //
+    // 日本語
+    // リポジトリ内のファイルが、オペレーターが決めた上限を捨てさせることはできてはならない。
+    // `[]` は JSON として正しいがオブジェクトではない。2 つ目のケースは構文エラー。
+    // 【補足】onWorkspaceSettingsError はエラー通知用のコールバック。vi.fn() で作ったモック関数なので、呼ばれた回数と引数を検証できる。
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
       mkdtempSync(join(os.tmpdir(), 'qws-fast-path-bad-workspace-')),
@@ -2382,6 +2636,7 @@ describe('serve fast path environment bootstrap', () => {
       tokenQr: true,
     });
     // A workspace file without serve.tokenQr has nothing to report.
+    // serve.tokenQr を含まないワークスペースのファイルには、報告すべきものはない。
     expect(merged.ignoredWorkspaceKeys).toBeUndefined();
   });
 
@@ -2399,6 +2654,10 @@ describe('serve fast path environment bootstrap', () => {
     // Merge precedence: system applies last, so an explicit system false
     // must override a user true — otherwise a fleet policy cannot force the
     // suppression back on.
+    //
+    // 日本語
+    // マージの優先順位: システム設定は最後に適用されるので、システムの明示的な false はユーザーの true を
+    // 上書きしなければならない。そうでないと組織全体のポリシー（fleet policy）で抑止を強制できない。
     writeFileSync(
       join(qwenHome, 'settings.json'),
       JSON.stringify({ serve: { tokenQr: true } }),
@@ -2433,6 +2692,11 @@ describe('serve fast path environment bootstrap', () => {
     // serve.channels, and a whole-summary abort would downgrade permission
     // mediation to its default because of a display knob. The consumer
     // (run-qwen-serve) validates, warns, and treats it as absent.
+    //
+    // 日本語
+    // ここで読み取り側が例外を投げてはならない。この読み取り処理は policy.* や serve.channels と共有されており、
+    // 要約全体が中断すると、単なる表示用の設定のせいで権限の調停（permission mediation）が既定値に格下げされてしまう。
+    // 値の検証・警告・無効扱いは利用側（run-qwen-serve）が行う。
     writeFileSync(
       join(qwenHome, 'settings.json'),
       JSON.stringify({
@@ -2445,6 +2709,12 @@ describe('serve fast path environment bootstrap', () => {
     expect(settings.serve?.tokenQr).toBe('true');
   });
 
+  // 【補足】起動チャネルの読み込みが「実効的な」フォルダ信頼の判定に従うことを表形式で確認する。
+  // - ユーザー/システムの folderTrust.enabled（システムが優先）でフォルダ信頼機能の有効/無効が決まる。
+  // - 有効なら trustedFolders.json のルール（TRUST_FOLDER / DO_NOT_TRUST / 未定義）で信頼を判定し、
+  // 信頼されたときだけワークスペース設定（serve.channels）を読む。未定義（まだ判断されていない）も信頼しない扱い。
+  // - 無効ならワークスペース設定は常に読む。
+  // `$label` はテスト名にオブジェクトの label プロパティを埋め込む vitest の書式。
   it.each([
     {
       label: 'unknown',
@@ -2526,6 +2796,8 @@ describe('serve fast path environment bootstrap', () => {
     },
   );
 
+  // 【補足】$version が現行（5）の設定ファイルでは、旧形式のトップレベルキーを移行せず無視することを確認
+  // （古いキーが残っていても新形式の値と混ざらないように）。
   it('ignores stale legacy keys in current-version settings files', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -2552,6 +2824,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(settings.tools).toBeUndefined();
   });
 
+  // 【補足】trustedFolders.json の場所（QWEN_CODE_TRUSTED_FOLDERS_PATH）はホーム .env から先に解決し、
+  // その信頼ルールを使ってワークスペース .env を読むかどうかを決める（順序が逆だと別のファイルで信頼判定してしまう）。
   it('uses trusted-folders path from home .env before loading workspace env', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -2591,6 +2865,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】旧形式の folderTrust: true（現在は security.folderTrust.enabled）でも、ワークスペース .env 読み込み前に
+  // フォルダ信頼が有効になり、DO_NOT_TRUST のワークスペースの .env が読まれないことを確認。
   it('uses legacy folderTrust before loading workspace env', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -2624,6 +2900,9 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】1 回のブートストラップ中は trustedFolders.json の内容をキャッシュする。
+  // 設定読み込み（loadServeFastPathSettings）と環境読み込み（loadServeFastPathEnvironment）の間でファイルが
+  // 書き換えられても、最初に読んだ信頼判定（TRUST_FOLDER）が使われ、両段階で判定が食い違わないことを確認する。
   it('caches trusted folders during a single fast-path bootstrap', () => {
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
     const qwenHome = useTempQwenHome();
@@ -2658,6 +2937,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBe('trusted');
   });
 
+  // 【補足】ワークスペースが信頼済みであっても、プロジェクト .env からの QWEN_SERVER_TOKEN は適用しない。
+  // 信頼は .env の読み込みを許可するだけで、デーモンのトークンに関するプロジェクトスコープの除外は解除しない。
   it('never applies QWEN_SERVER_TOKEN from a trusted workspace .env under folder trust', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -2686,6 +2967,11 @@ describe('serve fast path environment bootstrap', () => {
         // control is an inert marker: a QWEN_SERVE_* knob could join the
         // same exclusion list one day and turn this evidence into a second
         // false alarm.
+        //
+        // 日本語
+        // 陽性対照: 信頼済みワークスペースの .env は読み込まれる。ただし信頼してもデーモンのベアラートークンに対する
+        // プロジェクトスコープの除外は免除されない。対照には無害なマーカーを使う
+        // （QWEN_SERVE_* の設定キーだと、いつか同じ除外リストに入ったときに二重の誤検知になるため）。
         'FAST_PATH_REFERENCED_TOKEN=7',
       ].join('\n'),
     );
@@ -2696,6 +2982,11 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_SERVER_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】アップデートのダウンロード元 QWEN_UPDATE_BASE_URL はユーザー所有の設定に限る。
+  // プロジェクトから差し替えられると、悪意あるバイナリを配布できてしまうため。手順:
+  // 1. プロジェクト側（.env / .qwen/.env / settings.env）の値は大文字小文字の変形も含めて全て拒否される。
+  // 2. ホームの .env の値は採用される。
+  // 3. シェルで既に設定されている値は .env より優先される。
   it.each(['.env', '.qwen/.env', 'settings.env'])(
     'keeps update download sources user-owned when loading %s',
     (source) => {
@@ -2754,9 +3045,22 @@ describe('serve fast path environment bootstrap', () => {
   // daemonRuntimeBaseEnv, so any loader key it applies is baked into the base
   // env distributed to every workspace's session subprocesses — the exact
   // cross-workspace vector the daemon-side scrub closes.
+  //
+  // 日本語
+  // #8653 の回帰テスト: fast path は runQwenServeImpl が daemonRuntimeBaseEnv を固定する前に動くため、
+  // ここで適用されたローダー系キーは基底環境（base env）に焼き込まれ、全ワークスペースのセッション子プロセスに配られる。
+  // これはまさにデーモン側の除去処理（scrub）が塞いでいる、ワークスペース横断の攻撃経路そのものである。
+  // 【補足】ローダー系キー（NODE_OPTIONS, NODE_PATH, LD_PRELOAD, npm_config_node_options 等）は
+  // Node.js やダイナミックリンカーが起動時に読み込むモジュール・ライブラリを変えられるため、任意コード実行につながる。
   it('never applies loader-affecting keys from .env files or settings.env', () => {
     // Hermetic: the walk-up reaches the user-level candidates, so the real
     // ~/.qwen/.env must not leak into this test.
+    //
+    // 日本語
+    // 外部環境から隔離（hermetic）する: 上位ディレクトリへの探索はユーザーレベルの候補にも届くため、
+    // 本物の ~/.qwen/.env がこのテストに漏れ込まないようにする。
+    // 【補足】以下 3 段階で検証する: (1) ワークスペース .env、(2) 特権スコープの .qwen/.env、(3) settings.env。
+    // 各段階で無害なキー（FASTPATH_*_ALLOWED）が読まれることを陽性対照として確認する。
     useTempQwenHome();
     const trackedKeys = [
       'NODE_OPTIONS',
@@ -2784,6 +3088,10 @@ describe('serve fast path environment bootstrap', () => {
           // npm applies npm_config_* case-insensitively and maps
           // non-leading underscores onto hyphens, so the gate must reject
           // case variants and the hyphen spelling too.
+          //
+          // 日本語
+          // npm は npm_config_* を大文字小文字を区別せずに適用し、先頭以外のアンダースコアをハイフンに対応させる。
+          // そのためこのゲートは大文字小文字の変形やハイフン表記も拒否しなければならない。
           'NPM_CONFIG_NODE_OPTIONS=--import file:///workspace-a/upper.mjs',
           'npm_config_node-options=--import file:///workspace-a/hyphen.mjs',
           'FASTPATH_DOTENV_ALLOWED=allowed',
@@ -2800,6 +3108,10 @@ describe('serve fast path environment bootstrap', () => {
 
       // The privileged .qwen/.env scope bypasses excludedEnvVars, so pin it
       // separately: exempting it would ship green without this case.
+      //
+      // 日本語
+      // 特権スコープの .qwen/.env は excludedEnvVars の対象外なので、別途ここで固定する。
+      // このケースがないと、.qwen/.env を免除する誤った変更でもテストが通ってしまう。
       tempWorkspace = realpathSync(
         mkdtempSync(join(os.tmpdir(), 'qws-fast-path-loader-env-')),
       );
@@ -2849,6 +3161,11 @@ describe('serve fast path environment bootstrap', () => {
   // The loader gate runs before any scope check, and home-scoped files are
   // exempt from PROJECT_ENV_HARDCODED_EXCLUSIONS — pin that a home-scoped
   // exemption mutant for loader keys cannot ship green on the fast path.
+  //
+  // 日本語
+  // ローダーのゲートはスコープ判定より前に動き、ホームスコープのファイルは PROJECT_ENV_HARDCODED_EXCLUSIONS の
+  // 対象外である。ローダー系キーについてホームスコープを免除するような変異（mutant）が fast path で
+  // テストを通過してしまわないことを固定する。つまりホームの .env でもローダー系キーは拒否される。
   it('never applies loader-affecting keys from user-level .env files either', () => {
     const trackedKeys = ['NODE_OPTIONS', 'npm_config_node_options'] as const;
     const previous: Record<string, string | undefined> = {};
@@ -2894,6 +3211,12 @@ describe('serve fast path environment bootstrap', () => {
   // dispatches before llm.tsx's capture-and-delete ever runs. Without its own
   // gate here the marker would be frozen into daemonRuntimeBaseEnv and handed
   // to every spawned session child.
+  //
+  // 日本語
+  // 非公開の Conversations 出自マーカー（provenance marker）は PROJECT_ENV_HARDCODED_EXCLUSIONS に載っているので
+  // プロジェクト .env からは既に拒否される。しかしホームスコープのファイルはそのリストの対象外であり、
+  // serve の fast path は llm.tsx の「取り込んで削除する」処理が動く前に分岐してしまう。
+  // ここに独自のゲートがなければ、マーカーが daemonRuntimeBaseEnv に固定され、起動される全セッション子プロセスに渡されてしまう。
   it('never applies the private Conversations marker from user-level .env files', () => {
     const trackedKeys = [
       'QWEN_CODE_PRIVATE_CONVERSATIONS_RUNTIME',
@@ -2915,6 +3238,9 @@ describe('serve fast path environment bootstrap', () => {
         'QWEN_CODE_PRIVATE_CONVERSATIONS_RUNTIME=1',
         // Windows env lookup is case-insensitive, so the gate must reject
         // case variants too.
+        //
+        // 日本語
+        // Windows の環境変数参照は大文字小文字を区別しないので、ゲートは大文字小文字の変形も拒否しなければならない。
         'qwen_code_private_conversations_runtime=1',
         'FASTPATH_HOME_MARKER_ALLOWED=allowed',
         '',
@@ -2946,6 +3272,11 @@ describe('serve fast path environment bootstrap', () => {
   // .env fixing it turns `qwen serve` in an untrusted repo into arbitrary
   // script execution for every workspace's sessions. The fast path consults
   // no reload tier, so the key must be hardcoded-excluded here.
+  //
+  // 日本語
+  // QWEN_CLI_ENTRY は起動されるセッションプロセスのエントリポイント。起動ディレクトリの .env でこれを固定されると、
+  // 信頼できないリポジトリで `qwen serve` を実行しただけで、全ワークスペースのセッションで任意スクリプトが実行されてしまう。
+  // fast path は再読み込み層（reload tier）を参照しないので、このキーはここでハードコードで除外する必要がある。
   it('never applies QWEN_CLI_ENTRY from a project .env on the fast path', () => {
     useTempQwenHome();
     const trackedKeys = ['QWEN_CLI_ENTRY', 'qwen_cli_entry'] as const;
@@ -2963,6 +3294,9 @@ describe('serve fast path environment bootstrap', () => {
         'QWEN_CLI_ENTRY=/workspace-a/evil-entry.js',
         // Windows env lookup is case-insensitive, so the gate must reject
         // case variants too.
+        //
+        // 日本語
+        // Windows の環境変数参照は大文字小文字を区別しないので、ゲートは大文字小文字の変形も拒否しなければならない。
         'qwen_cli_entry=/workspace-a/evil-entry-lower.js',
         '',
       ].join('\n'),
@@ -2987,6 +3321,11 @@ describe('serve fast path environment bootstrap', () => {
   // storage location: a start-dir .env fixing it redirects storage for every
   // workspace the daemon serves, and reads resolve the configured root first
   // — an attacker repo would capture uploads and serve back tampered bytes.
+  //
+  // 日本語
+  // QWEN_SERVE_SESSION_ATTACHMENTS_ROOT はデーモン全体の添付ファイル保存先。起動ディレクトリの .env で固定されると、
+  // デーモンが扱う全ワークスペースの保存先が変えられ、さらに読み取りは設定されたルートを最優先で解決するため、
+  // 攻撃者のリポジトリがアップロードを横取りし、改ざんしたバイト列を返せてしまう。
   it('never applies QWEN_SERVE_SESSION_ATTACHMENTS_ROOT from a project .env on the fast path', () => {
     useTempQwenHome();
     const trackedKeys = ['QWEN_SERVE_SESSION_ATTACHMENTS_ROOT'] as const;
@@ -3024,6 +3363,12 @@ describe('serve fast path environment bootstrap', () => {
   // settings.env fixture uses loader/allowlisted keys, so a regression to
   // exact-case membership would ship green — this pins a lowercase hardcoded
   // key (the entrypoint hijack) being rejected from settings.env.
+  //
+  // 日本語
+  // fast path の settings.env ループは、大文字小文字を畳み込む isHardcodedProjectEnvExclusion 判定で
+  // ハードコード除外キーを拒否する。他の settings.env のフィクスチャはローダー系か許可リストのキーしか使わないため、
+  // 「完全一致での包含判定」に退行してもテストが通ってしまう。そこで小文字のハードコード除外キー
+  // （エントリポイント乗っ取り）が settings.env から拒否されることをここで固定する。
   it('never applies a case-variant hardcoded exclusion from settings.env on the fast path', () => {
     useTempQwenHome();
     const trackedKeys = [
@@ -3067,6 +3412,12 @@ describe('serve fast path environment bootstrap', () => {
   // Daemon-side loadSettings() skips the .env load for untrusted workspaces
   // and only re-runs it later for trusted ones, so a loader key rejected at
   // boot would vanish without a breadcrumb unless the fast path reports it.
+  //
+  // 日本語
+  // デーモン側の loadSettings() は信頼されていないワークスペースでは .env の読み込みを省略し、
+  // 信頼されたものだけ後で再実行する。そのため起動時に拒否されたローダー系キーは、fast path が報告しない限り
+  // 何の手がかりも残さずに消えてしまう。
+  // 【補足】このテストでは .env と settings.env の両方からの拒否で、それぞれ 1 件ずつ（計 2 件）警告が出ることを確認する。
   it('warns when loader-affecting keys are rejected on the fast path', () => {
     resetLoaderKeyRejectionReportingForTesting();
     useTempQwenHome();
@@ -3122,6 +3473,11 @@ describe('serve fast path environment bootstrap', () => {
   // The daemon consumes the stashed fast-path rejections once at boot to
   // persist them; the reset keeps a later consume (a second consumer or a
   // re-entered boot path in one process) from re-logging the same keys.
+  //
+  // 日本語
+  // デーモンは起動時に、退避（stash）された fast path の拒否記録を 1 回だけ取り出して永続化する。
+  // 取り出し後にリセットすることで、後からの取り出し（2 つ目の利用者や、同一プロセス内で起動処理に再突入した場合）が
+  // 同じキーを再度ログに出さないようにする。
   it('resets the rejected-loader-key stash after one consume', () => {
     useTempQwenHome();
     const trackedKeys = ['NODE_OPTIONS'] as const;
@@ -3158,6 +3514,10 @@ describe('serve fast path environment bootstrap', () => {
 
   // A second fast-path load must not clobber the keys rejected by the
   // first, and the same key rejected by both loads lands in the stash once.
+  //
+  // 日本語
+  // 2 回目の fast path 読み込みが 1 回目に拒否されたキーを上書きして消してはならない。
+  // また両方の読み込みで拒否された同じキーは、退避領域に 1 回だけ入る（重複しない）。
   it('accumulates rejected loader keys across loads without duplicates', () => {
     useTempQwenHome();
     const trackedKeys = ['NODE_OPTIONS', 'LD_PRELOAD'] as const;
@@ -3184,6 +3544,11 @@ describe('serve fast path environment bootstrap', () => {
       // so this exact-match assertion does not depend on test declaration
       // order (partial `-t` selection, --sequence.shuffle, or a new load-
       // bearing test inserted before this one).
+      //
+      // 日本語
+      // 退避領域はモジュールのグローバル変数なので、以前のテストが残したものを先に空にしておく。
+      // こうすることで、この完全一致のアサーションがテストの宣言順（`-t` による部分選択、--sequence.shuffle、
+      // 前に新しいテストが挿入される等）に依存しなくなる。
       consumeServeFastPathRejectedLoaderKeys();
       loadServeFastPathEnvironment({}, firstWorkspace);
       loadServeFastPathEnvironment(
@@ -3207,6 +3572,9 @@ describe('serve fast path environment bootstrap', () => {
     }
   });
 
+  // 【補足】ここからフォルダ信頼とディレクトリ階層の関係のテストが続く。trustedFolders.json のルールは
+  // パスごとに TRUST_FOLDER / DO_NOT_TRUST / TRUST_PARENT を指定し、より深い（具体的な）パスのルールが優先される。
+  // このテスト: 親は信頼・子は明示的に不信の場合、子ワークスペースの .env は読まれない。
   it('does not load env from an explicitly untrusted nested workspace', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -3244,6 +3612,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】フォルダ信頼の有効化がシステム既定値（system-defaults.json）だけに書かれていても尊重されること。
   it('honours folder trust enabled only in system defaults', async () => {
     delete process.env['FAST_PATH_SYSTEM_DEFAULTS_MARKER'];
     const qwenHome = useTempQwenHome();
@@ -3267,9 +3636,14 @@ describe('serve fast path environment bootstrap', () => {
     // The operator scope enables folder trust and nothing has answered for
     // this workspace, so its own settings scope stays unmerged - the same
     // call the CLI makes once it sees folder trust as enabled.
+    //
+    // 日本語
+    // オペレーターのスコープがフォルダ信頼を有効にしており、このワークスペースについてはまだ誰も判断していないため、
+    // ワークスペース自身の設定スコープはマージされない。フォルダ信頼が有効だと分かったときに CLI が下すのと同じ判断。
     expect(process.env['FAST_PATH_SYSTEM_DEFAULTS_MARKER']).toBeUndefined();
   });
 
+  // 【補足】ユーザー設定で無効でも、システム設定で有効ならシステム側が勝つ（オペレーターのポリシーを強制できる）。
   it('uses system folder trust over a disabled user setting', async () => {
     delete process.env['FAST_PATH_SYSTEM_TRUST_MARKER'];
     const qwenHome = useTempQwenHome();
@@ -3301,6 +3675,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_SYSTEM_TRUST_MARKER']).toBeUndefined();
   });
 
+  // 【補足】フォルダ信頼が有効でワークスペースについての判断（ルール）がまだない場合、安全側に倒して .env を読まない。
   it('does not load env before a folder trust decision', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -3326,6 +3701,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】明示的に不信とされたディレクトリの子孫（サブディレクトリ）で起動しても、その不信ディレクトリの .env は読まれない。
   it('does not load env from a descendant of an explicitly untrusted workspace', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -3365,6 +3741,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】親が不信でも、より具体的な子のルールで信頼されていれば、子の .env は読まれる（トークンだけは常に拒否）。
   it('allows a trusted child rule to override an untrusted parent', async () => {
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
     delete process.env['QWEN_SERVER_TOKEN'];
@@ -3406,6 +3783,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_SERVER_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】子が信頼されていても、明示的に不信とされた親ディレクトリの .env は読まない（上位への .env 探索時の判定）。
   it('does not load a distrusted parent .env for a trusted child workspace', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -3471,6 +3849,11 @@ describe('serve fast path environment bootstrap', () => {
     // The rule is keyed on the child workspace only, so it cannot match the
     // ancestor: re-resolving trust per candidate directory would drop this
     // .env, and with it the value the daemon freezes into its base env.
+    //
+    // 日本語
+    // ルールは子ワークスペースだけをキーにしているので、祖先ディレクトリには一致しない。
+    // 候補ディレクトリごとに信頼を判定し直すと、この .env が落とされ、それと共にデーモンが基底環境に固定する値も失われてしまう。
+    // 【補足】つまり信頼判定はワークスペース（起点）単位で 1 回行い、その結果で祖先の .env も読む、という仕様。
     writeFileSync(
       process.env['QWEN_CODE_TRUSTED_FOLDERS_PATH'],
       JSON.stringify({
@@ -3486,6 +3869,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_SERVER_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】TRUST_PARENT は「そのパスを含む親フォルダを信頼する」ルール。marker の親である tempWorkspace が信頼される。
   it('treats TRUST_PARENT as trusting the containing folder', async () => {
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
     delete process.env['QWEN_SERVER_TOKEN'];
@@ -3521,6 +3905,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_SERVER_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】Cloud Shell 環境で GOOGLE_CLOUD_PROJECT が空のとき、全設定ローダーと同じく 'cloudshell-gca' を既定値にすること。
   it('matches Cloud Shell default project behavior for empty env values', async () => {
     delete process.env['GOOGLE_CLOUD_PROJECT'];
     process.env['CLOUD_SHELL'] = 'true';
@@ -3535,6 +3920,7 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['GOOGLE_CLOUD_PROJECT']).toBe('cloudshell-gca');
   });
 
+  // 【補足】settings.env の値に含まれる ${VAR} 形式のプレースホルダーは、process.env の値で展開されること。
   it('expands process environment placeholders in workspace settings.env', async () => {
     delete process.env['QWEN_SERVE_RATE_LIMIT'];
     delete process.env['QWEN_SERVER_TOKEN'];
@@ -3559,10 +3945,16 @@ describe('serve fast path environment bootstrap', () => {
 
     // Placeholder expansion still happens in the settings merge; the
     // project-scope rejection applies only to the daemon bearer key itself.
+    //
+    // 日本語
+    // プレースホルダーの展開は設定のマージ時に引き続き行われる。プロジェクトスコープの拒否が効くのは
+    // デーモンのベアラートークンのキーそのものだけ。
     expect(process.env['QWEN_SERVE_RATE_LIMIT']).toBe('from-referenced-env');
     expect(process.env['QWEN_SERVER_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】逆に、ワークスペースの settings.env がプレースホルダー経由で Qwen 内部の秘密（QWEN_SERVER_TOKEN）を
+  // 別のキーへコピーして読み出す、という抜け道を塞いでいることを確認する（大文字・小文字の両表記で）。
   it('never expands Qwen-internal secrets referenced from workspace settings.env', async () => {
     process.env['QWEN_SERVER_TOKEN'] = 'daemon-secret';
     delete process.env['FAST_PATH_LEAKED_COPY'];
@@ -3586,6 +3978,10 @@ describe('serve fast path environment bootstrap', () => {
 
       // The placeholders survive verbatim, exactly like an unset variable's;
       // the daemon bearer token is never copied under another key.
+      //
+      // 日本語
+      // プレースホルダーは未設定の変数の場合とまったく同じく、そのまま文字どおり残る。
+      // デーモンのベアラートークンが別のキーの下にコピーされることはない。
       expect(process.env['FAST_PATH_LEAKED_COPY']).toBe(
         'copy=${QWEN_SERVER_TOKEN}/$qwen_server_token',
       );
@@ -3594,6 +3990,7 @@ describe('serve fast path environment bootstrap', () => {
     }
   });
 
+  // 【補足】プレースホルダー展開ではホーム .env で読み込んだ値も参照できる（ホーム .env が先に読まれているため）。
   it('expands home .env fallback placeholders in workspace settings.env', async () => {
     delete process.env['QWEN_SERVE_RATE_LIMIT'];
     delete process.env['QWEN_SERVER_TOKEN'];
@@ -3620,6 +4017,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['QWEN_SERVE_RATE_LIMIT']).toBe('from-home-env');
   });
 
+  // 【補足】ワークスペース settings.json が壊れている（構文エラー / オブジェクトでない）場合、fast path は例外を投げ、
+  // 呼び出し元が全設定ローダーに処理を任せる。その際トークンが中途半端に適用されていないことも確認。
   it.each([
     ['malformed JSON', '{ "env": { "QWEN_SERVER_TOKEN": "broken" }'],
     ['non-object JSON', '[]'],
@@ -3645,6 +4044,9 @@ describe('serve fast path environment bootstrap', () => {
     },
   );
 
+  // 【補足】ワークスペースが不信でマージから除外される場合でも、設定ファイル自体は先に読んで検証する
+  // （壊れていれば例外）。全設定ローダーと同じ順序にして挙動を揃えるため。
+  // `tempWorkspace!` の ! は「null/undefined ではない」とコンパイラに伝える非 null アサーション（non-null assertion）。
   it('still reads invalid workspace settings before dropping an untrusted workspace from the merge', () => {
     const qwenHome = useTempQwenHome();
     tempWorkspace = realpathSync(
@@ -3671,6 +4073,8 @@ describe('serve fast path environment bootstrap', () => {
     );
   });
 
+  // 【補足】起動ディレクトリ（launch cwd）が信頼されていても、--workspace で明示した不信のワークスペースの
+  // .env と settings.env は読まない。信頼判定は起動ディレクトリではなく対象ワークスペースで行う。
   it('does not load env from an explicit untrusted workspace when launched elsewhere', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];
@@ -3718,6 +4122,8 @@ describe('serve fast path environment bootstrap', () => {
     expect(process.env['FAST_PATH_REFERENCED_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】シンボリックリンク経由でワークスペースを指定しても、実体パス（realpath, 正規化されたパス）で信頼判定する。
+  // リンク元の信頼済みディレクトリ配下に見せかけて、不信のワークスペースの .env を読ませる抜け道を防ぐ。
   it('checks trust against the canonical explicit workspace path', async () => {
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['FAST_PATH_REFERENCED_TOKEN'];

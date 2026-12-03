@@ -23,15 +23,27 @@ import {
 } from './workspace-artifact-directory.js';
 import { arePermissionBitsEnforced } from '../test-utils/permission-bits.js';
 
+// 【補足】このファイルの役割: workspace-artifact-directory.ts の単体テスト。ディレクトリが成果物
+// （アーティファクト）として指定されたとき、配下から記録対象のファイルを安全かつ上限付きで集める
+// collectRecordableWorkspaceFiles() と、パスが除外ディレクトリを含むかを判定する
+// pathHasSkippedDirectoryComponent() を検証する（呼び出し元は packages/acp-bridge/src/sessionArtifacts.ts）。
+// モックは使わず、OS の一時ディレクトリに実際にファイル・ディレクトリ・シンボリックリンクを作って試す。
+// 戻り値のフラグの意味: truncated = 件数上限で打ち切り、depthLimited = 深さ上限（4）で読めない
+// ファイルがあった、unreadable = 読み取り失敗、skippedUnrecordable = 判定関数で除外した件数。
+
 describe('collectRecordableWorkspaceFiles', () => {
   const dirs: string[] = [];
 
+  // 【補足】各テストで作った一時ディレクトリを後片付けする。dirs.splice(0) は配列を空にしつつ
+  // 中身を取り出す書き方で、Promise.all で並行して削除完了を待つ。
   afterEach(async () => {
     await Promise.all(
       dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
     );
   });
 
+  // 【補足】一時ワークスペースを作るヘルパー。macOS では /tmp が /private/tmp へのシンボリックリンクなので、
+  // realpath で実体パスにそろえておかないと「ワークスペース外」判定がずれる。
   async function workspace() {
     const root = await realpath(
       await mkdtemp(path.join(os.tmpdir(), 'artifact-dir-')),
@@ -40,6 +52,8 @@ describe('collectRecordableWorkspaceFiles', () => {
     return root;
   }
 
+  // 【補足】node_modules 配下、隠しファイル、Office のロックファイル（~$ で始まる）、シンボリックリンクは
+  // 収集しない。シンボリックリンクを辿るとワークスペース外のファイルを成果物として公開しかねないため。
   it('skips junk directories, lock files, hidden names, and symlink entries', async () => {
     const root = await workspace();
     await mkdir(path.join(root, 'node_modules'), { recursive: true });
@@ -59,6 +73,7 @@ describe('collectRecordableWorkspaceFiles', () => {
     expect(collected.skippedUnrecordable).toBe(0);
   });
 
+  // 【補足】第 4 引数の判定関数（predicate）で除外されたファイルは files に入らず、件数だけ数えられる。
   it('counts files rejected by the recordable predicate', async () => {
     const root = await workspace();
     await writeFile(path.join(root, 'keep.txt'), 'ok');
@@ -74,6 +89,9 @@ describe('collectRecordableWorkspaceFiles', () => {
     expect(collected.skippedUnrecordable).toBe(1);
   });
 
+  // 【補足】'.qwen' は除外ディレクトリだが、git worktree（.qwen/worktrees/<slug>）配下は実際の作業場所なので
+  // 除外しない。ただし worktree 内でも node_modules や隠しディレクトリは除外する。
+  // 不正な worktree ルート設定（'../invalid'）のときは特別扱いせず除外側に倒す。
   it('does not treat a worktree-prefixed subdirectory as skipped', () => {
     expect(
       pathHasSkippedDirectoryComponent('.qwen/worktrees/my-feature/reports'),
@@ -103,6 +121,7 @@ describe('collectRecordableWorkspaceFiles', () => {
       ),
     ).toBe(true);
     // R2-4: nested custom root ending in `.qwen/worktrees` strips the full 3-segment prefix.
+    // R2-4: `.qwen/worktrees` で終わる入れ子のカスタムルートでは、3 セグメント分の接頭辞全体を取り除く。
     expect(
       pathHasSkippedDirectoryComponent(
         'sub/.qwen/worktrees/my-feature/reports',
@@ -117,6 +136,7 @@ describe('collectRecordableWorkspaceFiles', () => {
     ).toBe(true);
   });
 
+  // 【補足】除外対象は「ディレクトリ」の名前なので、'dist' という名前の通常ファイルは収集する。
   it('records a regular file named after a skipped directory', async () => {
     const root = await workspace();
     await writeFile(path.join(root, 'dist'), 'plain');
@@ -126,6 +146,8 @@ describe('collectRecordableWorkspaceFiles', () => {
     expect(collected.files.sort()).toEqual(['dist', 'keep.xlsx']);
   });
 
+  // 【補足】以下 3 件は depthLimited の誤報防止。深さ上限を超える場所に実際に収集対象ファイルが
+  // ないなら（空ディレクトリや除外名のファイルだけなら）、「取りこぼしあり」と知らせてはいけない。
   it('does not flag depth limits for an empty over-deep directory chain', async () => {
     const root = await workspace();
     await mkdir(path.join(root, 'a', 'b', 'c', 'd', 'e'), { recursive: true });
@@ -160,6 +182,8 @@ describe('collectRecordableWorkspaceFiles', () => {
     expect(collected.depthLimited).toBe(false);
   });
 
+  // 【補足】逆に、上限より深い場所に本物のファイルがあれば黙って捨てず depthLimited=true で知らせる。
+  // Array.from({ length: n }, fn) は長さ n の配列を fn で生成する書き方（d0, d1, ... のパス要素）。
   it('signals depth-limited truncation instead of silently dropping deep files', async () => {
     const root = await workspace();
     const deepParts = Array.from(
@@ -177,6 +201,9 @@ describe('collectRecordableWorkspaceFiles', () => {
     expect(collected.depthLimited).toBe(true);
   });
 
+  // 【補足】深さ上限の先にある読めない（権限 000 の）ディレクトリも、中身が分からない以上
+  // depthLimited として扱う。Windows や root 実行など権限ビットが効かない環境ではスキップする。
+  // finally で権限を戻すのは、戻さないと afterEach の削除が失敗するため。
   it.skipIf(!arePermissionBitsEnforced())(
     'treats an unreadable over-depth directory as depth-limited',
     async () => {

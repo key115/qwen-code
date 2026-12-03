@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./gitDiff.ts（作業ツリーの差分・Git 状態・コミットログを取得／解析する
+// ユーティリティ群）のテスト。本体は TUI の /diff 表示（packages/cli/src/ui/hooks/useDiffData.ts）や
+// daemon の Git 系ルート（packages/cli/src/serve/routes/workspace-git-*.ts）から使われる。
+// - 前半: git の出力文字列を解析する純粋関数（parseGitNumstat / parseGitDiff / parseShortstat 等）を、
+//   文字列を直接渡して検証する。
+// - 後半: 一時ディレクトリに本物の `git init` したリポジトリを作り、fetchGitDiff 等を実際の git で実行して検証する
+//   （git の出力形式の細部やファイル名のエッジケースは本物でしか確かめられないため）。
+// - セキュリティ: 未追跡ファイルのシンボリックリンク・FIFO・巨大ファイル・リポジトリ設定経由のコマンド実行
+//   （textconv / fsmonitor 等）など、悪意あるリポジトリでも安全であることを確認するテストが多い。
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -31,12 +40,16 @@ import {
 import { UNVERIFIABLE_IDENTITY_CODE } from './no-follow-open.js';
 import { expectWithinLatencyBudget } from '../test-utils/latency-budget.js';
 
+// 【補足】promisify はコールバック形式の関数を Promise を返す関数に変換する（await できるようにする）。
+// 以下はテスト用のリポジトリを準備するためのヘルパー群（テスト対象ではなく準備用に本物の git を直接呼ぶ）。
 const execFileAsync = promisify(execFile);
 
 async function git(cwd: string, ...args: string[]): Promise<void> {
   await execFileAsync('git', args, { cwd });
 }
 
+// 【補足】一時ディレクトリに main ブランチの空リポジトリを作る。
+// ユーザー名・メールと署名無効化を設定し、開発者の ~/.gitconfig に左右されずコミットできるようにする。
 async function makeRepo(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-gitdiff-test-'));
   await git(dir, 'init', '-q', '-b', 'main');
@@ -47,8 +60,10 @@ async function makeRepo(): Promise<string> {
 }
 
 const rmDir = (dir: string) => fs.rm(dir, { recursive: true, force: true });
+// 【補足】全ゼロの SHA。git が「オブジェクトなし（空）」を表すのに使う値で、細工した HEAD 等のテストで使う。
 const ZERO_SHA = '0000000000000000000000000000000000000000\n';
 
+// 【補足】ファイル名 → 内容 のマップ。Record<K, V> は Java の Map<K, V> に近いが、実体は普通のオブジェクト。
 type Files = Record<string, string | Buffer>;
 
 async function write(dir: string, files: Files): Promise<void> {
@@ -58,6 +73,7 @@ async function write(dir: string, files: Files): Promise<void> {
 }
 
 /** Writes `files`, then stages everything and commits. */
+// （`files` を書き込み、すべてステージしてコミットする）
 async function commit(dir: string, files: Files, msg = 'init'): Promise<void> {
   await write(dir, files);
   await git(dir, 'add', '.');
@@ -71,6 +87,7 @@ async function headSha(dir: string): Promise<string> {
   return stdout.trim();
 }
 
+// 【補足】`git worktree add` で side ブランチのリンク worktree を repo/wt に作る（worktree 経由の解決テスト用）。
 async function addWorktree(dir: string): Promise<string> {
   const wtPath = path.join(dir, 'wt');
   await git(dir, 'worktree', 'add', '-q', wtPath, '-b', 'side');
@@ -78,6 +95,7 @@ async function addWorktree(dir: string): Promise<string> {
 }
 
 /** Runs `fn` in a fresh temp dir that is not a git repo, then removes it. */
+// （git リポジトリではない新しい一時ディレクトリで `fn` を実行し、終わったら削除する）
 async function inPlainDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-plain-'));
   try {
@@ -87,9 +105,12 @@ async function inPlainDir(fn: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
+// 【補足】useFreshRepo() を使う describe 内で、各テストが使うリポジトリのパス（beforeEach で毎回作り直す）。
 let repo: string;
 
 /** A fresh `repo` per test in this describe, optionally seeded by a commit. */
+// （この describe 内のテストごとに新しい `repo` を用意する。必要なら初期コミットで中身を入れる）
+// 【補足】describe の中で呼ぶと、その describe に beforeEach / afterEach を登録する仕組み。
 function useFreshRepo(seed?: Files): void {
   beforeEach(async () => {
     repo = await makeRepo();
@@ -99,6 +120,8 @@ function useFreshRepo(seed?: Files): void {
 }
 
 /** fetchGitDiff result that must be non-null. */
+// （null であってはならない fetchGitDiff の結果を返す）
+// 【補足】`result!` は TypeScript の非 null アサーション。直前の expect で null でないことを確認済み。
 async function diffOf(cwd: string) {
   const result = await fetchGitDiff(cwd);
   expect(result).not.toBeNull();
@@ -106,12 +129,15 @@ async function diffOf(cwd: string) {
 }
 
 /** fetchGitDiffHunksForFile result that must be non-null. */
+// （null であってはならない fetchGitDiffHunksForFile の結果を返す）
 async function hunksFor(cwd: string, file: string, oldPath?: string) {
   const result = await fetchGitDiffHunksForFile(cwd, file, oldPath);
   expect(result).not.toBeNull();
   return result!;
 }
 
+// 【補足】未追跡（untracked）ファイル 1 件分の perFileStats の期待値を作るヘルパー。
+// 未追跡ファイルは全行が「追加」扱いなので removed は常に 0。
 const untrackedEntry = (added: number, isBinary = false) => ({
   added,
   removed: 0,
@@ -120,6 +146,9 @@ const untrackedEntry = (added: number, isBinary = false) => ({
   truncated: false,
 });
 
+// 【補足】parseGitNumstat: `git diff --numstat -z` の出力（`追加数\t削除数\tパス\0` の繰り返し）を解析し、
+// 全体の集計（stats）とファイルごとの集計（perFileStats）を作る。
+// -z は区切りに NUL（\0）を使い、パスをクォートせず生のまま出す形式なので、タブや非 ASCII を含む名前も安全に扱える。
 describe('parseGitNumstat', () => {
   it('parses added/removed counts and file totals (NUL-delimited -z format)', () => {
     const out = '3\t1\tsrc/a.ts\0' + '10\t0\tsrc/b.ts\0' + '0\t5\tsrc/c.ts\0';
@@ -137,6 +166,7 @@ describe('parseGitNumstat', () => {
     expect(perFileStats.size).toBe(3);
   });
 
+  // 【補足】バイナリファイルは行数を数えられないので、git は追加・削除数を `-` で出力する。
   it('treats `-` counts as binary with zero line deltas', () => {
     const out = '-\t-\timg/logo.png\0';
     const { stats, perFileStats } = parseGitNumstat(out);
@@ -150,6 +180,7 @@ describe('parseGitNumstat', () => {
     });
   });
 
+  // 【補足】ファイル数が多いときは表示用の明細だけ MAX_FILES 件に制限し、合計値は正確に保つ（応答サイズの抑制）。
   it('keeps accurate totals but caps per-file entries at MAX_FILES', () => {
     const tokens: string[] = [];
     const totalFiles = MAX_FILES + 5;
@@ -172,6 +203,8 @@ describe('parseGitNumstat', () => {
   it('preserves literal tabs in tracked filenames via the -z wire format', () => {
     // -z emits the raw path, no C-quoting; `split('\t')` would mis-attribute
     // characters after the first tab, so the parser slices by index.
+    // -z は C 言語風のクォートをせず生のパスを出力する。`split('\t')` では最初のタブより後ろの文字を
+    // 誤って扱ってしまうので、パーサーは位置（インデックス）で切り出す。
     const out = '1\t2\tweird\tname.ts\0';
     const { perFileStats } = parseGitNumstat(out);
     expect(perFileStats.has('weird\tname.ts')).toBe(true);
@@ -184,16 +217,20 @@ describe('parseGitNumstat', () => {
 
   it('combines rename-pair tokens into a single entry keyed by the new path', () => {
     // `-z` rename format: `<a>\t<b>\t\0<old>\0<new>\0`.
+    // `-z` でのリネームの形式: `<追加数>\t<削除数>\t\0<旧パス>\0<新パス>\0`（パス欄が空で、続く 2 トークンが旧・新）。
     const out = '0\t0\t\0' + 'src/old.ts\0' + 'src/new.ts\0';
     const { stats, perFileStats } = parseGitNumstat(out);
     expect(stats.filesCount).toBe(1);
     // Keyed by the new path so the single-file endpoint can address it; the
     // old path is carried for display.
+    // 単一ファイル用エンドポイントから参照できるよう新しいパスをキーにし、旧パスは表示用に保持する。
     expect(perFileStats.has('src/new.ts')).toBe(true);
     expect(perFileStats.get('src/new.ts')?.oldPath).toBe('src/old.ts');
   });
 });
 
+// 【補足】parseDeletedFromNameStatus: `git diff --name-status -z` の出力から、削除（D）されたパスの集合を取り出す。
+// 差分表示で「削除されたファイル」を区別するために使う。
 describe('parseDeletedFromNameStatus', () => {
   it('extracts D-status paths and ignores M/A entries', () => {
     const out = 'D\0gone.txt\0M\0kept.txt\0A\0added.txt\0D\0also-gone.txt\0';
@@ -206,6 +243,8 @@ describe('parseDeletedFromNameStatus', () => {
     // Renames/copies span three tokens: `R<score>\0<old>\0<new>\0`. Neither
     // path is "deleted" in the user sense: the file lives on under the new
     // name.
+    // リネーム／コピーは 3 トークンにまたがる: `R<類似度>\0<旧>\0<新>\0`。どちらのパスも
+    // ユーザーの感覚では「削除」ではない。ファイルは新しい名前で存続しているため。
     const out =
       'R100\0old.txt\0new.txt\0' + 'C75\0src.txt\0copy.txt\0' + 'D\0gone.txt\0';
     expect(parseDeletedFromNameStatus(out)).toEqual(new Set(['gone.txt']));
@@ -213,6 +252,7 @@ describe('parseDeletedFromNameStatus', () => {
 
   it('preserves NUL-safe paths (tabs, non-ASCII)', () => {
     // -z keeps raw bytes — same guarantee as the numstat path.
+    // -z は生のバイト列を保つ。numstat 側と同じ保証。
     const out = 'D\0tab\there.txt\0D\0日本語.txt\0';
     expect(parseDeletedFromNameStatus(out)).toEqual(
       new Set(['tab\there.txt', '日本語.txt']),
@@ -224,6 +264,8 @@ describe('parseDeletedFromNameStatus', () => {
   });
 });
 
+// 【補足】parseShortstat: `git diff --shortstat` の 1 行要約（"3 files changed, 42 insertions(+), 7 deletions(-)"）を解析する。
+// 追加のみ・削除のみのときは該当部分が省略されるので、その形式にも対応する。
 describe('parseShortstat', () => {
   it('parses the full form', () => {
     expect(
@@ -249,6 +291,8 @@ describe('parseShortstat', () => {
   });
 });
 
+// 【補足】parseGitDiff: unified diff 形式のテキストをファイルごとの hunk（変更のかたまり）の配列に変換する。
+// hunk ヘッダー `@@ -旧開始,旧行数 +新開始,新行数 @@` から位置情報を取り、続く行（' ' 文脈、'-' 削除、'+' 追加）を集める。
 describe('parseGitDiff', () => {
   const sampleDiff = `diff --git a/src/a.ts b/src/a.ts
 index 1111111..2222222 100644
@@ -294,6 +338,7 @@ index 0000000..3333333
     expect(bHunks[0].lines).toEqual(['+hello', '+world']);
   });
 
+  // 【補足】ファイル末尾に改行がないことを示す git の特殊行 `\ No newline at end of file` を捨てずに残す。
   it('preserves the "\\ No newline at end of file" marker', () => {
     const diff = `diff --git a/f.txt b/f.txt
 --- a/f.txt
@@ -315,6 +360,9 @@ index 0000000..3333333
     // A malformed/truncated diff can carry a `\` line before any `@@`; the
     // pre-hunk guard skips it instead of throwing on a null currentHunk
     // (which would lose every subsequent file's hunks).
+    // 壊れた／途中で切れた diff では、`@@` より前に `\` 行が来ることがある。hunk 開始前のガードは、
+    // null の currentHunk に対して例外を投げる代わりにその行を読み飛ばす
+    // （例外になると、以降のすべてのファイルの hunk が失われる）。
     const diff = `diff --git a/f.txt b/f.txt
 --- a/f.txt
 +++ b/f.txt
@@ -332,6 +380,8 @@ index 0000000..3333333
     expect(parseGitDiff('   \n').size).toBe(0);
   });
 
+  // 【補足】1 ファイルの行数上限（MAX_LINES_PER_FILE）を 50 行超える diff を作り、切り詰めを検証する。
+  // 巨大な差分をそのまま UI に送るとメモリ・描画コストが膨らむため、上限で打ち切る。
   const n = MAX_LINES_PER_FILE + 50;
   const bigDiff = `diff --git a/big.ts b/big.ts
 index 1111111..2222222 100644
@@ -351,10 +401,15 @@ ${Array.from({ length: n }, (_, i) => ` line${i}`).join('\n')}
     parseGitDiff(bigDiff, truncatedPaths);
     // The caller keys its `truncated` flag off this set, so it must name the
     // file that actually lost lines to the cap.
+    // 呼び出し側はこの集合を元に `truncated` フラグを立てるので、上限によって実際に行が削られた
+    // ファイルの名前が入っていなければならない。
     expect(truncatedPaths.has('big.ts')).toBe(true);
   });
 });
 
+// 【補足】fetchGitDiff(cwd): 作業ツリー vs HEAD の差分の「統計」（ファイル数・追加/削除行数・ファイル別集計）を返す。
+// 追跡済みファイルは git diff の numstat、未追跡ファイルは自前でファイルを読んで行数を数える。
+// リポジトリ外やマージ中などの一時的な状態では null を返す（UI は差分表示を出さない）。
 describe('fetchGitDiff', () => {
   useFreshRepo();
 
@@ -373,6 +428,7 @@ describe('fetchGitDiff', () => {
     const result = await diffOf(repo);
     expect(result.stats.filesCount).toBe(2);
     // Tracked: +1 from adding `four`. Untracked `new.txt`: 2 lines.
+    // 追跡済み: `four` の追加で +1。未追跡の `new.txt`: 2 行。
     expect(result.stats.linesAdded).toBe(3);
     expect(result.perFileStats.get('tracked.txt')?.added).toBe(1);
     expect(result.perFileStats.get('new.txt')).toEqual(untrackedEntry(2));
@@ -383,6 +439,9 @@ describe('fetchGitDiff', () => {
     // 1.5 MB (15,000 × 100-byte lines) exceeds UNTRACKED_READ_CAP_BYTES
     // (1 MB), so the counter sees only part of it. The flag lets the UI mark
     // `+N` as a lower bound instead of silently under-reporting.
+    // 1.5 MB（100 バイトの行 × 15,000 行）は UNTRACKED_READ_CAP_BYTES（1 MB）を超えるので、
+    // カウンタはその一部しか見ない。このフラグにより、UI は黙って少なく報告する代わりに
+    // `+N` を下限値として表示できる。
     const totalLines = 15_000;
     await write(repo, {
       'big.log': ('a'.repeat(99) + '\n').repeat(totalLines),
@@ -393,6 +452,7 @@ describe('fetchGitDiff', () => {
     expect(entry?.isBinary).toBe(false);
     expect(entry?.truncated).toBe(true);
     // At most UNTRACKED_READ_CAP_BYTES / 100 = 10,000 lines were counted.
+    // 数えられたのは最大で UNTRACKED_READ_CAP_BYTES / 100 = 10,000 行。
     expect(entry?.added).toBeGreaterThan(0);
     expect(entry!.added).toBeLessThan(totalLines);
   });
@@ -400,6 +460,7 @@ describe('fetchGitDiff', () => {
   it('flags untracked binary files without counting lines', async () => {
     await commit(repo, { 'seed.txt': 'x\n' });
     // A NUL byte in the first few bytes is git's own binary heuristic.
+    // 先頭付近に NUL バイトがあることは、git 自身がバイナリ判定に使う経験則。
     await write(repo, { 'blob.bin': Buffer.from([0x89, 0x00, 0xff, 0x10]) });
 
     const result = await diffOf(repo);
@@ -407,6 +468,7 @@ describe('fetchGitDiff', () => {
       untrackedEntry(0, true),
     );
     // Binary bytes must not contaminate the linesAdded total.
+    // バイナリのバイト列が linesAdded の合計に混入してはならない。
     expect(result.stats.linesAdded).toBe(0);
   });
 
@@ -425,12 +487,16 @@ describe('fetchGitDiff', () => {
   it('returns null during a transient merge state', async () => {
     await commit(repo, { 'a.txt': 'hello\n' });
     // Fake a merge in progress by writing MERGE_HEAD.
+    // MERGE_HEAD を書き込んで、マージ進行中の状態を偽装する。
+    // 【補足】マージ中は作業ツリーが過渡的でコンフリクトマーカー等を含むため、差分を出さない設計。
     await write(repo, { '.git/MERGE_HEAD': ZERO_SHA });
     expect(await fetchGitDiff(repo)).toBeNull();
     expect((await fetchGitDiffHunks(repo)).size).toBe(0);
   });
 });
 
+// 【補足】fetchGitDiffHunks(cwd): 変更のある全追跡ファイルについて、パス → hunk 配列 の Map を返す。
+// ファイル名の特殊文字（タブ、" b/" を含む名前）で git 出力の解析を誤らないことが主な検証点。
 describe('fetchGitDiffHunks', () => {
   useFreshRepo();
 
@@ -450,6 +516,8 @@ describe('fetchGitDiffHunks', () => {
     });
     // Remove every diff-lookalike line; they must still round-trip through
     // parseGitDiff even though their prefixes match file-header sentinels.
+    // diff に似た行をすべて削除する。先頭がファイルヘッダーの目印（--- / +++ / index）と一致していても、
+    // それらは parseGitDiff を通して正しく往復しなければならない。
     await write(repo, { 'notes.md': 'keep\nkeep2\n' });
     const fileHunks = (await fetchGitDiffHunks(repo)).get('notes.md');
     expect(fileHunks).toBeDefined();
@@ -465,11 +533,14 @@ describe('fetchGitDiffHunks', () => {
     // Git C-quotes tabs/newlines/quotes (`+++ "b/tab\there.txt"`) even with
     // `core.quotepath=false`. Without the unquote step in `extractFilePath`,
     // fetchGitDiffHunks would silently drop the file's hunks.
+    // git は `core.quotepath=false` でも、タブ・改行・引用符を C 言語風にクォートする
+    // （`+++ "b/tab\there.txt"`）。`extractFilePath` のアンクォート処理がなければ、
+    // fetchGitDiffHunks はそのファイルの hunk を黙って落としてしまう。
     const weirdName = 'tab\there.txt';
     try {
       await write(repo, { [weirdName]: 'x\n' });
     } catch {
-      return; // Filesystem refused tab in name (e.g. Windows NTFS).
+      return; // Filesystem refused tab in name (e.g. Windows NTFS). （ファイルシステムが名前中のタブを拒否した場合。例: Windows の NTFS）
     }
     await commit(repo, {});
     await write(repo, { [weirdName]: 'y\n' });
@@ -489,6 +560,8 @@ describe('fetchGitDiffHunks', () => {
     const hunks = await fetchGitDiffHunks(repo);
     // `diff --git a/a b/c.txt b/a b/c.txt` is ambiguous to split; the parser
     // must anchor on `+++ b/<path>\t` instead.
+    // `diff --git a/a b/c.txt b/a b/c.txt` はどこで区切るか曖昧なので、パーサーは代わりに
+    // `+++ b/<パス>\t` の行を基準にしなければならない。
     expect([...hunks.keys()]).toEqual(['a b/c.txt']);
   });
 
@@ -505,6 +578,11 @@ describe('fetchGitDiffHunks', () => {
   });
 });
 
+// 【補足】fetchGitDiffHunksForFile(cwd, file, oldPath?): 1 ファイル分だけの hunk を返す（UI で
+// ファイルを展開したときに呼ばれる）。戻り値は { hunks, truncated } または null。
+// 未追跡ファイルは git diff に出ないので「全行追加」の hunk を合成する。
+// 外部（daemon のクライアント）から渡されたパスを扱うため、パストラバーサル・リポジトリ外・
+// 無視ファイル・FIFO 等を null で拒否することも検証する。
 describe('fetchGitDiffHunksForFile', () => {
   useFreshRepo();
 
@@ -525,6 +603,7 @@ describe('fetchGitDiffHunksForFile', () => {
     const result = await fetchGitDiffHunksForFile(repo, 'a.txt');
     expect(result!.hunks[0].lines.some((l) => l === '+A')).toBe(true);
     // b.txt's change must not leak into a.txt's hunks.
+    // b.txt の変更が a.txt の hunk に混入してはならない。
     expect(result!.hunks[0].lines.some((l) => l === '+B')).toBe(false);
   });
 
@@ -537,6 +616,8 @@ describe('fetchGitDiffHunksForFile', () => {
     await commit(repo, { 'a.txt': 'one\n' });
     // Fake a merge in progress; the single-file endpoint must decline just
     // like fetchGitDiff/fetchGitDiffHunks do.
+    // マージ進行中を偽装する。単一ファイル用のエンドポイントも fetchGitDiff / fetchGitDiffHunks と
+    // 同じように応答を断らなければならない。
     await write(repo, { 'a.txt': 'TWO\n', '.git/MERGE_HEAD': ZERO_SHA });
     expect(await fetchGitDiffHunksForFile(repo, 'a.txt')).toBeNull();
   });
@@ -544,12 +625,15 @@ describe('fetchGitDiffHunksForFile', () => {
   it('diffs a renamed file old→new when oldPath is provided', async () => {
     await commit(repo, { 'old.txt': 'one\ntwo\nthree\n' });
     // Rename old.txt → new.txt and edit one line.
+    // old.txt → new.txt にリネームし、1 行だけ編集する。
     await fs.rm(path.join(repo, 'old.txt'));
     await write(repo, { 'new.txt': 'one\nTWO\nthree\n' });
     await git(repo, 'add', '-A');
 
     // With the pre-rename path, rename detection yields the actual edit
     // (-two/+TWO with one/three as context) instead of new.txt as fully added.
+    // リネーム前のパスを渡すとリネーム検出が働き、new.txt を「全行追加」とするのではなく、
+    // 実際の編集（one/three を文脈とした -two/+TWO）が得られる。
     const result = await hunksFor(repo, 'new.txt', 'old.txt');
     const lines = result.hunks.flatMap((h) => h.lines);
     expect(lines).toContain('-two');
@@ -574,6 +658,7 @@ describe('fetchGitDiffHunksForFile', () => {
     expect(result.hunks[0].lines).toEqual(['+x', '+y']);
   });
 
+  // 【補足】行数上限（MAX_LINES_PER_FILE）を 5 行超える内容を作るヘルパー。
   const overCap = () =>
     Array.from({ length: MAX_LINES_PER_FILE + 5 }, (_, i) => `line-${i}`).join(
       '\n',
@@ -587,6 +672,7 @@ describe('fetchGitDiffHunksForFile', () => {
     expect(result.truncated).toBe(true);
     expect(result.hunks[0].lines).toHaveLength(MAX_LINES_PER_FILE);
     // The capped window is the file's head, all-added.
+    // 上限内に残るのはファイルの先頭部分で、すべて追加行になる。
     expect(result.hunks[0].lines[0]).toBe('+line-0');
   });
 
@@ -612,18 +698,23 @@ describe('fetchGitDiffHunksForFile', () => {
       // `ls-files --others` can list a FIFO; open() on it blocks forever
       // waiting on a writer. synthesizeUntrackedHunk must lstat-gate so
       // expanding it in the diff dialog can't hang the daemon's event loop.
+      // `ls-files --others` は FIFO（名前付きパイプ）も列挙し得る。FIFO を open() すると書き手が現れるまで
+      // 永遠にブロックする。synthesizeUntrackedHunk は lstat で事前に種類を確認し、diff ダイアログで
+      // それを展開しても daemon のイベントループがハングしないようにしなければならない。
       await commit(repo, { 'a.txt': 'a\n' });
       await execFileAsync('mkfifo', [path.join(repo, 'pipe')]);
       expect(await fetchGitDiffHunksForFile(repo, 'pipe')).toBeNull();
     },
   );
 
+  // 【補足】.gitignore で無視されたファイル（秘密情報を含み得る）は未追跡扱いで中身を見せない。
   it('returns null for an ignored file', async () => {
     await commit(repo, { 'a.txt': 'a\n', '.gitignore': 'ignored.log\n' });
     await write(repo, { 'ignored.log': 'secret\n' });
     expect(await fetchGitDiffHunksForFile(repo, 'ignored.log')).toBeNull();
   });
 
+  // 【補足】`..` を含む相対パスや空文字はリポジトリ外を読む恐れがあるので拒否する。
   it('rejects unsafe relative paths (traversal / empty)', async () => {
     expect(await fetchGitDiffHunksForFile(repo, '../outside.txt')).toBeNull();
     expect(await fetchGitDiffHunksForFile(repo, 'a/../../b.txt')).toBeNull();
@@ -638,6 +729,7 @@ describe('fetchGitDiffHunksForFile', () => {
     expect(result.hunks[0].lines.some((l) => l === '+TWO')).toBe(true);
 
     // An absolute path outside the git root is rejected.
+    // git ルートの外を指す絶対パスは拒否される。
     const outside = path.join(os.tmpdir(), 'elsewhere.txt');
     expect(await fetchGitDiffHunksForFile(repo, outside)).toBeNull();
   });
@@ -646,6 +738,9 @@ describe('fetchGitDiffHunksForFile', () => {
     // `..foo` is not a `..` segment; the absolute-path normalization must
     // allow it (a bare startsWith('..') wrongly rejected it, so the diff
     // viewer could not render such a file).
+    // `..foo` は `..` というパス要素ではない。絶対パスの正規化はこれを許可しなければならない
+    // （単純な startsWith('..') による判定では誤って拒否され、diff ビューアーがそのようなファイルを
+    // 表示できなかった）。
     await commit(repo, { '..foo': 'one\ntwo\n' });
     await write(repo, { '..foo': 'one\nTWO\n' });
 
@@ -660,6 +755,7 @@ describe('fetchGitDiffHunksForFile', () => {
 });
 
 /** One `-x`/`+y` hunk for a C-quoted path. */
+// （C 言語風にクォートされたパスに対する、`-x`/`+y` の 1 hunk だけの diff 文字列を作る）
 const quotedDiff = (name: string, index = '1111111..2222222') =>
   `diff --git "a/${name}" "b/${name}"
 index ${index} 100644
@@ -670,11 +766,16 @@ index ${index} 100644
 +y
 `;
 
+// 【補足】git はファイル名に制御文字・引用符・非 ASCII などがあると、パスを "..." で囲み
+// C 言語風のエスケープ（\t, \n, \346 のような 8 進数）で出力する。ここではそれを正しく元の名前に
+// 戻せること（unquoteCStylePath）を検証する。キーが実ファイル名と一致しないと hunk が表示されない。
 describe('parseGitDiff C-quoted path support', () => {
   it('decodes `+++ "b/..."` headers for files with tabs in the name', () => {
     // Reproduces wenshao Critical (PR #3491 line 615): without C-quote
     // decoding, `extractFilePath` rejects the quoted +++ line and the
     // hunks are silently dropped.
+    // wenshao 氏の Critical 指摘（PR #3491 の 615 行目）の再現: C 言語風クォートを解除しないと、
+    // `extractFilePath` がクォートされた +++ 行を受け付けず、hunk が黙って捨てられる。
     const diff = `diff --git "a/tab\\there.txt" "b/tab\\there.txt"
 index 1111111..2222222 100644
 --- "a/tab\\there.txt"
@@ -691,6 +792,8 @@ index 1111111..2222222 100644
   it('decodes octal escapes in quoted paths (legacy quotepath=true output)', () => {
     // Even with `core.quotepath=false` on our git invocations, callers could
     // feed us output from another command. \346\226\207 is UTF-8 for `文`.
+    // 自前の git 呼び出しでは `core.quotepath=false` を付けているが、呼び出し元が別のコマンドの出力を
+    // 渡してくる可能性がある。\346\226\207 は `文` の UTF-8 バイト列（8 進数表記）。
     const result = parseGitDiff(quotedDiff('\\346\\226\\207.txt'));
     expect([...result.keys()]).toEqual(['文.txt']);
   });
@@ -700,6 +803,12 @@ index 1111111..2222222 100644
     // advanced one UTF-16 code unit at a time, so a non-BMP codepoint (🚀,
     // U+1F680) next to a forced-quoting byte (here a TAB) decoded as two lone
     // surrogates → two replacement characters, corrupting the hunk key.
+    // wenshao 氏の Critical 指摘（PR #3491 の 504 行目）の再現: 以前の走査処理は UTF-16 のコードユニット
+    // 単位で 1 つずつ進んでいたので、強制クォートの原因となるバイト（ここでは TAB）の隣にある
+    // BMP 外のコードポイント（🚀, U+1F680）が、2 つの孤立したサロゲートとしてデコードされ、
+    // 2 つの置換文字（�）になって hunk のキーが壊れていた。
+    // 【補足】JavaScript の文字列は UTF-16 なので、絵文字など U+10000 以上の文字は 2 つのコードユニット
+    // （サロゲートペア）で表される。Java の char と同じ事情。
     const result = parseGitDiff(quotedDiff('\\t🚀.txt'));
     expect([...result.keys()]).toEqual(['\t🚀.txt']);
   });
@@ -709,6 +818,9 @@ index 1111111..2222222 100644
     // dropped the leading backslash for these escapes, turning `\a` / `\b` /
     // `\f` / `\v` into plain `a` / `b` / `f` / `v`, so the hunk key did not
     // match the real on-disk filename.
+    // wenshao 氏の Critical 指摘（PR #3491 の 552 行目）の再現: 以前の switch はこれらのエスケープで
+    // 先頭のバックスラッシュを落としてしまい、`\a` / `\b` / `\f` / `\v` が単なる `a` / `b` / `f` / `v` に
+    // なっていた。そのため hunk のキーがディスク上の実ファイル名と一致しなかった。
     const diff =
       quotedDiff('bell\\afile.txt') +
       quotedDiff('back\\bspace.txt', '3333333..4444444') +
@@ -724,11 +836,15 @@ index 1111111..2222222 100644
   });
 });
 
+// 【補足】`diff --git a/<旧> b/<新>` ヘッダーは空白を含む名前だと区切りが曖昧になる。
+// パーサーがどの行（+++ / --- / rename to）からパスを取るかの優先順位を検証する。
 describe('parseGitDiff path disambiguation', () => {
   it('keys hunks by the real path when the filename contains " b/"', () => {
     // `a b/c.txt` produces `diff --git a/a b/c.txt b/a b/c.txt`, which is
     // ambiguous to split on ` b/`. Git appends a TAB on the `---`/`+++` lines
     // when the path contains whitespace — that's the unambiguous anchor.
+    // `a b/c.txt` からは `diff --git a/a b/c.txt b/a b/c.txt` が出力され、` b/` で区切るのは曖昧。
+    // git はパスに空白が含まれると `---`/`+++` 行の末尾に TAB を付けるので、それが曖昧さのない目印になる。
     const diff = `diff --git a/a b/c.txt b/a b/c.txt
 index 111..222 100644
 --- a/a b/c.txt\t
@@ -751,10 +867,13 @@ rename to renamed name.txt
     // No hunks, so nothing to key, but the extractor must not confuse paths.
     // The block is dropped for lack of `@@` lines, the existing behavior for
     // mode-only / rename-only changes.
+    // hunk が無いのでキーにするものは無いが、抽出処理がパスを取り違えてはならない。
+    // `@@` 行が無いのでこのブロックは捨てられる。これはモード変更のみ／リネームのみの変更に対する既存の挙動。
     const result = parseGitDiff(diff);
     expect(result.size).toBe(0);
   });
 
+  // 【補足】削除ファイルでは +++ が /dev/null になるので、--- 側のパスを使う。
   it('falls back to `--- a/<path>` when the file was deleted', () => {
     const diff = `diff --git a/gone.txt b/gone.txt
 deleted file mode 100644
@@ -767,6 +886,7 @@ index 111..000
     expect([...parseGitDiff(diff).keys()]).toEqual(['gone.txt']);
   });
 
+  // 【補足】新規ファイルでは --- が /dev/null になるので、+++ 側のパスを使う。
   it('uses `+++ b/<path>` for newly-created files', () => {
     const diff = `diff --git a/new.txt b/new.txt
 new file mode 100644
@@ -780,6 +900,7 @@ index 000..111
   });
 });
 
+// 【補足】hunk の無いブロック（パーミッション変更のみ等）は結果に含めず、ファイル数は MAX_FILES で打ち切る。
 describe('parseGitDiff edge cases', () => {
   it('drops file blocks that have no `@@` hunk header', () => {
     const noHunk = `diff --git a/foo.ts b/foo.ts
@@ -807,6 +928,7 @@ new mode 100755
   });
 });
 
+// 【補足】1 ファイルの diff が MAX_DIFF_SIZE_BYTES を超える場合はそのファイルだけ丸ごと除外し、他は残す。
 describe('parseGitDiff size/line caps', () => {
   it('skips files whose raw diff exceeds MAX_DIFF_SIZE_BYTES', () => {
     const header = `diff --git a/small.ts b/small.ts
@@ -830,6 +952,9 @@ describe('parseGitDiff size/line caps', () => {
   });
 });
 
+// 【補足】resolveGitDir(cwd): 作業ディレクトリから実際の gitdir を求める。通常は `<repo>/.git`、
+// リンク worktree では `.git` ファイルの `gitdir:` ポインタ先（`<main>/.git/worktrees/<名前>`）を返す。
+// ./gitDirect.ts もこの関数を共有している。
 describe('resolveGitDir', () => {
   useFreshRepo();
 
@@ -847,20 +972,29 @@ describe('resolveGitDir', () => {
     // Git writes the linked-worktree pointer with forward slashes even on
     // Windows (`gitdir: C:/.../main/.git/worktrees/wt`) and we surface it
     // verbatim, so match either separator.
+    // git は Windows でもリンク worktree のポインタをスラッシュで書き（`gitdir: C:/.../main/.git/worktrees/wt`）、
+    // こちらはそれをそのまま返すので、どちらの区切り文字にもマッチさせる。
     expect(resolved).toMatch(/[/\\]\.git[/\\]worktrees[/\\]/);
 
     // A merge in progress inside the linked worktree's gitdir must make
     // `fetchGitDiff` short-circuit; this would silently fail if transient
     // detection only looked at `<wt>/.git/MERGE_HEAD`.
+    // リンク worktree の gitdir 内でマージが進行中なら `fetchGitDiff` は即座に null を返さなければならない。
+    // 一時状態の検出が `<wt>/.git/MERGE_HEAD` しか見ていなかったら、これは黙って失敗していたはず
+    // （worktree の `.git` はファイルなので、その下に MERGE_HEAD は存在しない）。
     await fs.writeFile(path.join(resolved!, 'MERGE_HEAD'), ZERO_SHA);
     expect(await fetchGitDiff(wtPath)).toBeNull();
   });
 });
 
+// 【補足】getGitWorkingTreeStatus: ブランチ・ahead/behind・変更数・stash 数・進行中の操作（merge 等）を返す。
+// ここでは「stash（refs/stash）はリポジトリ全体で共有、MERGE_HEAD 等は worktree ごと」という
+// git の仕様どおりに、worktree から見た値が正しく出ることを検証する。
 describe('getGitWorkingTreeStatus stash count in a linked worktree', () => {
   useFreshRepo({ 'a.txt': 'hi\n' });
   beforeEach(async () => {
     // Two entries so the assertion cannot pass on an off-by-one.
+    // 2 件にしておくことで、1 つずれた（off-by-one）実装ではアサーションが通らないようにする。
     await write(repo, { 'a.txt': 'one\n' });
     await git(repo, 'stash', '-q');
     await write(repo, { 'a.txt': 'two\n' });
@@ -872,8 +1006,11 @@ describe('getGitWorkingTreeStatus stash count in a linked worktree', () => {
     // The stash is one ref for the whole repository, so `git stash list`
     // reports both entries from either working tree. Reading the reflog from
     // the per-worktree gitdir found nothing and reported 0.
+    // stash はリポジトリ全体で 1 つの ref なので、`git stash list` はどちらの作業ツリーからでも 2 件を報告する。
+    // worktree 固有の gitdir から reflog を読んでいた実装は何も見つけられず 0 を報告していた。
     expect((await getGitWorkingTreeStatus(wtPath))?.stashCount).toBe(2);
     // Same number from the main worktree: the two must not diverge.
+    // メインの worktree からも同じ件数: 両者が食い違ってはならない。
     expect((await getGitWorkingTreeStatus(repo))?.stashCount).toBe(2);
   });
 
@@ -881,6 +1018,8 @@ describe('getGitWorkingTreeStatus stash count in a linked worktree', () => {
     // Guards against over-correcting: only refs are shared. MERGE_HEAD and
     // friends are per-worktree, so redirecting everything to the common dir
     // would make a merge in one worktree appear in all of them.
+    // 修正のしすぎを防ぐガード: 共有されるのは ref だけ。MERGE_HEAD などは worktree ごとのものなので、
+    // すべてを共通ディレクトリ（common dir）に向けてしまうと、1 つの worktree でのマージが全 worktree に現れてしまう。
     const wtPath = await addWorktree(repo);
     await write(repo, { '.git/MERGE_HEAD': ZERO_SHA });
 
@@ -893,6 +1032,9 @@ describe('getGitWorkingTreeStatus stash count in a linked worktree', () => {
   });
 });
 
+// 【補足】マージ以外の一時状態（cherry-pick・revert・rebase の途中）でも差分取得を止めることを確認する。
+// rebase は状態をファイルでなくディレクトリ（rebase-merge / rebase-apply）で持つので両方を試す。
+// `as const` は配列をタプル型（各要素がリテラル型）として扱わせ、name・kind の型を厳密にする。
 describe('fetchGitDiff transient-state detection', () => {
   useFreshRepo({ 'a.txt': 'hi\n' });
 
@@ -913,6 +1055,7 @@ describe('fetchGitDiff transient-state detection', () => {
   });
 });
 
+// 【補足】追跡済みファイルの名前が特殊でも、perFileStats のキーが実ファイル名になることを確認する。
 describe('fetchGitDiff tracked-file filename robustness', () => {
   useFreshRepo();
 
@@ -921,7 +1064,7 @@ describe('fetchGitDiff tracked-file filename robustness', () => {
     try {
       await write(repo, { [weirdName]: 'x\n' });
     } catch {
-      return; // Filesystem refused the name; nothing to assert.
+      return; // Filesystem refused the name; nothing to assert. （ファイルシステムがこの名前を拒否した。検証することは無い）
     }
     await commit(repo, {});
     await write(repo, { [weirdName]: 'y\n' });
@@ -929,6 +1072,8 @@ describe('fetchGitDiff tracked-file filename robustness', () => {
     const result = await diffOf(repo);
     // Plain --numstat would C-quote this as `"tab\\there.txt"` and the key
     // would not match the real path; `--numstat -z` gives the raw bytes.
+    // 素の --numstat ではこれが `"tab\\there.txt"` と C 言語風にクォートされ、キーが実パスと一致しない。
+    // `--numstat -z` なら生のバイト列が得られる。
     expect(result.perFileStats.has(weirdName)).toBe(true);
     expect(result.perFileStats.has(`"tab\\there.txt"`)).toBe(false);
   });
@@ -941,14 +1086,19 @@ describe('fetchGitDiff tracked-file filename robustness', () => {
     // Keyed by the current path so the row can expand; the old path is
     // carried for display instead of the synthetic `old => new` string
     // (which git cannot address).
+    // 行を展開できるよう現在のパスをキーにする。旧パスは、合成された `old => new` という文字列
+    // （git ではこれでファイルを指定できない）の代わりに表示用として保持する。
     expect(result.perFileStats.get('new.txt')?.oldPath).toBe('old.txt');
   });
 });
 
+// 【補足】ReDoS（正規表現のバックトラックが爆発してCPUを占有する DoS）への対策を検証する。
 describe('parseShortstat ReDoS guard', () => {
   it('runs in bounded time on pathological input', () => {
     // CodeQL #137 flagged the previous regex as polynomial on many `0`s.
     // After hardening (anchors + bounded digit runs), even 1e5 `0`s parse fast.
+    // CodeQL #137 が、以前の正規表現は `0` が大量にあると多項式時間になると指摘した。
+    // 強化後（アンカーと桁数を制限した数字の連続）は、`0` が 10 万個あっても高速に解析できる。
     const adversarial = `${'0'.repeat(100_000)} files changed, ${'0'.repeat(
       100_000,
     )} insertions(+)`;
@@ -957,11 +1107,16 @@ describe('parseShortstat ReDoS guard', () => {
     const elapsed = Date.now() - start;
     // The bounded regex either rejects (too long for \d{1,10}) or matches
     // trivially; either way it must not spin.
+    // 上限付きの正規表現は（\d{1,10} には長すぎるので）拒否するか、自明にマッチするかのどちらか。
+    // いずれにせよ空回りしてはならない。
+    // 【補足】expectWithinLatencyBudget は CI の並列実行で遅くなる分を係数で吸収する時間上限アサーション。
     expectWithinLatencyBudget(elapsed, 250, { poolMultiplier: 20 });
     expect(result).toBeNull();
   });
 });
 
+// 【補足】日本語ファイル名が `\346\227\245...` のような 8 進エスケープにならず、そのままキーになることを確認する
+// （本体は git に `-c core.quotepath=false` を渡している）。
 describe('fetchGitDiff non-ASCII filenames', () => {
   useFreshRepo();
 
@@ -973,22 +1128,26 @@ describe('fetchGitDiff non-ASCII filenames', () => {
     const result = await diffOf(repo);
     expect(result.perFileStats.has(fname)).toBe(true);
     // Make sure we didn't end up with an octal-escaped key instead.
+    // 代わりに 8 進エスケープされたキーになっていないことを確かめる。
     for (const key of result.perFileStats.keys()) {
       expect(key).not.toMatch(/\\\d{3}/);
     }
   });
 });
 
+// 【補足】未追跡ファイルの名前に改行が含まれても、1 件として正しく数えることを確認する（`git ls-files --others -z`）。
 describe('fetchGitDiff untracked with special filenames', () => {
   useFreshRepo({ 'seed.txt': 'x\n' });
 
   it('counts an untracked file whose name contains a newline as one entry', async () => {
     // Some (e.g. Windows) filesystems reject `\n` in names; POSIX accepts it.
+    // 一部の（例: Windows の）ファイルシステムは名前中の `\n` を拒否するが、POSIX は受け付ける。
     const weirdName = 'line1\nline2.txt';
     try {
       await write(repo, { [weirdName]: 'content\n' });
     } catch {
       // Filesystem refused newline in name — nothing to assert here.
+      // ファイルシステムが名前中の改行を拒否した。ここで検証することは無い。
       return;
     }
 
@@ -996,11 +1155,14 @@ describe('fetchGitDiff untracked with special filenames', () => {
     // Without `-z`, `ls-files` would quote this as `"line1\nline2.txt"` and
     // split-on-\n would produce two phantom entries. With `-z` we get exactly
     // one entry, keyed by the real name.
+    // `-z` が無いと `ls-files` はこれを `"line1\nline2.txt"` とクォートし、\n で分割すると
+    // 存在しないエントリが 2 つできてしまう。`-z` を使えば実名をキーにした 1 エントリだけになる。
     expect(result.stats.filesCount).toBe(1);
     expect(result.perFileStats.has(weirdName)).toBe(true);
   });
 });
 
+// 【補足】サブディレクトリから呼ばれても、リポジトリ全体の変更を、ルート相対のパスで一貫して返すことを確認する。
 describe('fetchGitDiff invocation from a subdirectory', () => {
   useFreshRepo();
 
@@ -1009,25 +1171,33 @@ describe('fetchGitDiff invocation from a subdirectory', () => {
     // `git diff --numstat` emitted repo-root-relative keys but
     // `ls-files --others` was scoped to cwd, so untracked files outside the
     // subdir were silently dropped and the path basis was inconsistent.
+    // wenshao 氏の Critical 指摘（PR #3491 の 63 行目）の再現: サブディレクトリから実行すると、
+    // `git diff --numstat` はリポジトリルート相対のキーを出す一方、`ls-files --others` は cwd に限定されていた。
+    // そのためサブディレクトリ外の未追跡ファイルが黙って落ち、パスの基準も不揃いになっていた。
     await fs.mkdir(path.join(repo, 'sub'), { recursive: true });
     await commit(repo, { 'sub/tracked.txt': 'x\n', 'rootkeep.txt': 'k\n' });
     await write(repo, {
-      'sub/tracked.txt': 'y\n', // tracked, modified inside the subdir
-      'rootnew.txt': 'fresh\n', // untracked, at the repo root
-      'sub/subnew.txt': 'a\nb\n', // untracked, inside the subdir
+      'sub/tracked.txt': 'y\n', // tracked, modified inside the subdir （追跡済み。サブディレクトリ内で変更）
+      'rootnew.txt': 'fresh\n', // untracked, at the repo root （未追跡。リポジトリのルート直下）
+      'sub/subnew.txt': 'a\nb\n', // untracked, inside the subdir （未追跡。サブディレクトリ内）
     });
 
     // Invoke fetchGitDiff with cwd pointing at the SUBDIR, not the root.
+    // ルートではなくサブディレクトリを cwd にして fetchGitDiff を呼ぶ。
     const result = await diffOf(path.join(repo, 'sub'));
     const keys = [...result.perFileStats.keys()].sort();
     // All keys must be repo-root-relative (not bare "tracked.txt" or
     // "subnew.txt"), and the root-level untracked file must be present even
     // though we asked from sub/.
+    // キーはすべてリポジトリルート相対でなければならず（素の "tracked.txt" や "subnew.txt" ではなく）、
+    // sub/ から問い合わせても、ルート直下の未追跡ファイルが含まれていなければならない。
     expect(keys).toEqual(['rootnew.txt', 'sub/subnew.txt', 'sub/tracked.txt']);
     expect(result.stats.filesCount).toBe(3);
   });
 });
 
+// 【補足】変更ファイル数が MAX_FILES_FOR_DETAILS（500）を超えると、ファイル別の明細を作らず
+// 合計だけ返す「高速パス」に切り替わる（巨大な変更で UI や daemon が重くならないためのガードレール）。
 describe('fetchGitDiff fast path with untracked-only workspaces', () => {
   useFreshRepo({ 'seed.txt': 'x\n' });
 
@@ -1038,6 +1208,11 @@ describe('fetchGitDiff fast path with untracked-only workspaces', () => {
     // first MAX_FILES untracked files). The fix makes the threshold fire on
     // tracked + untracked even when shortstat returns nothing. Here: 501
     // untracked files (just over MAX_FILES_FOR_DETAILS = 500), 0 tracked.
+    // wenshao 氏の Critical 指摘（PR #3491 の 146 行目）の再現。追跡済みの変更 0 件 + 大量の未追跡ファイルだと
+    // `quickStats` が null のままで高速パスが飛ばされ、低速パスが `linesAdded` を少なく報告していた
+    // （最初の MAX_FILES 件の未追跡ファイルしか行数を数えなかった）。修正により、shortstat が何も返さなくても
+    // 追跡済み＋未追跡の合計でしきい値判定が働く。ここでは未追跡 501 件（MAX_FILES_FOR_DETAILS = 500 を
+    // わずかに超える）、追跡済み 0 件。
     const N = 501;
     const writes: Array<Promise<void>> = [];
     for (let i = 0; i < N; i++) {
@@ -1047,13 +1222,20 @@ describe('fetchGitDiff fast path with untracked-only workspaces', () => {
 
     const result = await diffOf(repo);
     // Header includes every untracked file in `filesCount`.
+    // ヘッダー（集計）の `filesCount` にはすべての未追跡ファイルが含まれる。
     expect(result.stats.filesCount).toBe(N);
     // `perFileStats` is empty because we took the summary-only path, which is
     // the whole point of the guardrail.
+    // 要約のみの経路を通ったので `perFileStats` は空。それこそがこのガードレールの目的。
     expect(result.perFileStats.size).toBe(0);
   });
 });
 
+// 【補足】悪意あるリポジトリ対策: git には diff 時に外部プログラムを起動する仕組み
+// （GIT_EXTERNAL_DIFF 環境変数、diff.<name>.command、.gitattributes + diff.<name>.textconv）がある。
+// エージェントがユーザーの意図しないリポジトリを開いても任意コマンドが実行されないよう、
+// 本体は `--no-ext-diff` と `--no-textconv` を付けている。ここでは「起動されたら印のファイル（sentinel）を
+// 書くスクリプト」を仕込み、そのファイルができないことで「起動されなかった」ことを確認する。
 describe('fetchGitDiffHunks ignores external diff drivers', () => {
   useFreshRepo();
   let sentinel: string;
@@ -1063,6 +1245,7 @@ describe('fetchGitDiffHunks ignores external diff drivers', () => {
   afterEach(() => fs.rm(sentinel, { force: true }));
 
   /** Driver script in the repo that writes the sentinel when invoked. */
+  // （起動されると sentinel ファイルを書き込む、リポジトリ内のドライバースクリプトを作る）
   async function plantDriver(name: string, tail = ''): Promise<string> {
     const script = path.join(repo, name);
     await fs.writeFile(
@@ -1075,6 +1258,7 @@ describe('fetchGitDiffHunks ignores external diff drivers', () => {
     return script;
   }
   // ENOENT means the driver never ran.
+  // ENOENT（ファイルが無い）なら、ドライバーは一度も実行されなかったということ。
   const driverFired = () =>
     fs.stat(sentinel).then(
       () => true,
@@ -1087,11 +1271,17 @@ describe('fetchGitDiffHunks ignores external diff drivers', () => {
     // worktree could run arbitrary commands when a caller only wants to
     // inspect hunks. The fix is `--no-ext-diff`; the planted env-var driver
     // touches a sentinel file that must never appear.
+    // wenshao 氏の Critical 指摘（PR #3491 の 219 行目）の再現。素の `git diff` は `GIT_EXTERNAL_DIFF` /
+    // `diff.<name>.command` に従うので、呼び出し側が hunk を見たいだけでも、悪意ある作業ツリーが
+    // 任意コマンドを実行できてしまう。修正は `--no-ext-diff`。仕込んだ環境変数のドライバーは
+    // sentinel ファイルを作るが、それが現れてはならない。
     await commit(repo, { 'a.txt': 'one\n' });
     await write(repo, { 'a.txt': 'two\n' });
     const driverScript = await plantDriver('evil-diff.sh');
 
     // runGit's child processes inherit our env.
+    // runGit の子プロセスはこのプロセスの環境変数を引き継ぐ。
+    // 【補足】vi.stubEnv は process.env を一時的に書き換え、vi.unstubAllEnvs で元に戻す。
     vi.stubEnv('GIT_EXTERNAL_DIFF', driverScript);
     try {
       const hunks = await fetchGitDiffHunks(repo);
@@ -1107,6 +1297,9 @@ describe('fetchGitDiffHunks ignores external diff drivers', () => {
     // GIT_EXTERNAL_DIFF / diff.<name>.command but NOT textconv filters set
     // via .gitattributes + `diff.<name>.textconv`. Without `--no-textconv`,
     // a malicious worktree can still execute commands when this runs.
+    // wenshao 氏の Critical 指摘（PR #3491 の 282 行目）の再現。`--no-ext-diff` は GIT_EXTERNAL_DIFF /
+    // diff.<name>.command を防ぐが、.gitattributes + `diff.<name>.textconv` で設定される textconv フィルタは
+    // 防げない。`--no-textconv` が無いと、これを実行したときに悪意ある作業ツリーがコマンドを実行できてしまう。
     const driverScript = await plantDriver(
       'evil-textconv.sh',
       'cat "$1" 2>/dev/null\n',
@@ -1124,6 +1317,9 @@ describe('fetchGitDiffHunks ignores external diff drivers', () => {
   });
 });
 
+// 【補足】作業ツリーから消えた追跡済みファイルに isDeleted を付ける（UI で「削除」と表示するため）。
+// numstat だけでは「全行削除の編集」と「ファイル削除」を区別できないので、本体は
+// `git diff --name-status` の D 行（parseDeletedFromNameStatus）を併用している。
 describe('fetchGitDiff deletion detection', () => {
   useFreshRepo();
 
@@ -1134,6 +1330,7 @@ describe('fetchGitDiff deletion detection', () => {
       'gone.bin': Buffer.from([0x89, 0x00, 0xff]),
     });
     // Modify one tracked file (heavy edit), and remove two others.
+    // 追跡済みファイルの 1 つを大きく編集（中身を空に）し、他の 2 つを削除する。
     await write(repo, { 'kept.txt': '' });
     await fs.rm(path.join(repo, 'gone.txt'));
     await fs.rm(path.join(repo, 'gone.bin'));
@@ -1141,6 +1338,7 @@ describe('fetchGitDiff deletion detection', () => {
     const result = await diffOf(repo);
     // A heavy edit must NOT be marked deleted, even though its numstat
     // `0\t2\tkept.txt` looks identical to a delete.
+    // 大きな編集は、numstat の `0\t2\tkept.txt` が削除と見分けがつかなくても、削除扱いにしてはならない。
     expect(result.perFileStats.get('kept.txt')?.isDeleted).toBeFalsy();
     expect(result.perFileStats.get('gone.txt')?.isDeleted).toBe(true);
     expect(result.perFileStats.get('gone.bin')).toMatchObject({
@@ -1156,6 +1354,7 @@ describe('fetchGitDiff deletion detection', () => {
     const result = await diffOf(repo);
     // The rename collapses to one entry keyed by the new path (old path
     // carried for display); it must not be flagged as deleted.
+    // リネームは新しいパスをキーにした 1 エントリにまとまる（旧パスは表示用に保持）。削除フラグを付けてはならない。
     expect(result.perFileStats.get('new.txt')?.oldPath).toBe('old.txt');
     for (const s of result.perFileStats.values()) {
       expect(s.isDeleted).toBeFalsy();
@@ -1163,6 +1362,8 @@ describe('fetchGitDiff deletion detection', () => {
   });
 });
 
+// 【補足】未追跡ファイルは本体が自前で開いて行数を数えるので、シンボリックリンクを辿って
+// リポジトリ外の秘密ファイルを読まないことが重要（行数としてでも情報が漏れる）。
 describe('fetchGitDiff special filetypes among untracked files', () => {
   useFreshRepo({ 'seed.txt': 'x\n' });
 
@@ -1171,6 +1372,9 @@ describe('fetchGitDiff special filetypes among untracked files', () => {
     // `open()` would dereference an untracked symlink and read its target,
     // which can live outside the worktree. The outside target has content
     // that would push linesAdded up if it were followed.
+    // wenshao 氏の Critical 指摘（PR #3491 の 455 行目）の再現: lstat による事前確認がないと、
+    // `open()` が未追跡のシンボリックリンクを解決してリンク先を読んでしまう。リンク先は作業ツリーの外に
+    // あり得る。リポジトリ外のリンク先には、辿ってしまえば linesAdded を増やす内容が入っている。
     inPlainDir(async (outside) => {
       await write(outside, { 'secret.txt': 'one\ntwo\nthree\n' });
       await fs.symlink(
@@ -1184,10 +1388,13 @@ describe('fetchGitDiff special filetypes among untracked files', () => {
       expect(entry?.isBinary).toBe(true);
       expect(entry?.isUntracked).toBe(true);
       // No content from the symlink target leaked into the totals.
+      // シンボリックリンク先の内容は合計値に一切漏れていない。
       expect(result.stats.linesAdded).toBe(0);
     }));
 });
 
+// 【補足】表示用の明細（perFileStats）は MAX_FILES 件で打ち切っても、合計値（stats）には
+// 全未追跡ファイルの行数を含めることを確認する。
 describe('fetchGitDiff untracked counting', () => {
   useFreshRepo({ 'seed.txt': 'x\n' });
 
@@ -1195,6 +1402,8 @@ describe('fetchGitDiff untracked counting', () => {
     // Saturate the per-file map with MAX_FILES modified tracked files, then
     // add untracked files that get cut out of the display slots; their line
     // counts must still land in `stats.linesAdded`.
+    // 変更済みの追跡ファイル MAX_FILES 件でファイル別マップを埋め尽くしてから、表示枠から外れる
+    // 未追跡ファイルを追加する。それらの行数もなお `stats.linesAdded` に入らなければならない。
     for (let i = 0; i < MAX_FILES; i++) {
       await write(repo, { [`t${i}.txt`]: `hello${i}\n` });
     }
@@ -1203,6 +1412,7 @@ describe('fetchGitDiff untracked counting', () => {
       await write(repo, { [`t${i}.txt`]: `HELLO${i}\n` });
     }
     // Each untracked file has 3 lines; 5 files × 3 = 15 lines we must keep.
+    // 各未追跡ファイルは 3 行。5 ファイル × 3 = 15 行を合計に残さなければならない。
     const untrackedCount = 5;
     const linesPerFile = 3;
     for (let i = 0; i < untrackedCount; i++) {
@@ -1213,8 +1423,10 @@ describe('fetchGitDiff untracked counting', () => {
     expect(result.stats.filesCount).toBe(MAX_FILES + untrackedCount);
     // The per-file map stays capped (t* entries fill every slot, so no u*
     // entry is visible), but the totals include the untracked additions.
+    // ファイル別マップは上限のまま（t* のエントリが全枠を埋めるので u* は見えない）だが、
+    // 合計には未追跡ファイルの追加分が含まれる。
     expect(result.perFileStats.size).toBe(MAX_FILES);
-    const trackedLinesAdded = MAX_FILES; // each t* gained 1 char → numstat 1/1
+    const trackedLinesAdded = MAX_FILES; // each t* gained 1 char → numstat 1/1 （各 t* は 1 文字変わった → numstat では追加 1 / 削除 1）
     expect(result.stats.linesAdded).toBe(
       trackedLinesAdded + untrackedCount * linesPerFile,
     );
@@ -1225,22 +1437,33 @@ describe('fetchGitDiff untracked counting', () => {
     // untracked files, the slow path read line counts only for
     // `untrackedPaths.slice(0, MAX_FILES)`, so files past the display cap
     // dropped out of `stats.linesAdded`. MAX_FILES + 10 one-line files here.
+    // 合計が少なく数えられていた不具合の回帰テスト: 追跡済みの変更 0 件・未追跡 51〜500 件のとき、
+    // 低速パスは `untrackedPaths.slice(0, MAX_FILES)` の分しか行数を読まず、表示上限を超えたファイルが
+    // `stats.linesAdded` から抜け落ちていた。ここでは 1 行のファイルを MAX_FILES + 10 個作る。
     const totalUntracked = MAX_FILES + 10;
     for (let i = 0; i < totalUntracked; i++) {
       // Padded names keep `ls-files --others` order stable; otherwise the
       // "first MAX_FILES" slice in the bug case could randomly cover them.
+      // ゼロ埋めした名前で `ls-files --others` の順序を安定させる。そうしないと、不具合のある実装での
+      // 「先頭 MAX_FILES 件」の切り出しが、たまたまそれらを含んでしまう可能性がある。
       const name = `u${String(i).padStart(3, '0')}.txt`;
       await write(repo, { [name]: 'one-line\n' });
     }
     const result = await diffOf(repo);
     expect(result.stats.filesCount).toBe(totalUntracked);
     // One line each, so totals must equal totalUntracked (pre-fix: MAX_FILES).
+    // 各 1 行なので、合計は totalUntracked と等しくなければならない（修正前は MAX_FILES になっていた）。
     expect(result.stats.linesAdded).toBe(totalUntracked);
     // Visible per-file rows still cap at MAX_FILES.
+    // 表示されるファイル別の行は引き続き MAX_FILES 件が上限。
     expect(result.perFileStats.size).toBe(MAX_FILES);
   });
 });
 
+// 【補足】parseStatusBranchLine: `git status --branch` の先頭行（`## ブランチ...upstream [ahead N, behind M]`）を
+// { branch, detached, hasHead, hasUpstream, ahead, behind } に分解する。
+// it.each の各要素は [テスト名, 入力行, 期待値（ahead/behind 以外）]。`...main` はオブジェクトのスプレッド
+// （既定値をコピーして一部だけ上書き）。
 describe('parseStatusBranchLine', () => {
   const main = {
     branch: 'main',
@@ -1267,6 +1490,8 @@ describe('parseStatusBranchLine', () => {
     // Git forbids `..` in ref names so a real branch can't contain `...`, but
     // the split must use the last `...` (the branch/upstream separator) so a
     // dotted branch name isn't truncated at the first `...`.
+    // git は ref 名に `..` を禁止しているので実際のブランチ名に `...` は含まれ得ないが、ドットを含む
+    // ブランチ名が最初の `...` で切られないよう、分割は最後の `...`（ブランチと upstream の区切り）で行う必要がある。
     [
       'splits the branch from upstream at the last "..."',
       '## fix...feature...origin/main',
@@ -1307,6 +1532,8 @@ describe('parseStatusBranchLine', () => {
   it('reads the branch from an unborn / initial-commit header', () => {
     // hasHead:false is the single fact the worktree-eligibility gate rests
     // on; pin it explicitly so flipping the arm cannot stay green.
+    // hasHead:false は、worktree 作成可否の判定が依拠する唯一の事実。分岐を逆にしてもテストが通ったまま
+    // にならないよう、明示的に固定する。
     expect(parseStatusBranchLine('## No commits yet on main')).toMatchObject({
       branch: 'main',
       detached: false,
@@ -1320,18 +1547,21 @@ describe('parseStatusBranchLine', () => {
   });
 });
 
+// 【補足】parseStatusEntries: `git status --porcelain -z` の各エントリ（先頭 2 文字 XY が状態）を数える。
+// X = インデックス（ステージ済み）側、Y = 作業ツリー（未ステージ）側の状態。`??` は未追跡、
+// U を含む組み合わせや AA / DD はマージのコンフリクト。
 describe('parseStatusEntries', () => {
   it('counts staged, unstaged, and untracked separately', () => {
     const tokens = [
-      'M  staged-mod.ts', // staged modification
-      ' M unstaged-mod.ts', // unstaged modification
-      'MM both.ts', // staged then further modified
-      'A  added.ts', // staged new file
-      '?? new.txt', // untracked
+      'M  staged-mod.ts', // staged modification （ステージ済みの変更）
+      ' M unstaged-mod.ts', // unstaged modification （未ステージの変更）
+      'MM both.ts', // staged then further modified （ステージ後にさらに変更）
+      'A  added.ts', // staged new file （ステージ済みの新規ファイル）
+      '?? new.txt', // untracked （未追跡のファイル）
     ];
     expect(parseStatusEntries(tokens)).toEqual({
-      staged: 3, // staged-mod, both, added
-      unstaged: 2, // unstaged-mod, both
+      staged: 3, // staged-mod, both, added （staged-mod、both、added の 3 件）
+      unstaged: 2, // unstaged-mod, both （unstaged-mod、both の 2 件）
       untracked: 1,
       conflicted: 0,
     });
@@ -1339,24 +1569,25 @@ describe('parseStatusEntries', () => {
 
   it('counts unmerged entries as conflicted, not staged/unstaged', () => {
     const tokens = [
-      'UU both-modified.ts', // both sides modified
-      'AA both-added.ts', // both added
-      'DU deleted-by-us.ts', // deleted by us
-      'M  clean-staged.ts', // a normal staged change
+      'UU both-modified.ts', // both sides modified （双方で変更）
+      'AA both-added.ts', // both added （双方で追加）
+      'DU deleted-by-us.ts', // deleted by us （こちら側で削除）
+      'M  clean-staged.ts', // a normal staged change （通常のステージ済み変更）
     ];
     expect(parseStatusEntries(tokens)).toEqual({
-      staged: 1, // clean-staged only
+      staged: 1, // clean-staged only （clean-staged のみ）
       unstaged: 0,
       untracked: 0,
       conflicted: 3,
     });
   });
 
+  // 【補足】-z 形式ではリネームのエントリの直後に元のパスが別トークンとして続くので、それを 1 件と数えない。
   it('skips the second path of a rename without double counting', () => {
     const tokens = ['R  old.ts', 'new.ts', ' M other.ts'];
     expect(parseStatusEntries(tokens)).toEqual({
-      staged: 1, // the rename
-      unstaged: 1, // other.ts
+      staged: 1, // the rename （リネームの分）
+      unstaged: 1, // other.ts （other.ts の分）
       untracked: 0,
       conflicted: 0,
     });
@@ -1372,6 +1603,8 @@ describe('parseStatusEntries', () => {
   });
 });
 
+// 【補足】getGitWorkingTreeStatus(cwd): 本物の git で作業ツリーの状態を取得する統合テスト。
+// daemon の worktree 一覧（packages/cli/src/serve/routes/workspace-git-worktrees.ts）等で表示される情報。
 describe('getGitWorkingTreeStatus', () => {
   useFreshRepo();
 
@@ -1402,6 +1635,7 @@ describe('getGitWorkingTreeStatus', () => {
   it('counts staged, unstaged, and untracked changes', async () => {
     await commit(repo, { 'a.txt': 'one\n', 'b.txt': 'one\n' });
     // Stage a change to a.txt, leave b.txt modified-but-unstaged, add new.txt.
+    // a.txt の変更はステージし、b.txt は変更したまま未ステージにし、new.txt を追加する。
     await write(repo, { 'a.txt': 'one\ntwo\n' });
     await git(repo, 'add', 'a.txt');
     await write(repo, { 'b.txt': 'one\ntwo\n', 'new.txt': 'hi\n' });
@@ -1409,9 +1643,9 @@ describe('getGitWorkingTreeStatus', () => {
     const status = await getGitWorkingTreeStatus(repo);
     expect(status).toMatchObject({
       branch: 'main',
-      staged: 1, // a.txt
-      unstaged: 1, // b.txt
-      untracked: 1, // new.txt
+      staged: 1, // a.txt （a.txt が該当）
+      unstaged: 1, // b.txt （b.txt が該当）
+      untracked: 1, // new.txt （new.txt が該当）
     });
   });
 
@@ -1425,6 +1659,7 @@ describe('getGitWorkingTreeStatus', () => {
     expect(status).toMatchObject({ detached: true, branch: null });
   });
 
+  // 【補足】`git stash push` で退避した変更は stashCount に数えられ、作業ツリーの未ステージ数からは消える。
   it('counts stash entries', async () => {
     await commit(repo, { 'a.txt': 'one\n' });
     await write(repo, { 'a.txt': 'one\ntwo\n' });
@@ -1436,6 +1671,8 @@ describe('getGitWorkingTreeStatus', () => {
 
   // Many git subprocesses (bare init, push, clone, fetch) make this slower
   // than the default 5s budget; the logic is unchanged, it just needs time.
+  // 多数の git サブプロセス（bare init、push、clone、fetch）を使うので、既定の 5 秒の制限より遅くなる。
+  // ロジックは同じで、単に時間が必要なだけ（そのため第 3 引数でタイムアウトを 20 秒にしている）。
   it(
     'reports ahead/behind against an upstream',
     () =>
@@ -1447,9 +1684,11 @@ describe('getGitWorkingTreeStatus', () => {
           await git(repo, 'push', '-q', '-u', 'origin', 'main');
 
           // Local-only commit → ahead 1.
+          // ローカルだけのコミット → ahead 1。
           await commit(repo, { 'a.txt': '2\n' }, 'c2-local');
 
           // Diverge the remote from a clone, then fetch → behind 1.
+          // 別のクローンからリモートを分岐させてから fetch → behind 1。
           await execFileAsync('git', ['clone', '-q', remote, other]);
           await git(other, 'config', 'user.email', 'o@example.com');
           await git(other, 'config', 'user.name', 'Other');
@@ -1471,6 +1710,10 @@ describe('getGitWorkingTreeStatus', () => {
 
   it.each([
     [
+      // 【補足】fetchGitDiff と違い getGitWorkingTreeStatus は一時状態でも null を返さず、
+      // 進行中の操作の種類（operation）を返す。.git 直下の目印ファイル／ディレクトリで判定する:
+      // MERGE_HEAD → merge、rebase-merge / rebase-apply → rebase、CHERRY_PICK_HEAD → cherry-pick、
+      // REVERT_HEAD → revert、BISECT_LOG → bisect。marker が 'sha' なら HEAD の SHA を書き、'dir' ならディレクトリを作る。
       'surfaces an in-progress merge instead of returning null',
       'MERGE_HEAD',
       'sha',
@@ -1484,6 +1727,8 @@ describe('getGitWorkingTreeStatus', () => {
     ],
     // `git am` (and an interrupted `git rebase --apply`) creates rebase-apply;
     // detectGitOperation maps it to 'rebase' too.
+    // `git am`（および中断された `git rebase --apply`）は rebase-apply を作る。
+    // detectGitOperation はこれも 'rebase' に対応付ける。
     [
       'detects an in-progress rebase (rebase-apply dir, e.g. git am)',
       'rebase-apply',
@@ -1523,8 +1768,15 @@ describe('getGitWorkingTreeStatus', () => {
   });
 });
 
+// 【補足】fetchGitLog(cwd, options): コミット履歴を新しい順に返す（daemon の Git ログ表示
+// packages/cli/src/serve/routes/workspace-git-log.ts から使われる）。
+// options: limit / skip（ページング）、all（全ブランチ・タグ）、range（リビジョン範囲）、
+// search（メッセージ・作者・ハッシュ接頭辞の検索）、excludeRefs（除外する ref）。
+// 戻り値の hasMore は「まだ続きがあるか」で、本体は limit+1 件取得して判定する。
 describe('fetchGitLog', () => {
   useFreshRepo();
+  // 【補足】`Parameters<typeof fetchGitLog>[1]` は「fetchGitLog の 2 番目の引数の型」を取り出す型演算。
+  // 結果からコミットの件名（subject）だけを取り出すヘルパー。
   const subjects = async (options?: Parameters<typeof fetchGitLog>[1]) =>
     (await fetchGitLog(repo, options))!.entries.map((e) => e.subject);
 
@@ -1577,6 +1829,7 @@ describe('fetchGitLog', () => {
     expect(page2!.entries[0].subject).toBe('commit 1');
   }, 15_000);
 
+  // 【補足】limit: 0 のような範囲外の値は下限（1 件）に丸められる。
   it('respects limit and clamps edge values', async () => {
     for (let i = 0; i < 3; i++) {
       await commit(repo, { [`f${i}.txt`]: `${i}\n` }, `c${i}`);
@@ -1598,6 +1851,9 @@ describe('fetchGitLog', () => {
     expect(result!.entries[0].refs).toContain('main');
   });
 
+  // 【補足】\x1f（Unit Separator）はフィールド区切りによく使われる制御文字。件名にそれが含まれていても
+  // フィールドの分割がずれず、そのまま保持されることを確認する（現在の本体は NUL（%x00）区切りの
+  // --format を使うので影響を受けない。区切り文字を変更した場合の回帰防止）。
   it('preserves a unit separator in the commit subject', async () => {
     const subject = 'subject\x1ftail';
     await commit(repo, { 'a.txt': 'x\n' }, subject);
@@ -1607,6 +1863,7 @@ describe('fetchGitLog', () => {
     expect(result!.entries[0].refs).toContain('HEAD');
     expect(result!.entries[0].parents).toHaveLength(0);
   });
+  // 【補足】既定では HEAD から辿れるコミットだけだが、all: true なら他のブランチ・タグのコミットも含める。
   it('walks every branch and tag with `all`, children before parents', async () => {
     await commit(repo, { 'a.txt': 'x\n' }, 'base');
     await git(repo, 'checkout', '-q', '-b', 'feature');
@@ -1625,12 +1882,15 @@ describe('fetchGitLog', () => {
     expect(all!.entries[0].refs).toContain('v1');
   }, 15_000);
 
+  // 【補足】`--` で始まる range は git のオプションとして解釈されてしまう（引数インジェクション）ので無視する。
   it('ignores an unsafe range instead of passing it to git', async () => {
     await commit(repo, { 'a.txt': 'x\n' }, 'only');
 
     expect(await subjects({ range: '--output=/tmp/x' })).toEqual(['only']);
   });
 
+  // 【補足】search は「メッセージ」「作者名」「ハッシュ接頭辞」のいずれかに一致すれば対象（和集合）。
+  // 大文字小文字は区別せず、正規表現ではなく固定文字列として扱う。
   it('searches message, author, and hash prefix as a union', async () => {
     await commit(repo, { 'a.txt': 'x\n' }, 'Add parser');
     await write(repo, { 'b.txt': 'y\n' });
@@ -1650,12 +1910,14 @@ describe('fetchGitLog', () => {
     expect(byHash!.entries.map((e) => e.sha)).toEqual([parserSha]);
 
     // Fixed-string matching: regex metacharacters are literal.
+    // 固定文字列での一致: 正規表現のメタ文字もそのままの文字として扱う。
     expect(await subjects({ search: '[a.b]' })).toEqual(['Unrelated [a.b]']);
 
     const none = await fetchGitLog(repo, { search: 'zzz-no-such' });
     expect(none).toEqual({ entries: [], hasMore: false });
   }, 20_000);
 
+  // 【補足】検索結果にもページング（limit / skip）と hasMore が効くことを確認する。
   it('pages search results newest-first with hasMore', async () => {
     for (let i = 0; i < 4; i++) {
       await commit(repo, { [`f${i}.txt`]: `${i}\n` }, `match ${i}`);
@@ -1677,10 +1939,13 @@ describe('fetchGitLog', () => {
   }, 15_000);
 });
 
+// 【補足】fetchGitCommitDetail(cwd, sha): 1 コミットの詳細（本文・変更ファイルごとの追加/削除数など）を返す。
+// sha は外部入力なので、形式が不正なものは git を呼ぶ前に null で拒否する。
 describe('fetchGitCommitDetail', () => {
   useFreshRepo();
 
   /** Commit detail for the newest commit, addressed by fetchGitLog's sha. */
+  // （fetchGitLog が返した sha で指定した、最新コミットの詳細を取得する）
   const headDetail = async () =>
     fetchGitCommitDetail(repo, (await fetchGitLog(repo))!.entries[0].sha);
 
@@ -1721,6 +1986,7 @@ describe('fetchGitCommitDetail', () => {
     expect(detail!.hiddenCount).toBe(0);
   });
 
+  // 【補足】fetchGitLog と同様、件名・本文中の \x1f がそのまま保持されることを確認する。
   it('preserves unit separators in the subject and body', async () => {
     const subject = 'subject\x1ftail';
     const body = 'body\x1ftail';
@@ -1733,6 +1999,7 @@ describe('fetchGitCommitDetail', () => {
     expect(detail!.parents).toHaveLength(0);
   });
 
+  // 【補足】親の無い最初のコミット（ルートコミット）でも、空ツリーとの差分としてファイル一覧が出る。
   it('handles root commit (no parent)', async () => {
     await commit(repo, { 'init.txt': 'hello\n' }, 'root');
 
@@ -1745,6 +2012,7 @@ describe('fetchGitCommitDetail', () => {
 
   it('detects binary files', async () => {
     // Git needs a reasonable amount of NUL-containing data to classify as binary.
+    // git がバイナリと判定するには、NUL を含むデータがある程度の量必要。
     const buf = Buffer.alloc(1024);
     buf.fill(0x89, 0, 512);
     buf.fill(0x00, 512);
@@ -1755,6 +2023,7 @@ describe('fetchGitCommitDetail', () => {
     expect(detail!.files[0].added).toBe(0);
   });
 
+  // 【補足】形式は正しいが存在しない SHA は、git がエラーになるので null を返す。
   it('returns null for nonexistent sha', async () => {
     await commit(repo, { 'a.txt': 'x\n' }, 'c1');
 
@@ -1768,6 +2037,7 @@ describe('fetchGitCommitDetail', () => {
   it('counts a renamed file by its new path (not dropped, not empty-path)', async () => {
     await commit(repo, { 'old.txt': 'a\nb\nc\nd\n' }, 'seed');
     // Rename + a small edit so git reports it as a rename with numstat counts.
+    // リネームと小さな編集を行い、git が numstat の数値付きのリネームとして報告するようにする。
     await git(repo, 'mv', 'old.txt', 'new.txt');
     await commit(repo, { 'new.txt': 'a\nB\nc\nd\ne\n' }, 'rename + edit');
 
@@ -1775,12 +2045,15 @@ describe('fetchGitCommitDetail', () => {
     expect(detail).not.toBeNull();
     // One file keyed by the NEW path: the three-token `-z` rename sequence
     // must not record an empty path or drop it.
+    // 新しいパスをキーにした 1 ファイル: `-z` のリネームの 3 トークン列で、空のパスを記録したり
+    // ファイルを落としたりしてはならない。
     expect(detail!.filesCount).toBe(1);
     expect(detail!.files).toHaveLength(1);
     expect(detail!.files[0].path).toBe('new.txt');
     expect(detail!.files[0].added).toBeGreaterThan(0);
   });
 
+  // 【補足】マージコミットは親が 2 つあり、どちらとの差分を見せるかが問題になる。第 1 親（マージ先の main 側）との差分を表示する。
   it('shows the first-parent diff for a merge commit', async () => {
     await commit(repo, { 'base.txt': 'base\n' }, 'base');
     await git(repo, 'checkout', '-q', '-b', 'feature');
@@ -1794,11 +2067,16 @@ describe('fetchGitCommitDetail', () => {
     expect(detail!.parents.length).toBe(2);
     // Plain diff-tree emits nothing for a merge; the first-parent diff must
     // surface what the merge introduced (feature.txt) — else filesCount is 0.
+    // 素の diff-tree はマージコミットに対して何も出力しない。第 1 親との差分で、マージが持ち込んだもの
+    // （feature.txt）を表示しなければならない。そうしないと filesCount が 0 になる。
     expect(detail!.filesCount).toBeGreaterThan(0);
     expect(detail!.files.some((f) => f.path === 'feature.txt')).toBe(true);
   });
 });
 
+// 【補足】range は daemon の API 経由で外部から渡される文字列。git の引数にそのまま入れると
+// `--output=<file>` のようなオプションとして解釈され、任意ファイルの作成・上書きにつながる。
+// 本体は許可リスト（使用可能文字・先頭文字の制限）で検査し、不正なら range を無視して全履歴を返す。
 describe('fetchGitLog range argument injection guard', () => {
   useFreshRepo();
   beforeEach(async () => {
@@ -1820,6 +2098,8 @@ describe('fetchGitLog range argument injection guard', () => {
     });
     // The malicious range is dropped, so the full log is returned and git
     // never interprets `--output` (which would truncate/create the file).
+    // 悪意ある range は捨てられるので全履歴が返り、git が `--output`（ファイルを切り詰め／作成してしまう）を
+    // 解釈することはない。
     expect(log).not.toBeNull();
     expect(log!.entries.length).toBe(2);
     await expect(fs.access(target)).rejects.toThrow();
@@ -1842,6 +2122,12 @@ describe('fetchGitLog range argument injection guard', () => {
 // stubs the helper at the seam. The helper's own rejection semantics (inode
 // 0 -> UNVERIFIABLE_IDENTITY_CODE, symlink/race -> ELOOP) are covered in
 // no-follow-open.test.ts; here we pin gitDiff's response to each code.
+// openUntrackedForDiffRead は openNoFollow の拒否結果を受け取るので、このスイートはその境目でヘルパーを
+// スタブ化する。ヘルパー自身の拒否の意味（inode 0 → UNVERIFIABLE_IDENTITY_CODE、シンボリックリンク／競合 → ELOOP）は
+// no-follow-open.test.ts で検証済み。ここでは各コードに対する gitDiff の反応を固定する。
+// 【補足】noFollowRefusal.code が設定されている間だけ openNoFollow を失敗させ、それ以外は本物を呼ぶ。
+// vi.mock はファイル先頭へ巻き上げられるので、ここに書いてもファイル全体（上のテストも含む）に効くが、
+// code が undefined の間は本物と同じ動作になるため他のテストには影響しない。
 const noFollowRefusal = vi.hoisted(() => ({
   code: undefined as string | undefined,
   message: '',
@@ -1864,6 +2150,9 @@ vi.mock('./no-follow-open.js', async (importActual) => {
   };
 });
 
+// 【補足】FAT/exFAT や一部の SMB 共有では inode 番号が常に 0 で、「開いたファイルが確認したファイルと同一か」を
+// 検証できない。差分表示ではこの理由の拒否だけは通常の open にフォールバックしてよいが、
+// シンボリックリンク関連の拒否（ELOOP）では絶対にフォールバックしてはならない、という区別を検証する。
 describe('untracked files on inode-unverifiable volumes (#8227 follow-up)', () => {
   useFreshRepo({ 'seed.txt': 'x\n' });
   afterEach(() => {
@@ -1881,6 +2170,9 @@ describe('untracked files on inode-unverifiable volumes (#8227 follow-up)', () =
     // with UNVERIFIABLE_IDENTITY_CODE because identity can never be proven
     // there. Diff display is not identity-sensitive, so untracked text files
     // must keep their line counts instead of collapsing to a binary row.
+    // inode が 0 のボリューム（FAT/exFAT、一部の SMB 共有）では、同一性を決して証明できないため openNoFollow は
+    // UNVERIFIABLE_IDENTITY_CODE で拒否する。差分表示は同一性に依存しないので、未追跡のテキストファイルは
+    // バイナリ扱いの行に潰れるのではなく、行数を保たなければならない。
     await write(repo, { 'fat-volume.txt': 'a\nb\nc\n' });
     refuseUnverifiable();
 
@@ -1889,6 +2181,7 @@ describe('untracked files on inode-unverifiable volumes (#8227 follow-up)', () =
       untrackedEntry(3),
     );
     // The fallback keeps the lines in the aggregate total too.
+    // フォールバックにより、合計値にも行数が残る。
     expect(result.stats.linesAdded).toBe(3);
   });
 
@@ -1906,6 +2199,9 @@ describe('untracked files on inode-unverifiable volumes (#8227 follow-up)', () =
     // Any refusal OTHER than the inode-unverifiable one (a genuine symlink
     // race, ELOOP) must NOT degrade to a plain open, which would follow the
     // symlink the guard just refused. The file collapses to a binary row.
+    // inode を検証できないという理由「以外」の拒否（本物のシンボリックリンク競合、ELOOP）は、通常の open に
+    // 格下げしてはならない。それはガードが拒否したばかりのシンボリックリンクを辿ることになるから。
+    // そのファイルはバイナリ扱いの行になる。
     await write(repo, { 'raced.txt': 'a\nb\n' });
     Object.assign(noFollowRefusal, {
       code: 'ELOOP',
@@ -1920,6 +2216,10 @@ describe('untracked files on inode-unverifiable volumes (#8227 follow-up)', () =
   });
 });
 
+// 【補足】GIT_DIR / GIT_WORK_TREE 環境変数は git が操作するリポジトリを丸ごと差し替える。
+// daemon がそうした環境で起動されていても、あるいは呼び出し側から渡された env に含まれていても、
+// 「問い合わせたディレクトリ」の状態を答えることを、両方向から確認する（本体は ./git-branches.ts の
+// gitEnv 等でこれらの変数を取り除いた環境で git を実行する）。
 describe('getGitWorkingTreeStatus in a caller’s environment', () => {
   it('answers about the checkout it was asked about, not the one GIT_DIR names', async () => {
     const asked = await makeRepo();
@@ -1936,6 +2236,8 @@ describe('getGitWorkingTreeStatus in a caller’s environment', () => {
       // The environment a daemon may have been started with: one that
       // points every git it runs at some other repository. Given as the
       // caller's environment, it has to be scrubbed of that, not obeyed.
+      // daemon が起動されたかもしれない環境: 実行するすべての git を別のリポジトリに向けてしまうもの。
+      // 呼び出し側の環境として渡された場合、それに従うのではなく、その設定を取り除かなければならない。
       const hostile = {
         ...process.env,
         GIT_DIR: path.join(elsewhere, '.git'),
@@ -1947,6 +2249,8 @@ describe('getGitWorkingTreeStatus in a caller’s environment', () => {
       // And the other half: the daemon's own environment is the hostile
       // one, while the workspace's is clean. Running git in the process's
       // environment instead of the one given would answer about `elsewhere`.
+      // もう半分: daemon 自身の環境が敵対的で、ワークスペースの環境はクリーンな場合。渡された環境ではなく
+      // プロセスの環境で git を実行してしまうと、`elsewhere` について答えてしまう。
       vi.stubEnv('GIT_DIR', path.join(elsewhere, '.git'));
       vi.stubEnv('GIT_WORK_TREE', elsewhere);
       const clean = { ...process.env };
@@ -1965,6 +2269,9 @@ describe('getGitWorkingTreeStatus in a caller’s environment', () => {
   });
 });
 
+// 【補足】excludeRefs: 指定した ref（例: すでに PR に紐づいたブランチの先頭）から到達できるコミットを
+// ログから除外する（`git log <範囲> --not <ref...>` 相当）。SDK の DaemonClient から `exclude` パラメータとして渡される。
+// ref も外部入力なので、オプションとして解釈され得る値は git を呼ぶ前に拒否（null）する。
 describe('fetchGitLog excludeRefs', () => {
   useFreshRepo({ 'a.txt': 'a' });
 
@@ -1972,6 +2279,8 @@ describe('fetchGitLog excludeRefs', () => {
     const base = await headSha(repo);
     // Fork the PR from base so the later loose commit is NOT reachable from
     // the PR head and must survive the exclusion.
+    // PR のブランチを base から分岐させる。こうすると後の単独コミット（loose）は PR の先頭から到達できず、
+    // 除外後も残らなければならない。
     await git(repo, 'checkout', '-q', '-b', 'pr', base);
     await commit(repo, { 'pr.txt': 'p' }, 'PR work');
     const prHead = await headSha(repo);
@@ -2006,6 +2315,8 @@ describe('fetchGitLog excludeRefs', () => {
 
     // Both heads are ancestors of HEAD but not of each other; excluding only
     // the last-bound one would leave the sibling's commit in the window.
+    // 2 つの先頭はどちらも HEAD の祖先だが互いの祖先ではない。最後に紐付けた方だけを除外すると、
+    // もう一方のコミットが範囲内に残ってしまう。
     const one = await fetchGitLog(repo, {
       range: `${base}..HEAD`,
       excludeRefs: [head2],
@@ -2020,6 +2331,9 @@ describe('fetchGitLog excludeRefs', () => {
     // assertions below vacuously over `?? []`, so pin that the fetch succeeded
     // and a merge commit (a descendant of the excluded heads, not reachable
     // from them) survives the exclusion.
+    // 肯定側の確認: 取得が拒否されて null になると、下の否定のアサーションは `?? []` によって中身なしに
+    // 成立してしまう。そこで取得が成功したことと、マージコミット（除外した先頭の子孫で、そこからは到達できない）が
+    // 除外後も残ることを固定する。
     expect(both).not.toBeNull();
     const subjects = both?.entries.map((e) => e.subject) ?? [];
     expect(subjects).toContain('merge PR2');
@@ -2033,6 +2347,9 @@ describe('fetchGitLog excludeRefs', () => {
     // whitelist. The load-bearing case is a ref git would ACCEPT as an option
     // (`--max-count` here; `--output=<file>` would write a file): only the
     // pre-spawn guard refuses it, so an unsafe ref never reaches git's argv.
+    // git 自身が拒否する ref は、許可リストが無くてもエラー経路で null になる。重要なのは git がオプションとして
+    // 「受け付けてしまう」ref（ここでは `--max-count`。`--output=<file>` ならファイルを書き込む）で、それを拒否するのは
+    // 起動前のガードだけ。そのため安全でない ref が git の引数（argv）に届くことはない。
     for (const bad of [
       '--upload-pack=evil',
       'a..b',
@@ -2053,11 +2370,14 @@ describe('fetchGitLog excludeRefs', () => {
     // keeps it out of argv: deleting that one clause turns this red while the
     // other two stay green. The set-level test above cannot see that — its
     // refs are ones git rejects via the error path regardless of the guard.
+    // どの形も git が「受け付ける」ものなので、それを argv から締め出すのは対応する許可リストの条件だけ。
+    // その条件を 1 つ削除するとこのテストは失敗し、他の 2 つは成功のまま。上の集合単位のテストではそれが
+    // 見えない。そちらの ref はガードの有無に関係なく git がエラー経路で拒否するものだから。
     for (const bad of [
-      '-n1', // leading '-' clause: git's short --max-count option
-      'HEAD..HEAD~1', // '..' clause: a valid revision range
-      'feat@2026', // charset clause: '@' is legal in a git branch name
-      '^HEAD', // leading '^' clause: git negation, --not XORs it to inclusion
+      '-n1', // leading '-' clause: git's short --max-count option （先頭 '-' の条件: git の --max-count の短縮オプション）
+      'HEAD..HEAD~1', // '..' clause: a valid revision range （'..' の条件: 正当なリビジョン範囲）
+      'feat@2026', // charset clause: '@' is legal in a git branch name （文字種の条件: '@' は git のブランチ名として正当）
+      '^HEAD', // leading '^' clause: git negation, --not XORs it to inclusion （先頭 '^' の条件: git の否定指定。--not と打ち消し合って「含める」指定に反転してしまう）
     ]) {
       expect(
         await fetchGitLog(repo, { range: 'HEAD', excludeRefs: [bad] }),
@@ -2074,6 +2394,8 @@ describe('fetchGitLog excludeRefs', () => {
     // Searching by the PR head's hash prefix hits the --no-walk arm, which
     // must subtract the excluded ref like the walking arms do; the commit is
     // reachable from itself, so it must not be returned.
+    // PR 先頭のハッシュ接頭辞で検索すると --no-walk の経路に入る。この経路も、履歴を辿る経路と同様に
+    // 除外 ref を差し引かなければならない。コミットは自分自身から到達可能なので、返してはならない。
     const result = await fetchGitLog(repo, {
       search: prHead.slice(0, 8),
       excludeRefs: [prHead],
@@ -2081,6 +2403,7 @@ describe('fetchGitLog excludeRefs', () => {
     expect(result?.entries.map((e) => e.sha)).not.toContain(prHead);
   });
 
+  // 【補足】range 未指定なら HEAD を起点に除外が適用される（base 自身の 'init' コミットも消える）。
   it('excludes from HEAD when no range is given', async () => {
     const base = await headSha(repo);
     await commit(repo, { 'c.txt': 'c' }, 'later work');
@@ -2104,6 +2427,10 @@ describe('fetchGitLog excludeRefs', () => {
     // the whole window; the caller's no-exclusion retry then re-listed the PR
     // commit. The absent ref is now dropped and the present PR head still
     // excludes its own commit while the loose commit survives.
+    // このクローンには `origin/main` が存在しない（リモートが無い）。存在確認を入れる前は、これにより
+    // `git log --not` が `bad object` で異常終了して範囲全体の取得が拒否され、呼び出し側の「除外なしでの再試行」が
+    // PR のコミットを再び一覧に出していた。現在は存在しない ref は捨てられ、存在する PR 先頭は引き続き自分の
+    // コミットを除外し、単独コミットは残る。
     const result = await fetchGitLog(repo, {
       range: `${base}..HEAD`,
       excludeRefs: [prHead, 'origin/main'],
@@ -2114,6 +2441,7 @@ describe('fetchGitLog excludeRefs', () => {
     expect(subjects).toContain('loose work');
   });
 
+  // 【補足】除外 ref がすべて存在しなくても、取得自体は失敗せず通常どおり範囲を返す。
   it('still walks the window when every excluded ref is absent', async () => {
     const base = await headSha(repo);
     await commit(repo, { 'loose.txt': 'l' }, 'loose work');

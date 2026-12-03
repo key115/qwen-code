@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// tool-prompts ディレクトリ内の各「ツール説明文生成関数」をまとめて再エクスポートするバレル（窓口）ファイル。
+// model-family-sets/core-tool-set.ts や dynamic-declaration-helpers.ts はここから import する。
+// ここで公開される関数はどれも、LLM に渡すツール description（= プロンプト文字列）を返す。
 export { getReadFileDescription } from './read-file.js';
 export { getWriteFileDescription } from './write-file.js';
 export { getReplaceDescription } from './edit.js';

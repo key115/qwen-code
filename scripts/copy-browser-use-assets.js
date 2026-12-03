@@ -10,6 +10,15 @@ import path from 'node:path';
 
 // Assemble an isolated Browser SDK fixture for dependency and kernel tests.
 // Production loads the published package through the preloaded cua runtime.
+// （依存関係テストとカーネルテスト用に、隔離された Browser SDK のフィクスチャを組み立てる。
+// 本番では公開済みパッケージを、事前読み込みされた cua ランタイム経由で読み込む。）
+// 【補足】このファイルの役割: packages/browser-use のビルド済みランタイム（dist/ 配下）と
+// playwright-core を skillDir/runtime/ にコピーするテスト用ヘルパー。
+// 主な利用元: packages/browser-use/src/runtime-kernel.test.ts、scripts/tests/browser-use-assets.test.js。
+// 処理の流れ:
+//  1. 必要な dist ファイルが揃っているか確認（無ければビルド手順を案内して例外）
+//  2. 実際に解決される playwright-core のバージョンが package.json の固定版と一致するか確認
+//  3. runtime/ を作り直し、dist ファイル・NOTICE・playwright-core 一式をコピー
 export function copyBrowserUseAssets(root, skillDir) {
   const browserUseDir = path.join(root, 'packages', 'browser-use');
   const runtimeFiles = [
@@ -29,6 +38,8 @@ export function copyBrowserUseAssets(root, skillDir) {
 
   const manifestPath = path.join(browserUseDir, 'package.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  // 【補足】createRequire は ESM から CommonJS の require.resolve を使うための関数。
+  // browser-use パッケージ基準で解決することで、実際にそのパッケージが使う playwright-core を特定する。
   const require = createRequire(manifestPath);
   const playwrightManifestPath = require.resolve(
     'playwright-core/package.json',

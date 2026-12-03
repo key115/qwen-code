@@ -5,11 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: changelog/releaseNotesDialog.tsx の ConnectedReleaseNotesDialog
+// （useChangelog() のストアと連動するリリースノートダイアログ。/release-notes などのスラッシュコマンドから使う）
+// を検証する。ストアから新しいスナップショット（例: 翻訳済みの本文）が届いて再描画されても、
+// ユーザーが選んだタブが維持されることを確認する。
 import { act } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { renderWithProviders } from '../test-utils/render.js';
 import { ConnectedReleaseNotesDialog } from './releaseNotesDialog.js';
 
+// 【補足】useChangelog() が返すエントリー。テスト中に差し替えて「ストアの更新」を再現する。
 const mocks = vi.hoisted(() => ({
   entries: [
     { version: '1.0.0', content: 'First notes' },
@@ -17,11 +22,17 @@ const mocks = vi.hoisted(() => ({
   ],
 }));
 
+// 【補足】ネットワークやキャッシュを使わず、常に準備完了（status: 'ready'）で mocks.entries を返すようにする。
 vi.mock('./useChangelog.js', () => ({
   useChangelog: () => ({ entries: mocks.entries, status: 'ready' }),
 }));
 
 describe('ConnectedReleaseNotesDialog', () => {
+  // 【補足】手順:
+  //   1. 描画後に Tab キー（'\t'）で 2 番目のタブ（0.9.0）に切り替え、その本文が表示されることを確認。
+  //   2. 本文だけ翻訳版に差し替えて再描画 → 選択中の 0.9.0 のまま翻訳後の本文が出る（先頭タブに戻らない）。
+  //   3. 0.9.0 が一覧から消えた場合は、存在するタブ（1.0.0）に選択を修復する。
+  // act() は React の状態更新を確実に反映させてから検証するためのラッパー。
   it('preserves the selected tab across a connected snapshot publish', async () => {
     const rendered = await renderWithProviders(<ConnectedReleaseNotesDialog />);
     await rendered.waitUntilReady();

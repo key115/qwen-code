@@ -9,7 +9,23 @@
  *
  * Tests cover: server creation, tool registration, handler routing,
  * session state management, and error handling.
+ *
+ * 日本語
+ * qwen-serve-bridge MCP サーバーのユニットテスト。
+ *
+ * サーバー生成、ツール登録、ハンドラの振り分け、セッション状態の管理、エラー処理を対象とする。
  */
+
+// 【補足】このファイルの役割:
+// qwen-serve-bridge は、qwen serve デーモン（HTTP API）を MCP ツール群として公開する「橋渡し」サーバー
+// （src/daemon-mcp/serve-bridge/、bin 名 qwen-serve-mcp）。別の AI エージェントが MCP 経由で
+// Qwen Code のセッション作成・プロンプト送信・ファイル操作などを行えるようにする。
+// このテストでは fetch を記録用モックに差し替えた DaemonClient を BridgeState に入れ、
+//  1. セッション ID の解決と、ツールハンドラ共通の例外→MCP エラー変換
+//  2. 各ツールの登録数・名前と、デーモン API への正しいリクエスト
+//  3. prompt ツールが常駐 SSE ストリームから応答テキストを集める仕組み
+//  4. グローバル設定の変更や危険な承認モードを allowGlobalScope 無しで拒否する安全ガード
+// を確認する。
 
 import { describe, it, expect, vi } from 'vitest';
 import { createServeBridgeMcpServer } from '../../src/daemon-mcp/serve-bridge/createServeBridgeMcpServer.js';
@@ -25,6 +41,7 @@ import { DaemonClient } from '../../src/daemon/DaemonClient.js';
 import type { DaemonEvent } from '../../src/daemon/types.js';
 
 // --- Helpers ---
+// （訳）--- ヘルパー ---
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -40,6 +57,8 @@ interface CapturedRequest {
   body: string | null;
 }
 
+// 【補足】送られたリクエスト（URL、メソッド、ヘッダー、ボディ）を calls 配列に記録し、
+// reply 関数で決めたレスポンスを返すモック fetch を作る。テストは calls を見て送信内容を検証する。
 function recordingFetch(
   reply: (req: CapturedRequest) => Response | Promise<Response>,
 ): { fetch: typeof globalThis.fetch; calls: CapturedRequest[] } {
@@ -67,6 +86,9 @@ function recordingFetch(
   return { fetch: fetchImpl, calls };
 }
 
+// 【補足】ブリッジの共有状態 BridgeState のテスト用インスタンスを作る。
+// defaultSessionId は session_id 省略時に使う既定セッション、eventStreams はセッションごとの
+// 常駐 SSE（Server-Sent Events）ストリーム、allowGlobalScope はユーザー全体の設定変更を許すかのフラグ。
 function makeMockState(opts?: {
   token?: string;
   defaultSessionId?: string;
@@ -94,6 +116,7 @@ function makeMockState(opts?: {
 }
 
 // --- Tests ---
+// （訳）--- テスト本体 ---
 
 describe('serve-bridge', () => {
   describe('createServeBridgeMcpServer', () => {
@@ -118,6 +141,8 @@ describe('serve-bridge', () => {
     });
   });
 
+  // 【補足】ツール引数の session_id が優先され、無ければ既定セッション、どちらも無ければ
+  // 「先に session_create を呼べ」というエラーになることを確認する。
   describe('resolveSessionId', () => {
     it('should return explicit session_id when provided', () => {
       const { state } = makeMockState({ defaultSessionId: 'default-123' });
@@ -137,6 +162,8 @@ describe('serve-bridge', () => {
     });
   });
 
+  // 【補足】handler() はツール実装を包むラッパー。例外（Error 以外の throw も含む）を捕まえて
+  // MCP の `isError: true` 付きレスポンスに変換し、MCP サーバー自体を落とさない。
   describe('handler', () => {
     it('should pass args through and return result', async () => {
       const fn = vi
@@ -177,6 +204,7 @@ describe('serve-bridge', () => {
         });
 
         // Import tools dynamically to test with mock state
+        // （訳）モック状態で試すため、ツールのモジュールを動的 import する
         const { infrastructureTools } = await import(
           '../../src/daemon-mcp/serve-bridge/tools/infrastructure.js'
         );
@@ -192,6 +220,9 @@ describe('serve-bridge', () => {
     });
 
     describe('session_create', () => {
+      // 【補足】session_create で呼び出し側がセッション ID を指定できるのは、デーモンの
+      // /capabilities に 'session_id_override' 機能がある場合だけ。機能確認後に POST /session の
+      // ボディへ sessionId が転送されることを確認する。
       it('exposes session_id and forwards it after capability gating', async () => {
         const requested = '550e8400-e29b-41d4-a716-446655440000';
         const { state, calls } = makeMockState({
@@ -230,6 +261,8 @@ describe('serve-bridge', () => {
         });
       });
 
+      // 【補足】機能が無いデーモンでは、セッション作成（状態を変えるリクエスト）を送らずにエラーを返す。
+      // 送信されたのが /capabilities の確認だけであることを確認する。
       it('does not mutate when session_id_override is unavailable', async () => {
         const { state, calls } = makeMockState({
           fetchReply: () =>
@@ -281,12 +314,14 @@ describe('serve-bridge', () => {
         expect(createTool).toBeDefined();
 
         // Call the handler
+        // （訳）ハンドラを呼び出す。作成成功後、新しいセッションが既定セッションになることを確認する。
         const result = await createTool.handler({ workspace_cwd: '/tmp' }, {});
         expect(result.content[0].text).toContain('new-session-id');
         expect(state.defaultSessionId).toBe('new-session-id');
       });
     });
 
+    // 【補足】既定セッションを閉じたら既定をクリアし、別セッションを閉じた場合は既定を保持する。
     describe('session_close', () => {
       it('should clear defaultSessionId when closing the default session', async () => {
         const { state } = makeMockState({
@@ -325,6 +360,7 @@ describe('serve-bridge', () => {
       });
     });
 
+    // 【補足】以下はツールの登録数と名前の確認。ツールの追加・削除時にテストが追随するよう件数を固定している。
     describe('workspace read tools', () => {
       it('should register all 10 read tools', async () => {
         const { state } = makeMockState();
@@ -392,6 +428,7 @@ describe('serve-bridge', () => {
         expect(tools).toHaveLength(31);
 
         // Verify no duplicate names
+        // （訳）ツール名の重複が無いことを確認する（MCP ではツール名が識別子のため）
         const names = tools.map((t: { name: string }) => t.name);
         const uniqueNames = new Set(names);
         expect(uniqueNames.size).toBe(31);
@@ -399,6 +436,11 @@ describe('serve-bridge', () => {
     });
   });
 
+  // 【補足】prompt ツールの仕組み:
+  //  1. session_create 時に、セッションごとの常駐 SSE ストリーム（startEventStream）を開いておく。
+  //  2. prompt 実行時に「コレクター（activeCollector）」を設置し、デーモンへ POST .../prompt を送る。
+  //  3. SSE で流れてくる agent_message_chunk のテキストをコレクターに溜め、ターン終了で resolve する。
+  //  4. prompt RPC の stopReason と集めたテキストを JSON で返し、コレクターを片付ける。
   describe('prompt tool with persistent SSE', () => {
     it('should collect response text via the persistent event stream', async () => {
       const { state } = makeMockState({
@@ -409,6 +451,10 @@ describe('serve-bridge', () => {
             // persistent SSE stream will have populated the collector.
             // We simulate this by filling the collector just before the
             // prompt response resolves.
+            //
+            // 日本語
+            // 模擬: prompt は stopReason を返すが、その前に常駐 SSE ストリームがコレクターを埋めているはず。
+            // ここでは prompt のレスポンスを返す直前にコレクターを埋めることでそれを再現する。
             const stream = state.eventStreams.get('test-session')!;
             const collector = stream.activeCollector!;
             collector.texts.push('hello');
@@ -421,6 +467,7 @@ describe('serve-bridge', () => {
       });
 
       // Set up a fake persistent event stream (normally created by session_create)
+      // （訳）偽の常駐イベントストリームを用意する（通常は session_create が作る）
       const fakeStream: SessionEventStream = {
         sessionId: 'test-session',
         abortCtrl: new AbortController(),
@@ -444,6 +491,7 @@ describe('serve-bridge', () => {
       expect(parsed.session_id).toBe('test-session');
       expect(parsed.response).toBe('hello world');
       // Collector should be cleared after prompt completes
+      // （訳）prompt 完了後はコレクターが片付けられているべき（次の prompt を受け付けるため）
       expect(fakeStream.activeCollector).toBeNull();
     });
 
@@ -455,6 +503,10 @@ describe('serve-bridge', () => {
       },
       { backgroundTurn: { turnId: 'bg-1' } },
     ])('excludes background chunks (%j)', async (backgroundMeta) => {
+      // 【補足】バックグラウンドタスク完了通知やバックグラウンドターン由来のチャンク（_meta で識別）は、
+      // 今回のプロンプトへの回答ではないので応答テキストから除外されることを確認する。
+      // ここでは subscribeEvents を非同期ジェネレーター（async function*）で差し替え、本物の
+      // startEventStream を通してフレームを流す。
       const { state } = makeMockState({
         defaultSessionId: 'test-session',
         fetchReply: (req) =>
@@ -495,6 +547,8 @@ describe('serve-bridge', () => {
         // The collector is installed by the prompt tool just before the
         // prompt RPC; hold the stream until it exists so every frame lands
         // inside the collection window.
+        // （訳）コレクターは prompt RPC の直前に prompt ツールが設置する。それが存在するまでストリームを止めておき、
+        // すべてのフレームが収集期間内に届くようにする。
         async function* (_sessionId: string, opts?: { signal?: AbortSignal }) {
           const stream = state.eventStreams.get('test-session');
           while (stream && !stream.activeCollector) {
@@ -511,6 +565,8 @@ describe('serve-bridge', () => {
           // The production stream is persistent: stay open until
           // stopEventStream aborts, so exhaustion does not read as a
           // disconnect mid-prompt.
+          // （訳）本番のストリームは常駐する。stopEventStream が中断（abort）するまで開いたままにし、
+          // ジェネレーターが尽きたことをプロンプト途中の切断と誤解させないようにする。
           await new Promise<void>((_, reject) => {
             opts?.signal?.addEventListener('abort', () =>
               reject(new DOMException('aborted', 'AbortError')),
@@ -531,6 +587,8 @@ describe('serve-bridge', () => {
         expect(parsed.stop_reason).toBe('end_turn');
         // The background completion frame is neither answer text nor the
         // turn's final frame: the response is the model text alone.
+        // （訳）バックグラウンド完了フレームは回答テキストでもターンの最終フレームでもない。
+        // 応答はモデルのテキストだけ（'answer' + ' tail'）になる。
         expect(parsed.response).toBe('answer tail');
       } finally {
         stopEventStream(state, 'test-session');
@@ -548,6 +606,10 @@ describe('serve-bridge', () => {
     ])(
       'keeps the prompt collector open for %s %s frames',
       async (metaKey, phase) => {
+        // 【補足】実行ライフサイクル/フックライフサイクルを示す空テキストのフレーム（未知のバージョン含む）を
+        // 受け取っても、ターン終了とみなしてコレクターを閉じてはいけないことを確認する。
+        // gate（手動で解決する Promise）で後続フレームを止め、その間 prompt が未完了であることを確かめてから
+        // release() で本文と usage 付き最終フレームを流し、完全な応答が得られることを確認する。
         const { state } = makeMockState({
           defaultSessionId: 'test-session',
           fetchReply: () => jsonResponse(200, { stopReason: 'end_turn' }),
@@ -641,6 +703,7 @@ describe('serve-bridge', () => {
       },
     );
 
+    // 【補足】SSE ストリームが無いセッションでは応答を集められないのでエラーにする。
     it('should throw if no SSE stream exists for the session', async () => {
       const { state } = makeMockState({
         defaultSessionId: 'no-stream-session',
@@ -659,6 +722,7 @@ describe('serve-bridge', () => {
       expect(result.content[0].text).toContain('No SSE stream');
     });
 
+    // 【補足】同じセッションで既にコレクターがある（=プロンプト実行中）場合、応答が混ざるので二重実行を拒否する。
     it('should reject concurrent prompts on the same session', async () => {
       const { state } = makeMockState({
         defaultSessionId: 'test-session',
@@ -671,7 +735,7 @@ describe('serve-bridge', () => {
       const fakeStream: SessionEventStream = {
         sessionId: 'test-session',
         abortCtrl: new AbortController(),
-        activeCollector: createPromptCollector(), // already has an active collector
+        activeCollector: createPromptCollector(), // already has an active collector （既に実行中のコレクターがある）
         lastActivityMs: Date.now(),
       };
       state.eventStreams.set('test-session', fakeStream);
@@ -689,6 +753,7 @@ describe('serve-bridge', () => {
       expect(result.content[0].text).toContain('already in progress');
     });
 
+    // 【補足】prompt_cancel は実行中のコレクターを「中断」フラグ付きで解決し、待っている prompt を終わらせる。
     it('prompt_cancel should resolve active collector', async () => {
       const { state } = makeMockState({
         defaultSessionId: 'test-session',
@@ -721,6 +786,10 @@ describe('serve-bridge', () => {
     });
   });
 
+  // 【補足】安全ガード。MCP 経由で接続してくる別エージェントに、ユーザー全体（global）の設定・メモリ・
+  // エージェント定義の書き換えや、承認を省く承認モード（auto-edit / auto / yolo）の設定、承認モードの永続化、
+  // ツールの有効/無効切替を許すと、権限の昇格になる。allowGlobalScope が false の間はこれらを拒否し、
+  // 読み取り専用の操作やセッション内に閉じた変更（default / plan）は許可することを確認する。
   describe('safety guards', () => {
     it('should reject global scope in workspace_memory_write', async () => {
       const { state } = makeMockState({
@@ -891,6 +960,7 @@ describe('serve-bridge', () => {
       );
 
       // list with scope=global should NOT be blocked (read-only)
+      // （訳）scope=global の list はブロックしない（読み取り専用なので）
       const result = await agentsTool.handler(
         { action: 'list', scope: 'global' },
         {},
@@ -930,6 +1000,8 @@ describe('serve-bridge', () => {
       );
     });
 
+    // 【補足】file_write の上書き（replace）では expected_hash（現在の内容のハッシュ）が必須。
+    // 他者の変更を知らずに上書きする事故を防ぐ楽観的排他制御（optimistic locking）。
     it('should reject file_write replace mode without expected_hash', async () => {
       const { state } = makeMockState({
         defaultSessionId: 'test-session',
@@ -995,6 +1067,8 @@ describe('serve-bridge', () => {
       expect(result.isError).toBeUndefined();
     });
 
+    // 【補足】更新項目が 1 つも無い update は無意味なのでエラーにする。次のテストは、高度な更新項目
+    // （snake_case の引数）がデーモン API の camelCase フィールドに変換されて転送されることを確認する。
     it('should reject agents_manage update with no fields', async () => {
       const { state } = makeMockState({
         defaultSessionId: 'test-session',

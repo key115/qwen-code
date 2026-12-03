@@ -8,8 +8,18 @@
 import { describe, it, expect } from 'vitest';
 import { extractJsonFromText } from './extractJson.js';
 
+// 【補足】このファイルの役割: extractJson.ts の extractJsonFromText() のテスト。
+// LLM の応答は「JSON だけ」を頼んでも ```json ... ``` のコードフェンスで囲んだり、
+// 前後に説明文を付けたりしがちなので、そこから JSON 部分だけを取り出す関数。
+// 呼び出し元: permissions/permission-modes/auto/classifier-invoke.ts（自動許可判定の分類器応答）、
+// hooks/hookRunner.ts（フック出力）、services/sessionTitleService.ts（セッションタイトル生成）。
+// いずれも戻り値をそのまま JSON.parse() に渡す。
+// 抽出は 3 段階で試す: Level 1 = ```json フェンス、Level 2 = 汎用 ``` フェンス、
+// Level 3 = 括弧の対応を数えて本文中の {...} / [...] を切り出す。どれも失敗したら元の文字列を返す。
+
 describe('extractJsonFromText', () => {
   // ---- Pure JSON (no wrapping) ----
+  // ---- 囲みなしの素の JSON ----
   it('returns pure JSON object as-is', () => {
     const json = '{"key": "value"}';
     expect(extractJsonFromText(json)).toBe(json);
@@ -21,6 +31,8 @@ describe('extractJsonFromText', () => {
   });
 
   // ---- Level 1: ```json fence ----
+  // ---- Level 1: ```json で始まるコードフェンス ----
+  // 【補足】前置きの文章・後ろの説明・閉じフェンスの欠落（応答が途中で切れた場合など）でも中身だけ取り出せること。
   it('extracts from ```json fence', () => {
     const text = '```json\n{"key": "value"}\n```';
     expect(extractJsonFromText(text)).toBe('{"key": "value"}');
@@ -42,6 +54,8 @@ describe('extractJsonFromText', () => {
   });
 
   // ---- Level 2: ``` generic fence ----
+  // ---- Level 2: 言語指定なし（または json 以外）の ``` フェンス ----
+  // 【補足】中身が { で始まる等 JSON らしい場合だけ採用する。言語タグが javascript でも中身が JSON なら取り出す。
   it('extracts from generic ``` fence when content starts with {', () => {
     const text = '```\n{"key": "value"}\n```';
     expect(extractJsonFromText(text)).toBe('{"key": "value"}');
@@ -55,10 +69,14 @@ describe('extractJsonFromText', () => {
   it('ignores generic fence when content is not JSON', () => {
     const text = '```\nsome code here\n```';
     // Level 2 returns null (not JSON-like), falls to Level 3 (no { or [)
+    // Level 2 は（JSON らしくないので）null を返し、Level 3 に進むが { も [ も無いので、元の文字列がそのまま返る。
     expect(extractJsonFromText(text)).toBe(text);
   });
 
   // ---- Level 3: Bracket-balanced extraction ----
+  // ---- Level 3: 括弧の対応（開き/閉じの数のバランス）による抽出 ----
+  // 【補足】フェンスが無く文章中に JSON が埋め込まれているケース。ネストした括弧や、
+  // 文字列リテラル内の "{world}" のような括弧を数え間違えないことが重要。
   it('extracts JSON from prose + bare JSON', () => {
     const text = 'The answer is: {"key": "value"} and that is it.';
     expect(extractJsonFromText(text)).toBe('{"key": "value"}');
@@ -80,6 +98,9 @@ describe('extractJsonFromText', () => {
   });
 
   // ---- Edge cases ----
+  // ---- 境界ケース ----
+  // 【補足】JSON が見つからなくても例外にせず元の文字列を返す。呼び出し側の JSON.parse() が
+  // 失敗して、そこで個別にエラー処理される設計。
   it('returns original text when no JSON found', () => {
     const text = 'This is just plain text.';
     expect(extractJsonFromText(text)).toBe(text);

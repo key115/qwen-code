@@ -12,6 +12,14 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { c as createTar } from "tar"
 
+// 【補足】このファイルの役割: CUA SDK のネイティブ成果物（Rust 共有ライブラリと Node アドオン）の
+// 「どこに置くか（src/native-assets.ts）」と「どう取得・検証・配置するか（scripts/install-native.mjs、
+// npm の postinstall で実行）」を検証するユニットテスト。
+// ネットワークには一切出ない: fetchImpl（fetch の差し替え口）にフェイク関数を渡し、
+// tar パッケージでその場で作ったアーカイブとチェックサムを返させる。
+// Windows の UIAccess ワーカー配置は、署名検証・mkdir・copy を引数で差し替えて権限エラー等を再現する。
+// 【補足】dist/native-assets.js（ビルド後の JS）を import するので、先に `npm run build` が必要。
+
 import {
   hasNativePayload,
   nativeTarget,
@@ -24,6 +32,9 @@ import {
   uiAccessWorkerPath,
 } from "../scripts/install-native.mjs"
 
+// 【補足】OS/アーキテクチャ → GitHub Release 上のアーカイブ名の対応表を確認する。
+// macOS は arm64 でもユニバーサルバイナリ、Windows は .zip、未対応 OS（freebsd）は例外になること。
+// 名前がずれるとダウンロードが 404 になりインストールできなくなるため、命名規則を固定しておく。
 test("release target mapping uses Qwen binary archives", () => {
   assert.equal(
     nativeTarget("darwin", "arm64", "1.2.3").archive,
@@ -41,6 +52,10 @@ test("release target mapping uses Qwen binary archives", () => {
   assert.throws(() => nativeTarget("freebsd", "x64", "1.2.3"))
 })
 
+// 【補足】QWEN_CUA_SDK_NATIVE_DIR で指定したディレクトリは「絶対」であることを確認する:
+//   1. 中身が空なら、他の候補（.native/ やキャッシュ）へフォールバックせず例外を投げる。
+//   2. 必要なファイル（library / runtime / companions）を置くと、そのディレクトリがそのまま返る。
+// 黙って別の場所のライブラリを読み込むと、利用者が意図しない版が使われて原因追跡が難しくなるため。
 test("an explicit native directory is authoritative", () => {
   const directory = mkdtempSync(join(tmpdir(), "cua-sdk-native-explicit-"))
   const target = nativeTarget(process.platform, process.arch, "1.2.3")
@@ -72,6 +87,13 @@ test("an explicit native directory is authoritative", () => {
   }
 })
 
+// 【補足】インストーラーの正常系を通しで確認する。手順:
+//   1. キャッシュ先に「完了マーカー（complete.json）の無い」古いファイルを置いておく（中断されたインストールの再現）。
+//   2. source に正しい中身を置いて tar.gz を作り、その SHA-256 を計算する。
+//   3. フェイク fetch は checksums.txt には「<ハッシュ>  <アーカイブ名>」を、それ以外にはアーカイブ本体を返す。
+//   4. ensureNativePayload() 後、ファイルが正しい中身で上書きされ、complete.json に version が記録され、
+//      checksums.txt → アーカイブの順に 2 回だけ取得したことを確認する。
+//   5. 2 回目の呼び出し（リリース URL 指定なし）はキャッシュを再利用し、fetch を一度も呼ばないことを確認する。
 test("native installer verifies and extracts the matching release archive", async () => {
   const directory = mkdtempSync(join(tmpdir(), "cua-sdk-native-install-"))
   const source = join(directory, "source")
@@ -96,6 +118,8 @@ test("native installer verifies and extracts the matching release archive", asyn
   ])
   const archiveBytes = readFileSync(archive)
   const checksum = createHash("sha256").update(archiveBytes).digest("hex")
+  // 【補足】fetch のフェイク。呼ばれた URL を記録し、Web 標準の Response オブジェクトを返す
+  // （Node 18 以降は Response がグローバルに存在する）。`.invalid` は実在しないことが保証されたドメイン。
   const requests = []
   const fetchImpl = async (url) => {
     requests.push(String(url))
@@ -105,6 +129,7 @@ test("native installer verifies and extracts the matching release archive", asyn
   }
 
   try {
+    // 【補足】ファイルはあっても complete.json が無いので、まだ「未インストール」と判定されるはず。
     assert.throws(
       () => resolveNativeDirectory(env, "linux", "x64", version),
       /native payload is not installed/u,
@@ -136,6 +161,7 @@ test("native installer verifies and extracts the matching release archive", asyn
       `https://release.invalid/tag/${target.archive}`,
     ])
 
+    // 【補足】記録をクリアして 2 回目を実行。キャッシュ済みなのでネットワークアクセスが 0 件のはず。
     requests.length = 0
     assert.equal(
       await ensureNativePayload({
@@ -157,6 +183,9 @@ test("native installer verifies and extracts the matching release archive", asyn
   }
 })
 
+// 【補足】改ざん・破損対策の確認: checksums.txt のハッシュ（全部 0）とダウンロード内容が一致しない場合、
+// 「checksum mismatch」で失敗し、キャッシュ先に使用可能な成果物が残らない（hasNativePayload が false）こと。
+// 検証に失敗したバイナリが次回以降に読み込まれると、任意コード実行につながり得るため重要。
 test("checksum mismatch never exposes a native payload", async () => {
   const directory = mkdtempSync(join(tmpdir(), "cua-sdk-native-mismatch-"))
   const version = "9.8.6"
@@ -192,6 +221,8 @@ test("checksum mismatch never exposes a native payload", async () => {
   }
 })
 
+// 【補足】parseChecksums() は `sha256sum` コマンドの出力形式（64 桁の 16 進ハッシュ + 空白 2 つ + ファイル名）
+// の行だけを Map<ファイル名, ハッシュ> にし、形式外の行（"invalid"）は無視することを確認する。
 test("checksum parser accepts sha256sum output only", () => {
   assert.deepEqual(
     [...parseChecksums(`${"a".repeat(64)}  archive.tar.gz\ninvalid\n`)],
@@ -199,6 +230,10 @@ test("checksum parser accepts sha256sum output only", () => {
   )
 })
 
+// 【補足】Windows の UIAccess ワーカー（他アプリの UI を操作するために特別な権限で動く exe）は、
+// 管理者しか書き込めない Program Files 配下のバージョン別パスに置く必要がある（Windows の UIAccess 要件）。
+// そのパスの組み立てと、ProgramFiles 環境変数が無い場合にエラーになることを確認する。
+// String.raw`...` はバックスラッシュをエスケープとして解釈しないテンプレートリテラル（Windows パス用）。
 test("UIAccess worker uses the versioned secure Windows path", () => {
   assert.equal(
     uiAccessWorkerPath("1.2.3", { ProgramFiles: String.raw`C:\Program Files` }),
@@ -213,6 +248,8 @@ test("UIAccess worker uses the versioned secure Windows path", () => {
   assert.throws(() => uiAccessWorkerPath("1.2.3", {}), /ProgramFiles/u)
 })
 
+// 【補足】通常の Windows インストール（CUA_DRIVER_USE_UIACCESS 未指定）では UIAccess ワーカーも
+// Program Files も不要で、QWEN_CUA_SDK_NATIVE_DIR 指定時はダウンロードもしない（fetchImpl が呼ばれたら例外）ことを確認する。
 test("default Windows native installation needs no UIAccess worker or Program Files", async () => {
   const directory = mkdtempSync(join(tmpdir(), "cua-sdk-windows-ordinary-"));
   try {
@@ -227,6 +264,13 @@ test("default Windows native installation needs no UIAccess worker or Program Fi
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
+// 【補足】UIAccess ワーカー配置時のエラーメッセージを確認する。installUiAccessWorker の引数は
+// (配布元パス, バージョン, env, 署名検証関数, mkdir 関数, copyFile 関数) で、後ろ 3 つをフェイクに差し替える。
+//   - mkdir / copy の各段階で EPERM（権限不足）を起こすと、配置先パスと
+//     「管理者権限のターミナルで CUA_DRIVER_USE_UIACCESS=1 を付けて再実行せよ」という案内を含むエラーになり、
+//     元のエラーが cause に保持されること（install.ps1 という古い案内が出ないこと）。
+//   - 署名検証は配布元に対して 1 回だけ呼ばれていること（calls）。
+//   - ENOSPC（ディスク容量不足）のような権限以外のエラーは、包まずそのまま再送出されること。
 test("installUiAccessWorker explains mkdir and copy permission failures", async () => {
   const directory = mkdtempSync(join(tmpdir(), "cua-deploy-denial-"))
   const env = { ProgramFiles: directory }
@@ -283,6 +327,10 @@ test("installUiAccessWorker explains mkdir and copy permission failures", async 
   }
 })
 
+// 【補足】既に配置済みのワーカーを再利用する場合の確認:
+//   1. 配置済みファイルにも署名検証をやり直し（calls に配布元と配置先の 2 つ）、書き込み系は一切呼ばない。
+//   2. 配置済みファイルの署名検証が失敗（HashMismatch）したら、そのエラーで失敗し、ファイルを上書きしない。
+// 管理者領域にある既存 exe を検証せずに信用すると、差し替えられたバイナリを使ってしまう恐れがあるため。
 test("installed UIAccess worker is reverified before reuse without writing", async () => {
   const directory = mkdtempSync(join(tmpdir(), "cua-installed-worker-"))
   const env = { ProgramFiles: directory }

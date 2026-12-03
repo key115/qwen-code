@@ -8,10 +8,24 @@
 /**
  * Identity registry for all core tools.
  * Sits at the bottom of the dependency tree to prevent circular imports.
+ *
+ * 日本語
+ * すべてのコアツールの「識別子（ツール名・パラメータ名）」を一元管理する定義ファイル。
+ * 循環 import を防ぐため、依存関係ツリーの最下層に置かれている（このファイルは何も import しない）。
  */
+
+// 【補足】このファイルの役割:
+// LLM に公開するツール名（例: 'Read', 'Edit'）と、ツール引数の JSON キー名（例: 'file_path'）を
+// 文字列定数として定義する。文字列を各所に直書きすると表記ゆれやタイプミスが起きるため、
+// ツール実装（tools/*.ts）、ツール説明文（tool-prompts/*.ts）、権限判定
+// （permissions/permission-modes/auto/classifier.ts）、添付生成（attachments/models/*.ts）などが
+// ここから import する。tools/tool-names.ts と definitions/coreTools.ts は再エクスポート窓口。
+// 注意: ここの値を変えると LLM から見えるツール名・引数名が変わり、既存のセッション履歴や
+// 権限ルール（例: "Bash(npm test)"）と互換性がなくなる。
 
 // ============================================================================
 // SHARED PARAMETER NAMES (used by multiple tools)
+// 共有パラメータ名（複数ツールで使うもの）
 // ============================================================================
 
 export const PARAM_FILE_PATH = 'file_path';
@@ -25,16 +39,23 @@ export const PARAM_DESCRIPTION = 'description';
 
 // ============================================================================
 // TOOL NAMES & TOOL-SPECIFIC PARAMETER NAMES
+// ツール名とツール固有のパラメータ名
 // ============================================================================
 
 // -- Glob --
+// （ファイル名のパターン検索ツール）
 export const GLOB_TOOL_NAME = 'Glob';
 // Glob parameter names
+// Glob のパラメータ名
 export const GLOB_PARAM_PATH = 'path';
 
 // -- Grep --
+// （ファイル内容の正規表現検索ツール）
 export const GREP_TOOL_NAME = 'Grep';
 // Grep parameter names (ripgrep variant)
+// Grep のパラメータ名（ripgrep 版）
+// 【補足】'-B' / '-A' / '-C' / '-n' / '-i' は ripgrep(grep) のコマンドラインオプションと同じ名前を
+// そのまま JSON キーにしている。LLM が rg の知識をそのまま使えるようにする意図と思われる【推測】。
 export const GREP_PARAM_PATH = 'path';
 export const GREP_PARAM_GLOB = 'glob';
 export const GREP_PARAM_OUTPUT_MODE = 'output_mode';
@@ -49,6 +70,7 @@ export const GREP_PARAM_HEAD_LIMIT = 'head_limit';
 export const GREP_PARAM_OFFSET = 'offset';
 export const GREP_PARAM_MULTILINE = 'multiline';
 // Legacy grep parameter names (used by non-ripgrep Grep variant)
+// 旧形式の grep パラメータ名（ripgrep を使わない Grep 版で使用）
 export const GREP_PARAM_INCLUDE_PATTERN = 'include_pattern';
 export const GREP_PARAM_EXCLUDE_PATTERN = 'exclude_pattern';
 export const GREP_PARAM_NAMES_ONLY = 'names_only';
@@ -60,12 +82,14 @@ export const GREP_PARAM_BEFORE = 'before';
 export const GREP_PARAM_NO_IGNORE = 'no_ignore';
 
 // -- Read --
+// （ファイル読み取りツール）
 export const READ_FILE_TOOL_NAME = 'Read';
 export const READ_FILE_PARAM_OFFSET = 'offset';
 export const READ_FILE_PARAM_LIMIT = 'limit';
 export const READ_FILE_PARAM_PAGES = 'pages';
 
 // -- Bash --
+// （シェルコマンド実行ツールと、そのバックグラウンド実行・入出力操作の関連ツール）
 export const SHELL_TOOL_NAME = 'Bash';
 export const POWERSHELL_TOOL_NAME = 'PowerShell';
 export const MONITOR_TOOL_NAME = 'Monitor';
@@ -77,77 +101,93 @@ export const SHELL_PARAM_COMMAND = 'command';
 export const SHELL_PARAM_RUN_IN_BACKGROUND = 'run_in_background';
 
 // -- Write --
+// （ファイル新規作成・上書きツール）
 export const WRITE_FILE_TOOL_NAME = 'Write';
 export const WRITE_FILE_PARAM_CONTENT = 'content';
 
 // -- Edit --
+// （文字列置換によるファイル編集ツール）
 export const EDIT_TOOL_NAME = 'Edit';
 export const EDIT_PARAM_OLD_STRING = 'old_string';
 export const EDIT_PARAM_NEW_STRING = 'new_string';
 export const EDIT_PARAM_REPLACE_ALL = 'replace_all';
 
 // -- NotebookEdit --
+// （Jupyter Notebook 編集ツール）
 export const NOTEBOOK_EDIT_TOOL_NAME = 'NotebookEdit';
 
 // -- WebSearch --
+// （Web 検索ツール）
 export const WEB_SEARCH_TOOL_NAME = 'WebSearch';
 export const WEB_SEARCH_PARAM_QUERY = 'query';
 export const WEB_SEARCH_PARAM_ALLOWED_DOMAINS = 'allowed_domains';
 export const WEB_SEARCH_PARAM_BLOCKED_DOMAINS = 'blocked_domains';
 
 // -- ImageSearch --
+// （画像検索ツール）
 export const IMAGE_SEARCH_TOOL_NAME = 'ImageSearch';
 export const IMAGE_SEARCH_PARAM_QUERY = 'query';
 export const IMAGE_SEARCH_PARAM_COUNT = 'count';
 
 // -- WebFetch --
+// （URL の内容取得ツール）
 export const WEB_FETCH_PARAM_URL = 'url';
 export const WEB_FETCH_TOOL_NAME = 'WebFetch';
 export const WEB_FETCH_PARAM_PROMPT = 'prompt';
 
 // -- TodoWrite --
+// （TODO リスト更新ツール）
 export const WRITE_TODOS_TOOL_NAME = 'TodoWrite';
 export const TODOS_PARAM_TODOS = 'todos';
 export const TODOS_ITEM_PARAM_DESCRIPTION = 'description';
 export const TODOS_ITEM_PARAM_STATUS = 'status';
 
 // -- Skill --
+// （スキル呼び出しツール）
 export const SKILL_TOOL_NAME = 'Skill';
 export const SKILL_PARAM_NAME = 'skill';
 
 // -- AskUserQuestion --
+// （ユーザーに選択式の質問をするツール）
 export const ASK_USER_TOOL_NAME = 'AskUserQuestion';
 export const ASK_USER_PARAM_QUESTIONS = 'questions';
 export const ASK_USER_PARAM_ANSWERS = 'answers';
 export const ASK_USER_PARAM_ANNOTATIONS = 'annotations';
 // AskUserQuestion question item params
+// AskUserQuestion の各質問（question）項目のパラメータ
 export const ASK_USER_QUESTION_PARAM_QUESTION = 'question';
 export const ASK_USER_QUESTION_PARAM_HEADER = 'header';
 export const ASK_USER_QUESTION_PARAM_OPTIONS = 'options';
 export const ASK_USER_QUESTION_PARAM_MULTI_SELECT = 'multiSelect';
 // AskUserQuestion option item params
+// AskUserQuestion の各選択肢（option）項目のパラメータ
 export const ASK_USER_OPTION_PARAM_LABEL = 'label';
 export const ASK_USER_OPTION_PARAM_DESCRIPTION = 'description';
 export const ASK_USER_OPTION_PARAM_PREVIEW = 'preview';
 
 // -- AskUserQuestionAsync --
+// （回答を待たずに続行できる非同期版の質問ツール）
 export const ASK_USER_ASYNC_TOOL_NAME = 'AskUserQuestionAsync';
 
 // -- Sleep --
+// （一定時間待機するツール）
 export const SLEEP_TOOL_NAME = 'Sleep';
 export const SLEEP_PARAM_DURATION_MS = 'duration_ms';
-export const SLEEP_MAX_DURATION_MS = 43_200_000;
+export const SLEEP_MAX_DURATION_MS = 43_200_000; // 【補足】12 時間（ミリ秒）。数値中の _ は桁区切り（Java と同じ）
 
 // -- ExitPlanMode --
+// （プランモード終了ツール）
 export const EXIT_PLAN_MODE_TOOL_NAME = 'ExitPlanMode';
-/** @deprecated plan_filename parameter has been removed; path is now derived automatically. */
+/** @deprecated plan_filename parameter has been removed; path is now derived automatically. （plan_filename パラメータは廃止済み。プランファイルのパスは自動で決まる） */
 export const EXIT_PLAN_PARAM_PLAN_FILENAME = 'plan_filename';
 
 // -- EnterPlanMode --
+// （プランモード開始ツール）
 export const ENTER_PLAN_MODE_TOOL_NAME = 'EnterPlanMode';
 export const PLAN_MODE_PARAM_REASON = 'reason';
 
 // -- UpdateTopic --
+// （会話トピック更新ツール）
 export const UPDATE_TOPIC_TOOL_NAME = 'UpdateTopic';
 export const UPDATE_TOPIC_DISPLAY_NAME = 'UpdateTopic';
 export const TOPIC_PARAM_TITLE = 'title';
@@ -155,26 +195,32 @@ export const TOPIC_PARAM_SUMMARY = 'summary';
 export const TOPIC_PARAM_STRATEGIC_INTENT = 'strategic_intent';
 
 // -- Agent (unified subagent tool) --
+// （統合サブエージェントツールとメッセージ送信）
 export const AGENT_TOOL_NAME = 'Agent';
 export const SEND_MESSAGE_TOOL_NAME = 'SendMessage';
 
 // -- EnterWorktree --
+// （git worktree に入るツール）
 export const ENTER_WORKTREE_TOOL_NAME = 'EnterWorktree';
 
 // -- ExitWorktree --
+// （git worktree から出るツール）
 export const EXIT_WORKTREE_TOOL_NAME = 'ExitWorktree';
 
 // -- CompleteTask --
+// （タスク完了報告ツール）
 export const COMPLETE_TASK_TOOL_NAME = 'CompleteTask';
 export const COMPLETE_TASK_DISPLAY_NAME = 'CompleteTask';
 
 // -- ImageGen --
+// （画像生成ツール）
 export const IMAGE_GEN_TOOL_NAME = 'ImageGen';
 export const IMAGE_GEN_PARAM_NAME = 'name';
 export const IMAGE_GEN_PARAM_PROMPT = 'prompt';
 export const IMAGE_GEN_PARAM_SIZE = 'size';
 
 // -- VideoGen --
+// （動画生成ツール）
 export const VIDEO_GEN_TOOL_NAME = 'VideoGen';
 export const VIDEO_GEN_DISPLAY_NAME = 'VideoGen';
 export const VIDEO_GEN_PARAM_NAME = 'name';
@@ -186,25 +232,30 @@ export const VIDEO_GEN_PARAM_DURATION_SECONDS = 'duration_seconds';
 export const VIDEO_GEN_PARAM_DELIVERY = 'delivery';
 
 // -- VideoGenRetrieve --
+// （生成済み動画の取得ツール）
 export const VIDEO_GEN_RETRIEVE_TOOL_NAME = 'VideoGenRetrieve';
 export const VIDEO_GEN_RETRIEVE_DISPLAY_NAME = 'VideoGenRetrieve';
 export const VIDEO_GEN_RETRIEVE_PARAM_VIDEO_ID = 'video_id';
 
 // -- CodebaseInvestigator --
+// （コードベース調査用サブエージェント）
 export const CODEBASE_INVESTIGATOR_TOOL_NAME = 'CodebaseInvestigator';
 
 // -- Goal tools --
+// （ゴール（目標）管理ツール）
 export const GET_GOAL_TOOL_NAME = 'GetGoal';
 export const CREATE_GOAL_TOOL_NAME = 'CreateGoal';
 export const UPDATE_GOAL_TOOL_NAME = 'UpdateGoal';
 
 // -- Cron tools --
+// （定期実行（cron）・起床予約ツール）
 export const CRON_CREATE_TOOL_NAME = 'CronCreate';
 export const CRON_DELETE_TOOL_NAME = 'CronDelete';
 export const CRON_LIST_TOOL_NAME = 'CronList';
 export const SCHEDULE_WAKEUP_TOOL_NAME = 'ScheduleWakeup';
 
 // -- Task list tools --
+// （タスクリスト操作ツール）
 export const TASK_CREATE_TOOL_NAME = 'TaskCreate';
 export const TASK_GET_TOOL_NAME = 'TaskGet';
 export const TASK_UPDATE_TOOL_NAME = 'TaskUpdate';

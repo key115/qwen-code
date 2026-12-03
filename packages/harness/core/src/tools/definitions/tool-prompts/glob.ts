@@ -9,6 +9,12 @@ import { AGENT_TOOL_NAME } from '../base-declarations.js';
 
 /**
  * Returns the description for `glob`.
+ *
+ * 日本語
+ * `glob`（Glob ツール）の説明文を返す。
+ * 【補足】このファイルの役割: ファイル名パターン検索ツールの LLM 向け説明文。
+ * model-family-sets/core-tool-set.ts の CORE_TOOL_SET.Glob から使われる。
+ * 何度も検索を繰り返す必要がある探索は Agent ツール（サブエージェント）に任せるよう誘導している。
  */
 export function getGlobDescription(): string {
   return `- Fast file pattern matching tool that works with any codebase size

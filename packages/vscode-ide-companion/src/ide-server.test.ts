@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// VS Code 拡張内で動く IDE 連携サーバー IDEServer（src/ide-server.ts）を検証する。
+// IDEServer はローカルに HTTP の MCP サーバーを立て、CLI（qwen）がそこに接続して開いているファイルや
+// 差分表示などの IDE 機能を使えるようにする。CLI に接続先を伝える手段は 2 つある:
+//  1. VS Code 統合ターミナルの環境変数（QWEN_CODE_IDE_SERVER_PORT / QWEN_CODE_IDE_WORKSPACE_PATH）
+//  2. ~/.qwen/ide/<port>.lock のロックファイル（ポート、ワークスペース、親 PID、認証トークン、IDE 名）
+// 前半はこれらの書き込み・更新・削除を、後半は実際に起動した HTTP サーバーへのリクエストで
+// 認証トークン（Bearer）、Origin / Host ヘッダー検査（DNS リバインディング対策）を確認する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
@@ -13,6 +21,8 @@ import * as http from 'node:http';
 import { IDEServer } from './ide-server.js';
 import type { DiffManager } from './diff-manager.js';
 
+// 【補足】認証トークンは randomUUID() で生成されるので、固定値 'test-auth-token' を返すよう差し替える。
+// fs/promises はモックにして実ファイルを書かず、os.homedir は '/home/test' に固定する。
 vi.mock('node:crypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:crypto')>();
   return {
@@ -80,6 +90,8 @@ vi.mock('./open-files-manager', () => {
   return { OpenFilesManager };
 });
 
+// 【補足】environmentVariableCollection.replace のモック呼び出し記録から、サーバーが
+// 設定したポート番号（文字列）を取り出す。ポートは空きポートが動的に割り当てられるため事前に分からない。
 const getPortFromMock = (
   replaceMock: ReturnType<
     () => vscode.ExtensionContext['environmentVariableCollection']['replace']
@@ -122,6 +134,9 @@ describe('IDEServer', () => {
     ];
   });
 
+  // 【補足】起動時にポートとワークスペースパス（複数フォルダは path.delimiter = ':' / ';' 区切り）を
+  // 環境変数に設定し、同じ情報＋認証トークンをロックファイルに書き、他ユーザーに読まれないよう
+  // パーミッション 0o600（所有者のみ読み書き）にすることを確認する。
   it('should set environment variables and workspace path on start with multiple folders', async () => {
     await ideServer.start(mockContext);
 
@@ -131,7 +146,7 @@ describe('IDEServer', () => {
     expect(replaceMock).toHaveBeenNthCalledWith(
       1,
       'QWEN_CODE_IDE_SERVER_PORT',
-      expect.any(String), // port is a number as a string
+      expect.any(String), // port is a number as a string （ポートは数値を文字列にしたもの）
     );
 
     const expectedWorkspacePaths = [
@@ -220,6 +235,8 @@ describe('IDEServer', () => {
     );
     // The empty value is a real signal: it tells the CLI a window is open with
     // no folder, which is a different diagnosis from an absent variable.
+    // （訳）空の値は意味のあるシグナルである。「ウィンドウは開いているがフォルダが無い」ことを CLI に伝え、
+    // 変数そのものが無い場合とは異なる診断になる。
     expect(replaceMock).toHaveBeenCalledWith(
       'QWEN_CODE_IDE_WORKSPACE_PATH',
       '',
@@ -249,6 +266,9 @@ describe('IDEServer', () => {
     ).not.toHaveBeenCalled();
   });
 
+  // 【補足】リモート開発などでは、拡張の起動時点ではまだフォルダが見えず、後から現れることがある。
+  // 以前の値（環境変数コレクションに永続化されたもの）がある状態で起動し、フォルダが現れた後の
+  // syncEnvVars() で環境変数とロックファイルが正しいパスに更新されることを確認する。
   it('should restore the persisted path when folders appear after activation', async () => {
     vscodeMock.workspace.workspaceFolders = [];
     vi.mocked(mockContext.environmentVariableCollection.get).mockImplementation(
@@ -289,6 +309,8 @@ describe('IDEServer', () => {
     );
   });
 
+  // 【補足】フォルダが無い状態で起動しても、永続化済みのワークスペースパスがあれば上書き・消去せず、
+  // ロックファイルにはその値を書くことを確認する（一時的にフォルダが見えないだけの状況で情報を失わないため）。
   it('should keep a persisted workspace path when no folders are open', async () => {
     vscodeMock.workspace.workspaceFolders = [];
     vi.mocked(mockContext.environmentVariableCollection.get).mockImplementation(
@@ -350,6 +372,7 @@ describe('IDEServer', () => {
     );
 
     // Simulate adding a folder
+    // （訳）フォルダの追加を模擬する
     vscodeMock.workspace.workspaceFolders = [
       { uri: { fsPath: '/foo/bar' } },
       { uri: { fsPath: '/baz/qux' } },
@@ -385,6 +408,7 @@ describe('IDEServer', () => {
     expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
 
     // Simulate removing a folder
+    // （訳）フォルダの削除を模擬する
     vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: '/baz/qux' } }];
     await ideServer.syncEnvVars();
 
@@ -406,6 +430,7 @@ describe('IDEServer', () => {
     expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
   });
 
+  // 【補足】stop() で環境変数をクリアしロックファイルを削除する。残ると CLI が存在しないサーバーに接続を試みる。
   it('should clear env vars and delete lock file on stop', async () => {
     await ideServer.start(mockContext);
     const replaceMock = mockContext.environmentVariableCollection.replace;
@@ -419,6 +444,7 @@ describe('IDEServer', () => {
     expect(fs.unlink).toHaveBeenCalledWith(lockFile);
   });
 
+  // 【補足】Windows 上でのみ実行し、ドライブレター付きパスが ';' 区切りで連結されることを確認する。
   it.skipIf(process.platform !== 'win32')(
     'should handle windows paths',
     async () => {
@@ -458,6 +484,9 @@ describe('IDEServer', () => {
     },
   );
 
+  // 【補足】実際にサーバーを起動し、/mcp への POST が `Authorization: Bearer <token>` の完全一致でのみ
+  // 通ることを確認する。トークン無し・不一致・形式不正（Bearer のみ、スキーム無し、余分な要素）は 401。
+  // ローカルの他プロセスや悪意あるページから IDE の機能を操作されないための認証。
   describe('auth token', () => {
     let port: number;
 
@@ -547,6 +576,8 @@ describe('IDEServer', () => {
   });
 });
 
+// 【補足】fetch ではなく node:http で生のリクエストを送るヘルパー。fetch では Host ヘッダーを
+// 任意の値に上書きできないため、Host 偽装のテストにはこちらを使う。
 const request = (
   port: string,
   options: http.RequestOptions,
@@ -560,7 +591,7 @@ const request = (
         ...options,
       },
       (res) => {
-        res.resume(); // Consume response data to free up memory
+        res.resume(); // Consume response data to free up memory （レスポンス本文を読み捨ててメモリを解放する）
         resolve(res);
       },
     );
@@ -598,6 +629,8 @@ describe('IDEServer HTTP endpoints', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】ブラウザからのリクエストには Origin ヘッダーが付くため、Origin 付きは 403 で拒否する。
+  // Host が localhost 以外（DNS リバインディング攻撃の典型）も 403。正しい Host なら Host 検査は通る。
   it('should deny requests with an origin header', async () => {
     const response = await request(
       port,
@@ -647,6 +680,8 @@ describe('IDEServer HTTP endpoints', () => {
     );
     // We expect a 400 here because we are not sending a valid MCP request,
     // but it's not a host error, which is what we are testing.
+    // （訳）正しい MCP リクエストを送っていないので 400 になるが、Host のエラー（403）ではない。
+    // ここで確かめたいのはその点である。
     expect(response.statusCode).toBe(400);
   });
 });

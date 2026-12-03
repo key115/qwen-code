@@ -18,9 +18,32 @@ import { createMockWorkspaceContext } from '../test-utils/mockWorkspaceContext.j
 import { RipgrepTimeoutError } from '../utils/ripgrep.js';
 import { ToolErrorType } from './tool-error.js';
 
+// 【補足】このファイルの役割: Grep ツール（tools/ripGrep.ts の RipGrepTool）のユニットテスト。
+// RipGrepTool は LLM から受け取った検索条件（pattern / path / glob / output_mode など）を
+// ripgrep（rg）のコマンドライン引数に変換して実行し、結果をモデル向けテキスト（llmContent）・
+// UI 表示用（returnDisplay）・構造化結果（toolUseResult）に整形する。
+// ここでは実際の rg は起動せず、utils/ripgrep.js の ripGrep() をモックして
+// 「rg にどんな引数が渡ったか」「rg の出力をどう整形したか」を検証する
+// （実 rg を使う検証は search-parity.test.ts 側）。
+// describe の構成: 引数検証 / 実行と整形 / 説明文 / 複数ディレクトリのワークスペース /
+// UNC パス（Windows ネットワーク共有）/ 中断シグナル / Read 拒否ルールによる結果フィルタ /
+// grepGetPath（検索ルートの解決）。
+
+// 【補足】テストごとに rg の出力（行の配列）を差し替えるためのモック関数。vi.mock のファクトリより
+// 先に作る必要があるので vi.hoisted() を使う。
 const mockRipGrep = vi.hoisted(() => vi.fn());
 
 // Encode the existing readable fixtures as ripgrep's wire protocol.
+//
+// 日本語
+// テストに書かれた読みやすい形式のデータ（"path:行番号:内容"）を、ripgrep が実際に返す
+// 通信形式（wire protocol）に変換する。
+// 【補足】RipGrepTool は rg を出力モードに応じた引数で呼び、その出力を解析する。モックもそれに合わせて:
+//   1. --json 付き（content モード）: 1 行ごとに rg の JSON イベント（type: match / context）を作る。
+//      "path:N:内容" はマッチ行、"path-N-内容" は前後の文脈行（-A/-B/-C）、"--" は区切りなので捨てる。
+//   2. -c 付き（count モード）: "path:件数" の最後のコロンを NUL 文字（\0）に置き換える。
+//   3. それ以外（files_with_matches モード）: ファイル名を NUL 区切りで 1 つの文字列にまとめる。
+// NUL 区切りにするのは、ファイル名にコロンや改行が含まれても安全に分割できるようにするため。
 vi.mock('../utils/ripgrep.js', () => ({
   ripGrep: async (args: string[], ...rest: unknown[]) => {
     const lines: string[] = await mockRipGrep(args, ...rest);
@@ -49,6 +72,8 @@ vi.mock('../utils/ripgrep.js', () => ({
       });
     return [lines.join('\0') + '\0'];
   },
+  // 【補足】タイムアウト時のエラークラスもモック側で定義し直す（テストから new して投げるため）。
+  // partialResults はタイムアウトまでに得られた途中結果。
   RipgrepTimeoutError: class RipgrepTimeoutError extends Error {
     constructor(
       message: string,
@@ -79,6 +104,10 @@ describe('RipGrepTool', () => {
     tempRootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grep-tool-root-'));
     resetShellCwd(tempRootDir);
 
+    // 【補足】Config の偽物。isPathAllowed / validatePathAccess は本物の Config と同じ考え方で
+    // 「ワークスペース内、またはプロジェクト用一時ディレクトリ内なら許可」を再現している。
+    // `this: Config` は TypeScript の this パラメータ（メソッド内の this の型を宣言するだけで、
+    // 実際の引数にはならない）。
     mockConfig = {
       getTargetDir: () => tempRootDir,
       getWorkspaceContext: () => createMockWorkspaceContext(tempRootDir),
@@ -110,6 +139,7 @@ describe('RipGrepTool', () => {
     grepTool = new RipGrepTool(mockConfig);
 
     // Create some test files and directories
+    // （テスト用のファイルとディレクトリを作成する。rg はモックだが、パスの存在確認（stat）などは実ファイルで行われる）
     await fs.writeFile(
       path.join(tempRootDir, 'fileA.txt'),
       'hello world\nsecond line with world',
@@ -134,6 +164,9 @@ describe('RipGrepTool', () => {
     await fs.rm(tempRootDir, { recursive: true, force: true });
   });
 
+  // 【補足】引数検証（validateToolParams / build）のテスト。正規表現の正しさはここでは判定せず
+  // rg に任せる（rg と JavaScript の正規表現は文法が違うため、JS 側で検証すると誤判定する）。
+  // また、スキーマにない引数（例: '-l'）はエラーメッセージで名指しして、モデルが自分で直せるようにする。
   describe('validateToolParams', () => {
     it.each([
       {
@@ -190,6 +223,7 @@ describe('RipGrepTool', () => {
         path: 'nonexistent',
       };
       // validateToolParams only checks workspace boundaries, not existence
+      // （validateToolParams はワークスペースの範囲内かだけを見て、存在するかどうかは確認しない）
       expect(grepTool.validateToolParams(params)).toBeNull();
     });
 
@@ -203,9 +237,15 @@ describe('RipGrepTool', () => {
     });
   });
 
+  // 【補足】実行（execute）のテスト。output_mode は 3 種類:
+  // - files_with_matches（既定）: 一致したファイル名の一覧（rg -l）
+  // - content: 一致した行そのもの（"path:行番号:内容"）
+  // - count: ファイルごとの一致件数（rg -c）
+  // 加えて head_limit / offset によるページング、各種 rg フラグの受け渡し、エラー処理を確認する。
   describe('execute', () => {
     it('should find matches for a simple pattern in content mode', async () => {
       // Mock plain-text output format: path:linenum:content
+      // （プレーンテキスト形式 "パス:行番号:内容" の出力をモックする。上のモックが JSON に変換する）
       mockRipGrep.mockResolvedValue([
         'fileA.txt:1:hello world',
         'fileA.txt:2:second line with world',
@@ -219,6 +259,7 @@ describe('RipGrepTool', () => {
       const invocation = grepTool.build(params);
       const result = await invocation.execute(abortSignal);
       // Content mode: raw relativized lines
+      // （content モード: 相対パス化した行がそのまま並ぶ）
       expect(result.llmContent).toContain('fileA.txt:1:hello world');
       expect(result.llmContent).toContain('fileA.txt:2:second line with world');
       expect(result.llmContent).toContain(
@@ -281,6 +322,7 @@ describe('RipGrepTool', () => {
       expect(result.returnDisplay as GrepResult).not.toHaveProperty('summary');
 
       // Verify --glob was passed to ripgrep
+      // （ripgrep に --glob が渡されたことを確認する。mock.calls[0][0] は 1 回目の呼び出しの第 1 引数＝引数配列）
       const args = mockRipGrep.mock.calls[0][0];
       expect(args).toContain('--glob');
       expect(args).toContain('*.js');
@@ -317,6 +359,9 @@ describe('RipGrepTool', () => {
       expect(() => grepTool.build(params)).not.toThrow();
     });
 
+    // 【補足】以下 4 つはエラー処理の確認。検索パスが特殊ファイル（ソケット等）や権限エラーの場合は
+    // rg を起動せずにエラーを返す。rg のタイムアウトや異常終了もツールエラー
+    // （GREP_EXECUTION_ERROR）として、モデル向け・UI 向けの両方のメッセージに変換する。
     it('should return error when stat result is not a directory or file', async () => {
       const pathParam = 'special-path';
       const searchPath = path.join(tempRootDir, pathParam);
@@ -417,6 +462,7 @@ describe('RipGrepTool', () => {
       await invocation.execute(abortSignal);
 
       // Should have been called with -i flag
+      // （-i フラグ付きで呼ばれているはず＝大文字小文字を区別しない検索）
       expect(mockRipGrep).toHaveBeenCalled();
       const args = mockRipGrep.mock.calls[0][0];
       expect(args).toContain('-i');
@@ -433,12 +479,14 @@ describe('RipGrepTool', () => {
       await invocation.execute(abortSignal);
 
       // Should NOT have -i flag (case sensitive by default)
+      // （-i フラグは付かないはず。既定では大文字小文字を区別する）
       const args = mockRipGrep.mock.calls[0][0];
       expect(args).not.toContain('-i');
     });
 
     it('should handle context parameters (content mode)', async () => {
       // Context lines use - separator: path-linenum-content
+      // （文脈行は区切りに - を使う: "パス-行番号-内容"。マッチ行の : と区別するため）
       mockRipGrep.mockResolvedValue([
         'fileA.txt:1:hello world',
         'fileA.txt-2-second line with world',
@@ -458,6 +506,7 @@ describe('RipGrepTool', () => {
       expect(args).toContain('1');
 
       // Content mode: raw lines
+      // （content モード: 行がそのまま出力される）
       expect(result.llmContent).toContain('fileA.txt:1:hello world');
       expect(result.llmContent).toContain('fileA.txt-2-second line with world');
     });
@@ -502,6 +551,7 @@ describe('RipGrepTool', () => {
       });
 
       // Verify -l flag was used
+      // （-l フラグ＝一致したファイル名だけを出力、が使われたことを確認する）
       const args = mockRipGrep.mock.calls[0][0];
       expect(args).toContain('-l');
     });
@@ -526,10 +576,15 @@ describe('RipGrepTool', () => {
       });
 
       // Verify -l flag was used
+      // （-l フラグが使われたことを確認する）
       const args = mockRipGrep.mock.calls[0][0];
       expect(args).toContain('-l');
     });
 
+    // 【補足】head_limit: 0 は「件数無制限」。モデル向けテキストと UI 表示には全件を含めるが、
+    // 構造化結果（toolUseResult。会話履歴に保存される）は JSON で 20,000 文字以内に収まるよう
+    // 一覧を間引き、総数（numFiles）だけは正しく残す。履歴ファイルの肥大化を防ぐため。
+    // 次の 'should bound structured content ...' は content モードでの同様の確認。
     it('should bound structured filenames when head_limit is unlimited', async () => {
       const files = Array.from(
         { length: 600 },
@@ -569,6 +624,7 @@ describe('RipGrepTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // Should contain count data
+      // （件数のデータが含まれているはず）
       expect(result.llmContent).toContain('fileA.txt:2');
       expect(result.llmContent).toContain('fileB.js:1');
       expect(result.llmContent).toContain('3 total occurrences');
@@ -582,12 +638,15 @@ describe('RipGrepTool', () => {
       });
 
       // Verify -c flag was used
+      // （-c フラグ＝ファイルごとの一致件数を出力、が使われたことを確認する）
       const args = mockRipGrep.mock.calls[0][0];
       expect(args).toContain('-c');
     });
 
     it('should respect head_limit and truncate results (content mode)', async () => {
       // Return 3 matches, but set head_limit to 2
+      // （3 件ヒットさせ、head_limit は 2 にする。切り詰めた場合は続きの取り方
+      //  （pagination の案内と limit 値）をモデルに伝えることも確認する）
       mockRipGrep.mockResolvedValue([
         'fileA.txt:1:match 1',
         'fileA.txt:2:match 2',
@@ -656,11 +715,14 @@ describe('RipGrepTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // Should skip first result and return second
+      // （先頭 1 件を飛ばし（offset: 1）、2 件目だけを返すはず（head_limit: 1））
       expect(result.llmContent).not.toContain('fileA.txt:1:match 1');
       expect(result.llmContent).toContain('fileA.txt:2:match 2');
       expect(result.llmContent).not.toContain('fileA.txt:3:match 3');
     });
 
+    // 【補足】"-pattern" のように - で始まる検索語をそのまま渡すと rg がオプションと誤解するため、
+    // -e（「次の引数は検索パターン」と明示するフラグ）を付けて渡すことを確認する。
     it('should handle patterns starting with dash using -e flag', async () => {
       mockRipGrep.mockResolvedValue(['fileA.txt:1:-pattern match']);
 
@@ -720,7 +782,7 @@ describe('RipGrepTool', () => {
       await invocation.execute(abortSignal);
 
       const args = mockRipGrep.mock.calls[0][0];
-      expect(args).toContain('-n'); // JSON line numbers are removed only when rendering.
+      expect(args).toContain('-n'); // JSON line numbers are removed only when rendering. （JSON の行番号は表示用に整形するときにだけ取り除く。つまり '-n': false でも rg には -n が渡る）
     });
 
     it('should add -n by default in content mode', async () => {
@@ -750,6 +812,11 @@ describe('RipGrepTool', () => {
       const args = mockRipGrep.mock.calls[0][0];
       // Should have 3 glob args: *.ts, *.{js,jsx} (brace pattern preserved)
       // Plus VCS exclusion globs
+      //
+      // 日本語
+      // glob 引数は *.ts と *.{js,jsx}（波括弧のパターンは分割せずそのまま）になるはず。
+      // それに加えて VCS（.git など）を除外する glob も付く。
+      // 【補足】除外 glob は "!" で始まるので、下のループでは "!" 以外の --glob の値だけを集めている。
       const globArgs: string[] = [];
       for (let i = 0; i < args.length; i++) {
         if (
@@ -790,6 +857,7 @@ describe('RipGrepTool', () => {
     });
   });
 
+  // 【補足】getDescription はツール実行時に UI に表示する短い説明文（例: "'testPattern' within ./"）を作る。
   describe('getDescription', () => {
     it.each([
       {
@@ -867,6 +935,9 @@ describe('RipGrepTool', () => {
   describe('multi-directory workspace', () => {
     it('should search only CWD when no path is specified (default behavior)', async () => {
       // Create additional directory with test files
+      // （テストファイルを入れた追加ディレクトリを作る）
+      // 【補足】ワークスペースが複数ディレクトリで構成されていても、path 未指定なら現在の CWD だけを
+      // 検索し、2 つ目のディレクトリは対象にしないことを確認する。
       const secondDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'grep-tool-second-'),
       );
@@ -876,6 +947,7 @@ describe('RipGrepTool', () => {
       );
 
       // Create a mock config with multiple directories
+      // （複数ディレクトリを持つモックの Config を作る）
       const multiDirConfig = {
         getTargetDir: () => tempRootDir,
         getWorkspaceContext: () =>
@@ -913,18 +985,27 @@ describe('RipGrepTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // Should find matches in CWD only (default behavior, files_with_matches mode)
+      // （CWD 内の一致だけが見つかるはず。既定の動作で、モードは files_with_matches）
       expect(result.llmContent).toContain('Found 2 files');
 
       // Verify ripgrep was called with the correct target directory
+      // （ripgrep が正しい対象ディレクトリで呼ばれたことを確認する。検索対象は "."、
+      //  プロセスの作業ディレクトリ（第 4 引数の options.cwd）が CWD になっている）
       const targetPath = mockRipGrep.mock.calls[0][1];
       expect(targetPath).toBe('.');
       expect(mockRipGrep.mock.calls[0][3]).toMatchObject({ cwd: tempRootDir });
 
       // Clean up
+      // （後片付け）
       await fs.rm(secondDir, { recursive: true, force: true });
     });
   });
 
+  // 【補足】UNC パス（//server/share/... の Windows ネットワーク共有）を検索対象にするケース。
+  // 3 つの出力モード × 「ファイル」「ディレクトリ」の 6 通りを flatMap で組み立てて実行する。確認点:
+  // - rg 起動前に stat でネットワーク上のパスを調べない（応答が遅い・ハングするおそれがあるため）
+  // - UNC パスを rg プロセスの cwd にしない（Windows では UNC を cwd にできず spawn が失敗する）
+  // - 結果の整形は 3 モードとも正しく行われる
   describe('UNC search targets', () => {
     it.each(
       (['content', 'count', 'files_with_matches'] as const).flatMap((mode) =>
@@ -937,6 +1018,7 @@ describe('RipGrepTool', () => {
       const stat = vi.spyOn(fs, 'stat');
       mockRipGrep.mockImplementation(async (_args, searchTarget, _signal, options) => {
         // No network metadata probe should happen before spawning ripgrep.
+        // （ripgrep を起動する前に、ネットワーク上のメタデータ（stat）を問い合わせてはいけない）
         expect(stat).not.toHaveBeenCalled();
         expect(searchTarget).toBe(target);
         expect(options.cwd).toBe(tempRootDir);
@@ -948,6 +1030,10 @@ describe('RipGrepTool', () => {
             : [file];
       });
       // Result sorting may stat returned files; never touch a real network path.
+      // （結果の並べ替えで返ってきたファイルを stat することはあるが、本物のネットワークパスには
+      //  決して触れないよう、stat は常に ENOENT で失敗させる）
+      // 【補足】files_with_matches モードは更新時刻順に並べるため stat を呼ぶ。stat が失敗しても
+      // 結果自体は返ることを最後の分岐で確認している。
       stat.mockRejectedValue(Object.assign(new Error('unavailable'), { code: 'ENOENT' }));
       try {
         const result = await grepTool.build({
@@ -979,6 +1065,8 @@ describe('RipGrepTool', () => {
       await invocation.execute(controller.signal);
 
       // Verify abort signal was passed to ripGrep
+      // （中断シグナル（AbortSignal）が ripGrep にそのまま渡されたことを確認する。
+      //  これによりユーザーが Esc などで中断したとき rg プロセスも停止できる）
       const signal = mockRipGrep.mock.calls[0][2];
       expect(signal).toBe(controller.signal);
     });
@@ -988,6 +1076,15 @@ describe('RipGrepTool', () => {
     // The deny rule must use the double-slash absolute form; a single leading
     // slash is project-relative semantics. cwd for rule matching is the
     // config's target directory ('/opt/workspace' here).
+    //
+    // 日本語
+    // 拒否ルールは先頭スラッシュ 2 つの絶対パス形式（//opt/...）で書く必要がある。先頭スラッシュ
+    // 1 つはプロジェクトからの相対パスという意味になる。ルール照合の基準となる cwd は
+    // Config の targetDir（ここでは '/opt/workspace'）。
+    // 【補足】このブロックは「Grep 自体は許可するが、Read が拒否されたファイルの内容や名前は
+    // 検索結果に出さない」ことを 3 モードで確認する。Grep 経由で機密ファイル（db.env など）の
+    // 中身が漏れるのを防ぐための仕組み。setupDenyScenario は既存の mockConfig を
+    // Object.create + Object.assign で複製し、targetDir と権限ルールだけを差し替えるヘルパー。
     const setupDenyScenario = (rules: string[]) => {
       mockConfig = Object.assign(
         Object.create(Object.getPrototypeOf(mockConfig)),
@@ -1020,6 +1117,7 @@ describe('RipGrepTool', () => {
       const result = await invocation.execute(abortSignal);
 
       // The search itself passes: no execution error, and ripgrep ran.
+      // （検索そのものは通る: 実行エラーは無く、ripgrep も実行された）
       expect(result.error).toBeUndefined();
       expect(mockRipGrep).toHaveBeenCalled();
 
@@ -1089,6 +1187,9 @@ describe('RipGrepTool', () => {
   });
 });
 
+// 【補足】grepGetPath() は検索ルートの絶対パスを決める関数。~ はホームディレクトリに展開し、
+// 未指定ならセッションの CWD、相対パスは CWD 基準で解決、絶対パスはそのまま使う。
+// 権限チェック（どのパスを検索してよいか）もこの結果を基準に行われる【推測】。
 describe('grepGetPath', () => {
   beforeEach(() => resetShellCwd('/session'));
   afterEach(() => resetShellCwd());

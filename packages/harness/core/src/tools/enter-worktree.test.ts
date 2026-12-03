@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: enter-worktree.ts の EnterWorktreeTool のテスト。
+// このツールはモデルが git worktree（同じリポジトリの別ブランチを別ディレクトリに展開したもの）を作成、
+// または既存の worktree に入り、以降のセッションの作業ディレクトリをそこへ切り替えるためのもの。
+// 実処理は services/worktreeSessionService.ts の 2 段階:
+//   1. prepare(): worktree の作成（kind: 'create'）または既存への接続（kind: 'attach'）の準備
+//   2. enter(): セッションの cwd 切り替えと状態の記録（recordWorktreeState でトランスクリプトに保存）
+// テストでは prepare / enter を vi.spyOn でモックし、ツールが正しい引数で呼び、結果を正しい文言で返すかを確認する。
 import {
   afterEach,
   beforeEach,
@@ -30,6 +37,9 @@ describe('EnterWorktreeTool', () => {
   let enter: MockInstance<typeof worktreeSessionService.enter>;
   let recordWorktreeState: ReturnType<typeof vi.fn>;
 
+  // 【補足】worktree の設定のテスト用データ。元の cwd が /repo/apps/desktop（リポジトリのサブディレクトリ）なので、
+  // worktree 内でも同じ相対位置（.../feature/apps/desktop）を worktreeCwd にする。
+  // lifecycle: 'owner' はこのセッションが作成した（＝終了時に削除してよい）worktree であることを表す。
   const settings: WorktreeSettings = {
     name: 'feature',
     path: '/repo/.qwen/worktrees/feature',
@@ -49,6 +59,8 @@ describe('EnterWorktreeTool', () => {
     preparedForSessionId: 'session-1',
   };
 
+  // 【補足】既定では「worktree に入っていない（getWorktreeSettings が undefined）」状態にする。
+  // registerSessionRuntimeBinding で、ランタイム側（実行中のセッション）が提供するコールバックを差し込んでいる。
   beforeEach(() => {
     prepare = vi
       .spyOn(worktreeSessionService, 'prepare')
@@ -79,6 +91,7 @@ describe('EnterWorktreeTool', () => {
     return new EnterWorktreeTool(config);
   }
 
+  // 【補足】既に worktree に入っている状態で name 指定の新規作成をしようとすると拒否し、prepare も呼ばない。
   it('refuses a second named worktree while one is active', async () => {
     vi.mocked(config.getWorktreeSettings).mockReturnValue(settings);
 
@@ -90,6 +103,7 @@ describe('EnterWorktreeTool', () => {
     expect(prepare).not.toHaveBeenCalled();
   });
 
+  // 【補足】name（新規作成）と path（既存 worktree に入る）は排他。両方指定は build() 時の検証エラーになる。
   it('rejects name and path together', () => {
     expect(() =>
       buildTool().build({ name: 'feature', path: '/repo/existing' }),
@@ -102,6 +116,9 @@ describe('EnterWorktreeTool', () => {
     );
   });
 
+  // 【補足】name 指定時の正常系。prepare に kind: 'create' と元の cwd を渡し、続けて enter を phase: 'runtime' で呼ぶ。
+  // enter に渡したコンテキストの recordWorktreeState を呼ぶと、ランタイム側のコールバックに委譲されることも確認する。
+  // 結果には worktree のパスとブランチが toolUseResult として含まれる。
   it('routes a named worktree through prepare and immediate enter', async () => {
     const result = await buildTool()
       .build({ name: 'feature' })
@@ -136,6 +153,10 @@ describe('EnterWorktreeTool', () => {
     });
   });
 
+  // 【補足】既に別の worktree（old）に入った状態から、path 指定で既存の worktree に切り替える場合:
+  // - prepare には現在の worktree の cwd ではなく、元のプロジェクトディレクトリ（originalCwd）を渡す
+  //   （worktree の中から更に相対位置を計算すると二重にずれるため）
+  // - 既存 worktree への接続（lifecycle: 'attached'）は自分が作ったものではないので「削除しない」と伝える
   it('uses the original project directory when switching from an active worktree', async () => {
     const active = {
       ...settings,
@@ -175,6 +196,7 @@ describe('EnterWorktreeTool', () => {
     expect(result.llmContent).toContain(active.path);
   });
 
+  // 【補足】同名 worktree が既に存在して再利用した場合（created: false）は「resumed existing worktree」と伝える。
   it('keeps the existing resumed-worktree wording', async () => {
     prepare.mockResolvedValue({ ...prepared, created: false });
 
@@ -185,6 +207,7 @@ describe('EnterWorktreeTool', () => {
     expect(result.llmContent).toContain('resumed existing worktree');
   });
 
+  // 【補足】フック（ユーザー定義スクリプト）で worktree を作る方式の場合は、その旨（hook-based）を伝える。
   it('keeps the hook-based wording', async () => {
     const hookSettings = { ...settings, hookBased: true };
     prepare.mockResolvedValue({ ...prepared, settings: hookSettings });
@@ -197,6 +220,8 @@ describe('EnterWorktreeTool', () => {
     expect(result.llmContent).toContain('hook-based');
   });
 
+  // 【補足】enter 自体は完了したが警告（entryWarning）がある場合、失敗扱いにはせず警告文だけを添える。
+  // 失敗として返すと、実際には切り替わっているのにモデルが再試行してしまうため。
   it('reports a committed entry warning without returning a false failure', async () => {
     enter.mockResolvedValue({
       ...settings,
@@ -213,6 +238,7 @@ describe('EnterWorktreeTool', () => {
     );
   });
 
+  // 【補足】name 省略時は「単語-単語-英数字4桁」形式のランダムな名前を生成して新規作成する。
   it('generates a random slug when no name is provided', async () => {
     const result = await buildTool()
       .build({})
@@ -228,6 +254,7 @@ describe('EnterWorktreeTool', () => {
     expect(result.error).toBeUndefined();
   });
 
+  // 【補足】prepare が例外を投げた場合、エラー内容をモデル向けテキストに含め、error.type を 'execution_failed' にする。
   it('returns the existing error shape when prepare fails', async () => {
     prepare.mockRejectedValue(new Error('disk full'));
 
@@ -240,6 +267,7 @@ describe('EnterWorktreeTool', () => {
     expect(result.error).toMatchObject({ type: 'execution_failed' });
   });
 
+  // 【補足】prepare は成功しても enter が失敗したら、成功メッセージ（Created worktree at）を返してはいけない。
   it('does not return success when enter fails', async () => {
     enter.mockRejectedValue(new Error('transcript write failed'));
 

@@ -12,6 +12,16 @@ import {
   UPDATE_GOAL_TOOL_NAME,
 } from '../tool-names.js';
 
+// 【補足】このファイルの役割:
+// ゴール（ユーザーが /goal などで設定する長期目標）を扱う 3 つのツールの宣言（LLM 向け説明と引数スキーマ）。
+// 実装は tools/goalTools.ts にあり、そこで description と parametersJsonSchema を参照してツールを構築する。
+// - GetGoal: 現在のゴール（目的・状態・ターン使用量）を取得する（引数なし）。
+// - CreateGoal: ユーザー等から明示的に頼まれたときだけゴールを作る。未完了のゴールがあれば失敗する。
+// - UpdateGoal: 状態を "complete"（達成）か "blocked"（行き詰まり）に変える。
+//   "blocked" は「同じ阻害要因が 3 ターン連続した」場合に限る、という 3 ターンルールを説明文で LLM に課している。
+// 説明文は LLM の行動指示（プロンプト）なので、「勝手にゴールを作らない」「停止したゴールを自分で再開しない」
+// といった安全側の制約がここに書かれている。
+
 export const GET_GOAL_DECLARATION: FunctionDeclaration = {
   name: GET_GOAL_TOOL_NAME,
   description:

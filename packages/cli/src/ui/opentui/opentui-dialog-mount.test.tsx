@@ -24,7 +24,34 @@
  *
  * Child-dialog internals (data builders, selection semantics) are covered by
  * their own suites; the fake renderer never boots here.
+ *
+ * 日本語
+ * OpenTuiDialogMount（Batch 5 スライス 2）の振り分け（ルーティング）テスト。このマウント部品は
+ * `request.dialog -> ダイアログコンポーネント` の網羅的な switch である。子ダイアログはすべて、
+ * 受け取った props を記録しつつテキストのマーカーを描くだけのスタブに置き換えているので、
+ * レンダラーを起動せずに配線（どの props が渡されたか）を観察できる:
+ *
+ *  - 25 種類の OpenTuiDialogRequest それぞれが、自分のダイアログのマーカーを描画すること
+ *  - マウントがダイアログに渡すコールバックが本当に仕事をすること。つまり、データ用ヘルパーを通して
+ *    永続化する、入力欄（composer）の持ち主に届く、あるいはこのシェルが配線していない接続点なら
+ *    何もしない関数（no-op）で黙って閉じるのではなくその旨を報告する
+ *  - ink がトランスクリプトに書き込むダイアログの結果は、トランスクリプトとチャット記録の両方に届き、
+ *    ink が一時表示にとどめるものはシェルの通知枠に出ること
+ *  - ヘルプ要求は HelpOverlay に振り分けられ、タブ切替・スクロールのキーはマウント自身の
+ *    useKeyboard ハンドラーで処理されること
+ *  - 未知のダイアログ種別は never 型の default 分岐に到達して例外を投げること
+ *
+ * 子ダイアログの内部（データ構築、選択の意味論）はそれぞれのテストスイートで検証済みであり、
+ * ここでは偽のレンダラーすら起動しない。
  */
+
+// 【補足】このファイルの役割: opentui-dialog-mount.tsx（OpenTuiDialogMount）のテスト。
+// /theme, /model, /settings などのスラッシュコマンドは OpenTuiDialogRequest（commands-registry.ts）を
+// 返し、opentui-app-shell.tsx がそれを OpenTuiDialogMount に渡して該当ダイアログを表示する。
+// ここでは「正しいダイアログに振り分けられるか」「正しい props（コールバック・高さの予算など）が
+// 渡されるか」を、各ダイアログをスタブ化して props を記録する方式で検証する。
+// 【補足】TypeScript の never による網羅チェック: switch の default で値を never 型として扱うと、
+// 新しい種別を追加して case を書き忘れたときにコンパイルエラーになる（Java の sealed + switch に近い）。
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
@@ -45,15 +72,21 @@ import type { OpenTuiAppHost } from './opentui-host.js';
 import type { Config } from '@qwen-code/qwen-code-core';
 import type { LoadedSettings } from '../../config/settings.js';
 
+// 【補足】モック間で共有する状態（vi.hoisted で vi.mock より先に評価される）。
+//   - keyboardHandlers: useKeyboard() に登録されたキー入力ハンドラー。テストからキー入力を送るのに使う
+//   - dialogProps: スタブ化した各ダイアログが最後に受け取った props（ダイアログ名 → props）
+//   - buildJsxRuntime: OpenTUI の box/text を div/span に置き換える JSX ランタイム
 const mocks = vi.hoisted(() => {
   const state = {
     keyboardHandlers: [] as Array<(key: unknown) => void>,
     dialogProps: {} as Record<string, Record<string, unknown>>,
-    /** Line count the stubbed help-content builders report, to pin the scroll bound. */
+    /** Line count the stubbed help-content builders report, to pin the scroll bound. （スタブ化したヘルプ内容の構築関数が返す行数。スクロール上限を固定するために使う） */
     helpLineCount: 0,
   };
   // Renders the dialog-name marker but keeps the props the mount passed, so
   // wiring (callbacks, data builders) stays observable from these tests.
+  // ダイアログ名のマーカー文字列だけを描画しつつ、マウントが渡した props を保存する。
+  // これにより配線（コールバック、データ構築関数）をテストから観察できる。
   function stub(name: string) {
     return (props: Record<string, unknown>) => {
       state.dialogProps[name] = props;
@@ -91,6 +124,8 @@ vi.mock('@opentui/react', () => ({
   useKeyboard: (handler: (key: unknown) => void) => {
     // The real hook keeps one live registration; this runs per render, so drop
     // the previous render's handler instead of replaying keys through it.
+    // 本物のフックは有効な登録を 1 つだけ保持する。このモックは描画ごとに呼ばれるので、
+    // 前回の描画のハンドラーを捨て、古いハンドラーにキーを流さないようにする。
     mocks.state.keyboardHandlers.length = 0;
     mocks.state.keyboardHandlers.push(handler);
   },
@@ -106,6 +141,10 @@ vi.mock('@opentui/react/jsx-dev-runtime', () => mocks.buildJsxRuntime());
 
 // The real theme/key-map/help-content/dialog-data modules pull the native FFI
 // and heavier transitive deps; stub the surface the mount touches.
+// 本物の theme / key-map / help-content / dialog-data モジュールはネイティブ FFI や重い依存を
+// 芋づる式に読み込むので、マウントが触れる部分だけをスタブ化する。
+// 【補足】help-content のスタブは helpLineCount 行の空行を返し、ウィンドウ行数やスクロール上限の
+// 計算式だけ本物に近い形で再現している。dialog-data の永続化系関数は vi.fn() にして呼び出しを検査する。
 vi.mock('@opentui/core', () => ({
   SyntaxStyle: { fromStyles: () => ({}) },
   MouseButton: { LEFT: 0 },
@@ -162,6 +201,8 @@ vi.mock('./dialog-data.js', () => ({
   applyThemeSelection: vi.fn(() => ({ applied: undefined, error: undefined })),
 }));
 
+// 【補足】以下、全ダイアログコンポーネントを stub(名前) に置き換える。名前はテストで
+// screen.getByText(名前) や mocks.state.dialogProps[名前] として参照される。
 vi.mock('./help-overlay.js', () => ({ HelpOverlay: mocks.stub('help') }));
 vi.mock('./dialogs-theme.js', () => ({
   OpenTuiThemeDialog: mocks.stub('theme'),
@@ -216,6 +257,9 @@ vi.mock('./dialogs-misc.js', () => ({
   OpenTuiTrustDialog: mocks.stub('trust'),
 }));
 
+// 【補足】マウントに渡す偽の Config / LoadedSettings / OpenTuiAppHost。テストは「渡したこの同じ
+// オブジェクトがダイアログに届いたか」を同一性で確認するため、定数として共有する。
+// recordSlashCommand はチャット記録（ChatRecordingService）への書き込み、addItem は履歴追加の監視用。
 const mockGetHookSystem = vi.fn<Config['getHookSystem']>();
 const recordSlashCommand = vi.fn();
 const CONFIG = {
@@ -234,6 +278,8 @@ const HOST = {
   addItem,
 } as unknown as OpenTuiAppHost;
 
+// 【補足】指定のダイアログ要求で OpenTuiDialogMount を描画するヘルパー。通知（notify）・閉じる（onClose）・
+// 入力欄への挿入（fillInput）などのコールバックや領域の高さは、テストごとに overrides で差し替えられる。
 function mount(
   request: OpenTuiDialogRequest,
   overrides: {
@@ -263,13 +309,15 @@ function mount(
 }
 
 // A callback the mount handed to a stubbed dialog.
+// マウントがスタブ化したダイアログに渡したコールバックを取り出す。関数でなければその場でテスト失敗にする。
+// 【補足】テストはこれを直接呼んで「ユーザーがダイアログで操作した」状況を再現する。
 function dialogProp(dialog: string, key: string): (...args: unknown[]) => void {
   const value = mocks.state.dialogProps[dialog]?.[key];
   expect(value, `${dialog} received no '${key}' prop`).toBeInstanceOf(Function);
   return value as (...args: unknown[]) => void;
 }
 
-/** What the mount handed the stubbed help overlay on its last render. */
+/** What the mount handed the stubbed help overlay on its last render. （直近の描画でマウントがスタブのヘルプ表示に渡した props） */
 function helpOverlay(): {
   tab: string;
   scroll: number;
@@ -286,6 +334,8 @@ function helpOverlay(): {
 
 // Every OpenTuiDialogRequest kind the mount must route, with the exact object a
 // dispatcher would produce.
+// マウントが振り分けなければならない OpenTuiDialogRequest の全種別と、ディスパッチャーが実際に
+// 生成するのと同じ要求オブジェクト。[期待するスタブ名, 要求] の組。
 const REQUESTS: Array<[string, OpenTuiDialogRequest]> = [
   ['help', { dialog: 'help' }],
   ['theme', { dialog: 'theme' }],
@@ -315,6 +365,8 @@ const REQUESTS: Array<[string, OpenTuiDialogRequest]> = [
 ];
 
 describe('OpenTuiDialogMount routing', () => {
+  // 【補足】認証ダイアログでサブスクリプションのログインに成功した通知は、表示種別
+  // （presentation: 'subscription-success'）付きで履歴に追加される（専用の見た目で表示するため）。
   it('preserves subscription success metadata in history', () => {
     const ui = mount({ dialog: 'auth' });
     dialogProp('auth', 'notify')('new member login', 'subscription-success');
@@ -335,6 +387,10 @@ describe('OpenTuiDialogMount routing', () => {
     mockGetHookSystem.mockReset();
   });
 
+  // 【補足】拡張機能ダイアログで「更新確認」を実行すると、applyExtensionUpdateCheck の結果状態が
+  // コールバックの戻り値になり、ダイアログの status（error なら error、それ以外は info）と
+  // busy=false（処理中表示の解除）に反映されることを、4 つの状態すべてで確認する。
+  // act() は React の状態更新を確定させてから検査するためのラッパー。
   it.each([
     'update-available',
     'up-to-date',
@@ -366,6 +422,8 @@ describe('OpenTuiDialogMount routing', () => {
     expect(mocks.state.dialogProps['extensions_manage']['busy']).toBe(false);
   });
 
+  // 【補足】拡張機能の「更新」実行後、実際に変更があれば 'up-to-date' を返し、失敗なら undefined。
+  // どちらの場合も busy を解除し、結果メッセージを status に出す（処理中のまま固まらないこと）。
   it.each([true, false])(
     'settles an extension update with changed=%s',
     async (changed) => {
@@ -404,6 +462,8 @@ describe('OpenTuiDialogMount routing', () => {
     });
   });
 
+  // 【補足】25 種類すべてが対応するスタブ（=ダイアログ）に振り分けられることを確認する。
+  // 件数も固定しているので、種別を追加したらこのテストの更新も必要になる。
   it('routes every dialog request to its own component', () => {
     expect(REQUESTS).toHaveLength(25);
     for (const [expected, request] of REQUESTS) {
@@ -416,6 +476,8 @@ describe('OpenTuiDialogMount routing', () => {
   it('hands the region height to the approval-mode dialog, as it does for theme/settings/model', () => {
     // The approval-mode dialog windows its list from this budget; without the
     // forwarding its five rows never window and overflow the region.
+    // 承認モードダイアログはこの高さの予算から一覧の表示窓（ウィンドウ）を決める。転送が無いと
+    // 5 行の一覧が窓に収まらず、表示領域からはみ出してしまう。
     mount(
       { dialog: 'approval-mode' },
       { notify: () => {}, availableTerminalHeight: 20 },
@@ -429,12 +491,15 @@ describe('OpenTuiDialogMount routing', () => {
     // The settings list windows to the region it is handed; without the
     // forwarding it silently reverts to the flat eight-row window and
     // overpaints the frame on a short terminal.
+    // 設定一覧は渡された領域の高さに合わせて表示窓を作る。転送が無いと黙って固定の 8 行の窓に戻り、
+    // 低い端末では枠の外まで描画してしまう。
     mount({ dialog: 'settings' }, { availableTerminalHeight: 20 });
     expect(
       mocks.state.dialogProps['settings']?.['availableTerminalHeight'],
     ).toBe(20);
   });
 
+  // 【補足】再起動が必要な設定を変えたときの再起動要求は、アプリシェル側（onRestartRequest）へ転送する。
   it('forwards settings restart requests to the shell owner', () => {
     const onRestartRequest = vi.fn();
     mount({ dialog: 'settings' }, { onRestartRequest });
@@ -453,8 +518,15 @@ describe('OpenTuiDialogMount routing', () => {
     // lists) and the rest ignore it. A leg left unforwarded renders
     // content-height inside the fixed, clipped region, where the clip takes
     // rows the keys still commit.
+    // 高さの予算は（一覧を窓表示するダイアログの性質ではなく）表示領域の性質である。一覧を窓表示する
+    // ダイアログ（権限ルール・ディレクトリ一覧、削除/再開のセッション選択、diff とサブエージェントの
+    // スクロール領域、hooks と拡張機能の一覧、MCP のツール・リソース一覧、arena の選択、
+    // theme/effort/output-style の一覧）はこれで自分の大きさを決め、それ以外は無視する。
+    // 転送し忘れたダイアログは、固定サイズで切り取られる領域の中で内容の高さのまま描画され、
+    // 切り取られて見えない行をキー操作では選べてしまう。
     for (const [dialog, request] of REQUESTS) {
       // The help overlay's budget arrives as its derived bodyRows.
+      // ヘルプ表示だけは、予算が派生値の bodyRows として渡されるので対象外。
       if (dialog === 'help') continue;
       const { unmount } = mount(request, { availableTerminalHeight: 23 });
       expect(
@@ -466,6 +538,7 @@ describe('OpenTuiDialogMount routing', () => {
   });
 
   it.each([true, false])(
+    // 【補足】フックシステムが有効なときだけ「再読み込みにはメニューを開き直す/一部は再起動が必要」の注意書きを出す。
     'gates the hooks reload notice on hook system availability: %s',
     (available) => {
       mockGetHookSystem.mockReturnValue(
@@ -486,6 +559,8 @@ describe('OpenTuiDialogMount routing', () => {
     mount({ dialog: 'permissions' });
     // The dialog clears its input and returns to the list right after these
     // run, so an unwired callback would look like a completed change.
+    // ダイアログはこれらの実行直後に入力をクリアして一覧に戻るので、配線されていないコールバックでも
+    // 変更が完了したように見えてしまう。だから永続化関数が実際に呼ばれたかを確認する。
     dialogProp('permissions', 'onAddDirectory')('/abs/extra');
     expect(addWorkspaceDirectory).toHaveBeenCalledWith(
       CONFIG,
@@ -500,6 +575,8 @@ describe('OpenTuiDialogMount routing', () => {
     );
   });
 
+  // 【補足】設定一覧で「別ダイアログを開く行」（ui.theme など）を選んだが、onSelectSetting が渡されていない
+  // （シェルが対応していない）場合は、黙って無視せず通知で知らせる。
   it('reports a settings row whose sub-dialog the shell does not mount', () => {
     const notices: string[] = [];
     mount({ dialog: 'settings' }, { notify: (text) => notices.push(text) });
@@ -511,6 +588,7 @@ describe('OpenTuiDialogMount routing', () => {
 
   it('hands a settings sub-dialog row to the owner without closing (U-9)', () => {
     // The owner replaces the dialog request; a close here would clobber it.
+    // 持ち主（アプリシェル）がダイアログ要求を差し替えるので、ここで閉じてしまうとその差し替えを潰してしまう。
     const onSelectSetting = vi.fn();
     const onClose = vi.fn();
     mount({ dialog: 'settings' }, { onSelectSetting, onClose });
@@ -519,6 +597,8 @@ describe('OpenTuiDialogMount routing', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  // 【補足】arena（複数モデルを競わせる機能）の開始ダイアログで選んだ内容は、/arena start コマンドとして
+  // 入力欄に挿入される（fillInput）。fillInput が無ければ、選択が消えることを通知で知らせる。
   it('sends the arena start command through the composer owner', () => {
     const fillInput = vi.fn();
     mount({ dialog: 'arena', mode: 'start' }, { fillInput });
@@ -530,6 +610,7 @@ describe('OpenTuiDialogMount routing', () => {
     const notices: string[] = [];
     // The picker closes right after this callback, so without a report the
     // user's model selection would vanish with it.
+    // 選択画面はこのコールバックの直後に閉じるので、報告が無いとユーザーのモデル選択が黙って消えてしまう。
     mount(
       { dialog: 'arena', mode: 'start' },
       { notify: (t) => notices.push(t) },
@@ -542,6 +623,7 @@ describe('OpenTuiDialogMount routing', () => {
 
   it('drives help tab cycling and scrolling through its own keyboard handler', () => {
     // 23 lines over the 18-row window leave five offsets that actually move it.
+    // 23 行の内容を 18 行の窓で表示するので、実際にスクロールできる位置は 5 つ（最大オフセット 5）。
     mocks.state.helpLineCount = 23;
     mount({ dialog: 'help' }, { availableTerminalHeight: 31 });
     expect(mocks.state.keyboardHandlers.length).toBeGreaterThan(0);
@@ -555,10 +637,13 @@ describe('OpenTuiDialogMount routing', () => {
 
     // The overlay gets the popup area, not the raw terminal: the 120 columns
     // this renderer reports cap at 100, the width ink hands its Help dialog.
+    // ヘルプ表示に渡すのは端末全体ではなくポップアップ領域。このレンダラーが報告する 120 桁は、
+    // ink がヘルプダイアログに渡す幅である 100 桁に制限される。
     expect(overlay().width).toBe(100);
     expect(overlay().bodyRows).toBe(25);
     expect(overlay().tab).toBe('general');
     // The general tab has no scrollable window, so the arrow keys are inert.
+    // general タブにはスクロールする窓が無いので、矢印キーは何もしない。
     send('down');
     expect(overlay().scroll).toBe(0);
 
@@ -568,12 +653,15 @@ describe('OpenTuiDialogMount routing', () => {
     expect(overlay().scroll).toBe(1);
     // Paging clamps to the offsets that still move the window — an unclamped
     // offset leaves the opposite key inert until it climbs back down to one.
+    // ページ送りは、実際に窓が動くオフセットの範囲に丸める（clamp）。丸めないと、逆方向のキーを
+    // 押しても有効な位置まで戻るまで何も起きない「空振り」状態になる。
     send('pagedown');
     expect(overlay().scroll).toBe(5);
     send('pageup');
     expect(overlay().scroll).toBe(0);
 
     // The hint under the body promises Shift+Tab goes back.
+    // 本文の下のヒントは「Shift+Tab で戻る」と案内しているので、そのとおり逆順に巡回する（先頭から末尾へ回り込む）。
     send('tab', true);
     expect(overlay().tab).toBe('general');
     send('tab', true);
@@ -584,6 +672,8 @@ describe('OpenTuiDialogMount routing', () => {
     // The same 23 lines, but a 24-row region budgets 18 body rows and the tab
     // chrome claims four of them: the window narrows to 14, so a page covers 14
     // lines and stops at nine rather than the five offsets a roomy terminal has.
+    // 同じ 23 行でも、24 行の領域では本文に 18 行が割り当てられ、そのうち 4 行をタブの装飾が使う。
+    // 窓は 14 行に狭まるので、1 ページは 14 行分で、広い端末での 5 ではなく 9 で止まる（23 - 14 = 9）。
     mocks.state.helpLineCount = 23;
     mount({ dialog: 'help' }, { availableTerminalHeight: 24 });
     const send = (name: string) => {
@@ -608,6 +698,9 @@ describe('OpenTuiDialogMount routing', () => {
     // while it is open. Deriving the body from the raw terminal height instead
     // leaves those rows unused inside the region and windows the command list
     // short of ink's fixed 18.
+    // ヘルプ表示はポップアップ領域の中に描画され、その予算は既にバナー・ステータスバー・入力欄の分を
+    // 差し引いてある（ヘルプ表示中はそれらは画面を占有しない）。端末全体の高さから本文の高さを
+    // 求めてしまうと、領域内の行が使われず余り、コマンド一覧の窓も ink の固定値 18 より短くなる。
     mocks.state.helpLineCount = 23;
     mount({ dialog: 'help' }, { availableTerminalHeight: 19 });
     expect(helpOverlay().bodyRows).toBe(13);
@@ -634,6 +727,8 @@ describe('OpenTuiDialogMount routing', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ここから /model ダイアログ。何も選ばず閉じると「Kept model as ...（モデルを維持）」の行を
+  // 履歴に 1 回だけ書き、チャット記録にも残す（Escape が 2 回届いても二重に書かない）。
   it('writes the kept-model row once when Escape arrives twice', () => {
     const onClose = vi.fn();
     mount({ dialog: 'model', mode: 'primary' }, { onClose });
@@ -645,6 +740,7 @@ describe('OpenTuiDialogMount routing', () => {
       text: expect.stringContaining('Kept model as'),
     });
     // ink ModelDialog records the row it adds, so a resumed session replays it.
+    // ink の ModelDialog は追加した行をチャット記録にも残すので、再開したセッションでも再生される。
     expect(recordSlashCommand).toHaveBeenCalledTimes(1);
     expect(recordSlashCommand).toHaveBeenCalledWith({
       phase: 'result',
@@ -656,6 +752,9 @@ describe('OpenTuiDialogMount routing', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】モデル選択の適用（applyModelSelection、非同期）が終わる前に閉じる操作が来ても、
+  // 「維持」行は書かず、適用完了を待って「Model set to ...」を書いてから閉じる。
+  // settle は外から Promise を解決するための関数（テストで完了タイミングを制御する手法）。
   it('holds the kept-model row while a pick is still being applied', async () => {
     let settle!: (outcome: { ok: true; message?: string }) => void;
     vi.mocked(applyModelSelection).mockImplementationOnce(
@@ -693,6 +792,9 @@ describe('OpenTuiDialogMount routing', () => {
     );
     // A spy never unmounts the dialog, so the post-commit pick below is the one
     // route that reaches the committed half of the guard.
+    // スパイ（vi.fn の onClose）はダイアログを実際にはアンマウントしないので、下の「確定後の選択」が
+    // 二重実行防止ガードの「確定済み」側の分岐に到達できる唯一の経路になる。
+    // 【補足】適用中の再選択も、適用完了後の再選択も無視されること（適用は 1 回だけ）を確認する。
     const onClose = vi.fn();
     mount({ dialog: 'model', mode: 'primary' }, { onClose });
     const select = dialogProp('model', 'onSelect');
@@ -721,6 +823,8 @@ describe('OpenTuiDialogMount routing', () => {
     await act(async () => {});
     // ink keeps the dialog open with the error: a row here would let a resume
     // replay a switch that never landed.
+    // ink はエラーを表示したままダイアログを開いておく。ここで行を書くと、実際には成功していない
+    // モデル切替をセッション再開時に再生してしまう。
     expect(addItem).not.toHaveBeenCalled();
     expect(recordSlashCommand).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
@@ -728,6 +832,9 @@ describe('OpenTuiDialogMount routing', () => {
 
   // ink's split, ported: the outcomes it writes to the transcript must survive
   // the dialog closing, and the commands it records must replay on resume.
+  // ink の役割分担をそのまま移植したもの。ink がトランスクリプトに書く結果はダイアログを閉じても残り、
+  // ink が記録するコマンドはセッション再開時に再生されなければならない。
+  // 【補足】各要素は { 要求, notify に渡す引数, 記録されるべきコマンド（記録しないなら null）, 行の種類 }。
   const persistedOutcomes: Array<{
     request: OpenTuiDialogRequest;
     args: string[];
@@ -754,6 +861,7 @@ describe('OpenTuiDialogMount routing', () => {
     },
     {
       // /delete is in SLASH_COMMANDS_SKIP_RECORDING: added, not recorded.
+      // /delete は SLASH_COMMANDS_SKIP_RECORDING に含まれるので、履歴には追加するが記録はしない。
       request: { dialog: 'delete' },
       args: ['Failed to delete session.', 'error'],
       rawCommand: null,
@@ -767,6 +875,7 @@ describe('OpenTuiDialogMount routing', () => {
     },
     {
       // The boot auth-error open is not a command, so ink records nothing.
+      // 起動時の認証エラーで開いた場合はコマンドによるものではないので、ink は何も記録しない。
       request: { dialog: 'auth', initialError: 'Token expired.' },
       args: ['Authenticated with Qwen OAuth.'],
       rawCommand: null,
@@ -786,6 +895,7 @@ describe('OpenTuiDialogMount routing', () => {
     },
   ];
 
+  // 【補足】テスト名の %# は it.each の行番号、$request.dialog はオブジェクトのプロパティ値に置き換わる。
   it.each(persistedOutcomes)(
     '%# writes the outcome ink persists for $request.dialog',
     ({ request, args, rawCommand, type }) => {
@@ -813,6 +923,9 @@ describe('OpenTuiDialogMount routing', () => {
 
     // ink reports these inside the dialog or through addItem-free paths, so a
     // transcript row here would outlive state the user can still change.
+    // ink はこれらをダイアログ内か addItem を使わない経路で報告する。ここでトランスクリプトに行を書くと、
+    // ユーザーがまだ変更できる状態についての記録が残り続けてしまう。
+    // 【補足】そのため theme / mcp / arena 開始の結果は notify（一時的な通知枠）にだけ出ることを確認する。
     vi.mocked(applyThemeSelection).mockReturnValueOnce({
       applied: 'Ayu',
       error: undefined,
@@ -854,13 +967,21 @@ describe('OpenTuiDialogMount routing', () => {
     },
   );
 
+  // 【補足】型を無理やりキャストして未知の種別を渡すと、never の default 分岐で例外になることを確認する
+  // （黙って何も表示しないより、早く気付ける）。
   it('throws for an unhandled dialog kind', () => {
     const bad = { dialog: 'nope' } as unknown as OpenTuiDialogRequest;
     expect(() => mount(bad)).toThrow(/Unhandled OpenTUI dialog request/);
   });
 });
 
+// 【補足】拡張機能カタログの再読み込み（refresh）の寿命管理テスト。ExtensionRefreshState は
+// 「再読み込みが必要か」「再読み込み中か」を複数の画面で共有する状態オブジェクト。
+// ダイアログ（再読み込みの持ち主 owner）が途中でアンマウントされたり作業ディレクトリ（cwd）が
+// 変わったりして無効になったとき、共有状態が「再読み込み中」のまま固まらないこと、
+// 古い持ち主の遅れて届いた失敗が後継の再読み込みを横取りして終了させないことを検証する。
 describe('extension catalog shared refresh lifecycle', () => {
+  // 【補足】外から resolve/reject できる Promise を作る。非同期処理の完了タイミングをテストで操るため。
   function heldRefresh() {
     let resolve!: () => void;
     let reject!: (error: Error) => void;
@@ -871,6 +992,11 @@ describe('extension catalog shared refresh lifecycle', () => {
     return { promise, resolve, reject };
   }
 
+  // 【補足】拡張機能ダイアログを実際の ExtensionRefreshState 付きでマウントし、操作用の関数をまとめて返す。
+  //   - reload(): ダイアログに渡された catalog.reload を取り出す（まだ現在の持ち主であることも確認）
+  //   - replace(kind): 持ち主を作り直す（unmount → 再マウント、または cwd 変更で再描画）
+  //   - invalidate(kind): 持ち主を無効化するだけ（後継は作らない）
+  // needed / content は、再読み込みが必要になった／内容が変わったイベントの受信を監視するスパイ。
   function refreshOwnerHarness() {
     const state = new ExtensionRefreshState();
     const needed = vi.fn();
@@ -945,6 +1071,9 @@ describe('extension catalog shared refresh lifecycle', () => {
   }
 
   it.each(['unmount', 'cwd'] as const)(
+    // 【補足】唯一の持ち主が再読み込み中に無効化された場合: 再読み込みはエラーで終わり、コマンド再読み込みは
+    // 行わず、共有状態は「再読み込み中」を解除して「再読み込みが必要」に戻す（後で再実行できるように）。
+    // その後のイベント通知も正常に届くことまで確認する。
     'settles shared refresh after the only reload owner is invalidated by %s',
     async (kind) => {
       const h = refreshOwnerHarness();
@@ -980,6 +1109,10 @@ describe('extension catalog shared refresh lifecycle', () => {
   );
 
   it.each(['unmount', 'cwd'] as const)(
+    // 【補足】古い持ち主の再読み込み（a）中に後継の持ち主が新しい再読み込み（b）を始めた場合:
+    //   1. a が遅れて失敗しても、共有状態は「再読み込み中」のまま（b の進行中扱いを壊さない）
+    //   2. a の失敗で「再読み込みが必要」イベントを余計に発火しない
+    //   3. b が成功した時点で初めて再読み込み中を解除し、コマンドを 1 回だけ再読み込みする
     'does not let old owner late failure settle the successor reload after %s',
     async (kind) => {
       const h = refreshOwnerHarness();

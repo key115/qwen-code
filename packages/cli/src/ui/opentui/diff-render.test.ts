@@ -4,10 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: diff-render.ts の renderDiffBody（unified diff 文字列を、行番号の溝（gutter）と
+// 色付きの +/- 接頭辞を持つ「色付きテキスト断片の行配列」に変換する関数）を検証する。
+// 戻り値は 1 行 = { text, color } の配列。ツール実行結果（ファイル編集の差分表示）を OpenTUI で描画するときに使われる。
+// 検証するケース: 追加のみ（新規ファイル）は +/- なしの連番表示、追加・削除が混在する diff は行番号と色付き接頭辞、
+// 削除のみ、空の diff（「No changes detected.」）、「\ No newline at end of file」マーカーの無視。
 import { describe, expect, it, vi } from 'vitest';
 
 // theme.ts builds SyntaxStyles at module scope; the real implementation
 // needs the OpenTUI native FFI, which is unavailable under vitest's Node.
+// 日本語: theme.ts はモジュール読み込み時に SyntaxStyle を作る。本物の実装は OpenTUI のネイティブ FFI を必要とし、
+// vitest の Node 環境では使えないためスタブにする。
 vi.mock('@opentui/core', () => ({
   SyntaxStyle: {
     fromStyles: (styles: Record<string, unknown>) => ({ styles }),
@@ -17,6 +24,7 @@ vi.mock('@opentui/core', () => ({
 import { renderDiffBody } from './diff-render.js';
 import { C } from './theme.js';
 
+// 【補足】通常のテキスト色の断片を作るヘルパー。期待値を短く書くためのもの。
 const plain = (text: string) => ({ text, color: C.text });
 
 describe('renderDiffBody', () => {

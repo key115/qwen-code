@@ -36,6 +36,18 @@ import {
   writeLineSync,
 } from './jsonl-utils.js';
 
+// 【補足】このファイルの役割: jsonl-utils.ts（JSONL = 1 行 1 JSON 形式のファイルの読み書きユーティリティ）のテスト。
+// jsonl-utils.ts はセッションの会話記録（services/chatRecordingService.ts）やエージェントのトランスクリプト、
+// 使用量履歴などの永続化に使われる共通基盤で、壊れたファイルでも可能な限り読み取り、書き込みは安全に直列化する。
+// 主な検証グループ:
+//   1. append lock lifetime: 同一ファイルへの追記をミューテックス（ファイル単位のロック）で直列化し、ロックを解放すること
+//   2. _recoverObjectsFromLine / parseLineTolerant: `}{` で連結された壊れた行から JSON オブジェクトを救出すること
+//   3. read / readLines / readLinesWithIntegrity: 不正な行を飛ばしつつ読み、救出が完全だったかを報告すること
+//   4. 後半: 末尾の不完全な行（クラッシュ等で書きかけ）の検査、デバッグログへの警告、ストリームの確実なクローズなど
+// 実ファイルを一時ディレクトリに作って入出力し、fs の一部関数だけをスパイで差し替えて異常系を再現している。
+
+// 【補足】テスト全体で共有する一時ディレクトリ。beforeAll で作成し、afterAll で削除する。
+// Windows ではファイルロックで削除が一時的に失敗することがあるため maxRetries / retryDelay を指定している。
 let tmpRoot: string;
 
 beforeAll(() => {
@@ -52,15 +64,22 @@ afterAll(() => {
 });
 
 afterEach(() => {
+  // 【補足】実装は「作成済みディレクトリ」をキャッシュして mkdir を省略するので、テスト間でリセットする。
   _resetEnsuredDirsCacheForTest();
   // The cooldown cases fake only Date; a setup failure before their try block
   // must not leak that clock into later cases.
+  // クールダウンのテストは Date だけを偽の時計にする。try ブロックに入る前のセットアップで失敗しても、
+  // その偽の時計が後続のテストに漏れないよう、ここで必ず本物のタイマーに戻す。
   vi.useRealTimers();
 });
 
+// 【補足】衝突しないランダムなファイル名の一時パスを作る（例: <tmpRoot>/lock-lifetime-k3j9x.jsonl）。
 const tmpPath = (prefix: string) =>
   path.join(tmpRoot, `${prefix}-${Math.random().toString(36).slice(2)}.jsonl`);
 
+// 【補足】デバッグログをファイルに出力する設定（環境変数 QWEN_DEBUG_LOG_FILE）でコールバックを実行し、
+// 終了後に環境変数・ログ状態・保存先ディレクトリを必ず元に戻すヘルパー。
+// run にはそのセッションのデバッグログファイルのパスが渡され、警告が書かれたかを検証できる。
 async function withDebugLog(
   sessionId: string,
   fileOutputEnabled: boolean,
@@ -85,6 +104,7 @@ async function withDebugLog(
   }
 }
 
+// 【補足】デバッグログから「JSONL 末尾を検査できない」警告行だけを抜き出す（filePath 指定時はそのファイルの分だけ）。
 function tailWarnings(logPath: string, filePath?: string): string[] {
   if (!fs.existsSync(logPath)) return [];
   return fs
@@ -99,6 +119,9 @@ function tailWarnings(logPath: string, filePath?: string): string[] {
 
 let debugMarkerSequence = 0;
 
+// 【補足】デバッグログのファイル書き込みは非同期に行われる。一意なマーカー行を書き、それがファイルに
+// 現れるまで vi.waitFor で待つことで、「それ以前に出された警告もすべて書き出し済み」と判断できるようにする。
+// これにより「警告が出ていない」ことを、書き込み待ちによる偶然ではなく確実に検証できる。
 async function flushDebugSink(
   logPath: string,
   label: string,
@@ -119,7 +142,10 @@ async function flushDebugSink(
   });
 }
 
+// 【補足】writeLine はファイルパスごとのロック（Map に保持）で同じファイルへの追記を 1 つずつ実行する。
+// ロックが書き込み後に Map から消えないと、多数のファイルに書くたびにメモリが増え続ける（リーク）。
 describe('append lock lifetime', () => {
+  // 【補足】64 個の別ファイルへ並行に書き込んだ後、ロックが 1 つも残っていないこと。
   it('releases locks after writing distinct files', async () => {
     await Promise.all(
       Array.from({ length: 64 }, (_, index) =>
@@ -129,6 +155,8 @@ describe('append lock lifetime', () => {
     expect(_getFileLockCountForTest()).toBe(0);
   });
 
+  // 【補足】失敗した場合もロックが解放されること。1n（BigInt）は JSON.stringify できずシリアライズ失敗、
+  // 親が通常ファイルのパスへの書き込みはディレクトリ作成に失敗する。
   it('releases locks after serialization and filesystem failures', async () => {
     await expect(writeLine(tmpPath('serialize-failure'), 1n)).rejects.toThrow();
     const parent = tmpPath('not-directory');
@@ -139,6 +167,12 @@ describe('append lock lifetime', () => {
     expect(_getFileLockCountForTest()).toBe(0);
   });
 
+  // 【補足】同時に書き込みが来ても順番に 1 つずつ実行されることを確認する。手順:
+  //   1. appendFile をスパイし、index 0 の書き込みは held が resolve されるまで止める
+  //   2. 書き込み 0 の開始を待ってから 1, 2 を投入し、さらに 0 の完了後に 3 を投入する予約をする
+  //   3. この時点でロックは 1 つ（同じファイルなので）
+  //   4. 0 を解放 → 全完了後、同時実行数の最大値が 1、ファイル内容が 0,1,2,3 の順、ロックは 0 個
+  // `let releaseFirst!: () => void;` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
   it('keeps queued and newly arriving writers serialized', async () => {
     const file = tmpPath('queued-writers');
     let releaseFirst!: () => void;
@@ -190,6 +224,7 @@ describe('append lock lifetime', () => {
     }
   });
 
+  // 【補足】先行する書き込みが失敗しても、待ち行列の次の書き込みが巻き添えで失敗・停止しないこと。
   it('allows a queued write to complete after its predecessor fails', async () => {
     const file = tmpPath('failed-predecessor');
     const failed = writeLine(file, 1n);
@@ -201,12 +236,15 @@ describe('append lock lifetime', () => {
   });
 });
 
+// 【補足】指定内容で一時ファイルを作り、そのパスを返す。
 function tmpFile(content: string): string {
   const p = tmpPath('t');
   fs.writeFileSync(p, content, 'utf8');
   return p;
 }
 
+// 【補足】読み込みストリームが閉じられるまで最大 1 秒、10ms 間隔で待ち、閉じたことを検証する。
+// ストリームのクローズは非同期なので、関数の完了直後にはまだ閉じていない場合がある。
 async function waitForStreamClosed(
   getStream: () => fs.ReadStream | undefined,
 ): Promise<void> {
@@ -217,7 +255,7 @@ async function waitForStreamClosed(
   expect(getStream()?.closed).toBe(true);
 }
 
-/** Spies on fs.createReadStream, passing through and keeping the last stream. */
+/** Spies on fs.createReadStream, passing through and keeping the last stream. （fs.createReadStream をスパイし、本物に処理を渡しつつ最後に作られたストリームを保持する） */
 function spyOnReadStreams() {
   const originalCreateReadStream = fs.createReadStream.bind(fs);
   const captured: { stream?: fs.ReadStream } = {};
@@ -230,6 +268,8 @@ function spyOnReadStreams() {
   return { spy, captured };
 }
 
+// 【補足】一時ファイルに対して operation（読み込み処理）を実行し、その処理が開いた読み込みストリームが
+// 最後に必ず閉じられたことまで検証するヘルパー。ファイルディスクリプタのリーク検出用。
 async function withCapturedReadStream<T>(
   content: string,
   operation: (file: string) => Promise<T>,
@@ -246,6 +286,10 @@ async function withCapturedReadStream<T>(
   }
 }
 
+// 【補足】_recoverObjectsFromLine: 1 行に複数の JSON オブジェクトが改行なしで連結された（`{...}{...}`）
+// 壊れた行から、括弧の対応を数えて個々のオブジェクトを取り出す内部関数。
+// 並行書き込みの競合などで改行が失われた記録ファイルを、後続データを失わずに読むために必要。
+// 文字列中の `}{` やエスケープされた引用符を区切りと誤認しないこと、壊れた断片を挟んでも前後を救出できることを確認する。
 describe('_recoverObjectsFromLine', () => {
   it('returns single object for a well-formed JSON line', () => {
     expect(_recoverObjectsFromLine<{ a: number }>('{"a":1}')).toEqual([
@@ -276,6 +320,7 @@ describe('_recoverObjectsFromLine', () => {
 
   it('recovers objects around an unbalanced fragment', () => {
     // Middle `{"oops":}` fails JSON.parse, surrounding objects still parse.
+    // 真ん中の `{"oops":}` は JSON.parse に失敗するが、その前後のオブジェクトは解析できる。
     expect(
       _recoverObjectsFromLine<{ a?: number; b?: number }>(
         '{"a":1}{"oops":}{"b":2}',
@@ -289,6 +334,9 @@ describe('_recoverObjectsFromLine', () => {
   });
 });
 
+// 【補足】parseLineTolerant: 1 行を寛容に（tolerant）解析し、オブジェクトの配列を返す公開関数。
+// 正常な行 → 1 要素、連結行 → 複数要素、救出不能 → 空配列。さらに null・数値・文字列・配列といった
+// 「JSON としては正しいがオブジェクトではない値」も除外する。
 describe('parseLineTolerant', () => {
   const parse = (line: string) => parseLineTolerant(line, '/tmp/x.jsonl');
 
@@ -310,6 +358,8 @@ describe('parseLineTolerant', () => {
   it('filters non-object JSON values (e.g. bare `null`) instead of forwarding them', () => {
     // Unfiltered, `record.type` callers crash on the scalar and outer catches
     // zero out whole counts.
+    // 除外しないと、`record.type` を読む呼び出し側がスカラー値（null 等）で例外になり、
+    // 外側の catch で集計全体がゼロ扱いになってしまう。
     expect(parse('null')).toEqual([]);
     expect(parse('42')).toEqual([]);
     expect(parse('"a string"')).toEqual([]);
@@ -318,11 +368,18 @@ describe('parseLineTolerant', () => {
   it('filters bare JSON arrays (typeof [] === "object" trap)', () => {
     // Docstring promises only objects; arrays pass `typeof === 'object'` and
     // would force callers to add `Array.isArray` guards before `record.type`.
+    // 関数のドキュメントはオブジェクトだけを返すと約束している。配列は `typeof === 'object'` を通過してしまうので、
+    // 除外しないと呼び出し側が `record.type` の前に `Array.isArray` のチェックを足す羽目になる。
     expect(parse('[1,2,3]')).toEqual([]);
     expect(parse('[]')).toEqual([]);
   });
 });
 
+// 【補足】ファイル読み込み関数の、不正な行を含む場合の挙動:
+//   - read(): 全件読み込み。救出できる行は救出し、ゴミ行は飛ばす。ファイルが無ければ []
+//   - readLines(file, N): 先頭 N 件だけ読む（N は「レコード数」の上限）
+//   - readLinesWithIntegrity(file, N): 先頭 N「行」を読み、救出が完全だったか（complete）も返す
+// readIntegrity は readLinesWithIntegrity を一時ファイルで呼ぶための短縮形。
 describe('read() / readLines() with malformed lines', () => {
   const readIntegrity = (content: string, count: number) =>
     readLinesWithIntegrity<{ i: number }>(tmpFile(content), count);
@@ -339,6 +396,7 @@ describe('read() / readLines() with malformed lines', () => {
   it('recovers concatenated records without losing later lines', async () => {
     // The #3606 corruption shape: two records glued onto one physical line,
     // with valid records before and after.
+    // #3606 で報告された破損の形: 2 つのレコードが 1 つの物理行にくっついており、その前後には正常なレコードがある。
     const file = tmpFile(
       '{"uuid":"a","i":1}\n{"uuid":"b","i":2}{"uuid":"c","i":3}\n{"uuid":"d","i":4}\n',
     );
@@ -355,6 +413,9 @@ describe('read() / readLines() with malformed lines', () => {
     expect(await read(path.join(tmpRoot, 'does-not-exist.jsonl'))).toEqual([]);
   });
 
+  // 【補足】既定では読み込みエラーも [] として握りつぶすが、throwOnNonEnoentError: true を指定すると
+  // 「ファイルが無い（ENOENT）」以外のエラー（権限不足など）は呼び出し側へ投げ直す。
+  // ユーザーに見せる処理では、権限エラーを「空の履歴」と誤表示しないために使う。
   it('can rethrow non-ENOENT read errors for user-visible callers', async () => {
     const file = tmpFile('{"a":1}\n');
     const error = Object.assign(new Error('permission denied'), {
@@ -383,6 +444,7 @@ describe('read() / readLines() with malformed lines', () => {
 
   it('readLines respects the limit when objects come from recovery', async () => {
     // Two clean lines, then a glued pair. Asking for 3 should yield 3.
+    // 正常な 2 行の後に連結された 2 件の行がある。3 件を要求したら 3 件返すべき（救出分も件数に数える）。
     const file = tmpFile('{"i":1}\n{"i":2}\n{"i":3}{"i":4}\n{"i":5}\n');
     expect((await readLines<{ i: number }>(file, 3)).map((r) => r.i)).toEqual([
       1, 2, 3,
@@ -396,6 +458,9 @@ describe('read() / readLines() with malformed lines', () => {
     ]);
   });
 
+  // 【補足】連結されていても全オブジェクトを過不足なく救出できた場合は complete: true。
+  // 一方、途中で切れたレコード、末尾のゴミ、不正な中間断片、オブジェクトでない値があれば
+  // 失われたデータがありうるので complete: false を報告する（下の it.each）。
   it('reports complete recovery for glued object records', async () => {
     await expect(
       readIntegrity('{"i":1}{"i":2}\n{"i":3}\n', 5),
@@ -419,11 +484,14 @@ describe('read() / readLines() with malformed lines', () => {
   it('measures completeness against a line budget, not a record budget', async () => {
     // Line 1 alone satisfies a 2-record budget; the corrupt line 2 must still
     // be scanned because the budget counts physical lines.
+    // 1 行目だけで 2 件分を満たすが、上限は物理的な行数で数えるので、壊れた 2 行目も検査しなければならない。
     await expect(
       readIntegrity('{"i":1}{"i":2}\n{"i":\n', 2),
     ).resolves.toMatchObject({ complete: false });
   });
 
+  // 【補足】行数上限 1 でも、その 1 行から救出した 2 件はすべて返す（行単位で切るので件数は上限を超えうる）。
+  // また空白だけの行は行数に数えない。plain な readLines はレコード件数で上限を数える点との違いに注意。
   it('returns every record recovered from the scanned lines', async () => {
     await expect(
       readIntegrity('{"i":1}{"i":2}\n{"i":3}\n', 1),
@@ -453,6 +521,8 @@ describe('read() / readLines() with malformed lines', () => {
   it('drops scalar / array lines so callers do not see non-object records', async () => {
     // Beyond #3681 Item 1, read()/readLines() skip well-formed non-object
     // JSON; pre-#3692 `null` / `42` / `"s"` / `[1,2]` surfaced as elements.
+    // #3681 の項目 1 に加え、read() / readLines() は形式としては正しいがオブジェクトでない JSON も読み飛ばす。
+    // #3692 より前は `null` / `42` / `"s"` / `[1,2]` がそのまま要素として返っていた。
     const file = tmpFile('{"a":1}\nnull\n42\n"a string"\n[1,2,3]\n{"a":2}\n');
     expect(await read<{ a: number }>(file)).toEqual([{ a: 1 }, { a: 2 }]);
     expect(await readLines<{ a: number }>(file, 10)).toEqual([
@@ -462,7 +532,12 @@ describe('read() / readLines() with malformed lines', () => {
   });
 });
 
+// 【補足】読み込み関数のリソース後始末（ストリームのクローズ）と中断（AbortSignal）の扱いを検証する。
+// 先頭 N 件だけ欲しいのにファイル全体（数百 MB の会話記録など）を読み進めたり、ストリームを閉じ忘れて
+// ファイルディスクリプタをリークしたりしないことが目的。
 describe('reader resource cleanup', () => {
+  // 【補足】上限に達したら、次の巨大な行（8 MB）を読み切る前に止まること。
+  // 読んだバイト数がストリームの内部バッファ（highWaterMark）2 個分以下であることで確認する。
   it.each([
     ['record', readLines],
     ['non-empty line', readLinesWithIntegrity],
@@ -490,6 +565,10 @@ describe('reader resource cleanup', () => {
     },
   );
 
+  // 【補足】PassThrough（手動でデータを流せるストリーム）を読み込みストリームの代わりに渡し、
+  // 1 件目と「まだ改行で終わっていない 2 件目の途中」だけを書き込む。
+  // 上限 1 件に達した時点で、2 件目の行末を待たずに Promise が完了し、ストリームが破棄されることを確認する。
+  // 書き込み途中のファイル（別プロセスが追記中）を読んでも待ち続けないため。
   it.each([
     ['record', readLines],
     ['non-empty line', readLinesWithIntegrity],
@@ -523,6 +602,8 @@ describe('reader resource cleanup', () => {
     },
   );
 
+  // 【補足】呼び出し側の AbortSignal が createReadStream に渡され、abort(reason) すると
+  // その reason オブジェクトそのもので reject されること（独自のエラーに包まない）。
   it('propagates the caller abort reason from readLines', async () => {
     const file = tmpFile(
       Array.from({ length: 1_000 }, (_, index) => `{"i":${index}}`).join('\n'),
@@ -544,6 +625,8 @@ describe('reader resource cleanup', () => {
     }
   });
 
+  // 【補足】上限到達後、ストリームを閉じている最中（'close' イベント時）に中断された場合も、
+  // 結果を返さず中断理由で reject すること。キャンセル済みの処理の結果が使われるのを防ぐ。
   it('observes cancellation while readLines is closing its stream', async () => {
     const file = tmpFile('{"i":1}\n{"i":2}\n');
     const controller = new AbortController();
@@ -562,6 +645,8 @@ describe('reader resource cleanup', () => {
     }
   });
 
+  // 【補足】以下 4 つは、readLines・readLinesWithIntegrity・read・countLines のどれも、
+  // 終了後に読み込みストリームを閉じることを withCapturedReadStream で確認する。
   it('closes the file stream after readLines stops at the requested limit', async () => {
     const result = await withCapturedReadStream(
       '{"i":1}\n{"i":2}\n{"i":3}\n',
@@ -601,13 +686,28 @@ describe('reader resource cleanup', () => {
 // PR #4333: real-fs roundtrip smoke tests for the three write paths. Callers
 // (chatRecordingService, sessionService) mock these entirely, so flush:true or
 // atomicWriteFileSync wiring regressions would otherwise go undetected.
+//
+// 日本語
+// PR #4333: 3 つの書き込み経路について、実際のファイルシステムで書いて読み戻す簡易確認（スモークテスト）。
+// 呼び出し側（chatRecordingService、sessionService）のテストはこれらを完全にモックしているので、
+// flush:true や atomicWriteFileSync の配線が壊れても、ここで確認しなければ検出されない。
+// 【補足】ここでの重要テーマは「末尾検査（tail inspection）」: 追記前にファイル末尾が改行で終わっているかを
+// 調べ、前回の追記が途中で中断されて行が欠けていれば、先に改行を入れてから書く（レコード同士の連結を防ぐ）。
+// 末尾を読めない場合（権限不足等）は「念のため改行を入れて」追記し、デバッグログに 1 回だけ警告する。
+// 以下のテストの多くは、その警告の重複抑止・デバッグログ出力先の障害と回復時の挙動を検証している。
 describe('writeLine / writeLineSync / write', () => {
+  // 【補足】describe.each で非同期版（writeLine）と同期版（writeLineSync）に同じテスト群を適用する。
+  // '$name' はテーブル行の name プロパティに置き換わる。
   describe.each([
     { name: 'writeLine', append: writeLine },
     { name: 'writeLineSync', append: writeLineSync },
   ])('$name', ({ name, append }) => {
+    // 【補足】実装が末尾検査用にファイルを開くときのフラグ（読み取り専用＋ノンブロッキング）。
+    // この組み合わせで open された場合だけを「末尾検査」と見分けて失敗させるために使う。
     const tailProbeFlags =
       nodeConstants.O_RDONLY | (nodeConstants.O_NONBLOCK ?? 0);
+    // 【補足】末尾検査の open だけを指定エラーで失敗させるスパイを仕掛ける（追記用の open は本物を通す）。
+    // 非同期版は fs.promises.open、同期版は fs.openSync を差し替える。
     const denyTailProbe = (error: Error) => {
       if (name === 'writeLine') {
         const open = fs.promises.open.bind(fs.promises);
@@ -624,6 +724,8 @@ describe('writeLine / writeLineSync / write', () => {
         return openSync(...args);
       });
     };
+    // 【補足】デバッグログファイルへの appendFile 呼び出しだけを記録するスパイ。各書き込みの成否を
+    // attempts（成功なら true の Promise）に積み、beforeDebugAppend で書き込み直前に状態を変えられる。
     const trackDebugAppends = (
       logPath: string,
       beforeDebugAppend?: () => void,
@@ -652,10 +754,15 @@ describe('writeLine / writeLineSync / write', () => {
       const delivered = await attempt;
       // The logger reports completion through another promise link; yield once
       // so its callback updates the dedupe state before the next append.
+      // ロガーは完了をさらに別の Promise の連鎖で通知するので、一度イベントループに制御を返し、
+      // 次の追記の前にそのコールバックが重複抑止の状態を更新できるようにする。
       await new Promise<void>((resolve) => setImmediate(resolve));
       return delivered;
     };
 
+    // 【補足】デバッグログのファイル出力が無効、またはセッションのログ出力が抑止されている場合は、
+    // 警告を出す必要がないので、出力先の解決（getActiveDebugSessionLogPath）自体を呼ばないこと（無駄な処理の回避）。
+    // 末尾検査は 1 回だけ行われ、末尾を読めなかったので改行を補ってから追記されることも確認する。
     it.each([
       {
         condition: 'file output is disabled',
@@ -705,6 +812,10 @@ describe('writeLine / writeLineSync / write', () => {
       },
     );
 
+    // 【補足】配送結果を通知する warnWithDelivery を持たない古い形のロガー（他テストのモック等）でも、
+    // 警告は「多くとも 1 回」になること。vi.doMock でロガーを差し替え、vi.resetModules() 後に
+    // jsonl-utils を読み込み直して、モック版ロガーを使う独立したモジュールインスタンスで検証する。
+    // 2 回とも末尾を読めないので、毎回改行を補って追記される（ファイル内に空行ができる）。
     it('keeps at-most-once warnings for legacy logger mocks', async () => {
       const file = tmpFile('{"existing":');
       const logPath = tmpPath('legacy-logger-log');
@@ -743,6 +854,8 @@ describe('writeLine / writeLineSync / write', () => {
       }
     });
 
+    // 【補足】最初の警告のログ書き込みを pending の Promise で止めている間に 2 回目の追記をしても、
+    // 2 つ目の警告は出さない（配送中の警告が同じキーを担当している）。止めを解除すると警告は 1 件だけ書かれる。
     it('deduplicates warnings while the first delivery is pending', async () => {
       await withDebugLog(
         `jsonl-tail-pending-${name}`,
@@ -799,6 +912,10 @@ describe('writeLine / writeLineSync / write', () => {
       );
     });
 
+    // 【補足】デバッグログの出力先（sink）に書けない場合（保存先ディレクトリのはずのパスが通常ファイル）、
+    // 警告は配送失敗として扱われ、抑止状態にならない。その後、別の正常な出力先に切り替えると
+    // 警告が 1 回だけ書かれ、以降の追記では重複しないことを確認する。
+    // マーカーを書いて待つのは、まだ書き出されていない警告が無いことを確実にするため。
     it('warns once at a healthy debug sink after the initial sink fails', async () => {
       const sessionId = `jsonl-tail-log-sink-${name}`;
       await withDebugLog(sessionId, true, async () => {
@@ -845,6 +962,9 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】同じパスの出力先が後から回復した場合（邪魔なファイルを消してディレクトリを作る）。
+    // 1 回目は配送失敗 → 回復後の追記で警告が 1 回書かれる → さらに追記しても新たな書き込み（attempts）は
+    // 増えない（3 件目は健全性確認用のマーカー分）ことを確認する。
     it('warns once after the blocked sink recovers at the same path', async () => {
       const sessionId = `jsonl-tail-log-same-sink-${name}`;
       await withDebugLog(sessionId, true, async () => {
@@ -900,6 +1020,8 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】ロガーが「劣化（degraded）」状態と判断した後でも、実際のログ書き込みの直前にディレクトリが
+    // 回復していれば書き込みは成功する。その場合は配送成功（true）として扱い、警告は 1 件書かれていること。
     it('reports delivery when the debug directory recovers before the append', async () => {
       const sessionId = `jsonl-tail-log-dir-recovery-${name}`;
       await withDebugLog(sessionId, true, async () => {
@@ -943,6 +1065,9 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】ログのパスがディレクトリになっていて永久に書けない出力先の場合、同じファイルについての警告の
+    // 書き込み試行は 3 回で打ち切る（4 回目以降は attempts が増えない）。追記のたびに失敗する書き込みを
+    // 繰り返して性能を落とさないため。追記自体はすべて改行を補って行われる。
     it('bounds tail diagnostics at three attempts for a broken sink', async () => {
       const sessionId = `jsonl-tail-log-attempt-bound-${name}`;
       await withDebugLog(sessionId, true, async () => {
@@ -982,6 +1107,12 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】以下は末尾検査の open がどのエラーで失敗したときに「改行を補って追記を続行」し、
+    // どのエラーで「ファイルを変えずに例外を投げる」かの振り分けを検証する:
+    //   続行: EACCES / EPERM（権限不足）、EAGAIN（一時的に使用不可。Linux のファイルリース等）、
+    //         Windows の EBUSY（共有違反）、Node のパーミッションモデルによる「読み取り」拒否
+    //   例外: Linux の EBUSY、EIO などの想定外のエラー、「書き込み」権限の拒否（追記もできないため）
+    // 読めないだけで追記できる追記専用ファイルを壊さず、本当の異常は隠さないための区別。
     it.each(['EACCES', 'EPERM'])(
       'restores the record boundary after an %s tail-read denial',
       async (code) => {
@@ -1029,6 +1160,9 @@ describe('writeLine / writeLineSync / write', () => {
     ] as const)(
       '$platform EBUSY tail-probe handling',
       async ({ platform, shouldAppend }) => {
+        // 【補足】process.platform のゲッターをスパイして OS を偽装する。
+        // `Promise.resolve().then(() => append(...))` で包むのは、同期版 writeLineSync が投げる例外も
+        // Promise の reject として同じように検証できるようにするため。
         const original = '{"existing":true}';
         const file = tmpFile(original);
         const error = Object.assign(new Error('sharing violation'), {
@@ -1121,6 +1255,8 @@ describe('writeLine / writeLineSync / write', () => {
       }
     });
 
+    // 【補足】末尾を読めない場合は、空ファイルや既に改行で終わっているファイルでも区別できないので、
+    // 常に改行を 1 つ先に書く（保守的な区切り）。空行が増えるだけで、読み込み側は空行を読み飛ばすので無害。
     it.each([
       { name: 'empty', original: '', expected: '\n{"next":true}\n' },
       {
@@ -1146,6 +1282,8 @@ describe('writeLine / writeLineSync / write', () => {
       },
     );
 
+    // 【補足】警告の重複抑止はファイルパスごと。2 つの読めないファイルにそれぞれ 2 回追記すると警告は計 2 件
+    // （各 1 件）。新規作成のファイル（ENOENT で検査不要）は警告しない。末尾検査自体は毎回行う（4 回）。
     it('warns once for each denied path and keeps new files silent', async () => {
       const sessionId = `jsonl-tail-probe-${name}`;
       await withDebugLog(sessionId, true, async (logPath) => {
@@ -1189,6 +1327,9 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】重複抑止のキーは「ファイルパス + デバッグログの出力先」の組。同じファイルでも
+    // デバッグセッション（＝ログファイル）が違えば、それぞれのログに 1 回ずつ警告が出ること。
+    // runWithDebugLogSession は AsyncLocalStorage でセッションを切り替えて処理を実行するヘルパー。
     it('warns once per debug session for the same denied path', async () => {
       const sessionA = `jsonl-tail-log-session-a-${name}`;
       const sessionB = `jsonl-tail-log-session-b-${name}`;
@@ -1234,6 +1375,9 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】セッション未設定やファイル出力無効の間に起きた末尾検査失敗は「警告済み」として記録しない。
+    // そうしないと、後でログが有効になったときに一度も警告が出ないまま抑止されてしまう。
+    // 有効化後の最初の追記で 1 回警告し、その後は重複しないことを確認する。
     it('defers dedup until session and file logging are both enabled', async () => {
       const sessionId = `jsonl-tail-log-activation-${name}`;
       await withDebugLog(sessionId, true, async (logPath) => {
@@ -1277,6 +1421,9 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】重複抑止の記録は最大 128 キー（メモリを無制限に使わないための上限）。
+    // 129 個目のファイルは、配送済み・配送中の枠を追い出して入ることはできず、警告を省略する。
+    // その後も配送済みのファイル（files[0]）は再警告されず、警告は合計 128 件のまま。
     it('keeps delivered suppressions when the diagnostic cache is full', async () => {
       const sessionId = `jsonl-tail-log-bound-${name}`;
       await withDebugLog(sessionId, true, async (logPath) => {
@@ -1290,6 +1437,8 @@ describe('writeLine / writeLineSync / write', () => {
           // A burst with no delivery settled in between: an in-flight slot owns
           // its suppression just as a delivered one does, so the bound must not
           // depend on delivery timing.
+          // 途中で配送が完了しないまま一気に追記する。配送中の枠も配送済みの枠と同様に抑止を担っているので、
+          // 上限の挙動が配送のタイミングに左右されてはならない。
           for (const [index, file] of files.entries()) {
             await append(file, { index });
           }
@@ -1316,11 +1465,14 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】前のテストと対になる: 配送に失敗した枠なら追い出して新しいパスを受け入れる。
     it('evicts an undelivered entry to admit a new path', async () => {
       const sessionId = `jsonl-tail-log-evict-undelivered-${name}`;
       await withDebugLog(sessionId, true, async (logPath) => {
         // A directory at the log path makes every debug append fail, so no
         // entry is ever retained and eviction stays observable.
+        // ログのパスにディレクトリを置くとデバッグログへの追記はすべて失敗するので、どの枠も保持（retained）されず、
+        // 追い出しの挙動を観測できる。
         fs.mkdirSync(logPath, { recursive: true });
         const files = Array.from({ length: 129 }, () => tmpFile(''));
         const denySpy = denyTailProbe(
@@ -1344,6 +1496,9 @@ describe('writeLine / writeLineSync / write', () => {
           // fresh three-attempt budget. A cache that never evicted would still
           // hold its spent entry and admit only two more attempts, so counting
           // one re-delivery alone would not pin eviction.
+          // files[0] の枠は files[128] を受け入れるために回収されたので、新しい 3 回分の試行予算を持って戻ってくる。
+          // 追い出しをしないキャッシュなら使い切った古い枠が残り、試行はあと 2 回しか許されないので、
+          // 再配送を 1 回数えるだけでは追い出しを確定的に検証できない（だから 3 回試す）。
           for (let round = 0; round < 3; round++) {
             await append(files[0], { again: round });
             await vi.waitFor(() => {
@@ -1358,6 +1513,7 @@ describe('writeLine / writeLineSync / write', () => {
           ]);
 
           // The sink is still a directory, so no warning could land.
+          // 出力先はディレクトリのままなので、警告はどこにも書かれていない。
           expect(fs.statSync(logPath).isDirectory()).toBe(true);
           expect(debugLogger.isDebugLoggingDegraded()).toBe(true);
         } finally {
@@ -1367,6 +1523,13 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】3 回の試行を使い切った後のクールダウン（60 秒）の挙動。手順:
+    //   1. ログパスをディレクトリにして 3 回失敗させる
+    //   2. 同じパスで出力先を修復するが、まだクールダウン期間内なので試行しない（attempts は 3 のまま）
+    //   3. 時計を 60 秒強進めると 1 回だけ試行し、今度は成功して警告が書かれる
+    //   4. 配送済みになったので、その後の追記や次の期間でも再警告しない
+    // vi.useFakeTimers({ toFake: ['Date'] }) は Date だけを偽物にする（setTimeout 等は本物のまま）。
+    // shouldAdvanceTime: true で偽の時計も実時間に合わせて進み、advanceTimersByTime で早送りできる。
     it('delivers one warning after the cooldown window when the sink recovers', async () => {
       const sessionId = `jsonl-tail-log-cooldown-${name}`;
       await withDebugLog(sessionId, true, async (logPath) => {
@@ -1390,6 +1553,7 @@ describe('writeLine / writeLineSync / write', () => {
           expect(await Promise.all(attempts)).toEqual([false, false, false]);
 
           // Repaired at the same path, but still inside the cooldown window.
+          // 同じパスで修復したが、まだクールダウン期間内である。
           fs.rmdirSync(logPath);
           await append(file, { stage: 'inside-window' });
           await new Promise<void>((resolve) => setImmediate(resolve));
@@ -1404,6 +1568,7 @@ describe('writeLine / writeLineSync / write', () => {
           expect(tailWarnings(logPath, file)).toHaveLength(1);
 
           // Delivered: neither further appends nor a later window re-warn.
+          // 配送済み: 以降の追記でも、後のクールダウン期間でも再警告しない。
           await append(file, { stage: 'deduplicated' });
           vi.advanceTimersByTime(120_000);
           await append(file, { stage: 'later-window' });
@@ -1412,6 +1577,7 @@ describe('writeLine / writeLineSync / write', () => {
 
           // The sink-health marker is itself a debug append, so drain it only
           // after the diagnostic attempt count is pinned.
+          // 出力先の健全性確認用マーカー自体もデバッグログへの追記なので、診断の試行回数を確定させた後で流す。
           await flushDebugSink(logPath, `cooldown-${name}`);
           expect(tailWarnings(logPath, file)).toHaveLength(1);
           expect(fs.readFileSync(file, 'utf8')).toBe(
@@ -1427,6 +1593,8 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】出力先が壊れたままなら、クールダウン期間ごとに試行は最大 1 回（期間内の 2 回目は試行しない）。
+    // 恒久的に壊れた出力先に対して、追記のたびに書き込みを試みないようにするため。
     it('admits at most one retry attempt per cooldown window', async () => {
       const sessionId = `jsonl-tail-log-cooldown-bound-${name}`;
       await withDebugLog(sessionId, true, async (logPath) => {
@@ -1456,6 +1624,7 @@ describe('writeLine / writeLineSync / write', () => {
           await settleDelivery(attempts[3]);
 
           // Same window: the spent budget admits no second probe.
+          // 同じ期間内: 予算を使い切っているので 2 回目の試行は許されない。
           await append(file, { probe: 2 });
           await new Promise<void>((resolve) => setImmediate(resolve));
           expect(attempts).toHaveLength(4);
@@ -1487,6 +1656,12 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】古い配送の完了通知が、後から作られた新しい状態エントリを上書きしないこと（実装の
+    // `diagnosedTailReadFailures.get(key) !== entry` のガード）。手順:
+    //   1. 警告のログ書き込みを「ゲート」で止める仕組みを作る（警告以外のログは素通し）
+    //   2. 1 回目の追記で警告 1 が配送中に → テスト用リセットで状態を捨て、2 回目の追記で警告 2 が配送中に
+    //   3. 警告 1（孤立した古い配送）を失敗させても、新しいエントリは配送中のまま → 3 回目の追記で警告は増えない
+    //   4. 警告 2 を通すと 1 件書かれ、以降は配送済みとして重複しない
     it('does not let a replaced pending delivery settle a newer entry', async () => {
       const sessionId = `jsonl-tail-log-stale-${name}`;
       await withDebugLog(sessionId, true, async (logPath) => {
@@ -1500,6 +1675,7 @@ describe('writeLine / writeLineSync / write', () => {
           fail: (error: Error) => void;
         }> = [];
         // Only tail diagnostics are held back; sink-health markers flow.
+        // 止めるのは末尾検査の診断（警告）だけで、出力先の健全性確認用マーカーはそのまま流す。
         const appendSpy = vi
           .spyOn(fs.promises, 'appendFile')
           .mockImplementation((async (
@@ -1530,6 +1706,9 @@ describe('writeLine / writeLineSync / write', () => {
           // Eviction never reclaims an in-flight slot, so the remaining way an
           // entry is replaced mid-delivery is the test-only cache reset. The
           // guard must still keep the orphaned completion out of the new entry.
+          // 追い出しは配送中の枠を決して回収しないので、配送の途中でエントリが置き換わる残りの経路は、
+          // テスト専用のキャッシュリセットだけである。それでもガードは、孤立した完了通知を新しいエントリに
+          // 反映させないようにしなければならない。
           _resetEnsuredDirsCacheForTest();
           await append(file, { stage: 'second' });
           await vi.waitFor(() => {
@@ -1538,6 +1717,7 @@ describe('writeLine / writeLineSync / write', () => {
 
           // The orphaned attempt now fails. Its completion must not settle the
           // newer entry, which is still in flight.
+          // ここで孤立した試行が失敗する。その完了通知が、まだ配送中である新しいエントリの状態を確定させてはならない。
           gates[0].fail(
             Object.assign(new Error('sink failed'), { code: 'EIO' }),
           );
@@ -1567,6 +1747,11 @@ describe('writeLine / writeLineSync / write', () => {
       });
     });
 
+    // 【補足】以下 4 つは Windows 以外でのみ実行（it.runIf）。mkfifo で作る本物の FIFO（名前付きパイプ）や、
+    // stat と open の間にファイルが入れ替わる競合状態（TOCTOU）を扱う。
+    // このテスト: FIFO への追記結果（成功 or エラーコード）が、Node 標準の appendFile と同じになること。
+    // FIFO は読み手がいないと書き込みでブロックするので、先にノンブロッキングで読み手を開いておき、
+    // drainRecord で書かれた 1 レコードを読み出して確認する。
     it.runIf(process.platform !== 'win32')(
       'matches the native append outcome for a real FIFO',
       async () => {
@@ -1616,6 +1801,9 @@ describe('writeLine / writeLineSync / write', () => {
       },
     );
 
+    // 【補足】stat で「ファイルが無い」と判定した直後に、別プロセスが書きかけのファイル（'{"old":'）を作った場合。
+    // 「新規ファイルだから末尾検査不要」と決めつけず、追記時の状態に基づいて改行を補うこと。
+    // stat をスパイし、失敗した直後にファイルを作ることで競合を再現する。
     it.runIf(process.platform !== 'win32')(
       'delimits a torn file created after a missing-path stat',
       async () => {
@@ -1664,6 +1852,8 @@ describe('writeLine / writeLineSync / write', () => {
       },
     );
 
+    // 【補足】stat した時点ではディレクトリ（通常ファイルではない）だったパスが、直後に書きかけの
+    // 通常ファイルへ置き換わった場合も、同様に改行を補って追記すること。
     it.runIf(process.platform !== 'win32')(
       'delimits a torn file that replaces a non-regular path after stat',
       async () => {
@@ -1708,6 +1898,8 @@ describe('writeLine / writeLineSync / write', () => {
       },
     );
 
+    // 【補足】stat で FIFO と分かった場合は、末尾検査のために開かない（FIFO を読むとデータを横取りしてしまう）。
+    // 末尾検査の open と追記をスパイで失敗させ、検査の open が 0 回・stat は呼ばれた・追記は 1 回試みたことを確認する。
     it.runIf(process.platform !== 'win32')(
       'does not open a FIFO just to inspect its tail',
       async () => {
@@ -1747,6 +1939,9 @@ describe('writeLine / writeLineSync / write', () => {
       },
     );
 
+    // 【補足】追記用に開いたファイル（フラグ 'a'）に対する fstat が失敗しても、そのディスクリプタを閉じること
+    // （fd リークの防止）。非同期版は FileHandle.stat を、同期版は fs.fstatSync を失敗させる。
+    // エラーメッセージにはファイルパスの文脈（`(file: ...)`）が付与されることも確認している。
     it('closes the append descriptor when fstat fails', async () => {
       const file = tmpPath('append-stat-fails');
       const error = Object.assign(new Error('fstat failed'), { code: 'EIO' });
@@ -1775,6 +1970,8 @@ describe('writeLine / writeLineSync / write', () => {
           });
           // This fstat runs inside the ENOENT recovery catch, so it reaches the
           // caller only through the recovery rethrow's file context.
+          // この fstat は ENOENT からの回復処理の catch 内で実行されるので、呼び出し元へは
+          // 回復処理が投げ直す際に付けるファイル文脈を通じてのみ届く。
           expect(error.message).toBe(`fstat failed (file: ${file})`);
           expect(writer?.close).toHaveBeenCalledOnce();
           expect(writer?.fd).toBe(-1);
@@ -1820,8 +2017,12 @@ describe('writeLine / writeLineSync / write', () => {
       }
     });
 
+    // 【補足】新規ファイル（ENOENT の分岐）では、実装は追記用ハンドル（writer）を自分で開いて検証し、
+    // そのハンドル経由で追記 → sync（ディスクへの書き出し。fsync）→ close する。
+    // appendFile の第 1 引数がパス名ではなくそのハンドル／fd であること、close 後の fd が無効（EBADF）であることを確認する。
     it('appends through the validated writer, then syncs and closes it', async () => {
       // A missing path takes the ENOENT branch, which keeps an explicit writer.
+      // 存在しないパスは ENOENT の分岐に入り、そこでは明示的な書き込みハンドル（writer）を保持する。
       const file = tmpPath('writer-lifecycle');
       let writer: fs.promises.FileHandle | undefined;
       let descriptor: number | undefined;
@@ -1879,6 +2080,8 @@ describe('writeLine / writeLineSync / write', () => {
       }
     });
 
+    // 【補足】ディスクへの書き出し（flush / sync）が失敗した場合、書き込み成功と偽らずにエラーを呼び出し元へ伝え、
+    // それでもハンドルは閉じること。会話記録が永続化されたと誤認すると、クラッシュ時にデータを失う恐れがあるため。
     it('propagates a writer flush failure and still closes the writer', async () => {
       const file = tmpPath('writer-flush-fails');
       const failure = Object.assign(new Error('flush failed'), { code: 'EIO' });
@@ -1906,6 +2109,8 @@ describe('writeLine / writeLineSync / write', () => {
             });
       // Async flushes through the explicit sync(); sync flushes inside
       // appendFileSync's flush:true.
+      // 非同期版は明示的な sync() で書き出し、同期版は appendFileSync の flush:true の内部で書き出す。
+      // 【補足】そのため失敗させる対象が版ごとに異なる（非同期版は handle.sync、同期版は appendFileSync）。
       const flushSpy =
         name === 'writeLine'
           ? undefined
@@ -1924,6 +2129,8 @@ describe('writeLine / writeLineSync / write', () => {
           expect(writer?.fd).toBe(-1);
           // The record reached the file before the flush failed. The failure
           // still propagates instead of being reported as a durable write.
+          // レコードは書き出しの失敗前にファイルへ届いている。それでも失敗は、永続化済みの書き込みとして
+          // 扱われることなく呼び出し元へ伝わる。
           expect(fs.readFileSync(file, 'utf8')).toBe('{"next":true}\n');
         } else {
           expect(closeSpy).toHaveBeenCalledWith(descriptor);
@@ -1936,6 +2143,7 @@ describe('writeLine / writeLineSync / write', () => {
       }
     });
 
+    // 【補足】既存で末尾を読めるファイルの場合は、ハンドルを保持せずパス名指定で追記する（軽い経路）。
     it('appends by pathname without retaining a writer for a readable file', async () => {
       const file = tmpFile('{"existing":true}\n');
       const appendSpy =
@@ -1947,6 +2155,8 @@ describe('writeLine / writeLineSync / write', () => {
         await append(file, { next: true });
         // A retained writer would appear here as a handle/descriptor, so the
         // pathname proves the explicit sync()/close() path did not run.
+        // 書き込みハンドルを保持していればここにはハンドル／ディスクリプタが現れるはずなので、
+        // パス名であることが、明示的な sync()/close() の経路を通らなかった証拠になる。
         expect(appendSpy.mock.calls[0]?.[0]).toBe(file);
         expect(fs.readFileSync(file, 'utf8')).toBe(
           '{"existing":true}\n{"next":true}\n',
@@ -1959,9 +2169,12 @@ describe('writeLine / writeLineSync / write', () => {
     it.runIf(process.platform !== 'win32')(
       'targets the FIFO writer handle and closes it after a failed append',
       async () => {
+        // 【補足】FIFO への追記は、パス名ではなく開いた書き込みハンドル経由で行い（開き直すと別の相手に
+        // つながりうるため【推測】）、追記が失敗してもそのハンドルを閉じることを確認する。
         const fifo = tmpPath('fifo-writer-handle');
         execFileSync('mkfifo', [fifo]);
         // A reader must exist so the append-only open does not block.
+        // 追記専用の open がブロックしないよう、読み手が存在している必要がある。
         const reader = fs.openSync(fifo, tailProbeFlags);
         const failure = Object.assign(new Error('append failed'), {
           code: 'EIO',
@@ -2018,6 +2231,9 @@ describe('writeLine / writeLineSync / write', () => {
       },
     );
 
+    // 【補足】ディスクリプタ経由の read のエラーには Node がファイルパスを付けないので、致命的なエラーで
+    // 追記を中止するときは実装がメッセージに `(file: パス)` を付け足す（どのファイルで失敗したか分かるように）。
+    // 一方、メッセージに既にパスが含まれる場合は重複して付けない（次のテスト）。
     it('names the file when a descriptor-based tail read fails fatally', async () => {
       const original = '{"existing":true}';
       const file = tmpFile(original);
@@ -2072,6 +2288,7 @@ describe('writeLine / writeLineSync / write', () => {
       }
     });
 
+    // 【補足】末尾を読める空ファイルなら区切りの改行は不要（先頭に空行を作らない）。
     it('does not prepend a newline to an existing empty file', async () => {
       const file = tmpFile('');
 
@@ -2081,6 +2298,7 @@ describe('writeLine / writeLineSync / write', () => {
     });
   });
 
+  // 【補足】ここからは describe.each の外。実ファイルで書いて読み戻す基本的な往復（round-trip）テスト。
   it('writeLine round-trips through read() with flush:true appended records', async () => {
     const file = tmpPath('wl');
     await writeLine(file, { kind: 'a', n: 1 });
@@ -2094,12 +2312,16 @@ describe('writeLine / writeLineSync / write', () => {
       { kind: 'c', n: 3 },
     ]);
     // No `}{` glue: each line is its own well-formed record.
+    // `}{` の連結がなく、各行がそれぞれ正しい形式の 1 レコードになっていること。
     const raw = fs.readFileSync(file, 'utf8');
     expect(raw).toBe(
       '{"kind":"a","n":1}\n{"kind":"b","n":2}\n{"kind":"c","n":3}\n',
     );
   });
 
+  // 【補足】前回の追記が途中で中断された（クラッシュ等で書きかけの行が残った）ファイルへ追記する場合、
+  // 末尾検査で改行が無いことを検出して改行を補い、次のレコードが書きかけの行とくっつかないこと。
+  // 読み込むと書きかけの行だけが捨てられ、parent・next・last は失われない。
   it('writeLine preserves the next record after an interrupted append', async () => {
     const parent = { uuid: 'parent' };
     const file = tmpFile(
@@ -2146,6 +2368,8 @@ describe('writeLine / writeLineSync / write', () => {
     );
   });
 
+  // 【補足】write() はファイル全体を原子的（atomic）に置き換える: 一時ファイルに書いてから rename するので、
+  // 途中で落ちても中途半端な内容が残らない。置き換え後に一時ファイルの残骸が無いことも確認する。
   it('write() full-file replaces existing content via atomic write', async () => {
     const file = tmpPath('wf');
     await writeLine(file, { v: 1 });
@@ -2153,10 +2377,12 @@ describe('writeLine / writeLineSync / write', () => {
     expect((await read(file)).length).toBe(2);
 
     // Replace the entire file via the sync write() helper.
+    // 同期版の write() ヘルパーでファイル全体を置き換える。
     write(file, [{ v: 10 }, { v: 20 }, { v: 30 }]);
 
     expect(await read(file)).toEqual([{ v: 10 }, { v: 20 }, { v: 30 }]);
     // No tmp residue from atomicWriteFileSync.
+    // atomicWriteFileSync の一時ファイルが残っていないこと。
     const dirEntries = fs
       .readdirSync(tmpRoot)
       .filter((f) => f.startsWith(path.basename(file)));
@@ -2166,6 +2392,11 @@ describe('writeLine / writeLineSync / write', () => {
   // The other write() tests target the pre-created tmpRoot, so only the
   // parent-dirs case exercises the mkdirSync branch; dropping it would make
   // write() fail with ENOENT only for a brand-new subdirectory.
+  // 他の write() のテストは事前に作成済みの tmpRoot に書くので、mkdirSync の分岐を通るのは
+  // 親ディレクトリ作成のケースだけである。その分岐を消すと、新しいサブディレクトリの場合に限って
+  // write() が ENOENT で失敗するようになる。
+  // 【注意: 実装との差異】このコメントは内容上、直後の「空配列」のテストではなく、
+  // 下の 'write() creates parent dirs when missing' のテストについての説明である（置き場所がずれている）。
   it('write() with an empty array leaves a genuinely empty file', async () => {
     const file = tmpPath('we');
     await writeLine(file, { v: 1 });
@@ -2173,6 +2404,8 @@ describe('writeLine / writeLineSync / write', () => {
 
     // Clearing the file must not leave a stray newline behind: a 1-byte file
     // makes exists() (size > 0) disagree with read() (no records).
+    // ファイルを空にするとき、余計な改行を残してはならない。1 バイトのファイルだと、
+    // exists()（サイズ > 0 で true）と read()（レコードなし）の判定が食い違ってしまう。
     write(file, []);
 
     expect(fs.readFileSync(file, 'utf8')).toBe('');

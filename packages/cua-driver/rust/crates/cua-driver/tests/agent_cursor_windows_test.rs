@@ -3,6 +3,15 @@
 //! Windows でのエージェントカーソルの描画と、
 //! デスクトップへの副作用に関する契約を検証する。
 
+// 【補足】このファイルの役割: Windows 上でエージェントカーソル（エージェントの操作位置を示すオーバーレイ）が
+// 「見えること」と「デスクトップに余計な副作用を与えないこと」を検証する E2E テスト。主な契約:
+//   - カーソルを動かすだけでは、前面ウィンドウ（フォーカス）も本物のマウスポインターも変わらない
+//   - オーバーレイは常に最前面（WS_EX_TOPMOST）の特別なウィンドウにはならず、通常ウィンドウの重なり順（Z オーダー）に従う
+//   - 対象を指定した操作中は、オーバーレイが対象ウィンドウのすぐ上に重なり、他の前面ウィンドウの下に隠れる
+//   - 実際のキーボード・マウス入力が漏れない（NoLeakedInput）
+// 下の `#![cfg(target_os = "windows")]` により、このファイル全体が Windows でのみコンパイルされる。
+// テスト対象アプリには、テスト用ハーネス（WPF 版・Electron 版の CuaTestHarness）を使う。
+// Win32 API（GetForegroundWindow など）は windows クレート経由で `unsafe` ブロック内から直接呼んでいる。
 #![cfg(target_os = "windows")]
 
 use std::ffi::OsStr;
@@ -25,6 +34,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
 };
 
+// 【補足】テストの流れ:
+//   1. WPF ハーネスを起動して前面に出し、その中央へエージェントカーソルを移動する（move のみ）
+//   2. フォーカスと本物のポインター位置が変わっていないこと、オーバーレイが最前面属性を持たず
+//      対象ウィンドウより上にあることを確認する
+//   3. スクリーンショットのカーソル付近 40×40 画素に、十分明るい/色の付いた画素が 5 個以上あるか（＝描画されたか）を確認する
+//   4. 別の Electron ウィンドウを前面に出し、背面の WPF ウィンドウのボタンを background モードでクリックする
+//   5. クリックが対象（counter=1）にだけ届き前面ウィンドウ（counter=0 のまま）に漏れないこと、
+//      Z オーダーが「前面ウィンドウ > オーバーレイ > 対象」となること、前面が奪われないことを確認する
 #[test]
 #[ignore]
 fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
@@ -229,6 +246,9 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
     });
 }
 
+// 【補足】ForegroundSentinel（前面に置いた監視用ウィンドウ）で、カーソルの有効化〜移動の間に
+// フォーカス変化・Z オーダー変化・本物のカーソル移動・入力イベントが起きないことを観測する。
+// エージェントカーソルはあくまで表示用で、利用者の作業を妨げてはならないため。
 #[test]
 #[ignore]
 fn agent_cursor_move_does_not_leak_input() {
@@ -299,6 +319,7 @@ fn agent_cursor_move_does_not_leak_input() {
     });
 }
 
+// 【補足】get_window_state ツールで、ウィンドウのアクセシビリティツリー（Windows では UIA = UI Automation）を取得する。
 fn window_state(driver: &mut McpDriver, target: TargetWindow) -> cua_driver_testkit::ToolResponse {
     let response = driver.call(
         "get_window_state",
@@ -316,6 +337,7 @@ fn window_state(driver: &mut McpDriver, target: TargetWindow) -> cua_driver_test
     response
 }
 
+// 【補足】ツリーのテキストに expected が現れるまで最大 2 秒、50ms 間隔で再取得する（UI 更新の非同期性を吸収）。
 fn wait_for_window_text(
     driver: &mut McpDriver,
     target: TargetWindow,
@@ -336,6 +358,7 @@ fn wait_for_window_text(
     }
 }
 
+// 【補足】センチネルが返した「合格した判定項目」に、必須の 4 項目がすべて含まれることを確認する（判定の取りこぼし防止）。
 fn assert_required_background_oracles(passed: &[OracleKind]) {
     for required in [
         OracleKind::Focus,
@@ -350,6 +373,9 @@ fn assert_required_background_oracles(passed: &[OracleKind]) {
     }
 }
 
+// 【補足】Electron ハーネスを、一時プロファイルディレクトリと空きポート（ポート 0 を bind して OS に割り当てさせる）の
+// CDP（Chrome DevTools Protocol）ポート付きで起動する。spawn_in_job は Windows のジョブオブジェクトに入れて起動し、
+// テスト終了時に子プロセスがまとめて終了するようにする【推測】。戻り値の TempDir はドロップ時に削除されるので保持しておく。
 fn launch_normal_window(driver: &mut McpDriver, label: &str) -> (tempfile::TempDir, TargetWindow) {
     let executable = harness_app("harness-electron", "CuaTestHarness.Electron.exe");
     assert!(
@@ -380,6 +406,7 @@ fn launch_normal_window(driver: &mut McpDriver, label: &str) -> (tempfile::TempD
     (profile, TargetWindow { pid, native_id })
 }
 
+// 【補足】WPF ハーネスを起動し、そのウィンドウが現れるのを待ってプロセス ID とウィンドウハンドルを返す。
 fn launch_wpf_window(driver: &mut McpDriver) -> TargetWindow {
     let executable = harness_app("harness-wpf", "CuaTestHarness.Wpf.exe");
     assert!(
@@ -398,6 +425,7 @@ fn launch_wpf_window(driver: &mut McpDriver) -> TargetWindow {
     TargetWindow { pid, native_id }
 }
 
+// 【補足】ドライバーの bring_to_front ツールでウィンドウを前面に出し、実際に前面になるまで待つ。
 fn bring_to_front(driver: &mut McpDriver, target: TargetWindow) {
     let response = driver.call(
         "bring_to_front",
@@ -415,6 +443,8 @@ fn bring_to_front(driver: &mut McpDriver, target: TargetWindow) {
     );
 }
 
+// 【補足】ウィンドウクラス名 "Cua.AgentCursorOverlay" でオーバーレイのウィンドウを探す。Win32 API は
+// UTF-16 の NUL 終端文字列を要求するので、encode_wide で変換している（"\0" が終端）。
 fn wait_for_overlay() -> HWND {
     let class_name: Vec<u16> = OsStr::new("Cua.AgentCursorOverlay\0")
         .encode_wide()
@@ -448,6 +478,8 @@ fn real_cursor_position() -> (i32, i32) {
     (point.x, point.y)
 }
 
+// 【補足】拡張ウィンドウスタイルに WS_EX_TOPMOST（常に最前面）が付いていないことを確認する。
+// 常に最前面だと、利用者が他のアプリを前に出してもオーバーレイが覆い被さってしまう。
 fn assert_not_topmost(window: HWND) {
     let ex_style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
     assert_eq!(
@@ -457,6 +489,7 @@ fn assert_not_topmost(window: HWND) {
     );
 }
 
+// 【補足】lower から GW_HWNDPREV（Z オーダーで 1 つ上のウィンドウ）を順にたどり、upper に到達すれば true。
 fn window_is_above(upper: HWND, lower: HWND) -> bool {
     let mut cursor = lower;
     loop {
@@ -470,6 +503,7 @@ fn window_is_above(upper: HWND, lower: HWND) -> bool {
     }
 }
 
+// 【補足】条件が真になるまで 25ms 間隔でポーリングし、timeout を超えたら説明付きで失敗する汎用ヘルパー。
 fn wait_until(timeout: Duration, description: &str, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !predicate() {

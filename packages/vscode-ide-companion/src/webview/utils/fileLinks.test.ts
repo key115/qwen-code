@@ -12,6 +12,14 @@ import {
   resolveFileLinkFromAnchor,
 } from './fileLinks.js';
 
+// 【補足】このファイルの役割: fileLinks.ts（チャット中のリンク <a> から「VS Code で開くファイルパス」を取り出す処理）のテスト。
+// 呼び出し元: webview/EmbeddedApp.tsx のクリックハンドラ。ここで得たパスを 'openFile' メッセージとして
+// 拡張ホストに送り、エディタでファイルを開く。判定を誤ると、ファイルが開けない・外部 URL を
+// ファイルとして扱ってしまう・ファイル名中の # が壊れる、といった不具合になる。
+// `@vitest-environment jsdom` により document.createElement で本物に近い <a> 要素を作れる。
+
+// 【補足】テスト用の <a> 要素を作るヘルパー。href に null を渡すと href 属性を付けない
+// （Markdown 描画時のサニタイズで href が除去されたケースを再現するため）。
 function anchorWith(href: string | null, text = ''): HTMLAnchorElement {
   const anchor = document.createElement('a');
   if (href !== null) {
@@ -21,6 +29,11 @@ function anchorWith(href: string | null, text = ''): HTMLAnchorElement {
   return anchor;
 }
 
+// 【補足】normalizeExplicitFileLink: href 文字列をファイルパスに正規化する。検証している規則:
+// 1. file:// スキームを外す（Unix では先頭の / を残し、Windows では C:/... のドライブ形式を保つ）。
+// 2. `#L42` のような行番号フラグメントを `:42` に変換する（エディタで該当行へジャンプするため）。
+// 3. パーセント復号より先に「生の #」でフラグメントを分割する。こうしないと %23（エンコードされた #）が
+//    復号後に # となり、ファイル名の一部なのにフラグメントと誤認されてしまう。
 describe('normalizeExplicitFileLink', () => {
   it('strips the file:// scheme and restores the leading slash', () => {
     expect(normalizeExplicitFileLink('file:///tmp/report.md')).toBe(
@@ -57,6 +70,10 @@ describe('normalizeExplicitFileLink', () => {
   });
 });
 
+// 【補足】resolveFileLinkFromAnchor: <a> 要素全体を見て、ファイルリンクならパスを、そうでなければ null を返す。
+// - file:// / 絶対パス / 既知の拡張子を持つ相対パスはファイルとみなす。
+// - href がサニタイズで消えていればリンクテキストにフォールバックする（その場合テキスト中の # はそのまま）。
+// - https: や mailto: などの外部リンク、'#section' のようなページ内アンカー、ファイルらしくないテキストは null。
 describe('resolveFileLinkFromAnchor', () => {
   it('resolves file:// anchors', () => {
     expect(resolveFileLinkFromAnchor(anchorWith('file:///tmp/a.md'))).toBe(

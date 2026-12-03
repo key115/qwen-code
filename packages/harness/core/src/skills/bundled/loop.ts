@@ -14,6 +14,19 @@
  *   /loop (no interval, no prompt) → Autonomous-loop (ScheduleWakeup + default check)
  */
 
+// 【補足】このファイルの役割（上のヘッダー内 @fileoverview の訳を含む）:
+// `/loop` バンドルスキル。プロンプトやスラッシュコマンドを繰り返し実行させる。
+// 固定間隔モードでは cron サブシステム（CronCreate ツール）、動的ペースモードでは ScheduleWakeup ツールを使う。
+// モードの振り分け:
+//   /loop 5m <prompt>             → 固定間隔（CronCreate。従来からの動作）
+//   /loop <prompt>（間隔なし）      → 動的ペース（ScheduleWakeup。次にいつ起きるかをエージェントが決める）
+//   /loop（間隔もプロンプトもなし） → 自律ループ（ScheduleWakeup + 既定のヘルスチェック）
+// 【注意: 実装との差異】引数が完全に空の場合、実装は loop.md があれば loop.md モード、無ければ使い方
+// （USAGE_MESSAGE）を返す。自律ループになるのは「--durable などのフラグだけ」を渡してプロンプトが空になった場合。
+//
+// 重要な点: このスキル自体はタイマーを登録しない。モデルへの「指示文（プロンプト）」を生成して返し、
+// それを読んだモデルが CronCreate / ScheduleWakeup などのツールを呼ぶことで実際のスケジュールが作られる。
+// 発火時の loop.md 差し込みは cron/cronManager.ts が担当する。index.ts の initBundledSkills() から登録される。
 import {
   CRON_CREATE_TOOL_NAME,
   CRON_DELETE_TOOL_NAME,
@@ -38,6 +51,20 @@ import { CONFIG_DIR } from '../../utils/paths.js';
  * is not given a `Config`, so this is the only handle it has on which session it
  * is running in — and the marker has to be keyed, because a process can host
  * several sessions whose `/loop` and CronCreate calls interleave.
+ *
+ * 日本語
+ * `/loop` が必要とする、起動コンテキスト（activation context）の一部分。
+ *
+ * `simplify.ts` が独自に宣言しているのと同様に、共有せずスキルごとに宣言している。
+ * 各本文生成関数は、`prepareSkillBody` が渡すものの異なる部分を使うため。
+ *
+ * `sessionId` は `/loop` の起点マーカー（origin marker）を対応付けるキー。スキル本文には `Config` が
+ * 渡されないので、どのセッションで動いているかを知る手段はこれしかない。そしてマーカーには
+ * キーが必要である。1 つのプロセスが複数のセッションをホストし、それぞれの `/loop` と CronCreate
+ * 呼び出しが交互に入り混じることがあるため。
+ *
+ * 【注意: 実装との差異】このファイルの getBody では context は `_context` として受け取るだけで
+ * 使われておらず、起点マーカーの処理はここには無い。
  */
 interface LoopBodyContext {
   sessionId: string;
@@ -45,23 +72,33 @@ interface LoopBodyContext {
 
 // ---------------------------------------------------------------------------
 // Constants
+// 定数の定義
 // ---------------------------------------------------------------------------
 
+// 【補足】既定の間隔。現在は実際には使われていない（parseLoopArgs 内で `void DEFAULT_INTERVAL;` として参照のみ）。
 const DEFAULT_INTERVAL = '10m';
 
 /**
  * Recurring tasks auto-expire after this many days (matches
  * DEFAULT_CRON_JITTER_CONFIG.recurringMaxAgeMs / (24*60*60*1000)).
+ *
+ * 日本語
+ * 繰り返しタスクはこの日数が経つと自動的に期限切れになる
+ * （DEFAULT_CRON_JITTER_CONFIG.recurringMaxAgeMs / (24*60*60*1000) と一致させている）。
+ * 【補足】ここの値はユーザーへの確認メッセージに表示するためのもので、実際の期限切れ処理は cron 側の設定で決まる。
  */
 const DEFAULT_MAX_AGE_DAYS = 7;
 
 // Interval detection regex: a number followed by s/m/h/d
+// 間隔を検出する正規表現: 数字の後に s/m/h/d（秒/分/時/日）が続く形。例: 5m, 2h
 const INTERVAL_RE = /^\d+[smhd]$/;
 
 // ---------------------------------------------------------------------------
 // Usage message
+// 使い方メッセージ
 // ---------------------------------------------------------------------------
 
+// 【補足】引数が不正・不足のときに getBody が返す使い方の説明（モデル経由でユーザーに表示される）。
 const USAGE_MESSAGE = `Usage: /loop [interval] <prompt>
 
 Run a prompt or slash command on a recurring interval, or let the agent
@@ -96,23 +133,25 @@ If an explicit interval is provided, defaults to fixed-interval mode.
 
 // ---------------------------------------------------------------------------
 // Mode detection
+// モード判定
 // ---------------------------------------------------------------------------
 
+// 【補足】fixed = 固定間隔（cron）、dynamic = 動的ペース（エージェントが次の起床時刻を決める）。
 type LoopMode = 'fixed' | 'dynamic';
 
 interface ParsedLoopArgs {
   mode: LoopMode;
-  /** For fixed mode: the interval string (e.g. "5m"). For dynamic: undefined. */
+  /** For fixed mode: the interval string (e.g. "5m"). For dynamic: undefined. （固定モードでは間隔文字列（例: "5m"）。動的モードでは undefined。） */
   interval?: string;
-  /** The user's prompt text (after stripping interval/flags). */
+  /** The user's prompt text (after stripping interval/flags). （間隔やフラグを取り除いた後の、ユーザーのプロンプト本文。） */
   prompt: string;
-  /** Whether task should be persisted to disk. */
+  /** Whether task should be persisted to disk. （タスクをディスクに永続化するか。true ならプロセス再起動後も残る。） */
   durable: boolean;
-  /** Custom expiry in days. undefined = permanent (no expiry) when durable, 7d default when not durable. */
+  /** Custom expiry in days. undefined = permanent (no expiry) when durable, 7d default when not durable. （独自の有効期限（日数）。undefined の場合、durable なら無期限、durable でなければ既定の 7 日。） */
   durableDays?: number;
-  /** Stop after this many fires. */
+  /** Stop after this many fires. （この回数だけ発火したら停止する。） */
   maxTurns?: number;
-  /** Stop once this many credits have been spent in total. */
+  /** Stop once this many credits have been spent in total. （累計でこのクレジット数を消費したら停止する。） */
   maxCredits?: number;
 }
 
@@ -123,6 +162,21 @@ interface ParsedLoopArgs {
  * 1. Leading token matches interval pattern → fixed mode
  * 2. Trailing "every <N><unit>" clause → fixed mode
  * 3. Otherwise → dynamic-pacing mode
+ *
+ * 日本語
+ * /loop の引数を解析してモードを決め、間隔とプロンプトを取り出す。
+ *
+ * 優先順位:
+ * 1. 先頭トークンが間隔の形式に一致 → 固定モード
+ * 2. 末尾に "every <N><単位>" 句がある → 固定モード
+ * 3. それ以外 → 動的ペースモード
+ *
+ * 【補足】その前に、フラグ（--durable [Nd]、--permanent / -p、--max-turns N、--max-credits N）を
+ * 先に取り除いておく。具体例:
+ *   "5m /babysit-prs"                   → fixed, interval=5m, prompt="/babysit-prs"
+ *   "check deploy every 20 minutes"     → fixed, interval=20m, prompt="check deploy"
+ *   "--durable 30d 1h /standup"         → fixed, interval=1h, durable=true, durableDays=30
+ *   "monitor CI --max-turns 5"          → dynamic, prompt="monitor CI", maxTurns=5
  */
 function parseLoopArgs(raw: string): ParsedLoopArgs {
   let input = raw;
@@ -131,6 +185,10 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
 
   // Strip --durable [Nd] flag if present
   // Patterns: --durable, --durable 30d, --durable 7d
+  //
+  // 日本語
+  // --durable [Nd] フラグがあれば取り除く
+  // 形式: --durable、--durable 30d、--durable 7d
   const durableMatch = input.match(/(?:^|\s)--durable(?:\s+(\d+)d)?(?:\s|$)/);
   if (durableMatch) {
     durable = true;
@@ -139,13 +197,21 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
     }
     // Remove the matched --durable [Nd] from input. Global, so a repeated flag
     // cannot leave a copy behind for the interval parser to trip over.
+    //
+    // 日本語
+    // 一致した --durable [Nd] を入力から取り除く。g（全体）フラグで置換するので、
+    // フラグが重複していても残りが間隔解析の邪魔をすることはない。
     input = input.replace(/\s*--durable(?:\s+\d+d)?\s*/g, ' ').trim();
   }
 
   // Legacy: --permanent implies durable + no expiry
+  // 旧形式: --permanent は「durable かつ無期限」を意味する
+  // 【補足】-p の除去は `\s*-p\s*` の全体置換なので、プロンプト中の "re-play" のような語の "-p" まで
+  // 取り除かれる可能性がある【推測】（判定は単独トークンの -p だけだが、置換は語中にも一致する）。
   if (/(?:^|\s)--permanent(?:\s|$)/.test(input) || /(?:^|\s)-p(?:\s|$)/.test(input)) {
     durable = true;
     // durableDays remains undefined = permanent
+    // durableDays は undefined のまま = 無期限
     input = input.replace(/\s*--permanent\s*/g, ' ').replace(/\s*-p\s*/g, ' ').trim();
   }
 
@@ -158,6 +224,16 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
   // input, and since "--max-turns" is not an interval the whole line then fell
   // through to dynamic mode carrying flag text inside the prompt. First value
   // wins, which matches how the other flags here behave.
+  //
+  // 日本語
+  // 上限値（ceiling）。間隔を解析する前に取り除く。そうしないと "--max-turns 5" の 5 だけが残り、
+  // 間隔解析が実行頻度と誤読してしまう。ターンは 1 回より安く済むことが多いので、
+  // クレジットは小数を許すが、ターン数は本来整数である。
+  //
+  // 除去は全体（g フラグ）で行う。以前は重複したフラグの 2 つ目が入力に残り、"--max-turns" は間隔では
+  // ないため、行全体がフラグ文字列をプロンプトに含んだまま動的モードに落ちていた。
+  // 最初の値が優先される。これはここにある他のフラグの挙動と同じ。
+  // 【補足】`turnsMatch[1]!` の `!` は非 null アサーション（「ここは undefined ではない」とコンパイラに伝える）。
   let maxTurns: number | undefined;
   const turnsMatch = input.match(/(?:^|\s)--max-turns(?:\s+|=)(\d+)(?:\s|$)/);
   if (turnsMatch) {
@@ -179,6 +255,7 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
   const tokens = input.split(/\s+/);
 
   // Rule 1: Leading token is an interval
+  // ルール 1: 先頭トークンが間隔
   if (tokens[0] && INTERVAL_RE.test(tokens[0])) {
     return {
       mode: 'fixed',
@@ -192,6 +269,7 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
   }
 
   // Rule 2: Trailing "every <N><unit>" or "every <N> <unit-word>"
+  // ルール 2: 末尾が "every <N><単位>" または "every <N> <単位の単語>"（例: every 20m、every 2 hours）
   const trailingMatch = input.match(
     /\s+every\s+(\d+)\s*(s|m|h|d|seconds?|minutes?|hours?|days?)\s*$/i,
   );
@@ -199,6 +277,7 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
     const n = trailingMatch[1];
     let unit = trailingMatch[2].toLowerCase();
     // Normalize unit words to single char
+    // 単位の単語（minutes など）を 1 文字（m など）に正規化する
     if (unit.startsWith('second')) unit = 's';
     else if (unit.startsWith('minute')) unit = 'm';
     else if (unit.startsWith('hour')) unit = 'h';
@@ -211,12 +290,19 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
   // Rule 3: No interval detected → dynamic-pacing mode
   // (DEFAULT_INTERVAL only applies if user explicitly wanted fixed mode
   //  but forgot the interval — handled by the usage message)
+  //
+  // 日本語
+  // ルール 3: 間隔が見つからない → 動的ペースモード
+  // （DEFAULT_INTERVAL は、ユーザーが固定モードを明示的に望んだのに間隔を書き忘れた場合にだけ
+  //  意味を持つが、その場合は使い方メッセージで対応している）
+  // 【補足】`void DEFAULT_INTERVAL;` は未使用定数の lint エラーを避けるための参照。
   void DEFAULT_INTERVAL;
   return { mode: 'dynamic', prompt: input, durable, durableDays, maxTurns, maxCredits };
 }
 
 // ---------------------------------------------------------------------------
 // Fixed-interval prompt (existing CronCreate flow)
+// 固定間隔モードのプロンプト（従来の CronCreate の流れ）
 // ---------------------------------------------------------------------------
 
 /**
@@ -225,6 +311,13 @@ function parseLoopArgs(raw: string): ParsedLoopArgs {
  * The flags are parsed here but applied by the model's tool call, so the prompt
  * has to name the parameters it must pass. A ceiling the user typed and the model
  * then dropped is worse than no flag at all.
+ *
+ * 日本語
+ * 上限パラメータを、値そのものではなく「指示」として表現する。
+ *
+ * フラグの解析はここで行うが、実際に適用するのはモデルが行うツール呼び出しなので、プロンプトの中で
+ * 渡すべきパラメータ名を明示しなければならない。ユーザーが指定した上限をモデルが落としてしまうのは、
+ * フラグが無いよりも悪い。
  */
 function budgetNotes(maxTurns?: number, maxCredits?: number): string {
   let notes = '';
@@ -237,20 +330,32 @@ function budgetNotes(maxTurns?: number, maxCredits?: number): string {
   return notes;
 }
 
+// 【補足】固定間隔モードの指示文を作る。モデルはこれを読み、間隔を cron 式に変換して CronCreate を呼び、
+// 確認メッセージを出した後、最初の発火を待たずに今すぐ 1 回実行する。
+// durable なら durable/permanent/expiresDays、上限フラグがあれば maxTurns/maxCredits を渡すよう指示に含める。
+// 第 3 引数 _hasLoopMdFile は使われない（先頭の _ は「意図的に未使用」の慣習）。
 function buildFixedPrompt(interval: string, prompt: string, _hasLoopMdFile: boolean, durable: boolean, durableDays?: number, maxTurns?: number, maxCredits?: number): string {
   // Note: loop.md sentinel is NOT injected here. If the user provides their own
   // prompt, it should be used verbatim. loop.md injection only applies when
   // /loop is called without any prompt (handled by buildLoopMdPrompt).
+  //
+  // 日本語
+  // 注意: loop.md のセンチネル（置き換え用の目印文字列）はここでは差し込まない。ユーザーが自分で
+  // プロンプトを渡した場合はそれをそのまま使うべきだから。loop.md の差し込みは、/loop がプロンプト
+  // なしで呼ばれた場合にだけ行う（buildLoopMdPrompt が担当）。
 
   // Build durable/permanent CronCreate parameters
+  // CronCreate に渡す durable/permanent 関連のパラメータ指示を組み立てる
   let durableNotes = '';
   if (durable) {
     durableNotes += '\n   - `durable`: `true` (persist to disk, survives restarts)';
     if (durableDays === undefined) {
       // No expiry specified = permanent
+      // 期限の指定なし = 無期限
       durableNotes += '\n   - `permanent`: `true` (no auto-expiry)';
     } else {
       // Custom expiry in days — passed through to CronCreate's expiresDays
+      // 日数による独自の期限。CronCreate の expiresDays にそのまま渡す
       durableNotes += `\n   - \`expiresDays\`: \`${durableDays}\` (auto-expires ${durableDays} days from now)`;
     }
   }
@@ -288,11 +393,20 @@ Supported suffixes: \`s\` (seconds, rounded up to nearest minute, min 1), \`m\` 
 
 // ---------------------------------------------------------------------------
 // Dynamic-pacing prompt (ScheduleWakeup flow)
+// 動的ペースモードのプロンプト（ScheduleWakeup の流れ）
 // ---------------------------------------------------------------------------
 
+// 【補足】動的ペースモードの指示文を作る。ループの 1 回分の流れ:
+//   1. タスクを今すぐ実行する。
+//   2. イベント待ち（CI 完了など）なら Monitor ツールを persistent で 1 度だけ仕掛ける。
+//   3. 最後に ScheduleWakeup を呼んで次回の起床を予約する（prompt に同じ文言を渡すので次回もこのスキルに入る）。
+//      呼ばなければループは終わる。完了時は stop: true で明示的に止め、Monitor や cron も片付ける。
+// Monitor = イベント駆動、ScheduleWakeup = 時間駆動の保険（ハートビート）として併用する設計。
 function buildDynamicPrompt(prompt: string, _hasLoopMdFile: boolean, maxTurns?: number, maxCredits?: number): string {
   // No sentinel injection when user provides their own prompt.
   // loop.md sentinel is only used in buildLoopMdPrompt() (no-args case).
+  // ユーザーが自分でプロンプトを渡した場合はセンチネルを差し込まない。
+  // loop.md のセンチネルは buildLoopMdPrompt()（引数なしの場合）でのみ使う。
   return `# /loop — dynamic-pacing mode
 
 You are entering a self-paced loop. You will execute the task, then decide when to check again using ${SCHEDULE_WAKEUP_TOOL_NAME}.
@@ -331,8 +445,11 @@ Decide what makes the next iteration worth running — a passage of time, or an 
 
 // ---------------------------------------------------------------------------
 // loop.md default prompt (auto-start when loop.md exists in the config dir)
+// loop.md による既定プロンプト（設定ディレクトリに loop.md があれば自動で開始）
 // ---------------------------------------------------------------------------
 
+// 【補足】ScheduleWakeup の prompt にはセンチネル `<<loop.md-dynamic>>` を渡させる。発火時に
+// cron/cronManager.ts がこれを loop.md の最新内容に展開する（内容が変わっていなければリマインダーのみ）。
 function buildLoopMdPrompt(): string {
   return `# /loop — loop.md task list mode (dynamic-pacing)
 
@@ -357,8 +474,11 @@ The user has a \`${CONFIG_DIR}/loop.md\` file defining their loop task list. You
 
 // ---------------------------------------------------------------------------
 // Autonomous-loop prompt (no user prompt, no loop.md)
+// 自律ループのプロンプト（ユーザーのプロンプトも loop.md も無い場合）
 // ---------------------------------------------------------------------------
 
+// 【補足】汎用のプロジェクト健全性チェックを 30 分間隔で繰り返させる。センチネル
+// `<<autonomous-loop-dynamic>>` は発火時に cron/cronManager.ts が取り除く（自律モードにファイル注入は無い）。
 function buildAutonomousPrompt(): string {
   return `# /loop — autonomous-loop mode (dynamic-pacing)
 
@@ -383,8 +503,11 @@ You are entering an autonomous self-paced loop with no specific user task. Perfo
 
 // ---------------------------------------------------------------------------
 // Skill registration
+// スキル登録
 // ---------------------------------------------------------------------------
 
+// 【補足】whenToUse があるので、ユーザーが「5 分ごとに確認して」と頼んだ場合などにモデルが自発的に
+// このスキルを使える（disableModelInvocation を指定していない）。
 export function registerLoopSkill(registrar: BundledSkillRegistrar): void {
   registrar.registerBundledSkill({
     name: 'loop',
@@ -400,6 +523,7 @@ export function registerLoopSkill(registrar: BundledSkillRegistrar): void {
       const trimmed = (args ?? '').trim();
 
       // No args: if loop.md exists, use it as default task list
+      // 引数なし: loop.md があれば、それを既定のタスク一覧として使う
       if (!trimmed) {
         const loopMd = await hasLoopMd();
         if (loopMd) {
@@ -411,6 +535,8 @@ export function registerLoopSkill(registrar: BundledSkillRegistrar): void {
       const parsed = parseLoopArgs(trimmed);
 
       // Check if loop.md exists to determine sentinel type
+      // センチネルの種類を決めるため loop.md の有無を確認する
+      // 【補足】現在は build*Prompt 側で引数を使っていないため、結果は実質的に未使用。
       const loopMdExists = await hasLoopMd();
 
       if (parsed.mode === 'fixed') {
@@ -421,8 +547,10 @@ export function registerLoopSkill(registrar: BundledSkillRegistrar): void {
       }
 
       // Dynamic-pacing mode
+      // 動的ペースモード
       if (!parsed.prompt.trim()) {
         // No prompt = autonomous loop
+        // プロンプトなし = 自律ループ（例: "/loop --durable" のようにフラグだけを渡した場合）
         return buildAutonomousPrompt();
       }
       return buildDynamicPrompt(parsed.prompt, loopMdExists, parsed.maxTurns, parsed.maxCredits);

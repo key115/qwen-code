@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エントリポイント qwen.tsx の main() から始まる起動処理のうち、
+// 「プロセス単位の準備」と「終了時の後始末（cleanup）」の扱いを検証する。
+// main() が呼ぶ依存（設定読み込み・Config 生成・Ink 描画・ACP サーバー・stdin 読み取り・セッション操作など）は
+// ほぼ全てモックにして、副作用なしに起動の流れだけを追えるようにしている。
+// 起動の後半は startup/rootCommandHandler.ts の handleRootCommand() が担う（下の runCliStartup() 参照）。
+// loadSettings は vi.mock より先に参照されるため vi.hoisted() で先に作っている。
 const loadSettings = vi.hoisted(() => vi.fn());
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { main } from './qwen.js';
@@ -20,12 +26,15 @@ import {
   type HookSystem,
 } from '@qwen-code/core';
 
+// 【補足】ACP（Agent Client Protocol: エディタなど外部クライアントとの通信プロトコル）サーバーの起動関数をスパイにする。
 const acpMocks = vi.hoisted(() => ({ runAcpServer: vi.fn() }));
 
 vi.mock('./acp/acpServer.js', () => ({
   runAcpServer: acpMocks.runAcpServer,
 }));
 
+// 【補足】core の本物を読み込んだ上で（importOriginal）、端末出力・標準入出力の差し替え・マウスイベント・
+// 代替画面（alternate screen）・プロキシ取得など端末やプロセスに副作用を与える関数だけをダミーにする。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@qwen-code/core')>();
   return {
@@ -52,6 +61,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   };
 });
 
+// 【補足】Ink（端末向け React レンダラー）の render() をダミーにし、実際に TUI を描画しないようにする。
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
   return {
@@ -65,6 +75,7 @@ vi.mock('ink', async (importOriginal) => {
   };
 });
 
+// 【補足】設定ファイルを読まず、空に近い設定オブジェクトを返すようにする。
 vi.mock('./config/settings.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./config/settings.js')>();
   return {
@@ -82,6 +93,7 @@ vi.mock('./config/settings.js', async (importOriginal) => {
   };
 });
 
+// 【補足】Config（実行時設定）の生成をモックにする。各テストで loadCliConfig の戻り値を buildMockConfig() に差し替える。
 vi.mock('./config/config.js', () => ({
   initializeUserResources: vi.fn(async () => {}),
   loadCliConfig: vi.fn().mockResolvedValue({
@@ -137,6 +149,8 @@ vi.mock('./headlessSession.js', () => ({
   runHeadlessSession: vi.fn().mockResolvedValue(undefined),
 }));
 
+// 【補足】終了時の後始末の登録関数をスパイにする。registerSessionEndCleanup に登録されたコールバックを
+// テストで取り出して直接実行し、SessionEnd フックの呼ばれ方を確認するため。
 vi.mock('./utils/cleanup.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./utils/cleanup.js')>();
   return {
@@ -156,6 +170,7 @@ vi.mock('./utils/readStdin.js', () => ({
   readStdin: vi.fn(async () => ''),
 }));
 
+// 【補足】起動後に遅延実行される掃除処理（古いセッション等の削除）の開始・取り消しをスパイにする。
 vi.mock('./utils/deferredStartupTasks.js', () => ({
   cancelDeferredStartupCleanup: vi.fn(),
   startDeferredStartupCleanup: vi.fn(),
@@ -207,6 +222,14 @@ describe('qwen.tsx main function cleanup', () => {
   async function runCliStartup(): Promise<void> {
     // 命令树被打桩，main 不会经根 action 调 handleRootCommand；用工厂回捕同一个
     // Framework，使显式调用复用 main 的入口资源，避免二次装载插件 Registry。
+    //
+    // 日本語
+    // コマンドツリーがスタブなので、main() はルートのアクション経由で handleRootCommand を呼ばない。
+    // そこでファクトリで main() が作ったものと同じ Framework を捕まえ、明示的な呼び出しでも
+    // main() の入口で用意したリソースを再利用し、プラグインのレジストリを二重に読み込まないようにする。
+    // 【補足】手順: 1) createFramework 経由で main() を実行し Framework を捕捉
+    // 2) モック createCommand に渡された引数（設定と起動関数）を取り出す
+    // 3) テストが setCliArgs() で決めた引数で handleRootCommand() を呼ぶ。
     let framework!: AppFramework;
     const createFramework: NonNullable<CliOptions['createFramework']> = (
       signal,
@@ -230,6 +253,8 @@ describe('qwen.tsx main function cleanup', () => {
     );
   }
 
+  // 【補足】--acp 指定時は ACP サーバーを 1 回起動し、遅延掃除処理を 5 秒後・ref: false
+  // （タイマーがプロセス終了を妨げない設定）で予約することを確認する。
   it('starts ACP without app initialization', async () => {
     const { loadCliConfig } = await import('./config/config.js');
     const { startDeferredStartupCleanup } = await import(
@@ -258,6 +283,9 @@ describe('qwen.tsx main function cleanup', () => {
   });
 
   // skip: 现存失败
+  // （上の行の訳）skip: 既存の失敗のため一時的にスキップ中。
+  // 【補足】--delete-session では、削除対象のセッションを特定する前に遅延掃除処理を走らせない（対象を先に消してしまわない）ことを確認するテスト。
+  // process.exit を例外に置き換えて、終了コード 0 で終わることを検証している。
   it.skip('does not run session cleanup before --delete-session resolves the target', async () => {
     const { loadCliConfig } = await import('./config/config.js');
     const { deleteSession } = await import('./utils/sessions.js');
@@ -290,6 +318,9 @@ describe('qwen.tsx main function cleanup', () => {
   });
 
   // skip: 现存失败
+  // （上の行の訳）skip: 既存の失敗のため一時的にスキップ中。
+  // 【補足】非対話モードの終了時、登録された後始末が SessionEnd フック（ユーザー定義のフック処理）の完了を待ち、
+  // フックを 1 回だけ発火することを確認するテスト。フックの完了 Promise を手動で解決するまで後始末が終わらないことを見ている。
   it.skip('should await the SessionEnd hook exactly once in non-interactive mode', async () => {
     const { loadCliConfig } = await import('./config/config.js');
     const { registerSessionEndCleanup } = await import('./utils/cleanup.js');
@@ -342,6 +373,7 @@ describe('qwen.tsx main function cleanup', () => {
     );
   });
 
+  // 【補足】起動処理が参照する Config のメソッドを一通りダミーで用意し、テストごとに overrides で必要な部分だけ上書きする。
   function buildMockConfig(overrides: Partial<Config> = {}): Config {
     return Object.assign(createMockConfig(), {
       isInteractive: vi.fn(() => false),
@@ -379,6 +411,9 @@ describe('qwen.tsx main function cleanup', () => {
   }
 });
 
+// 【補足】設定サービスの resolve() を、モックの loadSettings() に委譲するよう差し替える。
+// 読み込み元（sources）が既定（3 つ or 未指定）なら引数を省略して呼ぶ。
+// vi.mock はファイル末尾に書いても先頭へ巻き上げられるので、記述位置に関係なく有効。
 vi.mock('./config/createCliSettingsService.js', async (original) => {
   const actual =
     await original<typeof import('./config/createCliSettingsService.js')>();

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ShellSnapshot.ts の createAndSaveSnapshot() のうち、
+// 「子プロセス（シェル）の起動方法・タイムアウト・キャンセル・ログ」を検証する単体テスト。
+// シェルスナップショットとは、ユーザーの .bashrc 等を一度だけ読み込んで関数・エイリアス・シェルオプション・PATH を
+// ファイルに保存し、以降のコマンド実行では login シェルを毎回起動する代わりにそのファイルを source する仕組み。
+// utils/shell/bashProvider.ts から起動時に呼ばれ、失敗時は undefined を返して login シェル方式にフォールバックする。
+// 本ファイルでは node:child_process の spawn をモックし、本物のシェルを起動せずに
+// 「どんな引数で spawn したか」「子プロセスの出力・終了イベントにどう反応するか」を確認する。
+// 実際にシェルを動かす結合寄りのテストは ShellSnapshot.test.ts にある。
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
@@ -22,12 +30,15 @@ import {
 } from './ShellSnapshot.js';
 import { runLogger } from '../runLogger.js';
 
+// 【補足】vi.hoisted() はモック用オブジェクトを vi.mock より先に（ファイル先頭へ巻き上げて）作るための仕組み。
+// vi.mock のファクトリはモジュール読み込み時に実行されるため、通常の const だとまだ初期化されていない。
 const mocks = vi.hoisted(() => ({
   spawn: vi.fn(),
   getPlatform: vi.fn(() => 'linux'),
   killProcessGroup: vi.fn(async () => {}),
 }));
 
+// 【補足】child_process は本物を読み込んだうえで spawn だけ差し替える（部分モック）。
 vi.mock('node:child_process', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('node:child_process')>();
@@ -37,14 +48,18 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
+// 【補足】OS 判定（getPlatform）をテストごとに 'linux' / 'windows' に切り替えるためのモック。
 vi.mock('../platform.js', () => ({
   getPlatform: mocks.getPlatform,
 }));
 
+// 【補足】プロセスグループごと kill する処理（killProcessGroup）をモックし、呼び出し引数だけ検証する。
 vi.mock('../process-utils.js', () => ({
   killProcessGroup: mocks.killProcessGroup,
 }));
 
+// 【補足】偽の子プロセス。EventEmitter に pid / stdout / stderr / kill を足して ChildProcess に見せかける。
+// TypeScript の interface は構造的型付け（structural typing）なので、必要なプロパティさえあれば代用できる。
 interface MockChild extends EventEmitter {
   pid: number;
   stdout: PassThrough;
@@ -66,6 +81,7 @@ function createMockChild(pid: number = 1234): MockChild {
   return child;
 }
 
+// 【補足】子プロセスの終了を再現するヘルパー。本物の ChildProcess と同様に 'exit' → 'close' の順でイベントを発火する。
 function completeMockChild(
   child: MockChild,
   code: number | null,
@@ -78,6 +94,8 @@ function completeMockChild(
 describe('ShellSnapshot process options', () => {
   let tmpDir: string;
 
+  // 【補足】各テストの前に一時ディレクトリをスナップショット保存先に設定し、モックを初期化する。
+  // 既定の spawn は「マイクロタスク（queueMicrotask）で直ちに終了コード 1 で終わる子プロセス」を返す。
   beforeEach(async () => {
     tmpDir = await mkdtemp(path.join(os.tmpdir(), 'snapshot-spawn-test-'));
     setSnapshotsDir(tmpDir);
@@ -93,12 +111,14 @@ describe('ShellSnapshot process options', () => {
     });
   });
 
+  // 【補足】保存先の上書きを解除し、spyOn を戻し、一時ディレクトリを削除する。
   afterEach(async () => {
     _resetSnapshotsDirForTest();
     vi.restoreAllMocks();
     await rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】Windows でスナップショット用シェルのコンソールウィンドウが表示されないよう windowsHide: true で spawn することを確認する。
   it('hides the snapshot shell window', async () => {
     await createAndSaveSnapshot('/bin/bash');
 
@@ -109,6 +129,10 @@ describe('ShellSnapshot process options', () => {
     );
   });
 
+  // 【補足】スナップショット失敗時の警告ログを検証する。
+  // - login シェルへのフォールバック（fallback=login_shell）と最後に到達した段階（last_phase）が記録されること
+  // - stderr は「行番号とエラー種別」だけに要約され、コマンドの値（ここでは private-value）はログに漏れないこと
+  // （.bashrc 内の秘密情報がログに残るのを防ぐため）
   it('logs bounded error context and fallback without exposing shell operands', async () => {
     const warn = vi.spyOn(runLogger, 'warn').mockImplementation(() => {});
     mocks.spawn.mockImplementation(() => {
@@ -127,6 +151,13 @@ describe('ShellSnapshot process options', () => {
     expect(logs).not.toContain('private-value');
   });
 
+  // 【補足】生成されるスナップショットスクリプトの中身を検証する。
+  // - 関数・エイリアスは bash 組み込みコマンド（builtin compgen / declare -f / alias -p）で取得し、
+  //   プロセス置換 `< <(...)` やパイプ（| grep, | base64）を使わないこと
+  //   （ユーザー定義の同名関数やパイプ用サブプロセスの影響・環境差を避けるため）
+  // - 一時ファイル（.sh.capture）経由で書き出すこと
+  // - 各段階の開始/完了マーカー（:config_source_start など）が出力されること。これは遅延・タイムアウト時に
+  //   「どこまで進んだか」を診断するのに使われる
   it('captures bash builtins without process substitution', async () => {
     vi.spyOn(os, 'homedir').mockReturnValue(tmpDir);
     await writeFile(
@@ -167,6 +198,8 @@ describe('ShellSnapshot process options', () => {
     expect(snapshotScript).toContain(':verify_done');
   });
 
+  // 【補足】Windows（Git Bash 等）では PATH に空白などが含まれうるため、printf %q でシェル用にクォートして
+  // export PATH= を書き出すことを確認する。また Windows では detached: false で起動すること。
   it('shell-quotes the login PATH captured on Windows', async () => {
     mocks.getPlatform.mockReturnValue('windows');
     vi.spyOn(os, 'homedir').mockReturnValue(tmpDir);
@@ -187,6 +220,12 @@ describe('ShellSnapshot process options', () => {
     );
   });
 
+  // 【補足】処理が遅い（SNAPSHOT_SLOW_THRESHOLD_MS 超過）ときの警告に、最後に完了した段階が含まれることを確認する。
+  // 手順:
+  // 1. setTimeout を spyOn して実際には待たず、登録されたタイマーを配列に溜める
+  // 2. spawn に渡されたスクリプトからランダムなマーカートークン（__QWEN_SNAPSHOT_PHASE_xxx__）を取り出す
+  // 3. 子プロセスの stdout に「トークン:段階名」を書いて段階の進行を再現する（ユーザーの出力行は無視される）
+  // 4. 遅延しきい値のタイマーを手動で発火し、警告に last_phase と phases 履歴が出ることを確認
   it('includes the last completed shell phase in slow diagnostics', async () => {
     const timers: Array<{ callback: () => void; delay: number }> = [];
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(
@@ -233,6 +272,7 @@ describe('ShellSnapshot process options', () => {
     await expect(snapshotPromise).resolves.toBeUndefined();
   });
 
+  // 【補足】遅延しきい値を超えても警告を出すだけで、シェルを kill しないことを確認する（遅いだけで成功する可能性があるため）。
   it('logs slow initialization without terminating the shell', async () => {
     const timers: Array<{ callback: () => void; delay: number }> = [];
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(
@@ -261,6 +301,11 @@ describe('ShellSnapshot process options', () => {
     await expect(snapshotPromise).resolves.toBeUndefined();
   });
 
+  // 【補足】ハードタイムアウト（SNAPSHOT_HARD_TIMEOUT_MS）到達時の挙動を検証する。
+  // 1. タイムアウトのタイマーを手動発火すると、プロセスグループへ SIGKILL が要求される
+  // 2. 子プロセスの close を待たずに Promise は undefined で解決する（起動全体を止めないため）
+  // 3. killProcessGroup の完了（releaseTreeKill）後に、本体へも SIGKILL し、遅れて書かれた不完全なスナップショットファイルを削除する
+  // 4. その後に close イベントが遅れて届いても、完了までの時間がログに出るだけで問題にならない
   it('settles snapshot creation at the hard timeout without waiting for child close', async () => {
     const timers: Array<{ callback: () => void; delay: number }> = [];
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(
@@ -313,6 +358,8 @@ describe('ShellSnapshot process options', () => {
       expect.stringMatching(/fallback=login_shell.*line=3:command not found/),
     );
 
+    // （日本語）論理的には決着した後、プロセスツリーの終了が完了する前に子プロセスがまたファイルを書いた状況を再現する。
+    // 終了後のクリーンアップ処理がそのファイルを削除する。
     // Simulate the child writing again after logical settlement but before
     // process-tree termination finishes. Post-termination cleanup removes it.
     await writeFile(snapshotPath!, 'late partial snapshot');
@@ -325,6 +372,7 @@ describe('ShellSnapshot process options', () => {
       });
     });
 
+    // （日本語）プロバイダーがすでにフォールバックした後でも、遅れて close イベントが届くことがある。
     // A late close may still arrive after the provider has already fallen back.
     completeMockChild(child, null, 'SIGKILL');
     expect(warn).toHaveBeenCalledWith(
@@ -334,6 +382,8 @@ describe('ShellSnapshot process options', () => {
     );
   });
 
+  // 【補足】中断（abort）時にプロセスツリーの終了（killProcessGroup）が失敗しても、
+  // 少なくとも先頭プロセス本体には SIGTERM を送り、失敗を警告ログに残すことを確認する。
   it('still terminates the snapshot leader when tree termination fails', async () => {
     const abortController = new AbortController();
     const child = createMockChild(54321);
@@ -357,6 +407,8 @@ describe('ShellSnapshot process options', () => {
     completeMockChild(child, null, 'SIGTERM');
   });
 
+  // 【補足】初期化中に AbortSignal で中断すると、プロセスグループへ SIGTERM を送り、
+  // 途中まで書かれたスナップショットファイルを削除して undefined を返すことを確認する。
   it('cancels initialization and removes a partial snapshot', async () => {
     const abortController = new AbortController();
     const child = createMockChild(54321);

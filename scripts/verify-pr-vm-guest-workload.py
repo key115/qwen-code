@@ -24,6 +24,40 @@ Responsibilities (all fail-closed):
      validate triad invariants, and fall back to a `verify-pr-check`-compliant
      `inconclusive` report on agent failure or malformed output.
 """
+# 日本語（上の docstring の訳）
+# NIC（ネットワークカード）を持たない `/verify-pr` 用 microVM のための、標準 `qwen` CLI を
+# 使うゲストワークロード。
+#
+# manifest・bundle・entropy の取得、隔離チェック、git ワークスペースの展開、ループバックの
+# `model-bridge` 起動がすべて成功した後に、microVM 内で `verify-pr-vm-guest-runner.py` から起動される。
+#
+# 責務（いずれも失敗時は安全側に倒す fail-closed）:
+#   1. manifest と環境変数を読み、ループバックのモデル接続情報と CLI を検証する。
+#   2. 許可リストで絞った `manifest.prContext` から、読み取り専用の `$QWEN_VERIFY_CONTEXT`
+#      （`pr.json` と任意の `previous-report.md`）を書き出す。
+#   3. ワークスペース内の `.qwen/` を、堅牢化した `git archive` で `baseRefOid` 時点の内容に
+#      固定する（base 側に `.qwen/` が無くても、PR ブランチ側の `.qwen/` は必ず削除する）。
+#   4. 新しい `agent-home/.qwen/settings.json` と `scratch/` を用意し、UID 0 で動いている場合は
+#      ゲストの root 権限を捨てて `node` ユーザーになる（`inputs/`、`artifacts/`、
+#      `verify-context/`、`.qwen/` は PR のコードから保護したまま）。
+#   5. 認証情報を取り除いた環境で、リリース版の `qwen` CLI をループバックのモデルプロキシに向けて
+#      実行する。プロセスグループ単位のタイムアウトで実行時間を制限する。
+#   6. 生成された成果物を、ホスト側コレクターの許可リスト（`report.md`、`verdict.txt`、
+#      `assertions.json`、`mutations.json`、`comment.md`、正しい PNG の
+#      `evidence/<NN>-<kebab>.png`、`logs/<flat>.*`）で絞り込み・無害化し、3 点セット（triad）の
+#      整合性を検証する。エージェントが失敗した場合や出力が不正な場合は、`verify-pr-check` に
+#      準拠した `inconclusive`（判定不能）レポートで代替する。
+#
+# 【補足】このファイルの役割:
+#   VM 内で実際に「AI エージェント（qwen CLI）に PR を検証させる」部分。前段の
+#   scripts/verify-pr-vm-guest-runner.py が入力取得と隔離チェックを済ませた後、本スクリプトを
+#   子プロセスとして起動し、終了コードと artifacts ディレクトリを受け取ってホストへアップロードする。
+#   ホスト側では scripts/verify-pr-vm-collector.mjs が成果物を受け取り、
+#   scripts/verify-pr-check.mjs がレポートの構造を検証する。本スクリプトの各チェックはそれらと
+#   同じ規則に合わせてあり、ここで弾かないとホスト側でラウンド全体が失敗扱いになる。
+#   設計上の重要点は「PR のコードは信用しない」こと。PR が .qwen/ のスキルやフックを差し替えたり、
+#   成果物にトークンを埋め込んで持ち出したりできないよう、多重の防御を入れている。
+#   テスト: scripts/tests/verify-pr-vm-guest-workload.test.js
 
 import hashlib
 import io
@@ -43,9 +77,11 @@ import time
 import urllib.parse
 import zlib
 
+# 【補足】workload-summary.json に書くスキーマ識別子と、モデル ID・コミット ID の形式チェック用正規表現。
 SCHEMA_VERSION = "verify-pr-guest-workload-v1"
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}$")
 OID_RE = re.compile(r"^[0-9a-f]{40}$")
+# 【補足】エージェントが出力してよい最上位ファイル名（コレクターの許可リストと一致させる）。
 TOP_LEVEL_CONTRACTED = (
     "verdict.txt",
     "assertions.json",
@@ -54,10 +90,15 @@ TOP_LEVEL_CONTRACTED = (
     "mutations.json",
 )
 TOP_LEVEL_ALLOWED = frozenset(TOP_LEVEL_CONTRACTED)
+# 【補足】成果物中に見つかったラウンド用トークンを置き換える伏せ字。
 REDACTED_TOKEN_PLACEHOLDER = "<redacted-round-token>"
+# 【補足】境界（隔離の証明）を表すファイル名。これらはホスト側が VM 終了後に自ら記録するもので、
+# VM 内のエージェントが書いたものは偽装の恐れがあるため収集しない。
 AUTHORITY_FILENAMES = frozenset(
     {"boundary.json", "boundary-gate.json", "execution-record.json"}
 )
+# 【補足】証拠画像は "01-login-page.png" のような連番+ケバブケース名、ログは
+# サブディレクトリを持たない平坦な名前で拡張子 .log/.txt/.json のみ許可する。
 EVIDENCE_PNG_RE = re.compile(r"^[0-9]{2}-[a-z0-9][a-z0-9-]{0,61}\.png$")
 LOG_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\.(?:log|txt|json)$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -82,18 +123,26 @@ PNG_SAFE_CHUNKS = frozenset(
         b"pHYs",
     }
 )
+# 【補足】verdict.txt に書ける判定値と、失敗の帰属先（PR 自体／環境／検証ハーネス）。
 VALID_VERDICTS = frozenset({"merge-ready", "findings", "blocked", "inconclusive"})
 VALID_ATTRIBUTIONS = frozenset({"pr", "environment", "harness"})
 
+# 【補足】既定の上限値。エージェント実行は 540 秒、収集ファイルは最大 32 個・1 ファイル 2MiB・
+# 合計 20MiB、エージェントのログは末尾 256KiB まで。ホスト側コレクターの上限に合わせている。
 DEFAULT_AGENT_TIMEOUT_SECONDS = 540
 DEFAULT_MAX_COLLECTOR_FILES = 32
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_TOTAL_BYTES = 20 * 1024 * 1024
 DEFAULT_MAX_AGENT_LOG_BYTES = 256 * 1024
 
+# 【補足】ANSI エスケープシーケンス（端末の色付けやカーソル移動）を除去する正規表現。
+# OSC（\x1b]...）、CSI（\x1b[...）、単発の ESC シーケンスの 3 種類。
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ANSI_SINGLE_RE = re.compile(r"\x1b[@-Z\\-_]")
+# 【補足】PR のコードが用意したリポジトリ設定で任意コマンドを実行されないよう、git 実行時に
+# 付ける設定上書き。フック・fsmonitor・認証ヘルパー・LFS フィルターなど、git が外部コマンドを
+# 起動しうる設定をすべて無効化する。
 HARDENED_GIT_FLAGS = (
     "-c",
     "core.hooksPath=/dev/null",
@@ -121,6 +170,11 @@ def sanitize_collector_text(text):
     keeps TAB (9), LF (10), CR (13), and printable/UTF-8 bytes >= 32 excluding
     DEL (127).
     """
+    # 日本語（上の docstring の訳）
+    # ANSI エスケープシーケンスと、コレクターが許可しない制御バイトを取り除く。
+    # `scripts/verify-pr-vm-collector.mjs` の `hasDisallowedControlByte` と同じ規則で、
+    # TAB（9）、LF（10）、CR（13）と、DEL（127）を除く 32 以上の印字可能文字／UTF-8 を残す。
+    # 【補足】戻り値は (除去後の文字列, 変更があったか) のタプル。
     cleaned = ANSI_OSC_RE.sub("", text)
     cleaned = ANSI_CSI_RE.sub("", cleaned)
     cleaned = ANSI_SINGLE_RE.sub("", cleaned)
@@ -134,6 +188,8 @@ def sanitize_collector_text(text):
     return result, (result != text)
 
 
+# 【補足】git を実行するための最小限の環境変数。システム／グローバルの git 設定を読まない
+# （GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null）ようにし、対話プロンプトも無効にする。
 def _git_env(home_dir):
     return {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -148,6 +204,8 @@ def _git_env(home_dir):
 
 def _safe_remove_path(path):
     """Removes a file, symlink, or directory tree without following symlinks."""
+    # 日本語: ファイル・シンボリックリンク・ディレクトリツリーを、リンクをたどらずに削除する。
+    # 【補足】lstat で判定するので、リンクは「リンク自体」だけが消え、リンク先は消えない。
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -164,6 +222,17 @@ def pin_base_qwen_dir(repo_dir, base_oid, home_dir):
     If `base_oid` has no `.qwen` tree, any PR-branch `.qwen` is still removed
     so a PR cannot inject custom skills or hooks.
     """
+    # 日本語（上の docstring の訳）
+    # `<repo>/.qwen` を `git archive` で取り出した `base_oid` 時点のものに置き換える。
+    # `base_oid` に `.qwen` ツリーが無い場合でも、PR ブランチ側の `.qwen` は削除する。
+    # こうして PR が独自のスキルやフックを注入できないようにする。
+    # 【補足】処理の流れ:
+    #   1. 既存の .qwen を削除する（PR 側の内容を残さない）。
+    #   2. `git cat-file -e <base>:.qwen` で base に .qwen があるか確認。無ければ終了。
+    #   3. `git archive` で .qwen を tar として取得し、メモリ上で 1 エントリずつ検証しながら展開する。
+    #      パスが .qwen の外へ出る（".." や絶対パス、外を指すシンボリックリンク）エントリは拒否する
+    #      （いわゆる tar のパストラバーサル対策）。
+    #   4. verify-pr スキル（SKILL.md）の SHA-256 先頭 12 桁を記録する（レポートのフッターに使う）。
     if not OID_RE.fullmatch(base_oid):
         raise RuntimeError("base_oid must be a 40-char lowercase hex commit OID")
     repo_path = Path(repo_dir).resolve()
@@ -261,8 +330,12 @@ def pin_base_qwen_dir(repo_dir, base_oid, home_dir):
     return {"pinned": True, "baseQwenPresent": True, "skillSha256": skill_sha}
 
 
+# 【補足】エージェントが読む PR メタデータを context_dir に書き出す。pr.json には
+# repo・番号・base/head の OID と、prContext のうち許可されたキー（title/body/author/commits）だけを入れる。
+# 前回の検証レポートがあれば previous-report.md として保存し、再検証ラウンドの材料にする。
 def write_verify_context_files(context_dir, manifest):
     """Writes read-only `pr.json` and optional `previous-report.md`."""
+    # 日本語: 読み取り専用の `pr.json` と、任意の `previous-report.md` を書き出す。
     ctx_dir = Path(context_dir)
     ctx_dir.mkdir(parents=True, exist_ok=True)
     pr_ctx = manifest.get("prContext")
@@ -291,8 +364,12 @@ def write_verify_context_files(context_dir, manifest):
     return pr_json_path, prev_path
 
 
+# 【補足】エージェント専用の設定ファイルを作る。OpenAI 互換の認証方式で、モデルの接続先
+# （baseUrl）をループバックのモデルプロキシ（127.0.0.1）に向ける。API キーは設定ファイルに
+# 書かず、envKey で指定した環境変数 OPENAI_API_KEY から読ませる。
 def write_agent_settings(agent_home, *, model, base_url):
     """Writes isolated `$QWEN_HOME/settings.json` pointing at the loopback proxy."""
+    # 日本語: 隔離された `$QWEN_HOME/settings.json` を、ループバックのプロキシを指すように書き出す。
     qwen_home = Path(agent_home) / ".qwen"
     qwen_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = {
@@ -313,6 +390,9 @@ def write_agent_settings(agent_home, *, model, base_url):
     return qwen_home, settings_path
 
 
+# 【補足】ツリー全体の所有者を変更する（lchown なのでリンク自体の所有者を変え、リンク先は触らない）。
+# skip_paths に含まれるディレクトリ（.qwen など）は所有者を変えず、配下にも降りない。
+# os.walk の dirnames を書き換えると、走査対象のサブディレクトリを絞り込める（Python の慣用句）。
 def _chown_tree(root_path, uid, gid, *, skip_paths=()):
     skip_real = {os.path.realpath(str(p)) for p in skip_paths}
     root_str = str(root_path)
@@ -332,6 +412,8 @@ def _chown_tree(root_path, uid, gid, *, skip_paths=()):
             os.lchown(os.path.join(dirpath, f), uid, gid)
 
 
+# 【補足】ツリーを読み取り専用にする（ディレクトリは 0555、ファイルは実行ビットの有無で 0555/0444）。
+# root 権限を捨てたエージェントに PR メタデータや .qwen を書き換えさせないため。
 def _chmod_readonly_tree(root_path):
     try:
         root_st = os.lstat(root_path)
@@ -353,6 +435,10 @@ def ensure_traverse_ancestors(target_dir):
     restrictive ancestor directories up to `/` so a dropped-privilege non-root
     agent can traverse into its chowned subdirectories under `0700 /work`.
     """
+    # 日本語（上の docstring の訳）
+    # `target_dir` とその上位の制限の厳しいディレクトリ（`/` まで）に、実行権限だけ（`o+x`。
+    # 読み書きは決して付けない）を追加する。これにより、権限を落とした root 以外のエージェントが、
+    # `0700 /work` の下にある自分用に chown されたサブディレクトリまでたどり着けるようになる。
     cur = Path(target_dir).resolve()
     while True:
         try:
@@ -368,6 +454,10 @@ def ensure_traverse_ancestors(target_dir):
 
 def resolve_drop_user():
     """Returns `(pw_name, uid, gid)` when running as guest root with a non-root user."""
+    # 日本語: ゲスト内で root として動作中で、root 以外の切り替え先ユーザーがある場合に
+    # `(pw_name, uid, gid)` を返す。
+    # 【補足】None を返す（権限を落とさない）条件: 既に root でない / QWEN_VERIFY_KEEP_ROOT=1 /
+    # ユーザーが存在しない / そのユーザーの UID が 0。
     if os.geteuid() != 0:
         return None
     if os.environ.get("QWEN_VERIFY_KEEP_ROOT") == "1":
@@ -392,6 +482,9 @@ def _is_regular_file_nofollow(path):
     return stat.S_ISREG(st.st_mode)
 
 
+# 【補足】リンクをたどらず（O_NOFOLLOW）、ブロックせず（O_NONBLOCK。FIFO などで固まらないため）
+# 通常ファイルを開き、max_bytes までだけ読む。戻り値は (データ, None) または (None, エラー理由)。
+# サイズ確認後にファイルが伸びても、max_bytes+1 まで読んで超過を検出する。
 def _read_regular_bytes_nofollow(path, max_bytes):
     flags = (
         os.O_RDONLY
@@ -418,6 +511,10 @@ def _read_regular_bytes_nofollow(path, max_bytes):
 
 def find_agent_round_dir(repo_dir, output_dir=None):
     """Finds the newest non-symlink `<repo>/tmp/*-verify-*` dir carrying results."""
+    # 日本語: `<repo>/tmp/*-verify-*` のうち、結果を含む最新の（シンボリックリンクでない）ディレクトリを探す。
+    # 【補足】verify-pr スキルは成果物を `<workspace>/tmp/pr<番号>-verify-<時刻>/` に書く約束になっている。
+    # verdict.txt か report.md を含む候補を更新時刻の新しい順に選び、無ければ output_dir
+    # （QWEN_VERIFY_OUTPUT_DIR として渡した場所）を見る。どちらも無ければ None。
     candidates = []
     tmp_dir = Path(repo_dir) / "tmp"
     try:
@@ -462,6 +559,14 @@ def validate_collected_triad(artifacts_dir):
     """Validates `report.md`, `verdict.txt`, and `assertions.json` against
     `scripts/verify-pr-check.mjs` structural invariants.
     """
+    # 日本語: `report.md`、`verdict.txt`、`assertions.json` を、`scripts/verify-pr-check.mjs` の
+    # 構造上の不変条件に照らして検証する。
+    # 【補足】検証内容（エラーメッセージのリストを返し、空なら合格）:
+    #   - 3 ファイルが存在し空でないこと、verdict が VALID_VERDICTS のいずれかであること。
+    #   - assertions.json の pass/fail/total が非負整数で total = pass + fail かつ total > 0。
+    #   - merge-ready なのに fail > 0 は矛盾。failures の件数は fail と一致し、各要素に id と attribution が必要。
+    #   - findings/blocked の判定なら、少なくとも 1 つは PR 起因（attribution="pr"）の失敗が必要。
+    #   - mutations.json があれば coverageClaim 文字列と rows 配列を持つこと。
     art = Path(artifacts_dir)
     errors = []
 
@@ -499,6 +604,7 @@ def validate_collected_triad(artifacts_dir):
                 if not isinstance(parsed, dict):
                     errors.append("assertions.json must be a JSON object")
                 else:
+                    # 【補足】Python では bool が int のサブクラスなので、True/False を数値として通さないよう明示的に除外する。
                     def is_nonneg_int(val):
                         return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
@@ -584,6 +690,11 @@ def validate_collected_triad(artifacts_dir):
 
 def collect_round_tokens(manifest, env=None):
     """Collects per-round bearer/path tokens that must never appear in collected artifacts."""
+    # 日本語: 収集する成果物に決して含まれてはならない、ラウンドごとの bearer トークン／パス内トークンを集める。
+    # 【補足】対象は manifest の modelProxy/depGateway のトークン、環境変数 OPENAI_API_KEY、
+    # 依存ゲートウェイ URL の "/t/<token>" 部分。4 文字未満の値は誤爆（無関係な文字列の伏せ字化）を
+    # 避けるため対象外。長い順に並べるのは、短いトークンが長いトークンの一部だった場合に先に長い方を
+    # 置換して取りこぼしを防ぐため。
     tokens = []
     if isinstance(manifest, dict):
         for section in ("modelProxy", "depGateway"):
@@ -617,6 +728,13 @@ def sanitize_png_evidence(data, redact_tokens=()):
     zTXt, iTXt, iCCP, private chunks) and post-IEND trailing bytes, and refuses
     any PNG whose remaining bytes still contain a per-round token.
     """
+    # 日本語（上の docstring の訳）
+    # PNG の構造と CRC32 を検証し、補助的なメタデータチャンク（tEXt、zTXt、iTXt、iCCP、非公開チャンク）
+    # と IEND 以降の余分なバイトを取り除く。残ったバイト列にラウンドごとのトークンがまだ含まれる
+    # PNG は拒否する。
+    # 【補足】PNG はシグネチャの後に「長さ 4B + 種別 4B + データ + CRC 4B」のチャンクが並ぶ形式。
+    # 先頭が IHDR、IDAT が 1 つ以上、IEND で終わることを確認する。
+    # 戻り値: (無害化後のバイト列 または None, エラー理由 または None, 変更があったか)
     if not data.startswith(PNG_MAGIC):
         return None, "invalid-png-magic", False
     pos = len(PNG_MAGIC)
@@ -677,6 +795,7 @@ def sanitize_png_evidence(data, redact_tokens=()):
 
 def redact_round_tokens(text, redact_tokens=()):
     """Scrubs all per-round model/dependency tokens from collected text/logs."""
+    # 日本語: 収集したテキスト／ログから、ラウンドごとのモデル／依存ゲートウェイ用トークンをすべて伏せ字にする。
     if not text or not redact_tokens:
         return text, False
     out = text
@@ -686,6 +805,8 @@ def redact_round_tokens(text, redact_tokens=()):
     return out, (out != text)
 
 
+# 【補足】ログファイルの末尾 max_bytes を読み、ANSI/制御文字除去とトークン伏せ字化をしたうえで返す。
+# 切り詰めた場合は先頭に "[truncated to last ...]" の注記を付け、全体が max_bytes に収まるようにする。
 def _read_tail_sanitized(file_path, max_bytes, redact_tokens=()):
     if not file_path or not _is_regular_file_nofollow(file_path):
         return None
@@ -718,10 +839,14 @@ def _read_tail_sanitized(file_path, max_bytes, redact_tokens=()):
     return cleaned
 
 
+# 【補足】1 ディレクトリから読むエントリ数の上限と、ログに残す破棄ファイル名の上限。
+# PR が大量のファイルを作って収集処理を遅らせる（DoS）ことを防ぐ。
 MAX_SCANDIR_ENTRIES = 512
 MAX_LOGGED_DROPPED = 128
 
 
+# 【補足】上限付きの scandir。MAX_SCANDIR_ENTRIES 件で打ち切り、名前順に並べて返す。
+# 戻り値の truncated は打ち切ったかどうか。
 def _bounded_scandir(dir_path):
     entries = []
     truncated = False
@@ -749,6 +874,14 @@ def collect_and_sanitize_artifacts(
     `artifacts_dir`, stripping ANSI/control bytes, scrubbing per-round tokens,
     and refusing symlinks or host authority filenames.
     """
+    # 日本語（上の docstring の訳）
+    # コレクターが許可する通常ファイルを `source_dir` から `artifacts_dir` へコピーする。その際、
+    # ANSI／制御バイトを除去し、ラウンドごとのトークンを伏せ字にし、シンボリックリンクとホストの
+    # 権威ファイル名（boundary.json など）を拒否する。
+    # 【補足】ファイル数・総バイト数の予算（budget）を持ち、既に artifacts_dir にあるファイルと
+    # reserved_log_slots（後で書くサマリーやログ用の枠）を差し引いて残りを割り当てる。
+    # 収集できなかったものは record_drop() で理由付きで記録する（workload-summary.json に残る）。
+    # 戻り値: collected（収集済み）, dropped（破棄理由、最大 128 件）, droppedCount, sanitized（内容を書き換えたもの）
     art = Path(artifacts_dir)
     art.mkdir(mode=0o700, parents=True, exist_ok=True)
     collected = []
@@ -789,6 +922,9 @@ def collect_and_sanitize_artifacts(
     file_budget = max(0, max_files - existing_count - reserved_log_slots)
     byte_budget = max(0, max_total_bytes - existing_bytes)
 
+    # 【補足】1 ファイルを読み込み・無害化して artifacts_dir に配置する内部関数。画像は PNG 無害化、
+    # それ以外はテキストとして制御文字除去とトークン伏せ字化を行う。予算を超えるものは捨てる。
+    # nonlocal は外側関数のローカル変数を書き換えるための宣言（Java のラムダでは不可能な操作）。
     def try_stage(rel_name, src_file, kind):
         nonlocal file_budget, byte_budget
         if file_budget <= 0:
@@ -832,6 +968,9 @@ def collect_and_sanitize_artifacts(
     # 1a. Probe the 5 contracted top-level files directly by name first so a
     # spam-filled directory (> MAX_SCANDIR_ENTRIES) can never push report.md /
     # verdict.txt / assertions.json / mutations.json out of the scandir window.
+    # 日本語: 手順 1a。契約で決められた 5 つの最上位ファイルは、まず名前で直接調べる。こうすれば、
+    # 大量のファイルで埋め尽くされたディレクトリ（MAX_SCANDIR_ENTRIES 超）であっても、report.md /
+    # verdict.txt / assertions.json / mutations.json が scandir の読み取り範囲から押し出されることはない。
     probed_top = set()
     for name in TOP_LEVEL_CONTRACTED:
         candidate = src / name
@@ -965,6 +1104,14 @@ def write_fallback_inconclusive(
     `mutations.json` or quota-filling evidence files) cannot break collector
     limits or `verify-pr-check.mjs`.
     """
+    # 日本語（上の docstring の訳）
+    # `verify-pr-check` に準拠した `inconclusive`（判定不能）の代替 3 点セットを書き出す。
+    # 先にステージ済みのエージェント出力を消す（ホストランナーの `logs/guest-runtime.json` は残す）。
+    # これにより、不正な `mutations.json` や上限を埋め尽くす証拠ファイルのような壊れた出力が、
+    # コレクターの上限や `verify-pr-check.mjs` の検証を壊すことを防ぐ。
+    # 【補足】失敗理由は制御文字除去・トークン伏せ字化・バッククォート置換をして 500 文字に収める
+    # （Markdown のコード表記を壊さないため）。assertions.json は fail=1 で帰属を "harness" とし、
+    # PR の問題ではなく検証基盤側の失敗であることを示す。
     art = Path(artifacts_dir)
     art.mkdir(mode=0o700, parents=True, exist_ok=True)
     for entry in list(os.scandir(art)):
@@ -1038,6 +1185,12 @@ def write_fallback_inconclusive(
     (art / "comment.md").write_text(comment, encoding="utf-8")
 
 
+# 【補足】qwen CLI に渡すプロンプトを組み立てる。戻り値は (ユーザープロンプト, 追加システムプロンプト)。
+#   - ユーザープロンプト: PR 番号があれば "/verify-pr <番号> --repo <repo>" というスラッシュ
+#     コマンドにし、無ければ base/head の差分を検証するよう自然文で指示する。
+#   - 追加システムプロンプト（--append-system-prompt）: VM 内の制約（ネットワーク・トークンなし）、
+#     作業ディレクトリ、成果物の書き出し先とファイル名規則、書いてはいけないファイル、
+#     依存ゲートウェイの有無などを英語で伝える。ここで伝える規則はコレクターの許可リストと一致させる。
 def build_agent_prompts(
     *,
     manifest,
@@ -1083,6 +1236,8 @@ def build_agent_prompts(
     return prompt, " ".join(guidance_parts)
 
 
+# 【補足】`qwen --version` を実行して CLI のバージョン文字列を得る（レポートのフッター用）。
+# 失敗しても処理は止めず "unknown" を返す。権限を落とした場合は同じユーザーで実行する。
 def detect_cli_version(cli_bin, env, popen_user_kwargs=None):
     try:
         res = subprocess.run(
@@ -1102,6 +1257,9 @@ def detect_cli_version(cli_bin, env, popen_user_kwargs=None):
     return "unknown"
 
 
+# 【補足】logs/workload-summary.json（実行の要約）を書き、続けてエージェントの stderr/stdout の
+# 末尾を logs/agent-stderr.log / agent-stdout.log として追加する。ファイル数・総バイト数の
+# 上限を超える場合はログの追加を諦める（要約は必ず書く）。
 def _write_summary_and_logs(
     artifacts_dir,
     *,
@@ -1154,6 +1312,12 @@ def _write_summary_and_logs(
         (logs_dir / dest_name).write_bytes(encoded)
 
 
+# 【補足】ワークロード全体の本体。主な入力は guest-runner が設定する環境変数:
+#   QWEN_VERIFY_WORKSPACE（検証対象のリポジトリ）、QWEN_VERIFY_INPUTS_DIR（manifest.json 等）、
+#   QWEN_VERIFY_ARTIFACTS_DIR（アップロードする成果物の置き場）、OPENAI_BASE_URL/OPENAI_API_KEY
+#   （model-bridge が開いたループバックのモデル接続先）。
+# 以下の手順 1〜6 を順に実行し、途中で問題があれば fail_closed() で判定不能レポートを書いて 0 を返す。
+# summary は最終的に logs/workload-summary.json として出力される実行記録。
 def run_workload():
     workspace_env = os.environ.get("QWEN_VERIFY_WORKSPACE")
     inputs_env = os.environ.get("QWEN_VERIFY_INPUTS_DIR")
@@ -1218,6 +1382,8 @@ def run_workload():
         "sanitizedFiles": [],
     }
 
+    # 【補足】失敗時の共通処理。判定不能レポートとサマリー・ログを書き出す。理由文字列は
+    # トークンを伏せ字にしてから使う。スキルのハッシュは pin 結果 → 環境変数 → ゼロ埋めの順で決める。
     def fail_closed(reason, *, stdout_log=None, stderr_log=None):
         redacted_reason, _ = redact_round_tokens(str(reason), round_tokens)
         summary["usedFallback"] = True
@@ -1253,6 +1419,8 @@ def run_workload():
         # がメモリー内で判定を引き下げる。
         return 0
 
+    # 【補足】事前チェック。モデル接続先が 127.0.0.1 でない（= VM 外へ直接出ようとしている）、
+    # API キーやモデル名が無い・不正、qwen CLI が実行可能でない、のいずれかなら即 fail_closed。
     if not base_url.startswith("http://127.0.0.1:") or not api_key:
         return fail_closed(
             "missing or non-loopback model proxy coordinates (OPENAI_BASE_URL/OPENAI_API_KEY)"
@@ -1264,6 +1432,9 @@ def run_workload():
     if not cli_bin or not os.path.isfile(cli_bin) or not os.access(cli_bin, os.X_OK):
         return fail_closed(f"qwen CLI executable not found: {cli_bin or 'qwen'}")
 
+    # 【補足】作業ディレクトリ群。verify-context（PR メタデータ、読み取り専用）、agent-home
+    # （エージェントの HOME）、agent-logs（stdout/stderr の保存先。エージェントからは書けない）、
+    # scratch（一時ファイル置き場 TMPDIR）、scratch/round-output（成果物の代替出力先）。
     context_dir = work_root / "verify-context"
     agent_home = work_root / "agent-home"
     agent_logs_dir = work_root / "agent-logs"
@@ -1318,6 +1489,9 @@ def run_workload():
 
     # 4. Build stripped agent environment and detect CLI version
     # 手順 4。不要な値を取り除いたエージェント環境を構築し、CLI のバージョンを確認する。
+    # 【補足】エージェントには os.environ を引き継がず、ここで列挙した変数だけを渡す（許可リスト方式）。
+    # GITHUB_TOKEN/GH_TOKEN は空文字で上書きし、認証情報が紛れ込まないようにする。
+    # 依存ゲートウェイがあれば npm のレジストリや Playwright のダウンロード先をゲートウェイに向ける。
     agent_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(agent_home),
@@ -1379,6 +1553,9 @@ def run_workload():
         prev_report_path=prev_report_path,
         dep_gateway_routes=dep_gw_routes if dep_gw_url.startswith("http://127.0.0.1:") else None,
     )
+    # 【補足】qwen CLI の起動引数。--approval-mode yolo はツール実行の承認確認を全部スキップする
+    # （無人実行のため。安全性は VM の隔離で担保する）。--output-format stream-json で
+    # 実行ログを JSON Lines として stdout に出す。
     cmd = [
         cli_bin,
         "--auth-type",
@@ -1401,6 +1578,9 @@ def run_workload():
     timed_out = False
     agent_rc = -1
     with open(stdout_log_path, "wb") as out_fp, open(stderr_log_path, "wb") as err_fp:
+        # 【補足】start_new_session=True で新しいプロセスグループ（セッション）として起動する。
+        # これにより、タイムアウト時や終了後に os.killpg() でエージェントが生んだ子孫プロセスまで
+        # まとめて強制終了できる。タイムアウト時の終了コード 124 は timeout コマンドの慣習に合わせたもの。
         proc = subprocess.Popen(
             cmd,
             cwd=str(workspace_dir),
@@ -1455,6 +1635,8 @@ def run_workload():
     summary["droppedCount"] = stage_info["droppedCount"]
     summary["sanitizedFiles"] = stage_info["sanitized"]
 
+    # 【補足】成否の判定順: タイムアウト → 3 点セットの不備 → 非 0 終了。いずれかに当たれば
+    # エージェントの出力を捨てて判定不能レポートに置き換える。すべて通ればサマリーとログを書いて成功。
     triad_errors = validate_collected_triad(artifacts_dir)
     if timed_out:
         return fail_closed(
@@ -1485,6 +1667,8 @@ def run_workload():
     return 0
 
 
+# 【補足】エントリポイント。fail_closed() で処理済みの失敗は 0、想定外の例外は 1 を返す。
+# 1 の場合、guest-runner はアップロードせずに判定を引き下げる（run_workload 内のコメント参照）。
 def main():
     try:
         return run_workload()

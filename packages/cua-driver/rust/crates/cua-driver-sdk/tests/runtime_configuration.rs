@@ -1,11 +1,21 @@
 use std::process::Command;
+// 【補足】このファイルの役割: Rust SDK の CuaDriver::create_configured()（コードで明示的に権限設定を渡して
+// ドライバーを作る API）が、環境変数による権限設定と矛盾する場合に起動を拒否することを確認するテスト。
+// 例: コードでは「Standard モードのみ許可」と指定しているのに、環境変数で unrestricted（承認なしの無制限操作）を
+// 要求している場合や、管理者が CUA_DRIVER_DISABLE_UNRESTRICTED=1 で無制限モードを禁止しているのに
+// コードが Unrestricted を許可しようとしている場合。どちらかを黙って優先すると、意図せず権限が広がる危険がある。
+// 環境変数はプロセス全体の状態なので、テストバイナリ自身を子プロセスとして起動し直して（下の run_probe）、
+// 子プロセス側だけで環境変数を設定して検証する。
 
 use cua_driver_sdk::{
     ConfiguredDriverOptions, CuaDriver, RuntimeAuthorizationOptions, SessionPermissionMode,
 };
 
+// 【補足】この環境変数が設定されている時だけ child_configuration_probe が実際の検証を行う（値はケース名）。
 const PROBE_ENV: &str = "CUA_DRIVER_SDK_CONFIGURATION_PROBE";
 
+// 【補足】テスト用の設定を組み立てる。allowed_modes（許可する権限モードの一覧）だけを変え、
+// セッションの最大寿命 60 秒・アイドル 30 秒などは固定値にしている。
 fn options(allowed_modes: Vec<SessionPermissionMode>) -> ConfiguredDriverOptions {
     ConfiguredDriverOptions {
         claude_code_compatibility: false,
@@ -21,6 +31,10 @@ fn options(allowed_modes: Vec<SessionPermissionMode>) -> ConfiguredDriverOptions
     }
 }
 
+// 【補足】子プロセス側で実行される本体。PROBE_ENV が無い通常の `cargo test` 実行では何もせず成功する
+// （`let ... else { return; }` は「パターンに一致しなければ早期 return」という Rust の構文）。
+//   - matching: 環境変数とコードの設定が一致 → 作成成功を期待
+//   - conflicting_mode / managed_disable: 矛盾 → Err を期待
 #[test]
 fn child_configuration_probe() {
     let Ok(case) = std::env::var(PROBE_ENV) else {
@@ -50,6 +64,9 @@ fn child_configuration_probe() {
     }
 }
 
+// 【補足】現在のテスト実行ファイルを `--exact child_configuration_probe` 付きで再実行し、そのテスト 1 つだけを走らせる。
+// 親プロセスから引き継いだ権限関連の環境変数を env_remove ですべて消し、指定された環境変数だけを設定するので、
+// 開発者の環境設定に結果が左右されない。子プロセスが成功（終了コード 0）しなければ stdout/stderr を表示して失敗する。
 fn run_probe(case: &str, environment: &[(&str, &str)]) {
     let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     command
@@ -74,6 +91,9 @@ fn run_probe(case: &str, environment: &[(&str, &str)]) {
     );
 }
 
+// 【補足】3 つのケースを子プロセスで実行する。unrestricted 指定には承認回避フラグ
+// （CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1）も併せて設定し、環境変数側としては有効な設定にしたうえで、
+// コード側の allowed_modes と矛盾するために拒否されることを確かめている。
 #[test]
 fn explicit_runtime_configuration_rejects_contradictory_environment() {
     run_probe("matching", &[("CUA_DRIVER_PERMISSION_MODE", "standard")]);

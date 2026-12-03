@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「ゴール（goal）」を操作する 3 つの LLM 向けツールの実装。
+// ゴールとは、エージェントが複数ターンにわたって自律的に追いかける目標（objective）で、
+// 使用ターン数・経過時間・状態（Active/Complete/Blocked 等）を GoalManager（goal/GoalManager.ts）が管理する。
+// - get_goal: 現在のゴールを取得する
+// - create_goal: 新しいゴールを作る（未完了のゴールがあると作れない）
+// - update_goal: ゴールを complete（達成）または blocked（行き詰まり）にする
+// config/config.ts のツールレジストリ構築処理で 3 つとも登録される。
+// 実装パターン: BaseDeclarativeTool（ツール定義）が createInvocation() で
+// BaseToolInvocation（1 回分の呼び出し）を作り、その execute() が実処理を行う。
+
 import { MODEL_ONLY_HINTS } from '../codemode/types.js';
 import {
   GET_GOAL_DECLARATION,
@@ -24,7 +34,9 @@ import { GoalStatus, isUnlimitedGoalTurns } from '../goal/types.js';
 import { getCustomContextFromContext } from '../utils/sessionIdContext.js';
 
 // --- get_goal ---
+// （ゴール取得ツール）
 
+// 【補足】`Record<string, never>` は「プロパティを一切持たない空オブジェクト」を表す型（引数なし）。
 type GetGoalParams = Record<string, never>;
 
 class GetGoalInvocation extends BaseToolInvocation<GetGoalParams, ToolResult> {
@@ -41,6 +53,9 @@ class GetGoalInvocation extends BaseToolInvocation<GetGoalParams, ToolResult> {
     return 'Retrieving current goal.';
   }
 
+  // 【補足】refresh() でディスク上の最新状態を読み直してから（別プロセスでの変更を反映するため）
+  // ゴールを取得し、LLM には JSON 文字列で返す。remaining_turns は上限ありの場合だけ
+  // 「上限 - 使用済み（0 未満にはしない）」、無制限・未設定なら null。
   override async execute(_signal: AbortSignal): Promise<ToolResult> {
     const mgr = this.config.getGoalManager();
     mgr.refresh();
@@ -69,6 +84,8 @@ class GetGoalInvocation extends BaseToolInvocation<GetGoalParams, ToolResult> {
   }
 }
 
+// 【補足】get_goal のツール定義。Kind.Read（読み取り専用）として登録する。
+// static readonly Name はクラス定数（Java の public static final に相当）。
 export class GetGoalTool extends BaseDeclarativeTool<
   GetGoalParams,
   ToolResult
@@ -93,6 +110,7 @@ export class GetGoalTool extends BaseDeclarativeTool<
 }
 
 // --- create_goal ---
+// （ゴール作成ツール）
 
 interface CreateGoalParams {
   objective: string;
@@ -116,6 +134,11 @@ class CreateGoalInvocation extends BaseToolInvocation<
     return `Creating goal: ${this.params.objective}`;
   }
 
+  // 【補足】処理の流れ:
+  // 1. 最新状態を読み直し、未完了（Complete 以外）のゴールがあればエラーを返す（1 スレッド 1 ゴール）。
+  // 2. 完了済みのゴールが残っていれば先に消す。
+  // 3. Active 状態で新しいゴールを保存する。customContext は呼び出し元セッション固有の付加情報。
+  // 4. 作成結果と「max_turns に達すると自動で一時停止する」旨を JSON で LLM に返す。
   override async execute(_signal: AbortSignal): Promise<ToolResult> {
     const mgr = this.config.getGoalManager();
 
@@ -135,6 +158,7 @@ class CreateGoalInvocation extends BaseToolInvocation<
     }
 
     // If there's a completed goal, clear it first
+    // 完了済みのゴールがあれば、まずそれを消す
     if (existingGoal && existingGoal.status === GoalStatus.Complete) {
       mgr.clearGoal({
         reason: 'completed',
@@ -169,6 +193,9 @@ class CreateGoalInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】create_goal のツール定義。Kind.Edit（状態を変更する）。exposureHints に MODEL_ONLY_HINTS を
+// 返すことで、このツールはモデル（LLM）からの直接呼び出し専用となり、コードモードのスクリプト等には公開されない。
+// `override get exposureHints()` は親クラスのゲッター（プロパティ風に読めるメソッド）の上書き。
 export class CreateGoalTool extends BaseDeclarativeTool<
   CreateGoalParams,
   ToolResult
@@ -196,6 +223,7 @@ export class CreateGoalTool extends BaseDeclarativeTool<
 }
 
 // --- update_goal ---
+// （ゴール更新ツール）
 
 interface UpdateGoalParams {
   status: string;
@@ -218,6 +246,11 @@ class UpdateGoalInvocation extends BaseToolInvocation<
     return 'Updating goal status.';
   }
 
+  // 【補足】status に応じて分岐する:
+  // - 'blocked': markBlocked() でゴールループを止め、ユーザーに阻害要因を報告して止まるよう LLM に伝える
+  //   （ユーザーは /goal resume で再開できる）。Active でなければエラー。
+  // - 'complete': 状態を Complete にし、使用ターン数・時間の報告文を付けて返す。
+  // - それ以外: 不正なパラメータとしてエラー。
   override async execute(_signal: AbortSignal): Promise<ToolResult> {
     const mgr = this.config.getGoalManager();
     mgr.refresh();
@@ -284,6 +317,11 @@ class UpdateGoalInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】ゴール達成時に LLM へ渡す「ユーザーに最終使用量を報告せよ」という文を作る。
+// 例: "Goal achieved. Report final usage to the user: turns used: 3 of 10; time used: 42 seconds."
+// 引数はゴール全体ではなく必要なプロパティだけを持つ構造的な型（TypeScript は構造的型付けなので、
+// これらのプロパティを持つオブジェクトなら何でも渡せる）。
+// 【補足】parts には必ずターン数が入るため、`parts.length === 0` で null を返す分岐は実際には通らない。
 function completionReport(goal: {
   maxTurns?: number;
   turnsUsed: number;
@@ -305,6 +343,7 @@ function completionReport(goal: {
   return `Goal achieved. Report final usage to the user: ${parts.join('; ')}.`;
 }
 
+// 【補足】update_goal のツール定義。create_goal と同じくモデル専用（MODEL_ONLY_HINTS）。
 export class UpdateGoalTool extends BaseDeclarativeTool<
   UpdateGoalParams,
   ToolResult

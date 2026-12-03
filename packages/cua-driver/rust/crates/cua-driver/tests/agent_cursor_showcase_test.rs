@@ -3,6 +3,13 @@
 //! リリース時の検証記録として、複数のプラットフォームで
 //! セマンティックカーソルの表示を実演する。
 
+// 【補足】このファイルの役割: 実際のデスクトップ上で cua-driver を起動し、「エージェントカーソル」
+// （AI エージェントが今どこを操作しているかを人間に見せるための、OS のマウスカーソルとは別に描画される
+// オーバーレイのカーソルと、セッション名を表示するバッジ）が正しく描画されることを確認する E2E テスト。
+// 操作の様子は記録（recording）として残し、リリース時の動作証拠として使う。
+// 実デスクトップが必要なので `#[ignore]` が付いており、通常の `cargo test` では実行されず、
+// `cargo test -- --ignored` で明示的に実行する。cua_driver_testkit は MCP 経由でドライバーを操作する共通テスト基盤。
+// 末尾の pixel_oracle_tests は、画素比較の判定ロジック自体をデスクトップなしで検証する単体テスト。
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -14,6 +21,8 @@ use cua_driver_testkit::{Driver, McpDriver};
 use cursor_overlay::{BADGE_CURSOR_GAP, BADGE_HEIGHT, BADGE_MAX_WIDTH};
 use image::RgbaImage;
 
+// 【補足】CELL_ID はテストマトリクス（OS × 操作方法 × 対象…）上でこのケースを識別する ID、
+// SESSION はバッジに表示されるセッション名。
 const CELL_ID: &str = "desktop-agent-cursor-showcase-px";
 const SESSION: &str = "Cursor showcase";
 // MoveTo offsets the cursor artwork by 16 points so its tip lands on the
@@ -22,6 +31,12 @@ const SESSION: &str = "Cursor showcase";
 // 合わせる。セッションバッジも画像の基準点に追従する。
 const MAX_CURSOR_ANCHOR_OFFSET: f64 = 16.0;
 
+// 【補足】テストの流れ:
+//   1. セッション開始前にデスクトップを撮影（比較の基準画像 baseline）
+//   2. start_session → エージェントカーソルを有効化し、移動アニメーション 420ms・自動非表示なしに設定
+//   3. move_cursor で移動し、カーソルとバッジが描画されたかを baseline との画素差分で判定（oracle＝正解判定器）
+//   4. click / type_text / scroll / drag を順に実行し、各操作中のカーソル表示を記録に残す
+// execute_case は結果をマトリクスの証拠（Evidence）としてまとめる testkit の関数。
 #[test]
 #[ignore]
 fn semantic_cursor_showcase_records_session_and_action_states() {
@@ -187,6 +202,9 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
     });
 }
 
+// 【補足】論理座標（OS のポイント単位）を画像の画素単位に換算し（Retina などで倍率が 1 でない場合がある）、
+// 「ポインター周辺の領域」と「その下のバッジの左右端の領域」でそれぞれ一定数以上の画素が変化したかを調べる。
+// 2 つの領域を分けることで、ポインターだけ描画されてバッジが欠けている不具合を検出できる。
 fn assert_cursor_and_badge_pixels_changed(
     baseline: &RgbaImage,
     cursor_frame: &RgbaImage,
@@ -260,6 +278,8 @@ fn assert_cursor_and_badge_pixels_changed(
     );
 }
 
+// 【補足】矩形 [x0, x1) × [y0, y1) を画像範囲内に切り詰め（clamp）、RGBA 各成分の差の合計が 80 以上の画素数を数える。
+// 圧縮ノイズ程度のわずかな差は無視し、目に見える変化だけを数えるためのしきい値。
 fn changed_pixels_in_rect(
     baseline: &RgbaImage,
     cursor_frame: &RgbaImage,
@@ -287,6 +307,8 @@ fn changed_pixels_in_rect(
         .count()
 }
 
+// 【補足】ドライバーの get_desktop_state ツールでスクリーンショットを取得する。MCP の応答 content から
+// image/png の項目を探して Base64 デコードし、structuredContent から画面の論理サイズ（幅・高さ）を取り出す。
 fn capture_desktop_png(driver: &mut McpDriver) -> (Vec<u8>, f64, f64) {
     let response = driver.call("get_desktop_state", serde_json::json!({}));
     assert!(
@@ -319,6 +341,9 @@ fn capture_desktop_png(driver: &mut McpDriver) -> (Vec<u8>, f64, f64) {
     (png, width, height)
 }
 
+// 【補足】判定用のカーソル入り画像を取得する。Linux では記録機能が保存した操作後画像（turn-00001/after.png）を
+// 最大 1 秒（50ms × 20 回）待って読み、それ以外の OS では通常のスクリーンショットを使う。
+// `#[cfg(...)]` は Rust の条件付きコンパイル（OS ごとに片方のブロックだけがビルドされる）。
 fn capture_cursor_oracle_png(driver: &mut McpDriver) -> Vec<u8> {
     #[cfg(target_os = "linux")]
     {
@@ -355,15 +380,21 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver) -> Vec<u8> {
     }
 }
 
+// 【補足】ツールを呼び、エラー応答なら即テスト失敗にするヘルパー。
 fn call_ok(driver: &mut McpDriver, tool: &str, arguments: serde_json::Value) {
     let response = driver.call(tool, arguments);
     assert!(!response.is_error(), "{tool} failed: {}", response.text());
 }
 
+// 【補足】アニメーションや描画の反映を待つための単純なスリープ。
 fn settle(milliseconds: u64) {
     std::thread::sleep(Duration::from_millis(milliseconds));
 }
 
+// 【補足】判定ロジック（assert_cursor_and_badge_pixels_changed）自体の単体テスト。真っ黒な画像に
+// 小さな矩形を塗って「ポインター＋バッジ」「位置がずれたバッジ」「ポインターのみ」を作り、
+// 前の 2 つは合格、最後は「badge region changed 0 pixels」で panic（失敗）することを確認する。
+// 判定器が甘いと E2E テストが不具合を見逃すため、判定器もテストしている。
 #[cfg(test)]
 mod pixel_oracle_tests {
     use super::*;
@@ -434,6 +465,9 @@ mod pixel_oracle_tests {
     }
 }
 
+// 【補足】ドライバーの起動方法: macOS はインストール済みのデーモンにプロキシ経由で接続する
+// （画面操作の権限がアプリ単位で付与されるため【推測】）。それ以外はソースからビルドしたドライバーを
+// ネイティブカーソルオーバーレイ付きで起動する。
 #[cfg(target_os = "macos")]
 fn spawn_driver() -> McpDriver {
     McpDriver::spawn_macos_daemon_proxy_named(CELL_ID).expect("start installed macOS daemon proxy")
@@ -445,6 +479,7 @@ fn spawn_driver() -> McpDriver {
         .expect("start source-built driver with native cursor overlay")
 }
 
+// 【補足】OS ごとの UI ツールキット名と、入力を届ける経路（DriverRoute）。証拠のマトリクスに記録される値。
 #[cfg(target_os = "macos")]
 fn platform_toolkit() -> &'static str {
     "appkit"

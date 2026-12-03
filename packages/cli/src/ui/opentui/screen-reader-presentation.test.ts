@@ -3,9 +3,34 @@
  * Copyright 2026 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: screen-reader-presentation.ts のテスト。スクリーンリーダー（視覚障害者向けの
+// 読み上げソフト）モードでは、OpenTUI が毎フレーム塗り替える画面の代わりに、画面部品ツリー（Renderable）
+// から意味のあるテキストを抜き出してプレーンテキストとして端末に書き出す。書き出し先は
+// ScreenReaderOutputWriter（a11y-screen-reader.ts）で、
+//   - appendStatic: 確定した会話・通知などを 1 度だけ追記する（スクロールバックに残る）
+//   - updateDynamic: 入力欄・タイマー表示など、その場で書き換える領域
+// の 2 系統がある。本番では start-opentui-ui.tsx が ScreenReaderPresentation を生成し、
+// observeFrames() でレンダラーの 'frame' イベントを購読する。
+//
+// テストの基本パターン:
+//   1. text()/box() で偽の Renderable ツリーを作り、id="screen-reader-..." で役割を付ける
+//   2. EventEmitter を偽のレンダラーとして observeFrames に渡す
+//   3. events.emit('frame') で 1 フレーム描画完了を模擬し、output（書き出された文字列）を検査する
+// 検証の観点は大きく、(a) 読み上げ内容が正しいか（ラベル・選択状態・カーソル位置・多言語化）、
+// (b) 同じ内容を何度も読み上げないか（重複排除）、(c) パスワード等の保護入力や隠し要素・
+// エスケープシーケンスを読み上げないか（セキュリティ）、の 3 つ。
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 
+// 【補足】@opentui/core はネイティブ FFI を使うためテストでは読み込めない。テスト対象が
+// instanceof で種類を判定する Renderable 系クラスだけを、必要最小限のフィールドで再現する。
+//   - Renderable: 子要素・可視状態・id を持つ基本の部品
+//   - TextBufferRenderable: plainText（表示テキスト）を持つ部品
+//   - EditBufferRenderable: 入力欄。focused / cursorOffset と getTextRange（ネイティブ側のテキスト取得）を持つ。
+//     非 ASCII で getTextRange を呼ぶとカーソル位置の換算（バイト位置 → 文字数）がテストで
+//     検証できないため、そのようなフィクスチャでは明示的に getTextRange を差し替えるよう例外を投げる
+//   - TextareaRenderable: プレースホルダー付きの複数行入力欄（プロンプト入力欄）
+//   - SelectRenderable: 選択肢リスト。2 番目（Deny）が選択済みの状態を既定にしている
 vi.mock('@opentui/core', () => {
   class Renderable {
     visible = true;
@@ -87,6 +112,9 @@ import { ScreenReaderOutputWriter, hardWrap } from './a11y-screen-reader.js';
 import { foldLiveEvent, type LiveAssistantItem } from './live-session-model.js';
 import { setLanguageAsync } from '../../i18n/index.js';
 
+// 【補足】text(): 指定テキストを持つ TextBufferRenderable、box(): 子要素を並べるだけのコンテナを作る。
+// Object.create(Class.prototype) でコンストラクタを通さずにインスタンスを作っているので、
+// instanceof 判定は通りつつ、フィールドは Object.assign で自由に設定できる。
 function text(value: string) {
   const node = Object.assign(Object.create(TextBufferRenderable.prototype), {
     plainText: value,
@@ -112,6 +140,10 @@ function box(children: Renderable[]) {
 }
 
 describe('screen-reader semantic presentation', () => {
+  // 【補足】履歴行の種類ラベル（user→用户 など）が UI 言語（ここでは中国語 zh）に翻訳されて読み上げられ、
+  // 本文や部品の id は変更されないことを、全種類について確認する。履歴行の id は
+  // `screen-reader-item-<種類>:<ID>` 形式で、setHistory() に渡した履歴と対応付けられる。
+  // 言語設定はグローバル状態なので finally で必ず英語に戻す。
   it.each([
     ['user', '用户'],
     ['assistant', '助手'],
@@ -163,6 +195,11 @@ describe('screen-reader semantic presentation', () => {
     },
   );
 
+  // 【補足】ラベル以外の定型アナウンス（「入力にフォーカス」「保護された入力」「ダイアログ」「修正」
+  // 「対話がクリアされた」など）も中国語化されること、その際にユーザーの入力テキストは翻訳されず、
+  // 重複排除・保護入力の非読み取りといった挙動も変わらないことをまとめて確認する。
+  // 非 ASCII の入力（你好🙂）ではカーソル位置 cursorOffset=6（ネイティブ側の単位）が、
+  // 文字（コードポイント）数 3 として読み上げられる点にも注目。
   it('localizes semantic announcements without changing user text, owner dedupe or protected reads', async () => {
     await setLanguageAsync('zh');
     try {
@@ -247,6 +284,9 @@ describe('screen-reader semantic presentation', () => {
     }
   });
 
+  // 【補足】選択状態は色（見た目）ではなく SelectRenderable の選択インデックスや id
+  // （screen-reader-selected-*）から判断して「Selected ...」と読み上げ、visible=false の要素は読まない。
+  // 色だけで選択を表す UI は、画面を見られない利用者には伝わらないため。
   it('reads real selection state without using colors, and excludes hidden controls', () => {
     const selected = Object.assign(Object.create(SelectRenderable.prototype), {
       options: [
@@ -271,6 +311,9 @@ describe('screen-reader semantic presentation', () => {
     );
   });
 
+  // 【補足】各行は [種類, 選択時の表示, 非選択時の表示, 読み上げるラベル]。選択マーカー（▸, >, 📎 など）は
+  // 既知の位置にある 1 つだけを取り除き、ユーザー由来のテキストに含まれる同じ記号（例: '▸ Deploy'）は残す。
+  // また選択が外れた（unselected になった）だけでは何も読み上げない。
   it.each([
     ['question-tab', '▸ Q2', '  Q2', 'Q2'],
     ['question-tab', '▸ ▸ Deploy', '  ▸ Deploy', '▸ Deploy'],
@@ -302,6 +345,7 @@ describe('screen-reader semantic presentation', () => {
     },
   );
 
+  // 【補足】id の末尾に -disabled が付いた選択肢だけを「Disabled」と読み上げる（推測で無効扱いしない）。
   it('announces only explicitly disabled producer options as disabled', () => {
     const disabled = text('Marketplaces');
     disabled.id = 'screen-reader-unselected-option-disabled';
@@ -319,11 +363,14 @@ describe('screen-reader semantic presentation', () => {
     );
   });
 
+  // 【補足】id の無いただのテキストに '›' が含まれていても、選択中とはみなさない。
   it('does not invent selection for user-controlled arrow text', () => {
     expect(readScreenReaderControls(text('› user text'))).toBe('› user text');
     expect(readScreenReaderControls(text('───'))).toBe('───');
   });
 
+  // 【補足】ネイティブ入力欄（EditBufferRenderable）は値とカーソル位置を読み上げる。読み取りで
+  // 入力欄の値を書き換えたりしない（副作用が無い）ことも確認する。
   it('announces the actual editable value and cursor while keeping original input owner', () => {
     const input = Object.assign(Object.create(EditBufferRenderable.prototype), {
       plainText: 'hello',
@@ -339,6 +386,10 @@ describe('screen-reader semantic presentation', () => {
     expect(input.plainText).toBe('hello');
   });
 
+  // 【補足】ネイティブ側の cursorOffset は文字数とは単位が違う（全角や絵文字で 1 文字が複数単位になる）ため、
+  // getTextRange(0, offset) でカーソル手前の文字列（prefix）を取り、そのコードポイント数を
+  // 読み上げ用のカーソル位置にする。末尾・先頭・途中の 3 ケースで、getTextRange がちょうど 1 回、
+  // 正しい範囲で呼ばれることを確認する。`$phase` はテスト名に phase の値を埋め込む書式。
   it.each([
     { phase: 'end', offset: 6, prefix: '你好🙂', codePoints: 3 },
     { phase: 'home', offset: 0, prefix: '', codePoints: 0 },
@@ -371,6 +422,9 @@ describe('screen-reader semantic presentation', () => {
     },
   );
 
+  // 【補足】id が screen-reader-protected-input（API キー入力欄など）の場合、値・カーソル・範囲の
+  // どれにも触れずに「Protected input」とだけ読み上げる。各 getter が例外を投げるよう細工し、
+  // 1 つでも読み取ればテストが失敗する仕掛けにしている（秘密情報の漏えい防止）。
   it('prunes a protected native editor before reading its value, cursor or native range', () => {
     const input = Object.assign(Object.create(EditBufferRenderable.prototype), {
       id: 'screen-reader-protected-input',
@@ -398,6 +452,8 @@ describe('screen-reader semantic presentation', () => {
     expect(readScreenReaderControls(input)).toBe('Protected input');
   });
 
+  // 【補足】空のプロンプト入力欄では、薄く表示されたプレースホルダーを入力値と誤解させないよう
+  // 「Placeholder: ...」として区別して読み上げる。
   it('identifies the actual empty composer placeholder without treating a suggestion as submitted text', () => {
     const prompt = Object.assign(Object.create(TextareaRenderable.prototype), {
       plainText: '',
@@ -413,12 +469,17 @@ describe('screen-reader semantic presentation', () => {
     );
   });
 
+  // 【補足】ここからはソフトウェアカーソル（ネイティブ入力欄ではなく、テキスト部品を並べて
+  // カーソル位置を反転表示などで描く自前の入力行、id=screen-reader-input-line）のケース。
+  // カーソル下の空白も入力値の一部なので、子要素のテキストを空白込みでそのまま連結する。
   it('keeps a software-cursor input line intact including the space under its caret', () => {
     const field = box([text('> '), text('hello'), text(' '), text('world')]);
     field.id = 'screen-reader-input-line';
     expect(readScreenReaderControls(field)).toBe('> hello world');
   });
 
+  // 【補足】カーソル部品の id（screen-reader-caret-active-<位置> / -inactive-<位置>）からフォーカス有無と
+  // カーソル位置を読む。保護入力に切り替えると子要素を一切読まない。
   it('announces actual software input focus and ASCII caret while retaining inline spaces', () => {
     const caret = text(' ');
     caret.id = 'screen-reader-caret-active-5';
@@ -440,6 +501,8 @@ describe('screen-reader semantic presentation', () => {
     expect(readScreenReaderControls(field)).toBe('Protected input');
   });
 
+  // 【補足】トグル（オン/オフのスイッチ）は id（screen-reader-auth-toggle-<focused|unfocused>-<on|off>）
+  // から状態を読む。色の違いに頼らない。
   it('reads explicit advanced toggle focus and checked state independently of color', () => {
     const toggle = text('Enable thinking');
     toggle.id = 'screen-reader-auth-toggle-focused-on';
@@ -452,6 +515,8 @@ describe('screen-reader semantic presentation', () => {
     );
   });
 
+  // 【補足】入力行の中に隠し要素や保護入力が混ざっていても、それらの getter に触れずに
+  // 枝刈り（prune）し、保護部分は「Protected input」に置き換えて前後の空白は保つ。
   it('keeps inline spaces while pruning hidden and protected child values', () => {
     const hidden = text('hidden');
     hidden.visible = false;
@@ -485,6 +550,9 @@ describe('screen-reader semantic presentation', () => {
     expect(readScreenReaderControls(field)).toBe('Protected input');
   });
 
+  // 【補足】ここからは observeFrames を使ったフレーム単位の検証。ダイアログ（id=screen-reader-dialog）が
+  // 表示されると「Dialog」と内容を読み、閉じてプロンプト入力欄に戻ると「Dialog closed. Focus: prompt.」と
+  // 1 回だけ知らせる。既に出力した内容を消さない（追記のみ）こと、端末エスケープを出さないことも確認する。
   it('announces dialog closure and actual focus return without erasing existing output', () => {
     let output = '';
     const events = new EventEmitter();
@@ -521,6 +589,12 @@ describe('screen-reader semantic presentation', () => {
     expect(output).not.toContain('\u001b');
   });
 
+  // 【補足】アシスタント応答はストリーミング中（streaming: true）は読み上げず、確定してから画面に
+  // 実際に表示されたテキスト（Mod による書き換え後のもの。正本の text ではない）を 1 回だけ読む。
+  // 途中経過（'Hel' → 'Hello'）を毎回読むと、読み上げが細切れで聞き取れなくなるため。
+  // 後半では setHistory(owner, []) で「Conversation cleared.」を通知し、別の owner（セッション）に
+  // 切り替わると重複排除の記録がリセットされて同じ応答が再び読まれる（合計 3 回）ことを確認する。
+  // owner は「どのセッションの履歴か」を識別するためのオブジェクトで、参照の同一性で比較される。
   it('publishes settled assistant subtree text once without replaying streaming prefixes, and resets the owner', () => {
     let output = '';
     const events = new EventEmitter();
@@ -576,6 +650,9 @@ describe('screen-reader semantic presentation', () => {
     ).toHaveLength(3);
   });
 
+  // 【補足】確定済みの行が同じ ID のまま内容だけ変わった場合は「Revision ...」として修正を読み上げる。
+  // 変化の無いコントロール（Help available）は再度読まないが、owner が変わればキャッシュが
+  // リセットされてもう 1 回読む。
   it('announces a same-ID correction without repeating unchanged controls, and resets control cache for a new owner', () => {
     let output = '';
     const events = new EventEmitter();
@@ -606,6 +683,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output).not.toContain('\u001b');
   });
 
+  // 【補足】1 つのツール呼び出し（同じ call ID）が複数の表示セグメントに分かれる場合、renderId で
+  // 区別して両方を読み上げる（ID だけで重複排除すると 2 つ目が消えてしまう）。
   it('keeps separate displayed tool segments that share a call ID', () => {
     let output = '';
     const events = new EventEmitter();
@@ -629,6 +708,9 @@ describe('screen-reader semantic presentation', () => {
     expect(output).toBe('tool: First segment\ntool: Second segment\n');
   });
 
+  // 【補足】読み取りは 'frame' イベント（描画完了）のときだけ行う。observeFrames の戻り値（detach）を
+  // 呼ぶと、登録したリスナーが確実に外れ、既にキューに積まれていたコールバックが後から呼ばれても
+  // 古い（stale）内容を出力しないことを確認する。
   it('updates controls only on completed frames and detaches the exact callback', () => {
     let output = '';
     const events = new EventEmitter();
@@ -654,6 +736,8 @@ describe('screen-reader semantic presentation', () => {
     expect(events.listenerCount('frame')).toBe(0);
   });
 
+  // 【補足】実行中のツール・思考（done: false）の本文は完了まで読まない一方、同時に出ている権限確認
+  // ダイアログはすぐ読み上げる（ユーザーの応答が必要なため待たせてはいけない）。完了後は本文を 1 回だけ読む。
   it.each(['tool', 'thinking'])(
     'waits for %s settlement while leaving the real permission dialog live',
     (kind) => {
@@ -683,6 +767,9 @@ describe('screen-reader semantic presentation', () => {
     },
   );
 
+  // 【補足】スクリーンリーダーモードの履歴は一部だけを表示し、Shift+Up/Down 等で表示範囲を移動できる。
+  // 範囲表示（「History items 1-1 of 2」）は移動のたびに読み上げるが、一度読んだ履歴行は再読しない。
+  // クリアや owner 切替の後は、古い範囲・行を読み上げないことも確認する。
   it('announces the actual mounted range on navigation and rejects stale range rows after clear or owner replacement', () => {
     let output = '';
     const events = new EventEmitter();
@@ -723,6 +810,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output).toBe(cleared);
   });
 
+  // 【補足】ツール出力に OSC 52（クリップボード書き込み用の端末エスケープ）が埋め込まれていても、
+  // エスケープ部分とその中身（secret）を除去し、通常のテキストだけ読み上げる。
   it('sanitizes the actual permission description without reading secret hidden content or invoking actions', () => {
     let output = '';
     const events = new EventEmitter();
@@ -748,6 +837,9 @@ describe('screen-reader semantic presentation', () => {
     expect(output).not.toContain('\u001b');
   });
 
+  // 【補足】サブエージェントのタスクカードは進捗行（↳ grep など）が増えるたびに再描画されるが、
+  // 読み上げは最初の 1 回だけにする。進捗ごとに読むと読み上げが途切れなく続いてしまう。
+  // foldLiveEvent で本物の task-start / task-progress イベントから履歴を作っている。
   it('speaks a subagent task card once across its real progress ticks', () => {
     let output = '';
     const events = new EventEmitter();
@@ -783,6 +875,7 @@ describe('screen-reader semantic presentation', () => {
     expect(output).toBe('task: researcher bench frames\n');
   });
 
+  // 【補足】レート制限時のリトライ待ちカウントダウン（↻ 5s → 4s ...）も、毎秒読み上げず 1 回だけにする。
   it('speaks a retry countdown once instead of once per redrawn second', () => {
     let output = '';
     const events = new EventEmitter();
@@ -819,6 +912,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output).toBe(spoken);
   });
 
+  // 【補足】入力中のプロンプトは 1 文字ごとに変わるので、追記専用の appendStatic には一度も書かず、
+  // updateDynamic（書き換え領域）だけで最新値とカーソル位置を示す。spyOn で appendStatic の呼び出しを監視している。
   it('keeps the edited composer out of the append-only record', () => {
     let output = '';
     const events = new EventEmitter();
@@ -856,6 +951,7 @@ describe('screen-reader semantic presentation', () => {
     expect(output).toContain('Cursor: 0');
   });
 
+  // 【補足】履歴ナビゲーションの操作ヘルプは 1 回だけ読み、範囲表示は変わるたびに読む（3 回）。
   it('speaks the navigation help once while the announced range changes', () => {
     let output = '';
     const events = new EventEmitter();
@@ -889,6 +985,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output.match(/History items/g)).toHaveLength(3);
   });
 
+  // 【補足】React の再マウントで Renderable のインスタンスが作り直されても、id と内容が同じなら
+  // 読み上げ直さない（重複排除はオブジェクトの同一性ではなく id と文字列で行う）。
   it('keeps an unchanged settled control across a remount of its renderable', () => {
     let output = '';
     const events = new EventEmitter();
@@ -916,6 +1014,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output).toBe(first);
   });
 
+  // 【補足】逆に、同じ状態 id（トグルのオフ状態など）を持つ複数の行は別々の行として扱い、
+  // それぞれ 1 回ずつ読む（id だけをキーにすると 1 行に潰れてしまう）。
   it('keeps rows that share a state id distinct across frames', () => {
     let output = '';
     const events = new EventEmitter();
@@ -938,6 +1038,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output.match(/Toggle off: Audio/g)).toHaveLength(1);
   });
 
+  // 【補足】「Conversation cleared.」は同じ owner の履歴が空になったときだけ。別の空セッションを
+  // 開いた（owner が違う）だけなら通知しない。
   it('does not announce a clear when a different empty session opens', () => {
     let output = '';
     const events = new EventEmitter();
@@ -958,6 +1060,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output).toBe('assistant: Hello from session A\n');
   });
 
+  // 【補足】UI 言語を切り替える（ここではドイツ語 de）と画面の文言が全部変わるが、それを「変更」とみなして
+  // 会話全体を読み直さないよう、重複排除の記録を黙って作り直す（reseed）ことを確認する。
   it('reseeds silently instead of replaying the conversation on a language switch', async () => {
     let output = '';
     const events = new EventEmitter();
@@ -991,6 +1095,7 @@ describe('screen-reader semantic presentation', () => {
     }
   });
 
+  // 【補足】トグル行に描かれる装飾記号（› カーソル、◉/○ のチェック表示）は読み上げから除く。
   it('strips the cursor and checkmark a toggle row paints as furniture', () => {
     const on = text('\u203a \u25c9\ufe0e Image');
     on.id = 'screen-reader-auth-toggle-focused-on';
@@ -1000,6 +1105,7 @@ describe('screen-reader semantic presentation', () => {
     expect(readScreenReaderControls(off)).toBe('Toggle off: Video');
   });
 
+  // 【補足】ソフトウェアカーソルの入力行が空のときは、表示中の文字（Search…）をプレースホルダーとして読む。
   it('speaks an empty input lane as a placeholder rather than as its value', () => {
     const glyph = text('> ');
     glyph.id = 'screen-reader-input-glyph';
@@ -1011,12 +1117,17 @@ describe('screen-reader semantic presentation', () => {
       'Focused input. Cursor: 0\nPlaceholder: Search\u2026',
     );
     // The same text typed as a query is a value, not a placeholder.
+    // 同じテキストでも、検索語として入力されたものならプレースホルダーではなく値として読む。
+    // 【補足】区別は入力行の id（末尾の -placeholder の有無）で行う。
     field.id = 'screen-reader-input-line';
     expect(readScreenReaderControls(field)).toBe(
       'Focused input. Cursor: 0\nSearch\u2026',
     );
   });
 
+  // 【補足】以下 3 つは、言語切替時の黙った作り直し（reseed）の副作用で、ちょうど同じフレームに
+  // 新しく現れた履歴行・コントロール・履歴範囲表示まで「既読」扱いされて読まれなくなる、という
+  // 取りこぼしが起きないことを確認する回帰テスト。
   it('keeps a history row that arrives on the language-switch frame audible', async () => {
     let output = '';
     const events = new EventEmitter();
@@ -1113,6 +1224,7 @@ describe('screen-reader semantic presentation', () => {
     }
   });
 
+  // 【補足】フッター（モデル名・worktree 表示など）が一時的に消えて同じ内容で戻ってきても、再読しない。
   it('does not re-speak an unchanged footer after a frame without it', () => {
     let output = '';
     const events = new EventEmitter();
@@ -1133,6 +1245,8 @@ describe('screen-reader semantic presentation', () => {
     events.emit('frame');
     // The shell unmounts the whole footer behind a dialog or the completion
     // menu, then mounts the same rows again.
+    // アプリシェルは、ダイアログや補完メニューの表示中はフッター全体をアンマウントし、
+    // その後同じ行を再びマウントする。
     root = box([]);
     events.emit('frame');
     root = footer();
@@ -1141,6 +1255,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output.match(/Worktree: main/g)).toHaveLength(1);
   });
 
+  // 【補足】一方「もう一度 Ctrl+C で終了」や「2 件キュー待ち」のような一時的な通知行は、消えて再度
+  // 出てきたら新しい出来事なので、同じ文面でももう一度読み上げる（常設のモデル名は 1 回のまま）。
   it('re-announces a transient footer row that unmounts and returns unchanged', () => {
     let output = '';
     const events = new EventEmitter();
@@ -1165,6 +1281,7 @@ describe('screen-reader semantic presentation', () => {
     presentation.observeFrames(events, () => root);
     events.emit('frame');
     // The guard window lapses and the queue drains while the footer stays up.
+    // フッターは表示されたまま、Ctrl+C の確認猶予時間が切れ、キューも空になる。
     root = box([status()]);
     events.emit('frame');
     root = armed();
@@ -1174,6 +1291,8 @@ describe('screen-reader semantic presentation', () => {
     expect(output.match(/model-x/g)).toHaveLength(1);
   });
 
+  // 【補足】id=screen-reader-live-status-* の時計のようにタイマーで変わる表示は、スクロールバック
+  // （appendStatic）に積まず、毎回 updateDynamic で書き換える。
   it('keeps a timer-driven readout on the dynamic block, not the scrollback', () => {
     const events = new EventEmitter();
     const clock = text('12:00:01');
@@ -1196,6 +1315,8 @@ describe('screen-reader semantic presentation', () => {
     ]);
   });
 
+  // 【補足】id の付いていない行が毎フレーム変わる（経過秒数など）場合は、最初の 1 回だけ追記し、
+  // 以降の変化は読まない（スクロールバックが経過時間で埋め尽くされるのを防ぐ）。
   it('appends an untagged timer-driven row at most once across changing frames', () => {
     const events = new EventEmitter();
     const elapsed = text('1.0s');
@@ -1212,6 +1333,8 @@ describe('screen-reader semantic presentation', () => {
     expect(appendStatic).toHaveBeenCalledWith('1.0s');
   });
 
+  // 【補足】id 付きのコントロール行が変わった場合は、変化した直後のフレームでは読まず、次のフレームでも
+  // 同じ値なら「落ち着いた（settle）」とみなして 1 回読む。毎フレーム変わる途中値を拾わないための待機。
   it('speaks a changed control row once its text settles on the next frame', () => {
     const events = new EventEmitter();
     const status = text('model-x');
@@ -1231,6 +1354,8 @@ describe('screen-reader semantic presentation', () => {
     expect(appendStatic).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】選択が外れたこと（unselected）は、settle を待つフレームを挟んでも読み上げない。
+  // 再び選択されたら「Selected Option A」をもう一度読む。
   it('keeps the de-selection suppression across the settle frame', () => {
     const events = new EventEmitter();
     const row = text('\u203a Option A');
@@ -1254,6 +1379,8 @@ describe('screen-reader semantic presentation', () => {
     expect(appendStatic).toHaveBeenLastCalledWith('Selected Option A');
   });
 
+  // 【補足】終了時（/quit など）に履歴が新しい ID で作り直されても、setHistory の第 3 引数 true
+  // （作り直しであることの指示）により、既に読んだ応答は再読せず、新しい終了メッセージだけ読む。
   it('reseeds a closing history with fresh ids without replaying spoken rows', () => {
     let output = '';
     const events = new EventEmitter();
@@ -1299,6 +1426,10 @@ describe('screen-reader semantic presentation', () => {
     const events = new EventEmitter();
     // The picker mounts a fresh transcript subtree per Space press, so the
     // preview's rows arrive as new instances every time it is re-opened.
+    // セッション選択画面（picker）は Space を押すたびに新しいトランスクリプトのサブツリーをマウントする
+    // ため、プレビューを開き直すたびにその行は新しいインスタンスとして現れる。
+    // 【補足】プレビュー（id=screen-reader-live-preview）は updateDynamic にだけ出し、
+    // 開き直しても appendStatic（恒久的なスクロールバック）には積まないことを確認する。
     const preview = () => {
       const node = box([text('Session Preview'), text('PREVIEW_BODY')]);
       node.id = 'screen-reader-live-preview';
@@ -1333,6 +1464,11 @@ describe('screen-reader semantic presentation', () => {
     // scrollback, where no erase reaches. The parts are laid out as the picker
     // lays them out — a title row, the transcript body taking the remainder,
     // and the action hint below it.
+    // ペイン（表示枠）ははみ出した部分を切り取るが、writer が消去できるのは直前に自分が書いた行だけである。
+    // 端末より高いブロックを書くと先頭がスクロールバックへ押し出され、そこは消去できない。
+    // 各部品は picker と同じ配置にする: タイトル 1 行、残りを占めるトランスクリプト本文、その下の操作ヒント。
+    // 【補足】そのため、プレビューはペインの高さ（10 行、80 桁で折り返し後）に収まるよう切り詰め、
+    // タイトルと操作ヒントは必ず残ることを確認する。
     const part = (children: Renderable[], height: number) => {
       const node = box(children);
       Object.assign(node, { width: 80, height });

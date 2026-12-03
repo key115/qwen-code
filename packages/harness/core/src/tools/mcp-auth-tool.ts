@@ -14,6 +14,23 @@
  *
  * After successful authentication the server is restarted, real tools are
  * discovered, and this pseudo-tool is automatically removed.
+ *
+ * 日本語
+ * MCP 認証用の擬似ツール（pseudo-tool）。
+ *
+ * MCP サーバーが接続時に 401（未認証）を返した場合、このツールがツールレジストリに注入され、
+ * モデルが会話の流れの中でユーザーを OAuth 認証へ案内できるようにする。
+ *
+ * 認証に成功するとサーバーが再起動され、本物のツールが発見（discover）され、
+ * この擬似ツールは自動的に削除される。
+ *
+ * 【補足】このファイルの役割: 上記の擬似ツール `mcp__<サーバー名>__authenticate` の定義と実行処理。
+ * mcp/sessionMcpManager/sessionMcpManager.ts が 401 を検知したときに new McpAuthTool(...) で生成する。
+ * これが無いと、認証が必要な MCP サーバーは単に「使えない」状態になり、ユーザーは
+ * CLI の外で手動認証する方法を探さなければならない。
+ * 実行モードは 2 通り:
+ * - 対話（TUI）モード: OAuth フロー完了まで待ち、同じターンで本物のツールを使えるようにする。
+ * - 非対話（-p）モード: 認可 URL だけをすぐ返し、残りのフローはバックグラウンドで続行する。
  */
 
 import { MODEL_ONLY_HINTS } from '../codemode/types.js';
@@ -36,11 +53,16 @@ import { MCPOAuthTokenStorage } from '../mcp/oauth-token-storage.js';
 import { runLogger } from '../utils/runLogger.js';
 import { getErrorMessage } from '../utils/errors.js';
 
+// 【補足】擬似ツール名の末尾部分（mcp__<server>__authenticate の authenticate）。
 const AUTH_TOOL_SUFFIX = 'authenticate';
 
 /**
  * Build the registry name for an MCP auth pseudo-tool.
  * Follows the standard MCP naming: `mcp__{serverName}__authenticate`
+ *
+ * 日本語
+ * MCP 認証擬似ツールのレジストリ登録名を作る。
+ * 標準の MCP ツール命名規則 `mcp__{serverName}__authenticate` に従う。
  */
 export function buildMcpAuthToolName(serverName: string): string {
   return buildMcpToolName(serverName, AUTH_TOOL_SUFFIX);
@@ -48,6 +70,10 @@ export function buildMcpAuthToolName(serverName: string): string {
 
 /**
  * Check whether a tool name is an MCP auth pseudo-tool.
+ *
+ * 日本語
+ * ツール名が MCP 認証擬似ツールかどうかを判定する。
+ * 【補足】MCP ツール名の形式で、かつ `__authenticate` で終わるものを認証擬似ツールとみなす。
  */
 export function isMcpAuthToolName(name: string): boolean {
   return (
@@ -57,13 +83,16 @@ export function isMcpAuthToolName(name: string): boolean {
 }
 
 // ─── Invocation ─────────────────────────────────────────────────────────────
+// （ツール呼び出し 1 回分の実行処理）
 
 type AuthParams = Record<string, never>;
 
+// 【補足】実行に必要な情報をまとめたもの。McpAuthTool.createInvocation() で組み立てて渡す。
 interface McpAuthToolContext {
   serverName: string;
   serverConfig: MCPServerConfig;
-  /** Returns the number of tools discovered after reconnecting. */
+  /** Returns the number of tools discovered after reconnecting. （再接続後に発見したツール数を返す） */
+  // 【補足】認証完了後にサーバーを再起動し、本物のツールを登録する処理（sessionMcpManager.ts 側が提供）。
   onAuthComplete: () => Promise<number>;
   /**
    * Whether the host CLI is running in interactive (TUI) mode. Determines
@@ -71,11 +100,18 @@ interface McpAuthToolContext {
    * tool use after auth completes) or returns the URL immediately and lets
    * the flow complete in the background (non-interactive: avoids hanging
    * the event loop on the callback server when no browser is available).
+   *
+   * 日本語
+   * ホストの CLI が対話（TUI）モードで動いているか。これにより、ツールが OAuth フロー全体の
+   * 完了を待つ（TUI: 体験が良く、認証完了後に同じターンでツールを使える）か、URL をすぐ返して
+   * 残りのフローをバックグラウンドで完了させる（非対話: ブラウザが無い環境で、コールバック
+   * サーバーを待ってイベントループが止まり続けるのを避ける）かが決まる。
    */
   interactive: boolean;
 }
 
 class McpAuthToolInvocation extends BaseToolInvocation<AuthParams, ToolResult> {
+  // 【補足】実行後に UI の説明文を「認証済み」等へ差し替えるための値。null の間は既定の説明を使う。
   private completedDescription: string | null = null;
 
   constructor(
@@ -94,6 +130,9 @@ class McpAuthToolInvocation extends BaseToolInvocation<AuthParams, ToolResult> {
     );
   }
 
+  // 【補足】サーバー設定から OAuth 設定（未設定なら有効扱い）と接続 URL を取り出し、
+  // サーバーごとのトークン保存先を使う OAuth プロバイダーを作って、モードに応じた処理へ振り分ける。
+  // updateOutput は実行中の進捗メッセージ（同意ダイアログ等）を UI へ逐次送るためのコールバック。
   async execute(
     signal: AbortSignal,
     updateOutput?: (output: ToolLiveOutput) => void,
@@ -130,6 +169,13 @@ class McpAuthToolInvocation extends BaseToolInvocation<AuthParams, ToolResult> {
    * model can call them in the same turn. Preserves the pre-existing TUI UX
    * end-to-end — including the consent dialog and browser-open banner that
    * the provider emits by default.
+   *
+   * 日本語
+   * 対話（TUI）モードの経路: OAuth フロー全体を同期的に（完了まで待って）進めるので、このツールが
+   * 返る時点で本物の MCP ツールは登録済みになり、モデルは同じターンでそれを呼べる。プロバイダーが
+   * 既定で出す同意ダイアログやブラウザ起動バナーも含め、従来の TUI の体験を最初から最後まで維持する。
+   * 【補足】結果は 3 通り: (1) 認証成功 + ツール発見 → 成功、(2) 認証成功だがツール 0 件 →
+   * 再接続失敗とみなしエラー付き結果、(3) 認証失敗（例外）→ エラー結果。いずれも例外は投げない。
    */
   private async executeInteractive(
     provider: MCPOAuthProvider,
@@ -209,6 +255,24 @@ class McpAuthToolInvocation extends BaseToolInvocation<AuthParams, ToolResult> {
    *   - the first-party flow has no silent-completion path through `authenticate()` (token
    *     refresh goes through `getValidToken`), so we simply await the URL —
    *     no Promise.race is needed.
+   *
+   * 日本語
+   * 非対話（-p / print モード）の経路: 認可 URL ができた時点ですぐモデルに返し、OAuth フローの残りは
+   * バックグラウンドで実行させる。理由:
+   *   - ブラウザも TTY も無いので、`callbackServer` を待ってブロックすると、ウォッチドッグに
+   *     強制終了されるまでセッションが止まってしまうだけ。
+   *   - ユーザーは別経路で（このプロセス終了後かもしれない）認可を完了させる。成功すれば
+   *     トークンがディスクに保存され、次のセッションから使える。
+   *   - 自前（first-party）のフローには `authenticate()` 経由で黙って完了する経路が無い
+   *     （トークン更新は `getValidToken` 経由）ので、単に URL を待てばよく、Promise.race は不要。
+   *
+   * 【補足】処理の流れ:
+   * 1. 外から resolve できる Promise（authUrlPromise）を作り、onAuthUrl コールバックで URL を受け取る。
+   *    `let resolveAuthUrl!` の `!` は「代入前に使わない」とコンパイラに伝える確定代入アサーション。
+   * 2. authenticate() をブラウザ起動・同意確認なしで開始する（await しない）。
+   * 3. 完了時の再接続処理をバックグラウンドで登録する（`void` は Promise を意図的に放置する印）。
+   * 4. URL が届くか、URL 発行前にフローが失敗するかのどちらか早い方を待つ。
+   * 5. URL をユーザーに開いてもらうよう LLM に伝える結果を返す。
    */
   private async executeNonInteractive(
     provider: MCPOAuthProvider,
@@ -237,6 +301,9 @@ class McpAuthToolInvocation extends BaseToolInvocation<AuthParams, ToolResult> {
     // before this process exits, we'll reconnect the server and swap real
     // tools into the registry. If the process exits first (the common case
     // in -p), the token is still persisted to disk for next session.
+    // ベストエフォートのバックグラウンド継続処理。このプロセスが終了する前にユーザーがフローを
+    // 完了すれば、サーバーに再接続して本物のツールをレジストリに入れ替える。先にプロセスが終了した
+    // 場合（-p では普通こちら）でも、トークンは次のセッション用にディスクへ保存される。
     void oauthPromise
       .then(async () => {
         try {
@@ -259,6 +326,8 @@ class McpAuthToolInvocation extends BaseToolInvocation<AuthParams, ToolResult> {
     try {
       // Wait for the URL, with early-reject if the flow fails before we
       // ever see one (discovery 404, dynamic-registration failure, etc.).
+      // URL を待つ。ただし URL を受け取る前にフローが失敗した場合（ディスカバリーの 404、
+      // 動的クライアント登録の失敗など）は早期に reject する。
       const authUrl = await new Promise<string>((resolve, reject) => {
         authUrlPromise.then(resolve, reject);
         oauthPromise.catch(reject);
@@ -298,7 +367,12 @@ class McpAuthToolInvocation extends BaseToolInvocation<AuthParams, ToolResult> {
 }
 
 // ─── Tool declaration ───────────────────────────────────────────────────────
+// （ツール定義）
 
+// 【補足】認証擬似ツールの定義。モデル専用（MODEL_ONLY_HINTS：スクリプトからは呼べない）。
+// コンストラクタでは、接続方式（httpUrl があれば HTTP、url なら SSE）と URL を説明文に埋め込み、
+// 「このツールは単独で呼ぶこと」「認証完了後の次ターンから本物のツールが使える」と LLM に伝える。
+// 引数は取らない（空オブジェクトのスキーマ）。
 export class McpAuthTool extends BaseDeclarativeTool<AuthParams, ToolResult> {
   override get exposureHints() {
     return MODEL_ONLY_HINTS;
@@ -329,12 +403,15 @@ export class McpAuthTool extends BaseDeclarativeTool<AuthParams, ToolResult> {
         `Its tools will only be available after this authentication completes and the next turn begins.`,
       Kind.Other,
       { type: 'object', properties: {} },
-      /* isOutputMarkdown */ true,
-      /* canUpdateOutput */ true,
+      // 【補足】次の 2 つの /* */ は引数名のラベル。canUpdateOutput を true にするのは OAuth の進捗メッセージを流すため。
+      /* isOutputMarkdown （出力を Markdown として表示する） */ true,
+      /* canUpdateOutput （実行中に出力を逐次更新できる） */ true,
     );
     this.serverName = serverName;
   }
 
+  // 【補足】自動権限モードの分類器（permissions/permission-modes/auto/classifier.ts）に見せる入力。
+  // 引数が無いので、どのサーバーの認証かだけを渡す。
   override toClassifierInput(_input: AuthParams): unknown {
     return {
       mcp_server: this.serverName,

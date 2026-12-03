@@ -4,6 +4,16 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割:
+// PowerShell のコマンド（powerShellParser.ts でパース済みの ParsedPowerShellCommand）が
+// 読み取り専用かを判定する。Bash 側の shellCommandValidation.ts に相当する PowerShell 版。
+// - 呼び出し元: powerShellPermissions.ts（validateReadOnlyPowerShellCommand で読み取り専用判定、
+//   powerShellNativeSafetyIssue で Windows ネイティブコマンド特有の危険を検出）。
+// - cmdlet（Get-ChildItem など「動詞-名詞」形式）は READ_ONLY_COMMANDS の許可パラメータ一覧で、
+//   ネイティブコマンド（ipconfig, netstat など）は許可フラグ一覧で、git / docker は Bash 側の
+//   フラグ検証（ALLOWLIST_INDEX / validateFlags）を再利用して判定する。
+// - 注意: command.args[i] に対応する要素は command.elements[i + 1]（elements[0] はコマンド名）。
+//   staticValue は静的に確定した値（変数等を含まない場合のみ存在）。
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { getPlatform } from '../../utils/platform.js';
@@ -14,12 +24,17 @@ import {
 import { ALLOWLIST_INDEX } from './shellReadOnlyCommandConfigs.js';
 import { validateFlags as validateNativeFlags } from './shellCommandValidation.js';
 
+// 【補足】前後を囲む同種のクォート（'...' または "..."）を 1 組だけ外す。
 function stripQuotes(value: string): string {
   return value.trim().replace(/^(['"])(.*)\1$/su, '$2');
 }
 
 type ReadOnlySpec = readonly string[];
 
+// 【補足】読み取り専用として許可するコマンド（小文字）→ 許可するパラメータ名の一覧。
+// cmdlet（名前に `-` を含む）は PowerShell のパラメータ名（-Path 等）、
+// ネイティブコマンド（ipconfig 等）は `/all` や `-a` のようなフラグ名を表す。
+// ここに無いパラメータが 1 つでもあれば読み取り専用とは判定しない（例: Get-Content は許可するが Set-Content は無い）。
 const READ_ONLY_COMMANDS: Readonly<Record<string, ReadOnlySpec>> = {
   'get-childitem': [
     'Path',
@@ -394,6 +409,8 @@ const READ_ONLY_COMMANDS: Readonly<Record<string, ReadOnlySpec>> = {
   ],
 };
 
+// 【補足】位置引数（フラグ以外の引数）や `/flag:value` 形式の値を許さないネイティブコマンド。
+// 例: `hostname newname` はホスト名の変更になりうるため拒否する。
 const NATIVE_COMMANDS_WITHOUT_POSITIONAL_ARGS = new Set([
   'hostname',
   'whoami',
@@ -401,6 +418,8 @@ const NATIVE_COMMANDS_WITHOUT_POSITIONAL_ARGS = new Set([
   'arp',
   'ipconfig',
 ]);
+// 【補足】PowerShell はパラメータ名を一意に決まる範囲で省略できる（-Rec → -Recurse）。
+// 完全一致、または前方一致する候補がちょうど 1 つの場合だけ許可する（大文字小文字は区別しない）。
 function isAllowedFlag(flag: string, spec: ReadOnlySpec): boolean {
   const normalized = flag.toLowerCase();
   if (spec.some((candidate) => candidate.toLowerCase() === normalized))
@@ -411,6 +430,8 @@ function isAllowedFlag(flag: string, spec: ReadOnlySpec): boolean {
   return matches.length === 1;
 }
 
+// 【補足】cmdlet の全引数のうち、パラメータ（-Name 形式）がすべて許可リストにあるかを確認する。
+// 位置引数（パラメータでないもの）は normalizeFlag が null を返すので検査対象外。
 function validateFlags(
   command: ParsedPowerShellCommand,
   spec: ReadOnlySpec,
@@ -422,8 +443,11 @@ function validateFlags(
   return true;
 }
 
+// 【補足】git コマンドを Bash 側の ALLOWLIST_INDEX（git log / git status 等の定義）で判定する。
 function validateGit(command: ParsedPowerShellCommand): boolean {
   // Reuse argv-based specs, never parse PowerShell source as Bash.
+  // argv（引数配列）ベースの定義を再利用する。PowerShell のソースを Bash としてパースすることは決してしない。
+  // 【補足】クォートや変数の規則が違うため、Bash として解析すると誤判定（すり抜け）の原因になる。
   const args = command.args.map(
     (raw, index) =>
       command.elements[index + 1]?.staticValue ?? stripQuotes(raw),
@@ -445,6 +469,7 @@ function validateGit(command: ParsedPowerShellCommand): boolean {
   );
 }
 
+// 【補足】読み取り専用として許可する docker サブコマンドと、その許可フラグ・引数の種類。
 const dockerFlags: Record<
   string,
   Record<string, 'none' | 'string' | 'number'>
@@ -514,6 +539,8 @@ const dockerFlags: Record<
     '--until': 'string',
   },
 };
+// 【補足】docker の第 1 引数（サブコマンド）が dockerFlags にあり、フラグもすべて許可されていれば true。
+// 引数なしの `docker` 単体（ヘルプ表示）も true。
 function validateDocker(command: ParsedPowerShellCommand): boolean {
   const args = command.args.map(
     (raw, index) =>
@@ -532,6 +559,7 @@ function validateDocker(command: ParsedPowerShellCommand): boolean {
   );
 }
 
+// 【補足】route は `route print`（-4 / -6 付き可）のみ許可。add / delete などの変更系は拒否。
 function validateRoute(command: ParsedPowerShellCommand): boolean {
   const args = command.args.map(stripQuotes);
   const firstPositional = args.find((arg) => !arg.startsWith('-'));
@@ -541,6 +569,12 @@ function validateRoute(command: ParsedPowerShellCommand): boolean {
   );
 }
 
+// 【補足】公開エントリポイント: パース済みの 1 コマンドが読み取り専用なら true。
+// 判定順:
+// 1. git / gh（常に拒否）/ docker / dotnet（--list-runtimes, --list-sdks のみ）/ route を個別処理
+// 2. cmdlet と同名の .exe（例: get-content.exe）は cmdlet ではないので拒否
+// 3. READ_ONLY_COMMANDS に無ければ拒否
+// 4. ネイティブコマンド（名前に `-` が無い）はフラグを厳密に照合、cmdlet は validateFlags で照合
 export function validateReadOnlyPowerShellCommand(
   command: ParsedPowerShellCommand,
 ): boolean {
@@ -560,12 +594,17 @@ export function validateReadOnlyPowerShellCommand(
   if (name === 'route' || name === 'route.exe') return validateRoute(command);
   const baseName = name.replace(/\.exe$/u, '');
   // An executable sharing a cmdlet's name is not that cmdlet.
+  // cmdlet と同じ名前を持つ実行ファイルは、その cmdlet ではない。
   if (name.endsWith('.exe') && baseName.includes('-')) return false;
   const spec = READ_ONLY_COMMANDS[baseName] ?? READ_ONLY_COMMANDS[name];
   if (spec === undefined) return false;
   if (!baseName.includes('-')) {
     // Native argv has no cmdlet abbreviations, Unicode dash normalization,
     // or case-insensitive flags on Unix. Keep values exactly as parsed.
+    // ネイティブコマンドの argv には、cmdlet のような省略形、Unicode ダッシュの正規化、
+    // （Unix 上での）大文字小文字を無視したフラグ照合は存在しない。値はパースされたとおりに扱う。
+    // 【補足】Windows では `/all` や `-a`、`/FO:CSV` のような形式を受け付け大文字小文字を無視、
+    // Unix では `-abc` 形式のみ・大文字小文字を区別して照合する。
     const windows = getPlatform() === 'windows';
     return command.args.every((raw, index) => {
       const value =
@@ -589,7 +628,14 @@ export function validateReadOnlyPowerShellCommand(
   return validateFlags(command, spec);
 }
 
-/** Windows native argument re-parsing and cwd lookup are not cmdlet semantics. */
+/** Windows native argument re-parsing and cwd lookup are not cmdlet semantics. （Windows のネイティブコマンドでの引数の再解析やカレントディレクトリ探索は、cmdlet の意味論とは異なる） */
+// 【補足】Windows のネイティブコマンドについて、静的解析では安全性を保証できない事情があれば
+// その理由（文字列）を返し、問題なければ undefined を返す。検出するのは次の 2 つ:
+// 1. 引数に `"` や改行を含む: Windows では実行ファイル側がコマンドライン文字列を独自に再解析するため、
+//    PowerShell 上の引数の区切りと実際の区切りが一致する保証がない。
+// 2. 実行ディレクトリ（cwd）に同名のファイル（例: whoami.exe, whoami.bat）がある: 本物のコマンドの代わりに
+//    それが実行される（シャドーイング）恐れがある。
+// 呼び出し元: powerShellPermissions.ts（読み取り専用の自動許可を取り消して確認に回す判断に使う）。
 export function powerShellNativeSafetyIssue(
   command: ParsedPowerShellCommand,
   cwd?: string,

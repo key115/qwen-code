@@ -12,10 +12,22 @@ import {
   checkReadOnlyShellCommand,
 } from './shellReadOnlyValidation.js';
 
+// 【補足】このファイルの役割: shellReadOnlyValidation.ts の checkReadOnlyShellCommand() の単体テスト。
+// この関数は Bash コマンドが「確実に読み取り専用（ファイルや状態を変更しない）」かを判定し、
+// { readonly: true, segments } なら権限ルールが無くても確認ダイアログなしで自動実行できる
+// （shellPermissions.ts の checkShellPermission() から呼ばれ、その後 shellPathConstraints.ts で読むパスの範囲も検査される）。
+// 判定は「コマンドごとの許可フラグ表（shellReadOnlyCommandConfigs.ts）」に基づくホワイトリスト方式:
+//   - 既知のコマンド・既知のフラグだけを許可し、未知のフラグ（--unknown 等）は即 false
+//   - 書き込みや外部プログラム実行につながるフラグ（sort -o, sed -i, fd -x, git -c ...）は false
+//   - リダイレクト（> file）、コマンド置換、変数展開、バックグラウンド実行 & なども false
+// 偽陽性（書き込むのに readonly と判定）はセキュリティ事故に直結するため、許可例と拒否例を対で大量に固定している。
+// テスト名の "Phase 0/3/4A..." は機能追加の段階（開発フェーズ）を表す。
 // ============================================================================
 // Helper
 // ============================================================================
+// ヘルパー関数
 
+// 【補足】readonly が true（自動許可してよい）/ false（自動許可しない）であることを確認する短縮ヘルパー。
 function expectReadOnly(command: string) {
   const result = checkReadOnlyShellCommand(command);
   expect(result.readonly).toBe(true);
@@ -29,12 +41,15 @@ function expectNotReadOnly(command: string) {
 // ============================================================================
 // Tests
 // ============================================================================
+// テスト本体
 
 describe('checkReadOnlyShellCommand', () => {
   afterEach(() => {
     delete process.env[ENV_DISABLE_READONLY_SHELL_AUTO_ALLOW];
   });
+  // 【補足】「ロールバック用の環境変数」テストで設定した値が他のテストに漏れないよう、毎回削除する。
 
+  // 【補足】基本的な読み取り専用コマンド（ファイル表示・情報表示・テキスト処理）は readonly と判定されること。
   describe('basic read-only commands', () => {
     it('allows pwd', () => expectReadOnly('pwd'));
     it('allows whoami', () => expectReadOnly('whoami'));
@@ -66,6 +81,8 @@ describe('checkReadOnlyShellCommand', () => {
     it('allows cut -d: -f1 file', () => expectReadOnly('cut -d: -f1 file'));
   });
 
+  // 【補足】git のうち状態を変えないサブコマンド・オプションの組み合わせ（status, log, diff, show, branch --list 等）。
+  // 同じ git branch / git tag でも引数次第で書き込みになるため、サブコマンド単位ではなくフラグ単位で判定している。
   describe('git read-only subcommands', () => {
     it('allows git status', () => expectReadOnly('git status'));
     it('allows git status --short', () => expectReadOnly('git status --short'));
@@ -130,6 +147,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly('find . -type f -name "*.json"'));
   });
 
+  // 【補足】複合コマンドは、すべての構成要素が読み取り専用なら全体も読み取り専用。
   describe('compound commands (&&, ;, |)', () => {
     it('allows ls && git log --oneline -n 1', () =>
       expectReadOnly('ls && git log --oneline -n 1'));
@@ -144,6 +162,8 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly(
         'git log --oneline -5 2>/dev/null; echo "---"; git branch --show-current 2>/dev/null',
       ));
+    // 【補足】第 2 引数に事前計算済みのスキャン結果（scanShellShape）を渡した場合。正規化（2>/dev/null の除去等）で
+    // コマンドが変わったときは、渡された結果を使い回さず再スキャンして正しく判定することを確認する。
     it('rescans the original feedback command after normalization', () => {
       const command =
         'git log --oneline -5 2>/dev/null; echo "---"; git branch --show-current 2>/dev/null';
@@ -155,6 +175,7 @@ describe('checkReadOnlyShellCommand', () => {
     });
   });
 
+  // 【補足】2>&1 は標準エラーを標準出力に合流させるだけでファイルを作らないので安全。
   describe('commands with 2>&1 (safe stderr redirect)', () => {
     it('allows git status 2>&1', () => expectReadOnly('git status 2>&1'));
     it('allows ls -la 2>&1', () => expectReadOnly('ls -la 2>&1'));
@@ -163,6 +184,9 @@ describe('checkReadOnlyShellCommand', () => {
   // ========================================================================
   // Commands that must NOT be auto-allowed
   // ========================================================================
+  // 自動許可してはならないコマンド
+  // 【補足】ここから下は「読み取り専用と誤判定すると危険」なケース。ファイル書き込み、削除、権限変更、
+  // 任意コード実行（bash -c, python -c, node -e）、git の状態変更、ネットワーク通信（fetch/pull/push）など。
 
   describe('output redirection (NOT read-only)', () => {
     it('rejects ls > out.txt', () => expectNotReadOnly('ls > out.txt'));
@@ -207,6 +231,9 @@ describe('checkReadOnlyShellCommand', () => {
     it('rejects git stash pop', () => expectNotReadOnly('git stash pop'));
   });
 
+  // 【補足】コマンド名が安全でも、シェルの機能によって副作用や不確定さが入り込むケース:
+  // コマンド置換（中で何でも実行できる）、変数展開（値が実行時まで不明）、バックグラウンド実行、
+  // printf の %n（変数への書き込み変換）、サブシェル、tail -f（終了しない）、find -delete / -exec など。
   describe('shell features that block auto-allow', () => {
     it('rejects command substitution $(rm -rf tmp)', () =>
       expectNotReadOnly('echo $(rm -rf tmp)'));
@@ -226,18 +253,22 @@ describe('checkReadOnlyShellCommand', () => {
     it('rejects find -exec', () => expectNotReadOnly('find . -exec rm {} \\;'));
   });
 
+  // 【補足】xargs は任意のコマンドを起動し、tee はファイルに書き込むので自動許可しない。
   describe('xargs and tee (NOT auto-allowed)', () => {
     it('rejects cat files | xargs rm', () =>
       expectNotReadOnly('cat files | xargs rm'));
     it('rejects ls | tee out.txt', () => expectNotReadOnly('ls | tee out.txt'));
   });
 
+  // 【補足】$HOME のような変数展開は実行時まで実際のパスが分からず、パス範囲の検査ができないので自動許可しない。
   describe('variable expansion (NOT auto-allowed)', () => {
     it('rejects commands with $VAR', () => expectNotReadOnly('cat $HOME/file'));
     it('rejects commands with ${VAR}', () =>
       expectNotReadOnly('cat ${HOME}/file'));
   });
 
+  // 【補足】環境変数 ENV_DISABLE_READONLY_SHELL_AUTO_ALLOW（ブランド名付きの名前）を '1' にすると
+  // 読み取り専用コマンドの自動許可機能そのものを無効にできる（不具合時の緊急停止スイッチ）。'1' 以外の値では無効にならない。
   describe('rollback environment variable', () => {
     it('disables readonly auto-allow when env var is set', () => {
       process.env[ENV_DISABLE_READONLY_SHELL_AUTO_ALLOW] = '1';
@@ -253,6 +284,11 @@ describe('checkReadOnlyShellCommand', () => {
     });
   });
 
+  // 【補足】一見読み取り専用でも任意コード実行につながる git の使い方を拒否する:
+  //   - `git -c core.fsmonitor=...` / --config-env: 設定経由で外部プログラムを起動できる
+  //   - --exec-path: git が使うサブコマンド実行ファイルの場所を差し替えられる
+  //   - cat-file --textconv/--filters、tag --verify: 設定されたフィルタや GPG 等の外部プログラムを実行しうる
+  //   - reflog expire/delete: 履歴を書き換える
   describe('git security checks', () => {
     it('rejects git with -c flag', () =>
       expectNotReadOnly('git -c core.fsmonitor=evil status'));
@@ -272,6 +308,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly('git tag --verify v1.0.0'));
   });
 
+  // 【補足】回帰テスト: `-5` のような「件数の省略記法」を未知のフラグとして拒否しないこと。
   describe('Phase 0 regression: git numeric shorthand', () => {
     it('allows git log --oneline -5 (numeric shorthand)', () =>
       expectReadOnly('git log --oneline -5'));
@@ -282,6 +319,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly('git rev-list -1 HEAD'));
   });
 
+  // 【補足】回帰テスト: sort は読み取り専用だが -o / --output はファイルに書き込むので拒否する。
   describe('Phase 0 regression: sort -o writes to file', () => {
     it('allows sort file (basic read)', () => expectReadOnly('sort file'));
     it('allows sort -r file', () => expectReadOnly('sort -r file'));
@@ -293,6 +331,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly('sort --output=out.txt input.txt'));
   });
 
+  // 【補足】回帰テスト: uniq は 2 つ目の位置引数を「出力ファイル」として扱う（上書きされる）ので、その形は拒否する。
   describe('Phase 0 regression: uniq output file', () => {
     it('allows uniq file (single input)', () => expectReadOnly('uniq file'));
     it('allows uniq -c file', () => expectReadOnly('uniq -c file'));
@@ -300,6 +339,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly('uniq input.txt out.txt'));
   });
 
+  // 【補足】回帰テスト: tail -f / -F / --follow は終了しないので、エージェントの処理が止まらないよう自動許可しない。
   describe('Phase 0 regression: tail follow modes', () => {
     it('allows tail -n 20 file', () => expectReadOnly('tail -n 20 file'));
     it('allows tail file', () => expectReadOnly('tail file'));
@@ -320,6 +360,8 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly('git diff main...HEAD'));
   });
 
+  // 【補足】git config は読み取り（--get, --list, キー名だけの参照）と書き込み（値の指定, --add, --unset, --edit）が
+  // 同じコマンドで表現されるため、引数の形で区別する。
   describe('Phase 3: git config read operations', () => {
     it('allows git config --get user.name', () =>
       expectReadOnly('git config --get user.name'));
@@ -373,6 +415,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly('git grep --recurse-submodules pattern'));
   });
 
+  // 【補足】git remote show はリモートへ問い合わせる。登録済みのリモート名なら許可するが、パスのような引数は拒否する。
   describe('Phase 3: git remote show', () => {
     it('allows git remote show origin', () =>
       expectReadOnly('git remote show origin'));
@@ -384,6 +427,8 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly('git remote show /etc/evil'));
   });
 
+  // 【補足】git branch は一覧表示系フラグのみ許可。削除（-d/-D）・改名（-m/-M）・複製（-c）・ブランチ名だけの指定（作成）は拒否。
+  // "callback" は、フラグ表だけでは判定しきれないコマンドに用意された個別の判定関数を指す。
   describe('Phase 3: enhanced git branch callback', () => {
     it('allows git branch --list', () => expectReadOnly('git branch --list'));
     it('allows git branch -a', () => expectReadOnly('git branch -a'));
@@ -409,6 +454,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly('git branch new-branch'));
   });
 
+  // 【補足】git tag も一覧表示（--list / -l）のみ許可し、作成・削除・署名・強制上書きは拒否する。
   describe('Phase 3: enhanced git tag callback', () => {
     it('allows git tag --list', () => expectReadOnly('git tag --list'));
     it('allows git tag -l', () => expectReadOnly('git tag -l'));
@@ -437,6 +483,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly('git reflog delete'));
   });
 
+  // 【補足】git diff は --output（ファイルへの書き出し）だけを除外する。-S / -G の検索や --no-index は読み取りなので許可。
   describe('Phase 3: git diff --output excluded', () => {
     it('rejects git diff --output=patch.diff', () =>
       expectNotReadOnly('git diff --output=patch.diff'));
@@ -450,6 +497,10 @@ describe('checkReadOnlyShellCommand', () => {
 
   // ==========================================================================
   // Phase 3 收尾: git ls-remote
+  // Phase 3 の仕上げ: git ls-remote
+  // 【補足】ls-remote は登録済みリモート（origin 等）への問い合わせのみ許可する。URL・user@host・絶対パス・../ を
+  // 直接指定すると任意の外部ホストやローカルの別リポジトリにアクセスできてしまうので拒否する。
+  // --upload-pack=sh はリモート側で実行するプログラムを指定するオプションで、任意コマンド実行につながる。
   // ==========================================================================
   describe('Phase 3: git ls-remote', () => {
     it('allows git ls-remote', () => expectReadOnly('git ls-remote'));
@@ -494,6 +545,9 @@ describe('checkReadOnlyShellCommand', () => {
 
   // ==========================================================================
   // Phase 4B: checksum commands
+  // Phase 4B: チェックサムコマンド
+  // 【補足】--check / -c は、チェックサムファイルに書かれたパスを読む。読む対象がファイル内容次第（data-dependent）で
+  // 事前にパス範囲を検査できないため拒否する。
   // ==========================================================================
   describe('Phase 4B: checksum commands', () => {
     it('allows sha256sum package.json', () =>
@@ -517,6 +571,8 @@ describe('checkReadOnlyShellCommand', () => {
 
   // ==========================================================================
   // Phase 4B: tree command
+  // Phase 4B: tree コマンド
+  // 【補足】-o / --output はファイル書き込み、--fromfile はファイルからパス一覧を読むので拒否する。
   // ==========================================================================
   describe('Phase 4B: tree command', () => {
     it('allows tree', () => expectReadOnly('tree'));
@@ -540,6 +596,9 @@ describe('checkReadOnlyShellCommand', () => {
 
   // ==========================================================================
   // Phase 4B: ps/pgrep and system viewing commands
+  // Phase 4B: ps/pgrep とシステム情報表示コマンド
+  // 【補足】`ps auxe` のように BSD 形式の引数に e が入ると、他プロセスの環境変数（API キー等の秘密情報を含みうる）が
+  // 表示されるので拒否する。date -s / hostname <名前> はシステム設定を変更するので拒否する。
   // ==========================================================================
   describe('Phase 4B: ps/pgrep', () => {
     it('allows ps', () => expectReadOnly('ps'));
@@ -557,6 +616,11 @@ describe('checkReadOnlyShellCommand', () => {
     it('rejects ps axe (env leak)', () => expectNotReadOnly('ps axe'));
   });
 
+  // 【補足】date / hostname / uptime / df / free / tput / man / info / help / groups / arch / locale / tty などの
+  // 情報表示コマンド。それぞれ「表示だけ」の形は許可し、設定変更・ページャー起動（man ls 等）・任意ファイル読み込み・
+  // ファイル出力・繰り返し実行・未知のフラグを拒否する。
+  // 例: `man -P sh ls` はページャーとして sh を起動できる、`info -f /etc/passwd` は任意ファイルを読む。
+  // 【補足】'--where=ls' が拒否されるのは、--where は値を取らないフラグ（フラグ表で 'none'）なのに = で値が付いているため。
   describe('Phase 4B: system viewing commands', () => {
     it('allows date', () => expectReadOnly('date'));
     it('allows date -u', () => expectReadOnly('date -u'));
@@ -681,6 +745,7 @@ describe('checkReadOnlyShellCommand', () => {
 
   // ==========================================================================
   // Phase 4A: migrated commands (formerly regex, now flag-parsed)
+  // Phase 4A: 移行済みコマンド（以前は正規表現で判定、現在はフラグ解析で判定）
   // ==========================================================================
   describe('Phase 4A: migrated commands', () => {
     it('allows ls -la', () => expectReadOnly('ls -la'));
@@ -707,9 +772,13 @@ describe('checkReadOnlyShellCommand', () => {
 
   // ==========================================================================
   // Phase 4C: fd / fdfind
+  // Phase 4C: fd / fdfind（高速なファイル検索ツール。Debian 系では fdfind という名前）
+  // 【補足】-x / -X（--exec / --exec-batch）は見つけたファイルごとに任意コマンドを実行するので拒否。
+  // -l（--list-details）も許可フラグ表に無いため拒否される（【推測】詳細表示のために内部で ls を起動するため）。
   // ==========================================================================
   describe('Phase 4C: fd / fdfind', () => {
     // Basic usage
+    // 基本的な使い方
     it('allows fd with pattern', () => expectReadOnly('fd TODO'));
     it('allows fd with extension filter', () => expectReadOnly('fd -e ts'));
     it('allows fd with type filter', () => expectReadOnly('fd --type f'));
@@ -735,11 +804,13 @@ describe('checkReadOnlyShellCommand', () => {
     it('allows fd with threads', () => expectReadOnly('fd -j 4 pattern'));
 
     // fdfind alias
+    // fdfind という別名
     it('allows fdfind with pattern', () => expectReadOnly('fdfind TODO'));
     it('allows fdfind -e ts', () => expectReadOnly('fdfind -e ts'));
     it('allows fdfind with path', () => expectReadOnly('fdfind pattern src'));
 
     // Dangerous: exec
+    // 危険: コマンド実行
     it('rejects fd -x (exec)', () => expectNotReadOnly('fd -x rm pattern'));
     it('rejects fd --exec', () => expectNotReadOnly('fd --exec rm pattern'));
     it('rejects fd -X (exec-batch)', () =>
@@ -753,15 +824,24 @@ describe('checkReadOnlyShellCommand', () => {
     it('rejects fd -l', () => expectNotReadOnly('fd -l pattern'));
 
     // Unknown flags rejected
+    // 未知のフラグは拒否する
     it('rejects fd with unknown flag', () =>
       expectNotReadOnly('fd --unknown-flag pattern'));
   });
 
   // ==========================================================================
   // Phase 4D: sed read-only subset
+  // Phase 4D: sed の読み取り専用サブセット
+  // 【補足】sed は標準出力に結果を出すだけなら読み取り専用だが、次の機能は副作用がある:
+  //   - -i / --in-place: 元ファイルを書き換える
+  //   - スクリプトの w/W コマンド・s///w フラグ: ファイルに書き込む
+  //   - e コマンド・s///e フラグ: シェルコマンドを実行する
+  //   - r/R コマンド: 任意のファイルを読み込む（パス範囲の検査をすり抜ける）
+  // スクリプト文字列を解析して、アドレス（1, 1,3, /foo/）付きや空白なしの形でもこれらを検出する。
   // ==========================================================================
   describe('Phase 4D: sed read-only subset', () => {
     // Safe sed usages
+    // 安全な sed の使い方
     it('allows sed with print command', () =>
       expectReadOnly("sed -n '1,20p' file.txt"));
     it('allows sed with substitution', () =>
@@ -786,6 +866,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly("sed -n '/start/,/end/p' file.txt"));
 
     // Dangerous: in-place editing
+    // 危険: ファイルのその場編集
     it('rejects sed -i', () =>
       expectNotReadOnly("sed -i 's/foo/bar/' file.txt"));
     it('rejects sed --in-place', () =>
@@ -796,6 +877,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly("sed --in-place=.bak 's/foo/bar/' file.txt"));
 
     // Dangerous: sed script commands
+    // 危険: sed スクリプトのコマンド
     it('rejects sed w command (write to file)', () =>
       expectNotReadOnly("sed 'w out.txt' file.txt"));
     it('rejects sed w command without whitespace before file', () =>
@@ -817,6 +899,7 @@ describe('checkReadOnlyShellCommand', () => {
     it('rejects sed substitution e flag', () =>
       expectNotReadOnly("sed 's/a/echo pwn/e' file.txt"));
     // Address-prefixed substitution with dangerous flags
+    // アドレス付きの置換で危険なフラグを使う形
     it('rejects sed with address + s///w', () =>
       expectNotReadOnly("sed '1s/a/b/w/tmp/out.txt' file.txt"));
     it('rejects sed with range address + s///w', () =>
@@ -827,15 +910,20 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly("sed '1s/a/echo pwn/e' file.txt"));
 
     // Unknown flags rejected
+    // 未知のフラグは拒否する
     it('rejects sed with unknown flag', () =>
       expectNotReadOnly('sed --unknown-flag file.txt'));
   });
 
   // ==========================================================================
   // Phase 4E: jq read-only subset
+  // Phase 4E: jq（JSON 処理ツール）の読み取り専用サブセット
+  // 【補足】-f / --rawfile / --slurpfile / -L は任意のファイルを読むため、--run-tests はテスト実行のため拒否する。
+  // env / $ENV は環境変数（秘密情報を含みうる）を読み出すため拒否。フィルタ中の $name はシェル展開と区別しにくいので拒否。
   // ==========================================================================
   describe('Phase 4E: jq read-only subset', () => {
     // Safe jq usages
+    // 安全な jq の使い方
     it('allows jq . file', () => expectReadOnly('jq . package.json'));
     it('allows jq with filter', () =>
       expectReadOnly("jq '.scripts' package.json"));
@@ -857,6 +945,7 @@ describe('checkReadOnlyShellCommand', () => {
     it('allows jq with no file (stdin)', () => expectReadOnly("jq '.'"));
 
     // Dangerous: file reading flags
+    // 危険: ファイルを読み込むフラグ
     it('rejects jq -f (from-file)', () =>
       expectNotReadOnly('jq -f filter.jq data.json'));
     it('rejects jq --from-file', () =>
@@ -871,11 +960,13 @@ describe('checkReadOnlyShellCommand', () => {
       expectNotReadOnly('jq --run-tests tests.jq'));
 
     // Dangerous: env access in filter
+    // 危険: フィルタ内での環境変数アクセス
     it('rejects jq env filter', () => expectNotReadOnly('jq env'));
     it('rejects jq $ENV filter', () =>
       expectNotReadOnly("jq '$ENV' data.json"));
 
     // Unknown flags rejected
+    // 未知のフラグは拒否する
     it('rejects jq with unknown flag', () =>
       expectNotReadOnly('jq --unknown . data.json'));
   });
@@ -883,10 +974,15 @@ describe('checkReadOnlyShellCommand', () => {
   // ========================================================================
   // Special device redirections — full dimension matrix
   // Dimensions: device type × redirect type × command structure
+  // 特殊デバイスへのリダイレクト — 全次元の組み合わせ表
+  // 次元: デバイス種別 × リダイレクト種別 × コマンド構造
+  // 【補足】/dev/null 等への出力はファイルを作らないので readonly のまま。実ファイルへのリダイレクトが
+  // 1 つでも混ざれば（順序に関係なく）readonly ではない。
   // ========================================================================
 
   describe('special device redirections', () => {
     // --- /dev/null × all redirect types × simple command ---
+    // --- /dev/null × 全リダイレクト種別 × 単純コマンド ---
     it('allows git log 2>/dev/null (2>, simple)', () =>
       expectReadOnly('git log 2>/dev/null'));
     it('allows git log 1>/dev/null (1>, simple)', () =>
@@ -901,6 +997,7 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly('git log &>/dev/null'));
 
     // --- /dev/null × 2> × pipe ---
+    // --- /dev/null × 2> × パイプ ---
     it('allows git log 2>/dev/null | head -n 30 (2>, pipe)', () =>
       expectReadOnly('git log 2>/dev/null | head -n 30'));
     it('allows ls -R src 2>/dev/null | head -n 50 (2>, pipe)', () =>
@@ -909,26 +1006,31 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly('git log 1>/dev/null | head -n 10'));
 
     // --- /dev/null × 2> × compound (&&) ---
+    // --- /dev/null × 2> × 複合コマンド（&&） ---
     it('allows git status && git log 2>/dev/null (2>, compound)', () =>
       expectReadOnly('git status && git log 2>/dev/null'));
 
     // --- /dev/stdout ---
+    // （標準出力デバイス）
     it('allows git log 2>/dev/stdout (simple)', () =>
       expectReadOnly('git log 2>/dev/stdout'));
     it('allows git log 2>/dev/stdout | head -n 5 (pipe)', () =>
       expectReadOnly('git log 2>/dev/stdout | head -n 5'));
 
     // --- /dev/stderr ---
+    // （標準エラー出力デバイス）
     it('allows git log 2>/dev/stderr (simple)', () =>
       expectReadOnly('git log 2>/dev/stderr'));
     it('allows git log 2>/dev/stderr | head -n 5 (pipe)', () =>
       expectReadOnly('git log 2>/dev/stderr | head -n 5'));
 
     // --- /dev/stdin ---
+    // （標準入力デバイス）
     it('allows git log 2>/dev/stdin (simple)', () =>
       expectReadOnly('git log 2>/dev/stdin'));
 
     // --- /dev/tty ---
+    // （制御端末デバイス）
     it('allows git log 2>/dev/tty (simple)', () =>
       expectReadOnly('git log 2>/dev/tty'));
 
@@ -941,18 +1043,21 @@ describe('checkReadOnlyShellCommand', () => {
       expectReadOnly('git log 2>/dev/fd/2'));
 
     // --- Windows NUL ---
+    // --- Windows の NUL デバイス ---
     it('allows git log 2>NUL (2>, simple)', () =>
       expectReadOnly('git log 2>NUL'));
     it('allows git status >NUL (>, simple)', () =>
       expectReadOnly('git status >NUL'));
 
     // --- Mixed redirects: real file + special device ---
+    // --- 混在リダイレクト: 実ファイル + 特殊デバイス ---
     it('rejects git log > real.txt 2>/dev/null (real first)', () =>
       expectNotReadOnly('git log > real.txt 2>/dev/null'));
     it('rejects git log 2>/dev/null > real.txt (device first)', () =>
       expectNotReadOnly('git log 2>/dev/null > real.txt'));
 
     // --- Real file redirects (negative controls) ---
+    // --- 実ファイルへのリダイレクト（陰性対照） ---
     it('rejects git log > out.txt (>, simple)', () =>
       expectNotReadOnly('git log > out.txt'));
     it('rejects git log >> real.txt (>>, simple)', () =>
@@ -960,6 +1065,8 @@ describe('checkReadOnlyShellCommand', () => {
   });
 });
 
+// 【補足】sleep は待つだけなので、数値の待ち時間だけを指定した形は読み取り専用。
+// 引数なし・--help・infinity（終わらない）・変数・リダイレクト・バックグラウンド・後続コマンドがある形は拒否する。
 describe('sleep read-only classification', () => {
   it.each(['sleep 0', 'sleep 0.1', 'sleep .5', 'sleep 1s 2m'])(
     'allows a duration-only wait: %s',

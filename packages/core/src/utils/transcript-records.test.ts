@@ -16,6 +16,19 @@ import {
   type TranscriptRecordPreparationError,
 } from './transcript-records.js';
 
+// 【補足】このファイルの役割: transcript-records.ts の単体テスト。セッション記録（トランスクリプト、
+// 1 行 1 レコードの JSONL）は uuid / parentUuid で親子関係を持つ木構造になっており、
+// セッション再開時（sessionService.ts）や UI への再生時に「現在有効な会話の枝」を 1 本の履歴として
+// 復元する。このテストは次を検証する:
+//   - prepareTranscriptRecords: 枝の選択、同じ uuid の断片の結合、欠落・循環・不正レコードの診断、
+//     会話として表示しないシステムレコードの除外、セッション混在の拒否
+//   - projectUserTranscriptForDisplay: フックが付けたコンテキストを除き、ユーザーが実際に入力した表示に戻す
+//   - validateTranscriptRecord: 記録され得る type / subtype をすべて「既知」と判定できるか
+// 不正なレコードは例外ではなく diagnostics（診断情報）として集め、読める部分は読み続ける設計なので、
+// 多くのテストは「レコードは残る」＋「適切な診断コードが出る」の両方を確認している。
+
+// 【補足】既定値（同一セッション・ユーザー発話・本文は uuid）を持つテスト用レコードを作るヘルパー。
+// overrides をスプレッド構文（...）で後から重ねるので、指定したキーだけ上書きできる。
 function record(
   uuid: string,
   parentUuid: string | null,
@@ -32,7 +45,7 @@ function record(
   };
 }
 
-/** A message-less system record; `systemPayload` is left out when not given. */
+/** A message-less system record; `systemPayload` is left out when not given. （message を持たないシステムレコード。`systemPayload` は指定がなければキーごと省略する） */
 function systemRecord(
   uuid: string,
   parentUuid: string | null,
@@ -47,12 +60,13 @@ function systemRecord(
   });
 }
 
+// 【補足】ReturnType<typeof fn> は関数の戻り値型を取り出す TypeScript の型ユーティリティ。
 type Prepared = ReturnType<typeof prepareTranscriptRecords>;
 
 const uuidsOf = (prepared: Prepared) =>
   prepared.records.map((item) => item.uuid);
 
-/** Asserts no unknown-subtype diagnostic (for `recordId`, when given). */
+/** Asserts no unknown-subtype diagnostic (for `recordId`, when given). （「未知の subtype」診断が出ていないことを確認する。`recordId` を指定した場合はそのレコードについてのみ） */
 function expectNoUnknownSubtype(prepared: Prepared, recordId?: string) {
   expect(prepared.diagnostics).not.toContainEqual(
     expect.objectContaining({
@@ -66,6 +80,7 @@ function expectNoUnknownSubtype(prepared: Prepared, recordId?: string) {
 const errorWithCode = (code: TranscriptRecordPreparationError['code']) =>
   expect.objectContaining<Partial<TranscriptRecordPreparationError>>({ code });
 
+// 【補足】コードモード内部のツール結果レコード（会話には表示しない）を判定する。type と subtype の両方が必要。
 describe('isInternalCodeModeToolResult', () => {
   it('requires both the tool-result type and internal subtype', () => {
     expect(
@@ -90,6 +105,8 @@ describe('isInternalCodeModeToolResult', () => {
 });
 
 describe('prepareTranscriptRecords', () => {
+  // 【補足】daemonPromptId（デーモン経由のプロンプトを識別する ID）が欠落・空・不正な型でも、
+  // ID だけ捨ててユーザーの本文は読めるままにする。
   it.each([undefined, '', '   ', 42, { id: 'untrusted' }])(
     'keeps user content readable without a valid daemonPromptId (%j)',
     (daemonPromptId) => {
@@ -102,6 +119,7 @@ describe('prepareTranscriptRecords', () => {
     },
   );
 
+  // 【補足】同じ本文のプロンプトが 2 回あっても、ID で別物として区別できる（内容で重複除去しない）。
   it('preserves distinct daemon identities for identical user prompts', () => {
     const message = { role: 'user', parts: [{ text: 'same prompt' }] };
     const prepared = prepareTranscriptRecords([
@@ -114,6 +132,7 @@ describe('prepareTranscriptRecords', () => {
     ]);
   });
 
+  // 【補足】CLI 側の promptId（'session-1########42' 形式）を daemonPromptId の代わりに流用しない。
   it('does not use CLI history prompt IDs as daemon identities', () => {
     const prepared = prepareTranscriptRecords([
       record('legacy', null, { promptId: 'session-1########42' }),
@@ -128,6 +147,9 @@ describe('prepareTranscriptRecords', () => {
     ]);
   });
 
+  // 【補足】root から 'abandoned' と 'active' に分岐した場合、最後に書かれた末端（leaf）側の枝を選ぶ。
+  // ストリーミング応答は同じ uuid で複数レコードに分けて書かれることがあるので、parts を結合し、
+  // timestamp は最後の断片のものを使う。
   it('selects the active branch and aggregates same-uuid fragments', () => {
     const prepared = prepareTranscriptRecords([
       record('root', null),
@@ -151,6 +173,7 @@ describe('prepareTranscriptRecords', () => {
     expect(prepared.records[1]?.timestamp).toBe('2026-07-14T00:00:01.000Z');
   });
 
+  // 【補足】末尾が成果物イベント（会話ではないシステムレコード）でも、それを leaf にせず会話の末端を選ぶ。
   it('ignores a trailing artifact when selecting the default leaf', () => {
     const prepared = prepareTranscriptRecords([
       record('root', null),
@@ -164,6 +187,8 @@ describe('prepareTranscriptRecords', () => {
     expect(uuidsOf(prepared)).toEqual(['root', 'reply']);
   });
 
+  // 【補足】親レコードがファイルに無い（記録の欠落）場合はそこで辿るのをやめ、gaps と
+  // history_gap 診断（affectsCompleteness: true = 履歴が不完全）で知らせる。
   it('stops at a missing parent and reports a history gap', () => {
     const prepared = prepareTranscriptRecords([
       record('orphan', 'missing'),
@@ -182,6 +207,7 @@ describe('prepareTranscriptRecords', () => {
     );
   });
 
+  // 【補足】a → b → a の循環（無限ループの原因）と、同じ uuid で親が食い違うレコードを検出する。
   it('reports cycles and conflicting duplicate parents', () => {
     const prepared = prepareTranscriptRecords(
       [
@@ -197,6 +223,7 @@ describe('prepareTranscriptRecords', () => {
     );
   });
 
+  // 【補足】null のような壊れた行や不正な日時があっても、全体を失敗させず該当部分だけ診断して捨てる。
   it('keeps valid records while diagnosing malformed siblings', () => {
     const prepared = prepareTranscriptRecords([
       null,
@@ -211,6 +238,8 @@ describe('prepareTranscriptRecords', () => {
     ]);
   });
 
+  // 【補足】新しいバージョンが書いた未知の subtype は残すが、内容を正しく解釈できたとは言えないので
+  // 「不完全」の診断を付ける。
   it('keeps an unknown subtype but marks its content incomplete', () => {
     const prepared = prepareTranscriptRecords([
       record('root', null, { subtype: 'future_visible_record' }),
@@ -227,6 +256,9 @@ describe('prepareTranscriptRecords', () => {
     );
   });
 
+  // 【補足】以下は各種のシステムレコード（バックグラウンドタスク完了、Omni 想起、セッションの起点・モデル・
+  // 承認モード、リトライ、リアルタイム音声対話、Goal、分岐チェックポイント）を既知の subtype として扱い、
+  // 余計な「不完全」診断を出さないことの確認。誤って未知扱いすると、再開時に履歴が不完全とみなされる。
   it('accepts background completion metadata without degrading restored history', () => {
     const prepared = prepareTranscriptRecords([
       systemRecord('completion', null, 'background_task_completed', {
@@ -334,6 +366,7 @@ describe('prepareTranscriptRecords', () => {
     expectNoUnknownSubtype(prepared);
   });
 
+  // 【補足】管理セッション（managed session）の内部レコードは既知だが、通常の会話表示には含めない。
   it.each([
     'managed_session_header_v1',
     'managed_session_event_v1',
@@ -351,6 +384,8 @@ describe('prepareTranscriptRecords', () => {
     );
   });
 
+  // 【補足】ここは診断ではなく例外になる致命的なケース: 別セッションのレコードが混ざっている場合と、
+  // 呼び出し元が会話でないレコード（成果物スナップショット）を leaf に指定した場合。
   it('rejects mixed sessions and an explicit artifact leaf', () => {
     expect(() =>
       prepareTranscriptRecords([
@@ -373,8 +408,13 @@ describe('prepareTranscriptRecords', () => {
   });
 });
 
+// 【補足】UserPromptSubmit フックは、ユーザーのプロンプトに追加コンテキストを
+// <qwen:user-prompt-submit-context> タグで包んで末尾の Part に付け足す。また @file 参照は展開後の本文が
+// 記録される。履歴を UI に再表示するときは、systemPayload.displayText（入力時の生テキスト）と
+// 末尾のタグを根拠に「ユーザーが実際に打った内容」に戻す。ただし、ユーザー自身がタグ風の文字列を
+// 書いた場合や通知ラベルを誤って採用しないよう、来歴（provenance）が確かなときだけ置き換える。
 describe('projectUserTranscriptForDisplay', () => {
-  /** Projects a user record; `systemPayload` is left out when not given. */
+  /** Projects a user record; `systemPayload` is left out when not given. （ユーザーレコードを表示用に変換する。`systemPayload` は指定がなければ省略する） */
   const project = (parts: unknown[], systemPayload?: unknown) =>
     projectUserTranscriptForDisplay({
       message: { parts },
@@ -461,6 +501,14 @@ describe('validateTranscriptRecord', () => {
   // here until it is listed, and then fails below until the validator knows it.
   // An unknown subtype makes the whole transcript incomplete, which a paired
   // host reads as unprovable ownership and refuses to restore.
+  //
+  // 日本語
+  // 全キーを網羅する Record 型にしているので、ChatRecord に subtype が追加されると、ここに列挙するまで
+  // コンパイルエラーになり、列挙した後もバリデーターが知るまでは下のテストが失敗する。
+  // 未知の subtype があるとトランスクリプト全体が不完全とみなされ、ペアリングされたホストは
+  // 所有権を証明できないと判断して復元を拒否してしまう。
+  // 【補足】Record<ユニオン型, true> は「ユニオンの全メンバーをキーに持つ」ことを型で強制する
+  // テクニック（Java の enum に対する網羅的 switch のチェックに近い）。NonNullable は undefined を除く型。
   const RECORDED_SUBTYPES: Record<NonNullable<ChatRecord['subtype']>, true> = {
     chat_compression: true,
     memory_catalog_snapshot: true,
@@ -521,6 +569,7 @@ describe('validateTranscriptRecord', () => {
   );
 
   // Likewise for record types.
+  // レコードの type についても同様。
   const RECORDED_TYPES: Record<ChatRecord['type'], true> = {
     user: true,
     assistant: true,
@@ -539,6 +588,7 @@ describe('validateTranscriptRecord', () => {
     ).toEqual([]);
   });
 
+  // 【補足】逆に、本当に未知の type / subtype はきちんと「不完全」と診断する（何でも通す実装になっていないことの確認）。
   it('still flags a record type nothing records', () => {
     const { diagnostics } = validateTranscriptRecord(
       record('unknown-record', null, { type: 'not_recorded' }),

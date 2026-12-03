@@ -16,10 +16,25 @@
  * `getBody` (the dynamic-body path bypasses placeholder substitution), and
  * tool-usage / language-detection directives dropped — the skill only
  * prescribes the two-phase flow.
+ *
+ * 日本語
+ * `/quest` バンドルスキル。機能開発を 2 段階のワークフローで導く: まず計画を立て、ユーザーの承認を得て、
+ * それから直接実装する。
+ *
+ * プロンプトは Go 版の草稿 `core/resource/command/quest-new.tpl` から移植し、TS ランタイム向けに
+ * 次の修正を加えている:
+ * - ExitPlanMode への言及を削除（このツールはプランモード外での呼び出しを拒否するため）。
+ * - `$ARGUMENTS` プレースホルダーを、`getBody` が 1 度だけ差し込む素の `## User Request` という
+ *   Markdown 節に置き換え（動的に本文を生成する経路ではプレースホルダー置換が行われないため）。
+ * - ツールの使い方や言語判定に関する指示を削除（このスキルは 2 段階の流れだけを定める）。
+ *
+ * 【補足】index.ts の initBundledSkills() から登録される。ユーザーが /quest <要望> と打つと呼ばれる。
  */
 
 import type { BundledSkillRegistrar } from './index.js';
 
+// 【補足】プロンプト本文を生成するアロー関数。userRequest が空でなければ「User Request」節を挟み込む
+// （テンプレートリテラル内の `${cond ? ... : ''}` で条件付きに埋め込んでいる）。
 const buildQuestPrompt = (
   userRequest: string,
 ): string => `You are the Quest Task Handler, an intelligent assistant that takes feature requests and delivers working code through a two-phase process: planning and implementation.
@@ -246,6 +261,8 @@ Every request should result in:
 - ✅ User satisfaction with the result
 `;
 
+// 【補足】disableModelInvocation: true なので、ユーザーが /quest と明示的に打ったときだけ使われる。
+// 引数は前後の空白を取り除いてから渡す（`args ?? ''` は args が undefined/null のとき空文字にする）。
 export function registerQuestSkill(registrar: BundledSkillRegistrar): void {
   registrar.registerBundledSkill({
     name: 'quest',

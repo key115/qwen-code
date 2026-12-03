@@ -27,7 +27,38 @@
  *   - Manual per-hop redirect validation (`maxRedirects = 5`).
  *   - Bounded concurrency, request count, single-response bytes, total bytes,
  *     and request/idle timeouts; sensitive client headers stripped upstream.
+ *
+ * 日本語
+ * ホストが管理する、許可リスト方式・読み取り専用の依存パッケージ取得ゲートウェイ（vsock ポート 55、設計 D3 / §12.4）。
+ *
+ * NIC を持たない `/verify-pr` 用 microVM に、明示的に承認した npm・Maven・ブラウザ（Playwright）の
+ * ミラーへの読み取り専用アクセスだけを与える。任意の外向きプロキシ、HTTP CONNECT トンネル、
+ * ホスト上のサービス、プライベートネットワーク、リンクローカルアドレス、クラウドのメタデータ
+ * エンドポイントには到達させない。
+ *
+ * VM の外側で、すべてのホップ（リダイレクトの各段）に対して以下のセキュリティ不変条件を強制する:
+ *   - 読み取り系メソッド（`GET`, `HEAD`）のみ。`CONNECT` や更新系メソッドは拒否。
+ *   - ラウンドごとのトークン（`timingSafeEqual` で比較）+ ホストの `tokenFile` による失効。
+ *   - 既定では HTTPS かつポート 443 のみ。IP アドレス直書きは拒否。
+ *   - ホップごとに DNS 解決は 1 回（`all: true`）。解決された IP のうち 1 つでも非公開アドレス
+ *     （ループバック、RFC1918、CGNAT/Aliyun メタデータ、リンクローカル/AWS メタデータ、ULA、
+ *     IPv4 射影/NAT64/6to4/Teredo、マルチキャスト、予約済み）があれば、リクエスト全体を
+ *     fail-closed で拒否する。
+ *   - 検証済み IP へ直接接続（独自の `lookup` コールバック + TLS の `servername` 固定 +
+ *     `rejectUnauthorized: true`）することで、DNS リバインディングによる TOCTOU（検査時と使用時の食い違い）を排除する。
+ *   - リダイレクトはホップごとに手動で検証する（`maxRedirects = 5`）。
+ *   - 同時接続数・リクエスト数・1 レスポンスのバイト数・合計バイト数・リクエスト/アイドルの
+ *     タイムアウトに上限を設け、機微なクライアントヘッダーは上流へ転送しない。
  */
+
+// 【補足】このファイルの役割:
+// ゲスト VM 内で `npm install` などが必要なとき、ホスト側でこのゲートウェイが代理取得する。
+// ゲストは `http://.../t/<token>/<route>/<path>`（route は npm / maven など）形式で要求し、
+// ゲートウェイが許可済みミラーの HTTPS URL に組み立て直して取得・中継する。SSRF（ゲストから
+// ホスト内部やクラウドのメタデータへ到達される攻撃）を防ぐのが主眼。
+// 利用元: scripts/verify-pr-vm-runner.mjs 等がサーバーを起動し、接続情報（port/token/nonce/routes）を
+// scripts/verify-pr-vm-channel.mjs の buildInputManifest() の depGateway としてゲストへ渡す。
+// CLI としても単独起動できる（main() 参照）。テストは scripts/tests/verify-pr-vm-dep-gateway.test.js。
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
@@ -47,6 +78,9 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_REDIRECTS = 5;
 const MAX_POLICY_EVENTS = 64;
 
+// 【補足】既定のミラー定義。キーがルート名（URL の `<route>` 部分）、baseUrl が転送先の起点、
+// allowedHosts はリダイレクト先として許可するホスト（例: npmmirror は tarball を cdn へリダイレクトする）。
+// Object.freeze で実行時の書き換えを防いでいる（Java の Collections.unmodifiableMap に近い）。
 export const DEFAULT_ALLOWED_MIRRORS = Object.freeze({
   npm: Object.freeze({
     baseUrl: 'https://registry.npmjs.org',
@@ -75,6 +109,8 @@ export const DEFAULT_ALLOWED_MIRRORS = Object.freeze({
   }),
 });
 
+// 【補足】上流へ転送してよいリクエストヘッダーの許可リスト。認証系（Authorization 等）や
+// Cookie はここに無いので転送されない（ゲートウェイ用トークンを上流へ漏らさないため）。
 const SAFE_FORWARD_REQUEST_HEADERS = new Set([
   'accept',
   'accept-encoding',
@@ -84,6 +120,8 @@ const SAFE_FORWARD_REQUEST_HEADERS = new Set([
   'user-agent',
 ]);
 
+// 【補足】ゲストへ返さないレスポンスヘッダー。接続単位でのみ意味を持つ hop-by-hop ヘッダーと、
+// set-cookie を除外する。
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   'connection',
   'keep-alive',
@@ -98,9 +136,14 @@ const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const ROUTE_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+// 【補足】`0x7f.1`、`017700000001`、`2130706433` のような、URL パーサーが IPv4 として解釈し得る
+// 数値表記のホスト名を検出する。これらは名前に見えても実質 IP 直書きなので拒否する。
 const NUMERIC_IPV4_LIKE_RE =
   /^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$/i;
 
+// 【補足】ドット区切り 10 進の IPv4 を 32 ビット符号なし整数に変換する（不正なら null）。
+// `>>> 0` は JS のビット演算結果（符号付き 32 ビット）を符号なしに戻すためのイディオム。
+// 先頭ゼロ（例: 010）は 8 進と誤解される余地があるので受け付けない。
 function ipv4ToUint32(ip) {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;
@@ -116,11 +159,13 @@ function ipv4ToUint32(ip) {
 
 const BLOCKED_IPV4_RANGES = [
   // [networkUint32, maskUint32, reason]
+  // （訳）各要素は [ネットワークアドレス(uint32), マスク(uint32), 拒否理由]。
+  // 【補足】IP を mask で AND した値が network と一致すれば、その範囲に含まれる（ブロック対象）。
   [0x00000000, 0xff000000, 'unspecified-0/8'],
   [0x0a000000, 0xff000000, 'rfc1918-10/8'],
-  [0x64400000, 0xffc00000, 'cgnat-100.64/10'], // includes Aliyun metadata 100.100.100.200
+  [0x64400000, 0xffc00000, 'cgnat-100.64/10'], // includes Aliyun metadata 100.100.100.200 （Aliyun のメタデータ 100.100.100.200 を含む）
   [0x7f000000, 0xff000000, 'loopback-127/8'],
-  [0xa9fe0000, 0xffff0000, 'link-local-169.254/16'], // includes cloud metadata 169.254.169.254
+  [0xa9fe0000, 0xffff0000, 'link-local-169.254/16'], // includes cloud metadata 169.254.169.254 （クラウドのメタデータ 169.254.169.254 を含む）
   [0xac100000, 0xfff00000, 'rfc1918-172.16/12'],
   [0xc0000000, 0xffffff00, 'ietf-protocol-192.0.0/24'],
   [0xc0000200, 0xffffff00, 'test-net-1-192.0.2/24'],
@@ -133,12 +178,16 @@ const BLOCKED_IPV4_RANGES = [
   [0xf0000000, 0xf0000000, 'reserved-240/4'],
 ];
 
+// 【補足】IPv6 文字列を 8 個の 16 ビット値の配列に展開する（不正なら null）。
+// `::` の省略を補い、末尾の埋め込み IPv4（例: ::ffff:1.2.3.4）も 2 グループに変換する。
+// ゾーン ID（%eth0 など）付きは拒否。展開後の配列で、各種特殊アドレス範囲を判定しやすくする。
 function expandIpv6Groups(rawIp) {
   const lower = rawIp.toLowerCase();
   if (lower.includes('%')) return null;
 
   let working = lower;
   // Convert trailing embedded IPv4 (e.g. ::ffff:169.254.169.254) into two hex groups.
+  // （訳）末尾に埋め込まれた IPv4（例: ::ffff:169.254.169.254）を 16 進 2 グループに変換する。
   const lastColon = working.lastIndexOf(':');
   if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
     const v4 = ipv4ToUint32(working.slice(lastColon + 1));
@@ -178,6 +227,15 @@ function expandIpv6Groups(rawIp) {
  * literal. Fails closed on unparseable, zone-qualified, loopback, private,
  * CGNAT/metadata, link-local, multicast, IPv4-mapped/NAT64/6to4/Teredo, and
  * non-global-unicast addresses.
+ *
+ * 日本語
+ * IPv4 / IPv6 のアドレス文字列に対して `{ blocked: boolean, reason: string | null }` を返す。
+ * 解析できないもの、ゾーン付き、ループバック、プライベート、CGNAT/メタデータ、リンクローカル、
+ * マルチキャスト、IPv4 射影/NAT64/6to4/Teredo、グローバルユニキャスト以外のアドレスは
+ * すべてブロックする（fail-closed）。
+ * 【補足】IPv4 射影（::ffff:a.b.c.d）や NAT64 などは「IPv6 に見えて実は IPv4 の内部アドレスに
+ * 届く」抜け道になり得るため、範囲ごと拒否している。Teredo（2001:0::/32）は
+ * 2001::/23 の IETF 特殊用途範囲の判定に含まれる。
  */
 export function isBlockedIpAddress(rawIp) {
   if (typeof rawIp !== 'string') {
@@ -274,6 +332,9 @@ export function isBlockedIpAddress(rawIp) {
   return { blocked: true, reason: 'unparseable-ip' };
 }
 
+// 【補足】ホスト名を比較用に正規化する（小文字化、IPv6 の角括弧除去、末尾ドット 1 つの除去）。
+// 空白・スラッシュ・@・NUL・改行を含むもの、末尾ドットが 2 つ以上のものは null（不正）。
+// 末尾ドットを落とすのは、`registry.npmjs.org.` で許可リスト照合をすり抜けられないようにするため。
 export function normalizeHostname(rawHost) {
   if (typeof rawHost !== 'string') return null;
   let host = rawHost.trim().toLowerCase();
@@ -293,6 +354,15 @@ export function normalizeHostname(rawHost) {
  * Validates protocol, port, and hostname allowlist for a target dependency URL.
  * Rejects credentials in URLs, bare/obfuscated IP literals, non-443 ports, and
  * non-allowlisted hosts.
+ *
+ * 日本語
+ * 依存先 URL のプロトコル・ポート・ホスト名が許可リストに合っているかを検証する。
+ * URL 内の認証情報（user:pass@）、IP 直書き（難読化表記を含む）、443 以外のポート、
+ * 許可リストにないホストは拒否する。
+ * 【補足】戻り値は `{ ok: true, url, hostname, port, protocol }` か
+ * `{ ok: false, category, reason }`。category（host/port/protocol）は呼び出し元で
+ * 拒否統計（stats.rejectedHost 等）の振り分けに使う。DNS 解決はここでは行わない
+ * （resolveAndValidateHost() の担当）。
  */
 export function validateTargetUrl(
   rawUrl,
@@ -364,12 +434,21 @@ export function validateTargetUrl(
  * Performs a single DNS lookup for `hostname`, verifies EVERY returned address
  * is a public unicast IP, and returns the pinned address for direct connection
  * (preventing DNS-rebinding TOCTOU).
+ *
+ * 日本語
+ * `hostname` の DNS 解決を 1 回だけ行い、返ってきたアドレスが「すべて」公開ユニキャスト IP で
+ * あることを確認したうえで、直接接続に使う固定（pinned）アドレスを返す
+ * （DNS リバインディングによる TOCTOU を防ぐ）。
+ * 【補足】DNS リバインディング: 検査時は公開 IP を返し、実際の接続時には 127.0.0.1 などを返す
+ * 攻撃。ここで得た pinnedAddress を forwardWithValidation() の pinnedLookup で使い、
+ * 接続時に再解決させないことで防ぐ。
  */
 export async function resolveAndValidateHost(
   hostname,
   {
     resolveHost = (h) => dnsLookup(h, { all: true, verbatim: true }),
     // Strictly for in-process loopback test fixtures; never exposed via CLI or env.
+    // （訳）同一プロセス内のループバック用テストフィクスチャ専用。CLI や環境変数からは決して有効化できない。
     unsafeDisableIpGuardForTest = false,
   } = {},
 ) {
@@ -422,6 +501,9 @@ export async function resolveAndValidateHost(
   };
 }
 
+// 【補足】トークンを定数時間で比較する。通常の `===` は先頭から違う文字が見つかった時点で終わるため、
+// 応答時間の差からトークンを 1 文字ずつ推測される（タイミング攻撃）恐れがある。
+// timingSafeEqual は長さが違うと例外になるので、先に長さを比べている。
 function timingSafeTokenEquals(candidate, expected) {
   if (typeof candidate !== 'string' || typeof expected !== 'string') {
     return false;
@@ -432,6 +514,9 @@ function timingSafeTokenEquals(candidate, expected) {
   return timingSafeEqual(a, b);
 }
 
+// 【補足】ミラー設定を検証・正規化し、ルート名 → `{ route, origin, basePath, baseUrl }` の Map と、
+// 全ミラー分を合わせた許可ホストの Set を返す。baseUrl は https 必須（テスト用の allowInsecureHttp を除く）、
+// 認証情報埋め込みや IP 直書きは起動時に例外にする（設定ミスを早期に検出）。
 function normalizeMirrorsConfig(
   mirrors,
   extraAllowedHosts = [],
@@ -505,6 +590,10 @@ function normalizeMirrorsConfig(
   return { normalizedMirrors, allowedHosts };
 }
 
+// 【補足】ゲストが指定したサブパスを、ミラーの origin + basePath の下に連結して転送先 URL を作る。
+// NUL・改行・バックスラッシュ・`#` を含むもの、デコード後に `..` セグメントを含むもの、
+// 結果の origin や basePath がミラーの範囲から外れるものは null（拒否）。
+// 例: mirror=npm, subpath=`/lodash` → `https://registry.npmjs.org/lodash`。
 function buildMirrorTargetUrl(mirror, rawSubpath) {
   if (typeof rawSubpath !== 'string' || /[\0\r\n\\#]/.test(rawSubpath)) {
     return null;
@@ -542,6 +631,8 @@ function buildMirrorTargetUrl(mirror, rawSubpath) {
   return parsed.toString();
 }
 
+// 【補足】絶対 URL 形式（プロキシ形式）のリクエストで使うトークンをヘッダーから取り出す。
+// 優先順位: `x-qwen-dep-token` → `Proxy-Authorization: Bearer` → `Authorization: Bearer`。
 function extractHeaderToken(req) {
   const direct = req.headers['x-qwen-dep-token'];
   if (typeof direct === 'string' && direct.trim()) return direct.trim();
@@ -562,6 +653,14 @@ function extractHeaderToken(req) {
  * Creates a host-side allowlist-only read-only dependency gateway HTTP server.
  * Caller binds it to a per-round Unix domain socket (`v.sock_55` / `dg.sock`)
  * or loopback TCP port.
+ *
+ * 日本語
+ * ホスト側で動く、許可リスト限定・読み取り専用の依存取得ゲートウェイ HTTP サーバーを作る。
+ * 呼び出し元がラウンドごとの Unix ドメインソケット（`v.sock_55` / `dg.sock`）またはループバックの
+ * TCP ポートに bind する（この関数は listen しない）。
+ * 【補足】戻り値は Node の http.Server に getStats()・routes・allowedHosts を追加したもの。
+ * token はゲストに渡す認証用の値、nonce は `/__health` が返す値で、ゲストが「正しいラウンドの
+ * ゲートウェイにつながっているか」を確かめるのに使う。
  */
 export function createDependencyGateway({
   token,
@@ -572,6 +671,7 @@ export function createDependencyGateway({
   allowedPorts = null,
   allowInsecureHttp = false,
   // Strictly for in-process loopback test fixtures; never exposed via CLI or env.
+  // （訳）同一プロセス内のループバック用テストフィクスチャ専用。CLI や環境変数からは決して有効化できない。
   unsafeDisableIpGuardForTest = false,
   resolveHost = (h) => dnsLookup(h, { all: true, verbatim: true }),
   maxConnections = DEFAULT_MAX_CONNECTIONS,
@@ -642,6 +742,7 @@ export function createDependencyGateway({
   let activeConnections = 0;
   let totalRequests = 0;
 
+  // 【補足】拒否などのポリシーイベントを最大 MAX_POLICY_EVENTS 件まで記録する（無制限に溜めない）。
   const recordPolicy = (category, detail) => {
     if (stats.policyEvents.length < MAX_POLICY_EVENTS) {
       stats.policyEvents.push({ category, detail });
@@ -657,6 +758,14 @@ export function createDependencyGateway({
     res.end(`${text}\n`);
   };
 
+  // 【補足】上流への転送本体。step() が 1 ホップ分の処理で、リダイレクトを受けたら次の URL で
+  // step() を再帰的に呼ぶ（ホップごとに検証をやり直す）。1 ホップの流れ:
+  //   1. トークン失効と全体の期限（deadlineAt）を確認。
+  //   2. validateTargetUrl() で URL を許可リスト照合。
+  //   3. resolveAndValidateHost() で DNS 解決と IP 検査。
+  //   4. 許可ヘッダーだけを付け、検証済み IP に固定（pinnedLookup）して上流へリクエスト。
+  //   5. 3xx なら Location を次ホップとして step()。それ以外はサイズ上限を見ながらゲストへ中継。
+  // settled フラグで finish()（同時接続数の減算など）が 1 回だけ実行されるようにしている。
   const forwardWithValidation = (req, res, initialUrl, method, deadlineAt) => {
     let activeUpReq = null;
     let activeTotalTimer = null;
@@ -760,6 +869,9 @@ export function createDependencyGateway({
       }
 
       const transport = urlCheck.protocol === 'https:' ? https : http;
+      // 【補足】Node の http(s).request に渡す独自 DNS 解決関数。どのホスト名を聞かれても
+      // 検証済みの pinnedAddress を返す。options.all の有無で戻り値の形が違う Node の lookup 仕様に合わせている。
+      // TLS の servername にはホスト名を指定するので、証明書検証は本来のホスト名で行われる。
       const pinnedLookup = (_host, options, cb) => {
         const callback = typeof options === 'function' ? options : cb;
         const opts =
@@ -802,6 +914,8 @@ export function createDependencyGateway({
         Math.max(1, deadlineAt - Date.now()),
       );
 
+      // 【補足】hopAbandoned: このホップを意図的に打ち切った（リダイレクトや上限超過）ことを示す。
+      // destroy() 後に飛んでくる error/timeout イベントを、本物のエラーとして二重処理しないために使う。
       let hopAbandoned = false;
       const upReq = transport.request(requestOpts, (upRes) => {
         const statusCode = upRes.statusCode ?? 502;
@@ -854,6 +968,7 @@ export function createDependencyGateway({
           return;
         }
 
+        // 【補足】`Connection` ヘッダーに列挙されたヘッダーも hop-by-hop 扱い（HTTP/1.1 の仕様）なので除外対象に加える。
         const dynamicHop = new Set(HOP_BY_HOP_RESPONSE_HEADERS);
         const connHdr = upRes.headers.connection;
         if (typeof connHdr === 'string') {
@@ -887,6 +1002,7 @@ export function createDependencyGateway({
             finish();
             return;
           }
+          // 【補足】ゲスト側の書き込みが詰まったら上流の読み取りを一時停止する（バックプレッシャー）。
           if (!res.write(chunk)) {
             upRes.pause();
             res.once('drain', () => upRes.resume());
@@ -947,11 +1063,13 @@ export function createDependencyGateway({
     step(initialUrl, 0);
   };
 
+  // 【補足】リクエスト受付。以下の番号付きコメントの順に検査し、すべて通ったものだけ転送する。
   const server = http.createServer((req, res) => {
     const method = (req.method ?? '').toUpperCase();
     const rawUrl = req.url ?? '/';
 
     // 1. Health probe (no outbound network, echoes per-round nonce).
+    // （訳）1. ヘルスチェック（外部通信なし。ラウンドごとの nonce をそのまま返す）。
     if (method === 'GET' && rawUrl === '/__health') {
       res.writeHead(200, {
         'content-type': 'text/plain; charset=utf-8',
@@ -962,6 +1080,7 @@ export function createDependencyGateway({
     }
 
     // 2. Host tokenFile revocation check (fail-closed).
+    // （訳）2. ホストの tokenFile による失効チェック（失効していれば拒否 = fail-closed）。
     if (tokenFile !== null && isTokenFileRevoked(tokenFile)) {
       stats.rejectedRevoked += 1;
       recordPolicy('revoked', 'token-revoked');
@@ -970,6 +1089,7 @@ export function createDependencyGateway({
     }
 
     // 3. Read-only methods only, with no request body.
+    // （訳）3. 読み取り系メソッドのみ許可し、リクエストボディも禁止する。
     if (method !== 'GET' && method !== 'HEAD') {
       stats.rejectedMethod += 1;
       recordPolicy('method', `disallowed-method:${method}`);
@@ -990,6 +1110,9 @@ export function createDependencyGateway({
 
     // 4. Resolve either path-tokenized mirror route `/t/<token>/<route>/<path>`
     //    or header-authenticated allowlisted absolute URL.
+    // （訳）4. パスにトークンを含むミラールート `/t/<token>/<route>/<path>`、または
+    //    ヘッダーで認証された許可リスト内の絶対 URL（プロキシ形式）のどちらかとして転送先を決める。
+    // 【補足】例: `/t/abc123/npm/lodash?x=1` → token=abc123, route=npm, subpath=`/lodash?x=1`。
     let targetUrl = null;
     if (rawUrl.startsWith('/t/')) {
       const rest = rawUrl.slice(3);
@@ -1055,6 +1178,7 @@ export function createDependencyGateway({
     }
 
     // 5. Enforce concurrency, request count, and total byte budgets.
+    // （訳）5. 同時接続数・リクエスト総数・合計バイト数の上限を適用する。
     if (
       activeConnections >= maxConnections ||
       totalRequests >= maxRequests ||
@@ -1078,6 +1202,8 @@ export function createDependencyGateway({
   });
 
   // Explicitly refuse HTTP CONNECT tunneling (arbitrary TCP tunnel).
+  // （訳）HTTP CONNECT によるトンネル（任意の TCP トンネル）を明示的に拒否する。
+  // 【補足】CONNECT は通常の request ハンドラーには来ず 'connect' イベントになるため、別途拒否が必要。
   server.on('connect', (_req, clientSocket) => {
     stats.rejectedMethod += 1;
     recordPolicy('method', 'connect-tunnel-refused');
@@ -1087,11 +1213,13 @@ export function createDependencyGateway({
       );
     } catch {
       // Ignore write error on half-closed client socket.
+      // （訳）半クローズ状態のクライアントソケットへの書き込みエラーは無視する。
     }
     clientSocket.destroy();
   });
 
   // Explicitly refuse HTTP Upgrade (e.g. WebSocket tunneling).
+  // （訳）HTTP Upgrade（例: WebSocket によるトンネル）を明示的に拒否する。
   server.on('upgrade', (_req, clientSocket) => {
     stats.rejectedMethod += 1;
     recordPolicy('method', 'upgrade-tunnel-refused');
@@ -1101,10 +1229,12 @@ export function createDependencyGateway({
       );
     } catch {
       // Ignore write error on half-closed client socket.
+      // （訳）半クローズ状態のクライアントソケットへの書き込みエラーは無視する。
     }
     clientSocket.destroy();
   });
 
+  // 【補足】ヘッダー受信のタイムアウト（Slowloris 型の遅延攻撃対策）と keep-alive の待機時間。
   server.headersTimeout = Math.min(idleTimeoutMs, 15_000);
   server.keepAliveTimeout = 5_000;
 
@@ -1117,6 +1247,8 @@ export function createDependencyGateway({
   return server;
 }
 
+// 【補足】CLI 引数の解析。対応オプション: --listen, --socket, --token-file, --npm-mirror,
+// --allow-host（複数可）, --max-requests。不明な引数や値の欠落は例外。テストからも直接呼ばれる。
 export function parseDepGatewayArgs(argv) {
   const opts = {
     listen: '127.0.0.1',
@@ -1167,6 +1299,9 @@ export function parseDepGatewayArgs(argv) {
   return opts;
 }
 
+// 【補足】CLI エントリーポイント。トークンと nonce を乱数で生成してゲートウェイを起動し、
+// 接続情報（socketPath または host/port、token、nonce、routes）を JSON 1 行で stdout に出力する。
+// 親プロセスはこの JSON を読み取ってゲストへ渡す想定【推測】。SIGINT/SIGTERM で停止する。
 function main(argv) {
   let opts;
   try {
@@ -1217,6 +1352,7 @@ function main(argv) {
   }
 }
 
+// 【補足】直接実行されたときだけ main() を呼ぶ（import 時は実行しない）。
 if (isEntryPoint(import.meta.url, process.argv[1])) {
   main(process.argv.slice(2));
 }

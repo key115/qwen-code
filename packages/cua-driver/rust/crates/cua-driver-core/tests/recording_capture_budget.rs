@@ -2,6 +2,15 @@
 //!
 //! 制御可能なネイティブプロバイダーで実際の
 //! 記録 API を試す。デスクトップを開く操作は行わない。
+// 【補足】このファイルの役割: 操作記録（recording）機能の「状態キャプチャの同時実行数上限（budget）」を検証する。
+// recording は、エージェントがツールを実行するたびに 1 ターン（turn-00001/ など）として、操作前後の画面状態
+// （アクセシビリティツリーのスナップショット＝AX snapshot）や証拠ファイル evidence.json をディレクトリに保存する機能。
+// ネイティブ API（OS のアクセシビリティ API）は応答が遅かったり固まったりし得るので、
+//   - キャプチャは同時に 4 つまで（枠が埋まっていれば即座に "state_capture_busy" として諦める）
+//   - 各キャプチャは約 2 秒でタイムアウトし、呼び出し元は待たされ続けない（"state_capture_timeout"）
+//   - タイムアウトしても実処理（ワーカースレッド）が終わるまで枠は解放されない
+//   - 遅れて返ってきた結果は、既に停止・再開されたセッション（古い世代 generation）には書き込まれない
+// ことを確認する。set_ax_snapshot_fn で本物の OS API を差し替え、Gate で応答のタイミングを制御する。
 use cua_driver_core::recording::{
     now_ms, set_ax_snapshot_fn, PendingTurn, RecordingCaller, RecordingSession,
 };
@@ -10,6 +19,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+// 【補足】Gate はテスト用の「止められるキャプチャ提供者」。state は (呼ばれた回数, 解放済みフラグ)。
+// block_call 回目の呼び出しだけ、release() されるまで（最大 10 秒）ブロックする。block_call=0 なら決してブロックしない。
+// Mutex + Condvar（条件変数）は Java の synchronized + wait()/notifyAll() に相当する。
 #[derive(Default)]
 struct Gate {
     state: Mutex<(usize, bool)>,
@@ -25,6 +37,8 @@ impl Gate {
         })
     }
 
+        // 【補足】呼び出し回数を数えて待機中のスレッドへ通知し、ブロック対象の回なら解放されるまで待つ。
+        // 戻り値は呼び出し番号を入れた JSON バイト列（スナップショットの代わり）。
     fn capture(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock().unwrap();
         state.0 += 1;
@@ -45,6 +59,7 @@ impl Gate {
         Some(serde_json::to_vec(&json!({"call": call})).unwrap())
     }
 
+        // 【補足】expected 回目の呼び出しが来るまで最大 3 秒待つ（テストが「キャプチャ中」の状態を確実に作るため）。
     fn wait_for_call(&self, expected: usize) {
         let (state, timeout) = self
             .changed
@@ -67,6 +82,8 @@ impl Gate {
     }
 }
 
+// 【補足】Drop（Java の try-finally / AutoCloseable に近い、スコープを抜けるときに自動で呼ばれる後始末）で
+// 全 Gate を解放する。テストが途中で panic（失敗）しても、ブロック中のスレッドを置き去りにしないため。
 struct ReleaseAll(Vec<Arc<Gate>>);
 impl Drop for ReleaseAll {
     fn drop(&mut self) {
@@ -76,6 +93,8 @@ impl Drop for ReleaseAll {
     }
 }
 
+// 【補足】ツール "budget_probe" の 1 ターンを開始するヘルパー。begin_turn の中で「操作前」の状態キャプチャが走る。
+// owner はセッション所有者（記録を開始したクライアントの識別子）。
 fn begin(session: &RecordingSession, pid: i64, owner: Option<&str>) -> Option<PendingTurn> {
     session.begin_turn(
         "budget_probe",
@@ -88,6 +107,7 @@ fn begin(session: &RecordingSession, pid: i64, owner: Option<&str>) -> Option<Pe
     )
 }
 
+// 【補足】指定ターンの evidence.json（キャプチャ結果の分類などを含む証拠ファイル）を読み込む。
 fn evidence(dir: &std::path::Path, turn: usize) -> Value {
     serde_json::from_slice(
         &std::fs::read(dir.join(format!("turn-{turn:05}/evidence.json"))).unwrap(),
@@ -95,10 +115,19 @@ fn evidence(dir: &std::path::Path, turn: usize) -> Value {
     .unwrap()
 }
 
+// 【補足】テストの流れ:
+//   1. pid 1〜4 のキャプチャを別スレッドで開始し、すべてブロックさせて枠を 4 つとも埋める
+//   2. 5 つ目（spare）は枠が無いので 1 秒以内に "state_capture_busy" で即返り、提供者は呼ばれない
+//   3. 1〜4 の呼び出し元は約 2 秒（1.9〜4 秒）でタイムアウトし、ファイルは書かれない
+//   4. Gate を解放するとワーカーが終わり枠が空くので、5 つ目のキャプチャが実際に呼ばれるようになる
+//   5. 「操作後」のキャプチャ中に所有者が記録を停止・再開しても、停止はブロックされず（1 秒以内）、
+//      遅れて届いた結果は古いディレクトリにも新しいディレクトリにも書き込まれない
 #[test]
 fn bounded_native_capture_releases_locks_and_rejects_late_generations() {
     let gates = Arc::new(Mutex::new(HashMap::<i64, Arc<Gate>>::new()));
     let provider_gates = gates.clone();
+        // 【補足】AX スナップショット取得関数を、pid に対応する Gate を呼ぶテスト用関数に差し替える。
+        // `pid?` は Option が None なら即 None を返す（? 演算子）。
     set_ax_snapshot_fn(move |_, pid| {
         let gate = provider_gates.lock().unwrap().get(&pid?).cloned()?;
         gate.capture()
@@ -188,6 +217,8 @@ fn bounded_native_capture_releases_locks_and_rejects_late_generations() {
     // An after capture must neither hold the session lock nor outlive its owner/generation.
     // 操作後のキャプチャーは、セッションのロックを保持したり、
     // 所有者やその世代の寿命を超えて存続したりしてはならない。
+        // 【補足】replacement_owner が同じ所有者（owner-a）の場合と別の所有者（owner-b）の場合の両方を試す。
+        // Gate::new(2) なので、begin_turn の「操作前」キャプチャ（1 回目）は通り、finish_turn の「操作後」（2 回目）で止まる。
     for (pid, replacement_owner) in [(10, "owner-a"), (11, "owner-b")] {
         let gate = Gate::new(2);
         releases.0.push(gate.clone());

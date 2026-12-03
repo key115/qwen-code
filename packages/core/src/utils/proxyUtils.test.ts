@@ -7,6 +7,12 @@
 import { describe, it, expect } from 'vitest';
 import { normalizeProxyUrl } from './proxyUtils.js';
 
+// 【補足】このファイルの役割: proxyUtils.ts の normalizeProxyUrl()（ユーザーが設定・環境変数で指定した
+// プロキシ URL を正規化する関数）の単体テスト。本番では config/config.ts（getProxy）や
+// extension/extensionManager.ts から呼ばれ、結果は HTTP クライアント（undici）のプロキシ設定に渡る。
+// 仕様: 空・空白だけなら undefined、前後の空白は除去、スキーム（http:// 等）が無ければ http:// を補う、
+// SOCKS 系スキームは undici が対応していないので例外を投げる。
+
 describe('normalizeProxyUrl', () => {
   it('should return undefined for undefined input', () => {
     expect(normalizeProxyUrl(undefined)).toBeUndefined();
@@ -79,6 +85,7 @@ describe('normalizeProxyUrl', () => {
   });
 
   // SOCKS proxy tests - should throw error since undici doesn't support SOCKS
+  // SOCKS プロキシのテスト — undici は SOCKS に対応していないので、例外を投げるべき
   it('should throw error for socks:// proxy URL', () => {
     expect(() => normalizeProxyUrl('socks://proxy.example.com:1080')).toThrow(
       'SOCKS proxy is not supported',
@@ -107,6 +114,9 @@ describe('normalizeProxyUrl', () => {
   // curl, proxychains and most tunnels emit. They used to fall through to the
   // http:// prefix and yield `http://socks5h://...`, which parses as the host
   // `socks5h` on port 80.
+  // socks5h と socks4a は、ホスト名の名前解決をプロキシ側に任せる形式で、curl や proxychains、多くの
+  // トンネルツールが出力する形式である。以前はこれらが SOCKS 判定をすり抜けて http:// が前置され、
+  // `http://socks5h://...` となり、ホスト `socks5h`・ポート 80 として解釈されてしまっていた。
   it('should throw error for socks5h:// proxy URL', () => {
     expect(() => normalizeProxyUrl('socks5h://127.0.0.1:1080')).toThrow(
       'SOCKS proxy is not supported',
@@ -125,6 +135,7 @@ describe('normalizeProxyUrl', () => {
     );
   });
 
+  // 【補足】SOCKS 系のすべてのスキームについて、http:// を前置せず必ず例外になることをまとめて確認する。
   it('should never prefix http:// onto a socks scheme', () => {
     for (const url of [
       'socks://h:1080',
@@ -140,6 +151,8 @@ describe('normalizeProxyUrl', () => {
   // Guards against over-correcting: a host that merely starts with "socks" is
   // not a socks scheme, since there is no `://` after it. Passes before and
   // after the fix.
+  // 修正しすぎを防ぐためのテスト: 単に "socks" で始まるだけのホスト名は、後ろに `://` が無いので
+  // SOCKS のスキームではない。修正の前後どちらでも通る。
   it('should still accept a hostname that begins with socks', () => {
     expect(normalizeProxyUrl('socks.example.com:1080')).toBe(
       'http://socks.example.com:1080',

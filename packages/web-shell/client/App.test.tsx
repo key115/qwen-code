@@ -15,6 +15,17 @@ import {
   createScheduledTaskCancellation,
   isScheduledTaskCancellation,
 } from './utils/scheduledTaskManualRun';
+// 【補足】このファイルの役割: Web Shell（ブラウザで動く Qwen Code のチャット UI）のルートコンポーネント
+// packages/web-shell/client/App.tsx を、jsdom 上で丸ごと描画して振る舞いを検証する巨大な結合寄りの単体テスト。
+// - App はデーモン（daemon: ローカルで動く Qwen Code のバックエンドプロセス）と通信してセッション・ツール承認・
+//   タスク・アーティファクト・分割ビューなどを扱うが、ここでは通信層（daemon-react-sdk / sdk/daemon）や重い子コンポーネント
+//   （ChatEditor, TranscriptViewport, WebShellSidebar, 各種ダイアログ）を vi.mock で軽量な代役に差し替えている。
+// - 代役は props を外部変数に「捕捉」したり、コールバックをボタンとして露出したりして、テストから App の配線を直接操作・観察できるようにしている。
+// - 共有の可変状態 testState / mockConnection / mockSessionActions / mockWorkspace（下の vi.hoisted ブロックで定義）を
+//   各テストが書き換えて状況を作り、renderApp() で App を描画して DOM とモック呼び出しを検証する、という流れが基本。
+// - 実行方法: cd packages/web-shell && npx vitest run client/App.test.tsx（ファイルが大きいので個別に -t で絞るとよい）。
+// 【補足】vi.hoisted(): vi.mock() のファクトリ関数はファイル内のどの import よりも先に実行される（vitest がファイル先頭へ巻き上げる）。
+// そのためファクトリから参照する変数も vi.hoisted() で巻き上げて先に作っておく必要がある。Java の static 初期化子の順序問題に近いイメージ。
 const notificationScrollToBottom = vi.hoisted(() => vi.fn());
 const messageListScrollToMessage = vi.hoisted(() =>
   vi.fn((_messageId: string, _callId?: string) => true),
@@ -23,6 +34,8 @@ const approvalModesProbe = vi.hoisted(() => ({
   cwd: undefined as string | undefined,
   setting: undefined as unknown,
 }));
+// 【補足】useApprovalModes（承認モード一覧を返すフック）の代役。受け取った cwd を approvalModesProbe に記録し、
+// テスト（'approval mode allowlist' の describe）から「どのワークスペースの設定を読んだか」を検証できるようにする。
 vi.mock('./hooks/useApprovalModes', async () => {
   const { resolveApprovalModes } = await import('./utils/planMode');
   const { useMemo } = await import('react');
@@ -34,6 +47,11 @@ vi.mock('./hooks/useApprovalModes', async () => {
       approvalModesProbe.cwd = cwd;
       // Identity-stable like the real hook's memo, so a fresh-but-equal host
       // array only churns the result when App drops its stabilization.
+      //
+      // 日本語
+      // 本物のフックが useMemo で結果をメモ化するのと同様に、ここでも同一参照（identity-stable）を返す。
+      // そのため、内容は同じだが新しく作られたホスト側配列を渡されても、App 側の安定化処理が外れたときにだけ結果が変わる。
+      // 【補足】App が配列を安定化させているかをテストで検出するための仕掛け。
       const setting = approvalModesProbe.setting;
       return useMemo(
         () => resolveApprovalModes(allowed ?? (cwd ? setting : undefined)),
@@ -544,6 +562,12 @@ function sessionWorkflowSetting(): DaemonSettingDescriptor {
   };
 }
 
+// 【補足】このテスト全体で共有するモック群を vi.hoisted() でまとめて生成し、分割代入（destructuring）で取り出している。
+// - mockConnection: 現在の接続状態（sessionId, workspaceCwd, capabilities 等）。テストが直接書き換えて状況を作る。
+// - mockSessionActions / mockWorkspaceActions: App がデーモンへ送る操作（sendPrompt, loadSession, createSession など）の vi.fn()。呼び出し検証に使う。
+// - mockWorkspace: ワークスペース単位の能力（capabilities）とクライアント API のモック。
+// - testState: メッセージ・ブロック・設定・プロンプト状態など、モック化したフックが返す値の置き場。
+// - editorXxx: モックの ChatEditor が公開する命令的 API（clear, focus, insertText 等）のスパイ。
 const {
   mockCollectSystemInfo,
   mockConnection,
@@ -1177,6 +1201,9 @@ const {
       settingsLoading: false,
       // A background revalidation: the real resource sets loading:true while
       // keeping the last-known-good data and status.
+      //
+      // 日本語
+      // バックグラウンドでの再検証（revalidation）を模擬する。本物のリソースは、最後に正常取得したデータと状態を保持したまま loading:true にする。
       settingsReloading: false,
       settingsError: undefined as Error | undefined,
       latestSettingsHookOptions: undefined as
@@ -1369,6 +1396,10 @@ vi.mock('./components/artifacts/ArtifactPanel', async (importOriginal) => {
   };
 });
 
+// 【補足】App がデーモンと話すための React SDK（@qwen-code/web-shell/daemon-react-sdk）全体の代役。
+// useActions / useConnection / useTranscript などのフックが、上で作った mockSessionActions / mockConnection / testState を返すようにする。
+// ownerGuard は「処理開始時点の所有者バージョンを覚えておき、後で変わっていないか isCurrent() で確認する」仕組みの模擬で、
+// セッション切り替え中に古い非同期処理の結果を捨てる App のロジックを検証するために使う。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => {
   const ownerGuard = {
     capture: (options?: { includeRecovery?: boolean }) => {
@@ -1385,6 +1416,7 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => {
   return {
     DAEMON_APPROVAL_MODES,
     // This harness only models the parent session connection.
+    // このテスト用ハーネス（harness）は親セッションの接続だけをモデル化している。
     DaemonSessionProvider: ({
       children,
       clientId,
@@ -1464,6 +1496,10 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => {
     useWorkspaceEventSignals: () => testState.workspaceEventSignals,
     // ProjectHooksApprovalCard mounts inside the chat slot; no workspace in
     // this harness, so the card stays hidden and issues no daemon reads.
+    //
+    // 日本語
+    // ProjectHooksApprovalCard はチャット領域の中にマウントされるが、このハーネスにはワークスペースが無いため、
+    // カードは非表示のままで、デーモン（daemon）への読み取り要求も発行しない。
     useOptionalWorkspace: () => undefined,
   };
 });
@@ -1560,6 +1596,10 @@ vi.mock('./hooks/useBackgroundTasks', () => ({
     testState.latestBackgroundTasksRefreshTrigger = refreshTrigger;
     // Mirror the real channel only when scheduling activity is present; the
     // default fixture must not invent an always-on fetch or empty snapshot.
+    //
+    // 日本語
+    // スケジュール実行の動きがあるときだけ本物のチャネルを再現する。
+    // デフォルトのフィクスチャ（fixture）が、常時動くフェッチや空のスナップショットを勝手に作り出してはならない。
     useEffect(() => {
       if (scheduledTaskActivityKey && testState.sessionScheduledTasks) {
         onScheduledTasks?.(testState.sessionScheduledTasks);
@@ -1608,6 +1648,10 @@ vi.mock('./utils/systemInfo', () => ({
 
 // The harness replaces the provider, so the prompt settlement bus is driven by
 // the tests through `testState.promptSettledListeners`.
+//
+// 日本語
+// このハーネスはプロバイダー（Provider コンポーネント）を差し替えているため、
+// プロンプト完了（prompt settled）通知のイベントバスは、テスト側から `testState.promptSettledListeners` 経由で駆動する。
 vi.mock('./daemon/session/DaemonSessionProvider', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -1641,6 +1685,10 @@ vi.mock('./daemon/session/DaemonSessionProvider', async (importOriginal) => {
 // This harness renders App without a DaemonWorkspaceProvider; the overload
 // pause hook reads the workspace status resource, so stub it here with a
 // per-test controllable state (default unpaused, reset in beforeEach).
+//
+// 日本語
+// このハーネスは DaemonWorkspaceProvider 無しで App を描画する。過負荷時の一時停止（overload pause）フックは
+// ワークスペース状態リソースを読むので、ここでスタブ化し、テストごとに制御できる状態を持たせる（デフォルトは非停止、beforeEach でリセット）。
 const overloadPauseStub = vi.hoisted(() => ({
   paused: false,
   pollOverloaded: false,
@@ -1673,6 +1721,9 @@ vi.mock('./daemon/workspace/hooks/useDaemonOverloadPause.js', () => ({
   },
 }));
 
+// 【補足】ChatEditor（入力欄コンポーネント。デスクトップでは CodeMirror ベース）の代役。
+// 本物の重いエディタの代わりに、送信ボタンやテキストを持つ単純な要素を描画し、ref 経由の命令的 API（clear/commit/focus/insertText 等）を
+// 上の editorXxx スパイに結び付ける。App から渡された props も記録し、テストで検証できるようにしている。
 vi.mock('./components/ChatEditor', async () => {
   const React = await import('react');
   const { useWebShellCustomization } = await import('./customization');
@@ -1758,6 +1809,10 @@ vi.mock('./components/ChatEditor', async () => {
           },
           // The panel focus effect calls editorRef.current?.focus() when a panel
           // closes with no pending approval (e.g. resuming a session).
+          //
+          // 日本語
+          // パネルのフォーカス処理（effect）は、保留中の承認が無い状態でパネルが閉じたとき（例: セッション再開時）に editorRef.current?.focus() を呼ぶ。
+          // 【補足】そのため、モックのエディタにも focus を持たせて呼び出しを観測できるようにしている。
           focus: editorFocus,
         }));
         return React.createElement(
@@ -1900,6 +1955,10 @@ vi.mock('./components/TranscriptViewport', async () => {
       testState.daemonStatusCards = useDaemonStatusCards();
       // The main transcript mounts inside mainChatCustomization, so this reads
       // the hostOwnsArtifactPreview value App derives from onRightPanelOpen.
+      //
+      // 日本語
+      // メインのトランスクリプト（会話履歴表示）は mainChatCustomization の中にマウントされるので、
+      // ここでは App が onRightPanelOpen から導出した hostOwnsArtifactPreview の値を読み取る。
       testState.capturedHostOwnsArtifactPreview =
         useWebShellCustomization().hostOwnsArtifactPreview;
       testState.capturedAssistantFeedback =
@@ -1944,6 +2003,10 @@ vi.mock('./components/TranscriptViewport', async () => {
 // SettingsMessage / ModelDialog expose their callbacks as buttons so tests can
 // walk the fast-model path: open Settings -> onSubDialog('fastModel') opens the
 // model picker -> onSelect fires handleFastModelSelect.
+//
+// 日本語
+// SettingsMessage / ModelDialog は、テストから「高速モデル（fast model）設定」の経路をたどれるよう、コールバックをボタンとして公開する:
+// Settings を開く -> onSubDialog('fastModel') でモデル選択を開く -> onSelect で handleFastModelSelect が発火する。
 vi.mock('./components/messages/SettingsMessage', async () => {
   const React = await import('react');
   return {
@@ -1989,6 +2052,9 @@ vi.mock('./components/messages/SettingsMessage', async () => {
             type: 'button',
             // The real panel forwards the active tab's scope; default is
             // workspace, which drives the `--project` flag below.
+            //
+            // 日本語
+            // 本物のパネルはアクティブなタブのスコープ（scope）を渡す。デフォルトは workspace で、これが下の `--project` フラグにつながる。
             onClick: () => props.onSubDialog?.('fastModel', 'workspace'),
           },
           'fast model',
@@ -1999,6 +2065,7 @@ vi.mock('./components/messages/SettingsMessage', async () => {
             'data-testid': 'open-fast-model-user',
             type: 'button',
             // User tab → drives the `--global` flag.
+            // User タブ → `--global` フラグにつながる。
             onClick: () => props.onSubDialog?.('fastModel', 'user'),
           },
           'fast model (user)',
@@ -2074,6 +2141,10 @@ vi.mock('./components/messages/SettingsMessage', async () => {
 
 // Expose the Local Control popover's settings callback as a plain button so
 // tests can drive the pane-header deep link without opening a Radix popover.
+//
+// 日本語
+// Local Control ポップオーバーの設定コールバックを素のボタンとして公開し、
+// Radix のポップオーバーを開かずに、テストからペインヘッダーのディープリンクを操作できるようにする。
 vi.mock('./components/LocalControlQrButton', async () => {
   const React = await import('react');
   return {
@@ -2137,6 +2208,10 @@ vi.mock('./components/dialogs/ModelFallbacksDialog', async () => {
 // The /diff intercept opens this dialog; render it through the (mocked)
 // DialogShell so tests can detect it via [data-testid="dialog-shell"] without
 // exercising the dialog's diff-fetching hooks.
+//
+// 日本語
+// /diff コマンドの横取り（intercept）でこのダイアログが開く。（モック化した）DialogShell を通して描画することで、
+// ダイアログの diff 取得フックを動かさずに、テストが [data-testid="dialog-shell"] で検出できるようにする。
 vi.mock('./components/dialogs/GitDiffDialog', async () => {
   const React = await import('react');
   const { DialogShell } = await import('./components/dialogs/DialogShell');
@@ -2151,6 +2226,11 @@ vi.mock('./components/dialogs/GitDiffDialog', async () => {
 // sub-dialog (model picker, approval-mode picker) via [data-testid="dialog-shell"].
 // It also carries the real component's [data-web-shell-dialog] marker, which
 // the drawer's touch-scroll blocker keys its dialog exemption off.
+//
+// 日本語
+// DialogShell を観測可能なコンテナとして描画し、テストがサブダイアログ（モデル選択、承認モード選択）の表示を
+// [data-testid="dialog-shell"] で検出できるようにする。
+// また本物と同じ [data-web-shell-dialog] マーカーも付ける。ドロワー（drawer）のタッチスクロール抑止処理は、このマーカーでダイアログを除外対象と判定するため。
 vi.mock('./components/dialogs/DialogShell', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./components/dialogs/DialogShell')>();
@@ -2175,6 +2255,8 @@ vi.mock('./components/dialogs/DialogShell', async (importOriginal) => {
   };
 });
 
+// 【補足】WebShellSidebar（左サイドバー）の代役。セッション行のクリック・削除・新規作成などを素のボタンとして露出し、
+// App のハンドラー（loadSidebarSession, createNewSession など）をテストから直接呼べるようにする。
 vi.mock('./components/sidebar/WebShellSidebar', async (importOriginal) => {
   const React = await import('react');
   const actual =
@@ -2253,6 +2335,9 @@ vi.mock('./components/sidebar/WebShellSidebar', async (importOriginal) => {
       testState.onOpenWorkspaceManagement = props.onOpenWorkspaceManagement;
       // Expose the Daemon Status / Session Overview openers so tests can
       // exercise those activePanel branches (neither has a slash command).
+      //
+      // 日本語
+      // Daemon Status / Session Overview を開く関数を公開し、テストからそれらの activePanel 分岐を実行できるようにする（どちらにもスラッシュコマンドが無いため）。
       return React.createElement(
         'div',
         {
@@ -2461,6 +2546,11 @@ vi.mock('./components/sidebar/WebShellSidebar', async (importOriginal) => {
         // captured at confirm time, because the daemon's terminal
         // `session_closed` frame clears the attachment before the delete
         // response resolves (#12619).
+        //
+        // 日本語
+        // クライアントがまだセッションに接続中だった時点で確認ダイアログを通った、サイドバー行の削除操作を模擬する。
+        // 本物のサイドバーは確認時点で保持したセッション ID を報告する。なぜなら、削除レスポンスが返る前に、
+        // デーモンの終端フレーム `session_closed` が接続状態（attachment）をクリアしてしまうから（#12619）。
         React.createElement(
           'button',
           {
@@ -2626,6 +2716,7 @@ vi.mock('./session-catalog/session-catalog-hooks', () => ({
   useDaemonSessionActivityBridge: mockUseDaemonSessionActivityBridge,
   useDaemonActivePromptBridge: mockUseDaemonActivePromptBridge,
   // The Workspaces overview panel's per-row session counts; inert here.
+  // Workspaces 概要パネルの行ごとのセッション数。ここでは何もしない（inert）。
   useSessionCatalogQuery: () => ({
     page: undefined,
     sessions: [],
@@ -2648,6 +2739,8 @@ vi.mock('./components/dialogs/AddWorkspaceDialog', async () => {
   };
 });
 
+// 【補足】指定パスのモジュールの指定エクスポートを「空の div を返すだけのコンポーネント」に差し替える小さなヘルパー。
+// vi.doMock は vi.mock と違い巻き上げられず、この行が実行された時点で登録される（以降の動的 import に効く）。
 function mockComponent(path: string, exportName: string): void {
   vi.doMock(path, async () => {
     const React = await import('react');
@@ -2714,6 +2807,10 @@ vi.doMock('./components/ToastHost', async () => {
     // Record the dispatch scope: a window listener cannot tell a scoped
     // dispatch from an unscoped one (bubbling delivers both), so the
     // mount-placement test asserts the third argument directly.
+    //
+    // 日本語
+    // ディスパッチ時のスコープ（scope）を記録する。window のリスナーでは、スコープ付きとスコープ無しのディスパッチを区別できない
+    // （バブリングでどちらも届く）ため、マウント位置のテストでは第 3 引数を直接検証する。
     requestToast: (...args: [string, string, unknown?]) => {
       testState.toastRequestScopes.push({ message: args[1], scope: args[2] });
       return (actual.requestToast as (...a: unknown[]) => void)(...args);
@@ -2916,6 +3013,7 @@ vi.doMock('./components/SplitView', async () => {
         'div',
         { 'data-testid': 'split-view-mock' },
         // Surface the seed so a test can assert the App preserved / restored it.
+        // シード値（seed）を外に出し、App がそれを保持・復元したことをテストで検証できるようにする。
         React.createElement(
           'span',
           { 'data-testid': 'split-initial' },
@@ -2929,6 +3027,7 @@ vi.doMock('./components/SplitView', async () => {
             : String(props.voiceWorkspaces.length),
         ),
         // Simulate the real SplitView reporting its live pane set up to the App.
+        // 本物の SplitView が、現在表示中のペイン（pane）一覧を App に報告する動作を模擬する。
         React.createElement(
           'button',
           {
@@ -3140,6 +3239,10 @@ vi.doMock('./components/SplitView', async () => {
         ),
         // Surface the pane header actions so tests can drive them like a real
         // pane header would (the default action opens the token usage panel).
+        //
+        // 日本語
+        // ペインヘッダーのアクションを外に出し、本物のペインヘッダーと同様にテストから操作できるようにする
+        // （デフォルトのアクションはトークン使用量パネルを開く）。
         props.renderPaneHeaderActions
           ? React.createElement(
               'div',
@@ -3158,6 +3261,10 @@ vi.doMock('./components/SplitView', async () => {
 // Capturing mock: stores the onRunPrompt handler (App's real runTaskManually)
 // so tests can drive the manual-run orchestration directly, then renders a bare
 // node like the other dialog mocks.
+//
+// 日本語
+// 捕捉用モック（capturing mock）: onRunPrompt ハンドラー（App 本物の runTaskManually）を保存し、
+// テストから手動実行の一連の処理を直接動かせるようにする。描画自体は他のダイアログモックと同様に素のノードを返す。
 vi.doMock('./components/dialogs/ScheduledTasksDialog', async () => {
   const React = await import('react');
   return {
@@ -3201,6 +3308,10 @@ vi.doMock('./components/dialogs/AutofixPrWatchesDialog', async () => {
 });
 // Capturing mock: stores App's real onCreateGoal / onOpenSession handlers so
 // tests can drive the goal-creation orchestration without a daemon.
+//
+// 日本語
+// 捕捉用モック: App 本物の onCreateGoal / onOpenSession ハンドラーを保存し、
+// デーモン無しでゴール（goal）作成の一連の処理をテストから動かせるようにする。
 vi.doMock('./components/dialogs/GoalsDialog', async () => {
   const React = await import('react');
   return {
@@ -3321,6 +3432,10 @@ vi.doMock('./components/messages/AuthMessage', async () => {
 // Record keyboardActive so app-level tests can assert the overlay is told to
 // grab focus when it becomes topmost (the actual focus lives in the real
 // components, covered by their own unit tests).
+//
+// 日本語
+// keyboardActive を記録し、オーバーレイが最前面になったときにフォーカスを取るよう指示されることを App レベルのテストで検証できるようにする
+// （実際のフォーカス移動は本物のコンポーネント側にあり、そちらの単体テストでカバーされている）。
 vi.doMock('./components/messages/ToolApproval', async () => {
   const React = await import('react');
   return {
@@ -3339,6 +3454,10 @@ vi.doMock('./components/messages/ToolApproval', async () => {
       testState.latestToolApprovalPlanTodos = props.planTodos ?? [];
       // Captured so app-level tests can drive the overlay's confirm path and
       // observe the promise contract the real component re-arms on.
+      //
+      // 日本語
+      // App レベルのテストからオーバーレイの確定（confirm）経路を操作し、本物のコンポーネントが再試行可能状態に戻す根拠となる
+      // Promise の約束事（成功/失敗の返し方）を観測できるよう、ここで捕捉しておく。
       testState.latestToolApprovalOnConfirm = props.onConfirm ?? null;
       return React.createElement('div', {
         'data-web-shell-permission-panel': '',
@@ -3451,6 +3570,11 @@ vi.doMock('./components/QueuedPromptDisplay', async () => {
 // Agents' live runs read the daemon over fetch + SSE; inert here so a test
 // that turns collaboration on opens no real connection. The mention spy
 // lets navigation tests pin release-after-dispatch ordering.
+//
+// 日本語
+// エージェント（Agents）のライブ実行はデーモンを fetch + SSE（Server-Sent Events）で読む。
+// ここでは何もしないモックにして、コラボレーションを有効にしたテストでも実際の接続を開かないようにする。
+// メンションのスパイ（spy）は、ナビゲーションのテストで「ディスパッチ後に解放される」順序を固定するために使う。
 const mentionApiSpy = vi.fn(() => Promise.resolve({ recordId: '', runs: [] }));
 vi.doMock('./components/workspace-agents/session-agents-api', () => ({
   createSessionAgentsHttpApi: () => ({
@@ -3463,6 +3587,8 @@ vi.doMock('./components/workspace-agents/session-agents-api', () => ({
   }),
 }));
 
+// 【補足】テスト対象の App はここで動的 import（await import）する。上の vi.mock / vi.doMock の登録がすべて済んだ後で読み込むことで、
+// App とその依存がモック版のモジュールを参照するようにしている。トップレベル await は ESM なので使える。
 const {
   App,
   getTaskActivityKey,
@@ -3480,13 +3606,15 @@ const { SessionSearchDialog } = await import(
   './components/sidebar/SessionSearchDialog'
 );
 
+// 【補足】IS_REACT_ACT_ENVIRONMENT を true にすると、React は「act() の中で更新されるテスト環境」とみなし、act 外の更新に警告を出すようになる。
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】renderApp() でマウントした React ルートの一覧。afterEach でまとめてアンマウントし、テスト間で DOM や effect が漏れないようにする。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
-/** A live workflow run with no tool call in the transcript. */
+/** A live workflow run with no tool call in the transcript. （トランスクリプト内にツール呼び出しを持たない、実行中のワークフロー） */
 const unlinkedWorkflowTask: DaemonSessionWorkflowTaskStatus = {
   kind: 'workflow',
   id: 'workflow-unlinked',
@@ -3507,6 +3635,8 @@ const unlinkedWorkflowTask: DaemonSessionWorkflowTaskStatus = {
   pendingApprovalCount: 0,
 };
 
+// 【補足】App.tsx からエクスポートされた純粋関数 canArchiveSideTaskSummary の単体テスト。
+// サイドタスク（親セッションから派生した子セッション）を「アーカイブしてよいか」を、実行中の作業が残っていないかで判定することを検証する。
 describe('canArchiveSideTaskSummary', () => {
   it.each([
     [{}, true],
@@ -3524,6 +3654,8 @@ describe('canArchiveSideTaskSummary', () => {
   );
 });
 
+// 【補足】mergeSideTaskCatalog（サイドタスク一覧のマージ関数）の単体テスト。親セッションが変わったら置き換える、
+// デーモンの一覧を正とする、まだ一覧に反映されていないローカルの下書きは残す、といったマージ規則を検証する。
 describe('mergeSideTaskCatalog', () => {
   const listed = (sessionId: string) => ({ sessionId, title: sessionId });
 
@@ -3580,6 +3712,9 @@ describe('mergeSideTaskCatalog', () => {
   });
 });
 
+// 【補足】getTaskActivityKey 等の純粋関数のテストで始まり、その後（このブロックの閉じ括弧まで約 8000 行）は App を描画して、
+// 環境パネル・ソース・添付ファイル・アーティファクト一覧・右パネルのタブ永続化と復元・分割ビューとの連携・ターミナル/モニタータスクなど、
+// 右パネル周りの広範な振る舞いを検証するテストが続く。
 describe('task activity key', () => {
   it('includes task-bearing tool calls in any state', () => {
     const messages = [
@@ -4713,6 +4848,9 @@ describe('task activity key', () => {
     await flush();
     // The entry opens the right panel's artifacts list tab, not the
     // environment panel.
+    //
+    // 日本語
+    // このエントリは環境（environment）パネルではなく、右パネルのアーティファクト一覧タブを開く。
     const list = container.querySelector('[data-testid="artifacts-list"]');
     expect(list).not.toBeNull();
     expect(list?.textContent).toContain('report.html');
@@ -4725,6 +4863,7 @@ describe('task activity key', () => {
     expect(entry()!.getAttribute('aria-pressed')).toBe('true');
 
     // A second click toggles the right panel closed.
+    // 2 回目のクリックで右パネルが閉じる（トグル）。
     await act(async () => {
       entry()!.click();
     });
@@ -4736,6 +4875,10 @@ describe('task activity key', () => {
 
     // A third click reopens through the upsert branch (the tab already exists):
     // exactly one artifacts tab, not a second appended duplicate.
+    //
+    // 日本語
+    // 3 回目のクリックでは、既存タブがあるため upsert（あれば更新・無ければ追加）の分岐を通って再表示される。
+    // アーティファクトタブはちょうど 1 つで、重複タブが追加されないこと。
     await act(async () => {
       entry()!.click();
     });
@@ -4792,6 +4935,11 @@ describe('task activity key', () => {
     // replaced by the clicked artifact's preview tab. The row and the tab carry
     // the same title, so only a role="tab"-qualified selector tells them apart;
     // with onOpenArtifact unwired the list would stay mounted and this fails.
+    //
+    // 日本語
+    // 行のクリックは本物のプレビューを開く処理に届く: アーティファクト一覧が、クリックしたアーティファクトのプレビュータブに置き換わる。
+    // 行とタブは同じタイトルを持つため、role="tab" で絞ったセレクタでしか区別できない。
+    // onOpenArtifact が配線されていなければ一覧が表示されたままになり、このテストは失敗する。
     expect(
       container.querySelector('[data-testid="artifacts-list"]'),
     ).toBeNull();
@@ -4823,6 +4971,10 @@ describe('task activity key', () => {
     });
     // Seed a persisted artifacts tab (parse + restore arm), independent of the
     // serialize path: the app must reopen the list on load without a click.
+    //
+    // 日本語
+    // 永続化済みのアーティファクトタブを、シリアライズ経路とは独立に（parse + restore の分岐で）用意する。
+    // App は読み込み時にクリック無しで一覧を再表示しなければならない。
     window.localStorage.setItem(
       'qwen-code-web-shell-right-panel-state',
       JSON.stringify({
@@ -4859,6 +5011,12 @@ describe('task activity key', () => {
     // artifacts is still [] (cold load, or artifacts since deleted); the entry
     // is then the header's only close affordance. Mutating artifactsTabActive
     // to false or a wrong id prefix reddens this case.
+    //
+    // 日本語
+    // artifactsTabActive の結合条件を App 層で確認するテスト。ライブの一覧が空なら件数の項は 0 なので、
+    // (rightPanelOpen && artifactsTabActive) だけがエントリを表示し続ける条件になる。復元処理は artifacts がまだ []
+    // （初回読み込み、または削除済み）の状態で永続化タブを再表示し、そのときエントリはヘッダーにある唯一の「閉じる」手段になる。
+    // artifactsTabActive を false にしたり ID の接頭辞を誤らせたりするとこのケースは失敗する。
     mockConnection.capabilities = {
       ...mockConnection.capabilities,
       features: ['session_artifacts'],
@@ -4894,6 +5052,10 @@ describe('task activity key', () => {
     // One click closes the panel. With the count still 0 and the panel closed,
     // the entry's render condition no longer holds, so it hides entirely rather
     // than lingering as a pressed-false zero entry.
+    //
+    // 日本語
+    // 1 回のクリックでパネルが閉じる。件数が 0 のままパネルも閉じると、エントリの表示条件が成り立たなくなるため、
+    // 押下されていない 0 件のエントリとして残るのではなく、完全に非表示になる。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-web-shell-artifacts-entry]')
@@ -4983,6 +5145,10 @@ describe('task activity key', () => {
     };
     // A non-empty list: if the guard were absent the restored tab would render
     // artifacts-list, so asserting every list state absent pins the guard.
+    //
+    // 日本語
+    // 一覧が空でない場合: もしガードが無ければ復元タブは artifacts-list を描画してしまう。
+    // そのため一覧のあらゆる状態が存在しないことを検証し、ガードの存在を固定する。
     mockSessionActions.loadArtifacts.mockResolvedValue({
       artifacts: [
         {
@@ -5069,6 +5235,10 @@ describe('task activity key', () => {
     });
     // The gated fetch stays pending: no authoritative data exists yet, so
     // the keyed click-time hint from the session-list summary must surface.
+    //
+    // 日本語
+    // ゲート付きのフェッチは保留のまま: まだ確定データが無いので、
+    // セッション一覧の要約から得たクリック時のキー付きヒントが表示されなければならない。
     const pending = deferred<{ artifacts: DaemonSessionArtifact[] }>();
     mockSessionActions.loadArtifacts.mockReturnValue(pending.promise);
     mockConnection.artifactCountHint = 3;
@@ -5084,6 +5254,7 @@ describe('task activity key', () => {
       expect(entry!.getAttribute('aria-label')).toBe('Artifacts (3)');
 
       // The authoritative list supersedes the hint once it lands.
+      // 確定した一覧が届いたら、ヒントはそれに置き換えられる。
       await act(async () => {
         pending.resolve({ artifacts: [makeArtifact('report')] });
         await pending.promise;
@@ -5126,6 +5297,10 @@ describe('task activity key', () => {
     // Pins the sidebar → App → loadSession wiring: the count the sidebar
     // row carries must reach the action options, or the hint never lands
     // on the connection and the entry reverts to load-response timing.
+    //
+    // 日本語
+    // サイドバー → App → loadSession の配線を固定する: サイドバー行が持つ件数がアクションのオプションまで届かなければ、
+    // ヒントが接続側に渡らず、エントリの表示タイミングがロードのレスポンス待ちに戻ってしまう。
     const { container } = renderApp();
     await flush();
 
@@ -5197,6 +5372,9 @@ describe('task activity key', () => {
     });
     // The entry targets the right panel's artifacts list tab, not the
     // environment panel.
+    //
+    // 日本語
+    // このエントリは環境パネルではなく、右パネルのアーティファクト一覧タブを対象にする。
     expect(
       container.querySelector(
         '[data-testid="environment-panel"]:not([hidden])',
@@ -5208,6 +5386,11 @@ describe('task activity key', () => {
     // title (the common gate) plus kind and sessionId. A kind-only assertion
     // would stay green for a serialize arm that dropped id/title, yet the tab
     // would vanish on every reload; pin the fields the restore arm reads.
+    //
+    // 日本語
+    // アーティファクトタブは、parsePersistedArtifactPanelTab が受け付ける形そのままで、永続化される右パネル状態にシリアライズされる:
+    // 文字列の id と title（共通の判定条件）に加え kind と sessionId。kind だけの検証だと、id/title を落とすシリアライズ処理でも成功してしまい、
+    // リロードのたびにタブが消える。復元処理が読むフィールドをすべて固定する。
     await vi.waitFor(async () => {
       await flush();
       const rawState = JSON.parse(
@@ -5237,6 +5420,7 @@ describe('task activity key', () => {
     });
 
     // A second click toggles the right panel closed.
+    // 2 回目のクリックで右パネルが閉じる（トグル）。
     await act(async () => {
       openEntry();
     });
@@ -5276,6 +5460,9 @@ describe('task activity key', () => {
 
     // The entry opens the right panel's artifacts list tab, so the count is
     // published even when the environment panel has no artifacts section.
+    //
+    // 日本語
+    // このエントリは右パネルのアーティファクト一覧タブを開くので、環境パネルにアーティファクト欄が無くても件数は公開される。
     const info = renderChatHeader.mock.lastCall?.[0];
     expect(info?.artifactCount).toBe(1);
     expect(info?.onOpenArtifacts).toEqual(expect.any(Function));
@@ -5975,6 +6162,10 @@ describe('task activity key', () => {
 
     // A pending tab hydrates from the task registry, and a message id is
     // not a task id: opening one would leave a tab that never loads.
+    //
+    // 日本語
+    // 保留中のタブはタスクレジストリから中身を埋める（hydrate）。メッセージ ID はタスク ID ではないので、
+    // それで開くと永遠に読み込まれないタブが残ってしまう。
     expect(mockWorkspace.client.sessionTasks).not.toHaveBeenCalled();
     expect(
       container.querySelector('aside[aria-label="Right panel"]')?.textContent,
@@ -8378,6 +8569,10 @@ describe('task activity key', () => {
 
     // Non-AbortError constructed inside useSessionScheduledTasks / scheduledTaskManualRun
     // must use App's real translator instead of leaking raw i18n keys.
+    //
+    // 日本語
+    // useSessionScheduledTasks / scheduledTaskManualRun 内で作られた AbortError 以外のエラーは、
+    // 生の i18n キーを漏らさず、App の本物の翻訳関数（translator）を使わなければならない。
     onToast.mockClear();
     mockWorkspaceActions.listScheduledTasks.mockResolvedValueOnce([
       { ...recurringTask, enabled: false },
@@ -8413,6 +8608,9 @@ describe('task activity key', () => {
 
     // Empty-message Error must fall back cleanly to the localized fallback
     // rather than producing a blank toast or trailing colon.
+    //
+    // 日本語
+    // メッセージが空の Error は、空のトースト表示や末尾のコロンを生まず、ローカライズ済みの代替文言にきれいにフォールバックしなければならない。
     onToast.mockClear();
     await act(async () => {
       testState.latestScheduledTasksProps?.onError?.(
@@ -9308,6 +9506,7 @@ describe('task activity key', () => {
       }),
     );
     // The pane-bound shape only survives restoration while its pane is live.
+    // ペインに紐づく形のタブは、そのペインが生きている間だけ復元後も残る。
     renderApp({ splitSessionIds: ['pane-session'] });
     await flush();
     expect(mockWorkspace.client.sessionContextUsage).not.toHaveBeenCalled();
@@ -9323,6 +9522,7 @@ describe('task activity key', () => {
     );
     expect(mockSessionActions.getContextUsage).not.toHaveBeenCalled();
     // The payload must reach the panel, not just the call site.
+    // ペイロード（payload）は呼び出し箇所だけでなくパネルまで届かなければならない。
     expect(document.body.textContent).toContain('pane-only-model');
   });
 
@@ -9402,6 +9602,7 @@ describe('task activity key', () => {
       container.querySelector('button[title="Pane context usage"]'),
     ).toBeNull();
     // The drop must reach storage, or every reload restores the orphan.
+    // 削除はストレージまで届かなければならない。さもないとリロードのたびに孤立したタブが復元される。
     const persisted = JSON.parse(
       window.localStorage.getItem('qwen-code-web-shell-right-panel-state') ??
         '{}',
@@ -9444,6 +9645,10 @@ describe('task activity key', () => {
 
     // The page loader is a function, so storage cannot carry it. A restored
     // tab that is not rewired renders forever without ever asking for a page.
+    //
+    // 日本語
+    // ページ読み込み関数（page loader）は関数なのでストレージには保存できない。
+    // 復元したタブに再配線しなければ、ページを要求しないまま永遠に描画され続ける。
     expect(
       container.querySelector('button[title="Trajectory"]'),
     ).not.toBeNull();
@@ -9654,6 +9859,11 @@ describe('task activity key', () => {
     // not be a second way in: it would render the panel and keep fetching
     // transcript pages for a feature this host has turned off. `terminal` and
     // `web_preview` gate their restore the same way.
+    //
+    // 日本語
+    // 同じプロファイルだが、ホストがもうこの機能を有効にしていない場合。保存済みタブが別の入口になってはならない:
+    // そうなると、ホストが無効化した機能のパネルを描画し、トランスクリプトのページを取得し続けてしまう。
+    // `terminal` と `web_preview` も同じ方法で復元をゲートしている。
     const { container } = renderApp({ rightPanel: { items: ['review'] } });
     await flush();
     await flush();
@@ -9686,6 +9896,9 @@ describe('task activity key', () => {
 
     // A stored tab must not be a second way in for a host that turned the
     // feature off: it would render the panel and keep fetching git state.
+    //
+    // 日本語
+    // 機能を無効化したホストに対して、保存済みタブが別の入口になってはならない: パネルを描画し、git 状態を取得し続けてしまうから。
     const { container } = renderApp({ rightPanel: { items: ['review'] } });
     await flush();
     await flush();
@@ -9734,6 +9947,12 @@ describe('task activity key', () => {
     // Align the session-less workspace cwd with the session fixture's and
     // arm the real first-prompt path (createSession materializes the session)
     // so the draft panel state carries over to the session key.
+    //
+    // 日本語
+    // 最初のプロンプト前に開いたタブにはセッションが無い。実体化（materialize）されたセッション ID を取り込むのは、照合（reconciliation）の effect だけである。
+    // これが無いと、タブは useChangeOverview(cwd, undefined) を永遠に実行し続ける: 紐づく PR も、ベースブランチも、worktree の範囲指定も無い状態になる。
+    // セッション無しのワークスペース cwd をセッションのフィクスチャに合わせ、本物の最初のプロンプト経路を準備する
+    // （createSession がセッションを実体化する）ことで、下書き（draft）のパネル状態がセッションのキーに引き継がれるようにする。
     mockConnection.sessionId = undefined;
     testState.messages = [];
     mockWorkspace.capabilities = {
@@ -9776,6 +9995,10 @@ describe('task activity key', () => {
     // Materialize the session through the real first-prompt submission, the
     // way the new-task panel regression harness does: createSession arms the
     // draft carry-over and reports the session live.
+    //
+    // 日本語
+    // 新規タスクパネルの回帰テスト用ハーネスと同じように、本物の最初のプロンプト送信でセッションを実体化する:
+    // createSession が下書きの引き継ぎを準備し、セッションが有効になったことを報告する。
     await act(async () => {
       testState.latestChatEditorProps?.onSubmit(
         'hello',
@@ -9792,6 +10015,11 @@ describe('task activity key', () => {
     // persisted tab itself: sessionStatus is a shared mock that sibling
     // consumers also call once a session is live, so it cannot discriminate
     // whether THIS tab adopted the session.
+    //
+    // 日本語
+    // 下書きの引き継ぎは、受動的な照合 effect がセッション ID を書き込む前に、layout effect でパネル状態を永続化する。
+    // そのため最初の反映（flush）で検証せず、再描画を経て落ち着くまで待つ。検証は永続化されたタブ自体に対して行う:
+    // sessionStatus は共有モックで、セッションが有効になると他の利用者も呼び出すため、「このタブ」がセッションを取り込んだかの判別には使えない。
     await vi.waitFor(async () => {
       await flush();
       const raw = window.localStorage.getItem(
@@ -9925,6 +10153,7 @@ describe('task activity key', () => {
     const { container } = renderApp();
     await flush();
     // Positive control: the fixture restored, only the pane-bound tab dropped.
+    // 陽性対照（positive control）: フィクスチャは復元され、ペインに紐づくタブだけが落とされている。
     expect(container.querySelector('button[title="README.md"]')).not.toBeNull();
     expect(
       container.querySelector('button[title="Pane token usage"]'),
@@ -9987,6 +10216,11 @@ describe('task activity key', () => {
     // the reclaim must wait for the split decision instead of reading the
     // still-initial view state at commit time.
     // The split router reads workspace capabilities, not the connection's.
+    //
+    // 日本語
+    // 分割（split）判定を遅らせ、アーティファクトの復元が先に確定する（commit）ようにする:
+    // 回収（reclaim）処理は、確定時点の初期ビュー状態を読むのではなく、分割の判定を待たなければならない。
+    // 分割ルーターは接続の能力（capabilities）ではなく、ワークスペースの能力を読む。
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
       features: ['standalone_sessions_v1'],
@@ -10025,8 +10259,10 @@ describe('task activity key', () => {
     renderApp({ splitSessionIds: ['pane-session'] });
     await flush();
     // The deferral must be real: the router awaits this call before settling.
+    // 遅延は本物でなければならない: ルーターはこの呼び出しを await してから確定する。
     expect(mockWorkspace.client.getStandaloneSession).toHaveBeenCalled();
     // Restore committed while the split decision was still in flight.
+    // 分割判定がまだ進行中の間に、復元が確定した。
     expect(
       document.body.querySelector('button[title="Pane context usage"]'),
     ).not.toBeNull();
@@ -10138,6 +10374,10 @@ describe('task activity key', () => {
   it('keeps pane-bound usage tabs restored through the sessionStorage split', async () => {
     // The uncontrolled reload path: per-tab split storage, not the prop. Seeded
     // through the real save path, so the set carries its daemon-target owner.
+    //
+    // 日本語
+    // 非制御（uncontrolled）のリロード経路: prop ではなく、タブごとの分割ストレージを使う。
+    // 本物の保存経路でシードしているので、その集合はデーモン接続先（daemon-target）の所有者情報を持つ。
     saveSplitSessions(['pane-session']);
     window.localStorage.setItem(
       'qwen-code-web-shell-right-panel-state',
@@ -10205,6 +10445,9 @@ describe('task activity key', () => {
       await flush();
       // Positive control: the fixture restored at all (the panel portals to
       // document.body once the split view is active).
+      //
+      // 日本語
+      // 陽性対照: フィクスチャがそもそも復元されたこと（分割ビューが有効になると、パネルは document.body にポータルされる）。
       expect(
         document.body.querySelector('button[title="README.md"]'),
       ).not.toBeNull();
@@ -10213,6 +10456,9 @@ describe('task activity key', () => {
       ).toBeNull();
       // Assert on storage, not only the DOM: a restore that never purged the
       // orphan would bring it back on every reload.
+      //
+      // 日本語
+      // DOM だけでなくストレージも検証する: 孤立タブを削除しない復元処理だと、リロードのたびにそれが戻ってきてしまう。
       const persistedAfterDeepLink = JSON.parse(
         window.localStorage.getItem('qwen-code-web-shell-right-panel-state') ??
           '{}',
@@ -10269,6 +10515,10 @@ describe('task activity key', () => {
     // A navigation bump (openPanel) supersedes the in-flight classification
     // without starting a new one; the latch must still settle so the sweep
     // runs instead of stranding the orphan.
+    //
+    // 日本語
+    // ナビゲーションの更新（openPanel）は、新しい判定を開始せずに進行中の判定を置き換える。
+    // それでもラッチ（latch: 一度立つと保持されるフラグ）は確定しなければならない。そうしないと掃除（sweep）が走らず孤立タブが残る。
     await act(async () => {
       testState.latestChatEditorProps?.onSubmit('/settings');
     });
@@ -10285,6 +10535,9 @@ describe('task activity key', () => {
     await flush();
     // Assert on storage, not the DOM: the settings panel hides the artifact
     // panel, so absence in the DOM would pass vacuously.
+    //
+    // 日本語
+    // DOM ではなくストレージを検証する: 設定パネルがアーティファクトパネルを隠すので、DOM 上に無いことを確認しても無条件に通ってしまう。
     const persisted = JSON.parse(
       window.localStorage.getItem('qwen-code-web-shell-right-panel-state') ??
         '{}',
@@ -10336,6 +10589,9 @@ describe('task activity key', () => {
     await flush();
     // closeUsageTabs identity changes with the language; the gated twin must
     // not drop the live pane tab before the split decision lands.
+    //
+    // 日本語
+    // closeUsageTabs の参照は言語設定で変わる。ゲート付きの対になる処理は、分割判定が届く前に生きているペインのタブを落としてはならない。
     rerender({ splitSessionIds: ['pane-session'], language: 'zh-CN' });
     await flush();
     expect(
@@ -10359,6 +10615,9 @@ describe('task activity key', () => {
   it('keeps pane tabs when a restore commits inside a later classification window', async () => {
     // The latch is one-way unless re-armed: an earlier settled decision must
     // not license reclaim while a newer classification is pending.
+    //
+    // 日本語
+    // ラッチは再設定されない限り一方向: 以前に確定した判定が、新しい判定の保留中に回収を許可してはならない。
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
       features: ['standalone_sessions_v1'],
@@ -10399,6 +10658,9 @@ describe('task activity key', () => {
       await flush();
       // A later classification re-arms the latch; the parked restore commits
       // inside its window and must not reclaim the live pane tab.
+      //
+      // 日本語
+      // 後の判定がラッチを再設定する。待機していた復元はその期間内に確定するが、生きているペインのタブを回収してはならない。
       rerender({ splitSessionIds: ['pane-session'] });
       await flush();
       expect(mockWorkspace.client.getStandaloneSession).toHaveBeenCalled();
@@ -10434,6 +10696,10 @@ describe('task activity key', () => {
   it('settles the split latch on a terminal capabilities error', async () => {
     // A capabilities blip re-arms the latch through the controlled effect;
     // the terminal error state must settle again so reclaim still runs.
+    //
+    // 日本語
+    // 能力（capabilities）の一時的な揺らぎは、制御（controlled）側の effect を通じてラッチを再設定する。
+    // 終端のエラー状態でも再度確定し、回収が引き続き実行されなければならない。
     window.localStorage.setItem(
       'qwen-code-web-shell-right-panel-state',
       JSON.stringify({
@@ -10476,6 +10742,7 @@ describe('task activity key', () => {
         persisted['/tmp/project\0s2'].tabs.map((tab: { id: string }) => tab.id),
       ).toEqual(['file:OTHER.md']);
       // Dropping the controlled prop afterwards must not re-strand it.
+      // その後に制御用 prop を外しても、再び取り残されてはならない。
       rerender({});
       await flush();
       const persistedAfter = JSON.parse(
@@ -10542,6 +10809,9 @@ describe('task activity key', () => {
     await flush();
     // The first classification resolving must not settle while the second
     // owns the decision.
+    //
+    // 日本語
+    // 1 回目の判定が解決しても、2 回目が判定を所有している間は確定してはならない。
     await act(async () => {
       classifyFirst(
         new DaemonHttpError(
@@ -10576,6 +10846,9 @@ describe('task activity key', () => {
     await flush();
     // The owning classification settles and lands ['other-pane'], so the
     // settled sweep must reclaim the now-orphan pane tab and persist it.
+    //
+    // 日本語
+    // 所有している判定が確定して ['other-pane'] が得られたので、確定後の掃除処理は孤立したペインのタブを回収し、永続化しなければならない。
     const persistedAfterSettle = JSON.parse(
       window.localStorage.getItem('qwen-code-web-shell-right-panel-state') ??
         '{}',
@@ -11613,24 +11886,41 @@ describe('task activity key', () => {
     const fullscreenAside = fullscreenOverlay?.querySelector('aside');
     // The docked instance must stay mounted across the mode change — a
     // remount would silently discard panel-local state (drafts, scroll).
+    //
+    // 日本語
+    // ドック表示（docked）のインスタンスは、モード切り替え中もマウントされたままでなければならない。
+    // 再マウントすると、パネル内の状態（下書き、スクロール位置）が黙って失われる。
     expect(fullscreenAside).toBe(dockedAside);
     expect(fullscreenAside?.className).toContain('panelFullscreen');
     // The fullscreen surface renders through the top-level portal root so a
     // transformed/stacking-context host ancestor cannot trap the fixed panel.
+    //
+    // 日本語
+    // 全画面（fullscreen）表示はトップレベルのポータルルートを通して描画される。
+    // これにより、transform を持つ／スタッキングコンテキストを作る祖先要素が、fixed 配置のパネルを閉じ込められなくなる。
     expect(
       fullscreenOverlay?.closest('[data-web-shell-portal-root]'),
     ).not.toBeNull();
     // Modal role/name parity with the floating variant, where vaul's Radix
     // dialog supplies them.
+    //
+    // 日本語
+    // モーダルの role/name を、フローティング版（vaul の Radix ダイアログが付与する）と揃える。
     expect(fullscreenOverlay?.getAttribute('role')).toBe('dialog');
     expect(fullscreenOverlay?.getAttribute('aria-label')).toBe('Right panel');
     // Chat-only interaction is gated while the surface covers the chat.
+    // 全画面表示がチャットを覆っている間は、チャット専用の操作をゲート（無効化）する。
     expect(testState.latestChatEditorProps?.disabled).toBe(true);
     // Panel toasts elevate alongside the surface.
+    // パネルのトーストも全画面表示と一緒に前面へ上げる。
     expect(testState.latestToastHostElevated).toBe(true);
     // The covered shells must drop out of layout, tab order, and AT while the
     // opaque surface is up — keyboard/AT reaching them behind the overlay is
     // exactly what the hiding prevents.
+    //
+    // 日本語
+    // 不透明な全画面表示が出ている間、覆われたシェル部分はレイアウト、タブ移動順、支援技術（AT: スクリーンリーダー等）から外れなければならない。
+    // キーボードや AT がオーバーレイの背後の要素に到達することこそ、この非表示化で防ぎたいことである。
     const messages = container.querySelector('[data-testid="messages"]');
     expect(messages).not.toBeNull();
     expect(messages?.closest('[aria-hidden="true"]')).not.toBeNull();
@@ -11659,13 +11949,20 @@ describe('task activity key', () => {
     expect(container.querySelector('[role="separator"]')).not.toBeNull();
     // The same instance must survive the shrink too — the resize handle
     // remounting beside it must not displace the panel's tree position.
+    //
+    // 日本語
+    // 縮小時も同じインスタンスが残らなければならない。隣に再マウントされるリサイズハンドルが、パネルのツリー上の位置をずらしてはならない。
     expect(container.querySelector('aside[aria-label="Right panel"]')).toBe(
       dockedAside,
     );
     // The surface moved back into the app tree's layout slot, and the chat
     // interaction gate and toast elevation reset with it.
+    //
+    // 日本語
+    // 表示はアプリツリーのレイアウト枠に戻り、チャット操作のゲートとトーストの前面化もあわせて解除される。
     expect(container.contains(dockedAside)).toBe(true);
     // The docked (non-modal) panel drops the dialog role again.
+    // ドック表示（非モーダル）のパネルでは dialog ロールが再び外れる。
     expect(
       dockedAside
         ?.closest('[class*="artifactPanelDock"]')
@@ -11675,6 +11972,9 @@ describe('task activity key', () => {
     expect(testState.latestToastHostElevated).toBe(false);
     // The dock node just swapped back from fullscreen: suppress its open
     // animation so the already-open panel doesn't re-play the slide-in.
+    //
+    // 日本語
+    // ドックのノードは全画面から戻ったばかり: すでに開いているパネルがスライドインを再生しないよう、開くアニメーションを抑止する。
     expect(
       container.querySelector('[class*="artifactPanelDockNoOpenAnimation"]'),
     ).not.toBeNull();
@@ -11708,6 +12008,7 @@ describe('task activity key', () => {
       container.querySelector('button[title="watch server log"]'),
     ).not.toBeNull();
     // Exiting fullscreen restores the covered shells to layout and AT.
+    // 全画面を抜けると、覆われていたシェルがレイアウトと AT に戻る。
     expect(messages?.closest('[aria-hidden="true"]')).toBeNull();
     expect(sidebarShell?.getAttribute('aria-hidden')).toBeNull();
     expect(sidebarShell?.className).not.toContain('chatViewHidden');
@@ -11916,6 +12217,9 @@ describe('task activity key', () => {
   });
 });
 
+// 【補足】右パネル（アーティファクト/ファイルプレビュー等）の表示と、その全画面（fullscreen）モードを検証するテスト群。
+// 主な観点: ドック表示とドロワー（フローティング）表示の切り替え、全画面時に背後のチャットを非表示/aria-hidden にする処理、
+// Escape や IME 変換中キーの扱い、承認（ツール承認・質問）が来たら全画面を譲ること、フォーカスの閉じ込めと復元。
 describe('artifact panel fullscreen', () => {
   it('opens an @ file with the current workspace identity', async () => {
     mockWorkspace.capabilities = {
@@ -12175,6 +12479,7 @@ describe('artifact panel fullscreen', () => {
     ).not.toBeNull();
 
     // Close the panel with its own toggle while it is fullscreen.
+    // 全画面表示中に、パネル自身のトグルで閉じる。
     await act(async () => {
       document
         .querySelector<HTMLButtonElement>(
@@ -12189,6 +12494,7 @@ describe('artifact panel fullscreen', () => {
     ).toBeNull();
 
     // Reopening must restore the docked default, not fullscreen.
+    // 再度開いたときは全画面ではなく、デフォルトのドック表示に戻らなければならない。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>(
@@ -12207,6 +12513,9 @@ describe('artifact panel fullscreen', () => {
     expect(container.querySelector('[role="separator"]')).not.toBeNull();
     // A genuine close-and-reopen re-arms the dock's open animation: the
     // suppression class must be gone so the next open animates.
+    //
+    // 日本語
+    // 本当に閉じて開き直した場合は、ドックの開くアニメーションが再び有効になる: 次に開くときにアニメーションするよう、抑止用クラスが消えていなければならない。
     expect(
       container.querySelector('[class*="artifactPanelDockNoOpenAnimation"]'),
     ).toBeNull();
@@ -12226,6 +12535,7 @@ describe('artifact panel fullscreen', () => {
         ?.click();
 
     // Seed session-2 with a saved open-panel state.
+    // session-2 に、パネルが開いた状態を保存しておく。
     act(() => {
       mockConnection.sessionId = 'session-2';
       rerender();
@@ -12237,6 +12547,7 @@ describe('artifact panel fullscreen', () => {
     ).not.toBeNull();
 
     // Session-1: open the panel and expand it to fullscreen.
+    // session-1: パネルを開いて全画面に広げる。
     act(() => {
       mockConnection.sessionId = 'session-1';
       rerender();
@@ -12251,6 +12562,10 @@ describe('artifact panel fullscreen', () => {
     // Back to session-2: its saved state reopens the panel docked; the
     // fullscreen flag must not leak across sessions, including through the
     // normal transcript-loading window.
+    //
+    // 日本語
+    // session-2 に戻る: 保存状態によりパネルはドック表示で再表示される。
+    // 全画面フラグはセッションをまたいで漏れてはならない（通常のトランスクリプト読み込み中の期間も含めて）。
     act(() => {
       mockConnection.sessionId = 'session-2';
       mockConnection.loadingTranscript = true;
@@ -12280,6 +12595,9 @@ describe('artifact panel fullscreen', () => {
   it('expands the floating drawer to fullscreen without remounting the panel', async () => {
     // No min-width query matches: the panel floats in a drawer instead of
     // docking.
+    //
+    // 日本語
+    // min-width のメディアクエリがどれもマッチしない: パネルはドックせず、ドロワー内にフローティング表示される。
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
@@ -12319,6 +12637,7 @@ describe('artifact panel fullscreen', () => {
     await flush();
 
     // The same mounted instance now fills the viewport.
+    // 同じマウント済みインスタンスが、今度はビューポート全体を占める。
     const fullscreenAside = document.querySelector(
       `${portal} aside[aria-label="Right panel"]`,
     );
@@ -12339,6 +12658,11 @@ describe('artifact panel fullscreen', () => {
     // event passes through document, where vaul's capture-phase Escape
     // listener runs — DrawerContent's onEscapeKeyDown preventDefault is what
     // keeps the drawer from closing the panel here.
+    //
+    // 日本語
+    // Escape はパネルをドロワー幅に縮めるだけで、パネルを完全に閉じてはならない。
+    // イベントを window ではなくドロワーの内容要素にディスパッチし、vaul のキャプチャフェーズの Escape リスナーが動く document を通過させる。
+    // ここでドロワーがパネルを閉じないのは、DrawerContent の onEscapeKeyDown での preventDefault のおかげである。
     await act(async () => {
       drawerAside?.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -12413,6 +12737,9 @@ describe('artifact panel fullscreen', () => {
   it('leaves an IME-composition Escape to the composer in the fullscreen drawer', async () => {
     // No min-width query matches: the panel floats in a drawer instead of
     // docking.
+    //
+    // 日本語
+    // min-width のメディアクエリがどれもマッチしない: パネルはドックせず、ドロワー内にフローティング表示される。
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
@@ -12453,6 +12780,12 @@ describe('artifact panel fullscreen', () => {
     // isComposing guard), so the app masks the key for the dismiss layer
     // and restores it before the event reaches the focused input — with no
     // preventDefault to swallow the native IME cancel.
+    //
+    // 日本語
+    // IME 変換中（composition）の Escape は変換の取り消しだけを行う: パネルは縮まず、ドロワーも閉じてはならない。
+    // Radix の dismiss レイヤーは document のキャプチャで `key === 'Escape'` しか見ない（isComposing のチェックが無い）。
+    // そこで App は dismiss レイヤーに対してキーを隠し、フォーカス中の入力欄に届く前に元に戻す。
+    // ネイティブの IME 取り消しを妨げる preventDefault は行わない。
     const compositionEscape = new KeyboardEvent('keydown', {
       key: 'Escape',
       bubbles: true,
@@ -12475,6 +12808,10 @@ describe('artifact panel fullscreen', () => {
     // WebKit can mark IME-owned keys with keyCode 229 while isComposing is
     // still false; the keyCode fallback branch must mask the key exactly like
     // the isComposing one above.
+    //
+    // 日本語
+    // WebKit では、isComposing がまだ false のまま IME 所有のキーに keyCode 229 が付くことがある。
+    // keyCode によるフォールバック分岐でも、上の isComposing の場合と全く同じようにキーを隠さなければならない。
     const keyCodeEscape = new KeyboardEvent('keydown', {
       key: 'Escape',
       bubbles: true,
@@ -12496,6 +12833,9 @@ describe('artifact panel fullscreen', () => {
 
     // A plain Escape afterwards still shrinks the panel back to its drawer
     // width instead of closing it.
+    //
+    // 日本語
+    // その後の通常の Escape は、パネルを閉じずにドロワー幅へ縮める。
     await act(async () => {
       drawerAside?.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -12517,6 +12857,10 @@ describe('artifact panel fullscreen', () => {
     // While fullscreen, the chat pane is display:none; a real browser fires
     // its ResizeObserver the moment it collapses to 0x0. The width clamp
     // must not shrink the persisted panel width from that 0 measurement.
+    //
+    // 日本語
+    // 全画面中、チャットペインは display:none になる。実際のブラウザでは 0x0 に縮んだ瞬間に ResizeObserver が発火する。
+    // 幅の制限（clamp）処理は、その 0 という計測値で永続化済みのパネル幅を縮めてはならない。
     const resizeCallbacks = new Set<ResizeObserverCallback>();
     const originalResizeObserver = globalThis.ResizeObserver;
     globalThis.ResizeObserver = class {
@@ -12550,6 +12894,9 @@ describe('artifact panel fullscreen', () => {
     await flush();
     // The opening clamp shrinks the default 500px panel to fit the 400px
     // chat pane — the width a user would then carry into fullscreen.
+    //
+    // 日本語
+    // 開いたときの clamp 処理が、デフォルト 500px のパネルを 400px のチャットペインに収まるよう縮める。これがユーザーが全画面に持ち込む幅になる。
     expect(
       container
         .querySelector('[role="separator"]')
@@ -12562,6 +12909,11 @@ describe('artifact panel fullscreen', () => {
     // reaches nothing — the hazard is the immediate clampWidth() the effect
     // runs with the fullscreen guard removed (and again when it re-arms on
     // exit).
+    //
+    // 日本語
+    // 全画面がチャットを覆うと、隠れたペインは 0x0 に縮む。全画面に入る「前に」0 の計測値を仕込んでおく:
+    // 全画面に入ると clamp effect のクリーンアップ（observer.disconnect()）が走るため、後から発火した 0 はどこにも届かない。
+    // 危険なのは、全画面ガードが外れた状態で effect が即座に実行する clampWidth()（および全画面終了時の再設定時）である。
     chatPaneWidth = 0;
     await act(async () => {
       container
@@ -12576,11 +12928,17 @@ describe('artifact panel fullscreen', () => {
     expect(fullscreenAside).not.toBeNull();
     // Full-bleed comes from the class; the docked inline width must not be
     // applied alongside it (inline styles beat classes).
+    //
+    // 日本語
+    // 全幅表示はクラスで実現する。ドック時のインライン幅を同時に付けてはならない（インラインスタイルはクラスより優先されるため）。
     expect(fullscreenAside?.style.width).toBe('');
     expect(fullscreenAside?.style.flexBasis).toBe('');
 
     // The pane lays back out at viewport(900) - panel(400) = 500 on exit; the
     // persisted width must survive the 0 measurement round-trip.
+    //
+    // 日本語
+    // 全画面終了時、ペインは viewport(900) - panel(400) = 500 の幅で再レイアウトされる。永続化された幅は 0 の計測値を経由しても保たれなければならない。
     chatPaneWidth = 500;
     await act(async () => {
       document
@@ -12621,6 +12979,10 @@ describe('artifact panel fullscreen', () => {
     // A gated tool call arrives while the opaque surface covers the chat;
     // the approval overlay renders in the chat footer, so fullscreen must
     // step aside or the turn hangs behind it with no visible prompt.
+    //
+    // 日本語
+    // 不透明な全画面表示がチャットを覆っている間に、承認が必要なツール呼び出し（gated tool call）が届く。
+    // 承認オーバーレイはチャットのフッターに描画されるので、全画面は道を譲らなければならない。さもないと、目に見えるプロンプトが無いままターンが裏で止まってしまう。
     await act(async () => {
       testState.blocks = [makePendingPermissionBlock()];
       rerender();
@@ -12632,6 +12994,9 @@ describe('artifact panel fullscreen', () => {
     ).toBeNull();
     // The panel steps aside for the approval; it must not close — the
     // user's artifact/tab context survives beside the overlay.
+    //
+    // 日本語
+    // パネルは承認のために道を譲るが、閉じてはならない: ユーザーのアーティファクト/タブの状態はオーバーレイの横で維持される。
     expect(
       container.querySelector('aside[aria-label="Right panel"]'),
     ).not.toBeNull();
@@ -12644,6 +13009,10 @@ describe('artifact panel fullscreen', () => {
     // While fullscreen is still up the overlay is told keyboardActive=false;
     // the focus pull is edge-triggered, so burning its first edge on the
     // hidden (display:none) subtree would leave the shrunk overlay unfocused.
+    //
+    // 日本語
+    // 全画面が表示されている間、オーバーレイには keyboardActive=false が伝えられる。
+    // フォーカス取得はエッジトリガー（状態が変化した瞬間にだけ動く）なので、最初のエッジを非表示（display:none）の部分木で消費すると、縮小後のオーバーレイにフォーカスが当たらなくなる。
     expect(testState.toolApprovalKeyboardActiveHistory[0]).toBe(false);
     expect(testState.latestToolApprovalKeyboardActive).toBe(true);
   });
@@ -12670,6 +13039,10 @@ describe('artifact panel fullscreen', () => {
     // Mirror of the tool-approval case: the question overlay renders in the
     // same hidden chat footer, so fullscreen must step aside for it too, and
     // the overlay must not be told it owns the keyboard while still covered.
+    //
+    // 日本語
+    // ツール承認ケースの対になるテスト: 質問（question）オーバーレイも同じ非表示のチャットフッターに描画されるので、
+    // 全画面はこれにも道を譲らなければならない。また、まだ覆われている間はオーバーレイにキーボード所有を伝えてはならない。
     await act(async () => {
       testState.blocks = [
         makePendingPermissionBlock({ toolName: 'ask_user_question' }),
@@ -12883,6 +13256,11 @@ describe('artifact panel fullscreen', () => {
     // promise returned by onConfirm rejects — an onConfirm that swallows the
     // rejection (returning undefined) leaves submittedRef latched after a
     // transient daemon/WS failure, blocking every retry for that request.
+    //
+    // 日本語
+    // メインチャットの承認オーバーレイでは、すべての承認で onConfirm が使われる。ToolApproval は onConfirm が返した Promise が
+    // reject したときにだけ二重送信ガードを再設定する。rejection を握りつぶす（undefined を返す）onConfirm だと、
+    // デーモン/WebSocket の一時的な失敗の後で submittedRef がロックされたままになり、その要求に対する再試行がすべて阻まれる。
     testState.blocks = [makePendingPermissionBlock()];
     renderApp();
     await flush();
@@ -12927,6 +13305,10 @@ describe('artifact panel fullscreen', () => {
     // mask is floating-only — so the only protection is the window handler's
     // isComposing guard. It must leave the native IME cancel untouched and
     // keep the panel fullscreen.
+    //
+    // 日本語
+    // ドック時の全画面にはドロワーの dismiss レイヤーが無い（preserveImeEscape のマスクはフローティング時専用）。
+    // そのため唯一の防御は、window ハンドラーの isComposing ガードである。ネイティブの IME 取り消しはそのままにし、パネルは全画面のまま保たなければならない。
     const compositionEscape = new KeyboardEvent('keydown', {
       key: 'Escape',
       bubbles: true,
@@ -12946,6 +13328,9 @@ describe('artifact panel fullscreen', () => {
 
     // The keyCode 229 shape (isComposing still false) must behave the same:
     // the window handler's IME guard owns both halves.
+    //
+    // 日本語
+    // keyCode 229 の形（isComposing はまだ false）でも同じ動作でなければならない: window ハンドラーの IME ガードが両方を担当する。
     const keyCodeEscape = new KeyboardEvent('keydown', {
       key: 'Escape',
       bubbles: true,
@@ -12967,6 +13352,9 @@ describe('artifact panel fullscreen', () => {
 
     // A plain Escape afterwards still shrinks the panel back to its docked
     // width instead of closing it.
+    //
+    // 日本語
+    // その後の通常の Escape は、パネルを閉じずにドック時の幅へ縮める。
     await act(async () => {
       document
         .querySelector('[class*="artifactPanelFullscreen"]')
@@ -13017,6 +13405,11 @@ describe('artifact panel fullscreen', () => {
     // Falling through to decideEscapeIntent would arm the two-press cancel,
     // whose affordance renders inside the hidden (display:none) chat subtree
     // — the user would see nothing and a second Escape would kill the turn.
+    //
+    // 日本語
+    // 全画面表示が最前面なので、Escape はまずそれを縮めなければならない。
+    // decideEscapeIntent に処理が落ちると「2 回押しでキャンセル」が準備されるが、その案内は非表示（display:none）のチャット部分木の中に描画される。
+    // ユーザーには何も見えず、2 回目の Escape でターンが中断されてしまう。
     await act(async () => {
       document
         .querySelector('[class*="artifactPanelFullscreen"]')
@@ -13035,6 +13428,7 @@ describe('artifact panel fullscreen', () => {
       document.querySelector('[class*="artifactPanelFullscreen"]'),
     ).toBeNull();
     // The panel shrinks but stays open.
+    // パネルは縮むが、開いたままである。
     expect(
       container.querySelector('aside[aria-label="Right panel"]'),
     ).not.toBeNull();
@@ -13046,6 +13440,10 @@ describe('artifact panel fullscreen', () => {
     // Make the dock breakpoint flippable mid-test so the panel can hand over
     // to the floating drawer and back, like the split-view toggle or a
     // viewport resize.
+    //
+    // 日本語
+    // テスト中にドックのブレークポイントを切り替えられるようにし、分割ビューの切り替えやビューポートのリサイズと同様に、
+    // パネルがフローティングのドロワーへ移り、また戻れるようにする。
     const dockQuery = '(min-width: 1001px)';
     let dockMatches = true;
     const dockChangeListeners = new Set<
@@ -13103,11 +13501,15 @@ describe('artifact panel fullscreen', () => {
     await flush();
     // The same dock node just swapped back from fullscreen: its open
     // animation stays suppressed while it remains mounted.
+    //
+    // 日本語
+    // 同じドックノードが全画面から戻ったばかり: マウントされている間は、開くアニメーションは抑止されたままである。
     expect(
       container.querySelector('[class*="artifactPanelDockNoOpenAnimation"]'),
     ).not.toBeNull();
 
     // Narrow the viewport: the dock unmounts and the drawer takes over.
+    // ビューポートを狭める: ドックがアンマウントされ、ドロワーが引き継ぐ。
     dockMatches = false;
     await act(async () => {
       dockChangeListeners.forEach((handler) => handler({ matches: false }));
@@ -13123,6 +13525,9 @@ describe('artifact panel fullscreen', () => {
 
     // Widen again: the dock remounts for a genuine open and must get its
     // slide-in animation back — a stale suppression flag would eat it.
+    //
+    // 日本語
+    // 再び広げる: ドックは本当の「開く」として再マウントされるので、スライドインのアニメーションが戻らなければならない。古い抑止フラグが残っているとアニメーションが消えてしまう。
     dockMatches = true;
     await act(async () => {
       dockChangeListeners.forEach((handler) => handler({ matches: true }));
@@ -13142,6 +13547,11 @@ describe('artifact panel fullscreen', () => {
     // closed->open only. A docked->floating hand-over of an open panel
     // (viewport resize here) mounts the drawer mid-session, and pulling
     // focus into it would eat the user's keystrokes.
+    //
+    // 日本語
+    // ドロワーは開いた状態でマウントされる。自動フォーカスは本当に「閉→開」になったときだけのもの。
+    // 開いているパネルのドック→フローティングへの引き継ぎ（ここではビューポートのリサイズ）はセッション途中でドロワーをマウントするので、
+    // そこでフォーカスを奪うとユーザーのキー入力を食ってしまう。
     const dockQuery = '(min-width: 1001px)';
     let dockMatches = true;
     const dockChangeListeners = new Set<
@@ -13173,6 +13583,7 @@ describe('artifact panel fullscreen', () => {
     await flush();
 
     // Open the panel while it docks.
+    // ドックしている状態でパネルを開く。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>(
@@ -13187,6 +13598,7 @@ describe('artifact panel fullscreen', () => {
     ).not.toBeNull();
 
     // The user is on the composer's submit control when the viewport narrows.
+    // ビューポートが狭まったとき、ユーザーはコンポーザー（入力欄）の送信ボタンにフォーカスしている。
     const composer = container.querySelector<HTMLElement>(
       '[data-testid="submit"]',
     );
@@ -13195,6 +13607,7 @@ describe('artifact panel fullscreen', () => {
     expect(document.activeElement).toBe(composer);
 
     // Narrow: the dock unmounts and the drawer takes over mid-session.
+    // 狭める: セッション途中でドックがアンマウントされ、ドロワーが引き継ぐ。
     dockMatches = false;
     await act(async () => {
       dockChangeListeners.forEach((handler) => handler({ matches: false }));
@@ -13209,6 +13622,7 @@ describe('artifact panel fullscreen', () => {
     ).not.toBeNull();
 
     // The hand-over mounts the drawer already-open; it must not autofocus.
+    // 引き継ぎではドロワーが開いた状態でマウントされるので、自動フォーカスしてはならない。
     expect(document.activeElement).toBe(composer);
   });
 
@@ -13216,6 +13630,10 @@ describe('artifact panel fullscreen', () => {
     // No min-width query matches: the panel floats in a drawer instead of
     // docking, so opening it is a genuine closed->open — the autofocus the
     // hand-over test above keeps out must still land here.
+    //
+    // 日本語
+    // min-width のメディアクエリがどれもマッチしない: パネルはドックせずドロワー内でフローティング表示されるので、
+    // 開く操作は本当の「閉→開」である。上の引き継ぎテストが排除した自動フォーカスは、ここでは発生しなければならない。
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
@@ -13249,6 +13667,10 @@ describe('artifact panel fullscreen', () => {
     // openArtifactsListPanel records the focused trigger so the drawer's
     // onCloseAutoFocus can return focus to it. Deleting that call leaves every
     // suite green but drops focus to BODY on close; this pins the restore.
+    //
+    // 日本語
+    // openArtifactsListPanel はフォーカスされていたトリガー要素を記録し、ドロワーの onCloseAutoFocus がそこへフォーカスを戻せるようにする。
+    // その呼び出しを消してもすべてのテストスイートは成功するが、閉じたときにフォーカスが BODY に落ちてしまう。このテストで復元を固定する。
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
@@ -13300,6 +13722,7 @@ describe('artifact panel fullscreen', () => {
     expect(entry).not.toBe(document.activeElement);
 
     // Close with the drawer's own toggle (the header entry is overlaid).
+    // ドロワー自身のトグルで閉じる（ヘッダーのエントリはドロワーに覆われているため）。
     await act(async () => {
       document
         .querySelector<HTMLButtonElement>(
@@ -13321,6 +13744,10 @@ describe('artifact panel fullscreen', () => {
     // Docked fullscreen -> narrow (the drawer takes over) -> widen -> shrink
     // via a non-toggle exit: the suppression flag must survive the interlude,
     // or the exit class swap replays the slide-in on the already-open panel.
+    //
+    // 日本語
+    // ドック時の全画面 -> 狭める（ドロワーが引き継ぐ）-> 広げる -> トグル以外の方法で縮小、という流れ。
+    // 抑止フラグはこの間ずっと保持されなければならない。さもないと、終了時のクラス切り替えで、すでに開いているパネルのスライドインが再生されてしまう。
     const dockQuery = '(min-width: 1001px)';
     let dockMatches = true;
     const dockChangeListeners = new Set<
@@ -13369,6 +13796,7 @@ describe('artifact panel fullscreen', () => {
     await flush();
 
     // Narrow: the drawer takes over while fullscreen persists.
+    // 狭める: 全画面のままドロワーが引き継ぐ。
     dockMatches = false;
     await act(async () => {
       dockChangeListeners.forEach((handler) => handler({ matches: false }));
@@ -13385,6 +13813,7 @@ describe('artifact panel fullscreen', () => {
     ).not.toBeNull();
 
     // Widen: the dock remounts straight into the fullscreen class.
+    // 広げる: ドックは全画面クラスのまま直接再マウントされる。
     dockMatches = true;
     await act(async () => {
       dockChangeListeners.forEach((handler) => handler({ matches: true }));
@@ -13396,6 +13825,7 @@ describe('artifact panel fullscreen', () => {
     ).not.toBeNull();
 
     // Shrink via Escape — a non-toggle exit that does not re-set the flag.
+    // Escape で縮小する。これはトグル以外の終了方法で、フラグを再設定しない。
     await act(async () => {
       document
         .querySelector('[class*="artifactPanelFullscreen"]')
@@ -13421,6 +13851,10 @@ describe('artifact panel fullscreen', () => {
     // Floating (narrow viewport) -> fullscreen -> widen -> shrink: the toggle
     // never set the flag (the panel was floating when it fired), so the
     // hand-over back to the dock must arm it itself.
+    //
+    // 日本語
+    // フローティング（狭いビューポート）-> 全画面 -> 広げる -> 縮小、という流れ。
+    // トグル発火時にパネルはフローティングだったのでフラグは設定されていない。そのため、ドックへ戻る引き継ぎ処理自身がフラグを設定しなければならない。
     const dockQuery = '(min-width: 1001px)';
     let dockMatches = false;
     const dockChangeListeners = new Set<
@@ -13461,6 +13895,7 @@ describe('artifact panel fullscreen', () => {
     });
     await flush();
     // The narrow viewport floats the panel in a drawer.
+    // 狭いビューポートでは、パネルはドロワー内にフローティング表示される。
     const drawerAside = () =>
       document.querySelector<HTMLElement>(
         '[data-web-shell-portal-root] aside[aria-label="Right panel"]',
@@ -13476,6 +13911,7 @@ describe('artifact panel fullscreen', () => {
     expect(drawerAside()?.className).toContain('panelFullscreen');
 
     // Widen: the dock mounts directly into the fullscreen class.
+    // 広げる: ドックは全画面クラスのまま直接マウントされる。
     dockMatches = true;
     await act(async () => {
       dockChangeListeners.forEach((handler) => handler({ matches: true }));
@@ -13487,6 +13923,7 @@ describe('artifact panel fullscreen', () => {
     ).not.toBeNull();
 
     // Shrink via Escape; the hand-over must have armed the suppression flag.
+    // Escape で縮小する。引き継ぎ処理が抑止フラグを設定済みでなければならない。
     await act(async () => {
       document
         .querySelector('[class*="artifactPanelFullscreen"]')
@@ -13564,6 +14001,9 @@ describe('artifact panel fullscreen', () => {
 
     // A pointerdown lands on the fullscreen surface; the covered environment
     // panel is hidden but must not be dismissed by its outside-click listener.
+    //
+    // 日本語
+    // 全画面表示の上で pointerdown が発生する。覆われている環境パネルは非表示だが、その外側クリック検知リスナーによって閉じられてはならない。
     act(() => {
       document
         .querySelector('[class*="artifactPanelFullscreen"]')
@@ -13590,6 +14030,9 @@ describe('artifact panel fullscreen', () => {
     await flush();
     // Elevation portals the toast host into the same portal root the
     // fullscreen slot parks in; plant one before the surface goes up.
+    //
+    // 日本語
+    // 前面化（elevation）処理は、全画面スロットが置かれるのと同じポータルルートへトーストのホストをポータルする。全画面表示が出る前にトーストを 1 つ配置しておく。
     const portalRoot = document.querySelector('[data-web-shell-portal-root]');
     expect(portalRoot).not.toBeNull();
     const toastHost = document.createElement('div');
@@ -13617,8 +14060,12 @@ describe('artifact panel fullscreen', () => {
       ).not.toBeNull();
       // Toasts carry functional messages (connection lost, side-task
       // failures) — the sweep must hide the app without silencing them.
+      //
+      // 日本語
+      // トーストは機能的なメッセージ（接続切断、サイドタスクの失敗など）を伝える。掃除処理（sweep）はアプリを隠しつつ、トーストを黙らせてはならない。
       expect(toastHost.getAttribute('aria-hidden')).toBeNull();
       // Control: the sweep still hides the app container.
+      // 対照: 掃除処理は引き続きアプリのコンテナを隠す。
       expect(container.getAttribute('aria-hidden')).toBe('true');
     } finally {
       toastHost.remove();
@@ -13630,6 +14077,9 @@ describe('artifact panel fullscreen', () => {
     await flush();
     // A body-level sibling of the portal root, hidden by the sweep like the
     // app container is.
+    //
+    // 日本語
+    // ポータルルートと同じく body 直下にある兄弟要素。アプリコンテナと同様に掃除処理で隠される。
     const probe = document.createElement('div');
     document.body.appendChild(probe);
     try {
@@ -13653,6 +14103,10 @@ describe('artifact panel fullscreen', () => {
       // A DialogShell opened over the surface marks its controlled nodes;
       // it recorded this one as already hidden, so its unlock will not
       // restore it.
+      //
+      // 日本語
+      // 全画面表示の上に開いた DialogShell は、自分が制御するノードに印を付ける。
+      // このノードはすでに非表示だったと記録されているので、DialogShell のロック解除はこれを元に戻さない。
       probe.setAttribute('data-aria-hidden', 'true');
       await act(async () => {
         document
@@ -13672,9 +14126,13 @@ describe('artifact panel fullscreen', () => {
       ).toBeNull();
       // Restoring now would expose the app behind the open modal, and the
       // control node without a lock restores immediately.
+      //
+      // 日本語
+      // ここで元に戻すと、開いているモーダルの背後にアプリが露出してしまう。またロックの無い対照ノードは即座に元に戻る。
       expect(probe.getAttribute('aria-hidden')).toBe('true');
       expect(container.getAttribute('aria-hidden')).toBeNull();
       // The lock releases; the deferred restore returns the node's state.
+      // ロックが解除され、遅延していた復元処理がノードの状態を元に戻す。
       probe.removeAttribute('data-aria-hidden');
       await flush();
       expect(probe.hasAttribute('aria-hidden')).toBe(false);
@@ -13690,6 +14148,13 @@ describe('artifact panel fullscreen', () => {
     // mid-fullscreen unmounts the drawer and mounts the docked surface in
     // one commit; the sweep's layout-phase setup captures aria-hidden values
     // while the lock still owns them (its unlock runs in the passive phase).
+    //
+    // 日本語
+    // 狭いビューポート: パネルは vaul のドロワー内でフローティング表示される。これは Radix のモーダルダイアログで、
+    // hideOthers ロックが body 直下の兄弟要素すべてに aria-hidden を付け、data-aria-hidden で印を付ける。
+    // 全画面のままブレークポイントをまたいで広げると、1 回のコミットでドロワーがアンマウントされ、ドック表示がマウントされる。
+    // 掃除処理の layout フェーズでの準備は、まだロックが aria-hidden を所有している間にその値を取得してしまう（ロック解除は passive フェーズで走る）。
+    // 【補足】layout effect（useLayoutEffect）は DOM 反映直後・描画前に同期的に、passive effect（useEffect）はその後に走る、という React の実行順序が問題の核心。
     const dockQuery = '(min-width: 1001px)';
     let dockMatches = false;
     const dockChangeListeners = new Set<
@@ -13743,12 +14208,17 @@ describe('artifact panel fullscreen', () => {
       ),
     ).not.toBeNull();
     // The drawer's modal lock owns the app container.
+    // ドロワーのモーダルロックがアプリコンテナを所有している。
     expect(container.getAttribute('aria-hidden')).toBe('true');
     expect(container.hasAttribute('data-aria-hidden')).toBe(true);
 
     // Widen: the docked surface mounts while the lock still owns the
     // container, so the sweep must not record the lock's value as the
     // container's original state.
+    //
+    // 日本語
+    // 広げる: ロックがまだコンテナを所有している間にドック表示がマウントされるので、
+    // 掃除処理はロック由来の値をコンテナ本来の状態として記録してはならない。
     dockMatches = true;
     await act(async () => {
       dockChangeListeners.forEach((handler) => handler({ matches: true }));
@@ -13759,9 +14229,11 @@ describe('artifact panel fullscreen', () => {
       document.querySelector('[class*="artifactPanelFullscreen"]'),
     ).not.toBeNull();
     // The lock's unlock restored the true original value by now.
+    // この時点では、ロック解除によって本来の値が復元されている。
     expect(container.hasAttribute('data-aria-hidden')).toBe(false);
 
     // Shrink back via Escape.
+    // Escape で縮小して戻す。
     await act(async () => {
       document
         .querySelector('[class*="artifactPanelFullscreen"]')
@@ -13780,12 +14252,19 @@ describe('artifact panel fullscreen', () => {
     ).toBeNull();
     // The deferred restore must not re-apply the lock's aria-hidden as if it
     // were the container's original state: the shell stays visible to AT.
+    //
+    // 日本語
+    // 遅延した復元処理は、ロック由来の aria-hidden をコンテナ本来の状態として再適用してはならない: シェルは AT から見えたままでなければならない。
     expect(container.getAttribute('aria-hidden')).toBeNull();
   });
 
   it('keeps an open modal focus trap active when the docked panel mounts', async () => {
     // Stand-in for an open DialogShell modal: a real Radix FocusScope trap,
     // on the same module-global focus-scope stack a dialog registers in.
+    //
+    // 日本語
+    // 開いている DialogShell モーダルの代役: 本物の Radix FocusScope のトラップ（focus trap）を、
+    // ダイアログが登録するのと同じモジュール全体共通のフォーカススコープのスタック上に作る。
     const { FocusScope } = await import('@radix-ui/react-focus-scope');
     const trapContainer = document.createElement('div');
     document.body.appendChild(trapContainer);
@@ -13820,6 +14299,9 @@ describe('artifact panel fullscreen', () => {
 
       // Focus escaping the modal must be pulled back into it; a trap paused
       // by the panel mounting (the regression) leaves it outside.
+      //
+      // 日本語
+      // モーダルの外に出たフォーカスは中へ引き戻されなければならない。パネルのマウントで一時停止したトラップ（これが回帰バグ）だと、フォーカスは外に残ったままになる。
       const outside = container.querySelector<HTMLElement>(
         '[data-testid="submit"]',
       );
@@ -13946,6 +14428,9 @@ describe('artifact panel fullscreen', () => {
 
     // Focus inside the surface — including the sandboxed HTML preview
     // iframe, whose document owns its keydowns — must be left alone.
+    //
+    // 日本語
+    // 全画面表示内のフォーカス（キー入力を自身の document で処理する、サンドボックス化された HTML プレビューの iframe を含む）には手を出してはならない。
     const exitFullscreen = surface!.querySelector<HTMLElement>(
       'button[aria-label="Exit fullscreen"]',
     );
@@ -13967,6 +14452,10 @@ describe('artifact panel fullscreen', () => {
     // the surface: the keydown that moved it never reached the surface's
     // Tab-wrap handler. Pull the focus back so the keyboard stays the
     // surface's escape route...
+    //
+    // 日本語
+    // プレビュー内の最後のフォーカス可能要素から Tab で抜けると、ブラウザのネイティブ動作で全画面表示の外にフォーカスが移る。
+    // フォーカスを動かした keydown は全画面表示の Tab 循環ハンドラーには届いていない。キーボードが全画面表示からの脱出手段であり続けるよう、フォーカスを引き戻す…
     const outside = container.querySelector<HTMLElement>(
       '[data-testid="submit"]',
     );
@@ -13975,6 +14464,7 @@ describe('artifact panel fullscreen', () => {
     expect(document.activeElement).toBe(surface);
 
     // ...while the elevated toast host stays actionable beside the surface.
+    // …一方で、前面化されたトーストのホストは全画面表示の横で操作可能なまま保つ。
     const portalRoot = document.querySelector('[data-web-shell-portal-root]');
     expect(portalRoot).not.toBeNull();
     const toastHost = document.createElement('div');
@@ -13990,6 +14480,7 @@ describe('artifact panel fullscreen', () => {
     }
 
     // The recovered focus re-arms the keyboard-only exit.
+    // 回復したフォーカスにより、キーボード専用の終了操作が再び有効になる。
     await act(async () => {
       surface!.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -14141,6 +14632,10 @@ describe('artifact panel fullscreen', () => {
     // focusin is composed: the browser retargets it to the shadow host at
     // document level while composedPath() keeps the real node. Model that
     // delivery and require the pull handler to resolve the real node...
+    //
+    // 日本語
+    // focusin は composed なイベント: ブラウザは document レベルではそれを shadow ホストに付け替える（retarget）が、composedPath() は本当のノードを保持している。
+    // その配信方法を模擬し、引き戻しハンドラーが本当のノードを解決することを要求する…
     const exitFullscreen = surface!.querySelector<HTMLElement>(
       'button[aria-label="Exit fullscreen"]',
     );
@@ -14166,9 +14661,11 @@ describe('artifact panel fullscreen', () => {
       await Promise.resolve();
     });
     // ...instead of snapping every focus change back onto the surface.
+    // …フォーカスが変わるたびに全画面表示へ引き戻すのではなく。
     expect(shadowRoot!.activeElement).toBe(exitFullscreen);
 
     // Focus that genuinely left the shell is still pulled back.
+    // 本当にシェルの外に出たフォーカスは、引き続き引き戻される。
     const outside = document.createElement('button');
     document.body.appendChild(outside);
     try {
@@ -14186,6 +14683,9 @@ describe('artifact panel fullscreen', () => {
 
     // Tab wraps at the surface edges off the shadow root's active element,
     // not the retargeted document.activeElement.
+    //
+    // 日本語
+    // 全画面表示の端での Tab 循環は、付け替えられた document.activeElement ではなく、shadow root の activeElement を基準にする。
     const tabbables = Array.from(
       surface!.querySelectorAll<HTMLElement>(
         'button:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -14243,6 +14743,9 @@ describe('artifact panel fullscreen', () => {
 
     // One Escape shrinks the surface: the forced (display:none) drawer must
     // not swallow the key and force a second press.
+    //
+    // 日本語
+    // 1 回の Escape で全画面表示が縮む: 強制的に（display:none で）隠されたドロワーがキーを飲み込み、2 回押しを強いてはならない。
     await act(async () => {
       document
         .querySelector('[class*="artifactPanelFullscreen"]')
@@ -14260,6 +14763,7 @@ describe('artifact panel fullscreen', () => {
       document.querySelector('[class*="artifactPanelFullscreen"]'),
     ).toBeNull();
     // Escape only shrunk the surface; the drawer stays as it was.
+    // Escape は全画面表示を縮めただけで、ドロワーは元の状態のまま。
     expect(
       container.querySelector('[data-sidebar-shell][role="dialog"]'),
     ).not.toBeNull();
@@ -14332,6 +14836,11 @@ describe('artifact panel fullscreen', () => {
     // read here is exactly the committed frame the browser would paint next.
     // A fullscreen reset deferred to the management effect would leave the
     // shells display:none in this frame.
+    //
+    // 日本語
+    // async な act の中では、クリックによるコミットはマイクロタスクの境界で反映される一方、passive effect は act の完了までキューに残る。
+    // そのため、ここでの DOM 読み取りは、ブラウザが次に描画するコミット済みのフレームそのものになる。
+    // 全画面のリセットを管理用 effect に先送りすると、このフレームでシェルが display:none のまま残ってしまう。
     await act(async () => {
       document
         .querySelector<HTMLButtonElement>(
@@ -14404,6 +14913,10 @@ describe('artifact panel fullscreen', () => {
     // its fullscreen reset must land in the same commit exactly like the
     // panel-close path's, or the covered shells paint one hidden frame with
     // the panel already gone.
+    //
+    // 日本語
+    // 最後のタブを閉じると closeArtifactPanelTab を通じてパネルが閉じる。その全画面リセットは、パネルを閉じる経路と全く同じく同一コミット内で行われなければならない。
+    // さもないと、パネルがすでに消えた状態で、覆われていたシェルが 1 フレームだけ非表示のまま描画される。
     await act(async () => {
       document
         .querySelector<HTMLButtonElement>(
@@ -14480,6 +14993,9 @@ describe('artifact panel fullscreen', () => {
   it('keeps the floating drawer Escape-to-close intact while not fullscreen', async () => {
     // No min-width query matches: the panel floats in a drawer instead of
     // docking.
+    //
+    // 日本語
+    // min-width のメディアクエリがどれもマッチしない: パネルはドックせず、ドロワー内にフローティング表示される。
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
@@ -14510,6 +15026,10 @@ describe('artifact panel fullscreen', () => {
     // fullscreen or not — so a composition-cancel Escape must pass through
     // vaul's dismiss layer here too: no preventDefault, and the key is
     // restored for the focused input.
+    //
+    // 日本語
+    // preserveImeEscape のマスクは、全画面かどうかに関係なくドロワーが開いている間は常に動く。
+    // そのため変換取り消しの Escape はここでも vaul の dismiss レイヤーを通過しなければならない: preventDefault はせず、フォーカス中の入力欄に向けてキーを元に戻す。
     const compositionEscape = new KeyboardEvent('keydown', {
       key: 'Escape',
       bubbles: true,
@@ -14529,6 +15049,9 @@ describe('artifact panel fullscreen', () => {
 
     // WebKit marks IME-owned keys with keyCode 229 while isComposing is
     // still false; the fallback branch masks them identically.
+    //
+    // 日本語
+    // WebKit は isComposing がまだ false のまま IME 所有のキーに keyCode 229 を付ける。フォールバック分岐もそれを同じようにマスクする。
     const keyCodeEscape = new KeyboardEvent('keydown', {
       key: 'Escape',
       bubbles: true,
@@ -14549,6 +15072,10 @@ describe('artifact panel fullscreen', () => {
     // The fullscreen handler's non-fullscreen branch must stay a pure
     // pass-through: no preventDefault, so vaul's dismiss layer closes the
     // drawer exactly as it did before fullscreen support landed.
+    //
+    // 日本語
+    // 全画面ハンドラーの「全画面でない」分岐は、純粋に素通しでなければならない: preventDefault をしないので、
+    // 全画面対応が入る前と全く同じように vaul の dismiss レイヤーがドロワーを閉じる。
     await act(async () => {
       drawerAside?.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -14566,6 +15093,8 @@ describe('artifact panel fullscreen', () => {
   });
 });
 
+// 【補足】環境パネルに表示するエージェントタスク（サブエージェント等）の集計・報告を検証する。
+// getEnvironmentAgentTasks / mergeAgentTrace など App.tsx の関数と、onAgentTasksChange でホストに通知される内容を確認する。
 describe('environment agent tasks', () => {
   it('stops reporting cached inventory after its consumers close', async () => {
     mockConnection.capabilities.features = ['session_agents'];
@@ -15066,6 +15595,9 @@ describe('environment agent tasks', () => {
     ] satisfies Message[];
     // The precisely-linked task is listed first so a loose description fallback
     // would steal it before reaching the orphaned one.
+    //
+    // 日本語
+    // 正確に紐づいたタスクを先頭に並べる。説明文による緩いフォールバックがあると、孤立したタスクにたどり着く前にこれを横取りしてしまうため。
     const linkedTask = {
       kind: 'agent' as const,
       id: 'task-B',
@@ -15353,6 +15885,10 @@ async function renderOpenSource(overrides: Partial<SessionSource> = {}) {
   return { ...view, source };
 }
 
+// 【補足】テスト用に App を実 DOM（jsdom）へ描画するヘルパー。
+// - props: App に渡す props（sidebar/header はデフォルトで有効）。
+// - notificationTarget / standalone / urlNavigation / availability: 必要に応じて周辺の Context Provider で包む。
+// - 戻り値の rerender で props を変えて再描画、unmount で後始末できる。描画は act() で包み、effect まで反映させる。
 function renderApp(
   props: React.ComponentProps<typeof App> = {},
   notificationTarget?: EventTarget,
@@ -15415,12 +15951,14 @@ function renderApp(
   return { container, rerender: doRender, unmount };
 }
 
+// 【補足】マイクロタスク 1 回分を act() の中で待つヘルパー。Promise の解決とそれに伴う React の再描画を反映させるために使う。
 async function flush(): Promise<void> {
   await act(async () => {
     await Promise.resolve();
   });
 }
 
+// 【補足】デーモン再起動後の回復（restart recovery）の検証。ロック中のワークスペースだけを走査するなど、回復対象の範囲を確認する。
 describe('App restart recovery', () => {
   beforeEach(() => {
     mockConnection.capabilities.features = ['restart_recovery'];
@@ -15483,6 +16021,8 @@ async function clickSubmit(container: HTMLElement): Promise<void> {
   });
 }
 
+// 【補足】プロンプト送信（/send 相当）の検証。デーモンが受け付けるまで下書きを消さないこと、ホストが拒否したら下書きを残すこと、
+// 遅れて届いた拒否を別セッションに復元しないことなどを確認する。
 describe('App /send', () => {
   const callerCwd = '/tmp/project';
   const targetCwd = '/tmp/backend';
@@ -15652,6 +16192,8 @@ describe('App /send', () => {
   });
 });
 
+// 【補足】外から resolve/reject できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// 「デーモンの応答がまだ返っていない途中の状態」を作り、任意のタイミングで解決させるために多用する。
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value?: T | PromiseLike<T>) => void;
@@ -15720,6 +16262,10 @@ function emitPartialSkillMutation(
 // The recap is a single local annotation: the automatic trigger writes the same
 // message the manual one does, so it renders in the messages list rather than as
 // a store status block.
+//
+// 日本語
+// 要約（recap）は単一のローカル注釈（annotation）: 自動トリガーも手動トリガーと同じメッセージを書き込むので、
+// ストアの状態ブロックとしてではなく、メッセージ一覧の中に描画される。
 function visibleRecapTexts(): string[] {
   return (testState.latestMessageListProps?.messages ?? []).flatMap(
     (message) =>
@@ -15766,6 +16312,12 @@ async function triggerAutoRecap(supported = true): Promise<{
 // isAskUserPermission() classifies by rawInput.questions being a non-empty
 // array, so the ask-user variant carries a toolCall.input.questions payload
 // (getPermissionRawInput reads toolCall.input) — a bare toolName isn't enough.
+//
+// 日本語
+// extractPendingPermission() が期待する形のトランスクリプトブロック。デフォルトは AskUserQuestion 以外のツール（→ pendingToolApproval）。
+// 代わりに pendingAskUserApproval の分岐を試すには toolName に 'ask_user_question' を渡す。
+// isAskUserPermission() は rawInput.questions が空でない配列かどうかで判定するので、ask-user 版は toolCall.input.questions のペイロードを持つ
+// （getPermissionRawInput は toolCall.input を読む）。toolName だけでは不十分。
 function makePendingPermissionBlock(
   overrides: {
     requestId?: string;
@@ -15829,6 +16381,8 @@ function makePlanPermissionBlock() {
   });
 }
 
+// 【補足】全テスト共通の beforeEach。共有モック（testState, mockConnection, 各 vi.fn など）を既定値に戻し、
+// sessionStorage/localStorage もクリアして、前のテストの状態が次に漏れないようにする。
 beforeEach(() => {
   mcpAppMessageHost.current = undefined;
   testState.turnChoices = [];
@@ -15839,11 +16393,15 @@ beforeEach(() => {
   testState.dismissNotice.mockReset();
   // Split persistence uses sessionStorage; clear it so one test's split doesn't
   // auto-restore into the next test's App mount.
+  //
+  // 日本語
+  // 分割状態の永続化には sessionStorage を使う。あるテストの分割状態が次のテストの App マウントで自動復元されないよう、クリアしておく。
   try {
     sessionStorage.clear();
     window.localStorage?.removeItem('qwen-code-web-shell-chat-width');
   } catch {
     // Web storage may be unavailable under storage-disabled jsdom contexts.
+    // ストレージが無効化された jsdom 環境では Web Storage が使えないことがある。
   }
   mockReleaseWebTerminal.mockReset();
   mockReleaseDetachedWebTerminal.mockReset();
@@ -15859,6 +16417,10 @@ beforeEach(() => {
     // Query-aware: report a large screen (min-width matches) so the Session
     // Overview entry point is available, while keeping the mobile (max-width)
     // query false as the other tests expect.
+    //
+    // 日本語
+    // クエリを見て応答する: Session Overview の入口が使えるよう大画面（min-width がマッチ）と報告しつつ、
+    // 他のテストが期待するとおりモバイル（max-width）のクエリは false のままにする。
     value: vi.fn().mockImplementation((query: string) => ({
       matches: typeof query === 'string' && query.includes('min-width'),
       media: query,
@@ -15895,6 +16457,9 @@ beforeEach(() => {
   mockConnection.gitStatus = undefined;
   // A loaded session always carries a Goal snapshot; tests that exercise the
   // hydration window (goalState still unknown) set it back to undefined.
+  //
+  // 日本語
+  // 読み込まれたセッションは常に Goal のスナップショットを持つ。ハイドレーション（hydration）期間（goalState がまだ不明）を試すテストでは、これを undefined に戻す。
   mockConnection.goalState = { v: 2, activity: 'idle', goal: null };
   mockConnection.standaloneSession = undefined;
   testState.ownerVersion = 0;
@@ -15976,6 +16541,10 @@ beforeEach(() => {
   mockWorkspace.client.listWorkspaceSessions.mockResolvedValue([]);
   // Details tests opt into an active-side-task list via listWorkspaceSessionsPage;
   // drop it so loadSessionCatalogOnce falls back to listWorkspaceSessions again.
+  //
+  // 日本語
+  // Details のテストは listWorkspaceSessionsPage 経由で「実行中のサイドタスク一覧」を有効にする。
+  // それを取り除き、loadSessionCatalogOnce が再び listWorkspaceSessions にフォールバックするようにする。
   delete (mockWorkspace.client as Record<string, unknown>)
     .listWorkspaceSessionsPage;
   mockWorkspace.client.archiveSessionsData.mockReset();
@@ -16368,6 +16937,8 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
 
+// 【補足】全テスト共通の afterEach。マウントした React ルートを全部アンマウントし、URL の view パラメータを消し、
+// 偽タイマー（fake timers）・spy・グローバルのスタブを元に戻す。
 afterEach(() => {
   for (const { root, container } of mounted.splice(0)) {
     act(() => root.unmount());
@@ -16383,6 +16954,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】/logout・/upgrade などアカウント関連コマンドの検証。接続が確立するまで判定を待つこと、サインアウト時は隠して拒否すること等を確認する。
 describe('App subscription logout command', () => {
   beforeEach(() => {
     mockSessionActions.getContext.mockImplementation(
@@ -16856,6 +17428,7 @@ describe('App subscription logout command', () => {
   });
 });
 
+// 【補足】タッチ端末でのフォーカス制御の検証。新規セッションでの入力欄フォーカス維持や、セッション読み込み完了後にだけチャットへフォーカスすること等。
 describe('App touch navigation focus', () => {
   beforeEach(() => {
     const matchMedia = window.matchMedia;
@@ -17048,6 +17621,7 @@ describe('App touch navigation focus', () => {
   });
 });
 
+// 【補足】ライブのトランスクリプト末尾（ストリーミング中の部分）を、確定済みの構造の上に投影して描画・コピーできることの検証。
 describe('App live transcript boundary', () => {
   it('renders and copies the projected live tail over the structural baseline', async () => {
     const writeText = vi
@@ -17084,6 +17658,7 @@ describe('App live transcript boundary', () => {
   });
 });
 
+// 【補足】グローバルなキーボードショートカットの検証。廃止したトグル用の Ctrl+O を引き続き抑止することや、xterm（ターミナル）に渡すべきキーを奪わないこと。
 describe('App global shortcuts', () => {
   it('keeps Ctrl+O suppressed after the compact toggle retirement', async () => {
     renderApp();
@@ -17101,6 +17676,9 @@ describe('App global shortcuts', () => {
 
     // The toggle is gone, but the key must stay inert: without the global
     // preventDefault the browser's Open File dialog fires on Ctrl+O.
+    //
+    // 日本語
+    // トグルは無くなったが、キーは無反応のままでなければならない: グローバルな preventDefault が無いと、Ctrl+O でブラウザの「ファイルを開く」ダイアログが出てしまう。
     expect(event.defaultPrevented).toBe(true);
     expect(settingsSetValue).not.toHaveBeenCalledWith(
       'workspace',
@@ -17140,6 +17718,7 @@ describe('App global shortcuts', () => {
   });
 });
 
+// 【補足】プランモードの Todo（計画のタスク一覧）表示の検証。実験的設定によるゲートや依存関係（blockedBy）の更新反映など。
 describe('App plan todos', () => {
   it('gates the exit-plan workflow on the experimental setting', async () => {
     const approvedEntries = [
@@ -17419,6 +17998,8 @@ describe('App plan todos', () => {
   });
 });
 
+// 【補足】セッションワークフロー（Workflow ビュー / コックピット）の検証。設定で無効なときの挙動、承認到着時にチャットに留まること、
+// 全画面パネルとの関係、ディープリンクの扱いなど。
 describe('App session workflow', () => {
   it('keeps a direct cockpit route and normal approval fail-closed when disabled', async () => {
     testState.blocks = [makePendingPermissionBlock()];
@@ -17639,6 +18220,10 @@ describe('App session workflow', () => {
     // Any client of this workspace saving any setting bumps settingsVersion,
     // which reloads the resource: loading flips true while the last-known-good
     // status is retained. That must not evict the view or drop the deep link.
+    //
+    // 日本語
+    // このワークスペースのどのクライアントがどの設定を保存しても settingsVersion が増え、リソースが再読み込みされる:
+    // 最後の正常な状態を保持したまま loading が true になる。それでビューを追い出したり、ディープリンクを落としたりしてはならない。
     testState.settingsReloading = true;
     rerender();
     await flush();
@@ -17675,6 +18260,12 @@ describe('App session workflow', () => {
     // open. The Chat/Workflow toggle hides when disabled, so nothing can
     // lead back in — the eviction must be automatic: unmount the view,
     // strip the deep link, and restore composer focus.
+    //
+    // 日本語
+    // 上の「保持」パターンは、バックグラウンドの再読み込み中も最後の正常なフラグを保つ。こちらは「リセット」パターン:
+    // コックピット（cockpit）を開いている間に、再読み込みがゲート無効の状態で「解決」する（ファイル編集、ドットファイル同期など）。
+    // 無効時は Chat/Workflow トグルが非表示になり戻る手段が無いので、追い出しは自動で行われなければならない:
+    // ビューをアンマウントし、ディープリンクを取り除き、コンポーザーのフォーカスを復元する。
     editorFocus.mockClear();
     testState.settings = [];
     rerender();
@@ -17700,6 +18291,9 @@ describe('App session workflow', () => {
 
     // A controlled host taking over the view is a cockpit departure: the deep
     // link must be stripped the way every interactive departure does.
+    //
+    // 日本語
+    // 制御側ホストがビューを引き継ぐのはコックピットからの離脱にあたる: 他の対話的な離脱と同じく、ディープリンクを取り除かなければならない。
     rerender({ sidebar: false, splitSessionIds: ['s1'] });
     await flush();
     expect(
@@ -17709,6 +18303,9 @@ describe('App session workflow', () => {
 
     // When the host clears the split the app lands on chat — and stays
     // there, instead of the stale deep link snapping back to the Workflow view.
+    //
+    // 日本語
+    // ホストが分割を解除するとアプリはチャットに着地し、古いディープリンクで Workflow ビューに戻ることなく、チャットに留まる。
     rerender({ sidebar: false, splitSessionIds: [] });
     await flush();
     expect(
@@ -17726,6 +18323,11 @@ describe('App session workflow', () => {
     // reopen effect would read the stale link in that same commit and
     // out-vote the host's split — the cockpit wins and the split never
     // renders.
+    //
+    // 日本語
+    // 設定の読み込み中はゲートが未確定なので、ディープリンクはコックピットに入れず、アプリはチャットに留まる（古いリンクは残る）。
+    // それでも引き継ぎ時にはリンクを取り除かなければならない: ゲートを有効と確定する 1 回のコミットでビューもホストへ渡されると、
+    // 後で宣言された再表示 effect がそのコミット内で古いリンクを読み、ホストの分割を上書きしてしまう。結果コックピットが勝ち、分割は描画されない。
     testState.settingsLoading = true;
     window.history.replaceState(null, '', '/?view=cockpit');
 
@@ -17739,11 +18341,13 @@ describe('App session workflow', () => {
       container.querySelector('[data-testid="split-view-page"]'),
     ).toBeNull();
     // Precondition: the stale link survives while the gate is unresolved.
+    // 前提条件: ゲートが未確定の間、古いリンクは残る。
     expect(new URLSearchParams(window.location.search).get('view')).toBe(
       'cockpit',
     );
 
     // One commit resolves the gate enabled AND hands the view to the host.
+    // 1 回のコミットで、ゲートが有効と確定し、かつビューがホストへ渡される。
     testState.settingsLoading = false;
     testState.settings = [sessionWorkflowSetting()];
     rerender({ sidebar: false, splitSessionIds: ['s1'] });
@@ -17998,6 +18602,10 @@ describe('App session workflow', () => {
     // expandWorkflowGraph must not run its drawer-closing side effect
     // without the action, or the interactive workflow surface disappears
     // with no cockpit to show for it.
+    //
+    // 日本語
+    // 承認オーバーレイが表示されている間、openCockpit() は黙って中止する。
+    // expandWorkflowGraph はその動作無しにドロワーを閉じる副作用だけを実行してはならない。さもないと、代わりに表示するコックピットも無いまま対話的なワークフロー画面が消えてしまう。
     const dockQuery = '(min-width: 1001px)';
     const dockChangeListeners = new Set<
       (event: { matches: boolean }) => void
@@ -18048,6 +18656,7 @@ describe('App session workflow', () => {
     await flush();
 
     // Open the inspector while the panel floats in a drawer.
+    // パネルがドロワー内でフローティング表示されている間にインスペクター（inspector）を開く。
     await act(async () => {
       testState.latestTodoPanelOnOpen?.();
       await Promise.resolve();
@@ -18063,6 +18672,7 @@ describe('App session workflow', () => {
     ).not.toBeNull();
 
     // A permission request becomes pending; the drawer stays interactive.
+    // 権限要求（permission request）が保留状態になる。ドロワーは操作可能なまま。
     await act(async () => {
       testState.blocks = [makePendingPermissionBlock()];
       rerender();
@@ -18076,6 +18686,9 @@ describe('App session workflow', () => {
 
     // The expand action is gated: the cockpit must not open, and the drawer
     // must not close as a side effect of the aborted action.
+    //
+    // 日本語
+    // 展開（expand）アクションはゲートされる: コックピットは開いてはならず、中止された動作の副作用としてドロワーが閉じてもならない。
     await act(async () => {
       Array.from(document.querySelectorAll('button'))
         .find((button) =>
@@ -18169,6 +18782,9 @@ describe('App session workflow', () => {
 
     // A follow-up user message empties the floating plan while the tagged
     // session-workflow plan (and the inspector projecting it) stays.
+    //
+    // 日本語
+    // 後続のユーザーメッセージによりフローティングのプランは空になるが、タグ付けされたセッションワークフローのプラン（とそれを映すインスペクター）は残る。
     testState.messages = [
       ...testState.messages,
       { id: 'follow-up', role: 'user', content: 'Keep going' },
@@ -18187,9 +18803,15 @@ describe('App session workflow', () => {
     ).not.toBeNull();
     // The dialog renders the floating plan, which is empty after the user
     // message, so it shows no agent tools.
+    //
+    // 日本語
+    // ダイアログはフローティングのプランを描画するが、ユーザーメッセージの後なので空であり、エージェントのツールは表示されない。
     expect(testState.latestTasksStatusProps?.agentTools).toEqual([]);
     // The inspector behind the dialog must stay anchored to the workflow
     // plan and keep its linked subagent (R15-5).
+    //
+    // 日本語
+    // ダイアログの背後のインスペクターは、ワークフローのプランに固定されたまま、紐づくサブエージェントを保持しなければならない（R15-5）。
     expect(
       container.querySelector('[data-testid="workflow-inspector"]'),
     ).not.toBeNull();
@@ -18197,6 +18819,7 @@ describe('App session workflow', () => {
   });
 });
 
+// 【補足】ホストが差し込むコンポーザー下部のフッター描画関数（customization）の検証。渡される状態、DOM 上の並び順、null を返した場合に DOM を増やさないこと。
 describe('App composer footer renderer', () => {
   it('passes composer state and keeps the header, composer, and footers ordered', async () => {
     const composerFooterProps: WebShellComposerToolbarRenderInfo[] = [];
@@ -18269,6 +18892,9 @@ describe('App composer footer renderer', () => {
 
     // Catch-up no longer disables the composer (only a pending approval or
     // prompt preparation does).
+    //
+    // 日本語
+    // 追いつき処理（catch-up）ではもうコンポーザーを無効化しない（無効化するのは保留中の承認かプロンプト準備中のみ）。
     expect(composerFooterProps.at(-1)).toEqual({
       disabled: false,
       isRunning: true,
@@ -18327,6 +18953,7 @@ describe('App composer footer renderer', () => {
   });
 });
 
+// 【補足】会話インジケーターのキープアライブ（#9487）の検証。サイドバーの有無や Live セッションに応じて、どのワークスペースをポーリングするかを確認する。
 describe('App conversation indicator keep-alive (#9487)', () => {
   it('bridges a Live session through its resolved workspace owner', async () => {
     mockConnection.capabilities.features = ['workspace_session_live_state'];
@@ -18406,6 +19033,10 @@ describe('App conversation indicator keep-alive (#9487)', () => {
     // A cleared session keeps connection.workspaceCwd set; the activity
     // bridge must not run against it, or it would arm an idle full-catalog
     // fetch on the welcome view.
+    //
+    // 日本語
+    // クリア済みのセッションでも connection.workspaceCwd は設定されたまま。アクティビティのブリッジはそれに対して動いてはならない。
+    // さもないと、ウェルカム画面で、何もしていないのにカタログ全体の取得を準備してしまう。
     expect(mockUseDaemonSessionActivityBridge).toHaveBeenLastCalledWith(
       mockWorkspace.client,
       undefined,
@@ -18505,6 +19136,10 @@ describe('App conversation indicator keep-alive (#9487)', () => {
     );
     // Multi-live coverage is poller-only: the #9487 keep-alive bridge keeps
     // its single-owner semantics (no unique owner → no bridge target).
+    //
+    // 日本語
+    // 複数ライブセッションのカバーはポーリング（poller）のみ: #9487 のキープアライブ（keep-alive）ブリッジは単一所有者の意味論を保つ
+    // （所有者が一意でなければブリッジの対象も無い）。
     expect(mockUseDaemonSessionActivityBridge).toHaveBeenLastCalledWith(
       mockWorkspace.client,
       undefined,
@@ -18623,6 +19258,7 @@ describe('App conversation indicator keep-alive (#9487)', () => {
     });
     expect(testState.latestSessionOverviewProps).not.toBeNull();
     // The sidebar owns live state while it is enabled: no app-level polling.
+    // サイドバーが有効な間はサイドバーがライブ状態を所有する: App レベルのポーリングは行わない。
     expect(mockUseWorkspaceSessionLiveState).toHaveBeenLastCalledWith(
       mockWorkspace.client,
       expect.objectContaining({ enabled: false, workspaceCwds: [] }),
@@ -18697,6 +19333,9 @@ describe('App conversation indicator keep-alive (#9487)', () => {
 
     // Silent mid-turn gap: streamingState is idle while the daemon still
     // reports the in-flight prompt.
+    //
+    // 日本語
+    // ターン途中の無音の隙間: デーモンはまだ実行中のプロンプトを報告しているのに、streamingState は idle になっている。
     testState.sessionHasActivePrompt = true;
     rerender({ renderComposerFooter: ComposerFooter });
     await flush();
@@ -18734,6 +19373,7 @@ describe('App conversation indicator keep-alive (#9487)', () => {
     };
 
     // Fully idle, no daemon prompt: Escape has nothing to cancel.
+    // 完全にアイドルでデーモン側のプロンプトも無い: Escape でキャンセルするものは何も無い。
     pressEscape();
     pressEscape();
     expect(mockSessionActions.cancel).not.toHaveBeenCalled();
@@ -18742,12 +19382,13 @@ describe('App conversation indicator keep-alive (#9487)', () => {
     rerender();
     await flush();
 
-    pressEscape(); // arm the two-press cancel
-    pressEscape(); // confirm it
+    pressEscape(); // arm the two-press cancel （2 回押しキャンセルを準備）
+    pressEscape(); // confirm it （それを確定）
     expect(mockSessionActions.cancel).toHaveBeenCalled();
   });
 });
 
+// 【補足】キューに入ったプロンプトの「今すぐ送信（send-now）」を、デーモンが機能を公開しているときだけ提示することの検証。
 describe('App queued prompt send-now', () => {
   it('offers send-now on queued rows only when the daemon advertises it', async () => {
     const features = mockConnection.capabilities.features;
@@ -18773,6 +19414,8 @@ describe('App queued prompt send-now', () => {
   });
 });
 
+// 【補足】! で始まるシェルコマンドのキュー処理の検証。ターン実行中に入力したコマンドはキューに溜まり、アイドルになったら FIFO で順に実行（drain）される。
+// セッション切り替え・Stop・切断・世代番号（generation）による古い排出処理の打ち切りなど、競合状態を細かく確認する。
 describe('App shell command queueing', () => {
   it('skips prompt preparation for locally handled slash and shell commands', async () => {
     const prepareSubmit = vi.fn(async () => undefined);
@@ -18838,11 +19481,17 @@ describe('App shell command queueing', () => {
     mockSessionActions.createSession.mockImplementation(async () => {
       // Mirrors the real createSession(): setConnection({ sessionId }) fires
       // synchronously before the promise resolves.
+      //
+      // 日本語
+      // 本物の createSession() を再現する: setConnection({ sessionId }) は Promise が解決する前に同期的に発火する。
       mockConnection.sessionId = 'session-1';
       return { sessionId: 'session-1' };
     });
     // attachSession() is a further round-trip after the sessionId is already
     // live, so React commits + flushes effects in that window.
+    //
+    // 日本語
+    // attachSession() は sessionId がすでに有効になった後の追加の往復通信なので、その間に React はコミットと effect の反映を行う。
     let releaseAttach!: () => void;
     const attachGate = new Promise<void>((r) => {
       releaseAttach = r;
@@ -18864,6 +19513,9 @@ describe('App shell command queueing', () => {
 
     // Commit the render carrying the new sessionId so the session-switch
     // effect fires — this is what the real useConnection context triggers.
+    //
+    // 日本語
+    // 新しい sessionId を持つ描画をコミットし、セッション切り替えの effect を発火させる。これは本物の useConnection コンテキストが引き起こす動作である。
     act(() => {
       rerender({});
     });
@@ -18874,6 +19526,7 @@ describe('App shell command queueing', () => {
     });
 
     // Resolve attachSession — the command must still execute.
+    // attachSession を解決する。コマンドは引き続き実行されなければならない。
     await act(async () => {
       releaseAttach();
       await Promise.resolve();
@@ -18987,6 +19640,9 @@ describe('App shell command queueing', () => {
 
     // Resolve session creation — isPreparing must drop even though the
     // command is still running.
+    //
+    // 日本語
+    // セッション作成を解決する。コマンドがまだ実行中でも isPreparing は false に戻らなければならない。
     await act(async () => {
       resolveCreate();
       await Promise.resolve();
@@ -18998,6 +19654,7 @@ describe('App shell command queueing', () => {
     );
 
     // Clean up the pending command promise.
+    // 保留中のコマンドの Promise を後始末する。
     await act(async () => {
       resolveCmd();
       await Promise.resolve();
@@ -19078,6 +19735,11 @@ describe('App shell command queueing', () => {
     // Switch to a different, idle session in a single commit: the queue must be
     // wiped before the drain effect runs, so the command never reaches the new
     // session's daemon.
+    //
+    // 日本語
+    // 1 回のコミットで別のアイドルなセッションに切り替える: 排出（drain）の effect が走る前にキューを消去しなければならない。
+    // そうすれば、コマンドが新しいセッションのデーモンに届くことはない。
+    // 【補足】ここでの「キュー」は、ターン実行中にユーザーが入力したシェル（!）コマンドの待ち行列。ターンがアイドルになると先頭から順に排出・実行される。
     act(() => {
       mockConnection.sessionId = 'session-2';
       testState.streamingState = 'idle';
@@ -19114,6 +19776,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — drain starts and blocks on the pending first command.
+    // アイドルになる。排出が始まり、保留中の 1 つ目のコマンドで止まる。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19123,12 +19786,14 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).toHaveBeenCalledTimes(1);
 
     // Switch session while the first command is still running.
+    // 1 つ目のコマンドがまだ実行中の間にセッションを切り替える。
     act(() => {
       mockConnection.sessionId = 'session-2';
       rerender({ onToast });
     });
 
     // Resolve the first command — the second must NOT be dispatched.
+    // 1 つ目のコマンドを解決する。2 つ目はディスパッチされてはならない。
     await act(async () => {
       resolveFirst();
       await Promise.resolve();
@@ -19170,6 +19835,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).toHaveBeenCalledTimes(1);
 
     // User queues `c` while `a` is still running.
+    // `a` がまだ実行中の間に、ユーザーが `c` をキューに入れる。
     act(() => {
       testState.streamingState = 'responding';
       rerender({ onToast });
@@ -19192,12 +19858,14 @@ describe('App shell command queueing', () => {
     await flush();
 
     // Both `b` and `c` are dropped, and the user is told about both.
+    // `b` と `c` の両方が破棄され、ユーザーには両方について通知される。
     expect(onToast).toHaveBeenCalledWith(
       'warning',
       '2 queued shell commands will not run.',
     );
 
     // Reconnecting must not resurrect `c` behind the already-dropped `b`.
+    // 再接続しても、すでに破棄された `b` に続いて `c` が復活してはならない。
     mockConnection.status = 'connected';
     act(() => {
       testState.streamingState = 'responding';
@@ -19238,6 +19906,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — drain starts, dispatches `a` (pending).
+    // アイドルになる。排出が始まり、`a` をディスパッチする（保留中）。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19246,12 +19915,14 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).toHaveBeenCalledTimes(1);
 
     // User presses Stop while `a` is still running.
+    // `a` がまだ実行中の間に、ユーザーが Stop を押す。
     await act(async () => {
       testState.latestChatEditorProps?.onCancel?.();
       await Promise.resolve();
     });
 
     // Queue `x` while `a` is still in flight.
+    // `a` がまだ実行中の間に `x` をキューに入れる。
     act(() => {
       testState.streamingState = 'responding';
       rerender({ onToast });
@@ -19262,6 +19933,7 @@ describe('App shell command queueing', () => {
     });
 
     // Resolve `a` — the stale drain bails but must NOT wipe `x`.
+    // `a` を解決する。古い排出処理は中断するが、`x` を消してはならない。
     await act(async () => {
       resolveA();
       await Promise.resolve();
@@ -19305,6 +19977,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — drain starts, dispatches `a` (pending).
+    // アイドルになる。排出が始まり、`a` をディスパッチする（保留中）。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19313,12 +19986,14 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).toHaveBeenCalledTimes(1);
 
     // Switch session while `a` is still running.
+    // `a` がまだ実行中の間にセッションを切り替える。
     act(() => {
       mockConnection.sessionId = 'session-2';
       rerender({ onToast });
     });
 
     // Queue `x` against the new session while `a` is still in flight.
+    // `a` がまだ実行中の間に、新しいセッションに対して `x` をキューに入れる。
     act(() => {
       testState.streamingState = 'responding';
       rerender({ onToast });
@@ -19329,6 +20004,7 @@ describe('App shell command queueing', () => {
     });
 
     // Resolve `a` — the stale drain bails but must NOT wipe `x`.
+    // `a` を解決する。古い排出処理は中断するが、`x` を消してはならない。
     await act(async () => {
       resolveA();
       await Promise.resolve();
@@ -19416,6 +20092,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — drain starts and blocks on the pending first command.
+    // アイドルになる。排出が始まり、保留中の 1 つ目のコマンドで止まる。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19425,6 +20102,9 @@ describe('App shell command queueing', () => {
 
     // A running command drives streamingState non-idle and back to idle (as
     // sendShellCommand does via promptStatus). That must not cancel the drain.
+    //
+    // 日本語
+    // 実行中のコマンドは streamingState を非アイドルにし、またアイドルに戻す（sendShellCommand が promptStatus 経由で行うのと同様）。それで排出がキャンセルされてはならない。
     act(() => {
       testState.streamingState = 'responding';
       rerender({ onToast });
@@ -19435,6 +20115,7 @@ describe('App shell command queueing', () => {
     });
 
     // Resolve the first command — the rest must still drain in FIFO order.
+    // 1 つ目のコマンドを解決する。残りは引き続き FIFO（先入れ先出し）順に排出されなければならない。
     await act(async () => {
       resolveFirst();
       await vi.waitFor(() => {
@@ -19484,6 +20165,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — drain starts and blocks on the pending first command.
+    // アイドルになる。排出が始まり、保留中の 1 つ目のコマンドで止まる。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19495,6 +20177,10 @@ describe('App shell command queueing', () => {
     // user queues another command, then streamingState returns to idle. That
     // idle transition must not start a competing drain that bumps the
     // generation and drops the still-pending batch.
+    //
+    // 日本語
+    // 実行中のコマンドが streamingState を非アイドルにする。その実行中にユーザーが別のコマンドをキューに入れ、その後 streamingState がアイドルに戻る。
+    // このアイドルへの遷移が競合する排出処理を開始し、世代番号（generation）を進めて保留中のバッチを破棄してしまってはならない。
     act(() => {
       testState.streamingState = 'responding';
       rerender({ onToast });
@@ -19511,6 +20197,9 @@ describe('App shell command queueing', () => {
 
     // Resolve the first command — the rest of the batch must still drain in
     // FIFO order, followed by the command queued mid-drain.
+    //
+    // 日本語
+    // 1 つ目のコマンドを解決する。バッチの残りは FIFO 順に排出され、その後に排出中に追加されたコマンドが続かなければならない。
     await act(async () => {
       resolveFirst();
       await vi.waitFor(() => {
@@ -19594,6 +20283,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).not.toHaveBeenCalled();
 
     // User presses Stop — the queue must be cleared before the turn goes idle.
+    // ユーザーが Stop を押す。ターンがアイドルになる前にキューをクリアしなければならない。
     await act(async () => {
       testState.latestChatEditorProps?.onCancel?.();
       await Promise.resolve();
@@ -19636,6 +20326,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — drain starts and blocks on the pending first command.
+    // アイドルになる。排出が始まり、保留中の 1 つ目のコマンドで止まる。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19645,6 +20336,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).toHaveBeenCalledTimes(1);
 
     // User presses Stop while the first command is still running.
+    // 1 つ目のコマンドがまだ実行中の間に、ユーザーが Stop を押す。
     await act(async () => {
       testState.latestChatEditorProps?.onCancel?.();
       await Promise.resolve();
@@ -19653,6 +20345,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.cancel).toHaveBeenCalled();
 
     // Resolve the first command — the second must NOT be dispatched.
+    // 1 つ目のコマンドを解決する。2 つ目はディスパッチされてはならない。
     await act(async () => {
       resolveFirst();
       await Promise.resolve();
@@ -19679,6 +20372,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).not.toHaveBeenCalled();
 
     // Change language mid-turn — the queue must survive.
+    // ターンの途中で言語を変える。キューは残らなければならない。
     act(() => {
       rerender({ onToast, language: 'zh-CN' });
     });
@@ -19691,6 +20385,7 @@ describe('App shell command queueing', () => {
     expect(warningCalls).toHaveLength(0);
 
     // Turn ends — the queued command must still drain.
+    // ターンが終わる。キューに入ったコマンドは引き続き排出されなければならない。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast, language: 'zh-CN' });
@@ -19720,6 +20415,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle but disconnect in the same commit.
+    // アイドルになると同時に、同じコミットで切断する。
     act(() => {
       mockConnection.status = 'disconnected';
       testState.streamingState = 'idle';
@@ -19745,6 +20441,7 @@ describe('App shell command queueing', () => {
       .mockResolvedValueOnce(undefined);
 
     // Turn 1: queue two commands.
+    // ターン 1: コマンドを 2 つキューに入れる。
     act(() => {
       testState.streamingState = 'responding';
       rerender({ onToast });
@@ -19756,6 +20453,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — drain starts, dispatches A (pending).
+    // アイドルになる。排出が始まり、A をディスパッチする（保留中）。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19764,12 +20462,14 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).toHaveBeenCalledTimes(1);
 
     // Cancel mid-drain — generation bumps, queue cleared.
+    // 排出の途中でキャンセルする。世代番号が進み、キューはクリアされる。
     await act(async () => {
       testState.latestChatEditorProps?.onCancel?.();
       await Promise.resolve();
     });
 
     // Turn 2: queue a new command.
+    // ターン 2: 新しいコマンドをキューに入れる。
     act(() => {
       testState.streamingState = 'responding';
       rerender({ onToast });
@@ -19780,6 +20480,7 @@ describe('App shell command queueing', () => {
     });
 
     // Go idle — new drain starts, dispatches C.
+    // アイドルになる。新しい排出が始まり、C をディスパッチする。
     act(() => {
       testState.streamingState = 'idle';
       rerender({ onToast });
@@ -19789,6 +20490,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).toHaveBeenNthCalledWith(2, 'C');
 
     // Resolve A — the old drain must NOT dispatch B.
+    // A を解決する。古い排出処理は B をディスパッチしてはならない。
     await act(async () => {
       resolveFirst();
       await Promise.resolve();
@@ -19820,12 +20522,14 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).not.toHaveBeenCalled();
 
     // User presses Stop while session creation is still in flight.
+    // セッション作成がまだ進行中の間に、ユーザーが Stop を押す。
     await act(async () => {
       testState.latestChatEditorProps?.onCancel?.();
       await Promise.resolve();
     });
 
     // Resolve session creation — the command must NOT execute.
+    // セッション作成を解決する。コマンドは実行されてはならない。
     await act(async () => {
       resolveCreate();
       await Promise.resolve();
@@ -19855,12 +20559,14 @@ describe('App shell command queueing', () => {
     });
 
     // Cancel while session creation is in flight.
+    // セッション作成が進行中の間にキャンセルする。
     await act(async () => {
       testState.latestChatEditorProps?.onCancel?.();
       await Promise.resolve();
     });
 
     // Resolve session creation — the cancelled command must not execute.
+    // セッション作成を解決する。キャンセルされたコマンドは実行されてはならない。
     await act(async () => {
       resolveCreate();
       await Promise.resolve();
@@ -19868,6 +20574,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).not.toHaveBeenCalled();
 
     // A new ! command must not be silently dropped.
+    // 新しい ! コマンドが黙って捨てられてはならない。
     await act(async () => {
       testState.latestChatEditorProps?.onSubmit('!git status');
       await Promise.resolve();
@@ -19903,6 +20610,9 @@ describe('App shell command queueing', () => {
     });
     // Retry while creation is STILL in flight — the only state in which
     // shellSubmitInFlightRef stays true unless handleCancel resets it.
+    //
+    // 日本語
+    // 作成が「まだ」進行中の間に再試行する。handleCancel がリセットしない限り、shellSubmitInFlightRef が true のまま残るのはこの状態だけである。
     await act(async () => {
       testState.latestChatEditorProps?.onSubmit('!c');
       await Promise.resolve();
@@ -19939,6 +20649,7 @@ describe('App shell command queueing', () => {
     expect(mockSessionActions.sendShellCommand).not.toHaveBeenCalled();
 
     // User switches workspace while session creation is still in flight.
+    // セッション作成がまだ進行中の間に、ユーザーがワークスペースを切り替える。
     act(() => {
       mockConnection.sessionId = 'session-2';
       rerender({});
@@ -19947,6 +20658,9 @@ describe('App shell command queueing', () => {
 
     // Resolve session creation — the command must NOT execute against
     // the new session.
+    //
+    // 日本語
+    // セッション作成を解決する。コマンドは新しいセッションに対して実行されてはならない。
     await act(async () => {
       resolveCreate();
       await Promise.resolve();
@@ -20006,6 +20720,7 @@ describe('App shell command queueing', () => {
   });
 });
 
+// 【補足】ターン実行中でも即時に処理できる読み取り専用のローカルコマンド（/stats, /about 等）の検証。
 describe('App read-only local commands mid-turn', () => {
   it.each([
     ['/stats', 'overview'],
@@ -20440,6 +21155,10 @@ describe('App read-only local commands mid-turn', () => {
   });
 });
 
+// 【補足】App のセッション関連コールバックを広く検証する最大のブロック（約 3 万 6 千行）。
+// worktree 分離、セッションのタイトル、コンテキスト使用量、タスクチップと詳細パネル、/btw の説明表示とキー操作、新規タスクページ、
+// アシスタントのフィードバック、プロンプトのキャンセル・巻き戻し（rewind）、インライン編集、MCP App、承認、分割ビュー、モデル選択、
+// 設定パネル、サイドバー連携などが含まれる。
 describe('App session callbacks', () => {
   it('submits the selected isolation when the daemon preflight allows a worktree', async () => {
     Object.assign(mockWorkspace.capabilities, {
@@ -21029,6 +21748,7 @@ describe('App session callbacks', () => {
     });
 
     // The user switches to another session before the branch call returns.
+    // ブランチ取得の呼び出しが返る前に、ユーザーが別のセッションに切り替える。
     act(() => {
       mockConnection.sessionId = 'session-2';
       rerender({ onToast });
@@ -21081,6 +21801,9 @@ describe('App session callbacks', () => {
 
     // The user switches away while the recovery reload is in flight, and the
     // superseded load then rejects.
+    //
+    // 日本語
+    // 回復のための再読み込みが進行中の間にユーザーが別の場所へ移り、その後、置き換えられた読み込みが reject する。
     act(() => {
       mockConnection.sessionId = 'session-2';
       rerender({ onToast });
@@ -21703,6 +22426,9 @@ describe('App session callbacks', () => {
     // Switching sessions while the transcript is still loading: the title has
     // to come from the catalog cache, because the status request is gated on
     // the load finishing.
+    //
+    // 日本語
+    // トランスクリプトの読み込み中にセッションを切り替える: 状態取得の要求は読み込み完了まで待たされるので、タイトルはカタログのキャッシュから取らなければならない。
     mockConnection.sessionId = 'session-2';
     mockConnection.loadingTranscript = true;
     rerender();
@@ -21727,6 +22453,9 @@ describe('App session callbacks', () => {
 
     // The default status response carries no displayName; a refresh must not
     // blank the title the catalog already resolved.
+    //
+    // 日本語
+    // デフォルトの状態レスポンスは displayName を持たない。リフレッシュで、カタログが解決済みのタイトルを空にしてはならない。
     expect(mockWorkspace.client.sessionStatus).toHaveBeenCalled();
     expect(
       container.querySelector('[data-testid="chat-context-header"]')
@@ -21833,6 +22562,9 @@ describe('App session callbacks', () => {
     testState.messages = [];
     // Session-scoped entries only: the workspace-scoped changeOverview default
     // would otherwise surface the header on the session-less welcome page.
+    //
+    // 日本語
+    // セッション単位のエントリだけを対象にする: ワークスペース単位の changeOverview のデフォルトがあると、セッションの無いウェルカムページにヘッダーが出てしまうため。
     const { container, rerender } = renderApp({
       rightPanel: { items: ['review', 'sideTask'] },
     });
@@ -22017,6 +22749,7 @@ describe('App session callbacks', () => {
       container.querySelector('button[title="Context Usage"]'),
     ).not.toBeNull();
     // Opening the panel must not route through the transcript /context path.
+    // パネルを開く処理は、トランスクリプトの /context 経路を通ってはならない。
     expect(mockStore.appendLocalUserMessage).not.toHaveBeenCalled();
     expect(mockStore.dispatch).not.toHaveBeenCalledWith([
       expect.objectContaining({
@@ -22206,6 +22939,7 @@ describe('App session callbacks', () => {
 
     expect(mockSessionActions.getStats).toHaveBeenCalled();
     // Docked right panel on the main chat view renders in the container.
+    // メインチャットビューでドックされた右パネルは、コンテナ内に描画される。
     expect(container.textContent).toContain('Token Usage');
     expect(container.textContent).toContain('qwen-plus::hybrid');
     expect(
@@ -22250,6 +22984,9 @@ describe('App session callbacks', () => {
     expect(testState.latestChatEditorProps?.contextWindow).toBe(1000);
     // The main composer always has a details panel, so its ring never falls
     // back to posting a snapshot card into the transcript.
+    //
+    // 日本語
+    // メインのコンポーザーには常に詳細パネルがあるので、リング（使用量表示）がスナップショットカードをトランスクリプトへ投稿する動作にフォールバックすることはない。
     expect(testState.latestChatEditorProps?.onShowContextUsage).toBeUndefined();
 
     await act(async () => {
@@ -22476,6 +23213,10 @@ describe('App session callbacks', () => {
   it('defaults the composer ring props to 0 before any usage arrives', async () => {
     // The state right after connecting (or for sessions that never emit
     // usage): the `?? 0` fallbacks must keep NaN out of the ring math.
+    //
+    // 日本語
+    // 接続直後（または使用量を一切送らないセッション）の状態: `?? 0` によるフォールバックで、リングの計算に NaN が入らないようにしなければならない。
+    // 【補足】`??`（Null 合体演算子）は左辺が null/undefined のときだけ右辺を使う。Java の Objects.requireNonNullElse に近い。
     const usageConnection = mockConnection as typeof mockConnection & {
       tokenCount?: number;
       contextWindow?: number;
@@ -22530,6 +23271,9 @@ describe('App session callbacks', () => {
 
     // The chips pick the unfinished tasks themselves, background agents
     // included, so they need the unfiltered snapshot.
+    //
+    // 日本語
+    // チップ（chip）は未完了のタスクを自分で選び出す（バックグラウンドのエージェントも含む）ので、フィルタされていないスナップショットが必要。
     expect(testState.latestTaskChipsTasks).toEqual([agent, shell]);
     expect(testState.latestTaskChipsIncludeAgents).toBe(true);
   });
@@ -22538,6 +23282,10 @@ describe('App session callbacks', () => {
     // Headerless embeds (e.g. the VS Code companion, header={{ items: [] }})
     // have no environment panel and keep background agents out of their
     // task surfaces.
+    //
+    // 日本語
+    // ヘッダー無しの埋め込み（例: VS Code コンパニオン、header={{ items: [] }}）には環境パネルが無く、
+    // タスク表示面からバックグラウンドのエージェントを除外する。
     renderApp({ header: { items: [] } });
 
     expect(testState.latestTaskChipsIncludeAgents).toBe(false);
@@ -22592,6 +23340,9 @@ describe('App session callbacks', () => {
     expect(testState.latestBtwMessageProps?.answer).toBe('side answer');
     // The panel echoes a short localized line, not the composed prompt:
     // the model receives the facts, the user does not.
+    //
+    // 日本語
+    // パネルは組み立てたプロンプトではなく、ローカライズされた短い一文を表示する: 事実情報を受け取るのはモデルであって、ユーザーではない。
     expect(testState.latestBtwMessageProps?.question).toBe(
       'Explain what this task is doing: npm run build',
     );
@@ -22627,6 +23378,7 @@ describe('App session callbacks', () => {
     expect(panelQuestion).toContain('…');
     expect(panelQuestion).not.toContain('Task facts:');
     // The model still receives the composed facts, not the display line.
+    // モデルは表示用の一文ではなく、組み立てた事実情報を受け取り続ける。
     const streamed = mockSessionActions.btwSessionStream.mock.calls.at(-1)?.[0];
     expect(streamed).toContain('Task facts:');
     expect(streamed.length).toBeGreaterThan(panelQuestion.length);
@@ -22674,6 +23426,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // Open the shell detail panel the way clicking its chip does.
+    // チップをクリックしたときと同じ方法で、シェルの詳細パネルを開く。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(shell);
       await Promise.resolve();
@@ -22724,6 +23477,10 @@ describe('App session callbacks', () => {
     // activation of buttons while a settled explanation is showing. The
     // composer must be empty: with text, Enter is not a dismissal at all
     // and the pin would be vacuous.
+    //
+    // 日本語
+    // window のキャプチャで動く「閉じる」ショートカットは、確定済みの説明が表示されている間、ボタンのキーボード操作を飲み込んではならない。
+    // コンポーザーは空でなければならない: テキストがある場合、Enter はそもそも「閉じる」操作ではないため、この検証が無意味になる。
     testState.prompt = '';
     const button = document.querySelector('button');
     expect(button).not.toBeNull();
@@ -22756,6 +23513,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // The chip open path registers the tab under toolUseId ?? id.
+    // チップから開く経路では、タブを toolUseId ?? id で登録する。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(agent);
       await Promise.resolve();
@@ -22804,6 +23562,9 @@ describe('App session callbacks', () => {
 
       // Clicking the "?" leaves focus on the button; the cancel chords
       // never activate a control, so they must reach the dismiss path.
+      //
+      // 日本語
+      // 「?」をクリックするとフォーカスはボタンに残る。キャンセル用のキー操作はコントロールを起動しないので、閉じる処理まで届かなければならない。
       const button = document.querySelector('button');
       expect(button).not.toBeNull();
       const event = new KeyboardEvent('keydown', {
@@ -22824,6 +23585,10 @@ describe('App session callbacks', () => {
       // A done that lands after the dismissal must not resurrect the panel
       // with a stale answer. Resolve only after the key dispatch and flush:
       // the stream loop re-checks the abort ref per event.
+      //
+      // 日本語
+      // 閉じた後に届いた完了（done）で、古い回答のままパネルが復活してはならない。キーのディスパッチと反映の後でのみ解決する:
+      // ストリームのループはイベントごとに中断（abort）用の ref を再確認する。
       await act(async () => {
         finish.resolve();
         await Promise.resolve();
@@ -22866,6 +23631,10 @@ describe('App session callbacks', () => {
       // open modal surface is permanently present while it is shown. The
       // cancel chords must still abort the pending side query — the drawer
       // owns Escape, not Ctrl+C/Ctrl+D.
+      //
+      // 日本語
+      // 1001px 未満では詳細パネルは DrawerContent 内に描画されるので、表示中は開いたモーダル面が常に存在する。
+      // それでもキャンセル用キー操作は保留中のサイドクエリを中断しなければならない。ドロワーが所有するのは Escape であって、Ctrl+C/Ctrl+D ではない。
       const drawer = document.createElement('div');
       drawer.setAttribute('data-slot', 'drawer-content');
       drawer.setAttribute('data-state', 'open');
@@ -22934,6 +23703,9 @@ describe('App session callbacks', () => {
 
       // The drawer owns Escape only; Enter/Space on a non-activatable
       // surface still dismiss the settled explanation the footer advertises.
+      //
+      // 日本語
+      // ドロワーが所有するのは Escape だけ。起動可能でない面での Enter/Space は、フッターが案内しているとおり確定済みの説明を閉じる。
       const surface = document.createElement('div');
       container.append(surface);
       const event = new KeyboardEvent('keydown', {
@@ -22990,6 +23762,7 @@ describe('App session callbacks', () => {
     expect(testState.latestBtwMessageProps?.isPending).toBe(true);
 
     // Ctrl+D has no copy role, even on a text surface under a drawer.
+    // Ctrl+D には、ドロワー下のテキスト面であってもコピーの役割は無い。
     const event = new KeyboardEvent('keydown', {
       key: 'd',
       ctrlKey: true,
@@ -23053,6 +23826,7 @@ describe('App session callbacks', () => {
       expect(testState.latestBtwMessageProps?.isPending).toBe(true);
 
       // A keyboard scope is not a text surface; a button inside it cancels.
+      // キーボードスコープ（keyboard scope）はテキスト面ではない。その中のボタンではキャンセルになる。
       const event = new KeyboardEvent('keydown', {
         key,
         ctrlKey: true,
@@ -23116,6 +23890,7 @@ describe('App session callbacks', () => {
     expect(testState.latestBtwMessageProps?.isPending).toBe(true);
 
     // Ctrl+C on a real text surface keeps its copy role — no dismiss/abort.
+    // 本物のテキスト面での Ctrl+C はコピーの役割を保つ: 閉じる/中断は行わない。
     const event = new KeyboardEvent('keydown', {
       key: 'c',
       ctrlKey: true,
@@ -23163,6 +23938,9 @@ describe('App session callbacks', () => {
 
       // A keyboard-scoped status card consumes Enter/Space itself (open/close
       // detail, server actions); the explanation must yield, not dismiss.
+      //
+      // 日本語
+      // キーボードスコープ付きの状態カードは Enter/Space を自分で消費する（詳細の開閉、サーバー操作）。説明パネルは閉じずに譲らなければならない。
       const scope = document.createElement('div');
       scope.setAttribute('data-keyboard-scope', '');
       container.append(scope);
@@ -23293,6 +24071,7 @@ describe('App session callbacks', () => {
     expect(testState.latestBtwMessageProps?.isPending).toBe(true);
 
     // With no guard present the copy carve-out does not apply; Ctrl+C cancels.
+    // ガードが存在しない場合、コピー用の例外は適用されない。Ctrl+C でキャンセルになる。
     const event = new KeyboardEvent('keydown', {
       key: 'c',
       ctrlKey: true,
@@ -23342,6 +24121,10 @@ describe('App session callbacks', () => {
       // DialogShell marks its dialog content a keyboard scope, so a real
       // dialog keeps Enter/Space (form submit / list actions) — unlike a
       // drawer or a marker-less dialog, which own Escape only.
+      //
+      // 日本語
+      // DialogShell はダイアログの内容をキーボードスコープとして印を付ける。そのため本物のダイアログは Enter/Space（フォーム送信/一覧操作）を保持する。
+      // これは、Escape だけを所有するドロワーや印の無いダイアログとは異なる。
       const dialog = document.createElement('div');
       dialog.setAttribute('data-slot', 'dialog-content');
       dialog.setAttribute('data-state', 'open');
@@ -23384,6 +24167,9 @@ describe('App session callbacks', () => {
 
     // A modal surface without the scope marker owns Escape only; Enter on
     // its body still dismisses the settled explanation.
+    //
+    // 日本語
+    // スコープの印が無いモーダル面は Escape だけを所有する。その本文での Enter は、引き続き確定済みの説明を閉じる。
     const dialog = document.createElement('div');
     dialog.setAttribute('data-slot', 'dialog-content');
     dialog.setAttribute('data-state', 'open');
@@ -23442,6 +24228,9 @@ describe('App session callbacks', () => {
 
     // An explicit contenteditable="false" is not a text surface, so Ctrl+C
     // cancels even under a guard (the :not([contenteditable="false"]) half).
+    //
+    // 日本語
+    // 明示的に contenteditable="false" とした要素はテキスト面ではないので、ガード下でも Ctrl+C でキャンセルになる（:not([contenteditable="false"]) の部分）。
     const event = new KeyboardEvent('keydown', {
       key: 'c',
       ctrlKey: true,
@@ -23480,6 +24269,10 @@ describe('App session callbacks', () => {
       };
       // Render the StreamingStatus trailing slot so the real minigame trigger
       // mounts, and keep the streaming state non-idle so the open flag sticks.
+      //
+      // 日本語
+      // StreamingStatus の末尾スロットを描画して本物のミニゲーム起動ボタンがマウントされるようにし、
+      // streaming 状態を非アイドルに保って「開いている」フラグが維持されるようにする。
       testState.streamingState = 'responding';
       testState.renderStreamingTrailing = true;
       const { container } = renderApp();
@@ -23504,6 +24297,10 @@ describe('App session callbacks', () => {
       // The open minigame owns Enter/Space (pause/restart); the guard yields,
       // so the settled explanation survives. Panel survival is decided by the
       // guard alone, independent of whether the board also prevents default.
+      //
+      // 日本語
+      // 開いているミニゲームは Enter/Space（一時停止/再開）を所有する。ガードが譲るので、確定済みの説明は残る。
+      // パネルが残るかどうかはガードだけで決まり、ゲーム盤が preventDefault するかどうかとは無関係である。
       const event = new KeyboardEvent('keydown', {
         key,
         bubbles: true,
@@ -23657,6 +24454,9 @@ describe('App session callbacks', () => {
 
     // Escape inside the chip row belongs to the row, not to the dismiss
     // path — the companion operand to the editor marker below.
+    //
+    // 日本語
+    // チップ行の中での Escape はその行のものであり、閉じる処理のものではない。下のエディタマーカーの検証と対になる。
     const chipRow = document.createElement('div');
     chipRow.setAttribute('data-web-shell-composer-task-chips', '');
     const rowButton = document.createElement('button');
@@ -23676,6 +24476,10 @@ describe('App session callbacks', () => {
     // On mobile the editor is a textarea carrying the composer marker, so
     // it matches both the marker exemption and the textarea selector; the
     // marker must win and Escape must still dismiss the settled answer.
+    //
+    // 日本語
+    // モバイルではエディタはコンポーザーのマーカーを持つ textarea なので、マーカーによる除外と textarea セレクタの両方にマッチする。
+    // マーカーが優先され、Escape は引き続き確定済みの回答を閉じなければならない。
     const editor = document.createElement('textarea');
     editor.setAttribute('data-web-shell-composer-editor', '');
     container.append(editor);
@@ -23716,6 +24520,10 @@ describe('App session callbacks', () => {
     // On mobile the composer is a textarea carrying the editor marker, so
     // it matches the guard's textarea selector; the marker exclusion is
     // what keeps Enter reaching the dismiss path with an empty composer.
+    //
+    // 日本語
+    // モバイルではコンポーザーはエディタのマーカーを持つ textarea なので、ガードの textarea セレクタにマッチする。
+    // コンポーザーが空のとき Enter を閉じる処理まで届かせているのは、マーカーによる除外である。
     const editor = document.createElement('textarea');
     editor.setAttribute('data-web-shell-composer-editor', '');
     container.append(editor);
@@ -23756,6 +24564,10 @@ describe('App session callbacks', () => {
     // Radix menu items activate from their own keydown handler downstream
     // of the window capture phase; the exemption must name their role or
     // Enter dismisses the panel and the item never activates.
+    //
+    // 日本語
+    // Radix のメニュー項目は、window のキャプチャフェーズより後段にある自身の keydown ハンドラーで起動する。
+    // 除外条件にそのロールを含めないと、Enter でパネルが閉じてしまい、項目が起動しない。
     const item = document.createElement('div');
     item.setAttribute('role', 'menuitem');
     item.setAttribute('tabindex', '0');
@@ -23797,6 +24609,10 @@ describe('App session callbacks', () => {
     // Escape inside an open menu belongs to the menu (Radix closes it from
     // its own keydown handler); dismissing the explanation instead would
     // leave the menu open and swallow the key the widget advertises.
+    //
+    // 日本語
+    // 開いたメニュー内での Escape はメニューのもの（Radix が自身の keydown ハンドラーで閉じる）。
+    // 代わりに説明を閉じてしまうと、メニューは開いたまま残り、ウィジェットが案内しているキーが飲み込まれる。
     const menu = document.createElement('div');
     menu.setAttribute('role', 'menu');
     const item = document.createElement('div');
@@ -23874,6 +24690,9 @@ describe('App session callbacks', () => {
     expect(testState.latestBtwMessageProps?.isPending).toBe(false);
     // With text in the composer, Enter belongs to the prompt, not to the
     // dismiss path — the editorHasText operand must keep the panel up.
+    //
+    // 日本語
+    // コンポーザーにテキストがあるとき、Enter はプロンプト送信用であり、閉じる処理のものではない: editorHasText の条件でパネルを表示したままにしなければならない。
     testState.prompt = 'draft prompt text';
 
     const editor = document.createElement('textarea');
@@ -23915,6 +24734,9 @@ describe('App session callbacks', () => {
 
     // A component-local Radix confirm portals in as an open alert-dialog
     // surface; it owns Escape, so the explanation must survive.
+    //
+    // 日本語
+    // コンポーネント内の Radix 確認ダイアログは、開いた alert-dialog 面としてポータルされる。Escape はそれが所有するので、説明は残らなければならない。
     const dialog = document.createElement('div');
     dialog.setAttribute('role', 'alertdialog');
     dialog.setAttribute('data-slot', 'alert-dialog-content');
@@ -23975,6 +24797,9 @@ describe('App session callbacks', () => {
     expect(document.querySelector('[class*="btwPanel"]')).not.toBeNull();
     // The scoped surface's own delayed handler owns Escape; the app-level
     // handler must not arm the two-press turn cancel behind the panel.
+    //
+    // 日本語
+    // スコープ付きの面自身の遅延ハンドラーが Escape を所有する。App レベルのハンドラーは、パネルの裏で 2 回押しのターンキャンセルを準備してはならない。
     expect(testState.latestChatEditorProps?.cancelArmed).toBe(false);
   });
 
@@ -24001,6 +24826,7 @@ describe('App session callbacks', () => {
     testState.prompt = '';
 
     // The trajectory grid opens the active row on Enter/Space.
+    // 軌跡（trajectory）グリッドは Enter/Space でアクティブな行を開く。
     const grid = document.createElement('div');
     grid.setAttribute('role', 'grid');
     grid.setAttribute('tabindex', '0');
@@ -24041,6 +24867,9 @@ describe('App session callbacks', () => {
 
     // The grid claims Escape only with a row selection; with none, Escape
     // belongs to the explanation, not to the grid.
+    //
+    // 日本語
+    // グリッドが Escape を取るのは行が選択されているときだけ。選択が無いときの Escape はグリッドではなく説明のもの。
     const grid = document.createElement('div');
     grid.setAttribute('role', 'grid');
     grid.setAttribute('tabindex', '0');
@@ -24095,6 +24924,9 @@ describe('App session callbacks', () => {
     await flush();
     // The dismissal consumes the key (preventDefault), so the app-level
     // Escape handler bails and never arms the two-press turn cancel.
+    //
+    // 日本語
+    // 閉じる処理はキーを消費する（preventDefault）ので、App レベルの Escape ハンドラーは処理を打ち切り、2 回押しのターンキャンセルを準備しない。
     expect(document.querySelector('[class*="btwPanel"]')).toBeNull();
     expect(testState.latestChatEditorProps?.cancelArmed).toBe(false);
   });
@@ -24123,6 +24955,9 @@ describe('App session callbacks', () => {
 
     // The footer advertises Space to dismiss; on a non-activatable surface
     // with an empty composer, Space must reach the dismiss path.
+    //
+    // 日本語
+    // フッターは Space で閉じられると案内している。起動可能でない面でコンポーザーが空なら、Space は閉じる処理まで届かなければならない。
     const surface = document.createElement('div');
     container.append(surface);
     const event = new KeyboardEvent('keydown', {
@@ -24161,6 +24996,9 @@ describe('App session callbacks', () => {
 
     // Escape inside the chip row belongs to the row's own handlers (close
     // the list back to its chip), not to the dismiss path.
+    //
+    // 日本語
+    // チップ行の中での Escape は、行自身のハンドラー（一覧を閉じてチップに戻す）のものであり、閉じる処理のものではない。
     const chipRow = document.createElement('div');
     chipRow.setAttribute('data-web-shell-composer-task-chips', '');
     const rowButton = document.createElement('button');
@@ -24179,6 +25017,9 @@ describe('App session callbacks', () => {
 
     // Escape on any other control — e.g. the panel header "?" that holds
     // focus after a click — dismisses, as the panel's key hint advertises.
+    //
+    // 日本語
+    // それ以外のコントロール（例: クリック後にフォーカスを持つパネルヘッダーの「?」）での Escape は、パネルのキー案内どおりに閉じる。
     const panelButton = document.createElement('button');
     container.append(panelButton);
     const event = new KeyboardEvent('keydown', {
@@ -24240,6 +25081,7 @@ describe('App session callbacks', () => {
     expect(document.querySelector('[class*="btwPanel"]')).toBeNull();
 
     // A done that lands after the dismissal must not resurrect the panel.
+    // 閉じた後に届いた完了（done）でパネルが復活してはならない。
     await act(async () => {
       finish.resolve();
       await Promise.resolve();
@@ -24267,6 +25109,9 @@ describe('App session callbacks', () => {
 
     // Real background agents carry a toolUseId; the open path registers
     // the tab under it, so the first operand is the production path.
+    //
+    // 日本語
+    // 本物のバックグラウンドエージェントは toolUseId を持ち、開く経路はタブをそれで登録する。したがって 1 つ目の条件が本番の経路である。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(agent);
       await Promise.resolve();
@@ -24343,6 +25188,10 @@ describe('App session callbacks', () => {
     // Workflow tabs name no run; the resolver's tail returns null. The
     // panel must actually be showing the workflow tab, or the null would
     // be satisfied by an absent panel instead of the resolver.
+    //
+    // 日本語
+    // ワークフロータブは実行（run）を指定しないので、リゾルバの末尾は null を返す。
+    // パネルが実際にワークフロータブを表示していなければならない。さもないと、null という結果がリゾルバではなく「パネルが無いこと」によって満たされてしまう。
     expect(testState.latestArtifactPanelProps).not.toBeNull();
     expect(testState.latestArtifactPanelProps?.explainTask ?? null).toBeNull();
   });
@@ -24363,6 +25212,9 @@ describe('App session callbacks', () => {
     await flush();
     // An explainable tab is active, so a derivation that mirrored every
     // btw answer would produce a mirror here — the typed answer must not.
+    //
+    // 日本語
+    // 説明可能なタブがアクティブなので、btw の回答をすべて映す実装ならここでも映しが作られてしまう。入力された回答はそうなってはならない。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(shell);
       await Promise.resolve();
@@ -24379,6 +25231,9 @@ describe('App session callbacks', () => {
     expect(testState.latestBtwMessageProps?.isPending).toBe(false);
     // A typed /btw echoes the user's own command: the prefix stays, and
     // without a taskId the answer must not mirror into the detail panel.
+    //
+    // 日本語
+    // 入力された /btw はユーザー自身のコマンドを表示する: 接頭辞は残り、taskId が無いので回答は詳細パネルに映されてはならない。
     expect(testState.latestBtwMessageProps?.hidePrefix).toBe(false);
     expect(
       testState.latestArtifactPanelProps?.taskExplanation ?? null,
@@ -24468,6 +25323,7 @@ describe('App session callbacks', () => {
       }
 
       // One right-panel tab per chip, none of them the tasks dialog.
+      // チップ 1 つにつき右パネルのタブが 1 つ。そのいずれもタスクダイアログではない。
       expect(container.querySelectorAll('button[title="Close"]')).toHaveLength(
         3,
       );
@@ -24519,6 +25375,7 @@ describe('App session callbacks', () => {
     expect(container.querySelector('button[title="Close"]')).toBeNull();
 
     // First direct activation opens the shell tab.
+    // 最初の直接起動でシェルタブが開く。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(shell, true);
       await Promise.resolve();
@@ -24529,6 +25386,7 @@ describe('App session callbacks', () => {
     expect(testState.latestTaskChipsIsTaskOpen?.(monitor)).toBe(false);
 
     // Clicking a different chip switches to its tab without closing the panel.
+    // 別のチップをクリックすると、パネルを閉じずにそのタブへ切り替わる。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(monitor, true);
       await Promise.resolve();
@@ -24539,6 +25397,7 @@ describe('App session callbacks', () => {
     expect(testState.latestTaskChipsIsTaskOpen?.(monitor)).toBe(true);
 
     // Clicking the currently active monitor chip collapses the right panel.
+    // 現在アクティブなモニターチップをクリックすると、右パネルが畳まれる。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(monitor, true);
       await Promise.resolve();
@@ -24548,6 +25407,7 @@ describe('App session callbacks', () => {
     expect(testState.latestTaskChipsIsTaskOpen?.(monitor)).toBe(false);
 
     // Direct activation reopens the shell and a repeat activation closes it.
+    // 直接起動でシェルを再表示し、もう一度起動すると閉じる。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(shell, true);
       await Promise.resolve();
@@ -24657,6 +25517,7 @@ describe('App session callbacks', () => {
     expect(container.querySelector('[data-testid="dialog-shell"]')).toBeNull();
 
     // A fresh activation after cancelling the first fetch can still open it.
+    // 最初の取得をキャンセルした後でも、新たな起動で開くことができる。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(unlinkedWorkflowTask, true);
     });
@@ -24679,6 +25540,7 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
 
     // Clicking the workflow chip again closes the tasks dialog without refetching.
+    // ワークフローチップをもう一度クリックすると、再取得せずにタスクダイアログを閉じる。
     await act(async () => {
       testState.latestTaskChipsOnSelectTask?.(unlinkedWorkflowTask, true);
       await Promise.resolve();
@@ -24692,6 +25554,7 @@ describe('App session callbacks', () => {
     expect(container.querySelector('[data-testid="dialog-shell"]')).toBeNull();
 
     // Resolving the earlier in-flight request must not re-open the closed dialog.
+    // 先に発行した進行中の要求が解決しても、閉じたダイアログを再表示してはならない。
     await act(async () => {
       first.resolve({
         v: 1,
@@ -25449,6 +26312,10 @@ describe('App session callbacks', () => {
     };
     // The host footer gets composer tasks plus BACKGROUND agents (design
     // doc); foreground agents are transcript-only and must stay out.
+    //
+    // 日本語
+    // ホスト側のフッターには、コンポーザーのタスクに加えて「バックグラウンド」エージェントが渡される（設計ドキュメントどおり）。
+    // フォアグラウンドのエージェントはトランスクリプト専用なので含めてはならない。
     const foregroundAgent: DaemonSessionAgentTaskStatus = {
       kind: 'agent',
       id: 'agent-foreground',
@@ -25462,6 +26329,9 @@ describe('App session callbacks', () => {
     };
     // Terminal (completed) background agents keep reaching host footers
     // (design doc), so the predicate must not narrow to running-only.
+    //
+    // 日本語
+    // 終了済み（completed）のバックグラウンドエージェントも引き続きホストのフッターに渡される（設計ドキュメントどおり）。したがって条件を「実行中のみ」に絞ってはならない。
     const terminalAgent: DaemonSessionAgentTaskStatus = {
       kind: 'agent',
       id: 'agent-terminal',
@@ -25484,6 +26354,9 @@ describe('App session callbacks', () => {
     };
     // Retained workflow history stays out of host footers: the composer
     // filter is isComposerTask, not a kind-only check.
+    //
+    // 日本語
+    // 保持されたワークフロー履歴はホストのフッターに含めない: コンポーザーのフィルタは種類だけのチェックではなく isComposerTask である。
     const historicalWorkflow: DaemonSessionWorkflowTaskStatus = {
       kind: 'workflow',
       id: 'workflow-historical',
@@ -25592,6 +26465,7 @@ describe('App session callbacks', () => {
     ).toBeNull();
   });
 
+  // 【補足】新規タスクページ（セッション作成前の下書き画面）での回帰テスト。ワークスペースのアイコン、右パネルのヘッダー項目、信頼済みでないワークスペースでのパネル非提示など。
   describe('new-task panel regression coverage', () => {
     const storageKey = 'qwen-code-web-shell-right-panel-state';
     const draftKey = 'draft\0/tmp/project';
@@ -25831,6 +26705,9 @@ describe('App session callbacks', () => {
       );
       // Plain-HTTP remote origins are not secure contexts: randomUUID is
       // simply not exposed there, and opening a tab must still work.
+      //
+      // 日本語
+      // 平文 HTTP のリモートオリジンはセキュアコンテキスト（secure context）ではない: そこでは randomUUID がそもそも公開されないが、それでもタブは開けなければならない。
       const cryptoObject = globalThis.crypto;
       const descriptor = Object.getOwnPropertyDescriptor(
         cryptoObject,
@@ -26075,10 +26952,12 @@ describe('App session callbacks', () => {
     );
     expect(header).not.toBeNull();
     // The composer below already names the workspace, so the chip is hidden.
+    // 下のコンポーザーがすでにワークスペース名を表示しているので、チップは非表示になる。
     expect(
       header?.querySelector('[data-testid="chat-header-workspace"]'),
     ).toBeNull();
     // Session-scoped entries stay hidden until a session exists.
+    // セッション単位のエントリは、セッションが存在するまで非表示のまま。
     expect(header?.textContent).not.toContain('New session');
     expect(
       header?.querySelector(
@@ -26092,6 +26971,7 @@ describe('App session callbacks', () => {
       header?.querySelector('button[aria-label="Context Usage"]'),
     ).toBeNull();
     // Daemon- and workspace-level entries remain.
+    // デーモン単位・ワークスペース単位のエントリは残る。
     expect(
       header?.querySelector('[aria-label="Mobile access"]'),
     ).not.toBeNull();
@@ -26105,6 +26985,9 @@ describe('App session callbacks', () => {
     testState.messages = [];
     // Session-scoped entries only, so nothing workspace-scoped is available on
     // the new-task page (changeOverview is workspace-scoped and in the default).
+    //
+    // 日本語
+    // セッション単位のエントリだけを対象にするので、新規タスクページではワークスペース単位のものは何も使えない（changeOverview はワークスペース単位で、デフォルトに含まれる）。
     const { container } = renderApp({
       rightPanel: { items: ['review', 'sideTask'] },
     });
@@ -26149,6 +27032,7 @@ describe('App session callbacks', () => {
     expect(labels.some((text) => text.includes('Web preview'))).toBe(true);
     expect(labels.some((text) => text.includes('Terminal'))).toBe(true);
     // Session-scoped entries stay hidden on the new-task page.
+    // 新規タスクページでは、セッション単位のエントリは非表示のまま。
     expect(labels.some((text) => text.includes('Changes'))).toBe(false);
     expect(actions).toHaveLength(3);
   });
@@ -26229,12 +27113,14 @@ describe('App session callbacks', () => {
       container.querySelector('aside[aria-label="Right panel"]'),
     ).not.toBeNull();
     // The panel carries into the created session...
+    // パネルは作成されたセッションへ引き継がれる…
     expect(
       testState.latestArtifactPanelProps?.tabs?.some(
         (tab: { kind: string }) => tab.kind === 'files',
       ),
     ).toBe(true);
     // ...and the workspace's draft entry is gone from storage.
+    // …そしてワークスペースの下書きエントリはストレージから消える。
     const stored = JSON.parse(
       window.localStorage.getItem('qwen-code-web-shell-right-panel-state') ??
         '{}',
@@ -26334,6 +27220,9 @@ describe('App session callbacks', () => {
 
     // Switching to an existing session is not a materialization: the session
     // shows its own (empty) panel and the draft stays stored.
+    //
+    // 日本語
+    // 既存セッションへの切り替えは実体化（materialization）ではない: セッションは自身の（空の）パネルを表示し、下書きは保存されたまま残る。
     mockConnection.sessionId = 'session-1';
     rerender();
     await flush();
@@ -26388,6 +27277,9 @@ describe('App session callbacks', () => {
   it('keeps the right-panel action visible and opens a review-only empty state', () => {
     // Scope to review only: the default list also offers the workspace-scoped
     // changeOverview action, which this review-only assertion does not cover.
+    //
+    // 日本語
+    // 対象をレビューだけに絞る: デフォルトの一覧にはワークスペース単位の changeOverview 操作もあるが、このレビュー専用の検証はそれをカバーしない。
     const { container } = renderApp({ rightPanel: { items: ['review'] } });
     const rightPanelButton = container.querySelector<HTMLButtonElement>(
       'button[aria-label="Toggle right panel"]',
@@ -26424,6 +27316,9 @@ describe('App session callbacks', () => {
       container.querySelector('[role="separator"]')?.parentElement;
     // The dock renders through a display:contents slot, so the .appShell flex
     // parent sits one level above the wrapper itself.
+    //
+    // 日本語
+    // ドックは display:contents のスロットを通して描画されるので、.appShell の flex 親はラッパー自身より 1 階層上にある。
     expect(artifactDock?.parentElement?.parentElement).toBe(
       header?.parentElement?.parentElement?.parentElement,
     );
@@ -27632,6 +28527,7 @@ describe('App session callbacks', () => {
     );
   });
 
+  // 【補足】スタンドアロン版でのアシスタント回答への評価（満足/不満マーク）テレメトリの配線を検証する。
   describe('standalone assistant feedback telemetry wiring', () => {
     beforeEach(() => {
       mockConnection.capabilities.features = ['session_turn_feedback'];
@@ -27641,6 +28537,10 @@ describe('App session callbacks', () => {
     // the customization it receives; the rendered marks and the click →
     // onRate leg live in the MessageList/AssistantMessage tests and the
     // assistant-feedback Playwright spec.
+    //
+    // 日本語
+    // このハーネスでは MessageList がモック化されているので、配線は受け取ったカスタマイズ設定に対して検証する。
+    // 描画されたマークとクリック → onRate の部分は、MessageList/AssistantMessage のテストと assistant-feedback の Playwright テストで扱う。
     function rate(rating: 'up' | 'down' | null): void {
       const onRate = testState.capturedAssistantFeedback?.onRate;
       expect(onRate).toBeDefined();
@@ -27758,6 +28658,8 @@ describe('App session callbacks', () => {
     });
   });
 
+  // 【補足】まだ何も生成していないプロンプトをキャンセルしたときの挙動。テキストをコンポーザーに戻し、ターンを巻き戻すこと、
+  // キャンセル後に回答が届いた場合は回答を残すこと等を、デーモンのイベント到着順を細かく制御して確認する。
   describe('cancelling a prompt before it produced anything', () => {
     const snapshot = (turnIndex: number) => ({
       promptId: `prompt-${turnIndex}`,
@@ -27788,6 +28690,7 @@ describe('App session callbacks', () => {
         });
       });
       // The real cancel aborts the in-flight send before the daemon answers.
+      // 本物のキャンセルは、デーモンが応答する前に進行中の送信を中断する。
       mockSessionActions.cancel.mockImplementation(async () => {
         settleSend({ stopReason: 'cancelled' });
         await Promise.resolve();
@@ -27804,10 +28707,14 @@ describe('App session callbacks', () => {
 
     // The daemon's terminal event for the turn, published after every block
     // it produced has been applied.
+    //
+    // 日本語
+    // そのターンに対するデーモンの終端イベント。ターンが生成したすべてのブロックが適用された後に発行される。
     async function settleTurn(
       outcome: 'cancelled' | 'completed' | 'failed' = 'cancelled',
       promptId = PROMPT_ID,
       // `null`: a frame without an originator, as a scripted peer produces.
+      // `null`: 発信元（originator）を持たないフレーム。スクリプト化されたピアが生成するもの。
       originatorClientId: string | null = mockConnection.clientId,
     ) {
       await act(async () => {
@@ -27898,6 +28805,7 @@ describe('App session callbacks', () => {
       }, images);
 
       // Nothing moves until the daemon reports the turn as ended.
+      // デーモンがターン終了を報告するまで、何も動かない。
       expectPlainStop();
       await settleTurn();
 
@@ -27920,6 +28828,9 @@ describe('App session callbacks', () => {
       await submitAndCancel();
       // The daemon had already produced the answer; its event was still on
       // the way when the cancel and the transcript check could have run.
+      //
+      // 日本語
+      // デーモンはすでに回答を生成していたが、キャンセルとトランスクリプト確認が走り得た時点では、そのイベントはまだ届く途中だった。
       testState.blocks = [
         ...testState.blocks.slice(0, -1),
         { id: 'a1', kind: 'assistant', text: 'late answer' },
@@ -27934,6 +28845,7 @@ describe('App session callbacks', () => {
       mockSessionActions.sendPrompt.mockImplementation(
         async (text, options) => {
           // Attachments upload first; the transcript block follows admission.
+          // 添付ファイルが先にアップロードされ、トランスクリプトのブロックは受け付け（admission）の後に続く。
           await Promise.resolve();
           testState.blocks = [
             ...testState.blocks,
@@ -27957,6 +28869,7 @@ describe('App session callbacks', () => {
       );
     });
 
+    // 【補足】デーモンの受け付け（admission）応答が返る前にキャンセルしたプロンプトの扱い。
     describe('a prompt cancelled before its admission returned', () => {
       beforeEach(() => {
         mockSessionActions.sendPrompt.mockImplementation((text) => {
@@ -27976,6 +28889,9 @@ describe('App session callbacks', () => {
         await submitAndCancel();
         // The daemon took the prompt anyway; its terminal frame names this
         // client as the originator.
+        //
+        // 日本語
+        // デーモンは結局プロンプトを受け取っていた。その終端フレームはこのクライアントを発信元として示す。
         await settleTurn('cancelled', 'http-prompt-unseen');
 
         expect(testState.prompt).toBe('oops typo');
@@ -28001,6 +28917,7 @@ describe('App session callbacks', () => {
         await submitAndCancel();
 
         // No terminal event ever comes for it.
+        // これに対する終端イベントは一切来ない。
         expectPlainStop();
       });
     });
@@ -28206,6 +29123,7 @@ describe('App session callbacks', () => {
       expectPlainStop();
     });
 
+    // 【補足】ターンを巻き戻している最中は、次のプロンプト（修正文）の送信を保留することの検証。
     describe('holding prompts back while the turn is taken back', () => {
       const corrected = async () => {
         await act(async () => {
@@ -28230,6 +29148,7 @@ describe('App session callbacks', () => {
         expect(testState.prompt).toBe('oops typo');
 
         // Refused, the draft stays: the turn it would follow is going away.
+        // 拒否されたので下書きは残る: それが続くはずのターンは消えようとしている。
         await corrected();
         expect(mockSessionActions.sendPrompt).toHaveBeenCalledOnce();
         expect(testState.queuedPromptWriteBlocked).toBe(true);
@@ -28240,6 +29159,7 @@ describe('App session callbacks', () => {
         await flush();
         expect(mockSessionActions.rewindSession).toHaveBeenCalledOnce();
         // The `session_rewound` event drops the turn.
+        // `session_rewound` イベントでターンが取り除かれる。
         testState.blocks = testState.blocks.slice(0, 2);
         rerender({ language: 'en' });
         await flush();
@@ -28259,6 +29179,7 @@ describe('App session callbacks', () => {
         await flush();
 
         // The rewind call returned, its `session_rewound` has not arrived.
+        // 巻き戻し（rewind）の呼び出しは返ったが、その `session_rewound` はまだ届いていない。
         await corrected();
         expect(mockSessionActions.sendPrompt).toHaveBeenCalledOnce();
         expect(testState.queuedPromptWriteBlocked).toBe(true);
@@ -28290,8 +29211,10 @@ describe('App session callbacks', () => {
         expect(mockSessionActions.sendPrompt).toHaveBeenCalledTimes(2);
       });
 
+      // 【補足】巻き戻しが原因不明で失敗したときに、デーモンの一覧を再確認して保留を解除する条件の検証。
       describe('when the rewind fails for an unknown reason', () => {
         // The daemon's listing before and after it applied the rewind.
+        // 巻き戻しを適用する前と後の、デーモンの一覧。
         const listedBefore = { snapshots: [snapshot(0), snapshot(1)] };
         const listedAfter = { snapshots: [snapshot(0)] };
 
@@ -28326,6 +29249,9 @@ describe('App session callbacks', () => {
 
             // The daemon did rewind; no amount of waiting makes the correction
             // safe to send before its event has dropped the turn.
+            //
+            // 日本語
+            // デーモンは実際に巻き戻した。そのイベントでターンが取り除かれる前に修正を送るのは、どれだけ待っても安全にはならない。
             expect(testState.queuedPromptWriteBlocked).toBe(true);
             vi.setSystemTime(Date.now() + 2_100);
             await corrected();
@@ -28351,6 +29277,7 @@ describe('App session callbacks', () => {
           await failRewind();
 
           // One reading can predate a rewind still queued at the daemon.
+          // 1 回の読み取りは、デーモンでまだキューに入っている巻き戻しより前の状態かもしれない。
           await vi.waitFor(() =>
             expect(mockSessionActions.getRewindSnapshots).toHaveBeenCalledTimes(
               2,
@@ -28425,6 +29352,7 @@ describe('App session callbacks', () => {
           );
 
           // The event lands while the daemon is still being asked.
+          // デーモンへの問い合わせ中にイベントが届く。
           testState.blocks = testState.blocks.slice(0, 2);
           rerender({ language: 'en' });
           await flush();
@@ -28436,6 +29364,7 @@ describe('App session callbacks', () => {
           await corrected();
           expect(mockSessionActions.sendPrompt).toHaveBeenCalledTimes(2);
           // Long enough for a recheck to have been due.
+          // 再確認が行われるはずの時間が経過するのに十分な長さ。
           await new Promise((resolve) => setTimeout(resolve, 700));
           expect(mockSessionActions.getRewindSnapshots).toHaveBeenCalledTimes(
             2,
@@ -28457,6 +29386,7 @@ describe('App session callbacks', () => {
         await flush();
 
         // No rewind was issued, so none can land.
+        // 巻き戻しは発行されていないので、届くこともあり得ない。
         expect(testState.prompt).toBe('oops typo');
         expect(mockSessionActions.rewindSession).not.toHaveBeenCalled();
         expect(testState.queuedPromptWriteBlocked).toBe(false);
@@ -28485,6 +29415,7 @@ describe('App session callbacks', () => {
     });
   });
 
+  // 【補足】過去のユーザーメッセージをその場で編集（inline edit）して再送する機能の検証。事前チェックや巻き戻しの順序を確認する。
   describe('inline user message edits', () => {
     beforeEach(() => {
       testState.blocks = [
@@ -28985,6 +29916,7 @@ describe('App session callbacks', () => {
         rerender();
       });
       // The retry reuses the block the failed attempt appended.
+      // 再試行は、失敗した試行が追加したブロックを再利用する。
       expect(
         mockSessionActions.sendPrompt.mock.calls.at(-1)?.[1],
       ).toMatchObject({
@@ -29535,6 +30467,10 @@ describe('App session callbacks', () => {
     // The recovery branch is the only refreshBrand caller: on a healthy
     // connection nothing must re-ask, or a resolved brand would churn on
     // every session creation.
+    //
+    // 日本語
+    // refreshBrand を呼ぶのは回復用の分岐だけ: 正常な接続では何も再問い合わせしてはならない。
+    // さもないと、解決済みのブランド情報がセッション作成のたびに揺れてしまう。
     mockWorkspace.status = 'connected';
     mockWorkspace.capabilities = {
       features: ['standalone_sessions_v1'],
@@ -29585,6 +30521,9 @@ describe('App session callbacks', () => {
     expect(mockWorkspace.refreshCapabilities).toHaveBeenCalledOnce();
     // The recovery path also re-asks the brand — a retryable brand failure
     // never retries on its own, and this is the one caller that can heal it.
+    //
+    // 日本語
+    // 回復経路ではブランドも再問い合わせする。再試行可能なブランド取得の失敗は自分では再試行しないので、それを直せる呼び出し元はここだけである。
     expect(mockWorkspace.refreshBrand).toHaveBeenCalledOnce();
     expect(mockSessionActions.clearSession).toHaveBeenCalledOnce();
 
@@ -29679,6 +30618,10 @@ describe('App session callbacks', () => {
     // workspace (here: a secondary with a running task). Starting a new chat
     // in the primary must report the primary, not route the host back to the
     // stale workspace.
+    //
+    // 日本語
+    // クリアしたセッションは、connection.workspaceCwd を古いワークスペース（ここではタスク実行中のセカンダリ）に向けたまま残す。
+    // プライマリで新しいチャットを始めたら、ホストを古いワークスペースへ誘導するのではなく、プライマリを報告しなければならない。
     mockConnection.sessionId = undefined;
     mockConnection.workspaceCwd = '/work/secondary';
     mockWorkspace.capabilities = {
@@ -29718,6 +30661,11 @@ describe('App session callbacks', () => {
     // selectedWorkspaceCwd undefined — that is how "primary" is spelled. The
     // report must fall back to the primary workspace, not the stale
     // connection.workspaceCwd left over from the previous session.
+    //
+    // 日本語
+    // 明示的なコンテキストを持たない新しいチャット（コールドな下書き、またはスタンドアロン機能の無いデーモンでのグローバルな新規セッション）では、
+    // selectedWorkspaceCwd は undefined のまま。これが「プライマリ」の表し方である。
+    // 報告は、前のセッションから残った古い connection.workspaceCwd ではなく、プライマリのワークスペースにフォールバックしなければならない。
     mockConnection.sessionId = undefined;
     mockConnection.workspaceCwd = '/work/secondary';
     mockWorkspace.capabilities = {
@@ -29752,6 +30700,9 @@ describe('App session callbacks', () => {
     // A selection for the next session must not leak into an active session's
     // report: while a session is live the host is routed by that session's own
     // workspace.
+    //
+    // 日本語
+    // 次のセッション用の選択が、アクティブなセッションの報告に漏れてはならない: セッションが有効な間、ホストはそのセッション自身のワークスペースで誘導される。
     mockConnection.workspaceCwd = '/work/secondary';
     mockWorkspace.capabilities = {
       workspaces: [
@@ -29788,6 +30739,10 @@ describe('App session callbacks', () => {
     // With no active session the report must re-run when the next-session
     // workspace selection changes, so a routing host follows each switch
     // rather than reacting to session-id changes alone.
+    //
+    // 日本語
+    // アクティブなセッションが無いときは、次セッション用のワークスペース選択が変わるたびに報告を再実行しなければならない。
+    // そうすれば、誘導するホストはセッション ID の変化だけでなく、切り替えのたびに追従できる。
     mockConnection.sessionId = undefined;
     mockConnection.workspaceCwd = '/work/secondary';
     mockWorkspace.capabilities = {
@@ -29930,6 +30885,11 @@ describe('App session callbacks', () => {
     // The dialog's fetch effect re-runs on every onSuggest identity
     // change, so App must pass the memoized workspace action itself,
     // not a per-render closure; pin the reference across a re-render.
+    //
+    // 日本語
+    // ダイアログの取得 effect は onSuggest の参照が変わるたびに再実行される。そのため App は、描画ごとに作るクロージャではなく、
+    // メモ化したワークスペース操作そのものを渡さなければならない。再描画をまたいで参照が同じであることを固定する。
+    // 【補足】React では関数の参照が変わると依存配列（deps）に入っている effect が再実行されるため、useCallback 等で参照を安定させる必要がある。
     expect(testState.latestAddWorkspaceDialogProps?.onSuggest).toBe(
       mockWorkspaceActions.suggestWorkspacePaths,
     );
@@ -30034,6 +30994,9 @@ describe('App session callbacks', () => {
 
     // The resumed shell stands in while the daemon's capabilities are unknown;
     // its title is neutral because a Local add reaches it too.
+    //
+    // 日本語
+    // デーモンの能力（capabilities）が不明な間は、再開したシェルが代わりに表示される。Local での追加もここに到達するので、タイトルは中立的なもの。
     expect(
       browserView.container.querySelector(
         '[data-testid="add-workspace-dialog"]',
@@ -30113,6 +31076,9 @@ describe('App session callbacks', () => {
 
     // The connected location: every affordance describes this daemon, so all
     // of them are offered and the browse seeds from this filesystem.
+    //
+    // 日本語
+    // 接続中の場所: どの操作もこのデーモンを表すので、すべて提供され、参照（browse）はこのファイルシステムを起点にする。
     expect(testState.latestAddWorkspaceDialogProps).toMatchObject({
       browseDirectories: true,
       selectedLocation: window.location.origin,
@@ -30137,6 +31103,11 @@ describe('App session callbacks', () => {
     // machine, a Persist switch would draw the target's raw 501 or silently
     // register a workspace that dies on its next restart, and a cwd from this
     // filesystem seeds a browse the target answers with an empty list.
+    //
+    // 日本語
+    // 別のコンピューターをその場で参照する場合: 問い合わせない限り相手の能力は分からないので、接続中のデーモンから推測せず操作を提供しない。
+    // 推測すると、ネイティブのファイル選択が間違ったマシンで開いたり、Persist スイッチが相手の生の 501 を表示したり、次の再起動で消えるワークスペースを黙って登録したり、
+    // このファイルシステムの cwd を起点に参照して相手が空の一覧を返したりしてしまう。
     expect(testState.latestAddWorkspaceDialogProps).toMatchObject({
       selectedLocation: 'https://remote.example',
       initialPath: '/',
@@ -30153,6 +31124,9 @@ describe('App session callbacks', () => {
     // The reload that abandoned the flow stripped the marker but not the key,
     // so a standalone boot with no marker must not carry it into the next
     // Add-workspace Cancel.
+    //
+    // 日本語
+    // フローを放棄したリロードはマーカーを取り除いたがキーは残した。そのため、マーカーの無いスタンドアロン起動で、それを次の「ワークスペース追加」のキャンセルに持ち込んではならない。
     const returnUrl = `${window.location.origin}/session/original`;
     window.history.replaceState(null, '', '/session/original');
     window.sessionStorage.setItem('qwen-remote-workspace-return', returnUrl);
@@ -30202,6 +31176,9 @@ describe('App session callbacks', () => {
 
     // The standalone location flow is the only reason this widens the entry's
     // visibility; an embedded shell must still hide it.
+    //
+    // 日本語
+    // エントリの表示範囲を広げる理由はスタンドアロンの場所フローだけ。埋め込みのシェルでは引き続き非表示にしなければならない。
     expect(
       container
         .querySelector('[data-testid="open-add-workspace"]')
@@ -31011,6 +31988,10 @@ describe('App session callbacks', () => {
     });
     // Mutate the accepted snapshot in place so the selection ref remains stale
     // and the create-time trust guard, rather than the cleanup effect, is tested.
+    //
+    // 日本語
+    // 受け付けたスナップショットをその場で書き換え、選択の ref を古いままにする。
+    // これにより、クリーンアップ effect ではなく、作成時の信頼（trust）ガードを検証する。
     secondaryWorkspace.trusted = false;
 
     act(() => {
@@ -31153,6 +32134,10 @@ describe('App session callbacks', () => {
     // Voice props are owned by the voice feature, which derives them from the
     // capabilities snapshot identity and so legitimately recomputes them on an
     // equivalent refresh; this assertion guards the workspace props above.
+    //
+    // 日本語
+    // 音声（voice）関連の props は音声機能が所有する。音声機能は能力スナップショットの参照からそれを導出するので、等価なリフレッシュでも正当に再計算される。
+    // この検証は上のワークスペース関連の props を守るためのもの。
     const VOICE_OWNED_PROPS = new Set(['voiceTarget', 'voiceStatusRevision']);
     const changedProps = Object.keys(previousProps ?? {}).filter(
       (key) =>
@@ -31403,6 +32388,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // Set branch intent via the ChatEditor prop.
+    // ChatEditor の prop 経由でブランチの意図（intent）を設定する。
     const intentChange = testState.latestChatEditorProps?.onGitModeIntentChange;
     expect(intentChange).toBeDefined();
     act(() => {
@@ -31411,6 +32397,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // Click "New session" from the sidebar — should reset the intent.
+    // サイドバーから「New session」をクリックする。意図はリセットされるはず。
     await act(async () => {
       container
         .querySelector<HTMLElement>('[data-testid="new-session"]')
@@ -31419,6 +32406,7 @@ describe('App session callbacks', () => {
     });
 
     // Submit a message — createSession should NOT include branch.
+    // メッセージを送信する。createSession にブランチは含まれないはず。
     await act(async () => {
       testState.latestChatEditorProps?.onSubmit('regular session');
       await vi.waitFor(() => {
@@ -31628,6 +32616,10 @@ describe('App session callbacks', () => {
     // wait:true fresh path fills in the enriched counters once the daemon's
     // background recomputation lands (no SSE exists before the first
     // prompt). Both share one daemon-side `git status` computation.
+    //
+    // 日本語
+    // 高速経路はデーモンの最終既知キャッシュからチップを描画する。wait:true の新鮮な経路は、デーモンのバックグラウンド再計算が終わると
+    // 拡張されたカウンタを埋める（最初のプロンプトより前には SSE が無い）。両者はデーモン側の 1 回の `git status` 計算を共有する。
     await vi.waitFor(() => {
       expect(workspaceGit).toHaveBeenCalledWith({
         cwd: undefined,
@@ -31660,6 +32652,7 @@ describe('App session callbacks', () => {
     );
 
     // Fast GET applied the branch-only last-known status.
+    // 高速な GET が、ブランチだけの最終既知状態を適用した。
     await vi.waitFor(() => {
       expect(testState.latestChatEditorProps?.gitStatus).toEqual({
         branch: 'main',
@@ -31669,6 +32662,10 @@ describe('App session callbacks', () => {
     // The daemon's `git_status_changed` push lands as connection.gitStatus
     // (a provider state update in production; simulated here by mutating the
     // connection object and rerendering the provider consumer).
+    //
+    // 日本語
+    // デーモンの `git_status_changed` プッシュは connection.gitStatus として届く
+    // （本番ではプロバイダーの状態更新。ここでは connection オブジェクトを書き換えてプロバイダーの利用側を再描画することで模擬する）。
     act(() => {
       mockConnection.gitStatus = {
         v: 2,
@@ -31711,6 +32708,9 @@ describe('App session callbacks', () => {
 
     // The worktree session status lands and the git effect re-runs with the
     // worktree path.
+    //
+    // 日本語
+    // worktree セッションの状態が届き、git の effect が worktree のパスで再実行される。
     await vi.waitFor(() => {
       expect(workspaceGit).toHaveBeenCalledWith({
         cwd: worktreePath,
@@ -31720,6 +32720,9 @@ describe('App session callbacks', () => {
 
     // After the worktree cwd call, no wait:true call should follow — worktree
     // ?cwd= reads compute directly, so a second request would be a duplicate.
+    //
+    // 日本語
+    // worktree の cwd による呼び出しの後に、wait:true の呼び出しが続いてはならない。worktree の ?cwd= 読み取りは直接計算するので、2 回目の要求は重複になる。
     const calls = workspaceGit.mock.calls.map(([arg]) => arg);
     const cwdIndex = calls.findIndex(
       (arg: Record<string, unknown>) => arg?.cwd === worktreePath,
@@ -31887,6 +32890,9 @@ describe('App session callbacks', () => {
 
     // An unborn HEAD has no worktree base; the create path would refuse
     // with worktree_base_unavailable, so the composer must stay current.
+    //
+    // 日本語
+    // 生まれていない（unborn）HEAD には worktree の基点が無い。作成処理は worktree_base_unavailable で拒否するので、コンポーザーは現在のブランチのままでなければならない。
     expect(testState.latestChatEditorProps?.gitModeIntent).toBeUndefined();
     expect(
       testState.latestChatEditorProps?.onGitModeIntentChange,
@@ -31916,6 +32922,10 @@ describe('App session callbacks', () => {
     // fresh status then reports the unborn HEAD. The intent must drop in
     // the same render the chip hides, or the first prompt requests a
     // worktree the daemon refuses with no control left to undo it.
+    //
+    // 日本語
+    // 高速な状態は hasHead を省略する（対象可能 — デフォルトが準備される）。その後の新鮮な状態が unborn HEAD を報告する。
+    // チップが消えるのと同じ描画で意図も落とさなければならない。さもないと、最初のプロンプトが、デーモンに拒否される worktree を要求し、それを取り消す手段も残らない。
     let status: { branch: string; hasHead?: boolean; workspaceCwd?: string } = {
       branch: 'main',
       workspaceCwd: '/workspace',
@@ -31995,12 +33005,16 @@ describe('App session callbacks', () => {
     });
     expect(testState.latestChatEditorProps?.gitCwd).toBe(worktreePath);
     // A detached worktree with the capability offers "Create branch here".
+    // 能力を持つ detached な worktree では「Create branch here」が提示される。
     expect(
       testState.latestChatEditorProps?.onCreateWorktreeBranch,
     ).toBeDefined();
 
     // The callback's setSessionWorktree update is the only thing that
     // retires the affordance once the branch exists.
+    //
+    // 日本語
+    // ブランチができた後でその操作を引っ込めるのは、コールバックの setSessionWorktree 更新だけ。
     await act(async () => {
       await testState.latestChatEditorProps?.onCreateWorktreeBranch?.(
         'feat/new',
@@ -32015,6 +33029,7 @@ describe('App session callbacks', () => {
     ).toBeUndefined();
 
     // Handoff to local: the null worktree clears the association.
+    // ローカルへの引き渡し: null の worktree で関連付けがクリアされる。
     await act(async () => {
       await testState.latestChatEditorProps?.onHandoff?.('local');
     });
@@ -32059,6 +33074,9 @@ describe('App session callbacks', () => {
     });
     // The user switches sessions while the request is in flight; the
     // response belongs to the old session and must not apply.
+    //
+    // 日本語
+    // 要求の進行中にユーザーがセッションを切り替える。レスポンスは古いセッションのものなので、適用してはならない。
     mockConnection.sessionId = 'session-2';
     resolveHandoff({
       sessionId: 'session-1',
@@ -32096,6 +33114,9 @@ describe('App session callbacks', () => {
 
     // "New chat" with sessionId and workspace unchanged produces no
     // rising edge on the eligibility deps; the default must survive.
+    //
+    // 日本語
+    // sessionId とワークスペースが変わらない「New chat」では、適格性（eligibility）の依存値に立ち上がりエッジが生じない。デフォルトは維持されなければならない。
     const newSessionButton = container.querySelector<HTMLButtonElement>(
       '[data-testid="new-session"]',
     )!;
@@ -32154,6 +33175,10 @@ describe('App session callbacks', () => {
     // so the focus refetch must report a changed branch to force the
     // re-render that reads the late settings (the real hook re-renders on
     // its own fetch resolution; the mock reads testState directly).
+    //
+    // 日本語
+    // 状態の setter は内容が等しい状態では何もしない（isSameGitStatus）。そのため、フォーカス時の再取得では変更されたブランチを報告し、
+    // 遅れて届いた設定を読む再描画を強制しなければならない（本物のフックは自身の取得完了時に再描画するが、モックは testState を直接読む）。
     let branch = 'main';
     mockWorkspace.client.workspaceByCwd.mockImplementation(() => ({
       workspaceGit: vi.fn().mockImplementation(async () => ({ branch })),
@@ -32295,6 +33320,10 @@ describe('App session callbacks', () => {
     // Both fetch paths of one round fail: eligibility drops transiently.
     // The touched flag must survive the drop (no draft boundary occurred),
     // so the recovery round does not re-apply the worktree default.
+    //
+    // 日本語
+    // 1 回の取得ラウンドで両方の取得経路が失敗する: 適格性が一時的に落ちる。
+    // 「触れた（touched）」フラグはその落ち込みを越えて残らなければならない（下書きの境界は発生していない）。そのため回復ラウンドで worktree のデフォルトを再適用しない。
     workspaceGit.mockRejectedValueOnce(new Error('daemon busy'));
     workspaceGit.mockRejectedValueOnce(new Error('daemon busy'));
     await act(async () => {
@@ -32345,6 +33374,10 @@ describe('App session callbacks', () => {
     // One refetch round fails (daemon busy, network blip): the status is
     // transiently unknown, but the requested worktree must not silently
     // degrade to a plain session once the status recovers.
+    //
+    // 日本語
+    // 1 回の再取得ラウンドが失敗する（デーモンが多忙、ネットワークの一時障害）: 状態は一時的に不明になるが、
+    // 要求された worktree は、状態が回復した後で黙って通常のセッションに格下げされてはならない。
     workspaceGit.mockRejectedValueOnce(new Error('daemon busy'));
     await act(async () => {
       window.dispatchEvent(new Event('focus'));
@@ -32387,6 +33420,7 @@ describe('App session callbacks', () => {
     )!;
 
     // Alone: the draft is armed for a worktree.
+    // 単独の場合: 下書きは worktree 用に準備される。
     await act(async () => {
       worktreeButton.click();
       await Promise.resolve();
@@ -32399,6 +33433,9 @@ describe('App session callbacks', () => {
 
     // A plain new task started while the worktree creation is still in
     // flight owns the draft; the late arm must not land on it.
+    //
+    // 日本語
+    // worktree の作成がまだ進行中に開始された通常の新規タスクが下書きを所有する。遅れて届いた準備をそれに適用してはならない。
     await act(async () => {
       worktreeButton.click();
       newSessionButton.click();
@@ -32441,6 +33478,7 @@ describe('App session callbacks', () => {
       await Promise.resolve();
     });
     // The clear is still in flight; the intent is already the draft's.
+    // クリアはまだ進行中だが、意図はすでに下書きのもの。
     expect(testState.latestChatEditorProps?.gitModeIntent).toEqual({
       mode: 'worktree',
     });
@@ -32491,6 +33529,7 @@ describe('App session callbacks', () => {
       await Promise.resolve();
     });
     // The sidebar re-targets the draft while the clear is still in flight.
+    // クリアがまだ進行中の間に、サイドバーが下書きの対象を変更する。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>(
@@ -32546,6 +33585,9 @@ describe('App session callbacks', () => {
 
     // Radix fires onValueChange for the already-checked radio row too; a
     // re-select of the draft's own workspace changes nothing.
+    //
+    // 日本語
+    // Radix はすでにチェック済みのラジオ行でも onValueChange を発火する。下書き自身のワークスペースを再選択しても何も変わらない。
     act(() => {
       testState.latestChatEditorProps?.onSelectWorkspace?.('/other');
     });
@@ -32557,6 +33599,7 @@ describe('App session callbacks', () => {
     });
 
     // A real switch still drops it.
+    // 本当の切り替えでは、引き続き落とされる。
     act(() => {
       testState.latestChatEditorProps?.onSelectWorkspace?.(undefined);
     });
@@ -32577,6 +33620,9 @@ describe('App session callbacks', () => {
     };
     // The primary is not a repository; the daemon answers a definitive
     // no-branch status for it. The secondary is a repo on main.
+    //
+    // 日本語
+    // プライマリはリポジトリではないので、デーモンはそれに対して「ブランチ無し」の確定状態を返す。セカンダリは main ブランチのリポジトリ。
     mockWorkspace.client.workspaceByCwd.mockImplementation((cwd: string) => ({
       workspaceGit: vi
         .fn()
@@ -32594,6 +33640,9 @@ describe('App session callbacks', () => {
 
     // "New worktree task" on the secondary's row while the draft still
     // holds the primary's no-branch answer.
+    //
+    // 日本語
+    // 下書きがまだプライマリの「ブランチ無し」の回答を保持している間に、セカンダリの行で「New worktree task」を選ぶ。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>(
@@ -32652,6 +33701,9 @@ describe('App session callbacks', () => {
 
     // The repository is gone (.git removed): the daemon now answers a
     // definitive no-branch status for this very workspace.
+    //
+    // 日本語
+    // リポジトリが無くなった（.git を削除）: デーモンはこのワークスペース自体に対して「ブランチ無し」の確定状態を返すようになる。
     workspaceGit.mockResolvedValue({
       v: 2,
       workspaceCwd: '/workspace',
@@ -32666,6 +33718,9 @@ describe('App session callbacks', () => {
     await flush();
     // The chip is gone with the branch; the reset is observable on the
     // session the next prompt creates.
+    //
+    // 日本語
+    // ブランチと共にチップも消える。リセットは、次のプロンプトが作成するセッションで観測できる。
     expect(testState.latestChatEditorProps?.gitModeIntent).toBeUndefined();
     act(() => {
       testState.latestChatEditorProps?.onSubmit('first prompt');
@@ -32709,9 +33764,13 @@ describe('App session callbacks', () => {
     expect(panel).not.toBeNull();
     // The panel renders its own header (no generic Back button), so the
     // focus effect must land on the panel heading.
+    //
+    // 日本語
+    // パネルは自身のヘッダーを描画する（汎用の Back ボタンは無い）ので、フォーカスの effect はパネルの見出しに当たらなければならない。
     expect(document.activeElement).toBe(panel!.querySelector('h1'));
 
     // New task on a row starts a draft there and returns to the chat view.
+    // 行での New task はそこで下書きを開始し、チャットビューに戻る。
     const newTask = Array.from(panel!.querySelectorAll('button')).find(
       (button) => button.textContent?.includes('New session'),
     );
@@ -32883,6 +33942,9 @@ describe('App session callbacks', () => {
     await flush();
     // Catch-up no longer overrides the streaming placeholder: the composer
     // keeps its processing text while history replays in the background.
+    //
+    // 日本語
+    // 追いつき処理（catch-up）はもうストリーミングのプレースホルダーを上書きしない: 履歴がバックグラウンドで再生される間も、コンポーザーは処理中のテキストを保つ。
     expect(testState.latestChatEditorProps?.placeholderText).toBe(
       'Working on it',
     );
@@ -33240,6 +34302,7 @@ describe('App session callbacks', () => {
     await openComposerSkills();
     expect(testState.latestChatEditorProps?.skillsLoadError).toBe(true);
     // The on-demand path stays quiet; the mutation path notifies.
+    // オンデマンドの経路は静かなまま。変更（mutation）の経路は通知する。
     expect(onToast).not.toHaveBeenCalled();
 
     emitSkillMutation(
@@ -34444,6 +35507,11 @@ describe('App session callbacks', () => {
     // the leave-Live fallback relies on — but the connection here is a
     // workspace one, and only a context this click chose to leave may be
     // dropped (#12620).
+    //
+    // 日本語
+    // セッションが見つからないときの「New session」ボタンは { kind: 'global' } の下書きを要求する。スタンドアロン機能も信頼されたプライマリも無いので、
+    // その下書きにも cwd が無く、Live から離れる際のフォールバックが頼る `nextContext === undefined` と同じ状態に到達する。
+    // しかし、ここでの接続はワークスペースの接続であり、落としてよいのはこのクリックが離れることを選んだコンテキストだけである（#12620）。
     mockConnection.status = 'disconnected';
     mockConnection.sessionId = undefined;
     mockConnection.error = 'Session load failed';
@@ -34458,6 +35526,9 @@ describe('App session callbacks', () => {
     } as typeof mockWorkspace.capabilities;
     // Mirrors production `clearSession`: the session id always goes, but the
     // connection's session context only goes when the caller asks to drop it.
+    //
+    // 日本語
+    // 本番の `clearSession` を再現する: セッション ID は常に消えるが、接続のセッションコンテキストは呼び出し側が落とすよう求めたときだけ消える。
     mockSessionActions.clearSession.mockImplementation(
       async (options?: { dropSessionContext?: boolean }) => {
         mockConnection.sessionId = undefined;
@@ -34727,6 +35798,7 @@ describe('App session callbacks', () => {
     const { recap, container } = await triggerAutoRecap();
 
     // The user asks for a recap while the automatic request is still in flight.
+    // 自動の要求がまだ進行中の間に、ユーザーが要約（recap）を求める。
     const manual = deferred<{ sessionId: string; recap: string | null }>();
     mockSessionActions.recapSession.mockReturnValueOnce(manual.promise);
     testState.prompt = '/recap';
@@ -34740,6 +35812,7 @@ describe('App session callbacks', () => {
     ]);
 
     // The older automatic answer must not replace the newer manual recap.
+    // 古い自動の回答が、新しい手動の要約を置き換えてはならない。
     await act(async () => {
       recap.resolve({ sessionId: 'session-1', recap: 'Automatic recap' });
       await recap.promise;
@@ -34769,6 +35842,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // The manual recap starts and shows its placeholder.
+    // 手動の要約が始まり、プレースホルダーを表示する。
     testState.prompt = '/recap';
     await clickSubmit(container);
     expect(visibleRecapTexts()).toEqual([
@@ -34776,6 +35850,7 @@ describe('App session callbacks', () => {
     ]);
 
     // The user leaves and returns, so a newer automatic request supersedes it.
+    // ユーザーが離れて戻ってくるので、新しい自動の要求がそれを置き換える。
     testState.blocks = [{}, {}, {}, {}];
     hidden = true;
     act(() => document.dispatchEvent(new Event('visibilitychange')));
@@ -34785,6 +35860,7 @@ describe('App session callbacks', () => {
     expect(mockSessionActions.recapSession).toHaveBeenCalledTimes(2);
 
     // The superseded manual answer must not leave its placeholder behind...
+    // 置き換えられた手動の回答は、プレースホルダーを残してはならない…
     await act(async () => {
       manual.resolve({ sessionId: 'session-1', recap: 'Manual recap' });
       await manual.promise;
@@ -34792,6 +35868,7 @@ describe('App session callbacks', () => {
     expect(visibleRecapTexts()).toEqual([]);
 
     // ...and the newer automatic answer still lands.
+    // …そして新しい自動の回答は引き続き届く。
     await act(async () => {
       auto.resolve({ sessionId: 'session-1', recap: 'Automatic recap' });
       await auto.promise;
@@ -34952,6 +36029,9 @@ describe('App session callbacks', () => {
 
     // The automatic title must not be carried; the fresh prompt names the
     // successor on its own.
+    //
+    // 日本語
+    // 自動で付いたタイトルは引き継いではならない。新しいプロンプトが自分で後継セッションの名前を決める。
     expect(mockSessionActions.renameSession).not.toHaveBeenCalledWith(
       'Session One',
     );
@@ -35060,6 +36140,7 @@ describe('App session callbacks', () => {
     });
 
     // The user clicks another session while the create is still in flight.
+    // 作成がまだ進行中の間に、ユーザーが別のセッションをクリックする。
     act(() => {
       mockConnection.sessionId = 'session-2';
       testState.ownerVersion += 1;
@@ -35081,6 +36162,9 @@ describe('App session callbacks', () => {
     expect(detachedPromptArg).toBe('run while I am away');
     // The attached dispatch path never runs, and the navigation target is
     // not replaced by the created session.
+    //
+    // 日本語
+    // 接続済みのディスパッチ経路は実行されず、ナビゲーション先も作成されたセッションに置き換えられない。
     expect(mockSessionActions.sendPrompt).not.toHaveBeenCalled();
     expect(mockSessionActions.attachSession).not.toHaveBeenCalled();
     expect(mockConnection.sessionId).toBe('session-2');
@@ -35089,6 +36173,7 @@ describe('App session callbacks', () => {
       'session-1',
     );
     // Naming goes through the created client, not the current-session action.
+    // 命名は、現在のセッション用の操作ではなく、作成されたクライアントを通して行う。
     expect(detachedClient.updateMetadata).toHaveBeenCalledWith({
       initialDisplayName: 'run while I am away',
     });
@@ -35199,6 +36284,9 @@ describe('App session callbacks', () => {
     });
     // The goal still lands in its own session by id, and the unbound client
     // is released so it cannot hold off the daemon's idle cleanup.
+    //
+    // 日本語
+    // ゴールは引き続き ID によって自分のセッションに届き、紐づいていないクライアントは解放される。そうしないと、デーモンのアイドル時クリーンアップを妨げてしまう。
     await vi.waitFor(() => {
       expect(mockWorkspaceActions.controlGoal).toHaveBeenCalledWith(
         'session-1',
@@ -35208,6 +36296,9 @@ describe('App session callbacks', () => {
     expect(detachedClient.detach).toHaveBeenCalledOnce();
     // The daemon closes an idle session on last-client detach: the release
     // must follow the dispatch, never precede it.
+    //
+    // 日本語
+    // デーモンは最後のクライアントが切断するとアイドルのセッションを閉じる: 解放はディスパッチの後でなければならず、決して先にしてはならない。
     expect(detachedClient.detach.mock.invocationCallOrder[0]).toBeGreaterThan(
       mockWorkspaceActions.controlGoal.mock.invocationCallOrder[0],
     );
@@ -35411,6 +36502,9 @@ describe('App session callbacks', () => {
       });
       // Release follows the mention post: detaching earlier would let the
       // daemon close the idle session before the post lands.
+      //
+      // 日本語
+      // 解放はメンションの投稿の後: 先に切断すると、投稿が届く前にデーモンがアイドルのセッションを閉じてしまう。
       expect(mentionApiSpy).toHaveBeenCalledOnce();
       expect(detachedClient.detach.mock.invocationCallOrder[0]).toBeGreaterThan(
         mentionApiSpy.mock.invocationCallOrder[0],
@@ -35501,6 +36595,9 @@ describe('App session callbacks', () => {
     expect(mockSessionActions.sendPrompt).not.toHaveBeenCalled();
     // The retry's draft-unchanged preflight must not cancel a detached
     // dispatch: the draft belongs to the view the user left.
+    //
+    // 日本語
+    // 再試行時の「下書きが変わっていないか」の事前確認で、切り離されたディスパッチをキャンセルしてはならない: その下書きはユーザーが離れたビューのものである。
     expect(isCurrentDraft).not.toHaveBeenCalledWith({
       allowSessionAssignment: true,
     });
@@ -35543,6 +36640,9 @@ describe('App session callbacks', () => {
 
     // The user opens an existing session, then starts a fresh draft and
     // submits a different prompt while A's creation is still held.
+    //
+    // 日本語
+    // ユーザーは既存のセッションを開き、その後 A の作成がまだ保留されている間に、新しい下書きを開始して別のプロンプトを送信する。
     act(() => {
       mockConnection.sessionId = 'session-existing';
       testState.ownerVersion += 1;
@@ -35576,6 +36676,9 @@ describe('App session callbacks', () => {
     });
     // A's prompt survives navigation into its own session; B's prompt goes
     // to B's fresh session, never into A.
+    //
+    // 日本語
+    // A のプロンプトはナビゲーション後も自分のセッションに残る。B のプロンプトは B の新しいセッションに送られ、A に入ることは決してない。
     expect(mockSessionActions.sendDetachedPrompt).toHaveBeenCalledTimes(1);
     expect(mockSessionActions.sendDetachedPrompt.mock.calls[0][1]).toBe(
       'prompt A',
@@ -35650,6 +36753,7 @@ describe('App session callbacks', () => {
     });
     await flush();
     // The goal landed in A; the unrelated draft must not display its strip.
+    // ゴールは A に届いた。無関係な下書きがその帯（strip）を表示してはならない。
     expect(
       container.querySelector('[data-testid="goal-status-strip"]'),
     ).toBeNull();
@@ -35683,6 +36787,9 @@ describe('App session callbacks', () => {
 
     // Split view with the chat on session-1; /clear arms the carry and
     // leaves the chat as a sessionless draft.
+    //
+    // 日本語
+    // チャットが session-1 にある分割ビュー。/clear で引き継ぎを準備し、チャットをセッション無しの下書きにする。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="open-split-view"]')
@@ -35704,6 +36811,10 @@ describe('App session callbacks', () => {
     // Re-enter the split (the draft chat stays sessionless), then shrink:
     // the fold lands the first pane on the chat connection while the carry
     // is still armed.
+    //
+    // 日本語
+    // 分割に再び入り（下書きのチャットはセッション無しのまま）、その後縮める:
+    // 引き継ぎがまだ準備状態のまま、折りたたみ（fold）で最初のペインがチャット接続に着地する。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="open-split-view"]')
@@ -35713,6 +36824,9 @@ describe('App session callbacks', () => {
     mockSessionActions.loadSession.mockImplementationOnce(async () => {
       // Mirrors the real loadSession(): the pane session binds the chat
       // connection; an automatic title carries no provenance.
+      //
+      // 日本語
+      // 本物の loadSession() を再現する: ペインのセッションがチャット接続に紐づく。自動のタイトルには由来（provenance）情報が無い。
       mockConnection.sessionId = 'session-1';
       mockConnection.displayName = 'Pane task';
     });
@@ -35729,6 +36843,10 @@ describe('App session callbacks', () => {
     // The pane session has no manual provenance and no manual summary; a
     // second /clear must not read the stale armed carry from the first
     // session and rename the pane session's successor with it.
+    //
+    // 日本語
+    // ペインのセッションには手動の由来も手動の要約も無い。2 回目の /clear で最初のセッションから残った古い準備済み引き継ぎを読み、
+    // それでペインのセッションの後継を改名してはならない。
     testState.prompt = '/clear';
     await clickSubmit(container);
     await vi.waitFor(() => {
@@ -35747,6 +36865,7 @@ describe('App session callbacks', () => {
     });
 
     // The stale carry must not name the successor; the fresh prompt may.
+    // 古い引き継ぎで後継セッションに名前を付けてはならない。新しいプロンプトなら名前を付けてよい。
     expect(mockSessionActions.renameSession).not.toHaveBeenCalledWith(
       'Bug hunt',
     );
@@ -36273,6 +37392,10 @@ describe('App session callbacks', () => {
     // The editor isn't refocused while an approval is pending; instead the app
     // tells the approval overlay to take focus (keyboardActive), so a stray
     // keystroke can't send a message past the pending approval.
+    //
+    // 日本語
+    // 承認が保留中の間はエディタにフォーカスを戻さない。代わりに App は承認オーバーレイにフォーカスを取るよう伝える（keyboardActive）。
+    // これにより、うっかり押したキーで、保留中の承認を飛び越えてメッセージが送信されることを防ぐ。
     expect(editorFocus).not.toHaveBeenCalled();
     expect(
       document.querySelector('[data-testid="approval-overlay"]'),
@@ -36503,6 +37626,11 @@ describe('App session callbacks', () => {
     // Rendering is not enough: the button must be bound to the real Goals
     // navigation, not a no-op. A `() => {}` mutant survives a presence-only
     // assertion and ships a dead button.
+    //
+    // 日本語
+    // 描画されるだけでは不十分: ボタンは何もしない関数ではなく、本物の Goals 画面へのナビゲーションに結び付いていなければならない。
+    // `() => {}` に置き換えた変異体（mutant）は存在確認だけの検証を通過し、押しても何も起きないボタンが出荷されてしまう。
+    // 【補足】mutant はミューテーションテストの用語で、コードをわざと壊した版のこと。それでもテストが通るなら検証が弱いことを意味する。
     await act(async () => {
       openGoals!.click();
       await flush();
@@ -36515,6 +37643,9 @@ describe('App session callbacks', () => {
   it('hides the strip Goals-page affordance when project features are unavailable', async () => {
     // The Goals page renders under the same gate; offering the button where
     // the page cannot open would navigate nowhere.
+    //
+    // 日本語
+    // Goals ページは同じゲートの下で描画される。ページを開けない場所でボタンを提示しても、どこにも移動しない。
     mockWorkspace.capabilities = {
       workspaces: [],
     } as typeof mockWorkspace.capabilities;
@@ -36535,6 +37666,10 @@ describe('App session callbacks', () => {
     // affordance. Pin the App-to-SplitView hop end to end: deleting
     // `onOpenGoals={openGoals}` on the SplitView element must red this case,
     // and the forwarded callback must open the real page, not a no-op.
+    //
+    // 日本語
+    // SplitView はプロジェクト機能が有効なときだけマウントされるので、すべてのペインがこの操作を持つ。App から SplitView への受け渡しを端から端まで固定する:
+    // SplitView 要素の `onOpenGoals={openGoals}` を消せばこのケースは失敗しなければならず、渡されたコールバックは何もしない関数ではなく本物のページを開かなければならない。
     mockConnection.goalState = activeGoalSnapshot();
     const { container } = renderApp();
     await flush();
@@ -36559,6 +37694,10 @@ describe('App session callbacks', () => {
     // The daemon sync is what makes the agent answer in the new language; if
     // it is skipped the chrome switches alone and the agent keeps replying in
     // the old one for the rest of the Goal run.
+    //
+    // 日本語
+    // エージェントが新しい言語で応答するようになるのは、デーモンとの同期があるから。それを飛ばすと画面の表示（chrome）だけが切り替わり、
+    // エージェントは Goal の実行が終わるまで古い言語で返答し続ける。
     const onToast = vi.fn();
     mockConnection.goalState = activeGoalSnapshot('keep working');
     renderApp({ onToast });
@@ -36582,6 +37721,10 @@ describe('App session callbacks', () => {
     // The gate and the /language listings both derive from WEB_SHELL_LANGUAGES:
     // a hand-rolled valid list missing ru rejects the locale, and a stale
     // hardcoded listing hides it from the user.
+    //
+    // 日本語
+    // ゲートと /language の一覧はどちらも WEB_SHELL_LANGUAGES から導出される: 手書きの有効リストに ru が無ければそのロケールは拒否され、
+    // 古いハードコードの一覧があるとユーザーから見えなくなる。
     const onLanguageChange = vi.fn();
     const onToast = vi.fn();
     renderApp({ onLanguageChange, onToast });
@@ -36603,11 +37746,13 @@ describe('App session callbacks', () => {
     );
     expect(mockSessionActions.sendPrompt).not.toHaveBeenCalled();
     // The invalid-language toast is the gate rejecting the locale.
+    // 不正な言語のトーストは、ゲートがロケールを拒否したことを示す。
     expect(onToast).not.toHaveBeenCalledWith(
       'error',
       expect.stringContaining('Invalid language'),
     );
     // Notify the host after the sessionless settings write succeeds.
+    // セッション無しの設定書き込みが成功した後で、ホストに通知する。
     expect(onLanguageChange).toHaveBeenCalledWith('ru');
   });
 
@@ -36846,6 +37991,8 @@ describe('App session callbacks', () => {
     });
   });
 
+  // 【補足】MCP App（MCP サーバーが提供する UI）からのプロンプト送信の受け付け処理の検証。
+  // ホストの事前処理、最終的な送信直前での再チェック（中断・回復・クライアント変化）、拒否時に下書きへ書き戻さないこと等。
   describe('MCP App prompt admission', () => {
     function submission(controller = new AbortController()) {
       const owner = mcpAppMessageHost.current!.captureOwner();
@@ -37043,6 +38190,7 @@ describe('App session callbacks', () => {
       },
     );
 
+    // 【補足】describe.each で初回送信と再試行（retry）の 2 パターンに同じテストを適用している（Java の JUnit の @ParameterizedTest に近い）。
     describe.each(['initial', 'retry'] as const)(
       '%s SDK dispatch',
       (attempt) => {
@@ -37481,6 +38629,11 @@ describe('App session callbacks', () => {
   // nothing but a console warning. Hosts put user-facing text in these errors —
   // the VS Code companion throws localized rewind failures here — so a silent
   // cancel leaves the user in front of a composer that appeared to do nothing.
+  //
+  // 日本語
+  // #9911: 事前チェック（preflight）が reject すると送信はキャンセルされるが、以前はコンソールの警告だけでそれを行っていた。
+  // ホストはこのエラーにユーザー向けのテキストを入れる（VS Code コンパニオンはここでローカライズされた巻き戻し失敗を投げる）ので、
+  // 黙ってキャンセルすると、ユーザーには何もしなかったように見えるコンポーザーが残される。
   it('surfaces a rejected preparation instead of cancelling silently', async () => {
     const prepareSubmit = vi
       .fn()
@@ -37507,6 +38660,11 @@ describe('App session callbacks', () => {
   // never sets `streamingState`, so this branch and its `submissionSessionIsCurrent`
   // guard would otherwise ship unwitnessed — a silent cancel for the exact
   // mid-turn edit the companion's rewind failure hits.
+  //
+  // 日本語
+  // #9911 のキュー側: アシスタントがまだ応答中の間に事前チェックが reject すると、キューに入った送信がキャンセルされる。
+  // 上の即時経路の検証は `streamingState` を設定しないので、そのままだとこの分岐とその `submissionSessionIsCurrent` ガードは検証されないまま出荷される。
+  // それはまさに、コンパニオンの巻き戻し失敗が起きるターン途中の編集に対する、黙ったキャンセルである。
   it('surfaces a queued preparation rejection instead of cancelling silently', async () => {
     const prepareSubmit = vi
       .fn()
@@ -37536,6 +38694,10 @@ describe('App session callbacks', () => {
   // #11432: a daemon teardown rejects the preflight with an AbortError, which
   // is a cancellation rather than a failure. reportError suppresses aborts, so
   // no toast should surface — unlike a real (localized) rejection above.
+  //
+  // 日本語
+  // #11432: デーモンの終了処理（teardown）は事前チェックを AbortError で reject するが、これは失敗ではなくキャンセル。
+  // reportError は abort を抑制するので、上の本物の（ローカライズされた）reject と違い、トーストは表示されないはず。
   it('stays silent when preparation rejects with an AbortError', async () => {
     const abortError = new Error('cancelled');
     abortError.name = 'AbortError';
@@ -37647,6 +38809,9 @@ describe('App session callbacks', () => {
     // No session yet: without the post-prepare staleness check the stale
     // submit would run the host gate and allocate a session before the
     // later guards run.
+    //
+    // 日本語
+    // まだセッションが無い: 準備後の古さ（staleness）チェックが無いと、古い送信がホストのゲートを実行し、後続のガードが走る前にセッションを確保してしまう。
     mockConnection.sessionId = undefined;
     let finishPrepare: (() => void) | undefined;
     const prepareSubmit = vi.fn(
@@ -38054,6 +39219,10 @@ describe('App session callbacks', () => {
     // The direct-submission path (streaming idle) must leave the composer
     // untouched when the host refuses the prompt: clearing or committing the
     // editor on rejection silently discards what the user typed.
+    //
+    // 日本語
+    // 直接送信の経路（ストリーミングがアイドル）では、ホストがプロンプトを拒否したときにコンポーザーに手を付けてはならない:
+    // 拒否時にエディタをクリアしたり確定したりすると、ユーザーの入力内容が黙って失われる。
     const onSubmitBefore = vi.fn().mockRejectedValue(new Error('host says no'));
     const { container } = renderApp({ onSubmitBefore });
     await flush();
@@ -40558,6 +41727,9 @@ describe('App session callbacks', () => {
     });
     // The gate resolved after the session switched away — the cancelled
     // retry must NOT resubmit; only 'second' has been sent so far.
+    //
+    // 日本語
+    // セッションが切り替わった後でゲートが解決した。キャンセルされた再試行は再送信してはならない。これまでに送信されたのは 'second' だけ。
     expect(mockSessionActions.sendPrompt).toHaveBeenCalledTimes(1);
 
     act(() => {
@@ -41097,6 +42269,10 @@ describe('App session callbacks', () => {
     // turn_complete and the retry decision read the same backward walk, so
     // a background-notification user block after the turn error must not
     // hide the error from the host while the UI still offers retry.
+    //
+    // 日本語
+    // turn_complete と再試行の判定は同じ「後ろ向きの走査」を読む。そのため、ターンのエラーの後にあるバックグラウンド通知のユーザーブロックが、
+    // UI はまだ再試行を提示しているのに、ホストからエラーを隠してしまってはならない。
     const onSessionChange = vi.fn();
     const { container, rerender } = renderApp({ onSessionChange });
     await flush();
@@ -41144,6 +42320,10 @@ describe('App session callbacks', () => {
     // catch path must not arm retry state on the loop error: Ctrl+Y
     // calls handleRetry() directly even while the retry button is
     // hidden, and resubmitting the stopped prompt tends to re-loop.
+    //
+    // 日本語
+    // 再試行したターン自体がループ保護（loop protection）で止められた場合、catch 経路はループエラーに対して再試行状態を準備してはならない:
+    // Ctrl+Y は再試行ボタンが非表示でも handleRetry() を直接呼ぶので、止められたプロンプトを再送信すると再びループしがちだから。
     const retrySend = deferred<void>();
     mockSessionActions.sendPrompt
       .mockResolvedValueOnce(undefined)
@@ -41178,6 +42358,9 @@ describe('App session callbacks', () => {
 
     // The loop turn_error lands before the rejection settles, so the
     // catch walk already sees it when the re-arm runs.
+    //
+    // 日本語
+    // ループの turn_error は reject の確定より前に届くので、再準備が走る時点で catch 側の走査はすでにそれを見ている。
     act(() => {
       testState.blocks = [
         {
@@ -41230,6 +42413,11 @@ describe('App session callbacks', () => {
     // and be consumed by a later unrelated retryable turn error, which
     // would resubmit the loop-stopped prompt misattributed to a turn
     // the user never submitted.
+    //
+    // 日本語
+    // reject はループの turn_error ブロックがコミットされる前に確定する（マイクロタスク vs トランスクリプトの反映）ので、catch 側の走査はまだ元のエラーを見ている。
+    // 退避したプロンプトがループ停止後も残り、後の無関係な再試行可能エラーで消費されてはならない。
+    // そうなると、ループで止められたプロンプトが、ユーザーが送信していないターンのものとして誤って再送信されてしまう。
     const retrySend = deferred<void>();
     mockSessionActions.sendPrompt
       .mockResolvedValueOnce(undefined)
@@ -41342,6 +42530,10 @@ describe('App session callbacks', () => {
     // original turn error (settle precedes the transcript flush); the
     // turn_complete for that turn must not re-report the error the user
     // already retried.
+    //
+    // 日本語
+    // トランスクリプトがまだ元のターンエラーで終わっている間に、再試行のターンが確定する（確定はトランスクリプトの反映より先）。
+    // そのターンの turn_complete で、ユーザーがすでに再試行したエラーを再報告してはならない。
     const onSessionChange = vi.fn();
     const retrySend = deferred<void>();
     mockSessionActions.sendPrompt
@@ -43213,6 +44405,7 @@ describe('App session callbacks', () => {
       'client-1',
     );
     // The pending question stays pending: no answer, no main-session prompt.
+    // 保留中の質問は保留のまま: 回答も、メインセッションへのプロンプトも無い。
     expect(mockSessionActions.submitPermission).not.toHaveBeenCalled();
     expect(mockSessionActions.sendPrompt).not.toHaveBeenCalled();
     const tab = testState.latestArtifactPanelProps?.tabs[0];
@@ -43245,6 +44438,10 @@ describe('App session callbacks', () => {
 
   // The read-site archive check asks the daemon for the parent's active side
   // tasks; default to the details child being active so reuse paths attach it.
+  //
+  // 日本語
+  // 読み取り箇所でのアーカイブ確認では、親セッションの実行中サイドタスクをデーモンに問い合わせる。
+  // デフォルトでは details の子セッションを実行中とし、再利用経路がそれに接続するようにする。
   const mockDetailsChildActive = (childId = 'details-side-task') => {
     mockWorkspace.client.listWorkspaceSessionsPage = vi.fn(async () => ({
       sessions: [
@@ -43280,6 +44477,9 @@ describe('App session callbacks', () => {
 
     // A double click (or an impatient re-click) must not provision a second
     // child session for the same pending question.
+    //
+    // 日本語
+    // ダブルクリック（またはせっかちな再クリック）で、同じ保留中の質問に対して 2 つ目の子セッションを用意してはならない。
     await act(async () => {
       await testState.latestAskUserQuestionOnAskDetails!();
     });
@@ -43332,6 +44532,7 @@ describe('App session callbacks', () => {
       expect.objectContaining({ sessionId: 'details-side-task' }),
     );
     // The association is persisted, so it survives tab close and reloads.
+    // 関連付けは永続化されるので、タブを閉じてもリロードしても残る。
     expect(
       window.localStorage.getItem('qwen-code-web-shell-details-children'),
     ).toContain('details-side-task');
@@ -43340,6 +44541,9 @@ describe('App session callbacks', () => {
     await flush();
     // The panel unmounts when its last tab closes, so assert on the DOM
     // rather than the captured (now stale) panel props.
+    //
+    // 日本語
+    // 最後のタブが閉じるとパネルはアンマウントされるので、捕捉した（今は古くなった）パネルの props ではなく DOM で検証する。
     expect(
       container.querySelector('button[title="Details side task"]'),
     ).toBeNull();
@@ -43351,6 +44555,9 @@ describe('App session callbacks', () => {
 
     // Closing the tab must not orphan the child: the second click reopens
     // the same session instead of provisioning another one.
+    //
+    // 日本語
+    // タブを閉じても子セッションを孤立させてはならない: 2 回目のクリックで、別のセッションを用意せず同じセッションを再表示する。
     expect(
       mockWorkspace.client.createSideTaskSession,
     ).toHaveBeenCalledExactlyOnceWith(
@@ -43367,6 +44574,10 @@ describe('App session callbacks', () => {
     // The prompt rides along: creation resolves before the pane admits it,
     // so a tab closed in that window leaves an empty child. The pane's
     // empty-session guard sends it only if it was never admitted.
+    //
+    // 日本語
+    // プロンプトも一緒に運ばれる: 作成はペインがそれを受け付ける前に解決するので、その間にタブを閉じると空の子セッションが残る。
+    // ペインの空セッションガードは、一度も受け付けられていない場合にだけそれを送る。
     expect(
       reopened?.kind === 'side_task' ? reopened.initialPrompt : undefined,
     ).toContain('Pick one');
@@ -43406,6 +44617,9 @@ describe('App session callbacks', () => {
     const draftTab = panel.tabs.find((tab) => tab.kind === 'side_task')!;
     // Close the loading tab BEFORE creation resolves; server-side creation
     // is not cancelled, so the association must still be recorded.
+    //
+    // 日本語
+    // 作成が解決する「前に」読み込み中のタブを閉じる。サーバー側の作成はキャンセルされないので、関連付けは引き続き記録されなければならない。
     act(() => panel.onCloseTab(draftTab.id));
     await flush();
     await act(async () => {
@@ -43435,6 +44649,9 @@ describe('App session callbacks', () => {
     );
     // The draft closed before creation resolved, so the display name never
     // landed on the tab; it reopens under the generic side-task title.
+    //
+    // 日本語
+    // 作成が解決する前に下書きが閉じられたので、表示名はタブに反映されなかった。汎用のサイドタスクのタイトルで再表示される。
     expect(container.querySelector('button[title="Side task"]')).not.toBeNull();
   });
 
@@ -43489,6 +44706,7 @@ describe('App session callbacks', () => {
     ).toContain('details-side-task');
 
     // Archive the idle child while the question is still pending.
+    // 質問がまだ保留中の間に、アイドルの子セッションをアーカイブする。
     await act(async () => {
       await testState.latestArtifactPanelProps?.onArchiveSideTasks?.([
         {
@@ -43504,6 +44722,9 @@ describe('App session callbacks', () => {
     await flush();
     // The archived child can no longer be attached (load 409s); the stored
     // binding must be gone so the next click provisions a fresh child.
+    //
+    // 日本語
+    // アーカイブされた子セッションにはもう接続できない（ロードが 409 を返す）。次のクリックで新しい子セッションを用意するよう、保存された紐付けは消えていなければならない。
     expect(
       window.localStorage.getItem('qwen-code-web-shell-details-children'),
     ).not.toContain('details-side-task');
@@ -43531,6 +44752,10 @@ describe('App session callbacks', () => {
     // The daemon rejects client ids over 128 chars. With uuid-length parent
     // and request ids, the derived side-task:<parent>:<tabId> must fit; the
     // pre-fix double-uuid tab id measured 138 and 400s the pane's load.
+    //
+    // 日本語
+    // デーモンは 128 文字を超えるクライアント ID を拒否する。親 ID と要求 ID が UUID の長さでも、導出される side-task:<parent>:<tabId> は収まらなければならない。
+    // 修正前の UUID 2 つを含むタブ ID は 138 文字になり、ペインのロードが 400 になっていた。
     mockConnection.sessionId = 'da424824-c6a7-4ce5-a5fd-9b12c9255bef';
     mockConnection.capabilities.features = ['session_side_task'];
     mockWorkspace.client.createSideTaskSession.mockResolvedValue({
@@ -43596,6 +44821,9 @@ describe('App session callbacks', () => {
 
     // Reopen the same child from the side-task catalog: its tab id is
     // side-task:<sessionId>, not the details-request id.
+    //
+    // 日本語
+    // サイドタスクのカタログから同じ子セッションを再表示する: そのタブ ID は details 要求の ID ではなく side-task:<sessionId> である。
     act(() => {
       testState.latestArtifactPanelProps?.onOpenSideTask?.({
         sessionId: 'details-side-task',
@@ -43628,6 +44856,10 @@ describe('App session callbacks', () => {
     // closed before the pane admitted the prompt, the child is still empty;
     // the click must supply the pending explanation on the matched tab so
     // the pane's empty-session guard can deliver it.
+    //
+    // 日本語
+    // カタログのタブは自前のプロンプトを持たない。元のタブがペインのプロンプト受け付け前に閉じられていた場合、子セッションはまだ空である。
+    // クリックは一致したタブに保留中の説明を渡し、ペインの空セッションガードがそれを届けられるようにしなければならない。
     expect(sideTaskTabs[0]!.id).toBe('side-task:details-side-task');
     expect(
       sideTaskTabs[0]!.kind === 'side_task'
@@ -43641,6 +44873,10 @@ describe('App session callbacks', () => {
     // another tab, none of which prune the binding. The read-site check must
     // notice the child is no longer active and provision a fresh one instead
     // of attaching an archived child whose load 409s.
+    //
+    // 日本語
+    // F5: アーカイブはサイドバー / 概要 / アクティビティカタログ / 別タブから行われ得るが、どれも紐付けを削除しない。
+    // 読み取り箇所のチェックは子セッションがもう実行中でないことに気付き、ロードが 409 になるアーカイブ済みの子に接続するのではなく、新しいものを用意しなければならない。
     mockConnection.capabilities.features = ['session_side_task'];
     mockWorkspace.client.createSideTaskSession
       .mockResolvedValueOnce({
@@ -43679,6 +44915,10 @@ describe('App session callbacks', () => {
     // it simply stops appearing in the active side-task list. The details tab
     // is left OPEN: the fresh draft must replace the stale same-id tab (still
     // bound to the archived child), not re-focus an unloadable pane.
+    //
+    // 日本語
+    // 子セッションは紐付けに触れない画面からアーカイブされる: 単に実行中サイドタスク一覧に現れなくなるだけ。details タブは「開いたまま」にしておく:
+    // 新しい下書きは、（アーカイブ済みの子にまだ紐づいた）同じ ID の古いタブを置き換えなければならず、読み込めないペインに再フォーカスしてはならない。
     mockWorkspace.client.listWorkspaceSessionsPage = vi.fn(async () => ({
       sessions: [],
     }));
@@ -43706,6 +44946,10 @@ describe('App session callbacks', () => {
     // an active child while the persisted same-id tab still shows a different,
     // archived child. The openTab lookup matches by sessionId, so it misses the
     // stale tab; the upsert must replace it rather than keep an unloadable pane.
+    //
+    // 日本語
+    // F2: 別のブラウザタブからコピーされた（またはリロード時に読んだ）紐付けが実行中の子を指す一方で、永続化された同じ ID のタブはまだ別のアーカイブ済みの子を表示していることがある。
+    // openTab の検索は sessionId で一致を取るので古いタブを見逃す。upsert は読み込めないペインを残すのではなく、それを置き換えなければならない。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({ v: 1, 'session-1': { 'req-1': 'details-new' } }),
@@ -43743,6 +44987,7 @@ describe('App session callbacks', () => {
     });
 
     // The restored tab is bound to the archived details-old; confirm the seed.
+    // 復元されたタブはアーカイブ済みの details-old に紐づいている。シードを確認する。
     const restored = testState.latestArtifactPanelProps?.tabs.find(
       (tab) => tab.id === 'side-task:details:req-1',
     );
@@ -43757,6 +45002,9 @@ describe('App session callbacks', () => {
 
     // The click reuses the active details-new: the stale same-id tab must be
     // replaced, not kept bound to details-old, and no new child is provisioned.
+    //
+    // 日本語
+    // クリックは実行中の details-new を再利用する: 同じ ID の古いタブは details-old に紐づいたまま残さず置き換えなければならず、新しい子セッションも用意されない。
     const sideTaskTabs = (
       testState.latestArtifactPanelProps?.tabs ?? []
     ).filter((tab) => tab.kind === 'side_task');
@@ -43773,6 +45021,9 @@ describe('App session callbacks', () => {
   it('does not open a details tab when the question resolves during the liveness check', async () => {
     // F1: the read-site query is async; if the question is answered/ignored
     // during the round-trip, the continuation must not add a details tab.
+    //
+    // 日本語
+    // F1: 読み取り箇所の問い合わせは非同期。往復の間に質問が回答/無視された場合、その後続処理で details タブを追加してはならない。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({ v: 1, 'session-1': { 'req-1': 'details-side-task' } }),
@@ -43803,11 +45054,13 @@ describe('App session callbacks', () => {
     });
 
     // Start the click; it suspends on the in-flight catalog query.
+    // クリックを開始する。進行中のカタログ問い合わせで一時停止する。
     let clickDone!: Promise<void>;
     act(() => {
       clickDone = testState.latestAskUserQuestionOnAskDetails!();
     });
     // Resolve the question while the query is still in flight.
+    // 問い合わせがまだ進行中の間に、質問を解決する。
     await act(async () => {
       testState.blocks = [];
       rerender();
@@ -43829,6 +45082,9 @@ describe('App session callbacks', () => {
   it('keeps the persisted binding when the liveness query fails', async () => {
     // R2-2: the catch fallback keeps Ask for details working when the catalog
     // query fails — it attaches the bound child rather than provisioning fresh.
+    //
+    // 日本語
+    // R2-2: catch のフォールバックにより、カタログの問い合わせが失敗しても Ask for details は動作し続ける。新しく用意せず、紐づいた子に接続する。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({ v: 1, 'session-1': { 'req-1': 'details-side-task' } }),
@@ -43865,6 +45121,9 @@ describe('App session callbacks', () => {
   it('forgets the binding when the active list holds other children but not the bound one', async () => {
     // R2-11: the positive predicate matches by session id, not merely a
     // non-empty page. A page of siblings without the bound child means it is gone.
+    //
+    // 日本語
+    // R2-11: 肯定側の判定は、単にページが空でないことではなく、セッション ID の一致で行う。紐づいた子を含まない兄弟だけのページなら、その子はもう無いということ。
     mockConnection.capabilities.features = ['session_side_task'];
     mockWorkspace.client.createSideTaskSession
       .mockResolvedValueOnce({
@@ -43897,6 +45156,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // A non-empty active list that does not contain the bound child.
+    // 紐づいた子を含まない、空でない実行中一覧。
     mockWorkspace.client.listWorkspaceSessionsPage = vi.fn(async () => ({
       sessions: [{ sessionId: 'some-other-child', isArchived: false }],
     }));
@@ -43917,6 +45177,9 @@ describe('App session callbacks', () => {
   it('queries the parent active side-task list with the panel listing shape', async () => {
     // R2-3: pin the read-site query's archiveState/sourceType/sourceId so a
     // wrong query (e.g. archiveState 'archived') cannot keep the tests green.
+    //
+    // 日本語
+    // R2-3: 読み取り箇所の問い合わせの archiveState/sourceType/sourceId を固定し、誤った問い合わせ（例: archiveState 'archived'）でテストが通り続けないようにする。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({ v: 1, 'session-1': { 'req-1': 'details-side-task' } }),
@@ -43960,6 +45223,9 @@ describe('App session callbacks', () => {
   it('ignores a persisted association written by a newer payload version', async () => {
     // R2-9: readStoredDetailsChildren's version gate keeps a newer build's
     // payload from being honoured verbatim; a v:2 payload provisions fresh.
+    //
+    // 日本語
+    // R2-9: readStoredDetailsChildren のバージョンゲートにより、新しいビルドのペイロードがそのまま採用されることはない。v:2 のペイロードでは新しく用意する。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({ v: 2, 'session-1': { 'req-1': 'details-side-task' } }),
@@ -43988,12 +45254,16 @@ describe('App session callbacks', () => {
     await flush();
 
     // v:2 is ignored, so no bound child is reused — a fresh child is created.
+    // v:2 は無視されるので、紐づいた子は再利用されず、新しい子が作成される。
     expect(mockWorkspace.client.createSideTaskSession).toHaveBeenCalledOnce();
   });
 
   it('binds a child per pending question, not per parent session', async () => {
     // R2-5: a binding for one request must not be reused for a different
     // pending question in the same parent — the invariant the feature rests on.
+    //
+    // 日本語
+    // R2-5: ある要求の紐付けを、同じ親の別の保留中の質問に再利用してはならない。これはこの機能が拠って立つ不変条件である。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({ v: 1, 'session-1': { 'req-1': 'child-for-req-1' } }),
@@ -44009,6 +45279,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // A different pending question (req-2) in the same parent session.
+    // 同じ親セッション内の、別の保留中の質問（req-2）。
     await act(async () => {
       testState.blocks = [
         makePendingPermissionBlock({
@@ -44027,6 +45298,9 @@ describe('App session callbacks', () => {
 
     // req-2 has no binding, so a fresh child is provisioned (req-1's child is
     // not reused).
+    //
+    // 日本語
+    // req-2 には紐付けが無いので、新しい子が用意される（req-1 の子は再利用されない）。
     expect(mockWorkspace.client.createSideTaskSession).toHaveBeenCalledOnce();
     const tab = testState.latestArtifactPanelProps?.tabs.find(
       (t) => t.kind === 'side_task',
@@ -44039,6 +45313,9 @@ describe('App session callbacks', () => {
   it('evicts the oldest parent when a new parent exceeds the association cap', async () => {
     // R2-8: seed exactly the cap, then record a NEW parent so the writer's
     // eviction loop actually runs and drops the oldest key.
+    //
+    // 日本語
+    // R2-8: ちょうど上限数までシードし、その後「新しい」親を記録することで、書き込み側の追い出しループを実際に走らせ、最も古いキーを落とす。
     const seeded: Record<string, Record<string, string>> = {};
     for (let i = 0; i < 20; i++)
       seeded[`parent-${i}`] = { 'old-req': `child-${i}` };
@@ -44083,6 +45360,9 @@ describe('App session callbacks', () => {
   it('forgets only the archived child across multiple parent bindings', async () => {
     // R2-13: forgetDetailsChildren must filter by child id across all parents,
     // not rebuild the store — another parent's binding survives.
+    //
+    // 日本語
+    // R2-13: forgetDetailsChildren は、ストアを作り直すのではなく、すべての親にわたって子 ID でフィルタしなければならない。他の親の紐付けは残る。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({
@@ -44134,6 +45414,7 @@ describe('App session callbacks', () => {
     });
 
     // Open the panel (and bind session-1's child) so the archive path is wired.
+    // パネルを開き（session-1 の子を紐付け）、アーカイブ経路が配線されるようにする。
     await act(async () => {
       await testState.latestAskUserQuestionOnAskDetails!();
     });
@@ -44165,6 +45446,11 @@ describe('App session callbacks', () => {
     // R1-4: the writer evicts the oldest key. Re-recording a parent must move
     // it to the newest slot, or a live, frequently used parent is evicted first
     // and its next details click provisions a duplicate child.
+    //
+    // 日本語
+    // R1-4: 書き込み側は最も古いキーを追い出す。親を再記録したら最新の位置に移さなければならない。
+    // さもないと、頻繁に使われている現役の親が最初に追い出され、次の details クリックで重複した子が用意されてしまう。
+    // 【補足】いわゆる LRU（Least Recently Used）方式の追い出し。
     const seeded: Record<string, Record<string, string>> = {};
     for (let i = 0; i < 20; i++)
       seeded[`parent-${i}`] = { 'old-req': `child-${i}` };
@@ -44192,6 +45478,7 @@ describe('App session callbacks', () => {
     });
 
     // A new pending request for parent-0 creates a child and re-records it.
+    // parent-0 への新しい保留中の要求が子を作成し、それを再記録する。
     await act(async () => {
       await testState.latestAskUserQuestionOnAskDetails!();
     });
@@ -44210,6 +45497,9 @@ describe('App session callbacks', () => {
     // R1-5: the reload contract — the association is read once at mount, so a
     // binding persisted by a previous page load must reuse the child without
     // provisioning a new one.
+    //
+    // 日本語
+    // R1-5: リロード時の約束事 — 関連付けはマウント時に 1 回だけ読まれるので、前回のページ読み込みで永続化された紐付けは、新しく用意せずに子を再利用しなければならない。
     window.localStorage.setItem(
       'qwen-code-web-shell-details-children',
       JSON.stringify({ v: 1, 'session-1': { 'req-1': 'details-side-task' } }),
@@ -44244,6 +45534,9 @@ describe('App session callbacks', () => {
   it('refocuses the details tab when another tab is active', async () => {
     // R1-7: repeat clicks must observably focus the details tab, not just avoid
     // provisioning a duplicate. Move focus to another tab first.
+    //
+    // 日本語
+    // R1-7: 繰り返しのクリックは、重複を用意しないだけでなく、目に見える形で details タブにフォーカスしなければならない。先に別のタブへフォーカスを移しておく。
     mockConnection.capabilities.features = ['session_side_task'];
     mockWorkspace.client.createSideTaskSession.mockResolvedValue({
       sessionId: 'details-side-task',
@@ -44272,6 +45565,7 @@ describe('App session callbacks', () => {
     )!.id;
 
     // Activate a different session's side task so focus is elsewhere.
+    // 別のセッションのサイドタスクをアクティブにして、フォーカスを他所に置く。
     act(() => {
       testState.latestArtifactPanelProps?.onOpenSideTask?.({
         sessionId: 'other-session',
@@ -45605,11 +46899,18 @@ describe('App session callbacks', () => {
     // hidden (display:none) while a panel is shown. If a gated tool call
     // arrives while Settings/Status is open, the panel must step aside so the
     // approval is visible instead of the turn hanging behind it.
+    //
+    // 日本語
+    // 回帰テスト: 承認オーバーレイはチャットのフッターにあり、パネル表示中はそれが非表示（display:none）になる。
+    // Settings/Status が開いている間に承認が必要なツール呼び出しが届いたら、ターンが裏で止まらないよう、パネルは道を譲って承認を見えるようにしなければならない。
     const { container, rerender } = renderApp();
     await flush();
 
     // Open the Settings panel via the /settings command; the panel host carries
     // data-testid="inline-panel", so its presence tracks the panel.
+    //
+    // 日本語
+    // /settings コマンドで Settings パネルを開く。パネルのホストは data-testid="inline-panel" を持つので、その有無でパネルの表示を追跡できる。
     testState.prompt = '/settings';
     await clickSubmit(container);
     await flush();
@@ -45618,6 +46919,7 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
 
     // A gated tool call arrives.
+    // 承認が必要なツール呼び出しが届く。
     await act(async () => {
       testState.blocks = [makePendingPermissionBlock()];
       rerender();
@@ -46082,6 +47384,10 @@ describe('App session callbacks', () => {
     // The terminal session paths keep clientId and workspaceCwd while dropping
     // sessionId, so the page's workspace comparison still matches. Only the
     // session gate keeps a dead id off the routes.
+    //
+    // 日本語
+    // 終端セッションの経路では、sessionId は落とすが clientId と workspaceCwd は保持するので、ページのワークスペース比較は一致したまま。
+    // 死んだ ID をルートに渡さないのは、セッションのゲートだけである。
     mockConnection.sessionId = undefined;
     const { container } = renderApp();
     await flush();
@@ -46880,6 +48186,10 @@ describe('App session callbacks', () => {
     // The auto-close effect gates on pendingToolApproval || pendingAskUserApproval;
     // this covers the second branch (ask_user_question resolves to
     // pendingAskUserApproval), whose overlay is also hidden behind the panel.
+    //
+    // 日本語
+    // 自動クローズの effect は pendingToolApproval || pendingAskUserApproval でゲートされる。
+    // これは 2 つ目の分岐（ask_user_question は pendingAskUserApproval になる）をカバーする。そのオーバーレイもパネルの裏に隠れる。
     const { container, rerender } = renderApp();
     await flush();
 
@@ -46905,6 +48215,10 @@ describe('App session callbacks', () => {
     // Covers the activePanel === 'status' branch (DaemonStatusDialog); the other
     // panel tests all open via /settings, so this guards the 'status' literal and
     // confirms the auto-close is panel-type-agnostic.
+    //
+    // 日本語
+    // activePanel === 'status' の分岐（DaemonStatusDialog）をカバーする。他のパネルのテストはすべて /settings で開くので、
+    // これは 'status' というリテラルを守り、自動クローズがパネルの種類に依存しないことを確認する。
     const { container, rerender } = renderApp();
     await flush();
 
@@ -46941,6 +48255,7 @@ describe('App session callbacks', () => {
     const panel = container.querySelector('[data-testid="inline-panel"]');
     expect(panel).not.toBeNull();
     // The panelHost aria-label distinguishes which panel is up.
+    // panelHost の aria-label で、どのパネルが表示されているかを区別する。
     expect(panel?.getAttribute('aria-label')).toBe('Session Overview');
   });
 
@@ -47079,6 +48394,10 @@ describe('App session callbacks', () => {
     // cwd for the missing one. The post-delete landing must stay in the
     // no-workspace area instead of following that fallback into the primary
     // workspace.
+    //
+    // 日本語
+    // #12619: 接続済みのスタンドアロンセッションには接続の cwd が無いので、サイドバー/ピッカーの削除呼び出し箇所は、無い cwd の代わりにプライマリワークスペースの cwd を使う。
+    // 削除後の着地先は、そのフォールバックに従ってプライマリワークスペースに行くのではなく、ワークスペース無しの領域に留まらなければならない。
     mockConnection.sessionContext = { kind: 'standalone' };
     mockConnection.workspaceCwd = '';
     mockConnection.capabilities.features = ['standalone_sessions_v1'];
@@ -47124,6 +48443,11 @@ describe('App session callbacks', () => {
     // undefined when the sidebar reports the removal. Reading the attachment
     // at that point makes the call site return early, and the page keeps
     // showing the deleted transcript with no way to send another prompt.
+    //
+    // 日本語
+    // #12619 のメンテナー検証で得た、実際のスタックでの順序: デーモンは POST /sessions/delete に応答する少し前に終端フレーム `session_closed` を発行するので、
+    // サイドバーが削除を報告する時点で `connection.sessionId` はすでに undefined になっている。
+    // その時点で接続状態を読むと呼び出し箇所が早期 return し、ページは削除済みのトランスクリプトを表示したまま、次のプロンプトを送る手段も無くなる。
     mockWorkspace.capabilities = {
       workspaces: [
         { id: 'primary', cwd: '/tmp/project', primary: true, trusted: true },
@@ -47134,6 +48458,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // The terminal frame lands before the delete response resolves.
+    // 削除レスポンスが解決する前に終端フレームが届く。
     act(() => {
       mockConnection.sessionId = undefined;
       rerender();
@@ -47142,6 +48467,7 @@ describe('App session callbacks', () => {
     expect(mockSessionActions.clearSession).not.toHaveBeenCalled();
 
     // The sidebar reports the removal with the id it captured at confirm time.
+    // サイドバーは、確認時点で捕捉した ID で削除を報告する。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>(
@@ -47195,6 +48521,10 @@ describe('App session callbacks', () => {
     // The daemon cleared the session; the next chat's workspace target now
     // comes from the shell's selected-workspace state, which must stay in
     // the removed session's workspace instead of bouncing to the primary.
+    //
+    // 日本語
+    // デーモンがセッションをクリアした。次のチャットのワークスペース対象はシェルの選択ワークスペース状態から決まり、
+    // それはプライマリに戻るのではなく、削除されたセッションのワークスペースに留まらなければならない。
     mockConnection.sessionId = undefined;
     rerender();
     await flush();
@@ -47539,6 +48869,10 @@ describe('App session callbacks', () => {
     // split, so keyboard/AT can't reach the outer composer/toolbar. Assert the
     // node is present first, so a missing subtree fails rather than passing
     // vacuously through the optional chain.
+    //
+    // 日本語
+    // 外側のチャット部分木は分割の裏で非表示（display:none + aria-hidden）になるので、キーボード/AT は外側のコンポーザー/ツールバーに到達できない。
+    // 先にノードの存在を検証する。そうすれば、部分木が無い場合にオプショナルチェーン（?.）を通って無条件に通過するのではなく、失敗になる。
     const messages = container.querySelector('[data-testid="messages"]');
     expect(messages).not.toBeNull();
     expect(messages?.closest('[aria-hidden="true"]')).not.toBeNull();
@@ -47615,6 +48949,10 @@ describe('App session callbacks', () => {
       // openPanel bumps the classification generation, and the panel-close
       // commit re-runs the non-workspace teardown effect: the pending open
       // started by the click must survive both instead of being superseded.
+      //
+      // 日本語
+      // openPanel は判定の世代を進め、パネルを閉じるコミットはワークスペース以外の後片付け effect を再実行する:
+      // クリックで始まった保留中の open は、置き換えられることなく両方を乗り越えなければならない。
       mockConnection.sessionContext = { kind };
       const { container } = renderApp();
       await flush();
@@ -47677,6 +49015,9 @@ describe('App session callbacks', () => {
     await flush();
     // The seed session is kept, the transiently-failed one is dropped —
     // with a user-visible notice instead of a silent partial split.
+    //
+    // 日本語
+    // シードのセッションは残り、一時的に失敗したものは落とされる。黙って部分的な分割になるのではなく、ユーザーに見える通知が出る。
     expect(
       container.querySelector('[data-testid="split-view-page"]'),
     ).not.toBeNull();
@@ -47763,6 +49104,9 @@ describe('App session callbacks', () => {
       ).toBeNull();
       // While the first open is still classifying, the sidebar already sees
       // the merged pane list mirrored from the live pending open.
+      //
+      // 日本語
+      // 最初の open がまだ判定中の間に、サイドバーはすでに、実行中の保留 open から反映された統合済みのペイン一覧を見ている。
       expect(
         container
           .querySelector('[data-testid="sidebar"]')
@@ -47783,6 +49127,9 @@ describe('App session callbacks', () => {
       ).toBe(expected);
       // One classification per distinct id — merged re-opens reuse the
       // memoized in-flight promise instead of re-classifying the list.
+      //
+      // 日本語
+      // 異なる ID ごとに判定は 1 回: 統合された再 open は、一覧を再判定せずメモ化された進行中の Promise を再利用する。
       expect(mockWorkspace.client.getStandaloneSession).toHaveBeenCalledTimes(
         calls,
       );
@@ -47978,6 +49325,7 @@ describe('App session callbacks', () => {
 
   it('restores a persisted split on load (survives a refresh)', async () => {
     // Simulate the storage left behind by a split that was open before a refresh.
+    // リフレッシュ前に開いていた分割が残したストレージを模擬する。
     saveSplitSessions(['s1', 's2']);
     const { container } = renderApp();
     await flush();
@@ -48003,6 +49351,9 @@ describe('App session callbacks', () => {
     await flush();
     // Restored into the split; leaving via its back button must clear storage
     // so a later refresh doesn't bring the split back uninvited.
+    //
+    // 日本語
+    // 分割に復元された。戻るボタンで抜けたらストレージをクリアしなければならない。そうしないと、後のリフレッシュで分割が勝手に戻ってくる。
     expect(
       container.querySelector('[data-testid="split-view-page"]'),
     ).not.toBeNull();
@@ -48149,6 +49500,9 @@ describe('App session callbacks', () => {
     expect(mockPaneSessionActions.getStats).toHaveBeenCalled();
     // The right panel (floating drawer on split view) opened with the token
     // usage tab and its live data, portaled into document.body.
+    //
+    // 日本語
+    // 右パネル（分割ビューではフローティングのドロワー）が、トークン使用量タブとそのライブデータ付きで開き、document.body にポータルされた。
     expect(document.body.textContent).toContain('Token Usage');
     expect(document.body.textContent).toContain('qwen-plus::hybrid');
     expect(document.body.textContent).toContain('600K');
@@ -48188,6 +49542,9 @@ describe('App session callbacks', () => {
       await flush();
       // The pane opener must bind the pane's own session actions, not the
       // main session's: only the pane mock resolves a renderable payload.
+      //
+      // 日本語
+      // ペインを開く処理は、メインセッションではなくペイン自身のセッション操作に結び付けなければならない: 描画可能なペイロードを返すのはペイン側のモックだけ。
       expect(mockPaneSessionActions.getContextUsage).toHaveBeenCalledWith({
         detail: true,
         silent: true,
@@ -48249,6 +49606,9 @@ describe('App session callbacks', () => {
       ).not.toBeNull();
       // The pane-bound flag must survive serialization, or the reclaim
       // machinery can never recognize the tab after a refresh.
+      //
+      // 日本語
+      // ペインに紐づくことを示すフラグはシリアライズ後も残らなければならない。さもないと、リフレッシュ後に回収の仕組みがそのタブを認識できない。
       const persisted = JSON.parse(
         window.localStorage.getItem('qwen-code-web-shell-right-panel-state') ??
           '{}',
@@ -48951,6 +50311,10 @@ describe('App session callbacks', () => {
     // Sequential ordering: header open in chat view, enter split (seeded with
     // the current session), then the pane opener for the same session must
     // replace the binding so pane removal closes the tab.
+    //
+    // 日本語
+    // 順序立てた流れ: チャットビューでヘッダーから開く、分割に入る（現在のセッションでシード）、その後、同じセッションのペインから開く処理が紐付けを置き換え、
+    // ペインを削除したときにタブが閉じるようにしなければならない。
     mockConnection.sessionId = 's1';
     try {
       const { container } = renderApp({
@@ -48985,6 +50349,7 @@ describe('App session callbacks', () => {
           '{}',
       );
       // One surviving entry, replaced with the pane-bound binding.
+      // 残ったエントリは 1 つで、ペインに紐づいた形に置き換えられている。
       expect(
         persisted['/tmp/project\0s1'].tabs.filter(
           (tab: { kind: string }) => tab.kind === 'context_usage',
@@ -49040,6 +50405,9 @@ describe('App session callbacks', () => {
 
     // Built-in header actions still exist (Local Control QR entry), but the
     // token usage action stays behind its chat-header opt-in.
+    //
+    // 日本語
+    // 組み込みのヘッダー操作（Local Control の QR エントリ）はまだ存在するが、トークン使用量の操作はチャットヘッダー側のオプトインの裏に留まる。
     const actions = container.querySelector(
       '[data-testid="split-header-actions"]',
     );
@@ -49063,6 +50431,9 @@ describe('App session callbacks', () => {
 
     // Click the pane-header QR entry's settings action: leaves split view,
     // opens the Settings panel deep-linked to the Daemon category.
+    //
+    // 日本語
+    // ペインヘッダーの QR エントリの設定操作をクリックする: 分割ビューを抜け、Daemon カテゴリへのディープリンク付きで Settings パネルを開く。
     const qrEntry = container.querySelector<HTMLButtonElement>(
       '[data-testid="split-header-actions"] [aria-label="Mobile access"]',
     );
@@ -49079,6 +50450,9 @@ describe('App session callbacks', () => {
 
     // Close the panel through a non-closePanel path: a gated tool call
     // arriving auto-closes the panel so the approval overlay is visible.
+    //
+    // 日本語
+    // closePanel 以外の経路でパネルを閉じる: 承認が必要なツール呼び出しが届くと、承認オーバーレイを見せるためにパネルが自動で閉じる。
     await act(async () => {
       testState.blocks = [makePendingPermissionBlock()];
       rerender();
@@ -49092,6 +50466,7 @@ describe('App session callbacks', () => {
     });
 
     // A later ordinary Settings open must not inherit the stale deep link.
+    // その後の通常の Settings の open は、古いディープリンクを引き継いではならない。
     testState.prompt = '/settings';
     await clickSubmit(container);
     await flush();
@@ -49342,6 +50717,10 @@ describe('App session callbacks', () => {
     // toPermissionOptions: allow_always first. The allow_once preference in
     // respondToPendingPermission is the only thing keeping a single native
     // Accept from submitting "Allow All Edits".
+    //
+    // 日本語
+    // 編集承認の選択肢は toPermissionOptions が組み立てた送信順（allow_always が先頭）で届く。
+    // ネイティブの Accept 1 回で「Allow All Edits」が送信されないようにしているのは、respondToPendingPermission での allow_once 優先だけである。
     await act(async () => {
       testState.blocks = [
         makePendingPermissionBlock({
@@ -49401,6 +50780,10 @@ describe('App session callbacks', () => {
   // The host votes by id precisely so a stale native diff — one left over from
   // an approval that has already moved on — cannot resolve the current
   // request; nothing pinned the refusal.
+  //
+  // 日本語
+  // R3-15: 要求 ID の完全一致ゲートは、これまで一致する ID でしか通過させたことがなかった。ホストが ID で投票するのは、
+  // 古いネイティブの diff（すでに先へ進んだ承認の残り）が現在の要求を解決できないようにするためなのに、拒否側を固定するテストが無かった。
   it('refuses a native edit approval vote bound to a different request id', async () => {
     let shellApi: WebShellApi | null = null;
     const { rerender } = renderApp({
@@ -49457,6 +50840,7 @@ describe('App session callbacks', () => {
     expect(mockSessionActions.submitPermission).not.toHaveBeenCalled();
 
     // The pending approval is untouched and the matching id still votes.
+    // 保留中の承認には手が付けられず、一致する ID なら引き続き投票できる。
     await act(async () => {
       resolved = await shellApi?.respondToPendingPermission('req-1', 'allow');
       await Promise.resolve();
@@ -50281,6 +51665,11 @@ describe('App session callbacks', () => {
     // scrolling outright — Add Workspace included, which left its confirm
     // buttons unreachable (#14184). Rotating to landscape closed the drawer
     // and dropped the blocker, which is why scrolling appeared to come back.
+    //
+    // 日本語
+    // ドロワーは document レベルで touchmove の抑止処理を入れるが、その許可リストは以前 [data-sidebar-shell] だけを対象にしていた。
+    // ダイアログはその部分木の外にポータルされるので、スマートフォンではドロワーから開いたダイアログがすべてタッチスクロールできなくなっていた。
+    // Add Workspace も含まれ、確定ボタンに到達できなかった（#14184）。横向きに回転するとドロワーが閉じて抑止処理が外れるため、スクロールが戻ったように見えていた。
     const shellRef = createRef<WebShellApi>();
     const { container } = renderApp({ sidebar: true, shellRef });
     await flush();
@@ -50311,11 +51700,15 @@ describe('App session callbacks', () => {
     // A real phone gesture starts on a descendant of the marker — the panel
     // itself is not what scrolls — so pin the closest() walk, not just the
     // marker element.
+    //
+    // 日本語
+    // 本物のスマートフォンの操作はマーカーの子孫要素から始まる（スクロールするのはパネル自体ではない）ので、マーカー要素だけでなく closest() による遡りを固定する。
     const dialogChild = dialog?.firstElementChild ?? null;
     expect(dialogChild).not.toBeNull();
     expect(swipe(dialogChild)).toBe(false);
     expect(swipe(drawer)).toBe(false);
     // The page behind the drawer must stay locked.
+    // ドロワーの背後のページはロックされたままでなければならない。
     expect(swipe(document.body)).toBe(true);
   });
 
@@ -50335,6 +51728,9 @@ describe('App session callbacks', () => {
 
     // Simulate a portaled SessionActionSheet and DropdownMenu mounted outside
     // [data-sidebar-shell].
+    //
+    // 日本語
+    // [data-sidebar-shell] の外にマウントされた、ポータル済みの SessionActionSheet と DropdownMenu を模擬する。
     const sheet = document.createElement('div');
     sheet.setAttribute('data-web-shell-session-action-sheet', '');
     sheet.setAttribute('data-state', 'open');
@@ -50365,6 +51761,9 @@ describe('App session callbacks', () => {
       // Escape fired from the underlying sidebar trigger must not close the
       // mobile sidebar drawer while the session action sheet or dropdown menu
       // is open.
+      //
+      // 日本語
+      // セッション操作シートやドロップダウンメニューが開いている間、下にあるサイドバーのトリガーから発火した Escape で、モバイルのサイドバードロワーを閉じてはならない。
       act(() => {
         drawer!.dispatchEvent(
           new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
@@ -50387,6 +51786,7 @@ describe('App session callbacks', () => {
       ).not.toBeNull();
 
       // Once every overlay is gone, Escape closes the sidebar drawer itself.
+      // すべてのオーバーレイが消えたら、Escape でサイドバードロワー自体が閉じる。
       menu.remove();
       act(() => {
         drawer!.dispatchEvent(
@@ -50417,6 +51817,10 @@ describe('App session callbacks', () => {
     // The sidebar is mocked in this harness, so mount the real dialog beside
     // it: the App drawer guards are document-level and apply to any focusable
     // node outside the shell, exactly like the portaled dialog in production.
+    //
+    // 日本語
+    // このハーネスではサイドバーがモック化されているので、本物のダイアログをその横にマウントする:
+    // App のドロワーのガードは document レベルで、シェルの外にあるあらゆるフォーカス可能ノードに適用される。本番でポータルされるダイアログと全く同じ。
     const searchContainer = document.createElement('div');
     document.body.appendChild(searchContainer);
     const searchRoot = createRoot(searchContainer);
@@ -50459,6 +51863,10 @@ describe('App session callbacks', () => {
     // jsdom has no layout: give the result list real scroll geometry so
     // Radix's scroll lock sees a scrollable ancestor instead of cancelling
     // every touch gesture targeting it.
+    //
+    // 日本語
+    // jsdom にはレイアウトが無い: 結果一覧に本物のスクロール寸法を与え、Radix のスクロールロックが、それを対象とするすべてのタッチ操作をキャンセルするのではなく、
+    // スクロール可能な祖先として認識するようにする。
     const list =
       dialog!.querySelector<HTMLElement>('[role="listbox"]')!.parentElement!;
     list.style.overflowY = 'auto';
@@ -50502,6 +51910,7 @@ describe('App session callbacks', () => {
       );
     });
     // Escape belongs to the dialog; the drawer behind it stays open.
+    // Escape はダイアログのもの。その背後のドロワーは開いたまま。
     expect(onClose).toHaveBeenCalledOnce();
     expect(container.querySelector('[data-sidebar-shell]')).not.toBeNull();
   });
@@ -50577,6 +51986,7 @@ describe('App session callbacks', () => {
       await Promise.resolve();
     });
     // Split closed; the Session Overview panel is shown instead of the chat.
+    // 分割は閉じられ、チャットの代わりに Session Overview パネルが表示されている。
     expect(
       container.querySelector('[data-testid="split-view-page"]'),
     ).toBeNull();
@@ -50618,6 +52028,9 @@ describe('App session callbacks', () => {
 
     // Open the split, then let SplitView report a live pane set (s1,s2,s3) back
     // to the App — the same way real add/remove mirrors up via onPanesChange.
+    //
+    // 日本語
+    // 分割を開き、SplitView にライブのペイン集合（s1,s2,s3）を App へ報告させる。本物の追加/削除が onPanesChange で上へ反映されるのと同じ方法。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="open-split-view"]')
@@ -50632,6 +52045,7 @@ describe('App session callbacks', () => {
     });
 
     // Leave the split (back to the overview)…
+    // 分割を抜ける（概要に戻る）…
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="split-back"]')
@@ -50644,6 +52058,9 @@ describe('App session callbacks', () => {
 
     // …and reopen it from the toolbar. The reported panes must be restored, not
     // reset to empty / the current session (the regression this guards).
+    //
+    // 日本語
+    // …そしてツールバーから再び開く。報告されたペインは、空や現在のセッションにリセットされるのではなく、復元されなければならない（これが守っている回帰）。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="open-split-view"]')
@@ -50727,6 +52144,9 @@ describe('App session callbacks', () => {
 
     // The pane snapshot is gone, but the extra pushed on open keeps the
     // still-open tab renderable instead of orphaning it.
+    //
+    // 日本語
+    // ペインのスナップショットは消えたが、open 時に追加された分により、まだ開いているタブは孤立せず描画可能なまま保たれる。
     expect(document.body.textContent).toContain('Pane artifact');
     expect(document.body.textContent).toContain('10 B');
     expect(document.body.textContent).not.toContain('Artifact not found.');
@@ -50931,6 +52351,9 @@ describe('App session callbacks', () => {
 
     // A transient disconnect keeps the last-good live Artifact snapshot and
     // the open-time row remains renderable through the gap.
+    //
+    // 日本語
+    // 一時的な切断では、最後に正常だったライブの Artifact スナップショットが保持され、open 時の行はその間も描画可能なまま。
     mockConnection.status = 'disconnected';
     await act(async () => {
       rerender();
@@ -50942,6 +52365,7 @@ describe('App session callbacks', () => {
     expect(document.body.textContent).not.toContain('Artifact not found.');
 
     // Reconnecting restores the live list and reconciles the cached copy.
+    // 再接続でライブの一覧が復元され、キャッシュされたコピーと照合される。
     mockConnection.status = 'connected';
     await act(async () => {
       rerender();
@@ -51020,6 +52444,9 @@ describe('App session callbacks', () => {
   it('localizes a registration failure toast for an export reported on the main view', async () => {
     // The main-view registration hook runs in App's own hook body, above the
     // I18nProvider App renders — this pins that its toast is still localized.
+    //
+    // 日本語
+    // メインビューの登録フックは、App が描画する I18nProvider より上の、App 自身のフック本体で動く。それでもトーストがローカライズされていることを固定する。
     mockConnection.capabilities = {
       ...mockConnection.capabilities,
       features: ['session_artifacts'],
@@ -51034,6 +52461,10 @@ describe('App session callbacks', () => {
     try {
       // mockClear in the file's beforeEach keeps stale once-queues; reset the
       // two mocks this chain depends on so hydration cannot stall on residue.
+      //
+      // 日本語
+      // このファイルの beforeEach での mockClear は、古い once 系のキューを残す。この一連の処理が依存する 2 つのモックをリセットし、残骸でハイドレーションが止まらないようにする。
+      // 【補足】mockClear は呼び出し履歴だけを消し、mockResolvedValueOnce などで積んだ値は残る。mockReset はそれも消す。
       mockSessionActions.loadArtifacts.mockReset().mockResolvedValue({
         artifacts: [],
       });
@@ -51078,6 +52509,10 @@ describe('App session callbacks', () => {
     // returns: moved above it, the hook reads the null context default and
     // the dispatch loses its scope. A window listener cannot discriminate
     // (bubbling delivers both shapes), so pin the scope argument itself.
+    //
+    // 日本語
+    // 登録のマウントは、App が返すポータルルートのプロバイダーの「内側」になければならない: その上に移すと、フックはコンテキストのデフォルト値 null を読み、
+    // ディスパッチのスコープが失われる。window のリスナーでは区別できない（バブリングで両方の形が届く）ので、スコープ引数そのものを固定する。
     mockConnection.capabilities = {
       ...mockConnection.capabilities,
       features: ['session_artifacts'],
@@ -51122,6 +52557,9 @@ describe('App session callbacks', () => {
       // App's provider value is the portal root it creates (marked with
       // data-web-shell-portal-root); above the provider the hook reads the
       // null context default instead.
+      //
+      // 日本語
+      // App のプロバイダーの値は App が作るポータルルート（data-web-shell-portal-root の印付き）である。プロバイダーより上では、フックは代わりにコンテキストのデフォルト値 null を読む。
       expect(scope).toBeInstanceOf(HTMLElement);
       expect(
         (scope as HTMLElement).hasAttribute('data-web-shell-portal-root'),
@@ -51195,6 +52633,10 @@ describe('App session callbacks', () => {
       // main-transcript customization carries the flag only when a host
       // supplies the callback. The card's honoring of the flag is pinned by
       // the TurnOutputs DOM tests.
+      //
+      // 日本語
+      // App の hostOwnsArtifactPreview = Boolean(onRightPanelOpen) を固定する: メイントランスクリプトのカスタマイズ設定がこのフラグを持つのは、ホストがコールバックを渡したときだけ。
+      // カードがこのフラグに従うことは TurnOutputs の DOM テストで固定されている。
       renderApp(withHost ? { onRightPanelOpen: vi.fn(() => true) } : {});
       await flush();
       expect(testState.capturedHostOwnsArtifactPreview).toBe(expected);
@@ -51291,6 +52733,7 @@ describe('App session callbacks', () => {
         container.querySelector('[data-testid="split-view-page"]'),
       ).not.toBeNull();
       // The one-shot param is stripped so a reload/exit doesn't force it back.
+      // 1 回限りのパラメータは取り除かれるので、リロードや終了で再び強制されることはない。
       expect(window.location.search).toBe('');
     } finally {
       window.history.pushState({}, '', '/');
@@ -51438,6 +52881,10 @@ describe('App session callbacks', () => {
     // Duplicates and more than MAX_SPLIT_PANES (6) ids drive the explicit-
     // selection branch of openSplitView (dedupe + cap + replace), distinct from
     // the no-selection restore branch covered above.
+    //
+    // 日本語
+    // 重複した ID や MAX_SPLIT_PANES（6）を超える ID は、openSplitView の「明示的な選択」の分岐（重複除去 + 上限 + 置換）を通る。
+    // 上でカバーした「選択無し」の復元分岐とは別物。
     window.history.pushState({}, '', '/?split=s1,s1,s2,s3,s4,s5,s6,s7');
     try {
       const { container } = renderApp();
@@ -51453,6 +52900,9 @@ describe('App session callbacks', () => {
   it('keeps the split view open when an approval becomes pending (unlike the scheduled-tasks page)', async () => {
     // Each split pane owns its own session's approval, so an approval on the
     // outer main session must NOT yank the user out of the split.
+    //
+    // 日本語
+    // 分割の各ペインはそれぞれのセッションの承認を持つので、外側のメインセッションの承認でユーザーを分割から引き剥がしてはならない。
     const { container, rerender } = renderApp();
     await flush();
 
@@ -51476,6 +52926,9 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
     // The outer session's approval overlay must NOT render behind the split —
     // otherwise its global keyboard shortcuts could confirm an unseen approval.
+    //
+    // 日本語
+    // 外側のセッションの承認オーバーレイは分割の裏に描画されてはならない。さもないと、そのグローバルなキーボードショートカットで見えない承認を確定できてしまう。
     expect(
       container.querySelector('[data-testid="approval-overlay"]'),
     ).toBeNull();
@@ -51530,6 +52983,7 @@ describe('App session callbacks', () => {
       const ownerIds = outerPending ? [mockConnection.sessionId!] : [];
       await act(async () => report(ownerIds));
       // Clear setup-time calls so the guard below measures only this rerender.
+      // 準備段階での呼び出しをクリアし、下のガードがこの再描画だけを計測するようにする。
       mockUseDaemonSessionActivityBridge.mockClear();
       rerender();
       expect(testState.latestSplitViewProps!.onPendingPanesChange).toBe(report);
@@ -51587,6 +53041,9 @@ describe('App session callbacks', () => {
   it('surfaces the outer approval as a split notice and returns to chat when clicked', async () => {
     // The overlay is suppressed under the split, so the outer approval would be
     // invisible; a notice banner (with a way back) is the only signal.
+    //
+    // 日本語
+    // 分割中はオーバーレイが抑止されるので、外側の承認は見えなくなる。（戻る手段を持つ）通知バナーが唯一の手がかりになる。
     const { container, rerender } = renderApp();
     await flush();
 
@@ -51613,6 +53070,9 @@ describe('App session callbacks', () => {
     expect(notice).not.toBeNull();
     // Its button leaves the split (mainView -> 'chat') so the approval overlay,
     // which only renders in chat, becomes visible and actionable.
+    //
+    // 日本語
+    // そのボタンで分割を抜ける（mainView -> 'chat'）ので、チャットでしか描画されない承認オーバーレイが見えて操作できるようになる。
     await act(async () => {
       notice!
         .querySelector('button')
@@ -51666,6 +53126,7 @@ describe('App session callbacks', () => {
       await Promise.resolve();
     });
     // Shrinking below the large-screen breakpoint folds the split back to chat.
+    // 大画面のブレークポイントより小さくすると、分割はチャットに折りたたまれる。
     expect(
       container.querySelector('[data-testid="split-view-page"]'),
     ).toBeNull();
@@ -51752,6 +53213,10 @@ describe('App session callbacks', () => {
       // The split folds back to chat, but folding must leave the chat's own
       // connection untouched — switching sessions here would drop its session /
       // git-branch / URL context and break the lossless restore on regrow.
+      //
+      // 日本語
+      // 分割はチャットに折りたたまれるが、その際チャット自身の接続には手を付けてはならない。ここでセッションを切り替えると、
+      // セッション / git ブランチ / URL のコンテキストが失われ、再び広げたときの無損失な復元が壊れる。
       expect(
         container.querySelector('[data-testid="split-view-page"]'),
       ).toBeNull();
@@ -51790,6 +53255,7 @@ describe('App session callbacks', () => {
       ).not.toBeNull();
 
       // Shrinking below the breakpoint folds the split away...
+      // ブレークポイントより小さくすると、分割は折りたたまれて消える…
       await act(async () => {
         large = false;
         changeHandler?.({ matches: false });
@@ -51801,6 +53267,9 @@ describe('App session callbacks', () => {
 
       // ...and growing back past it restores the same split (a transient resize
       // is lossless, not a permanent drop of the panes).
+      //
+      // 日本語
+      // …そして再びそれを超えて広げると、同じ分割が復元される（一時的なリサイズは無損失であり、ペインを恒久的に捨てるものではない）。
       await act(async () => {
         large = true;
         changeHandler?.({ matches: true });
@@ -51929,6 +53398,9 @@ describe('App session callbacks', () => {
 
       // Back is explicit navigation, not a plain dismiss: the folded split
       // must not be restored over the fresh chat.
+      //
+      // 日本語
+      // 「戻る」は単なる閉じる操作ではなく明示的なナビゲーション: 折りたたまれた分割を、新しいチャットの上に復元してはならない。
       await act(async () => {
         container
           .querySelector<HTMLButtonElement>('[data-testid="panel-back"]')
@@ -52037,6 +53509,9 @@ describe('App session callbacks', () => {
 
       // Opening a session is explicit navigation: the folded split must not
       // be restored over the session the user chose.
+      //
+      // 日本語
+      // セッションを開くのは明示的なナビゲーション: 折りたたまれた分割を、ユーザーが選んだセッションの上に復元してはならない。
       await act(async () => {
         await testState.latestSessionOverviewProps?.onOpenSession?.(
           'session-2',
@@ -52102,6 +53577,9 @@ describe('App session callbacks', () => {
 
       // New chat is explicit navigation: the folded split must not be
       // restored over the fresh chat.
+      //
+      // 日本語
+      // New chat は明示的なナビゲーション: 折りたたまれた分割を、新しいチャットの上に復元してはならない。
       await act(async () => {
         container
           .querySelector<HTMLButtonElement>('[data-testid="new-session"]')
@@ -52171,6 +53649,9 @@ describe('App session callbacks', () => {
 
       // Loading a session is explicit navigation: the folded split must not
       // be restored over the session the user chose.
+      //
+      // 日本語
+      // セッションの読み込みは明示的なナビゲーション: 折りたたまれた分割を、ユーザーが選んだセッションの上に復元してはならない。
       await act(async () => {
         container
           .querySelector<HTMLButtonElement>('[data-testid="load-session"]')
@@ -52274,6 +53755,7 @@ describe('App session callbacks', () => {
     const { container } = renderApp();
     await flush();
     // The overview itself is reachable below the breakpoint...
+    // 概要自体はブレークポイント未満でも到達できる…
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>(
@@ -52287,9 +53769,15 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
     // ...but a split cannot exist there, so the panel must not be handed the
     // split action at all.
+    //
+    // 日本語
+    // …しかしそこでは分割は存在し得ないので、パネルに分割操作を渡してはならない。
     expect(testState.latestSessionOverviewProps?.onOpenSplit).toBeUndefined();
     // And a stale capture of the action must not fold-loop a phantom split
     // into existence that growing the window would resurrect.
+    //
+    // 日本語
+    // また、古く捕捉された操作によって、幻の分割が折りたたみループで生成され、ウィンドウを広げたときに復活するようなことがあってはならない。
     await act(async () => {
       testState.latestSessionOverviewProps?.onOpenSplit?.(['s1', 's2']);
       await Promise.resolve();
@@ -52313,6 +53801,9 @@ describe('App session callbacks', () => {
         get matches() {
           // Keep the large-screen (>=1024) query true so the split renders;
           // the >=1200 "sidebar has room" query is the one under test.
+          //
+          // 日本語
+          // 大画面（>=1024）のクエリは true のままにして分割を描画させる。テスト対象は「サイドバーに余裕がある」ことを示す >=1200 のクエリのほう。
           if (query.includes('1200')) return wide;
           return query.includes('min-width');
         },
@@ -52333,9 +53824,11 @@ describe('App session callbacks', () => {
       await flush();
       const sidebar = () => container.querySelector('[data-testid="sidebar"]');
       // Narrow split (< 1200px): the sidebar collapses to free room for panes.
+      // 狭い分割（< 1200px）: ペインのための領域を空けるため、サイドバーが畳まれる。
       expect(sidebar()?.getAttribute('data-collapsed')).toBe('true');
 
       // Grow past 1200px: the sidebar expands again.
+      // 1200px を超えて広げる: サイドバーが再び展開される。
       await act(async () => {
         wide = true;
         changeHandler?.({ matches: true });
@@ -52363,6 +53856,9 @@ describe('App session callbacks', () => {
         ) => {
           // Capture the isLargeScreen (1024px) query specifically — not the
           // separate 1200px split-sidebar query — so flipping it drives the fold.
+          //
+          // 日本語
+          // 別の 1200px の分割サイドバー用クエリではなく、isLargeScreen（1024px）のクエリを特に捕捉し、それを切り替えることで折りたたみを駆動する。
           if (query.includes('1024')) changeHandler = cb;
         },
         removeEventListener: vi.fn(),
@@ -52370,6 +53866,9 @@ describe('App session callbacks', () => {
     });
     // The single chat has no session of its own — the split was entered from a
     // `?split=` deep link — so a naive close would strand on an empty new chat.
+    //
+    // 日本語
+    // 単独のチャットには自身のセッションが無い（分割は `?split=` のディープリンクから入った）ので、単純に閉じると空の新規チャットに取り残されてしまう。
     mockConnection.sessionId = undefined;
     window.history.replaceState(null, '', '/?split=s1,s2');
 
@@ -52388,6 +53887,9 @@ describe('App session callbacks', () => {
 
       // The split folds back to chat and re-attaches to the first pane's
       // session instead of stranding the user on an empty new chat.
+      //
+      // 日本語
+      // 分割はチャットに折りたたまれ、空の新規チャットにユーザーを取り残すのではなく、最初のペインのセッションに再接続する。
       expect(
         container.querySelector('[data-testid="split-view-page"]'),
       ).toBeNull();
@@ -52418,6 +53920,9 @@ describe('App session callbacks', () => {
     });
     // This chat HAS a session of its own — folding must leave it (and its git
     // branch / URL) untouched rather than re-pointing at the split's first pane.
+    //
+    // 日本語
+    // このチャットは自身のセッションを「持っている」: 折りたたみでは分割の最初のペインに向け直すのではなく、それ（と git ブランチ / URL）に手を付けずに残さなければならない。
     mockConnection.sessionId = 'own-session';
     window.history.replaceState(null, '', '/?split=s1,s2');
 
@@ -52437,6 +53942,9 @@ describe('App session callbacks', () => {
 
       // Folded back to chat, but the guard kept the existing session — no
       // re-point to the first pane.
+      //
+      // 日本語
+      // チャットに折りたたまれたが、ガードが既存のセッションを保持した。最初のペインへの向け直しは無い。
       expect(
         container.querySelector('[data-testid="split-view-page"]'),
       ).toBeNull();
@@ -52449,6 +53957,9 @@ describe('App session callbacks', () => {
   it('keeps the Session Overview open when the screen shrinks below the breakpoint', async () => {
     // The table handles narrow widths itself, so only split view remains gated
     // by the large-screen breakpoint.
+    //
+    // 日本語
+    // テーブルは狭い幅を自分で処理するので、大画面ブレークポイントでゲートされるのは分割ビューだけになる。
     let large = true;
     let changeHandler: ((event: { matches: boolean }) => void) | undefined;
     Object.defineProperty(window, 'matchMedia', {
@@ -52519,6 +54030,9 @@ describe('App session callbacks', () => {
   it('dismisses the Scheduled Tasks page when an approval becomes pending', async () => {
     // The scheduled-tasks fullPage overlay covers the chat footer where the
     // approval renders, so an approval must close it too (like the panel).
+    //
+    // 日本語
+    // スケジュールタスクの fullPage オーバーレイは承認が描画されるチャットフッターを覆うので、承認が来たらそれも閉じなければならない（パネルと同様）。
     const { container, rerender } = renderApp();
     await flush();
 
@@ -52543,6 +54057,10 @@ describe('App session callbacks', () => {
     // Regression: both are full-pane views; the Scheduled Tasks fullPage is a
     // position:absolute overlay, so opening Daemon Status while it was up left
     // the panel rendered *behind* it — the button looked dead.
+    //
+    // 日本語
+    // 回帰テスト: どちらもペイン全体を使うビュー。Scheduled Tasks の fullPage は position:absolute のオーバーレイなので、
+    // それが表示中に Daemon Status を開くとパネルがその「背後」に描画され、ボタンが効かないように見えていた。
     const { container } = renderApp();
     await flush();
 
@@ -52590,6 +54108,10 @@ describe('App session callbacks', () => {
   it('keeps the panel open when transcript blocks carry no actionable approval', async () => {
     // Negative control: a resolved permission is not actionable, so the panel
     // must stay put (guards against an unconditional "close on any block").
+    //
+    // 日本語
+    // 陰性対照（negative control）: 解決済みの権限要求は操作対象ではないので、パネルはそのまま留まらなければならない
+    // （「何かブロックがあれば無条件に閉じる」実装を防ぐ）。
     const { container, rerender } = renderApp();
     await flush();
 
@@ -52616,6 +54138,10 @@ describe('App session callbacks', () => {
     // flips false. Unless dialogOpen also keys off the pending approval,
     // useComposerCore refocuses the composer and ToolApproval — which ignores
     // keys from editable targets — stops responding to its approval shortcuts.
+    //
+    // 日本語
+    // 回帰テスト: 承認のためにパネルが自動で閉じた後、interactionBlocked は false になる。dialogOpen も保留中の承認を条件にしていないと、
+    // useComposerCore がコンポーザーにフォーカスを戻してしまい、編集可能な要素からのキーを無視する ToolApproval が承認ショートカットに反応しなくなる。
     mockWorkspace.capabilities = {
       workspaceCwd: '/tmp/project',
       features: ['voice_transcribe'],
@@ -52669,6 +54195,10 @@ describe('App session callbacks', () => {
     // overlay in the chat footer, hiding it — and, for the approval-mode picker,
     // let the user yolo-approve an unseen tool call. /model (no arg) opens the
     // picker; an approval must dismiss it.
+    //
+    // 日本語
+    // DialogShell のサブダイアログが開いたままだと、チャットフッターの承認オーバーレイの上に（背景ごと）重なって隠してしまう。
+    // さらに承認モード選択の場合、ユーザーが見えないツール呼び出しを yolo（全自動）承認できてしまう。/model（引数無し）は選択ダイアログを開くので、承認はそれを閉じなければならない。
     const { container, rerender } = renderApp();
     await flush();
 
@@ -52690,6 +54220,9 @@ describe('App session callbacks', () => {
   it('opens the Changes dialog for /diff and does not forward it to the agent', async () => {
     // /diff is intercepted locally — it opens the working-tree Changes dialog
     // rather than being forwarded to the daemon/agent as a prompt.
+    //
+    // 日本語
+    // /diff はローカルで横取りされる: プロンプトとしてデーモン/エージェントに転送されるのではなく、作業ツリーの Changes ダイアログを開く。
     const { container } = renderApp();
     await flush();
 
@@ -52723,6 +54256,7 @@ describe('App session callbacks', () => {
 
   it('does not open the Pull requests dialog for /prs without the capability', async () => {
     // Default capabilities carry no features — /prs only shows a toast.
+    // デフォルトの能力には機能（features）が無い。/prs はトーストを表示するだけ。
     const { container } = renderApp();
     await flush();
 
@@ -52738,6 +54272,10 @@ describe('App session callbacks', () => {
     // Focus itself is owned by ToolApproval/AskUserQuestion (covered by their
     // own tests); the app's job is to render the overlay and tell it to grab
     // focus (keyboardActive) once it's the topmost surface.
+    //
+    // 日本語
+    // フォーカス自体は ToolApproval/AskUserQuestion が担当する（それぞれのテストでカバー済み）。App の仕事は、オーバーレイを描画し、
+    // それが最前面になったらフォーカスを取るよう伝える（keyboardActive）ことである。
     const { rerender } = renderApp();
     await flush();
 
@@ -52757,6 +54295,9 @@ describe('App session callbacks', () => {
     // Symmetric to the ToolApproval case: guards against askUserOverlayVisible
     // being mis-derived (e.g. from pendingToolApproval) so the question overlay
     // would never pull focus.
+    //
+    // 日本語
+    // ToolApproval のケースと対称: askUserOverlayVisible が誤って（例: pendingToolApproval から）導出され、質問オーバーレイがフォーカスを取らなくなることを防ぐ。
     const { rerender } = renderApp();
     await flush();
 
@@ -52893,6 +54434,10 @@ describe('App session callbacks', () => {
     // (the approval owns the keyboard); when the approval later resolves with no
     // panel to return to, focus must come back to the composer rather than being
     // orphaned on <body>.
+    //
+    // 日本語
+    // 回帰テスト: パネルの自動クローズ時、エディタのフォーカスは意図的にスキップされる（承認がキーボードを所有するため）。
+    // その後、戻るべきパネルが無い状態で承認が解決したら、フォーカスは <body> に取り残されるのではなく、コンポーザーに戻らなければならない。
     const { container, rerender } = renderApp();
     await flush();
     testState.prompt = '/settings';
@@ -53043,6 +54588,9 @@ describe('App session callbacks', () => {
 
     // An approval surfacing force-closes the panel; the sidebar section must
     // follow back to the session instead of pinning the closed panel's column.
+    //
+    // 日本語
+    // 承認が表示されるとパネルは強制的に閉じられる。サイドバーのセクションは、閉じたパネルの列に固定されたままではなく、セッションへ戻らなければならない。
     await act(async () => {
       testState.blocks = [makePendingPermissionBlock()];
       rerender();
@@ -53076,6 +54624,9 @@ describe('App session callbacks', () => {
 
     // Opening a conversation closes the panel; the Channels column and its
     // rail selection must survive instead of snapping back to Home.
+    //
+    // 日本語
+    // 会話を開くとパネルが閉じる。Channels の列とそのレールでの選択は、Home に戻ってしまうのではなく、維持されなければならない。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="load-session"]')!
@@ -53108,6 +54659,9 @@ describe('App session callbacks', () => {
 
     // The explicit Home choice must stick: the panel close must not revert
     // the section to the Live session default.
+    //
+    // 日本語
+    // 明示的に Home を選んだら、それが維持されなければならない: パネルを閉じても、セクションを Live セッションのデフォルトに戻してはならない。
     await act(async () =>
       container
         .querySelector<HTMLButtonElement>('[data-testid="open-home"]')!
@@ -53139,6 +54693,9 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
     // 'split' must not leak as a sidebar page: a wide split keeps the home
     // column (the folded-rail path is driven by the collapsed prop instead).
+    //
+    // 日本語
+    // 'split' がサイドバーのページとして漏れてはならない: 幅の広い分割では home の列が維持される（折りたたまれたレールの経路は collapsed prop で駆動される）。
     expect(sidebarPage()).toBe('home');
   });
 
@@ -53246,6 +54803,10 @@ describe('App session callbacks', () => {
       // a tap that only navigates must not write the desktop collapse
       // preference; restoring a genuinely collapsed rail is the sidebar's own
       // responsibility through openNavigation.
+      //
+      // 日本語
+      // レールの Home エントリは、強制的に開かれたドロワー内でもタップ可能なまま。ナビゲーションするだけのタップで、デスクトップの「畳む」設定を書き込んではならない。
+      // 本当に畳まれたレールを元に戻すのは、openNavigation を通じたサイドバー自身の責務である。
       expect(
         container.querySelector('[data-sidebar-shell][role="dialog"]'),
       ).toBeNull();
@@ -53280,6 +54841,9 @@ describe('App session callbacks', () => {
     await flush();
     // The mocked sidebar never registers its slot, so the composer's voice
     // button has no portal target until the Live page header offers one.
+    //
+    // 日本語
+    // モックのサイドバーは自分のスロットを登録しないので、Live ページのヘッダーがスロットを提供するまで、コンポーザーの音声ボタンにはポータル先が無い。
     expect(
       testState.latestChatEditorProps?.liveVoicePortalContainer ?? null,
     ).toBeNull();
@@ -53332,6 +54896,9 @@ describe('App session callbacks', () => {
     { sessionId: 's1', text: '/auth' },
     // The daemon resolves altNames and tolerates whitespace after the slash;
     // the interception must match that or these slip through to the daemon.
+    //
+    // 日本語
+    // デーモンは altNames（別名）を解決し、スラッシュの後の空白も許容する: 横取り処理もそれに合わせないと、これらがすり抜けてデーモンに届いてしまう。
     { sessionId: undefined, text: '/login' },
     { sessionId: 's1', text: '/login' },
     { sessionId: undefined, text: '/connect' },
@@ -53346,6 +54913,9 @@ describe('App session callbacks', () => {
       const onSlashCommand = vi.fn(() => false);
       // No hiddenSlashCommands pre-filter here: the allowAdd clause itself
       // must be what removes /auth from the suggestion list.
+      //
+      // 日本語
+      // ここでは hiddenSlashCommands による事前フィルタは無い: 候補一覧から /auth を取り除くのは allowAdd の条件そのものでなければならない。
       const { container } = renderApp({
         modelManagement: { allowAdd: false, allowDelete: false },
         onSlashCommand,
@@ -53361,6 +54931,9 @@ describe('App session callbacks', () => {
       // The host's documented override runs before the refusal; '/ auth'
       // never reaches it because the handler pattern needs a token right
       // after the slash.
+      //
+      // 日本語
+      // ホストの文書化された上書き（override）は拒否より先に実行される。'/ auth' はそこに届かない。ハンドラーのパターンはスラッシュの直後にトークンを必要とするため。
       expect(onSlashCommand).toHaveBeenCalledTimes(text === '/ auth' ? 0 : 1);
       expect(onToast).toHaveBeenCalledWith(
         'info',
@@ -53411,10 +54984,12 @@ describe('App session callbacks', () => {
     });
     await flush();
     // The shadowing project command stays advertised …
+    // 覆い隠す（shadowing）プロジェクトコマンドは引き続き提示される…
     expect(testState.latestChatEditorProps?.commands).toEqual(
       expect.arrayContaining([expect.objectContaining({ name: 'login' })]),
     );
     // … while the builtin auth entry it shadows part of stays hidden.
+    // …一方で、それが一部を覆い隠す組み込みの auth エントリは非表示のまま。
     expect(testState.latestChatEditorProps?.commands).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ name: 'auth' })]),
     );
@@ -53647,6 +55222,7 @@ describe('App session callbacks', () => {
       container.querySelector('[data-testid="model-select"]'),
     ).not.toBeNull();
     // A still-including presentation update must not close the open picker.
+    // 引き続き含める（still-including）表示更新で、開いている選択ダイアログを閉じてはならない。
     rerender({ settings: { includeItems: ['setting:fast-model'] } });
     await flush();
     expect(
@@ -53700,6 +55276,7 @@ describe('App session callbacks', () => {
       container.querySelector('[data-testid="model-select"]'),
     ).not.toBeNull();
     // A still-including presentation update must not close the open picker.
+    // 引き続き含める（still-including）表示更新で、開いている選択ダイアログを閉じてはならない。
     rerender({ settings: { includeItems: ['setting:voice-model'] } });
     await flush();
     expect(
@@ -53827,6 +55404,9 @@ describe('App session callbacks', () => {
     await flush();
     // Start the settings Voice picker with the status fetch in flight, so
     // 'voiceModel' stays in the settings-dialog key ref.
+    //
+    // 日本語
+    // 状態取得が進行中のまま設定の Voice 選択を開始し、'voiceModel' が設定ダイアログのキー用 ref に残るようにする。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="open-voice-model"]')
@@ -53834,6 +55414,7 @@ describe('App session callbacks', () => {
       await Promise.resolve();
     });
     // /model opens a 'main' picker without touching the settings-dialog key.
+    // /model は設定ダイアログのキーに触れずに 'main' の選択ダイアログを開く。
     testState.prompt = '/model';
     await clickSubmit(container);
     await flush();
@@ -53843,6 +55424,7 @@ describe('App session callbacks', () => {
     rerender({ settings: { excludeItems: ['setting:voice-model'] } });
     await flush();
     // The exclusion owns only the voice picker; the /model picker stays.
+    // 除外が担当するのは音声の選択ダイアログだけ。/model の選択ダイアログは残る。
     expect(
       container.querySelector('[data-testid="model-select"]'),
     ).not.toBeNull();
@@ -53871,6 +55453,9 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
     // A /model sub-path that only writes a setting opens no dialog, so it
     // must not clear the key that arms exclusion for the open dialog.
+    //
+    // 日本語
+    // 設定を書き込むだけの /model のサブ経路はダイアログを開かないので、開いているダイアログに対する除外を準備しているキーをクリアしてはならない。
     testState.prompt = '/model --vision qwen-vl-max';
     await clickSubmit(container);
     await flush();
@@ -54094,6 +55679,7 @@ describe('App session callbacks', () => {
       container.querySelector('[data-testid="model-select"]'),
     ).not.toBeNull();
     // The command takes over the picker surface and clears the settings key.
+    // コマンドが選択ダイアログの表示面を引き継ぎ、設定のキーをクリアする。
     testState.prompt = '/model --fast';
     await clickSubmit(container);
     await flush();
@@ -54143,6 +55729,9 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
     // /auth takes over only the Add Model surface, so the fast picker's
     // settings key must stay armed and the exclusion must still close it.
+    //
+    // 日本語
+    // /auth が引き継ぐのは Add Model の表示面だけなので、高速モデル選択の設定キーは準備されたままで、除外によってそれが閉じられなければならない。
     testState.prompt = '/auth';
     await clickSubmit(container);
     await flush();
@@ -54174,6 +55763,9 @@ describe('App session callbacks', () => {
     await flush();
     // The command opens the auth dialog over the picker without closing it, so
     // the close in the exclusion case above must come from the exclusion.
+    //
+    // 日本語
+    // コマンドは選択ダイアログを閉じずにその上に認証ダイアログを開く。そのため、上の除外ケースでの「閉じる」は除外によるものでなければならない。
     expect(
       container.querySelector('[data-testid="model-select"]'),
     ).not.toBeNull();
@@ -54342,6 +55934,7 @@ describe('App session callbacks', () => {
         container.querySelector('[data-testid="model-select"]'),
       ).not.toBeNull();
       // The command takes over the vision surface and disarms the settings key.
+      // コマンドがビジョン（vision）の表示面を引き継ぎ、設定キーを解除する。
       testState.prompt = '/model --vision';
       await clickSubmit(container);
       await flush();
@@ -54377,6 +55970,9 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
     // The bare command opens the main picker but owns no settings surface, so
     // the fallbacks dialog's exclusion key must stay armed.
+    //
+    // 日本語
+    // 引数無しのコマンドはメインの選択ダイアログを開くが、設定の表示面は所有しない。そのため fallbacks ダイアログの除外キーは準備されたままでなければならない。
     testState.prompt = '/model';
     await clickSubmit(container);
     await flush();
@@ -54413,6 +56009,9 @@ describe('App session callbacks', () => {
     ).not.toBeNull();
     // The command's picker refuses to open over an open model dialog, so the
     // settings-launched picker keeps its exclusion key and still closes.
+    //
+    // 日本語
+    // コマンドの選択ダイアログは開いているモデルダイアログの上には開かないので、設定から開いた選択ダイアログは除外キーを保持したまま閉じられる。
     testState.prompt = '/model --voice';
     await clickSubmit(container);
     await flush();
@@ -54488,6 +56087,7 @@ describe('App session callbacks', () => {
     await flush();
 
     // Open the fast-model picker from Settings, then pick a model.
+    // Settings から高速モデルの選択ダイアログを開き、モデルを選ぶ。
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="open-fast-model"]')
@@ -54510,6 +56110,9 @@ describe('App session callbacks', () => {
       mockSessionActions.sendPrompt.mock.calls.some(
         // Workspace tab → the command carries the --project scope flag so the
         // fast-model choice persists to workspace settings, not the default.
+        //
+        // 日本語
+        // Workspace タブ → コマンドに --project スコープのフラグが付き、高速モデルの選択はデフォルトではなくワークスペースの設定に保存される。
         (c) => c[0] === '/model --fast fast-model-x --project',
       ),
     ).toBe(true);
@@ -54635,6 +56238,9 @@ describe('App session callbacks', () => {
       );
       // The switch has to reach the interface, not just the write: the
       // optimistic apply is what the user sees while the turn keeps running.
+      //
+      // 日本語
+      // 切り替えは書き込みだけでなく画面にも届かなければならない: ターンが動き続けている間、ユーザーが目にするのは楽観的反映（optimistic apply）である。
       expect(onLanguageResolved).toHaveBeenCalledWith('en');
       expect(mockSessionActions.sendPrompt).not.toHaveBeenCalled();
       expect(onToast).not.toHaveBeenCalledWith('error', expect.anything());
@@ -55221,6 +56827,7 @@ describe('App session callbacks', () => {
       }>;
 
     // The default Settings surface reads the session workspace, not primary.
+    // デフォルトの Settings 画面は、プライマリではなくセッションのワークスペースを読む。
     expect(workspaceSelect().props.value).toBe('/work/secondary');
     expect(directories().props.workspaceCwd).toBe('/work/secondary');
 
@@ -55254,6 +56861,7 @@ describe('App session callbacks', () => {
     expect(workspaceSelect().props.value).toBe('/work/secondary');
     expect(directories().props.workspaceCwd).toBe('/work/secondary');
     // Selecting the session workspace again unmounts the secondary bridge.
+    // セッションのワークスペースを再び選ぶと、セカンダリのブリッジはアンマウントされる。
     expect(testState.latestSettingsHookOptions).toEqual({
       autoLoad: true,
       enabled: true,
@@ -55757,6 +57365,9 @@ describe('App session callbacks', () => {
   it('closes an open panel when resuming a session via /resume', async () => {
     // Resuming a session must surface that chat, not leave it hidden behind an
     // open Settings/Status panel — mirrors createNewSession / loadSidebarSession.
+    //
+    // 日本語
+    // セッションを再開したら、開いている Settings/Status パネルの裏に隠したままにせず、そのチャットを表示しなければならない。createNewSession / loadSidebarSession と同じ動作。
     const { container } = renderApp();
     await flush();
 
@@ -56204,6 +57815,10 @@ describe('App session callbacks', () => {
     // connection's session context only goes when the caller asks to drop it
     // — which is exactly what the leave-Live fallback has to do, because an
     // undefined pending context means "inherit from the connection".
+    //
+    // 日本語
+    // 本番の `clearSession` を再現する: セッション ID は常に消えるが、接続のセッションコンテキストは呼び出し側が落とすよう求めたときだけ消える。
+    // これはまさに Live から離れる際のフォールバックが行うべきこと。保留中のコンテキストが undefined だと「接続から引き継ぐ」という意味になるため。
     mockSessionActions.clearSession.mockImplementation(
       async (options?: { dropSessionContext?: boolean }) => {
         mockConnection.sessionId = undefined;
@@ -56639,6 +58254,7 @@ describe('App session callbacks', () => {
   });
 });
 
+// 【補足】プロンプト送信失敗時の再試行の検証。配達不明（uncertain）表示、idempotencyKey（冪等性キー）の再利用、自動クリアの条件など。
 describe('App prompt send failure retry', () => {
   it('does not mark delivery unknown when lazy session creation fails before prompt admission', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -56799,6 +58415,7 @@ describe('App prompt send failure retry', () => {
     ).not.toBeNull();
 
     // Auto-clears once an assistant reply lands.
+    // アシスタントの返答が届くと自動でクリアされる。
     act(() => {
       testState.blocks = [
         { id: 'u1', kind: 'user', text: 'hello' },
@@ -56815,6 +58432,7 @@ describe('App prompt send failure retry', () => {
     ).toBeNull();
 
     // Resend path also reuses the same idempotencyKey when clicked directly.
+    // 直接クリックした場合も、再送信経路は同じ idempotencyKey（冪等性キー）を再利用する。
     const secondSend = deferred<void>();
     mockSessionActions.sendPrompt.mockImplementationOnce((_text, options) => {
       testState.blocks = [{ id: 'u2', kind: 'user', text: 'second' }];
@@ -56846,6 +58464,7 @@ describe('App prompt send failure retry', () => {
     ).toBe(secondKey);
 
     // Auto-clears if daemon binds promptId on the user block.
+    // デーモンがユーザーブロックに promptId を紐付けたら自動でクリアされる。
     const thirdSend = deferred<void>();
     mockSessionActions.sendPrompt.mockImplementationOnce((_text, options) => {
       testState.blocks = [{ id: 'u3', kind: 'user', text: 'third' }];
@@ -57339,6 +58958,10 @@ describe('App prompt send failure retry', () => {
     // for it; daemon retry semantics skip that record and would drop the
     // turn's user message from the transcript. The retry must reuse the
     // prepared payload without forwarding `retry` to the daemon.
+    //
+    // 日本語
+    // 失敗したプロンプトは一度も受け付けられていないので、それに対するユーザーメッセージの記録は存在しない。デーモンの再試行（retry）の意味論はその記録を飛ばすので、
+    // ターンのユーザーメッセージがトランスクリプトから落ちてしまう。再試行は `retry` をデーモンに渡さず、準備済みのペイロードを再利用しなければならない。
     expect(prepareSubmit).toHaveBeenCalledOnce();
     expect(mockSessionActions.sendPrompt).toHaveBeenLastCalledWith(
       'prepared hello',
@@ -58794,6 +60417,7 @@ describe('App prompt send failure retry', () => {
   });
 });
 
+// 【補足】PR ウォッチ（Pull Request の監視）ページの提示条件の検証。デーモンがウォッチ一覧を返すときだけページと状態を出す。
 describe('App PR watches page', () => {
   it('offers the page and the watch state on task cards only when the daemon lists watches', async () => {
     const { container, rerender } = renderApp();
@@ -58839,6 +60463,7 @@ describe('App PR watches page', () => {
     expect(typeof testState.latestPrWatchesProps?.onRunPrompt).toBe('function');
 
     // A daemon that stops listing watches leaves no page to show.
+    // ウォッチ（watch）の一覧を返さなくなったデーモンでは、表示するページが無い。
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
       features: [],
@@ -58849,6 +60474,7 @@ describe('App PR watches page', () => {
       container.querySelector('[data-testid="pr-watches-page"]'),
     ).toBeNull();
     // The view itself goes back to the chat, not only its page.
+    // ページだけでなく、ビュー自体もチャットに戻る。
     expect(
       container
         .querySelector('[data-testid="sidebar"]')
@@ -58857,11 +60483,14 @@ describe('App PR watches page', () => {
   });
 });
 
+// 【補足】別コンテキスト（スタンドアロン/Live の会話）から PR ウォッチを開始・復元する処理の検証。信頼済みでないワークスペースの拒否、
+// 手動実行との競合時の AbortError など。
 describe('App PR watches from another context', () => {
   it.each(['standalone', 'live'] as const)(
     "restores a watch's session in its workspace from a %s conversation",
     async (kind) => {
       // One ordinary workspace; the current conversation is not in it.
+      // 通常のワークスペースが 1 つ。現在の会話はそこに含まれない。
       mockWorkspace.capabilities = {
         ...mockWorkspace.capabilities,
         features: ['autofix_pr_watches'],
@@ -59104,6 +60733,7 @@ describe('App PR watches from another context', () => {
     expect(timeoutErr).toBeInstanceOf(Error);
 
     // Subsequent ordinary send on a fresh draft must NOT inherit the timed-out title.
+    // その後の新しい下書きでの通常の送信は、タイムアウトしたタイトルを引き継いではならない。
     mockConnection.sessionId = undefined;
     mockSessionActions.createSession.mockResolvedValue({
       sessionId: 'ordinary-session',
@@ -59117,6 +60747,7 @@ describe('App PR watches from another context', () => {
     );
 
     // Unmounting while a latch waits rejects with AbortError instead of hanging.
+    // ラッチ待ちの間にアンマウントすると、ハングせずに AbortError で reject される。
     mockConnection.sessionId = 'stuck-again';
     let unmountErr: unknown;
     let unmountPromise!: Promise<void>;
@@ -59178,6 +60809,7 @@ describe('App PR watches from another context', () => {
     const { onStartWatch, onRunPrompt } = testState.latestPrWatchesProps!;
 
     // R2-1: runTaskManually superseding a waiting onStartWatch rejects it immediately with AbortError.
+    // R2-1: runTaskManually が待機中の onStartWatch を置き換えると、それを即座に AbortError で reject する。
     let supersededByBoundErr: unknown;
     let firstWaiting!: Promise<void>;
     await act(async () => {
@@ -59206,6 +60838,10 @@ describe('App PR watches from another context', () => {
     // R2-6 + R2-8: superseding a waiting start for the SAME PR #42 rejects the
     // first with AbortError without clearing the winning run's carried title
     // and without showing a failure toast.
+    //
+    // 日本語
+    // R2-6 + R2-8: 同じ PR #42 に対する待機中の開始を置き換えると、最初のものを AbortError で reject するが、
+    // 勝った実行が持つタイトルはクリアせず、失敗のトーストも表示しない。
     mockConnection.sessionId = 'existing-session';
     mockSessionActions.renameSession.mockClear();
     let firstSamePrErr: unknown;
@@ -59247,6 +60883,7 @@ describe('App PR watches from another context', () => {
     );
 
     // R2-9: timeout rejects with localized zh-CN copy instead of raw English.
+    // R2-9: タイムアウトは生の英語ではなく、ローカライズされた zh-CN の文言で reject する。
     mockConnection.sessionId = 'stuck-zh';
     rerender();
     let zhTimeoutErr: unknown;
@@ -59269,6 +60906,9 @@ describe('App PR watches from another context', () => {
 
     // B2 concurrency: if Run 1's clearSession resolves AFTER Run 2 starts,
     // Run 1 aborts without clobbering Run 2's latch or carried title.
+    //
+    // 日本語
+    // B2 並行性: Run 1 の clearSession が Run 2 の開始「後」に解決した場合、Run 1 は Run 2 のラッチや持ち越しタイトルを壊さずに中断する。
     let resolveClear1!: () => void;
     mockSessionActions.clearSession
       .mockImplementationOnce(
@@ -59328,6 +60968,8 @@ describe('App PR watches from another context', () => {
   });
 });
 
+// 【補足】/goal コマンドと Goals 機能の検証。Goals ページの表示、ゴール作成のためのセッション確保の順序、ラッチ（多重実行防止フラグ）、
+// 古い応答の破棄、エラーのローカライズなど。
 describe('App /goal command', () => {
   it('opens the Goals page for a bare /goal instead of sending a prompt', async () => {
     const { container } = renderApp();
@@ -59349,6 +60991,11 @@ describe('App /goal command', () => {
   // positioning context (position: relative) whenever a full-page view is
   // shown. If the views ever move out of the padded shell, the desktop drag
   // strip overlaps their header controls — pin the ancestor chain.
+  //
+  // 日本語
+  // macOS のオーバーレイ型タイトルバーの余白は `.contextShell` の padding-top にある。それが絶対配置の `.fullPage` ビューに届くのは、
+  // それらがチャットペイン内にマウントされ、全画面ページのビュー表示中はチャットペインが `chatPaneShowingPage` の配置コンテキスト（position: relative）を持つからに過ぎない。
+  // ビューが余白付きシェルの外に移ると、デスクトップのドラッグ用帯がヘッダーのコントロールに重なってしまう。祖先の連なりを固定する。
   it('keeps full-page views inside the positioned chat pane under the padded shell', async () => {
     const { container } = renderApp();
     await flush();
@@ -59421,6 +61068,10 @@ describe('App /goal command', () => {
     // disabled state, so without this refusal both controls read the same
     // snapshot, stamp the same expected revision, and the daemon rejects the
     // loser with a 409 surfaced as "Failed to …the goal".
+    //
+    // 日本語
+    // 帯（strip）はコントロールの実行中にボタンを無効化するが、コンポーザーには無効状態が無い。この拒否が無いと、両方のコントロールが同じスナップショットを読んで
+    // 同じ期待リビジョンを付け、デーモンは負けた側を 409 で拒否し、それが「Failed to …the goal」として表示されてしまう。
     const pendingControl = deferred<{
       snapshot: ReturnType<typeof activeGoalSnapshot>;
     }>();
@@ -59625,6 +61276,9 @@ describe('App /goal command', () => {
   it('installs the allocated-session Goal before its re-sync resolves', async () => {
     // `workspaceActions.controlGoal` does not write `connection.goalState`, so
     // install the create response without waiting for the follow-up GET.
+    //
+    // 日本語
+    // `workspaceActions.controlGoal` は `connection.goalState` を書き込まないので、後続の GET を待たずに作成レスポンスを反映する。
     const active = activeGoalSnapshot('first objective');
     mockConnection.sessionId = undefined;
     mockSessionActions.createSession.mockResolvedValueOnce({
@@ -59638,6 +61292,7 @@ describe('App /goal command', () => {
       snapshot: active,
     });
     // The re-sync never resolves: the create response has to stand on its own.
+    // 再同期は決して解決しない: 作成レスポンスだけで成り立たなければならない。
     mockSessionActions.getGoal.mockImplementationOnce(
       () => new Promise(() => {}),
     );
@@ -59658,6 +61313,9 @@ describe('App /goal command', () => {
     expect(testState.queuedPromptHoldHistory.at(-1)).toBe(false);
     // The App's own snapshot drives the strip; asserting only the connection
     // state would re-read what this test's mock wrote.
+    //
+    // 日本語
+    // 帯を動かすのは App 自身のスナップショット。接続の状態だけを検証すると、このテストのモックが書いたものを読み直すだけになる。
     expect(
       container.querySelector('[data-testid="goal-status-strip"]'),
     ).not.toBeNull();
@@ -59682,6 +61340,10 @@ describe('App /goal command', () => {
     // Returning true wipes the composer, so a control that cannot run without
     // a session has to be refused before that happens — the async path would
     // otherwise clear the text and leave only a toast.
+    //
+    // 日本語
+    // true を返すとコンポーザーが消去されるので、セッション無しでは実行できないコントロールは、その前に拒否しなければならない。
+    // さもないと非同期経路がテキストを消してしまい、トーストだけが残る。
     mockConnection.sessionId = undefined;
     renderApp();
     await flush();
@@ -59707,6 +61369,10 @@ describe('App /goal command', () => {
     // `formatError` prefers `error.message`, so a hardcoded English string in
     // the parser would reach the toast untranslated. Localized copy comes from
     // the dictionaries, which the zh-CN mount below exercises.
+    //
+    // 日本語
+    // `formatError` は `error.message` を優先するので、パーサー内のハードコードされた英語の文字列は翻訳されずにトーストに届いてしまう。
+    // ローカライズされた文言は辞書から来るもので、下の zh-CN でのマウントがそれを検証する。
     const onToast = vi.fn();
     const { rerender } = renderApp({ onToast });
     await flush();
@@ -59929,6 +61595,9 @@ describe('App /goal command', () => {
     // Order is the invariant the flow exists for: dispatching the create
     // before the allocation completes would start the Goal inside the
     // conversation the user is leaving.
+    //
+    // 日本語
+    // 順序こそがこの処理フローの存在理由となる不変条件: 割り当てが完了する前に作成をディスパッチすると、ユーザーが離れようとしている会話の中で Goal が始まってしまう。
     expect(
       mockSessionActions.clearSession.mock.invocationCallOrder[0],
     ).toBeLessThan(mockSessionActions.controlGoal.mock.invocationCallOrder[0]!);
@@ -59972,6 +61641,10 @@ describe('App /goal command', () => {
     // The dialog reconciles stale selections itself; this guard is the
     // backstop for a capabilities change racing the submit. It must refuse
     // BEFORE createNewSession, which clears the current session first.
+    //
+    // 日本語
+    // ダイアログは古い選択を自分で調整する。このガードは、能力の変化が送信と競合した場合の最後の防波堤である。
+    // 現在のセッションを先にクリアする createNewSession の「前に」拒否しなければならない。
     mockWorkspace.capabilities = {
       workspaceCwd: '/tmp/project',
       workspaces: [
@@ -60011,6 +61684,9 @@ describe('App /goal command', () => {
     expect(mockSessionActions.controlGoal).not.toHaveBeenCalled();
     // The toast is the only user-visible surface of this refusal; removing
     // the reportError call must red this assertion.
+    //
+    // 日本語
+    // この拒否がユーザーに見えるのはトーストだけ。reportError の呼び出しを消したら、この検証は失敗しなければならない。
     expect(onToast).toHaveBeenCalledWith(
       'error',
       'The selected workspace is unavailable or untrusted.',
@@ -60059,6 +61735,10 @@ describe('App /goal command', () => {
       // re-syncs its textarea from B's objective and the user edits B believing
       // it is still A. (The same-session replacement case, which only the
       // goalId-keyed reset effect covers, is pinned below.)
+      //
+      // 日本語
+      // B のダイアログを開く前に、セッション A のダイアログは消えていなければならない: 開いたままだと、B の目的（objective）からテキストエリアを再同期し、
+      // ユーザーはまだ A だと思ったまま B を編集してしまう。（goalId をキーにしたリセット effect だけがカバーする同一セッション内の置き換えケースは、下で固定する。）
       expect(document.querySelector('textarea')).toBeNull();
       const editB = container.querySelector<HTMLButtonElement>(
         '[data-testid="goal-status-strip"] button[aria-label="Edit goal"]',
@@ -60077,6 +61757,9 @@ describe('App /goal command', () => {
       expect(document.querySelector('[role="alert"]')).toBeNull();
       // The stale resolution must not install session A's goal over B's: the
       // strip and the dialog would then describe the wrong session's goal.
+      //
+      // 日本語
+      // 古い解決結果で、セッション A のゴールを B の上に反映してはならない: そうなると帯とダイアログが間違ったセッションのゴールを表示する。
       expect(container.textContent).toContain('session B objective');
       expect(container.textContent).not.toContain('session A objective');
       expect(
@@ -60089,6 +61772,10 @@ describe('App /goal command', () => {
     // Session A's control settles after the user moved to B. Releasing the
     // latch unconditionally re-enables B's strip mid-flight, and a second click
     // dispatches a duplicate control that dies in the daemon's CAS.
+    //
+    // 日本語
+    // ユーザーが B に移った後で、セッション A のコントロールが確定する。ラッチを無条件に解放すると、B の帯が処理途中で再び有効になり、
+    // 2 回目のクリックで重複したコントロールがディスパッチされ、デーモンの CAS（Compare-And-Swap）で失敗してしまう。
     const goalA = activeGoalSnapshot('goal A', 5);
     const goalB = {
       ...activeGoalSnapshot('goal B', 1),
@@ -60150,6 +61837,10 @@ describe('App /goal command', () => {
     // `createGoalForAllocatedSession` shares the latch with `controlCurrentGoal`
     // but used to release it unconditionally, so a create that settles after
     // the user moved on re-enabled the strip under the new session's control.
+    //
+    // 日本語
+    // `createGoalForAllocatedSession` は `controlCurrentGoal` とラッチを共有しているが、以前は無条件に解放していた。
+    // そのため、ユーザーが移動した後で確定した作成が、新しいセッションのコントロール中に帯を再び有効にしてしまっていた。
     const created = activeGoalSnapshot('first objective');
     const goalB = activeGoalSnapshot('goal B', 1);
     mockConnection.sessionId = undefined;
@@ -60169,6 +61860,7 @@ describe('App /goal command', () => {
     });
 
     // The user leaves for a session that already has a Goal and pauses it.
+    // ユーザーはすでに Goal を持つセッションに移り、それを一時停止する。
     mockSessionActions.getGoal.mockReturnValueOnce(pendingPause.promise);
     act(() => {
       testState.ownerVersion += 1;
@@ -60208,6 +61900,10 @@ describe('App /goal command', () => {
     // Only the goalId-keyed reset effect can close it here — the session key is
     // unchanged — and an open dialog would re-sync its textarea to the new
     // goal's objective while the user believes they are editing the old one.
+    //
+    // 日本語
+    // ここでそれを閉じられるのは goalId をキーにしたリセット effect だけ（セッションのキーは変わらない）。
+    // 開いたダイアログは、ユーザーが古いゴールを編集しているつもりの間に、新しいゴールの目的でテキストエリアを再同期してしまう。
     const goalA = activeGoalSnapshot('goal A', 5);
     const goalB = {
       ...activeGoalSnapshot('goal B', 1),
@@ -60379,6 +62075,10 @@ describe('App /goal command', () => {
     // the only thing that forgets the stranded session in that order, and
     // without it a later create reuses a session the user has since turned into
     // a real conversation.
+    //
+    // 日本語
+    // まず reject し、次にページを離れる: この順序で取り残されたセッションを忘れるのは `[mainView]` のクリーンアップ effect だけ。
+    // それが無いと、後の作成が、ユーザーがその後本物の会話にしたセッションを再利用してしまう。
     const { container } = renderApp();
     await flush();
 
@@ -60423,6 +62123,10 @@ describe('App /goal command', () => {
     // success path has to forget it again — otherwise the NEXT create reuses
     // the session the running Goal now owns and degrades into a CAS replace
     // against it.
+    //
+    // 日本語
+    // 失敗した作成は、再試行で再利用できるよう自身のセッションを記録する。成功経路ではそれを再び忘れなければならない。
+    // さもないと「次の」作成が、実行中の Goal が所有するセッションを再利用し、それに対する CAS での置き換えに劣化してしまう。
     const { container } = renderApp();
     await flush();
 
@@ -60444,6 +62148,7 @@ describe('App /goal command', () => {
     expect(mockSessionActions.clearSession).toHaveBeenCalledTimes(1);
 
     // The retry reuses the stranded session rather than piling up a blank one.
+    // 再試行は、空のセッションを積み増すのではなく、取り残されたセッションを再利用する。
     mockSessionActions.controlGoal.mockResolvedValue({
       snapshot: activeGoalSnapshot('all tests pass'),
     });
@@ -60634,6 +62339,9 @@ describe('App /goal command', () => {
   it("opens a goal's session in the chat view", async () => {
     // The goal's session transcript IS its history, so the Goals page has to be
     // able to hand off to it. Nothing exercised this wiring before.
+    //
+    // 日本語
+    // ゴールのセッションのトランスクリプトこそがその履歴なので、Goals ページはそこへ引き渡せなければならない。以前はこの配線を検証するものが無かった。
     const { container } = renderApp();
     await flush();
 
@@ -60656,10 +62364,14 @@ describe('App /goal command', () => {
     // Pin the session id, not the options bag — main added a `{ workspaceCwd }`
     // second argument and will likely keep evolving it; the id is what this test
     // is about.
+    //
+    // 日本語
+    // オプションの袋（options bag）ではなくセッション ID を固定する。main は第 2 引数 `{ workspaceCwd }` を追加しており今後も変わりそうだが、このテストの関心は ID である。
     expect(mockSessionActions.loadSession.mock.calls[0][0]).toBe(
       'goal-session-9',
     );
     // It must leave the Goals page, or the user loads a transcript they cannot see.
+    // Goals ページから離れなければならない。さもないと、ユーザーには見えないトランスクリプトを読み込むことになる。
     expect(container.querySelector('[data-testid="goals-page"]')).toBeNull();
   });
 
@@ -60667,6 +62379,10 @@ describe('App /goal command', () => {
     // The dialog tags each goal with its workspace cwd; dropping the second
     // argument here would load a secondary goal's transcript in the previously
     // selected workspace, landing follow-up prompts in the wrong project.
+    //
+    // 日本語
+    // ダイアログは各ゴールにワークスペースの cwd を付ける。ここで第 2 引数を落とすと、セカンダリのゴールのトランスクリプトを以前選択されていたワークスペースで読み込み、
+    // 後続のプロンプトが間違ったプロジェクトに届いてしまう。
     const { container } = renderApp();
     await flush();
 
@@ -60716,6 +62432,10 @@ describe('App /goal command', () => {
     // `loadSidebarSession` rethrows, so the handler's own `.catch` is the only
     // thing standing between a dead session and an unhandled rejection. It has
     // to route the failure to `reportError` (console + toast), not swallow it.
+    //
+    // 日本語
+    // `loadSidebarSession` は例外を再送出するので、死んだセッションと未処理の reject（unhandled rejection）の間に立つのはハンドラー自身の `.catch` だけ。
+    // それは失敗を握りつぶさず、`reportError`（コンソール + トースト）へ回さなければならない。
     expect(consoleError).toHaveBeenCalledWith(
       '[web-shell]',
       expect.stringContaining('session is gone'),
@@ -60747,6 +62467,7 @@ describe('App /goal command', () => {
   });
 });
 
+// 【補足】ワークフロー履歴への入口の検証。タスクパネルがワークフロー対応のエンドポイントを使うことや、ワークフロー開始時にポーリングを更新すること。
 describe('App workflow history entry', () => {
   it('keeps an opened tasks panel on the workflow-aware endpoint', async () => {
     mockConnection.supportedCommands = { workflowsEnabled: true };
@@ -61096,10 +62817,16 @@ it('does not offer an unreachable scheduled-task opener in the cockpit', async (
   ).toBeNull();
 });
 
+// 【補足】スケジュールタスクの手動実行（Run now）の一連の処理の検証。ScheduledTasksDialog のモックが捕捉した onRunPrompt を通じて、
+// App の runTaskManually / enqueueManualRun / tryFireBoundRun を直接動かす。セッション切り替え中のキャンセル分類などを確認する。
 describe('App manual-run orchestration (scheduled tasks)', () => {
   // Drives App's real runTaskManually / enqueueManualRun / tryFireBoundRun via
   // the onRunPrompt prop the (captured) ScheduledTasksDialog mock receives.
   // Opening the page with /schedule mounts the dialog and captures the handler.
+  //
+  // 日本語
+  // App 本物の runTaskManually / enqueueManualRun / tryFireBoundRun を、（捕捉用）ScheduledTasksDialog モックが受け取る onRunPrompt prop 経由で動かす。
+  // /schedule でページを開くとダイアログがマウントされ、ハンドラーが捕捉される。
   async function openRunHandler(
     container: HTMLElement,
   ): Promise<
@@ -61126,6 +62853,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
 
   // Make sendPrompt admit the prompt (fire onAdmitted) then resolve, the normal
   // "daemon accepted it" path.
+  //
+  // 日本語
+  // sendPrompt がプロンプトを受け付けて（onAdmitted を発火して）から解決するようにする。通常の「デーモンが受け付けた」経路。
   const admitOnSend = () =>
     mockSessionActions.sendPrompt.mockImplementation(
       (_text: string, opts?: { onAdmitted?: () => void }) => {
@@ -61242,6 +62972,7 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
   });
 
   // Admission becomes uncertain after the daemon started handling a retry.
+  // デーモンが再試行の処理を開始した後で、受け付けが不確定になる。
   it('preserves history opt-out on uncertain manual-run admission', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     admitOnSend();
@@ -61400,6 +63131,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
   it('rejects an unbound run that settles without admitting (cancel path)', async () => {
     // Default sendPrompt resolves WITHOUT onAdmitted → onSubmitBefore cancel /
     // never reached the session: the caller must skip recording a run.
+    //
+    // 日本語
+    // デフォルトの sendPrompt は onAdmitted 無しで解決する → onSubmitBefore でのキャンセル / セッションに届かなかった場合: 呼び出し側は実行の記録を飛ばさなければならない。
     const { container } = renderApp();
     await flush();
     const run = await openRunHandler(container);
@@ -61449,6 +63183,10 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     // Session-less means no Goal can exist and `sendPrompt` allocates a session
     // itself, so gating the run on an unknown Goal state here would make every
     // Run now on a fresh workspace fail.
+    //
+    // 日本語
+    // セッションが無いということは Goal も存在し得ず、`sendPrompt` は自分でセッションを確保する。そのため、ここで Goal の状態が不明なことを理由に実行をゲートすると、
+    // 新しいワークスペースでの「Run now」がすべて失敗してしまう。
     admitOnSend();
     const { container, rerender } = renderApp();
     await flush();
@@ -61502,6 +63240,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     const run = await openRunHandler(container);
     // session-1 is the current, fully-loaded session, so tryFireBoundRun fires
     // right after loadSidebarSession without waiting on a dep-change effect.
+    //
+    // 日本語
+    // session-1 は現在の完全に読み込まれたセッションなので、tryFireBoundRun は依存値変化の effect を待たずに loadSidebarSession の直後に発火する。
     await act(async () => {
       await expect(run('do the thing', 'session-1')).resolves.toBeUndefined();
     });
@@ -62062,6 +63803,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     // Navigating away after the HTTP POST is already in flight must not cancel
     // the dispatching run, and an incoming second bound run must be refused
     // instead of killing it.
+    //
+    // 日本語
+    // HTTP POST がすでに進行中になった後で移動しても、ディスパッチ中の実行をキャンセルしてはならない。また、届いた 2 つ目の紐づいた実行は、それを殺すのではなく拒否されなければならない。
     testState.prompt = '/resume session-3';
     await clickSubmit(container);
     await vi.waitFor(() => {
@@ -62110,6 +63854,7 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     );
 
     // /resume session-2 opens the exact same target session with workspaceCwd: undefined.
+    // /resume session-2 は、workspaceCwd: undefined で全く同じ対象セッションを開く。
     testState.prompt = '/resume session-2';
     await clickSubmit(container);
     await vi.waitFor(() =>
@@ -62255,6 +64000,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
   it("restores a bound run's session in the workspace it is given", async () => {
     // A watch or task of another workspace: restoring its session from this
     // conversation's workspace would be refused.
+    //
+    // 日本語
+    // 別のワークスペースのウォッチまたはタスク: この会話のワークスペースからそのセッションを復元しようとしても拒否される。
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
       workspaces: [
@@ -62280,6 +64028,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
   it('supersedes an older pending bound run with a newer one', async () => {
     // Neither target is the active session, so both stay latched; the second
     // must reject the first so its caller does not record a dropped run.
+    //
+    // 日本語
+    // どちらの対象もアクティブなセッションではないので、両方ともラッチされたまま。2 つ目は 1 つ目を reject し、その呼び出し元が捨てられた実行を記録しないようにしなければならない。
     const { container } = renderApp();
     await flush();
     const run = await openRunHandler(container);
@@ -62422,6 +64173,7 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     guard.catch(() => {});
 
     // Switch to another session while the unbound task's revalidation is in flight.
+    // 紐づいていないタスクの再検証が進行中の間に、別のセッションに切り替える。
     mockConnection.sessionId = 'session-b';
     await act(async () => {
       rerender();
@@ -62436,6 +64188,10 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     // owner/candidate mismatch) after the user already switched away, the
     // rejection must still be classified as a structured cancellation so no
     // error toast leaks into the destination session.
+    //
+    // 日本語
+    // ユーザーがすでに移動した後で beforeTaskDispatch 自体が再検証エラー（例: owner/candidate の不一致）を投げた場合でも、
+    // その reject は構造化されたキャンセルとして分類されなければならない。そうすれば移動先のセッションにエラートーストが漏れない。
     const failedRevalidation = deferred<void>();
     mockConnection.sessionId = 'session-a';
     await act(async () => {
@@ -62488,6 +64244,11 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     // admission start before React commits the allocated session, enter
     // beforeTaskDispatch, and then convert any revalidation rejection after
     // switching to session-b into a structured cancellation with no toast.
+    //
+    // 日本語
+    // connection.sessionId が最初 undefined の状態で開始した紐づかない実行（例: /scheduled-tasks の全画面ページが新しいセッションを確保する場合）は、
+    // React が確保したセッションをコミットする前に受け付け開始を許可し、beforeTaskDispatch に入り、
+    // その後 session-b に切り替えた後の再検証 reject を、トースト無しの構造化されたキャンセルに変換しなければならない。
     const allocatedRevalidation = deferred<void>();
     let enteredAllocatedRevalidation = false;
     let admissionStartError: unknown = null;
@@ -62555,6 +64316,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
 
     // Clicking New Chat while POST /session is in flight (detached outcome with
     // connection.sessionId still undefined) must cancel the detached dispatch.
+    //
+    // 日本語
+    // POST /session の進行中（切り離された結果で connection.sessionId がまだ undefined）に New Chat をクリックしたら、切り離されたディスパッチをキャンセルしなければならない。
     const createForNewChat = deferred<{ sessionId: string }>();
     mockConnection.sessionId = undefined;
     await act(async () => {
@@ -62628,6 +64392,10 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     // Navigating to another session while attachSession() is still pending
     // (before onAdmissionStarted runs) must also classify the rejection as a
     // structured cancellation instead of leaking a raw attach error.
+    //
+    // 日本語
+    // attachSession() がまだ保留中（onAdmissionStarted が走る前）に別のセッションへ移動した場合も、生の接続エラーを漏らすのではなく、
+    // その reject を構造化されたキャンセルとして分類しなければならない。
     const createForSwitch = deferred<{ sessionId: string }>();
     mockConnection.sessionId = undefined;
     await act(async () => {
@@ -62779,8 +64547,12 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     await flush();
     // Jumps to a NEW session (clearSession is how createNewSession starts one)
     // rather than piling the task-creation chat onto the current conversation.
+    //
+    // 日本語
+    // タスク作成用のチャットを現在の会話に積み重ねるのではなく、新しいセッションに移る（clearSession は createNewSession が新しいセッションを始める方法）。
     expect(mockSessionActions.clearSession).toHaveBeenCalledTimes(1);
     // ...then primes the composer with the task starter (deferred one tick).
+    // …その後、コンポーザーにタスクの書き出しを入れておく（1 tick 遅延）。
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
@@ -62820,6 +64592,9 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
   it('"create via chat" does NOT prime the composer when the new session fails', async () => {
     // If createNewSession() fails, the error is already surfaced — priming the
     // (still-current) session would drop the task starter into the wrong chat.
+    //
+    // 日本語
+    // createNewSession() が失敗した場合、エラーはすでに表示されている。（まだ現在の）セッションに書き出しを入れると、間違ったチャットにタスクの書き出しが入ってしまう。
     const { container } = renderApp();
     await flush();
     testState.prompt = '/schedule';
@@ -62838,11 +64613,12 @@ describe('App manual-run orchestration (scheduled tasks)', () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(mockSessionActions.clearSession).toHaveBeenCalledTimes(1); // attempted
-    expect(editorInsertText).not.toHaveBeenCalled(); // but priming skipped
+    expect(mockSessionActions.clearSession).toHaveBeenCalledTimes(1); // attempted （試行はした）
+    expect(editorInsertText).not.toHaveBeenCalled(); // but priming skipped （ただし書き出しの挿入はスキップ）
   });
 });
 
+// 【補足】ホストのカスタマイズ設定（modelPicker）が子コンポーネントまで届くことの検証。
 describe('modelPicker customization plumbing', () => {
   it('shares and updates the host picker configuration through customization', async () => {
     const first = { mountHeader: () => null };
@@ -62877,6 +64653,7 @@ describe('modelPicker customization plumbing', () => {
   );
 });
 
+// 【補足】fileUploadEnabled（ファイルアップロード可否）のカスタマイズがコンポーザーまで届くことの検証。
 describe('fileUploadEnabled customization plumbing', () => {
   it.each(['upload', 'attach'] as const)(
     'passes the %s drop preference to composers',
@@ -62917,6 +64694,7 @@ describe('fileUploadEnabled customization plumbing', () => {
   });
 });
 
+// 【補足】アーティファクト描画のカスタマイズがホストの prop から描画側まで届くことの検証。
 describe('artifact customization plumbing', () => {
   it('reaches artifact renderers from the host prop', async () => {
     const { container } = renderApp({
@@ -62928,6 +64706,7 @@ describe('artifact customization plumbing', () => {
   });
 });
 
+// 【補足】接続エラーをホストの onError に報告する処理（#10406）の検証。同じエラーを 1 回だけ報告し、無限再描画にならないこと等。
 describe('App connection error reporting (#10406)', () => {
   it.each(['session_writer_conflict', 'session_writer_unavailable'])(
     'presents a direct standalone restore %s locally and retries the same session',
@@ -62990,6 +64769,10 @@ describe('App connection error reporting (#10406)', () => {
     // App an onError with a fresh identity (inline or otherwise). Before the
     // fix, every new callback identity re-fired the notification effect for
     // the same persistent error — an infinite re-render loop.
+    //
+    // 日本語
+    // デーモンに到達できない: connection.error が残り続ける。ホストは報告された各エラーを自身の状態に保存することがあり、それでホストが再描画され、
+    // App に新しい参照の onError が渡される（インラインかどうかに関わらず）。修正前は、新しいコールバック参照のたびに同じ持続エラーで通知 effect が再発火し、無限再描画ループになっていた。
     mockConnection.error = 'daemon unreachable';
     const calls: string[] = [];
     const HOST_NOTICE_CAP = 5;
@@ -63064,6 +64847,9 @@ describe('App connection error reporting (#10406)', () => {
     // onError is optional: a host may mount while a connection error is
     // already active and only attach its handler on a later render. The
     // pending error must still be delivered exactly once.
+    //
+    // 日本語
+    // onError は省略可能: 接続エラーがすでに発生している状態でホストがマウントし、後の描画でハンドラーを付けることがある。保留中のエラーはそれでもちょうど 1 回届けなければならない。
     mockConnection.error = 'daemon unreachable';
     const calls: string[] = [];
     const { rerender } = renderApp({});
@@ -63077,11 +64863,16 @@ describe('App connection error reporting (#10406)', () => {
   });
 });
 
+// 【補足】ブランド（white-label: 製品名やロゴの差し替え）の解決とホストへの報告の検証。取得中は報告しない、確定後に一度だけ報告する等。
 describe('brand resolution', () => {
   it('reports an empty brand once the daemon settles with none configured', async () => {
     // Reporting the empty brand only happens once the fetch settles — that is
     // what lets the standalone entry clear branding cached from an earlier
     // daemon. Before `brandSettled` existed, that cache could only be permanent.
+    //
+    // 日本語
+    // 空のブランドを報告するのは取得が確定した後だけ。それによってスタンドアロンのエントリは、以前のデーモンからキャッシュしたブランディングをクリアできる。
+    // `brandSettled` が存在する前は、そのキャッシュは永続的にしかなり得なかった。
     mockWorkspace.brand = {};
     mockWorkspace.brandSettled = true;
     const resolved: unknown[] = [];
@@ -63099,6 +64890,10 @@ describe('brand resolution', () => {
     // its pre-paint cache on every load and flash branded → default → branded
     // in the tab. An older daemon without `GET /brand` settles via the
     // rejection path and IS reported (the case above).
+    //
+    // 日本語
+    // ここでは `brandSettled` が false で、これは進行中の状態でもある。その時点で組み込みのブランドを報告すると、スタンドアロンのエントリは読み込みのたびに
+    // 描画前キャッシュをクリアし、タブで「ブランド付き → デフォルト → ブランド付き」とちらついてしまう。`GET /brand` を持たない古いデーモンは reject 経路で確定し、報告される（上のケース）。
     const resolved: unknown[] = [];
     renderApp({ onBrandResolved: (brand) => resolved.push(brand) });
     await flush();
@@ -63111,6 +64906,10 @@ describe('brand resolution', () => {
     // flips both fields once `client.brand()` resolves. If the gate ever
     // stopped being re-read per render, `onBrandResolved` would never fire
     // in standalone mode and the whole white-label feature would no-op.
+    //
+    // 日本語
+    // 本番では最初から確定していることはない: プロバイダーは進行中の状態でマウントされ、`client.brand()` が解決したら両フィールドを切り替える。
+    // ゲートが描画ごとに再読み込みされなくなると、スタンドアロンモードで `onBrandResolved` が発火せず、ホワイトラベル（white-label）機能全体が何もしなくなる。
     const resolved: unknown[] = [];
     const { rerender } = renderApp({
       onBrandResolved: (brand) => resolved.push(brand),
@@ -63131,6 +64930,10 @@ describe('brand resolution', () => {
     // nothing is configured. The resolution expression treats null as absent,
     // so the gate must too — otherwise the in-flight state fires `{}`, which
     // resets the tab title and deletes the pre-paint cache on every load.
+    //
+    // 日本語
+    // JSON のページ設定からブランドを得るホストは、何も設定されていないとき `null` を渡す。解決式は null を「無い」として扱うので、ゲートもそうしなければならない。
+    // さもないと進行中の状態で `{}` が発火し、読み込みのたびにタブのタイトルがリセットされ、描画前キャッシュが削除される。
     const resolved: unknown[] = [];
     renderApp({
       brand: null as unknown as { name: string },
@@ -63146,6 +64949,10 @@ describe('brand resolution', () => {
     // play, a host that passes only a name must receive exactly that name —
     // no operator artwork leaking into the host's payload (and from there
     // into the host page's favicon).
+    //
+    // 日本語
+    // 引き継ぎはフィールド単位のマージではなく、オブジェクト全体: デーモンのロゴがある状態で、名前だけを渡したホストはちょうどその名前だけを受け取らなければならない。
+    // 運営者（operator）の画像がホストのペイロードに（そしてそこからホストページの favicon に）漏れてはならない。
     mockWorkspace.brand = {
       name: 'Daemon Brand',
       logoDataUri: 'data:image/svg+xml,DAEMON',
@@ -63165,6 +64972,10 @@ describe('brand resolution', () => {
     // brandSettled is true even though the daemon contributed nothing, so
     // withdrawing the prop resolves to the built-in brand — a host that was
     // told to apply its own brand must learn the revocation, not keep it.
+    //
+    // 日本語
+    // デーモンが何も提供していなくても brandSettled は true なので、prop を取り下げると組み込みのブランドに解決される。
+    // 自前のブランドを適用するよう伝えられたホストは、それを保持し続けるのではなく、取り消しを知らなければならない。
     mockWorkspace.brandSettled = true;
     const resolved: unknown[] = [];
     const { rerender } = renderApp({
@@ -63223,6 +65034,9 @@ describe('brand resolution', () => {
     // `""` means "use the built-in name" everywhere in-shell; a host writing
     // `document.title` from this payload must not receive an empty string it
     // would render as `" Web chat"`.
+    //
+    // 日本語
+    // シェル内では `""` は常に「組み込みの名前を使う」という意味。このペイロードから `document.title` を書くホストが、`" Web chat"` と描画してしまう空文字列を受け取ってはならない。
     const resolved: unknown[] = [];
     renderApp({
       brand: { name: '' },
@@ -63250,6 +65064,11 @@ describe('brand resolution', () => {
     // into the next call — an unbounded loop that hangs the host page. The
     // callback identity is also fresh on the last render, and `logo` (a React
     // node) is deliberately excluded from the dependency key.
+    //
+    // 日本語
+    // README に載っているのはまさにこの形。オブジェクトの参照をキーに effect を動かすと描画のたびに発火し、値を保存するハンドラーが再描画を起こして次の呼び出しにつながる。
+    // これはホストのページを固まらせる無限ループになる。コールバックの参照も最後の描画で新しくなっており、
+    // `logo`（React ノード）は意図的に依存キーから除外されている。
     const handler = vi.fn();
     const { rerender } = renderApp({
       brand: { name: 'Host Brand', logo: <span /> },
@@ -63288,6 +65107,7 @@ describe('brand resolution', () => {
   });
 });
 
+// 【補足】チャット幅のスタイル（ホスト指定の最大幅）の適用を検証する。
 describe('chat width styles', () => {
   it('applies the host maximum to responsive content', async () => {
     const { container } = renderApp({ chatMaxWidth: 720 });
@@ -63301,6 +65121,8 @@ describe('chat width styles', () => {
   });
 });
 
+// 【補足】設定ファイル（settings.json）由来のテーマ・言語の解決（#11955）の検証。ホストの明示指定が優先されること、
+// 言語同期失敗時のロールバックの経路などを確認する。
 describe('settings-derived theme and language (#11955)', () => {
   function themeSetting(effective: string): DaemonSettingDescriptor {
     return {
@@ -63330,6 +65152,10 @@ describe('settings-derived theme and language (#11955)', () => {
     // The standalone entry now passes "no opinion" when neither the URL nor
     // localStorage holds a value; the settings branch must both apply the
     // theme and report it so document chrome can follow (#11955).
+    //
+    // 日本語
+    // スタンドアロンのエントリは、URL にも localStorage にも値が無いとき「意見無し」を渡すようになった。
+    // 設定（settings）の分岐はテーマを適用し、かつそれを報告して、ドキュメントの外観（chrome）が追従できるようにしなければならない（#11955）。
     testState.settings = [themeSetting('Qwen Light')];
     const onThemeResolved = vi.fn();
     const { container } = renderApp({ onThemeResolved });
@@ -63346,6 +65172,9 @@ describe('settings-derived theme and language (#11955)', () => {
   it('lets an explicit theme prop win over ui.theme and skips the resolution callback', async () => {
     // Host-override contract: an opinionated host (?theme=, stored choice,
     // embedder) must not be disturbed by settings.
+    //
+    // 日本語
+    // ホスト側の上書きの約束事: 意見を持つホスト（?theme=、保存された選択、埋め込み元）を設定で乱してはならない。
     testState.settings = [themeSetting('Qwen Light')];
     const onThemeResolved = vi.fn();
     renderApp({ theme: 'dark', onThemeResolved });
@@ -63549,6 +65378,10 @@ describe('settings-derived theme and language (#11955)', () => {
     // observe-only channel — handing it to onLanguageChange would persist it
     // as the entry's own opinion and shadow every later settings.json edit
     // (#11955).
+    //
+    // 日本語
+    // language prop が無い場合、解決された値は設定から導出されたもの。/language の同期が失敗したら、ロールバックは観測専用のチャネルを通じてそれを元に戻さなければならない。
+    // onLanguageChange に渡すと、それがエントリ自身の意見として永続化され、その後の settings.json の編集をすべて覆い隠してしまう（#11955）。
     testState.settings = [languageSetting('zh')];
     const onLanguageChange = vi.fn();
     const onLanguageResolved = vi.fn();
@@ -63573,6 +65406,7 @@ describe('settings-derived theme and language (#11955)', () => {
     await flush();
 
     // The optimistic pick and the rollback both steer document chrome only.
+    // 楽観的な選択もロールバックも、ドキュメントの外観（chrome）だけを動かす。
     expect(onLanguageResolved).toHaveBeenLastCalledWith('zh-CN');
     expect(onLanguageChange).not.toHaveBeenCalled();
   });
@@ -63647,6 +65481,7 @@ describe('settings-derived theme and language (#11955)', () => {
   });
 });
 
+// 【補足】設定によるサイドバーの各エントリの表示/非表示を検証する。
 describe('Web Shell sidebar entry settings', () => {
   const allEntries: readonly WebShellSidebarPrimaryNavItem[] = [
     'newTask',
@@ -63727,6 +65562,7 @@ describe('Web Shell sidebar entry settings', () => {
   });
 });
 
+// 【補足】スタンドアロンで書き込み権限が得られない（writer-blocked）状態でのナビゲーションと送信の扱いを検証する。
 describe('Standalone writer-blocked navigation', () => {
   it('keeps writer feedback local after a pending workspace and failed standalone open', async () => {
     const onError = vi.fn();
@@ -63925,6 +65761,7 @@ it('offers the Agents entry only where collaboration is enabled', async () => {
   rerender();
   await flush();
   // Another workspace opting in does not open it here.
+  // 別のワークスペースがオプトインしても、ここでは開かない。
   expect(hasAgents()).toBe('false');
 
   mockWorkspace.capabilities = {
@@ -63974,6 +65811,7 @@ function mockRuntimeStopChoice() {
 
   return stopRuntime;
 }
+// 【補足】サイドバーの開閉ショートカット（#5074）の検証。shadow DOM 内の入力欄では反応しないことや、分割ビューの自動折りたたみ帯域で保存設定を反転させないこと。
 describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
   it('does not toggle the sidebar from an editable target inside a shadow-DOM portal', async () => {
     window.localStorage.removeItem('qwen-code-web-shell-sidebar-collapsed');
@@ -63989,6 +65827,10 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
     // composed: the browser retargets it to the shadow host at the window
     // listener while composedPath() keeps the real node — model that
     // delivery, mirroring the artifact-panel focusin test above.
+    //
+    // 日本語
+    // ポータルされたダイアログの入力欄は、ポータルの shadow root の中にある。keydown は composed なイベント: ブラウザは window のリスナーではそれを shadow ホストに付け替えるが、
+    // composedPath() は本当のノードを保持する。上のアーティファクトパネルの focusin テストと同じく、その配信方法を模擬する。
     const portalHost = document.querySelector<HTMLElement>(
       '[data-web-shell-shadow-host="portals"]',
     );
@@ -64064,6 +65906,9 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
       });
       // A 1100px container auto-folds the sidebar in split view even though
       // the stored preference is expanded.
+      //
+      // 日本語
+      // 1100px のコンテナでは、保存された設定が「展開」でも、分割ビューでサイドバーが自動的に畳まれる。
       expect(
         container
           .querySelector('[data-testid="sidebar"]')
@@ -64085,6 +65930,9 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
       // The shortcut toggles from the effective (folded) value: a no-op on
       // screen that leaves the stored preference expanded, instead of
       // inverting it invisibly.
+      //
+      // 日本語
+      // ショートカットは実効値（畳まれた状態）から切り替える: 画面上は何も変わらず、保存された設定は「展開」のまま残る。見えないところで設定を反転させるのではない。
       expect(
         window.localStorage.getItem('qwen-code-web-shell-sidebar-collapsed'),
       ).toBe('false');
@@ -64099,6 +65947,11 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
       // rewrites the unchanged preference instead of flipping it open.
       // Unmount the first instance so its keydown listener cannot race this
       // arm's write.
+      //
+      // 日本語
+      // 保存された「畳む」設定も同じキー押下で維持されなければならない: ここで描画状態を所有するのはユーザーではなく自動折りたたみなので、
+      // トグルは設定を反転して開くのではなく、変わらない設定を書き直す。
+      // 最初のインスタンスをアンマウントし、その keydown リスナーがこの分岐の書き込みと競合しないようにする。
       unmountFirst();
       window.localStorage.setItem(
         'qwen-code-web-shell-sidebar-collapsed',
@@ -64152,6 +66005,10 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
       // fold band a click that changes nothing on screen must also preserve
       // the stored preference (the clamp lives in the shared writer, not at
       // the keyboard entrance).
+      //
+      // 日本語
+      // レールの Collapse/Expand の入口も同じ書き込み関数に届く: 折りたたみ帯域では、画面上何も変えないクリックでも保存された設定を維持しなければならない
+      // （制限処理はキーボードの入口ではなく、共有の書き込み関数にある）。
       window.localStorage.setItem(
         'qwen-code-web-shell-sidebar-collapsed',
         'true',
@@ -64200,6 +66057,10 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
       // The same fold-band tap that EXITS split view is not a no-op: one
       // Home click must also restore the column it reveals, while the
       // in-place arms above keep the preference protected.
+      //
+      // 日本語
+      // 分割ビューを「抜ける」同じ折りたたみ帯域のタップは何もしない操作ではない: Home を 1 回クリックしたら、それで現れる列も復元しなければならない。
+      // 一方で上のその場での分岐は設定を守ったままにする。
       window.localStorage.setItem(
         'qwen-code-web-shell-sidebar-collapsed',
         'true',
@@ -64244,6 +66105,9 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
       ).toBe('false');
       // Return the shared preference to the expanded default so later tests
       // in this describe mount the same sidebar state as before.
+      //
+      // 日本語
+      // 共有の設定を「展開」のデフォルトに戻し、この describe 内の後続テストが以前と同じサイドバー状態でマウントするようにする。
       window.localStorage.removeItem('qwen-code-web-shell-sidebar-collapsed');
     } finally {
       globalThis.ResizeObserver = originalResizeObserver;
@@ -64414,6 +66278,10 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
       // A 1440px window minus the 356px rail sidebar leaves 1084px of chat
       // body. The dock budget excludes the rail, so the restored panel docks
       // instead of being force-closed by the breakpoint crossing on load.
+      //
+      // 日本語
+      // 1440px のウィンドウから 356px のレールサイドバーを引くと、チャット本体は 1084px になる。ドックの予算計算はレールを除外するので、
+      // 復元されたパネルは読み込み時のブレークポイント越えで強制的に閉じられるのではなく、ドックされる。
       const panel = container.querySelector(
         '[data-testid="environment-panel"]:not([hidden])',
       );
@@ -64425,16 +66293,24 @@ describe('App sidebar toggle shortcut (#5074 rail follow-ups)', () => {
   });
 });
 
+// 【補足】ビュー切り替えショートカット（#13175: Session Overview / 分割ビュー）の検証。大画面ゲート、モーダルやドロワー表示中の無効化、
+// 入力中の要素ではキーを奪わないこと、キーボード配列に依存しないこと等。
 describe('App view navigation shortcuts (#13175)', () => {
   // Same marker the shell-ref overview test uses: the panel container with a
   // stable aria-label (the session table viewport is virtualized and does not
   // render in jsdom).
+  //
+  // 日本語
+  // shell-ref の概要テストと同じ目印: 安定した aria-label を持つパネルのコンテナ（セッション表のビューポートは仮想化されていて jsdom では描画されない）。
   const OVERVIEW_PANEL =
     '[data-testid="inline-panel"][aria-label="Session Overview"]';
   const SPLIT_VIEW_PAGE = '[data-testid="split-view-page"]';
   // The hotkeys are live only while the sidebar offers their buttons, and
   // App normalizes an omitted footer to ['collapse'], so list both items the
   // way the standalone shell does.
+  //
+  // 日本語
+  // ホットキーはサイドバーがそのボタンを提供している間だけ有効で、App は省略されたフッターを ['collapse'] に正規化する。そのため、スタンドアロンのシェルと同じく両方の項目を列挙する。
   const VIEW_SIDEBAR: React.ComponentProps<typeof App>['sidebar'] = {
     enabled: true,
     footer: { items: ['sessionsOverview', 'splitView'] },
@@ -64482,6 +66358,9 @@ describe('App view navigation shortcuts (#13175)', () => {
 
   // Split view needs desktop-scale room: the hotkey mirrors the sidebar's
   // isLargeScreen gate, so match (or miss) the large-screen queries.
+  //
+  // 日本語
+  // 分割ビューにはデスクトップ規模の広さが必要: ホットキーはサイドバーの isLargeScreen ゲートと同じ条件なので、大画面のクエリに一致させる（または外す）。
   function stubLargeScreen(large: boolean): void {
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
@@ -64502,6 +66381,7 @@ describe('App view navigation shortcuts (#13175)', () => {
     expect(first.defaultPrevented).toBe(true);
     expect(container.querySelector(OVERVIEW_PANEL)).not.toBeNull();
     // The open overview is an activePanel; it must not gate its own chord.
+    // 開いている概要は activePanel の 1 つ。それ自身のキー操作をゲートしてはならない。
     const second = await press(OVERVIEW_CHORD);
     expect(second.defaultPrevented).toBe(true);
     expect(container.querySelector(OVERVIEW_PANEL)).not.toBeNull();
@@ -64541,6 +66421,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('opens the Session Overview from the split view', async () => {
     // Unlike the chat-only shortcuts, the view chords are not gated on
     // interactionBlocked: they navigate away from covering views.
+    //
+    // 日本語
+    // チャット専用のショートカットと違い、ビュー切り替えのキー操作は interactionBlocked でゲートされない: 覆っているビューから移動するためのものだから。
     stubLargeScreen(true);
     const { container } = renderViewApp();
     await flush();
@@ -64563,6 +66446,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('runs the sidebar button path for a host that controls the split view', async () => {
     // The sidebar button opens the split view locally even when the host
     // passes splitSessionIds; the chord must do the same, not a no-op.
+    //
+    // 日本語
+    // サイドバーのボタンは、ホストが splitSessionIds を渡していてもローカルで分割ビューを開く。キー操作も同じことをしなければならず、何もしないのでは駄目。
     stubLargeScreen(true);
     const { container } = renderViewApp({ splitSessionIds: [] });
     await flush();
@@ -64577,6 +66463,10 @@ describe('App view navigation shortcuts (#13175)', () => {
     // while the overview chord stays live: its button carries no
     // large-screen gate, so this one screen pins the gates' width
     // asymmetry on both sides (button gate and chord must agree).
+    //
+    // 日本語
+    // サイドバーは大画面ブレークポイント未満では分割ボタンを出さないので、キー操作は無反応で、キーを消費してはならない。
+    // 一方で概要のキー操作は有効なまま: そのボタンには大画面ゲートが無いので、この 1 画面でゲートの幅に関する非対称性を両側から固定する（ボタンのゲートとキー操作は一致しなければならない）。
     stubLargeScreen(false);
     const { container } = renderViewApp();
     await flush();
@@ -64617,6 +66507,9 @@ describe('App view navigation shortcuts (#13175)', () => {
     // The footer items are an independent per-item allowlist, so a host can
     // offer only one of the two buttons; each chord must follow its own
     // item, not the other's.
+    //
+    // 日本語
+    // フッターの項目は項目ごとに独立した許可リストなので、ホストは 2 つのボタンの片方だけを提供できる。各キー操作は、もう一方ではなく自分の項目に従わなければならない。
     stubLargeScreen(true);
     const { container, unmount } = renderApp({
       sidebar: { enabled: true, footer: { items: ['sessionsOverview'] } },
@@ -64645,6 +66538,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('leaves both chords to the browser when the sidebar withholds the buttons for lack of project features', async () => {
     // The footer still lists both items; the buttons' availability gate
     // (no ordinary workspace) is what hides them.
+    //
+    // 日本語
+    // フッターには引き続き両方の項目が並ぶ。ボタンを隠しているのは、その利用可否ゲート（通常のワークスペースが無い）である。
     stubLargeScreen(true);
     mockWorkspace.capabilities = {
       workspaces: [],
@@ -64671,6 +66567,10 @@ describe('App view navigation shortcuts (#13175)', () => {
     const { container } = renderViewApp();
     await flush();
     // On the Russian layout the physical O key produces "л".
+    //
+    // 日本語
+    // ロシア語配列では、物理的な O キーは「л」を入力する。
+    // 【補足】そのため key ではなく物理キー（code）で判定していることを検証している。
     await press({ ...OVERVIEW_CHORD, key: 'л' });
     expect(container.querySelector(OVERVIEW_PANEL)).not.toBeNull();
   });
@@ -64702,6 +66602,7 @@ describe('App view navigation shortcuts (#13175)', () => {
     expect(container.querySelector(OVERVIEW_PANEL)).toBeNull();
     expect(container.querySelector(SPLIT_VIEW_PAGE)).toBeNull();
     // Releasing the block re-arms the chord (the gate is the block itself).
+    // ブロックが解除されるとキー操作が再び有効になる（ゲートはブロックそのもの）。
     await act(async () => {
       blocker?.click();
       await Promise.resolve();
@@ -64717,6 +66618,9 @@ describe('App view navigation shortcuts (#13175)', () => {
     await flush();
     // The shape ui/alert-dialog renders for a component-owned confirm such
     // as the Session Overview archive/delete dialog.
+    //
+    // 日本語
+    // Session Overview のアーカイブ/削除ダイアログのような、コンポーネント所有の確認ダイアログに対して ui/alert-dialog が描画する形。
     const confirm = document.createElement('div');
     confirm.setAttribute('role', 'alertdialog');
     confirm.setAttribute('data-slot', 'alert-dialog-content');
@@ -64740,6 +66644,9 @@ describe('App view navigation shortcuts (#13175)', () => {
     await flush();
     // The shape ui/dialog renders for a component-owned modal such as the
     // expanded-table dialog opened from a chat message.
+    //
+    // 日本語
+    // チャットメッセージから開く拡大表ダイアログのような、コンポーネント所有のモーダルに対して ui/dialog が描画する形。
     const dialog = document.createElement('div');
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('data-slot', 'dialog-content');
@@ -64760,6 +66667,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('skips both chords while a modal confirm is open in a shadow-DOM portal root', async () => {
     // Under shadowDom: { portals: true } the portal root lives inside a
     // shadow root that document.querySelector cannot pierce.
+    //
+    // 日本語
+    // shadowDom: { portals: true } の下では、ポータルルートは document.querySelector で貫通できない shadow root の中にある。
     stubLargeScreen(true);
     const { container } = renderViewApp({ shadowDom: { portals: true } });
     await flush();
@@ -64795,6 +66705,9 @@ describe('App view navigation shortcuts (#13175)', () => {
     await flush();
     // Session details tooltips are popovers with role="dialog"; the inline
     // tool-approval card carries role="alertdialog". Neither is modal.
+    //
+    // 日本語
+    // セッション詳細のツールチップは role="dialog" のポップオーバーで、インラインのツール承認カードは role="alertdialog" を持つ。どちらもモーダルではない。
     const popover = document.createElement('div');
     popover.setAttribute('role', 'dialog');
     popover.setAttribute('data-slot', 'popover-content');
@@ -64816,6 +66729,9 @@ describe('App view navigation shortcuts (#13175)', () => {
     // Floating variant: below the dock breakpoint the panel opens in a
     // modal drawer whose overlay covers the chat, at drawer width and
     // fullscreen alike.
+    //
+    // 日本語
+    // フローティング版: ドックのブレークポイント未満では、パネルはモーダルなドロワーで開き、そのオーバーレイはドロワー幅でも全画面でもチャットを覆う。
     stubLargeScreen(false);
     const { container } = renderViewApp();
     await flush();
@@ -64836,6 +66752,9 @@ describe('App view navigation shortcuts (#13175)', () => {
     const drawerWidth = await press(OVERVIEW_CHORD);
     // The overview chord is otherwise live here, so this pins the drawer
     // gate itself.
+    //
+    // 日本語
+    // それ以外の点では概要のキー操作はここで有効なので、これはドロワーのゲートそのものを固定する。
     expect(drawerWidth.defaultPrevented).toBe(false);
     expect(container.querySelector(OVERVIEW_PANEL)).toBeNull();
     await act(async () => {
@@ -64852,6 +66771,7 @@ describe('App view navigation shortcuts (#13175)', () => {
     expect(overview.defaultPrevented).toBe(false);
     expect(container.querySelector(OVERVIEW_PANEL)).toBeNull();
     // The ignored keystroke leaves the fullscreen state untouched.
+    // 無視されたキー入力では、全画面状態は変わらない。
     expect(
       document.querySelector(
         '[data-web-shell-portal-root] [data-slot="drawer-content"]',
@@ -64862,6 +66782,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('keeps the chords live beside the docked artifact panel', async () => {
     // The docked panel sits beside the chat and covers nothing, so the
     // fix for covering surfaces must not be a blanket artifact-panel gate.
+    //
+    // 日本語
+    // ドックされたパネルはチャットの横にあり何も覆わないので、覆う表示面向けの修正を、アーティファクトパネル全体に対する一律のゲートにしてはならない。
     stubLargeScreen(true);
     const { container } = renderViewApp();
     await flush();
@@ -64886,6 +66809,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('does not open views while the docked artifact panel is fullscreen', async () => {
     // Docked fullscreen is the shell's own covering surface (no ui/drawer),
     // so the artifactPanelFullscreen gate is what keeps the chords inert.
+    //
+    // 日本語
+    // ドック時の全画面はシェル自身の覆う表示面（ui/drawer は無い）なので、キー操作を無反応に保つのは artifactPanelFullscreen のゲートである。
     stubLargeScreen(true);
     const { container } = renderViewApp();
     await flush();
@@ -64958,6 +66884,10 @@ describe('App view navigation shortcuts (#13175)', () => {
     await flush();
     // A target that stops the keydown in its own bubble phase: a bubble-phase
     // window listener would never see it.
+    //
+    // 日本語
+    // 自身のバブリングフェーズで keydown を止める要素: バブリングフェーズの window リスナーではそれを見ることができない。
+    // 【補足】そのため App はキャプチャフェーズで window にリスナーを登録している、という前提を検証している。
     const field = document.createElement('div');
     field.tabIndex = 0;
     field.addEventListener('keydown', (event) => event.stopPropagation());
@@ -64974,6 +66904,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('fires both chords from inside the composer editor', async () => {
     // Issue #13175: the chords produce no text, so they stay live while the
     // composer has focus (the desktop composer is a CodeMirror editor).
+    //
+    // 日本語
+    // Issue #13175: これらのキー操作は文字を入力しないので、コンポーザーにフォーカスがあっても有効なまま（デスクトップのコンポーザーは CodeMirror エディタ）。
     stubLargeScreen(true);
     const { container } = renderViewApp();
     await flush();
@@ -65001,6 +66934,9 @@ describe('App view navigation shortcuts (#13175)', () => {
   it('leaves both chords to an ordinary editable target', async () => {
     // A search box, a rename field or a settings input keeps the keys while
     // the user is typing; the view must not be yanked away.
+    //
+    // 日本語
+    // 検索ボックス、名前変更欄、設定の入力欄は、ユーザーの入力中はキーを保持する。ビューを勝手に切り替えてはならない。
     stubLargeScreen(true);
     const { container } = renderViewApp();
     await flush();
@@ -65066,6 +67002,9 @@ describe('App view navigation shortcuts (#13175)', () => {
     await flush();
     // A non-editable focus target, so this pins the terminal gate rather
     // than the editable-target one.
+    //
+    // 日本語
+    // 編集不可能なフォーカス対象なので、これは編集可能要素のゲートではなく、ターミナルのゲートを固定する。
     const terminal = document.createElement('div');
     terminal.setAttribute('data-web-terminal', '');
     const screen = document.createElement('div');
@@ -65082,6 +67021,7 @@ describe('App view navigation shortcuts (#13175)', () => {
   });
 });
 
+// 【補足】承認モードの許可リスト（どの承認モードを選べるか）の解決を検証する。設定値・ホストの上書き・アクティブなワークスペースの考慮。
 describe('approval mode allowlist', () => {
   function configureModes(value: unknown) {
     approvalModesProbe.setting = value;
@@ -65227,6 +67167,10 @@ describe('approval mode allowlist', () => {
   // The two CustomFooter sites sit in different layout branches, so each is
   // rendered and observed separately: the mobile-bottom branch needs the
   // empty-state welcome layout, the other is the default chat footer.
+  //
+  // 日本語
+  // 2 つの CustomFooter の配置場所は別々のレイアウト分岐にあるので、それぞれ別に描画・観測する:
+  // モバイル下部の分岐は空状態のウェルカムレイアウトが必要で、もう一方はデフォルトのチャットフッター。
   for (const mobileWelcomeFooterMiddle of [false, true]) {
     it(`passes the restricted list to a host footer's mode choices (mobile welcome middle: ${mobileWelcomeFooterMiddle})`, async () => {
       if (mobileWelcomeFooterMiddle) mockConnection.sessionId = undefined;
@@ -65253,6 +67197,7 @@ describe('approval mode allowlist', () => {
   }
 });
 
+// 【補足】Managed（管理型エージェント）のホーム画面との統合の検証。オフラインバナーや Managed 版の拡張・MCP 管理画面への受け渡し等。
 describe('Managed home integration', () => {
   it('keeps the offline banner when Managed home hides an open floating artifact', async () => {
     window.history.replaceState(null, '', '/?managed=0');
@@ -66527,6 +68472,10 @@ describe('Managed home integration', () => {
     // The null/undefined distinction is the documented contract: null keeps the
     // home layout while the host owns the navigation surface; undefined would
     // mount the page's inline navigation back inside the chat pane.
+    //
+    // 日本語
+    // null と undefined の区別は文書化された約束事: null はホストがナビゲーション面を所有している間 home のレイアウトを保ち、
+    // undefined だとページのインラインナビゲーションがチャットペインの中に戻ってマウントされる。
     window.history.replaceState(null, '', '/?managed=1');
     renderApp({
       managedAgentProvider: managedProvider(),
@@ -66541,14 +68490,20 @@ describe('Managed home integration', () => {
     // The page keys its home layout off `navigationTarget !== undefined`, so
     // the fixture must observe the value itself, not only its truthiness:
     // `undefined` would flip the page back to its inline navigation.
+    //
+    // 日本語
+    // ページは home のレイアウトを `navigationTarget !== undefined` で決めるので、フィクスチャは真偽だけでなく値そのものを観測しなければならない:
+    // `undefined` だとページがインラインナビゲーションに戻ってしまう。
     expect(managed?.dataset.navigationTarget).toBe('null');
     // With no sidebar the page must not portal its inline navigation anywhere.
+    // サイドバーが無い場合、ページはインラインナビゲーションをどこにもポータルしてはならない。
     expect(
       document.querySelector('nav[aria-label="Managed sessions"]'),
     ).toBeNull();
   });
 });
 
+// 【補足】上流の埋め込みトランスポート（外部ホストが通信層を提供するケース）で見つかった問題の再現テスト。
 describe('upstream embedded transport reproduction', () => {
   it('does not automatically recap when the transport omits session_recap', async () => {
     mockConnection.capabilities = { qwenCodeVersion: 'test', features: [] };
@@ -66639,6 +68594,7 @@ describe('upstream embedded transport reproduction', () => {
   });
 });
 
+// 【補足】デーモンが過負荷で一時停止中（overload pause）のときに、シェルコマンドや /branch などの実行を拒否するガードの検証。
 describe('overload pause guards in App', () => {
   const armOverload = () => {
     overloadPauseStub.paused = true;
@@ -66953,6 +68909,9 @@ describe('overload pause guards in App', () => {
     // Forward the caught error to ScheduledTasksDialog's onError (reportError)
     // as handleRunNow's catch does: _alreadyDispatched must suppress a second
     // error-toned toast.
+    //
+    // 日本語
+    // handleRunNow の catch と同じく、捕捉したエラーを ScheduledTasksDialog の onError（reportError）に渡す: _alreadyDispatched が 2 つ目のエラー調トーストを抑止しなければならない。
     props.onError(caught, 'Failed to run task');
     expect(toasts).toHaveLength(1);
     expect(toasts[0]?.[0]).toBe('warning');
@@ -67184,6 +69143,9 @@ describe('overload pause guards in App', () => {
       );
       // Native disabled styling is owned by WebShellSidebar and its
       // dedicated UI tests; this lightweight sidebar mock drives App handlers.
+      //
+      // 日本語
+      // ネイティブの無効化スタイルは WebShellSidebar と専用の UI テストが担当する。この軽量なサイドバーモックは App のハンドラーを動かすためのもの。
       expect(btn).not.toBeNull();
       await act(async () => {
         btn!.click();
@@ -67390,6 +69352,8 @@ describe('overload pause guards in App', () => {
   });
 });
 
+// 【補足】ワークスペースのアーティファクトライブラリ機能（R2-1 / R2-4）の配線の検証。能力に応じたエントリの表示と、
+// アーカイブ済みセッションのアーティファクトへのジャンプ処理（途中でのセッション切り替えによるキャンセルを含む）。
 describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
   it('gates the sidebar Artifacts entry on workspace_artifact_library, mounts the full page, and reconciles /artifacts when capability is absent (R2-4)', async () => {
     const { container, rerender, unmount } = renderApp();
@@ -67426,6 +69390,7 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
     ).toBe('artifacts');
 
     // Dropping the capability returns the shell to chat
+    // 能力を取り除くと、シェルはチャットに戻る
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
       features: [],
@@ -67438,6 +69403,7 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
     unmount();
 
     // URL navigation: initial /artifacts without capability reconciles back to chat
+    // URL ナビゲーション: 能力が無い状態で最初に /artifacts を開くと、チャットに調整し直される
     window.history.replaceState(null, '', '/artifacts');
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
@@ -67452,6 +69418,7 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
     navOff.unmount();
 
     // URL navigation: initial /artifacts WITH capability mounts the page and preserves /artifacts
+    // URL ナビゲーション: 能力がある状態で最初に /artifacts を開くと、ページがマウントされ /artifacts が保たれる
     window.history.replaceState(null, '', '/artifacts');
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
@@ -67516,6 +69483,7 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
     await flush();
 
     // Trigger jump to archived session's snapshot artifact
+    // アーカイブ済みセッションのスナップショットアーティファクトへのジャンプを発火する
     await act(async () => {
       testState.latestArtifactLibraryProps?.onJumpToSessionArtifact?.(
         'sess-arch-target',
@@ -67528,6 +69496,7 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
       'sess-arch-target',
     );
     // Unarchive resolves -> loadSession switches to sess-arch-target -> panel restore commits -> artifact tab opens
+    // アーカイブ解除が解決 -> loadSession が sess-arch-target に切り替え -> パネルの復元がコミット -> アーティファクトタブが開く
     await act(async () => {
       resolveUnarchive();
       await Promise.resolve();
@@ -67544,6 +69513,7 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
     ).toBe(true);
 
     // Cancel arm: start a second archived jump, switch sessions mid-unarchive -> never loads or opens its tab
+    // キャンセルの分岐: 2 つ目のアーカイブ済みジャンプを開始し、アーカイブ解除中にセッションを切り替える -> 読み込みもタブの表示も行われない
     let resolveUnarchive2!: () => void;
     mockWorkspaceActions.unarchiveSession.mockImplementationOnce(
       () =>
@@ -67570,6 +69540,7 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
       await Promise.resolve();
     });
     // User loads another session ('session-2') while unarchive is still in flight
+    // アーカイブ解除がまだ進行中の間に、ユーザーが別のセッション（'session-2'）を読み込む
     await act(async () => {
       mockSessionActions.loadSession.mockResolvedValueOnce(undefined);
       container
@@ -67595,6 +69566,9 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
 
     // R1-1: clicking New chat while unarchive is in flight also cancels the
     // archived-session jump (createNewSession bumps artifactLibraryJumpGenRef).
+    //
+    // 日本語
+    // R1-1: アーカイブ解除の進行中に New chat をクリックしても、アーカイブ済みセッションへのジャンプはキャンセルされる（createNewSession が artifactLibraryJumpGenRef を進める）。
     let resolveUnarchiveNewChat!: () => void;
     mockWorkspaceActions.unarchiveSession.mockImplementationOnce(
       () =>
@@ -67644,6 +69618,10 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
     // R1-2 (App-level): when the jump's own loadSession rejects, the dispatch
     // suppression keeps isCurrent() true so the error alert is surfaced rather
     // than silently swallowed.
+    //
+    // 日本語
+    // R1-2（App レベル）: ジャンプ自身の loadSession が reject した場合、ディスパッチの抑止によって isCurrent() は true のまま保たれ、
+    // エラーのアラートは黙って握りつぶされず表示される。
     mockSessionActions.loadSession.mockRejectedValueOnce(
       new Error('session deleted mid-jump'),
     );
@@ -67669,6 +69647,8 @@ describe('App workspace artifact library wiring (R2-1 & R2-4)', () => {
   });
 });
 
+// 【補足】メインチャットが共通の ChatSurface コンポーネント経由で描画されるようになったこと（slice 2f.3）の検証。
+// 質問への回答・却下や承認失敗時の報告が ChatSurface のコントローラーを通ることを確認する。
 describe('App main chat ChatSurface convergence (slice 2f.3)', () => {
   it('renders main chat through ChatSurface, routes AskUserQuestion submit and dismiss, and preserves single-report permission diagnostics', async () => {
     const onToast = vi.fn();
@@ -67698,11 +69678,13 @@ describe('App main chat ChatSurface convergence (slice 2f.3)', () => {
     await flush();
 
     // Main chat renders through ChatSurface with the display:contents class.
+    // メインチャットは display:contents クラスを持つ ChatSurface を通して描画される。
     const surface = container.querySelector('[data-testid="chat-surface"]');
     expect(surface).not.toBeNull();
     expect(surface?.className).toContain('chatSurface');
 
     // AskUserQuestion submit routes through ChatSurface -> controller.respondQuestion.
+    // AskUserQuestion の送信は ChatSurface -> controller.respondQuestion を経由する。
     await act(async () => {
       const accepted = await testState.latestAskUserQuestionOnConfirm?.(
         'ask-main-1',
@@ -67718,6 +69700,7 @@ describe('App main chat ChatSurface convergence (slice 2f.3)', () => {
     );
 
     // AskUserQuestion dismiss routes through controller.respondApproval.
+    // AskUserQuestion の却下は controller.respondApproval を経由する。
     testState.blocks = [
       makePendingPermissionBlock({
         requestId: 'ask-main-2',
@@ -67755,6 +69738,9 @@ describe('App main chat ChatSurface convergence (slice 2f.3)', () => {
 
     // Failed ToolApproval preserves the original daemon error in a single toast
     // and re-arms via rejection; mode-lock surfaces localized mode.changePending.
+    //
+    // 日本語
+    // 失敗した ToolApproval は元のデーモンエラーを 1 つのトーストに残し、reject によって再試行可能状態に戻る。モードロックはローカライズされた mode.changePending を表示する。
     onToast.mockClear();
     mockConnection.currentMode = 'plan';
     mockConnection.planExecutionMode = 'yolo';

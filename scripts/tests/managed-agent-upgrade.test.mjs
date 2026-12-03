@@ -53,8 +53,21 @@ import {
   withoutCredentials,
 } from '../../packages/managed-agent-server/distribution/bin/qwen-managed-agent-upgrade.mjs';
 
+// 【補足】このファイルの役割: packages/managed-agent-server/distribution/bin/qwen-managed-agent-upgrade.mjs
+// （Managed Agent リファレンス配布物を systemd 上で段階的にアップグレードする運用 CLI）のテスト。
+// テストランナーは vitest ではなく Node 標準の node:test（`node --test` で実行。
+// .github/workflows/release-managed-agent-reference.yml から呼ばれる）、アサーションは node:assert/strict。
+// 構成は大きく 2 種類:
+// 1. 前半: export された純粋関数（環境ファイル解析、バージョン比較、URL の拒否判定など）の単体テスト
+// 2. 後半: rig() で「偽の Linux ホスト」（偽 systemctl・偽 java・偽 mysqldump などの実行ファイルと、
+//    インストール済み 0.1.0 と展開済み 0.2.0 の配布物）を一時ディレクトリに作り、runUpgrade() で
+//    check → stop → backup → install → start → verify の各フェーズを実際に動かす結合テスト
+// アップグレードは本番データベースや稼働中サービスを扱うため、「想定外の状態では必ず拒否する」
+// 「秘密情報（パスワード等）を出力しない」「端末制御文字で表示を偽装させない」といった安全性の検証が多い。
+// 【補足】テスト全体で使う既定の systemd unit 名（コントロールプレーン=Java サーバー、Harness=エージェント実行側）。
 const SERVER = 'qwen-managed-agent-server';
 const HARNESS = 'qwen-hosted-harness';
+// 【補足】verify フェーズに「テナント acme・利用者 alice として実際にターン（Turn）を 1 回実行させる」引数の共通部分。
 const VERIFY_TURN = [
   'verify',
   '--tenant',
@@ -63,9 +76,15 @@ const VERIFY_TURN = [
   'alice',
   '--turn',
 ];
+// 【補足】サーバーの JAR 内にある「解決済み設定を出力するクラス」を起動する java オプション。
+// 偽 java がこの引数を見て、設定解決（resolver）の呼び出しだと判別するのに使う。
 const RESOLVER =
   '-Dloader.main=com.alibaba.qwen.code.managedagent.preflight.ResolvedConfiguration';
 
+// 【補足】parseEnvironmentFile() が systemd の EnvironmentFile= と同じ規則で KEY=VALUE を読むことを確認する。
+// コメント行（# と ;）、引用符、行継続（行末の \）、前後空白、不正なキー名の無視などを網羅する。
+// アップグレードツールはサービスと同じ環境変数を再現する必要があるため、systemd との解釈のずれは
+// 「サーバーが実際に使う DB や設定と違うものを見てしまう」事故につながる。
 test('reads environment files the way systemd does', () => {
   const values = parseEnvironmentFile(
     [
@@ -92,6 +111,11 @@ test('reads environment files the way systemd does', () => {
   // systemd.exec(5): inside double quotes only \" \\ \` \$ and
   // backslash-newline are escapes; outside quotes a backslash escapes any
   // character. Each value below was read back from systemd 257.
+  //
+  // 日本語
+  // systemd.exec(5) の仕様: ダブルクォート内でエスケープになるのは \" \\ \` \$ と
+  // バックスラッシュ+改行だけ。クォートの外ではバックスラッシュは任意の 1 文字をエスケープする。
+  // 以下の各値は実際に systemd 257 で読み戻して確認したもの。
   assert.deepEqual(
     Object.fromEntries(
       parseEnvironmentFile(
@@ -127,6 +151,9 @@ test('reads environment files the way systemd does', () => {
   );
 });
 
+// 【補足】formatEnvironmentFile() で書き出した環境ファイルを parseEnvironmentFile() で読み戻すと
+// 元の値に一致する（往復で値が壊れない）ことを確認する。引用符・$・バッククォート・改行・
+// 先頭の # など、systemd が特別扱いする文字を含む値で試す。
 test('writes environment files systemd reads back as written', () => {
   const values = new Map([
     ['PASSWORD', 'p"w\\x$HOME`id`'],
@@ -139,6 +166,11 @@ test('writes environment files systemd reads back as written', () => {
   assert.deepEqual(parseEnvironmentFile(formatEnvironmentFile(values)), values);
 });
 
+// 【補足】`systemctl show` の出力（KEY=VALUE 形式）を解析する関数群のテスト。
+// - parseShow(): 同じキーが複数行あれば配列で保持する
+// - environmentFileEntry(): EnvironmentFiles= の値からパスと任意（ignore_errors=yes）かを取り出す
+// - execStartPath()/execStartArguments(): ExecStart= の実行ファイルパスと追加引数を取り出す
+// - parseEnvironmentAssignments(): Environment= のスペース区切り代入を解析する
 test('reads the unit properties systemctl show prints', () => {
   const properties = parseShow(
     'EnvironmentFiles=/a.env (ignore_errors=no)\nEnvironmentFiles=/b.env (ignore_errors=yes)\nUser=svc\n',
@@ -163,6 +195,9 @@ test('reads the unit properties systemctl show prints', () => {
     [],
   );
   // "a b" and a then b print alike.
+  // "a b"（1 つの引数）と a・b（2 つの引数）は同じ表示になってしまう。
+  // 【補足】systemctl show は argv をスペースで連結して表示するため区別できない。だから
+  // 引数が残っている場合は「正確に復元できない」として undefined を返す。
   assert.equal(
     execStartArguments(
       '{ path=/opt/q/bin/s ; argv[]=/opt/q/bin/s a b ; ignore_errors=no }',
@@ -179,6 +214,10 @@ test('reads the unit properties systemctl show prints', () => {
   assert.equal(parseEnvironmentAssignments('').size, 0);
 });
 
+// 【補足】compareVersions() がセマンティックバージョニング（SemVer）の順序規則どおりに比較することを確認する。
+// プレリリース識別子の数値比較（alpha.9 < alpha.10）や、数値識別子は英字より小さい、
+// プレリリース版は正式版より小さい、ビルドメタデータ（+a）は無視、などが要点。
+// アップグレード／ダウングレードの判定に使われるため、文字列比較のような誤りがあると危険。
 test('orders release versions', () => {
   for (const [lower, higher] of [
     ['0.1.0-alpha.96', '0.1.0-alpha.97'],
@@ -196,6 +235,9 @@ test('orders release versions', () => {
   assert.throws(() => compareVersions('1.0', '1.0.0'), /not a semantic/);
 });
 
+// 【補足】リリースが要求するツールのバージョン確認。javaFeatureVersion() は `java -version` の出力から
+// メジャーバージョン（旧形式 1.8 は 8）を取り出し、meetsMinimum() は manifest.json の
+// '>=21' のような下限指定を満たすかを判定する。'^22' のような未対応の書式は undefined（判定不能）。
 test('reads the tool versions a release requires', () => {
   assert.equal(javaFeatureVersion('openjdk version "21.0.2" 2024-01-16'), '21');
   assert.equal(javaFeatureVersion('java version "1.8.0_391"'), '8');
@@ -208,6 +250,13 @@ test('reads the tool versions a release requires', () => {
   assert.equal(meetsMinimum('^22', 'v22.1.0'), undefined);
 });
 
+// 【補足】設定値の解析関数のテスト:
+// - parseMysqlJdbcUrl(): JDBC URL から MySQL のホスト・ポート・DB 名を取り出す（バックアップの mysqldump 用）。
+//   複数ホスト指定や MySQL 以外は undefined（このツールでは扱えない）
+// - configurationFiles(): Spring の spring.config.location 相当の値から、読むべき設定ファイル一覧と
+//   読めないもの（classpath: など）を分ける。ディレクトリ指定は application.* の候補に展開する
+// - serverBaseUrl(): 環境変数からサーバーの接続先 URL を作る。待ち受けアドレスが :: や 0.0.0.0
+//   （全インターフェース）なら、接続先としてはループバックを使う
 test('reads the datasource, configuration and listener settings', () => {
   assert.deepEqual(
     parseMysqlJdbcUrl(
@@ -222,6 +271,7 @@ test('reads the datasource, configuration and listener settings', () => {
   });
   assert.equal(parseMysqlJdbcUrl('jdbc:mysql://a:1,b:2/db'), undefined);
   // A % that starts no escape is a URL this command cannot read.
+  // エスケープとして成立しない % を含む URL は、このコマンドでは読めない URL として扱う。
   assert.equal(
     parseMysqlJdbcUrl('jdbc:mysql://127.0.0.1/qwen%prod'),
     undefined,
@@ -262,6 +312,11 @@ test('reads the datasource, configuration and listener settings', () => {
   );
 });
 
+// 【補足】fetchRefusal() は「Node の fetch が拒否する URL」を事前に判定し、理由を返す関数。
+// fetch に渡してから謎のエラーになるより、先にわかりやすい理由で拒否するために使う。
+// withoutCredentials() は URL 中のユーザー名・パスワードを *** に伏せて表示用にする関数。
+// 後半では 1〜65535 の全ポートについて、fetchRefusal() が拒否するものと実際の fetch が
+// 拒否するものが一致する（拒否しすぎも見逃しもない）ことを実際に fetch を呼んで確かめる。
 test('refuses only the URLs fetch refuses', async () => {
   for (const url of [
     'http://127.0.0.1:8080',
@@ -278,6 +333,7 @@ test('refuses only the URLs fetch refuses', async () => {
   );
   assert.equal(fetchRefusal('http://127.0.0.1:70000'), 'is not a URL');
   // A percent outside the brackets is no zone.
+  // 角括弧の外にある % は IPv6 のゾーン指定ではない。
   assert.equal(fetchRefusal('http://127.0.0.1:70000/%'), 'is not a URL');
   assert.equal(fetchRefusal('proxy.test:8443'), 'is not an http or https URL');
   for (const url of [
@@ -296,16 +352,22 @@ test('refuses only the URLs fetch refuses', async () => {
   );
   // A refusal prints the URL with its user information masked, whether or
   // not it parses, and a URL without any comes back as it was.
+  //
+  // 日本語
+  // 拒否メッセージは URL のユーザー情報部分を伏せて表示する。URL として解析できても
+  // できなくても伏せ、ユーザー情報を含まない URL はそのまま返す。
   for (const [url, shown] of [
     ['http://admin:secret@127.0.0.1:18080', 'http://***@127.0.0.1:18080/'],
     ['http://:secret@127.0.0.1:8080/x', 'http://***@127.0.0.1:8080/x'],
     ['http://a:p%40ss@[::1]:1', 'http://***@[::1]:1/'],
     // A token in the user-name position, as a personal access token goes.
+    // ユーザー名の位置に置かれたトークン（個人アクセストークンを渡すときの書き方）。
     [
       'https://ghp_abc123@cp.example.com:8443',
       'https://***@cp.example.com:8443/',
     ],
     // Values the parser rejects, or reads without an authority.
+    // パーサーが拒否する値や、オーソリティ（ホスト部分）なしと解釈される値。
     ['http://admin:secret@127.0.0.1:70000', 'http://***@127.0.0.1:70000'],
     [
       'http://admin:s3cret@[fe80::1%eth0]:8080',
@@ -315,6 +377,10 @@ test('refuses only the URLs fetch refuses', async () => {
     ['ghp_abc123@127.0.0.1:8080', '***@127.0.0.1:8080'],
     // A password with a / ? or # ends the authority early, so the value does
     // not parse, and nor does one without a scheme: all up to the last @ goes.
+    //
+    // 日本語
+    // パスワードに / ? # を含むと、そこでオーソリティが終わったと解釈されて値全体が
+    // URL として解析できなくなる。スキームのない値も同様。こうした場合は最後の @ までをすべて伏せる。
     [
       'https://svc:Pa?ss@cp.example.com:8443',
       'https://***@cp.example.com:8443',
@@ -331,6 +397,10 @@ test('refuses only the URLs fetch refuses', async () => {
     ['http://a:b@c@127.0.0.1:70000/x', 'http://***@127.0.0.1:70000/x'],
     // A password that starts with digits does parse, as a port, with the
     // rest of it in the path, the query or the fragment.
+    //
+    // 日本語
+    // 数字で始まるパスワードは「ポート番号」として解析できてしまい、残りが
+    // パス・クエリ・フラグメントに入る。
     [
       'http://svc:2024#s3cret@harness.internal:4170',
       'http://***@harness.internal:4170',
@@ -344,6 +414,7 @@ test('refuses only the URLs fetch refuses', async () => {
       'http://***@cp.example.com:8443/x',
     ],
     // So an @ anywhere hides all before it, an empty user name's too.
+    // そのため、どこかに @ があればそれより前をすべて伏せる（ユーザー名が空でも同様）。
     ['http://@127.0.0.1:4170', 'http://***@127.0.0.1:4170'],
     ['http://127.0.0.1:8080/a@b?c=d@e', 'http://***@e'],
     ['http://127.0.0.1:6000', 'http://127.0.0.1:6000'],
@@ -355,6 +426,11 @@ test('refuses only the URLs fetch refuses', async () => {
 
   // Each URL it refuses, the runtime's fetch rejects before it dials: a port
   // it blocks, a scheme it does not fetch, or credentials.
+  //
+  // 日本語
+  // このツールが拒否する URL はすべて、ランタイムの fetch も接続前に拒否する:
+  // ブロック対象のポート、fetch が扱わないスキーム、認証情報入りの URL。
+  // 【補足】4 + 82 は、手書きの 4 件 + fetch がブロックする既知の危険ポート 82 件。
   const refused = [
     'proxy.test:8443',
     'ftp://127.0.0.1:2121',
@@ -379,24 +455,36 @@ test('refuses only the URLs fetch refuses', async () => {
   }
 });
 
+// 【補足】テスト用データの SHA-256（16 進文字列）を求める小道具。SHA256SUMS の生成などに使う。
 function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
+// 【補足】全リリース共通の基準となる Flyway マイグレーションスクリプト（DB スキーマ変更 SQL）。
+// check フェーズは新旧リリースのスクリプトを比較し、適用済みスクリプトの改変などを検出する。
 const BASELINE = {
   'db/managed-schema/V1__managed_schema.sql': 'create table a;\n',
 };
 
-/** A minimal zip: the reader follows the central directory, as for a jar. */
+// 【補足】JAR は zip 形式。本物の jar ツールを使わず、各エントリの「ローカルヘッダー + データ」と
+// 末尾の「セントラルディレクトリ + 終端レコード（EOCD）」をバイト列で組み立てる。
+// 0x04034b50 / 0x02014b50 / 0x06054b50 はそれぞれのシグネチャ。method 8 は Deflate 圧縮、0 は無圧縮（stored）。
+// アップグレードツールが自前の zip リーダーで JAR 内の SQL を読む処理を、細部まで制御して試すため。
+/** A minimal zip: the reader follows the central directory, as for a jar. （最小限の zip。読み取り側は jar と同様にセントラルディレクトリをたどる） */
 function zip(entries) {
   const locals = [];
   const centrals = [];
   let offset = 0;
   // An entry may name its method, and carry an extra field in its local
   // header only, as archivers that add timestamps or alignment do.
+  //
+  // 日本語
+  // エントリは圧縮方式を指定でき、ローカルヘッダーにだけ extra フィールドを持たせることもできる
+  // （タイムスタンプやアラインメントを付け足すアーカイバがそうするように）。
   for (const [index, [name, text, forced, extra = '']] of entries.entries()) {
     const data = Buffer.from(text);
     // Alternate the two methods a jar uses, unless the entry names one.
+    // エントリが方式を指定しない限り、jar で使われる 2 つの方式（Deflate と無圧縮）を交互に使う。
     const method = forced ?? (index % 2 === 0 ? 8 : 0);
     const body = method === 8 ? deflateRawSync(data) : data;
     const nameBytes = Buffer.from(name);
@@ -431,6 +519,10 @@ function zip(entries) {
 
 // A jar whose scripts live in the nested jar of a module, stored as Spring
 // Boot stores one, as the server ships them since its split into modules.
+//
+// 日本語
+// スクリプトがモジュールの「入れ子 jar」の中にある jar。Spring Boot が入れ子 jar を格納する
+// 形式（BOOT-INF/lib/ に無圧縮で）で作る。サーバーがモジュール分割されて以降、この形で出荷されている。
 function moduleJar(scripts) {
   return zip([
     ['BOOT-INF/classes/application.yml', 'server: {}\n'],
@@ -443,6 +535,10 @@ function moduleJar(scripts) {
   ]);
 }
 
+// 【補足】配布物ディレクトリ一式（manifest.json・起動スクリプト・設定例・server.jar・systemd unit）を
+// root 以下に書き出し、全ファイルのハッシュを並べた SHA256SUMS も作る。
+// version で配布物のバージョン、scripts で JAR に入れる Flyway スクリプト、files で追加/上書きファイル、
+// nested=true でスクリプトを入れ子 jar（moduleJar）に入れる。
 async function writeDistribution(
   root,
   { version, scripts = BASELINE, files = {}, nested = false },
@@ -491,13 +587,28 @@ async function writeDistribution(
   );
 }
 
+// 【補足】実行権限（0o755）付きのファイルを作る。偽の systemctl や java などのコマンドを置くのに使う。
 async function executable(file, content = '#!/bin/sh\n') {
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, content);
   await chmod(file, 0o755);
 }
 
-/** A host with the two units, an installed 0.1.0 and an extracted 0.2.0. */
+// 【補足】偽ホスト（rig = 試験用の装置一式）を作る。ほぼすべての結合テストの起点。
+// t は node:test のテストコンテキストで、t.after() でテスト終了時の一時ディレクトリ削除を登録する。
+// overrides で既定値を差し替えられる（例: version・scripts・serverEnv・harnessEnv・state など）。
+// 一時ディレクトリ root 以下の構成:
+// - opt/qwen-managed-agent: インストール済み 0.1.0（current）
+// - new: 展開済みの新リリース 0.2.0（distribution。アップグレードはここから実行する想定）
+// - etc: unit ファイルと環境ファイル（server.env・harness.env）
+// - tools: 偽の java・node・qwen・mysqldump
+// - cgroup: 偽の cgroup ファイルシステム（unit 内のプロセス数を数えるのに使う）
+// - state: サーバーの Runtime 状態ディレクトリ
+// 戻り値 host は、偽 systemctl などの状態（units・calls・output・requests など）と、
+// runUpgrade() に注入する system オブジェクト（OS 操作の差し替え口）を持つ。
+// 【補足】runUpgrade(argv, system) は OS 操作（コマンド実行・fetch・時計・シグナル）をすべて
+// system 経由で行う設計（依存性注入: Java の DI と同じ考え方）なので、本物の systemd なしで試せる。
+/** A host with the two units, an installed 0.1.0 and an extracted 0.2.0. （2 つの unit、インストール済みの 0.1.0、展開済みの 0.2.0 を持つホスト） */
 async function rig(t, overrides = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qwen-upgrade-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -523,6 +634,7 @@ async function rig(t, overrides = {}) {
     nested: overrides.nested,
   });
   // As root extracts it with umask 077.
+  // root が umask 077 で展開した場合と同じ状態にする（所有者以外は読めない）。
   await chmod(path.join(distribution, 'lib/server.jar'), 0o600);
   for (const tool of ['java', 'node', 'qwen', 'mysqldump']) {
     await executable(path.join(tools, tool));
@@ -556,6 +668,8 @@ async function rig(t, overrides = {}) {
   await mkdir(path.join(state, 'workers'), { recursive: true });
   await writeFile(path.join(state, 'workers/w1.json'), '{}\n');
 
+  // 【補足】偽 systemctl が返す unit のプロパティ。`systemctl show` で取れる値と、テスト用の
+  // procs（その unit の cgroup に属するプロセス ID 一覧）を持つ。テストはこの値を書き換えて状況を作る。
   const units = {
     [SERVER]: {
       LoadState: 'loaded',
@@ -593,6 +707,9 @@ async function rig(t, overrides = {}) {
   }
 
   // The unified hierarchy, or with cgroupLayout 'v1' systemd's named one.
+  // cgroup の統合階層（unified, cgroup v2）。cgroupLayout が 'v1' のときは systemd の名前付き階層。
+  // 【補足】writeCgroups() は units の procs を偽 cgroup ディレクトリの cgroup.procs ファイルに書き出す。
+  // stop フェーズは本物と同じくこのファイルを読んで「unit 内にまだプロセスが残っているか」を判定する。
   const writeCgroups = async () => {
     const v1 = host.cgroupLayout === 'v1';
     await rm(cgroups, { recursive: true, force: true });
@@ -618,6 +735,10 @@ async function rig(t, overrides = {}) {
       }
     }
   };
+  // 【補足】テストから操作・観察する偽ホストの状態。clock は偽の時計（秒）で、sleep() で進む。
+  // java/qwen/mysqldumpVersion は各コマンドが返すバージョン文字列、
+  // mysqldumpStatus/preflightStatus は終了コード、responses は偽 fetch が返す HTTP 応答
+  // （キーは 'GET /actuator/health' のような「メソッド パス」）。
   const host = {
     root,
     current,
@@ -636,22 +757,31 @@ async function rig(t, overrides = {}) {
     preflightStatus: 0,
     // Whether the main process alone stops (KillMode=process) or workers
     // ignore TERM.
+    //
+    // 日本語
+    // メインプロセスだけが止まるのか（KillMode=process）、それともワーカーが TERM シグナルを無視するのか。
     workersIgnoreTerm: false,
     responses: {},
     requests: [],
     // Every host:port a start waited on.
+    // start が待ち合わせた host:port のすべて。
     connections: [],
     // Every systemd-run, with the environment systemd would hand it.
+    // systemd-run の全呼び出しと、systemd がそれに渡すはずの環境変数。
     services: [],
     // What the jar resolves, beyond the documented variables.
+    // ドキュメント化された環境変数以外に、jar が解決する設定値（resolver の出力に上乗せする）。
     resolved: {},
     resolveFailure: undefined,
     stopFails: false,
     cgroupLayout: 'unified',
     // An errno the next cgroup.procs read fails with.
+    // 次の cgroup.procs 読み取りを失敗させる errno（ENODEV など）。
     cgroupError: undefined,
   };
   await writeCgroups();
+  // 【補足】偽 systemctl。show は units の値を `KEY=VALUE` 形式で返し、stop/kill/start/restart は
+  // unit の状態（ActiveState・タイムスタンプ・procs）を本物の systemd らしく遷移させる。
   const systemctl = (args) => {
     const [verb, ...rest] = args;
     if (verb === 'show') {
@@ -684,6 +814,9 @@ async function rig(t, overrides = {}) {
       }
       unit.InactiveEnterTimestampMonotonic = String(1000 + host.clock);
       // KillMode=process: the server's workers outlive its main process.
+      // KillMode=process の再現: サーバーのワーカープロセスはメインプロセスより長生きする。
+      // 【補足】そのため stop 後も procs が 1 つ残り、アップグレードツールが残ったワーカーを
+      // 追加で kill して回収（reap）するかを検証できる。
       unit.procs = name === SERVER ? unit.procs.slice(1) : [];
     } else if (verb === 'kill') {
       if (!host.workersIgnoreTerm) {
@@ -694,6 +827,7 @@ async function rig(t, overrides = {}) {
         ActiveState: 'active',
         SubState: 'running',
         // systemd 257 resets the counter on a manual stop and start.
+        // systemd 257 は手動で stop → start すると再起動回数カウンター（NRestarts）をリセットする。
         NRestarts: host.keepRestarts ? (unit.NRestarts ?? '0') : '0',
       });
       unit.ActiveEnterTimestampMonotonic = String(1000 + host.clock);
@@ -701,6 +835,8 @@ async function rig(t, overrides = {}) {
     }
     return { status: 0, stdout: '', stderr: '' };
   };
+  // 【補足】runUpgrade() に注入する OS 操作の差し替え口。本物の実装では各メソッドが
+  // 実際の UID 取得・ファイル読み取り・時計・TCP 接続・fetch・子プロセス実行を行う。
   const system = {
     uid: () => 0,
     euid: () => host.euid ?? process.geteuid(),
@@ -728,9 +864,16 @@ async function rig(t, overrides = {}) {
       host.requests.push({ url, init });
       if (host.hang) {
         // A listener that accepts and never answers: only the signal ends it.
+        // 接続は受け付けるが永遠に応答しないリスナー: 中断シグナル（AbortSignal）だけがこれを終わらせる。
         return new Promise((resolve, reject) => {
           // The open socket a real fetch holds keeps the process alive;
           // AbortSignal.timeout() alone does not.
+          //
+          // 日本語
+          // 本物の fetch が保持する開いたソケットはプロセスを生かし続けるが、
+          // AbortSignal.timeout() だけではそうならない。
+          // 【補足】そこで setInterval をソケットの代わりに置き、本物と同じく「中断されるまで
+          // プロセスが終了しない」状況を再現している。
           const socket = setInterval(() => {}, 1000);
           init.signal?.addEventListener('abort', () => {
             clearInterval(socket);
@@ -741,6 +884,7 @@ async function rig(t, overrides = {}) {
       const { pathname, search } = new URL(url);
       const response = host.responses[`${init.method ?? 'GET'} ${pathname}`];
       // A function may answer later, and reject as fetch does.
+      // 関数として登録した応答は後から返したり、fetch のように reject したりできる。
       const body =
         typeof response === 'function'
           ? await response(search, init)
@@ -752,6 +896,10 @@ async function rig(t, overrides = {}) {
         json: async () => body ?? { error: { message: 'missing' } },
       };
     },
+    // 【補足】コマンド実行の差し替え。コマンド名で振り分け、各ツールの偽の出力を返す。
+    // 呼ばれたコマンドと引数はすべて host.calls に記録され、テストで「何が実行されたか」を検証できる。
+    // mysqldump は --defaults-extra-file= で渡された認証情報ファイルの中身と環境変数も記録する
+    // （パスワードがコマンドラインや環境変数に漏れていないかの検証用）。
     run: (command, args, options = {}) => {
       const name = path.basename(command);
       host.calls.push([name, ...args]);
@@ -790,6 +938,9 @@ async function rig(t, overrides = {}) {
       }
       if (name === 'systemd-run') {
         // systemd reads each environment file in turn, then runs the command.
+        // systemd は各環境ファイルを順に読んでから、コマンドを実行する。
+        // 【補足】systemd-run はアップグレードツールが「サービスと同じユーザー・環境」で java を一時実行する
+        // （プリフライト検査や設定の解決）のに使う。引数に RESOLVER があれば設定解決の呼び出しとみなす。
         const environment = new Map();
         const files = [];
         for (const arg of args) {
@@ -818,6 +969,9 @@ async function rig(t, overrides = {}) {
           return { status: 1, stdout: '', stderr: host.resolveFailure };
         }
         // A stand-in for Spring that reads the documented variables only.
+        // Spring の代役。ドキュメント化された環境変数だけを読む。
+        // 【補足】本物の ResolvedConfiguration は Spring の設定解決で値を決め、
+        // 'qwen-managed-agent-configuration ' に続く JSON 1 行で出力する。その出力形式を真似ている。
         const mode = (environment.get('QWEN_MANAGED_AGENT_AUTH_MODE') ?? 'auto')
           .trim()
           .toLowerCase();
@@ -847,6 +1001,9 @@ async function rig(t, overrides = {}) {
     out: (line) => host.output.push(line),
     err: (line) => host.output.push(line),
     // The handler the real system runs on SIGINT, SIGTERM or SIGHUP.
+    // SIGINT・SIGTERM・SIGHUP を受けたときに本物の system が実行するハンドラー。
+    // 【補足】テストでは登録された後始末関数を host.signal に保存し、任意の時点で呼んで
+    // 「シグナルで中断された」状況を再現する。
     onSignal: (cleanup) => {
       host.signal = cleanup;
       return () => {
@@ -860,6 +1017,7 @@ async function rig(t, overrides = {}) {
     return runUpgrade(argv, system);
   };
   // check with the rig's client, which the host's own PATH may lack.
+  // rig のクライアント（mysqldump）を指定して check を実行する。ホスト自身の PATH には無いかもしれないため。
   host.check = (...argv) =>
     host.upgrade(
       'check',
@@ -877,6 +1035,7 @@ async function rig(t, overrides = {}) {
   return host;
 }
 
+// 【補足】ディレクトリの中身を隠しファイル込みでソートして返す（ls -A を子プロセスで実行）。
 function readdirSyncSorted(directory) {
   return spawnSync('ls', ['-A', directory], { encoding: 'utf8' })
     .stdout.split('\n')
@@ -884,10 +1043,13 @@ function readdirSyncSorted(directory) {
     .sort();
 }
 
+// 【補足】ファイルを cat で同期的に読む。【推測】fs のモックの影響を受けずに読むため、あえて外部コマンドを使っている。
 function readFileSyncText(file) {
   return spawnSync('cat', [file], { encoding: 'utf8' }).stdout;
 }
 
+// 【補足】ツールの出力から `PASS name detail` 形式の行（検査結果の行）を拾い、
+// { name: 'PASS detail' } のオブジェクトにする。テストで特定の検査項目の結果を引くのに使う。
 function rowsOf(output) {
   return Object.fromEntries(
     output
@@ -897,11 +1059,17 @@ function rowsOf(output) {
   );
 }
 
+// 【補足】migrationScripts() が server.jar から Flyway のマイグレーションスクリプトを探し、
+// 「パス → 内容の SHA-256」の対応表を返すことを確認する。
+// Flyway の命名規則に合うもの（V=バージョン付き、R=繰り返し実行、U=取り消し。拡張子 .sql は大小無視）
+// だけを、クラスパスのルート（BOOT-INF/classes）の db/managed-schema/ から拾う。
+// check フェーズはこの表を新旧リリースで比較し、DB が実行済みのスクリプトが改変されていないかを判定する。
 test('reads the Flyway scripts out of a jar by content', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qwen-upgrade-jar-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const jar = path.join(root, 'server.jar');
   // Deflated, then stored: the digests are of the scripts, not their bytes in the jar.
+  // Deflate 圧縮と無圧縮のエントリを混ぜる。ダイジェストは jar 内のバイト列ではなく、スクリプト本文に対するもの。
   await writeFile(
     jar,
     zip([
@@ -913,6 +1081,7 @@ test('reads the Flyway scripts out of a jar by content', async (t) => {
       ['BOOT-INF/classes/db/managed-schema/R__view.sql', 'create view;\n'],
       ['BOOT-INF/classes/db/managed-schema/U2__undo.sql', 'drop table b;\n'],
       // The prefixes are case-sensitive.
+      // 接頭辞（V/R/U）は大文字小文字を区別する（小文字 v は Flyway のスクリプトとみなさない）。
       ['BOOT-INF/classes/db/managed-schema/v5__lower.sql', 'ignored'],
     ]),
   );
@@ -925,6 +1094,9 @@ test('reads the Flyway scripts out of a jar by content', async (t) => {
   });
 });
 
+// 【補足】サーバーのモジュール分割後の形式: スクリプトが BOOT-INF/lib/ 配下の「入れ子 jar」の中にある場合も
+// 読めることを確認する。あわせて、zip の細部（ローカルヘッダーの extra フィールド）、
+// 同じパスのスクリプトが 2 か所にある場合の扱い、壊れた入れ子 jar の拒否も検証する。
 test('reads the Flyway scripts out of the nested jar of a module', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qwen-upgrade-jar-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -935,6 +1107,7 @@ test('reads the Flyway scripts out of the nested jar of a module', async (t) => 
     ['db/managed-schema/V3__upper.SQL', 'insert;\n'],
     ['db/managed-schema/README.md', 'not a script'],
     // Only the nested jar's root is on the classpath.
+    // クラスパスに載るのは入れ子 jar のルートだけ（その中の BOOT-INF/classes は対象外）。
     ['BOOT-INF/classes/db/managed-schema/V8__deep.sql', 'ignored'],
   ]);
   await writeFile(
@@ -944,6 +1117,7 @@ test('reads the Flyway scripts out of the nested jar of a module', async (t) => 
       ['BOOT-INF/lib/qwen-managed-agent-persistence.jar', module, 0],
       ['BOOT-INF/lib/library.jar', zip([['org/A.class', 'x']]), 0],
       // Spring Boot loads no compressed nested jar, and nothing elsewhere.
+      // Spring Boot は圧縮された入れ子 jar を読み込まず、BOOT-INF/lib 以外の場所の jar も読まない。
       [
         'BOOT-INF/lib/deflated.jar',
         zip([['db/managed-schema/V9__deflated.sql', 'ignored']]),
@@ -960,6 +1134,11 @@ test('reads the Flyway scripts out of the nested jar of a module', async (t) => 
 
   // A local header may carry an extra field the central directory does not:
   // each entry's data, and a nested jar's start, lie past it.
+  //
+  // 日本語
+  // ローカルヘッダーは、セントラルディレクトリには無い extra フィールドを持つことがある。
+  // 各エントリのデータや入れ子 jar の開始位置は、その extra フィールドの後ろにある。
+  // 【補足】セントラルディレクトリの長さだけを信じて位置を計算すると読み違えるため、そこを試している。
   const pad = 'UT\u0005\u0000\u0001abcd';
   await writeFile(
     jar,
@@ -989,6 +1168,10 @@ test('reads the Flyway scripts out of the nested jar of a module', async (t) => 
 
   // One path shipped twice is one script when the copies match, and a
   // misread when they do not.
+  //
+  // 日本語
+  // 同じパスが 2 回出荷されている場合、内容が一致すれば 1 つのスクリプトとして扱い、
+  // 一致しなければ読み違い（エラー）とする。
   const twice = (text) =>
     zip([
       ['BOOT-INF/classes/db/managed-schema/V1__base.sql', 'create table a;\n'],
@@ -1009,6 +1192,10 @@ test('reads the Flyway scripts out of the nested jar of a module', async (t) => 
   );
   // The same holds for modules, and the error names the module that shipped
   // the path first, past a matching copy in another.
+  //
+  // 日本語
+  // モジュール同士でも同じ。エラーメッセージは、別モジュールの一致するコピーを飛ばして、
+  // そのパスを最初に出荷したモジュールの名前を挙げる。
   const inModules = (text) =>
     zip([
       [
@@ -1046,6 +1233,11 @@ test('reads the Flyway scripts out of the nested jar of a module', async (t) => 
 
   // A nested jar that is none, or whose directory runs past its end, is a
   // misread, not a module without scripts.
+  //
+  // 日本語
+  // 入れ子 jar が zip でない、またはそのディレクトリが末尾を越えている場合は読み違いであり、
+  // 「スクリプトを持たないモジュール」として扱ってはならない。
+  // 【補足】黙って空扱いにすると、スクリプトの改変を見逃して DB を壊す恐れがあるため。
   await writeFile(jar, zip([['BOOT-INF/lib/broken.jar', 'not a jar', 0]]));
   await assert.rejects(
     migrationScripts(jar),
@@ -1063,6 +1255,8 @@ test('reads the Flyway scripts out of the nested jar of a module', async (t) => 
   );
 });
 
+// 【補足】--releases（旧リリースの退避先ディレクトリ）の場所の検査。退避先が配布物の内側にあったり、
+// 別ファイルシステムにあったりすると install が失敗するため、check の layout 行で FAIL にすることを確認する。
 test('check keeps the releases outside the distribution', async (t) => {
   const host = await rig(t);
   assert.equal(
@@ -1078,6 +1272,7 @@ test('check keeps the releases outside the distribution', async (t) => {
     /^FAIL .* is inside the distribution/,
   );
   // install copies the new distribution into the releases directory.
+  // install は新しい配布物を releases ディレクトリへコピーする（だから配布物の内側は不可）。
   assert.equal(
     await host.check('--releases', path.join(host.distribution, 'releases')),
     1,
@@ -1088,6 +1283,11 @@ test('check keeps the releases outside the distribution', async (t) => {
   );
   // install renames the installed directory into the releases directory,
   // which a rename cannot do across file systems.
+  //
+  // 日本語
+  // install はインストール済みディレクトリを releases ディレクトリへ rename（移動）するが、
+  // rename はファイルシステムをまたいでは行えない。
+  // 【補足】以下では、別デバイスにあるディレクトリを探してそこを指定してみる。無ければこの検査は省略する。
   const device = (await stat(path.dirname(host.current))).dev;
   let elsewhere;
   for (const candidate of ['/dev/shm', '/run', os.tmpdir()]) {
@@ -1098,6 +1298,7 @@ test('check keeps the releases outside the distribution', async (t) => {
       }
     } catch {
       // Not on this host.
+      // このホストには存在しない。
     }
   }
   if (!elsewhere) {
@@ -1118,6 +1319,9 @@ test('check keeps the releases outside the distribution', async (t) => {
   );
 });
 
+// 【補足】verifyChecksums() は SHA256SUMS の各行を検証するが、../ や絶対パスのように
+// リリースディレクトリの外を指す行は検証対象にせず failed として返すことを確認する
+// （パストラバーサル: 細工したチェックサム一覧で任意のファイルを読ませる攻撃の防止）。
 test('refuses a checksum list that names a path outside the release', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'qwen-upgrade-sums-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1132,6 +1336,8 @@ test('refuses a checksum list that names a path outside the release', async (t) 
   assert.deepEqual(failed, [`${digest}  ../a.txt`, `${digest}  /etc/passwd`]);
 });
 
+// 【補足】正常系の check: 何も問題がない偽ホストで、各検査行（distribution・version・database・java・
+// node・qwen-code・config・layout など）がすべて PASS になり、実行計画（Plan:）が表示されることを確認する。
 test('check compares the new release with the installed one', async (t) => {
   const host = await rig(t);
   assert.equal(await host.check(), 0);
@@ -1159,6 +1365,7 @@ test('check compares the new release with the installed one', async (t) => {
   );
   assert.ok(host.output.includes('Plan:'));
   // check never changes a unit.
+  // check は unit を一切変更しない（systemctl は show しか呼ばない）。
   assert.ok(
     host.calls.every(
       ([command, verb]) => command !== 'systemctl' || verb === 'show',
@@ -1166,6 +1373,8 @@ test('check compares the new release with the installed one', async (t) => {
   );
 });
 
+// 【補足】Harness 用の Qwen Code（qwen コマンド）のバージョン確認の挙動。リリースが想定する 1.2.3 より
+// 新しい場合は「戻せ」とは言わず、検証済みなら維持してよいと案内する（WARN）。
 test('check does not tell a newer Harness to go back', async (t) => {
   const host = await rig(t);
   host.qwen = '1.2.10';
@@ -1182,6 +1391,7 @@ test('check does not tell a newer Harness to go back', async (t) => {
     ),
   );
   // An older one, or one that names no version, gets the release's.
+  // 古いもの、またはバージョンを名乗らないもの（ローカルビルドなど）には、リリースが想定するバージョンを案内する。
   for (const qwen of ['1.2.3-rc.1', 'a local build']) {
     host.qwen = qwen;
     assert.equal(await host.check(), 0);
@@ -1199,6 +1409,13 @@ test('check does not tell a newer Harness to go back', async (t) => {
   }
 });
 
+// 【補足】check が拒否（FAIL）または警告（WARN）すべきケースを表形式で網羅する。
+// 各要素は [rig の overrides, 検査行の名前, 期待する結果の正規表現]。期待値が ^FAIL で始まれば
+// 終了コード 1、そうでなければ 0 であることも確認する。
+// 主なケース: 同一/古いバージョンへの「アップグレード」、適用済み Flyway スクリプトの改変・削除（FAIL）、
+// 新規スクリプトの追加（WARN: start で適用され、戻すには DB バックアップが必要）、
+// Broker 設定の置き場所の変更、unit ファイルの変更。
+// 後半では Java 17・古い qwen・改ざんされた配布ファイルの組み合わせを試す。
 test('check refuses what the new release cannot replace', async (t) => {
   const cases = [
     [{ version: '0.1.0' }, 'version', /^FAIL 0.1.0 is already installed/],
@@ -1220,6 +1437,7 @@ test('check refuses what the new release cannot replace', async (t) => {
     ],
     [
       // Flyway reads the suffix in any case.
+      // Flyway は拡張子の大文字小文字を区別せずに読む（.SQL もスクリプトとして適用される）。
       {
         scripts: { ...BASELINE, 'db/managed-schema/V2__seed.SQL': 'insert;\n' },
       },
@@ -1228,6 +1446,7 @@ test('check refuses what the new release cannot replace', async (t) => {
     ],
     [
       // A changed repeatable script runs again; a removed one fails validation.
+      // 繰り返し実行スクリプト（R__）は内容が変わると再実行され、削除されると検証（validate）で失敗する。
       {
         installedScripts: { ...BASELINE, 'db/managed-schema/R__view.sql': 'a' },
         scripts: { ...BASELINE, 'db/managed-schema/R__view.sql': 'b' },
@@ -1260,6 +1479,10 @@ test('check refuses what the new release cannot replace', async (t) => {
     ],
     // Since the server's split into modules its scripts ship in the nested
     // jar of one: moved there unchanged, they are the scripts the database ran.
+    //
+    // 日本語
+    // サーバーのモジュール分割以降、スクリプトはあるモジュールの入れ子 jar で出荷されている。
+    // 内容を変えずにそこへ移しただけなら、DB が実行済みのスクリプトと同じものとみなす。
     [
       { nested: true },
       'database',
@@ -1331,6 +1554,11 @@ test('check refuses what the new release cannot replace', async (t) => {
   );
 });
 
+// 【補足】Broker（ランタイムブローカー）の設定方法が変わったリリースへの移行手順の検証。
+// 旧設定（QWEN_HOSTED_HARNESS_BROKER_ARGS など）が残っていると:
+// 1. check の計画（Plan）に「backup の後、start の前に手作業で新しい変数へ置き換える」手順が入る
+// 2. backup は旧リリースが読む旧設定のままのファイルを保存する（ロールバック用）
+// 3. 置き換えないまま start すると拒否され、systemctl start は一度も呼ばれない
 test('the Broker settings change after backup and before start', async (t) => {
   const { host, target } = await backedUp(t, {
     harnessEnv: ['QWEN_HOSTED_HARNESS_BROKER_ARGS=--x'],
@@ -1343,6 +1571,7 @@ test('the Broker settings change after backup and before start', async (t) => {
     /install --backup <that directory>\n {2}5\. After backup, replace it with QWEN_MANAGED_RUNTIME_BROKER_URL and QWEN_MANAGED_RUNTIME_BROKER_TOKEN \(manual\)\.\n {2}6\. .* start/,
   );
   // The backup keeps the files the old release reads.
+  // バックアップには旧リリースが読むファイル（旧設定のまま）が保存される。
   const listed = spawnSync(
     'tar',
     ['-xOf', path.join(target, 'configuration.tar')],
@@ -1374,6 +1603,8 @@ test('the Broker settings change after backup and before start', async (t) => {
   );
 });
 
+// 【補足】引数・権限の検査。未知のフェーズ名や不正なオプションは使い方エラー（終了コード 2）、
+// root 以外（uid 1000）での実行は拒否（終了コード 1）になることを確認する。
 test('every phase but check needs root and a known phase', async (t) => {
   const host = await rig(t);
   assert.equal(await host.upgrade('upgrade'), 2);
@@ -1387,6 +1618,11 @@ test('every phase but check needs root and a known phase', async (t) => {
   );
 });
 
+// 【補足】stop フェーズの正常系。順序が重要:
+// 1. コントロールプレーン（Java サーバー）を stop
+// 2. KillMode=process で残ったワーカーを systemctl kill --kill-whom=all で TERM して回収
+// 3. 最後に Harness を stop
+// 【補足】サーバーより先に Harness を止めると、動作中のワーカーが接続先を失うため、この順序になっている。
 test('stop stops the control plane, reaps its workers, then the Harness', async (t) => {
   const host = await rig(t);
   assert.equal(await host.upgrade('stop'), 0);
@@ -1401,6 +1637,8 @@ test('stop stops the control plane, reaps its workers, then the Harness', async 
   assert.deepEqual(host.units[SERVER].procs, []);
 });
 
+// 【補足】ワーカーが TERM を無視してタイムアウト（3 秒）を過ぎても残る場合、stop は失敗し、残った PID と
+// KILL で止める方法を案内する。このとき Harness は止めずに動かしたままにする（ワーカーがまだ使っているため）。
 test('stop leaves the Harness running while workers outlive the timeout', async (t) => {
   const host = await rig(t);
   host.workersIgnoreTerm = true;
@@ -1412,6 +1650,8 @@ test('stop leaves the Harness running while workers outlive the timeout', async 
   assert.equal(host.units[HARNESS].ActiveState, 'active');
 });
 
+// 【補足】check に失敗する状況（古いバージョンへの変更）では、stop は何も止めない（systemctl は show のみ）。
+// 各フェーズは先頭で check 相当の検査をやり直すため。
 test('stop changes nothing when check fails', async (t) => {
   const host = await rig(t, { version: '0.0.9' });
   assert.equal(await host.upgrade('stop'), 1);
@@ -1422,6 +1662,14 @@ test('stop changes nothing when check fails', async (t) => {
   );
 });
 
+// 【補足】backup フェーズの正常系と安全性の検証:
+// - サービスが動いている間は拒否（stop を先に実行させる）
+// - バックアップ先に database.sql（mysqldump）・runtime-state.tar・configuration.tar（etc の環境ファイルと unit）・
+//   release-config.tar（インストール済み config/）・backup.json（メタデータ）を作り、権限は 0700/0600
+// - DB パスワードは一時的なオプションファイル（--defaults-file）で渡し、そのファイルはバックアップ先に置かず、
+//   ダンプ後に削除する（ps でコマンドラインを覗かれても漏れない）
+// - backup.json に移行元/先のバージョン・データソース・Runtime 状態のパスなどを記録する
+// - 空でないディレクトリへの再バックアップは拒否する
 test('backup records the database, Runtime state and configuration', async (t) => {
   const host = await rig(t);
   const target = path.join(host.root, 'backup');
@@ -1438,6 +1686,7 @@ test('backup records the database, Runtime state and configuration', async (t) =
   assert.match(host.output.join('\n'), /still run; run stop before backup/);
 
   // The Harness unit's file and its drop-in are configuration too.
+  // Harness unit のファイルとそのドロップイン（drop-in: unit 設定の上書きファイル）も設定の一部として保存する。
   const dropIn = path.join(host.etc, `${HARNESS}.service.d/override.conf`);
   await mkdir(path.dirname(dropIn), { recursive: true });
   await writeFile(dropIn, '[Service]\nTimeoutStopSec=30\n');
@@ -1470,6 +1719,7 @@ test('backup records the database, Runtime state and configuration', async (t) =
   }
   assert.match(host.dumpCredentials, /^password="p\\"w"$/m);
   // The option file never sits in the backup, and is gone after the dump.
+  // オプションファイル（DB 認証情報）はバックアップ内には置かれず、ダンプ後には消えている。
   assert.ok(!host.dumpCredentialsFile.startsWith(`${target}${path.sep}`));
   await assert.rejects(stat(path.dirname(host.dumpCredentialsFile)), {
     code: 'ENOENT',
@@ -1478,6 +1728,8 @@ test('backup records the database, Runtime state and configuration', async (t) =
     ([command, first]) => command === 'mysqldump' && first !== '--version',
   );
   // Only the option file it wrote: root's ~/.my.cnf would come after it.
+  // 自分が書いたオプションファイルだけを読ませる: --defaults-extra-file だと root の ~/.my.cnf も後から読まれてしまう。
+  // 【補足】そのため --defaults-file を先頭引数に置き、意図しない設定の混入を防ぐ。
   assert.ok(dump[1].startsWith('--defaults-file='));
   assert.equal(
     path.dirname(host.dumpEnvironment.MYSQL_TEST_LOGIN_FILE),
@@ -1528,6 +1780,10 @@ test('backup records the database, Runtime state and configuration', async (t) =
   }
   // The installed config/ goes in by its path in the release, which is where
   // the rollback finds it once the distribution path is a link.
+  //
+  // 日本語
+  // インストール済みの config/ はリリース内のパスで格納する。配布物のパスがシンボリックリンクに
+  // 変わった後でも、ロールバック時にそこから見つけられるようにするため。
   assert.ok(!listed.includes('opt/qwen-managed-agent'));
   assert.deepEqual(
     spawnSync('tar', ['-tf', path.join(target, 'release-config.tar')], {
@@ -1561,6 +1817,14 @@ test('backup records the database, Runtime state and configuration', async (t) =
   assert.match(host.output.join('\n'), /is not empty/);
 });
 
+// 【補足】backup 中にシグナル（SIGTERM）を受けた場合、失敗時と同じものを片付けることを確認する。
+// mysqldump 実行中（onDump）に登録済みのシグナルハンドラーを直接呼び、その時点の状態を seen に記録する。
+// - 認証情報の一時ディレクトリは必ず消える
+// - バックアップが自分で作ったディレクトリは消え、利用者が渡した既存ディレクトリは（空にして）残す
+// fs.rmSync を差し替えて 1 つ目の削除を EBUSY で失敗させ、それでも他の後始末（認証情報の削除）が
+// 止まらないことと、残ったファイルが報告されることも確認する。
+// 【補足】syncBuiltinESMExports() は、fs オブジェクトのプロパティを差し替えた内容を
+// `import { rmSync } from 'node:fs'` のような ESM の名前付き import 側にも反映させる Node の API。
 test('a signal during backup removes what a failure would', async (t) => {
   const host = await rig(t);
   await host.stop();
@@ -1581,6 +1845,11 @@ test('a signal during backup removes what a failure would', async (t) => {
     // What the real handler does before the process exits as the signal
     // would have, skipping every finally block. In a given directory the
     // first file it removes cannot go, which must not keep the option file.
+    //
+    // 日本語
+    // 本物のハンドラーが、プロセスがシグナルどおりに終了する前（finally ブロックをすべて飛ばして）に行う処理を再現する。
+    // 既存ディレクトリの場合は、最初に削除しようとするファイルが消せないようにする。
+    // それでもオプションファイル（認証情報）が残ってはならない。
     const database = path.join(to, 'database.sql');
     const { rmSync: original } = fs;
     t.after(() => {
@@ -1618,6 +1887,10 @@ test('a signal during backup removes what a failure would', async (t) => {
       credentials: false,
       // A directory the backup made goes; one it was given stays, empty
       // but for the file that could not go.
+      //
+      // 日本語
+      // バックアップが作ったディレクトリは消える。渡されたディレクトリは残るが、
+      // 消せなかったファイル以外は空になる。
       to: made ? ['database.sql'] : false,
     });
     assert.equal(host.signal, undefined);
@@ -1626,11 +1899,20 @@ test('a signal during backup removes what a failure would', async (t) => {
   }
 });
 
+// 【補足】check や install の途中でシグナルを受けた場合の後始末を確認する。
+// 1. check 中: resolver（systemd-run）に渡すために作った一時的な環境ファイル（秘密情報を含む）が消える
+// 2. install 中: fs.cp で途中までコピーしたリリース（.0.2.0.partial-xxxxxxxx）が消える
+// 「the process has exited」を throw するのは、本物のプロセスがシグナルで即終了して以降の処理を
+// 実行しないことを模すため。
 test('a signal removes the scratch files and the partial copy', async (t) => {
   const { host, target } = await backedUp(t);
   // The environment files a resolver run reads, Environment= secrets among them.
   // Checked before the throw, since the real process exits without running
   // the finally blocks that would remove it too.
+  //
+  // 日本語
+  // resolver の実行が読む環境ファイル（Environment= の秘密情報を含む）。
+  // 本物のプロセスは、それも削除する finally ブロックを実行せずに終了するため、throw の前に確認する。
   let scratch;
   let left;
   host.onService = (service) => {
@@ -1645,6 +1927,7 @@ test('a signal removes the scratch files and the partial copy', async (t) => {
   assert.equal(left, false, scratch);
 
   // A copy of the release that a signal ends halfway.
+  // シグナルによって途中で終わったリリースのコピー。
   const { cp: original } = fsPromises;
   t.after(() => {
     fsPromises.cp = original;
@@ -1668,6 +1951,9 @@ test('a signal removes the scratch files and the partial copy', async (t) => {
   assert.equal(copied, false);
 });
 
+// 【補足】バックアップ先が別アカウント（実行ユーザーと異なる uid）所有のディレクトリなら拒否し、
+// 何も書き込まないことを確認する。他人が用意したディレクトリに DB ダンプ（機密データ）を置くと
+// 読み取られたり差し替えられたりする恐れがあるため。
 test('backup refuses a directory another account owns', async (t) => {
   const host = await rig(t);
   await host.stop();
@@ -1693,6 +1979,8 @@ test('backup refuses a directory another account owns', async (t) => {
   assert.equal(await backup(), 0);
 });
 
+// 【補足】環境ファイルがシンボリックリンクの場合、configuration.tar にリンク自体（l）と
+// リンク先の実ファイル（-）の両方が入ることを確認する（リンクだけ保存すると中身を復元できない）。
 test('backup archives what a linked configuration file names', async (t) => {
   const host = await rig(t);
   await host.stop();
@@ -1732,6 +2020,8 @@ test('backup archives what a linked configuration file names', async (t) => {
   assert.match(named(real), /^-/);
 });
 
+// 【補足】mysqldump が失敗した場合や mysqldump が見つからない場合、中途半端なバックアップディレクトリを
+// 残さないことを確認する（後で「有効なバックアップ」と誤認されないように）。
 test('backup leaves no partial backup when the dump fails', async (t) => {
   const host = await rig(t);
   await host.stop();
@@ -1763,12 +2053,15 @@ test('backup leaves no partial backup when the dump fails', async (t) => {
   await assert.rejects(stat(target), { code: 'ENOENT' });
 });
 
+// 【補足】各ファイルのパーミッション（下位 9 ビット）を配列で返すヘルパー。
 async function modesOf(root, names) {
   return Promise.all(
     names.map(async (name) => (await stat(path.join(root, name))).mode & 0o777),
   );
 }
 
+// 【補足】stop と backup まで済ませた状態の偽ホストを作るヘルパー。install 以降のフェーズを試すテストの起点。
+// 戻り値はホストとバックアップ先ディレクトリ。
 async function backedUp(t, overrides) {
   const host = await rig(t, overrides);
   await host.stop();
@@ -1786,10 +2079,22 @@ async function backedUp(t, overrides) {
   return { host, target };
 }
 
+// 【補足】install フェーズの正常系と再実行時の挙動:
+// - --backup 無しや、別リリースのバックアップ（backup.json の from.version が違う）は拒否
+// - 成功すると、インストール済みディレクトリを <current>-releases/0.1.0 へ移し、新リリースを
+//   <current>-releases/0.2.0 にコピーして、current をそこを指すシンボリックリンクに切り替える
+//   （切り戻しはリンクを付け替えるだけで済む設計）
+// - 旧リリースの config/application.yml を新リリースへ権限ごと引き継ぐ
+// - root が 0600/0700 で展開したファイルは、サービスアカウントが読めるよう 0644/0755 にする
+// - 2 回目の install や、install 後の backup は、状況に合った次の手順を案内して拒否する
 test('install switches the distribution link and keeps the old release', async (t) => {
   const { host, target } = await backedUp(t);
   // A directory only root reads, and a file no release lists, such as one an
   // operator put there, which keeps its mode.
+  //
+  // 日本語
+  // root しか読めないディレクトリと、どのリリースにも記載されていないファイル（オペレーターが置いたものなど）。
+  // 後者は元のパーミッションを保つ。
   await chmod(path.join(host.distribution, 'lib'), 0o700);
   await chmod(
     path.join(host.distribution, 'bin/qwen-managed-agent-server'),
@@ -1801,6 +2106,7 @@ test('install switches the distribution link and keeps the old release', async (
   assert.equal(await host.upgrade('install'), 1);
   assert.match(host.output.join('\n'), /install needs --backup/);
   // A backup of another installed release.
+  // 別のインストール済みリリースのバックアップ。
   const stale = path.join(host.root, 'stale');
   await cp(target, stale, { recursive: true });
   const record = JSON.parse(
@@ -1828,6 +2134,7 @@ test('install switches the distribution link and keeps the old release', async (
   assert.equal((await stat(copied)).mode & 0o777, 0o600);
   assert.deepEqual((await readdir(releases)).sort(), ['0.1.0', '0.2.0']);
   // The service account reads the copy of what root extracted 0600.
+  // root が 0600 で展開したものも、コピー後はサービスアカウントが読める。
   assert.equal(
     (await stat(path.join(releases, '0.2.0/lib/server.jar'))).mode & 0o777,
     0o644,
@@ -1848,12 +2155,17 @@ test('install switches the distribution link and keeps the old release', async (
 
   // A second run, as after an interrupted session, finds the release
   // installed and points at start, not at another backup.
+  //
+  // 日本語
+  // 2 回目の実行（中断したセッションの後など）はリリースがインストール済みであることを見つけ、
+  // 別のバックアップではなく start を案内する。
   assert.equal(await host.upgrade('install', '--backup', target), 1);
   assert.equal(
     host.output.at(-1),
     `install refused: 0.2.0 is already installed at ${host.current}; run start or verify for this release.`,
   );
   // Nor would a backup now be of the release to roll back to.
+  // 今バックアップを取っても、それはロールバック先のリリースのバックアップにはならない（だから拒否する）。
   const late = path.join(host.root, 'late');
   assert.equal(
     await host.upgrade(
@@ -1872,6 +2184,12 @@ test('install switches the distribution link and keeps the old release', async (
   await assert.rejects(stat(late), { code: 'ENOENT' });
 });
 
+// 【補足】install がバックアップの「鮮度」と「正しさ」を検証することを確認する。拒否されるケース:
+// 1. バックアップ後にコントロールプレーンが起動された（DB が更新されているかもしれない）
+// 2. database.sql の中身が変わった（サイズが同じでもチェックサムで検出）
+// 3. 再起動（boot ID が変わった）: 単調時計（monotonic clock）が 0 に戻るためタイムスタンプ比較が無意味になる
+// 4. SPRING_DATASOURCE_URL がバックアップと別の DB を指している
+// 5. --releases が backup 時と違う（ロールバック時に旧リリースが見つからなくなる）
 test('install refuses a backup the control plane has run past', async (t) => {
   const { host, target } = await backedUp(t);
   host.units[SERVER].ActiveEnterTimestampMonotonic = '5000';
@@ -1883,6 +2201,7 @@ test('install refuses a backup the control plane has run past', async (t) => {
 
   const second = await backedUp(t);
   // Same size, other bytes: only the checksum tells them apart.
+  // サイズは同じでバイト列が違う: チェックサムでしか区別できない。
   const dump = path.join(second.target, 'database.sql');
   const original = await readFile(dump, 'utf8');
   await writeFile(dump, original.replace('-- dump', '-- DUMP'));
@@ -1898,6 +2217,10 @@ test('install refuses a backup the control plane has run past', async (t) => {
 
   // A reboot restarts the monotonic clock, so the boot ID ties the
   // timestamps to the boot they were read in.
+  //
+  // 日本語
+  // 再起動すると単調時計（monotonic clock）がリセットされるため、boot ID でタイムスタンプと
+  // それを読んだときのブートを結びつける。
   const third = await backedUp(t);
   third.host.system.bootId = async () => 'boot-2';
   assert.equal(
@@ -1910,6 +2233,7 @@ test('install refuses a backup the control plane has run past', async (t) => {
   );
 
   // start migrates the database the unit names, which the dump must be of.
+  // start は unit が指定する DB をマイグレーションする。ダンプはその DB のものでなければならない。
   const fourth = await backedUp(t);
   const environment = path.join(fourth.host.etc, 'server.env');
   await writeFile(
@@ -1929,6 +2253,7 @@ test('install refuses a backup the control plane has run past', async (t) => {
   );
 
   // The rollback finds the old release where backup said install puts it.
+  // ロールバックは、backup が「install がここに置く」と記録した場所から旧リリースを探す。
   const fifth = await backedUp(t);
   assert.equal(
     await fifth.host.upgrade(
@@ -1946,10 +2271,13 @@ test('install refuses a backup the control plane has run past', async (t) => {
   );
 });
 
+// 【補足】2 回目以降のアップグレード（current が既にシンボリックリンクの状態）でも、
+// リンクを 1 ステップ（rename による原子的な置き換え）で 0.3.0 に切り替えられることを確認する。
 test('install replaces an existing link in one step', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   // The next release, installed over the link the first one created.
+  // 次のリリース。最初のアップグレードで作られたリンクの上にインストールする。
   const next = path.join(host.root, 'next');
   await writeDistribution(next, { version: '0.3.0' });
   host.system.distribution = next;
@@ -1972,6 +2300,14 @@ test('install replaces an existing link in one step', async (t) => {
   );
 });
 
+// 【補足】start フェーズの起動順序と事前検査（プリフライト）の検証:
+// 1. install 前の start は拒否（current が 0.1.0 のまま）
+// 2. 停止したサーバーの cgroup にワーカーが残っていれば拒否（新しいサーバーと競合するため）
+// 3. Harness を起動 → プリフライト（サーバー起動スクリプトの --check をサービスと同じユーザー・環境で実行）
+//    → 成功したらコントロールプレーンを起動、の順。プリフライト失敗時はサーバーを起動しない
+// 4. プリフライトへの環境変数はファイル経由で渡し、コマンドライン（--setenv）には載せない
+// 5. 修正後の再実行では、前回動かしたままの Harness を restart して修正後の設定を読ませる
+// 6. 起動後は /actuator/health（Spring Boot の死活監視エンドポイント）が UP になるまで待つ
 test('start runs the preflight between the Harness and the control plane', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('start'), 1);
@@ -1982,6 +2318,7 @@ test('start runs the preflight between the Harness and the control plane', async
   assert.equal(await host.upgrade('install', '--backup', target), 0);
 
   // A worker left in the stopped server's cgroup would race the new one.
+  // 停止したサーバーの cgroup に残ったワーカーは、新しいサーバーと競合（race）する。
   host.units[SERVER].procs = ['40'];
   await host.system.sleep(0);
   assert.equal(await host.upgrade('start'), 1);
@@ -2005,6 +2342,10 @@ test('start runs the preflight between the Harness and the control plane', async
   assert.ok(preflight.args.includes('--uid=svc'));
   // Environment= reaches it through a file, read before server.env, and
   // never through the command line any local user can read.
+  //
+  // 日本語
+  // Environment= の値はファイル経由で（server.env より先に読まれる）渡し、
+  // どのローカルユーザーでも読めるコマンドライン経由では決して渡さない。
   assert.ok(!preflight.args.some((arg) => arg.startsWith('--setenv')));
   assert.deepEqual(
     preflight.files.map(({ file }) => path.basename(file)),
@@ -2017,6 +2358,7 @@ test('start runs the preflight between the Harness and the control plane', async
     '--check',
   ]);
   // The scratch directory goes with the command.
+  // 一時ディレクトリはコマンドの終了とともに削除される。
   await assert.rejects(stat(path.dirname(preflight.files[0].file)), {
     code: 'ENOENT',
   });
@@ -2027,6 +2369,7 @@ test('start runs the preflight between the Harness and the control plane', async
   assert.equal(await host.upgrade('start'), 0);
   assert.equal(host.units[SERVER].ActiveState, 'active');
   // The Harness the failed preflight left running reads what was fixed.
+  // プリフライト失敗で動いたままになった Harness に、修正された内容を読ませる（restart する）。
   assert.deepEqual(
     host.calls.filter(
       ([command, verb]) => command === 'systemctl' && verb !== 'show',
@@ -2048,6 +2391,12 @@ test('start runs the preflight between the Harness and the control plane', async
   );
 });
 
+// 【補足】ヘルスチェックが UP にならない場合の start の挙動:
+// - タイムアウトしたら最後の応答を示して失敗するが、サーバーは止めずに動かしたままにする（調査できるように）
+// - その後の start は「既に動いている」として拒否し、stop は通常どおり止められる
+// - unit 自体が失敗（failed）した場合は、遅いだけの場合と区別し、サーバーを止めて journalctl を案内する
+// - systemd の自動再起動（Restart=）でプロセスが終了しても failed にならないケース（auto-restart 待ちや
+//   NRestarts の増加）も「終了した」と判定し、待ち続けずにすぐ止める
 test('start gives up when the control plane never reports UP', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -2065,6 +2414,7 @@ test('start gives up when the control plane never reports UP', async (t) => {
   );
 
   // The release is installed, and stop still stops it.
+  // リリースはインストール済みで、stop は引き続きそれを止められる。
   host.calls = [];
   assert.equal(await host.upgrade('stop'), 0);
   assert.deepEqual(
@@ -2077,10 +2427,12 @@ test('start gives up when the control plane never reports UP', async (t) => {
     ],
   );
   // check keeps refusing to upgrade to what is installed.
+  // check はインストール済みのものへのアップグレードを拒否し続ける。
   assert.equal(await host.check(), 1);
   assert.match(rowsOf(host.output).version, /^FAIL 0.2.0 is already installed/);
 
   // A unit that fails is told apart from one that is slow.
+  // 失敗した unit は、遅いだけの unit と区別される。
   host.responses['GET /actuator/health'] = () => {
     host.units[SERVER].ActiveState = 'failed';
     return { status: 'DOWN' };
@@ -2093,6 +2445,10 @@ test('start gives up when the control plane never reports UP', async (t) => {
 
   // The shipped units restart a server that exits, so it never shows as
   // failed: waiting to run again, or already run again.
+  //
+  // 日本語
+  // 出荷される unit は終了したサーバーを再起動するため、failed とは表示されない:
+  // 再起動待ち（auto-restart）か、既に再起動済み（NRestarts が増えている）かのどちらか。
   for (const exited of [
     { ActiveState: 'activating', SubState: 'auto-restart' },
     { ActiveState: 'active', SubState: 'running', NRestarts: '1' },
@@ -2120,6 +2476,10 @@ test('start gives up when the control plane never reports UP', async (t) => {
 
   // One exit is enough, though the restart RestartSec=5s brings would come
   // up: start polls every second, so it sees the wait and does not take it.
+  //
+  // 日本語
+  // 終了が 1 回あれば十分（RestartSec=5s による再起動で UP になりうるとしても）。
+  // start は 1 秒ごとにポーリングするので再起動待ちを観測でき、その後の UP は採用しない。
   let probes = 0;
   host.responses['GET /actuator/health'] = () => {
     probes += 1;
@@ -2146,10 +2506,13 @@ test('start gives up when the control plane never reports UP', async (t) => {
   assert.equal(host.units[SERVER].ActiveState, 'inactive');
 });
 
+// 【補足】再起動回数（NRestarts）は start 自身が起動した時点からの増分で数えることを確認する。
+// 手動 start でカウンターがリセットされない環境でも、以前の終了（7 回）を今回の失敗と誤認しない。
 test('start counts the restarts from its own start', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   // A counter that a manual start leaves as it was, from earlier exits.
+  // 手動 start で過去の終了回数がそのまま残るカウンター。
   host.keepRestarts = true;
   host.units[SERVER].NRestarts = '7';
   host.units[HARNESS].NRestarts = '3';
@@ -2165,6 +2528,7 @@ test('start counts the restarts from its own start', async (t) => {
   );
 
   // One more than the start left is still an exit.
+  // start が残した値より 1 つ多ければ、それは終了（失敗）とみなす。
   assert.equal(await host.upgrade('stop'), 0);
   host.responses['GET /actuator/health'] = () => {
     host.units[SERVER].NRestarts = '8';
@@ -2177,6 +2541,8 @@ test('start counts the restarts from its own start', async (t) => {
   );
 });
 
+// 【補足】応答しないヘルスエンドポイント（host.hang）でも、各リクエストに中断シグナルが付いていて
+// --timeout（1 秒）で確実に終わる（実時間で 4 秒未満）ことを確認する。
 test('a health probe that never answers ends at the timeout', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -2191,11 +2557,21 @@ test('a health probe that never answers ends at the timeout', async (t) => {
   assert.ok(host.requests.every(({ init }) => init.signal));
 });
 
+// 【補足】start のタイムアウト時のメッセージに「締め切りで途中で打ち切られたプローブ」ではなく
+// 「エンドポイントが実際に最後に返した答え」を書くことを確認する。偽 fetch と本物のソケットの両方で試す:
+// 1. 応答に 50ms かかるエンドポイント: 締め切り直前のプローブが打ち切られても、直前の HTTP 200/DOWN を報告
+// 2. 応答後に沈黙したエンドポイント: プローブ自身の 5 秒タイムアウトで切れた場合はそのことを報告
+// 3. 本物の HTTP サーバー: ヘッダー送信後に本文が止まる場合も締め切りで打ち切る
+// 4. 応答後に接続拒否になった場合: ECONNREFUSED が「今の状態」なのでそれを報告
 test('start names what the endpoint answered, not a probe the deadline cut short', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   // An endpoint that takes 50 ms to answer, on the real clock: the last
   // probe, which the deadline leaves 1 ms, times out before it does.
+  //
+  // 日本語
+  // 実時間で応答に 50ms かかるエンドポイント: 締め切りが 1ms しか残さない最後のプローブは、
+  // 応答より先にタイムアウトする。
   const timedOut = [];
   host.requests = [];
   host.responses['GET /actuator/health'] = (search, { signal }) =>
@@ -2221,6 +2597,9 @@ test('start names what the endpoint answered, not a probe the deadline cut short
 
   // One that answered and then stopped: a probe that runs out of its own
   // 5 s, not the deadline's, says so.
+  //
+  // 日本語
+  // 一度応答した後に止まったエンドポイント: 締め切りではなくプローブ自身の 5 秒を使い切った場合は、そう報告する。
   assert.equal(await host.upgrade('stop'), 0);
   host.requests = [];
   host.responses['GET /actuator/health'] = async () => {
@@ -2242,6 +2621,10 @@ test('start names what the endpoint answered, not a probe the deadline cut short
 
   // On real sockets. A body that stalls after its headers is cut short as
   // well: the second probe reads 200, then nothing until the deadline.
+  //
+  // 日本語
+  // 本物のソケットで試す。ヘッダーの後で本文が止まる場合も同様に打ち切られる:
+  // 2 回目のプローブは 200 を読み、その後締め切りまで何も来ない。
   let served = 0;
   const stalls = http.createServer((request, response) => {
     served += 1;
@@ -2278,6 +2661,9 @@ test('start names what the endpoint answered, not a probe the deadline cut short
 
   // A refused connection after an answer is what the endpoint says now,
   // though the deadline cut that probe's time too.
+  //
+  // 日本語
+  // 応答の後の接続拒否は、エンドポイントの「今の」状態を表す（そのプローブの時間も締め切りで削られていたとしても）。
   const closes = http.createServer((request, response) => {
     closes.close();
     response.writeHead(503, {
@@ -2290,6 +2676,11 @@ test('start names what the endpoint answered, not a probe the deadline cut short
   // The handler closes the server itself once a request lands; tear it down
   // here too so an assertion that fails before any request does not leave the
   // listener open and hang node --test to the job's 45-minute ceiling.
+  //
+  // 日本語
+  // ハンドラーはリクエストが届くとサーバー自身を閉じるが、ここでも後始末を登録しておく。
+  // リクエスト前にアサーションが失敗した場合に待ち受けが開いたまま残り、
+  // node --test がジョブの 45 分上限まで止まってしまうのを防ぐため。
   t.after(() => {
     closes.closeAllConnections();
     if (closes.listening) closes.close();
@@ -2314,6 +2705,10 @@ test('start names what the endpoint answered, not a probe the deadline cut short
   );
 });
 
+// 【補足】verify の health 行が、UP でない理由を具体的に表示することを確認する。
+// 表の各要素は [期待する理由の文字列, fetch の差し替えを返す関数]。404、503 だが本文は UP、
+// プロキシのエラーページ（JSON でない）、本文の途中切断、制御文字を含む本文（無害化されて表示）、
+// TLS 証明書エラー、接続拒否などを網羅する。最後に本物の fetch で未使用ポートへの接続も試す。
 test('verify says what the health endpoint answered instead of UP', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -2329,6 +2724,7 @@ test('verify says what the health endpoint answered instead of UP', async (t) =>
       },
     ],
     // UP counts only with a success status.
+    // UP は成功ステータス（2xx）と組み合わさったときだけ有効とみなす。
     [
       'HTTP 503, status UP',
       () => async () => ({
@@ -2338,6 +2734,7 @@ test('verify says what the health endpoint answered instead of UP', async (t) =>
       }),
     ],
     // A proxy's error page, and a body that breaks off after a success.
+    // プロキシのエラーページ、および成功ステータスの後で途切れた本文。
     [
       'HTTP 502',
       () => async () => ({
@@ -2357,6 +2754,8 @@ test('verify says what the health endpoint answered instead of UP', async (t) =>
       }),
     ],
     // The parser's message quotes the body, control bytes and all.
+    // パーサーのエラーメッセージは本文を（制御文字も含めて）引用する。
+    // 【補足】そのため表示時に制御文字が無害な文字（\uFFFD）へ置き換えられていることを確認している。
     [
       `HTTP 200, Unexpected token 'x', "x\uFFFD[2K\uFFFD]52;c;" is not valid JSON`,
       () => async () => ({
@@ -2366,6 +2765,7 @@ test('verify says what the health endpoint answered instead of UP', async (t) =>
       }),
     ],
     // fetch words every failure as "fetch failed"; its cause says why.
+    // fetch はどんな失敗も "fetch failed" と表現する。理由は cause に入っている。
     [
       'self-signed certificate',
       () => async () => {
@@ -2377,6 +2777,7 @@ test('verify says what the health endpoint answered instead of UP', async (t) =>
       },
     ],
     // A refused connection on each address of a name has only its code.
+    // 名前解決した全アドレスへの接続拒否は、エラーコード（code）しか持たない（AggregateError）。
     [
       'ECONNREFUSED',
       () => async () => {
@@ -2397,6 +2798,8 @@ test('verify says what the health endpoint answered instead of UP', async (t) =>
   }
 
   // The runtime's own fetch, at a port nothing listens on.
+  // ランタイム本物の fetch で、何も待ち受けていないポートへ接続する。
+  // 【補足】一度 listen して空きポートを確保し、すぐ閉じることで「確実に閉じているポート」を得ている。
   const closed = net.createServer();
   await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
   const { port } = closed.address();
@@ -2414,6 +2817,13 @@ test('verify says what the health endpoint answered instead of UP', async (t) =>
   host.system.fetch = fake;
 });
 
+// 【補足】verify フェーズの API 確認の検証:
+// - サーバー停止中は拒否。起動後は systemd-run でオンライン・プリフライト（--check --online）を実行
+// - --tenant 無しならセッション確認は SKIP
+// - --tenant を付けると、セッション一覧 → 1 件の詳細 → items を順に読んで PASS
+// - --turn を付けると、実際にセッションを作成してエージェントにターンを 1 回実行させ、
+//   イベントをポーリングして終端イベント（terminal: true）の種類で合否を判定する
+// - イベントのカーソル（after=）は「安全な整数で、かつ前進する」sequence でしか進めない
 test('verify runs the online preflight and reads the API', async (t) => {
   const { host, target } = await backedUp(t, {
     serverEnv: ['QWEN_MANAGED_AGENT_TRUSTED_ACTOR_HEADER=X-Actor'],
@@ -2466,6 +2876,7 @@ test('verify runs the online preflight and reads the API', async (t) => {
   assert.equal(create.init.headers['X-Actor'], 'alice');
   assert.match(create.init.headers['Idempotency-Key'], /^upgrade-verify-/);
   // The public API keeps no other metadata yet; the title names the Session.
+  // 公開 API はまだ他のメタデータを保持しないので、title でセッションの用途を示す。
   assert.deepEqual(JSON.parse(create.init.body), {
     agent_id: 'qwen-code',
     metadata: { title: 'qwen-managed-agent-upgrade verify' },
@@ -2488,6 +2899,7 @@ test('verify runs the online preflight and reads the API', async (t) => {
   );
 
   // A sequence written as a string moves the cursor all the same.
+  // 文字列で書かれた sequence でもカーソルは同じように進む。
   polls = 0;
   host.responses['GET /v1/agents/sessions/s2/events'] = () => {
     polls += 1;
@@ -2505,6 +2917,11 @@ test('verify runs the online preflight and reads the API', async (t) => {
   // Nothing but a whole number moves it, and only forward: not text Number()
   // reads as one, nor the Infinity a JSON 1e400 parses to, nor a fraction,
   // nor an object, nor an earlier sequence after a later one.
+  //
+  // 日本語
+  // カーソルを進めるのは整数だけで、しかも前方向にだけ進む: Number() が数値と読める文字列
+  // （'0x10' や ' 9 ' など）、JSON の 1e400 が変換される Infinity、小数、オブジェクト、
+  // 後の sequence の後に来る前の sequence では進めない。
   polls = 0;
   host.responses['GET /v1/agents/sessions/s2/events'] = () => {
     polls += 1;
@@ -2536,11 +2953,18 @@ test('verify runs the online preflight and reads the API', async (t) => {
   );
 });
 
+// 【補足】start と verify が、server.env ではなく「サーバーが実際に解決した設定」の待ち受け先
+// （API ポート・管理ポート・Harness URL）に接続することを確認する（設定ファイル側でポートを変えている場合など）。
+// 後半では --server-url でコントロールプレーンの URL を明示した場合の挙動を確認する。
 test('start and verify reach the listeners the server resolves', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   // The server port, a management port and the Harness URL set in a
   // configuration file, which server.env does not show.
+  //
+  // 日本語
+  // サーバーポート、管理ポート（management port）、設定ファイルで指定した Harness URL。
+  // これらは server.env には現れない。
   host.resolved = {
     serverUrl: 'http://127.0.0.1:9090',
     healthUrl: 'http://127.0.0.1:9091/manage/actuator/health',
@@ -2569,6 +2993,7 @@ test('start and verify reach the listeners the server resolves', async (t) => {
   );
   assert.equal(rows.session, 'PASS read Session s1 and 0 item(s)');
   // The health row comes first, and each read needs the one before it.
+  // health 行が最初に来て、各読み取りはその前の読み取り結果を必要とする（一覧 → 詳細 → items）。
   assert.deepEqual(urls(), [
     'http://127.0.0.1:9091/manage/actuator/health',
     'http://127.0.0.1:9090/v1/agents/sessions?limit=1',
@@ -2579,6 +3004,10 @@ test('start and verify reach the listeners the server resolves', async (t) => {
   // --server-url names the control plane, and the Harness stays where the
   // configuration puts it. An @ its path holds is written %40, since a bare
   // one cannot be told from the rest of a password, and is dialled as given.
+  //
+  // 日本語
+  // --server-url はコントロールプレーンを指し、Harness は設定どおりの場所のまま。
+  // パスに含まれる @ は %40 と書く（生の @ はパスワードの続きと区別できないため）。そしてそのまま接続に使う。
   await host.stop();
   host.connections = [];
   host.requests = [];
@@ -2621,6 +3050,14 @@ test('start and verify reach the listeners the server resolves', async (t) => {
   ]);
 });
 
+// 【補足】サーバーの設定解決（resolver）が失敗した場合のフォールバックの検証:
+// - server.env に書かれた URL（Harness・health）を使い、その旨を表示して続行する
+// - --server-url を指定すれば、コントロールプレーンはそれを使い、Harness だけ server.env から取る
+// - 空の --server-url は無視せずに拒否する
+// - verify は Harness に接続しないので、resolver 自体を実行しない
+// - resolver の判定が無い間は、start は自前の狭い規則（素直な http(s) URL のみ）で Harness URL を検査し、
+//   java.net.URI（サーバー側）と fetch（Node 側）で解釈が食い違いうる URL は Harness 起動前に拒否する。
+//   それ以外の問題はプリフライトに任せる
 test('start and verify use server.env when the configuration does not resolve', async (t) => {
   const { host, target } = await backedUp(t, {
     serverEnv: ['QWEN_MANAGED_AGENT_HARNESS_BASE_URL=http://127.0.0.1:4172'],
@@ -2640,6 +3077,7 @@ test('start and verify use server.env when the configuration does not resolve', 
     ['http://127.0.0.1:18080/actuator/health'],
   );
   // --server-url leaves nothing to fall back to but the Harness.
+  // --server-url を指定すると、フォールバック先として残るのは Harness だけになる。
   await host.stop();
   host.connections = [];
   assert.equal(
@@ -2653,12 +3091,14 @@ test('start and verify use server.env when the configuration does not resolve', 
   );
   assert.deepEqual([...new Set(host.connections)], ['127.0.0.1:4172']);
   // An empty one is refused, as check refuses it, rather than dropped.
+  // 空の値は（check と同様に）黙って捨てずに拒否する。
   assert.equal(await host.upgrade('verify', '--server-url', ''), 1);
   assert.equal(
     host.output.at(-1),
     'verify refused: --server-url "" is not a URL.',
   );
   // verify reaches no Harness, so it has nothing to resolve.
+  // verify は Harness に接続しないので、設定を解決する必要がない。
   host.services = [];
   assert.equal(
     await host.upgrade('verify', '--server-url', 'http://127.0.0.1:18081'),
@@ -2683,12 +3123,17 @@ test('start and verify use server.env when the configuration does not resolve', 
   // rule of its own and narrower than the server's, since a pool would drop
   // every member over a value the server refuses, and leaves the rest to
   // the preflight.
+  //
+  // 日本語
+  // resolver の判定が無い場合、start は素直な http(s) URL だけを受け付ける。これはサーバーの規則より狭い
+  // 独自の規則で、サーバーが拒否する値のせいでプールが全メンバーを外してしまうのを避けるため。残りの検査はプリフライトに任せる。
   const env = path.join(host.etc, 'server.env');
   const base = await readFile(env, 'utf8');
   for (const harnessUrl of [
     'http://127.0.0.1:4172/?tenant=acme',
     'http://svc:s3cret@127.0.0.1:4172',
     // java.net.URI reads user information where the URL parser finds none.
+    // URL パーサーがユーザー情報を見つけない箇所でも、java.net.URI はユーザー情報として読む。
     'http://@127.0.0.1:4172',
     'http://:@127.0.0.1:4172',
     ' http:\\\\@127.0.0.1:4172',
@@ -2696,12 +3141,21 @@ test('start and verify use server.env when the configuration does not resolve', 
     // No host for java.net.URI, an authority it does not read, and a
     // backslash it refuses; systemd reads a backslash in an
     // EnvironmentFile as an escape, so the file doubles it.
+    //
+    // 日本語
+    // java.net.URI にとってホストが無いもの、読まないオーソリティ、拒否するバックスラッシュ。
+    // systemd は EnvironmentFile 内のバックスラッシュをエスケープとして読むので、ファイルには 2 つ重ねて書く。
     'http://qwen_harness:4172',
     'http:/@127.0.0.1:4172',
     'http://127.0.0.1:4172\\\\@x',
     // What the URL parser fetch uses reads as another address: a number,
     // with or without a final dot or a port, in hex in either case too, or
     // a bare 0x, and an octet with a leading zero, which it reads as octal.
+    //
+    // 日本語
+    // fetch が使う URL パーサーは、これらを別のアドレスとして読む: 数値（末尾のドットやポートの有無を問わない）、
+    // 大文字小文字どちらの 16 進数、単独の 0x、先頭が 0 のオクテット（8 進数として読む）。
+    // 【補足】例えば http://1234 は 0.0.4.210 に、010.0.0.1 は 8.0.0.1 になり、サーバー（java.net.URI）とは別の宛先になる。
     'http://1234:4172',
     'http://1234.:4172',
     'http://1234/',
@@ -2734,6 +3188,9 @@ test('start and verify use server.env when the configuration does not resolve', 
   assert.ok(!host.output.includes(`Starting ${HARNESS}`));
   // The rest goes to the preflight, such as a plain URL with an @ in its
   // path, which java.net.URI reads as the path.
+  //
+  // 日本語
+  // 残りはプリフライトに任せる。例えばパスに @ を含む素直な URL（java.net.URI はパスとして読む）。
   host.preflightStatus = 1;
   for (const [harnessUrl, waited] of [
     ['http://127.0.0.1:4172/@acme/harness', '127.0.0.1:4172'],
@@ -2741,6 +3198,10 @@ test('start and verify use server.env when the configuration does not resolve', 
     // An escape, an IPv6 address, one that ends in an IPv4 address, a
     // label that starts with a digit before the last one, and the final dot
     // of a fully qualified name, all of which java.net.URI reads as a host.
+    //
+    // 日本語
+    // エスケープ、IPv6 アドレス、IPv4 アドレスで終わる IPv6 アドレス、最後以外で数字始まりのラベル、
+    // 完全修飾名の末尾のドット。これらはすべて java.net.URI がホストとして読む。
     ['http://127.0.0.1:4172/a%20b', '127.0.0.1:4172'],
     ['http://[::1]:4172', '::1:4172'],
     ['http://[::ffff:127.0.0.1]:4172', '::ffff:7f00:1:4172'],
@@ -2749,11 +3210,18 @@ test('start and verify use server.env when the configuration does not resolve', 
     // One label that starts with a digit, as a container's name may, with
     // or without the final dot, and an empty port, which is the scheme's:
     // fetch reads each as java.net.URI does.
+    //
+    // 日本語
+    // 数字で始まる 1 つのラベル（コンテナ名などにありうる。末尾ドットの有無は問わない）と、
+    // 空のポート（スキームの既定ポートになる）。fetch はいずれも java.net.URI と同じように読む。
     ['http://4harness:4172', '4harness:4172'],
     ['http://4harness.:4172', '4harness.:4172'],
     ['http://harness.internal:/', 'harness.internal:80'],
     // The top port, and port 0, on which no Harness listens: the
     // preflight fails that one.
+    //
+    // 日本語
+    // 最大ポートと、Harness が待ち受けられないポート 0。後者はプリフライトで失敗する。
     ['http://127.0.0.1:65535', '127.0.0.1:65535'],
     ['http://127.0.0.1:0'],
   ]) {
@@ -2777,6 +3245,7 @@ test('start and verify use server.env when the configuration does not resolve', 
   await writeFile(env, base);
 
   // An address from server.env that no URL can carry is refused as well.
+  // server.env のアドレスで、どの URL にも載せられないもの（IPv6 のゾーン付き）も拒否する。
   await host.stop();
   await writeFile(
     path.join(host.etc, 'server.env'),
@@ -2790,6 +3259,9 @@ test('start and verify use server.env when the configuration does not resolve', 
   );
 });
 
+// 【補足】拒否メッセージに含まれる URL 内の制御文字の無害化を確認する。JSON.stringify は
+// DEL（U+007F）や C1 制御文字（U+0080〜U+009F）をエスケープせずに残すため、そのまま端末に出すと
+// 表示の改ざん（行の消去など）が起きうる。これらが U+FFFD に置き換えられ、出力全体に制御文字が残らないことを検証する。
 test('refusals neutralize the DEL and C1 bytes JSON leaves in a quoted value', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -2798,6 +3270,10 @@ test('refusals neutralize the DEL and C1 bytes JSON leaves in a quoted value', a
   const control = /[\u0000-\u001F\u007F-\u009F]/;
   // U+009B is an 8-bit CSI introducer, so \u009b2K would erase the row;
   // U+0085 would split it.
+  //
+  // 日本語
+  // U+009B は 8 ビットの CSI（制御シーケンス導入子）なので、\u009b2K は行を消去してしまう。
+  // U+0085（NEL: 次行）は行を分割してしまう。
   for (const [setup, args, shown] of [
     [
       () => (host.resolved = {}),
@@ -2837,6 +3313,12 @@ test('refusals neutralize the DEL and C1 bytes JSON leaves in a quoted value', a
   }
 });
 
+// 【補足】start が、何かを起動する前に「到達できない待ち受け先」を拒否することを確認する:
+// - 管理ポートが 0（起動時に自動割当）や負数（無効）で health の URL が決まらない
+// - Harness URL が空・http(s) でない・IPv6 ゾーン付き
+// - resolver の判定（harnessOrigin: 'false'）でクエリ・認証情報・@ を含むなどと判明したもの（パスワードは伏せる）
+// - resolver の判定が無い場合の「素直な URL」規則に合わないもの
+// - サーバーが受け付けない値（resolver が伝える判定）では、動作中の Harness を再起動しない
 test('start refuses listeners it cannot reach before it starts anything', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -2848,6 +3330,7 @@ test('start refuses listeners it cannot reach before it starts anything', async 
     /start refused: The server's configuration gives the health endpoint no fixed port: 0 picks one at start, and a negative one opens none\. Pass --server-url <a URL that serves the API and \/actuator\/health>\./,
   );
   // management.server.port -1 or 0, with the server on a fixed port.
+  // management.server.port が -1 または 0 で、サーバー本体は固定ポートの場合。
   host.resolved = { healthUrl: '' };
   assert.equal(await host.upgrade('start'), 1);
   assert.match(
@@ -2868,6 +3351,10 @@ test('start refuses listeners it cannot reach before it starts anything', async 
   );
   // The Harness URL gets the same zone explanation --server-url gets: a
   // link-local address that still looks well formed must say why it is refused.
+  //
+  // 日本語
+  // Harness URL にも --server-url と同じゾーンの説明を付ける: 見た目は正しい形のリンクローカルアドレスでも、
+  // なぜ拒否されるのかを示さなければならない。
   host.resolved = { harnessBaseUrl: 'http://[fe80::1%eth0]:4170' };
   assert.equal(await host.upgrade('start'), 1);
   assert.match(
@@ -2877,6 +3364,10 @@ test('start refuses listeners it cannot reach before it starts anything', async 
   // The preflight takes only an http(s) origin, so whatever else it would
   // fail after the Harness restarts is refused first, credentials masked:
   // the resolver passes on its verdict, and the refusal words it.
+  //
+  // 日本語
+  // プリフライトは http(s) のオリジン（スキーム+ホスト+ポート）しか受け付けないため、Harness の再起動後に
+  // 失敗するようなものは、認証情報を伏せたうえで先に拒否する。resolver が判定を伝え、拒否メッセージがそれを言葉にする。
   for (const [harnessBaseUrl, shown, reason] of [
     [
       'http://127.0.0.1:4170/?tenant=acme',
@@ -2906,6 +3397,11 @@ test('start refuses listeners it cannot reach before it starts anything', async 
     // java.net.URI reads the padding untrimmed, so it reads no authority
     // there; nor in http:/@…, whose @ follows a single slash. The refusal
     // then says only that the server does not take the value.
+    //
+    // 日本語
+    // java.net.URI は前後の空白を削らずに読むため、そこにオーソリティを見つけない。
+    // http:/@… でも同じ（@ がスラッシュ 1 つの後にある）。その場合の拒否メッセージは
+    // 「サーバーがその値を受け付けない」とだけ言う。
     [
       ' http://@127.0.0.1:4170',
       '***@127.0.0.1:4170',
@@ -2934,26 +3430,37 @@ test('start refuses listeners it cannot reach before it starts anything', async 
       `start refused: The control plane reaches qwen-hosted-harness at ${JSON.stringify(shown)}, which ${reason}; correct qwen.managed-agent.harness.base-url.`,
     );
     // Each run prints afresh, so each is searched for the password.
+    // 実行のたびに出力し直すので、毎回パスワードが含まれていないか調べる。
     assert.ok(!host.output.join('\n').includes('s3cret'), harnessBaseUrl);
   }
   // Without a verdict, the plain-URL rule refuses before the Harness
   // restarts what the URL parser would repair: the tabs it drops, and a
   // backslash it reads as a slash, which java.net.URI refuses.
+  //
+  // 日本語
+  // 判定が無い場合、「素直な URL」規則は、URL パーサーなら修復してしまうもの（取り除かれるタブや、
+  // スラッシュとして読まれるバックスラッシュ。後者は java.net.URI が拒否する）を Harness 再起動前に拒否する。
   for (const harnessBaseUrl of [
     'http:/\t/\t@127.0.0.1:4170',
     'http://h\\@x',
     'http:/@127.0.0.1:4170',
     // A space java.net.URI refuses in a path, and a malformed escape.
+    // java.net.URI がパス内で拒否する空白と、不正なエスケープ。
     'http://127.0.0.1:4170/a b',
     'http://127.0.0.1:4170/a%zz',
     // Hosts java.net.URI reads no host in: an empty label, a label that
     // ends in a hyphen, and a last label that starts with a digit, of a name
     // of more than one.
+    //
+    // 日本語
+    // java.net.URI がホストを読み取れないもの: 空のラベル、ハイフンで終わるラベル、
+    // 複数ラベルの名前で最後のラベルが数字で始まるもの。
     'http://harness..internal:4170',
     'http://harness-.internal:4170',
     'http://1.2.3:4170',
     'http://harness.1b:4170',
     // Fetch reads these as 0.0.4.210 and 8.0.0.1 respectively.
+    // fetch はこれらをそれぞれ 0.0.4.210 と 8.0.0.1 として読む。
     'http://1234:4170',
     'http://010.0.0.1:4170',
   ]) {
@@ -2973,6 +3480,11 @@ test('start refuses listeners it cannot reach before it starts anything', async 
   // java.net.URI reads no host in a name with an underscore, and padding
   // fails there too. A Harness an earlier start left running is not
   // restarted for a URL the preflight would fail.
+  //
+  // 日本語
+  // ここまでを通過したものはプリフライト自身の判定（resolver が伝える）に従う: java.net.URI は
+  // アンダースコアを含む名前にホストを読まず、前後の空白もそこで失敗する。以前の start が動かしたままの
+  // Harness は、プリフライトが失敗するはずの URL のために再起動しない。
   Object.assign(host.units[HARNESS], {
     ActiveState: 'active',
     SubState: 'running',
@@ -2981,6 +3493,7 @@ test('start refuses listeners it cannot reach before it starts anything', async 
   for (const harnessBaseUrl of [
     'http://qwen_harness:4170',
     // The resolver prints the value as the server parses it, padding and all.
+    // resolver はサーバーが解析したとおりに（空白も含めて）値を出力する。
     ' http://127.0.0.1:4170 ',
   ]) {
     host.resolved = { harnessBaseUrl, harnessOrigin: 'false' };
@@ -2997,6 +3510,7 @@ test('start refuses listeners it cannot reach before it starts anything', async 
     SubState: 'dead',
   });
   // A link-local listener keeps its zone, which no URL can carry.
+  // リンクローカルの待ち受け先はゾーンを保持するが、ゾーンはどの URL にも載せられない。
   const zoned = 'http://[fe80:0:0:0:0:0:0:1%1]';
   host.resolved = {
     serverUrl: `${zoned}:8080`,
@@ -3033,6 +3547,10 @@ test('start refuses listeners it cannot reach before it starts anything', async 
   );
   // fetch would refuse each probe: a port it blocks, a URL without a scheme
   // and credentials, which the health endpoint never needs.
+  //
+  // 日本語
+  // fetch はどのプローブも拒否するはず: ブロック対象のポート、スキームの無い URL、
+  // そして認証情報入りの URL（health エンドポイントには認証情報は不要）。
   host.resolved = {
     serverUrl: 'http://127.0.0.1:6000',
     healthUrl: 'http://127.0.0.1:6000/actuator/health',
@@ -3068,6 +3586,7 @@ test('start refuses listeners it cannot reach before it starts anything', async 
       'is on port 10080, so fetch refuses to dial it',
     ],
     // The paths are appended to it, so they would land in either.
+    // health と API のパスはこの URL の後ろに付け足されるため、クエリやフラグメントの中に入り込んでしまう。
     [
       'http://proxy.test:8443/?tenant=acme',
       'carries a query or a fragment, where the /actuator/health and API paths appended to it would land',
@@ -3083,6 +3602,9 @@ test('start refuses listeners it cannot reach before it starts anything', async 
     ],
     // A password that starts with digits parses as a port, with the rest of
     // it in the fragment.
+    //
+    // 日本語
+    // 数字で始まるパスワードはポートとして解析され、残りはフラグメントに入る。
     [
       'http://admin:2024#secret@127.0.0.1:18080',
       'carries a query or a fragment, where the /actuator/health and API paths appended to it would land',
@@ -3097,6 +3619,7 @@ test('start refuses listeners it cannot reach before it starts anything', async 
       host.output.join('\n'),
     );
     // The password the operator typed stays out of what each run prints.
+    // オペレーターが入力したパスワードは、どの実行の出力にも含まれない。
     assert.ok(
       !host.output.join('\n').includes('secret'),
       host.output.join('\n'),
@@ -3121,12 +3644,18 @@ test('start refuses listeners it cannot reach before it starts anything', async 
   );
 });
 
+// 【補足】resolver が「サーバーはこの Harness URL を読まない」（harnessOrigin: 'skip' = Harness 連携が無効）と
+// 判定した場合、start は URL の形式を問わず起動を続ける（ただし待ち合わせに使うホストは必要）ことを確認する。
 test('start asks nothing of a Harness URL the server does not read', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   host.responses['GET /actuator/health'] = { status: 'UP' };
   // Disabled, the Harness row skips before it reads the value, and the server
   // never dials it; start still waits for the Harness there.
+  //
+  // 日本語
+  // 無効化されている場合、Harness の検査行は値を読む前に SKIP し、サーバーも接続しない。
+  // それでも start はそこで Harness の起動を待つ。
   for (const [harnessBaseUrl, address] of [
     [' http://127.0.0.1:4170 ', '127.0.0.1:4170'],
     ['http://qwen_harness:4170', 'qwen_harness:4170'],
@@ -3142,6 +3671,7 @@ test('start asks nothing of a Harness URL the server does not read', async (t) =
     assert.ok(!host.output.join('\n').includes('s3cret'), harnessBaseUrl);
   }
   // It has to name a host start can wait on all the same.
+  // それでも start が待ち合わせに使えるホストを示していなければならない。
   await host.stop();
   host.resolved = { harnessBaseUrl: 'proxy.test:4170', harnessOrigin: 'skip' };
   assert.equal(await host.upgrade('start'), 1);
@@ -3152,11 +3682,18 @@ test('start asks nothing of a Harness URL the server does not read', async (t) =
   assert.equal(host.units[HARNESS].ActiveState, 'inactive');
 });
 
+// 【補足】start は health エンドポイントにしか接続しない（API ポートには触れない）ので、API ポートが fetch で
+// 拒否されるものでも start は拒否しない。verify も --tenant が無ければ API を読まないので拒否しない。
+// --tenant を付けたときだけ、プローブ前に API の URL を検査して理由付きで拒否することを確認する。
 test('start dials only the health endpoint, and verify reads the API only with --tenant', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   // The API on a port fetch refuses, the health endpoint on its own
   // management port: start never dials the API, so it does not refuse it.
+  //
+  // 日本語
+  // API は fetch が拒否するポート、health エンドポイントは専用の管理ポート:
+  // start は API に接続しないので、それを拒否しない。
   host.resolved = {
     serverUrl: 'http://127.0.0.1:6000',
     healthUrl: 'http://127.0.0.1:9091/actuator/health',
@@ -3169,12 +3706,14 @@ test('start dials only the health endpoint, and verify reads the API only with -
     ['http://127.0.0.1:9091/actuator/health'],
   );
   // Nor does verify without --tenant, which reads no API.
+  // --tenant 無しの verify も API を読まないので同様に拒否しない。
   assert.equal(await host.upgrade('verify'), 0, host.output.join('\n'));
   assert.equal(
     rowsOf(host.output).health,
     'PASS http://127.0.0.1:9091/actuator/health is UP',
   );
   // verify --tenant reads it, so it says why it cannot, before any probe.
+  // verify --tenant は API を読むので、どのプローブよりも前に「読めない理由」を示す。
   host.requests = [];
   assert.equal(await host.upgrade('verify', '--tenant', 'acme'), 1);
   assert.equal(
@@ -3184,6 +3723,10 @@ test('start dials only the health endpoint, and verify reads the API only with -
   assert.deepEqual(host.requests, []);
   // --actor without a trusted actor header reads no API either: its session
   // row fails, and the API URL is not checked.
+  //
+  // 日本語
+  // 信頼済み actor ヘッダーが無い状態での --actor も API を読まない: session 行が FAIL になり、
+  // API の URL は検査されない。
   host.resolved.trustedActorHeader = '';
   assert.equal(
     await host.upgrade('verify', '--tenant', 'acme', '--actor', 'alice'),
@@ -3196,6 +3739,7 @@ test('start dials only the health endpoint, and verify reads the API only with -
   assert.ok(!host.output.some((line) => line.startsWith('verify refused')));
   delete host.resolved.trustedActorHeader;
   // An API port picked at start, the same way.
+  // 起動時に自動で決まる API ポートも同じ扱い。
   host.resolved = {
     serverUrl: '',
     healthUrl: 'http://127.0.0.1:9091/actuator/health',
@@ -3214,6 +3758,11 @@ test('start dials only the health endpoint, and verify reads the API only with -
   );
 });
 
+// 【補足】health エンドポイントの応答（status フィールド）に含まれる端末制御文字の無害化を確認する。
+// エンドポイントは外部から操作されうるため、その文字列をそのまま端末に出すと、
+// カーソル移動で FAIL を PASS に見せかける・改行で行を偽造する・OSC 52 でクリップボードに書き込む、
+// といった攻撃が可能になる。あわせて、文字列でない status、深すぎる入れ子、
+// 極端に長い文字列（200 コードポイントで切り詰め）、0/false/空文字の status の扱いも確認する。
 test('health reports neutralize terminal control bytes from the endpoint', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -3222,6 +3771,11 @@ test('health reports neutralize terminal control bytes from the endpoint', async
   // A queryable endpoint must not drive the terminal that reports it: cursor
   // moves that repaint a FAIL verdict as PASS, a newline that splits the row,
   // and an OSC-52 clipboard write all ride in the status field as control bytes.
+  //
+  // 日本語
+  // 問い合わせ可能なエンドポイントに、それを報告する端末を操作させてはならない:
+  // FAIL の判定を PASS に描き直すカーソル移動、行を分割する改行、OSC-52 によるクリップボードへの書き込みは、
+  // いずれも status フィールドに制御文字として紛れ込む。
   const malicious =
     'DOWN\u001b[1A\u001b[2K\u001b[32mPASS\u001b[0m\nsplit\u001b]52;c;SGVsbG8=\u0007';
   host.responses['GET /actuator/health'] = { status: malicious };
@@ -3246,6 +3800,10 @@ test('health reports neutralize terminal control bytes from the endpoint', async
 
   // A status that is valid JSON and no string, one String() throws on, is
   // shown as its JSON: verify still prints its row, and start keeps probing.
+  //
+  // 日本語
+  // 有効な JSON だが文字列ではない status（String() が例外を投げるものなど）は JSON として表示する:
+  // verify は行を出力し続け、start はプローブを続ける。
   host.responses['GET /actuator/health'] = { status: { toString: 1 } };
   assert.equal(await host.upgrade('verify'), 1);
   assert.equal(
@@ -3261,6 +3819,10 @@ test('health reports neutralize terminal control bytes from the endpoint', async
 
   // One nested deeper than JSON.stringify() recurses parses all the same,
   // and is shown as unprintable rather than ending the report.
+  //
+  // 日本語
+  // JSON.stringify() が再帰できる深さを超えて入れ子になったものも JSON としては解析でき、
+  // 報告を中断させる代わりに [unprintable] と表示される。
   host.responses['GET /actuator/health'] = {
     status: JSON.parse('['.repeat(20000) + ']'.repeat(20000)),
   };
@@ -3279,6 +3841,10 @@ test('health reports neutralize terminal control bytes from the endpoint', async
   // Nor can the endpoint scroll the report away with a long one: the text
   // stops at 200 code points, never inside a surrogate pair, and says how
   // long it was.
+  //
+  // 日本語
+  // エンドポイントが長い文字列で報告を画面外へ押し流すこともできない: 文字列は 200 コードポイントで止め、
+  // サロゲートペア（絵文字などの 2 単位文字）の途中では切らず、元の長さを示す。
   host.responses['GET /actuator/health'] = {
     status: `${'😀'.repeat(150)}${'A'.repeat(99850)}`,
   };
@@ -3289,6 +3855,7 @@ test('health reports neutralize terminal control bytes from the endpoint', async
   );
   assert.ok(host.output.join('\n').length < 2000);
   // Text of exactly the bound shows whole, a control byte counted as one.
+  // ちょうど上限の長さの文字列は丸ごと表示する（制御文字は 1 文字として数える）。
   host.responses['GET /actuator/health'] = {
     status: `${'😀'.repeat(150)}\u001b${'A'.repeat(49)}`,
   };
@@ -3310,6 +3877,10 @@ test('health reports neutralize terminal control bytes from the endpoint', async
 
   // A status of 0, false or an empty string is a status all the same, which
   // a test of its truth would drop; a null one, like none, names nothing.
+  //
+  // 日本語
+  // status が 0・false・空文字列でも status として扱う（真偽値で判定すると落としてしまう）。
+  // null は、status が無い場合と同じく何も示さない。
   for (const [status, shown] of [
     [0, ', status 0'],
     [false, ', status false'],
@@ -3327,6 +3898,10 @@ test('health reports neutralize terminal control bytes from the endpoint', async
 
   // The health URL comes from the configuration or the command line, not
   // the endpoint, but a control byte in it would split the row all the same.
+  //
+  // 日本語
+  // health の URL はエンドポイントではなく設定やコマンドラインから来るが、
+  // 制御文字が含まれていれば同様に行が分割されてしまう（だから無害化する）。
   assert.equal(
     await host.upgrade(
       'verify',
@@ -3349,6 +3924,7 @@ test('health reports neutralize terminal control bytes from the endpoint', async
     JSON.stringify(host.output),
   );
   // start prints it in each of its outcomes.
+  // start はどの結果（UP・タイムアウト・終了）でもこの URL を出力する。
   const steered = 'http://127.0.0.1:18080/x\u001b[2K\u0085y';
   const flat = 'http:\\/\\/127\\.0\\.0\\.1:18080\\/x\uFFFD\\[2K\uFFFDy';
   for (const [answer, outcome] of [
@@ -3380,10 +3956,12 @@ test('health reports neutralize terminal control bytes from the endpoint', async
   }
 });
 
+// 【補足】URL に含まれるパスワード（@ より前の部分）が、どのフェーズのどの出力にも現れないことを確認する。
 test('no report prints a password a URL carries', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   // An @ the configuration puts in the path: every outcome masks up to it.
+  // 設定がパスに @ を含めている場合: どの結果でもそこまでを伏せる。
   host.resolved = {
     serverUrl: 'http://127.0.0.1:18080/s3cret@b',
     healthUrl: 'http://127.0.0.1:18080/s3cret@b/actuator/health',
@@ -3432,6 +4010,11 @@ test('no report prints a password a URL carries', async (t) => {
   // information is the rest of a password that starts with digits: the
   // parser reads host svc, port 12, so the phase would dial the wrong host
   // and print the password. Each phase refuses it before it dials.
+  //
+  // 日本語
+  // URL パーサーがユーザー情報を読まなかった後に @ が残っている --server-url は、数字で始まるパスワードの残りである:
+  // パーサーはホスト svc・ポート 12 と読むので、フェーズは誤ったホストに接続し、パスワードを出力してしまう。
+  // 各フェーズは接続前にこれを拒否する。
   host.resolved = {};
   for (const phase of ['verify', 'start']) {
     if (phase === 'start') {
@@ -3457,6 +4040,10 @@ test('no report prints a password a URL carries', async (t) => {
   }
 });
 
+// 【補足】check は計画（Plan）の中で後続フェーズのコマンド例として --server-url などの値を繰り返し表示するため、
+// 後続フェーズ（start/verify）が拒否するはずの値は check の時点で拒否することを確認する。
+// また、計画に表示する値に制御文字が含まれる場合、シェルの $'...' 形式でエスケープして表示し、
+// bash/zsh/ksh でコピー＆ペーストすると元の値に正確に戻ることを確認する。
 test('check judges the --server-url its plan repeats', async (t) => {
   const host = await rig(t);
   assert.equal(await host.upgrade('--help'), 0);
@@ -3477,9 +4064,17 @@ test('check judges the --server-url its plan repeats', async (t) => {
     ],
     // What --server-url "https://$HOST" leaves with HOST unset, which the
     // option parser strips to https:, though https:/actuator/health parses.
+    //
+    // 日本語
+    // HOST が未設定のときに --server-url "https://$HOST" が残す値。オプションパーサーはこれを https: に
+    // 削ってしまうが、https:/actuator/health は URL として解析できてしまう。
     ['https://', 'https:', 'is not a URL'],
     // And --server-url "$CONTROL_PLANE", which start and verify would
     // otherwise drop for the configured URL.
+    //
+    // 日本語
+    // そして --server-url "$CONTROL_PLANE"（未設定で空）。start と verify ではこれが黙って捨てられ、
+    // 設定上の URL が使われてしまう。
     ['', '', 'is not a URL'],
   ]) {
     assert.equal(await host.check('--server-url', serverUrl), 1);
@@ -3501,6 +4096,10 @@ test('check judges the --server-url its plan repeats', async (t) => {
   // A control character in a value the plan repeats reaches the terminal as
   // an escape, which the shell reads back as the value, a digit after it
   // included, which ksh would read on with a \x escape.
+  //
+  // 日本語
+  // 計画が繰り返し表示する値に含まれる制御文字は、端末にはエスケープ表記で出す。シェルはそれを
+  // 元の値として読み戻す（後続の数字も含めて。ksh は \x エスケープだと数字を読み進めてしまうため、8 進表記を使う）。
   const releases = `${host.root}/rel\u001b[2K'\u009b\\x\t9b\u001b1`;
   assert.equal(await host.check('--releases', releases), 0);
   const printed = host.output.slice(host.output.indexOf('Plan:')).join('\n');
@@ -3515,6 +4114,7 @@ test('check judges the --server-url its plan repeats', async (t) => {
     `$'${host.root}/rel\\033[2K\\'\\302\\233\\\\x\\0119b\\0331'`,
   );
   // As each of the shells that read $'...' and are here reads it back.
+  // $'...' を解釈できる、このホストにあるシェルそれぞれで読み戻せること。
   for (const shell of ['bash', 'zsh', 'ksh']) {
     const echoed = spawnSync(shell, ['-c', `printf %s ${word}`], {
       encoding: 'utf8',
@@ -3526,6 +4126,8 @@ test('check judges the --server-url its plan repeats', async (t) => {
   }
 });
 
+// 【補足】check の layout 行で、--releases のパスに含まれる制御文字を U+FFFD に置き換えつつ、
+// 長いパス（200 文字超）を切り詰めずに表示することを確認する（パスはオペレーターが正確に知る必要があるため）。
 test('check layout rows neutralize control bytes without shortening paths', async (t) => {
   const host = await rig(t);
   // eslint-disable-next-line no-control-regex -- detecting surviving control bytes is the assertion
@@ -3544,6 +4146,7 @@ test('check layout rows neutralize control bytes without shortening paths', asyn
   );
 });
 
+// 【補足】check の runtime-state 行でも、--runtime-state のパスの制御文字が無害化されることを確認する。
 test('check runtime-state rows neutralize control bytes', async (t) => {
   const host = await rig(t);
   // eslint-disable-next-line no-control-regex -- detecting surviving control bytes is the assertion
@@ -3560,6 +4163,8 @@ test('check runtime-state rows neutralize control bytes', async (t) => {
   );
 });
 
+// 【補足】health 本文に悪意のある制御文字が入っている場合の無害化を、偽 fetch ではなく
+// 本物の HTTP サーバーと本物の fetch で確認する（実際の処理経路全体を通す）。
 test('verify sanitizes a malicious health body over a real socket', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -3567,6 +4172,10 @@ test('verify sanitizes a malicious health body over a real socket', async (t) =>
   assert.equal(await host.upgrade('start'), 0);
   // The same attack over a real socket and the runtime's own fetch, through the
   // real health() -> printable() -> row() -> out() path, not the rig's fake.
+  //
+  // 日本語
+  // 同じ攻撃を、rig の偽物ではなく、本物のソケットとランタイム自身の fetch で、
+  // 本物の health() → printable() → row() → out() の経路を通して行う。
   const malicious =
     'DOWN\u001b[1A\u001b[2K\u001b[32mPASS\u001b[0m\nsplit\u001b]52;c;SGVsbG8=\u0007';
   const server = http.createServer((request, response) => {
@@ -3604,6 +4213,10 @@ test('verify sanitizes a malicious health body over a real socket', async (t) =>
   );
 });
 
+// 【補足】verify の session/turn 行が API 読み取りの失敗理由を示し、その文字列（API が返すエラー理由・
+// セッション ID・イベント種別）にも端末制御文字の無害化と長さ制限がかかることを確認する。
+// さらに、API が返す値の型を使う前に検査すること（文字列でない ID、配列でない data、
+// ルートに使えない ID など）を網羅的に確かめる。
 test('verify says why an API read failed, in text the endpoint cannot steer', async (t) => {
   const { host, target } = await backedUp(t, {
     serverEnv: ['QWEN_MANAGED_AGENT_TRUSTED_ACTOR_HEADER=X-Actor'],
@@ -3613,6 +4226,9 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   assert.equal(await host.upgrade('start'), 0);
   // fetch words every failure as "fetch failed"; the session row says why,
   // as the health row above it does.
+  //
+  // 日本語
+  // fetch はどんな失敗も "fetch failed" と表現する。session 行は、その上の health 行と同様に理由を示す。
   host.responses['GET /v1/agents/sessions'] = () => {
     throw new TypeError('fetch failed', {
       cause: Object.assign(
@@ -3629,6 +4245,9 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
 
   // Text the API hands back cannot drive the terminal either: an error
   // reason, a Session ID and an event type.
+  //
+  // 日本語
+  // API が返すテキストも端末を操作できてはならない: エラー理由、セッション ID、イベント種別。
   const steer = 'x\u001b[2K\u001b[32mPASS\u001b[0m\nsplit\u009b1A';
   // eslint-disable-next-line no-control-regex -- detecting surviving control bytes is the assertion
   const control = /[\u0000-\u001F\u007F-\u009F]/;
@@ -3647,6 +4266,7 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   assert.ok(failed.startsWith('FAIL GET /v1/agents/sessions?limit=1: 500 x'));
   assert.ok(!control.test(failed), JSON.stringify(failed));
   // An error reason that is no string is shown as its JSON.
+  // 文字列でないエラー理由は JSON として表示する。
   host.system.fetch = async (url, init) =>
     url.includes('/v1/agents/sessions?limit=1')
       ? {
@@ -3661,6 +4281,7 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
     'FAIL GET /v1/agents/sessions?limit=1: 500 {"toString":1}',
   );
   // A cause can quote what the peer sent, as a TLS alert or a parser does.
+  // cause は相手が送ってきた内容を引用しうる（TLS アラートやパーサーがそうするように）。
   host.system.fetch = async () => {
     throw new TypeError('fetch failed', { cause: new Error(steer) });
   };
@@ -3672,6 +4293,7 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
     assert.ok(!control.test(caused[name]), JSON.stringify(caused[name]));
   }
   // A success whose body is no JSON: the parse error quotes the body.
+  // 成功応答なのに本文が JSON でない場合: 解析エラーが本文を引用する。
   host.system.fetch = async (url, init) =>
     url.includes('/v1/agents/sessions?limit=1')
       ? { ok: true, status: 200, json: async () => JSON.parse(steer) }
@@ -3709,6 +4331,9 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   assert.ok(!control.test(turn), JSON.stringify(turn));
   // An id the API lists and then fails to serve: the request the row names
   // stops at the bound, as the id itself does.
+  //
+  // 日本語
+  // API が一覧に挙げたのに取得に失敗した ID: 行に示すリクエストも、ID 自体と同様に上限で切り詰める。
   host.responses['GET /v1/agents/sessions'] = {
     data: [{ id: 'S'.repeat(100000) }],
   };
@@ -3724,6 +4349,10 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   // coercing an object calls its toString, and an array nested deeper than
   // the stack cannot be joined, so either would throw before the row could
   // say what came back.
+  //
+  // 日本語
+  // API が選んだ値は、ルートや判定に使う前に型を確認する: オブジェクトを文字列に変換すると toString が呼ばれ、
+  // スタックより深く入れ子になった配列は join できない。どちらも、行が「何が返ってきたか」を示す前に例外になってしまう。
   const deep = JSON.parse('['.repeat(20000) + ']'.repeat(20000));
   host.responses['GET /v1/agents/sessions/s1'] = { id: 's1' };
   host.responses['GET /v1/agents/sessions/s1/items'] = { data: [] };
@@ -3744,6 +4373,9 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
     }
     // An event's type names no outcome unless it is a string, and a null
     // event is passed over.
+    //
+    // 日本語
+    // イベントの type は文字列でない限り結果を表さず、null のイベントは読み飛ばす。
     host.responses['GET /v1/agents/sessions'] = { data: [{ id: 's1' }] };
     host.responses['POST /v1/agents/sessions'] = { id: 's1' };
     host.responses['GET /v1/agents/sessions/s1/events'] = {
@@ -3756,6 +4388,7 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
     );
   }
   // A listed entry that is no object is no Session either.
+  // 一覧の要素がオブジェクトでないものも、セッションではない。
   for (const [entry, shown] of [
     [0, '0'],
     ['', ''],
@@ -3772,6 +4405,10 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   }
   // Data that is no list is not read as one: iterating it would throw, or
   // walk a string, and its length would be whatever it holds.
+  //
+  // 日本語
+  // リストでない data はリストとして読まない: 反復すると例外になったり文字列を 1 文字ずつ
+  // たどったりし、length も中身次第の値になってしまう。
   host.responses['GET /v1/agents/sessions'] = { data: [{ id: 's1' }] };
   for (const [data, shown] of [
     [{ length: 2 }, '{"length":2}'],
@@ -3793,6 +4430,7 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
     assert.ok(!control.test(listless.session), JSON.stringify(listless));
   }
   // A page without a data list is not an empty one.
+  // data リストを持たないページは、空のページではない。
   host.responses['GET /v1/agents/sessions/s1/items'] = { data: [] };
   for (const [page, shown] of [
     [[{ id: 's1' }], '[{"id":"s1"}]'],
@@ -3810,6 +4448,10 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   // An id a route cannot carry as one segment: fetch resolves the dots, an
   // empty one would read the list, and a lone surrogate has no UTF-8 to
   // percent-encode.
+  //
+  // 日本語
+  // 1 つのパスセグメントとして載せられない ID: fetch はドット（. と ..）を解決してしまい、
+  // 空の ID は一覧を読んでしまい、単独のサロゲートは UTF-8 にできないのでパーセントエンコードできない。
   for (const id of ['', '.', '..', '\uD800', 's\uDFFF1']) {
     host.responses['GET /v1/agents/sessions'] = { data: [{ id }] };
     assert.equal(await host.upgrade('verify', '--tenant', 'acme'), 1);
@@ -3821,6 +4463,10 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   // The id is the endpoint's, so its echo is neutralized and bounded as
   // other endpoint text is: JSON escapes the lone surrogate but leaves the
   // CSI introducer U+009B.
+  //
+  // 日本語
+  // ID はエンドポイント由来なので、その表示も他のエンドポイント由来テキストと同様に無害化・長さ制限する:
+  // JSON は単独のサロゲートはエスケープするが、CSI 導入子 U+009B はそのまま残す。
   host.responses['GET /v1/agents/sessions'] = {
     data: [{ id: `\u009b2K${'a'.repeat(300)}\uD800` }],
   };
@@ -3830,6 +4476,7 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
     `FAIL the API answered a Session whose id "\uFFFD2K${'a'.repeat(196)}… (311 characters) names no route`,
   );
   // An event ends the turn only when the API marks it terminal.
+  // イベントがターンを終わらせるのは、API がそれを terminal（終端）と示した場合だけ（文字列 'false' は不可）。
   host.responses['GET /v1/agents/sessions'] = { data: [{ id: 's1' }] };
   host.responses['POST /v1/agents/sessions'] = { id: 's1' };
   host.responses['GET /v1/agents/sessions/s1/events'] = {
@@ -3842,6 +4489,7 @@ test('verify says why an API read failed, in text the endpoint cannot steer', as
   );
 });
 
+// 【補足】--server-url が fetch の拒否するポートの場合、verify はプローブ（と --timeout までの待機）をする前に拒否することを確認する。
 test('verify refuses a URL fetch refuses before it probes', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
@@ -3850,6 +4498,10 @@ test('verify refuses a URL fetch refuses before it probes', async (t) => {
   // verify reaches listeners() with reachesHarness:false; the URL refusal must
   // still run before any probe. Gating that loop on reachesHarness would let
   // verify wait out --timeout and report a health row instead of refusing.
+  //
+  // 日本語
+  // verify は reachesHarness:false で listeners() に到達するが、URL の拒否はそれでもプローブより前に実行されなければならない。
+  // そのループを reachesHarness で条件分岐させると、verify は拒否する代わりに --timeout まで待って health 行を報告してしまう。
   const probes = host.requests.length;
   assert.equal(
     await host.upgrade(
@@ -3868,6 +4520,9 @@ test('verify refuses a URL fetch refuses before it probes', async (t) => {
   assert.equal(host.requests.length, probes, 'verify refused before probing');
 });
 
+// 【補足】認証モードが signed（HMAC 署名必須）のサーバーでは、verify は API を読まずに SKIP する
+// （署名鍵を持たないこのツールでは読めないため、入口=ingress 側での確認に任せる）ことを確認する。
+// health エンドポイントは引き続き検査し、その URL が fetch で拒否されるものなら拒否する。
 test('verify leaves signed APIs to the ingress', async (t) => {
   const { host, target } = await backedUp(t, {
     serverEnv: ['QWEN_MANAGED_AGENT_AUTH_MODE=signed'],
@@ -3882,6 +4537,7 @@ test('verify leaves signed APIs to the ingress', async (t) => {
   );
   assert.ok(!host.requests.some(({ url }) => url.includes('/v1/')));
   // --turn says it ran no Turn, rather than leaving the row out.
+  // --turn を付けた場合は、行を省くのではなく「ターンを実行しなかった」と示す。
   assert.equal(await host.upgrade('verify', '--tenant', 'acme', '--turn'), 0);
   assert.equal(
     rowsOf(host.output).turn,
@@ -3890,6 +4546,10 @@ test('verify leaves signed APIs to the ingress', async (t) => {
   assert.ok(!host.requests.some(({ url }) => url.includes('/v1/')));
   // verify reads no API under signed auth, so an API port fetch would refuse
   // is no reason to refuse it; the health endpoint is checked all the same.
+  //
+  // 日本語
+  // signed 認証では verify は API を読まないので、API ポートが fetch に拒否されるものでも
+  // 拒否の理由にはならない。health エンドポイントは同様に検査する。
   host.resolved = {
     serverUrl: 'http://127.0.0.1:6000',
     healthUrl: 'http://127.0.0.1:9091/actuator/health',
@@ -3912,6 +4572,9 @@ test('verify leaves signed APIs to the ingress', async (t) => {
   );
 });
 
+// 【補足】check が表示する計画（Plan）に、check 自身に渡されたオプション（--releases・--mysqldump・
+// --skip-database）が後続フェーズのコマンド例として正しく引き継がれる（空白を含むパスは引用符付き）ことを確認する。
+// mysqldump が無い場合は backup-tools 行が FAIL になり、stop の前に解消するよう案内する。
 test('check reads the options the later phases are given', async (t) => {
   const host = await rig(t);
   const releases = path.join(host.root, 'qwen releases');
@@ -3932,6 +4595,7 @@ test('check reads the options the later phases are given', async (t) => {
     plan,
   );
   // The client the operator named, though it is not on PATH.
+  // PATH 上に無くても、オペレーターが指定したクライアントを使う。
   assert.equal(
     rowsOf(host.output)['backup-tools'],
     `PASS backup dumps the database with ${mysqldump}`,
@@ -3962,8 +4626,13 @@ test('check reads the options the later phases are given', async (t) => {
   );
 });
 
+// 【補足】Runtime 状態ディレクトリは環境変数ではなく「サーバーが実際に解決した設定」から決めることを確認する。
+// - 設定ファイル（YAML）が別ディレクトリを指していれば、そちらをバックアップする（出所も表示）
+// - 設定を解決できない場合は「状態なし」とはみなさず拒否し、--runtime-state で明示するよう案内する
+// - --runtime-state を指定すれば jar（resolver）は実行しない
 test('backup archives the Runtime state directory the server uses', async (t) => {
   // The server's configuration names another directory than the variable.
+  // サーバーの設定が、環境変数とは別のディレクトリを指している。
   const host = await rig(t);
   const elsewhere = path.join(host.root, 'state-from-yaml');
   await mkdir(path.join(elsewhere, 'workers'), { recursive: true });
@@ -3997,6 +4666,7 @@ test('backup archives the Runtime state directory the server uses', async (t) =>
   assert.equal(record.runtimeState, elsewhere);
 
   // A configuration the jar cannot resolve is not one with no state.
+  // jar が解決できない設定は、「状態を持たない設定」ではない。
   host.resolveFailure =
     "WARNING: a JVM line\ncannot resolve the server configuration: Config data resource 'file [/etc/qwen/runtime.yml]' does not exist";
   const again = path.join(host.root, 'backup-2');
@@ -4010,6 +4680,7 @@ test('backup archives the Runtime state directory the server uses', async (t) =>
   );
   await assert.rejects(stat(again), { code: 'ENOENT' });
   // --runtime-state stands in for the jar, which then does not run.
+  // --runtime-state が jar の代わりになり、そのとき jar は実行されない。
   const runs = host.services.length;
   assert.equal(
     await host.upgrade(
@@ -4031,6 +4702,11 @@ test('backup archives the Runtime state directory the server uses', async (t) =>
   );
 });
 
+// 【補足】check が設定解決（resolver）のために server.jar を「unit がサーバーを動かすのと同じ条件」で実行することを確認する:
+// - サービスと同じユーザー（--uid=svc）・作業ディレクトリ・環境ファイルで systemd-run する
+// - 起動スクリプトの既定（SPRING_CONFIG_ADDITIONAL_LOCATION）を launcher.env で再現する
+// - jar はサービスアカウントが読める一時的な場所（0644/0711）にコピーして使い、終了後に削除する
+// - ExecStart に追加引数がある場合は正確に再現できないので FAIL にする
 test('check runs the server jar as the unit runs the server', async (t) => {
   const host = await rig(t);
   assert.equal(await host.check(), 0);
@@ -4043,6 +4719,7 @@ test('check runs the server jar as the unit runs the server', async (t) => {
   assert.ok(service.args.includes(`--working-directory=${host.current}`));
   assert.ok(!service.args.some((arg) => arg.startsWith('--setenv')));
   // The launcher's default follows the unit's own files.
+  // 起動スクリプト（launcher）の既定値は unit 自身のファイルに従う。
   const config = path.join(host.current, 'config/application.yml');
   assert.deepEqual(
     service.files.map(({ file }) => path.basename(file)),
@@ -4054,6 +4731,10 @@ test('check runs the server jar as the unit runs the server', async (t) => {
   );
   // This release's jar, copied where the service account can read it, with
   // the unit's java and no further argument.
+  //
+  // 日本語
+  // このリリースの jar を、サービスアカウントが読める場所へコピーし、unit の java で、
+  // それ以上の引数を付けずに実行する。
   const java = service.args.indexOf(path.join(host.tools, 'java'));
   assert.deepEqual(service.args.slice(java + 1), [
     RESOLVER,
@@ -4067,6 +4748,7 @@ test('check runs the server jar as the unit runs the server', async (t) => {
   await assert.rejects(stat(service.jar.path), { code: 'ENOENT' });
 
   // An empty variable is the launcher's default too; a set one is not.
+  // 空の変数も起動スクリプトの既定値として扱う。値が設定されていればそれを使う。
   for (const [serverEnv, expected] of [
     [['SPRING_CONFIG_ADDITIONAL_LOCATION='], 'default'],
     [
@@ -4092,6 +4774,7 @@ test('check runs the server jar as the unit runs the server', async (t) => {
   );
 
   // Arguments systemctl prints joined cannot be passed on faithfully.
+  // systemctl が連結して表示する引数は、忠実に引き渡すことができない。
   host.units[SERVER].ExecStart =
     `{ path=${host.current}/bin/qwen-managed-agent-server ; argv[]=${host.current}/bin/qwen-managed-agent-server --spring.profiles.active=edge ; ignore_errors=no }`;
   assert.equal(await host.check(), 1);
@@ -4101,6 +4784,8 @@ test('check runs the server jar as the unit runs the server', async (t) => {
   );
 });
 
+// 【補足】Runtime 状態ディレクトリが設定されていない場合は SKIP として明示し、runtime-state.tar を作らない。
+// 設定されているのに存在しない場合は WARN にすることを確認する。
 test('backup says when it archives no Runtime state', async (t) => {
   const host = await rig(t, { state: null });
   assert.equal(await host.check(), 0);
@@ -4138,6 +4823,7 @@ test('backup says when it archives no Runtime state', async (t) => {
   );
 });
 
+// 【補足】--skip-database 指定時は mysqldump を一切実行せず、backup.json に database: 'skipped' と記録することを確認する。
 test('backup --skip-database runs no client', async (t) => {
   const host = await rig(t);
   await host.stop();
@@ -4154,6 +4840,8 @@ test('backup --skip-database runs no client', async (t) => {
   assert.ok(!host.calls.some(([command]) => command === 'mysqldump'));
 });
 
+// 【補足】MariaDB の mysqldump は --set-gtid-purged オプションを持たないため、
+// バージョン文字列から MariaDB を検出してそのオプションを付けないことを確認する。
 test("backup leaves out an option MariaDB's mysqldump lacks", async (t) => {
   const host = await rig(t);
   await host.stop();
@@ -4174,6 +4862,7 @@ test("backup leaves out an option MariaDB's mysqldump lacks", async (t) => {
   assert.ok(!dump.some((arg) => arg.startsWith('--set-gtid-purged')), dump);
 });
 
+// 【補足】インストール済みの config/ にサブディレクトリがあると、install のファイル単位のコピーで扱えないため check で拒否する。
 test('check refuses a directory in the installed config', async (t) => {
   const host = await rig(t);
   await mkdir(path.join(host.current, 'config/certs'));
@@ -4184,6 +4873,8 @@ test('check refuses a directory in the installed config', async (t) => {
   );
 });
 
+// 【補足】展開が不完全（manifest.json が無い）な配布物を、例外で落ちるのではなく検査行（FAIL）として報告し、
+// 「検証済みアーカイブを展開し直す」よう案内することを確認する。backup も同じ理由で拒否する。
 test('check reports an incomplete extraction as a row', async (t) => {
   const host = await rig(t);
   await rm(path.join(host.distribution, 'manifest.json'));
@@ -4212,11 +4903,16 @@ test('check reports an incomplete extraction as a row', async (t) => {
   );
 });
 
+// 【補足】releases/0.2.0 が既に存在する場合、それが「このビルド」と同一のときだけ再利用することを確認する:
+// 1. 別ビルドの 0.2.0（自分の SHA256SUMS とは一致する）→ 拒否して削除を案内
+// 2. 同じビルドだが config/application.yml がインストール済みのものと異なる → 拒否して突き合わせを案内
+// 3. 同じビルドで設定も一致 → 再利用し、root 専用のパーミッションをコピー時と同じく読める状態に直す
 test('install uses an existing release directory only when it is this build', async (t) => {
   const { host, target } = await backedUp(t);
   const releases = `${host.current}-releases`;
   const release = path.join(releases, '0.2.0');
   // Another build of 0.2.0 that matches its own SHA256SUMS.
+  // 自分自身の SHA256SUMS とは一致する、0.2.0 の別ビルド。
   await writeDistribution(release, {
     version: '0.2.0',
     files: { 'bin/qwen-managed-agent-server': '#!/bin/sh\n# another build\n' },
@@ -4229,12 +4925,14 @@ test('install uses an existing release directory only when it is this build', as
   assert.ok((await lstat(host.current)).isDirectory());
 
   // The same build, but its operator file is not the installed one.
+  // 同じビルドだが、オペレーターのファイル（設定）がインストール済みのものと違う。
   await rm(release, { recursive: true });
   await cp(host.distribution, release, { recursive: true });
   const config = path.join(release, 'config/application.yml');
   await writeFile(config, 'key: y\n');
   assert.equal(await host.upgrade('install', '--backup', target), 1);
   // The paths as the command resolves them, which a symlinked TMPDIR changes.
+  // コマンドが解決したとおりのパス（TMPDIR がシンボリックリンクだと変わる）で照合する。
   assert.match(
     host.output.at(-1),
     /^install refused: \S+-releases\/0\.2\.0\/config\/application\.yml differs from \S+\/qwen-managed-agent\/config\/application\.yml; reconcile them and run install again\.$/,
@@ -4245,6 +4943,10 @@ test('install uses an existing release directory only when it is this build', as
   // The archive extracted there is this build, and is used. Extracted with
   // modes only root reads, it is made readable as a copy would be, except
   // for a file no release lists.
+  //
+  // 日本語
+  // そこに展開されたアーカイブがこのビルドなので、それを使う。root しか読めないモードで展開されていても、
+  // コピーした場合と同様に読めるようにする（ただし、どのリリースにも記載されていないファイルは除く）。
   await writeFile(config, 'key: x\n');
   await chmod(path.join(release, 'lib'), 0o700);
   await chmod(path.join(release, 'lib/server.jar'), 0o600);
@@ -4267,10 +4969,15 @@ test('install uses an existing release directory only when it is this build', as
   );
 });
 
+// 【補足】新リリースを install の配置先（releases/0.2.0）に直接展開してそこから実行した場合も、
+// サービスアカウントが読めるようにパーミッションを直すことを確認する。
 test('install lets the service account read a release it runs from', async (t) => {
   const { host, target } = await backedUp(t);
   // Extracted where install puts it, with modes only root reads, and run
   // from there.
+  //
+  // 日本語
+  // install が置く場所に、root しか読めないモードで展開し、そこから実行する。
   const release = path.join(`${host.current}-releases`, '0.2.0');
   await mkdir(path.dirname(release));
   await cp(host.distribution, release, { recursive: true });
@@ -4291,10 +4998,15 @@ test('install lets the service account read a release it runs from', async (t) =
   );
 });
 
+// 【補足】install の途中失敗の後始末と、中断された install の検出を確認する:
+// 1. コピー途中で失敗（fs.cp は FIFO を拒否する）→ releases に中途半端なコピーを残さず、current も元のまま
+// 2. 「ディレクトリの移動」と「リンクの rename」の間でクラッシュした状態 → check と install が検出し、
+//    mv -T で install を完了させる手順を案内する（オペレーター自身のリンクは誤認しない）
 test('install leaves no partial copy, and an interrupted one is reported', async (t) => {
   const { host, target } = await backedUp(t);
   const releases = `${host.current}-releases`;
   // A copy that fails halfway: fs.cp refuses a FIFO.
+  // 途中で失敗するコピー: fs.cp は FIFO（名前付きパイプ）を拒否する。
   const pipe = path.join(host.distribution, 'pipe');
   if (spawnSync('mkfifo', [pipe]).status !== 0) {
     t.diagnostic('no mkfifo on this host');
@@ -4309,6 +5021,10 @@ test('install leaves no partial copy, and an interrupted one is reported', async
 
   // A crash between moving the directory and renaming the link over it,
   // beside an operator's link that install would not have named.
+  //
+  // 日本語
+  // ディレクトリの移動と、その上へのリンクの rename の間でクラッシュした状態。
+  // install が付けるはずのない名前の、オペレーター自身のリンクも並べておく。
   await cp(host.distribution, path.join(releases, '0.2.0'), {
     recursive: true,
   });
@@ -4335,10 +5051,14 @@ test('install leaves no partial copy, and an interrupted one is reported', async
   );
 });
 
+// 【補足】check での検証後に展開物が変化した（ディスク障害などを想定）場合、コピー後の SHA256SUMS 照合で検出し、
+// 不一致のコピーを残さずに拒否することを確認する（検査とコピーの間の TOCTOU: 検査時と使用時のずれ対策）。
 test('install refuses a copy that does not match SHA256SUMS', async (t) => {
   const { host, target } = await backedUp(t);
   const releases = `${host.current}-releases`;
   // The extraction changes after check verified it, as on a failing disk.
+  // check が検証した後で展開物が変わる（故障しかけのディスクのように）。
+  // 【補足】'Copying ' の出力をきっかけにファイルを書き換え、コピー中の改変を再現している。
   const { out } = host.system;
   host.system.out = (line) => {
     out(line);
@@ -4358,17 +5078,24 @@ test('install refuses a copy that does not match SHA256SUMS', async (t) => {
   assert.ok((await lstat(host.current)).isDirectory());
 });
 
+// 【補足】中断された install が残したもの（途中までのコピー .partial-xxxxxxxx、移動前に作ったリンク .upgrade-xxxxxxxx、
+// rename 前の一時設定ファイル .tmp-xxxxxxxx）を check が列挙し、install が削除することを確認する。
+// 名前が似ていても形式が厳密に一致しないオペレーターのファイルやリンクは消さない。
 test('install removes what an interrupted install left', async (t) => {
   const { host, target } = await backedUp(t);
   const releases = `${host.current}-releases`;
   const release = path.join(releases, '0.2.0');
   // Copies killed halfway, of this release and of another.
+  // 途中で強制終了されたコピー（このリリースのものと、別リリースのもの）。
   await mkdir(path.join(releases, '.0.2.0.partial-0000abcd/lib'), {
     recursive: true,
   });
   await mkdir(path.join(releases, '.0.1.9.partial-1111abcd'));
   // A link made before anything moved, beside an operator's file and links
   // named alike.
+  //
+  // 日本語
+  // 何かを移動する前に作られたリンク。似た名前のオペレーターのファイルやリンクと並べる。
   await symlink(release, `${host.current}.upgrade-2222abcd`);
   await writeFile(`${host.current}.upgrade-notes`, 'mine\n');
   const theirs = [
@@ -4380,6 +5107,7 @@ test('install removes what an interrupted install left', async (t) => {
     await symlink(releases, each);
   }
   // The release, with a configuration file killed before its rename.
+  // リリース本体。rename 前に強制終了された設定ファイル（一時ファイル）を含む。
   await cp(host.distribution, release, { recursive: true });
   await writeFile(
     path.join(release, 'config/application.yml.tmp-3333abcd'),
@@ -4410,6 +5138,7 @@ test('install removes what an interrupted install left', async (t) => {
     await assert.rejects(lstat(each), { code: 'ENOENT' });
   }
   // The link went, not the release it named; the operator's entries stay.
+  // 消えたのはリンクで、それが指すリリースではない。オペレーターのエントリは残る。
   assert.equal(await readlink(host.current), release);
   assert.equal(
     await readFile(`${host.current}.upgrade-notes`, 'utf8'),
@@ -4424,6 +5153,9 @@ test('install removes what an interrupted install left', async (t) => {
   ]);
 });
 
+// 【補足】リンクの切り替えにも、元に戻す操作にも失敗した場合（rename が EIO で失敗するよう差し替え）、
+// install は中間状態のリンクを消さずに残し、「完了させる mv -T」と「元に戻す mv -T」の両方を案内することを確認する。
+// リンクを消してしまうと、どちらの手段も取れなくなるため。
 test('install keeps the link when it can neither switch nor undo', async (t) => {
   const { host, target } = await backedUp(t);
   const { rename: original } = fsPromises;
@@ -4432,6 +5164,7 @@ test('install keeps the link when it can neither switch nor undo', async (t) => 
     syncBuiltinESMExports();
   });
   // Moving the directory away works; nothing then renames onto its path.
+  // ディレクトリを移動するのは成功するが、その後でそのパスに rename するものはすべて失敗する。
   fsPromises.rename = async (from, to) => {
     if (to === host.current) {
       throw Object.assign(new Error('EIO: injected'), { code: 'EIO' });
@@ -4450,6 +5183,7 @@ test('install keeps the link when it can neither switch nor undo', async (t) => 
   syncBuiltinESMExports();
 
   // check finds the link the install left and says the same.
+  // check も install が残したリンクを見つけ、同じ案内をする。
   assert.equal(await host.check(), 1);
   assert.equal(
     rowsOf(host.output).deployment,
@@ -4457,8 +5191,11 @@ test('install keeps the link when it can neither switch nor undo', async (t) => 
   );
 });
 
+// 【補足】Runtime 状態を持たないデプロイで設定が解決できない場合、--runtime-state none を指定すれば
+// check と backup が通り、backup.json に runtimeState: null と記録されることを確認する。
 test('--runtime-state none backs up a deployment that keeps no state', async (t) => {
   // The jar cannot resolve the configuration, and the operator knows better.
+  // jar は設定を解決できないが、オペレーターは状態が無いことを知っている。
   const host = await rig(t, { state: null });
   host.resolveFailure = 'cannot resolve the server configuration: refused';
   assert.equal(await host.check(), 1);
@@ -4496,8 +5233,13 @@ test('--runtime-state none backs up a deployment that keeps no state', async (t)
   );
 });
 
+// 【補足】stop が cgroup v1（ハイブリッド構成を含む）でも v2 でもワーカーを数えられること、
+// そして cgroup.procs が読めない場合は「何も動いていない」とみなさず拒否することを確認する。
+// 例外として、kill 後に systemd が削除中の cgroup が返す ENODEV は「プロセス無し」として扱う。
+// どちらの cgroup 階層も見つからない場合も拒否し、Harness は止めない。
 test('stop counts the workers in either cgroup hierarchy and refuses an unreadable one', async (t) => {
   // cgroup v1 and the hybrid layout: systemd's named hierarchy.
+  // cgroup v1 とハイブリッド構成: systemd の名前付き階層を使う。
   const host = await rig(t);
   host.cgroupLayout = 'v1';
   await host.system.sleep(0);
@@ -4509,6 +5251,7 @@ test('stop counts the workers in either cgroup hierarchy and refuses an unreadab
   );
 
   // A procs file that cannot be read is no proof that nothing runs.
+  // 読めない procs ファイルは、何も動いていないことの証明にはならない。
   const other = await rig(t);
   const procs = path.join(
     other.root,
@@ -4529,6 +5272,7 @@ test('stop counts the workers in either cgroup hierarchy and refuses an unreadab
   assert.equal(other.units[HARNESS].ActiveState, 'active');
 
   // A cgroup that systemd is removing after the kill answers ENODEV.
+  // kill の後で systemd が削除中の cgroup は ENODEV を返す。
   const dying = await rig(t);
   const kill = dying.system.run;
   dying.system.run = (command, args, options) => {
@@ -4541,6 +5285,7 @@ test('stop counts the workers in either cgroup hierarchy and refuses an unreadab
   assert.equal(await dying.upgrade('stop'), 0);
   assert.equal(dying.units[HARNESS].ActiveState, 'inactive');
   // Any other error is no proof that a worker that outlived stop is gone.
+  // それ以外のエラーは、stop を生き延びたワーカーが消えたことの証明にはならない。
   dying.units[SERVER].procs = ['12'];
   await dying.system.sleep(0);
   dying.cgroupError = 'EACCES';
@@ -4564,6 +5309,10 @@ test('stop counts the workers in either cgroup hierarchy and refuses an unreadab
   assert.equal(bare.units[HARNESS].ActiveState, 'active');
 });
 
+// 【補足】stop 後にコントロールプレーンが failed と表示される理由を説明することを確認する:
+// - 終了ステータス 143（SIGTERM で JVM が終了したときの値 128+15）を失敗とみなす古い unit 定義 →
+//   新しい unit テンプレートの SuccessExitStatus=143 を取り込むよう案内
+// - それ以外の失敗 → journalctl を案内
 test('stop says why the control plane shows as failed', async (t) => {
   const host = await rig(t);
   host.stopFails = true;
@@ -4573,6 +5322,7 @@ test('stop says why the control plane shows as failed', async (t) => {
     `${SERVER} shows as failed: its unit counts the exit status 143 of a stopped JVM as a failure. This release's unit template adds SuccessExitStatus=143; carry it over before start, then systemctl reset-failed ${SERVER} clears the state.`,
   );
   // Any other failure points at the journal.
+  // それ以外の失敗は journal（journalctl のログ）を案内する。
   const other = await rig(t);
   other.stopFails = true;
   const stop = other.system.run;
@@ -4590,6 +5340,10 @@ test('stop says why the control plane shows as failed', async (t) => {
   );
   // A stop that ended an ExecStartPost= command fails with the signal even
   // when the JVM exited 143, as measured on systemd 257.
+  //
+  // 日本語
+  // ExecStartPost= のコマンドを終了させた stop は、JVM が 143 で終了していてもシグナルによる失敗になる
+  // （systemd 257 で実測）。
   const post = await rig(t);
   post.stopFails = true;
   const stopPost = post.system.run;
@@ -4607,6 +5361,10 @@ test('stop says why the control plane shows as failed', async (t) => {
   );
 });
 
+// 【補足】Flyway が実行を拒否する新規スクリプトを check が FAIL にすることを確認する。
+// Flyway は既定で「DB が実行済みの最新バージョンより古いバージョン」のスクリプトを追加すると
+// 検証エラーになる（out-of-order）。バージョン番号の比較は _ 区切りの数値比較（1_10 は 1.10 で 2 より小さい）。
+// より新しいバージョン（V3、V2_1）は WARN（start で適用され、戻すには DB バックアップが必要）。
 test('check refuses a new script Flyway would not run', async (t) => {
   const installedScripts = {
     'db/migration/V1__managed_schema.sql': 'CREATE TABLE a (id INT);\n',
@@ -4644,6 +5402,11 @@ test('check refuses a new script Flyway would not run', async (t) => {
   }
 });
 
+// 【補足】verify の各リクエストに中断シグナル（上限時間）が付いていること、ポーリングの一時的な失敗を再試行することを確認する:
+// - Harness の再接続中の 503 は 1 回だけなら再試行して成功
+// - 4xx は一時的な不調（blip）ではなく応答そのものなので再試行しない
+// - 失敗が続く場合は --timeout で終わり、最後の失敗を示す
+// - まったく応答しないコントロールプレーンでも --timeout で終わる
 test('verify bounds every request and retries a poll the restart failed', async (t) => {
   const { host, target } = await backedUp(t, {
     serverEnv: ['QWEN_MANAGED_AGENT_TRUSTED_ACTOR_HEADER=X-Actor'],
@@ -4656,6 +5419,7 @@ test('verify bounds every request and retries a poll the restart failed', async 
   host.responses['GET /v1/agents/sessions/s1/items'] = { data: [] };
   host.responses['POST /v1/agents/sessions'] = { id: 's2' };
   // A Harness that reconnects answers 503 once.
+  // 再接続中の Harness は 1 回だけ 503 を返す。
   const fetch = host.system.fetch;
   let polls = 0;
   host.system.fetch = async (url, init) => {
@@ -4690,6 +5454,7 @@ test('verify bounds every request and retries a poll the restart failed', async 
   );
 
   // A 4xx is an answer, not a blip.
+  // 4xx は応答そのものであって、一時的な不調ではない。
   host.system.fetch = fetch;
   delete host.responses['GET /v1/agents/sessions/s2/events'];
   const polled = host.requests.length;
@@ -4705,6 +5470,7 @@ test('verify bounds every request and retries a poll the restart failed', async 
   );
 
   // A poll that keeps failing ends at --timeout and names the last failure.
+  // 失敗し続けるポーリングは --timeout で終わり、最後の失敗を示す。
   host.system.fetch = async (url, init) =>
     url.includes('/events')
       ? {
@@ -4722,6 +5488,7 @@ test('verify bounds every request and retries a poll the restart failed', async 
   host.system.fetch = fetch;
 
   // A control plane that accepts and never answers ends at --timeout.
+  // 接続は受け付けるが応答しないコントロールプレーンも --timeout で終わる。
   host.hang = true;
   const started = Date.now();
   assert.equal(await host.upgrade(...VERIFY_TURN, '--timeout', '1'), 1);
@@ -4737,12 +5504,15 @@ test('verify bounds every request and retries a poll the restart failed', async 
   );
 });
 
+// 【補足】verify は health の応答が遅くても（5.3 秒）、start のループの 1 プローブ分（5 秒）で打ち切らず、
+// --timeout 全体（30 秒）まで待つことを確認する。
 test('verify waits the whole budget for a slow health answer', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   host.responses['GET /actuator/health'] = { status: 'UP' };
   assert.equal(await host.upgrade('start'), 0);
   // Longer than one probe of start's loop may take.
+  // start のループの 1 回のプローブにかかりうる時間より長い。
   const fetch = host.system.fetch;
   host.system.fetch = async (url, init) => {
     if (url.endsWith('/actuator/health')) {
@@ -4755,6 +5525,9 @@ test('verify waits the whole budget for a slow health answer', async (t) => {
   assert.match(rowsOf(host.output).health, /^PASS/);
 });
 
+// 【補足】verify --actor で、信頼済み actor ヘッダー（X-Actor）を付けてその利用者としてセッションを読むことを確認する。
+// actor 無しではワークスペース外のセッションしか見えないため、該当が無ければ WARN と --actor の案内を出す。
+// --tenant 無しの --actor は使い方エラー（2）、actor ヘッダーを持たないサーバーでの --actor は FAIL。
 test('verify reads Sessions as the actor it is given', async (t) => {
   const { host, target } = await backedUp(t, {
     serverEnv: ['QWEN_MANAGED_AGENT_TRUSTED_ACTOR_HEADER=X-Actor'],
@@ -4763,6 +5536,7 @@ test('verify reads Sessions as the actor it is given', async (t) => {
   host.responses['GET /actuator/health'] = { status: 'UP' };
   assert.equal(await host.upgrade('start'), 0);
   // Without an actor the API lists Sessions outside Workspaces only.
+  // actor が無い場合、API はワークスペース外のセッションだけを一覧する。
   host.responses['GET /v1/agents/sessions'] = (search, init) =>
     init.headers['X-Actor'] === 'alice'
       ? { data: [{ id: 'w1' }] }
@@ -4796,6 +5570,7 @@ test('verify reads Sessions as the actor it is given', async (t) => {
   assert.equal(await host.upgrade('verify', '--actor', 'alice'), 2);
 
   // A server that names no actor header takes none.
+  // actor ヘッダーを指定していないサーバーは、actor を受け付けない。
   host.resolved = { trustedActorHeader: '' };
   assert.equal(
     await host.upgrade('verify', '--tenant', 'acme', '--actor', 'alice'),
@@ -4807,12 +5582,16 @@ test('verify reads Sessions as the actor it is given', async (t) => {
   );
 });
 
+// 【補足】認証モードは環境変数ではなく、サーバーが解決した設定から取ることを確認する（設定ファイルで signed の場合も SKIP）。
+// インストール済みが新リリースそのものなら、jar はコピーせずその場で実行する。
+// 設定を解決できない場合は認証モード不明として API 確認を SKIP する。
 test('verify takes the auth mode from the configuration the server resolves', async (t) => {
   const { host, target } = await backedUp(t);
   assert.equal(await host.upgrade('install', '--backup', target), 0);
   host.responses['GET /actuator/health'] = { status: 'UP' };
   assert.equal(await host.upgrade('start'), 0);
   // signed in a configuration file, which no variable shows.
+  // 設定ファイルで signed を指定しており、どの環境変数にも現れない。
   host.resolved = { authMode: 'signed' };
   host.services = [];
   assert.equal(await host.upgrade('verify', '--tenant', 'acme'), 0);
@@ -4822,6 +5601,7 @@ test('verify takes the auth mode from the configuration the server resolves', as
   );
   assert.ok(!host.requests.some(({ url }) => url.includes('/v1/')));
   // The installed release is this one, so its own jar runs in place.
+  // インストール済みのリリースがこのリリースなので、その jar をその場で実行する。
   const resolver = host.services.find(({ args }) => args.includes(RESOLVER));
   assert.equal(
     resolver.jar.path,
@@ -4839,6 +5619,10 @@ test('verify takes the auth mode from the configuration the server resolves', as
   assert.ok(!host.requests.some(({ url }) => url.includes('/v1/')));
 });
 
+// 【補足】成功ステータス（200）の後で本文が途切れた読み取りを失敗として扱うことを確認する。
+// - items の本文が途切れたら FAIL（理由付き）
+// - 一覧の本文が途切れたら「セッションの無いテナント」ではなく読み取り失敗
+// - イベントのポーリングで 1 回だけ途切れた場合は再ポーリングして成功
 test('verify fails a read whose body breaks off after a success status', async (t) => {
   const { host, target } = await backedUp(t, {
     serverEnv: ['QWEN_MANAGED_AGENT_TRUSTED_ACTOR_HEADER=X-Actor'],
@@ -4854,6 +5638,8 @@ test('verify fails a read whose body breaks off after a success status', async (
     data: [{ sequence: 1, type: 'turn.completed', terminal: true }],
   };
   // The headers arrive with 200, then the body is cut off.
+  // ヘッダーは 200 で届き、その後で本文が切断される。
+  // 【補足】breakOff(part, times) は、URL に part を含むリクエストについて times 回まで json() を AbortError で失敗させる。
   const fetch = host.system.fetch;
   let breaks = 0;
   const breakOff = (part, times = Infinity) => {
@@ -4881,6 +5667,7 @@ test('verify fails a read whose body breaks off after a success status', async (
     'FAIL GET /v1/agents/sessions/s1/items?limit=20: 200 with an unreadable body (This operation was aborted)',
   );
   // A listing that breaks off is a failed read, not a tenant without Sessions.
+  // 途中で切れた一覧は読み取りの失敗であって、セッションを持たないテナントではない。
   breakOff('/v1/agents/sessions?limit=1');
   assert.equal(await host.upgrade('verify', '--tenant', 'acme'), 1);
   assert.match(
@@ -4888,6 +5675,7 @@ test('verify fails a read whose body breaks off after a success status', async (
     /^FAIL GET \/v1\/agents\/sessions\?limit=1: 200 with an unreadable body/,
   );
   // A poll whose body breaks off once is polled again.
+  // 本文が 1 回途切れたポーリングは、もう一度ポーリングされる。
   breakOff('/events', 1);
   assert.equal(await host.upgrade(...VERIFY_TURN), 0);
   assert.match(

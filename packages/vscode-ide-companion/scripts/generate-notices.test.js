@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// scripts/generate-notices.js（VS Code 拡張や Web Shell に同梱する第三者ライブラリの
+// ライセンス表記ファイル NOTICES.txt を生成するスクリプト）の各関数を検証する。
+// 依存ツリーの走査（collectDependencies）、LICENSE / NOTICE ファイルの探索、
+// repository URL の正規化、ライセンス本文が見つからないときの MIT 代替文生成などを扱う。
+// ライセンス表記の欠落や誤りは配布物のライセンス違反につながるため、細かいケースまで固定している。
+// 多くのテストは一時ディレクトリに偽の node_modules を作り、実際のファイルシステム上で動作を確認する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
@@ -21,6 +28,11 @@ import {
 } from './generate-notices.js';
 
 describe('ExcelJS browser source notices', () => {
+  // 【補足】実際にインストールされている依存（ExcelJS のブラウザ版が使うもの）から NOTICES を生成し、
+  // 期待するバージョン（古い uuid@8 / jszip@3.10.1 ではない）が載ること、scripts/licenses/ に置いた
+  // 補完用ライセンス本文（saxes、pako の zlib ライセンス）が全文含まれること、
+  // 「License text not found.」が 1 件も無いこと、ログの依存数と見出し数が一致することを確認する。
+  // fs.writeFile はスパイで差し替え、追跡対象の NOTICES.txt を実際には書き換えない。
   it('uses installed dependencies and preserves their complete licenses', async () => {
     const write = vi.spyOn(fs, 'writeFile').mockImplementation(async () => {});
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -84,6 +96,12 @@ describe('runNoticeGeneration', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     // Stubbed no-op so a regression that drops the early return rewrites the
     // tracked NOTICES.txt instead of merely failing this assertion.
+    //
+    // 日本語
+    // 何もしないスタブにしておく。早期 return が消える退行が起きたとき、このアサーションが
+    // 失敗するだけでなく、追跡対象の NOTICES.txt を実際に書き換えてしまうのを防ぐため。
+    // 【補足】QWEN_SKIP_NOTICE_GENERATION=1 はワークツリー作成時（scripts/setup-worktree.js）の
+    // 依存インストールで生成を省くためのフラグ。
     const write = vi.spyOn(fs, 'writeFile').mockImplementation(async () => {});
 
     try {
@@ -107,6 +125,10 @@ describe('runNoticeGeneration', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     // Empty dependency graph: main() reaches the write without touching the
     // real node_modules, and a failing main() cannot process.exit the worker.
+    //
+    // 日本語
+    // 依存グラフを空にする。こうすると main() は実際の node_modules に触れずに書き込みまで到達し、
+    // main() が失敗しても process.exit でテストのワーカープロセスを終了させることがない。
     const read = vi.spyOn(fs, 'readFile').mockImplementation(async (file) => {
       const name = String(file);
       if (name.endsWith('package.json')) {
@@ -147,6 +169,12 @@ describe('findLicenseFile', () => {
   // on the same case-sensitive filesystem, so a revert to case-sensitive
   // matching would produce consistent-but-wrong output and pass the check.
   // This asserts the lookup resolves a mixed-case file regardless of platform.
+  //
+  // 日本語
+  // 回帰防止。Linux CI のドリフトチェック（生成結果とコミット済みファイルの差分検査）は、生成も比較も
+  // 同じ大文字小文字を区別するファイルシステム上で行うので、大文字小文字を区別する一致に戻ってしまっても
+  // 「一貫しているが間違った」出力になり、チェックを通ってしまう。
+  // そこで、プラットフォームによらず大文字小文字が混在したファイル名を解決できることをここで確認する。
   it('resolves a mixed-case license file', async () => {
     await fs.writeFile(path.join(packageDir, 'License'), 'MIT');
 
@@ -155,6 +183,9 @@ describe('findLicenseFile', () => {
     expect(resolved).toBe(path.join(packageDir, 'License'));
   });
 
+  // 【補足】JSZip は LICENSE.markdown という珍しい名前でライセンスを持つため、それも探索対象になっていることを確認する。
+  // 続くテストでは、複数候補があるときは LICENSE を優先すること、package.json の licenseFile 指定
+  // （ここでは COPYING）を尊重すること、見つからなければ undefined を返すことを確認する。
   it('finds JSZip’s LICENSE.markdown attribution', async () => {
     await fs.writeFile(
       path.join(packageDir, 'LICENSE.markdown'),
@@ -195,6 +226,8 @@ describe('collectDependencies', () => {
   beforeEach(async () => {
     // realpath: on macOS the temp dir sits behind /var -> /private/var, and
     // the traversal reports real directories.
+    // （訳）realpath を取る理由: macOS では一時ディレクトリが /var -> /private/var のシンボリックリンクの
+    // 先にあり、走査結果は実パスで報告されるため、期待値と比較できるよう実パスに揃える。
     root = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), 'notices-tree-')),
     );
@@ -204,6 +237,7 @@ describe('collectDependencies', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】指定ディレクトリを作り、package.json を書き込むヘルパー（偽のパッケージを作る）。
   async function writePackage(dir, manifest) {
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(
@@ -212,6 +246,9 @@ describe('collectDependencies', () => {
     );
   }
 
+  // 【補足】node_modules/@qwen-code/core がワークスペースパッケージへのシンボリックリンク
+  // （Windows でも作れる 'junction'）になっている場合、リンク先の依存（nested）は辿って収集するが、
+  // ワークスペースパッケージ自身（自社コード）は NOTICES に載せないことを確認する。
   it('follows a workspace link to its dependencies without listing it', async () => {
     const companion = path.join(root, 'packages', 'companion');
     const core = path.join(root, 'packages', 'core');
@@ -251,6 +288,9 @@ describe('collectDependencies', () => {
     ]);
   });
 
+  // 【補足】ExcelJS 経由の依存のうち、ブラウザ版では使われない Node 専用のもの（archiver、unzipper、tmp）
+  // は除外し、jszip は残すことを確認する。ただし除外は「ExcelJS から辿った場合だけ」で、
+  // 別経路で archiver を直接収集すれば載ることも確認する。
   it('excludes only ExcelJS Node-only branches while retaining other consumers', async () => {
     await writePackage(path.join(root, 'node_modules', 'exceljs'), {
       name: 'exceljs',
@@ -279,6 +319,8 @@ describe('collectDependencies', () => {
       dependencies: { leaf: '^3.0.0' },
     });
     // The nested copy wins over the hoisted one for the package that nests it.
+    // （訳）入れ子にしたパッケージにとっては、巻き上げ（hoist）された版よりも入れ子の版が優先される。
+    // 【補足】Node のモジュール解決と同じく「自分に最も近い node_modules」から探すことを確認している。
     await writePackage(
       path.join(root, 'node_modules', 'hoisted', 'node_modules', 'leaf'),
       { name: 'leaf', version: '3.1.0' },
@@ -294,6 +336,8 @@ describe('collectDependencies', () => {
     expect([...dependencies.keys()]).toEqual(['hoisted@2.0.0', 'leaf@3.1.0']);
   });
 
+  // 【補足】bundledDevDependencies（バンドルに同梱される devDependencies の宣言）に存在しない
+  // パッケージがあればエラーにし、既存の NOTICES.txt を不完全な内容で上書きしないことを確認する。
   it('rejects missing bundled seeds without overwriting committed attribution', async () => {
     await writePackage(root, { bundledDevDependencies: ['missing-package'] });
     const output = path.join(root, 'NOTICES.txt');
@@ -304,6 +348,13 @@ describe('collectDependencies', () => {
     expect(await fs.readFile(output, 'utf8')).toBe('EXISTING ATTRIBUTION');
   });
 
+  // 【補足】--bundled モード（Web Shell のようにバンドルに同梱される依存だけを対象にする）の検証。
+  //  1. collectDependencies は通常の dependencies に加え、bundledDevDependencies に宣言された
+  //     devDependency（bundled）とその依存（leaf）を収集し、未宣言の dev ツール（unused）は収集しない。
+  //  2. bundledOnly で生成した NOTICES には同梱物（bundled の LICENSE と NOTICE.md、leaf）だけが載り、
+  //     unused や ordinary は載らない。
+  //  3. 同じことを CLI（node generate-notices.js --bundled <dir>）として別プロセスで実行しても、
+  //     関数呼び出しと同一の出力になる。
   it('includes declared bundled dev dependencies and their notices, excluding other dev tools', async () => {
     const workspace = path.join(root, 'packages', 'web-shell');
     await writePackage(workspace, {
@@ -384,6 +435,9 @@ describe('collectDependencies', () => {
   });
 });
 
+// 【補足】package.json の repository フィールドは、オブジェクト形式・URL 文字列・
+// GitHub 短縮形（user/repo、github:user/repo）・git:// / git+https:// / scp 形式（git@host:path）
+// など表記ゆれが大きい。NOTICES に載せるため、閲覧可能な https URL に正規化できることを確認する。
 describe('normalizeRepositoryUrl', () => {
   it('returns object-form repository urls unchanged', () => {
     expect(
@@ -433,6 +487,8 @@ describe('normalizeRepositoryUrl', () => {
   });
 });
 
+// 【補足】Apache-2.0 などでは NOTICE ファイルの同梱が求められるため、その探索ロジックを確認する
+// （大文字小文字の混在、NOTICE の優先、存在しない場合）。
 describe('findNoticeFile', () => {
   let packageDir;
 
@@ -492,6 +548,8 @@ describe('findSupplementaryLicenseFiles', () => {
     ]);
   });
 
+  // 【補足】補足ライセンスは小文字の licenses/ ディレクトリのみを対象とし、REUSE 仕様の
+  // 大文字 LICENSES/（SPDX ID 名のファイル群）は対象外とすることを確認する。
   it('ignores the uppercase REUSE-style LICENSES directory', async () => {
     await fs.mkdir(path.join(packageDir, 'LICENSES'));
     await fs.writeFile(
@@ -511,6 +569,9 @@ describe('findSupplementaryLicenseFiles', () => {
   });
 });
 
+// 【補足】ライセンスファイルを同梱していないパッケージ向けに、package.json の license が MIT の場合だけ
+// 標準 MIT 文面を生成する代替処理（getFallbackLicenseText）の検証。
+// author の書式（文字列 / オブジェクト / ホームページ付き文字列 / 無し）ごとの著作権表示行を確認する。
 describe('getFallbackLicenseText', () => {
   it('returns standard MIT text with the copyright holder from a string author', () => {
     const text = getFallbackLicenseText('MIT', 'Wilson Page');
@@ -523,6 +584,11 @@ describe('getFallbackLicenseText', () => {
   // MIT requires the permission notice to be included verbatim; the
   // fallback body must carry the canonical disclaimer wording so every
   // regenerated NOTICES.txt entry matches the other MIT entries.
+  //
+  // 日本語
+  // MIT ライセンスは許諾表示を一字一句そのまま含めることを求める。代替本文も正規の免責文言を持ち、
+  // 再生成されたどの NOTICES.txt のエントリも他の MIT エントリと一致するようにしなければならない。
+  // 【補足】過去に "THE USE OF OTHER DEALINGS" という誤記があったため、その不在も確認している【推測】。
   it('emits the canonical MIT disclaimer wording verbatim', () => {
     const text = getFallbackLicenseText('MIT', undefined);
 

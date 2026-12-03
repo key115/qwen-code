@@ -8,6 +8,15 @@
 /**
  * @fileoverview `/verify` bundled skill — opinionated verification workflow
  * for validating code changes by running the app and observing behavior.
+ *
+ * 日本語
+ * `/verify` バンドルスキル。アプリを実際に動かして挙動を観察することでコード変更を検証する、
+ * 明確な方針を持った検証ワークフロー。
+ *
+ * 【補足】このファイルの役割: 変更範囲（diff）の特定 → ユーザーが変更に触れる「表面（surface）」の特定 →
+ * 実行手段の確保（run-* スキル優先）→ 実際に操作して証拠を取得 → PASS/FAIL/SKIP/BLOCKED を報告、
+ * という流れをモデルに指示するプロンプト（VERIFY_PROMPT）を提供する。テスト実行や型チェックは
+ * 検証の証拠にならないとして明示的に禁止している点が特徴。index.ts の initBundledSkills() から登録される。
  */
 
 import { SHELL_TOOL_NAME } from '../../tools/tool-names.js';
@@ -234,6 +243,8 @@ costs one more human look. Ambiguous output is FAIL with the raw
 capture attached — don't interpret.
 `;
 
+// 【補足】disableModelInvocation: true なので、ユーザーが /verify と打ったときだけ使われる。
+// 引数（検証したい PR や内容）があれば「User Request」節として末尾に付け足す。
 export function registerVerifySkill(
   registrar: BundledSkillRegistrar,
   shellToolName: string = SHELL_TOOL_NAME,

@@ -26,11 +26,24 @@ import {
   type SyncAtomicWriteDiagnostic,
 } from './fileWriteUtils.js';
 
+// 【補足】このファイルの役割: fileWriteUtils.ts の単体テスト。fileWriteUtils.ts は Edit/Write 系ツールが
+// ファイルを読み書きする際の低レベル処理をまとめたもので、次を担う:
+// - 改行コード（LF/CRLF）と文字コード（UTF-8/UTF-16LE、BOM の有無）の検出と保持
+// - シンボリックリンクを解決して実体に書き込む（リンク自体は残す）
+// - 一時ファイルに書いてから rename で置き換える「アトミック書き込み」と、失敗時のフォールバック
+// - UTF-8 として往復できないファイル（GBK 等のレガシー文字コード、バイナリ）の検出と拒否メッセージ
+// 実ファイルは一時ディレクトリに作り、障害系は fs のモックで rename/writeFile の失敗を再現している。
+
 // '// 刷新时间' encoded as GBK (CP936), which is not valid UTF-8.
+// '// 刷新时间'（「更新時刻」の意）を GBK（CP936）でエンコードしたバイト列。UTF-8 としては不正。
+// 【補足】「BOM なしのレガシー文字コードのファイル」を再現するためのテストデータ。
 const GBK_COMMENT = Buffer.from([
   0x2f, 0x2f, 0x20, 0xcb, 0xa2, 0xd0, 0xc2, 0xca, 0xb1, 0xbc, 0xe4,
 ]);
 
+// 【補足】node:fs を部分モックする。importOriginal で本物のモジュールを取得し、renameSync と
+// writeFileSync だけを「既定では本物を呼ぶ vi.fn()」に差し替える。これにより個別テストで
+// mockImplementation を使って同期版 rename/write の失敗を注入できる（他の関数は本物のまま）。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -43,6 +56,8 @@ vi.mock('node:fs', async (importOriginal) => {
 describe('fileWriteUtils', () => {
   let tempDir: string;
 
+  // 【補足】各テスト前にモックを「本物を呼ぶ」状態に戻し、専用の一時ディレクトリを作る。
+  // 前のテストで注入した失敗が次のテストに漏れないようにするため。
   beforeEach(() => {
     vi.mocked(renameSync).mockReset().mockImplementation(fs.renameSync);
     vi.mocked(writeFileSync).mockReset().mockImplementation(fs.writeFileSync);
@@ -56,6 +71,8 @@ describe('fileWriteUtils', () => {
     }
   });
 
+  // 【補足】文字列中の改行コードを判定する。改行がなければ LF、混在時は多い方を採用する。
+  // 編集後のファイルを元と同じ改行コードで書き戻すために使われる。
   describe('detectLineEndingsForString', () => {
     it('should detect LF line endings', () => {
       expect(detectLineEndingsForString('line1\nline2\nline3\n')).toBe('LF');
@@ -77,12 +94,16 @@ describe('fileWriteUtils', () => {
 
     it('should detect dominant style in mixed content', () => {
       // 2 CRLF vs 1 LF → CRLF
+      // CRLF が 2 個、LF が 1 個 → CRLF
       expect(detectLineEndingsForString('a\r\nb\r\nc\n')).toBe('CRLF');
       // 1 CRLF vs 2 LF → LF
+      // CRLF が 1 個、LF が 2 個 → LF
       expect(detectLineEndingsForString('a\r\nb\nc\n')).toBe('LF');
     });
   });
 
+  // 【補足】ファイル先頭の BOM で文字コードを判定する。FF FE で始まれば utf16le、それ以外
+  // （UTF-8 BOM の EF BB BF を含む）は utf8。存在しないファイルでも例外にせず utf8 を返す。
   describe('detectFileEncoding', () => {
     it('should detect utf8 for plain text file', () => {
       const filePath = path.join(tempDir, 'plain.txt');
@@ -125,6 +146,8 @@ describe('fileWriteUtils', () => {
     });
   });
 
+  // 【補足】シンボリックリンクなら実体のパスを返し、通常ファイルや存在しないパスはそのまま返す。
+  // resolveSymlinkWithInfo は加えて「リンクだったか」（isSymlink）も返す。
   describe('resolveSymlink', () => {
     it('should return the path itself for regular files', () => {
       const filePath = path.join(tempDir, 'regular.txt');
@@ -166,7 +189,17 @@ describe('fileWriteUtils', () => {
     });
   });
 
+  // 【補足】同期版のアトミック書き込み。手順は
+  // 1. 実体パスを解決し既存ファイルの stat（権限・サイズ・mtime）を取る
+  // 2. `<対象>.tmp.<pid>.<時刻>` の一時ファイルに書き、既存の権限をコピーする
+  // 3. rename で対象と置き換える（同一ファイルシステム内なら原子的）
+  // 4. 2〜3 が失敗したら一時ファイルを消し、対象へ直接上書きする（フォールバック）
+  // onDiagnostic は各段階（stage）の開始/フォールバック/完了/失敗を通知する診断用コールバック。
+  // 下の中国語のテスト名は文字列リテラルなので変更せず、訳をコメントで添える。
   describe('writeFileSyncAtomic', () => {
+    // 【補足】テスト名の訳: 「診断は書き込みの境界を記録し、ファイルパスや内容を漏らさない」。
+    // 診断イベントがログに出ても秘密情報が漏れないよう、パスと内容を含まないことを確認する。
+    // '私密内容' は「機密の内容」の意のテストデータ。
     it('诊断记录写入边界且不泄露文件路径或内容', () => {
       const filePath = path.join(tempDir, 'state.json');
       fs.writeFileSync(filePath, 'old');
@@ -191,6 +224,9 @@ describe('fileWriteUtils', () => {
       expect(fs.readFileSync(filePath, 'utf8')).toBe('私密内容');
     });
 
+    // 【補足】テスト名の訳: 「直接上書きに入る前に元の失敗を記録し、フォールバック成功時の動作は保つ」。
+    // renameSync を EBUSY で失敗させ、対象への直接書き込みが行われる時点で既に fallback イベントが
+    // 記録済みであることを writeFileSync モックの中で検証する（書き込み中にプロセスが落ちても原因を追えるように）。
     it('进入直接覆盖前记录原始失败并保留成功回退语义', () => {
       const filePath = path.join(tempDir, 'state.json');
       fs.writeFileSync(filePath, 'old');
@@ -221,6 +257,9 @@ describe('fileWriteUtils', () => {
       expect(fs.readFileSync(filePath, 'utf8')).toBe('new');
     });
 
+    // 【補足】テスト名の訳: 「最終的な失敗では上書き段階を記録し、例外をそのまま伝播する」。
+    // writeFileSync を常に ENOSPC（容量不足）で失敗させ、一時ファイル書き込みの fallback と、
+    // 直接書き込み（write-direct）の failed の両方が記録され、同じ例外オブジェクトが投げられることを確認する。
     it('最终失败记录覆盖阶段并原样传播异常', () => {
       const filePath = path.join(tempDir, 'state.json');
       fs.writeFileSync(filePath, 'old');
@@ -251,6 +290,8 @@ describe('fileWriteUtils', () => {
       );
     });
 
+    // 【補足】テスト名の訳: 「診断コールバックの例外はフォールバックを引き起こさず、書き込み結果も変えない」。
+    // ログ出力側の不具合で本来の書き込み処理が壊れないことを確認する（rename が通常どおり呼ばれる）。
     it('诊断异常不触发回退或改变写入结果', () => {
       const filePath = path.join(tempDir, 'state.json');
       const rename = vi.mocked(renameSync);
@@ -283,7 +324,7 @@ describe('fileWriteUtils', () => {
       fs.chmodSync(filePath, 0o755);
       writeFileSyncAtomic(filePath, 'updated');
       const mode = fs.statSync(filePath).mode;
-      expect(mode & 0o111).toBe(0o111); // execute bits preserved
+      expect(mode & 0o111).toBe(0o111); // execute bits preserved （実行ビットが保持されている）
     });
 
     it('should write through symlink to target', () => {
@@ -297,6 +338,13 @@ describe('fileWriteUtils', () => {
     });
   });
 
+  // 【補足】非同期版のアトミック書き込み。同期版との違い:
+  // - beforeWrite フック: rename 直前（およびフォールバック直前）に呼ばれ、対象のすり替えや外部変更を検証する。
+  //   ここで投げられた例外は「I/O 失敗」ではないのでフォールバックせずそのまま投げる
+  // - フォールバックするのは rename が EXDEV/EPERM/EEXIST/EBUSY で失敗した場合と、
+  //   既存ファイルに対して一時ファイル作成が EACCES で失敗した場合だけ。
+  //   ENOSPC などでは対象を切り詰め（truncate）てデータを失う恐れがあるので直接上書きしない
+  // - mode: 新規作成時の権限。既存ファイルは元の権限を保つ
   describe('writeFileAtomic', () => {
     it('creates a new file with the requested mode, and keeps an existing file\'s', async () => {
       const created = path.join(tempDir, 'secret.json');
@@ -311,6 +359,8 @@ describe('fileWriteUtils', () => {
       expect(fs.readFileSync(existing, 'utf8')).toBe('new');
     });
 
+    // 【補足】beforeWrite が（内容変更・権限エラー・中断のいずれでも）失敗したら、再試行もフォールバックもせず
+    // 同じエラーを投げ、rename は呼ばれず、元の内容が残り、一時ファイルも残らないことを確認する。
     it.each([
       new Error('content changed'),
       Object.assign(new Error('read denied'), { code: 'EACCES' }),
@@ -339,6 +389,9 @@ describe('fileWriteUtils', () => {
       expect(fs.readdirSync(tempDir)).toEqual(['guarded.txt']);
     });
 
+    // 【補足】rename がフォールバック対象のエラーで失敗した場合は、直接書き込みの前に beforeWrite を
+    // もう一度呼んで再検証する（計 2 回）。その上で書き込みが成功し、一時ファイルが残らないことを確認する。
+    // EXDEV は別ファイルシステム間の rename、EBUSY は Windows でファイル使用中などで起こる。
     it.each(['EXDEV', 'EPERM', 'EEXIST', 'EBUSY'])(
       'rechecks before falling back from rename %s',
       async (code) => {
@@ -358,6 +411,8 @@ describe('fileWriteUtils', () => {
       },
     );
 
+    // 【補足】rename 失敗の間に外部プロセスがファイルを書き換えたケース。フォールバック前の再検証で
+    // 変更を検出したら、外部の変更（'external'）を上書きせずに残すことを確認する。
     it('preserves external changes when the fallback guard fails', async () => {
       const filePath = path.join(tempDir, 'fallback-conflict.txt');
       fs.writeFileSync(filePath, 'original');
@@ -379,6 +434,8 @@ describe('fileWriteUtils', () => {
       expect(fs.readdirSync(tempDir)).toEqual(['fallback-conflict.txt']);
     });
 
+    // 【補足】フォールバック対象外のエラーで rename が失敗したら、直接上書きはせずエラーを投げる。
+    // 容量不足などの状態で上書きすると対象が空や途中までの内容になりかねないため。
     it.each(['ENOSPC', 'EIO', 'EACCES'])(
       'does not truncate the target after rename %s',
       async (code) => {
@@ -394,6 +451,9 @@ describe('fileWriteUtils', () => {
       },
     );
 
+    // 【補足】一時ファイル作成（staging）が EACCES（ディレクトリに書き込み権限がない等）で失敗した場合、
+    // 既存ファイルなら対象自体は書き換え可能かもしれないので直接上書きにフォールバックする。
+    // 新規ファイルなら直接書いても意味がないので、beforeWrite も呼ばずエラーを投げる。
     it.each([true, false])(
       'only falls back from staging EACCES for an existing file (exists=%s)',
       async (exists) => {
@@ -420,6 +480,8 @@ describe('fileWriteUtils', () => {
       },
     );
 
+    // 【補足】一時ファイルに途中まで書いた後 ENOSPC で失敗したケース。フォールバックせず元の内容を保ち、
+    // 中途半端な一時ファイルも削除されていることを確認する。
     it('does not fall back after a partial staging write fails', async () => {
       const filePath = path.join(tempDir, 'partial.txt');
       fs.writeFileSync(filePath, 'original');
@@ -453,6 +515,8 @@ describe('fileWriteUtils', () => {
     });
   });
 
+  // 【補足】LF 形式で渡された内容を、指定の改行コードに変換してアトミックに書き込む。
+  // モデルが CRLF 混じりの文字列を出力しても \r\r\n にならないよう、先に LF に正規化してから変換する。
   describe('writeTextContent', () => {
     it('should write LF content as-is', async () => {
       const filePath = path.join(tempDir, 'lf_write.txt');
@@ -469,11 +533,14 @@ describe('fileWriteUtils', () => {
     it('should not double-convert existing CRLF in content', async () => {
       const filePath = path.join(tempDir, 'double_crlf.txt');
       // Content already has some CRLF — should normalize first, then convert
+      // 内容に既に CRLF が含まれている — まず LF に正規化してから CRLF に変換すべき
       await writeTextContent(filePath, 'a\r\nb\nc\n', 'utf8', 'CRLF');
       expect(fs.readFileSync(filePath, 'utf8')).toBe('a\r\nb\r\nc\r\n');
     });
   });
 
+  // 【補足】ファイルを読み、LF に正規化した内容・文字コード・元の改行コード・テキストとして扱えない理由（notText）を返す。
+  // Edit ツールはこれで読んだ情報を使い、書き戻し時に元の文字コードと改行コードを復元する。
   describe('readFileWithMetadata', () => {
     it('should read utf8 file with LF endings', () => {
       const filePath = path.join(tempDir, 'read_lf.txt');
@@ -488,8 +555,8 @@ describe('fileWriteUtils', () => {
       const filePath = path.join(tempDir, 'read_crlf.txt');
       fs.writeFileSync(filePath, 'a\r\nb\r\nc\r\n');
       const result = readFileWithMetadata(filePath);
-      expect(result.content).toBe('a\nb\nc\n'); // CRLF normalized to LF
-      expect(result.lineEndings).toBe('CRLF'); // But detected as CRLF
+      expect(result.content).toBe('a\nb\nc\n'); // CRLF normalized to LF （CRLF は LF に正規化される）
+      expect(result.lineEndings).toBe('CRLF'); // But detected as CRLF （ただし改行コードは CRLF と検出される）
     });
 
     it('should resolve symlink and read target', () => {
@@ -501,6 +568,9 @@ describe('fileWriteUtils', () => {
       expect(result.content).toBe('target content\n');
     });
 
+    // 【補足】BOM なしの GBK ファイルは not_utf8 として印が付く（書き戻すと文字化けで内容が壊れるため）。
+    // BOM 付き UTF-8 と BOM 付き UTF-16LE は正常なテキストとして読め、notText プロパティ自体が付かない
+    // （toEqual はプロパティの過不足も比較する）。BOM は content に残る点にも注意。
     it('flags BOM-less legacy bytes but keeps UTF-8 and UTF-16LE text', () => {
       const legacy = path.join(tempDir, 'legacy.cs');
       fs.writeFileSync(legacy, Buffer.concat([GBK_COMMENT, Buffer.from('\r\n')]));
@@ -524,6 +594,9 @@ describe('fileWriteUtils', () => {
     });
   });
 
+  // 【補足】バイト列が UTF-8/UTF-16LE のテキストとして往復可能かを分類する。
+  // 'utf16be'（FE FF で始まる）、'nul'（先頭 8000 バイトに NUL を含む＝バイナリ等）、
+  // 'not_utf8'（UTF-8 として不正）のいずれか、問題なければ undefined。
   describe('detectNotText', () => {
     it.each([
       ['GBK bytes', GBK_COMMENT, 'not_utf8'],
@@ -536,12 +609,15 @@ describe('fileWriteUtils', () => {
       expect(detectNotText(bytes)).toBe(expected);
     });
 
+    // 【補足】NUL の検査は先頭 8000 バイト（NUL_SCAN_BYTES）だけ。巨大ファイルの全走査を避けるための仕様。
     it('ignores NUL bytes after the first 8000 bytes', () => {
       const bytes = Buffer.concat([Buffer.alloc(8000, 0x61), Buffer.from([0])]);
       expect(detectNotText(bytes)).toBeUndefined();
     });
   });
 
+  // 【補足】元の内容に BOM があり新しい内容にない場合だけ BOM を付け直す。
+  // 新しい内容が空なら BOM だけのファイルにならないよう付けない。
   describe('preserveBOM', () => {
     it.each([
       ['\uFEFForiginal', 'replacement', '\uFEFFreplacement'],
@@ -554,6 +630,9 @@ describe('fileWriteUtils', () => {
     });
   });
 
+  // 【補足】テキストでないファイルに対するメッセージの文面を固定するテスト。これらはモデル（LLM）に
+  // 返される文言で、「何も書き込んでいない」「シェルコマンドで元の文字コードのまま編集するか、ユーザーに確認せよ」
+  // といった次の行動を指示する。文言の変更はモデルの挙動に影響するため完全一致で検証している。
   describe('not-text messages', () => {
     it('tells the model nothing was written and how to proceed', () => {
       expect(notTextWriteRefusal('not_utf8')).toBe(

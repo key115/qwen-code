@@ -156,6 +156,20 @@ const TRANSIENT_TASK_SYSTEM_SUBTYPES = new Set([
  * The writer accepts runtime `Message[]`, filters them to loggable transcript
  * entries, deduplicates already-written prefixes, then appends JSONL entries
  * with parent-chain metadata.
+ *
+ * 日本語
+ * 保存されるセッション履歴を書き込むトランスクリプト Writer。
+ * 実行時の `Message[]` を受け取り、トランスクリプトに記録すべきエントリだけに絞り込み、
+ * 既に書き込んだ先頭部分（prefix）を重複排除したうえで、親チェーン情報付きの JSONL エントリとして追記する。
+ * 【補足】主なフィールド:
+ * - messageSet: 書き込み済みメッセージ UUID の集合（重複書き込み防止）
+ * - parentCursorByScope: スコープ（main / sidechain:agentId）ごとの「次に書くメッセージの親 UUID」
+ * - pendingEntriesBeforeMaterialization: ファイル実体化前に溜めたエントリ
+ * - hasMaterializedTranscript: ファイルを実体化済みか
+ * - metadataTailDirty: 末尾のメタデータを書き直す必要があるか
+ * - operationChain: 操作を直列化するための Promise の鎖
+ * - currentXxx: タイトル等の最新メタデータのキャッシュ（末尾への再追記に使う）
+ * - homeCwd / homeGitBranch: worktree から戻るときに使う元の作業ディレクトリ・ブランチ
  */
 export class SessionTranscriptWriter {
   private filePath: string;
@@ -239,6 +253,15 @@ export class SessionTranscriptWriter {
    *
    * The operation is serialized with message writes. The caller prepares the
    * target channel and moves the file without overwriting an existing session.
+   *
+   * 日本語
+   * 動作中のトランスクリプトを別のプロジェクト用ディレクトリ（bucket）へ移動し、以降に保存される
+   * すべてのメッセージに刻印されるコンテキスト（cwd、ブランチ）を切り替える。
+   * この操作はメッセージ書き込みと直列化される。移動先チャネルの準備と、既存セッションを上書きしない
+   * ファイル移動は呼び出し側が行う。
+   * 【補足】手順: 書き込み待ちをフラッシュ → 末尾メタデータを書き出し → パスが変わるなら prepareTarget で移動して
+   * チャネルを差し替え → cwd/ブランチ更新 → 実体化前のバッファを移動先に書き出し → `relocated` と
+   * `worktree-state` エントリを即時追記。
    */
   relocate(
     options: RelocateSessionTranscriptOptions,
@@ -268,6 +291,8 @@ export class SessionTranscriptWriter {
       // A host may relocate immediately after writer creation, before the
       // first user/assistant message materializes buffered startup metadata.
       // Flush that buffer into the target bucket before recording the move.
+      // ホストは Writer 生成直後、最初の user/assistant メッセージがバッファ中の起動時メタデータを実体化する前に
+      // relocate することがある。移動を記録する前に、そのバッファを移動先へ書き出しておく。
       await this.materializeTranscript();
       await this.appendEntriesImmediately([
         {
@@ -292,7 +317,10 @@ export class SessionTranscriptWriter {
     });
   }
 
-  /** Worktree 切换状态在返回前落盘；尚未物化的普通空会话只缓冲初始 null。 */
+  /** Worktree 切换状态在返回前落盘；尚未物化的普通空会话只缓冲初始 null。 （Worktree の切り替え状態は、このメソッドが返る前にディスクへ書き込む。ただしまだ実体化していない通常の空セッションでは、初期値 null の状態だけはバッファに溜める。） */
+  // 【補足】worktree に入った（worktreeSession あり）・旧ファイル履歴の破棄指示がある・既に実体化済み、のいずれかなら
+  // 即時に書き込む。そうでない「何も起きていない初期状態」は、空のトランスクリプトファイルを作らないようバッファする。
+  // discardLegacyFileHistorySnapshots は条件付きでプロパティを足すため `as const` でリテラル型 true にしている。
   recordWorktreeState(
     worktreeSession: TranscriptWorktreeSession | null,
     discardLegacyFileHistorySnapshots = false,
@@ -321,7 +349,11 @@ export class SessionTranscriptWriter {
     });
   }
 
-  /** 运行目录投影与落盘分离，失败补偿期间的消息仍使用实际执行上下文。 */
+  /** 运行目录投影与落盘分离，失败补偿期间的消息仍使用实际执行上下文。 （実行ディレクトリの反映はディスク書き込みとは分けて行う。失敗時の補償処理中に書かれるメッセージも、実際の実行コンテキストを使い続けるため。） */
+  // 【補足】worktree 状態から cwd / gitBranch を決める:
+  // - pendingExit（worktree から抜ける途中）: 元の cwd / 元のブランチ
+  // - worktree 内: worktree の cwd（無ければ worktree のパス）/ worktree のブランチ
+  // - worktree 外（null）: Writer 生成時の cwd / ブランチ
   synchronizeWorktreeRuntimeState(
     state: TranscriptWorktreeSession | null,
   ): void {
@@ -342,6 +374,9 @@ export class SessionTranscriptWriter {
     return this.messageSet.has(messageUuid);
   }
 
+  // 【補足】既存トランスクリプトを引き継ぐ（store.ts の createState → hydrate から呼ばれる）。
+  // 既存メッセージの UUID を書き込み済みとして登録し、メインチェーンの親カーソルを設定して、実体化済み扱いにする。
+  // これにより、resume 後に同じメッセージ列が再送されても二重に書き込まれない。
   initializeExistingTranscript(
     messageUuids: Iterable<string> = [],
     mainParentUuid?: string | null,
@@ -371,6 +406,10 @@ export class SessionTranscriptWriter {
    * Aligns the in-memory main-chain cursor with a runtime projection selected
    * by the caller. This does not append metadata; the next normal write will
    * persist the resulting active leaf through the regular writer pipeline.
+   *
+   * 日本語
+   * メモリ上のメインチェーンのカーソル（次の親 UUID）を、呼び出し側が選んだ実行時の投影結果に合わせる。
+   * メタデータは追記しない。結果としての active leaf は、次の通常書き込み時に通常の Writer パイプラインで保存される。
    */
   adoptMainParentUuid(parentUuid: string | null): void {
     this.assertOpen();
@@ -382,6 +421,8 @@ export class SessionTranscriptWriter {
     this.currentWorkspaceDirectories = [...directories];
   }
 
+  // 【補足】resume 時に読み込んだメタデータをキャッシュへ流し込む。配列・オブジェクトはコピーして、
+  // 呼び出し元のデータと共有しない（後で片方を書き換えても影響しないように）。空文字は undefined に正規化。
   hydrateSessionMetadata(snapshot: SessionWriterMetadataSnapshot): void {
     this.assertOpen();
     this.currentSessionTitle = snapshot.customTitle || undefined;
@@ -400,6 +441,8 @@ export class SessionTranscriptWriter {
     );
   }
 
+  // 【補足】fork（会話の分岐コピー）用に、現在のメッセージ列を保存形式へ変換し、メタデータのコピーと一緒に返す。
+  // 書き込み操作と直列化するので、書き込み途中の中途半端な状態を読むことはない。
   createForkSnapshot(
     messages: readonly Message[],
   ): Promise<SessionWriterForkSnapshot> {
@@ -440,7 +483,8 @@ export class SessionTranscriptWriter {
     });
   }
 
-  /** 调用方须先取得读取名额；回调不可重新排入此 Writer/Channel。 */
+  /** 调用方须先取得读取名额；回调不可重新排入此 Writer/Channel。 （呼び出し側は先に読み取り枠（resume-read-budget.ts の attempt）を確保しておくこと。コールバック内から、この Writer/Channel に操作を再投入してはならない。） */
+  // 【補足】コールバック内で同じ Writer に操作を積むと、自分自身の完了待ちになりデッドロックする。
   withTranscriptRead<T>(read: (filePath: string) => Promise<T>): Promise<T> {
     this.assertOpen();
     return this.enqueueOperation(() =>
@@ -448,7 +492,7 @@ export class SessionTranscriptWriter {
     );
   }
 
-  /** Reads committed transcript bytes through the writer's append order domain. */
+  /** Reads committed transcript bytes through the writer's append order domain. （Writer の追記順序の中で、確定済みのトランスクリプトのバイト列を読む。） */
   readTranscriptSnapshot(): Promise<Buffer> {
     this.assertOpen();
     return this.enqueueOperation(() => this.channel.readAll());
@@ -458,6 +502,13 @@ export class SessionTranscriptWriter {
    * Serializes this batch with other writer operations. AppendChannel rolls
    * back failed appends before allowing storage-exhaustion retries. Metadata
    * tail writes may fail after messages commit; retry deduplicates their UUIDs.
+   *
+   * 日本語
+   * このバッチを他の Writer 操作と直列化して書き込む。AppendChannel は、ストレージ枯渇時の再試行を許す前に
+   * 失敗した追記をロールバックする。メタデータの末尾書き込みはメッセージ確定後に失敗することがあるが、
+   * 再試行時には UUID で重複排除される。
+   * 【補足】戻り値は書き込み後のチェーン末端の UUID（次の親）。主な呼び出し元は会話ループ側で、
+   * 1 ターンごとに会話全体の Message[] を渡してくる想定（既に書いた分は重複排除でスキップされる）。
    */
   async recordMessages(
     messages: readonly Message[],
@@ -467,6 +518,12 @@ export class SessionTranscriptWriter {
        * 立即落盘（append + barrier），不等 100ms 批量定时器。仅用于「写盘位于
        * 用户可见延迟链路前方」的调用点（如会话提交的用户消息），其余路径保持批量，
        * 避免工具密集轮次写放大。
+       *
+       * 日本語
+       * 100ms のバッチタイマーを待たず、即座にディスクへ書き込む（append + barrier）。
+       * 「ディスク書き込みがユーザーに見える遅延の経路上にある」呼び出し箇所（例: セッションに送信された
+       * ユーザーメッセージ）だけで使う。それ以外の経路はバッチのままにして、ツール呼び出しの多いターンで
+       * 書き込み回数が膨らむ（write amplification）のを避ける。
        */
       immediate?: boolean;
     } = {},
@@ -478,6 +535,8 @@ export class SessionTranscriptWriter {
     });
   }
 
+  // 【補足】サイドチェーン（サブエージェントの会話など、メインの会話とは別の枝）としてメッセージを書く。
+  // agentId ごとに親カーソルが別管理される。
   async recordSidechainMessages(
     messages: readonly Message[],
     agentId?: string,
@@ -491,6 +550,14 @@ export class SessionTranscriptWriter {
     });
   }
 
+  // 【補足】メッセージ書き込みの本体。手順:
+  // 1. tombstone（削除印）が付いたメッセージを、保留中の assistant 断片から取り除く
+  // 2. 保存対象だけに絞り（cleanMessagesForLogging）、開始時の親 UUID を決める（ヒント優先、無ければスコープのカーソル）
+  // 3. 先頭から「書き込み済み かつ チェーン参加メッセージ」が続く間はスキップ（再送された prefix の重複排除）。
+  //    最初の新規メッセージ以降はすべて対象にする
+  // 4. ストリーミング断片を保留／放出する（stageAssistantFragmentsForInsert）
+  // 5. 新規が無ければカーソル更新のみ（全部既出なら末尾メタデータを書き直す）。あれば insertMessageChain() で書き込む
+  // 6. 書き込みに失敗し未確定のメッセージがあれば、消費した保留断片を元に戻す
   private async recordTranscriptInternal(
     messages: readonly Message[],
     options: {
@@ -523,6 +590,8 @@ export class SessionTranscriptWriter {
         ) {
           // A replayed prefix only deduplicates messages; it must not select
           // an older branch and detach messages written after that prefix.
+          // 再送された先頭部分は重複排除するだけ。古い枝を選び直して、その後に書いたメッセージを
+          // チェーンから切り離すようなことをしてはいけない。
           continue;
         } else {
           seenNewMessage = true;
@@ -558,6 +627,8 @@ export class SessionTranscriptWriter {
       } catch (error) {
         // Staging a terminal assistant consumes earlier streaming fragments.
         // Keep them available when the append failed before committing them.
+        // 最終的な assistant を準備（staging）すると、それより前のストリーミング断片を消費する。
+        // それらを確定する前に追記が失敗したなら、断片を再び使えるように戻しておく。
         if (
           !newMessages.every((message) => this.messageSet.has(message.uuid))
         ) {
@@ -572,6 +643,9 @@ export class SessionTranscriptWriter {
     });
   }
 
+  // 【補足】受け取ったメッセージ中の tombstone（「この UUID のメッセージは取り消された」という印）を見て、
+  // 保留中の断片から該当するものを除く。全部消えたら保留自体を削除する。
+  // `.filter((uuid): uuid is string => ...)` は型ガード付き filter で、結果の型を string[] に絞り込む。
   private applyTombstonesToPendingFragments(
     messages: readonly Message[],
     scopeKey: string,
@@ -604,6 +678,14 @@ export class SessionTranscriptWriter {
     });
   }
 
+  // 【補足】ストリーミング中の assistant 断片の扱いを決める。
+  // - 断片（stop_reason が無い assistant）は pendingRun に溜め、すぐには出力しない
+  // - 断片の後に完成した assistant が来たら、溜めた断片をまとめて出力してから続ける
+  // - 断片の後に assistant 以外が来たら、溜めた断片は捨てる（完成しなかった応答とみなす）
+  // - 最後まで断片のままなら、次回の呼び出しに備えて pendingAssistantFragments に保存する
+  // 前回の保留があれば、今回のメッセージ列の先頭で重複している断片を取り除き、保留時点の親 UUID から再開する。
+  // 例: [user, a1(断片), a2(断片)] → user だけ出力し a1,a2 を保留。次に [user, a1, a2, a3(完成)] →
+  //     a1,a2 は先頭重複として除かれ、保留から a1,a2,a3 がまとめて出力される。
   private stageAssistantFragmentsForInsert(
     messages: readonly Message[],
     scopeKey: string,
@@ -667,6 +749,7 @@ export class SessionTranscriptWriter {
     };
   }
 
+  // 【補足】未実体化ならファイルを作ってバッファを書き出し、追記待ちをフラッシュし、末尾メタデータを書き直す。
   flush(): Promise<void> {
     this.assertOpen();
     return this.enqueueOperation(async () => {
@@ -690,6 +773,9 @@ export class SessionTranscriptWriter {
       // 'closed' either way so a failed close cannot wedge the writer in
       // 'closing'. The first error wins — a flush failure describes the
       // underlying problem better than the release that follows it.
+      // 最後のフラッシュが失敗してもリース（チャネル）は解放し、どちらの場合も最終的に 'closed' にする。
+      // こうしないと、close の失敗で Writer が 'closing' のまま動けなくなる。エラーは最初のものを優先する
+      // （フラッシュの失敗の方が、その後の解放の失敗より根本原因をよく表すため）。
       let failure: unknown;
       try {
         // Closing an unmaterialized writer must not create a metadata-only
@@ -699,6 +785,12 @@ export class SessionTranscriptWriter {
         // the real query that follows. Durable worktree transitions already
         // materialize eagerly, while initial metadata is flushed together
         // with the first real message.
+        // 未実体化の Writer を閉じるときに、メタデータだけのトランスクリプトを作ってはいけない。
+        // SDK の起動処理は、最初のユーザーメッセージより前にセッションを初期化して解放することがある。
+        // ここでバッファ中の初期 worktree 状態を保存してしまうと、続く本当のクエリが同じセッション ID を
+        // 使えなくなる。永続的な worktree の遷移は既に即時実体化されるし、初期メタデータは最初の実メッセージと
+        // 一緒に書き出される。
+        // 【補足】そのためここでは materializeTranscript() を呼ばない（flush() との違い）。
         await this.channel.flush();
         await this.appendCachedMetadataEntriesToTail();
         await this.channel.flush();
@@ -719,6 +811,9 @@ export class SessionTranscriptWriter {
     return this.closePromise;
   }
 
+  // 【補足】以下の record* 系メソッドはメタデータを記録する。共通パターン: キャッシュを更新 → エントリを追記。
+  // - appendMetadataEntry: 実体化前なら書かない（キャッシュだけ更新し、実体化時に buildCachedMetadataEntries でまとめて書く）
+  // - appendNonCachedEntry: キャッシュから再生成できないので、実体化前ならバッファに溜める
   recordLastPrompt(lastPrompt: string): Promise<void> {
     this.assertOpen();
     return this.enqueueOperation(async () => {
@@ -809,6 +904,10 @@ export class SessionTranscriptWriter {
   /**
    * Persist the latest prompt token count so session resume can restore the
    * context window progress bar without waiting for a new API call.
+   *
+   * 日本語
+   * 最新のプロンプトのトークン数を保存し、セッション再開時に新しい API 呼び出しを待たずに
+   * コンテキストウィンドウの使用率バーを復元できるようにする。
    */
   recordTokenStats(promptTokenCount: number): Promise<void> {
     this.assertOpen();
@@ -858,6 +957,8 @@ export class SessionTranscriptWriter {
     });
   }
 
+  // 【補足】会話の現在の末端（active leaf）を記録し、メインチェーンの親カーソルもそこへ移す。
+  // 巻き戻し（rewind）などでチェーンの途中を末端にする場合に使う。durable なら即時書き込みして実体化済みにする。
   recordActiveLeaf(
     leafUuid: string | null,
     options: RecordActiveLeafOptions,
@@ -890,6 +991,10 @@ export class SessionTranscriptWriter {
     );
   }
 
+  // 【補足】ファイル末尾 64KiB を読み、他プロセス等が書いた最新のタイトル・タグ・作業ディレクトリを
+  // キャッシュに取り込んでから、キャッシュ済みメタデータ一式を末尾へ追記し直す。
+  // 末尾にメタデータを置き直すことで、末尾だけを読む一覧表示（session-catalog.ts）でも最新値が見える。
+  // JSON 全体をパースせず、行頭の prefix 一致と文字列走査で値を取り出している（速度のため）。
   private async reAppendSessionMetadataInternal(
     skipTitleRefresh: boolean,
   ): Promise<void> {
@@ -942,6 +1047,13 @@ export class SessionTranscriptWriter {
     this.metadataTailDirty = false;
   }
 
+  // 【補足】新規メッセージを実際に書き込む。手順:
+  // 1. projectMessagesForTranscript() で保存形式に変換（parentUuid 付与、実行時専用フィールド除去）
+  // 2. user / assistant を含み未実体化なら、ここでファイルを実体化（バッファ済みメタデータを先に書く）
+  // 3. 最新のユーザープロンプトをキャッシュ
+  // 4. メインチェーンなら、末端を示す active-leaf エントリ（explicit=false）をメッセージの後ろに付けて一緒に書く。
+  //    compact 境界を含む場合は compactBoundaryUuid を付け、境界の確定（commit）を表す
+  // 5. 書き込み確定後に messageSet とカーソルを更新し、ターン終了時（ツール呼び出し以外で応答が完了）なら末尾メタデータを書き直す
   private async insertMessageChain(
     messages: readonly Message[],
     isSidechain: boolean,
@@ -1022,6 +1134,8 @@ export class SessionTranscriptWriter {
     }
     // Message + active-leaf append has committed. A later metadata-tail
     // failure must not make a retry append these same messages again.
+    // メッセージ + active-leaf の追記は確定した。この後のメタデータ末尾書き込みが失敗しても、
+    // 再試行で同じメッセージを再び追記しないようにする。
     for (const message of messages) {
       this.messageSet.add(message.uuid);
     }
@@ -1051,6 +1165,7 @@ export class SessionTranscriptWriter {
     return null;
   }
 
+  // 【補足】通常の追記（チャネル側のバッチタイマーでまとめて書かれる）。
   private async appendEntries(entries: readonly Entry[]): Promise<void> {
     if (entries.length === 0) {
       return;
@@ -1068,6 +1183,10 @@ export class SessionTranscriptWriter {
     // Observe both promises even when the channel barrier fails. Awaiting the
     // barrier first would skip the append rejection and leak it as an
     // unhandled promise during fail-stop persistence errors.
+    // チャネルの barrier が失敗した場合でも、両方の Promise を観測する。先に barrier だけを await すると
+    // append 側の reject を見逃し、致命的な永続化エラー（fail-stop）の際に「未処理の Promise 拒否
+    // （unhandled rejection）」として漏れてしまう。
+    // 【補足】barrier はそれまでの追記がディスクに確定するまで待つ操作。即時書き込み用。
     await Promise.all([append, this.channel.barrier()]);
   }
 
@@ -1075,6 +1194,11 @@ export class SessionTranscriptWriter {
     // Serialize writer operations while keeping the scheduling tail fulfilled.
     // The original operation promise still rejects its caller. AppendChannel
     // decides whether a persistence error is recoverable or fail-stop.
+    // Writer の操作を直列化しつつ、スケジューリング用の鎖の末尾は常に成功（fulfilled）状態に保つ。
+    // 元の操作の Promise は呼び出し元に対してはちゃんと reject する。永続化エラーが回復可能か
+    // 致命的（fail-stop）かは AppendChannel が判断する。
+    // 【補足】Java の単一スレッド Executor にタスクを積むイメージ。鎖の末尾が reject のままだと、
+    // 1 回の失敗で以降のすべての操作が実行されなくなるため、失敗も undefined に変換して鎖を繋ぐ。
     const run = this.operationChain.then(() => operation());
     this.operationChain = run.then(
       () => undefined,
@@ -1114,6 +1238,9 @@ export class SessionTranscriptWriter {
   /**
    * Write entries to disk if the transcript has been materialized,
    * otherwise buffer them for later flushing.
+   *
+   * 日本語
+   * トランスクリプトが実体化済みならエントリをディスクへ書き込み、そうでなければ後で書き出すためにバッファする。
    */
   private async writeOrBuffer(
     entries: readonly Entry[],
@@ -1127,6 +1254,7 @@ export class SessionTranscriptWriter {
     }
   }
 
+  // 【補足】キャッシュしているメタデータから、末尾に書き直すべきエントリ一式を組み立てる。
   private buildCachedMetadataEntries(): Entry[] {
     const entries: Entry[] = [];
 
@@ -1181,6 +1309,8 @@ export class SessionTranscriptWriter {
     return entries;
   }
 
+  // 【補足】トランスクリプトファイルを「実体化」する: キャッシュ済みメタデータ + 実体化前バッファをまとめて書き出す。
+  // 既に実体化済みなら何もしない。戻り値は書き出したエントリ数（ログ用）。
   private async materializeTranscript(immediate = false): Promise<number> {
     if (this.hasMaterializedTranscript) {
       return 0;
@@ -1231,6 +1361,10 @@ export class SessionTranscriptWriter {
  *
  * The transform step preserves a single call site for transcript-specific
  * normalization.
+ *
+ * 日本語
+ * 実行時メッセージのうち、トランスクリプトファイルに書き込むべきものだけを残す。
+ * 変換ステップは、トランスクリプト固有の正規化を 1 か所の呼び出しに集約しておくためのもの。
  */
 export function cleanMessagesForLogging(
   messages: readonly Message[],
@@ -1244,6 +1378,17 @@ export function cleanMessagesForLogging(
  *
  * Forking and persistence must share this transform so filtering, runtime-only
  * field removal and special parent relationships cannot drift apart.
+ *
+ * 日本語
+ * Writer の正規の「実行時 → JSONL」変換（投影）を適用する。
+ * fork と永続化は必ずこの変換を共有し、絞り込み・実行時専用フィールドの除去・特殊な親子関係の扱いが
+ * 両者で食い違わないようにする。
+ * 【補足】親子関係の特殊ルール:
+ * - compact 境界: 物理的な parentUuid は null（チェーンの新しい根）にし、本来の親は logicalParentUuid に残す。
+ *   preserved でない境界は requiresActiveLeafCommit=true とし、後続の active-leaf で確定したときだけ有効とする
+ * - ツール結果の user メッセージ（sourceToolAssistantUUID あり）: 呼び出し元の assistant を親にする
+ * - チェーン参加メッセージ（isChainParticipant）だけが次の親になる
+ * 各メッセージに sessionId / cwd / version / gitBranch / timestamp 等を刻印する。
  */
 export function projectMessagesForTranscript(
   messages: readonly Message[],
@@ -1311,13 +1456,22 @@ export function projectMessagesForTranscript(
 
 // Write-time policy for auxiliary child-tool details, not a read-time ceiling
 // on existing transcripts. Keep this independent from resume admission.
+// 補助的な子ツール詳細に対する「書き込み時」の方針であり、既存トランスクリプトを読むときの上限ではない。
+// resume の準入制御（resume-read-budget.ts）とは独立させておくこと。
+// 【補足】1 行 8MiB、入れ子要素 5 万、深さ 128 を超える code mode の結果は、下の関数で詳細を間引いて保存する。
 const CODE_MODE_HISTORY_DETAIL_LIMITS = {
   maxLineBytes: 8 * 1024 ** 2,
   maxNestedItemsPerEntry: 50_000,
   maxDepth: 128,
 };
 
-/** Keep child tool details when the complete entry fits the detail policy. */
+/** Keep child tool details when the complete entry fits the detail policy. （エントリ全体が詳細ポリシーに収まるなら、子ツールの詳細をそのまま残す。） */
+// 【補足】code mode（モデルがコードで複数ツールを呼ぶ実行形態）の結果には、子ツール呼び出しごとの
+// hostResult（出力本体）が含まれ巨大になりうる。段階的に縮める:
+// 1. そのまま上限に収まればそのまま
+// 2. 収まらなければ hostResult を「Tool output omitted from history.」+ is_error だけに置き換える
+// 3. それでも収まらなければ hostResult 自体を削除する
+// grouped は 1 メッセージに tool_result が複数ある場合で、toolUseResult が配列になっている。
 function boundCodeModeHistoryDetails(
   entry: TranscriptMessage,
 ): TranscriptMessage {
@@ -1366,9 +1520,12 @@ function boundCodeModeHistoryDetails(
   };
   const compact = summarize(true);
   // Drop omission notices too if the parent result leaves room only for the call summaries.
+  // 親の結果に、呼び出しの要約分しか余地が無いなら、「省略しました」という注記も落とす。
   return fits(compact) ? compact : summarize(false);
 }
 
+// 【補足】トランスクリプトに保存すべきメッセージか。進捗（progress）、ツール使用要約、tombstone、
+// 一時的なタスク系 system メッセージ、中身の無いフック成功通知は保存しない。
 export function isLoggableMessage(message: Message): boolean {
   if (
     message.type === 'system' &&
@@ -1391,6 +1548,7 @@ export function isLoggableMessage(message: Message): boolean {
   }
 }
 
+// 【補足】parentUuid の親子チェーンに参加する（＝次のメッセージの親になれる）メッセージか。
 export function isChainParticipant(message: Message): boolean {
   switch (message.type) {
     case 'user':
@@ -1404,6 +1562,8 @@ export function isChainParticipant(message: Message): boolean {
   }
 }
 
+// 【補足】フック（hook）成功通知のうち、content も stdout/stderr も空のもの。記録する価値が無いので除外する。
+// `Extract<Message, { type: 'attachment' }>` はユニオン型から type が 'attachment' のものだけを取り出す型演算。
 function isEmptyHookSuccess(
   message: Extract<Message, { type: 'attachment' }>,
 ): boolean {
@@ -1418,10 +1578,13 @@ function isEmptyHookSuccess(
   );
 }
 
+// 【補足】親カーソル・保留断片を区別するスコープキー。例: 'main:'、'sidechain:agent-123'。
 function getTranscriptScopeKey(isSidechain: boolean, agentId?: string): string {
   return `${isSidechain ? 'sidechain' : 'main'}:${agentId ?? ''}`;
 }
 
+// 【補足】ストリーミング途中の assistant 断片か（stop_reason が null/undefined で、API エラーメッセージでもない）。
+// `== null` は null と undefined の両方に一致する（=== との違いに注意）。
 function isPendingAssistantFragment(message: Message): boolean {
   return (
     message.type === 'assistant' &&
@@ -1459,11 +1622,16 @@ function extractTombstoneTargetUuid(message: Message): string | undefined {
   return undefined;
 }
 
+// 【補足】実行時にしか意味の無いフィールドを除く。assistant からは requestId を除き、usage（トークン使用量）は
+// 公開してよい場合（カスタムプロバイダー、公開設定、課金クレジット情報あり）だけ残す。system からは total_tokens を除く。
+// `const { requestId: _requestId, ...host } = message` は分割代入で requestId 以外を host に集める書き方。
 function stripRuntimeOnlyTranscriptFields(message: Message): Message {
   if (message.type === 'assistant') {
     const { requestId: _requestId, ...host } = message;
     const { usage, ...payload } = message.message;
     // 会话用量按原可见性规则落盘；计费字段由请求计量在消息组装阶段补回。
+    // セッションの使用量は、元の公開ルールに従ってディスクへ保存する。課金関連フィールドは、
+    // リクエスト計測側がメッセージ組み立て段階で補う。
     const exposeTokenCounts = message.modelSource === CUSTOM_PROVIDER_SOURCE;
     const persistUsage =
       exposeTokenCounts ||
@@ -1516,6 +1684,8 @@ function hasCreditsMetadata(value: unknown): value is CreditsUsageMetadata {
   );
 }
 
+// 【補足】外部向けトランスクリプト用の変換: user メッセージのツール結果をファイルツール用に投影し、
+// isVirtual（実行時だけの仮想メッセージの印）フィールドを取り除く。_allMessages は現在未使用。
 function transformMessagesForExternalTranscript(
   messages: readonly Message[],
   _allMessages: readonly Message[],
@@ -1534,6 +1704,9 @@ function transformMessagesForExternalTranscript(
   });
 }
 
+// 【補足】user メッセージに含まれる各 tool_result の付随情報（toolUseResult）を、外部公開向けの形に変換する
+// （projectFileToolResultForExternalUse）。MCP ツールの結果（mcpMeta あり）は変換しない。
+// 何も変わらなければ元のオブジェクトをそのまま返し、無駄なコピーを避ける。
 function projectUserToolResultsForExternalTranscript(
   message: UserMessage,
 ): UserMessage {
@@ -1577,6 +1750,8 @@ function projectUserToolResultsForExternalTranscript(
   };
 }
 
+// 【補足】ターンが完了した（ツール呼び出し待ちではない最終応答の assistant が来た）ときだけ末尾メタデータを書き直す。
+// 毎回書き直すとファイルが膨らむので、区切りのよいタイミングに限定している。
 function shouldRefreshMetadataTailAfterInsert(
   messages: readonly Message[],
 ): boolean {
@@ -1601,6 +1776,10 @@ function findLastLineWithPrefix(
   return undefined;
 }
 
+// 【補足】JSON テキストから `"key":"..."` 形式の文字列値を、JSON.parse せずに探して取り出す。
+// エスケープ（\）は 2 文字飛ばしで扱い、エスケープを含む値だけ JSON.parse でデコードする。
+// 注意: 2 種類のパターン（コロンの後の空白あり/なし）を順に走査するため、両方が混在すると
+// 「テキスト上で最後」ではなく「後のパターンで最後に見つかった値」が返る。
 function extractLastJsonStringField(
   text: string,
   key: string,

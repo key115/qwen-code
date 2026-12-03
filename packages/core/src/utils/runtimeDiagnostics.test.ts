@@ -13,7 +13,17 @@ import {
 } from './runtimeDiagnostics.js';
 import { content, fnResponse, userText } from '../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: runtimeDiagnostics.ts（実行時診断情報のコレクター）の単体テスト。
+// このコレクターは LLM へ送るリクエストのサイズ内訳やツール使用量を集計する性能調査用の仕組みで、
+// loggingContentGenerator.ts・openaiContentGenerator/pipeline.ts・anthropicContentGenerator.ts から記録される。
+// 最重要の検証ポイントは「件数やバイト数だけを残し、プロンプト本文・ツール引数・ツール結果などの中身を保持しないこと」。
+// 中身を保持すると診断データ経由でユーザーの機密情報が漏れるため、各テストは 'secret ...' という文字列を仕込み、
+// snapshot を JSON 化した結果にそれが含まれないことを確認している。
+
 describe('RuntimeDiagnosticsCollector', () => {
+  // 【補足】Gemini 形式（内部共通形式）のリクエストを記録し、件数・ロール別数・テキストのバイト数などに要約されることを確認する。
+  // now を注入しているのはタイムスタンプを固定するため（依存性注入でテストを決定的にする）。
+  // `satisfies GenerateContentParameters` は「型に適合するか検査するが、変数の型は推論結果のまま保つ」TypeScript の構文。
   it('summarizes generate-content requests without retaining prompt text or tool args', () => {
     const collector = new RuntimeDiagnosticsCollector({
       enabled: true,
@@ -79,6 +89,7 @@ describe('RuntimeDiagnosticsCollector', () => {
     expect(JSON.stringify(snapshot)).not.toContain('secret system prompt');
   });
 
+  // 【補足】OpenAI 形式で実際に送信する直前（wire）のリクエストを、ロール別のバイト数やトップレベルのキー名だけに要約することを確認する。
   it('summarizes OpenAI wire requests by size and role only', () => {
     const summary = summarizeOpenAIWireRequest({
       model: 'wire-model',
@@ -119,6 +130,7 @@ describe('RuntimeDiagnosticsCollector', () => {
     expect(JSON.stringify(summary)).not.toContain('secret user');
   });
 
+  // 【補足】Anthropic 形式も同様。tool_use ブロックの input（実行コマンド）も保持されないことを確認する。
   it('summarizes Anthropic wire requests by size and role only', () => {
     const summary = summarizeAnthropicWireRequest({
       model: 'anthropic-wire-model',
@@ -177,6 +189,8 @@ describe('RuntimeDiagnosticsCollector', () => {
     expect(JSON.stringify(summary)).not.toContain('secret command');
   });
 
+  // 【補足】ツールの呼び出し（recordToolUse）と結果（recordToolResult）がツール名ごと・全体で集計されることを確認する。
+  // run_shell_command は結果だけ記録したので uses: 0 になる。エラー件数・最大バイト数も集計対象。
   it('aggregates tool use and tool result sizes without retaining payloads', () => {
     const collector = new RuntimeDiagnosticsCollector({ enabled: true });
 

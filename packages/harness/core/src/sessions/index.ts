@@ -9,6 +9,18 @@
  *
  * 重新导出 `./domain/interface/**` 中的类型与进程单例 `sessionManager`；
  * `./domain/impl/**` 与 `./infra/**` 对包外不可见。
+ *
+ * 日本語
+ * @qwen-code/core/sessions の公開窓口。
+ *
+ * `./domain/interface/**` の型と、プロセス単一のインスタンス `sessionManager` を再エクスポートする。
+ * `./domain/impl/**` と `./infra/**` はパッケージ外からは見えない。
+ *
+ * 【補足】このファイルの役割: sessions モジュールのバレル（barrel: まとめて re-export する入口）ファイル。
+ * - モジュールが最初に import された時点で sessionTranscriptStore と sessionManager が 1 回だけ生成される
+ *   （ESM のモジュールは 1 回だけ評価されるため、実質シングルトン。Java の static final フィールドに近い）。
+ * - `export type` は型だけを公開し、実行時のコードには残らない（verbatimModuleSyntax 対応）。
+ * - 設定ホームディレクトリ（既定 ~/.qwen）の取得・変更関数もここから公開する。
  */
 
 import { createSessionManager } from './factory/session-manager-factory.js';

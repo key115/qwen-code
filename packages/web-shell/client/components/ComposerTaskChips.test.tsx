@@ -1,4 +1,14 @@
 // @vitest-environment jsdom
+// 【補足】このファイルの役割: ComposerTaskChips.tsx（入力欄の上に、未完了のバックグラウンド作業 ― ワークフロー・
+// シェル・他セッションへ送ったメッセージなど ― を種類ごとの「チップ」として並べるコンポーネント。App.tsx から使われる）のテスト。
+// 主な検証観点:
+// 1. 未完了タスクだけを種類ごとに数えてチップにすること（完了・失敗は除外、paused / pausing は未完了扱い）
+// 2. 1 件のチップはタスクを直接開き、複数件のチップは一覧を開いて選ばせること
+// 3. 「?」（説明ボタン）の出し分けと、押してもタスクを開かないこと
+// 4. フォーカス管理: 一覧を開くと先頭へ、更新でフォーカスを奪わない、タスク完了で要素が消えたらチップや入力欄へ戻す
+// 5. 一覧を閉じる条件: 外側クリック、フォーカスが外へ出る、ウィンドウの blur、Escape。
+//    逆に、内側を押している最中（ブラウザによって relatedTarget: null の blur が先に来る）には閉じないこと
+// 6. キーボード操作（左右矢印でチップ間移動、下矢印や文字入力で入力欄へ戻る）と予定タスク（scheduled）チップ
 import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,10 +23,16 @@ import {
   type ComposerTaskChipsHandle,
 } from './ComposerTaskChips';
 
+// 【補足】act() 用のテスト環境フラグ。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】タスクの状態（running / paused / completed など）のユニオン型を、SDK の型定義から取り出して使う。
 type Status = DaemonSessionTaskWithWorkflowStatus['status'];
 
+// 【補足】テスト用タスクのファクトリ関数群。
+// - workflow(): ワークフロー実行（runtimeMs 65 秒 = 表示上「1m 5s」）
+// - shell(): バックグラウンドで動くシェルコマンド（npm run dev）
+// - sent(): 他のセッションへ送ったメッセージ（kind: 'session'。送り先で処理中の間はチップに出る）
 function workflow(
   id: string,
   status: Status = 'running',
@@ -76,6 +92,7 @@ function sent(
   };
 }
 
+// 【補足】outsideInput はチップの外にある入力欄（composer の代わり）。外側へのフォーカス移動・クリックの検証に使う。
 describe('ComposerTaskChips', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -95,6 +112,8 @@ describe('ComposerTaskChips', () => {
     outsideInput.remove();
   });
 
+  // 【補足】ComposerTaskChips を英語 UI で（再）描画し、onSelectTask（タスクを開く）・onReturnToInput（入力欄へ戻る）の
+  // モックと、命令的ハンドル（focus() を持つ ref）を返すヘルパー。同じ root に再描画すると「タスク一覧の更新」を再現できる。
   function render(
     tasks: ComposerChipTask[],
     props: Partial<Parameters<typeof ComposerTaskChips>[0]> = {},
@@ -119,9 +138,11 @@ describe('ComposerTaskChips', () => {
     return { onSelectTask, onReturnToInput, ref };
   }
 
+  // 【補足】描画中のチップ（data-kind 属性を持つボタン）をすべて取得する。
   const chips = () =>
     Array.from(container.querySelectorAll<HTMLButtonElement>('[data-kind]'));
 
+  // 【補足】未完了タスクが無ければ何も描画せず、ref.focus() もフォーカス先が無いので false を返すことを確認する。
   it('renders nothing when no task is unfinished', () => {
     const { ref } = render([
       workflow('done', 'completed'),
@@ -132,6 +153,7 @@ describe('ComposerTaskChips', () => {
     expect(ref.current?.focus()).toBe(false);
   });
 
+  // 【補足】種類ごとに 1 つのチップにまとめ、未完了の件数（ワークフロー 2 件 = running + paused、シェル 1 件）を表示することを確認する。
   it('shows one chip per kind of unfinished work', () => {
     render([
       shell('shell-1'),
@@ -146,6 +168,8 @@ describe('ComposerTaskChips', () => {
     ]);
   });
 
+  // 【補足】他セッションへ送ったメッセージは、送り先で実行中の間だけ「1 other session」として出ること、
+  // クリックで onSelectTask(タスク, true) が呼ばれることを確認する（第 2 引数 true は「チップから直接開いた（トグル）」の意）。
   it('shows a message sent to another session while it runs there', () => {
     const { onSelectTask } = render([
       shell('shell-1'),
@@ -163,6 +187,7 @@ describe('ComposerTaskChips', () => {
     );
   });
 
+  // 【補足】送り先のセッションがユーザーの回答待ち（waitingForInput）なら、「回答が必要」という文言と data-waiting 属性で目立たせることを確認する。
   it('says so when a session a message went to is waiting for an answer', () => {
     const { onSelectTask } = render([
       { ...sent('kid-1'), waitingForInput: true },
@@ -178,6 +203,7 @@ describe('ComposerTaskChips', () => {
     );
   });
 
+  // 【補足】回答待ちと実行中が混在するときは、回答待ちの件数だけを数えた表示にすることを確認する。
   it('counts only the waiting sessions in the waiting label', () => {
     render([sent('kid-1'), { ...sent('kid-2'), waitingForInput: true }]);
     expect(chips().map((chip) => chip.textContent)).toEqual([
@@ -187,6 +213,7 @@ describe('ComposerTaskChips', () => {
     expect(chips()[0]!.hasAttribute('data-waiting')).toBe(true);
   });
 
+  // 【補足】一時停止中（pausing）・一時停止済み（paused）のワークフローも未完了作業として表示し続けることを確認する。
   it('keeps a pausing or paused workflow as unfinished work', () => {
     render([workflow('wf-1', 'pausing')]);
     expect(chips().map((chip) => chip.textContent)).toEqual(['1 workflow']);
@@ -195,6 +222,7 @@ describe('ComposerTaskChips', () => {
     expect(chips().map((chip) => chip.textContent)).toEqual(['1 workflow']);
   });
 
+  // 【補足】チップが 1 件だけを表す場合は、一覧を出さずにそのタスクを直接開くことを確認する。
   it('opens the task directly when its chip stands for one task', () => {
     const task = workflow('wf-1');
     const { onSelectTask } = render([task]);
@@ -207,6 +235,7 @@ describe('ComposerTaskChips', () => {
     ).toBeNull();
   });
 
+  // 【補足】チップが複数件を表す場合は、クリックで一覧を開き（aria-expanded=true）、選んだタスクを開いて一覧を閉じることを確認する。
   it('lists the tasks of a chip that stands for several, and opens the picked one', () => {
     const first = workflow('wf-1');
     const second = workflow('wf-2', 'paused');
@@ -220,7 +249,7 @@ describe('ComposerTaskChips', () => {
     const rows = Array.from(list.querySelectorAll('button'));
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringContaining('run wf-1'),
-      // A paused run shows the runtime the snapshot recorded.
+      // A paused run shows the runtime the snapshot recorded. （一時停止中の実行は、スナップショットに記録された実行時間を表示する。）
       'run wf-21m 5s',
     ]);
 
@@ -232,6 +261,7 @@ describe('ComposerTaskChips', () => {
     ).toBeNull();
   });
 
+  // 【補足】他セッションへ送ったメッセージには「?」（説明）ボタンを出さないこと（チップでも一覧の行でも）を確認する。
   it('offers no explain button for a message sent to another session', () => {
     const onExplainTask = vi.fn();
     render([sent('kid-1'), shell('shell-1')], { onExplainTask });
@@ -251,6 +281,7 @@ describe('ComposerTaskChips', () => {
     ).toBeNull();
   });
 
+  // 【補足】複数の送信先セッションの一覧は、アイコン無しで名前（ラベル）だけを並べることを確認する。
   it('lists several sessions by name alone, with no icon', () => {
     render([sent('kid-1'), sent('kid-2')]);
     act(() => chips()[0]!.click());
@@ -265,13 +296,14 @@ describe('ComposerTaskChips', () => {
     expect(list.querySelector('svg')).toBeNull();
   });
 
+  // 【補足】チップ・一覧の外側で pointerdown が起きたら一覧を閉じることを確認する。
   it('closes the list on a click outside the chips', () => {
     render([workflow('wf-1'), workflow('wf-2')]);
     act(() => chips()[0].click());
 
     act(() => {
       document.body.dispatchEvent(
-        // jsdom has no PointerEvent; the listener only reads the target.
+        // jsdom has no PointerEvent; the listener only reads the target. （jsdom には PointerEvent が無いが、リスナーは target しか見ないので通常の Event で代用できる。）
         new Event('pointerdown', { bubbles: true }),
       );
     });
@@ -281,6 +313,9 @@ describe('ComposerTaskChips', () => {
     ).toBeNull();
   });
 
+  // 【補足】一覧の内側（行の中の span）で pointerdown しても一覧は閉じず、そのまま行をクリックして選べること、
+  // 外側の pointerdown では閉じることを、通常 DOM と Shadow DOM の両方で確認する。
+  // Shadow DOM 内ではイベントの target が書き換えられる（retarget）ため、内側判定を誤りやすい。composed: true で境界を越えて伝播させている。
   it.each([false, true])(
     'selects a task after an inside pointerdown (shadow root: %s)',
     (useShadowRoot) => {
@@ -324,6 +359,7 @@ describe('ComposerTaskChips', () => {
     },
   );
 
+  // 【補足】行や「?」ボタンの mousedown で preventDefault し、押した瞬間にフォーカスが移らない（キーボードで選んでいた行のまま）ことを確認する。
   it('preserves row focus when pressing a task button or its explanation', () => {
     render([workflow('wf-1'), workflow('wf-2')], {
       onExplainTask: vi.fn(),
@@ -351,6 +387,8 @@ describe('ComposerTaskChips', () => {
     }
   });
 
+  // 【補足】一覧を開いたら最初の行にフォーカスすること、タスク一覧の更新（再描画）でフォーカスを先頭に戻さないこと、
+  // Escape で閉じるとチップにフォーカスが戻り、開き直すとまた先頭にフォーカスすることを確認する。
   it('focuses the first choice on opening without stealing focus on refresh', () => {
     render([workflow('wf-1'), workflow('wf-2')]);
     act(() => chips()[0].click());
@@ -380,6 +418,7 @@ describe('ComposerTaskChips', () => {
     );
   });
 
+  // 【補足】タスクが完了したら、そのチップが消えることを確認する。
   it('drops a chip once its task finishes', () => {
     render([workflow('wf-1'), shell('shell-1')]);
     expect(chips()).toHaveLength(2);
@@ -389,6 +428,8 @@ describe('ComposerTaskChips', () => {
     expect(chips().map((chip) => chip.textContent)).toEqual(['1 shell']);
   });
 
+  // 【補足】フォーカスが一覧の行やチップの間を移動しても閉じず、外側（入力欄）へ出たときだけ閉じること、
+  // 閉じた後の再描画で外側のフォーカスを奪わないことを確認する。
   it('closes only when focus leaves the list and chips', () => {
     render([workflow('wf-1'), workflow('wf-2')]);
     act(() => chips()[0].click());
@@ -406,6 +447,8 @@ describe('ComposerTaskChips', () => {
     expect(document.activeElement).toBe(outsideInput);
   });
 
+  // 【補足】一覧からタスクを選ぶと、onSelectTask を呼ぶ前にフォーカスをチップへ戻す（一覧が消えてフォーカスが行方不明になるのを防ぐ）こと、
+  // その後 onSelectTask 側で別の場所（タスク画面など）へフォーカスを移すのは妨げないことを確認する。
   it('returns selection focus to its chip before opening the task surface', () => {
     let focusAtSelection: Element | null = null;
     const onSelectTask = vi.fn(() => {
@@ -427,6 +470,8 @@ describe('ComposerTaskChips', () => {
     expect(document.activeElement).toBe(outsideInput);
   });
 
+  // 【補足】一覧の先頭行にフォーカスがある状態でそのタスクが完了したら、フォーカスをチップへ戻すことを確認する。
+  // 2 件 → 1 件になる場合は一覧が閉じ、3 件 → 2 件なら一覧は開いたまま。
   it.each([2, 3])(
     'returns focus to the chip when a focused task finishes out of %i tasks',
     (count) => {
@@ -445,6 +490,7 @@ describe('ComposerTaskChips', () => {
     },
   );
 
+  // 【補足】フォーカス中の最後のチップが消えたら、onReturnToInput で入力欄へフォーカスを戻すことを確認する。
   it('returns to the composer when the last focused chip disappears', () => {
     const onReturnToInput = vi.fn(() => outsideInput.focus());
     render([workflow('wf-1')], { onReturnToInput });
@@ -456,6 +502,7 @@ describe('ComposerTaskChips', () => {
     expect(document.activeElement).toBe(outsideInput);
   });
 
+  // 【補足】フォーカスが既に外側にあるときは、タスクが全部完了してもフォーカスを奪い返さないことを確認する。
   it('does not reclaim outside focus when tasks finish', () => {
     const onReturnToInput = vi.fn();
     render([workflow('wf-1'), workflow('wf-2')], { onReturnToInput });
@@ -468,6 +515,8 @@ describe('ComposerTaskChips', () => {
     expect(document.activeElement).toBe(outsideInput);
   });
 
+  // 【補足】キーボード操作: ref.focus() で最初のチップへ、右矢印で次のチップへ、下矢印で入力欄へ戻る（引数なし）、
+  // 文字キー（'a'）を押すとその文字を引数に入力欄へ戻る（入力を取りこぼさないため）ことを確認する。
   it('moves focus between chips and back to the composer from the keyboard', () => {
     const { onReturnToInput, ref } = render([
       workflow('wf-1'),
@@ -501,6 +550,8 @@ describe('ComposerTaskChips', () => {
     expect(onReturnToInput).toHaveBeenLastCalledWith('a');
   });
 
+  // 【補足】「?」（説明）ボタンのテスト群。押すとモデルにそのタスクの状況を説明させる（タスク画面は開かない）。
+  // 1 件のチップでは横に「?」、複数件のチップでは一覧の各行に「?」が付く。
   describe('explain affordance', () => {
     const explainButtons = (scope: ParentNode = container) =>
       Array.from(
@@ -509,6 +560,7 @@ describe('ComposerTaskChips', () => {
         ),
       );
 
+    // 【補足】1 件のチップの横に「?」が付き、aria-label と title が設定され、押すと説明だけを依頼してタスクは開かないことを確認する。
     it('offers a "?" beside a single-task chip that asks without opening', () => {
       const task = shell('shell-1');
       const onExplainTask = vi.fn();
@@ -529,6 +581,7 @@ describe('ComposerTaskChips', () => {
       expect(onSelectTask).not.toHaveBeenCalled();
     });
 
+    // 【補足】「?」があってもチップ本体のクリックはタスクを開く動作のままであることを確認する。
     it('keeps the chip itself opening the task', () => {
       const task = shell('shell-1');
       const onExplainTask = vi.fn();
@@ -540,13 +593,14 @@ describe('ComposerTaskChips', () => {
       expect(onExplainTask).not.toHaveBeenCalled();
     });
 
+    // 【補足】複数件のチップ本体には「?」が無く、一覧の各行に 1 つずつ付き、押しても一覧が閉じないことを確認する。
     it('offers one "?" per list row and keeps the list open on ask', () => {
       const first = workflow('wf-1');
       const second = workflow('wf-2');
       const onExplainTask = vi.fn();
       const { onSelectTask } = render([first, second], { onExplainTask });
 
-      // The multi-task chip itself has no "?"; its rows do.
+      // The multi-task chip itself has no "?"; its rows do. （複数件のチップ自体には「?」は無く、行に付く。）
       expect(explainButtons()).toHaveLength(0);
 
       act(() => chips()[0].click());
@@ -565,9 +619,13 @@ describe('ComposerTaskChips', () => {
       ).not.toBeNull();
     });
 
+    // 【補足】ホストが onExplainTask を渡さない場合はどこにも「?」を出さないことを確認する。
     it('renders no "?" when the host does not wire explanation', () => {
       // Single-task first: with a multi-task group the `multiple` operand
       // short-circuits, leaving the opt-out operand itself untested.
+      // 日本語
+      // まず 1 件の場合を試す: 複数件のグループだと条件式の `multiple` 側で短絡評価（short-circuit）されてしまい、
+      // 「onExplainTask 未指定なら出さない」という条件そのものが検証されないまま終わるため。
       render([workflow('wf-1')]);
       expect(explainButtons()).toHaveLength(0);
 
@@ -578,6 +636,7 @@ describe('ComposerTaskChips', () => {
       expect(explainButtons()).toHaveLength(0);
     });
 
+    // 【補足】一覧の行の「?」で Escape を押すと、一覧を閉じてチップへフォーカスを戻し、説明は依頼しないことを確認する。
     it('closes the list back to its chip on Escape from a row "?"', () => {
       const onExplainTask = vi.fn();
       render([workflow('wf-1'), workflow('wf-2')], { onExplainTask });
@@ -596,6 +655,7 @@ describe('ComposerTaskChips', () => {
       expect(onExplainTask).not.toHaveBeenCalled();
     });
 
+    // 【補足】チップ横の「?」でも、下矢印・文字キーでチップと同様に入力欄へ戻れることを確認する。
     it('drops back to the composer from the chip "?" keyboard', () => {
       const onExplainTask = vi.fn();
       const { onReturnToInput } = render([shell('shell-1')], { onExplainTask });
@@ -616,6 +676,7 @@ describe('ComposerTaskChips', () => {
       expect(onReturnToInput).toHaveBeenLastCalledWith('a');
     });
 
+    // 【補足】フォーカス中の「?」のタスクが完了して消えたら、入力欄へフォーカスを戻すことを確認する。
     it('returns focus to the composer when the explained task finishes', () => {
       const onExplainTask = vi.fn();
       const onReturnToInput = vi.fn(() => outsideInput.focus());
@@ -631,6 +692,7 @@ describe('ComposerTaskChips', () => {
       expect(document.activeElement).toBe(outsideInput);
     });
 
+    // 【補足】グループが 2 件 → 1 件に減ったら一覧を閉じ、チップ横に「?」が現れ、残ったタスクについて説明を依頼できることを確認する。
     it('grows a chip "?" when its group shrinks to one task', () => {
       const remaining = workflow('wf-1');
       const onExplainTask = vi.fn();
@@ -649,6 +711,7 @@ describe('ComposerTaskChips', () => {
       expect(onExplainTask).toHaveBeenCalledExactlyOnceWith(remaining);
     });
 
+    // 【補足】1 件 ↔ 2 件の境界をまたいでも、フォーカス中のチップの DOM 要素を作り直さず（同じノードのまま）フォーカスが保たれることを確認する。
     it('keeps the focused chip node across the 1↔2 task boundary', () => {
       const onExplainTask = vi.fn();
       const shellTask = shell('shell-1');
@@ -667,6 +730,7 @@ describe('ComposerTaskChips', () => {
       expect(document.activeElement).toBe(shellChip);
     });
 
+    // 【補足】数 KB もある長いコマンドでも、aria-label は 150 文字以内に省略（…）されることを確認する（スクリーンリーダーの読み上げが長くなりすぎないため）。
     it('keeps the aria label short for a multi-KB command label', () => {
       const onExplainTask = vi.fn();
       const command = 'echo ' + 'x'.repeat(4_000);
@@ -678,6 +742,7 @@ describe('ComposerTaskChips', () => {
       expect(aria).toContain('…');
     });
 
+    // 【補足】簡体字中国語 UI での「?」の aria-label と title を確認する。
     it('renders the zh aria label and tooltip', () => {
       const onExplainTask = vi.fn();
       act(() => {
@@ -697,6 +762,7 @@ describe('ComposerTaskChips', () => {
       expect(explain.getAttribute('title')).toBe('解释这个任务在做什么');
     });
 
+    // 【補足】フォーカス中の「?」が、グループが 1 件 → 2 件に増えて消えた（一覧方式になった）とき、そのグループのチップへフォーカスを移すことを確認する。
     it('reclaims focus to the owning chip when its "?" unmounts on group growth', () => {
       const onExplainTask = vi.fn();
       const shellTask = shell('shell-1');
@@ -716,6 +782,7 @@ describe('ComposerTaskChips', () => {
       expect(document.activeElement).toBe(shellChip);
     });
 
+    // 【補足】別のグループの一覧が開いている状態でも、上のテストと同様に、消えた「?」の持ち主のチップへフォーカスを移すことを確認する。
     it("reclaims focus to the owning chip when a different group's list is open", () => {
       const onExplainTask = vi.fn();
       const shellTask = shell('shell-1');
@@ -724,6 +791,9 @@ describe('ComposerTaskChips', () => {
       });
       // Open the workflow list, then stand on the shell chip's "?" — the
       // list stays open because focus remains inside the chip row root.
+      // 日本語
+      // ワークフローの一覧を開いてから、シェルのチップの「?」にフォーカスを置く — フォーカスがチップ行のルート要素内に
+      // 留まっているので、一覧は開いたままになる。
       act(() => chips()[0].click());
       const shellExplain = explainButtons().find(
         (button) => button.getAttribute('data-explain-kind') === 'shell',
@@ -749,6 +819,7 @@ describe('ComposerTaskChips', () => {
       expect(document.activeElement).toBe(shellChip);
     });
 
+    // 【補足】「?」で左矢印を押すと、その「?」が属するチップへ戻ることを確認する。
     it('steps ArrowLeft from the chip "?" back to its own chip', () => {
       const onExplainTask = vi.fn();
       render([workflow('wf-1'), shell('shell-1')], { onExplainTask });
@@ -770,7 +841,7 @@ describe('ComposerTaskChips', () => {
       });
       expect(document.activeElement).toBe(chips()[1]);
 
-      // ArrowRight keeps the chip arithmetic: from the last "?" it wraps.
+      // ArrowRight keeps the chip arithmetic: from the last "?" it wraps. （右矢印はチップ単位の計算のまま: 最後の「?」からは先頭へ折り返す。）
       act(() => explains[1].focus());
       act(() => {
         explains[1].dispatchEvent(
@@ -781,6 +852,7 @@ describe('ComposerTaskChips', () => {
     });
   });
 
+  // 【補足】有効な予定タスク（scheduled task）が 1 件以上あれば予定タスクのチップを出し、クリックで予定タスク画面を開くことを確認する。
   it('renders a scheduled-task chip when activeScheduledCount > 0 and opens on click', () => {
     const onOpenScheduledTasks = vi.fn();
     render([], { activeScheduledCount: 2, onOpenScheduledTasks });
@@ -794,11 +866,13 @@ describe('ComposerTaskChips', () => {
     expect(onOpenScheduledTasks).toHaveBeenCalledOnce();
   });
 
+  // 【補足】開く手段（onOpenScheduledTasks）が無いなら、押せないチップを出すのではなく非表示にすることを確認する。
   it('hides the scheduled chip rather than showing a permanently disabled one', () => {
     render([], { activeScheduledCount: 1 });
     expect(container.textContent).toBe('');
   });
 
+  // 【補足】予定タスクのチップしか無くても ref.focus() でフォーカスでき、右矢印を押してもそのチップに留まる（移動先が無い）ことを確認する。
   it('focuses and navigates the only scheduled chip imperatively and with arrow keys', () => {
     const ref = createRef<ComposerTaskChipsHandle>();
     const onOpenScheduledTasks = vi.fn();
@@ -831,6 +905,9 @@ describe('ComposerTaskChips', () => {
     expect(document.activeElement).toBe(scheduled);
   });
 
+  // 【補足】開いている一覧のチップをもう一度クリックすると閉じる（トグル）ことを確認する。
+  // ブラウザによってはクリックの途中で、フォーカス中の行から relatedTarget: null の blur（focusout）が発生し、
+  // 「フォーカスが外へ出た」と誤判定して先に閉じてしまい、その後の click で再び開く、という不具合になり得る。それを再現している。
   it('collapses an expanded multi-task chip when clicked again, even if blur fires with null relatedTarget', () => {
     render([shell('shell-1'), shell('shell-2')]);
     const chip = chips()[0];
@@ -846,6 +923,9 @@ describe('ComposerTaskChips', () => {
     // Simulate macOS/Safari/Firefox button click where pressing the chip
     // fires pointerdown, then blurs the focused row with relatedTarget: null
     // before click runs.
+    // 日本語
+    // macOS の Safari / Firefox でのボタンクリックを再現する: チップを押すと pointerdown が発生し、
+    // click が実行される前に、フォーカス中の行が relatedTarget: null で blur される。
     act(() => {
       chip.dispatchEvent(new Event('pointerdown', { bubbles: true }));
       const mousedown = new MouseEvent('mousedown', {
@@ -868,6 +948,8 @@ describe('ComposerTaskChips', () => {
     expect(document.activeElement).toBe(chip);
   });
 
+  // 【補足】一覧の中のフォーカスできない部分（見出し）を押して null の blur が起きても一覧は閉じず、
+  // 内側での押下が終わった後の外側クリックではちゃんと閉じることを確認する。
   it('keeps the expanded list open when pressing a non-focusable part of the list', () => {
     render([workflow('wf-1'), workflow('wf-2')]);
     const chip = chips()[0];
@@ -892,7 +974,7 @@ describe('ComposerTaskChips', () => {
     });
     expect(list.isConnected).toBe(true);
 
-    // Outside click still closes after the inside pointer interaction ends.
+    // Outside click still closes after the inside pointer interaction ends. （内側でのポインター操作が終わった後なら、外側クリックで閉じる。）
     act(() => {
       outsideInput.dispatchEvent(new Event('pointerdown', { bubbles: true }));
     });
@@ -901,6 +983,8 @@ describe('ComposerTaskChips', () => {
     ).toBeNull();
   });
 
+  // 【補足】押下からクリックまでの間に、定期取得でタスク一覧が更新（全オブジェクトが新しくなる）されても、
+  // 内側の押下中という判定が保たれ、null の blur で閉じないこと、その後のクリックで正しく閉じることを確認する。
   it('keeps an inside pointer gesture protected when running tasks refresh between down and click', () => {
     render([workflow('wf-1'), workflow('wf-2', 'paused')]);
     const chip = chips()[0];
@@ -922,6 +1006,9 @@ describe('ComposerTaskChips', () => {
     });
     // A periodic tasks snapshot replaces all task objects and the open group
     // identity while the pointer is down (the real poll cadence is 3000ms).
+    // 日本語
+    // 定期的なタスクのスナップショットにより、ポインターを押している間に全タスクオブジェクトと開いているグループの
+    // 識別子が置き換わる（実際のポーリング間隔は 3000ms）。
     render([workflow('wf-1'), workflow('wf-2', 'paused')]);
 
     act(() => {
@@ -943,6 +1030,7 @@ describe('ComposerTaskChips', () => {
     expect(chip.getAttribute('aria-expanded')).toBe('false');
   });
 
+  // 【補足】内側を押している最中でも、フォーカスが実際に外側の要素へ移ったら一覧を閉じ、指を離した後もフォーカスを奪わないことを確認する。
   it('closes when keyboard focus leaves while an inside pointer is held', () => {
     render([workflow('wf-1'), workflow('wf-2', 'paused')]);
     const chip = chips()[0];
@@ -967,6 +1055,7 @@ describe('ComposerTaskChips', () => {
     expect(document.activeElement).toBe(outsideInput);
   });
 
+  // 【補足】内側を押している最中でも、ウィンドウ自体がフォーカスを失ったら（別アプリへ切り替えなど）一覧を閉じることを確認する。
   it('closes on window blur even while an inside pointer is held', () => {
     render([workflow('wf-1'), workflow('wf-2', 'paused')]);
     const chip = chips()[0];
@@ -985,6 +1074,7 @@ describe('ComposerTaskChips', () => {
     ).toBeNull();
   });
 
+  // 【補足】押下中に null の blur が起きても一覧は開いたままにし、指を離した時点でフォーカスが外側（body）にあれば閉じることを確認する。
   it('keeps the gesture open through a null blur, then closes it on release if focus is outside', () => {
     render([workflow('wf-1'), workflow('wf-2', 'paused')]);
     const chip = chips()[0];
@@ -1011,6 +1101,8 @@ describe('ComposerTaskChips', () => {
     ).toBeNull();
   });
 
+  // 【補足】onSelectTask の第 2 引数: 1 件のチップを直接押したときは true（トグル = 開いていれば閉じる）、
+  // 一覧の行から選んだときは引数なし（常に開く）であることを確認する。
   it('marks direct chip activation as toggle but forwards list-row selection without toggle', () => {
     const first = shell('shell-first');
     const second = shell('shell-second');
@@ -1030,6 +1122,8 @@ describe('ComposerTaskChips', () => {
     expect(onSelectTask.mock.calls).toEqual([[single, true]]);
   });
 
+  // 【補足】isTaskOpen（そのタスクの画面が開いているか）に応じて 1 件のチップの aria-expanded が切り替わること、
+  // 繰り返しクリックしてもその都度 onSelectTask に転送されることを確認する。
   it('reflects single-task open state in aria-expanded and forwards repeat clicks', () => {
     const task = shell('shell-1');
     let open = false;

@@ -13,6 +13,13 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { copyManagedLocalRuntime } from './managed-local-package.js';
 
+// 【補足】このファイルの役割: `npm run package:managed-runtime`（package.json）で実行され、
+// Managed Agent Server（Java/Spring Boot の JAR）を、Java 21 ランタイム（JRE）付きまたは無しで
+// 配布用の tar.gz にまとめ、SHA-256 チェックサムファイルも生成する。
+// 実際のファイル配置・検証は scripts/managed-local-package.js の copyManagedLocalRuntime() が行う。
+// テスト: scripts/tests/managed-runtime-package.test.js
+//
+// 【補足】node:util の parseArgs で CLI 引数を解析する（Java の Apache Commons CLI に相当）。
 const { values } = parseArgs({
   options: {
     target: { type: 'string' },
@@ -36,6 +43,7 @@ if (values.help) {
   for (const option of ['target', 'server-jar']) {
     if (!values[option]) throw new Error(`--${option} is required.`);
   }
+  // 【補足】--jre-home と --without-jre はどちらか一方だけ必須（両方指定・両方未指定はエラー）。
   if (Boolean(values['jre-home']) === Boolean(values['without-jre'])) {
     throw new Error('Provide exactly one of --jre-home DIR or --without-jre.');
   }
@@ -55,6 +63,8 @@ if (values.help) {
         'managed-runtime',
       ),
   );
+  // 【補足】一時ディレクトリに managed-runtime/<version>/<target>/ の構造を組み立ててから
+  // まとめて tar に固め、最後に finally で一時ディレクトリを必ず消す。
   const temporary = fs.mkdtempSync(
     path.join(os.tmpdir(), 'qwen-managed-runtime-'),
   );
@@ -72,10 +82,15 @@ if (values.help) {
     fs.mkdirSync(outDir, { recursive: true });
     const name = `qwen-code-managed-runtime-${values['without-jre'] ? 'lite-' : ''}${target}.tar.gz`;
     const archive = path.join(outDir, name);
+    // 【補足】COPYFILE_DISABLE=1 は macOS の tar が拡張属性用の "._" ファイルを
+    // アーカイブに混ぜるのを防ぐ。
     execFileSync('tar', ['-czf', archive, '-C', temporary, 'managed-runtime'], {
       stdio: 'inherit',
       env: { ...process.env, COPYFILE_DISABLE: '1' },
     });
+    // 【補足】アーカイブ全体をストリームで読みながら SHA-256 を計算し、
+    // `sha256sum` 互換の形式（"<hex>  <ファイル名>"）で .sha256 ファイルに書き出す。
+    // ファイル直下の for await はトップレベル await（ESM で使える）。
     const digest = createHash('sha256');
     for await (const chunk of fs.createReadStream(archive))
       digest.update(chunk);

@@ -16,6 +16,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// （上記は Apache License 2.0 の定型ライセンス表記。訳は省略）
+// 【補足】このファイルの役割: ビルド前処理（ルート package.json の `generate` スクリプト経由で
+// scripts/build.js などから実行）として、現在の git コミットの短縮ハッシュと CLI のバージョンを
+// packages/cli/src/generated/git-commit.ts と packages/core/src/generated/git-commit.ts に書き出す。
+// 生成された GIT_COMMIT_INFO / CLI_VERSION は `/about` 表示やテレメトリ等で参照される。
+// git が使えない環境（tarball からのビルド等）でも失敗しないよう、取得できなければ既定値を使う。
 
 import { execSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -53,8 +59,11 @@ try {
   cliVersion = result?.packageJson?.version ?? 'UNKNOWN';
 } catch {
   // ignore
+  // 日本語: 無視する（git が無い／リポジトリ外などでは既定値 'N/A' / 'UNKNOWN' のまま続行）
 }
 
+// 【補足】生成ファイルの中身。テンプレートリテラル内の `${...}` に値を埋め込んでいる。
+// 生成物の「auto-generated / Do not edit」コメントは出力される文字列の一部なので変更しないこと。
 const fileContent = `/**
  * @license
  * Copyright ${new Date().getFullYear()} Google LLC

@@ -6,6 +6,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `npm run telemetry` の入口。テレメトリ（OpenTelemetry による
+// トレース・メトリクス・ログ）をローカルで受け取る収集環境を起動するスクリプトを選んで実行する。
+// - 送信先（target）の決定順: コマンドライン `--target=local|gcp` → ワークスペースの
+//   .qwen/settings.json → ユーザーの ~/.qwen/settings.json の telemetry.target → 既定値 'local'。
+// - 'local' なら scripts/local_telemetry.js（ローカルの Collector + Jaeger）、
+//   'gcp' なら scripts/telemetry_gcp.js（Google Cloud へ転送する Collector）を子プロセスで起動する。
 import { execSync } from 'node:child_process';
 import path from 'node:path';
 const { join } = path;
@@ -25,6 +31,9 @@ const WORKSPACE_SETTINGS_PATH = join(projectRoot, '.qwen', 'settings.json');
 
 let settingsTarget = undefined;
 
+// 【補足】設定ファイルから telemetry.target を読む。`//` 行コメントを正規表現で取り除いてから
+// JSON.parse する簡易実装（文字列中の "//" も消えてしまう点は割り切り【推測】）。
+// オプショナルチェーン `?.` は telemetry が無ければ undefined を返す（Java の null チェック連鎖の省略形）。
 function loadSettingsValue(filePath) {
   try {
     if (existsSync(filePath)) {

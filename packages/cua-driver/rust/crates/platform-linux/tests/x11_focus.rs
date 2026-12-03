@@ -18,12 +18,29 @@ use std::time::{Duration, Instant};
 use platform_linux::input::with_x11_foreground;
 use x11::xlib;
 
+// 【補足】このファイルの役割: platform-linux/src/input/mod.rs の `with_x11_foreground()` の結合テスト。
+// この関数は「対象ウィンドウを一時的に前面（アクティブ）にして入力を送り、終わったら元の前面に戻す」
+// もので、Linux 上でキー入力などを foreground モードで送るときに使われる。
+// テストでは本物の Xvfb（画面を持たない仮想 X サーバー）を起動し、ウィンドウマネージャー（WM）の
+// 振る舞いだけを自前の最小実装で差し替えて、次のようなシナリオ（scenario）を網羅する。
+//   - child / child-move / body-error: 対象の子ウィンドウにフォーカスがある状態からの動作
+//   - restore-other-child: 別アプリの子ウィンドウへフォーカスを正確に戻せるか
+//   - drop-first / delay-first / reject: WM がアクティブ化要求を落とす・遅らせる・拒否する場合
+//   - missing-active: `_NET_ACTIVE_WINDOW` を使えない環境
+//   - sibling-focus / foreign-focus: 入力中に同じアプリ／別アプリの別ウィンドウがフォーカスを奪った場合
+// 重要な不変条件は「前面化を確認できなかったら入力を 1 つも送らない」「再試行は上限付き」の 2 つ。
+
+// 【補足】テストごとに専用の Xvfb を起動し、環境変数 DISPLAY をそれに向けるガード。
+// Drop で DISPLAY を元に戻し Xvfb を終了するので、開発者の実画面に誤ってキー入力を送ることがない。
 struct IsolatedDisplay {
     child: Child,
     previous_display: Option<OsString>,
 }
 
 impl IsolatedDisplay {
+    // 【補足】`-displayfd 1` は「空いているディスプレイ番号を選び、その番号を fd 1（stdout）に書く」指定。
+    // 別スレッドで 1 行読み、5 秒以内に番号が来なければタイムアウトとして失敗させる
+    // （read_line がブロックし続けてテストが固まるのを防ぐため mpsc チャネル経由で待つ）。
     fn start() -> Self {
         let child = Command::new("Xvfb")
             .args([
@@ -72,6 +89,8 @@ impl Drop for IsolatedDisplay {
     }
 }
 
+// 【補足】ルートウィンドウの `_NET_ACTIVE_WINDOW` プロパティを直接書き換え、
+// 「WM が `window` をアクティブにした」状態を作る。本物の WM の代わりにテスト側で使う。
 unsafe fn set_active(
     display: *mut xlib::Display,
     root: xlib::Window,
@@ -91,6 +110,9 @@ unsafe fn set_active(
     xlib::XSync(display, 0);
 }
 
+// 【補足】1 シナリオの実行結果。`focus_after_*` は with_x11_foreground 終了後に
+// どのウィンドウがフォーカスを持っていたか、`*_key_events` は各ウィンドウが受け取った
+// キー押下イベント数、`target_activation_requests` は対象のアクティブ化要求を WM が受け取った回数。
 #[derive(Debug)]
 struct Observation {
     scenario: &'static str,
@@ -110,6 +132,13 @@ struct Observation {
     error: Option<String>,
 }
 
+// 【補足】指定シナリオを 1 回実行して観測結果を返す。手順:
+//   1. 専用 Xvfb を起動し、ウィンドウ構成を作る。target（対象）とその子 child / child_b、
+//      別アプリ other とその子 other_child、sibling（シナリオにより同じ PID 101 か別 PID 202）。
+//   2. シナリオに応じて初期フォーカスと `_NET_ACTIVE_WINDOW` を設定する。
+//   3. 別スレッドで最小の WM（EWMH 応答役）を動かす。
+//   4. with_x11_foreground(target, 80ms, body) を呼ぶ。body は 'a' キー（keysym 0x61）を XTest で送る。
+//   5. 終了後のフォーカスと、各ウィンドウに届いた KeyPress を数えて Observation にまとめる。
 fn observe(scenario: &'static str) -> Observation {
     let _server = IsolatedDisplay::start();
     let display = unsafe { xlib::XOpenDisplay(ptr::null()) };
@@ -126,6 +155,8 @@ fn observe(scenario: &'static str) -> Observation {
             xlib::XMapWindow(display, window);
             xlib::XSelectInput(display, window, xlib::KeyPressMask);
         }
+        // 【補足】`_NET_WM_PID` はウィンドウを所有するプロセスの PID。実装は PID を比べて
+        // 「フォーカスを奪ったのが同じアプリか別アプリか」を判断するので、ここで偽の PID を設定する。
         let pid_atom = xlib::XInternAtom(display, c"_NET_WM_PID".as_ptr(), xlib::False);
         for (window, pid) in [
             (target, 101 as xlib::Window),
@@ -151,6 +182,8 @@ fn observe(scenario: &'static str) -> Observation {
         }
         xlib::XSync(display, 0);
     }
+    // 【補足】最初から対象アプリ（の子）にフォーカスがあるシナリオかどうか。
+    // そうでなければ other（または other_child）にフォーカスを置き、そこへ戻せるかを見る。
     let initially_target = matches!(scenario, "child" | "body-error" | "child-move");
     unsafe {
         xlib::XSetInputFocus(
@@ -167,6 +200,8 @@ fn observe(scenario: &'static str) -> Observation {
         );
         xlib::XSync(display, 0);
     }
+    // 【補足】missing-active ではアトム 0（無効）にして、EWMH のアクティブウィンドウ管理が
+    // 存在しない環境を再現する。
     let active_atom = if scenario == "missing-active" {
         0
     } else {
@@ -208,6 +243,7 @@ fn observe(scenario: &'static str) -> Observation {
                 if event.message_type != active_atom {
                     continue;
                 }
+                // 【補足】対象以外へのアクティブ化要求（＝元のウィンドウへ戻す要求）は常に受理する。
                 if event.window != target {
                     if active_atom != 0 {
                         set_active(wm_display, root, active_atom, event.window);
@@ -221,6 +257,9 @@ fn observe(scenario: &'static str) -> Observation {
                     }
                     continue;
                 }
+                // 【補足】対象へのアクティブ化要求は回数を数え、シナリオに応じて
+                // 無視（reject: 毎回 / drop-first: 1 回目だけ）または遅延（delay-first）させる。
+                // 実装側は途中で 1 回だけ準備（要求）を再送するので、drop-first は 2 回目で成功する。
                 let ordinal = wm_requests.fetch_add(1, Ordering::SeqCst) + 1;
                 if scenario == "reject" || (scenario == "drop-first" && ordinal == 1) {
                     continue;
@@ -251,9 +290,12 @@ fn observe(scenario: &'static str) -> Observation {
     let mut focus_after = 0;
     let mut body_finished_at = None;
     let mut restore_elapsed_ms = None;
+    // 【補足】child シナリオだけ 2 回連続で呼び、2 回目も子ウィンドウのフォーカスが保たれることを見る。
     for _ in 0..if scenario == "child" { 2 } else { 1 } {
         outcome = with_x11_foreground(target as u64, 80, || {
             body_calls += 1;
+            // 【補足】child-move: 入力中にアプリ自身がフォーカスを別の子 child_b へ移した場合。
+            // 対象がもともと前面だったので、操作によるフォーカス変更はそのまま残るべき。
             if scenario == "child-move" {
                 unsafe {
                     xlib::XSetInputFocus(display, child_b, xlib::RevertToParent, xlib::CurrentTime);
@@ -268,6 +310,8 @@ fn observe(scenario: &'static str) -> Observation {
                 x11::xtest::XTestFakeKeyEvent(display, keycode as u32, xlib::False, 0);
                 xlib::XSync(display, 0);
             }
+            // 【補足】入力中に sibling がフォーカスを奪った状況を作る。同じアプリ（sibling-focus）なら
+            // 実装は focus_restore_unconfirmed エラーを返し、別アプリ（foreign-focus）なら静かに諦める。
             if matches!(scenario, "sibling-focus" | "foreign-focus") {
                 unsafe {
                     set_active(display, root, active_atom, sibling);
@@ -292,6 +336,7 @@ fn observe(scenario: &'static str) -> Observation {
     std::thread::sleep(Duration::from_millis(15));
     stop.store(true, Ordering::SeqCst);
     wm.join().unwrap();
+    // 【補足】キューに溜まった KeyPress イベントを読み出し、どのウィンドウに入力が届いたかを数える。
     let mut child_key_events = 0;
     let mut new_child_key_events = 0;
     let mut toplevel_key_events = 0;
@@ -332,6 +377,13 @@ fn observe(scenario: &'static str) -> Observation {
     }
 }
 
+// 【補足】全シナリオを順に実行し期待値を検証するテスト本体。主な期待:
+//   - reject / missing-active: body は 0 回、キー入力も 0 件、エラーに "no input was sent"、
+//     しかも 1.5 秒未満で諦める（無限再試行しない）。
+//   - それ以外: body は child で 2 回・他は 1 回、キー入力も同数届く。
+//   - restore-other-child: 元の子ウィンドウへ 500ms 未満で戻る。
+//   - drop-first / reject: 対象へのアクティブ化要求はちょうど 2 回（初回 + 再試行 1 回）。
+// XInitThreads は Xlib を複数スレッド（テスト本体と WM スレッド）から使うための初期化。
 #[test]
 #[ignore = "requires Xvfb; starts isolated displays and sends real XTest keys"]
 fn x11_foreground_preserves_child_focus_and_bounds_activation_recovery() {

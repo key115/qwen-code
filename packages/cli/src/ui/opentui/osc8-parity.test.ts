@@ -9,7 +9,20 @@
  * constraints intact: scheme allowlist, whitespace rejection, legacy
  * `label (url)` fallback, the label-deception suffix, and bare-URL target
  * trimming that leaves visible bytes untouched.
+ *
+ * 日本語
+ * OpenTUI 用の OSC 8 互換モジュールが、ink 版ハイパーリンク処理のセキュリティ制約を
+ * そのまま守っていることを検証する。対象は、スキームの許可リスト（allowlist）、空白を含む URL の拒否、
+ * 旧来の `ラベル (url)` 形式へのフォールバック、ラベル偽装時に実際のリンク先を付け足す処理、
+ * そして表示される文字は変えずにリンク先 URL だけ末尾を削る裸 URL（bare URL）の処理である。
  */
+
+// 【補足】このファイルの役割: osc8-parity.ts のテスト。OSC 8 とは端末にハイパーリンクを埋め込む
+// エスケープシーケンス（`ESC ] 8 ;; URL ESC \ 表示文字列 ESC ] 8 ;; ESC \`）のこと。
+// LLM の出力した Markdown リンクをそのままクリック可能にすると、`javascript:` や `file:` のような
+// 危険なスキームや、「表示は google.com なのに実体は attacker.com」という偽装リンクが作れてしまう。
+// そのためこのテストでは、セキュリティ上の防御が OpenTUI 版でも維持されているかを一つずつ確認する。
+// 元の ink 版実装は packages/cli/src/ui/utils/osc8.ts。
 
 import { describe, it, expect } from 'vitest';
 import {
@@ -22,6 +35,8 @@ import {
   labelMayDeceive,
 } from './osc8-parity.js';
 
+// 【補足】renderMarkdownLink(ラベル, URL, 端末がハイパーリンク対応か) は Markdown の [label](url) を描画する。
+// 戻り値 { text, wrapped（OSC 8 で包んだか）, deceptionSuffix（偽装対策で URL を付け足したか） } を検証する。
 describe('osc8-parity renderMarkdownLink', () => {
   it('wraps an allowlisted URL in an OSC 8 envelope when hyperlinks are available', () => {
     const out = renderMarkdownLink('click me', 'https://example.com', true);
@@ -48,6 +63,7 @@ describe('osc8-parity renderMarkdownLink', () => {
     });
   });
 
+  // 【補足】javascript: など許可リスト外のスキームはクリック可能にせず、URL を文字列で見せるだけにする。
   it('falls back to legacy spelling for a disallowed scheme', () => {
     const out = renderMarkdownLink('trap', 'javascript:alert(1)', true);
     expect(out.wrapped).toBe(false);
@@ -60,6 +76,8 @@ describe('osc8-parity renderMarkdownLink', () => {
     expect(out.text).toBe('docs (https://example.com/a b)');
   });
 
+  // 【補足】ラベルが別ホストの URL に見える（偽装の疑い）場合、リンクは張りつつ末尾に
+  // 「 (実際の URL)」を付けてユーザーが本当の行き先を確認できるようにする。
   it('appends the real target when the label spoofs a different host', () => {
     const out = renderMarkdownLink(
       'https://google.com',
@@ -86,6 +104,7 @@ describe('osc8-parity renderMarkdownLink', () => {
     expect(out.deceptionSuffix).toBe(false);
   });
 
+  // 【補足】モデル（LLM）がラベルに端末制御用のエスケープを仕込んでも、出力前に除去されることを確認。
   it('strips escape bytes a model embedded in the label before emitting', () => {
     const out = renderMarkdownLink('lbl\x1b[31m', 'https://example.com', true);
     expect(out.text).not.toContain('\x1b[31m');
@@ -93,6 +112,8 @@ describe('osc8-parity renderMarkdownLink', () => {
 
   it('unescapes backslash-dollars in the label (R1-9)', () => {
     // The math-enabled markdown pipeline emits '\$' labels; ink shows '$'.
+    // 数式対応の Markdown 処理はラベル中の $ を '\$' として出力するが、ink は '$' と表示する。
+    // 【補足】R1-9 はレビュー指摘の番号と思われる（【推測】）。TS ソース上の '\\$' は実際の文字列では '\$'。
     const wrapped = renderMarkdownLink('cost \\$5', 'https://x.dev', true);
     expect(wrapped.text).toContain('cost $5');
     const legacy = renderMarkdownLink('cost \\$5', 'https://x.dev', false);
@@ -100,6 +121,8 @@ describe('osc8-parity renderMarkdownLink', () => {
   });
 });
 
+// 【補足】renderBareUrl は文中に裸で書かれた URL を描画する。文末の「.」のような句読点は
+// リンク先からは除くが、画面上の表示文字はそのまま残す（見た目を変えないため）。
 describe('osc8-parity renderBareUrl', () => {
   it('wraps the trimmed target while keeping the visible bytes untouched', () => {
     const out = renderBareUrl('https://example.com/page.', true);
@@ -118,6 +141,8 @@ describe('osc8-parity renderBareUrl', () => {
     });
   });
 
+  // 【補足】末尾の「)」は通常は文の括弧として削るが、URL 内に対応する「(」があれば URL の一部として残す
+  // （Wikipedia の URL のような例）。
   it('rebalances a trailing paren against opens in the URL', () => {
     const out = renderBareUrl('https://en.wikipedia.org/wiki/Foo_(bar)', true);
     expect(out.text).toBe(
@@ -128,6 +153,9 @@ describe('osc8-parity renderBareUrl', () => {
   it('drops a trailing underscore when the next char ends the URL run (R1-93)', () => {
     // The break set is CJK/fullwidth punctuation; a fullwidth comma after
     // the underscore ends the run, so the target trims it off.
+    // URL の区切りとみなす文字は CJK/全角の句読点。アンダースコアの直後に全角カンマ「，」が来ると
+    // URL の連なりがそこで終わるので、リンク先からは末尾の _ を削る。
+    // 【補足】第 3 引数は URL 直後の文字。'b' のように URL が続く場合は _ を残す（kept 側）。
     const out = renderBareUrl('https://x.dev/a_', true, '，');
     expect(out.text).toBe(
       `${osc8Open('https://x.dev/a')}https://x.dev/a_${osc8Close()}`,
@@ -139,6 +167,8 @@ describe('osc8-parity renderBareUrl', () => {
   });
 });
 
+// 【補足】osc8-parity.ts が ink 側（ui/utils/osc8.ts）から再エクスポートしている判定関数が、
+// 同じ挙動のまま公開されていることを確認する（file:, data:, 相対パスは不許可）。
 describe('osc8-parity re-exported primitives', () => {
   it('exposes the scheme allowlist', () => {
     expect(isSafeOscScheme('https://x.com')).toBe(true);

@@ -16,6 +16,14 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// 【補足】このファイルの役割: `npm run build:sandbox`（および BUILD_SANDBOX=1 のときの scripts/build.js）から
+// 実行され、qwen-code をコンテナ内で動かすためのサンドボックス用 Docker/Podman イメージをビルドする。
+// 処理の流れ:
+// 1. scripts/sandbox_command.js で使うコンテナコマンド（docker / podman / sandbox-exec）を判定
+//    （macOS の sandbox-exec ならコンテナ不要なので何もせず終了）
+// 2. -s が無ければ依存インストール → build → bundle → npm pack で dist/*.tgz を作る（Dockerfile がこれを取り込む）
+// 3. `<docker|podman> build` でイメージを作る。タグは QWEN_SANDBOX_IMAGE_TAG かイメージ名のタグ、無ければ latest
+// 4. --output-file 指定時は CI 用に最終イメージ名をファイルへ書く。最後に不要イメージを prune
 
 import { execSync } from 'node:child_process';
 import {
@@ -31,6 +39,8 @@ import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import cliPkgJson from '../packages/cli/package.json' with { type: 'json' };
 
+// 【補足】yargs でコマンドラインオプションを定義する。既定のイメージ名は packages/cli/package.json の
+// config.sandboxImageUri から取る（上の `import ... with { type: 'json' }` は JSON を直接 import する ESM の構文）。
 const argv = yargs(hideBin(process.argv))
   .option('s', {
     alias: 'skip-npm-install-build',
@@ -61,6 +71,7 @@ const argv = yargs(hideBin(process.argv))
     description: 'prune dangling images after the build',
   }).argv;
 
+// 【補足】サンドボックスコマンドが判定できなければ、CI ではエラー終了、ローカルでは警告のみで正常終了する。
 let sandboxCommand;
 try {
   sandboxCommand = execSync('node scripts/sandbox_command.js')
@@ -117,14 +128,24 @@ if (!argv.s) {
 // only way to see it was to re-run the whole build by hand. CI always streams
 // it; interactive runs stay quiet but keep the output so a failure can print
 // it.
+//
+// 日本語
+// イメージのビルドはこのスクリプトで最も時間のかかる工程だが、以前は VERBOSE が設定されていない限り出力を捨てていた。
+// 失敗すると `stdout: null` の execSync スタックトレースしか出ず、Dockerfile 内で実際に失敗した行
+// （パッケージングのガード、apt の失敗、OOM による強制終了など）が失われ、確認するにはビルド全体を手で
+// やり直すしかなかった。CI では常に出力を流し、対話実行では静かにしつつ出力を保持して、失敗時に表示できるようにする。
 const streamBuildOutput = Boolean(process.env.VERBOSE || process.env.CI);
 const buildStdio = streamBuildOutput ? 'inherit' : ['ignore', 'pipe', 'pipe'];
 // A non-verbose build still writes megabytes of layer progress. execSync kills
 // the child once maxBuffer is exceeded, so this has to clear a real build's
 // output by a wide margin — otherwise capturing it would itself fail the build.
+// 詳細表示なしのビルドでも、レイヤーの進捗出力が数 MB 書き出される。execSync は maxBuffer を超えると子プロセスを
+// 強制終了するので、実際のビルド出力を十分な余裕をもって収められる大きさ（128MB）にしておく必要がある。
+// そうしないと、出力を取り込むこと自体がビルドを失敗させてしまう。
 const BUILD_OUTPUT_MAX_BUFFER = 128 * 1024 * 1024;
 const BUILD_OUTPUT_TAIL_LINES = 200;
 
+// 【補足】ビルド失敗時、execSync のエラーオブジェクトに入っている stdout/stderr を結合し、末尾 200 行だけ表示する。
 function printCapturedBuildOutput(error) {
   const captured = [error?.stdout, error?.stderr]
     .map((stream) => stream?.toString() ?? '')
@@ -142,6 +163,7 @@ function printCapturedBuildOutput(error) {
 }
 
 // Determine the appropriate shell based on OS
+// OS に応じて使うシェルを決める
 const isWindows = os.platform() === 'win32';
 const shellToUse = isWindows ? 'powershell.exe' : '/bin/bash';
 
@@ -155,11 +177,15 @@ function buildImage(imageName, dockerfile) {
     if (isWindows) {
       // PowerShell doesn't support <() process substitution.
       // Create a temporary auth file that we will clean up after.
+      // PowerShell は <() のプロセス置換をサポートしていない。
+      // 代わりに一時的な認証ファイルを作り、後で削除する。
+      // 【補足】podman に空の認証情報（{}）を渡すことで、ユーザーのレジストリ認証情報を使わずにビルドさせる【推測】。
       tempAuthFile = join(os.tmpdir(), `qwen-auth-${Date.now()}.json`);
       writeFileSync(tempAuthFile, '{}');
       buildCommandArgs = `--authfile="${tempAuthFile}"`;
     } else {
       // Use bash-specific syntax for Linux/macOS
+      // Linux/macOS では bash 固有の構文（プロセス置換）を使う
       buildCommandArgs = `--authfile=<(echo '{}')`;
     }
   }
@@ -186,12 +212,15 @@ function buildImage(imageName, dockerfile) {
     console.log(`built ${finalImageName}`);
 
     // If an output file path was provided via command-line, write the final image URI to it.
+    // コマンドラインで出力ファイルのパスが指定されていれば、最終的なイメージ URI をそこへ書き込む。
     if (argv.outputFile) {
       console.log(
         `Writing final image URI for CI artifact to: ${argv.outputFile}`,
       );
       // The publish step only supports one image. If we build multiple, only the last one
       // will be published. Throw an error to make this failure explicit if the file already exists.
+      // publish 工程は 1 つのイメージにしか対応していない。複数ビルドすると最後の 1 つだけが公開されてしまう。
+      // ファイルが既に存在する場合はエラーを投げ、この失敗を明示的にする。
       if (existsSync(argv.outputFile)) {
         throw new Error(
           `CI artifact file ${argv.outputFile} already exists. Refusing to overwrite.`,
@@ -207,6 +236,7 @@ function buildImage(imageName, dockerfile) {
     throw error;
   } finally {
     // If we created a temp file, delete it now.
+    // 一時ファイルを作っていたら、ここで削除する。
     if (tempAuthFile) {
       rmSync(tempAuthFile, { force: true });
     }

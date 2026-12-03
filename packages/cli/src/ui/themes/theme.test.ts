@@ -8,6 +8,12 @@ import { describe, it, expect } from 'vitest';
 import * as themeModule from './theme.js';
 import { themeManager } from './theme-manager.js';
 
+// 【補足】このファイルの役割: theme.ts のカスタムテーマ検証関数 validateCustomTheme() と、
+// themeManager.loadCustomThemes() による不足色の補完を検証する単体テスト。
+// ユーザーが settings.json に書いたカスタムテーマは型チェックされずに読み込まれるため、
+// 名前の妥当性（空白のみ・51 文字以上は不可）や、後から追加された任意色
+// （DiffAdded / DiffRemoved）が無い古い定義の扱いを確認している。
+
 const { validateCustomTheme } = themeModule;
 type CustomTheme = themeModule.CustomTheme;
 
@@ -89,6 +95,7 @@ describe('themeManager.loadCustomThemes', () => {
     const result = themeManager.getTheme('Legacy Custom Theme')!;
 
     // Should use DEFAULT_THEME (QwenDark) values for missing fields
+    // 不足しているフィールドには DEFAULT_THEME（QwenDark）の値が使われるはず
     expect(result.colors.DiffAdded).toBe('#AAD94C');
     expect(result.colors.DiffRemoved).toBe('#F26D78');
     expect(result.colors.AccentBlue).toBe(legacyTheme.AccentBlue);

@@ -75,9 +75,24 @@ use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver, ToolR
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_MINIMIZE};
 
+// 【補足】このファイルの役割: WPF 製のテストアプリ（test-apps/harness-wpf）に対し、cua-driver の読み取り・操作ツールが
+// Windows の様々な UI 構成（通常ボタン、モーダル、所有ウィンドウ、レイヤードウィンドウ、ネイティブ子 HWND など）で
+// 正しく動くかを、実機 E2E で網羅的に確認する。対になる WinUI3 版は harness_winui3_test.rs。
+// テストの読み方:
+// - 各テストは run_case（下の「共通のドライバーセッション補助関数」）に CaseSpec と本体クロージャを渡す形。
+//   CaseSpec のヘルパー native_readonly_case / native_background_case / native_foreground_case が、
+//   読み取りのみ / 背面配信 / 前面配信 のどの契約かを表す（cua-driver-testkit の e2e.rs）。
+// - 操作結果は、アプリが UIA ツリー上に出すミラー文字列（counter=1、agreed=True など）や、
+//   CUA_E2E_FIXTURE_STATE_PATH で指定した JSON ファイル（アプリ自身が状態を書き出す）で確認する。
+//   ドライバーの「成功しました」という自己申告だけでは合格にしないのが基本方針。
+// - Targeting は要素の狙い方（Ax=アクセシビリティ要素番号/トークン、Px=スクリーンショット上のピクセル座標）、
+//   DriverRoute はドライバー内部で期待する配信経路（UiaInvoke、PostMessage など）を表す。
+
 // ── harness launcher ─────────────────────────────────────────────────────────
 // ハーネスの起動
 
+// 【補足】ハーネスの実行ファイルパス。環境変数 HARNESS_WPF_EXE が既存ファイルを指していれば優先し、
+// 無ければ test-apps/harness-wpf 以下の既定のビルド先を使う。
 fn harness_exe() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_WPF_EXE") {
         let pb = PathBuf::from(p);
@@ -107,6 +122,9 @@ fn launch_harness(driver: &mut McpDriver) -> Option<u32> {
     launch_harness_with_state_file(driver, None)
 }
 
+// 【補足】state_path を指定すると、環境変数 CUA_E2E_FIXTURE_STATE_PATH でアプリに渡す。
+// アプリは各コントロールの状態をこの JSON ファイルに書き出すので、テストは UIA を経由せずに
+// 「アプリ側から見た真の状態」を確認できる（ドライバーの読み取り結果と独立した裏取りになる）。
 fn launch_harness_with_state_file(
     driver: &mut McpDriver,
     state_path: Option<&std::path::Path>,
@@ -157,6 +175,9 @@ fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
     )
 }
 
+// 【補足】AutomationId から element_token（要素を指す不透明な文字列）を取り出す。
+// 手順: ツリーのテキストから id=<identifier> の行の [index] を探す → structuredContent.elements の中で
+// 同じ element_index を持つ要素を探す → その element_token を返す。見つからなければ panic。
 fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
     let index = ax::element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
@@ -172,6 +193,8 @@ fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
         .to_owned()
 }
 
+// 【補足】失敗時のメッセージ用。スナップショットのうち needles（大文字小文字を無視）を含む行だけを抜き出して
+// " / " で連結する。該当行が無ければ先頭 80 行を返す。巨大なツリー全体を出力せず、原因調査に必要な部分だけ見せるため。
 fn snapshot_lines_containing(text: &str, needles: &[&str]) -> String {
     let mut lines = Vec::new();
     for line in text.lines() {
@@ -190,12 +213,16 @@ fn snapshot_lines_containing(text: &str, needles: &[&str]) -> String {
     }
 }
 
+// 【補足】marker を含む最初の行を返す。`<'a>` はライフタイム注釈で、「戻り値の &str は引数 text の一部を
+// 借りたものであり、text より長生きしない」ことをコンパイラに伝える（Java には無い Rust 固有の概念）。
 fn fixture_state_line<'a>(text: &'a str, marker: &str) -> &'a str {
     text.lines()
         .find(|line| line.contains(marker))
         .unwrap_or_else(|| panic!("fixture state marker {marker:?} missing from snapshot"))
 }
 
+// 【補足】list_windows からウィンドウの画面上の位置とサイズ (x, y, width, height) を取得する。
+// ピクセル座標指定（Px）のテストで、要素の画面座標をスクリーンショット上の座標に変換するのに使う。
 fn window_bounds(driver: &mut McpDriver, pid: u32, wid: u64) -> (f64, f64, f64, f64) {
     let response = driver.call("list_windows", serde_json::json!({ "pid": pid as i64 }));
     let window = response.structured()["windows"]
@@ -229,6 +256,13 @@ fn pixel_center(state: &ToolResponse, target_id: &str, window: (f64, f64, f64, f
     (x + width / 2.0, y + height / 2.0)
 }
 
+// 【補足】AutomationId で指定した要素の矩形を、スクリーンショット画像上のピクセル座標に変換する。
+// 1. スナップショットの elements から要素の frame（画面座標 x, y, w, h）を取得する。
+// 2. スクリーンショット画像のサイズ ÷ ウィンドウサイズで縮尺（scale_x, scale_y）を求める。
+//    DPI スケーリングや max_image_dimension による縮小で、画面座標と画像座標は一致しないため。
+// 3. 要素の中心をウィンドウ左上基準に直して縮尺を掛け、幅・高さも縮尺してから左上座標に戻す。
+// 4. 変換後の矩形がスクリーンショットの範囲内に収まっていることを確認する。
+// LLM はスクリーンショットを見て座標を指定するので、テストも同じ座標系で click を送る必要がある。
 fn pixel_frame(
     state: &ToolResponse,
     target_id: &str,
@@ -272,6 +306,9 @@ fn pixel_frame(
     (x, y, width, height)
 }
 
+// 【補足】アプリが書き出す状態 JSON（fixture state）の state[id].text が expected になるまで、
+// 最大 3 秒 50ms 間隔で待つ。ファイルが書きかけで JSON として壊れている瞬間もありうるので、
+// 読み込み・パースの失敗は無視して再試行する。
 fn wait_for_fixture_file_text(path: &std::path::Path, id: &str, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -294,6 +331,8 @@ fn wait_for_fixture_file_text(path: &std::path::Path, id: &str, expected: &str) 
 // ── tests ────────────────────────────────────────────────────────────────────
 // テスト
 
+// 【補足】スモークテスト。AX ツリーに主要ボタンの AutomationId、マーカー文字列、初期状態
+// （counter=0, accel_fired=0）、ネイティブ Win32 の子ボタンが含まれることを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_smoke() {
@@ -336,6 +375,10 @@ fn harness_wpf_smoke() {
     );
 }
 
+// 【補足】get_window_state の query 引数（要素を絞り込む検索語）の検証。
+// 絞り込み後の件数 returned_element_count が全体 total_element_count より少なく、elements 配列の長さと一致し、
+// 絞り込んだ要素からも element_token が取れることを確認する。巨大な UI ツリーをそのまま LLM に渡すと
+// トークンを大量に消費するため、必要な要素だけ返す機能が正しく働くことが重要。
 #[test]
 #[ignore]
 fn harness_wpf_query_projects_structured_elements() {
@@ -382,6 +425,10 @@ fn harness_wpf_query_projects_structured_elements() {
     );
 }
 
+// 【補足】古くなった element_token が拒否されることの検証。
+// 1. 1 回目のスナップショットから btn-increment のトークンを取る → 2. もう一度スナップショットを取る（世代が進む）
+// → 3. 古いトークンで click すると stale_element_token で拒否される → 4. カウンターが 0 のまま（実際に押されていない）。
+// 画面が変わった後の古い参照で別の要素を押してしまう事故を防ぐ「安全側に倒す（fail closed）」設計の確認。
 #[test]
 #[ignore]
 fn harness_wpf_stale_element_token_fails_closed() {
@@ -439,6 +486,10 @@ where
     Some(f(pid, wid, &mut driver))
 }
 
+// 【補足】ケース実行の共通入口。execute_case（宣言の書き出し・パニック捕捉・合否判定）の中で
+// with_named_session によりドライバーとアプリを起動して本体を呼ぶ。
+// 録画開始はここでは読み取り専用ケース（Delivery::NotApplicable）だけ。前面・背面ケースは
+// 本体や observe_background の中で、準備が整ってから録画を始める（準備中の画面を証跡に混ぜないため）。
 fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation) {
     let cell_id = case.cell_id.clone();
     let delivery = case.delivery;
@@ -454,6 +505,9 @@ fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut McpDriver) -> Obser
     });
 }
 
+// 【補足】前面配信（delivery_mode="foreground"）ケース用ラッパー。native_foreground_case の判定項目
+// （FixtureState）に extra_oracles を追加・重複除去して宣言する。本体は合格した判定項目のリストを返し、
+// ここで FixtureState を足して「配信成功」の Observation にする。
 fn run_foreground_case(
     action: &str,
     targeting: Targeting,
@@ -472,6 +526,8 @@ fn run_foreground_case(
     });
 }
 
+// 【補足】背面配信ケース用ラッパー（要素指定 Ax のみ）。run_with_background_oracles で
+// sentinel を前面に置いた状態で本体を実行し、ユーザー画面を乱していないかを同時に判定する。
 fn run_background_case(
     action: &str,
     route: DriverRoute,
@@ -494,6 +550,10 @@ fn run_background_case(
     );
 }
 
+// 【補足】run_background_case と似ているが、本体の戻り値（ツール応答など）をテスト側で受け取りたい場合に使う版。
+// 1. sentinel（前面監視ウィンドウ）を起動 → 2. 対象ウィンドウが sentinel の背後に隠れていることを確認 →
+// 3. 録画開始 → 4. action を実行しつつフォーカス・Z 順序・カーソル・入力漏れを観測 →
+// 5. 4 つの判定項目がすべて合格リストにあることを確認して (action の戻り値, 合格リスト) を返す。
 fn observe_background<R>(
     driver: &mut McpDriver,
     pid: u32,
@@ -531,6 +591,8 @@ fn observe_background<R>(
     (result, passed)
 }
 
+// 【補足】Ax 指定の背面配信セルを作る。native_background_case とほぼ同じだが、cell_id を
+// "windows-wpf-<action>-ax-background" に固定している（下のテストで spawn_named に同じ名前を渡して録画名を揃えるため）。
 fn background_case(action: &str, route: DriverRoute) -> CaseSpec {
     CaseSpec::delivered(
         format!("windows-wpf-{action}-ax-background").replace('_', "-"),
@@ -551,6 +613,8 @@ fn background_case(action: &str, route: DriverRoute) -> CaseSpec {
     )
 }
 
+// 【補足】testkit の Observation::delivered_with_fixture_state と同じ処理のローカル版
+// （合格リストに FixtureState を足し、並べ替えて重複を除き、「配信成功」とする）。
 fn delivered_with_fixture_state(mut passed: Vec<OracleKind>) -> Observation {
     passed.push(OracleKind::FixtureState);
     passed.sort();
@@ -558,6 +622,8 @@ fn delivered_with_fixture_state(mut passed: Vec<OracleKind>) -> Observation {
     Observation::delivered(passed, Evidence::default())
 }
 
+// 【補足】最も基本的な背面クリック。btn-increment を UIA Invoke（DriverRoute::UiaInvoke）で背面のまま押し、
+// カウンター表示が counter=1 に進むこと、およびユーザー画面を乱していないことを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_counter_invoke() {
@@ -597,6 +663,14 @@ fn harness_wpf_counter_invoke() {
     );
 }
 
+// 【補足】最小化されたウィンドウの要素を背面クリックしようとしたとき、ドライバーが
+// window_minimized で「正直に拒否」し、しかも副作用が一切無いことを確認する。手順:
+// 1. 状態 JSON 付きでアプリを起動し、counter=0 を確認、要素番号を取得しておく。
+// 2. sentinel を起動してから Win32 の ShowWindow(SW_MINIMIZE) で対象を最小化する。
+// 3. observe_desktop（デスクトップ全体の安定性を観測）の中で背面クリックを送る。
+// 4. 応答が status=refused / code=window_minimized であること、ウィンドウが最小化のまま（勝手に復元していない）、
+//    カウンターも 0 のまま（実は押していた、ではない）であることを確認する。
+// 最小化ウィンドウを操作するには復元が必要でユーザーの画面を乱すため、黙って復元せずに拒否するのが仕様。
 #[test]
 #[ignore]
 fn harness_wpf_minimized_element_click_refuses_without_side_effects() {
@@ -686,6 +760,12 @@ fn harness_wpf_minimized_element_click_refuses_without_side_effects() {
     });
 }
 
+// 【補足】ピクセル座標指定（Targeting::Px）の背面クリック。LLM がスクリーンショットを見て座標でクリックする状況を再現する。
+// 1. 要素 border-click-target のスクリーンショット上の中心座標を pixel_center で計算する。
+// 2. まず前面クリック（geometry probe）で同じ座標を押し、clicks=1 になることを確認する。
+//    これで「座標計算自体は正しい」ことを先に保証し、後の背面クリックの失敗原因を座標ずれと切り分ける。
+// 3. 同じ座標で背面クリックし、action_route が accessibility（座標から UIA 要素を特定して操作した）であること、
+//    clicks=2 と last_action=left_click が状態 JSON に反映されることを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_left_click_px_background() {
@@ -752,6 +832,9 @@ fn harness_wpf_left_click_px_background() {
     });
 }
 
+// 【補足】前面配信の type_text。txt-input に "harness-typed" を入力し、ミラー表示に反映されることと、
+// 起動時にフォーカスを持っていた別の入力欄（おとり）に文字が漏れていないことを確認する。
+// DriverRoute::WindowsSendInput は、ウィンドウを前面にして OS の SendInput（実際のキー入力の合成）で送る経路。
 #[test]
 #[ignore]
 fn harness_wpf_type_text() {
@@ -798,6 +881,8 @@ fn harness_wpf_type_text() {
                 "TextBox mirror did not reflect typed text. Mirror/input lines: {:?}",
                 mirror_lines
             );
+            // 【補足】おとり（decoy）の検証。起動時にフォーカスがあった txt-deferred-input に文字が入っていないこと、
+            // つまりフォーカスを移しきる前に入力してしまう（入力が別の欄に漏れる）不具合が無いことを確認する。
             let decoy_idx = ax::element_index_by_id(text, "txt-deferred-input")
                 .expect("txt-deferred-input not in post-action snapshot");
             let decoy = post.structured()["elements"]
@@ -818,6 +903,8 @@ fn harness_wpf_type_text() {
     );
 }
 
+// 【補足】set_value（UIA ValuePattern で値を直接書き込む）を背面で実行し、TextBox のミラー表示が
+// via-uia-setvalue に変わることを確認する。キー入力を合成しないので、背面でも確実に届く経路。
 #[test]
 #[ignore]
 fn harness_wpf_set_value() {
@@ -858,6 +945,13 @@ fn harness_wpf_set_value() {
     );
 }
 
+// 【補足】「書き込みの反映が遅れる（deferred）」入力欄への背面 type_text の扱いを検証する。
+// txt-deferred-input はアプリが値を少し遅れて公開する作りになっており、ドライバーは書き込み直後に読み戻しても確認できない。
+// その場合の正しい応答は:
+//   - action_effect = "unverifiable"（成功とも失敗とも断定しない）、action_route = "accessibility"
+//   - escalation（「前面で再試行せよ」等の提案）を含めない。すぐ再試行すると二重入力になるため。
+// 少し待って新しいスナップショットを取ると deferred_mirror=deferred-once（ちょうど 1 回だけ書かれた）になっていることを確認する。
+// テスト名のとおり、「再試行する前に新しいスナップショットで状態を確かめるべき」というエージェント向けの契約の確認。
 #[test]
 #[ignore]
 fn harness_wpf_deferred_type_text_requires_fresh_snapshot_before_retry() {
@@ -919,6 +1013,13 @@ fn harness_wpf_deferred_type_text_requires_fresh_snapshot_before_retry() {
 // exercises the click-event-handling path itself, not the
 // background-delivery path (which the counter_invoke test already
 // covers via UIA Invoke).
+//
+// 日本語
+// テストを連続実行するモード（多数のハーネスを順に起動・終了する）では、WPF ウィンドウの入力処理が
+// 背面から PostMessage で送ったイベントを取りこぼすことがある。単独なら再現性よく通るが、一括実行では時々失敗する。
+// そこで `bring_to_front` で一度だけ前面への切り替えを済ませ、クリックのテストが背面配信の経路ではなく
+// クリックイベントの処理経路そのものを検証するようにする（背面配信は counter_invoke テストが UIA Invoke で検証済み）。
+// 【補足】前面に出した後に録画を開始するので、前面切り替えの動きは証跡の録画に入らない。
 fn focus_harness(driver: &mut McpDriver, pid: u32, wid: u64) {
     let _ = driver.call(
         "bring_to_front",
@@ -930,6 +1031,7 @@ fn focus_harness(driver: &mut McpDriver, pid: u32, wid: u64) {
     driver.start_behavior_recording();
 }
 
+// 【補足】前面配信の右クリック。border-click-target を右クリックし、アプリの last_action=right_click で確認する。
 #[test]
 #[ignore]
 fn harness_wpf_right_click() {
@@ -977,6 +1079,7 @@ fn harness_wpf_right_click() {
     );
 }
 
+// 【補足】前面配信のダブルクリック。2 回目のクリックがダブルクリックとして認識され、last_action=double_click になることを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_double_click() {
@@ -1025,6 +1128,10 @@ fn harness_wpf_double_click() {
     );
 }
 
+// 【補足】背面での F5 キー（アプリのショートカット＝アクセラレーター）送信は拒否されるべき、という検証。
+// expecting_refusal で「BackgroundUnavailable での拒否が正解」と宣言し、応答がエラーで構造化コードを持つこと、
+// アクセラレーターが発火していない（accel_fired=0 のまま）ことを確認する。
+// 「送ったけど届いたか分からない成功」を返すと、エージェントは成功したと誤解して次へ進んでしまうため。
 #[test]
 #[ignore]
 fn harness_wpf_press_key_accelerator() {
@@ -1072,6 +1179,8 @@ fn harness_wpf_press_key_accelerator() {
     );
 }
 
+// 【補足】前面配信での修飾キー付きショートカット（Ctrl+Shift+H）。前面なら正しく届き、accel_fired=1 になることを確認する。
+// 上の背面拒否テストと対になり、「前面では届く、背面では正直に拒否する」の両面を押さえている。
 #[test]
 #[ignore]
 fn harness_wpf_press_key_letter_accelerator() {
@@ -1109,6 +1218,9 @@ fn harness_wpf_press_key_letter_accelerator() {
     );
 }
 
+// 【補足】背面スクロール。初期値 scroll_offset=0 を確認 → ScrollViewer 内を前面クリックしてスクロール対象を決める →
+// 背面で 5 行下へスクロール → scroll_offset が 0 以外に進んだことを確認する。
+// 準備のクリックは observe_background の外で行うので、背面配信の判定（フォーカス等）には含まれない。
 #[test]
 #[ignore]
 fn harness_wpf_scroll() {
@@ -1188,6 +1300,10 @@ fn harness_wpf_scroll() {
     );
 }
 
+// 【補足】モーダル MessageBox の扱い。ボタンで MessageBox を開く → list_windows で同じ PID の別トップレベル
+// ウィンドウ（タイトル "Harness MessageBox"）として見つかる → その UIA ツリーに OK / Cancel がある →
+// Cancel を押して閉じる、までを確認する。モーダルが開くと親ウィンドウは操作を受け付けないため、
+// エージェントがモーダルを見つけて閉じられないと作業が詰まってしまう。
 #[test]
 #[ignore]
 fn harness_wpf_modal_messagebox() {
@@ -1258,6 +1374,8 @@ fn harness_wpf_modal_messagebox() {
 
             // Dismiss by clicking Cancel in the modal.
             // モーダルダイアログ内の Cancel をクリックして閉じる。
+            // 【補足】ツリーのテキスト行（例: `[3] Button "Cancel" ...`）から、角括弧内の要素番号を手で切り出して数値に変換する。
+            // `?` はクロージャ内で None を即座に返す演算子で、括弧が見つからなければ None → expect で panic になる。
             let cancel_idx = modal_text
                 .lines()
                 .find(|l| l.contains("\"Cancel\"") && l.contains('['))
@@ -1287,6 +1405,8 @@ fn harness_wpf_modal_messagebox() {
     );
 }
 
+// 【補足】所有ウィンドウ（owned window: 親ウィンドウに所有される別のトップレベルウィンドウ）の検出。
+// ボタンで所有ポップアップを開き、list_windows で同じ PID の別ウィンドウとして見つかり、その中身を UIA で読めることを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_owned_popup() {
@@ -1347,6 +1467,10 @@ fn harness_wpf_owned_popup() {
     );
 }
 
+// 【補足】レイヤードウィンドウ（WS_EX_LAYERED: 半透明や形状付きウィンドウ用の Win32 スタイル）の画面キャプチャー検証。
+// PrintWindow API はレイヤードウィンドウを真っ黒に撮ることがあるため、ドライバーは WGC（Windows Graphics Capture）に
+// 切り替える必要がある。capture_mode="vision"（画像のみ）で撮った PNG を base64 デコードし、
+// RGB のいずれかが 12 を超える（ほぼ黒ではない）ピクセルが 1 つでもあれば合格とする（判定項目は Pixels）。
 #[test]
 #[ignore]
 fn harness_wpf_layered_popup_capture() {
@@ -1460,6 +1584,19 @@ fn harness_wpf_slider_drag() {
     // bring_to_front first to make the harness foreground (via
     // AttachThreadInput), then SendInput's own SetForegroundWindow is a
     // no-op success.
+    //
+    // 日本語
+    // SendInput を使うドラッグ経路の回帰テスト。PostMessage によるドラッグでは GetKeyState（キー・マウスボタンの
+    // 押下状態）が更新されないため、GetKeyState 経由で Mouse.LeftButton を調べる WPF の Thumb ドラッグ処理は
+    // ボタンが押されたままだと認識せず、つまみ（thumb）が動かない。delivery_mode:"foreground" にすると
+    // send_drag_synthesized を通り、システムの入力キューを経由するので GetKeyState も更新され、つまみが実際に追従する。
+    //
+    // 前面ロックの注意点: デーモンプロセスが前面を切り替える際、UIAccess 権限を持たないプロセスからの
+    // SetForegroundWindow は拒否されることがある。そこで先に bring_to_front（AttachThreadInput を利用）で
+    // ハーネスを前面にしておけば、SendInput 自身の SetForegroundWindow は「既に前面なので何もせず成功」になる。
+    //
+    // 【補足】ドラッグ座標は pixel_frame で実際の UIA 枠から計算し、スライダー幅の 5% 地点から 90% 地点まで、
+    // 700ms・40 ステップで動かす。応答テキストが ✅ で始まることを成功の印として確認している。
     run_foreground_case(
         "slider_drag",
         Targeting::Px,
@@ -1516,6 +1653,9 @@ fn harness_wpf_slider_drag() {
     );
 }
 
+// 【補足】上のドラッグを背面（delivery_mode="background"）で行うと、届けられないので background_unavailable で
+// 拒否されるべき、という検証。拒否の前後でアプリの slider_value 行が変わっていない（副作用が無い）ことも確認する。
+// 座標は固定値（44,304 → 330,304）だが、拒否されることが前提なので実際の位置精度は問わない。
 #[test]
 #[ignore]
 fn harness_wpf_slider_drag_background_refusal() {
@@ -1569,6 +1709,9 @@ fn harness_wpf_slider_drag_background_refusal() {
     });
 }
 
+// 【補足】スライダー内部の IncreaseLarge ボタン（ページ単位で値を増やす部品）を背面で 3 回 UIA Invoke し、
+// slider_value が 0 から進むことを確認する。同じスナップショットの番号を 3 回使い回しているのは、
+// Invoke してもツリー構造が変わらず番号が有効なままだから【推測】。
 #[test]
 #[ignore]
 fn harness_wpf_slider_increase_large() {
@@ -1619,6 +1762,7 @@ fn harness_wpf_slider_increase_large() {
     );
 }
 
+// 【補足】チェックボックスを前面クリックし、agreed=True になることを確認する（理由は本体内のコメント参照）。
 #[test]
 #[ignore]
 fn harness_wpf_checkbox_toggle() {
@@ -1637,6 +1781,14 @@ fn harness_wpf_checkbox_toggle() {
             // don't support it the PostMessage fallback path runs. Use
             // delivery_mode:"foreground" to land a SendInput click that WPF
             // recognises as a real user click and processes through Toggle.
+            //
+            // 日本語
+            // CheckBox が公開するのは UIA の TogglePattern（actions=[toggle]）で、Invoke ではない。
+            // cua-driver の click ツールはまず UIA Invoke を試し、対応していない要素では PostMessage による代替経路を使う。
+            // そこで delivery_mode:"foreground" を指定して SendInput でクリックし、WPF に実際のユーザー操作として
+            // 認識させて Toggle の処理を通す。
+            // 【推測】harness_winui3_test.rs の説明では click は現在 Invoke → Toggle → SelectionItem → ExpandCollapse の順に
+            // 試すとあるので、上の「Invoke の次は PostMessage」という説明は古い可能性がある。
             let resp = driver.call(
                 "click",
                 serde_json::json!({
@@ -1663,6 +1815,7 @@ fn harness_wpf_checkbox_toggle() {
     );
 }
 
+// 【補足】ラジオボタン rdo-high を前面クリックし、prio=High になることを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_radio_select() {
@@ -1704,6 +1857,9 @@ fn harness_wpf_radio_select() {
     );
 }
 
+// 【補足】コンボボックスの選択を背面で行う 2 段階操作。1) click に action="expand" を付けてドロップダウンを開く →
+// 2) 開いた後に項目が UIA ツリーに現れるのでスナップショットを取り直す → 3) cbo-item-orange をクリック →
+// color=orange を確認。古いスナップショットの番号は使えないため、snap2 の snapshot_id を使っている点に注意。
 #[test]
 #[ignore]
 fn harness_wpf_combo_select() {
@@ -1762,6 +1918,7 @@ fn harness_wpf_combo_select() {
     );
 }
 
+// 【補足】リストボックスの項目（lst-cherry）を前面クリックし、selected=cherry になることを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_listbox_select() {
@@ -1805,6 +1962,11 @@ fn harness_wpf_listbox_select() {
     );
 }
 
+// 【補足】修飾キー付きクリック（Ctrl+クリックで複数選択に追加）の検証。手順:
+// 1. apple を普通にクリックして選択する。
+// 2. banana を背面の Ctrl+クリックで試す → 背面では修飾キーを確実に届けられないため background_unavailable で拒否され、
+//    選択が apple のまま変わらないこと（Ctrl が抜けて「banana だけ選択」に置き換わる事故が無いこと）を確認する。
+// 3. 前面で Ctrl+クリックすると selected=apple,banana となり、既存の選択を保ったまま追加されることを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_modified_click_preserves_selection() {
@@ -1891,6 +2053,10 @@ fn harness_wpf_modified_click_preserves_selection() {
     );
 }
 
+// 【補足】invoke_menu（メニューパスでメニュー項目を実行するツール）の検証。
+// 1. 存在しないパス ["Window","Arrange","Missing"] はエラーになり、何も実行されない（menu_action=none のまま）。
+// 2. 正しいパス ["Window","Arrange","Left"] は成功し、action_effect は unverifiable（メニュー実行の結果はドライバーから
+//    確認できないため断定しない）。その後アプリ側の表示 menu_action=window_arrange_left で実際に実行されたことを確認する。
 #[test]
 #[ignore]
 fn harness_wpf_invoke_menu_live_path() {

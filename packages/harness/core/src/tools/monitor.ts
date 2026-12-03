@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Monitor ツールの実装。LLM がシェルコマンド（例: `tail -f log | grep ERROR`）を
+// バックグラウンドで起動し、その標準出力の 1 行 1 行を「イベント」として通知として受け取れるようにする。
+// エージェントはポーリングや sleep をせずに作業を続け、イベントが来ると次のターンで通知が差し込まれる。
+// 主な連携先:
+// - services/shellExecutionService.ts: コマンド実行とバックグラウンド化
+// - services/monitorEventPipeline.ts: stdout を行単位のイベントに分割し、流量過多なら停止を指示
+// - services/messageQueueManager.ts: 通知をエージェントの入力キューへ積む（enqueuePendingNotification）
+// - ExecutionLifecycleService: タイムアウトや過負荷時のプロセス停止
+
 import { MODEL_ONLY_HINTS } from '../codemode/types.js';
 import {
   BaseDeclarativeTool,
@@ -33,10 +42,14 @@ import { getCwd } from '../utils/Shell.js';
 import { runLogger } from '../utils/runLogger.js';
 import { isRemoteWorkerMode } from '../utils/headless.js';
 
+// 【補足】タイムアウト関連の定数（ミリ秒）。既定 5 分、上限 1 時間、リモートワーカーモードでの上限 30 分。
+// `300_000` の `_` は数値の桁区切り（Java と同じ書き方）。
 export const MONITOR_DEFAULT_TIMEOUT_MS = 300_000;
 export const MONITOR_MAX_TIMEOUT_MS = 3_600_000;
 export const MONITOR_REMOTE_MAX_TIMEOUT_MS = 1_800_000;
 
+// 【補足】LLM が渡す引数。command=監視コマンド、description=通知に表示する説明、
+// timeout_ms=打ち切りまでの時間、persistent=true ならセッション終了（または TaskStop）まで動かし続ける。
 export interface MonitorToolParams {
   command: string;
   description: string;
@@ -44,12 +57,15 @@ export interface MonitorToolParams {
   persistent?: boolean;
 }
 
+// 【補足】起動結果。taskId は TaskStop 等で停止するときに使う ID。persistent のとき timeoutMs は 0。
 export interface MonitorStartResult {
   taskId: string;
   timeoutMs: number;
   persistent: boolean;
 }
 
+// 【補足】LLM に提示する引数の JSON Schema。`as const` で 'object' などをリテラル型として固定し、
+// スキーマ型の期待（type: 'object' 等の文字列リテラル）に合わせている。
 const MONITOR_PARAMETER_SCHEMA = {
   type: 'object' as const,
   additionalProperties: false,
@@ -81,6 +97,9 @@ const MONITOR_PARAMETER_SCHEMA = {
   required: ['command', 'description'] as const,
 };
 
+// 【補足】リモートワーカーモード（クラウド上で動くヘッドレス実行）では無期限の監視を許さない。
+// persistent を false にし、タイムアウトを最大 30 分に制限する（persistent 指定時はちょうど 30 分）。
+// リソースを持ったまま放置されるのを防ぐため。それ以外のモードでは引数をそのまま返す。
 export function applyMonitorRemoteTimeoutCap(params: {
   timeout_ms: number;
   persistent: boolean;
@@ -94,6 +113,8 @@ export function applyMonitorRemoteTimeoutCap(params: {
   };
 }
 
+// 【補足】Monitor ツール 1 回分の呼び出し。executeWithContext（ToolUseContext 付き）と
+// execute（AbortSignal のみ。古い呼び出し経路向け）の両方から start() に集約している。
 class MonitorInvocation extends BaseToolInvocation<MonitorToolParams, ToolResult> {
   constructor(
     private readonly config: Config,
@@ -120,6 +141,16 @@ class MonitorInvocation extends BaseToolInvocation<MonitorToolParams, ToolResult
     });
   }
 
+  // 【補足】監視の起動手順:
+  // 1. タイムアウトを 1 秒〜1 時間に丸め、リモートモードの上限を適用する。
+  // 2. emitMonitorEvent: 1 イベントを XML 形式の通知にして、そのエージェント宛ての入力キューに積む
+  //    （priority 'next' ＝次のターンで処理）。
+  // 3. MonitorEventPipeline を作る。出力が多すぎて過負荷になったらプロセスを kill する。
+  // 4. ShellExecutionService.execute() でコマンドを起動（stdout をパイプラインへ流す。ページャは cat に固定し、
+  //    cd による作業ディレクトリ変更は禁止）。
+  // 5. すぐにバックグラウンド化してタスクレジストリに登録し、ツール呼び出し自体は即座に返る。
+  // 6. persistent でなければタイマーで期限切れ時に通知 + kill する。
+  // 7. プロセス終了時にタイマー解除とパイプラインのクローズを行う（finalizeMonitor）。
   private async start(ctx: ToolUseContext): Promise<ToolResult> {
     const requestedTimeout = Math.min(
       Math.max(this.params.timeout_ms ?? MONITOR_DEFAULT_TIMEOUT_MS, 1_000),
@@ -134,6 +165,8 @@ class MonitorInvocation extends BaseToolInvocation<MonitorToolParams, ToolResult
       ctx.customContext ?? getCustomContextFromContext(),
     );
     const taskId = createLocalBashTaskId();
+    // 【補足】プロセス ID は起動後にしか分からないが、パイプラインの停止コールバックは起動前に作る必要がある。
+    // そのため後から値を入れられる「参照用の箱」（React の useRef と同じ発想）を用意している。
     const executionIdRef: { current?: number } = {};
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -242,6 +275,11 @@ class MonitorInvocation extends BaseToolInvocation<MonitorToolParams, ToolResult
     // event pipeline at startup, so no stdout event was ever delivered.
     // Finalize on the real process exit instead, and keep the handle-based
     // finalization only for executions that never reached the background.
+    // `handle.result` はライフサイクルの Promise で、上の ShellExecutionService.background() が
+    // 監視プロセスの終了よりずっと前に `backgrounded: true` で即座に resolve させる。その早い resolve で
+    // 後処理（finalize）してしまうと、起動直後にイベントパイプラインが破棄され、stdout のイベントが
+    // 一切届かなくなっていた。そこで実際のプロセス終了時に後処理するようにし、handle による後処理は
+    // バックグラウンドに到達しなかった実行の場合だけに残している。
     ShellExecutionService.onExit(executionId, finalizeMonitor);
     void handle.result.then((result) => {
       if (!result.backgrounded) {
@@ -266,6 +304,10 @@ class MonitorInvocation extends BaseToolInvocation<MonitorToolParams, ToolResult
   }
 }
 
+// 【補足】Monitor のツール定義。モデル専用（MODEL_ONLY_HINTS）。Kind.Execute（コマンド実行系）。
+// isConcurrencySafe=true: 起動してすぐ返るので並行実行してよい。
+// isDestructive=true: 任意のシェルコマンドを実行するため、破壊的操作の可能性ありとして扱う（承認対象）。
+// toClassifierInput: 自動権限モードの分類器にはコマンド文字列だけを見せる。
 export class MonitorTool extends BaseDeclarativeTool<
   MonitorToolParams,
   ToolResult
@@ -293,6 +335,8 @@ export class MonitorTool extends BaseDeclarativeTool<
     return true;
   }
 
+  // 【補足】引数検証: 制御文字を含むコマンドは承認ダイアログで見えない部分が生じ、危険な内容を
+  // 隠せてしまうため拒否する。timeout_ms は 1 秒以上、persistent でない場合は上限以下であること。
   protected override validateToolParamValues(
     params: MonitorToolParams,
   ): string | null {

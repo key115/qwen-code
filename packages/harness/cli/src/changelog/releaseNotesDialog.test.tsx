@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: changelog/releaseNotesDialog.tsx の ReleaseNotesDialog（CLI バージョンごとの
+// リリースノートをタブで切り替えて表示するダイアログ）の表示を検証する。
+// renderWithProviders / renderWithI18n（test-utils/render.js）は Ink（端末向け React）コンポーネントを
+// 仮想端末に描画し、lastFrame() で最後に描画された画面文字列を取れるテスト用ヘルパー。
 import { describe, expect, it } from 'vitest';
 import { act } from 'react';
 import { renderWithI18n, renderWithProviders } from '../test-utils/render.js';
@@ -12,6 +16,8 @@ import { createMockSettings } from '../test-utils/settings.js';
 import { ReleaseNotesDialog } from './releaseNotesDialog.js';
 
 describe('ReleaseNotesDialog', () => {
+  // 【補足】幅 40 桁の狭い端末で 10 個のバージョンを渡すと、先頭から収まる分（1.0.0, 1.0.1）と
+  // 末尾（1.0.9）だけがタブとして表示され、間（1.0.2〜1.0.8）は省かれることを確認する（computeVisibleEntries の仕様）。
   it('keeps leading versions and pins the last version when space is limited', async () => {
     const entries = Array.from({ length: 10 }, (_, index) => ({
       version: `1.0.${index}`,
@@ -29,6 +35,8 @@ describe('ReleaseNotesDialog', () => {
       expect(rendered.lastFrame()).not.toContain(entry.version);
     rendered.unmount();
   });
+  // 【補足】Tab で 2 番目のタブを選んだ後、エントリーが更新されても選択中のバージョンが残っていればそれを維持し、
+  // 消えた場合は先頭のタブに選択を戻す（useEffect による activeKey の修復）ことを確認する。
   it('preserves an existing active version and repairs a missing one', async () => {
     const first = { version: '1.0.0', content: 'First notes' };
     const second = { version: '0.9.0', content: 'Second notes' };
@@ -56,6 +64,7 @@ describe('ReleaseNotesDialog', () => {
     rendered.unmount();
   });
 
+  // 【補足】エントリーが空のとき、表示言語（zh-CN）に応じた「更新情報なし」のメッセージが出て、英語文言は出ないことを確認する。
   it('localizes the empty state', async () => {
     const settings = createMockSettings({
       ui: { language: 'zh-CN' },
@@ -72,6 +81,9 @@ describe('ReleaseNotesDialog', () => {
     rendered.unmount();
   });
 
+  // 【補足】英語・中国語 × 端末幅 60/80/120 の全組み合わせで、バージョン、Markdown 本文中のコード（/release-notes）、
+  // 操作ヒント（Tab/←→ で切り替え）が崩れずに表示されることを確認する。
+  // 設定は読み取り専用（readOnly）のユーザー設定ファイルとして与え、表示言語だけを指定している。
   it.each([
     { locale: 'en' as const, width: 60 },
     { locale: 'en' as const, width: 80 },

@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: export-transcript-document.ts の単体テスト。HTML エクスポート
+// （/export html、formatters/html.ts）に埋め込む「トランスクリプト文書」（V1/V2 スキーマの JSON）の
+// 生成関数 createExportTranscriptDocumentV1/V2 と、検証関数 assertExportTranscriptDocumentV1/V2 を検証する。
+// エクスポートした HTML は第三者に共有されうるため、テストの大半は「漏らしてはいけない情報が漏れないこと」の確認:
+// 1. 許可リスト（allowlist）方式の投影: 内部レコード・生の ID・ツール引数の秘密値を出さない
+// 2. ホームディレクトリパス（/Users/alice, C:\Users\bob, /home/... とその URL エンコード版）を
+//    `[home]` に伏字化する。デコードしきれない多重エンコードは安全側に倒して丸ごと省略する
+// 3. URL の認証情報・クエリ・javascript: リンク・外部画像（トラッキング）を除去する
+// 4. サイズ・件数・複雑度の予算（EXPORT_TRANSCRIPT_LIMITS_V1）超過時は例外で止めずに縮退し、
+//    metadata.complete=false / truncated=true と diagnostics（診断情報）に記録する
+// 5. assert 系の検証関数が、JSON Schema では表せない意味的な違反（ホームパス・危険 URL 等）も拒否する
+// モックは使わず、record() ヘルパーで生の ChatRecord 相当のオブジェクトを組み立てて渡す。
 import { describe, expect, it } from 'vitest';
 import {
   EXPORT_TRANSCRIPT_LIMITS_V1,
@@ -10,12 +22,19 @@ import {
 import { escapeJsonForHtmlScriptData } from './html-script-data.js';
 import { expectWithinLatencyBudget } from '../../../test-utils/latency-budget.js';
 
+// 【補足】CANARY（炭鉱のカナリア）は「出力に含まれてはいけない秘密」の目印文字列。テストでは
+// これを内部フィールドやツール引数に仕込み、JSON.stringify(document) に含まれないことで漏洩の無さを確認する。
+// EXPORT_OPTIONS は生成関数に渡すレンダラーバージョンとエクスポート時刻の共通値（as const で値を固定）。
 const CANARY = 'CHAT_TRANSCRIPT_TEST_SECRET_DO_NOT_EXPORT';
 const EXPORT_OPTIONS = {
   rendererVersion: '0.21.11-test.1',
   exportedAt: '2026-08-16T01:00:00.000Z',
 } as const;
 
+// 【補足】生のチャット記録（ChatRecord 相当）を作るヘルパー。既定はテキストが uuid と同じ user メッセージで、
+// overrides で type / subtype / message / toolCallResult などを上書きする。
+// parentUuid で記録同士を親子の鎖（会話の木構造）につなぐ。鎖が途切れると「履歴欠落」扱いになる。
+// sessionId 'raw-session-id' や cwd の '/Users/tester' は、出力に漏れてはいけない値の例でもある。
 function record(
   uuid: string,
   parentUuid: string | null,
@@ -34,6 +53,8 @@ function record(
   };
 }
 
+// 【補足】collect.ts の collectSessionData() が返すメタデータを模した共通入力。sessionId や uniqueFiles に
+// CANARY やホームパスを含めており、これらが文書のメタデータに転記されないことも各テストで間接的に確認される。
 const sessionData = {
   startTime: '2026-08-16T00:00:00.000Z',
   metadata: {
@@ -54,7 +75,11 @@ const sessionData = {
   },
 };
 
+// 【補足】describe 名は V1 だが、先頭 2 件は V2 と V1 の違い（user ブロックの meta）も扱う。
 describe('ExportTranscriptDocumentV1', () => {
+  // 【補足】V2: /loop などの自動実行（subtype: 'cron'）で入ったユーザー入力には meta: { source: 'cron' } だけを付け、
+  // systemPayload の他の情報（note 等）は出さない。通常入力や goal_runtime には meta を付けない。
+  // 最後に、meta に余計なフィールド（timestamp）を足した文書は V2 の検証で拒否されることも確認する。
   it('keeps the persisted trigger source without surrounding metadata', () => {
     const automaticText =
       '/loop 5m retain the trigger presentation in an export';
@@ -112,6 +137,7 @@ describe('ExportTranscriptDocumentV1', () => {
     ).toThrow();
   });
 
+  // 【補足】V1 は後方互換のため形式を変えない: cron 由来でも meta を付けず、meta を後から足すと V1 検証で拒否される。
   it('preserves the V1 envelope and rejects newly injected metadata', () => {
     const automaticText = '/loop keep the legacy export presentation';
     const document = createExportTranscriptDocumentV1(
@@ -140,6 +166,10 @@ describe('ExportTranscriptDocumentV1', () => {
     ).toThrow();
   });
 
+  // 【補足】Code Mode（exec ツールのスクリプト内から別ツールを呼ぶ仕組み）の内部結果
+  // （subtype: 'code_mode_tool_result'）は文書に出さず、外側の exec と直接呼ばれた get_goal だけを
+  // tool ブロックにする。内部結果を省くのは仕様どおりなので complete=true・診断なしのまま。
+  // 最後の比較は、入力 records を書き換えていない（副作用が無い）ことの確認。
   it('exports a complete outer transcript while retaining raw internal evidence', () => {
     const results = [
       {
@@ -229,6 +259,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(JSON.stringify(document)).not.toContain(CANARY);
     expect(JSON.stringify(records)).toBe(original);
   });
+  // 【補足】親が存在しない（'missing-parent'）内部結果で鎖が切れた場合、その内部結果自体は非表示でも
+  // 「履歴の一部が欠けている」旨の通知は残す（非表示レコードと一緒に欠落の事実まで消さない）。
   it('keeps the history-gap notice when the chain breaks at an internal Code Mode result', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -288,6 +320,13 @@ describe('ExportTranscriptDocumentV1', () => {
     );
     expect(JSON.stringify(document)).not.toContain(CANARY);
   });
+  // 【補足】許可リスト方式の投影の総合テスト。確認していること:
+  // 1. ツール引数の credential、ツール出力、内部レコード（custom_title）の CANARY が出ない
+  // 2. ホームパス・生のセッション ID・レコード uuid・ツール呼び出し ID が出ない（ID は不透明な別 ID に置換）
+  // 3. rawInput / rawOutput / toolCall などの生データ用フィールドが無い
+  // 4. メタデータは projectName（cwd の末尾名）や repository だけで、uniqueFiles は含めない
+  // 5. 時刻情報 createdAt は 0 に潰す（いつ作業したかも漏らさない）
+  // 6. 除外した内部レコードは diagnostics に 'record_internal_excluded' として件数だけ記録する
   it('projects records through an explicit allowlist without raw leakage', () => {
     const records = [
       record('user-1', null, {
@@ -378,6 +417,10 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】ホームパス伏字化のパターン網羅テスト。Unix / Windows / file:// URI / URL エンコード / 大文字小文字違い /
+  // `//` や `/./` を含む正規化前の表記 / カンマ区切りの連結 / `..` による遡り / 偽の `[home]` 接頭辞などを
+  // すべて `[home]` に置換し、ユーザー名（alice, bob）が残らないことを確認する。
+  // data: URI の画像は（中身を壊さないよう）テキストとして書き換えず、'[image omitted: safe]' に置き換える。
   it('redacts home paths from visible text without corrupting image data', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -448,6 +491,9 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(text).not.toContain('Users\\.\\alice');
   });
 
+  // 【補足】検出をすり抜けやすい入口のテスト: 引用符で区切られたユーザー名、URL の直後に続くパス、
+  // URL クエリ内のパス（?file=/home/...）、空白を含む Windows ユーザー名など。
+  // URL に絡むものはリンクごと省略するため、complete=false と 'url_home_path_omitted' 診断が付く。
   it('redacts delimiter-wrapped, URL-adjacent, and URL-query home path entrances', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -495,6 +541,8 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】`/home/` だけや先頭スラッシュの無い `home/alice/...` も伏字化しつつ、周囲の文章（cd ... && ls）は残す。
+  // テキスト全体を '[home path omitted]' に潰すような過剰な処理になっていないことも確認する。
   it('redacts bare and relative home paths without dropping surrounding text', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -516,6 +564,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(text).not.toContain('alice');
   });
 
+  // 【補足】it.each は配列の各値で同じテストを繰り返す（%s にその値が入る）。Java の JUnit
+  // @ParameterizedTest に相当。`.` や `..` を含む cwd でも正規化してホーム配下と判定し、projectName を '[home]' にする。
   it.each(['/Users/./bob', '/home/../home/alice', 'C:\\Users\\.\\alice'])(
     'redacts a structured home root with dot segments: %s',
     (cwd) => {
@@ -532,6 +582,8 @@ describe('ExportTranscriptDocumentV1', () => {
     },
   );
 
+  // 【補足】添付ファイル（@attachment:// 参照）の中身はエクスポートに含めないため、文書を不完全扱いにし
+  // 'file_attachment_excluded' 警告を付ける（閲覧者が「何か欠けている」と分かるように）。
   it('marks excluded file attachments as incomplete', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -569,6 +621,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】'/home/a' → '[home]' のように伏字化で文字列が長くなることがある。モデル名などのラベルは
+  // 上限 200 文字なので、伏字化の「後」にもう一度長さを切り詰める必要がある（188 + 伏字化後で 200 超になる入力）。
   it('re-caps labels after home-path redaction grows them', () => {
     const document = createExportTranscriptDocumentV1(
       [record('label-growth', null)],
@@ -594,6 +648,9 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】ファイル読み取りツールのプレビューはパスのファイル名部分（basename）だけを出す。
+  // ホームディレクトリそのもの（/home/alice、file:///home/alice）は '[home]' にし、
+  // /tmp 配下のファイル名がたまたまエンコードされた文字列でもそのまま残す（誤検出しない）。
   it('redacts home roots while preserving percent-encoded basenames', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -646,6 +703,9 @@ describe('ExportTranscriptDocumentV1', () => {
     ]);
   });
 
+  // 【補足】%2Fhome%2Falice（= /home/alice の URL エンコード）が単語の途中に付いていたり、
+  // 不正なエスケープ（'%%'）と隣接していても、例外で止まらずに伏字化できること。
+  // 一方 gitRepo の 'owner/%2Fhome%2Falice' は repository 名として扱われ、末尾部分がそのまま残る。
   it('redacts encoded home paths without aborting on token prefixes or invalid escapes', () => {
     const encodedHomePath = '%2Fhome%2Falice';
     const document = createExportTranscriptDocumentV1(
@@ -691,6 +751,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(document.metadata.repository).toBe(encodedHomePath);
   });
 
+  // 【補足】/usr/home や /export/home（一部の Unix 系 OS のホーム配置）や UNC 風のパスでも、
+  // ホーム配下の cwd なら projectName を '[home]' にする（ユーザー名をプロジェクト名として出さない）。
   it('redacts nested home layouts in projectName', () => {
     for (const cwd of [
       '/usr/home/alice',
@@ -716,6 +778,9 @@ describe('ExportTranscriptDocumentV1', () => {
     }
   });
 
+  // 【補足】URL デコードは無限に繰り返せない（処理時間の上限がある）ため、デコード回数には上限がある。
+  // 4 重にエンコードされたパスは上限内で中身を確定できないので、「安全側に倒して（fail closed）」
+  // テキスト全体を '[encoded content omitted]' に置き換え、'encoded_content_omitted' 警告を付ける。
   it('fails closed when encoded home paths exceed the decode-pass limit', () => {
     const encodeLayers = (value: string, count: number) => {
       let encoded = value;
@@ -757,6 +822,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】中身が無害な文字列でも、上限回数のデコードで収束しなければ「判定不能」として同様に省略する
+  // （中身を見ずに判断するので、ホームパスかどうかに関係なく同じ扱いになる）。
   it('marks nonconvergent encoded text incomplete without a home path', () => {
     let encoded = 'ordinary text';
     for (let index = 0; index < 4; index += 1) {
@@ -787,6 +854,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】一部だけエンコードしたパス（/home%2Falice, /hom%65/alice）や、data: URI の直後にくっつけたパスなど、
+  // 「平文とエンコードの境界」や「画像データとの境界」をまたいで検出を回避しようとする入力も伏字化されること。
   it('redacts home paths split across literal and encoded text boundaries', () => {
     const payloads = [
       '/home%2Falice/private.txt',
@@ -815,6 +884,9 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(text).not.toContain('alice');
   });
 
+  // 【補足】Qwen Code 標準の edit ツールの引数（file_path / old_string / new_string）を、
+  // 文書の 'file_diff' プレビュー（ファイル名と変更前後のテキスト）に変換できること。
+  // 結果表示は詳細を出さず 'File change applied' という固定文言にし、文書は complete のまま。
   it('exports qwen-native edit args as a complete file diff', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -889,6 +961,8 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】誤検出の防止: https://example.com/.../home/alice/... のようなリモート URL のパスは
+  // ローカルのホームディレクトリではないので、本文でも web_fetch のプレビューでも書き換えずに残す。
   it('does not treat remote URL paths as local home paths', () => {
     const urls = [
       'https://example.com./home/alice/notes.txt',
@@ -935,6 +1009,9 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(fetchUrls).toEqual(urls);
   });
 
+  // 【補足】逆に、ユーザー情報部（@ の前）にエンコードしたホームパスを隠した URL や、ホスト名の無い
+  // http:///home/... のような URL は、ローカルパスの偽装とみなしてリンクごと '[link omitted]' にする。
+  // さらに、その URL を手で文書に戻すと assert 側でも 'home_path_forbidden' で拒否される（二重の防御）。
   it.each([
     'https://%2Fhome%2Falice@evil.com/x',
     'https://%252Fhome%252Falice@evil.com/x',
@@ -973,6 +1050,7 @@ describe('ExportTranscriptDocumentV1', () => {
     ).toThrowError('home_path_forbidden');
   });
 
+  // 【補足】URL 内の多重エンコード（%25252520）もデコード上限で判定できなければ、リンクを省略して不完全扱いにする。
   it('marks undecidable URL encodings incomplete at the decode-pass limit', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -999,6 +1077,9 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】性能（DoS 対策）のテスト。'/' を大量に連ねた入力で、区切り文字の繰り返しチェックが
+  // 二乗オーダー等に膨らまず、1 秒の予算内に終わることを確認する。poolMultiplier は CI の並列実行で
+  // 遅くなる分を見込んだ許容倍率（test-utils/latency-budget.ts）。伏字化の結果自体も正しいことを併せて確認する。
   it('bounds repeated-separator checks in decoded URL authorities', () => {
     const separators = '/'.repeat(30);
     const input = record('repeated-separators', null, {
@@ -1030,6 +1111,10 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(serialized).toContain('ordinary');
   });
 
+  // 【補足】画像の MIME タイプを名乗っていても、base64 の中身が PNG/JPEG/WebP のファイル署名
+  // （マジックナンバー）で始まらなければ画像として扱わない。偽画像に文字列（ここではホームパス）を隠して
+  // 持ち出す手口を防ぐ。添付画像（inlineData）と画像生成ツールのサムネイル URL の両方を確認し、
+  // assert 側でも 'raster_budget_exceeded' / 'invalid_thumbnail_image' で拒否されることを確かめる。
   it.each(['image/png', 'image/jpeg', 'image/webp'])(
     'rejects a base64 payload without its declared %s signature',
     (mimeType) => {
@@ -1099,6 +1184,9 @@ describe('ExportTranscriptDocumentV1', () => {
     },
   );
 
+  // 【補足】正しい署名を持つ画像は受け入れる（complete のまま）。また base64 の画像データを
+  // テキストとしてホームパス検査しない（'/9j/' のような base64 の並びを誤ってパスと判定しない）。
+  // 署名が不正な Markdown 内の data: 画像は assert で 'invalid_markdown_image' として拒否される。
   it.each([
     ['image/png', 'iVBORw0KGgo='],
     ['image/jpeg', '/9j/'],
@@ -1142,6 +1230,8 @@ describe('ExportTranscriptDocumentV1', () => {
     },
   );
 
+  // 【補足】URL パーサーは 'http:///home/...' や改行入りの URL を「正規化」してホスト名を補ってしまうことがある。
+  // 正規化の前にホスト名（authority）の欠落を検出して拒否し、repository を '[link omitted]' にする。
   it.each([
     'http:///home/alice/secret.txt?download=1',
     'http:/home/alice/secret.txt?download=1',
@@ -1168,6 +1258,7 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】Markdown リンク内やリポジトリ URL 内の括弧付きリモートパスも、ローカルパスと誤認せずにそのまま残す。
   it('preserves parenthesized remote home paths in Markdown and repository URLs', () => {
     const url = 'https://example.com/report(2026)/home/alice/notes.txt';
     const markdown = `[report](${url})`;
@@ -1188,6 +1279,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(document.metadata.repository).toBe(url);
   });
 
+  // 【補足】会話の鎖の途中に非表示のシステム記録（turn_result）が挟まっていても、それを除外したことで
+  // 鎖が切れたと誤判定せず、両ターンの発言を表示し、履歴欠落（history_gap）の通知も出さないこと。
   it('preserves visible turns across excluded causal system records', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1228,6 +1321,7 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】/summary などスラッシュコマンドの結果として画面に出た出力は、システム記録経由でも文書に含める。
   it('preserves visible slash-command output', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1256,6 +1350,7 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(document.metadata.complete).toBe(true);
   });
 
+  // 【補足】cwd がドライブのルート（'C:\'）で末尾のディレクトリ名が取れない場合も、例外にせず '[path]' にする。
   it('sanitizes Windows drive-root metadata instead of aborting', () => {
     const document = createExportTranscriptDocumentV1(
       [],
@@ -1266,6 +1361,9 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(document.metadata.projectName).toBe('[path]');
   });
 
+  // 【補足】ツール引数はモデルが生成するので型や値域がおかしいことがある（制御文字だけのヘッダー、
+  // 負数や小数の行範囲など）。スキーマ検証で文書全体が失敗しないよう、プレビュー生成の段階で
+  // 不正な項目を落とし（header, origin）、値を補正（range [-5, 1.5] → [0, 1]）しておくこと。
   it('sanitizes typed preview fields before schema validation', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1326,6 +1424,7 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(previews).toContainEqual({ kind: 'code_block', code: 'print(1)' });
   });
 
+  // 【補足】シェルコマンドのプレビュー内の URL から、ユーザー名:パスワード部とクエリ（token=...）を取り除く。
   it('strips URL credentials embedded in command previews', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1358,6 +1457,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(serialized).not.toContain('token=secret');
   });
 
+  // 【補足】'/\evil.example/file' はブラウザによっては '//evil.example/file'（別ホストへのリンク）と解釈される。
+  // そのようなリンク先は除去し、リンクテキスト 'download' だけを残して不完全扱いにする。
   it('rejects backslash authority Markdown destinations', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1381,6 +1482,9 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】リッチ描画タスク（ハイライトや mermaid 図など、ブラウザ側で重い処理をするコードブロック）は
+  // 文書全体で maxRichRenderTasks（100）件までだが、```text のプレーンなコードブロックは数えない。
+  // 上限 + 1 件の text ブロックでも格下げ（source fallback）や診断が発生しないことを確認する。
   it('does not charge plain text fences as rich render tasks', () => {
     const content = Array.from(
       { length: EXPORT_TRANSCRIPT_LIMITS_V1.maxRichRenderTasks + 1 },
@@ -1404,6 +1508,9 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】HTML の <script> に埋め込む際、'<' は '<' のように 6 バイトへエスケープされ膨らむ。
+  // '<' だらけのテキストと最大サイズ近い画像を大量に入れ、エスケープ後のサイズが maxEnvelopeBytes（32MB）を
+  // 超える状況を作る。例外で止めず、ブロックを削って上限内に収め、'envelope_budget_exceeded' を記録すること。
   it('degrades instead of aborting when JSON escaping exceeds the envelope', () => {
     const raster =
       'iVBORw0KGgoA' +
@@ -1450,6 +1557,8 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】シェルの構造化結果（type: 'shell_result'）からは表示用の text だけを取り出してホームパスを伏字化し、
+  // pid や directory などの詳細、およびモデルに返した別の出力（'Different legacy envelope'）は出さない。
   it('keeps structured shell fallback text in the HTML document safe preview', () => {
     const text = 'Health check complete\nSaved under /Users/alice/project';
     const document = createExportTranscriptDocumentV1(
@@ -1515,6 +1624,9 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(() => assertExportTranscriptDocumentV1(document)).not.toThrow();
   });
 
+  // 【補足】ask_user_question（モデルがユーザーに質問するツール）の回答は、question / answer だけを
+  // 許可リストで抜き出す（secret のような未知フィールドは捨てる）。structuredClone で複製した文書に
+  // secret を足すと assert で拒否されることも確認する（スキーマが余計なプロパティを許さない）。
   it('exports structured question answers through the safe preview allowlist', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1586,6 +1698,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(() => assertExportTranscriptDocumentV1(invalid)).toThrow();
   });
 
+  // 【補足】ツール結果が大きすぎて安全なプレビューを作れない場合、結果を '[tool result omitted from export]' に置き換え、
+  // 'tool_result_presentation_missing'（severity: error）を記録する。成功したツールの結果が黙って消えるのを防ぐ。
   it('degrades a completed tool when its safe result preview is unavailable', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1644,6 +1758,9 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】TODO・計画（plan）・依存関係（blockedBy）・サブエージェント委譲の ID は内部の生 ID を出さず、
+  // 'todo-…' 'plan-…' 'tool-call-…' のような不透明 ID に置き換える。ただし参照関係（blockedBy が指す先など）は
+  // 置換後の ID 同士で保たれる必要がある。
   it('rewrites todo, plan, dependency, and delegation references opaquely', () => {
     const nativeTodoId = `todo-${CANARY}`;
     const nativeDependencyId = `dependency-${CANARY}`;
@@ -1765,6 +1882,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】1001 件の TODO は配列上限 1000 件に切り詰め、truncated: true と 'todo_preview_truncated' を付ける。
+  // 切り詰め後のプレビューがスキーマを広げずに（新フィールドを足さずに）検証を通ることも確認する。
   it('exports a truncated todo preview without widening the schema', () => {
     const entries = Array.from({ length: 1_001 }, (_, index) => ({
       content: `Task ${index}`,
@@ -1845,6 +1964,10 @@ describe('ExportTranscriptDocumentV1', () => {
     ).not.toThrow();
   });
 
+  // 【補足】classifyPermissionResolutionForExport() は、ツール実行許可ダイアログの結果
+  // （'selected:<optionId>' / 'deny' / 'cancel' / 'timeout' など）を approved / rejected / cancelled /
+  // expired / resolved の固定値に縮約する。選択肢 ID 自体は出さない。選択肢一覧に無い ID は判定できないので
+  // 'resolved' + lossy: true（情報が失われた印）とする。選択肢の raw.kind が reject 系なら rejected になる。
   it('reduces permission outcomes to safe terminal states', () => {
     const nativeOptionId = `allow-${CANARY}`;
     const options = [
@@ -1890,6 +2013,10 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(JSON.stringify({ approved, unknown })).not.toContain(CANARY);
   });
 
+  // 【補足】テキスト予算のテスト（前半と後半の 2 部構成）:
+  // 1. 1 項目の上限（maxTextBytes = 400KB）を超える edit 引数（全角 15 万文字 ≒ 450KB）は
+  //    '[content omitted: export text budget exceeded]' に置換され、後続のブロックは残る。
+  // 2. 10 万文字 × 100 件で文書全体の可視テキスト上限（8MB）を超えさせ、合計が上限内に収まることを確認する。
   it('marks visible text budget degradation before rendering', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -1967,6 +2094,9 @@ describe('ExportTranscriptDocumentV1', () => {
     ).toBeLessThanOrEqual(EXPORT_TRANSCRIPT_LIMITS_V1.maxVisibleTextBytes);
   });
 
+  // 【補足】引用記号 '> ' を 6000 段重ねた病的な Markdown は、パーサーの再帰が深くなりすぎて
+  // RangeError（スタックオーバーフロー）を起こしうる。例外を漏らさず、テキストを
+  // '[markdown omitted: complexity limit exceeded]' に置換して縮退すること。
   it('degrades pathological markdown without throwing a raw range error', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -2000,6 +2130,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】逆に、コードブロック内の '*' 連続のような区切り文字は Markdown として解釈されないので、
+  // 複雑度の上限に数えず原文どおり残す（引用 '>' の中や二重引用の中のコードブロックでも同様）。
   it.each([
     ['unquoted', (body: string) => ['```text', body, '```'].join('\n')],
     [
@@ -2031,6 +2163,7 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】mermaid ブロックと大量の '[' を含むテキストで複雑度上限を超えた場合も、置換して不完全扱いにする。
   it('marks rich-task complexity fallback as incomplete', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -2066,6 +2199,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】メタデータの repository URL からユーザー名・パスワード・クエリ・フラグメント（#…）を除去し、
+  // 'url_sanitized' を記録する（git remote の URL にトークンが埋め込まれているケースを想定）。
   it('marks sanitized metadata URLs as incomplete without leaking secrets', () => {
     const document = createExportTranscriptDocumentV1(
       [record('user-url', null)],
@@ -2096,6 +2231,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(serialized).not.toContain('secret');
   });
 
+  // 【補足】配列の要素数上限（maxArrayLength = 1000）を超えた質問リストは 1000 件に切り詰め、
+  // 'array_budget_exceeded' を記録する（ブラウザ側のレンダラーに巨大配列を渡さない）。
   it('marks array truncation before rendering', () => {
     const questions = Array.from(
       { length: EXPORT_TRANSCRIPT_LIMITS_V1.maxArrayLength + 1 },
@@ -2141,6 +2278,13 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】Markdown 内の「クリックできるリンク」だけを無害化し、コード例は変えないことの網羅テスト。
+  // - 通常リンク・自動リンク（<...>）・裸の URL・www. 始まり: 認証情報とクエリを除去（url_sanitized）
+  // - javascript: リンク・参照定義（[evil]: javascript:...）: 除去（url_rejected）
+  // - インラインコード（`...`）やコードフェンス内の URL: コードなので原文どおり残す
+  // - ただし、インデント 4 つのコード扱いの行（git clone ...）は認証情報を消している点に注意
+  //   （期待値は 'https://example.com/repo.git' を含み、'frank:password' を含まない）
+  // CHAT_TRANSCRIPT_URL_CANARY はこのテスト専用の漏洩検知用の目印。
   it('sanitizes active Markdown links without changing code examples', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -2222,6 +2366,8 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】exec_code ツールの code 引数のような「構造化されたコード項目」は Markdown ではないので、
+  // 中の URL や画像記法 '![...](...)' に Markdown 用の無害化をかけず、そのまま code_block プレビューにする。
   it('preserves Markdown-like syntax inside structured code fields', () => {
     const code = [
       "const endpoint = 'https://example.com/api?mode=test#fragment';",
@@ -2284,6 +2430,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】101 個目以降の mermaid ブロックは '```text [source fallback: mermaid]' に格下げされ、
+  // 図としては描画されないがソースは読める。内容は失われないので complete=true のまま、警告だけ記録する。
   it('freezes rich rendering after 100 tasks while preserving safe source', () => {
     const content = Array.from(
       { length: EXPORT_TRANSCRIPT_LIMITS_V1.maxRichRenderTasks + 1 },
@@ -2315,6 +2463,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】改行コードが CRLF（Windows）や CR 単独でも、コードフェンスを正しく数えて格下げできること
+  // （LF 前提の処理だと数え漏れや例外につながる）。
   it.each([
     ['CRLF', '\r\n'],
     ['bare CR', '\r'],
@@ -2347,6 +2497,9 @@ describe('ExportTranscriptDocumentV1', () => {
     },
   );
 
+  // 【補足】ブラウザ側レンダラーがコードブロックとして認識する変種（バッククォート 4 つ、~~~ フェンス、
+  // 引用 '>' 内のフェンス、言語名の前がタブ）もリッチ描画タスクとして数えること。数え漏れがあると
+  // 上限をすり抜けてレンダラーに過大な負荷をかけられる。
   it('counts renderer-compatible fence variants and container fences', () => {
     const fence = (index: number): string => {
       switch (index % 4) {
@@ -2381,6 +2534,9 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】画像生成ツールのサムネイル（data: URI、約 600KB）はテキスト予算（1 項目 400KB）ではなく
+  // 画像予算で数えるので、置換されずに残る。MIME タイプの大文字 'IMAGE/PNG' は小文字に正規化される。
+  // また base64 内の '/Users/alice' という並びをホームパスとして扱わない。
   it('budgets image-generation thumbnails as raster data, not visible text', () => {
     const thumbnailData = `iVBORw0KGgoA/Users/alice${'A'.repeat(600 * 1024 - 24)}`;
     const thumbnailUrl = `data:IMAGE/PNG;base64,${thumbnailData}`;
@@ -2442,6 +2598,10 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】ここからは生成関数を通さず、手作りの文書を assertExportTranscriptDocumentV1 に直接渡す
+  // 検証関数側のテスト（生成側にバグがあっても最後の検証で止める、多層防御の確認）。
+  // 可視テキスト中のホームパス（平文・URL 隣接・file://localhost）は 'home_path_forbidden' で拒否し、
+  // 画像データ（images[].data）は中身をテキストとして検査しないので通す。
   it('rejects home paths in validated visible text without inspecting raster data', () => {
     const envelope = {
       schemaVersion: 1,
@@ -2524,6 +2684,13 @@ describe('ExportTranscriptDocumentV1', () => {
     ).not.toThrow();
   });
 
+  // 【補足】検証関数のエラー種別を表形式（cases 配列）でまとめて確認する。envelope() / block() / tool() は
+  // 最小限の正しい文書・ブロックを作るヘルパーで、各ケースはそこに 1 か所だけ違反を入れる。
+  // - schema_validation_failed: JSON Schema 違反（不正なバージョン文字列、未知のプロパティ、未知の列挙値など）
+  // - duplicate_block_id: ブロック ID の重複
+  // - invalid_markdown_image / invalid_markdown_url: 外部画像や認証情報付きリンク
+  // - invalid_metadata / invalid_metadata_state: 危険な repository URL や、警告があるのに truncated=false など
+  //   診断情報とメタデータの状態が矛盾しているもの
   it('rejects schema and semantic safety violations', () => {
     const envelope = (
       blocks: unknown[] = [],
@@ -2722,6 +2889,8 @@ describe('ExportTranscriptDocumentV1', () => {
     }
   });
 
+  // 【補足】自分自身を参照する循環オブジェクトを再帰的に検証すると無限ループ/スタックオーバーフローになる。
+  // 再帰的な検証の前に循環を検出し、'cyclic_envelope' エラーにすること。
   it('rejects cyclic envelopes before recursive field validation', () => {
     const document = createExportTranscriptDocumentV1([], sessionData, {
       rendererVersion: '0.21.11-test.1',
@@ -2738,6 +2907,8 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】「URL に認証情報やクエリを含めない」という制約は JSON Schema では表現しにくいため、
+  // 意味的検証で web_fetch プレビューの URL を拒否する（'invalid_block'）。
   it('rejects unsafe structured URLs that JSON Schema cannot express', () => {
     expect(() =>
       assertExportTranscriptDocumentV1({
@@ -2769,6 +2940,7 @@ describe('ExportTranscriptDocumentV1', () => {
     ).toThrowError('invalid_block');
   });
 
+  // 【補足】診断情報の code に改行などを含む不正なラベルは 'invalid_diagnostic' で拒否する。
   it('preserves semantic validation for diagnostic labels', () => {
     const document = createExportTranscriptDocumentV1([], sessionData, {
       rendererVersion: '0.21.11-test.1',
@@ -2783,6 +2955,8 @@ describe('ExportTranscriptDocumentV1', () => {
     ).toThrowError('invalid_diagnostic');
   });
 
+  // 【補足】プロパティ数が上限（1000）を超えるオブジェクトは、各フィールドを検証する前に
+  // 'object_property_budget_exceeded' で拒否する（巨大オブジェクトで検証処理を重くさせない）。
   it('rejects object property floods before field validation', () => {
     const document = createExportTranscriptDocumentV1([], sessionData, {
       rendererVersion: '0.21.11-test.1',
@@ -2802,6 +2976,12 @@ describe('ExportTranscriptDocumentV1', () => {
     );
   });
 
+  // 【補足】Markdown 中の画像にも添付画像と同じ方針を適用する:
+  // - 外部 URL の画像（閲覧時に第三者サーバーへアクセスが飛ぶトラッキングになる）、SVG（スクリプトを含みうる）、
+  //   アニメーション GIF、参照形式の画像、<img> タグは除去（ここでは 7 件、markdown_image_rejected）
+  // - 署名の正しい PNG の data: 画像は残す
+  // - コード内（インライン・フェンス・インデント）やエスケープされた '\![...]' は画像ではないので残す。
+  //   バックスラッシュが偶数個（'\\\\!'）だとエスケープが打ち消され画像として扱われ、奇数個なら残る。
   it('applies the structured raster policy to Markdown images', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -2873,6 +3053,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】アニメーション判定の誤検出防止。静止 GIF の圧縮データ中に、たまたまフレーム区切りと同じバイト列が
+  // 現れても、アニメーション GIF と誤判定して拒否しないこと（GIF の構造を正しく辿って判定している）。
   it('accepts a static GIF whose compressed payload contains descriptor bytes', () => {
     const staticGif =
       'R0lGODlhCAAIAPUAAAAAABUAAAAcABoLGwAgAAAxAAA+AB0oGQMbN2UcGEM1AGsnJwBFCQBzBRhNIh9XOmFBNxAATBg5XTUTZGcTT1IsTT56RlVlQk1teGhrZ4I8XVqhUX2Vczl0hklUgmGRkm2Co22uwIiBg5KSkpmljZWEoq2IuYWzqYi/rJm7oJ+1uJ67vbi5u7i8u8Cxl8WSqciitLP2utzFs7WU2NCgwtOZ7vas/73Ow7T32Lf938bRxNHgz8vf69js7gAAAAAAACH5BAAAAAAALAAAAAAIAAgAAAY6wJ0u1+PJaDaW6oaLsWa1UOm0QrleMNEHNDKlSCOIxoPZcDIdSmIxuVgekooiEGE0HIjBoQAgGAQAQQA7';
@@ -2903,6 +3085,8 @@ describe('ExportTranscriptDocumentV1', () => {
     ).not.toThrow();
   });
 
+  // 【補足】V1 スキーマの上限値はブラウザ側レンダラー（web-templates）と一致している必要があるので、
+  // 値を固定して意図しない変更を検知する。
   it('freezes every V1 limit in one shared constant', () => {
     expect(EXPORT_TRANSCRIPT_LIMITS_V1).toEqual({
       maxBlocks: 1_000,
@@ -2918,6 +3102,8 @@ describe('ExportTranscriptDocumentV1', () => {
     });
   });
 
+  // 【補足】外部エージェントの返信（agent_message）とメンション投稿（agent_mention）の両方で、
+  // ブロックに author: { name } を付けてどのエージェントの発言か分かるようにする。
   it("names the agent on an agent's reply and on its posts", () => {
     const records = [
       record('prompt', null),
@@ -2969,11 +3155,15 @@ describe('ExportTranscriptDocumentV1', () => {
       ['user', '@codex-C your turn', { name: 'claude-B' }],
     ]);
     // Only the name travels: no agent id, color or raw meta.
+    // （訳）引き継がれるのは名前だけ: エージェント ID・表示色・生のメタ情報は出力しない。
     expect(JSON.stringify(document)).not.toContain('agent-1');
     expect(JSON.stringify(document)).not.toContain('qwenAgentMessage');
     expect(() => assertExportTranscriptDocumentV1(document)).not.toThrow();
   });
 
+  // 【補足】author の検証: 制御文字（\u0007 = ベル）を含む名前は 'invalid_block'、
+  // name 以外のプロパティ（agentId）の追加や空の名前はスキーマ違反として拒否する。
+  // withAuthor() は生成済み文書の author だけを差し替えた複製を作るヘルパー。
   it('rejects an unsafe or widened block author', () => {
     const document = createExportTranscriptDocumentV1(
       [
@@ -3009,6 +3199,9 @@ describe('ExportTranscriptDocumentV1', () => {
     ).toThrowError('schema_validation_failed');
   });
 
+  // 【補足】escapeJsonForHtmlScriptData()（html-script-data.ts）は、JSON を HTML の <script> 内に埋め込む際に
+  // '</script>'（大文字小文字問わず）や '<!--' でスクリプトが途中終了・解釈変更されるのを防ぎ、
+  // JS では改行扱いになる U+2028/U+2029 も \u エスケープする。これが無いと文書中の文字列で HTML 注入ができてしまう。
   it('escapes HTML script terminators in serialized document data', () => {
     const escaped = escapeJsonForHtmlScriptData(
       JSON.stringify({ text: '</ScRiPt><!--\u2028\u2029' }),
@@ -3020,6 +3213,8 @@ describe('ExportTranscriptDocumentV1', () => {
     expect(escaped).toContain('\\u2029');
   });
 
+  // 【補足】生成オプションの検証: レンダラーバージョンは数値のバージョン形式（'latest' は不可）、
+  // エクスポート時刻は日付として解釈できる文字列でなければ、生成時点で例外にする。
   it('rejects invalid producer versions and export timestamps', () => {
     expect(() =>
       createExportTranscriptDocumentV1([], sessionData, {

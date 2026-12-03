@@ -6,9 +6,22 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as childProcess from 'node:child_process';
+// 【補足】このファイルの役割: detect-terminal-theme.ts（ターミナルの背景がダーク/ライトのどちらかを
+// 推定し、既定テーマ選択に使う処理）の単体テスト。推定手段は次の 3 つ:
+//   1. OSC 11 問い合わせ: エスケープシーケンス ESC ] 11 ; ? BEL を出力すると、対応ターミナルが
+//      背景色を 'rgb:RRRR/GGGG/BBBB' 形式で標準入力に返してくる（非同期）
+//   2. 環境変数 COLORFGBG（'前景;背景' の色番号。rxvt 系などが設定する）
+//   3. macOS の `defaults read -g AppleInterfaceStyle`（OS のダークモード設定）
+// 外部コマンド実行（child_process）はモックし、stdin/stdout の TTY 状態や data イベントも
+// テスト内で偽装して、実ターミナル無しで各経路を検証する。
 // Static import is safe because all exported functions read process.env /
 // process.platform at call time, not import time. If any module-level state
 // capture is added, revert to vi.resetModules() + dynamic import.
+//
+// 日本語
+// エクスポートされた関数はすべて import 時ではなく呼び出し時に process.env /
+// process.platform を読むので、静的 import で安全。もしモジュールレベルで状態を
+// 取り込む処理が追加されたら、vi.resetModules() + 動的 import の方式に戻すこと。
 import {
   detectFromColorFgBg,
   detectMacOSTheme,
@@ -24,6 +37,8 @@ describe('detectTerminalTheme', () => {
   const originalPlatform = process.platform;
   const originalEnv = { ...process.env };
 
+  // 【補足】各テストで環境変数を元のコピーに戻し、COLORFGBG を消して「検出手段なし」状態から始める。
+  // afterEach で書き換えた process.platform も元に戻す。
   beforeEach(() => {
     vi.restoreAllMocks();
     process.env = { ...originalEnv };
@@ -38,6 +53,9 @@ describe('detectTerminalTheme', () => {
   // ---------------------------------------------------------------------------
   // parseOscRgb + themeFromOscColor (pure, synchronous)
   // ---------------------------------------------------------------------------
+  // parseOscRgb + themeFromOscColor（副作用のない同期関数）
+  // 【補足】parseOscRgb はターミナルが返した色文字列を 0〜1 に正規化した {r,g,b} に変換する。
+  // 成分の桁数（2 桁 'ff' でも 4 桁 'ffff' でも）に関係なく最大値が 1 になる点に注意。
 
   describe('parseOscRgb', () => {
     it('should parse rgb:RRRR/GGGG/BBBB format', async () => {
@@ -67,18 +85,23 @@ describe('detectTerminalTheme', () => {
     });
   });
 
+  // 【補足】背景色の明るさ（輝度）からダーク/ライトを判定する。
   describe('themeFromOscColor', () => {
     it('should return "dark" for a dark background', async () => {
       // Pure black background
+      // 真っ黒な背景
       expect(themeFromOscColor('rgb:0000/0000/0000')).toBe('dark');
       // Typical dark terminal (e.g., #1e1e2e)
+      // 典型的なダークテーマのターミナル（例: #1e1e2e）
       expect(themeFromOscColor('rgb:1e1e/1e1e/2e2e')).toBe('dark');
     });
 
     it('should return "light" for a light background', async () => {
       // Pure white background
+      // 真っ白な背景
       expect(themeFromOscColor('rgb:ffff/ffff/ffff')).toBe('light');
       // Typical light terminal (e.g., #fafafa)
+      // 典型的なライトテーマのターミナル（例: #fafafa）
       expect(themeFromOscColor('rgb:fafa/fafa/fafa')).toBe('light');
     });
 
@@ -90,8 +113,18 @@ describe('detectTerminalTheme', () => {
   // ---------------------------------------------------------------------------
   // detectOsc11Theme (async, TTY interaction)
   // ---------------------------------------------------------------------------
+  // detectOsc11Theme（非同期。TTY とのやり取りを伴う）
+  // 【補足】detectOsc11Theme の流れ:
+  //   1. stdin/stdout が TTY でなければ即 undefined（パイプ実行時などは問い合わせない）
+  //   2. stdin に 'data' リスナーを登録し、stdout へ '\x1b]11;?\x07' を書き込む
+  //   3. 応答（複数チャンクに分かれることもある）を連結・解析して 'dark'/'light' を返す
+  //   4. 一定時間（テストでは 250ms 進めて確認）応答が無ければ undefined
+  //   どの終わり方でもリスナーを必ず外すことが重要（外し忘れると後から届いた応答バイトが
+  //   入力欄に文字として混入する不具合になる）。
 
   describe('detectOsc11Theme', () => {
+    // 【補足】process.stdin / stdout の isTTY を一時的に true にし、元に戻す関数を返すヘルパー。
+    // テストランナー上では通常 TTY ではないため、この偽装が無いと問い合わせ処理まで到達しない。
     const forceTTY = () => {
       const origStdinTTY = process.stdin.isTTY;
       const origStdoutTTY = process.stdout.isTTY;
@@ -141,6 +174,7 @@ describe('detectTerminalTheme', () => {
       try {
         const promise = detectOsc11Theme();
         // Listener must be attached synchronously so the response is captured.
+        // 応答を取りこぼさないよう、リスナーは同期的に（await より前に）登録されていなければならない。
         expect(process.stdin.listenerCount('data')).toBe(baseline + 1);
         expect(writeSpy).toHaveBeenCalledWith('\x1b]11;?\x07');
 
@@ -151,12 +185,15 @@ describe('detectTerminalTheme', () => {
 
         await expect(promise).resolves.toBe('dark');
         // Regression guard: listener must be removed on every exit path.
+        // 回帰防止: どの終了経路でもリスナーが外されていなければならない。
         expect(process.stdin.listenerCount('data')).toBe(baseline);
       } finally {
         restoreTTY();
       }
     });
 
+    // 【補足】vi.useFakeTimers() で setTimeout を偽の時計に置き換え、advanceTimersByTimeAsync で
+    // 実際に待たずにタイムアウトを発生させる。
     it('should resolve undefined on timeout and remove its data listener', async () => {
       vi.useFakeTimers();
       const restoreTTY = forceTTY();
@@ -173,6 +210,10 @@ describe('detectTerminalTheme', () => {
         // Regression guard: the listener-leak that motivated earlier fixes
         // in this PR (OSC 11 bytes bleeding into the input box) only
         // happens when the timeout path forgets to detach.
+        //
+        // 日本語
+        // 回帰防止: この PR で以前修正したリスナーリーク（OSC 11 の応答バイトが入力欄に
+        // 漏れ出す不具合）は、タイムアウト経路でリスナーを外し忘れたときにだけ起きる。
         expect(process.stdin.listenerCount('data')).toBe(baseline);
       } finally {
         restoreTTY();
@@ -187,6 +228,7 @@ describe('detectTerminalTheme', () => {
       try {
         const promise = detectOsc11Theme();
         // Split a pure-white response across two chunks.
+        // 真っ白を示す応答を 2 つのチャンクに分割して送る（実際の端末でも起こりうる）。
         process.stdin.emit('data', Buffer.from('\x1b]11;rgb:ffff/'));
         process.stdin.emit('data', Buffer.from('ffff/ffff\x07'));
 
@@ -200,6 +242,14 @@ describe('detectTerminalTheme', () => {
   // ---------------------------------------------------------------------------
   // detectMacOSTheme (sync)
   // ---------------------------------------------------------------------------
+  // detectMacOSTheme（同期）
+  // 【補足】`defaults read -g AppleInterfaceStyle` は、ダークモードなら 'Dark' を出力し、
+  // ライトモードではキーが存在せず「does not exist」エラーで失敗する。このため
+  //   - 'Dark' 出力 → 'dark'
+  //   - 「does not exist」（エラーメッセージまたは stderr）→ 'light'
+  //   - それ以外の失敗（タイムアウト、コマンド無し ENOENT）→ undefined（ライトと決めつけない）
+  //   - macOS 以外 → undefined
+  // と判定されることを検証する。
 
   describe('detectMacOSTheme', () => {
     it('should return "dark" when macOS dark mode is active', async () => {
@@ -264,6 +314,9 @@ describe('detectTerminalTheme', () => {
   // ---------------------------------------------------------------------------
   // detectFromColorFgBg (sync)
   // ---------------------------------------------------------------------------
+  // detectFromColorFgBg（同期）
+  // 【補足】COLORFGBG は '前景色番号;背景色番号'（3 要素の場合は最後が背景）。ANSI 16 色の番号で、
+  // 0〜6 と 8 は暗い色、7（ライトグレー）と 9〜15 は明るい色として扱われることを検証する。
 
   describe('detectFromColorFgBg', () => {
     it('should return "dark" when background is dark (COLORFGBG=15;0)', async () => {
@@ -305,6 +358,9 @@ describe('detectTerminalTheme', () => {
   // ---------------------------------------------------------------------------
   // detectTerminalTheme (sync entry point)
   // ---------------------------------------------------------------------------
+  // detectTerminalTheme（同期版の入口）
+  // 【補足】優先順位: COLORFGBG → macOS 設定 → どれも不明なら 'dark'（既定）。
+  // ターミナル自身の背景を表す COLORFGBG を OS 全体の設定より優先する点を検証している。
 
   describe('detectTerminalTheme (sync)', () => {
     it('should prefer COLORFGBG over macOS detection', async () => {

@@ -7,6 +7,19 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: user-shell-command-runner.ts のテスト。
+// ユーザーが CLI 上で「!」付きで直接打ったシェルコマンド（シェルモード）を実行する経路で、
+// LLM のツール呼び出しと同じ登録済み Bash ツール / PowerShell ツールを再利用して実行する。
+// 呼び出し元は packages/harness/cli/src/ui/hooks/useExecutionLifecycle.ts（runUserShellCommand /
+// backgroundUserShellCommand）。ここでは以下を検証する:
+//   - 実行結果（completed / cancelled）、表示用出力、モデル用出力の変換
+//   - ユーザー自身の操作なので権限確認（checkPermissions）を通さないこと
+//   - 実行 ID（PID 相当）や進捗の通知、巨大出力の扱い、出力上限超過、ツール未登録時の失敗
+//   - バックグラウンド化が ShellExecutionService.background に委譲されること
+
+// 【補足】vi.mock はファイル先頭へ巻き上げ（hoist）られて import より前に実行されるため、
+// その中で使うモック関数は vi.hoisted() で同じく先に作っておく必要がある。
+// ShellExecutionService（実際にプロセスを起動するサービス）を丸ごと差し替え、本物のシェルを起動しない。
 const mockBackground = vi.hoisted(() => vi.fn());
 vi.mock('../services/shellExecutionService.js', () => ({
   ShellExecutionService: {
@@ -27,6 +40,9 @@ import {
   runUserShellCommand,
 } from './user-shell-command-runner.js';
 
+// 【補足】最小限の Config モックを作るヘルパー。ツールレジストリは、渡された tool が
+// PowerShellTool なら 'PowerShell'、ShellTool なら 'Bash' という名前で引かれたときだけ返す。
+// tool に undefined を渡すと「ツール未登録」の状態を再現できる。
 function createConfig(tool: unknown): Config {
   return {
     getToolRegistry: () => ({
@@ -42,6 +58,13 @@ function createConfig(tool: unknown): Config {
 }
 
 describe('runUserShellCommand', () => {
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。配列の各要素で同じテストを実行し、
+  // タイトル中の $display が要素の display に置き換わる。
+  // PowerShell ツールの結果データから正しく結末を判定することを確認:
+  //   1. 終了コード 1 でも returnCodeInterpretation（例: grep の「一致なし」）があれば 'completed' 扱い
+  //   2. timedOut: true なら 'cancelled' 扱いで、timedOut フラグも保持
+  // Object.create(PowerShellTool.prototype) はコンストラクタを通さずインスタンスを作る手法で、
+  // instanceof 判定は通しつつ build だけ差し替えたスタブにするため。
   it.each([
     {
       data: {
@@ -84,6 +107,8 @@ describe('runUserShellCommand', () => {
       if (result.kind === 'cancelled') expect(result.timedOut).toBe(true);
     },
   );
+  // 【補足】開始前に既に中断（abort）済みのシグナルを渡すと、実行せずに 'cancelled'（タイムアウトではない）を返すこと。
+  // `{} as never` は Config を使わない前提でのダミー引数。
   it('preserves cancellation before PowerShell starts', async () => {
     const tool = new PowerShellTool({} as never, 'core');
     const controller = new AbortController();
@@ -96,10 +121,18 @@ describe('runUserShellCommand', () => {
     });
     expect(result).toMatchObject({ kind: 'cancelled', timedOut: false });
   });
+  // 【補足】各テスト前にモックの呼び出し履歴をクリアし、テスト間の干渉を防ぐ。
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】Bash ツールを直接呼び出す基本ケース。以下をまとめて確認する:
+  //   1. build() に { command } が渡り、executeWithContext が 1 回だけ呼ばれる
+  //   2. checkPermissions は呼ばれない（ユーザーが自分で打ったコマンドなので承認ダイアログ不要）
+  //   3. コンテキストに invocationOrigin: 'user-shell' が付き、shellExecutionConfig に pager: 'cat'
+  //      （less 等の対話ページャで止まらないように）と originalCommand が入る
+  //   4. ツールが通知した実行 ID・進捗（isShellLiveOutput 形式）が onExecutionId / onProgress に中継される
+  //   5. ツールの llmContent / returnDisplay は無視し、data（構造化結果）から結果を組み立てる
   it('directly invokes the registered Bash Tool with user-shell context', async () => {
     let receivedContext: ToolUseContext | undefined;
     const executeWithContext = vi.fn(async (ctx: ToolUseContext) => {
@@ -178,6 +211,8 @@ describe('runUserShellCommand', () => {
     });
   });
 
+  // 【補足】レジストリに Bash が無く PowerShell がある環境（Windows 等）では PowerShell ツールを使い、
+  // shellExecutionConfig.shellType が 'powershell' に設定されること。
   it('uses the registered PowerShell Tool when Bash is unavailable in this registry', async () => {
     let requestedToolName: string | undefined;
     let receivedContext: ToolUseContext | undefined;
@@ -250,6 +285,7 @@ describe('runUserShellCommand', () => {
     });
   });
 
+  // 【補足】Bash が登録されていれば Bash ツール名でレジストリを引くこと。
   it('requests the Bash Tool when Bash is available in this registry', async () => {
     let requestedToolName: string | undefined;
     const tool = Object.create(ShellTool.prototype) as ShellTool;
@@ -289,6 +325,11 @@ describe('runUserShellCommand', () => {
     expect(requestedToolName).toBe(SHELL_TOOL_NAME);
   });
 
+  // 【補足】実行 ID はコマンド完了を待たずに即座に通知されること。UI がその ID を使って
+  // 実行中のコマンドをバックグラウンドへ移したり停止したりするため、完了後では遅い。
+  // 手順: 1. 完了しない Promise（completion）を返すツールを用意 → 2. onExecutionId が呼ばれるのを
+  // vi.waitFor で待つ → 3. その後に resolveResult で完了させ、結果が 'completed' になることを確認。
+  // `let resolveResult!:` の `!` は「後で必ず代入される」と型チェッカーに伝える明確代入アサーション。
   it('reports the execution id before the command promise completes', async () => {
     let resolveResult!: (result: ToolResult) => void;
     const completion = new Promise<ToolResult>((resolve) => {
@@ -327,6 +368,9 @@ describe('runUserShellCommand', () => {
     await expect(runPromise).resolves.toMatchObject({ kind: 'completed' });
   });
 
+  // 【補足】出力が大きくファイルに退避された場合（persistedOutput あり）、共通フォーマッターで
+  // 「Full output saved to: <パス>」＋プレビューの形にし、生の巨大出力は表示にもモデルにも渡さないこと。
+  // 表示用とモデル用で同じ文字列になることも確認（コンテキストウィンドウの浪費防止）。
   it('uses the shared persisted-output formatter for display and model context', async () => {
     const rawInlineOutput = 'x'.repeat(30_000);
     const executeWithContext = vi.fn(async () => ({
@@ -368,6 +412,8 @@ describe('runUserShellCommand', () => {
     expect(outcome.modelOutput.stdout).toBe(outcome.displayOutput);
   });
 
+  // 【補足】出力ファイルが上限（5GB）を超えて強制終了された場合、単なる「キャンセル」ではなく
+  // 上限超過が理由だと分かるメッセージを表示とモデル用 stderr の両方に含めること。
   it('reports output-cap termination instead of a generic cancellation', async () => {
     const executeWithContext = vi.fn(async () => ({
       llmContent: 'ignored',
@@ -401,6 +447,7 @@ describe('runUserShellCommand', () => {
     });
   });
 
+  // 【補足】ツールが未登録なら別の手段で実行したりせず、例外で失敗させる（fail closed: 安全側に倒す）。
   it('fails closed when the registered tool is unavailable', async () => {
     await expect(
       runUserShellCommand({
@@ -412,6 +459,8 @@ describe('runUserShellCommand', () => {
     ).rejects.toThrow('Registered Bash tool is unavailable.');
   });
 
+  // 【補足】バックグラウンド化は ShellExecutionService.background に (実行 ID, セッション ID, コマンド, 'user') で委譲されること。
+  // 'user' は起動元がユーザーであることを示す区分。
   it('backgrounds through the shared shell execution service', () => {
     backgroundUserShellCommand(42, 'session-id', 'sleep 30');
     expect(mockBackground).toHaveBeenCalledWith(

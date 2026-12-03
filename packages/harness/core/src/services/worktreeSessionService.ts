@@ -69,6 +69,22 @@ import {
   type WorktreeOwnerState,
 } from './worktree-owner-state.js';
 
+// 【補足】このファイルの役割:
+// - セッション単位で git worktree（同じリポジトリの別作業ディレクトリ）へ「入る / 再開する / 出る / 終了処理する」を管理するサービス。
+// - 主な公開 API は末尾の worktreeSessionService（prepare / enter / restore / leave / finalize）。
+//   呼び出し元: config/worktreeRuntime.ts（prepare・enter・restore）、CLI のセッション削除・フォーク処理など。
+// - 実際の git 操作は worktreeService.ts、所有権（owner）マーカーの読み書きは worktree-owner-state.ts、
+//   排他ロックは worktree/creationReservation.ts に委譲する。
+// - 重要な概念:
+//   * owner: その worktree を作った（削除してよい）セッション。attached: 他人の worktree に相乗りしているだけで削除権限なし。
+//   * pendingExit: 退出処理の途中で中断したことを示す JSONL 上の印。再開時に restore() が退出を完了させる。
+//   * pendingOwnerReleasePath: worktree を切り替えた際、まだ解放できていない旧 worktree の owner。後で清算（settle）する。
+// - 設計の要点: 「実行時状態（Config / cwd）」と「永続状態（transcript JSONL）」と「owner マーカー」の 3 つを、
+//   途中で失敗してもクラッシュしても矛盾しないよう、順序とロールバックを細かく制御している。
+// - 既存コメントは中国語で書かれているため、各コメントの直下に（訳）として日本語訳を付けている。
+//
+// 【補足】worktree 作成をユーザー定義の Hook（WorktreeCreate / WorktreeRemove）に任せる場合のアダプター。
+// Hook が設定されていると git worktree add の代わりに外部コマンドで作業ディレクトリを用意する。
 export interface WorktreeCreateHookAdapter {
   hasWorktreeCreateHook: () => boolean;
   executeWorktreeCreateHook: (name: string) => Promise<{ worktreePath: string }>;
@@ -80,7 +96,7 @@ export interface WorktreeRemoveHookAdapter {
   ) => Promise<WorktreeRemoveHookResult | boolean>;
 }
 
-/** 仅在 prepare 调用期间存在，不写入 Config 或 JSONL。 */
+/** 仅在 prepare 调用期间存在，不写入 Config 或 JSONL。 （prepare 呼び出しの間だけ存在し、Config や JSONL には書き込まれない） */
 export interface WorktreePrepareContext {
   sessionId: string;
   activeWorktreeSettings?: WorktreeSettings;
@@ -88,11 +104,14 @@ export interface WorktreePrepareContext {
   removeHookAdapter?: WorktreeRemoveHookAdapter;
 }
 
+// 【補足】enter / restore / leave / finalize に渡される実行コンテキスト。
+// - phase: 'runtime'（通常操作中）か 'restore'（セッション再開中）か。restore 中の enter は禁止。
+// - recordWorktreeState: transcript（JSONL）へ worktree 状態を即時書き込むコールバック。null は「worktree 外」を意味する。
 export interface WorktreeSessionContext {
   config: Config;
   sessionId: string;
   phase: 'runtime' | 'restore';
-  /** 所有入口均在 Writer 就绪后执行，不能绕过持久化。 */
+  /** 所有入口均在 Writer 就绪后执行，不能绕过持久化。 （どの入口も transcript の Writer が準備できてから実行され、永続化を迂回できない） */
   recordWorktreeState: (
     state: TranscriptWorktreeSession | null,
     discardLegacyFileHistorySnapshots?: boolean,
@@ -100,6 +119,9 @@ export interface WorktreeSessionContext {
   removeHookAdapter?: WorktreeRemoveHookAdapter;
 }
 
+// 【補足】restore() の結果を表す判別共用体（discriminated union）。status の値で他のフィールドが決まる。
+// Java なら sealed interface + record 3 種に相当。
+// - restored: worktree に戻れた / fallback: worktree が無いなどで元のディレクトリへ戻った / failed: 復元不可
 export type WorktreeRestoreResult =
   | { status: 'restored'; settings: WorktreeSettings }
   | { status: 'fallback'; pendingCleanup?: string }
@@ -108,8 +130,9 @@ export type WorktreeRestoreResult =
       message: string;
     };
 
+// 【補足】`A & B` は交差型（intersection type）。WorktreeSettings の全フィールド + entryWarning を持つ型になる。
 export type WorktreeEnterResult = WorktreeSettings & {
-  /** 目标状态已提交，但补偿未完整完成时返回给调用方的瞬时警告。 */
+  /** 目标状态已提交，但补偿未完整完成时返回给调用方的瞬时警告。 （目的の状態は確定したが、補償処理が完全には終わらなかったときに呼び出し元へ返す一時的な警告） */
   entryWarning?: string;
 };
 
@@ -136,6 +159,8 @@ export interface WorktreeSessionService {
   ): Promise<FinalizeWorktreeResult>;
 }
 
+// 【補足】Config / シェル / プロセスの「現在どのディレクトリで動いているか」を丸ごと記録したスナップショット。
+// 切り替え前に captureRuntimeSnapshot() で保存し、失敗時は applyWorktreeRuntimeState() でこの状態に戻す（ロールバック用）。
 interface RuntimeSnapshot {
   targetDir: string;
   workingDir: string;
@@ -146,6 +171,9 @@ interface RuntimeSnapshot {
 }
 
 // 预占只绑定本次 prepare 结果，不增加 PreparedWorktree/Config/JSONL 状态字段。
+// （訳）予約（ロック）はこの prepare 呼び出しの結果にだけ結び付け、PreparedWorktree / Config / JSONL に状態フィールドを増やさない。
+// 【補足】WeakMap はキー（PreparedWorktree オブジェクト）が GC されると値も自動で消える Map。prepare() で取得したロックを
+// enter() まで持ち回し、enter() 終了時（worktreeSessionService.enter の finally）で解放・削除する。
 const creationReservations = new WeakMap<
   PreparedWorktree,
   WorktreeCreationReservation[]
@@ -155,6 +183,8 @@ function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+// 【補足】candidate が root 自身かその配下かを判定する。path.relative の結果が '..' で始まる・絶対パスになる場合は外側。
+// 例: isInsidePath('/a', '/a/b') → true、isInsidePath('/a', '/ab') → false（文字列の前方一致ではないのが重要）。
 function isInsidePath(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
   return (
@@ -165,6 +195,8 @@ function isInsidePath(root: string, candidate: string): boolean {
   );
 }
 
+// 【補足】記録された worktreeCwd が worktreePath の内側にあることを、シンボリックリンク解決後の実パスで確認する。
+// 食い違えば例外（所有権の状態はそのまま残す）。
 async function assertRecordedWorktreePathIdentity(
   worktreePath: string,
   worktreeCwd: string | undefined,
@@ -173,6 +205,8 @@ async function assertRecordedWorktreePathIdentity(
   const checkoutRoot = await canonicalizeWorktreePath(worktreePath);
   const runtimeCwd = await canonicalizeWorktreePath(worktreeCwd);
   // 历史 Hook 可能持久化符号链接别名；别名失效后，不能把查不到注册当作 owner 已释放。
+  // （訳）過去の Hook はシンボリックリンクの別名パスを保存している可能性がある。別名が壊れた後で「登録が見つからない」
+  // ことを「owner（所有権）が既に解放された」と解釈してはいけない。
   if (!isInsidePath(checkoutRoot, runtimeCwd)) {
     throw new Error(
       `Cannot verify worktree path ${worktreePath} against recorded working directory ${worktreeCwd}. Restore the checkout path before retrying; ownership state was preserved.`,
@@ -180,6 +214,7 @@ async function assertRecordedWorktreePathIdentity(
   }
 }
 
+// 【補足】ワークスペースのディレクトリ一覧から、指定 worktree の checkout 配下のものを取り除く（worktree を出る/切り替える時用）。
 async function removeWorktreeRuntimeDirectories(
   directories: readonly string[],
   settings: Pick<WorktreeSettings, 'path'> | undefined,
@@ -189,11 +224,13 @@ async function removeWorktreeRuntimeDirectories(
   }
   const checkoutRoot = await canonicalizeWorktreePath(settings.path);
   // WorkspaceContext 保存真实路径；Hook 的别名路径必须先解析再移除整个 checkout。
+  // （訳）WorkspaceContext は実パスを保存している。Hook の別名パスはまず実パスへ解決してから、checkout 全体を取り除く必要がある。
   return directories.filter(
     (directory) => !isInsidePath(checkoutRoot, path.resolve(directory)),
   );
 }
 
+// 【補足】ワークスペースのディレクトリ一覧から、元の作業ディレクトリ（originalCwd）そのものを取り除く。
 async function removeOriginalWorkspaceDirectory(
   directories: readonly string[],
   originalCwd: string | undefined,
@@ -201,11 +238,14 @@ async function removeOriginalWorkspaceDirectory(
   if (!originalCwd) return directories;
   const canonicalOriginalCwd = await canonicalizeWorktreePath(originalCwd);
   // WorkspaceContext 已规范化目录；仅比较身份，不改写会话及产物的原始归属。
+  // （訳）WorkspaceContext のディレクトリは正規化済み。ここでは同一かどうかを比べるだけで、セッションや成果物の元の所属は書き換えない。
   return directories.filter(
     (directory) => path.relative(canonicalOriginalCwd, directory) !== '',
   );
 }
 
+// 【補足】worktree の作成/参照の基準になる checkout ルート（git リポジトリのルート）を実パスで求める。
+// Git リポジトリが見つからず、Hook も無い create 要求ならエラー。
 async function resolveCheckoutRoot(
   request: WorktreeRequest,
   hookBased: boolean,
@@ -215,12 +255,16 @@ async function resolveCheckoutRoot(
     throw new WorktreeRepositoryNotFoundError(request.originalCwd);
   }
   // 普通工作区也能进入其内嵌套仓库的 checkout；合法性由 Attach 校验负责。
+  // （訳）Git 管理外の通常のワークスペースからでも、その中にネストしたリポジトリの checkout へ入れる。妥当性のチェックは Attach 側の検証が担う。
   return fs.realpath(
     discovered ??
       (request.kind === 'create' ? request.projectRoot : request.originalCwd),
   );
 }
 
+// 【補足】元の作業ディレクトリが checkout ルートから見てどの相対位置にあるかを求め、worktree 内の同じ位置を作業ディレクトリにする。
+// 例: checkoutRoot=/repo, originalCwd=/repo/pkg/app, worktreePath=/wt → /wt/pkg/app。
+// 途中で何度も実パスを確認しているのは、シンボリックリンク経由で worktree の外へ抜け出すのを防ぐため（パストラバーサル対策）。
 async function resolveWorktreeCwd(
   checkoutRoot: string,
   originalCwd: string,
@@ -266,6 +310,7 @@ async function resolveWorktreeCwd(
   return canonicalCandidate;
 }
 
+// 【補足】worktreeService が返した作成/解決結果（WorktreeMaterialization）を、Config に保持する WorktreeSettings 形式へ詰め替える。
 function toWorktreeSettings(
   session: WorktreeMaterialization,
   originalCwd: string,
@@ -285,6 +330,7 @@ function toWorktreeSettings(
   };
 }
 
+// 【補足】現在の実行時状態を RuntimeSnapshot として保存する。ロールバック用の「切り替え前の状態」。
 function captureRuntimeSnapshot(config: Config): RuntimeSnapshot {
   return {
     targetDir: config.getTargetDir(),
@@ -296,11 +342,16 @@ function captureRuntimeSnapshot(config: Config): RuntimeSnapshot {
   };
 }
 
+// 【補足】スナップショットの内容を Config・シェル・プロセスへ一括適用する（worktree へ入る/出る/ロールバックの全てで使う中心処理）。
+// 最後に system prompt 等のキャッシュをクリアし、LLM に渡す作業ディレクトリ情報も新しい場所に合わせる。
 function applyWorktreeRuntimeState(
   config: Config,
   snapshot: RuntimeSnapshot,
 ): void {
   // 先执行可能失败的进程目录切换，避免失败时先安装部分 Config/Shell 状态。
+  // （訳）失敗し得るプロセスのカレントディレクトリ変更（process.chdir）を最初に行う。そうしないと、失敗時に
+  // Config / Shell の状態だけが中途半端に切り替わってしまう。
+  // 【補足】hasIsolatedShellSession(config) が true のときはシェルセッションが独自の cwd を持つため、プロセス全体の cwd は動かさない。
   if (!hasIsolatedShellSession(config) && process.cwd() !== snapshot.processCwd) {
     process.chdir(snapshot.processCwd);
   }
@@ -322,7 +373,7 @@ function applyWorktreeRuntimeState(
   clearSessionPromptCaches(config);
 }
 
-/** 仅在运行目录与 JSONL 状态均已提交后，才丢弃旧 checkout 的内存快照。 */
+/** 仅在运行目录与 JSONL 状态均已提交后，才丢弃旧 checkout 的内存快照。 （実行ディレクトリと JSONL の状態が両方確定した後でのみ、旧 checkout のメモリ上スナップショットを捨てる） */
 function commitFileHistoryRuntimeCwd(
   config: Config,
   snapshot: RuntimeSnapshot,
@@ -330,6 +381,7 @@ function commitFileHistoryRuntimeCwd(
   config.getFileHistoryManager()?.rebaseCwd(snapshot.workingDir);
 }
 
+// 【補足】指定 cwd で動くための新しいスナップショットを作る。ワークスペースは cwd を先頭にし、残すディレクトリを後ろに並べる。
 function buildRuntimeSnapshot(
   worktreeSettings: WorktreeSettings | undefined,
   cwd: string,
@@ -345,6 +397,8 @@ function buildRuntimeSnapshot(
   };
 }
 
+// 【補足】実行時の WorktreeSettings を、transcript（JSONL）に保存する TranscriptWorktreeSession 形式へ変換する。
+// `...(cond ? { key } : {})` は「条件を満たすときだけプロパティを足す」TypeScript/JS の定番イディオム。
 export function toTranscriptWorktreeSession(
   settings: WorktreeSettings,
   sessionId: string,
@@ -370,7 +424,7 @@ export function toTranscriptWorktreeSession(
   };
 }
 
-/** Fork 可以继续使用当前 checkout，但不能继承父会话的清理权限。 */
+/** Fork 可以继续使用当前 checkout，但不能继承父会话的清理权限。 （フォークしたセッションは現在の checkout を使い続けられるが、親セッションの削除権限は引き継がない） */
 export function toAttachedForkWorktreeSession(
   source: WorktreeSettings | TranscriptWorktreeSession,
   forkSessionId: string,
@@ -386,7 +440,7 @@ export function toAttachedForkWorktreeSession(
   };
 }
 
-/** 复用 Writer 初始化流程，为新会话写入明确的对象或 null 三态。 */
+/** 复用 Writer 初始化流程，为新会话写入明确的对象或 null 三态。 （Writer の初期化処理を再利用し、新しいセッションに「オブジェクト / null」を明示的に書き込む。未記録を含めて三状態になる） */
 export async function recordInitialWorktreeTranscriptState(
   config: {
     getWorktreeSettings(): WorktreeSettings | undefined;
@@ -402,6 +456,8 @@ export async function recordInitialWorktreeTranscriptState(
   );
 }
 
+// 【補足】context.recordWorktreeState() を呼んで worktree 状態を transcript へ書き込む薄いラッパー。
+// discardLegacyFileHistorySnapshots=true のときだけ第 2 引数を渡す。
 async function persistWorktreeState(
   context: WorktreeSessionContext,
   state: TranscriptWorktreeSession | null,
@@ -414,6 +470,7 @@ async function persistWorktreeState(
   }
 }
 
+// 【補足】enter / leave / finalize の前提条件チェック: 再開中（restore）ではないこと、かつ永続化コールバックがあること。
 function assertEnterPersistence(context: WorktreeSessionContext): void {
   if (context.phase === 'restore') {
     throw new Error('Cannot enter a worktree while restoring a session.');
@@ -427,6 +484,7 @@ function assertPersistence(context: WorktreeSessionContext): void {
   }
 }
 
+// 【補足】2 つのパスが実パスで同じ場所を指すか。どちらかが解決できなければ false。
 function pathsReferToSameWorktree(
   first: string,
   second: string,
@@ -439,6 +497,8 @@ function pathsReferToSameWorktree(
   );
 }
 
+// 【補足】worktree を切り替えるとき、今いる worktree をこのセッションが所有していれば、そのパス（後で owner を解放する対象）を返す。
+// 所有していない・同じ worktree への切り替えなら undefined。所有状態を確認できない場合は安全側に倒して例外。
 async function resolvePreviousOwnerPathForSwitch(
   context: WorktreeSessionContext,
   previous: WorktreeSettings | undefined,
@@ -483,6 +543,10 @@ async function releaseWorktreeOwnershipOrThrow(
   }
 }
 
+// 【補足】旧 worktree の owner を、ロック（withWorktreeReservation）内で引き継ぎ用に解放する。
+// 他のセッション（生存中のプロセス = ownerPid あり）が既に引き継いでいれば「解放済み」とみなす。
+// 例外は握りつぶして 'unavailable' を返し、呼び出し側が後で再試行できるようにする。
+// `Awaited<ReturnType<typeof f>>` は「関数 f の戻り値の Promise を剥がした型」を取り出す型演算。
 async function releasePendingOwnerHandoff(
   sessionId: string,
   previousOwnerPath: string,
@@ -532,6 +596,13 @@ interface PendingOwnerHandoffSettlement {
  *
  * attached Worktree 也可能携带旧 owner 的交接债务；此处只移除该债务，
  * 绝不能借此赋予当前 Worktree 删除权限。
+ *
+ * 日本語
+ * 旧 checkout の owner 引き継ぎを清算する。現在の checkout のライフサイクル権限は変えない。
+ *
+ * attached の worktree も、以前の owner からの引き継ぎ負債（未解放の所有権）を抱えていることがある。ここではその負債を取り除くだけで、
+ * それを理由に現在の worktree へ削除権限を与えては絶対にいけない。
+ * 【補足】戻り値の completed が false なら清算未完了（後で再試行）。completePendingOwnerHandoff() は false を例外に変換する。
  */
 async function settlePendingOwnerHandoff(
   context: WorktreeSessionContext,
@@ -576,6 +647,7 @@ async function settlePendingOwnerHandoff(
   return { settings: settled, completed: true };
 }
 
+// 【補足】settlePendingOwnerHandoff() の厳格版。清算できなければ例外を投げる（enter / leave / finalize 前の前処理で使う）。
 async function completePendingOwnerHandoff(
   context: WorktreeSessionContext,
   settings: WorktreeSettings,
@@ -592,6 +664,10 @@ async function completePendingOwnerHandoff(
   return settlement.settings;
 }
 
+// 【補足】再開時の作業ディレクトリを決める。
+// 1. transcript に worktreeCwd が記録されていれば、それが worktree 内の実在ディレクトリか検証して使う
+// 2. 無ければ（古い記録）元リポジトリとの位置関係から resolveWorktreeCwd() で再計算する
+// 3. それも無理なら worktree のルートを使う
 async function resolveRestoreWorktreeCwd(
   state: TranscriptWorktreeSession,
   canonicalWorktreePath: string,
@@ -630,10 +706,14 @@ async function resolveRestoreWorktreeCwd(
     }
   } catch {
     // 历史状态无法精确映射时，Worktree 根仍可提供连续恢复能力。
+    // （訳）過去の状態から作業ディレクトリを正確に対応付けられない場合でも、worktree のルートを使えば再開は継続できる。
   }
   return { worktreeCwd: canonicalWorktreePath };
 }
 
+// 【補足】JSONL から読んだ worktree 状態が最低限の形式（安全な絶対パス・名前・sessionId 等）を満たすか検査する。
+// JSONL は手で壊されたり古い形式だったりし得るため、信用せずに検証してから使う。
+// `(candidate: unknown): candidate is string` は型ガード。true を返すとその後 candidate を string として扱える。
 function isValidTranscriptWorktreeState(
   state: TranscriptWorktreeSession,
 ): boolean {
@@ -657,6 +737,9 @@ function isValidTranscriptWorktreeState(
   );
 }
 
+// 【補足】worktreePath が、記録された元リポジトリ（originalCwd）と同じ Git リポジトリの linked worktree かどうかを判定する。
+// Git の場合は commonDir（共有 .git ディレクトリ）が一致するかで判断する。Hook 製の場合は owner マーカーの originalCwd で判断する。
+// allowNestedRepository=true なら、元プロジェクト配下にネストした別リポジトリの worktree も許可する。
 async function hasMatchingRepositoryIdentity(
   state: Pick<TranscriptWorktreeSession, 'originalCwd' | 'hookBased'>,
   worktreePath: string,
@@ -665,12 +748,15 @@ async function hasMatchingRepositoryIdentity(
   if (state.hookBased) {
     // Hook 可返回非 Git 目录，但遗留注册证明它原本是 Git checkout。
     // 指针损坏时不能降为 attached，也不能创建新的根目录 owner 标记。
+    // （訳）Hook は Git 以外のディレクトリを返すこともあるが、Git 側に登録が残っているなら元は Git の checkout だった証拠。
+    // その場合（.git ポインターが壊れている状態）は attached に格下げしてはいけないし、ルートに新しい owner マーカーを作ってもいけない。
     if (await hasRegisteredWorktree(state.originalCwd, worktreePath)) {
       return false;
     }
     const owner = await readWorktreeOwnerState(worktreePath, true);
     if (!owner?.originalCwd) {
       // 历史 attached 会话在原 owner 退出后可能没有外部标记，仍以已选 transcript 为恢复依据。
+      // （訳）過去の attached セッションは、元の owner が終了した後だと外部マーカーが無いことがある。その場合も選択された transcript を再開の根拠とする。
       return true;
     }
     if (isFsTouchUnsafePath(owner.originalCwd)) {
@@ -701,6 +787,8 @@ async function hasMatchingRepositoryIdentity(
   }
   // 与首次 Attach 相同：允许原项目下的嵌套仓库，但不是任意其他仓库。
   // 命名创建仍要求同仓库，不能把目标路径上的嵌套 checkout 当作创建结果复用。
+  // （訳）初回 Attach と同じく、元プロジェクト配下のネストしたリポジトリは許可するが、無関係な他のリポジトリは許可しない。
+  // 名前指定での作成（create）は同じリポジトリであることを引き続き要求し、対象パスにあるネスト checkout を作成結果として流用してはいけない。
   if (!allowNestedRepository) return false;
   const originalRoot = await fs.realpath(state.originalCwd);
   const repositoryRoot = path.dirname(worktreeLayout.commonDir);
@@ -715,6 +803,13 @@ async function hasMatchingRepositoryIdentity(
  *
  * 已删除的旧 checkout 仍须通过注册或 owner 证据结算；无法验证时保留交接。
  * 仍存在的路径必须完整验证，避免损坏 JSONL 清除当前或其他仓库的 owner。
+ *
+ * 日本語
+ * 永続化された owner 引き継ぎ先が、元プロジェクトかそのネストしたリポジトリの linked worktree だけを指していることを検証する。
+ *
+ * 既に削除された旧 checkout も、登録情報か owner の証拠によって清算する必要がある。検証できなければ引き継ぎは保留のまま残す。
+ * まだ存在するパスは完全に検証すること。壊れた JSONL によって現在のリポジトリや他リポジトリの owner を消してしまわないため。
+ * 【補足】戻り値: 解放すべき旧 checkout の実パス / 既に清算済みなら undefined / 不正なら例外。
  */
 async function resolveValidatedPendingOwnerReleasePath(
   state: TranscriptWorktreeSession,
@@ -772,6 +867,7 @@ async function resolveValidatedPendingOwnerReleasePath(
     !matchesHookSource &&
     !(await hasMatchingRepositoryIdentity(
       // 当前目标可能是 Hook Worktree，不能因此跳过旧 Git checkout 的身份校验。
+      // （訳）現在の対象が Hook 製 worktree であっても、それを理由に旧 Git checkout の同一性チェックを省略してはいけない。
       { originalCwd: state.originalCwd },
       canonicalPendingPath,
       true,
@@ -780,6 +876,8 @@ async function resolveValidatedPendingOwnerReleasePath(
   ) {
     // 非 Git Hook 的来源证明随 owner 一起删除。确认写入中断后，
     // 在锁内确认 owner 已不存在即可结束交接，不再尝试释放此路径。
+    // （訳）Git 以外の Hook の場合、出自を証明する情報は owner と一緒に削除される。確定の書き込みが中断した後は、
+    // ロック内で owner が既に存在しないことを確認できれば引き継ぎ完了とみなし、このパスの解放はもう試みない。
     const ownership = await withWorktreeReservation(
       canonicalPendingPath,
       () =>
@@ -794,6 +892,7 @@ async function resolveValidatedPendingOwnerReleasePath(
     if (
       ownership === 'not-owned' &&
       // 不能把当前 checkout 的普通子目录当作已完成交接的另一个 checkout。
+      // （訳）現在の checkout の単なるサブディレクトリを、引き継ぎ済みの別 checkout と取り違えてはいけない。
       (canonicalCurrentWorktreePath === undefined ||
         !isInsidePath(canonicalCurrentWorktreePath, canonicalPendingPath))
     ) {
@@ -816,6 +915,12 @@ async function resolveValidatedPendingOwnerReleasePath(
  * 此函数不会修改 transcript：释放成功后保留的交接标记可在后续恢复时
  * 被幂等地结算；释放失败则调用方必须保留 transcript，避免永久丢失重试
  * 所需的持久化信息。
+ *
+ * 日本語
+ * transcript を削除する前に、そこに記録された owner の引き継ぎを完了させる。
+ *
+ * この関数は transcript を変更しない。解放に成功した後に残った引き継ぎマーカーは、後の再開時に冪等に清算できる。
+ * 解放に失敗した場合、呼び出し側は transcript を残さなければならない。そうしないと再試行に必要な永続情報が永久に失われる。
  */
 export async function releasePersistedWorktreeOwnerHandoff(
   state: TranscriptWorktreeSession,
@@ -869,6 +974,13 @@ export async function releasePersistedWorktreeOwnerHandoff(
  *
  * owner metadata 是 Worktree 生命周期权限的唯一持久化来源；若先删除
  * transcript 而不释放它，后续会话无法再安全地接管该 checkout。
+ *
+ * 日本語
+ * transcript を削除する前に、現在のセッションが所有する worktree と、残っている引き継ぎを清算する。
+ *
+ * owner メタデータは worktree のライフサイクル権限を永続化している唯一の場所。解放せずに transcript を先に消すと、
+ * 以後のセッションがその checkout を安全に引き継げなくなる。
+ * 【補足】呼び出し元: harness/cli/src/utils/sessionTranscriptDeletion.ts（セッション削除時）。
  */
 export async function releasePersistedWorktreeSessionOwnership(
   state: TranscriptWorktreeSession,
@@ -879,9 +991,11 @@ export async function releasePersistedWorktreeSessionOwnership(
   );
 }
 
+// 【補足】Hook 製 worktree が消えていて所有権の後始末を確認できないことを示す専用エラー。
+// restoreOriginalRuntime() で instanceof により識別し、再開時は「会話だけ戻して記録は保持」に切り替える。
 class PendingHookOwnershipError extends Error {}
 
-/** 调用方已锁定当前 checkout；pending handoff 另行锁定其旧 checkout。 */
+/** 调用方已锁定当前 checkout；pending handoff 另行锁定其旧 checkout。 （呼び出し側は現在の checkout をロック済み。保留中の引き継ぎは旧 checkout を別途ロックする） */
 async function releaseReservedSessionOwnership(
   state: TranscriptWorktreeSession,
   sessionId: string,
@@ -912,6 +1026,7 @@ async function releaseReservedSessionOwnership(
       } catch (error) {
         if (!isMissingPathError(error)) throw error;
         // checkout 消失不代表 Git 私有目录中的 owner 已释放。
+        // （訳）checkout ディレクトリが消えていても、Git のプライベートディレクトリ（.git/worktrees/...）内の owner 情報が解放済みとは限らない。
         originalCwd = state.originalCwd;
       }
     }
@@ -932,6 +1047,7 @@ async function releaseReservedSessionOwnership(
         false,
       );
       // 同名会话已经接管；删除旧记录不能释放新 owner，也不必再结算旧权限。
+      // （訳）同名の worktree を別セッションが既に引き継いでいる。古い記録の削除で新しい owner を解放してはいけないし、古い権限の清算も不要。
       if (
         currentOwner?.ownerPid !== undefined &&
         currentOwner.ownerSessionId !== sessionId
@@ -946,6 +1062,15 @@ async function releaseReservedSessionOwnership(
   }
 }
 
+// 【補足】prepare() 済みの worktree に入る中心処理。大まかな手順:
+// 1. 前提チェック（再開中でない、同じセッション向けに prepare されたか）と、現在の実行時状態のスナップショット取得
+// 2. JSONL に途中終了した退出（pendingExit）が残っていれば restore() で先に完了させる
+// 3. 旧 worktree の未清算の引き継ぎがあれば清算し、切り替え後に解放すべき旧 owner パスを求める
+// 4. 新しい worktree を自分が owner として扱えるか（新規作成 / 既存を再取得 / 相乗り attached）を判定
+// 5. 実行時状態を切り替え → JSONL に新状態を書き込み → owner マーカーを取得（claim）
+// 6. 旧 worktree の owner 引き継ぎを清算して結果を返す
+// 失敗時（catch）は、どこまで進んだかのフラグ（didPersistNextState 等）を見て、実行時状態・JSONL・owner・作成した worktree を
+// 可能な範囲で巻き戻す。巻き戻せない場合は entryWarning 付きで新状態のまま返すか、元のエラーに復旧失敗の情報を付けて投げる。
 async function enter(
   context: WorktreeSessionContext,
   prepared: PreparedWorktree,
@@ -976,6 +1101,8 @@ async function enter(
   try {
     for (const reservation of reservations) reservation.assertHeld();
     // 部分退出已清空运行态，但 JSONL 仍可能持有未结算的 owner；不能直接覆盖。
+    // （訳）途中で止まった退出（leave）は実行時状態こそ空にしているが、JSONL にはまだ清算されていない owner が残っている可能性がある。そのまま上書きしてはいけない。
+    // 【補足】そのため transcript のインデックスを読み直し、pendingExit（退出途中）の記録があれば先に restore() で退出を完了させる。
     const index = await context.config
       .getTranscriptStore()
       .repository()
@@ -993,9 +1120,11 @@ async function enter(
         throw new Error(outcome.message);
       }
       // 退出已完成，后续 Enter 失败只能回到该已提交的普通状态。
+      // （訳）退出は完了した。この後 enter が失敗した場合に戻れるのは、この確定済みの通常状態だけ。
       previousRuntime = captureRuntimeSnapshot(context.config);
     }
     // 单个交接标记只能承载一笔债务；再次切换前先结算，失败则保留原会话。
+    // （訳）引き継ぎマーカー（pendingOwnerReleasePath）は 1 件の未清算分しか保持できない。再度切り替える前に清算し、失敗したら元のセッション状態を保つ。
     if (previousRuntime.worktreeSettings?.pendingOwnerReleasePath) {
       previousRuntime.worktreeSettings = await completePendingOwnerHandoff(
         context,
@@ -1011,6 +1140,7 @@ async function enter(
 
     if (prepared.created) {
       // 先持久化认领目标；恢复时仍以 owner metadata 校验实际删除权限。
+      // （訳）まず「所有する予定の対象」を永続化する。再開時には owner メタデータで実際の削除権限を改めて確認する。
       ownsLifecycle = true;
     } else if (namedGitWorktree) {
       const ownership = await getWorktreeEntryOwnership(
@@ -1088,6 +1218,8 @@ async function enter(
         preparedSettings.hookBased === true,
       );
       // owner 一旦落盘，JSONL 已能定位它；认领前中断则由现有 restore 恢复为 attached。
+      // （訳）owner 情報がディスクに書かれれば JSONL から辿れる。所有権の取得前に中断した場合は、既存の restore 処理が attached として復元する。
+      // 【補足】そのため claim の直前に canCleanupCreatedWorktree を false にし、claim の結果が不明な間は作ったばかりの worktree を消さないようにしている。
       canCleanupCreatedWorktree = false;
       const ownership = await claimWorktreeOwnership(
         preparedSettings.path,
@@ -1160,6 +1292,8 @@ async function enter(
 
     if (didPersistNextState && !didRestorePreviousPersistedState) {
       // 回写失败或 owner 清理未确认时保留目标及其恢复依据，不能删除 checkout。
+      // （訳）元状態の書き戻しに失敗した、または owner の後始末が確認できない場合は、対象とその復旧用の情報を残す。checkout を削除してはいけない。
+      // 【補足】この場合は例外にせず entryWarning（警告）付きで「新しい worktree に入った状態」を返す（WorktreeEnterResult 参照）。
       let didRestoreCommittedRuntime = false;
       try {
         await runWithWorkspaceTransition(context.config, async () => {
@@ -1207,12 +1341,14 @@ async function enter(
     } catch (recoveryError) {
       if (reclaimedForThisAttempt) {
         // 回滚写入失败时保留目标运行态，Config 关闭后仍能释放本次占用。
+        // （訳）ロールバックの書き込みに失敗した場合は対象の実行時状態を保つ。こうすれば Config の終了処理で今回の占有を解放できる。
         applyWorktreeRuntimeState(context.config, committedRuntime);
       }
       recoveryErrors.push(toError(recoveryError));
     }
 
     // 新状态已成功回滚后，同样可以安全补偿本次刚创建的资源。
+    // （訳）新しい状態のロールバックに成功していれば、今回作成したばかりのリソース（worktree）も安全に後片付けできる。
     if (
       canCleanupCreatedWorktree &&
       reservations.every((reservation) => reservation.held) &&
@@ -1246,6 +1382,8 @@ async function enter(
   }
 }
 
+// 【補足】worktree に戻れない（消えている / 退出途中だった）ときに、元の作業ディレクトリへ戻す（status: 'fallback'）。
+// 手順: 引き継ぎ先の検証 → 元ディレクトリの存在確認 → owner の解放 → pendingExit を書く → 実行時状態を元に戻す → JSONL を null（worktree 外）にする。
 async function restoreOriginalRuntime(
   context: WorktreeSessionContext,
   state: TranscriptWorktreeSession,
@@ -1312,6 +1450,8 @@ async function restoreOriginalRuntime(
     if (!state.pendingExit || pendingCleanup) {
       // sidecar-only 会话可能一直留在旧 bucket。先保留已确认的项目归属，
       // 再写普通状态；中断后复用既有退出恢复流程，不重新进入 checkout。
+      // （訳）sidecar だけのセッションは古いバケットに残り続けることがある。まず確認済みのプロジェクト所属（pendingExit 付きの記録）を残してから、
+      // 通常状態を書き込む。途中で中断しても既存の退出リカバリーをそのまま使え、checkout に入り直すことはない。
       await persistWorktreeState(
         context,
         {
@@ -1325,6 +1465,7 @@ async function restoreOriginalRuntime(
     }
     applyWorktreeRuntimeState(context.config, fallbackRuntime);
     // 无法确认外置 owner 时只恢复对话，不销毁用于后续结算的退出意图。
+    // （訳）外部の owner を確認できない場合は会話の再開だけ行い、後で清算するための退出意図（pendingExit）は消さない。
     if (!pendingCleanup) await persistWorktreeState(context, null, true);
     commitFileHistoryRuntimeCwd(context.config, fallbackRuntime);
     return {
@@ -1337,6 +1478,13 @@ async function restoreOriginalRuntime(
   }
 }
 
+// 【補足】セッション再開（resume）時に、transcript に記録された worktree 状態を復元する。
+// 呼び出し元: config/worktreeRuntime.ts（worktreeSessionService.restore 経由）、および enter() 内（pendingExit の後始末）。
+// 1. 記録の形式検証、別セッションの保留中データでないかの確認
+// 2. worktree が存在しない、または pendingExit なら restoreOriginalRuntime() で元ディレクトリへ戻る
+// 3. リポジトリ同一性・引き継ぎ先・作業ディレクトリを検証
+// 4. owner だった場合は所有権が今も自分にあるか確認して owner / attached を決める
+// 5. 実行時状態を適用し、引き継ぎを清算、JSONL を更新、必要なら owner を再取得。失敗したら元の状態に戻して例外
 async function restore(
   context: WorktreeSessionContext,
   state: TranscriptWorktreeSession,
@@ -1386,6 +1534,7 @@ async function restore(
   }
 
   // 退出恢复不再进入 checkout；通过原仓库结算 owner，允许 .git 已被部分清理。
+  // （訳）退出途中からの再開では checkout に入り直さない。元のリポジトリ経由で owner を清算するため、.git が部分的に削除済みでも構わない。
   if (state.pendingExit) {
     return restoreOriginalRuntime(
       context,
@@ -1461,6 +1610,7 @@ async function restore(
         )) === 'claim');
   }
   // 旧版本的 transcript 可能把重入时的 HEAD 存为起点；Git checkout 以独立记录为准。
+  // （訳）旧バージョンの transcript は、再入室時の HEAD を起点コミットとして保存していることがある。Git の checkout では別途記録された起点を正とする。
   const originalHeadCommit = state.hookBased
     ? state.originalHeadCommit
     : await readWorktreeBaseCommit(canonicalWorktreePath);
@@ -1534,6 +1684,7 @@ async function restore(
         );
       } catch (rollbackError) {
         // 保留已提交的运行态，关闭时仍能释放本次占用。
+        // （訳）確定済みの実行時状態を保つ。終了時に今回の占有を解放できるようにするため。
         throw new AggregateError(
           [error, rollbackError],
           'Worktree ownership rollback failed; target runtime retained for cleanup.',
@@ -1545,6 +1696,7 @@ async function restore(
   }
 }
 
+// 【補足】現在 worktree 内にいる場合の設定を返す。いなければ例外（leave / finalize の前提）。
 function getActiveWorktreeSettings(
   context: WorktreeSessionContext,
 ): WorktreeSettings {
@@ -1555,6 +1707,7 @@ function getActiveWorktreeSettings(
   return settings;
 }
 
+// 【補足】worktreeCwd が実在するディレクトリで、かつ worktree ルートの内側にあることを確認する。
 async function validateWorktreePaths(settings: WorktreeSettings): Promise<void> {
   const [canonicalPath, canonicalCwd] = await Promise.all([
     fs.realpath(settings.path),
@@ -1566,6 +1719,8 @@ async function validateWorktreePaths(settings: WorktreeSettings): Promise<void> 
   }
 }
 
+// 【補足】finalize の 'inspect' 用。worktree 内の変更ファイル数・コミット数と、このセッションが owner かどうかを調べる。
+// 削除してよいかをユーザーに確認する UI などで使われる【推測】。
 async function inspectWorktree(
   settings: WorktreeSettings,
   sessionId: string,
@@ -1600,6 +1755,8 @@ async function inspectWorktree(
   };
 }
 
+// 【補足】worktree を削除してよいかの検査。owner であることが必須で、force でなければ未コミット変更や新規コミットが無いことも要求する。
+// 変更を確認できない（null）場合も安全側に倒して拒否する。
 async function assertRemovableWorktree(
   context: WorktreeSessionContext,
   settings: WorktreeSettings,
@@ -1636,6 +1793,7 @@ async function assertRemovableWorktree(
   }
 }
 
+// 【補足】worktree を出た後の「元のディレクトリで動く」実行時スナップショットを作る。
 async function buildOriginalRuntime(
   settings: WorktreeSettings,
   previousRuntime: RuntimeSnapshot,
@@ -1650,6 +1808,7 @@ async function buildOriginalRuntime(
   );
 }
 
+// 【補足】現在の worktree から出る。worktree パスのロックを取ってから leaveReserved() を実行する。
 async function leave(
   context: WorktreeSessionContext,
   request: LeaveWorktreeRequest,
@@ -1658,6 +1817,15 @@ async function leave(
     (reservation) => leaveReserved(context, request, reservation));
 }
 
+// 【補足】worktree から出る本体（ロック取得済み）。request.action は 'keep'（worktree を残す）か 'remove'（削除する）。
+// 手順:
+// 1. 引き継ぎを清算し、元ディレクトリ用のスナップショットを作る。remove なら削除可能か検査
+// 2. JSONL に pendingExit（退出意図）を書く ← ここ以降でクラッシュしても再開時に退出を完了できる
+// 3. 実行時状態を元ディレクトリへ切り替える
+// 4. keep なら owner を解放、remove なら worktree を削除（Hook なら Hook 用の owner も解放）
+// 5. JSONL を null（worktree 外）にして確定
+// 失敗時は、取り消せる段階なら元の worktree 状態へ戻して例外。削除が既に進んでいて戻せないなら、
+// 元ディレクトリ側の状態で確定させ cleanup.status='partial' を返す。
 async function leaveReserved(
   context: WorktreeSessionContext,
   request: LeaveWorktreeRequest,
@@ -1723,6 +1891,8 @@ async function leaveReserved(
       }
       // Hook 可以清理外部资源而保留目录；完成后仍须释放 CLI 的 owner 标记。
       // Hook 已确认完成，此后的 owner/JSONL 失败只能保留退出意图，不能回滚为活动 owner。
+      // （訳）Hook は外部リソースだけ片付けてディレクトリを残すことがあるので、完了後も CLI の owner マーカーは解放する必要がある。
+      // Hook の完了が確認された以降は、owner / JSONL の処理が失敗しても退出意図を保持するだけで、アクティブな owner には戻せない。
       canRestorePreviousRuntime = false;
       if (releaseHookOwner) {
         reservation.assertHeld();
@@ -1751,6 +1921,7 @@ async function leaveReserved(
       !(await hasMatchingRepositoryIdentity(activeState, settings.path, true))
     ) {
       // Git 删除可能已注销 checkout，却留下目录；不能回滚成活动 Worktree。
+      // （訳）Git の削除処理は checkout の登録を解除したのにディレクトリだけ残すことがある。その状態をアクティブな worktree に戻してはいけない。
       canRestorePreviousRuntime = false;
       try {
         await releaseReservedSessionOwnership(
@@ -1769,9 +1940,11 @@ async function leaveReserved(
       }
     }
     // 已完成的副作用不能回滚为 owner；未完成的退出优先恢复旧运行态。
+    // （訳）完了済みの副作用は owner 状態へ巻き戻せない。退出が未完了なら、まず元の実行時状態の復元を優先する。
     if (canRestorePreviousRuntime) {
       try {
         // 回写失败仍保留退出意图供下次恢复重试。
+        // （訳）書き戻しに失敗しても退出意図（pendingExit）は残り、次回の再開時にリトライされる。
         applyWorktreeRuntimeState(context.config, previousRuntime);
         if (didPersistExitIntent) {
           await persistWorktreeState(context, activeState);
@@ -1796,6 +1969,8 @@ async function leaveReserved(
     applyWorktreeRuntimeState(context.config, originalRuntime);
     commitFileHistoryRuntimeCwd(context.config, originalRuntime);
     // 确认失败时 JSONL 保留 pendingExit；Resume 幂等结算，不会再次删除目录。
+    // （訳）確定に失敗した場合、JSONL には pendingExit が残る。Resume（再開）時の清算は冪等で、ディレクトリを再度削除することはない。
+    // 【補足】呼び出し元には cleanup.status = 'partial' で「一部失敗」を伝える。
     return {
       action: request.action,
       worktreePath: settings.path,
@@ -1805,6 +1980,8 @@ async function leaveReserved(
   }
 }
 
+// 【補足】セッション終了時などに worktree の扱いを決める。
+// - inspect: 変更状況を調べて返すだけ / remove: leave() で削除して出る / keep: 引き継ぎを清算して worktree はそのまま
 async function finalize(
   context: WorktreeSessionContext,
   request: FinalizeWorktreeRequest,
@@ -1828,6 +2005,12 @@ async function finalize(
   return { action: 'keep' };
 }
 
+// 【補足】worktree に入る準備（まだ入らない）。git worktree の作成、または既存 worktree の解決を行う。
+// 1. Hook を使うかを判定し、checkout ルートと対象パスを求める（create なら名前の妥当性も検証）
+// 2. 対象パスをロック（予約）する。並行する他プロセスの作成・入室と衝突しないため
+// 3. 名前指定の作成で既存 checkout がある場合は再利用可能か確認（他人のものなら attached として sparsePaths を空にする）
+// 4. prepareReservedWorktree() で実際に作成/解決し、ロックを creationReservations に紐付けて返す
+// 失敗したらロックを全部解放して例外を再送出する。
 async function prepare(
   context: WorktreePrepareContext,
   request: WorktreeRequest,
@@ -1856,6 +2039,7 @@ async function prepare(
       );
       if (ownership === 'attached') {
         // 附着期间使用原 checkout；不能按新会话的配置修改其他会话的 sparse cone。
+        // （訳）attach（相乗り）中は元の checkout をそのまま使う。新しいセッションの設定で他セッションの sparse-checkout 範囲（cone）を変えてはいけない。
         preparedRequest = {
           ...request,
           options: { ...request.options, sparsePaths: [] },
@@ -1877,7 +2061,7 @@ async function prepare(
   }
 }
 
-/** 在预占锁内验证已有 checkout，避免拒绝进入前 sparse-checkout 已修改其他会话的文件。 */
+/** 在预占锁内验证已有 checkout，避免拒绝进入前 sparse-checkout 已修改其他会话的文件。 （予約ロック内で既存 checkout を検証する。入室を拒否する前に sparse-checkout が他セッションのファイルを変えてしまうのを防ぐため） */
 async function assertNamedWorktreeReusable(
   sessionId: string,
   request: Pick<WorktreeRequest, 'originalCwd'>,
@@ -1891,6 +2075,7 @@ async function assertNamedWorktreeReusable(
     throw error;
   }
   // Git 允许在预先创建的空目录中创建 Worktree，保留该行为。
+  // （訳）Git は事前に作られた空ディレクトリへの worktree 作成を許しているので、その挙動を維持する（空なら新規作成扱い = 'claim'）。
   if ((await fs.readdir(canonicalPath)).length === 0) return 'claim';
   if (!(await hasMatchingRepositoryIdentity(request, canonicalPath))) {
     throw new Error(
@@ -1906,6 +2091,8 @@ async function assertNamedWorktreeReusable(
   return ownership;
 }
 
+// 【補足】ロック取得済みの状態で worktree を作成（create）または既存のものを解決（attach）し、PreparedWorktree を組み立てる。
+// 作業ディレクトリの計算に失敗した場合、今回作成した worktree は（ロックを保持している限り）削除して後始末する。
 async function prepareReservedWorktree(
   context: WorktreePrepareContext,
   request: WorktreeRequest,
@@ -1931,6 +2118,8 @@ async function prepareReservedWorktree(
   if (session.hookBased) {
     // Hook 的实际路径只有执行后才知道；不同名称也不能共同拥有同一目录。
     // 获取锁或校验 owner 失败时绝不能调用 remove hook，返回的可能是其他会话的目录。
+    // （訳）Hook が返す実パスは実行後にしか分からない。名前が違っても同じディレクトリを複数が所有してはいけない。
+    // ロック取得や owner 検証に失敗した場合は、決して remove hook を呼ばないこと。返されたのは他セッションのディレクトリかもしれない。
     await addWorktreeReservation(reservations, session.worktreePath);
     const ownership = await inspectWorktreeOwnership(
       session.worktreePath,
@@ -1947,6 +2136,7 @@ async function prepareReservedWorktree(
   let worktreeCwd: string;
   try {
     // 持久化已验证的 checkout 根，而非 Hook 别名；项目子目录仍由 worktreeCwd 单独表达。
+    // （訳）Hook の別名パスではなく、検証済みの checkout ルート（実パス）を永続化する。プロジェクトのサブディレクトリは worktreeCwd で別途表す。
     session.worktreePath = await fs.realpath(session.worktreePath);
     const sourceLayout = await resolveGitRepositoryLayout(request.originalCwd);
     const enteringNestedRepository =
@@ -1957,6 +2147,11 @@ async function prepareReservedWorktree(
       // 创建位置属于仓库，子目录映射则必须相对于启动所在的 checkout。
       // 嵌套仓库没有外层仓库的相对项目目录，首次进入其 checkout 根即可。
       // 非 Git Hook 没有仓库相对目录，不能用之前的运行根推导项目位置。
+      // （訳）作成場所はリポジトリに属するが、サブディレクトリの対応付けは起動した checkout からの相対で行う必要がある。
+      // ネストしたリポジトリには外側リポジトリ基準の相対プロジェクトパスが無いので、最初はその checkout ルートに入ればよい。
+      // Git ではない Hook にはリポジトリ相対のディレクトリが無いため、以前の実行ルートからプロジェクト位置を推測してはいけない。
+      // 【補足】例: リポジトリ /repo で /repo/packages/app から起動し worktree /repo/.qwen/worktrees/x を作った場合、
+      // worktreeCwd は /repo/.qwen/worktrees/x/packages/app になる（resolveWorktreeCwd が計算）。【推測】worktree の配置場所は worktreePathFor() 依存。
       await fs.realpath(
         enteringNestedRepository
           ? request.originalCwd
@@ -1990,6 +2185,11 @@ async function prepareReservedWorktree(
   };
 }
 
+// 【補足】外部に公開するサービス本体（シングルトンのオブジェクトリテラル）。各メソッドを次のラッパーで包んでいる:
+// - runWithShellSession: シェルセッション単位の cwd 管理の中で実行する
+// - runWithWorkspaceTransition: ワークスペース切り替え中であることを示し、関連サービスとの整合を取る【推測】
+// - enter の finally: prepare() で取ったロックを必ず解放し、WeakMap からも削除する（成功・失敗どちらでも）
+// - restore: 記録が有効な形式なら worktree パスをロックしてから復元する
 export const worktreeSessionService: WorktreeSessionService = {
   prepare,
   enter: (context, prepared) =>

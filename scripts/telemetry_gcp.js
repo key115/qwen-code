@@ -6,6 +6,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenTelemetry Collector（otelcol-contrib）をローカルで起動し、
+// Qwen Code が送るテレメトリを Google Cloud（Cloud Trace / Monitoring / Logging）へ転送する。
+// scripts/telemetry.js から `--target=gcp`（または設定の telemetry.target: 'gcp'）のとき起動される。
+// 処理の流れ:
+// 1. ワークスペース設定のテレメトリを有効化し、終了時に元へ戻すクリーンアップを登録する。
+// 2. 環境変数 OTLP_GOOGLE_CLOUD_PROJECT（GCP プロジェクト ID）を必須として確認する。
+// 3. otelcol-contrib バイナリを（なければ GitHub リリースから）用意し、古いプロセスとログを掃除する。
+// 4. Collector の設定 YAML を書き出して起動し、ポート 4317（OTLP/gRPC）が開くまで待つ。
+// 共通処理は scripts/telemetry_utils.js にある。
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawn, execSync } from 'node:child_process';
@@ -22,6 +31,9 @@ import {
 const OTEL_CONFIG_FILE = path.join(OTEL_DIR, 'collector-gcp.yaml');
 const OTEL_LOG_FILE = path.join(OTEL_DIR, 'collector-gcp.log');
 
+// 【補足】Collector の設定。receivers=OTLP/gRPC で localhost:4317 から受信、processors=batch で
+// 1 秒ごとにまとめ、exporters=googlecloud で指定プロジェクトへ送る（メトリクスとログは
+// debug 出力にも流してログファイルで確認できるようにする）。
 const getOtelConfigContent = (projectId) => `
 receivers:
   otlp:
@@ -72,9 +84,11 @@ async function main() {
     'http://localhost:4317',
     'gcp',
   );
+  // 【補足】値ではなく「関数」を渡すのは、この時点ではまだ collectorProcess などが未代入のため。
+  // 終了時に関数を呼んで、その時点で存在するプロセス・FD を後始末させる（遅延評価）。
   registerCleanup(
-    () => [collectorProcess].filter((p) => p), // Function to get processes
-    () => [collectorLogFd].filter((fd) => fd), // Function to get FDs
+    () => [collectorProcess].filter((p) => p), // Function to get processes （プロセス一覧を返す関数）
+    () => [collectorLogFd].filter((fd) => fd), // Function to get FDs （ファイル記述子一覧を返す関数）
     originalSandboxSetting,
   );
 
@@ -107,7 +121,7 @@ async function main() {
     (version, platform, arch, ext) =>
       `otelcol-contrib_${version}_${platform}_${arch}.${ext}`,
     'otelcol-contrib',
-    false, // isJaeger = false
+    false, // isJaeger = false （Jaeger ではなく Collector 用の取得）
   ).catch((e) => {
     console.error(`🛑 Error getting otelcol-contrib: ${e.message}`);
     return null;

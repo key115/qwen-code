@@ -16,6 +16,25 @@ import { LocalManagedSessionResourceStore } from '@qwen-code/qwen-code-core/mana
 import { HostedContextCompression } from './hosted-context-compression.js';
 import { runHostedHarnessTextTurn } from './hosted-harness-model.js';
 
+// 【補足】このファイルの役割: hosted-harness-model.ts の runHostedHarnessTextTurn（Hosted Harness で
+// ツール無しのテキストターンを 1 回実行するエントリポイント）の結合テスト（integration test）。
+// モデルをモックせず、ローカルに OpenAI 互換の偽 HTTP サーバーを立てて、本物の設定読み込み・
+// コンテンツ生成器（LLM クライアント）・ストリーミング解析・履歴変換を通す。テスト側は偽サーバーが受け取った
+// リクエスト本文（requests）を見て、「実際にプロバイダーへ何が送られたか（on the wire）」を検証する。
+// 主な検証内容:
+//   - 素のテキストターンが完了し、tools を送らないこと
+//   - 本物のチャット圧縮（HostedContextCompression）の結果が、セッションを開き直した後の次のリクエストに使われること
+//   - トークン使用量とコンテキストウィンドウサイズの記録、モデル切り替え、推論（reasoning）Part の引き継ぎ
+//   - 未回答のターンを履歴から省き、回答済みのターンは残すこと
+//   - システム指示内の並び順（コア → エージェント → プロジェクト）
+// 【補足】describe で囲まずトップレベルに it を並べている。beforeEach/afterEach もファイル全体に掛かる。
+
+// 【補足】各テストで共有する可変状態。
+//   - root: 一時ディレクトリ（設定・ランタイム・トランスクリプトの置き場）
+//   - server: 偽の OpenAI 互換サーバー
+//   - reply / promptTokens: 偽サーバーが返す応答テキストと prompt_tokens（テストごとに差し替え可能）
+//   - requests: 偽サーバーが受け取ったリクエスト本文の記録（送信内容の検証に使う）
+
 let root: string;
 let server: Server;
 let reply: string;
@@ -30,6 +49,19 @@ let requests: Array<{
   tools?: unknown[];
 }>;
 
+// 【補足】各テストの前に、偽サーバーを起動して環境変数と settings.json を用意する。
+// 偽サーバーの動作:
+//   - stream が true でないリクエスト（例: チャット圧縮の要約生成）→ 通常の chat.completion JSON を 1 回で返す
+//   - stream: true のリクエスト（通常のターン）→ Server-Sent Events（SSE, `data: ...` 行の連続）で
+//     (1) 推論テキスト reasoning_content、(2) 本文 reply、(3) finish_reason: 'stop'、(4) usage だけのチャンク、
+//     最後に `data: [DONE]` を送る（OpenAI のストリーミング応答の形を再現）
+// listen(0) はポート番号を OS に自動で割り当てさせる指定で、テストの並列実行時にもポートが衝突しない。
+// 環境変数で設定ディレクトリ（QWEN_HOME）・ランタイムディレクトリを一時領域に向け、ユーザーの実環境を汚さない。
+// settings.json には 2 つのモデル定義を置く:
+//   - 'pr12713-fixture'（既定モデル、contextWindowSize 65536）
+//   - 'definition-model'（切り替え先、contextWindowSize 32768）
+// 両者の容量を変えておくことで、どちらのモデルの設定が使われたかを使用量記録から判別できる。
+// （'pr12713' という名前は、元になった PR 番号の再現テスト由来と思われる【推測】）
 beforeEach(async () => {
   root = await mkdtemp(path.join(tmpdir(), 'pr12713-model-repro-'));
   requests = [];
@@ -131,6 +163,9 @@ beforeEach(async () => {
   );
 });
 
+// 【補足】各テストの後に、モックと環境変数を戻し、偽サーバーを閉じて一時ディレクトリを消す。
+// closeAllConnections() で keep-alive 接続を強制的に切らないと server.close() が終わらないことがある。
+// rm の maxRetries/retryDelay は、ファイルがまだ使用中で削除に失敗した場合（Windows 等）の再試行。
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -144,6 +179,8 @@ afterEach(async () => {
   });
 });
 
+// 【補足】セッション履歴の 1 件（ChatRecord、トランスクリプト JSONL の 1 行に相当）を作るヘルパー。
+// 記録上の type は 'assistant' だが、message.role は Gemini 形式の 'model' になる点に注意。
 function record(type: 'user' | 'assistant', text: string): ChatRecord {
   return {
     uuid: randomUUID(),
@@ -160,6 +197,9 @@ function record(type: 'user' | 'assistant', text: string): ChatRecord {
   };
 }
 
+// 【補足】既定設定でテキストターンを 1 回実行するヘルパー。プロンプトは常に 'CURRENT_PROMPT'。
+// AbortSignal.timeout(15_000) は 15 秒で自動的に中断される中断シグナル（AbortSignal）で、
+// 偽サーバーが応答しない等でテストが無限に待つのを防ぐ。
 function turn(history: ChatRecord[] = []) {
   return runHostedHarnessTextTurn({
     sessionId: randomUUID(),
@@ -171,12 +211,28 @@ function turn(history: ChatRecord[] = []) {
   });
 }
 
+// 【補足】最も基本的なケース: 履歴なしのターンが偽サーバーの応答テキストで完了し、
+// リクエストは 1 回だけで、ツール定義（tools）を送らないこと（ツール無しターンであること）を検証する。
 it('completes a real hosted no-tool text turn', async () => {
   await expect(turn()).resolves.toMatchObject({ text: 'HOSTED_TEXT_OK' });
   expect(requests).toHaveLength(1);
   expect(requests[0]?.tools ?? []).toEqual([]);
 });
 
+// 【補足】本物の圧縮エンジンで履歴を圧縮し、セッションを開き直した後の次のリクエストに、
+// ジャーナル（永続化された記録）から復元した圧縮スナップショットが使われることを検証する。手順:
+//   1. LocalManagedSessionResourceStore でローカルのリソースストアを作り、定義（definition）を公開して
+//      openManagedSession でマネージドセッションを新規作成する
+//   2. 長い user/assistant 記録（'RAW_BEFORE_COMPRESSION' の繰り返し）と、ターン完了を表す system 記録
+//      （subtype 'turn_result'）をセッションのシンク（sink）に書き込む
+//   3. HostedContextCompression で圧縮を受け付け（admit）、完了を待つ。偽サーバーは要約として
+//      '<state_snapshot>…MANUAL_MEMORY_BLUE…</state_snapshot>' を返すよう reply を差し替えておく。
+//      圧縮用リクエストには元の生テキストが含まれていること、結果が 'compressed' であることを確認
+//   4. セッションを閉じ、別のワーカー ID（'replacement'、別プロセスが引き継いだ想定）で開き直す
+//   5. projectModelRecords() で復元した履歴を使って次のターンを実行し、そのリクエストに要約
+//      （MANUAL_MEMORY_BLUE）が含まれ、圧縮前の生テキストは含まれないことを確認
+//   6. 圧縮しても元の user/assistant 記録自体はジャーナル上に残っている（2 件）ことを確認
+// 第 3 引数の 30_000 はこのテストのタイムアウト（ミリ秒）。圧縮と再オープンを含むので既定より長くしている。
 it('uses the real compression engine and restores its journal snapshot in the next provider request after reopening', async () => {
   const sessionKey = {
     tenantId: 'tenant',
@@ -274,6 +330,11 @@ it('uses the real compression engine and restores its journal snapshot in the ne
   }
 }, 30_000);
 
+// 【補足】プロバイダーが返したトークン使用量（usage）が、Gemini 形式の名前（promptTokenCount 等）に正規化され、
+// 設定から解決したコンテキストウィンドウサイズ（既定モデルの 65536）と一緒に記録されることを検証する。
+// modelScope はモデル試行（attempt）を記録するフックで、ここではモック。beginMainAttempt が返す関数 complete が
+// 試行終了時に (成功フラグ, 使用量の配列) で呼ばれるので、その引数を確認する。
+// この記録はコンテキスト使用率の表示や圧縮判断の材料になるため、値と容量の取り違えは誤った判断につながる。
 it('persists normalized provider prompt usage with the resolved configured capacity', async () => {
   const complete = vi.fn().mockResolvedValue(undefined);
   await runHostedHarnessTextTurn({
@@ -300,6 +361,9 @@ it('persists normalized provider prompt usage with the resolved configured capac
   ]);
 });
 
+// 【補足】同じセッションで 1 回目は既定モデル、2 回目は modelSelection で 'definition-model' を選んだとき、
+// 2 回目のリクエストのモデル名と容量（32768）が切り替わり、かつ 1 回目の会話履歴は引き継がれることを検証する。
+// OpenAI 形式では user の content はパーツ配列、assistant の content は文字列で送られる点もあわせて確認している。
 it('changes the next request model and capacity while retaining Session history', async () => {
   const sessionId = randomUUID();
   const first = await runHostedHarnessTextTurn({
@@ -350,6 +414,10 @@ it('changes the next request model and capacity while retaining Session history'
   ]);
 });
 
+// 【補足】プロバイダーが返した推論テキスト（reasoning_content）が thought: true の Part として結果に残り、
+// それを履歴に入れて次のターンを実行すると、assistant メッセージの reasoning_content として送り返されることを検証する。
+// 推論内容の往復を要求する（落とすとエラーや品質低下になる）プロバイダーがあるため【推測】。
+// `assistant.message!.parts` の `!` は非 null アサーション（「ここでは null/undefined でない」とコンパイラに伝える）。
 it('retains real provider reasoning Parts for the next no-tool request', async () => {
   const result = await turn();
   expect(result.parts).toEqual([
@@ -367,6 +435,13 @@ it('retains real provider reasoning Parts for the next no-tool request', async (
   });
 });
 
+// 【補足】さまざまな形の履歴で、現在のプロンプトが最後の user メッセージとして送られ、
+// 「未回答の（目に見える回答が無い）ターン」は省かれ、回答済みのターンは残ることを検証する。
+// 各要素は [ラベル, 履歴, 送られてはいけないテキスト（omitted）, 送られるべきテキスト（retained）]。
+// 背景: テキストのみのターンでは、回答の無い user メッセージを残すと user が連続した不正な会話になったり、
+// 中断されたプロンプトをモデルが再度実行しようとしたりする（hosted-harness-model.ts の answered フィルター参照）。
+// 'mid_turn_user_message' はターン実行中に追加で届いたユーザーのガイダンスで、そのターンが回答済みなら
+// 元のプロンプトと一緒に残る（空の回答で終わったターンは回答扱いされず省かれる）。
 it.each([
   [
     'unanswered turn',
@@ -466,6 +541,10 @@ it.each([
   },
 );
 
+// 【補足】エージェント定義（agentDefinition）でモデルが pin されているとそのモデルでリクエストされること、
+// システムメッセージ内の並びが「コアのシステムプロンプト → エージェント指示 → プロジェクトのコンテキスト」になることを検証する。
+// エージェント指示の位置が 100 文字より後ろ＝先頭にはコアのプロンプトがあることを意味する。
+// 後に置いた指示ほどモデルが優先しがちなため、順序は挙動に影響する【推測】。
 it('sends the selected model and preserves core, agent and project instruction order on the wire', async () => {
   await runHostedHarnessTextTurn({
     sessionId: randomUUID(),

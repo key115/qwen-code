@@ -4,6 +4,17 @@
 
 #![cfg(target_os = "windows")]
 
+// 【補足】このファイルの役割: Windows 上で、リポジトリ同梱の Electron テストアプリ（harness-electron）を使い、
+// ウィンドウ関連ツール（list_windows / bring_to_front / launch_app）の振る舞いを実機 E2E で確認する。
+// - 両テストとも #[ignore] 付き。通常の `cargo test` では実行されず、デスクトップのある環境で
+//   `-- --ignored` を付けたときだけ走る（GUI が必要なため）。
+// - テストは cua-driver-testkit の E2E 枠組みで書かれている:
+//   CaseSpec（何を検証するかの宣言＝「セル」）を作り、execute_case に本体クロージャを渡す。
+//   本体は Observation（届いた/拒否された/エラー）を返し、宣言と照らして合否が決まる。
+// - OracleKind は「何を根拠に合格とするか」（FixtureState=アプリ側の状態、Protocol=応答内容、
+//   Focus/ZOrder/Cursor/NoLeakedInput=ユーザーの画面やフォーカスを乱していないか）。
+// - Win32 API（EnumWindows など）は windows クレート経由で直接呼び、ドライバーの申告を OS 側から裏取りする。
+
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -21,6 +32,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, SW_MINIMIZE,
 };
 
+// 【補足】最小化されたウィンドウの扱いを検証する。手順:
+// 1. Electron ハーネスを起動し、Win32 の ShowWindow(SW_MINIMIZE) で最小化する（IsIconic が true になるまで待つ）。
+// 2. list_windows の結果に対象ウィンドウが含まれ、minimized=true / is_on_screen=false であることを確認。
+// 3. on_screen_only=true では対象ウィンドウが除外されることを確認。
+// 4. bring_to_front で restored=true が返り、実際に最小化が解除される（IsIconic が false になる）ことを確認。
+// 5. 再度 list_windows して minimized=false / is_on_screen=true に変わったことを確認。
+// 最小化ウィンドウが一覧から消えるとエージェントは復元する手段を失うため、「一覧に出る＋復元できる」の両方が必要。
 #[test]
 #[ignore]
 fn minimized_window_is_listed_and_bring_to_front_restores_it() {
@@ -53,6 +71,8 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
         driver.reaper().push(app);
 
         let (window_id, _) = wait_for_window(pid);
+        // 【補足】ドライバーが返す window_id は HWND（Win32 のウィンドウハンドル＝ポインタ値）を数値化したもの。
+        // Win32 API の呼び出しは Rust では unsafe ブロック内で行う必要がある。
         let hwnd = HWND(window_id as *mut _);
         unsafe {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -115,6 +135,13 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
     });
 }
 
+// 【補足】launch_app に start_minimized=true を指定したとき、ユーザーの前面作業を乱さないことを検証する。
+// Windows ではアプリを確実に背面のまま起動する手段が無いため、仕様上は「起動しないで background_unavailable で
+// 正直に拒否する」のが正解（expecting_refusal で宣言している）。手順:
+// 1. ForegroundSentinel（最前面の監視用ウィンドウ）を起動し、起動前のウィンドウ一覧を記録する。
+// 2. observe_desktop の中で launch_app を呼び、フォーカス・Z 順序・カーソル・入力漏れに変化が無いかを計測する。
+// 3. 応答がエラーかつ code=background_unavailable であることを確認する。
+// 4. 少し待ってから、新しいウィンドウが 1 つも増えていないこと（拒否したのに裏で起動していないこと）を確認する。
 #[test]
 #[ignore]
 fn launch_app_minimized_preserves_foreground() {
@@ -187,6 +214,10 @@ fn launch_app_minimized_preserves_foreground() {
     });
 }
 
+// 【補足】Win32 の EnumWindows で全トップレベルウィンドウを列挙し、(PID, HWND 数値, タイトル) の一覧を返す。
+// タイトルが空のウィンドウは除外する。EnumWindows はコールバック方式なので、結果を貯める Vec への
+// 生ポインタを LPARAM に詰めて渡し、コールバック内で元の型に戻して push している（C の void* 受け渡しと同じ発想）。
+// コールバックが TRUE を返すと列挙が続行される。
 fn native_windows() -> Vec<(u32, u64, String)> {
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let windows = &mut *(lparam.0 as *mut Vec<(u32, u64, String)>);
@@ -217,6 +248,7 @@ fn native_windows() -> Vec<(u32, u64, String)> {
     windows
 }
 
+// 【補足】指定 PID のプロセスがウィンドウを作るまで最大 10 秒、100ms 間隔でポーリングする。
 fn wait_for_window(pid: u32) -> (u64, String) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -234,6 +266,7 @@ fn wait_for_window(pid: u32) -> (u64, String) {
     }
 }
 
+// 【補足】条件（predicate クロージャ）が true になるまで 25ms 間隔で待つ。期限切れなら assert で失敗。
 fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + timeout;
     while !predicate() {
@@ -245,6 +278,7 @@ fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) {
     }
 }
 
+// 【補足】現在のトップレベルウィンドウの HWND 集合。起動前後で比較し、新規ウィンドウの有無を調べる。
 fn window_ids() -> HashSet<u64> {
     native_windows()
         .into_iter()
@@ -252,6 +286,8 @@ fn window_ids() -> HashSet<u64> {
         .collect()
 }
 
+// 【補足】背面動作の検証で必須の判定項目（Focus / ZOrder / Cursor / NoLeakedInput）が
+// すべて合格リストに入っているかを確認する。どれかが観測できなかった場合に「確認したつもり」で通さないため。
 fn assert_required_background_oracles(passed: &[OracleKind]) {
     for required in [
         OracleKind::Focus,

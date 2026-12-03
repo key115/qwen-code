@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// OpenFilesManager（src/open-files-manager.ts、IDEServer が生成）を検証する。OpenFilesManager は
+// VS Code で最近開いたファイル一覧・アクティブファイル・カーソル位置・選択テキストを追跡し、
+// IDE 連携経由で CLI（エージェント）に「利用者が今見ている文脈」として提供する。
+// VS Code のイベント（アクティブエディタ変更、選択変更、削除、クローズ、リネーム）の登録関数をモックし、
+// 登録されたリスナーを変数に捕まえて直接呼ぶことで、利用者の操作を再現する。
+// 状態更新は約 50ms のデバウンス（連続イベントをまとめる遅延）を経て反映されるため、
+// vi.useFakeTimers() と advanceTimersByTimeAsync(100) で時間を進めてから状態を確認する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
 import { OpenFilesManager } from './open-files-manager.js';
@@ -102,6 +110,7 @@ describe('OpenFilesManager', () => {
   const getUri = (path: string) =>
     vscode.Uri.file(path) as unknown as vscode.Uri;
 
+  // 【補足】アクティブエディタ変更イベントを発火させ、そのファイルを開いた（アクティブにした）ことにするヘルパー。
   const addFile = (uri: vscode.Uri) => {
     onDidChangeActiveTextEditorListener({
       document: {
@@ -125,6 +134,7 @@ describe('OpenFilesManager', () => {
     );
   });
 
+  // 【補足】一覧は「最近使った順」で、既にあるファイルを再度開くと重複せず先頭に移動する。
   it('moves an existing file to the top', async () => {
     const manager = new OpenFilesManager(context);
     const uri1 = getUri('/test/file1.txt');
@@ -139,6 +149,7 @@ describe('OpenFilesManager', () => {
     );
   });
 
+  // 【補足】一覧は MAX_FILES 件までで、超えた分は古いものから捨てられる（CLI に送る文脈の肥大化を防ぐ）。
   it('does not exceed the max number of files', async () => {
     const manager = new OpenFilesManager(context);
     for (let i = 0; i < MAX_FILES + 5; i++) {
@@ -295,6 +306,8 @@ describe('OpenFilesManager', () => {
     );
   });
 
+  // 【補足】カーソル位置は VS Code の 0 始まりの行番号を 1 始まりに変換して保持する
+  // （line 10 → 11。文字位置 character はそのまま）。
   it('updates the cursor position on selection change', async () => {
     const manager = new OpenFilesManager(context);
     const uri = getUri('/test/file1.txt');
@@ -328,6 +341,7 @@ describe('OpenFilesManager', () => {
     } as vscode.Selection;
 
     // We need to override the mock for getText for this test
+    // （訳）このテストでは getText のモックを上書きする必要がある（選択範囲の文字列を返させるため）
     const textEditor = {
       document: {
         uri,
@@ -352,6 +366,8 @@ describe('OpenFilesManager', () => {
     expect(textEditor.document.getText).toHaveBeenCalledWith(selection);
   });
 
+  // 【補足】選択テキストは 16384 文字で切り詰め、末尾に '... [TRUNCATED]' を付ける
+  // （巨大な選択がそのまま LLM のコンテキストに入るのを防ぐ）。
   it('truncates long selected text', async () => {
     const manager = new OpenFilesManager(context);
     const uri = getUri('/test/file1.txt');
@@ -385,6 +401,8 @@ describe('OpenFilesManager', () => {
     expect(file.selectedText).toBe(truncatedText);
   });
 
+  // 【補足】別のファイルがアクティブになると、前のファイルは非アクティブになり、カーソルと選択テキストも消える
+  // （アクティブなファイル以外の選択情報を CLI に渡さないため）。
   it('deactivates the previously active file', async () => {
     const manager = new OpenFilesManager(context);
     const uri1 = getUri('/test/file1.txt');
@@ -426,6 +444,7 @@ describe('OpenFilesManager', () => {
     expect(file2.isActive).toBe(true);
   });
 
+  // 【補足】untitled（未保存の新規ファイル）など file スキーム以外の Uri は追跡しない。
   it('ignores non-file URIs', async () => {
     const manager = new OpenFilesManager(context);
     const uri = {

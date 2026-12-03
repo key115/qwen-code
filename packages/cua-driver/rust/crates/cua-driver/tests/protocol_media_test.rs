@@ -19,6 +19,17 @@
 
 use cua_driver_testkit::RawDriver;
 
+// 【補足】このファイルの役割: 画像を返すツール（screenshot / zoom）と、操作記録（recording、trajectory）系ツールの
+// MCP 応答の形を、実際のドライバーを起動して確認する。
+// - MCP のツール応答は result.content（テキストや画像の配列。画像は base64 文字列の data と mimeType を持つ）と、
+//   result.structuredContent（機械向けの構造化 JSON。width/height/format など）の 2 本立てになっている。
+// - 画面キャプチャーは CI 環境（ヘッドレス、Windows のセッション 0、macOS の画面収録権限なし）では失敗しうるため、
+//   多くのテストは「キャプチャーできない場合は eprintln! で理由を出して return（実質スキップ）」する作りになっている。
+// - 「trajectory（軌跡）」は記録した操作の列。turn-00001/action.json のように 1 操作ごとにフォルダーが作られ、
+//   replay_trajectory で再生できる。エージェントの動作の再現・デバッグ・デモに使う。
+
+// 【補足】権限モード unrestricted（承認なしで全ツール実行可）でドライバーを起動する。
+// 記録の開始や設定変更など、standard モードでは承認が必要な操作を試すテストで使う。
 fn spawn_unrestricted() -> Option<RawDriver> {
     RawDriver::spawn_with_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
@@ -26,6 +37,9 @@ fn spawn_unrestricted() -> Option<RawDriver> {
     ])
 }
 
+// 【補足】Windows 版のスクリーンショット検証。1) 引数なしでディスプレイ全体を取得して content が空でないこと、
+// 2) format=jpeg / quality=70 で image/jpeg の画像と width/height/format の structuredContent が返ること。
+// JPEG のほうは isError（キャプチャー不可環境）なら検証を飛ばす。macOS では下の 2 テストに分かれている。
 #[test]
 #[cfg(target_os = "windows")]
 fn screenshot() {
@@ -48,7 +62,7 @@ fn screenshot() {
     assert!(!content.is_empty(), "screenshot returned empty content");
 
     // JPEG format.
-    // JPEG 形式。
+    // JPEG 形式で取得する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"screenshot","arguments":{"format":"jpeg","quality":70}}
@@ -189,6 +203,9 @@ fn zoom_tool_returns_jpeg() {
 
     // Try windows until one captures successfully.
     // キャプチャーに成功するウィンドウが見つかるまで順に試す。
+    // 【補足】最大 5 個まで試す。失敗理由は zoom_errors に貯め、最後にスキップか失敗かの判断材料にする。
+    // successful_without_jpeg は「エラーではないのに JPEG が無かった」ケースを示し、これはドライバーの不具合なので
+    // スキップ扱いにしない（下の if 条件で除外している）。
     let mut found_jpeg = false;
     let mut tried = 0usize;
     let mut zoom_errors: Vec<String> = Vec::new();
@@ -252,6 +269,9 @@ fn zoom_tool_returns_jpeg() {
         eprintln!("No on-screen windows found — skipping zoom test");
         return;
     }
+    // 【補足】macOS で全ウィンドウが「screencapture failed」だった場合だけスキップする。
+    // テストプロセスがアプリとしてバンドルされておらず、画面収録（TCC）の許可を持たないとこうなるため、
+    // 環境要因であってドライバーの不具合ではない、という判断。
     if !found_jpeg
         && !successful_without_jpeg
         && cfg!(target_os = "macos")
@@ -287,6 +307,10 @@ fn zoom_from_zoom_click_round_trip() {
     //! click(from_zoom=true) を呼ぶと、所定のエラーが返る。
     //! 2. zoom() がコンテキストを保存する。その後の click(from_zoom=true) では座標変換に
     //! 成功するので、クリック自体が失敗したとしても、そのコンテキスト不足のエラーは返らない。
+    // 【補足】from_zoom の仕組み: zoom はウィンドウの一部（x1,y1〜x2,y2）を切り出して拡大した画像を返す。
+    // LLM はその拡大画像上の座標でクリック位置を指定したいので、click に from_zoom=true を付けると、
+    // ドライバーが直前の zoom の範囲と倍率（＝zoom コンテキスト。ドライバー側に保存される）を使って
+    // 元のウィンドウ座標に変換してからクリックする。zoom する前に from_zoom を使うと変換元が無いのでエラーになる。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -378,6 +402,10 @@ fn recording_session() {
     //!
     //! 記録を有効にし、記録対象となる読み取り専用以外のツールを
     //! 実行した後、記録を止め、action.json が書かれたことを確認する。
+    // 【補足】読み取り専用ツール（list_windows など）は記録しない仕様なので、状態を変えるツールを 1 回呼ぶ。
+    // OS で使うツールが違うのは、各 OS のテスト環境で副作用が小さく確実に成功するものを選んでいるため【推測】。
+    // 記録は turn-00001, turn-00002 … と連番フォルダーになり、next_turn は「次に使う番号」なので 1 件記録後は 2 以上になる。
+    // 一時ディレクトリ名に PID を含めて、並行実行されるテスト同士の衝突を避けている。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -441,6 +469,7 @@ fn recording_session() {
     assert!(!resp["result"]["structuredContent"]["enabled"]
         .as_bool()
         .unwrap_or(true));
+    // 【補足】drop(d) でドライバープロセスを終了させ、記録ファイルの書き込みを確実に完了させる。
     drop(d);
 
     // Small sync wait for the write to flush.
@@ -475,6 +504,9 @@ fn recording_screenshot_capture() {
     //!
     //! 記録が有効で、ツール呼び出しに window_id があるときは、ターンの
     //! フォルダー内に action.json とともに screenshot.png が生成されるはず。
+    // 【補足】録画時のスクリーンショットは「その操作の時点で画面がどう見えていたか」を後から確認するための証跡。
+    // PNG の妥当性は、ファイル先頭 4 バイトが PNG のマジックナンバー（\x89PNG）であることで確認している。
+    // キャプチャーできないウィンドウもありうるので、PNG が無い場合は検証を飛ばす（action.json は必須）。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -649,6 +681,9 @@ fn replay_trajectory() {
     //! GUI を使わない最小限の操作履歴を書いて再生し、succeeded=1 を
     //! 確認する。テストデーモンは意図的に `--no-overlay` で起動するので、
     //! エージェントカーソルを移動させると正しく拒否され、再生を試せないため。
+    // 【補足】記録フォーマット（turn-00001/action.json に {"tool", "arguments"}）を手で作り、replay_trajectory に
+    // そのディレクトリを渡す。GUI を必要としない start_session を 1 件だけ入れることで、CI でも確実に成功させ、
+    // attempted=1 / succeeded=1 / failed=0 の集計が正しいことを確認する。delay_ms=0 は操作間の待ち時間なし。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -703,6 +738,9 @@ fn click_debug_image_out() {
     //!
     //! debug_image_out を指定したクリックは、十字印を付けた PNG を書き込んで
     //! から後続の処理を行う。デバッグキャプチャーの一連の動作を確認する。
+    // 【補足】debug_image_out は「どこをクリックしようとしたか」を画像で確認するためのデバッグ用引数。
+    // クリック位置の座標変換の誤り（Retina のスケール違いなど）を目で見て調べられる。
+    // ファイルサイズ 100 バイト超を「中身のある PNG」の目安にしている。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -784,6 +822,11 @@ fn set_config_screenshot_resize() {
     //!
     //! set_config(max_image_dimension=200) の後にスクリーンショットを撮り、画像の幅・高さが
     //! 両方とも 200 以下であることを求める。ResizeRegistry の処理を通して確認する。
+    // 【補足】max_image_dimension は、LLM に送る画像の長辺の上限。大きな画像はトークン消費（＝コストとコンテキスト
+    // ウィンドウの圧迫）が大きいため、ドライバー側で縮小してから返す。手順:
+    // 1. set_config で上限を 200 に設定 → 2. screenshot の width/height が両方 200 以下 →
+    // 3. get_config に 200 が反映されている、の順に確認する。
+    // `let (Some(w), Some(h)) = (...) else {...}` はタプルに対する let-else で、両方取れたときだけ先へ進む。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };

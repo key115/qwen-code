@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: rule-precedence.ts（権限ルールの優先順位を実装するラッパー群）のテスト。
+// 権限判定は「ツール自身のチェック（self-check: 入力を解析して allow/ask/deny を返す）」の外側を
+// 複数のラッパーで包んで組み立てる（checker-registry.ts の register() 参照）。ここではその各層を検証する:
+//   - withToolLevelRules: `Bash` のようなツール単位ルールを適用する層
+//       deny ルール → 即 deny（ツールのチェックも実行しない）
+//       ask ルール → 記録するが、ツール自身が見つけた deny には負ける
+//       allow ルール → 「推薦状」扱い。危険の指摘（safety objection）は消せず、
+//                     「誰も何も言っていないだけ」の ask（fillableByAllow）だけを allow で埋める
+//   - withHookAsk: PreToolUse フックが ask と言ったら確認に格上げする層
+//   - bypass-immune（回避不可）な ask: `rm -rf ~` のような致命的操作はルールやフックでも上書きできない
+//   - MCP ツールのルール照合（サーバー単位ワイルドカード、管理者ポリシーの別名など）
+//   - withReadProbe: 読み取りプローブ用の「純粋な」チェッカーをラッパーに紐付ける仕組み
+// コメント中の "develop parity" は「旧実装（develop ブランチ）と同じ挙動を保つ」という意味【推測】。
 import { describe, expect, it, vi } from 'vitest';
 import { PermissionModes } from '../../permissions/manager/decision/index.js';
 import type {
@@ -30,6 +43,7 @@ import { createEagerMcpToolChecker } from '../../permissions/config-checker-deps
 import { createMcpCallToolChecker } from './checkers/mcp-call-checker.js';
 import type { ToolPermissionReason } from './checker-reasons.js';
 
+// 【補足】空ルールセットに overrides を上書きするヘルパー。
 function rules(overrides: Partial<PermissionRules> = {}): PermissionRules {
   return { allow: {}, deny: {}, ask: {}, ...overrides };
 }
@@ -48,6 +62,10 @@ function contextFor(
   };
 }
 
+// 【補足】MCP サーバーの「別名（alias）」の扱い。サーバー enterprise_123 は管理者設定上 'docs' という
+// 別名も持つ。正規名 mcp__enterprise_123__search と別名 mcp__docs__search のどちらで書かれたルールも
+// 同じツールに適用される。eager（起動時に全ツールを登録する方式）と lazy（mcp_call 経由で呼ぶ方式）の
+// 両方のチェッカーで結果が一致することを確認する。
 describe('managed MCP permission aliases', () => {
   const canonical = 'mcp__enterprise_123__search';
   const eager = createEagerMcpToolChecker({
@@ -94,6 +112,7 @@ describe('managed MCP permission aliases', () => {
       'ask',
     ],
   ] as Array<[Partial<PermissionRules>, 'allow' | 'deny' | 'ask']>)(
+    // 【補足】↑ 各ケース: 正規名/別名のどちらに書いた deny・ask も、もう一方の allow より優先される。
     'merges only matched rules in eager and lazy checks: %s',
     async (overrides, kind) => {
       const context = contextFor(canonical, rules(overrides));
@@ -103,6 +122,7 @@ describe('managed MCP permission aliases', () => {
       );
     },
   );
+  // 【補足】globalRules（管理者が配布する全体ルール）で別名に ask があれば、ユーザーの正規名 allow より優先。
   it('keeps managed alias requirements above local canonical allows', async () => {
     const context = {
       ...contextFor(canonical, rules({ allow: { userSettings: [canonical] } })),
@@ -113,6 +133,7 @@ describe('managed MCP permission aliases', () => {
       'ask',
     );
   });
+  // 【補足】「今後許可」の提案は正規名でのみ作る（別名でルールを保存させない）。
   it('suggests only canonical grants when neither identity matches', async () => {
     const result = await eager.check({}, contextFor(canonical, rules()));
     expect(result.kind).toBe('ask');
@@ -122,6 +143,7 @@ describe('managed MCP permission aliases', () => {
   });
 });
 
+// 【補足】ルールを設定ファイルの表記（`Bash` / `Bash(git:*)`）に戻す関数のテスト。メッセージ表示用。
 describe('ruleText', () => {
   it('renders tool-level and content-level rules as written', () => {
     const toolLevel: PermissionRule = {
@@ -139,6 +161,7 @@ describe('ruleText', () => {
   });
 });
 
+// 【補足】ソース別（userSettings / localSettings 等）に分かれたルールから最初の 1 件を取り出す関数のテスト。
 describe('firstRule', () => {
   it('is undefined for an empty bucket and finds the rule in any source', () => {
     expect(firstRule({})).toBeUndefined();
@@ -151,6 +174,8 @@ describe('firstRule', () => {
   });
 });
 
+// 【補足】ツール単位ルールだけで結論が出るかを判定する関数のテスト。deny > ask の順で結論を返し、
+// allow だけでは結論を出さない（undefined: ツール自身の入力チェックに委ねる）。
 describe('checkToolLevelRules', () => {
   it('is undefined when no tool-level rule matches', () => {
     const ruleSet = rules({ allow: { userSettings: ['Bash(git:*)'] } });
@@ -200,6 +225,7 @@ describe('checkToolLevelRules', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】`*` はすべてのツールに一致するワイルドカードルール。
   it('honours the wildcard rule', () => {
     const ruleSet = rules({ deny: { policySettings: ['*'] } });
     expect(
@@ -208,6 +234,8 @@ describe('checkToolLevelRules', () => {
   });
 });
 
+// 【補足】ツール単位ルールの層のテスト。checkerReturning() は固定の結果を返すだけのダミーのツールチェッカー。
+// plainAsk は「どのルールにも該当しない」だけの ask（attribution.type 'other'）。
 describe('withToolLevelRules', () => {
   const allowRule = rules({ allow: { userSettings: ['Bash'] } });
 
@@ -223,6 +251,13 @@ describe('withToolLevelRules', () => {
     return { check: () => result };
   }
 
+  // 【補足】Auto モード（分類器が自動判断するモード）では、危険な広い allow（ツール単位の `Bash` や
+  // 前方一致 `Bash(python:*)`）を取り除いたルールセットを内側のチェックに渡す。
+  // 確認していること:
+  //   1. allow には完全一致の 'Bash(npm test)' だけが残る
+  //   2. rules と rulesForTool が同じフィルタ済みルールから作られている（不整合が無い）
+  //   3. deny / ask は同じオブジェクトのまま（変更していない）
+  //   4. 呼び出し元の ctx 自体は書き換えない（新しいオブジェクトを作る）
   it('passes one filtered rule set to tool-level and content-level checks in Auto', async () => {
     const ruleSet = rules({
       allow: { session: ['Bash', 'Bash(python:*)', 'Bash(npm test)'] },
@@ -251,6 +286,7 @@ describe('withToolLevelRules', () => {
     ).toBe('Bash');
   });
 
+  // 【補足】Auto モードでフックが allow と言っても、危険の指摘（safetyCheck の ask）は消えない。
   it('does not let a hook approval erase a safety objection in Auto', async () => {
     const objection: ToolPermissionResult = {
       kind: 'ask',
@@ -272,6 +308,7 @@ describe('withToolLevelRules', () => {
     ).toBe(objection);
   });
 
+  // 【補足】取り除く危険な allow が無ければ、ctx をコピーせず同じオブジェクトのまま渡す（toBe で同一性を確認）。
   it('preserves the check context when Auto has no dangerous grant', async () => {
     const ctx = {
       ...contextFor('Bash', rules({ allow: { session: ['Bash(npm test)'] } })),
@@ -285,12 +322,15 @@ describe('withToolLevelRules', () => {
 
   it("never lets an allow rule suppress the tool's own ask", async () => {
     // develop parity: a tool-level allow is a voucher only — collection
+    // （訳）旧実装と同じ挙動: ツール単位の allow は推薦状にすぎない。判定の収集は続き、
+    // ツール自身のチェックが出した異議（ask）はそのまま残る。
     // continues and any objection the self-check raises still stands.
     const wrapped = withToolLevelRules('Bash', checkerReturning(plainAsk));
     const result = await wrapped.check({}, contextFor('Bash', allowRule));
     expect(result.kind).toBe('ask');
   });
 
+  // 【補足】classifierApprovable: false の安全チェック ask（rm -rf 等）は allow ルールでも消えない。
   it('does not let an allow rule erase a safety objection', async () => {
     const dangerous: ToolPermissionResult = {
       kind: 'ask',
@@ -310,6 +350,8 @@ describe('withToolLevelRules', () => {
 
   it("does not let an allow rule override the tool's own deny", async () => {
     // `allow: ["Bash"]` grants the tool, not every command: a content-level deny
+    // （訳）`allow: ["Bash"]` はツールを許可するのであって全コマンドを許可するのではない。
+    // Bash(rm:*) のような引数レベルの deny はツール自身のチェックで見つかり、そちらが勝つ。
     // like Bash(rm:*) is found by the tool's own check and still wins.
     const denied: ToolPermissionResult = {
       kind: 'deny',
@@ -320,6 +362,7 @@ describe('withToolLevelRules', () => {
     expect(result.kind).toBe('deny');
   });
 
+  // 【補足】ツール単位の deny は即決。ツールのチェック（ranTool）は呼ばれない（無駄な解析や副作用を避ける）。
   it('settles on a deny rule without running the tool check', async () => {
     const ranTool = vi.fn(() => plainAsk);
     const wrapped = withToolLevelRules('Bash', { check: ranTool });
@@ -331,6 +374,8 @@ describe('withToolLevelRules', () => {
 
   it('does not let a tool-level ask stop a content-level deny', async () => {
     // develop parity: an ask is recorded but collection continues, so a deny
+    // （訳）旧実装と同じ挙動: ask は記録されるが収集は続くので、ツール自身のチェックが見つけた deny
+    // （例: Bash(rm:*)）がそれより優先される。
     // the self-check finds (e.g. Bash(rm:*)) still outranks it.
     const denied: ToolPermissionResult = {
       kind: 'deny',
@@ -345,6 +390,7 @@ describe('withToolLevelRules', () => {
   });
 
   it('shows the rule ask when both the rule and the self-check ask', async () => {
+    // （訳）旧パイプラインと同じく、先に記録された ask（ルール由来）が表示される。
     // First ask wins, as in the develop pipeline.
     const wrapped = withToolLevelRules('Bash', checkerReturning(plainAsk));
     const ruleSet = rules({ ask: { userSettings: ['Bash'] } });
@@ -357,6 +403,8 @@ describe('withToolLevelRules', () => {
 
   it('shows the rule ask even when the self-check allows', async () => {
     // develop parity: `ask: ["Read"]` prompts every Read — a self-check that
+    // （訳）旧実装と同じ挙動: `ask: ["Read"]` なら毎回の Read で確認する。ツールのチェックが allow を
+    // 返しても、それはユーザーのルールを覆す「異議」ではない。
     // merely allows is not an objection that may overrule the user's rule.
     const allowed: ToolPermissionResult = {
       kind: 'allow',
@@ -371,6 +419,7 @@ describe('withToolLevelRules', () => {
     }
   });
 
+  // 【補足】推薦する allow ルールが無ければ ask はそのまま。
   it('leaves an ask alone when no allow rule vouches', async () => {
     const wrapped = withToolLevelRules('Bash', checkerReturning(plainAsk));
     const result = await wrapped.check({}, contextFor('Bash', rules()));
@@ -378,12 +427,16 @@ describe('withToolLevelRules', () => {
   });
 });
 
+// 【補足】MCP（Model Context Protocol: 外部サーバーが提供するツール）用チェッカーのテスト。
+// MCP ツールの名前は `mcp__<サーバー名>__<ツール名>` 形式で、`mcp__files__*` はサーバー単位、
+// `mcp__*` は全 MCP ツールに一致するワイルドカード。
 describe('MCP checks', () => {
   const checker = createMcpToolChecker({
     serverName: 'files',
     toolName: 'read',
   });
 
+  // 【補足】ルールが無ければ ask。提案は「このツールを許可」と「このサーバーの全ツールを許可」の 2 つ。
   it('asks with a per-tool and a per-server suggestion when no rule applies', async () => {
     const result = await checker.check(
       {},
@@ -437,6 +490,8 @@ describe('MCP checks', () => {
 
   it('judges under the qualified name even when called as another tool', async () => {
     // The lazy dispatcher is invoked as `mcp_call`, so filtering by the request's
+    // （訳）遅延ディスパッチャーは `mcp_call` という名前で呼ばれるため、リクエストのツール名でルールを
+    // 絞り込むと `mcp__*` のルールがすべて見えなくなってしまう。だから修飾名（mcp__files__read）で判定する。
     // tool name would hide every `mcp__*` rule.
     const ruleSet = rules({ deny: { userSettings: ['mcp__files__*'] } });
     const result = await checker.check({}, contextFor('mcp_call', ruleSet));
@@ -444,6 +499,8 @@ describe('MCP checks', () => {
   });
 });
 
+// 【補足】常に allow を返すチェッカー（セッション内で完結するツール向け）のテスト。
+// decisionPoint の既定値と指定値、そしてレジストリ同様にルール層で包めば deny ルールが効くことを確認。
 describe('alwaysAllowChecker', () => {
   it('marks the default allow with the generic decision point', async () => {
     const result = await alwaysAllowChecker('WriteTodos').check(
@@ -477,6 +534,8 @@ describe('alwaysAllowChecker', () => {
   });
 });
 
+// 【補足】遅延 MCP のディスパッチャー（mcp_call）のチェッカー。入力の toolName で対象を解決する。
+// ツール名が無い、または接続中のどのサーバーにも無いツール名なら deny（存在しないツールを呼ばせない）。
 describe('MCP dispatcher check', () => {
   const dispatcher = createMcpCallToolChecker({
     isKnownTool: (name: string) => name === 'mcp__files__read',
@@ -511,6 +570,8 @@ describe('MCP dispatcher check', () => {
   });
 });
 
+// 【補足】PreToolUse フック（ツール実行前にユーザー定義スクリプトを走らせる仕組み）が ask を返した場合の層。
+// フックの ask はルールやツール自身の ask より優先して表示されるが、deny を ask に弱めることはできない。
 describe('withHookAsk', () => {
   function returning(result: ToolPermissionResult): HostToolChecker {
     return { check: () => result };
@@ -564,8 +625,11 @@ describe('withHookAsk', () => {
     expect(result).toEqual(deny);
   });
 
+  // 【補足】ツール自身の ask があっても、表示されるのはフックの ask（decisionPoint: hook.pre_tool_use.ask）。
   it('makes the hook ask the standing ask over an existing checker ask', async () => {
     // develop parity: the hook verdict is recorded first, so its ask is the
+    // （訳）旧実装と同じ挙動: フックの判定が先に記録されるので、その ask が表示される。
+    // その後、モード層が他の ask と同様に処理する（Yolo なら許可、DontAsk なら拒否など）。
     // one shown; the mode layer then resolves it like any other ask.
     const result = await withHookAsk(returning(plainAsk)).check(
       {},
@@ -577,6 +641,7 @@ describe('withHookAsk', () => {
     }
   });
 
+  // 【補足】フックが ask 以外（allow 等）なら、この層は何もしない（結果を素通しする）。
   it('stays inert when the hook said something else', async () => {
     const ctx = {
       ...contextFor('Bash', rules()),
@@ -587,6 +652,10 @@ describe('withHookAsk', () => {
   });
 });
 
+// 【補足】回避不可（bypassImmune: true）の ask のテスト。`rm -rf ~` のような致命的な削除は、
+// ask ルールで置き換えても（attribution が失われ Yolo モードで許可されてしまう）、allow ルールでも、
+// フックの ask でも上書きされず、元の結果オブジェクトがそのまま返る（toBe で同一性を確認）。
+// ただし deny ルールだけは「より安全な結論」なので優先される。
 describe('bypass-immune asks and the rule wrappers', () => {
   const catastrophic: ToolPermissionResult = {
     kind: 'ask',
@@ -649,11 +718,15 @@ describe('bypass-immune asks and the rule wrappers', () => {
   });
 });
 
+// 【補足】読み取りプローブ（read probe）: フックやログの層を含まない「純粋な」チェッカーを、
+// 登録用ラッパーオブジェクト自身にプロパティとして紐付ける仕組みのテスト。
+// 別のテーブル（Map）ではなくオブジェクト自体に持たせるので、オブジェクトの同一性が検証の中心になる。
 describe('withReadProbe / getReadProbeChecker', () => {
   const allowResult: ToolPermissionResult = {
     kind: 'allow',
     extra: { decisionPoint: 'tool.allow' },
   };
+  // （訳）呼ぶたびに新しいオブジェクトを返すので、同一性（identity）こそが検証対象になる。
   // A fresh object each call, so identity is the thing under test.
   const stub = (): HostToolChecker => ({ check: () => allowResult });
 

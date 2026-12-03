@@ -8,6 +8,15 @@
 /**
  * @fileoverview `/mcp-config` bundled skill — dynamically generates
  * MCP config instructions with brand-aware paths.
+ *
+ * 日本語
+ * `/mcp-config` バンドルスキル。ブランド（製品名）に応じたパスを使って、MCP 設定の手順書を動的に生成する。
+ *
+ * 【補足】このファイルの役割: MCP（Model Context Protocol。外部ツールサーバーを LLM に接続する仕組み）
+ * サーバーの設定を、正しい設定ファイル（project / user / local の 3 スコープ）へ安全にマージする方法を
+ * モデルに指示するプロンプトを返す。設定ファイルの場所は CLI のブランドや設定ディレクトリ名によって
+ * 変わるため、静的な SKILL.md ではなく getBody で実行時に生成している。
+ * index.ts の initBundledSkills() から登録される。
  */
 
 import { BRAND_CLI_BIN } from '../../config/brand.js';
@@ -20,6 +29,11 @@ import {
   WRITE_FILE_TOOL_NAME,
 } from '../../tools/tool-names.js';
 
+// 【補足】shellToolName: 環境ごとのシェルツール名（未指定なら既定の SHELL_TOOL_NAME）。
+// allowedTools にシェル・編集・読み書きツールを並べ、設定ファイルの編集や `<cli> mcp add` の実行を
+// 許可対象として宣言している。disableModelInvocation を指定していないので、ユーザーが MCP 設定の JSON を
+// 貼り付けたときなどにモデルが自発的に使うことができる。
+// 返すテンプレート文字列の中身はモデルへの指示文（実行時の値）なので変更してはいけない。
 export function registerMcpConfigSkill(
   registrar: BundledSkillRegistrar,
   shellToolName: string = SHELL_TOOL_NAME,

@@ -24,7 +24,40 @@
  * existing inode in the golden source — including arbitrary UID/GID ownership
  * on files and symlinks, FIFOs, sockets, device nodes, hard links, extended
  * attributes (xattrs), and modes — is preserved bit-for-bit.
+ *
+ * 日本語
+ * `/verify-pr` の microVM 用に、読み取り専用の「ゴールデン（golden）」ext4 イメージから
+ * 派生イメージをオフラインで作るツール。
+ *
+ * 読み取り専用のゴールデン ext4 rootfs を、承認済みルート（approved root）配下の独立した
+ * 一時ファイルへコピーする（ゴールデン元は決して書き換えず、ループマウント（loop mount）も
+ * root 権限も使わない）。必要なら `resize2fs -f` で拡張し、読み取り専用の `debugfs -f` で
+ * イメージ内の配置先の祖先ディレクトリを調べてシンボリックリンクや非ディレクトリを経由する
+ * 書き込みを拒否する。そのうえでリポジトリの監査済みゲストスクリプト（`guest-vsock.py`、
+ * `guest-runner.py`、`/opt/poc/init`、任意のワークロード/追加ファイル、同梱するホストの Python）
+ * を `debugfs -w -f` でコピーへ直接注入し、所有者 `0:0` と POSIX モードを明示的に設定する。
+ * 使えれば `tune2fs -U random` でファイルシステム UUID をランダム化し、ゴールデンの SHA-256 を
+ * 再検証、一時出力をハッシュしてから `linkSync` で原子的（atomic）に公開する。
+ *
+ * ベースイメージをホストのファイルシステムへ展開しないため、ゴールデン元の既存 inode
+ * （任意の UID/GID 所有者、シンボリックリンク、FIFO、ソケット、デバイスノード、ハードリンク、
+ * 拡張属性（xattr）、モードなど）はビット単位でそのまま保たれる。
  */
+
+// 【補足】このファイルの役割:
+// - CLI として 2 つのサブコマンドを持つ。
+//   1. `build-golden`: rootfs の tar（または `docker export`）からゴールデン ext4 イメージを作る
+//      （buildGoldenExt4Image）。tar の安全性検証 → 展開 → D8 サニタイズ → 必須ツール確認 →
+//      ゲストスクリプト注入 → `mkfs.ext4 -d` でイメージ化 → マニフェスト JSON 出力。
+//   2. `derive`: 既存のゴールデンイメージから PR 検証 1 回分の派生イメージを作る（deriveExt4GuestImage）。
+// - `.qwen/skills/verify-pr/SKILL.md` の手順から `build-golden` が呼ばれる。テストは
+//   scripts/tests/verify-pr-vm-image.test.js。パス検証の共通関数は scripts/verify-pr-vm-host.mjs と
+//   scripts/verify-pr-vm-lifecycle.mjs から import している。
+// - 設計資料: docs/design/2026-11-28-verify-pr-vm-rootfs-and-workload.md /
+//   docs/design/2026-11-28-verify-pr-vm-guest-init-and-image.md。
+// - 全体を通して「信頼できない入力（tar 内のパス名、イメージ内のシンボリックリンク）でホスト側の
+//   ファイルを書き換えさせない」「失敗したら安全側に倒す（fail closed）」ことが最重要の設計方針。
+// - Node.js の同期 API（xxxSync）だけで書かれている。CLI ツールなので並行性より単純さを優先している。
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -64,6 +97,17 @@ import {
 } from './verify-pr-vm-host.mjs';
 import { isPathWithinApprovedRoots } from './verify-pr-vm-lifecycle.mjs';
 
+// 【補足】定数群:
+// - HASH_CHUNK_BYTES: SHA-256 計算時に 1 回で読むバイト数（巨大なイメージを全部メモリに載せないため）。
+// - EXT4_*: ext4 スーパーブロック（superblock）の位置・サイズ・マジック値。イメージが途中で
+//   切れていないか（truncated）を自前で判定する assertExt4NotTruncated() で使う。
+// - DEBUGFS_BANNER_LINE: debugfs が stderr に出すバージョン表示行。エラー判定から除外する。
+// - SPACE_ERR_RE: 容量不足系のエラー文言。一致したら「--size-mib を増やして」と案内する。
+// - GOLDEN_MANIFEST_SCHEMA: build-golden が出力するマニフェスト JSON のスキーマ名。
+// - PROFILE_REQUIRED_TOOLS: プロファイルごとにゲストに必須な実行ファイル。allOf は全部必須、
+//   anyOfGroups は各グループのどれか 1 つがあればよい（poweroff か busybox）。
+// - D8_SCRUB_PATHS: 設計判断 D8 に基づき、ゴールデンから削除する「マシン固有 ID・コンテナ痕跡・
+//   認証情報」のパス。残っていると全 VM が同じ machine-id を共有したり、ビルド時の資格情報が漏れる。
 const HASH_CHUNK_BYTES = 256 * 1024;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const DEFAULT_GOLDEN_IMAGE_SIZE_MIB = 3072;
@@ -115,6 +159,9 @@ const D8_SCRUB_PATHS = [
   '/home/node/.gitconfig',
 ];
 
+// 【補足】ゲストへ注入するスクリプトの既定パス。`import.meta.url`（このモジュール自身の file:// URL）
+// を基準に解決するので、カレントディレクトリに依存せず同じ scripts/ 配下のファイルを指す
+// （Java でいう「クラスと同じパッケージのリソース」を参照する感覚に近い）。
 const DEFAULT_GUEST_VSOCK_SRC = fileURLToPath(
   new URL('./verify-pr-vm-guest-vsock.py', import.meta.url),
 );
@@ -128,12 +175,24 @@ const DEFAULT_GUEST_WORKLOAD_SRC = fileURLToPath(
   new URL('./verify-pr-vm-guest-workload.py', import.meta.url),
 );
 
+// 【補足】target が root 自身、または root 配下かを文字列で判定する。単純な startsWith だと
+// `/a/b` と `/a/bc` を誤判定するため、区切り文字 sep を付けてから比較している。
 function withinDir(root, target) {
   return (
     target === root || target.startsWith(root.endsWith(sep) ? root : root + sep)
   );
 }
 
+// 【補足】ファイルを安全に開いて SHA-256 を計算する、このファイルで最も多用される検証関数。
+// 1. O_NOFOLLOW で開く → パスがシンボリックリンクなら ELOOP で失敗（別ファイルへのすり替え防止）。
+//    O_NONBLOCK は FIFO を渡されたとき open がブロックし続けるのを避けるため。
+// 2. 開いた fd に対して fstat し、通常ファイルかつハードリンク数 1 であることを確認
+//    （ハードリンクがあると別名経由で中身を書き換えられる可能性がある）。
+// 3. 実パスが vaultDir（秘密情報置き場）の中なら拒否。
+// 4. 同じ fd から読みながらハッシュし、先頭 2KiB（ext4 スーパーブロックまで）も headBytes として保持する。
+//    名前で開き直さないので、検証とハッシュの間にファイルが差し替えられる競合（TOCTOU）を防げる。
+// 5. 読んだ総量が fstat のサイズと違えば「ハッシュ中に変化した」として失敗。
+// 戻り値: { path: 実パス, bytes, sha256, headBytes }。
 function sha256SingleLinkRegularFile(filePath, label, realVault) {
   if (typeof filePath !== 'string' || filePath.trim() === '') {
     throw new Error(`${label} is required`);
@@ -200,6 +259,13 @@ function sha256SingleLinkRegularFile(filePath, label, realVault) {
  * Validates and normalizes an in-image target path (e.g. `/opt/qwen/guest-runner.py`).
  * Rejects relative paths, `..` traversal, control characters, quotes, backslashes,
  * NUL bytes, and root-level overwrites.
+ *
+ * 日本語
+ * イメージ内の配置先パス（例: `/opt/qwen/guest-runner.py`）を検証・正規化する。
+ * 相対パス、`..` によるトラバーサル、制御文字、引用符、バックスラッシュ、NUL バイト、
+ * ルート直下（`/foo` のようなトップレベル）への上書きを拒否する。
+ * 【補足】ここで弾く文字は、後で debugfs のコマンド文字列に `"..."` で埋め込むときに
+ * コマンドインジェクションの原因になるもの。戻り値は余分な `/` を除いた正規形のパス。
  */
 export function normalizeImageTargetPath(guestPath) {
   if (
@@ -227,12 +293,17 @@ export function normalizeImageTargetPath(guestPath) {
   return `/${segments.join('/')}`;
 }
 
+// 【補足】外部ツール（debugfs, resize2fs, tar, mkfs.ext4 など）の実行ファイルを探す。
+// - explicitPath（CLI の --xxx-bin）が指定されていればそれだけを使い、通常ファイルかつ実行可能かを確認。
+// - 未指定なら fallbackNames を順に、既定の検索ディレクトリ（macOS Homebrew の e2fsprogs を含む）と
+//   PATH から探す。見つからなければ null（必須かどうかは呼び出し側が判断する）。
 function findExecutable(explicitPath, fallbackNames, extraSearchDirs = []) {
   if (explicitPath !== null && explicitPath !== undefined) {
     if (typeof explicitPath !== 'string' || explicitPath.trim() === '') {
       throw new Error('explicit tool path must be a non-empty string');
     }
     // Resolve symlinks because Debian/Ubuntu ship /usr/sbin/mkfs.ext4 -> mke2fs.
+    // Debian/Ubuntu では /usr/sbin/mkfs.ext4 が mke2fs へのシンボリックリンクなので、実体まで解決する。
     const real = realpathSync(explicitPath);
     const st = lstatSync(real);
     if (!st.isFile()) {
@@ -266,12 +337,19 @@ function findExecutable(explicitPath, fallbackNames, extraSearchDirs = []) {
         }
       } catch {
         // Try next directory.
+        // 次のディレクトリを試す。
       }
     }
   }
   return null;
 }
 
+// 【補足】外部コマンドを同期実行し、stdout/stderr を返す。
+// - spawnSync はシェルを介さず引数配列で起動するので、引数中の空白や記号がシェル解釈されない。
+// - env を最小限（PATH と C ロケール）に固定し、ホストの環境変数がツールの挙動や出力言語を変えないようにする
+//   （出力を正規表現でパースするため、ロケールで文言が変わると困る）。
+// - 終了コードが 0 以外なら例外。容量不足らしい文言なら --size-mib を増やすヒントを付ける。
+// runTool() は stdout だけ欲しい場合の薄いラッパー。
 function runToolFull(bin, args, { timeoutMs = 180_000 } = {}) {
   const res = spawnSync(bin, args, {
     encoding: 'utf8',
@@ -305,6 +383,9 @@ function runTool(bin, args, options) {
 function escapeDebugfsArg(value) {
   // Real e2fsprogs debugfs does not process backslash escapes inside double
   // quotes, so fail closed on quotes, backslashes, newlines, and NUL bytes.
+  // 本物の e2fsprogs の debugfs はダブルクォート内のバックスラッシュエスケープを解釈しない。
+  // そのため「エスケープする」のではなく、引用符・バックスラッシュ・改行・NUL を含む値は拒否する
+  // （fail closed）。改行を許すと 1 つの値で別の debugfs コマンドを注入できてしまう。
   if (/[\0\r\n\\"]/.test(value)) {
     throw new Error(
       `debugfs argument must not contain quotes, backslashes, newlines, or NUL bytes: ${JSON.stringify(value)}`,
@@ -318,6 +399,15 @@ function escapeDebugfsArg(value) {
  * `headBytes` buffer (captured from the same open fd used for SHA-256 hashing,
  * avoiding any name-addressed re-open) and fails closed if the declared
  * filesystem size (blockCount * blockSize) exceeds the physical file length.
+ *
+ * 日本語
+ * 読み込み済みの `headBytes`（SHA-256 計算と同じ fd から取得したもので、名前で開き直さない）の
+ * オフセット 1024 にある ext4 スーパーブロックを検証し、宣言されたファイルシステムサイズ
+ * （ブロック数 × ブロックサイズ）が実ファイル長を超えていれば失敗させる。
+ * 【補足】戻り値はスーパーブロックが宣言するバイト数（BigInt）。ext4 でない／短すぎる場合は null を返し、
+ * 呼び出し側（deriveExt4GuestImage）はファイル長を代わりに使う。
+ * 読むフィールド: 0x38 マジック、0x18 ブロックサイズの log2(-10)、0x04 ブロック数下位 32bit、
+ * 64bit 機能が有効なら 0x150 の上位 32bit。巨大な値を扱うため BigInt（`1024n` のような n 付きリテラル）を使う。
  */
 function assertExt4NotTruncated(headBytes, fileBytes) {
   const minLen = EXT4_SUPERBLOCK_OFFSET + EXT4_SUPERBLOCK_SIZE;
@@ -355,6 +445,7 @@ function assertExt4NotTruncated(headBytes, fileBytes) {
   return declaredBytes;
 }
 
+// 【補足】`/opt/qwen/a.py` → [`/opt`, `/opt/qwen`] のように、末尾要素を除いた祖先ディレクトリを浅い順に返す。
 function ancestorDirsOf(guestPath) {
   const parts = guestPath.split('/').filter(Boolean);
   const dirs = [];
@@ -370,6 +461,15 @@ function ancestorDirsOf(guestPath) {
  * first `Inode:` header line. Isolating each path prevents cross-path slot
  * shifting and ensures attacker-controlled trailing fields (such as a fast
  * symlink's multi-line `Fast link dest:`) can never forge or overwrite a type.
+ *
+ * 日本語
+ * `imagePath` 内のゲストパスごとの inode 種別を、パス 1 つにつき 1 回ずつ独立した読み取り専用
+ * `debugfs -f` 呼び出しで調べ、最初の `Inode:` ヘッダー行で読み取りを止める。パスごとに分離することで
+ * 「別パスの結果とずれて対応付けを誤る」ことを防ぎ、攻撃者が制御できる後続フィールド
+ * （高速シンボリックリンクの複数行にわたる `Fast link dest:` など）で種別を偽装・上書きされない。
+ * 【補足】戻り値は Map<パス, 'directory' | 'regular' | 'symlink' | 'other' | 'missing'>。
+ * 「存在しない」「途中が非ディレクトリ」の stderr は missing 扱い、それ以外の stderr は致命的エラー。
+ * ルート `/` は常に調べ、ディレクトリでなければ壊れたイメージとして失敗する。
  */
 function statImagePaths(debugfsBin, imagePath, guestPaths, workDir) {
   const unique = Array.from(
@@ -436,6 +536,15 @@ function statImagePaths(debugfsBin, imagePath, guestPaths, workDir) {
  * Lists all existing entries beneath an existing directory `rootGuestPath`
  * inside `imagePath` one directory per `debugfs -f` invocation so attacker-
  * controlled filenames can never shift `[pwd]` boundaries outside `rootGuestPath`.
+ *
+ * 日本語
+ * `imagePath` 内の既存ディレクトリ `rootGuestPath` 配下の全エントリを列挙する。`debugfs -f` を
+ * 1 ディレクトリにつき 1 回呼ぶので、攻撃者が制御できるファイル名によって `[pwd]` の区切りが
+ * `rootGuestPath` の外側へずらされることはない。
+ * 【補足】幅優先探索（キュー dirsToVisit）。各ディレクトリで `cd` → `pwd` → `ls -p` を実行し、
+ * `pwd` が期待したパスと一致するか確認してから、`ls -p` の `/inode/mode/uid/gid/name/size/` 形式を
+ * 正規表現でパースする。モードの上位ビット 0o040000 ならディレクトリ。
+ * 呼び出し元は deriveExt4GuestImage() で、既存の `/opt/python` を丸ごと削除するコマンドを作るのに使う。
  */
 function listImageSubtree(debugfsBin, imagePath, rootGuestPath, workDir) {
   const rootPrefix = rootGuestPath.endsWith('/')
@@ -521,6 +630,19 @@ function listImageSubtree(debugfsBin, imagePath, rootGuestPath, workDir) {
 /**
  * Stages host Python 3, its stdlib, and `ldd`-resolved shared libraries into a
  * private staging directory and enumerates entries to inject under `/opt/python`.
+ *
+ * 日本語
+ * ホストの Python 3 本体・標準ライブラリ（stdlib）・`ldd` で解決した共有ライブラリを、
+ * 非公開のステージング用ディレクトリへ集め、`/opt/python` 配下へ注入するエントリを列挙する。
+ * 【補足】ゲストイメージに Python が無い（minimal 構成など）場合に、ゲストスクリプト実行用の
+ * Python を持ち込むための仕組み（CLI の --bundle-host-python）。手順:
+ * 1. python 実行ファイルを bin/ へコピーし、名前が python3 でなければ python3 という別名リンクを作る。
+ * 2. stdlib ディレクトリを lib/ 配下へ丸ごとコピー。
+ * 3. python 本体と lib-dynload/*.so に `ldd` をかけ、依存 .so を lib/ にコピー（ld-linux は除外）。
+ *    「not found」があれば失敗。元の名前と実体名が違えば別名シンボリックリンクを張る。
+ * 4. ステージングツリーを歩き、dirs/files/symlinks の 3 種に分類して返す。ツリー外を指す
+ *    シンボリックリンクは実体ファイルへ置き換える（ゲストでは解決できないため）。
+ * 戻り値は deriveExt4GuestImage() が debugfs コマンド列を作るのに使う。
  */
 function stageHostPythonBundle(
   stageRoot,
@@ -626,6 +748,9 @@ function stageHostPythonBundle(
           // Dereference absolute/escaping host symlinks (e.g. Debian sitecustomize.py
           // or config-*/libpython*.so) against the original host location into
           // regular files inside /opt/python, failing closed if dangling.
+          // 絶対パスやツリー外を指すホスト側シンボリックリンク（例: Debian の sitecustomize.py や
+          // config-*/libpython*.so）は、元のホスト上の場所を基準に実体を辿り、/opt/python 内の
+          // 通常ファイルとして置き換える。リンク切れ（dangling）なら失敗させる。
           const origSourcePath = withinDir(targetStdlib, hostChild)
             ? join(pythonLibDir, relative(targetStdlib, hostChild))
             : hostChild;
@@ -683,6 +808,20 @@ function stageHostPythonBundle(
 /**
  * Derives an independent guest ext4 image from a read-only golden ext4 base
  * image without modifying the golden source or mounting loop devices.
+ *
+ * 日本語
+ * 読み取り専用のゴールデン ext4 ベースイメージから、独立したゲスト用 ext4 イメージを派生させる。
+ * ゴールデン元は変更せず、ループデバイスもマウントしない。
+ * 【補足】CLI の `derive` サブコマンド（main()）から呼ばれる。引数は 1 つのオブジェクトを
+ * 分割代入（destructuring）で受け取り、各プロパティに既定値を与えている（Java の Builder 引数に近い）。
+ * 大まかな流れ:
+ *   事前検証: approvedRoots・サイズ・期待ハッシュ・出力先（承認ルート内、vault 外、未存在）を確認し、
+ *   ベースと注入ファイルの SHA-256 を計算、必要な外部ツールを探す。
+ *   本処理（try 内の番号付きコメント 1〜8）: コピー → 拡張 → 注入ファイルのステージング →
+ *   Python 同梱（任意）→ イメージ内パスの種別確認 → debugfs で一括注入 → UUID 再生成 →
+ *   再ハッシュして linkSync で公開。
+ *   finally: 作業ディレクトリと一時ファイルを必ず削除する。
+ * 戻り値は出力イメージのパス・ハッシュと、注入したファイルの一覧（監査用）。
  */
 export function deriveExt4GuestImage({
   baseImagePath,
@@ -724,12 +863,16 @@ export function deriveExt4GuestImage({
     );
   }
 
+  // 【補足】approvedRoots は出力を書いてよいディレクトリの許可リスト、vaultDir は秘密情報を置く
+  // ディレクトリ（ここに出力したり、ここから読み込んだりしてはいけない）。どちらも実パスへ正規化する。
   const normalizedRoots = normalizeApprovedRoots(approvedRoots);
   const realVault = canonicalizeVaultDir(vaultDir);
 
   if (typeof outputImagePath !== 'string' || outputImagePath.trim() === '') {
     throw new Error('outputImagePath is required');
   }
+  // 【補足】absOut は文字列上の絶対パス、canonicalOut は末尾以外のシンボリックリンクを解決した実パス。
+  // 両方で vault 内でないことを確認し、既存ファイルがあれば上書きを拒否する（lstat が成功＝存在）。
   const absOut = resolve(outputImagePath);
   const canonicalOut = canonicalizePreservingLeaf(absOut);
   if (!isPathWithinApprovedRoots(absOut, normalizedRoots)) {
@@ -766,6 +909,8 @@ export function deriveExt4GuestImage({
     throw new Error('outputImagePath must differ from baseImagePath');
   }
 
+  // 【補足】ファイルシステムが宣言するサイズ（baseFsBytes）より小さいサイズ指定は「縮小」になるので拒否。
+  // ext4 の縮小は resize2fs でも危険・低速なため非対応としている。
   const declaredBytes = assertExt4NotTruncated(
     baseInfo.headBytes,
     baseInfo.bytes,
@@ -783,6 +928,9 @@ export function deriveExt4GuestImage({
     );
   }
 
+  // 【補足】injectPlan = イメージへ注入するファイルの計画（ホスト側の元パス → イメージ内の配置先とモード）。
+  // 固定の 3 本（vsock 通信、ランナー、PID 1 の init スクリプト）に extraFiles（ワークロード等）を足す。
+  // `entry.mode ?? 0o644` の `??` は null/undefined のときだけ既定値を使う演算子（0 は既定値に置き換えない）。
   const injectPlan = [
     {
       label: 'guestVsockPath',
@@ -821,6 +969,9 @@ export function deriveExt4GuestImage({
     });
   }
 
+  // 【補足】注入前に各ファイルの SHA-256 を計算しておく。後でステージング後のハッシュと突き合わせ、
+  // 戻り値の injectedFiles[].sha256 として「イメージに何を入れたか」の証跡にする。
+  // `{ ...item, target }` はスプレッド構文で、item をコピーしつつ一部プロパティを追加・上書きする。
   const verifiedInjects = injectPlan.map((item) => {
     const target = normalizeImageTargetPath(item.target);
     const info = sha256SingleLinkRegularFile(
@@ -835,6 +986,8 @@ export function deriveExt4GuestImage({
   if (!resolvedDebugfs) {
     throw new Error('debugfs executable not found (e2fsprogs required)');
   }
+  // 【補足】resize2fs/tune2fs は debugfs と同じディレクトリ（同じ e2fsprogs）を優先して探す。
+  // resize2fs は拡張が必要なときだけ必須、tune2fs は無くても続行（UUID 再生成をスキップ）する。
   const toolSiblingDir = dirname(resolvedDebugfs);
   const needsResize = hasExplicitSize && targetBytes > baseFsBytes;
   const resolvedResize2fs = needsResize
@@ -851,6 +1004,9 @@ export function deriveExt4GuestImage({
     [toolSiblingDir],
   );
 
+  // 【補足】出力先の親ディレクトリを作成した後、実パス（realpath）で改めて承認ルート内・vault 外かを確認する。
+  // 作成前の文字列チェックだけだと、途中のシンボリックリンクで承認ルート外へ逃げられる可能性があるため。
+  // safeOut（実パス基準の出力先）を最終的な公開先として使う。
   const outParent = dirname(absOut);
   const outParentCanonical = canonicalizePreservingLeaf(outParent);
   const outParentInApproved =
@@ -871,6 +1027,9 @@ export function deriveExt4GuestImage({
     );
   }
 
+  // 【補足】workDir はシステムの一時領域に作る作業用ディレクトリ（debugfs コマンドファイル、ステージング用）。
+  // tmpOut は出力先と同じディレクトリに作る一時イメージ。同じファイルシステム上に置くことで、
+  // 最後の linkSync（ハードリンクによる公開）が可能になる（ハードリンクは別ファイルシステムをまたげない）。
   const workDir = realpathSync(mkdtempSync(join(tempParentDir, 'qc-vm-img-')));
   chmodSync(workDir, 0o700);
   const stagedDir = join(workDir, 'staged');
@@ -883,6 +1042,9 @@ export function deriveExt4GuestImage({
 
   try {
     // 1. Copy the read-only golden base image into an exclusive private temp file.
+    // 1. 読み取り専用のゴールデンベースイメージを、排他的に作成した非公開の一時ファイルへコピーする。
+    // 【補足】O_CREAT|O_EXCL で「存在しないときだけ新規作成」し、O_NOFOLLOW でリンク経由の作成も防ぐ。
+    // 先に空ファイルを安全に確保してから copyFileSync で中身を書く、という 2 段構え。
     const tmpFd = openSync(
       tmpOut,
       fsConstants.O_WRONLY |
@@ -898,6 +1060,9 @@ export function deriveExt4GuestImage({
     // Bind the copied tmpOut bytes directly to the verified golden base digest
     // before any resize or injection so a change-and-revert race on baseInfo.path
     // can never smuggle substituted bytes into the published image.
+    // リサイズや注入の前に、コピーした tmpOut の内容が検証済みゴールデンのダイジェストと一致することを
+    // 確認する。baseInfo.path を「一瞬書き換えて元に戻す」競合を使っても、すり替えたバイト列が
+    // 公開イメージへ紛れ込むことはない。
     const copiedBase = sha256SingleLinkRegularFile(
       tmpOut,
       'copied baseImagePath',
@@ -914,6 +1079,10 @@ export function deriveExt4GuestImage({
 
     // 2. When --size-mib was explicitly requested, match exact target file size
     // and grow the ext4 filesystem when larger than the superblock's declared size.
+    // 2. --size-mib が明示された場合はファイルサイズを目標値ちょうどに合わせ、スーパーブロックの
+    // 宣言サイズより大きければ ext4 ファイルシステムを拡張する。
+    // 【補足】truncateSync で大きくするとスパース（sparse）な空き領域が付くだけなので、
+    // `resize2fs -f` でファイルシステム側にもその領域を認識させる必要がある。
     if (hasExplicitSize && targetBytes !== baseInfo.bytes) {
       truncateSync(tmpOut, targetBytes);
     }
@@ -923,6 +1092,10 @@ export function deriveExt4GuestImage({
 
     // 3. Stage verified copies of all injected files and verify post-copy SHA-256
     // so injectedFiles[].sha256 attests the exact bytes written into the image.
+    // 3. 注入する全ファイルの検証済みコピーをステージングし、コピー後の SHA-256 を再確認する。
+    // これにより injectedFiles[].sha256 が、イメージへ書き込んだバイト列そのものを証明する。
+    // 【補足】元ファイルを直接 debugfs に読ませると、事前ハッシュ後に書き換えられても気づけない。
+    // 非公開の workDir へコピーして検証したものだけを使うことで、その隙を塞ぐ。
     const stagedInjects = verifiedInjects.map((item, idx) => {
       const stagedPath = join(stagedDir, `inject-${idx}`);
       copyFileSync(item.srcReal, stagedPath);
@@ -941,6 +1114,9 @@ export function deriveExt4GuestImage({
     });
 
     // 4. Optional host Python bundling into private staging directory.
+    // 4. （任意）ホストの Python を非公開のステージングディレクトリへ集める。
+    // 【補足】pythonLibDir 未指定時は、python 自身に sysconfig で stdlib の場所を問い合わせる。
+    // Python 本体・stdlib が vault 内にある場合は秘密情報の持ち出しになり得るので拒否する。
     let pythonBundle = null;
     if (bundleHostPython) {
       const resolvedLdd = findExecutable(lddBin, ['ldd']);
@@ -978,6 +1154,11 @@ export function deriveExt4GuestImage({
 
     // 5. Inspect in-image ancestors & target leaves via read-only debugfs stat
     // before mutating tmpOut, refusing symlinks or non-directories along ancestors.
+    // 5. tmpOut を書き換える前に、読み取り専用の debugfs stat でイメージ内の祖先ディレクトリと
+    // 配置先そのものを調べ、祖先にシンボリックリンクや非ディレクトリがあれば拒否する。
+    // 【補足】ゴールデンイメージ内に `/opt -> /etc` のようなリンクがあると、`/opt/qwen/...` への書き込みが
+    // 意図しない場所に入ってしまう。配置先そのものは通常ファイルかリンク（後で rm して置き換える）か
+    // 未存在だけを許し、ディレクトリ等は上書きしない。浅い祖先から順に stat する。
     const ancestorDirs = new Set();
     const leafTargets = new Set();
     for (const item of stagedInjects) {
@@ -1037,6 +1218,13 @@ export function deriveExt4GuestImage({
 
     // 6. Inject files & optional Python bundle directly into tmpOut in a single
     // batched `debugfs -w -f` call, setting explicit `0:0` ownership and modes.
+    // 6. ファイルと（任意の）Python バンドルを、1 回にまとめた `debugfs -w -f` 呼び出しで tmpOut へ
+    // 直接注入し、所有者 `0:0`（root）とモードを明示的に設定する。
+    // 【補足】writeCmds に debugfs コマンドを 1 行ずつ溜め、最後にファイルへ書き出して一括実行する。
+    // pathTypes（イメージ内の種別キャッシュ）と createdDirs（作成予定のディレクトリ）を、
+    // 生成したコマンドと常に一致するよう更新し続けるのがポイント。
+    // ensureDirCmd(): ディレクトリが無ければ mkdir + モード/所有者設定のコマンドを積む。既にあれば何もしない。
+    // `040` + 3 桁のモードは「ディレクトリ種別ビット + パーミッション」（通常ファイルは `0100`）。
     const writeCmds = [];
     const createdDirs = new Set();
     const ensureDirCmd = (dirPath, mode = 0o755) => {
@@ -1070,6 +1258,10 @@ export function deriveExt4GuestImage({
     // Rebuild /opt/python BEFORE creating/writing stagedInjects (which may include
     // extraFiles under /opt/python/...), keeping pathTypes and createdDirs strictly
     // synchronized with the commands emitted into writeCmds.
+    // stagedInjects（/opt/python/... 配下の extraFiles を含み得る）の作成・書き込みより「前に」
+    // /opt/python を作り直し、pathTypes と createdDirs を writeCmds に出したコマンドと厳密に同期させる。
+    // 【補足】既存の /opt/python があれば、ファイル → 深いディレクトリ → 浅いディレクトリの順に削除する
+    // （rmdir は空ディレクトリしか消せないため、長いパスから順に並べ替えている）。
     if (pythonBundle !== null) {
       ensureDirCmd('/opt', 0o755);
       if (pathTypes.get('/opt/python') === 'directory') {
@@ -1136,6 +1328,8 @@ export function deriveExt4GuestImage({
       ensureDirCmd(dir, 0o755);
     }
 
+    // 【補足】祖先ディレクトリを浅い順に確保してから、各注入ファイルを書き込む。debugfs の `write` は
+    // 既存ファイルを上書きしないため、既存の通常ファイル/リンクは先に `rm` してから `write` する。
     for (const item of stagedInjects) {
       const qSrc = `"${escapeDebugfsArg(item.stagedPath)}"`;
       const qDst = `"${escapeDebugfsArg(item.target)}"`;
@@ -1161,6 +1355,8 @@ export function deriveExt4GuestImage({
       pathTypes.set(item.target, 'regular');
     }
 
+    // 【補足】debugfs は個々のコマンドが失敗しても終了コード 0 で終わることがあるため、
+    // バナー以外の stderr 出力が 1 行でもあれば注入失敗とみなす。
     const injectCmdPath = join(workDir, 'inject.debugfs');
     writeFileSync(injectCmdPath, `${writeCmds.join('\n')}\n`, { mode: 0o600 });
     const injectRes = runToolFull(resolvedDebugfs, [
@@ -1182,11 +1378,15 @@ export function deriveExt4GuestImage({
 
     // 7. Assign a fresh filesystem UUID when tune2fs is available (updating
     // ext4 journal & metadata_csum cleanly so e2fsck passes with 0 errors).
+    // 7. tune2fs があれば新しいファイルシステム UUID を割り当てる（ext4 のジャーナルや
+    // metadata_csum も整合的に更新されるので、e2fsck がエラー 0 で通る）。
+    // 【補足】同じゴールデンから派生した全イメージが同じ UUID を持つと、ゲスト内で識別子が衝突し得る。
     if (resolvedTune2fs) {
       try {
         runToolFull(resolvedTune2fs, ['-U', 'random', tmpOut]);
       } catch {
         // Best-effort UUID randomization.
+        // UUID のランダム化はベストエフォート（失敗しても続行）。
       }
     }
 
@@ -1195,6 +1395,10 @@ export function deriveExt4GuestImage({
     // 8. Re-hash read-only golden base and verify tmpOut BEFORE publishing so
     // linkSync is the single publication point and transient temp-unlink EBUSY
     // cannot fail the call.
+    // 8. 公開する「前に」読み取り専用のゴールデンベースを再ハッシュし、tmpOut も検証する。これにより
+    // linkSync が唯一の公開ポイントとなり、一時ファイル削除時の一時的な EBUSY で呼び出し全体が失敗しない。
+    // 【補足】linkSync(tmpOut, safeOut) は safeOut が既に存在すると EEXIST で失敗するので、
+    // 「上書きしない原子的な公開」になる。rename と違い既存ファイルを置き換えない点が重要。
     const afterBase = sha256SingleLinkRegularFile(
       baseInfo.path,
       'baseImagePath',
@@ -1222,6 +1426,7 @@ export function deriveExt4GuestImage({
       unlinkSync(tmpOut);
     } catch {
       // Best-effort cleanup; finally also attempts temp-name removal.
+      // ベストエフォートの後始末。finally でも一時ファイル名の削除を再試行する。
     }
 
     return {
@@ -1239,15 +1444,20 @@ export function deriveExt4GuestImage({
       bundledLibraries,
     };
   } finally {
+    // 【補足】成功・失敗どちらでも作業ディレクトリと一時イメージを消す。失敗時に中途半端な
+    // イメージが残らないので、次回の実行や公開済みイメージと混ざらない。
     rmSync(workDir, { recursive: true, force: true });
     try {
       unlinkSync(tmpOut);
     } catch {
       // Ignore temp cleanup error (already unlinked or never created).
+      // 一時ファイル削除のエラーは無視する（既に削除済み、または作られていない）。
     }
   }
 }
 
+// 【補足】ゲスト内の絶対パスを「仮想的に」正規化してセグメント配列にする（ホストのファイルシステムは見ない）。
+// `.` は無視、`..` は 1 つ戻る。ルートより上へ出ようとしたら null（不正）を返す。
 function normalizeVirtualGuestSegments(rawPath) {
   if (typeof rawPath !== 'string' || !rawPath.startsWith('/')) {
     return null;
@@ -1269,6 +1479,15 @@ function normalizeVirtualGuestSegments(rawPath) {
  * Resolves a guest path inside `extractTree` using rootfs/chroot symlink
  * semantics (absolute symlink targets resolve relative to `extractTree`, never
  * the host filesystem) and returns the host path + lstat of the resolved leaf.
+ *
+ * 日本語
+ * `extractTree` 内のゲストパスを、rootfs/chroot と同じシンボリックリンクの意味論で解決する
+ * （絶対パスのリンク先はホストではなく `extractTree` を基準に解決する）。解決後の末端の
+ * ホスト側パスと lstat 結果を返す。
+ * 【補足】展開した rootfs の `/bin/python3 -> /usr/bin/python3.11` のような絶対リンクを、そのまま
+ * ホストで辿るとホストの /usr/bin を見てしまう。そこでセグメントを 1 つずつ lstat し、リンクに
+ * 当たったらリンク先と残りのセグメントを連結して最初からやり直す（最大 maxDepth 回。ループ対策）。
+ * 見つからない・解決できない場合は null。verifyGoldenRootfsTools() やサニタイズ処理から使う。
  */
 function resolveInsideRootfs(extractTree, guestPath, maxDepth = 16) {
   const realTree = realpathSync(extractTree);
@@ -1314,6 +1533,9 @@ function resolveInsideRootfs(extractTree, guestPath, maxDepth = 16) {
   }
 }
 
+// 【補足】resolveInsideRootfs() とは逆に「シンボリックリンクを一切辿らない」パス探索。途中の要素が
+// リンクや非ディレクトリなら null。削除・変更の対象を特定するときに使い、リンク経由でツリー外
+// （ホストの実ファイル）を消してしまう事故を防ぐ。末端自体はリンクでもよい（そのリンクを消すだけ）。
 function walkNoSymlinkPath(realTree, guestPath) {
   const segments = guestPath.split('/').filter(Boolean);
   if (segments.length === 0) return null;
@@ -1344,6 +1566,19 @@ function walkNoSymlinkPath(realTree, guestPath) {
  * Scrubs persistent identity, container markers, and credential/cache residue
  * from an unpacked rootfs tree per D8 without ever following symlinks outside
  * `extractTree`. Ensures standard mountpoints and BusyBox poweroff/reboot links.
+ *
+ * 日本語
+ * 展開済みの rootfs ツリーから、D8 に従って永続的な識別情報・コンテナの痕跡・認証情報や
+ * キャッシュの残骸を除去する。`extractTree` の外へ向かうシンボリックリンクは決して辿らない。
+ * あわせて標準のマウントポイントと、BusyBox の poweroff/reboot リンクを用意する。
+ * 【補足】処理の順序:
+ * 1. D8_SCRUB_PATHS（machine-id、random-seed、.dockerenv、~/.ssh 等）を削除。
+ * 2. /etc/ssh/ssh_host_*（SSH ホスト鍵）を削除。全 VM が同じ鍵を持つのを防ぐ。
+ * 3. /tmp と /var/tmp を空にし、sticky bit 付き 1777 にする。
+ * 4. /proc /sys /dev /run /work が無ければ作成（/work は 0700）。ゲストの init がここにマウントする。
+ * 5. /bin/busybox があり poweroff/reboot が無ければ、/sbin（usrmerge なら /usr/sbin）にリンクを作る。
+ *    ゲストの PID 1 が処理完了後に VM を電源断するために必要。
+ * 戻り値はマニフェストへ記録する「何をしたか」の一覧。buildGoldenExt4Image() から呼ばれる。
  */
 export function sanitizeGoldenRootfsTree(extractTree) {
   const realTree = realpathSync(extractTree);
@@ -1420,6 +1655,7 @@ export function sanitizeGoldenRootfsTree(extractTree) {
     (busyboxResolved.st.mode & 0o111) !== 0
   ) {
     // Support both classic /sbin and Debian usrmerge (/sbin -> usr/sbin).
+    // 従来の /sbin と、Debian の usrmerge（/sbin -> usr/sbin のリンク）の両方に対応する。
     const sbinInfo = walkNoSymlinkPath(realTree, '/sbin');
     let targetSbinHost = null;
     let targetSbinGuest = null;
@@ -1468,6 +1704,13 @@ export function sanitizeGoldenRootfsTree(extractTree) {
 /**
  * Verifies required executables exist inside `extractTree` using rootfs-scoped
  * symlink resolution. Throws fail-closed if any required tool is missing.
+ *
+ * 日本語
+ * rootfs 内に閉じたシンボリックリンク解決を使い、必須の実行ファイルが `extractTree` 内にあるか
+ * 確認する。1 つでも欠けていれば例外を投げる（fail closed）。
+ * 【補足】requiredTools を明示すればプロファイル定義（PROFILE_REQUIRED_TOOLS）より優先する。
+ * 戻り値は { ツール名: 見つかったゲスト内パス } で、マニフェストの verifiedTools に記録される。
+ * ゲストで PR 検証を走らせてから「node が無い」と気づくより、イメージ作成時に失敗させる方が安い。
  */
 export function verifyGoldenRootfsTools(
   extractTree,
@@ -1528,6 +1771,12 @@ export function verifyGoldenRootfsTools(
   return verifiedTools;
 }
 
+// 【補足】ここから validateRootfsTarArchive() 用の tar ヘッダー解析ヘルパー群。
+// tar は 512 バイト単位のブロック列で、各エントリは「512 バイトのヘッダー + 512 の倍数に
+// パディングされたデータ」。外部ライブラリを使わず自前で読むのは、tar コマンドに渡す前に
+// 危険なエントリを確実に検出するため。
+// parseTarSize(): サイズフィールドを読む。通常は 8 進数の ASCII 文字列だが、先頭バイトの
+// 最上位ビットが立っていれば GNU の base-256（バイナリ）表現。負数や安全な整数を超える値は拒否する。
 function parseTarSize(buf, offset, length) {
   if ((buf[offset] & 0x80) !== 0) {
     if ((buf[offset] & 0x40) !== 0) {
@@ -1562,6 +1811,9 @@ function readTarString(buf, offset, length) {
   return (nul === -1 ? slice : slice.subarray(0, nul)).toString('utf8');
 }
 
+// 【補足】PAX 拡張ヘッダーで禁止するキー。スパースファイル、文字コード変更、xattr/ACL などは
+// 検証器と tar 実装の解釈がずれる原因になるため一律拒否する。グローバルヘッダー（'g'）で
+// path/linkpath/size を上書きされると全エントリに影響するので、それも拒否する。
 function isDisallowedPaxKey(key, isGlobal) {
   if (
     key === 'hdrcharset' ||
@@ -1578,6 +1830,8 @@ function isDisallowedPaxKey(key, isGlobal) {
   return false;
 }
 
+// 【補足】PAX レコード列 `"<長さ> <key>=<value>\n"` をパースしてオブジェクトにする。
+// 長さはレコード全体（長さ表記自身と改行を含む）のバイト数。枠組みが少しでも崩れていれば例外。
 function parsePaxRecords(data) {
   const out = {};
   let pos = 0;
@@ -1610,6 +1864,9 @@ function parsePaxRecords(data) {
   return out;
 }
 
+// 【補足】tar 内のメンバーパスを検証し、空要素と `.` を除いたセグメント配列を返す。
+// 絶対パス・`..`・制御文字・バックスラッシュを含むものは、展開先の外へ書き込む「Zip Slip」型の
+// 攻撃につながるため拒否する。
 function normalizeTarMemberPath(rawPath, label) {
   if (typeof rawPath !== 'string' || rawPath.length === 0) {
     throw new Error(`tar archive contains empty ${label}`);
@@ -1635,6 +1892,9 @@ function normalizeTarMemberPath(rawPath, label) {
   return parts;
 }
 
+// 【補足】tar ヘッダーのチェックサム（オフセット 148〜155）を検証する。チェックサム欄自身を空白 0x20 と
+// みなして全 512 バイトを合計する。古い実装は符号付きで合計していたため、符号なし・符号付きの
+// どちらかと一致すれば OK とする。壊れた／偽造ヘッダーで検証器が tar と違う解釈をするのを防ぐ。
 function verifyTarHeaderChecksum(header) {
   const raw = header
     .subarray(148, 156)
@@ -1665,6 +1925,21 @@ const POSIX_USTAR_MAGIC = Buffer.from('ustar\0', 'ascii');
  * Streams through POSIX ustar / PAX / GNU tar headers without reading file
  * payloads into memory, rejecting device nodes, FIFOs, absolute paths, `..`
  * traversals, escaping hardlinks, and symlink-then-write parent escapes.
+ *
+ * 日本語
+ * POSIX ustar / PAX / GNU 形式の tar ヘッダーを、ファイル本体をメモリに読み込まずに順に走査し、
+ * デバイスノード、FIFO、絶対パス、`..` トラバーサル、外へ逃げるハードリンク、そして
+ * 「先にシンボリックリンクを置き、その下へ書き込ませる」親ディレクトリ経由の脱出を拒否する。
+ * 【補足】buildGoldenExt4Image() が tar コマンドで展開する「前に」呼ぶ。手順:
+ * 1. 512 バイトのヘッダーを読み、全ゼロなら終端。チェックサムを検証。
+ * 2. typeflag で分岐: 'x'/'g'（PAX 拡張）と 'L'/'K'（GNU 長いパス名/リンク名）はメタデータとして
+ *    次のエントリに適用するため保持し、スタック（重複）していたら拒否。
+ * 3. 実エントリは通常ファイル('\0','0')・ハードリンク('1')・シンボリックリンク('2')・ディレクトリ('5')
+ *    だけを許可。それ以外（デバイス、FIFO など）は拒否。
+ * 4. パスの祖先にこれまでに出てきたシンボリックリンクがあれば拒否（リンク経由でツリー外へ書く攻撃対策）。
+ *    ハードリンクの参照先についても同様に確認する。
+ * 5. データ部分は読まずにパディング込みのサイズだけ読み飛ばす。
+ * 戻り値: { entryCount, symlinkCount }。エントリ 0 件は不正として拒否。
  */
 export function validateRootfsTarArchive(tarPath) {
   const fd = openSync(
@@ -1740,6 +2015,11 @@ export function validateRootfsTarArchive(tarPath) {
         // GNU tar does not skip a payload for hardlink/symlink/directory entries;
         // a non-zero size field (header octal or per-file PAX size) would
         // desynchronize this validator from tar's stride.
+        // GNU tar はハードリンク/シンボリックリンク/ディレクトリのエントリではデータ部を読み飛ばさない。
+        // サイズ欄（ヘッダーの 8 進数でも PAX のファイル単位 size でも）が 0 以外だと、この検証器と
+        // tar の読み進め幅がずれてしまうため、ここでは強制的に 0 とする。
+        // 【補足】ずれると「検証器が見たエントリ」と「tar が実際に展開するエントリ」が別物になり、
+        // 検証をすり抜けた悪意あるエントリが展開される恐れがある。
         size = 0;
       }
       const paddedSize = Math.ceil(size / 512) * 512;
@@ -1794,6 +2074,9 @@ export function validateRootfsTarArchive(tarPath) {
         continue;
       }
 
+      // 【補足】実エントリの名前を決める。優先度は PAX の path > GNU の長い名前 > ustar の prefix/name。
+      // `paxNext?.path` の `?.` はオプショナルチェーン（paxNext が null なら undefined を返す）。
+      // 使い終わったメタデータはここでリセットし、次のエントリへ持ち越さない。
       const rawName = readTarString(header, 0, 100);
       const isPosixUstar = header.subarray(257, 263).equals(POSIX_USTAR_MAGIC);
       const prefix = isPosixUstar ? readTarString(header, 345, 155) : '';
@@ -1865,6 +2148,13 @@ export function validateRootfsTarArchive(tarPath) {
  * and fails closed if any special file (char/block device, FIFO, or socket)
  * survived extraction, providing a post-extraction defense-in-depth layer
  * independent of any tar implementation quirk.
+ *
+ * 日本語
+ * 展開済みの rootfs ツリーを `lstatSync`（シンボリックリンクを辿らない）で走査し、特殊ファイル
+ * （キャラクタ/ブロックデバイス、FIFO、ソケット）が展開後に残っていれば失敗させる。tar 実装の
+ * 癖に依存しない、展開後の多層防御（defense-in-depth）の一層。
+ * 【補足】validateRootfsTarArchive() で事前に弾いているはずだが、検証器と tar の解釈差で
+ * すり抜けた場合の保険。再帰ではなく明示的なスタックで深さ優先探索している。
  */
 export function assertCleanExtractedRootfsTree(extractTree) {
   const realTree = realpathSync(extractTree);
@@ -1895,6 +2185,10 @@ export function assertCleanExtractedRootfsTree(extractTree) {
   }
 }
 
+// 【補足】出力先パス（イメージ/マニフェスト）の共通検証。deriveExt4GuestImage() 内に直書きされている
+// チェックと同じ内容を関数化したもので、buildGoldenExt4Image() から使う:
+// 承認ルート内、vault 外、既存ファイルなし、親ディレクトリを作った後の実パスでも承認ルート内。
+// 戻り値の safeOut が最終公開先、realOutParent が一時ファイルを置くディレクトリ。
 function validateApprovedOutputTarget(
   filePath,
   label,
@@ -1946,11 +2240,26 @@ function validateApprovedOutputTarget(
  * rootfs tar archive (or non-executing `docker export`), verifies required
  * guest tools, injects audited guest scripts, and optionally emits a
  * `verify-pr-golden-image-v1` manifest JSON.
+ *
+ * 日本語
+ * rootfs の tar アーカイブ（またはコンテナを起動しない `docker export`）から、D8 サニタイズ済みで
+ * 独立した読み取り専用のゴールデン ext4 イメージを作る。必須ゲストツールを確認し、監査済みゲスト
+ * スクリプトを注入し、必要なら `verify-pr-golden-image-v1` マニフェスト JSON を出力する。
+ * 【注意: 実装との差異】この JSDoc は buildGoldenExt4Image() の説明だが、直後に
+ * ensureSafeExtractPath() の JSDoc が続いており、実際の buildGoldenExt4Image() 定義はその関数の後にある。
  */
 /**
  * Walks every path component beneath `extractTree` before any `mkdirSync` or
  * writes so a symlink unpacked from an untrusted rootfs tar can never cause
  * host-side directory creation or writes outside `extractTree`.
+ *
+ * 日本語
+ * `mkdirSync` や書き込みを行う前に `extractTree` 配下のパス要素をすべて辿り、信頼できない rootfs tar から
+ * 展開されたシンボリックリンクが原因で、`extractTree` の外にホスト側のディレクトリが作られたり
+ * 書き込まれたりしないようにする。
+ * 【補足】オプション: createParents=true なら欠けている親ディレクトリを作成、checkLeafAsDir=true なら
+ * 末端もディレクトリとして検査する。戻り値は書き込んでよいホスト側の実パス。
+ * buildGoldenExt4Image() のゲストスクリプト注入で使う（derive 側は debugfs を使うので不要）。
  */
 function ensureSafeExtractPath(
   extractTree,
@@ -1996,6 +2305,18 @@ function ensureSafeExtractPath(
   return checkLeafAsDir ? cursor : join(cursor, segments[segments.length - 1]);
 }
 
+// 【補足】buildGoldenExt4Image(): CLI の `build-golden` サブコマンドの本体（説明は 2 つ上の JSDoc）。
+// 全体の流れ:
+// 1. 引数検証（tar と docker はちょうど一方だけ、サイズ範囲、プロファイル、出力先/マニフェスト先）。
+// 2. 注入ファイル計画を作り SHA-256 を事前計算、tar/mkfs.ext4/docker を探す。
+// 3. docker の場合: `docker create`（--entrypoint /bin/true、起動はしない）→ `docker export` で tar 化。
+//    tar の場合: 期待ハッシュと照合。
+// 4. validateRootfsTarArchive() で tar を事前検証 → tar で展開 → assertCleanExtractedRootfsTree()。
+// 5. sanitizeGoldenRootfsTree()（D8）→ verifyGoldenRootfsTools()。
+// 6. ゲストスクリプトを ensureSafeExtractPath() 経由でコピーし、コピー後のハッシュを再確認。
+// 7. 指定サイズの空ファイルを作り `mkfs.ext4 -d <tree>` でツリーごと ext4 イメージ化（root 権限不要）。
+// 8. ハッシュ → linkSync で公開 → マニフェストも linkSync で公開（失敗時は公開済みイメージを取り消す）。
+// finally で作成したコンテナ・作業ディレクトリ・一時ファイルを必ず片付ける。
 export function buildGoldenExt4Image({
   sourceTarPath = null,
   dockerImage = null,
@@ -2094,6 +2415,8 @@ export function buildGoldenExt4Image({
       mode: 0o755,
     },
   ];
+  // 【補足】derive と違い、build-golden では標準ワークロード（guest-workload.py）も既定で注入する
+  // （--no-workload で無効化）。
   if (includeWorkload) {
     injectPlan.push({
       label: 'guestWorkloadPath',
@@ -2178,11 +2501,14 @@ export function buildGoldenExt4Image({
         `.golden-manifest.${process.pid}.${Date.now()}.tmp`,
       )
     : null;
+  // 【補足】createdContainerId は finally で `docker rm -f` するために保持する（作成に成功した場合のみ値が入る）。
   let createdContainerId = null;
 
   try {
     let activeTarPath;
     let sourceMeta;
+    // 【補足】sourceMeta はマニフェストの source 欄。元が docker イメージか tar かと、その識別情報
+    // （イメージ ID / tar の SHA-256）を記録し、後から同じゴールデンを再現・監査できるようにする。
     if (hasDocker) {
       const imageId = runTool(
         resolvedDocker,
@@ -2233,6 +2559,9 @@ export function buildGoldenExt4Image({
       };
     }
 
+    // 【補足】tar の展開オプション: --no-same-owner で所有者をアーカイブの値にしない（root でなくても動く）。
+    // Linux（GNU tar）では --no-overwrite-dir で既存ディレクトリのメタデータを上書きしない。
+    // macOS の bsdtar はこのオプションを持たないため分岐している。
     const tarStats = validateRootfsTarArchive(activeTarPath);
     const tarExtractArgs =
       process.platform === 'linux'
@@ -2300,6 +2629,9 @@ export function buildGoldenExt4Image({
     closeSync(tmpFd);
     truncateSync(tmpOut, imageSizeMib * 1024 * 1024);
 
+    // 【補足】`mkfs.ext4 -d <dir>` はディレクトリの内容を初期データとして ext4 を作る機能で、ループマウントも
+    // root 権限も不要。-b 4096 はブロックサイズ、-U random で UUID をランダムに、-F は通常ファイルへの
+    // 作成でも確認を求めないため。実体が mke2fs の場合は `-t ext4` で種類を明示する必要がある。
     const mkfsArgs =
       basename(resolvedMkfs) === 'mke2fs'
         ? [
@@ -2321,6 +2653,9 @@ export function buildGoldenExt4Image({
     // Hash the private temp image BEFORE linkSync so no external writer can
     // race between publication and digest calculation, and unlinkSync EBUSY
     // on the temp name after promotion never drops a valid artifact.
+    // linkSync の「前に」非公開の一時イメージをハッシュする。これで公開とダイジェスト計算の間に
+    // 外部の書き込みが割り込むことはなく、公開後に一時ファイル名の unlinkSync が EBUSY になっても
+    // 有効な成果物を失うことはない。
     const outInfo = sha256SingleLinkRegularFile(tmpOut, 'tmpOut', realVault);
 
     try {
@@ -2335,6 +2670,7 @@ export function buildGoldenExt4Image({
       unlinkSync(tmpOut);
     } catch {
       // Best-effort cleanup; finally also attempts temp-name removal.
+      // ベストエフォートの後始末。finally でも一時ファイル名の削除を再試行する。
     }
 
     const result = {
@@ -2357,6 +2693,9 @@ export function buildGoldenExt4Image({
       })),
     };
 
+    // 【補足】マニフェストもイメージと同じく「一時ファイルに書く（flag 'wx' = 既存なら失敗）→ linkSync で公開」。
+    // マニフェストの公開に失敗したら、既に公開したイメージを消してロールバックする
+    // （マニフェスト無しのイメージだけが残る中途半端な状態を避ける）。
     if (manifestTarget && tmpManifest) {
       writeFileSync(tmpManifest, `${JSON.stringify(result, null, 2)}\n`, {
         mode: 0o644,
@@ -2369,6 +2708,7 @@ export function buildGoldenExt4Image({
           unlinkSync(safeOut);
         } catch {
           // Best-effort rollback of promoted image on manifest publish collision.
+          // マニフェスト公開が衝突した場合の、公開済みイメージのベストエフォートなロールバック。
         }
         if (error.code === 'EEXIST') {
           throw new Error(
@@ -2381,6 +2721,7 @@ export function buildGoldenExt4Image({
         unlinkSync(tmpManifest);
       } catch {
         // Best-effort cleanup; finally also attempts temp-name removal.
+        // ベストエフォートの後始末。finally でも一時ファイル名の削除を再試行する。
       }
       result.manifestOutputPath = manifestTarget.safeOut;
     }
@@ -2395,6 +2736,7 @@ export function buildGoldenExt4Image({
         });
       } catch {
         // Best-effort container cleanup.
+        // コンテナの後片付けはベストエフォート。
       }
     }
     rmSync(workDir, { recursive: true, force: true });
@@ -2402,17 +2744,22 @@ export function buildGoldenExt4Image({
       unlinkSync(tmpOut);
     } catch {
       // Ignore temp cleanup error (already unlinked or never created).
+      // 一時ファイル削除のエラーは無視する（既に削除済み、または作られていない）。
     }
     if (tmpManifest) {
       try {
         unlinkSync(tmpManifest);
       } catch {
         // Ignore temp cleanup error (already unlinked or never created).
+        // 一時ファイル削除のエラーは無視する（既に削除済み、または作られていない）。
       }
     }
   }
 }
 
+// 【補足】`derive` サブコマンドの引数パーサー（外部ライブラリを使わない手書き実装）。
+// take() は「次の要素を値として取る」ヘルパーで、値が無い・空・`--` で始まる場合は opts.error を設定する。
+// argv[0] はサブコマンド名なので i=1 から読む。エラーはここでは投げず、main() が終了コード 2 で報告する。
 function parseDeriveCliArgs(argv) {
   const opts = {
     baseImagePath: null,
@@ -2505,6 +2852,7 @@ function parseDeriveCliArgs(argv) {
   return opts;
 }
 
+// 【補足】`build-golden` サブコマンドの引数パーサー。構造は parseDeriveCliArgs() と同じ。
 function parseBuildGoldenCliArgs(argv) {
   const opts = {
     sourceTarPath: null,
@@ -2612,6 +2960,9 @@ function parseBuildGoldenCliArgs(argv) {
   return opts;
 }
 
+// 【補足】CLI のエントリポイント。戻り値は終了コード（0=成功、1=処理中のエラー、2=引数エラー）。
+// 成功時は結果 JSON を stdout に出す（呼び出し側のスクリプトやエージェントがパースする想定）。
+// `--workload <script>` で渡したファイルはゲストの /opt/qwen/workload.sh として注入される。
 function main(argv) {
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(
@@ -2728,6 +3079,8 @@ function main(argv) {
   }
 }
 
+// 【補足】`node scripts/verify-pr-vm-image.mjs ...` と直接実行されたときだけ main() を走らせる
+// （テストから import された場合は実行しない。Python の `if __name__ == "__main__"` に相当）。
 if (isEntryPoint(import.meta.url, process.argv[1])) {
   process.exitCode = main(process.argv.slice(2));
 }

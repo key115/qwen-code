@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SDK（packages/sdk-typescript）が受け取るデーモンの SSE イベントを
+// 検証・集約する関数群（src/daemon/events.ts）の単体テスト。主な検証対象は次の 3 系統。
+// 1. asKnownDaemonEvent(): 生のイベント（DaemonEvent）を、type ごとの型ガードで検証して
+//    「既知イベント（KnownDaemonEvent）」に絞り込む入口。形が不正なら undefined を返す。
+// 2. reduceDaemonSessionEvent(s)(): セッション単位の表示状態（DaemonSessionViewState）を
+//    イベントから組み立てるリデューサー（Redux の reducer と同じく「旧状態 + イベント → 新状態」の純関数）。
+// 3. reduceDaemonAuthEvent(s)(): ワークスペース単位の認証デバイスフロー状態を組み立てるリデューサー。
+// デーモン側（packages/acp-bridge 等）が送るワイヤー形式と SDK 側の検証がずれる（drift）と、
+// Web UI などの利用者がイベントを黙って取りこぼすため、ここで「受け付ける形・拒否する形」を固定している。
+// 【補足】フィクスチャ（テスト用データ）の `v: 1` はプロトコルのバージョン、`id` は SSE のイベント id
+// （再接続時の Last-Event-ID に使う単調増加の番号）。id の無いイベントはデーモンが合成した一時フレーム。
 import { describe, expect, it } from 'vitest';
 import {
   asKnownDaemonEvent,
@@ -26,6 +37,9 @@ import type {
 } from '../../src/daemon/events.js';
 import type { DaemonEvent } from '../../src/daemon/types.js';
 
+// 【補足】サブスクリプション（契約）からログアウトしたとき、デーモンは modelId: '' と
+// subscriptionSignedOut: true を送ってモデル選択を明示的に解除する。このときだけ空文字の modelId を
+// 正当とみなし、currentModelId を undefined に戻すことを検証する。フラグなしの空文字は不正として拒否する。
 it('accepts an explicitly cleared model after subscription logout', () => {
   const event: DaemonEvent = {
     v: 1,
@@ -47,6 +61,8 @@ it('accepts an explicitly cleared model after subscription logout', () => {
   ).toBeUndefined();
 });
 
+// 【補足】会話メッセージ削除イベント。削除されたグループ id / プロンプト id の配列が文字列配列で
+// あることを検証する（数値 42 が混ざれば拒否）。
 describe('session_messages_deleted', () => {
   it('validates the identities published on the wire', () => {
     const event: DaemonEvent = {
@@ -68,11 +84,17 @@ describe('session_messages_deleted', () => {
   });
 });
 
+// 【補足】ターン途中でユーザーメッセージが注入された（mid-turn injection）ことを知らせるイベント名の
+// 共有定数が、ワイヤー上の文字列と一致し、既知イベント一覧にも登録されていることを確認する。
 describe('MID_TURN_MESSAGE_INJECTED_EVENT (shared wire constant)', () => {
   it('is the wire literal and a registered known event type', () => {
     // The same const is imported by the daemon publisher (acp-bridge) and the
     // browser consumer (webui), so this also pins THEIR matching. Changing the
     // wire string is a deliberate protocol change and must update this literal.
+    // 日本語
+    // この定数はデーモン側の送信元（acp-bridge）とブラウザ側の受信者（webui）の両方が import しているので、
+    // このテストは両者の一致も間接的に固定している。ワイヤー上の文字列を変えるのは意図的なプロトコル変更であり、
+    // その場合はこのリテラルも更新しなければならない。
     expect(MID_TURN_MESSAGE_INJECTED_EVENT).toBe('mid_turn_message_injected');
     expect(DAEMON_KNOWN_EVENT_TYPE_VALUES).toContain(
       MID_TURN_MESSAGE_INJECTED_EVENT,
@@ -80,7 +102,11 @@ describe('MID_TURN_MESSAGE_INJECTED_EVENT (shared wire constant)', () => {
   });
 });
 
+// 【補足】イベントのスキーマ検証（asKnownDaemonEvent）とセッションリデューサーの基本動作をまとめた describe。
 describe('daemon event schema', () => {
+  // 【補足】チャネル配信結果（channel_delivery_result）: チャネル（外部メッセージング連携）への配信が
+  // delivered / failed / skipped のどれになったかを知らせるイベント。prompt 起点と scheduled（定期タスク）起点の
+  // 両方の正しい形が既知イベントとして受け付けられることを確認する。
   it('recognizes sanitized channel delivery result events', () => {
     const delivered: DaemonEvent = {
       id: 1,
@@ -130,6 +156,10 @@ describe('daemon event schema', () => {
     expect(DAEMON_KNOWN_EVENT_TYPE_VALUES).toContain('channel_delivery_result');
   });
 
+  // 【補足】「サニタイズ（機密除去）済み」でない配信結果を拒否することの検証。宛先情報（target）や
+  // 応答本文（text）のような機密になり得る項目が混入していたら既知イベントとして扱わない。
+  // また status と source の組み合わせが矛盾する（delivered なのに failed 用の項目が無い、
+  // prompt 用の項目なのに source が scheduled 等）場合も拒否する。
   it('rejects malformed or unsanitized channel delivery results', () => {
     const base = {
       id: 1,
@@ -173,6 +203,9 @@ describe('daemon event schema', () => {
   it('accepts every canonical channel delivery error code', () => {
     // Canonical set from acp-bridge bridgeOptions.ts — the SDK carries an
     // independent copy, so this test catches drift.
+    // 日本語
+    // 正規のコード一覧は acp-bridge の bridgeOptions.ts にある。SDK は独立したコピーを持っているので、
+    // このテストで両者のずれ（drift）を検出する。
     const canonicalCodes = [
       'channel_worker_unavailable',
       'channel_delivery_timeout',
@@ -200,6 +233,7 @@ describe('daemon event schema', () => {
       expect(asKnownDaemonEvent(event), `code ${code} rejected`).toBe(event);
     }
     // A code outside the canonical set is rejected.
+    // 正規の一覧にないコードは拒否される。
     const unknown: DaemonEvent = {
       id: 2,
       v: 1,
@@ -218,6 +252,9 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(unknown)).toBeUndefined();
   });
 
+  // 【補足】保留プロンプトキュー（pending prompt queue）のイベント。エージェントが応答中に送られた
+  // プロンプトをキューに積み（added）、実行開始（started）、完了/削除（completed）を通知する。
+  // 3 種とも正しい形なら受け付けられ、既知イベント一覧に登録されていることを確認する。
   it('recognizes pending prompt queue events', () => {
     const added: DaemonEvent = {
       id: 10,
@@ -257,6 +294,7 @@ describe('daemon event schema', () => {
     );
   });
 
+  // 【補足】必須項目の欠落（queuedAt / promptId）や、state に未定義の値（'done'）がある場合は拒否する。
   it('rejects malformed pending prompt queue events', () => {
     expect(
       asKnownDaemonEvent({
@@ -284,6 +322,8 @@ describe('daemon event schema', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】キューイベントはセッション表示状態の項目を変えない（キューの表示は別の仕組みが担う）。
+  // 変化するのは lastEventId だけであることを toEqual で厳密に確認している。
   it('reduces pending prompt queue events without changing session view state', () => {
     const state = createDaemonSessionViewState();
     const next = reduceDaemonSessionEvent(state, {
@@ -296,6 +336,10 @@ describe('daemon event schema', () => {
     expect(next).toEqual({ ...state, lastEventId: 10 });
   });
 
+  // 【補足】判別子（discriminator）＝ type 項目による型の絞り込み（narrowing）を確認する。
+  // TypeScript では `known?.type === 'model_switched'` の if 内で known.data が自動的に
+  // その種別の data 型になる（Java の sealed interface + パターンマッチに近い）。
+  // isDaemonEventType() は同じ判定を型述語（type predicate）として提供するヘルパー。
   it('narrows known daemon events by discriminator', () => {
     const event: DaemonEvent = {
       id: 1,
@@ -317,6 +361,7 @@ describe('daemon event schema', () => {
     expect(isDaemonEventType(event, 'permission_request')).toBe(false);
   });
 
+  // 【補足】ワークスペースの信頼（trust）状態の変更要求イベントが既知イベントとして認識されることを確認する。
   it('recognizes trust_change_requested as known daemon event', () => {
     const event: DaemonEvent = {
       id: 2,
@@ -337,6 +382,8 @@ describe('daemon event schema', () => {
     expect(isDaemonEventType(event, 'trust_change_requested')).toBe(true);
   });
 
+  // 【補足】サブセッションのタスク変化イベントは、呼び出し元セッションの id（空でない文字列）が
+  // 無ければ拒否される。
   it('recognizes sub_session_task_changed only with the caller id', () => {
     const event: DaemonEvent = {
       id: 4,
@@ -350,6 +397,7 @@ describe('daemon event schema', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】成果物（artifact）の作成・更新を知らせる artifact_changed の基本形が認識されることを確認する。
   it('recognizes artifact_changed as a known daemon event', () => {
     const event: DaemonEvent = {
       id: 3,
@@ -383,6 +431,9 @@ describe('daemon event schema', () => {
     expect(isDaemonEventType(event, 'artifact_changed')).toBe(true);
   });
 
+  // 【補足】前方互換（forward compatibility）の検証。kind / storage / source / status に、
+  // この SDK が知らない将来の値（'diagram'、'remote_preview' など）が来てもイベントを捨てない。
+  // 新しいデーモンと古い SDK の組み合わせで成果物の通知が消えるのを防ぐため。
   it('keeps artifact_changed events with future artifact literals', () => {
     const event: DaemonEvent = {
       id: 4,
@@ -412,6 +463,7 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(event)).toBe(event);
   });
 
+  // 【補足】同じく前方互換: change.action に未知の値（'renamed'）が来ても受け付ける。
   it('keeps artifact_changed events with future change literals', () => {
     const event: DaemonEvent = {
       id: 5,
@@ -430,6 +482,11 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(event)).toBe(event);
   });
 
+  // 【補足】形が不正なイベントや未知の type は asKnownDaemonEvent() が undefined を返し、
+  // 呼び出し側は生の DaemonEvent のまま扱う（型付きの経路に乗せない）ことを確認する。
+  // 例: modelId 欠落、未知の type 'future_event'、toolCall 欠落/null、error が数値、
+  // exitCode が文字列、signalCode が数値、droppedAfter が文字列、optionId が空文字、
+  // already_resolved なのに sessionId 欠落、など。
   it('leaves malformed or unknown events on the raw DaemonEvent path', () => {
     expect(
       asKnownDaemonEvent({
@@ -537,6 +594,8 @@ describe('daemon event schema', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】settings_changed は key が必須で、scope と mutation は任意項目。任意項目があるときは
+  // その中身の形も検証する（scope が数値、mutation に skills 配列が無い等は拒否）。
   it('validates settings_changed optional fields', () => {
     expect(
       asKnownDaemonEvent({
@@ -600,6 +659,11 @@ describe('daemon event schema', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】一連のイベント列を reduceDaemonSessionEvents() で畳み込み、最終状態を確認する統合的なテスト。
+  // 1. session_update で sessionId と最新の更新内容を記録
+  // 2. permission_request で保留中の権限要求を追加 → 3. permission_resolved で削除
+  // 4. model_switched で currentModelId を更新 → 5. model_switch_failed で失敗内容を記録
+  // 6. session_died で alive=false、terminalEvent（終端イベント）を記録
   it('reduces permission, model, and terminal events into a session view', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -667,6 +731,9 @@ describe('daemon event schema', () => {
     expect(state.terminalEvent?.type).toBe('session_died');
   });
 
+  // 【補足】再生（replay）カーソル lastEventId は単調増加でなければならない。初期値 10 の状態に id=5 の
+  // 古いイベントが来ても 5 には戻らず、その後の id=11 で 11 に進むことを確認する
+  // （戻ってしまうと再接続時に既に受け取ったイベントを再要求してしまう）。
   it('keeps replay cursors monotonic across out-of-order ids', () => {
     const state = reduceDaemonSessionEvents(
       [
@@ -690,6 +757,7 @@ describe('daemon event schema', () => {
     expect(state.currentModelId).toBe('qwen3-next');
   });
 
+  // 【補足】createDaemonSessionViewState() に渡した初期値（seed）の displayName が保持されることを確認する。
   it('preserves seeded displayName when creating session view state', () => {
     const state = createDaemonSessionViewState({
       displayName: 'Investigation',
@@ -698,6 +766,8 @@ describe('daemon event schema', () => {
     expect(state.displayName).toBe('Investigation');
   });
 
+  // 【補足】session_update の sessionId が数値（ごみ値）でも、既知の sessionId 's-1' を上書きしない。
+  // 一方で更新内容（lastSessionUpdate）自体は記録する。
   it('records session updates without replacing a known session id with junk', () => {
     const event: DaemonEvent = {
       id: 10,
@@ -716,6 +786,8 @@ describe('daemon event schema', () => {
     expect(state.lastSessionUpdate).toBe(event.data);
   });
 
+  // 【補足】id の無い合成イベント（デーモンが送る一時フレーム）では lastEventId を進めない。
+  // ただし stream_error 自体は終端として反映され、alive=false になる。
   it('does not advance replay state for synthetic events without ids', () => {
     const initial = createDaemonSessionViewState({ lastEventId: 7 });
 
@@ -731,6 +803,9 @@ describe('daemon event schema', () => {
     expect(state.streamError).toEqual({ error: 'subscriber limit reached' });
   });
 
+  // 【補足】既知の type なのに data の形が不正（error 欠落）なイベントは、黙って捨てずに
+  // unrecognizedKnownEventCount を数え、生のイベントを lastUnrecognizedKnownEvent に残す。
+  // これにより SDK とデーモンのスキーマ不一致を利用者が検知できる。
   it('tracks malformed known event payloads without hiding raw events', () => {
     const rawEvent: DaemonEvent = {
       id: 8,
@@ -749,6 +824,7 @@ describe('daemon event schema', () => {
     expect(state.lastUnrecognizedKnownEvent).toBe(rawEvent);
   });
 
+  // 【補足】モデル切り替えの失敗後に成功イベントが来たら、失敗記録（lastModelSwitchFailure）を消す。
   it('clears model switch failures when a later switch succeeds', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -773,6 +849,9 @@ describe('daemon event schema', () => {
     expect(state.lastModelSwitchFailure).toBeUndefined();
   });
 
+  // 【補足】権限要求の解決（permission_resolved）について 2 パターンを確認する。
+  // - cancelled で解決: 保留中から削除される。
+  // - 対応する要求が無い（unmatched）解決: 状態は壊さず、件数と最後の requestId を診断用に記録する。
   it('tracks unmatched and cancelled permission resolutions', () => {
     const cancelled = reduceDaemonSessionEvents([
       {
@@ -816,6 +895,8 @@ describe('daemon event schema', () => {
     expect(unmatched.lastUnmatchedPermissionResolutionId).toBe('missing-req');
   });
 
+  // 【補足】permission_already_resolved（別クライアントが既に回答済み）は冪等（idempotent）な後片付けとして
+  // 扱い、保留中から削除するだけで unmatched としては数えない。
   it('treats permission_already_resolved as an idempotent pending cleanup', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -846,6 +927,8 @@ describe('daemon event schema', () => {
     expect(state.unmatchedPermissionResolutionCount).toBe(0);
   });
 
+  // 【補足】対応する保留要求の無い already_resolved は unmatched として数えるが、イベント中の
+  // 別セッションの sessionId（'s-other'）で現在の sessionId を書き換えてはいけない。
   it('tracks unmatched permission_already_resolved without rewriting session identity', () => {
     const state = reduceDaemonSessionEvent(
       createDaemonSessionViewState({ sessionId: 's-current' }),
@@ -867,6 +950,9 @@ describe('daemon event schema', () => {
     expect(state.lastUnmatchedPermissionResolutionId).toBe('missing-req');
   });
 
+  // 【補足】保留中の権限要求の上限はデーモンのセッション上限と同じ 64 件。65 件目は保存せず、
+  // droppedPermissionRequestCount と最後に捨てた requestId を記録する（メモリの無制限な増加を防ぐ）。
+  // `Array.from({ length: 65 }, (_, index) => ...)` は長さ 65 の配列を生成する定番の書き方。
   it('caps tracked pending permissions at the daemon session limit', () => {
     const requests: DaemonEvent[] = Array.from({ length: 65 }, (_, index) => ({
       id: index + 1,
@@ -889,6 +975,9 @@ describe('daemon event schema', () => {
     expect(state.lastEventId).toBe(65);
   });
 
+  // 【補足】session_died などのストリームのライフサイクルイベントは終端（terminal）として扱い、
+  // 保留中の権限を消す。後から client_evicted が来ても、先に記録した死因（session_died）を保持する。
+  // client_evicted には id が無いので lastEventId は 3 のまま。
   it('treats stream lifecycle events as terminal and preserves death reason', () => {
     const state = reduceDaemonSessionEvents(
       [
@@ -924,6 +1013,10 @@ describe('daemon event schema', () => {
     expect(state.terminalEvent?.type).toBe('session_died');
   });
 
+  // 【補足】終端イベントの優先順位の検証:
+  // - ストリーム系の終端（client_evicted / stream_error）同士では最初に来たものを保持する。
+  // - その後に session_died が来たら「セッション自体の死亡」に格上げ（upgrade）して上書きする。
+  //   セッションの死亡の方が利用者にとってより重要な情報だから。
   it('keeps first stream terminal event and upgrades to session death', () => {
     const clientThenStream = reduceDaemonSessionEvents([
       {
@@ -984,6 +1077,8 @@ describe('daemon event schema', () => {
     expect(upgradedToDeath.lastEventId).toBe(3);
   });
 
+  // 【補足】session_closed の検証: sessionId と reason は必須。cause と persistenceUnconfirmed は任意だが、
+  // persistenceUnconfirmed は boolean でなければならない（文字列 'true' は拒否）。
   it('validates session_closed events', () => {
     expect(
       asKnownDaemonEvent({
@@ -1040,6 +1135,8 @@ describe('daemon event schema', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】session_metadata_updated の検証: sessionId のみ必須。titleSource（タイトルの由来）は
+  // 決められた値（'manual' など）以外なら拒否する。
   it('validates session_metadata_updated events', () => {
     expect(
       asKnownDaemonEvent({
@@ -1082,6 +1179,8 @@ describe('daemon event schema', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】ターン途中のメッセージ注入イベントの検証。messages（文字列配列）と sessionId が必須で、
+  // messageIds は任意の付加情報（enrichment）。messages と同じ長さで空文字を含まないときだけ残す。
   it('validates mid_turn_message_injected events', () => {
     expect(
       asKnownDaemonEvent({
@@ -1107,6 +1206,7 @@ describe('daemon event schema', () => {
     expect(aligned?.data.messageIds).toEqual(['mid-a', 'mid-b']);
 
     // Empty array is structurally valid (the guard only requires a string[]).
+    // 空配列も構造的には正しい（型ガードは string[] であることしか要求しない）。
     expect(
       asKnownDaemonEvent({
         id: 2,
@@ -1117,6 +1217,7 @@ describe('daemon event schema', () => {
     ).toBeDefined();
 
     // Missing messages, non-string entries, and missing sessionId are rejected.
+    // messages の欠落、文字列以外の要素、sessionId の欠落は拒否される。
     expect(
       asKnownDaemonEvent({
         id: 3,
@@ -1144,6 +1245,10 @@ describe('daemon event schema', () => {
     // A misaligned or malformed `messageIds` is an optional enrichment: it is
     // stripped rather than rejecting the whole event (mirroring the sidechannel
     // parser), so a buggy daemon can't silently lose the injection signal.
+    // 日本語
+    // `messageIds` が messages とずれている・形が不正な場合、それは任意の付加情報にすぎないので、
+    // イベント全体を拒否するのではなくその項目だけを取り除く（サイドチャネル側のパーサーと同じ方針）。
+    // こうすることで、デーモンにバグがあっても「メッセージが注入された」という合図そのものは失われない。
     const misaligned = asKnownDaemonEvent({
       id: 7,
       v: 1,
@@ -1158,6 +1263,8 @@ describe('daemon event schema', () => {
     expect(misaligned?.data.messages).toEqual(['a', 'b']);
     expect(misaligned?.data.messageIds).toBeUndefined();
     // The malformed enrichment is OMITTED, not left as a present `undefined`.
+    // 不正な付加情報はキーごと省かれる（値が undefined のキーとして残るのではない）。
+    // 【補足】toHaveProperty は「キーが存在するか」を見るので、`{ messageIds: undefined }` だと失敗する。
     expect(misaligned?.data).not.toHaveProperty('messageIds');
 
     const emptyId = asKnownDaemonEvent({
@@ -1175,6 +1282,7 @@ describe('daemon event schema', () => {
     expect(emptyId?.data).not.toHaveProperty('messageIds');
   });
 
+  // 【補足】session_closed も session_died と同様に終端イベントとして扱い、保留中の権限要求を消す。
   it('reduces session_closed as terminal and clears pending permissions', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -1200,6 +1308,7 @@ describe('daemon event schema', () => {
     expect(Object.keys(state.pendingPermissions)).toHaveLength(0);
   });
 
+  // 【補足】stream_error の後に session_closed が来たら、session_died と同じく終端イベントを格上げする。
   it('session_closed upgrades stream terminal events like session_died', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -1218,6 +1327,8 @@ describe('daemon event schema', () => {
     expect(state.terminalEvent?.type).toBe('session_closed');
   });
 
+  // 【補足】session_metadata_updated の displayName は「最新のイベントが正」。displayName を持たない
+  // イベントは「名前が消去された」と解釈して undefined に戻す。
   it('reduces session_metadata_updated to set displayName', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -1251,6 +1362,10 @@ describe('daemon event schema', () => {
     // The bridge echoes the current displayName on pr-binding events because
     // the fold treats an absent name as "cleared" — a pr event without the
     // echo would blank the title until the next rename.
+    // 日本語
+    // ブリッジ（acp-bridge）は PR 紐付け（pr-binding）イベントにも現在の displayName をそのまま付けて送る。
+    // 状態の畳み込み（fold）は名前が無いことを「消去された」と扱うので、名前を付けずに PR イベントを
+    // 送ると、次に名前を変更するまでタイトルが空になってしまうからだ。
     const state = reduceDaemonSessionEvents([
       {
         id: 1,
@@ -1266,6 +1381,8 @@ describe('daemon event schema', () => {
     expect(state.displayName).toBe('My Session');
   });
 
+  // 【補足】slow_client_warning: クライアントの受信が遅く、デーモン側の送信キュー（件数またはバイト数）が
+  // 上限に近づいていることを知らせる警告。放置すると client_evicted（強制切断）に至る。
   it('recognizes slow_client_warning frames as known events', () => {
     // PR 14b fix (codex round 8 — sibling consistency): `satisfies
     // DaemonEvent` keeps `v: 1` / `type: 'slow_client_warning'`
@@ -1283,8 +1400,23 @@ describe('daemon event schema', () => {
     // A future PR that opts tests into the typecheck scope can fix
     // all of them at once. Round 3 only signed up for PR 14b's own
     // fixtures.
+    // 日本語
+    // PR 14b の修正（codex レビュー 8 回目 — 兄弟テストとの一貫性）: `satisfies DaemonEvent` を使うと
+    // `v: 1` / `type: 'slow_client_warning'` がリテラル型のまま保たれ、`number` / `string` に
+    // 広がらない（widening しない）。同じ書き方は 3 回目のレビューで PR 14b 自身のフィクスチャ
+    // （`mcp_budget_warning` と `mcp_child_refused_batch`）にも適用した。これは同じ describe 内で
+    // 最も近い兄弟フィクスチャなので、ここでも揃えて SDK テストの型付けスタイルを統一している。
+    //
+    // 注: tsconfig を監査したところ、このファイルには同じ widening を起こす他のフィクスチャが約 17 個ある
+    // （PR 4 / PR 10 / PR 11 の頃のもの）。(a) PR 14b の範囲外であること、(b) SDK パッケージの
+    // `tsconfig.json` はテストディレクトリを `tsc --noEmit` の対象から外しているので今は CI を止めないこと、
+    // の理由で未修正のまま。将来テストを型チェック対象に入れる PR でまとめて直せばよい。
+    // 3 回目のレビューで引き受けたのは PR 14b 自身のフィクスチャだけだった。
+    // 【補足】`satisfies` は「型に適合するか検査するが、変数の型は推論されたまま（より狭い型）にする」演算子。
+    // `const x: DaemonEvent = ...` と型注釈すると type が string に広がり、判別子による絞り込みが効かなくなる。
     const warning = {
       // No `id` on synthetic frames (matches the daemon's emit shape).
+      // 合成フレームには `id` が無い（デーモンが送る形に合わせている）。
       v: 1,
       type: 'slow_client_warning',
       data: {
@@ -1313,6 +1445,7 @@ describe('daemon event schema', () => {
 
     // Schema validation: required numeric fields. Missing or wrongly
     // typed payloads must NOT be recognized as known events.
+    // スキーマ検証: 数値の必須項目。項目の欠落や型違いのペイロードは既知イベントとして認識してはならない。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1331,6 +1464,9 @@ describe('daemon event schema', () => {
     // NaN / Infinity pass a bare `typeof === 'number'` check but are
     // schema garbage for a queue-size measurement — finite-number
     // validation must reject them (sibling predicates do the same).
+    // NaN / Infinity は単純な `typeof === 'number'` の判定は通ってしまうが、キューの長さという計測値としては
+    // 意味のないごみ値なので、有限数（finite number）の検証で拒否しなければならない（兄弟の判定関数も同様）。
+    // 【補足】後半は任意項目 queuedBytes の NaN や、threshold（どの上限に達したか）の未知の値 'bogus' も拒否されることを確認する。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1379,6 +1515,8 @@ describe('daemon event schema', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】slow_client_warning は状態に件数と最新の内容を記録するだけで、ストリームは終了させない
+  // （警告であって切断ではない）ことを確認する。
   it('reduces slow_client_warning into the view state without ending the stream', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -1388,6 +1526,7 @@ describe('daemon event schema', () => {
         data: { sessionId: 's-1', phase: 'prompting' },
       },
       // Warning #1.
+      // 警告 1 件目。
       {
         v: 1,
         type: 'slow_client_warning',
@@ -1399,6 +1538,7 @@ describe('daemon event schema', () => {
         },
       },
       // Warning #2 (e.g. after a drain + refill on the daemon side).
+      // 警告 2 件目（例: デーモン側でキューが一度はけた後、再び溜まった場合）。
       {
         v: 1,
         type: 'slow_client_warning',
@@ -1414,6 +1554,7 @@ describe('daemon event schema', () => {
     ]);
 
     // Counter increments + most recent snapshot wins.
+    // 件数は増え、内容は最新のものが勝つ。
     expect(state.slowClientWarningCount).toBe(2);
     expect(state.lastSlowClientWarning).toEqual({
       queueSize: 220,
@@ -1425,13 +1566,17 @@ describe('daemon event schema', () => {
     });
     // Warning is non-terminal — stream is still alive, no
     // terminalEvent recorded.
+    // 警告は終端ではない — ストリームはまだ生きており、terminalEvent も記録されない。
     expect(state.alive).toBe(true);
     expect(state.terminalEvent).toBeUndefined();
     // Warnings carry no `id`, so `lastEventId` stays at the highest
     // id observed (the original session_update at id=1).
+    // 警告には `id` が無いので、`lastEventId` は観測した最大の id（最初の session_update の id=1）のまま。
     expect(state.lastEventId).toBe(1);
   });
 
+  // 【補足】バイト数の上限超過（queue_bytes_overflow）による強制切断（client_evicted）の検証。
+  // バイト系の数値項目も有限数でなければ拒否し、正しい形なら終端イベントとして alive=false にする。
   it('treats byte-overflow client_evicted as terminal', () => {
     const evicted = {
       id: 1,
@@ -1501,6 +1646,13 @@ describe('daemon event schema', () => {
   // test patterns (predicate validation + reducer state) — the two
   // event types are siblings on the per-session SSE bus and use the
   // same KnownDaemonEvent narrowing.
+  // 日本語
+  // PR 14b: MCP ガードレール（MCP サーバー子プロセス数の予算制御）のプッシュイベント。
+  // slow_client_warning と同じテストの型（判定関数の検証 + リデューサー状態の検証）にならっている —
+  // 2 つのイベント種別はセッション単位の SSE バス上の兄弟で、同じ KnownDaemonEvent の絞り込みを使う。
+  // 【補足】mcp_budget_warning は「起動中・予約済みの MCP 子プロセス数が予算（budget）の閾値に達した」警告、
+  // mcp_child_refused_batch は「予算超過のため起動を拒否した MCP サーバーの一覧」。mode は
+  // 'warn'（警告のみ）/ 'enforce'（実際に拒否する）。
   it('recognizes mcp_budget_warning frames as known events', () => {
     // PR 14b fix (codex round 3): `satisfies DaemonEvent` keeps the
     // discriminator literals (`v: 1`, `type: 'mcp_budget_warning'`)
@@ -1510,6 +1662,12 @@ describe('daemon event schema', () => {
     // currently scopes `tsc --noEmit` to `src/**/*.ts` only — tests
     // aren't gated yet — but the fixture stays type-safe for when
     // they are.
+    // 日本語
+    // PR 14b の修正（codex レビュー 3 回目）: `satisfies DaemonEvent` で判別子のリテラル
+    // （`v: 1`、`type: 'mcp_budget_warning'`）を `number`/`string` に広げずに保つ。厳格な型チェック下で
+    // このフィクスチャが `asKnownDaemonEvent` の `event.type` による switch を通るために必要。
+    // SDK パッケージの tsconfig は現在 `tsc --noEmit` の対象を `src/**/*.ts` に限っており、テストはまだ
+    // 検査対象ではないが、将来対象になったときのためにフィクスチャを型安全にしておく。
     const warning = {
       id: 7,
       v: 1,
@@ -1529,6 +1687,12 @@ describe('daemon event schema', () => {
     // and `mode` constrained to `'warn' | 'enforce'`. Bad shapes are
     // rejected so the reducer routes them through the
     // `unrecognizedKnownEventCount` branch.
+    // 日本語
+    // スキーマ: 数値の必須項目、厳密なリテラル値の `thresholdRatio`、そして `'warn' | 'enforce'` に限定された `mode`。
+    // 不正な形は拒否され、リデューサーはそれを `unrecognizedKnownEventCount` の分岐に回す。
+    // 【注意: 実装との差異】このコメントは `thresholdRatio` を「厳密なリテラル」と書いているが、
+    // 直後のコメント（codex レビュー 6 回目）のとおり現在の実装は有限数かどうかだけを検証する。
+    // 【補足】直下の例は必須項目 liveCount の欠落で拒否されるケース。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1549,6 +1713,12 @@ describe('daemon event schema', () => {
     // cross-package coordination hazard). Forward-compat for a future
     // 0.5 critical threshold falls out for free; the daemon constant
     // and protocol docs are the source of truth for threshold values.
+    // 日本語
+    // PR 14b の修正（codex レビュー 6 回目）: `thresholdRatio` はリテラル 0.75 ではなく有限数として検証する —
+    // SDK の役割はワイヤー上の形の検証であって、閾値の値を強制することではない。リテラルを固定すると、
+    // デーモン側で例えば 0.80 に変えただけで、全警告が黙って `unrecognizedKnownEventCount` 行きになる
+    // （パッケージをまたいだ調整の落とし穴）。将来 0.5 の「危険」閾値が増えても自然に前方互換になる。
+    // 閾値の正しい値はデーモン側の定数とプロトコル文書が決める。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1557,13 +1727,15 @@ describe('daemon event schema', () => {
           liveCount: 4,
           reservedCount: 4,
           budget: 4,
-          thresholdRatio: 0.5, // forward-compat threshold value
+          thresholdRatio: 0.5, // forward-compat threshold value （前方互換: 将来の閾値）
           mode: 'warn',
         },
       }),
     ).toBeDefined();
     // Non-finite values (NaN / Infinity) are still rejected — the
     // predicate uses `isFiniteNumber`, not bare `typeof === 'number'`.
+    // 有限でない値（NaN / Infinity）は引き続き拒否される — 判定関数は単純な `typeof === 'number'` ではなく
+    // `isFiniteNumber` を使っている。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1586,12 +1758,13 @@ describe('daemon event schema', () => {
           reservedCount: 4,
           budget: 4,
           thresholdRatio: 0.75,
-          mode: 'off', // off-mode never fires the warning — bad payload.
+          mode: 'off', // off-mode never fires the warning — bad payload. （off モードでは警告は出ないので不正なペイロード）
         },
       }),
     ).toBeUndefined();
   });
 
+  // 【補足】mcp_budget_warning を 2 件適用し、件数と最新の内容が記録され、ストリームは終了しないことを確認する。
   it('reduces mcp_budget_warning into the view state without ending the stream', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -1635,16 +1808,21 @@ describe('daemon event schema', () => {
       mode: 'enforce',
     });
     // Non-terminal — stream stays alive.
+    // 終端ではない — ストリームは生き続ける。
     expect(state.alive).toBe(true);
     expect(state.terminalEvent).toBeUndefined();
     expect(state.lastEventId).toBe(3);
   });
 
+  // 【補足】予算超過で起動を拒否された MCP サーバー一覧（mcp_child_refused_batch）の検証。
   it('recognizes mcp_child_refused_batch frames as known events', () => {
     // PR 14b fix (codex round 3): `satisfies DaemonEvent` preserves
     // the literal discriminator (`v: 1`, `type:
     // 'mcp_child_refused_batch'`) — see sibling fixture above for
     // the full rationale.
+    // 日本語
+    // PR 14b の修正（codex レビュー 3 回目）: `satisfies DaemonEvent` でリテラルの判別子
+    // （`v: 1`、`type: 'mcp_child_refused_batch'`）を保つ — 詳しい理由は上の兄弟フィクスチャを参照。
     const batch = {
       id: 9,
       v: 1,
@@ -1667,6 +1845,10 @@ describe('daemon event schema', () => {
     // refused-batch tagged with warn is protocol garbage. The
     // reducer's safety net (`unrecognizedKnownEventCount`) catches it
     // instead of letting the `last*` field hold a malformed shape.
+    // 日本語
+    // `mode: 'warn'` は拒否されなければならない — warn モードは決して拒否しないので、warn と付いた
+    // 拒否バッチはプロトコル上のごみ。`last*` 項目に不正な形を保持させず、リデューサーの安全網
+    // （`unrecognizedKnownEventCount`）で受け止める。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1686,6 +1868,9 @@ describe('daemon event schema', () => {
     // Unknown transport family rejected (forward-compat: a future
     // daemon emitting a new transport speaks a newer wire than this
     // SDK release).
+    // 未知のトランスポート種別は拒否される（前方互換の観点: 新しいトランスポートを送ってくる将来のデーモンは、
+    // この SDK リリースより新しいワイヤー形式を話していることになる）。
+    // 【補足】artifact_changed とは逆に、ここでは未知の値を「拒否」する方針である点に注意。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1704,6 +1889,7 @@ describe('daemon event schema', () => {
 
     // Bad reason rejected — only `'budget_exhausted'` is valid in
     // PR 14b. Future causes extend the literal set.
+    // 不正な reason は拒否 — PR 14b で有効なのは `'budget_exhausted'` だけ。将来の原因はリテラル集合を拡張して追加する。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1727,6 +1913,11 @@ describe('daemon event schema', () => {
     // property, not a wire-format requirement). Verify the predicate
     // accepts it so a future daemon contract change doesn't break
     // adapters.
+    // 日本語
+    // 空の `refusedServers` も構造的には正しい（デーモンは空のバッチを送らない —
+    // `emitRefusedBatchIfAny` は `lastRefusedServerNames.length > 0` を条件にしている — が、SDK の判定関数は
+    // その不変条件を強制しない。それはデーモン側の正しさの性質であって、ワイヤー形式の要件ではない）。
+    // 将来デーモンの契約が変わってもアダプターが壊れないよう、判定関数が受け付けることを確認する。
     expect(
       asKnownDaemonEvent({
         v: 1,
@@ -1742,6 +1933,7 @@ describe('daemon event schema', () => {
     ).toBeDefined();
   });
 
+  // 【補足】拒否バッチを 2 件適用し、件数と最新の内容を記録してもストリームは終了しないことを確認する。
   it('reduces mcp_child_refused_batch into the view state without ending the stream', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -1766,6 +1958,7 @@ describe('daemon event schema', () => {
       },
       // Length-1 batch from `readResource` lazy-spawn refusal
       // arrives next.
+      // 次に、`readResource` の遅延起動（lazy-spawn）が拒否されたことによる長さ 1 のバッチが届く。
       {
         id: 3,
         v: 1,
@@ -1802,6 +1995,10 @@ describe('daemon event schema', () => {
     // schema fails": increments `unrecognizedKnownEventCount` and
     // captures the raw event in `lastUnrecognizedKnownEvent`. Mirrors
     // the slow_client_warning sibling pattern.
+    // 日本語
+    // 「type は既知だがスキーマ検証に失敗した」ときのリデューサーの安全網: `unrecognizedKnownEventCount` を
+    // 増やし、生のイベントを `lastUnrecognizedKnownEvent` に保存する。slow_client_warning の兄弟パターンと同じ。
+    // 【補足】`reduceDaemonSessionEvents([])` は空のイベント列を畳み込むので、初期状態を作るのと同じ。
     const state = reduceDaemonSessionEvent(reduceDaemonSessionEvents([]), {
       id: 1,
       v: 1,
@@ -1809,6 +2006,7 @@ describe('daemon event schema', () => {
       data: {
         // `mode: 'warn'` is invalid (warn never refuses) — predicate
         // rejects, reducer routes through the unrecognized branch.
+        // `mode: 'warn'` は不正（warn は拒否しない）— 判定関数が拒否し、リデューサーは未認識の分岐に回す。
         refusedServers: [
           { name: 'b', transport: 'stdio', reason: 'budget_exhausted' },
         ],
@@ -1824,9 +2022,12 @@ describe('daemon event schema', () => {
     );
     // Refused-batch counter NOT incremented — the malformed payload
     // didn't reach the typed reducer arm.
+    // 拒否バッチの件数は増えない — 不正なペイロードは型付きのリデューサー分岐まで到達していない。
     expect(state.mcpChildRefusedBatchCount).toBe(0);
     expect(state.lastMcpChildRefusedBatch).toBeUndefined();
   });
+  // 【補足】memory_changed: メモリファイル（QWEN.md など）への書き込みを知らせるイベント。
+  // scope は決まった値のユニオン（'workspace' / 'global' など）で、それ以外や必須項目の欠落は拒否する。
   it('narrows memory_changed events and rejects malformed payloads', () => {
     const valid: DaemonEvent = {
       id: 7,
@@ -1845,6 +2046,7 @@ describe('daemon event schema', () => {
     expect(isDaemonEventType(valid, 'memory_changed')).toBe(true);
 
     // Malformed: scope outside the union → not narrowable.
+    // 不正: scope がユニオン型の範囲外 → 絞り込めない。
     const bad: DaemonEvent = {
       id: 8,
       v: 1,
@@ -1859,6 +2061,7 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(bad)).toBeUndefined();
 
     // Missing required field (bytesWritten).
+    // 必須項目（bytesWritten）の欠落。
     const missing: DaemonEvent = {
       id: 9,
       v: 1,
@@ -1872,6 +2075,8 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(missing)).toBeUndefined();
   });
 
+  // 【補足】scope: 'managed' 形式の memory_changed。裏で動く「覚えておく（remember）」タスクが
+  // メモリを更新したことを知らせる。この形では taskId と touchedScopes（変更された範囲の配列）が必須。
   it('narrows managed memory_changed events from hidden remember tasks', () => {
     const valid: DaemonEvent = {
       id: 10,
@@ -1915,6 +2120,8 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(badTouchedScope)).toBeUndefined();
   });
 
+  // 【補足】agent_changed: サブエージェント定義の作成・更新などを知らせるイベント。
+  // change と level がユニオン型の範囲外なら拒否する。
   it('narrows agent_changed events and rejects malformed payloads', () => {
     const valid: DaemonEvent = {
       id: 10,
@@ -1925,6 +2132,7 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(valid)?.type).toBe('agent_changed');
 
     // change outside union.
+    // change がユニオン型の範囲外。
     const bad: DaemonEvent = {
       id: 11,
       v: 1,
@@ -1934,6 +2142,7 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(bad)).toBeUndefined();
 
     // level outside union.
+    // level がユニオン型の範囲外。
     const badLevel: DaemonEvent = {
       id: 12,
       v: 1,
@@ -1943,6 +2152,8 @@ describe('daemon event schema', () => {
     expect(asKnownDaemonEvent(badLevel)).toBeUndefined();
   });
 
+  // 【補足】memory_changed と agent_changed は同じ lastWorkspaceMutation 項目に記録され、
+  // lastWorkspaceMutationType でどちらの種類かを見分ける。
   it('reduces memory_changed and agent_changed into lastWorkspaceMutation', () => {
     const state = reduceDaemonSessionEvents([
       {
@@ -1964,6 +2175,7 @@ describe('daemon event schema', () => {
       },
     ]);
     // Latest event wins; type discriminator follows.
+    // 最新のイベントが勝ち、種別を表す判別子もそれに従う。
     expect(state.lastWorkspaceMutationType).toBe('agent_changed');
     expect(state.lastWorkspaceMutation).toEqual({
       change: 'updated',
@@ -1971,11 +2183,13 @@ describe('daemon event schema', () => {
       level: 'project',
     });
     // Both events are non-terminal.
+    // どちらのイベントも終端ではない。
     expect(state.alive).toBe(true);
     expect(state.terminalEvent).toBeUndefined();
     expect(state.lastEventId).toBe(2);
   });
 
+  // 【補足】agent_changed が続かなければ memory_changed の内容がそのまま残ることを確認する。
   it('preserves memory_changed snapshot when no agent_changed follows', () => {
     const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
       id: 5,
@@ -1998,7 +2212,15 @@ describe('daemon event schema', () => {
   });
 });
 
+// 【補足】認証デバイスフロー（OAuth Device Authorization Grant: 別端末のブラウザでコードを入力して
+// ログインする方式）のイベント群のテスト。started → throttled（ポーリング間隔の延長）→
+// authorized / failed / cancelled と遷移し、reduceDaemonAuthEvent() がプロバイダーごとの状態に投影する。
+// 【補足】閉じ括弧の位置から分かるとおり、後続の 'PR 17 mutation events' 以降の describe も
+// すべてこの describe の内側にネストしている（テストの実行・結果には影響しない）。
 describe('PR 21 — auth device-flow events', () => {
+  // 【補足】5 種類のデバイスフローイベントが、正しい data なら既知イベントとして絞り込めることを確認する。
+  // `as const` は配列をリテラル型の読み取り専用タプルにする指定で、`(typeof types)[number]` は
+  // その要素のユニオン型（'auth_device_flow_started' | ...）を取り出す書き方。
   it('narrows the 5 device-flow event types', () => {
     const types = [
       'auth_device_flow_started',
@@ -2043,6 +2265,7 @@ describe('PR 21 — auth device-flow events', () => {
     }
   });
 
+  // 【補足】型ガードによる不正データの拒否と、errorKind の前方互換（未知の値は受け付ける）を確認する。
   it('rejects malformed device-flow data via type guards', () => {
     expect(
       asKnownDaemonEvent({
@@ -2051,7 +2274,7 @@ describe('PR 21 — auth device-flow events', () => {
         type: 'auth_device_flow_started',
         data: {
           deviceFlowId: 'x',
-          providerId: 'qwen-oauth' /* missing expiresAt */,
+          providerId: 'qwen-oauth' /* missing expiresAt（欠落） */,
         },
       }),
     ).toBeUndefined();
@@ -2062,6 +2285,12 @@ describe('PR 21 — auth device-flow events', () => {
     // The data IS valid; consumers branching on the known literals
     // still narrow exhaustively, with unknown kinds falling into the
     // string fallback arm.
+    // 日本語
+    // PR #4255 の取り込み 2（C2）: 未知の errorKind はもはや絞り込みの失敗にはならない —
+    // DaemonAuthDeviceFlowErrorKind ユニオンの開いた `(string & {})` の枝が空でない任意の文字列を受け付けるので、
+    // デーモンが新しい種類を追加しても黙って捨てられない。data 自体は正しい。既知のリテラルで分岐する
+    // 利用者は引き続き網羅的に絞り込め、未知の種類は文字列のフォールバックの枝に入る。
+    // 【補足】`'a' | 'b' | (string & {})` は「既知の候補を IDE で補完させつつ、任意の文字列も許す」TypeScript の定番の書き方。
     const futureKind = asKnownDaemonEvent({
       id: 2,
       v: 1,
@@ -2071,6 +2300,7 @@ describe('PR 21 — auth device-flow events', () => {
     expect(futureKind).toBeDefined();
     expect(futureKind?.type).toBe('auth_device_flow_failed');
     // Empty string still rejected (truly malformed).
+    // 空文字は引き続き拒否される（本当に不正な値なので）。
     expect(
       asKnownDaemonEvent({
         id: 3,
@@ -2081,6 +2311,8 @@ describe('PR 21 — auth device-flow events', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】started → throttled → authorized を順に適用すると、プロバイダー 'qwen-oauth' の状態に
+  // 最終ステータス、ポーリング間隔、有効期限、アカウント表示名がまとめて記録されることを確認する。
   it('reduceDaemonAuthEvent: started → throttled → authorized projects per-provider state', () => {
     const events: DaemonEvent[] = [
       {
@@ -2127,6 +2359,11 @@ describe('PR 21 — auth device-flow events', () => {
     // (expired vs denied vs persist failure) lives in `errorKind`,
     // not `status`. Earlier drafts collapsed `expired_token` to
     // `status: 'expired'`, diverging from the daemon's GET response.
+    // 日本語
+    // Issue #4175 PR 21 の取り込み 0 P1-10: SDK のリデューサーは今ではデーモンの状態機械と同じ動きをする —
+    // `failed` イベントは `errorKind` に関係なくすべて `status: 'error'` になる。エラーの性質
+    // （期限切れ・拒否・保存失敗）は `status` ではなく `errorKind` で表す。以前の草案は `expired_token` を
+    // `status: 'expired'` にまとめており、デーモンの GET 応答と食い違っていた。
     const expired = reduceDaemonAuthEvent(
       reduceDaemonAuthEvent(createDaemonAuthState(), {
         id: 1,
@@ -2171,6 +2408,7 @@ describe('PR 21 — auth device-flow events', () => {
 
     // P1-10 cousin: new `persist_failed` errorKind also lands as
     // `status: 'error'`, with the kind preserved.
+    // P1-10 の類似ケース: 新しい `persist_failed` の errorKind も `status: 'error'` になり、種類は保持される。
     const persistFailed = reduceDaemonAuthEvent(
       reduceDaemonAuthEvent(createDaemonAuthState(), {
         id: 5,
@@ -2193,6 +2431,8 @@ describe('PR 21 — auth device-flow events', () => {
     expect(persistFailed.flows['qwen-oauth']?.errorKind).toBe('persist_failed');
   });
 
+  // 【補足】現在のフロー（flow-A）と deviceFlowId が一致しないイベントは古いものとして無視し、
+  // 状態は 'pending'（started 直後）のまま変わらないことを確認する。
   it('reduceDaemonAuthEvent ignores stale events that do not match the current flow', () => {
     const seeded = reduceDaemonAuthEvent(createDaemonAuthState(), {
       id: 1,
@@ -2221,6 +2461,10 @@ describe('PR 21 — auth device-flow events', () => {
     // Live: started(id=5) → authorized(id=10). Replay then injects a
     // stale `failed` (id=7) for the same flow — without monotonicity
     // it would overwrite `authorized` back to `error`/`upstream_error`.
+    // 日本語
+    // 実際の流れ: started(id=5) → authorized(id=10)。その後、再生（replay）で同じフローの古い `failed`(id=7)
+    // が差し込まれる — 単調性の判定が無いと `authorized` が `error`/`upstream_error` に上書きされてしまう。
+    // 【補足】SSE の再接続時は Last-Event-ID 以降のイベントが再送されるため、順序の入れ替わりが実際に起こり得る。
     let state = reduceDaemonAuthEvent(createDaemonAuthState(), {
       id: 5,
       v: 1,
@@ -2245,7 +2489,7 @@ describe('PR 21 — auth device-flow events', () => {
     expect(state.flows['qwen-oauth']?.lastSeenEventId).toBe(10);
 
     const replayedStale = reduceDaemonAuthEvent(state, {
-      id: 7, // stale: less than the current lastSeenEventId (10)
+      id: 7, // stale: less than the current lastSeenEventId (10) （古い: 現在の lastSeenEventId より小さい）
       v: 1,
       type: 'auth_device_flow_failed',
       data: {
@@ -2254,6 +2498,7 @@ describe('PR 21 — auth device-flow events', () => {
       },
     });
     // Stale frame must NOT overwrite the authorized terminal.
+    // 古いフレームは認証済みの終端状態を上書きしてはならない。
     expect(replayedStale.flows['qwen-oauth']?.status).toBe('authorized');
     expect(replayedStale.flows['qwen-oauth']?.lastSeenEventId).toBe(10);
     expect(replayedStale.flows['qwen-oauth']?.errorKind).toBeUndefined();
@@ -2262,6 +2507,10 @@ describe('PR 21 — auth device-flow events', () => {
     // providerId is also rejected as stale — the SDK has already
     // observed the newer flow's authorized state and the lower-id
     // started must be a replay of an old flow that gave way.
+    // 日本語
+    // 同じ providerId の新しいフローに対する `started`（id=4 < 10）も古いものとして拒否される —
+    // SDK は既により新しいフローの authorized 状態を観測しているので、より小さい id の started は、
+    // 置き換えられた古いフローの再生に違いない。
     const replayedStartedStale = reduceDaemonAuthEvent(state, {
       id: 4,
       v: 1,
@@ -2278,10 +2527,14 @@ describe('PR 21 — auth device-flow events', () => {
     expect(replayedStartedStale.flows['qwen-oauth']?.status).toBe('authorized');
   });
 
+  // 【補足】id の無い合成フレームは単調性の判定（ゲート）の対象外として通すことを確認する。
   it('reduceDaemonAuthEvent passes synthetic frames (no envelope id) through the gate', () => {
     // Synthetic frames originate inside SDK reducer machinery and
     // aren't subject to replay ordering — gate must let them
     // through even when state's lastSeenEventId is set.
+    // 日本語
+    // 合成フレームは SDK のリデューサー内部の仕組みから生まれ、再生の順序の影響を受けない —
+    // 状態に lastSeenEventId が設定済みでも、ゲートはそれを通さなければならない。
     let state = reduceDaemonAuthEvent(createDaemonAuthState(), {
       id: 5,
       v: 1,
@@ -2294,6 +2547,7 @@ describe('PR 21 — auth device-flow events', () => {
     });
     state = reduceDaemonAuthEvent(state, {
       // No `id`: synthetic / fallback path.
+      // `id` なし: 合成 / フォールバックの経路。
       v: 1,
       type: 'auth_device_flow_cancelled',
       data: { deviceFlowId: 'flow-A' },
@@ -2301,6 +2555,8 @@ describe('PR 21 — auth device-flow events', () => {
     expect(state.flows['qwen-oauth']?.status).toBe('cancelled');
   });
 
+  // 【補足】認証イベントはワークスペース単位なので、セッション用リデューサーでは何もしない（no-op）。
+  // アダプターは 1 本のイベントストリームを両方のリデューサーに流す前提なので、互いに干渉しないことが重要。
   it('reduceDaemonSessionEvent no-ops on auth events (workspace-scoped)', () => {
     const initial = createDaemonSessionViewState();
     const next = reduceDaemonSessionEvent(initial, {
@@ -2314,6 +2570,7 @@ describe('PR 21 — auth device-flow events', () => {
       },
     });
     // Only `lastEventId` advanced; everything else is the seeded zero state.
+    // 進むのは `lastEventId` だけで、それ以外は初期のゼロ状態のまま。
     expect(next.lastEventId).toBe(1);
     expect(next.alive).toBe(true);
     expect(next.terminalEvent).toBeUndefined();
@@ -2326,7 +2583,19 @@ describe('PR 21 — auth device-flow events', () => {
   // `asKnownDaemonEvent → undefined` and increment
   // `unrecognizedKnownEventCount` rather than the event-specific
   // counter), and the envelope-level `originatorClientId` merge.
+  // 日本語
+  // #4282 の取り込み 3（gpt-5.5 C8）: PR 17 で追加された 5 つの変更系イベントについて、リデューサーと
+  // パーサーのテストを網羅する。対象は、正常系での件数 + 最新スナップショットの蓄積、不正ペイロードの拒否
+  // （`asKnownDaemonEvent → undefined` を経由し、イベント固有の件数ではなく `unrecognizedKnownEventCount` を
+  // 増やすこと）、そしてエンベロープ（イベント外枠）の `originatorClientId` の合成（merge）。
+  // 【補足】originatorClientId は「どのクライアントの操作で起きた変更か」を示す。自分の操作の反映を
+  // UI で二重に表示しないなどの判断に使う。
   describe('PR 17 mutation events', () => {
+    // 【補足】Plan モード中の「計画実行時の権限モード」（planExecutionMode）の保持と解除を検証する。
+    // 1. approval_mode_changed（plan → plan、planExecutionMode 付き）で値が記録される
+    // 2. 再接続を想定した session_snapshot で値が上書きされる
+    // 3. plan 以外（default）へ切り替わると planExecutionMode は undefined に消える
+    // `[...].entries()` は [インデックス, 値] の組を返すので、id とモードを同時に取り出している。
     it('keeps Plan execution permission through events and reconnect, then clears it on exit', () => {
       let state = createDaemonSessionViewState();
       for (const [id, mode] of ['yolo', 'auto-edit'].entries()) {
@@ -2372,6 +2641,8 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.planExecutionMode).toBeUndefined();
     });
 
+    // 【補足】`it.each([...])` は同じテストを引数を変えて繰り返すパラメータ化テスト（JUnit の @ParameterizedTest 相当）。
+    // %s にはテスト名として各要素が埋め込まれる。planExecutionMode が文字列でない（true）なら両イベントとも拒否する。
     it.each(['approval_mode_changed', 'session_snapshot'])(
       'rejects malformed Plan execution permission in %s',
       (type) => {
@@ -2394,6 +2665,8 @@ describe('PR 21 — auth device-flow events', () => {
       },
     );
 
+    // 【補足】承認モード変更イベントで件数・現在のモード・最新の変更内容が記録され、エンベロープの
+    // originatorClientId が変更内容に合成されることを確認する。
     it('approval_mode_changed: increments counter, copies envelope originator', () => {
       const next = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         id: 5,
@@ -2412,15 +2685,18 @@ describe('PR 21 — auth device-flow events', () => {
       expect(next.lastApprovalModeChange?.next).toBe('yolo');
       expect(next.lastApprovalModeChange?.persisted).toBe(true);
       // Envelope `originatorClientId` was merged onto the snapshot.
+      // エンベロープの `originatorClientId` がスナップショットに合成された。
       expect(next.lastApprovalModeChange?.originatorClientId).toBe('client-A');
     });
 
+    // 【補足】不正なペイロードはイベント固有の件数ではなく unrecognizedKnownEventCount に数えられる。
     it('approval_mode_changed: malformed payload routes to unrecognized counter', () => {
       const malformed: DaemonEvent = {
         id: 6,
         v: 1,
         type: 'approval_mode_changed',
         // Missing `next`, `persisted` — fails `isApprovalModeChangedData`.
+        // `next` と `persisted` が欠落 — `isApprovalModeChangedData` の検証に失敗する。
         data: { sessionId: 'sess-1', previous: 'default' },
       };
       expect(asKnownDaemonEvent(malformed)).toBeUndefined();
@@ -2433,6 +2709,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(next.approvalMode).toBeUndefined();
     });
 
+    // 【補足】ツールの有効/無効切り替え（tool_toggled）で件数と最新の内容、操作元クライアントが記録される。
     it('tool_toggled: increments counter, stores last snapshot with envelope originator', () => {
       const next = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         id: 7,
@@ -2447,6 +2724,8 @@ describe('PR 21 — auth device-flow events', () => {
       expect(next.lastToolToggle?.originatorClientId).toBe('client-B');
     });
 
+    // 【補足】ワークスペース初期化（QWEN.md の作成など）の action は 'noop' / 'created' / 'overwrote' のいずれか。
+    // 受け付けるたびに件数が増え、未知の action は拒否される。
     it('workspace_initialized: accepts noop / created / overwrote actions', () => {
       const initial = createDaemonSessionViewState();
       const afterCreate = reduceDaemonSessionEvent(initial, {
@@ -2466,6 +2745,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(afterNoop.workspaceInitCount).toBe(2);
       expect(afterNoop.lastWorkspaceInit?.action).toBe('noop');
       // Bogus action literal is rejected by the parser.
+      // でたらめな action のリテラルはパーサーが拒否する。
       const malformed: DaemonEvent = {
         id: 10,
         v: 1,
@@ -2475,6 +2755,8 @@ describe('PR 21 — auth device-flow events', () => {
       expect(asKnownDaemonEvent(malformed)).toBeUndefined();
     });
 
+    // 【補足】GitHub 連携セットアップ完了イベント。ワークフローファイルの書き込み結果と、
+    // .gitignore 更新失敗の警告を含む形を受け付け、必須項目が欠けた形は拒否する。
     it('github_setup_completed: accepts workflow summary and gitignore warning', () => {
       const known = asKnownDaemonEvent({
         id: 11,
@@ -2510,6 +2792,8 @@ describe('PR 21 — auth device-flow events', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】MCP サーバー再起動の成功イベントで、成功件数だけが増え（拒否件数は 0 のまま）、
+    // 最新の内容に操作元クライアントが合成されることを確認する。
     it('mcp_server_restarted: counter + last snapshot + envelope originator merge', () => {
       const next = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         id: 11,
@@ -2525,6 +2809,8 @@ describe('PR 21 — auth device-flow events', () => {
       expect(next.lastMcpRestart?.originatorClientId).toBe('client-C');
     });
 
+    // 【補足】MCP サーバー再起動が拒否された理由（実行中、無効化、予算超過、要認証、再起動失敗）を
+    // すべて受け付け、拒否件数だけに数えることを確認する。未知の reason は拒否する。
     it('mcp_server_restart_refused: routes to refused counter only, all reasons accepted', () => {
       const initial = createDaemonSessionViewState();
       const reasons: Array<
@@ -2539,6 +2825,11 @@ describe('PR 21 — auth device-flow events', () => {
         // per failed pool entry and aggregating into the refused
         // counter is the operator-meaningful signal ("this many
         // restart attempts didn't take effect").
+        // 日本語
+        // F2（#4175 コミット 5）: プールモード（MCP サーバーを共有プールで動かす方式）での強制再起動の失敗も、
+        // ソフトなスキップ理由と並べて扱う。リデューサーは他の拒否と同じく「件数を数え、最新を覚える」だけで
+        // 専用の件数は持たない。ブリッジは失敗したプールのエントリごとに 1 件イベントを送るので、拒否件数に
+        // 集約するのが運用者にとって意味のある指標（「これだけの再起動が効かなかった」）になるからだ。
         | 'restart_failed'
       > = [
         'in_flight',
@@ -2560,6 +2851,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.mcpRestartCount).toBe(0);
       expect(state.lastMcpRestartRefused?.reason).toBe('restart_failed');
       // Bogus reason literal is rejected by the parser.
+      // でたらめな reason のリテラルはパーサーが拒否する。
       const malformed: DaemonEvent = {
         id: 99,
         v: 1,
@@ -2569,11 +2861,16 @@ describe('PR 21 — auth device-flow events', () => {
       expect(asKnownDaemonEvent(malformed)).toBeUndefined();
     });
 
+    // 【補足】mergeOriginator（originatorClientId の合成処理）の優先順位: data 側に値があればそれを優先し、
+    // エンベロープ側の値で上書きしない。
     it('mergeOriginator: prefers data-level originator over envelope when both present', () => {
       // The daemon does not currently populate `data.originatorClientId`,
       // but the field is declared on the Data interfaces. If a future
       // daemon version sets it directly, we must not clobber it with
       // the envelope value.
+      // 日本語
+      // デーモンは今のところ `data.originatorClientId` を設定しないが、この項目は Data インターフェースに宣言されている。
+      // 将来のデーモンが直接設定するようになったら、エンベロープの値でそれを潰してはならない。
       const next = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         id: 50,
         v: 1,
@@ -2593,7 +2890,16 @@ describe('PR 21 — auth device-flow events', () => {
   // tests. Covers permission_partial_vote / permission_forbidden plus
   // the side-effect that resolved/already_resolved events clear
   // `permissionVoteProgress` for the matching requestId.
+  // 日本語
+  // F3 コミット 7 — 複数クライアントでの権限調整イベントのリデューサーのテスト。permission_partial_vote /
+  // permission_forbidden と、resolved / already_resolved イベントが対応する requestId の
+  // `permissionVoteProgress` を消すという副作用を対象とする。
+  // 【補足】複数のクライアントが同じセッションに接続しているとき、権限要求（ツール実行の許可など）は
+  // 定足数（quorum）の投票で決まる。partial_vote は途中経過、forbidden は投票権のないクライアントからの
+  // 投票が拒否されたことを表す。
   describe('F3 permission coordination events', () => {
+    // 【補足】部分投票（partial_vote: 定足数に達するまでの途中経過）と投票拒否（forbidden）の正しい形が
+    // 既知イベントとして絞り込めることを確認する。
     it('narrows permission_partial_vote and permission_forbidden via asKnownDaemonEvent', () => {
       const partial = asKnownDaemonEvent({
         id: 1,
@@ -2625,6 +2931,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(forbidden?.type).toBe('permission_forbidden');
     });
 
+    // 【補足】選択肢ごとの得票数（optionTallies）が負の値なら不正として拒否する。
     it('rejects malformed permission_partial_vote (negative tally)', () => {
       expect(
         asKnownDaemonEvent({
@@ -2643,6 +2950,7 @@ describe('PR 21 — auth device-flow events', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】投票拒否の理由（reason）が未定義の値（'unauthorized'）なら拒否する。
     it('rejects malformed permission_forbidden (unknown reason)', () => {
       expect(
         asKnownDaemonEvent({
@@ -2658,6 +2966,8 @@ describe('PR 21 — auth device-flow events', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】部分投票の途中経過は requestId をキーに permissionVoteProgress へ蓄積され、
+    // 権限要求自体はまだ保留中（pendingPermissions に残る）であることを確認する。
     it('reducer accumulates permission_partial_vote into permissionVoteProgress', () => {
       const state = reduceDaemonSessionEvents([
         {
@@ -2694,6 +3004,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(Object.keys(state.pendingPermissions)).toEqual(['req-1']);
     });
 
+    // 【補足】permission_resolved（決着）で、保留中の要求と投票の途中経過の両方が消えることを確認する。
     it('reducer clears permissionVoteProgress on permission_resolved', () => {
       const state = reduceDaemonSessionEvents([
         {
@@ -2734,6 +3045,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.pendingPermissions).toEqual({});
     });
 
+    // 【補足】permission_already_resolved（他で既に決着済み）でも投票の途中経過が消えることを確認する。
     it('reducer clears permissionVoteProgress on permission_already_resolved', () => {
       const state = reduceDaemonSessionEvents([
         {
@@ -2780,10 +3092,16 @@ describe('PR 21 — auth device-flow events', () => {
     // `permission_resolved` arrives, the early-return path on
     // unmatched requestId must STILL clear the orphan progress
     // entry; otherwise it persists for the lifetime of the session.
+    // 日本語
+    // Wenshao さんのレビュー #4335 / 3271041465 — SDK が権限要求の途中で再接続して `permission_request` を
+    // 取りこぼし、その後 `permission_partial_vote` を受け取る（permissionVoteProgress に保存される）。
+    // 対応する `permission_resolved` が届いたとき、requestId が一致しない場合の早期リターン経路でも
+    // 孤立した途中経過のエントリを必ず消さなければならない。さもないとセッションが終わるまで残り続ける。
     it('reducer clears orphan permissionVoteProgress on unmatched permission_resolved (reconnect race)', () => {
       const state = reduceDaemonSessionEvents([
         // No permission_request — simulates a client that reconnected
         // after the original prompt was dispatched.
+        // permission_request が無い — 元のプロンプトが送られた後に再接続したクライアントを模している。
         {
           id: 1,
           v: 1,
@@ -2810,13 +3128,17 @@ describe('PR 21 — auth device-flow events', () => {
       // Pre-fix: permissionVoteProgress['orphan-req'] would still be
       // populated because the resolved-handler early-returned without
       // touching permissionVoteProgress. Post-fix: cleared.
+      // 修正前: resolved の処理が permissionVoteProgress に触れずに早期リターンしていたため、
+      // permissionVoteProgress['orphan-req'] が残っていた。修正後: 消える。
       expect(state.permissionVoteProgress).toEqual({});
       // The unmatched-resolution counter still bumps; that signal
       // remains valuable for diagnostics.
+      // 一致しない解決の件数は引き続き増える。この合図は診断にとって有用なまま。
       expect(state.unmatchedPermissionResolutionCount).toBe(1);
       expect(state.lastUnmatchedPermissionResolutionId).toBe('orphan-req');
     });
 
+    // 【補足】上と同じ再接続の競合（race）を permission_already_resolved で確認する。
     it('reducer clears orphan permissionVoteProgress on unmatched permission_already_resolved (reconnect race)', () => {
       const state = reduceDaemonSessionEvents([
         {
@@ -2847,6 +3169,8 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.unmatchedPermissionResolutionCount).toBe(1);
     });
 
+    // 【補足】投票拒否の履歴 forbiddenVotes は最大 32 件のリングバッファ（古いものから捨てる固定長の領域）。
+    // 35 件送ると最初の 3 件が押し出され、総数 forbiddenVoteCount は 35 のままであることを確認する。
     it('reducer appends permission_forbidden to bounded forbiddenVotes', () => {
       const events: DaemonEvent[] = [];
       for (let i = 0; i < 35; i++) {
@@ -2865,9 +3189,12 @@ describe('PR 21 — auth device-flow events', () => {
       }
       const state = reduceDaemonSessionEvents(events);
       // Ring is bounded at 32; total count tracks all events.
+      // リングの上限は 32 件。総数はすべてのイベントを数える。
       expect(state.forbiddenVotes.length).toBe(32);
       expect(state.forbiddenVoteCount).toBe(35);
       // FIFO eviction — the first 3 entries should have been evicted.
+      // FIFO（先入れ先出し）で追い出される — 最初の 3 件が消えているはず。
+      // 【補足】`!` は非 null アサーション（「ここは null/undefined ではない」とコンパイラに伝えるだけの記法）。
       expect(state.forbiddenVotes[0]!.requestId).toBe('req-3');
       expect(state.forbiddenVotes[31]!.requestId).toBe('req-34');
     });
@@ -2878,6 +3205,13 @@ describe('PR 21 — auth device-flow events', () => {
     // existing pendingPermissions / permissionVoteProgress reset.
     // Pre-fix the rejection history would persist on a dead session
     // and adapters reading view state would render stale data.
+    // 日本語
+    // Wenshao さんのレビュー #4335 / 3272576003 — 終端イベント（session_died / session_closed /
+    // client_evicted / stream_error）では、既存の pendingPermissions / permissionVoteProgress のリセットと
+    // 一緒に forbiddenVotes と forbiddenVoteCount も捨てなければならない。修正前は拒否の履歴が死んだ
+    // セッションに残り、表示状態を読むアダプターが古いデータを描画していた。
+    // 【補足】it.each に [type, data] の組を 4 つ渡し、各終端イベントで同じ検証を繰り返す。
+    // 下の `as any` は type を文字列のまま渡すための型チェック回避（直前の eslint-disable はそのための指定）。
     it.each([
       ['session_died', { sessionId: 'sess-1', reason: 'dead' }],
       [
@@ -2924,6 +3258,11 @@ describe('PR 21 — auth device-flow events', () => {
     // dropped the prompt-originator attribution, leaving SDK consumers
     // unable to tell which client's prompt was targeted by the
     // partial-vote progress / forbidden vote.
+    // 日本語
+    // Wenshao さんのレビュー #4335 / 3270622311 — SSE エンベロープの `originatorClientId`
+    // （F3 N3 によれば＝プロンプトを送ったクライアント）は表示状態まで届かなければならない。修正前の
+    // リデューサーは `event.data` だけをコピーしてプロンプト送信元の情報を落としていたため、SDK 利用者は
+    // 部分投票の途中経過や投票拒否が、どのクライアントのプロンプトに対するものかを判別できなかった。
     it('reducer stamps prompt-originator on permission_partial_vote view state (mergeOriginator)', () => {
       const state = reduceDaemonSessionEvents([
         {
@@ -2959,6 +3298,8 @@ describe('PR 21 — auth device-flow events', () => {
       });
     });
 
+    // 【補足】投票拒否の記録にもプロンプト送信元（originatorClientId）が付くことを確認する。
+    // clientId は「拒否された投票者」、originatorClientId は「プロンプトの送信元」で意味が異なる点に注意。
     it('reducer stamps prompt-originator on permission_forbidden view state (mergeOriginator)', () => {
       const state = reduceDaemonSessionEvents([
         {
@@ -2987,6 +3328,9 @@ describe('PR 21 — auth device-flow events', () => {
       // existing data.originatorClientId. The daemon does not currently
       // populate it, but if a future producer does, the reducer must
       // not overwrite it with the envelope value.
+      // 日本語
+      // 防御的な検証: mergeOriginator の約束は、既に data にある originatorClientId を *保持する* こと。
+      // デーモンは今のところ設定しないが、将来の送信元が設定したら、リデューサーはエンベロープの値で上書きしてはならない。
       const state = reduceDaemonSessionEvents([
         {
           id: 1,
@@ -3010,6 +3354,9 @@ describe('PR 21 — auth device-flow events', () => {
     it('partial_vote → resolved ordering (M=2 N=2 quorum scenario)', () => {
       // F3 N3 ordering invariant — partial_vote frames precede the
       // resolved frame for the same requestId.
+      // 日本語
+      // F3 N3 の順序の不変条件 — 同じ requestId について、partial_vote のフレームは resolved のフレームより先に届く。
+      // 【補足】M=2 N=2 は「2 クライアント中 2 票で決着する」定足数の想定。
       const state = reduceDaemonSessionEvents([
         {
           id: 1,
@@ -3046,6 +3393,7 @@ describe('PR 21 — auth device-flow events', () => {
         },
       ]);
       // Reducer end-state: pending cleared, vote progress cleared.
+      // リデューサーの最終状態: 保留中の要求も投票の途中経過も消えている。
       expect(state.permissionVoteProgress).toEqual({});
       expect(state.pendingPermissions).toEqual({});
     });
@@ -3055,6 +3403,10 @@ describe('PR 21 — auth device-flow events', () => {
       // in `KNOWN_EVENT_TYPES` but its data fails the type-guard
       // (e.g. missing required fields, negative tally), the reducer
       // bumps `unrecognizedKnownEventCount` rather than crashing.
+      // 日本語
+      // リデューサーの「絞り込んでから何もしない」経路: イベントの type が `KNOWN_EVENT_TYPES` に含まれるのに
+      // data が型ガードに失敗する（必須項目の欠落、負の得票数など）とき、リデューサーはクラッシュせずに
+      // `unrecognizedKnownEventCount` を増やす。
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         id: 9,
         v: 1,
@@ -3075,6 +3427,13 @@ describe('PR 21 — auth device-flow events', () => {
       // ignore (track only `lastEventId`) so the SDK can keep
       // streaming through unknown events without piling up false
       // unrecognized-known counts.
+      // 日本語
+      // R3-11（最終レビューでの取り込み）— 本当の意味での前方互換の経路。リデューサーの
+      // `unrecognizedKnownEventCount` が増えるのは `KNOWN_EVENT_TYPES` に含まれる type だけ
+      // （つまりデーモンと SDK が type には合意しているが形が食い違う場合）。未知の type — 例えば SDK が
+      // 対応する前に将来のデーモンが `permission_unknown_v2` を送ってきた場合 — は黙って無視し
+      // （`lastEventId` だけ記録する）、誤った「未認識の既知イベント」件数を積み上げずに未知のイベントを
+      // 読み流し続けられるようにしなければならない。
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         id: 99,
         v: 1,
@@ -3086,7 +3445,13 @@ describe('PR 21 — auth device-flow events', () => {
     });
   });
 
+  // 【補足】状態再同期（state resync）のテスト。デーモンは送信済みイベントをリングバッファに一定数だけ保持し、
+  // 再接続したクライアントの Last-Event-ID がリングから既に追い出されていると、差分では追いつけないため
+  // state_resync_required を送る。SDK は awaitingResync を立て、利用者が loadSession で状態を作り直すまで
+  // 差分イベントを読み飛ばす（終端イベントなど RESYNC_PASSTHROUGH_TYPES に含まれるものだけ適用する）。
   describe('state_resync_required (#4175 F4 prereq, Ilya0527 issue #15)', () => {
+    // 【補足】history_truncated（再生用の履歴が上限を超えて切り詰められた通知）は既知イベントとして認識され、
+    // 件数と内容を記録するが、awaitingResync は立てない（切り詰めは知らせるだけで、状態の作り直しは不要）。
     it('recognizes history_truncated and records it without entering resync', () => {
       const event = {
         v: 1,
@@ -3124,6 +3489,9 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.lastHistoryTruncated).toEqual(event.data);
     });
 
+    // 【補足】history_truncated の不正な形を拒否する: 必須の truncatedEvents の欠落、空・数値の scope、
+    // 負や小数の maxEvents / truncatedEvents / retainedEvents / truncatedTurns、未知の reason、
+    // boolean でない fullTranscriptAvailable。件数は 0 以上の整数でなければならない。
     it('rejects malformed history_truncated payloads', () => {
       expect(
         asKnownDaemonEvent({
@@ -3226,6 +3594,8 @@ describe('PR 21 — auth device-flow events', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】state_resync_required を受け取ると awaitingResync が true になり、件数と内容
+    // （最後に配信した id と、リングに残っている最古の id）が記録されることを確認する。
     it('sets awaitingResync + records the resync data when daemon emits state_resync_required', () => {
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
@@ -3245,8 +3615,10 @@ describe('PR 21 — auth device-flow events', () => {
       });
     });
 
+    // 【補足】再同期待ちの間は差分イベント（session_update）を読み飛ばす。ただし lastEventId は進める。
     it('auto-skips delta events (session_update) while awaitingResync is true', () => {
       // Step 1: daemon emits resync → flag set.
+      // 手順 1: デーモンが再同期を要求 → フラグが立つ。
       const afterResync = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
         {
@@ -3261,6 +3633,7 @@ describe('PR 21 — auth device-flow events', () => {
       );
       // Step 2: subsequent session_update would normally set
       // `lastSessionUpdate` — but awaitingResync auto-skips it.
+      // 手順 2: 続く session_update は本来 `lastSessionUpdate` を設定するが、awaitingResync により自動的に読み飛ばされる。
       const skipped = reduceDaemonSessionEvent(afterResync, {
         id: 13,
         v: 1,
@@ -3268,11 +3641,13 @@ describe('PR 21 — auth device-flow events', () => {
         data: { sessionId: 's-X', phase: 'prompting' },
       });
       // lastSessionUpdate unchanged (skipped), lastEventId DID advance.
+      // lastSessionUpdate は変わらない（読み飛ばされた）が、lastEventId は進んだ。
       expect(skipped.lastSessionUpdate).toBeUndefined();
       expect(skipped.lastEventId).toBe(13);
       expect(skipped.awaitingResync).toBe(true);
     });
 
+    // 【補足】再同期待ちの間は権限要求も読み飛ばし、pendingPermissions を変更しない。
     it('auto-skips permission_request while awaitingResync (no pendingPermissions mutation)', () => {
       const afterResync = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
@@ -3310,14 +3685,20 @@ describe('PR 21 — auth device-flow events', () => {
       // pendingPermissions stays empty — the permission_request was
       // applied to stale state and we can't trust which permissions
       // are still pending until loadSession recovery.
+      // pendingPermissions は空のまま — この permission_request は古い状態の上に適用されることになり、
+      // loadSession で復旧するまで、どの権限がまだ保留中かを信頼できないため。
       expect(skipped.pendingPermissions).toEqual({});
     });
 
+    // 【補足】再同期待ちでも終端イベント（session_died）は適用されることを確認する。
     it('still applies terminal events (session_died) while awaitingResync', () => {
       // Critical: a session that DIES while in resync limbo must still
       // be observable as dead. Otherwise UIs would render "loading
       // resync state…" indefinitely while the underlying session is
       // gone.
+      // 日本語
+      // 重要: 再同期の宙ぶらりん状態（limbo）の間にセッションが *死んだ* ら、それでも死んだと観測できなければならない。
+      // さもないと、実際のセッションは消えているのに UI が「再同期の状態を読み込み中…」をいつまでも表示してしまう。
       const afterResync = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
         {
@@ -3341,9 +3722,12 @@ describe('PR 21 — auth device-flow events', () => {
       // awaitingResync stays set (the consumer never recovered from
       // resync — the session just died first). The terminal event
       // takes precedence for UI rendering.
+      // awaitingResync は立ったまま（利用者は再同期から復旧しておらず、その前にセッションが死んだ）。
+      // UI の描画では終端イベントが優先される。
       expect(dead.awaitingResync).toBe(true);
     });
 
+    // 【補足】再同期待ちでも stream_error は適用され、alive=false とエラー内容が記録されることを確認する。
     it('still applies stream_error while awaitingResync', () => {
       const afterResync = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
@@ -3366,6 +3750,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(errored.streamError).toEqual({ error: 'transport gone' });
     });
 
+    // 【補足】stream_error の任意項目 errorKind（エラーの分類）が表示状態までそのまま届くことを確認する。
     it('captures errorKind on stream_error in view state (wenshao #4360 review)', () => {
       // The daemon stamps `errorKind` on `stream_error` payloads when
       // classifiable (commit `14637cd79`, via `mapDomainErrorToErrorKind`).
@@ -3379,6 +3764,15 @@ describe('PR 21 — auth device-flow events', () => {
       // preserving all fields including the optional `errorKind`. If
       // a future refactor strips `errorKind` (e.g. by spreading only
       // `{error}` instead of the full data object), this fails.
+      // 日本語
+      // デーモンは分類できる場合、`stream_error` のペイロードに `errorKind` を付ける（コミット `14637cd79`、
+      // `mapDomainErrorToErrorKind` 経由）。これらのフレームを受け取る SDK 利用者は、`error` メッセージの文字列を
+      // 正規表現で調べることなく、型付きの再試行・対処 UI（例: init_timeout なら再試行、missing_binary なら
+      // インストール案内）を描くために `state.streamError.errorKind` を必要とする。
+      //
+      // このテストはその受け渡しを固定する: リデューサーの `stream_error` の分岐は `event.data` をそのまま
+      // `state.streamError` に代入し、任意の `errorKind` を含むすべての項目を保たなければならない。将来の
+      // リファクタリングで `errorKind` が落とされたら（例: data 全体ではなく `{error}` だけを展開するなど）失敗する。
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
         type: 'stream_error',
@@ -3392,6 +3786,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.streamError?.error).toContain('timed out');
     });
 
+    // 【補足】再同期待ちでも session_closed は適用されることを確認する。
     it('still applies session_closed while awaitingResync (wenshao #4360 review)', () => {
       // session_closed is in RESYNC_PASSTHROUGH_TYPES alongside
       // session_died — terminal session lifecycle signals must still
@@ -3399,6 +3794,11 @@ describe('PR 21 — auth device-flow events', () => {
       // a session that closes during resync would silently keep
       // `alive: true` in view state and the UI would render "loading
       // resync state…" indefinitely.
+      // 日本語
+      // session_closed は session_died と並んで RESYNC_PASSTHROUGH_TYPES に含まれる — セッションの終了を表す
+      // ライフサイクルの合図は、利用者が再同期の宙ぶらりん状態にあっても表に出なければならない。さもないと、
+      // 再同期中に閉じたセッションが表示状態で黙って `alive: true` のままになり、UI が
+      // 「再同期の状態を読み込み中…」をいつまでも表示してしまう。
       const afterResync = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
         {
@@ -3422,15 +3822,25 @@ describe('PR 21 — auth device-flow events', () => {
       // awaitingResync stays set (consumer never recovered) — the
       // terminal event takes precedence for UI rendering but the
       // resync flag remains as observability state.
+      // awaitingResync は立ったまま（利用者は復旧していない）— UI の描画では終端イベントが優先されるが、
+      // 再同期フラグは観測用の状態として残る。
       expect(closed.awaitingResync).toBe(true);
     });
 
+    // 【補足】再同期待ちでも client_evicted（強制切断）は適用されることを確認する。
     it('still applies client_evicted while awaitingResync (wenshao #4360 review)', () => {
       // client_evicted is the 5th member of RESYNC_PASSTHROUGH_TYPES.
       // It happens when the subscriber's queue overflows (the daemon
       // closes the stream after force-pushing the synthetic frame).
       // Even in resync limbo, the SDK must see the eviction so the
       // adapter can stop pretending the stream is alive.
+      // 日本語
+      // client_evicted は RESYNC_PASSTHROUGH_TYPES の 5 番目のメンバー。購読者のキューがあふれたとき
+      // （デーモンは合成フレームを強制的に送った後でストリームを閉じる）に起きる。再同期の宙ぶらりん状態でも、
+      // アダプターがストリームが生きているふりをやめられるよう、SDK は切断を観測できなければならない。
+      // 【注意: 実装との差異】現在の RESYNC_PASSTHROUGH_TYPES（src/daemon/events.ts）は 8 種類を含み、
+      // client_evicted は 5 番目ではない（並び順では state_resync_required, history_truncated, session_died,
+      // session_closed の次）。メンバーであること自体は正しい。
       const afterResync = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
         {
@@ -3452,10 +3862,14 @@ describe('PR 21 — auth device-flow events', () => {
       expect(evicted.terminalEvent?.type).toBe('client_evicted');
     });
 
+    // 【補足】利用者の復旧手順: createDaemonSessionViewState() で状態を作り直すと awaitingResync が解除される。
     it('reseeding view state via createDaemonSessionViewState clears awaitingResync (consumer recovery)', () => {
       // Consumer recovery path: after observing awaitingResync, call
       // loadSession (out of band) and reconstruct view state. The
       // fresh state has the flag back to false.
+      // 日本語
+      // 利用者の復旧経路: awaitingResync を観測したら、（イベントストリームとは別に）loadSession を呼び、
+      // 表示状態を作り直す。新しい状態ではフラグが false に戻っている。
       const stale = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
         type: 'state_resync_required',
@@ -3467,6 +3881,7 @@ describe('PR 21 — auth device-flow events', () => {
       });
       expect(stale.awaitingResync).toBe(true);
       // Consumer calls loadSession + builds fresh state from result.
+      // 利用者が loadSession を呼び、その結果から新しい状態を作る。
       const recovered = createDaemonSessionViewState({
         sessionId: 's-1',
         lastEventId: 20,
@@ -3475,8 +3890,10 @@ describe('PR 21 — auth device-flow events', () => {
       expect(recovered.resyncRequiredCount).toBe(0);
     });
 
+    // 【補足】2 回目の再同期要求で件数が 2 に増え、内容は最新のものになることを確認する。
     it('a second state_resync_required increments resyncRequiredCount', () => {
       // Repeated reconnect past the ring boundary — counter accumulates.
+      // リング境界を越えた再接続が繰り返される — 件数が積み上がる。
       let state = createDaemonSessionViewState();
       state = reduceDaemonSessionEvent(state, {
         v: 1,
@@ -3500,21 +3917,28 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.lastResyncRequired?.lastDeliveredId).toBe(20);
     });
 
+    // 【補足】必須項目が欠けた再同期要求は既知イベントとして扱わず、awaitingResync も立てない
+    // （不正なイベントでストリームが止まったままになるのを防ぐ）。
     it('rejects malformed state_resync_required payload via unrecognizedKnownEventCount', () => {
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
         type: 'state_resync_required',
-        data: { reason: 'ring_evicted' }, // missing lastDeliveredId/earliestAvailableId
+        data: { reason: 'ring_evicted' }, // missing lastDeliveredId/earliestAvailableId （必須項目の欠落）
       });
       expect(state.unrecognizedKnownEventCount).toBe(1);
       expect(state.awaitingResync).toBe(false);
     });
 
+    // 【補足】再同期待ちでも session_snapshot は適用されることを確認する。
     it('still applies session_snapshot while awaitingResync (RESYNC_PASSTHROUGH_TYPES)', () => {
       // session_snapshot is in RESYNC_PASSTHROUGH_TYPES — a reconnecting
       // client that missed ring events still needs to seed its side-channel
       // model/mode state. Without passthrough, the auto-skip gate would
       // drop the snapshot and the client would remain on stale null/null.
+      // 日本語
+      // session_snapshot は RESYNC_PASSTHROUGH_TYPES に含まれる — リングのイベントを取りこぼして再接続した
+      // クライアントも、サイドチャネルのモデル/モード状態を初期化する必要がある。素通し（passthrough）が無いと
+      // 自動スキップのゲートがスナップショットを捨て、クライアントは古い null/null のままになってしまう。
       const afterResync = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
         {
@@ -3540,14 +3964,18 @@ describe('PR 21 — auth device-flow events', () => {
         },
       });
       // The snapshot must have applied — model/mode state is populated.
+      // スナップショットが適用されているはず — モデル/モードの状態が埋まっている。
       expect(afterSnapshot.currentModelId).toBe('qwen-max');
       expect(afterSnapshot.approvalMode).toBe('auto-edit');
       // awaitingResync stays true (consumer hasn't explicitly recovered).
+      // awaitingResync は true のまま（利用者はまだ明示的に復旧していない）。
       expect(afterSnapshot.awaitingResync).toBe(true);
     });
   });
 
+  // 【補足】mod_log: セッションの Mod ホストが報告した、Mod（plugin 項目で名前を示す拡張）のログ 1 行を知らせるイベント。
   describe('mod_log', () => {
+    // 【補足】plugin（どの Mod のログか）が無ければ拒否する。
     it("recognizes a Mod's log line and rejects one without its plugin", () => {
       const event = {
         id: 4,
@@ -3566,7 +3994,10 @@ describe('PR 21 — auth device-flow events', () => {
     });
   });
 
+  // 【補足】followup_suggestion: 応答の後に「次はこれをしますか？」という追従提案をデーモンが
+  // 生成してプッシュするイベント。UI は入力欄の候補などとして表示する。
   describe('followup_suggestion (daemon assist push)', () => {
+    // 【補足】正しい形が既知イベントとして認識され、判別子で絞り込んだ後に data の各項目へ型安全に触れることを確認する。
     it('recognizes followup_suggestion frames as known events', () => {
       const event = {
         id: 3,
@@ -3587,9 +4018,11 @@ describe('PR 21 — auth device-flow events', () => {
       }
     });
 
+    // 【補足】必須項目の欠落、空の提案文、型違いはすべて拒否されることを確認する。
     it('rejects malformed followup_suggestion payloads', () => {
       // Missing fields → predicate rejects → asKnownDaemonEvent
       // returns undefined → reducer counts via unrecognizedKnownEventCount.
+      // 項目の欠落 → 判定関数が拒否 → asKnownDaemonEvent は undefined を返す → リデューサーは unrecognizedKnownEventCount で数える。
       expect(
         asKnownDaemonEvent({
           v: 1,
@@ -3613,6 +4046,7 @@ describe('PR 21 — auth device-flow events', () => {
       ).toBeUndefined();
       // Empty suggestion is protocol garbage — the daemon filters
       // rejected suggestions server-side and only emits when accepted.
+      // 空の提案文はプロトコル上のごみ — デーモンは却下した提案をサーバー側で除外し、採用したときだけ送る。
       expect(
         asKnownDaemonEvent({
           v: 1,
@@ -3621,6 +4055,7 @@ describe('PR 21 — auth device-flow events', () => {
         }),
       ).toBeUndefined();
       // Wrong types.
+      // 型違い。
       expect(
         asKnownDaemonEvent({
           v: 1,
@@ -3630,6 +4065,7 @@ describe('PR 21 — auth device-flow events', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】最新の追従提案だけを lastFollowupSuggestion に保持し、新しいイベントで上書きすることを確認する。
     it('reducer stores lastFollowupSuggestion and overwrites on a fresh event', () => {
       const state = reduceDaemonSessionEvents([
         {
@@ -3665,23 +4101,29 @@ describe('PR 21 — auth device-flow events', () => {
         promptId: 's-1########2',
       });
       // Non-terminal — does not touch alive / pendingPermissions.
+      // 終端ではない — alive や pendingPermissions には触れない。
       expect(state.alive).toBe(true);
       expect(state.terminalEvent).toBeUndefined();
       expect(state.lastEventId).toBe(3);
     });
 
+    // 【補足】必須項目（promptId）が欠けた提案は保存せず、unrecognizedKnownEventCount に数える。
     it('malformed payload routes to unrecognizedKnownEventCount', () => {
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
         type: 'followup_suggestion',
-        data: { sessionId: 's-1', suggestion: 'incomplete' }, // missing promptId
+        data: { sessionId: 's-1', suggestion: 'incomplete' }, // missing promptId （promptId の欠落）
       });
       expect(state.unrecognizedKnownEventCount).toBe(1);
       expect(state.lastFollowupSuggestion).toBeUndefined();
     });
   });
 
+  // 【補足】session_snapshot（A5 #4511）: 再接続時などにデーモンが送る、セッションの現在状態
+  // （モデル、承認モード、記録の劣化状態など）の全量スナップショット。差分ではないので再同期中でも適用できる。
+  // 同じ describe で、関連する session_recording_degraded（セッション記録の書き込みに失敗した通知）も検証する。
   describe('session_snapshot (A5 #4511)', () => {
+    // 【補足】記録の劣化イベントを受け付け、recordingDegraded を true にし、sessionId も記録することを確認する。
     it('validates and reduces recording degradation events', () => {
       const event = {
         id: 44,
@@ -3699,6 +4141,8 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.recordingDegraded).toBe(true);
     });
 
+    // 【補足】記録の劣化は RESYNC_PASSTHROUGH_TYPES に含まれるので、再同期待ちでも適用される。
+    // ここでは awaitingResync: true の状態をスプレッド構文で直接作っている。
     it('applies recording degradation while awaiting resync', () => {
       const state = reduceDaemonSessionEvent(
         {
@@ -3716,6 +4160,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.awaitingResync).toBe(true);
     });
 
+    // 【補足】空の sessionId や未知の reason（'disk_full'）を持つ記録劣化イベントは拒否する。
     it('rejects malformed recording degradation events', () => {
       expect(
         asKnownDaemonEvent({
@@ -3733,6 +4178,7 @@ describe('PR 21 — auth device-flow events', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】session_snapshot が既知イベントとして絞り込めることを確認する。
     it('asKnownDaemonEvent narrows session_snapshot', () => {
       const event: DaemonEvent = {
         v: 1,
@@ -3748,6 +4194,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(known!.type).toBe('session_snapshot');
     });
 
+    // 【補足】スナップショットから sessionId、currentModelId、approvalMode が初期化されることを確認する。
     it('reducer seeds currentModelId and approvalMode from snapshot', () => {
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
@@ -3763,6 +4210,10 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.approvalMode).toBe('yolo');
     });
 
+    // 【補足】recordingDegraded の扱い:
+    // 1. スナップショットに recordingDegraded: true があれば反映する
+    // 2. 項目が無い（古いデーモンのスナップショット）なら既存の値を保つ
+    // 3. 明示的に false が来れば解除する
     it('uses snapshot recording state when present and preserves it for old daemons', () => {
       const degraded = reduceDaemonSessionEvent(
         createDaemonSessionViewState(),
@@ -3803,6 +4254,8 @@ describe('PR 21 — auth device-flow events', () => {
       expect(recovered.recordingDegraded).toBe(false);
     });
 
+    // 【補足】スナップショットの値が null（デーモン側でまだ不明）のときは、既に知っているモデル/モードを
+    // null で上書きしない。
     it('reducer does not overwrite model/mode with null snapshot values', () => {
       const initial = {
         ...createDaemonSessionViewState(),
@@ -3822,6 +4275,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.approvalMode).toBe('default');
     });
 
+    // 【補足】sessionId の無いスナップショットは不正として捨て、unrecognizedKnownEventCount に数える。
     it('drops malformed session_snapshot (missing sessionId)', () => {
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
@@ -3831,9 +4285,13 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.unrecognizedKnownEventCount).toBe(1);
     });
 
+    // 【補足】currentModelId が文字列でも null でもない（数値）スナップショットは捨てる。
+    // `42 as unknown as string` は、わざと不正な値を型チェックをすり抜けて渡すためのテスト用の二段キャスト。
     it('drops session_snapshot with a non-string currentModelId', () => {
       // Guards the reducer's `!= null` propagation: an unchecked non-string
       // would land in `state.currentModelId` and crash downstream string ops.
+      // リデューサーの `!= null` による値の伝播を守るためのもの: 検査されない文字列以外の値が
+      // `state.currentModelId` に入ると、後続の文字列操作がクラッシュする。
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
         type: 'session_snapshot',
@@ -3847,6 +4305,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.currentModelId).toBeUndefined();
     });
 
+    // 【補足】currentApprovalMode が文字列でない（オブジェクト）スナップショットも捨てる。
     it('drops session_snapshot with a non-string currentApprovalMode', () => {
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,
@@ -3861,6 +4320,7 @@ describe('PR 21 — auth device-flow events', () => {
       expect(state.approvalMode).toBeUndefined();
     });
 
+    // 【補足】recordingDegraded が boolean でない（文字列 'yes'）スナップショットも捨て、既定値 false のままにする。
     it('drops session_snapshot with a non-boolean recordingDegraded', () => {
       const state = reduceDaemonSessionEvent(createDaemonSessionViewState(), {
         v: 1,

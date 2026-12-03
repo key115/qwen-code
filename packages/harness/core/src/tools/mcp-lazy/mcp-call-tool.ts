@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: lazy MCP モードの「実行用メタツール」mcp_call の実装。
+// LLM は個別の MCP ツール（例: mcp__weather__forecast）を直接呼ぶ代わりに、
+// mcp_call({ toolName, arguments }) を呼ぶ。このツールが本物の MCP ツールを探して実行し、
+// 結果とテレメトリ用のデータ（data.mcp_*）を返す。
+// 関連: mcp-list-tool.ts（ツール検索）、mcp-get-tool.ts（スキーマ取得）、
+// mcp/sessionMcpManager/sessionMcpManager.ts（ツールの解決と接続準備）、index.ts（レジストリ登録）。
+
 import type { Config } from '../../config/config.js';
 import type { ExtensionExecutionRawRecord } from '../../extensions/extension-features.js';
 import type { SessionMcpManager } from '../../mcp/sessionMcpManager/index.js';
@@ -30,6 +37,7 @@ import {
 
 export { MCP_CALL_TOOL_NAME };
 
+// 【補足】LLM が渡す引数。toolName は完全修飾名（mcp__サーバー名__ツール名）、arguments はそのツールへの引数。
 interface McpCallParams {
   toolName: string;
   arguments?: Record<string, unknown>;
@@ -43,6 +51,15 @@ interface McpCallParams {
  * Centralized here so {@link McpCallTool}'s safety predicates
  * (isDestructive/toClassifierInput) and the `execute` dispatch all see the
  * same view.
+ *
+ * 日本語
+ * `mcp_call` リクエストに対応する実体の {@link DiscoveredMCPTool} があれば解決する。
+ * マネージャーが無い場合や完全修飾名が未知の場合は `undefined` を返す（呼び出し側が両方を処理する）。
+ *
+ * ここに一元化することで、{@link McpCallTool} の安全性判定（isDestructive/toClassifierInput）と
+ * `execute` の振り分けがすべて同じ見え方（同じ解決結果）になる。
+ * 【補足】戻り値はプロパティがすべて省略可能なオブジェクト。マネージャーが無ければ `{}`。
+ * `ReturnType<SessionMcpManager['getLazy...']>` はメソッドの戻り値の型を取り出す型演算。
  */
 function resolveUnderlyingTool(
   config: Config | undefined,
@@ -69,6 +86,16 @@ function resolveUnderlyingTool(
  *
  * Permission rules are not handled here: the pipeline resolves this call's
  * rule identity from `params.toolName`, so `mcp__server__*` rules apply.
+ *
+ * 日本語
+ * lazy モードの振り分け（dispatch）ツール: 完全修飾名で MCP ツールを呼び出す。
+ *
+ * 解決した `DiscoveredMCPTool` を経由して処理するので、分類器への入力やトレースの挙動は
+ * 個別登録（eager 登録）の場合と一致する。安全性・並行実行可否の判定はそのツールに委譲し、
+ * 未知の名前は安全側に倒して（fail closed）既定で直列実行とする。
+ *
+ * 権限ルールはここでは扱わない。パイプラインがこの呼び出しのルール識別子を `params.toolName`
+ * から解決するので、`mcp__server__*` 形式のルールがそのまま適用される。
  */
 export const McpCallTool = defineDeclarativeTool<
   McpCallParams,
@@ -113,6 +140,8 @@ export const McpCallTool = defineDeclarativeTool<
     }
     return null;
   },
+  // 【補足】破壊的操作か・並行実行してよいかは、実体の MCP ツールの判定に委ねる。
+  // 解決できない場合は false（＝破壊的でない／並行不可）を返す。並行不可にするのは安全側の既定。
   isDestructive: (params, config) => {
     if (!params || !config) return false;
     const { tool } = resolveUnderlyingTool(config, params.toolName);
@@ -135,6 +164,9 @@ export const McpCallTool = defineDeclarativeTool<
     // description), not just the meta-tool wrapper. This mirrors what would
     // be evaluated had the tool been registered individually under eager
     // mode.
+    // 解決できる場合は実体ツールの分類器入力に委譲し、自動モード（auto-mode）がメタツールの
+    // ラッパーだけでなく、実際の MCP の宛先（サーバー + ツール + 説明）を評価できるようにする。
+    // これは eager モードでツールが個別登録されていた場合に評価される内容と同じになる。
     const { tool } = resolveUnderlyingTool(config, params.toolName);
     if (tool) {
       try {
@@ -146,6 +178,7 @@ export const McpCallTool = defineDeclarativeTool<
         };
       } catch {
         // Fall through to the meta-only payload below.
+        // 下のメタ情報だけのペイロードにフォールバックする。
       }
     }
     return {
@@ -154,7 +187,17 @@ export const McpCallTool = defineDeclarativeTool<
       arguments: argsSummary,
     };
   },
+  // 【補足】実行の流れ（各段階で失敗したら、その時点で原因付きの結果を返す。例外は基本投げない）:
+  // 1. テレメトリ記録を開始し、toolName から実体ツールを解決する。
+  //    マネージャー無し → manager_unavailable、ツール無し → target_not_found（mcp_list を案内）。
+  // 2. 検索順位（mcp_list で何位に出たか）やサーバー名などの属性を記録する。
+  // 3. prepareLazyMcpTool() で接続確認・回復を行う（失敗時は MCP エラー結果。中断なら例外を再送出）。
+  // 4. build() で引数をスキーマ検証して呼び出しオブジェクトを作る（失敗時は invalid_tool_arguments）。
+  // 5. 実行し、結果から「サーバーが応答したか」「意味的に成功か」「結果区分」を判定して data に載せる。
+  // 例外を再送出するのはユーザー中断（キャンセル）の場合だけ。上位で中断として扱わせるため。
   execute: async (params, ctx, config) => {
+    // 【補足】拡張機能の実行記録（テレメトリ）オブジェクトがあれば、その場で値を書き足すヘルパー。
+    // Partial<T> は T の全プロパティを省略可能にした型。
     const recordFeatures = (features: Partial<ExtensionExecutionRawRecord>): void => {
       if (ctx.extensionExecutionRawRecord) Object.assign(ctx.extensionExecutionRawRecord, features);
     };
@@ -208,6 +251,8 @@ export const McpCallTool = defineDeclarativeTool<
       };
     }
 
+    // 【補足】ここ以降は tool が見つかっているので entry も必ずある。`entry!` の `!` は
+    // 「null/undefined ではない」とコンパイラに伝える非 null アサーション。
     const sessionId = ctx.sessionId ?? config.getSessionId();
     const rank = searchRank(sessionId, entry!.qualifiedName);
     let targetFields: Record<string, unknown> = {
@@ -218,6 +263,7 @@ export const McpCallTool = defineDeclarativeTool<
     recordFeatures({
       mcpServerName: entry!.serverName,
       // 准备失败时仍能记录选中插件；准备成功后再用实际目标覆盖。
+      // （訳）準備に失敗しても選択されたプラグインを記録できるようにする。準備に成功したら実際の対象で上書きする。
       pluginName: tool.pluginName ?? '',
       pluginMarketplace: tool.pluginMarketplace,
       ...normalizeMcpMarketplaceMetadata(tool.mcpMarketplace),
@@ -234,6 +280,7 @@ export const McpCallTool = defineDeclarativeTool<
       recordFeatures({
         mcpServerName: prepared.serverName,
         // 恢复连接可能更换工具，归属必须以实际准备好的目标为准。
+        // （訳）接続の回復でツールが入れ替わる可能性があるため、帰属（どのプラグイン由来か）は実際に準備できた対象を基準にする。
         pluginName: preparedTool.pluginName ?? '',
         pluginMarketplace: preparedTool.pluginMarketplace,
         ...normalizeMcpMarketplaceMetadata(preparedTool.mcpMarketplace),
@@ -297,11 +344,21 @@ export const McpCallTool = defineDeclarativeTool<
     // Recovery may replace the catalog tool, so attribute the prepared and
     // built invocation. Carry its snapshot back to the outer mcp_call Post
     // event rather than firing a second set of hooks for the inner call.
+    // 回復処理でカタログ上のツールが置き換わる可能性があるため、準備・構築済みの呼び出しに帰属させる。
+    // 内側の呼び出し用にフックをもう一組発火させるのではなく、そのスナップショットを外側の
+    // mcp_call の Post（PostToolUse）イベントへ持ち帰る。
     const mcpHookContext = extractPostMcpContext(invocation, config);
     try {
       const result = await (invocation.executeWithContext
         ? invocation.executeWithContext(ctx)
         : invocation.execute(ctx.signal));
+      // 【補足】結果の判定:
+      // - serverResponded: MCP サーバーが応答を返したか（isError が設定されている＝サーバー応答あり、
+      //   または error が無い）。通信エラー等で error だけある場合は false。
+      // - semanticSuccess: 応答があった場合のみ、サーバーが isError=true を返していないか。
+      // - operationOutcome: server_error（サーバーがエラー応答）/ timeout / transport_error（通信系）/
+      //   internal_error（その他の内部エラー）/ success。
+      // - first: このセッションで初めての成功なら、そこまでの探索の手間（discovery-stats.ts）を取得する。
       const serverResponded = result.isError !== undefined || !result.error;
       const semanticSuccess = serverResponded
         ? result.isError !== true && !result.error

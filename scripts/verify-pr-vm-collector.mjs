@@ -24,7 +24,36 @@
  * Never accepts tar archives, symlinks, file modes, device nodes, or
  * caller-supplied host paths. Any refusal, truncation, or timeout removes
  * every pending file and reports a non-complete `outputStatus`.
+ *
+ * 日本語
+ * ラウンドごとの Unix ドメインソケット（virtio-vsock またはプロバイダーゲートウェイのホスト側端点）
+ * 上で動く、サイズ上限付き・ファイル内容のみの成果物回収器（設計 D5）。
+ *
+ * プロトコル:
+ *   1. ハンドシェイク: ゲストが `guest-vsock-ready`（17 バイト）を送り、ホストが
+ *      `host-vsock-ack`（14 バイト）を返す。
+ *   2. フレーム: 1 バイトの ASCII 種別 + 4 バイトのビッグエンディアン uint32 長 + ペイロード:
+ *      - `H`: hello（`collector-v1` または `report-v1`）
+ *      - `B`: ファイル開始（8 バイトのビッグエンディアン uint64 サイズ + 階層なしの UTF-8 ファイル名）
+ *      - `C`: ファイルチャンク（生バイト列、maxChunkBytes 以下）
+ *      - `E`: ファイル終了（64 文字の小文字 16 進 SHA-256）
+ *      - `R`: ラウンド終了（ペイロード 0 バイト。保留中のファイルをまとめて確定する）
+ *   3. 応答: 成功時は `O` + 理由、拒否時は `E` + 理由。
+ *
+ * tar アーカイブ、シンボリックリンク、ファイルモード、デバイスノード、呼び出し側が指定する
+ * ホスト上のパスは決して受け付けない。拒否・途中切断・タイムアウトのいずれかが起きたら、
+ * 保留中のファイルをすべて削除し、complete 以外の `outputStatus` を報告する。
  */
+
+// 【補足】このファイルの役割:
+// `/verify-pr` の microVM（ゲスト）が作ったレポートやスクリーンショット等の成果物を、
+// ホスト側で安全に受け取って保管庫ディレクトリ（vault）へ保存する。ゲストは信頼しない前提なので、
+// ファイル名・サイズ・内容（制御文字や PNG シグネチャ）・ハッシュを全て検証し、
+// 「全部正しく届いたときだけ全部を確定」するトランザクション的な動きをする。
+// 利用元: scripts/verify-pr-vm-runner.mjs 等（CLI としても `node scripts/verify-pr-vm-collector.mjs
+// --socket ... --vault ...` で単独起動できる）。ゲスト側の送信実装は
+// scripts/verify-pr-vm-guest-runner.py。validateSocketPathLength() は
+// scripts/verify-pr-vm-channel.mjs からも import される。テストは scripts/tests/verify-pr-vm-collector.test.js。
 
 import { createHash } from 'node:crypto';
 import {
@@ -46,6 +75,13 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { isEntryPoint } from './lib/entry-point.js';
 
+// 【補足】公開定数:
+// - GREETING / ACK: ハンドシェイクの固定バイト列。
+// - LINUX_MAX_UDS_BYTES: Linux の sockaddr_un.sun_path は 108 バイト（終端 NUL 込み）なので 107。
+// - AUTHORITY_FILENAMES: ホストが「判定の根拠」として自分で書くファイル名。ゲストがこれらを
+//   送り込んで結果を偽装できないよう、大文字小文字を問わず受け付けない。
+// - RESERVED_SUBDIRS: evidence/（PNG 証跡）と logs/ はサブディレクトリ専用の名前空間。
+// - DEFAULT_ALLOWED_FILES: 最上位に置いてよいテキスト/JSON ファイル名の許可リスト。
 export const GREETING = Buffer.from('guest-vsock-ready', 'ascii');
 export const ACK = Buffer.from('host-vsock-ack', 'ascii');
 export const LINUX_MAX_UDS_BYTES = 107;
@@ -71,6 +107,8 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const VALID_HELLOS = new Set(['collector-v1', 'report-v1']);
 
+// 【補足】プロトコル違反などで回収を拒否するときに投げる専用例外。outputStatus（'rejected' 等）と
+// reason（応答に載せる理由文字列）を持ち、conn.on('data') の catch で failTransaction() に変換される。
 class CollectorRejected extends Error {
   constructor(outputStatus, reason) {
     super(reason);
@@ -84,6 +122,16 @@ class CollectorRejected extends Error {
  * `evidence/<NN>-<kebab>.png` screenshots, and `logs/<flat>.{log,txt,json}`
  * logs. Rejects traversal, backslashes, NUL, invalid UTF-8, deep nesting, and
  * host authority filenames (case-insensitively).
+ *
+ * 日本語
+ * 回収対象の相対パスを検証する。許可されるのは、契約で決まった最上位のテキスト/JSON ファイル、
+ * `evidence/<NN>-<kebab>.png` 形式のスクリーンショット、`logs/<フラット名>.{log,txt,json}` 形式のログのみ。
+ * パストラバーサル（..）、バックスラッシュ、NUL、不正な UTF-8、深い階層、
+ * ホストの権威ファイル名（大文字小文字を区別せず）は拒否する。
+ * 【補足】戻り値は `{ ok: true, name, kind: 'text'|'image'|'log', subdir, leaf }` または
+ * `{ ok: false, reason }`。例外を投げず結果オブジェクトで返すので、呼び出し側（'B' フレーム処理）が
+ * reason をそのまま拒否理由として使える。UTF-8 の往復変換で元のバイト列と一致するかを見て、
+ * 不正なバイト列（置換文字 U+FFFD に化ける）を検出している。
  */
 export function validateCollectorFilename(
   nameBytes,
@@ -143,6 +191,8 @@ export function validateCollectorFilename(
   return { ok: true, name: decoded, kind: 'text', subdir: null, leaf: decoded };
 }
 
+// 【補足】macOS（darwin）の sun_path は 104 バイトなので上限 103、Linux は 107。
+// パスが長すぎると listen() が失敗したり黙って切り詰められたりするため、事前に検査する。
 /** Checks that a Unix socket path fits within the OS sun_path byte budget. */
 export function validateSocketPathLength(
   socketPath,
@@ -161,6 +211,9 @@ export function validateSocketPathLength(
   return { ok: true, bytes, limit };
 }
 
+// 【補足】タブ（9）・LF（10）・CR（13）以外の制御文字と DEL（127）が含まれるか調べる。
+// テキスト成果物にエスケープシーケンス等を混ぜて、ホスト側の表示（端末や PR コメント）を
+// 細工されるのを防ぐ。
 function hasDisallowedControlByte(buf) {
   for (let i = 0; i < buf.length; i += 1) {
     const b = buf[i];
@@ -171,6 +224,7 @@ function hasDisallowedControlByte(buf) {
   return false;
 }
 
+// 【補足】応答フレーム（種別 1 バイト + uint32BE 長 + ASCII の理由）を組み立てる。
 function encodeReply(kind, reason) {
   const body = Buffer.from(reason, 'ascii');
   const hdr = Buffer.allocUnsafe(5);
@@ -183,6 +237,19 @@ function encodeReply(kind, reason) {
  * Starts a single-round bounded collector listener on `socketPath` and writes
  * committed files into `vaultDir`. Resolves once one guest transaction finishes
  * (or times out) and the listener closes cleanly without polling delays.
+ *
+ * 日本語
+ * `socketPath` で 1 ラウンド分の上限付き回収リスナーを起動し、確定したファイルを `vaultDir` に書き込む。
+ * ゲストとのトランザクションが 1 回終わる（またはタイムアウトする）と、リスナーがポーリング待ちなしで
+ * きれいに閉じた時点で完了する。
+ *
+ * 【補足】戻り値 `{ ready, done, close }`:
+ *   - ready: listen 完了で resolve する Promise。
+ *   - done: 回収結果 `{ outputStatus, reason, files, vaultEntries }` で resolve する Promise。
+ *     outputStatus は 'complete' / 'rejected' / 'truncated' / 'timeout' / 'incomplete' のいずれか。
+ *   - close(): ホスト側から打ち切る（outputStatus='incomplete'）。
+ * 受け付ける接続は 1 本だけ（2 本目以降は即切断）。acceptDeadlineMs 以内に接続がなければ
+ * 'accept-timeout'、接続後 readDeadlineMs 以内にラウンドが終わらなければ 'read-timeout'。
  */
 export function startCollectorServer({
   socketPath,
@@ -249,6 +316,8 @@ export function startCollectorServer({
   let cleanupActiveConnection = null;
   const server = createServer();
 
+  // 【補足】回収処理を一度だけ終了させる。サーバーを閉じてソケットファイルを削除し、
+  // vault の最終的な中身（空の予約サブディレクトリは削除）を一覧化して done を resolve する。
   const finish = (summary, { destroyActive = false } = {}) => {
     if (settled) return;
     settled = true;
@@ -264,6 +333,7 @@ export function startCollectorServer({
         unlinkSync(socketPath);
       } catch {
         // Already unlinked.
+        // （訳）すでに削除済み。
       }
       const vaultEntries = [];
       for (const entry of readdirSync(vaultDir).sort()) {
@@ -286,6 +356,7 @@ export function startCollectorServer({
               rmdirSync(sub);
             } catch {
               // Ignore cleanup failure.
+              // （訳）後始末の失敗は無視する。
             }
           } else {
             for (const child of children) {
@@ -311,6 +382,10 @@ export function startCollectorServer({
       clearTimeout(acceptTimer);
       acceptTimer = null;
     }
+    // 【補足】接続ごとの状態。stage は 'greeting' → 'hello' → 'frames' と進む状態機械。
+    // buffer は未処理の受信バイト、openFile は書き込み中のファイル、completed は 'E' で
+    // ハッシュ検証済みだが未確定（.pending のまま）のファイル群。draining/pendingReject は
+    // 大きすぎるフレームを少し読み捨ててから拒否するための状態。
     let stage = 'greeting';
     let buffer = Buffer.alloc(0);
     let openFile = null;
@@ -321,17 +396,21 @@ export function startCollectorServer({
     let drainTimer = null;
     let pendingReject = null;
 
+    // 【補足】未確定ファイル（書き込み中・検証済みの .pending）をすべて閉じて削除する。
+    // 失敗時に中途半端な成果物を vault に残さないため。
     const cleanupPending = () => {
       if (openFile !== null) {
         try {
           closeSync(openFile.fd);
         } catch {
           // Ignore close error.
+          // （訳）close の失敗は無視する。
         }
         try {
           unlinkSync(openFile.partial);
         } catch {
           // Ignore unlink error.
+          // （訳）削除の失敗は無視する。
         }
         openFile = null;
       }
@@ -340,6 +419,7 @@ export function startCollectorServer({
           unlinkSync(item.partial);
         } catch {
           // Ignore unlink error.
+          // （訳）削除の失敗は無視する。
         }
       }
       completed.length = 0;
@@ -368,6 +448,7 @@ export function startCollectorServer({
       cleanupPending();
     };
 
+    // 【補足】トランザクションを失敗で終える。未確定ファイルを全削除し、`E` 応答を送って finish()。
     const failTransaction = (outputStatus, reason) => {
       if (finished) return;
       finished = true;
@@ -382,6 +463,9 @@ export function startCollectorServer({
       finish({ outputStatus, reason, files: [] });
     };
 
+    // 【補足】受信バッファからフレームを取り出せるだけ取り出して処理する。データが足りなければ
+    // return して次の 'data' イベントを待つ（TCP/UDS はメッセージ境界を保証しないため）。
+    // 違反は CollectorRejected を throw し、呼び出し元の catch で failTransaction() に変換する。
     const processBuffer = () => {
       while (!finished) {
         if (draining > 0) {
@@ -416,6 +500,8 @@ export function startCollectorServer({
         const kind = String.fromCharCode(buffer[0]);
         const length = buffer.readUInt32BE(1);
 
+        // 【補足】大きすぎるフレーム: 即座に切断すると未読データで RST になり、ゲストが拒否理由を
+        // 受け取れない。そこで最大 maxOversizeDrainBytes だけ読み捨ててから（最長 200ms 待つ）拒否する。
         if (length > maxFrameBytes) {
           buffer = buffer.subarray(5);
           const bounded = Math.min(length, maxOversizeDrainBytes);
@@ -448,6 +534,9 @@ export function startCollectorServer({
           continue;
         }
 
+        // 【補足】'B'（ファイル開始）: サイズ上限・ファイル名・ファイル数・合計サイズ・重複を検証し、
+        // `<名前>.pending` を O_EXCL | O_NOFOLLOW で新規作成する（既存ファイルやシンボリックリンクを
+        // 経由した上書きを防ぐ）。BigInt はペイロードの uint64 を正確に読むため（JS の number は 2^53 まで）。
         if (kind === 'B') {
           if (openFile !== null || length < 9) {
             throw new CollectorRejected('rejected', 'unexpected-frame');
@@ -511,6 +600,8 @@ export function startCollectorServer({
             remaining: size,
             digest: createHash('sha256'),
           };
+          // 【補足】'C'（チャンク）: PNG なら先頭 8 バイトがマジックナンバーか確認し、テキストなら
+          // 制御文字を拒否。書き込みつつ SHA-256 を更新し、残りバイト数を減らす。
         } else if (kind === 'C') {
           if (openFile === null) {
             throw new CollectorRejected('rejected', 'unexpected-frame');
@@ -546,6 +637,8 @@ export function startCollectorServer({
             openFile.digest.update(payload);
             openFile.remaining -= length;
           }
+          // 【補足】'E'（ファイル終了）: 宣言サイズ分を受け取ったか、ハッシュが一致するかを検証し、
+          // completed に移す。この時点ではまだ .pending のまま（確定は 'R' で行う）。
         } else if (kind === 'E') {
           if (openFile === null || length !== 64) {
             throw new CollectorRejected('rejected', 'unexpected-frame');
@@ -574,6 +667,8 @@ export function startCollectorServer({
           });
           totalBytes += openFile.declaredSize;
           openFile = null;
+          // 【補足】'R'（ラウンド終了）: 全 .pending を本来の名前へ rename して確定し、`O complete` を返す。
+          // ここまで来て初めて成果物が vault に現れる（全部成功か全部失敗かのトランザクション）。
         } else if (kind === 'R') {
           if (length !== 0 || openFile !== null || completed.length === 0) {
             throw new CollectorRejected('rejected', 'unexpected-frame');
@@ -629,6 +724,8 @@ export function startCollectorServer({
     });
   });
 
+  // 【補足】listen 完了で resolve。ソケットを 0600 にし、指定があれば VMM ユーザーへ chown して、
+  // ゲスト（VMM プロセス）だけが接続できるようにする。同時に acceptDeadlineMs のタイマーを開始する。
   const ready = new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(socketPath, () => {
@@ -668,6 +765,9 @@ export function startCollectorServer({
   };
 }
 
+// 【補足】CLI エントリーポイント。引数を解析して startCollectorServer() を起動し、準備完了を
+// `VERIFY_PR_COLLECTOR_READY socket=...` 行で stdout に通知する（親プロセスがこの行を待つ想定【推測】）。
+// 結果 JSON を stdout（と --summary-out）へ出し、complete なら終了コード 0、それ以外は 1、引数エラーは 2。
 async function main(argv) {
   let socketPath = null;
   let vaultDir = null;
@@ -769,6 +869,8 @@ async function main(argv) {
   return summary.outputStatus === 'complete' ? 0 : 1;
 }
 
+// 【補足】このファイルが直接 `node` で実行されたときだけ main() を走らせる（import された場合は走らない）。
+// Python の `if __name__ == '__main__':` に相当する。
 if (isEntryPoint(import.meta.url, process.argv[1])) {
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code;

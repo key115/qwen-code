@@ -9,6 +9,19 @@ use std::collections::HashSet;
 use cua_driver_testkit::{driver_binary, RawDriver};
 use serde_json::json;
 
+// 【補足】このファイルの役割: 権限ポリシーファイル（CUA_DRIVER_POLICY_FILE で指定する YAML）が、
+// ツールの「呼び出し可否」だけでなく MCP の tools/list（エージェントに見せるツール一覧）にも反映されることを確認する。
+// - 拒否されたツールを一覧に載せたままだと、LLM が使えないツールを選んで無駄な呼び出しを繰り返してしまう。
+// - 一方、条件付き許可（allow.rules + constraints）のツールは引数次第で使えるので、一覧から消してはいけない。
+// - #![cfg(any(...))] は Rust の条件付きコンパイル。Linux/macOS/Windows のいずれかでのみこのファイルがビルドされる。
+
+// 【補足】手順:
+// 1. 一時ディレクトリにポリシー YAML を書く（get_config=無条件許可、get_window_state=pid 制約付き許可、list_apps=拒否）。
+// 2. ドライバーのバイナリが未ビルドなら何もせず終了（実質スキップ）。
+// 3. ポリシーを環境変数で渡してドライバーを起動し、initialize → tools/list を送る。
+// 4. 一覧に get_config と get_window_state があり、list_apps が無いことを確認する。
+// 5. 一覧に無い list_apps をあえて直接呼び、"Permission denied" で拒否されること（一覧から隠すだけで
+//    呼び出しチェックが抜けていないこと）を確認する。
 #[test]
 fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
     let directory = tempfile::tempdir().expect("temporary policy directory");
@@ -40,6 +53,8 @@ fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
 
     driver.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     let response = driver.recv();
+    // 【補足】応答 JSON の result.tools 配列から name だけを集めて集合（HashSet、Java の Set<String> 相当）にする。
+    // filter_map は「Some の要素だけ残す map」。name が文字列でないツールは黙って除外される。
     let names: HashSet<&str> = response["result"]["tools"]
         .as_array()
         .expect("tools/list tools array")

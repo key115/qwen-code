@@ -7,9 +7,20 @@
 
 /**
  * Re-export barrel for tool name constants and the unified CORE_TOOL_SET.
+ *
+ * 日本語
+ * ツール名定数と統一ツール宣言集 CORE_TOOL_SET をまとめて再エクスポートする「バレル（barrel）」ファイル。
  */
 
+// 【補足】このファイルの役割:
+// バレルとは、複数モジュールの export を 1 か所から import できるようにする TypeScript/JS の慣習
+// （Java のパッケージに近い窓口役だが、実体は単なる再エクスポート）。
+// 実際の定義は base-declarations.ts（名前定数）と model-family-sets/core-tool-set.ts（ツール宣言）。
+// 利用例: tools/read-file.ts、tools/enter-plan-mode.ts、tools/sleep.ts が CORE_TOOL_SET を、
+// tools/tool-names.ts が名前定数をここから import する。
+
 // Re-export names for compatibility
+// 互換性維持のため名前定数を再エクスポートする
 export {
   GLOB_TOOL_NAME,
   GREP_TOOL_NAME,
@@ -59,6 +70,7 @@ export {
   VIDEO_GEN_RETRIEVE_DISPLAY_NAME,
   VIDEO_GEN_RETRIEVE_PARAM_VIDEO_ID,
   // Shared parameter names
+  // 共有パラメータ名
   PARAM_FILE_PATH,
   PARAM_DIR_PATH,
   PARAM_PATTERN,
@@ -68,11 +80,13 @@ export {
   PARAM_FILE_FILTERING_OPTIONS,
   PARAM_DESCRIPTION,
   // Tool-specific parameter names
+  // ツール固有のパラメータ名
   READ_FILE_PARAM_OFFSET,
   READ_FILE_PARAM_LIMIT,
   READ_FILE_PARAM_PAGES,
   WRITE_FILE_PARAM_CONTENT,
   // Grep/glob parameter names (ripgrep variant)
+  // Grep/Glob のパラメータ名（ripgrep 版）
   GLOB_PARAM_PATH,
   GREP_PARAM_PATH,
   GREP_PARAM_GLOB,
@@ -88,6 +102,7 @@ export {
   GREP_PARAM_OFFSET,
   GREP_PARAM_MULTILINE,
   // Legacy grep parameter names (kept for non-ripgrep grep_search variant)
+  // 旧形式の grep パラメータ名（ripgrep を使わない grep_search 版のために残している）
   GREP_PARAM_INCLUDE_PATTERN,
   GREP_PARAM_EXCLUDE_PATTERN,
   GREP_PARAM_NAMES_ONLY,
