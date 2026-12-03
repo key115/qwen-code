@@ -49,6 +49,21 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+// 【補足】このファイルの役割: 「ターン（turn）＝利用者の 1 回のメッセージに対するエージェントの 1 回の応答処理」を、
+// Hosted Harness（エージェントを実際に動かす外部ランタイム、HarnessConnector 経由で操作）上で実行させ、
+// 完了まで見届ける中核の調整役（コーディネーター）。制御プレーン（control plane）で最も複雑なクラス。
+// 主な責務:
+//   1. ターンの処理権（リース lease）を DB で取得・定期更新し、複数レプリカで同じターンを二重実行しない
+//   2. ランタイム（作業環境）の準備 → Harness へのセッション接続（attach）→ プロンプト送信（admission）
+//   3. Harness からのイベントストリームを読み、HarnessEventProjector で公開イベントに変換して DB に保存
+//   4. 失敗の分類と再試行（指数バックオフ、受理前/受理後で別の再試行上限）、恒久的な失敗の確定
+//   5. キャンセル（受理済みターンの取り消し）、Harness 障害時の「復旧待ち（park）」と再開
+// 主な呼び出し元:
+//   - ManagedAgentService（ターン投入後の dispatch()、取り消しの cancel()、セッション作成時の warmSession()）
+//   - ManagedActionService / ManagedTaskCancelService / SessionLifecycleService（dispatch()）
+//   - SessionRecoveryService（運用者の再検査 recheckRecovery()）
+//   - @Scheduled の recoverExpiredTurns()（リース切れ・復旧待ち・保持中キャンセルの定期回収）
+// コメント中の「R6-1」「D9a」「#17543」等は、設計レビューの指摘番号・設計判断番号・Issue 番号を指す。
 @Component
 public class HarnessCoordinator {
     // The one 409 whose wait provably ends on its own: a fenced
@@ -117,9 +132,13 @@ public class HarnessCoordinator {
     // consecutive_failures で判定するため、最後が上限付きの待機なら、そこまでにどの種類の待機があっ
     // たかを問わず、進捗なしの連続回数全体に上限がかかる。種類別のカウンターはない。予算がゼロでも下限
     // を 1 とし、1 回の世代交代なら再接続できるようにする（レビュー第 1 回 R1-1、R1-8）。
+    // 【補足】つまり「進捗なしの連続失敗が (再試行予算 × 4) に達したら、待機系の免除をやめて失敗として扱う」。
     private static final int WAIT_CHURN_BUDGET_FACTOR = 4;
     private static final Logger LOG = LoggerFactory.getLogger(
             HarnessCoordinator.class);
+    // 【補足】主な依存: store=ターン/セッション状態の DB アクセス、harness=Hosted Harness への接続、
+    // projector=イベント変換、runtimeWarmer=ランタイム（作業環境）の事前起動、executor=バックグラウンド実行用スレッドプール。
+    // 下の Duration/int 群は設定（ManagedAgentSettings）から読むリース・再試行・イベントバッチの各パラメータ。
     private final AgentStateStore store;
     private final HarnessConnector harness;
     private final HarnessEventProjector projector;
@@ -139,6 +158,8 @@ public class HarnessCoordinator {
     private final boolean sessionCreateWarm;
     @Value("${qwen.managed-agent.event-ingest.enabled:false}")
     private boolean eventIngestEnabled;
+    // 【補足】runner: 同一ターンの二重起動を防ぐ dispatchOnce() と、リースの定期更新を行う補助クラス。
+    // owner: このプロセスを表すリース所有者 ID。cancellations: このプロセスで取り消し処理中のターンの集合。
     private final LeaseRenewalRunner runner =
             new LeaseRenewalRunner("managed-agent-dispatch-lease");
     private final String owner = runner.owner();
@@ -157,6 +178,8 @@ public class HarnessCoordinator {
     // まで、この間隔でキャンセルを再送する。
     private static final Duration HELD_CANCEL_PACE = Duration.ofSeconds(5);
 
+    // 【補足】コンストラクタでは設定値を読み込み、矛盾する設定（0 以下の時間、受理後の再試行上限 < 受理前の上限、
+    // 更新間隔がリース期間の半分超など）を起動時に IllegalStateException で拒否する（fail fast: 誤設定で動き続けない）。
     public HarnessCoordinator(AgentStateStore store,
             HarnessConnector harness, HarnessEventProjector projector,
             RuntimeWarmer runtimeWarmer, @Qualifier("managedAgentExecutor") ExecutorService executor,
@@ -234,17 +257,22 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】ターンの実行を開始する（非同期）。同じキー（テナント/セッション/ターン）の処理が既に走っていれば何もしない。
     public void dispatch(String tenantId, String sessionId, String turnId) {
         runner.dispatchOnce(executor, key(tenantId, sessionId, turnId),
                 () -> coordinate(tenantId, sessionId, turnId));
     }
 
+    // 【補足】ターンを取り消す。dispatch() で通常の処理ループにも取り消し状態を拾わせつつ、
+    // 既に Harness に受理済みの場合に備えて cancelAdmittedTurn() を別スレッドでも実行する。
     public void cancel(String tenantId, String sessionId, String turnId) {
         dispatch(tenantId, sessionId, turnId);
         executor.execute(() -> cancelAdmittedTurn(tenantId, sessionId,
                 turnId, false));
     }
 
+    // 【補足】セッション作成直後にランタイム（作業環境）を事前起動（warm）しておき、最初のターンの待ち時間を減らす。
+    // 機能が無効・ワークツリー（作業ディレクトリ）未準備なら何もしない。失敗してもログだけ（ターン実行時に改めて準備される）。
     public void warmSession(String tenantId, String sessionId) {
         if (!sessionCreateWarm || !runtimeWarmer.isEnabled()
                 || !harness.isWorkspaceFilesAvailable() || !worktreeReady(tenantId, sessionId)) {
@@ -278,6 +306,11 @@ public class HarnessCoordinator {
                 tenantId, sessionId, error);
     }
 
+    // 【補足】既定 1 秒ごとの定期回収。Harness が使えるときだけ、各 50 件まで:
+    //   1. findDispatchable: リースが切れた（担当プロセスが落ちた等）・再試行時刻が来たターン → dispatch() で再実行
+    //   2. findRuntimeRecoveryParked: ランタイム障害で「復旧待ち」に置いたターン → recoverParkedRuntime()
+    //   3. findPullHeldCancels: プル方式の保持者がまだ持っている取り消し中ターン → 取り消しを再送
+    // これにより、プロセス再起動やイベントの取りこぼしがあっても最終的にターンが決着する（自己修復）。
     @Scheduled(scheduler = "managedAgentScheduler", fixedDelayString =
             "${qwen.managed-agent.dispatch.scan-delay:1s}")
     public void recoverExpiredTurns() {
@@ -297,6 +330,8 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】運用者の再検査要求（SessionRecoveryService.recheck() から）。DB に再検査要求を記録できたら、
+    // 取り消し中なら dispatch()、ランタイム復旧ブロック中なら recoverParkedRuntime() を別スレッドで実行する。
     public boolean recheckRecovery(String tenantId, String sessionId, String turnId) {
         if (!store.requestRecoveryRecheck(tenantId, sessionId, turnId)) {
             return false;
@@ -317,6 +352,16 @@ public class HarnessCoordinator {
         runner.close();
     }
 
+    // 【補足】dispatch() から別スレッドで呼ばれる、1 ターンの処理の入口。
+    //   1. claimTurn() で DB 上のリースを取得（他プロセスが持っていれば何もしない）
+    //   2. リースを renewInterval ごとに更新するタスクを開始。更新に失敗したら leaseLost を立てる
+    //      （以降の処理は requireLease() 等で leaseLost を確認し、所有権を失ったら即座に手を引く）。
+    //      更新に成功するたびに cancelAdmittedTurn(..., true) も呼び、実行中に取り消し要求が来ていないかを確認する
+    //   3. runClaimed() で実際の実行を行う。接続喪失（HarnessAttachmentLostFailure）なら 1 回だけ最初からやり直す
+    //   4. 例外の種類ごとに「恒久的失敗（failTerminally）」「再試行（transientFailure）」「保留（block/park）」へ振り分ける
+    //   5. finally で更新タスクを止め、ターンが決着していなければリースを手放す（次の定期回収で再実行される）
+    // submissionAttempted: Harness へプロンプト送信を試みたか（受理前/受理後で再試行上限が変わる）。
+    // recoveryPath: 以前 Harness に接続済みのセッションを「引き継ぎロード」で再接続する経路か。
     private void coordinate(String tenantId, String sessionId,
             String turnId) {
         TurnRecord claimed = store.claimTurn(tenantId, sessionId, turnId,
@@ -350,6 +395,8 @@ public class HarnessCoordinator {
                 // 無条件に再実行してはならない。
                 terminal = runClaimed(current, leaseLost, submissionAttempted, recoveryPath);
             }
+        // 【補足】ここから下は例外の種類ごとの振り分け。Java の catch は上から順に評価されるので、
+        // より具体的な例外を先に、汎用の RuntimeException を最後に置いている。
         } catch (HarnessCapabilityFailure error) {
             terminal = failTerminally(claimed, error.getCode(),
                     "Hosted Harness capability policy changed.", error);
@@ -432,6 +479,7 @@ public class HarnessCoordinator {
             terminal = transientFailure(claimed,
                     submissionAttempted.get(), error, recoveryPath.get());
         } catch (HarnessProtocolFailure error) {
+            // 【補足】Harness の応答がプロトコル違反（形式不正）→ 再試行しても直らないので即座に恒久的失敗。
             terminal = failTerminally(claimed, "hosted_harness_protocol_error",
                     "Hosted Harness returned an invalid protocol response.",
                     error);
@@ -482,6 +530,8 @@ public class HarnessCoordinator {
                     && "takeover_unrecovered".equals(
                             error.getBodyField("reason"))) {
                 terminal = blockWorkflowRecovery(claimed, leaseLost);
+            // 【補足】409 以外の 4xx（リクエスト自体が不正）は再試行しても同じなので恒久的失敗にする。
+            // 409（競合）と 5xx は下の else で一時的失敗として再試行する。
             } else if (error.getStatusCode() >= 400
                     && error.getStatusCode() < 500
                     && error.getStatusCode() != 409) {
@@ -532,6 +582,8 @@ public class HarnessCoordinator {
                                         .equals(errorCode));
             }
         } catch (RuntimeBrokerException error) {
+            // 【補足】ランタイムブローカー（作業環境の割り当て役）の失敗。未送信かつ再試行不可なら恒久的失敗、
+            // それ以外は再試行。最後の RuntimeException はその他すべての想定外エラーで、再試行に回す。
             terminal = !submissionAttempted.get() && !error.isRetryable()
                     ? failTerminally(claimed, error.getCode(),
                             error.getMessage(), error)
@@ -548,6 +600,15 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】リース取得済みの 1 ターンを実際に実行する本体（非常に長いメソッド）。戻り値 true=ターンが決着した
+    // （完了・失敗・取り消しが DB に確定した）、false=未決着（リースを手放し、後で再実行）。大まかな流れ:
+    //   1. 事前チェック: ワークツリー未準備・Harness 復旧ブロック・ランタイム復旧ブロック・ワークフロー復旧ブロック・
+    //      ワークスペースのファイル機能停止 などを処理
+    //   2. 取り消し中で Harness に未送信なら、ローカルだけで取り消しを確定して終了
+    //   3. prepareRuntime(): ランタイム（作業環境）を準備
+    //   4. Harness にセッションを接続（新規は createOrLoad、接続歴があれば recoverManagedRuntime の引き継ぎロード）
+    //   5. 既に受理済み・確定済みの入力があれば重複送信せずに再生（replay）、無ければプロンプトを送信（admission）
+    //   6. consumeStream(): イベントストリームを読み、変換・保存し、ターン終了イベントで決着させる
     private boolean runClaimed(TurnRecord claimed,
             AtomicBoolean leaseLost, AtomicBoolean submissionAttempted,
             AtomicBoolean recoveryPath) {
@@ -604,6 +665,8 @@ public class HarnessCoordinator {
             return fail(claimed, "workspace_unavailable",
                     "Hosted Workspace execution is not available.");
         }
+        // 【補足】取り消し中（CANCELLING）のターンで、Harness 側に痕跡が無い（epoch 未記録・送信未試行）なら、
+        // Harness に問い合わせるまでもなく DB だけで取り消しを確定できる（早期の高速キャンセル）。
         if ("CANCELLING".equals(claimed.status())
                 && claimed.harnessEventEpoch() == null
                 && !claimed.submissionAttempted()) {
@@ -624,6 +687,9 @@ public class HarnessCoordinator {
             return false;
         }
         requireLease(leaseLost);
+        // 【補足】用語: bootId（世代 generation）= Harness プロセスの起動ごとの ID。Harness が再起動すると変わる。
+        // epoch = Harness が発行するイベント列の系列 ID、lastEventId（処理済み位置 watermark）= その系列で取り込み済みの
+        // 最後のイベント番号。セッションに bootId が記録済み＝以前どこかの Harness に接続したことがある、を意味する。
         Attachment attachment;
         if (session.harnessBootId() != null) {
             // A previously attached Session may hold a parked Turn; the
@@ -647,6 +713,11 @@ public class HarnessCoordinator {
                     "A prior tool execution has an unknown outcome; the"
                             + " Session was blocked without replaying it.");
         }
+        // 【補足】ここから 3 分岐:
+        //   (A) runtimeRecovery あり かつ（取り消し中 or 既に epoch 記録済み）→ 保留中の実行を続行（continue）または取り消し
+        //   (B) 取り消し中 → 元のターンに取り消しを送り、接続時の epoch を採用
+        //   (C) 通常 → 世代を DB にバインド（CAS: 比較して一致したときだけ更新）し、未送信ならプロンプトを送信
+        // いずれも最後にイベントストリームを開いて consumeStream() で結果を取り込む（または Harness 側へ処理を引き渡す）。
         TurnRecord current;
         boolean recoveredCancellation = false;
         boolean cancelledOnAttach = false;
@@ -969,10 +1040,15 @@ public class HarnessCoordinator {
             requireLease(leaseLost);
             current = store.findTurn(claimed.tenantId(),
                     claimed.sessionId(), claimed.turnId()).orElseThrow();
+            // 【補足】epoch が未記録＝まだプロンプトを Harness に送っていない（または応答を受け取れなかった）。
+            // 送信前に「送信を試みた」印を DB に書いておく。これにより、送信直後にプロセスが落ちても
+            // 再実行時に「受理されたかもしれない」と分かり、無条件の二重送信を避けられる。
             if (current.harnessEventEpoch() == null) {
                 store.markSubmissionAttempted(current.tenantId(),
                         current.sessionId(), current.turnId(), owner);
                 submissionAttempted.set(true);
+                // 【補足】ingest=true は「イベント取り込み（push）方式」: Harness がイベントを制御プレーンへ直接送ってくる。
+                // false なら従来の「ストリーム（pull）方式」: このクラスが SSE ストリームを開いて読みに行く。
                 boolean ingest = eventIngestEnabled && harness.supportsEventIngest();
                 Admission admission = null;
                 try {
@@ -1102,6 +1178,8 @@ public class HarnessCoordinator {
                 && !recoveredCancellation && !cancelledOnAttach) {
             cancelOriginalTurn(session, current);
         }
+        // 【補足】別の Harness インスタンスがこのセッションのイベント送信を担っている（プル保持者 holder がいる）なら、
+        // ここでストリームを開かずに、その保持者へリースを引き渡す。いなければ処理済み位置からストリームを開いて読む。
         String holder = harness.pullHolderBoot(session.tenantId(), session.sessionId());
         if (holder != null) {
             return handOffToHolder(current, holder, leaseLost);
@@ -1116,6 +1194,8 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】Harness 側で復旧がブロックされた（HARNESS_RECOVERY_BLOCKED）ターンを「観測だけ」する。
+    // 新たな送信や続行はせず、観測用ストリームでイベントを取り込み、Harness がブロックを解消して終端に至るのを待つ。
     private boolean observeBlockedHarness(TurnRecord turn, SessionRecord session,
             AtomicBoolean leaseLost) {
         long lastEventId = turn.harnessLastEventId() == null ? 0 : turn.harnessLastEventId();
@@ -1176,6 +1256,17 @@ public class HarnessCoordinator {
         return true;
     }
 
+    // 【補足】イベントストリームを読み、DB に記録していくループ（pull 方式の中心）。仕組み:
+    //   - 読み取りは別スレッド（readStream）が行い、有界キュー incoming（BlockingQueue）に詰める。
+    //     このスレッドはキューから取り出して HarnessEventRecorder に渡す（生産者-消費者パターン）。
+    //     読み取りを分けることで、ブロッキングする stream.next() を待ちながらも、時間ベースの処理を挟める。
+    //   - recorder はイベントをバッチにまとめ、件数/バイト数の上限か batchInterval 経過で flush（DB 書き込み）する。
+    //   - 15 秒ごとに未書き込み分を flush し、キューが空なら「Harness 側で復旧がブロックされていないか」を問い合わせ、
+    //     ブロックされていれば HARNESS_RECOVERY_BLOCKED に置いて終了する（ストリームが無言のまま止まるのを防ぐ）。
+    //   - recorder.accept() が true（ターン終了イベントを記録）なら決着として true を返す。
+    //   - ストリームが終端イベント無しで終わったら、アクション（利用者の承認待ち）で一時停止中なら park して true、
+    //     そうでなければ異常として例外（呼び出し元で再試行に回る）。
+    // 時刻に System.nanoTime() を使うのは、壁時計の変更に影響されない経過時間計測のため（Java と同じ）。
     private boolean consumeStream(TurnRecord turn, String bootId,
             SourceStream stream, AtomicBoolean leaseLost) {
         int capacity = Math.max(128, batchMaxEvents * 2);
@@ -1262,6 +1353,8 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】読み取りスレッド本体。イベントを 1 件ずつキューへ入れ、正常終了なら end=true、例外なら error 付きの
+    // 項目を入れて消費側に伝える。消費側の finally で reader.cancel(true) されると割り込み（interrupt）で終わる。
     private static void readStream(SourceStream stream,
             BlockingQueue<StreamItem> incoming) {
         try {
@@ -1281,6 +1374,8 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】次の項目を待つ。待ち時間は「バッチが空なら次の状態確認まで、空でなければ flush 予定時刻か状態確認の早い方」。
+    // 時間切れなら null を返し、呼び出し側で flush する。
     private StreamItem take(BlockingQueue<StreamItem> incoming,
             boolean batchEmpty, long flushAt, long statusAt) {
         try {
@@ -1294,10 +1389,13 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】キューに流す 1 項目。event / error / end（ストリーム終了）のいずれか 1 つを表す。
     private record StreamItem(SourceEvent event, RuntimeException error,
             boolean end) {
     }
 
+    // 【補足】ランタイムの起動を開始し、公開イベント environment.provisioning を（重複なしで）記録する。
+    // 戻り値の CompletableFuture（Java の非同期結果）で完了を待てる。機能無効なら null。
     private CompletableFuture<Void> warmRuntime(SessionRecord session,
             TurnRecord turn) {
         if (!runtimeWarmer.isEnabled()) {
@@ -1317,6 +1415,11 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】ターン送信前にランタイム（ワークスペースの作業環境）が使える状態になるまで待つ。
+    // ワークスペースなし・送信済み・機能無効なら待たずに true。待機ループ（最大 preparationTimeout）:
+    //   1. 毎回リースと状態を確認。所有権を失った/終了済みなら false。取り消し中なら送信前取り消しを確定して false
+    //   2. 起動完了を最大 1 秒ずつ待つ（待つ間も 1. を繰り返すため）
+    //   3. 再試行可能な失敗なら retryInitialDelay 後に起動をやり直す。再試行不可・タイムアウトなら例外
     private boolean prepareRuntime(SessionRecord session, TurnRecord turn,
             AtomicBoolean leaseLost) {
         long started = System.nanoTime();
@@ -1407,6 +1510,8 @@ public class HarnessCoordinator {
         return false;
     }
 
+    // 【補足】ランタイム起動の結果を公開イベント（environment.ready / environment.failed 等）として記録する。
+    // macOS の識別プローブのタイムアウトは利用者向けには出さず、ログだけにする。
     void runtimeWarmResult(SessionRecord session, TurnRecord turn,
             Throwable error) {
         if (error != null && identityProbeTimedOut(error)) {
@@ -1430,6 +1535,9 @@ public class HarnessCoordinator {
                 "runtime:" + suffix + ":" + turn.turnId());
     }
 
+    // 【補足】Harness に「元のターンの取り消し」を送る。ワークスペースなしのセッションはセッション単位、
+    // ありならプロンプト ID 指定で取り消す（遅れて届いても後続ターンを止めないため）。
+    // recoverOriginalCancellation() は取り消し用の引き継ぎロード（以前の世代が持っていたターンを取り消すための再接続）。
     private void cancelOriginalTurn(SessionRecord session, TurnRecord turn) {
         if (session.workspace() == null) {
             harness.cancel(session.tenantId(), session.sessionId());
@@ -1444,6 +1552,13 @@ public class HarnessCoordinator {
                 : harness.recoverManagedCancellation(session.tenantId(), session.sessionId(), turn.promptId());
     }
 
+    // 【補足】Harness に受理済み（epoch 記録済み）の取り消し中ターンへ、取り消しを届ける。呼ばれる場面:
+    //   - cancel() から直接（renewalDriven=false: 毎回送る）
+    //   - coordinate() のリース更新成功のたび（renewalDriven=true: epoch ごとに 1 回だけ送るよう cancellations で制御）
+    //   - recoverExpiredTurns() の保持中キャンセル再送
+    // プル保持者が持つターンは保持者経由で送る（HELD_CANCEL_PACE の間隔制限付き）。通常の取り消しが
+    // コード付き 409 で拒否された場合（以前の世代の保留ターン）は、TAKEOVER_LOAD_MIN_INTERVAL_MS 間隔で
+    // 取り消し用の引き継ぎロードを行う。失敗はログだけにして、次の契機で再試行する。
     private void cancelAdmittedTurn(String tenantId, String sessionId,
             String turnId, boolean renewalDriven) {
         try {
@@ -1597,6 +1712,8 @@ public class HarnessCoordinator {
     // 次のターンを止めない。処理権の取得後に受付が完了した可能性があるので、行を読み直す。epoch
     // がなければキャンセルを許可できない。送信済みの印だけでは入力が拒否され、受付に至らなかった可能性
     // もある。
+    // 【補足】戻り値 true=「Harness 側の実行は止まった/確定済みと確認できた（安心して FAILED を書ける）」、
+    // false=確認できない（呼び出し元 fail() は FAILED を書かずに保留や再試行に回す）。
     private boolean cancelAdmittedTurnBeforeTerminalFail(TurnRecord turn,
             boolean recoveryBlocked) {
         try {
@@ -1668,12 +1785,15 @@ public class HarnessCoordinator {
         }
     }
 
+    // 【補足】リースを失っていたら例外で処理を中断させる。DB 書き込みや Harness 呼び出しの前後で頻繁に呼び、
+    // 所有権を失ったプロセスがターンの状態を書き換えないようにする（二重実行・競合書き込みの防止）。
     private static void requireLease(AtomicBoolean leaseLost) {
         if (leaseLost.get()) {
             throw new IllegalStateException("Turn dispatch lease was lost");
         }
     }
 
+    // 【補足】Harness の復旧状態を問い合わせ、このターンのプロンプトの入力が確定済み（settled）かつ続行可能かを確認する。
     private boolean inputSettlementConfirmed(SessionRecord session, TurnRecord turn) {
         HarnessConnector.RecoveryStatus status = harness.inspectRecovery(
                 session.tenantId(), session.sessionId(), turn.promptId());
@@ -1681,6 +1801,9 @@ public class HarnessCoordinator {
                 && status.inputSettled() && status.continuationReady();
     }
 
+    // 【補足】Harness 側で既に確定しているターンの結果を、ジャーナルの再生（ストリームの読み直し）で DB に取り込む。
+    // 接続情報（キャッシュ済みの attachment）から epoch と世代を合わせ直してからストリームを開く。
+    // 取り込めなければ、取り消し中なら再試行、それ以外は復旧待ち（park）に置く。
     private boolean replaySettledTurn(TurnRecord turn, String diagnostic) {
         try {
             SessionRecord session = store.requireSession(turn.tenantId(), turn.sessionId());
@@ -1724,6 +1847,14 @@ public class HarnessCoordinator {
         return fail(turn, code, message, null);
     }
 
+    // 【補足】ターンを失敗として終わらせる共通処理（ただし安全が確認できるまで FAILED は書かない）。手順:
+    //   1. 行を読み直す（処理権取得後に受理された可能性を考慮）
+    //   2. ワークスペース付きで送信済みなら、先に「失敗の復旧中」の印を付ける
+    //   3. 送信済みなら cancelAdmittedTurnBeforeTerminalFail() で Harness 側の実行を止める/確定を確認する。
+    //      確認できなければ park（復旧待ち）または再試行にして終了
+    //   4. ワークスペース付きなら、確定済みの結果を replaySettledTurn() で取り込む
+    //   5. 取り消し中なら FAILED で上書きせず取り消し経路に任せる。それ以外は failTurn() 等で FAILED を記録
+    // 戻り値 true=ターンが決着した（または park した）、false=CAS 失敗などで未決着。
     private boolean fail(TurnRecord turn, String code, String message, RuntimeException error) {
         // The terminal record makes an admitted Turn unreachable: failTurn
         // clears the dispatch owner and leaves the active states, so
@@ -1811,6 +1942,8 @@ public class HarnessCoordinator {
                 : turn.errorMessage();
     }
 
+    // 【補足】ターンを「ランタイム復旧待ち」に置き、OperationReconciler.RECHECK 後に再確認させる
+    // （recoverExpiredTurns() の findRuntimeRecoveryParked で拾われる）。CAS に負けても（別の所有者が処理済み）true を返す。
     private boolean parkRuntimeRecovery(TurnRecord turn, String diagnostic) {
         long retryAfter = Math.addExact(clock.millis(),
                 OperationReconciler.RECHECK.toMillis());
@@ -1832,6 +1965,9 @@ public class HarnessCoordinator {
     // D7-2。証拠が不明なため保留したターンなので、再確認で行うのはキャンセル用ロードの再実行だけで、
     // 続行はしない。保留を決めたときの報告を再び使わずブローカーに問い合わせるよう、先に引き継ぎの
     // スナップショットをキャッシュから破棄する。
+    // 【補足】recoverExpiredTurns() と recheckRecovery() から別スレッドで呼ばれる。処理権を取り、
+    // 取り消し中なら通常の経路に任せてリースを返す。それ以外はキャッシュ済みの復旧情報を捨てて fail() を通し、
+    // Harness に改めて確認した上で決着（または再度 park）させる。
     private void recoverParkedRuntime(DispatchTarget target) {
         TurnRecord claimed = null;
         try {
@@ -1939,6 +2075,14 @@ public class HarnessCoordinator {
         return true;
     }
 
+    // 【補足】一時的な失敗の処理: 再試行するか、上限に達したので失敗で確定するかを決める。手順:
+    //   1. 送信前に Harness 自体が無効なら deferOutage()（Harness が戻るまで待つ）
+    //   2. 行を読み直し、「課金対象の失敗回数」= 連続失敗数 − 予算免除の失敗数 を求める
+    //   3. 予算: 送信前は maxPreAdmissionRetries、送信後は maxPostAdmissionRetries（送信後は二重実行の危険があるため別扱い）
+    //   4. 免除（exempt）: 呼び出し元が免除を指定した待機やプール待ち。ただし連続失敗が予算×4 以上なら免除を打ち切る（waitChurn）
+    //   5. 予算超過なら、失敗の種類に応じたエラーコードで fail()
+    //   6. それ以外は retryDelay() で求めた時刻に再試行を予約し、true を返す（リースは呼び出し元で解放）
+    // 戻り値 true は「このターンの今回の処理は終わった（決着または再試行予約済み）」の意味。
     private boolean transientFailure(TurnRecord turn,
             boolean submissionAttempted, RuntimeException error,
             boolean exemptFromRetryBudget) {
@@ -2125,6 +2269,8 @@ public class HarnessCoordinator {
         return true;
     }
 
+    // 【補足】isPoolWait(): Harness プールの容量不足・所有権の引き継ぎ中・終了中のセッション・オープン枠の混雑など、
+    // 「待てば解消しうる」待機系の失敗かを判定する（予算免除の対象。ただし waitChurn の上限あり）。
     private static boolean isHarnessDisabled(RuntimeException error) {
         return error instanceof HarnessDisabledException;
     }
@@ -2203,6 +2349,9 @@ public class HarnessCoordinator {
                 : error.getClass().getSimpleName();
     }
 
+    // 【補足】指数バックオフの待ち時間 = min(initial × 2^retryCount, max)。左シフト（<<）で 2 の累乗を掛け、
+    // long のオーバーフローを避けるため、シフト量を 62 までに制限し、溢れそうなら最大値を返す。
+    // 例: initial=1 秒, max=60 秒 → 1, 2, 4, 8, 16, 32, 60, 60, ... 秒
     static long retryDelay(Duration initialDelay, Duration maxDelay,
             int retryCount) {
         long initial = initialDelay.toMillis();
@@ -2214,6 +2363,7 @@ public class HarnessCoordinator {
         return Math.min(initial << shift, maximum);
     }
 
+    // 【補足】dispatchOnce() の重複判定などに使う一意キー。改行区切りなので ID に区切り文字が紛れ込む心配がない。
     private static String key(String tenantId, String sessionId,
             String turnId) {
         return tenantId + "\n" + sessionId + "\n" + turnId;

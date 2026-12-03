@@ -43,6 +43,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: セッションの close（beginWorkspaceClose）を実 MySQL 上で検証する
+// 結合テスト（ファイル名末尾 IT ＝ Maven Failsafe で実行される Integration Test）。
+// H2 では再現できない MySQL 固有の挙動、つまり行ロック（SELECT ... FOR UPDATE）による直列化、
+// REPEATABLE READ 分離レベルでの古いスナップショット、DB サーバー時刻（SQL_NOW）による期限判定を
+// 複数スレッド・複数トランザクションで確認する。
+// - 接続先はシステムプロパティ mysql.url / mysql.user / mysql.password で渡す（未指定なら失敗）。
+// - テストごとに一意なデータベース（workspace_close_<UUID>）を作成し、終了時に DROP する。
+// HTTP 層を含む H2 版の close テストは WorkspaceSessionCloseTest.java。
 class WorkspaceSessionCloseMySqlIT {
     private static final String OWNER = "owner";
     private static final String ACTOR_DIGEST = "a".repeat(64);
@@ -54,6 +62,9 @@ class WorkspaceSessionCloseMySqlIT {
     private TransactionTemplate transactions;
     private final ObjectMapper mapper = new ObjectMapper();
 
+    // 【補足】各テストの前に、管理者接続で使い捨てデータベースを作り、そのデータベースを指す
+    // DataSource / JdbcTemplate / TransactionTemplate を用意する。URL のデータベース名部分を
+    // 正規表現で置き換えて接続先を切り替えている。
     @BeforeEach
     void setup() {
         String url = required("mysql.url");
@@ -84,6 +95,10 @@ class WorkspaceSessionCloseMySqlIT {
                 tenant, session, action, action, state, options);
     }
 
+    // 【補足】承認待ちの有効期限判定がアプリのクロック（ここでは 1970 年に固定）ではなく DB の時刻で
+    // 行われることを検証する。DB 時刻で未来の期限なら turn_active で拒否、期限切れ（1）に変えると
+    // close が受理され PENDING / CLOSING になる。承認待ちレコードは requested のまま残る（履歴保持）。
+    // アプリサーバー間で時計がずれていても判定がぶれないようにするための設計。
     @Test
     void approvalExpiryUsesDatabaseTimeAndRetainsItsHistory() {
         var store = store(Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
@@ -105,6 +120,12 @@ class WorkspaceSessionCloseMySqlIT {
                 String.class, tenant, action)).isEqualTo("requested");
     }
 
+    // 【補足】close と書き込み元（writer）取得の競合を検証する。
+    // 前半: close のトランザクションがコミット前の間、別スレッドの acquireWriter はロック待ちで
+    //       ブロックされ（awaitBlocked で確認）、close コミット後に managed_session_not_writable で拒否される。
+    //       書き込み元の先頭行（ma_session_head）も作られない。
+    // 後半: close 前に取得済みの書き込み元は close 後も生き残り（hasLiveWriter=true）、新しい書き込み元への
+    //       置き換えは拒否される。元の書き込み元が封印（seal）すると生存状態が解除される。
     @Test
     void closeSerializesNewWriterAndPreservesAnAlreadyAcquiredWriter() throws Exception {
         var first = store(Clock.systemUTC());
@@ -143,6 +164,11 @@ class WorkspaceSessionCloseMySqlIT {
         assertThat(journal.hasLiveWriter(tenant, another)).isFalse();
     }
 
+    // 【補足】REPEATABLE READ 分離レベルで、close のコミット待ちの間にキューに並んだ
+    // 「ターン作成」と「承認への応答」が、古いスナップショット（ACTIVE）ではなくロック取得後の最新状態
+    // （close 済み）を見て拒否されることを検証する。どちらも DB にレコードが残らないことも確認する。
+    // MySQL の REPEATABLE READ では普通の SELECT はトランザクション開始時点のスナップショットを読むため、
+    // ロック付き読み取りで最新状態を確認しないと close 済みセッションにターンが入り込んでしまう。
     @Test
     void closeCommitsBeforeQueuedTurnAndActionAdmissionsCanInspectTheSession() throws Exception {
         transactions.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -191,6 +217,10 @@ class WorkspaceSessionCloseMySqlIT {
                 Integer.class, tenant)).isZero();
     }
 
+    // 【補足】すでに FAILED になった承認応答オペレーションと同じ要求を再送したとき、古いスナップショット
+    // （ACTIVE）ではなくロック後の最新状態（CLOSING）に基づいて判定し、既存の FAILED オペレーションを
+    // そのまま再生（replayed=true）して返すことを検証する。再試行回数（attempt_count=10）が増えず、
+    // 配信待ち（deliverable）にも戻らない＝失敗済みの応答を勝手に再配信しないことを確認する。
     @Test
     void failedActionReplayUsesTheLockedSessionStatusAfterAnOlderSnapshot() throws Exception {
         transactions.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -236,6 +266,14 @@ class WorkspaceSessionCloseMySqlIT {
         }
     }
 
+    // 【補足】close オペレーションの処理権（claim）の期限切れと引き継ぎを検証する。
+    // サーバーインスタンス first（時計 2000 年）と second（時計 2099 年）を用意し、アプリの時計が
+    // 大きくずれていても期限判定は DB 時刻で行われることを確かめる。
+    // 1. first が処理権を取得 → second は取得できない
+    // 2. DB 上で claim_until を過去にする → first は更新（renew）も完了（complete）もできない
+    // 3. second が引き継ぎ、claimGeneration（世代番号）が増える → 古い世代の first は完了できない
+    // 4. second が更新・完了でき、セッションは CLOSED、受領 ID（rcpt_）と session.closed イベントが 1 件
+    // 世代番号で古い処理者の書き込みを弾く仕組みをフェンシングトークン（fencing token）と呼ぶ。
     @Test
     void expiredCloseClaimCannotRenewOrCompleteAndAnotherInstanceTakesOverUsingDatabaseTime() {
         var first = store(Clock.fixed(Instant.parse("2000-01-01T00:00:00Z"), ZoneOffset.UTC));
@@ -261,6 +299,14 @@ class WorkspaceSessionCloseMySqlIT {
                 Integer.class, tenant)).isEqualTo(1);
     }
 
+    // 【補足】close 処理の「生きている書き込み元がいるか」の判定（hasLiveWriter）が、コミット前の
+    // リース更新を待ってから評価されることを検証する。
+    // 1. 書き込み元を取得してから close を開始し、DB 上でリース期限を 750ms 後に縮める
+    // 2. 別スレッドでリースを更新（renewWriter）するが、コミットを latch で止めておく
+    // 3. 期限切れの時刻を過ぎるまで待つ（コミット済みの値だけ見ると期限切れに見える状態）
+    // 4. 別接続で hasLiveWriter を呼ぶと、ロック待ちで 100ms 以内には結果が返らない
+    // 5. 更新をコミットさせると hasLiveWriter は true を返す
+    // ロックなしで読むと「期限切れ」と誤判定し、まだ書き込み中の書き込み元を無視して close を完了してしまう。
     @Test
     void closeWriterCheckWaitsForAnUncommittedRenewalBeforeEvaluatingExpiry() throws Exception {
         var first = store(Clock.systemUTC());
@@ -321,6 +367,12 @@ class WorkspaceSessionCloseMySqlIT {
         }
     }
 
+    // 【補足】以下はヘルパー:
+    // - store: スキーマを初期化し、指定クロックで ManagedAgentStore を作る（別インスタンスを模擬するため複数作る）
+    // - create: ワークスペースと権限を（なければ）用意し、セッションを作成して ID を返す
+    // - awaitBlocked: 別スレッドの処理が開始済みで、かつ 100ms 以内に終わらない＝ロック待ちであることを確認
+    // - outcome: ManagedAgentException を戻り値として返し、別スレッドの拒否結果を後で検査できるようにする
+    // - transaction: Supplier をトランザクション内で実行する
     private ManagedAgentStore store(Clock clock) {
         ManagedSchema.initialize(source);
         var properties = new ManagedAgentProperties();

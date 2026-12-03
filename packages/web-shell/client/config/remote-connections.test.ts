@@ -9,6 +9,13 @@ import {
 } from './remote-connections';
 import { readWorkspaceHosts, rememberWorkspaceHost } from './workspace-hosts';
 
+// 【補足】このファイルの役割: ./remote-connections.ts のリモート接続一覧（他コンピューター上の
+// daemon オリジンのリスト、localStorage キー 'qwen-remote-connections'）を検証する。
+// 観点: 正規化と重複排除、自分自身（現在のオリジン）や不正値は登録しない、壊れた保存値の除外、
+// 表示用ホスト名整形の頑健性、接続を忘れる（forget）ときの関連データ一括削除。
+// 関連: ./workspace-hosts.ts（ワークスペースカタログ）、daemon トークンは sessionStorage の
+// 'qwen-daemon-token:<origin>' に保存されている。
+
 describe('remote connections', () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -30,6 +37,7 @@ describe('remote connections', () => {
     expect(readRemoteConnections()).toEqual([]);
   });
 
+  // 【補足】パス付き URL（オリジンではない）や数値などは読み込み時に除外される。
   it('filters malformed stored values', () => {
     window.localStorage.setItem(
       'qwen-remote-connections',
@@ -43,6 +51,8 @@ describe('remote connections', () => {
     expect(readRemoteConnections()).toEqual(['https://remote.example']);
   });
 
+  // 【補足】URL として解釈できない値でも例外を投げず元の文字列を返す。描画中に例外が出ると
+  // React コンポーネントツリー全体が壊れるため。
   it('keeps an invalid display origin from breaking render paths', () => {
     expect(formatOriginHost('//remote.example')).toBe('//remote.example');
   });
@@ -81,6 +91,10 @@ describe('remote connections', () => {
 
     // The fan-out group unions both catalogs, so a removal must clear both —
     // otherwise the host would stay listed in the same tab.
+    // ファンアウト（fan-out）グループは両方のカタログの和集合を使うので、削除時は両方を
+    // 消さなければならない — さもないと同じタブ内でそのホストが一覧に残り続けてしまう。
+    // 【補足】加えて、そのホスト用トークンの削除、両方の変更イベントの通知、他ホスト（two.example）の
+    // カタログが残っていることも確認している。
     expect(readRemoteConnections()).toEqual([]);
     expect(
       readWorkspaceHosts().find(

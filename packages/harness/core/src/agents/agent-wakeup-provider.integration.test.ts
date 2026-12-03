@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 停止（アイドル）中のサブエージェントを新しいメッセージで「起こす（wake）」とき、
+// 最初に解決されたモデル（B）と同じ会話記録（transcript）で再開されることを確かめる結合テスト。
+// 偽物はモデルサーバーだけ（test-utils/provider-http-fixture.ts のローカル HTTP サーバー）で、
+// エージェント定義の読み込み・実行・タスク記録/トランスクリプトの永続化は本番実装が動く。
+// 2 つの起床経路を検証する:
+//   - 'agent'   : バックグラウンドエージェントにメッセージを送って再開（teams/agent-message-delivery.ts）
+//   - 'teammate': エージェントチームのメンバーにチームメッセージを送って起こす（teams/agent-team-wakeup.ts）
+// 'E12' はテストシナリオの識別番号【推測】で、会話内容の目印（マーカー文字列）にも使われている。
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -38,6 +46,8 @@ import { disposeSessionEventQueue } from './subagent-sdk-events.js';
 it.each(['agent', 'teammate'] as const)(
   'E12: %s wakes with persisted B and the same transcript while the session uses A',
   async (kind) => {
+    // 【補足】第 2 引数 true でセッション永続化を有効にする（タスク記録・トランスクリプトをディスクに書くため）。
+    // メインモデルは model-a。manager.select をスパイしてモデル選択の上書き指定の有無を記録する。
     const fixture = await createProviderHttpFixture(undefined, true);
     const { config, manager, dir, requests } = fixture;
     const registry = new AgentRegistry(config);
@@ -56,6 +66,8 @@ it.each(['agent', 'teammate'] as const)(
       promptId: 'wake-prompt',
     } as AgentLoopContext;
     try {
+      // 【補足】手順 1: model: fixture/model-b を指定した Markdown 形式のエージェント定義を書き出し、
+      // 解析してレジストリに登録する（ファイルベースのカスタムエージェントと同じ経路）。
       const file = join(dir, 'wake-probe.md');
       await writeFile(
         file,
@@ -68,6 +80,9 @@ it.each(['agent', 'teammate'] as const)(
       expect(registration.failed).toEqual([]);
       const definition = registry.getDefinition('wake-probe')!;
       expect(definition.kind).toBe('local');
+      // 【補足】手順 2: 初回実行。定義どおり model-b でリクエストされ、上書き指定なしで選択されること、
+      // 解決済みモデル（resolvedModel）がタスク記録に保存され、トランスクリプトに初回の問い合わせ
+      // （E12_ORIGINAL_HISTORY）が残ることを確認する。completionBehavior: 'silent' は完了通知を親へ送らない指定。
       const first = await runLocalAgentInvocation({
         definition,
         context,
@@ -98,11 +113,20 @@ it.each(['agent', 'teammate'] as const)(
 
       // Change the current definition as well as the session anchor: B must
       // come from the saved task/member, not a second read of the same file.
+      //
+      // 日本語
+      // 現在のエージェント定義とセッションの基準モデル（メインモデル）の両方を A に変える。
+      // 再開時の B は、同じ定義ファイルを読み直した結果ではなく、保存済みのタスク/メンバー情報から取得されなければならない。
+      // 【補足】手順 3: 定義を model-a に再登録し、メインモデルも model-a にした状態で起こす。
+      // それでも model-b で再開されれば、「起動時に解決したモデルを保存して使い続ける」ことが証明できる。
+      // （再開のたびにモデルが変わると、会話途中でモデルが切り替わり挙動が不安定になるため。）
       await registry.registerSdkAgents([
         { ...definition, modelConfig: { model: 'fixture/model-a' } },
       ]);
       manager.setMainModel((await manager.getModel('fixture/model-a'))!, false);
       if (kind === 'agent') {
+        // 【補足】'agent' 経路: タスクレジストリの 'a-<agentId>' タスクにメッセージを送って再開する。
+        // 同じ agentId のまま新しい taskId で実行され、完了まで待つ（vi.waitFor は条件が満たされるまで再試行する）。
         const recipient = tasks.get(`a-${first.agentId}`) as AgentUnifiedTask;
         expect(recipient.resolvedModel).toBe('fixture/model-b');
         const wake = await resumeBackgroundAgentWithMessage({
@@ -117,6 +141,8 @@ it.each(['agent', 'teammate'] as const)(
           expect(tasks.get(`a-${first.agentId}`)?.status).toBe('completed'),
         );
       } else {
+        // 【補足】'teammate' 経路: チーム 'wake-team' にアイドル状態のメンバー 'worker'（保存済みモデル B 付き）を登録し、
+        // リーダーからメッセージを送ってから wakeTeamMemberIfIdle で起こす。処理後にメンバーが再び idle に戻るまで待つ。
         await upsertAgentTeamMember({
           teamName: 'wake-team',
           leadSessionId: config.getSessionId(),
@@ -153,6 +179,12 @@ it.each(['agent', 'teammate'] as const)(
           ).toBe('idle');
         });
       }
+      // 【補足】手順 4: 共通の検証。
+      //   - 2 回のリクエストがどちらも model-b で、2 回目も上書き指定なしで選択されている
+      //   - 2 回目のリクエストに、初回の問い合わせ・初回の応答（PROVIDER_HTTP_OK）・起床メッセージがすべて含まれる
+      //     （＝同じ会話履歴の続きとして再開している）
+      //   - トランスクリプトが同じファイルに追記されて長くなっている
+      //   - タスクの resolvedModel は B のまま、メインモデルは A のまま（相互に影響しない）
       expect(requests.map((r) => r.model)).toEqual(['model-b', 'model-b']);
       expect(select.mock.calls).toHaveLength(2);
       expect(select.mock.calls[1][0].overrideSelection).toBeUndefined();
@@ -177,6 +209,7 @@ it.each(['agent', 'teammate'] as const)(
       });
       expect(manager.getMainModelKey()).toBe('fixture/model-a');
     } finally {
+      // 【補足】コマンドキュー・イベントキュー・タスク・レジストリ・偽サーバーを必ず後始末する。
       clearCommandQueue();
       disposeSessionEventQueue(config.getSessionId());
       tasks.clear();

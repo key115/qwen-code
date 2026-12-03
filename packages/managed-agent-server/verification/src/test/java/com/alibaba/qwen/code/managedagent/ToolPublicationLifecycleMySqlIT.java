@@ -51,9 +51,27 @@ import static com.alibaba.qwen.code.managedagent.PublicationJournalFixture.diges
 import static com.alibaba.qwen.code.managedagent.persistence.PublicationVerification.verified;
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: 「ツール実行結果の受領記録（receipt）のコミット」と「同じテナントの
+// ワークスペースセッションのライフサイクル完了（CLOSE）」が MySQL 上で同時に走ってもデッドロックしないことを
+// 確かめる結合テスト。
+// - 両者はどちらもテナント単位のガード行（ma_tenant_guard）やセッション行をロックするため、ロックを取る
+//   順序が食い違うとデッドロックになる。ここでは独自の DataSource（ScheduledDataSource）で SQL の実行を
+//   横取りし、「ライフサイクル側がロックを取った直後で一時停止 → その間に受領記録側を走らせる」という
+//   危険なタイミングを意図的に作り出す。
+// - H2 ではロックの挙動が MySQL（InnoDB）と違うため、本物の MySQL が必要（-Dmysql.url 等）。
+// - 関連: persistence の ToolPublicationAdmissionStore.commitReceipt()、JdbcWorkspaceLifecycleStore、
+//   ToolPublicationLockOrderMySqlIT（ロック順序の別観点のテスト）。
 class ToolPublicationLifecycleMySqlIT {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】replay=false: 受領記録の初回コミットがライフサイクル完了と競合するケース。
+    // replay=true: 事前に一度コミット済みで、同じ要求の再送（リプレイ。冪等に同じ結果を返すべき）が競合するケース。
+    // 全体の流れ:
+    //   1. テスト専用 DB を作り Flyway で本番スキーマを適用、PublicationJournalFixture で公開の前提データを用意。
+    //   2. ツール実行結果（失敗扱いのエンベロープ）を finish し、受領記録のコミット要求を組み立てる。
+    //   3. 同じテナントに別ワークスペース "neighbor" のセッションを作り、CLOSE 操作を開始・クレームする。
+    //   4. 2 スレッドで「CLOSE の完了」と「受領記録のコミット」を、上記の危険なタイミングで同時実行する。
+    //   5. 両方が 10 秒以内に成功し、セッションが CLOSED・受領記録が 1 件だけ・再送も同じ結果であることを確認。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void receiptAndReplayDoNotDeadlockWithSameTenantLifecycleCompletion(boolean replay) throws Exception {
@@ -66,6 +84,7 @@ class ToolPublicationLifecycleMySqlIT {
         var admin = new JdbcTemplate(new DriverManagerDataSource(url, user, password));
         String schema = "publication_lifecycle_" + UUID.randomUUID().toString().replace("-", "");
         admin.execute("CREATE DATABASE " + schema);
+        // 【補足】以降で失敗しても finally で必ず専用 DB を DROP する。
         try {
             var source = new ScheduledDataSource(new DriverManagerDataSource(
                     url.replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema), user, password));
@@ -74,6 +93,9 @@ class ToolPublicationLifecycleMySqlIT {
             journal.reserve();
             var jdbc = journal.jdbc;
             var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
+            // 【補足】オブジェクトストア（OSS など）のテスト用スタブ。このテストの成果物はすべて DB 内に
+            // インラインで保存される想定なので、putIfAbsent/open が呼ばれたら AssertionError で即失敗させる
+            // （想定外の経路に入ったことを検出するため）。
             ToolPublicationObjectStore objects = new ToolPublicationObjectStore() {
                 @Override
                 public InputStream openRange(String key, long offset, long length, Runnable guard) {
@@ -99,6 +121,9 @@ class ToolPublicationLifecycleMySqlIT {
             var data = new ToolPublicationDataStore(jdbc, journal.manager, journal.store, journal.sessions,
                     objects, Duration.ofMinutes(2), Duration.ofSeconds(30),
                     new ToolPublicationDataStore.VerificationBudget(16 * 1024 * 1024, Duration.ofMinutes(25)));
+            // 【補足】ここから、シェルの出力取得に失敗した（executionStatus=error、capture unavailable）ツール実行の
+            // 結果エンベロープを作って finish し、prepareAdmission で受領記録のルート（toolOutcomeRef）を得る。
+            // その後、ジャーナルへの "tool.receipt" イベントのコミット要求（CommitTransactionRequest）を組み立てる。
             var key = journal.binding.get("sessionKey");
             var envelope = JSON.createObjectNode().put("executionStatus", "error");
             envelope.putArray("responseParts");
@@ -126,6 +151,7 @@ class ToolPublicationLifecycleMySqlIT {
                     List.of(new CommitResource(root.path("resourceId").asText(), "managed-tool-outcome", 1,
                             root.path("byteLength").asLong(), root.path("digest").asText(), null)));
             var admission = new ToolPublicationAdmissionStore(jdbc, journal.manager, journal.sessions, data);
+            // 【補足】リプレイのケースでは、競合させる前に一度コミットしておく。
             if (replay) {
                 admission.commitReceipt(key, "pub-1", WRITER_TOKEN, request);
             }
@@ -133,6 +159,9 @@ class ToolPublicationLifecycleMySqlIT {
             var properties = new ManagedAgentProperties();
             properties.getHarness().setWorkspaceFilesEnabled(true);
 
+            // 【補足】JdbcWorkspaceLifecycleStore は RuntimeBindingRepository を ObjectProvider 経由で受け取るため、
+            // 最小の Bean ファクトリーにフィクスチャのバインディングを登録して渡している。
+            // その後、同一テナント（tenant-1）の別ワークスペース "neighbor" と、その OPERATOR 権限、セッションを作る。
             var beans = new DefaultListableBeanFactory();
             beans.registerSingleton("bindings", journal.bindings);
             var lifecycle = new JdbcWorkspaceLifecycleStore(jdbc, JSON, beans.getBeanProvider(RuntimeBindingRepository.class));
@@ -160,11 +189,19 @@ class ToolPublicationLifecycleMySqlIT {
             // のため、手動で作るこのストアには注入できない。
             jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id = ? AND session_id = ?",
                     WorkspaceToolProfiles.EXTERNAL_FILES, "tenant-1", session);
+            // 【補足】セッションの CLOSE 操作を開始し、ワーカー "worker" としてクレーム（処理権を取得）する。
+            // recoverEffects の結果 neverInitialized=true は「ランタイムが一度も起動していない」ことを示す。
             String operationId = transaction.execute(ignored -> agents.beginWorkspaceLifecycle("tenant-1", session,
                     OperationKind.CLOSE, "owner", "a".repeat(64), "close", "digest", true, 1).operation().operationId());
             var operation = transaction.execute(ignored -> agents.claimOperation("tenant-1", session, operationId,
                     "worker", Duration.ofMinutes(5)).orElseThrow());
             assertThat(transaction.execute(ignored -> lifecycle.recoverEffects(operation)).path("neverInitialized").asBoolean()).isTrue();
+            // 【補足】ここから SQL の横取りを有効にし、2 スレッドで競合させる。手順:
+            //   1. "lifecycle" スレッドが CLOSE 完了を実行 → runtime_placement のガード行を SELECT した直後で一時停止。
+            //   2. それを確認（lifecyclePlacement）してから "receipt" スレッドで受領記録をコミット。
+            //   3. receipt がセッションルートの SELECT に到達（receiptPlacement）したら lifecycle を再開させる。
+            //   4. 両方が 10 秒以内に終われば、デッドロックやロック待ちタイムアウトは起きていない。
+            // スレッド名（setName）は ScheduledDataSource がどちらの処理かを判別するために使う。
             source.enabled = true;
             try (var workers = Executors.newFixedThreadPool(2)) {
                 var completion = workers.submit(() -> {
@@ -183,10 +220,13 @@ class ToolPublicationLifecycleMySqlIT {
                     assertThat(completion.get(10, TimeUnit.SECONDS)).isTrue();
                     assertThat(receipt.get(10, TimeUnit.SECONDS).path("historyRevision").asLong()).isEqualTo(sequence);
                 } finally {
+                    // 【補足】途中で失敗しても lifecycle スレッドを解放し、スレッドプールの終了待ちで固まらないようにする。
                     source.releaseLifecycle.countDown();
                 }
             }
             source.enabled = false;
+            // 【補足】結果確認: セッションは CLOSED、操作の配信状態は CONFIRMED、受領記録のジャーナル行はちょうど 1 件
+            // （リプレイでも二重に書かれない）、さらにもう一度送っても同じ historyRevision が返る（冪等）。
             assertThat(agents.requireSession("tenant-1", session).status()).isEqualTo("CLOSED");
             assertThat(agents.findOperation("tenant-1", session, operationId).orElseThrow().deliveryState()).isEqualTo("CONFIRMED");
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_journal_tx"
@@ -197,6 +237,13 @@ class ToolPublicationLifecycleMySqlIT {
         }
     }
 
+    // 【補足】テスト用の DataSource ラッパー。返す Connection と PreparedStatement を JDK の動的プロキシ
+    // （java.lang.reflect.Proxy）で包み、特定の SQL が特定のスレッドで実行された瞬間を検知・一時停止する。
+    // - lifecyclePlacement: lifecycle スレッドがガード行を取った合図
+    // - receiptPlacement:   receipt スレッドがセッションルートの SELECT に到達した合図
+    // - releaseLifecycle:   lifecycle スレッドの一時停止を解除する合図
+    // - paused:             一時停止を 1 回だけにするためのフラグ（compareAndSet で原子的に切り替え）
+    // - enabled:            横取りの有効/無効。準備段階の SQL には影響させない（volatile で別スレッドから見える）
     private static final class ScheduledDataSource extends DelegatingDataSource {
         private final CountDownLatch lifecyclePlacement = new CountDownLatch(1);
         private final CountDownLatch receiptPlacement = new CountDownLatch(1);
@@ -218,6 +265,9 @@ class ToolPublicationLifecycleMySqlIT {
             return wrap(super.getConnection(user, password));
         }
 
+        // 【補足】Connection の全メソッド呼び出しを本物に委譲しつつ、prepareStatement の戻り値だけをさらに
+        // プロキシで包む。PreparedStatement 側では execute* 系の呼び出し時に SQL とスレッド名を見て合図・停止する。
+        // 本物のメソッドが投げた例外は InvocationTargetException に包まれるので、getCause() で元の例外に戻して投げ直す。
         private Connection wrap(Connection connection) {
             return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class},
                     (proxy, method, args) -> {
@@ -242,6 +292,7 @@ class ToolPublicationLifecycleMySqlIT {
                                             receiptPlacement.countDown();
                                         }
                                         try {
+                                            // 【補足】SQL を実行した「後」で止めるので、lifecycle はガード行のロックを保持したまま待つ。
                                             Object value = call.invoke(statement, values);
                                             if (execute && "lifecycle".equals(role)
                                                     && sql.startsWith("SELECT tenant_id FROM ma_tenant_guard") && sql.contains("'runtime_placement'")

@@ -7,6 +7,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider, type WebShellLanguage } from '../../i18n';
 import { SkillInstallDialog } from './SkillInstallDialog';
 
+// 【補足】このファイルの役割: スキルのインストールダイアログ（./SkillInstallDialog.tsx）のテスト。
+// ダイアログは SkillsManagerPage.tsx から開かれ、GitHub URL / フォルダー / ZIP からスキルを導入する。
+// 送信方式は 2 系統あり、両方を検証する:
+// - 新方式（props.archive あり = デーモンが ZIP のバイナリ直接アップロードに対応）:
+//   File をそのまま archive.install() に渡す。通信断・タイムアウトで結果が不明なときは attemptId
+//   （試行 ID）で archive.lookup() し、実際にインストールされたか確認する。成功時は archive.committed()。
+// - 旧方式（archive なし = 古いデーモン）: ZIP を base64 にして onInstall() に渡す（サイズ上限あり）。
+// 後半の describe は、デーモンが返すエラーコードごとに利用者向けの対処法（hint）を表示できるかを検証する。
+
+// 【補足】共通のテスト土台:
+// - onInstall / onOpenChange: 旧方式のインストール処理とダイアログ開閉通知のモック（各テスト前にリセット）
+// - renderDialog: ダイアログを開いた状態で描画し、スキル名 'demo' と GitHub URL を入力欄に入れる
+// - submit: 「Upload」（中国語なら「上传」）ボタンを押す
+// - rejectWith: 旧方式の onInstall を、デーモンの HTTP エラー本文（body.code / body.error）付きで失敗させる
+// - selectZip: ZIP タブに切り替え、指定サイズの ZIP ファイルを選択した状態にする
+
 let container: HTMLDivElement;
 let root: Root;
 const onInstall = vi.fn();
@@ -25,6 +41,9 @@ afterEach(() => {
   container.remove();
 });
 
+// 【補足】React が管理する <input> は、value を直接代入しても React の内部状態に反映されない。
+// そのため HTMLInputElement.prototype の value の setter（ネイティブ実装）を直接呼んでから
+// input イベントを発火させ、ユーザーの入力と同じ扱いにさせている（React テストでよく使う手法）。
 async function renderDialog(
   language: WebShellLanguage = 'en',
   archive?: ComponentProps<typeof SkillInstallDialog>['archive'],
@@ -76,6 +95,10 @@ function rejectWith(code: string, detail: string) {
 const frontmatterError =
   'Failed to parse skill file: Invalid format: missing YAML frontmatter';
 
+// 【補足】ZIP の選択を再現する。Radix の Tabs は mousedown でタブを切り替えるため click ではなく mousedown を送る。
+// File の size と arrayBuffer は defineProperty で差し替え、巨大ファイルを実際に作らずに大きさを偽装する。
+// arrayBuffer をモック（read）にすることで「ファイル内容を読み込んだか」を検証できる
+// （新方式やサイズ超過時は読み込まないこと＝メモリを無駄に使わないことが要件）。
 async function selectZip(size = 3) {
   const tab = Array.from(document.querySelectorAll('[role="tab"]')).find(
     (tab) => tab.textContent === 'ZIP',
@@ -99,6 +122,12 @@ async function selectZip(size = 3) {
 }
 
 describe('native Skill archive dialog', () => {
+  // 【補足】新方式用の固定データ:
+  // - installed: インストール成功時の結果（スキル名・スコープ・試行 ID・アーカイブの SHA-256）
+  // - receipt: lookup() が返す試行記録。state='committed' は「インストール確定済み」
+  // - archive(): 新方式 API のモック一式。limits は デーモンが公表する上限（圧縮後・展開後サイズ、
+  //   エントリ数、マニフェストサイズ）。install は成功、lookup は committed を返すのが既定。
+  //   vi.fn<型>() の型引数で、コンポーネント props の関数型に合わせたモックにしている。
   const attemptId = '87ff2204-4713-49bf-929e-cc46e83ab710';
   const installed = {
     skillName: 'demo',
@@ -141,6 +170,10 @@ describe('native Skill archive dialog', () => {
     };
   }
 
+  // 【補足】新方式の正常系: 読み込まずに元の File オブジェクトをそのまま送り（中断用の AbortSignal 付き）、
+  // 旧方式の onInstall は使わない。成功したら committed() を呼んでダイアログを閉じる。
+  // 上限の案内文は、GitHub タブでは旧来の「64 MiB total」、ZIP を選ぶと新方式の「200 MiB extracted」
+  // （展開後の上限）を表示する（新しい案内は ZIP の入力元に限定）。
   it('sends the original File without reading it and limits new help to the ZIP source', async () => {
     const api = archive();
     await renderDialog('en', api);
@@ -163,6 +196,8 @@ describe('native Skill archive dialog', () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
+  // 【補足】デーモンが公表する圧縮後上限（10 MiB）を超える ZIP は、送信も読み込みもせずに
+  // クライアント側で弾いてエラー表示する（無駄な巨大アップロードを避ける）。
   it('prechecks the advertised native maximum without reading or sending the file', async () => {
     const api = archive();
     api.limits.maxSkillArchiveBytes = 10 * 1024 * 1024;
@@ -174,6 +209,8 @@ describe('native Skill archive dialog', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  // 【補足】旧デーモン（archive なし）では従来どおり base64 で送る（バイト列 [1,2,3] → 'AQID'）。
+  // 旧方式の上限（約 7.5 MiB）を超える 8 MiB の ZIP は、読み込む前に「デーモンを更新して」と案内して止める。
   it('keeps base64 for an old daemon and rejects a large ZIP before reading it', async () => {
     await renderDialog();
     const small = await selectZip();
@@ -192,6 +229,10 @@ describe('native Skill archive dialog', () => {
     expect(onInstall).toHaveBeenCalledOnce();
   });
 
+  // 【補足】インストール中のキャンセル: 中断（abort）すると install は DaemonSkillInstallError で失敗する。
+  // キャンセルしてもサーバー側で完了している可能性があるので、結果を 1 回だけ照会（lookup）する。
+  // 結果不明（undefined）なら「確認できなかった」と表示し、利用者が「Check result」で手動照会する。
+  // その間 install を再送しない（二重インストール防止）。2 回目の照会で committed が返れば閉じる。
   it('cancels, queries once independently, then checks manually without resending', async () => {
     const api = archive();
     api.lookup.mockResolvedValueOnce(undefined);
@@ -229,6 +270,9 @@ describe('native Skill archive dialog', () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
+  // 【補足】結果待ち（state='running'）の最中に親が新しい archive API を props で渡してきても、
+  // 照会や committed は「その試行を始めた元の API（owner）」に対して行うこと。
+  // 別インスタンスに照会すると、試行の記録先が異なり結果を正しく確認できないため。
   it('keeps the original owner callbacks after props change while the result is pending', async () => {
     const original = archive();
     original.install.mockRejectedValueOnce(
@@ -263,6 +307,9 @@ describe('native Skill archive dialog', () => {
     expect(original.install).toHaveBeenCalledOnce();
   });
 
+  // 【補足】結果不明の試行が残ったまま、閉じるボタンまたは Esc でダイアログを閉じ → 再度開いた場合でも、
+  // 保留中の試行と元の API（owner）が保持されること。再オープン後は Upload が無効（新規送信させない）で、
+  // 「Check result」で元の API に照会して完了できる。新しい API は一切呼ばれない。
   it.each(['button', 'escape'])(
     'preserves a pending attempt and its owner after closing with %s and reopening',
     async (closeMethod) => {
@@ -319,6 +366,12 @@ describe('native Skill archive dialog', () => {
     },
   );
 
+  // 【補足】結果が確認できない（照会しても不明、または照会自体がエラー）場合に、利用者が
+  // 「Stop checking」で明示的に確認を打ち切れること。手順と期待:
+  // 1. 確認できない間は入力欄・Upload を無効化し、閉じて開き直しても状態（名前 'demo'）を保持する
+  // 2. Stop checking を押すと、入力・ZIP 選択・エラー表示をクリアして GitHub タブの初期状態に戻る
+  // 3. 「打ち切ってもサーバー側のインストールは取り消されない」「再アップロード前に確認を」と案内する
+  // 4. その過程で install の再送・committed・onInstall は一切呼ばれない
   it.each(['unknown', 'lookup error'] as const)(
     'explicitly stops checking an unconfirmable %s result without resending',
     async (outcome) => {
@@ -392,6 +445,8 @@ describe('native Skill archive dialog', () => {
     },
   );
 
+  // 【補足】照会（lookup）の通信中は「Stop checking」を無効化する（照会中に状態を消すと結果と食い違うため）。
+  // finishLookup で保留中の Promise を任意のタイミングで解決し、完了後に有効化されることを確認する。
   it('disables Stop checking while a result lookup is in flight', async () => {
     const api = archive();
     api.install.mockRejectedValueOnce(
@@ -419,6 +474,9 @@ describe('native Skill archive dialog', () => {
     expect(document.body.textContent).toContain('could not be confirmed');
   });
 
+  // 【補足】タイムアウト後の照会で「確定しなかった（not_committed）」または「復旧が必要（recovery_required）」
+  // と確定した場合は、その原因を表示して再試行しない。recovery_required ではサーバー側に残された
+  // バックアップのパス（retainedPaths）を表示し、利用者が手動で復旧できるようにする。ダイアログは閉じない。
   it.each(['not_committed', 'recovery_required'] as const)(
     'shows a confirmed %s outcome without retrying',
     async (state) => {
@@ -457,6 +515,8 @@ describe('native Skill archive dialog', () => {
     },
   );
 
+  // 【補足】インストール自体は成功し、クライアント側の後処理（committed: 実行環境への反映）だけ失敗した場合、
+  // 「インストール失敗」と誤分類して照会や再送をせず、「反映に失敗した」とだけ表示する。
   it('does not reclassify a committed installation when client activation fails', async () => {
     const api = archive();
     api.committed.mockRejectedValueOnce(new Error('runtime unavailable'));
@@ -471,7 +531,11 @@ describe('native Skill archive dialog', () => {
   });
 });
 
+// 【補足】旧方式（onInstall）でデーモンがエラーを返したときの診断表示のテスト。
+// サーバーの詳細メッセージ（detail）をそのまま残しつつ、エラーコードに応じた対処法（hint）を添えること。
 describe('SkillInstallDialog failure diagnostics', () => {
+  // 【補足】SKILL.md 先頭の YAML フロントマター（--- で囲んだメタ情報）が無い・読めない場合、
+  // 「1 行目を --- で始める（先頭の空行を消す）」修正案内を英語・中国語の両方で表示する。
   it.each([
     ['en', 'first line of SKILL.md (remove any leading blank lines)'],
     ['zh-CN', 'SKILL.md 第一行直接以 --- 开始（删除前面的空行）'],
@@ -548,6 +612,7 @@ describe('SkillInstallDialog failure diagnostics', () => {
       'The skill package has too many files',
     ],
   ])('retains %s details: %s', async (code, detail, hint) => {
+    // 【補足】[エラーコード, サーバーの詳細, 期待する対処法の一部] の表で、各コードの案内を網羅的に確認する。
     rejectWith(code, detail);
     await renderDialog();
     await submit();
@@ -557,6 +622,8 @@ describe('SkillInstallDialog failure diagnostics', () => {
     expect(alert?.textContent).toContain(hint);
   });
 
+  // 【補足】詳細文に 'missing YAML frontmatter' という文字列がたまたま含まれていても（名前の値として）、
+  // フロントマター欠落と誤判定せず、フィールド修正の案内を出すこと。文字列の部分一致判定の誤爆防止。
   it('does not mistake an invalid name for a missing frontmatter block', async () => {
     rejectWith(
       'invalid_skill_manifest',
@@ -569,6 +636,8 @@ describe('SkillInstallDialog failure diagnostics', () => {
     expect(text).not.toContain('remove any leading blank lines');
   });
 
+  // 【補足】サーバーの詳細に HTML が含まれていても、HTML として解釈せずプレーンテキストで表示する
+  // （XSS: 悪意あるスクリプト注入の防止）。<img> 要素が生成されていないことで確認する。
   it('renders server details as plain text', async () => {
     const detail = 'Invalid name: <img src=x onerror="alert(1)">';
     rejectWith('invalid_skill_manifest', detail);
@@ -580,6 +649,8 @@ describe('SkillInstallDialog failure diagnostics', () => {
     expect(alert?.querySelector('img')).toBeNull();
   });
 
+  // 【補足】失敗時は入力内容を消さずに残し（修正して再送できるように）、同じ内容で再送して成功したら
+  // ダイアログを閉じてエラー表示も消えること。mockRejectedValueOnce → mockResolvedValueOnce で 1 回目失敗・2 回目成功を再現。
   it('preserves inputs on failure and closes after a successful retry', async () => {
     rejectWith('invalid_skill_manifest', frontmatterError);
     onInstall.mockResolvedValueOnce(undefined);
@@ -606,6 +677,8 @@ describe('SkillInstallDialog failure diagnostics', () => {
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 
+  // 【補足】未知のエラー（コードなし）はメッセージをそのまま表示する。また、スキル名を空にして送信すると
+  // サーバーに送らずにクライアント側の入力チェック（「Enter the skill name.」）で止まること。
   it('preserves unknown errors and local validation feedback', async () => {
     onInstall.mockRejectedValueOnce(new Error('Connection interrupted'));
     await renderDialog();

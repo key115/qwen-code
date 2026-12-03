@@ -12,6 +12,14 @@ import { I18nProvider } from '../../i18n';
 import type { RuntimeJoinOutcome } from './add-runtime-dialog';
 import { ThreadsPage, type ThreadsPageProps } from './ThreadsPage';
 
+// 【補足】このファイルの役割: Agents ページの表示部品 ThreadsPage（./ThreadsPage.tsx、./agents-route.tsx から描画）が、
+// 処理中フラグに応じて「ページを離れる操作」を正しく抑止するかのテスト。
+// - connecting: ランタイムダイアログからの参加/リモート接続が進行中（ページを離れるとダイアログが消え、結果を失う）。
+// - pending: agents-route.tsx の mutate() による一般的な書き込み操作が進行中。
+// ページを離れる操作（New agent / Role templates / Mention in chat / エージェント作成）を処理中に許すと、
+// 送信済みのリクエストの結果を受け取る画面が無くなってしまう。
+// 以下は描画コンテナの準備・後片付けと、ページ描画（既定 props を Partial で上書き可）・ボタン操作・入力のヘルパー。
+
 let container: HTMLDivElement;
 let root: Root;
 
@@ -75,8 +83,12 @@ it.each([
 ] as const)(
   'keeps the page while a join or remote connect is in flight (%o)',
   async (state, held) => {
+    // 【補足】connecting のときだけ New agent / Role templates を無効にし、理由（Connecting a runtime…）を表示する。
+    // pending だけでは無効にしない（これらのボタンは書き込み操作と競合しないため）。
     // Leaving for the agent builder or the role templates would unmount the
     // runtime dialog and drop what it sent; other actions do not.
+    // エージェントビルダーやロールテンプレートへ移動すると、ランタイムダイアログがアンマウントされて送信内容が
+    // 失われる。他の操作ではそうならない。
     await renderPage({
       onOpenAgentBuilder: vi.fn(),
       onOpenDefinitions: vi.fn(),
@@ -86,6 +98,7 @@ it.each([
     expect(button('New agent')?.disabled).toBe(held);
     expect(button('Role templates')?.disabled).toBe(held);
     // And says why, for as long as it lasts.
+    // そして、その状態が続く間は理由を表示する。
     expect(
       Array.from(document.querySelectorAll('[role="status"]')).some((item) =>
         item.textContent?.includes('Connecting a runtime…'),
@@ -101,6 +114,8 @@ it.each([
 ] as const)(
   'holds Mention in chat, which leaves the page, on agents and squads (%o)',
   async (state, held) => {
+    // 【補足】「Mention in chat」（チャット画面へ移動してエージェントを @メンションする）は、connecting と pending の
+    // どちらでも無効にすること。エージェント一覧ビューとスクワッドビューの両方のボタンで確認する。
     const reviewer = {
       id: 'agent-1',
       name: 'reviewer',
@@ -134,6 +149,7 @@ it.each([
 
     await renderPage({ ...props, view: 'squads' });
     // The agents view stays in the page, hidden.
+    // エージェント一覧ビューは非表示のままページ内に残っているので、スクワッド欄の中のボタンに絞って探す。
     const squadMention = Array.from(
       document.querySelectorAll('[data-testid="squads-section"] button'),
     ).find((item) => item.textContent?.trim() === 'Mention in chat');
@@ -146,6 +162,9 @@ it.each([
 it('keeps a join sent from the add dialog through a replacement in between', async () => {
   // Replacing a runtime opens its own dialog; the add dialog, and the join
   // still in flight in it, are left as they were.
+  // 【補足】追加ダイアログから送った参加が進行中に、別のランタイムの「置き換え」ダイアログを開閉しても、
+  // 追加ダイアログと参加処理はそのまま保たれ、再度開くと Connect は無効のまま・完了後に保存失敗の通知が出ること。
+  // ランタイムの置き換えは専用のダイアログを開く。追加ダイアログと、その中で進行中の参加はそのまま残る。
   let settle!: (outcome: RuntimeJoinOutcome) => void;
   const onJoinCoordinator = vi.fn(
     () => new Promise<RuntimeJoinOutcome>((resolve) => (settle = resolve)),
@@ -207,6 +226,8 @@ it.each([true, false])(
   'offers to create an agent on a replacement only while nothing is in flight (%s)',
   async (connecting) => {
     // Creating an agent leaves the page, and with it a request in flight.
+    // 【補足】置き換え完了後の「worker-2 にエージェントを作成」ボタンは、何も処理中でないときだけ出すこと。
+    // エージェントの作成はページを離れるので、進行中のリクエストも一緒に置き去りにしてしまう。
     const props: Partial<ThreadsPageProps> = {
       view: 'runtime',
       runtimes: [worker],
@@ -223,6 +244,7 @@ it.each([true, false])(
     await click('Replace Host');
     await click('Create join command');
     // Only the replacement dialog is open, not the add dialog beside it.
+    // 開いているのは置き換えダイアログだけで、その横に追加ダイアログは開いていない。
     expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
 
     await renderPage({

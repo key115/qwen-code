@@ -14,6 +14,18 @@
 
 use serde::{Deserialize, Serialize};
 
+// 【補足】このファイルの役割:
+// 常駐プロセス（デーモン）とクライアント（CLI・MCP プロキシ・Python/TypeScript SDK）の間の
+// 通信仕様と、同期（ブロッキング）クライアント関数を定義する。
+// 通信方式: macOS/Linux は Unix ドメインソケット、Windows は名前付きパイプ。
+// フレーム形式: 「JSON 1 個 + 改行」を 1 メッセージとし、1 接続につき要求 1 つ・応答 1 つ。
+//   要求例: {"method":"call","name":"click","args":{...}}
+//   応答例: {"ok":true,"result":{...}} / {"ok":false,"error":"...","exit_code":64}
+// serde の `#[derive(Serialize, Deserialize)]` は Java の Jackson アノテーションのように
+// 構造体と JSON を自動変換する。`skip_serializing_if = "Option::is_none"` は None のフィールドを
+// JSON に出力しない指定、`default` は JSON に無いフィールドを None として読む指定で、
+// 新旧バージョン間の互換性（古い相手は未知フィールドを無視できる）を保つために使っている。
+
 /// Versioned identity returned by the daemon before an imported SDK or an MCP
 /// proxy is allowed to treat an endpoint as ready.
 ///
@@ -32,6 +44,9 @@ pub struct DaemonMetadata {
     pub host_bundle_id: Option<String>,
 }
 
+// 【補足】このプロセス自身のメタデータを組み立てる（デーモンが "metadata" 要求に応答するときに使う）。
+// `env!("CARGO_PKG_VERSION")` はコンパイル時に Cargo.toml のバージョン文字列を埋め込むマクロ。
+// host_bundle_id は環境変数が空や未設定なら None になる。
 pub fn current_daemon_metadata() -> DaemonMetadata {
     DaemonMetadata {
         driver_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -47,6 +62,8 @@ pub fn current_daemon_metadata() -> DaemonMetadata {
     }
 }
 
+// 【補足】ツール呼び出しがどこから来たか（MCP プロキシ経由か、直接接続か）。JSON では
+// rename_all により "mcp_proxy" / "direct" という snake_case 文字列になる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolObservationOrigin {
@@ -70,6 +87,8 @@ pub enum DaemonClientKind {
     Unknown,
 }
 
+// 【補足】クライアント→デーモンの要求 1 件。method は "call"（ツール実行）、"list"、"metadata" など。
+// name はツール名、args はツール引数（任意の JSON）。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DaemonRequest {
     pub method: String,
@@ -102,6 +121,9 @@ pub struct DaemonRequest {
     pub client_kind: Option<DaemonClientKind>,
 }
 
+// 【補足】デーモン→クライアントの応答 1 件。成功時は ok=true と result、失敗時は ok=false と
+// error メッセージ・exit_code（CLI がプロセス終了コードとして使う想定【推測】）を持つ。
+// 生成は下の ok()/err() ヘルパー（Java の static ファクトリメソッドに相当）で行う。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DaemonResponse {
     pub ok: bool,
@@ -173,6 +195,11 @@ pub fn request_daemon_metadata(socket_path: &str) -> anyhow::Result<DaemonMetada
 /// インストール済み製品の名前空間に対応する、OS ごとのソケットまたは
 /// パイプのパスを返す。実行ファイル自身はリリース用かローカル用かを選ぶ。
 /// 読み込まれた SDK は、明示的にパスを渡さない限りリリース用の名前空間を使う。
+// 【補足】例（namespace="cua-driver"）:
+// - macOS: ~/Library/Caches/cua-driver/cua-driver.sock
+// - Linux: ~/.cache/cua-driver/cua-driver.sock
+// - Windows: \\.\pipe\cua-driver
+// `#[cfg(...)]` ブロックはビルド対象 OS のものだけがコンパイルされ、そのブロックの値が戻り値になる。
 pub fn socket_path_for_namespace(namespace: &str) -> String {
     #[cfg(target_os = "macos")]
     {
@@ -218,6 +245,7 @@ pub fn is_daemon_listening(socket_path: &str) -> bool {
             .chain(std::iter::once(0))
             .collect();
         // NMPWAIT_NOWAIT == 1.
+        // NMPWAIT_NOWAIT は 1（待たずに即座に結果を返す指定）。
         unsafe { WaitNamedPipeW(wide.as_ptr(), 1) != 0 }
     }
     #[cfg(not(target_os = "windows"))]
@@ -251,6 +279,15 @@ pub fn send_request(socket_path: &str, request: &DaemonRequest) -> anyhow::Resul
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
+    // 【補足】処理の流れ:
+    // 1. ソケットへ接続し、1 回の書き込み 5 秒・読み取り 10 秒のタイムアウトを設定する。
+    // 2. 要求を JSON + 改行で書き込む（一時的なタイムアウトは 120 秒の期限まで再試行）。
+    // 3. 64KB ずつ読み、改行が現れるまでバッファに貯める。改行までを応答 1 行とする。
+    //    - 何も受け取らずに接続が閉じられたらエラー、途中まで受け取って閉じられたらそこまでを応答とする。
+    //    - 読み取りタイムアウト（WouldBlock/TimedOut）は 120 秒の全体期限までループで待ち続ける。
+    //      1 回のタイムアウトを短くしつつ、遅い処理（大きなツリー走査など）も待てるようにするため。
+    //    - シグナル割り込み（Interrupted）は単に再試行する。
+    // 4. 応答行を DaemonResponse に JSON デシリアライズして返す。
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|error| anyhow::anyhow!("connect to {socket_path}: {error}"))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -302,6 +339,9 @@ pub fn send_request(socket_path: &str, request: &DaemonRequest) -> anyhow::Resul
         use std::io::{BufRead, BufReader, Write};
         use std::time::Duration;
 
+        // 【補足】Windows 版: パイプは同時接続数に限りがあり、使用中だと open が失敗するため、
+        // 3 秒間は 50ms 間隔で接続を再試行する。接続後は要求 1 行を書いて応答 1 行を読む。
+        // Unix 版のような 120 秒の読み取り期限は無く、応答が来るまでブロックする。
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let pipe = loop {
             match std::fs::OpenOptions::new()
@@ -333,6 +373,9 @@ pub fn send_request(socket_path: &str, request: &DaemonRequest) -> anyhow::Resul
     }
 }
 
+// 【補足】テスト: ソケットパスに名前空間が含まれること、追加フィールドの無い旧形式の要求も
+// 読めること（後方互換）、client_kind が snake_case で余計な識別情報を含まないこと（プライバシー）、
+// 応答ヘルパーの形、メタデータが契約バージョンと自プロセスの pid を持つことを確認する。
 #[cfg(test)]
 mod tests {
     use super::{

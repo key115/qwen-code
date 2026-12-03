@@ -65,6 +65,16 @@ import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+// 【補足】このファイルの役割: クローズ後のセッションの「保持（retention）」系操作、
+// つまりアーカイブ（archive）・アーカイブ解除（unarchive）・削除（delete）の結合テスト。
+// - Spring Boot 全体を H2（MySQL 互換モード）で起動し、MockMvc で 2 つの API 入口
+//   （公開 API /v1/agents/sessions/… と Web Shell API /api/agent/web-shell/v1/…）を呼び分ける。
+// - 状態遷移の概略: ACTIVE →(close)→ CLOSED ⇄(archive/unarchive)⇄ ARCHIVED、
+//   CLOSED/ARCHIVED →(delete)→ DELETED（削除後も墓標（tombstone）行が残り、記録済み操作の再生に応える）。
+// - Idempotency-Key（冪等キー）による再生（replay）、権限の再チェック、ツールプロファイル
+//   （files/shell/mcp 等）ごとの対応可否、ランタイムの後片付けが 1 回しか走らないことを検証する。
+// - ランタイムは OnceCloseRuntime で偽装し、closeWorkspace が 2 回以上呼ばれたら失敗にする。
+// 実 MySQL 版は WorkspaceSessionRetentionMySqlIT.java。
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:workspace-retention;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
         "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
@@ -87,6 +97,15 @@ class WorkspaceSessionRetentionTest {
     @Autowired HarnessConnector harness;
     @Autowired com.alibaba.qwen.code.managedagent.session.HarnessCoordinator coordinator;
 
+    // 【補足】close 済み（ランタイム停止の証拠あり）でも、Shell ライフサイクルに未対応の構成では
+    // shell プロファイル（hosted-workspace-shell/1）のセッションに対する close/archive/unarchive/delete が
+    // すべて無効になることを検証する。
+    // 1. files プロファイルでは 4 つの機能（capabilities）が true
+    // 2. Shell を有効にしたストアで投影（projection）を作り直しても、shell プロファイルへ切り替えると
+    //    foreground_shell 以外は false（API 応答では foreground_shell も false）
+    // 3. 両 API で 4 操作とも 409 workspace_unavailable になり、オペレーションや受領記録が増えない
+    // 4. ランタイムの後片付けは最初の close の 1 回だけ
+    // 対応していない操作を機能一覧で「可能」と見せないこと（投影と受付の一致）が目的。
     @Test
     void unsupportedShellLifecycleStaysDisabledDespiteCloseProof() throws Exception {
         String tenant = tenant();
@@ -159,6 +178,9 @@ class WorkspaceSessionRetentionTest {
         assertThat(runtime.calls.get(session)).isEqualTo(1);
     }
 
+    // 【補足】公開 API では拒否される shell セッションの close でも、内部の子プロセス（child run）
+    // からの close（store.beginWorkspaceLifecycle を直接呼ぶ経路）は受理されることを検証する。
+    // 外部向けの制限が内部の後片付けまで止めてしまわないようにするため。
     @Test
     void internalChildCloseStillAdmitsShellSessionsThatPublicLifecycleRefuses() throws Exception {
         String tenant = tenant();
@@ -181,6 +203,12 @@ class WorkspaceSessionRetentionTest {
                 Integer.class, tenant, session)).isEqualTo(1);
     }
 
+    // 【補足】各ツールプロファイル（@ValueSource の 4 種類）で、アーカイブ/解除が 2 つの API 間で冪等キーを
+    // 共有して再生され、セッションを再オープン（ACTIVE に戻す）せず、後片付けも繰り返さないことを検証する。
+    // - 公開 API で archive → Web Shell API で同じキーを送ると replayed=true で同じ operationId が返る
+    // - unarchive 後の状態は closed（再オープンではない）。X-Qwen-Idempotent-Replay ヘッダーで初回/再生を区別する
+    // - 再アーカイブ後に同じキー "unarchive" を送っても新規実行されず記録済み結果が返るため、状態は archived のまま
+    // - クローズ後の書き込み元取得はフェンスで拒否。イベント数（archived=2, unarchived=1）と後片付け 1 回も確認する
     @ParameterizedTest
     @ValueSource(strings = {"hosted-workspace-files/1", "hosted-workspace-files/2", "hosted-workspace-shell/1", "hosted-workspace-mcp/1"})
     void archivesAndUnarchivesAcrossSurfacesWithoutReopeningOrRepeatingCleanup(String profile) throws Exception {
@@ -219,6 +247,12 @@ class WorkspaceSessionRetentionTest {
         assertThat(runtime.calls.get(session)).isEqualTo(1);
     }
 
+    // 【補足】クローズ済み/アーカイブ済み（archived 引数）の各プロファイルのセッションを、ランタイムを
+    // 再起動せずに削除でき、ジャーナルを退役（retire）させることを検証する。
+    // - 削除完了後、セッションの取得は 404、ただしオペレーション自体は参照できる
+    // - 同じキーの DELETE は再生（replayed=true）、新しいキーの DELETE や unarchive は 404
+    // - ジャーナル先頭（ma_session_head）は DELETED、retirement_operation_id に削除操作の ID が記録される
+    // - session.deleted イベントは 1 件、ランタイムの後片付けは close 時の 1 回だけ
     @ParameterizedTest
     @CsvSource({"false, hosted-workspace-files/1", "true, hosted-workspace-files/1",
             "false, hosted-workspace-shell/1", "true, hosted-workspace-shell/1",
@@ -250,6 +284,8 @@ class WorkspaceSessionRetentionTest {
         assertThat(runtime.calls.get(session)).isEqualTo(1);
     }
 
+    // 【補足】外部 Shell プロファイル（EXTERNAL_SHELL）の ACTIVE なセッションは、close を経ずに
+    // プロトコル 1 で直接削除できることを検証する。operation の lifecycle_protocol_version が 1 であることを確認する。
     @Test
     void anActiveExternalShellSessionDeletesOnItsNegotiatedProtocol() throws Exception {
         String tenant = tenant();
@@ -277,6 +313,13 @@ class WorkspaceSessionRetentionTest {
         assertThat(runtime.calls.get(session)).isEqualTo(1);
     }
 
+    // 【補足】古いワーカー（old-worker）が処理権を取ったまま RECOVERY_BLOCKED にした削除操作を、
+    // 後から復旧処理（lifecycle.recoverOperations）で完了できることを検証する。
+    // 1. 削除を受け付け、old-worker が処理権を取得して 1 日後まで回復保留（blocked）にする
+    // 2. 保留中は配信対象にならず、他ワーカーも処理権を取れない
+    // 3. available_at を 0 にして期限到来を模擬し、recoverOperations を呼ぶ
+    // 4. COMPLETED になり、claimGeneration は 2（引き継ぎで世代が進む）、失敗コードは消え、セッションは DELETED
+    // ランタイムを再度呼ばずに済む（後片付けは close 時の 1 回のまま）ことも確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void recoversDeletionBlockedByAnOlderCoordinatorWithoutRuntime(boolean archived) throws Exception {
@@ -313,6 +356,11 @@ class WorkspaceSessionRetentionTest {
         assertThat(runtime.calls.get(session)).isEqualTo(1);
     }
 
+    // 【補足】unarchive の冪等キーの範囲を検証する。
+    // - 同じキー "same" でもセッションが違えば別の要求として扱う（セッション単位のスコープ）
+    // - "Same" と "same" は別キー（大文字小文字を区別する）
+    // - 削除後も、記録済みのキーには最後に見えた状態（closed）で応答し続ける。新しいキーは 404
+    // - ストレージの移行フェンス（migration fence）があっても、削除済み行への応答は 409 にならない
     @Test
     void unarchiveKeysAreScopedBySessionAndCaseAndReplayAfterDeletion() throws Exception {
         String tenant = tenant();
@@ -368,6 +416,10 @@ class WorkspaceSessionRetentionTest {
         assertThat(count(tenant, first, "session.unarchived")).isEqualTo(2);
     }
 
+    // 【補足】権限が「変更」「再生」「削除済み行（墓標）の操作参照」のたびに再チェックされることを検証する。
+    // - reader は機能一覧がすべて false で、archive/unarchive/delete は 403、権限のない者は 404
+    // - owner の権限を消すと、記録済みキーの再生でも 404（再生だからといって権限確認を省かない）
+    // - 削除後も、同じテナントでアクセス権のある reader はオペレーションを参照できるが、別テナントからは 404
     @Test
     void permissionsAreRecheckedForMutationsReplaysAndTombstoneOperations() throws Exception {
         String tenant = tenant();
@@ -399,6 +451,10 @@ class WorkspaceSessionRetentionTest {
         request(get(PUBLIC + session + "/operations/" + id), tenant(), "owner", null).andExpect(status().isNotFound());
     }
 
+    // 【補足】操作の前提状態とクローズの証拠の検査を検証する。
+    // - ACTIVE からの archive/unarchive は 409 session_state_conflict
+    // - DB 上で状態だけ CLOSED/ARCHIVED に書き換えた（正式な close 操作＝停止の証拠がない）セッションは
+    //   archive/delete/unarchive が 409 workspace_unavailable になり、機能一覧でも archive が false
     @Test
     void archiveAndUnarchiveSourceStatesAndMissingCloseProofAreRefused() throws Exception {
         String tenant = tenant();
@@ -421,6 +477,8 @@ class WorkspaceSessionRetentionTest {
                 .andExpect(jsonPath("$.capabilities.session_archive").value(false));
     }
 
+    // 【補足】空白・末尾スペース・制御文字を含む冪等キーは、trim などで勝手に正規化せず 400
+    // invalid_idempotency_key で拒否することを検証する。正規化すると別々のキーが同一視される恐れがあるため。
     @ParameterizedTest
     @ValueSource(strings = {"contains space", "trailing ", "\tcontrol"})
     void invalidKeysAreRejectedWithoutNormalization(String key) throws Exception {
@@ -431,6 +489,9 @@ class WorkspaceSessionRetentionTest {
         assertThat(store.requireSession(tenant, session).status()).isEqualTo("CLOSED");
     }
 
+    // 【補足】クローズ後にランタイム側の close 対応がなくなっても（supportRemoved=true）、
+    // アーカイブ・解除・削除といったメタデータ操作は引き続き可能であることを検証する。
+    // これらは DB 上の状態変更だけでランタイムを必要としないため。close の機能は false になる。
     @Test
     void metadataSurvivesRuntimeSupportRemoval() throws Exception {
         String tenant = tenant();
@@ -450,6 +511,9 @@ class WorkspaceSessionRetentionTest {
         }
     }
 
+    // 【補足】処理中の状態（CLOSING/DELETING）では新規の archive/unarchive/delete が 409
+    // session_state_conflict になり、回復保留（RECOVERY_BLOCKED）のオペレーションが残っている場合は
+    // 409 session_operation_active になることを検証する。並行する操作同士が衝突しないようにするため。
     @Test
     void pendingStatesAndBlockedOperationsRejectFreshMetadataRequests() throws Exception {
         String tenant = tenant();
@@ -479,6 +543,8 @@ class WorkspaceSessionRetentionTest {
                 .andExpect(jsonPath("$.error.code").value("session_operation_active"));
     }
 
+    // 【補足】冪等キーは 128 文字まで受け付け、129 文字は拒否することを検証する。
+    // エラーコードは入口（adapter）ごとに異なる: 公開 API は invalid_idempotency_key、Web Shell API は invalid_request。
     @Test
     void maximumLengthKeyIsAcceptedAndOversizedKeysAreRejectedByEachAdapter() throws Exception {
         String tenant = tenant();
@@ -491,6 +557,13 @@ class WorkspaceSessionRetentionTest {
         web("unarchive", tenant, session, "owner", "a".repeat(128)).andExpect(status().isOk());
     }
 
+    // 【補足】テスト用ヘルパー群:
+    // - closed: セッションを作り、withJournal なら書き込み元の取得→封印でジャーナルを用意してから close し、
+    //   CLOSED になるまで待って ID を返す
+    // - create: ワークスペースと owner の権限を（なければ）用意し、公開 API でセッションを作成する
+    // - archive / web / request: 公開 API・Web Shell API の呼び出しを簡潔に書くためのラッパー
+    //   （テナントヘッダー・認証主体・冪等キーを付与する）
+    // - count: 指定種類の公開イベント（ma_public_event）の件数を数える
     private String closed(String tenant, boolean withJournal) throws Exception {
         String session = create(tenant);
         if (withJournal) {
@@ -550,6 +623,9 @@ class WorkspaceSessionRetentionTest {
         };
     }
 
+    // 【補足】テスト専用の Bean 定義（@Primary で本番 Bean を置き換える）。
+    // HarnessConnector は実行基盤なしでライフサイクルにだけ対応すると宣言し、
+    // ManagedAgentStore はワークスペースのファイル機能を有効にして組み立て直す。
     @TestConfiguration
     static class Configuration {
         @Bean RuntimeBindingRepository lifecycleBindings(javax.sql.DataSource source) {
@@ -584,6 +660,10 @@ class WorkspaceSessionRetentionTest {
         }
     }
 
+    // 【補足】ランタイムのテスト用偽物。closeWorkspace の呼び出し回数をセッションごとに数え、
+    // 2 回目が来たら AssertionError（"Cleanup repeated after close"）にする。アーカイブ・削除などの
+    // 後続操作でランタイムの後片付けが繰り返されないことを保証するため。warm/drain や旧方式の
+    // close も呼ばれてはならないので例外にしている。supportRemoved でランタイムの close 非対応を模擬する。
     static class OnceCloseRuntime implements RuntimeWarmer {
         final ConcurrentHashMap<String, Integer> calls = new ConcurrentHashMap<>();
         public boolean isEnabled() { return false; }

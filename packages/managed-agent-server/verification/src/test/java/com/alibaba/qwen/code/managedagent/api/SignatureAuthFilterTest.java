@@ -25,11 +25,25 @@ import java.util.HexFormat;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: api/SignatureAuthFilter（公開 API の HMAC 署名認証フィルター）のテスト。
+// auth.mode=signed のとき、公開 API（/v1/agents/...、/api/agent/web-shell/...）へのリクエストに対し、
+// 署名ヘッダー（アクター ID・タイムスタンプ・署名）を検証し、成功すればテナント/アクターを表す
+// AuthenticatedTenantActor を Principal（認証済み主体）としてリクエストに設定して次のフィルターへ渡す。
+// 署名の対象（正規化文字列）は下の sign() のとおり、
+//   "qwen-broker-auth-v1" / メソッド / 生の URI / クエリ / テナント / アクター / タイムスタンプ / 本文の SHA-256 / 冪等キー
+// を改行でつないだもので、共有鍵 KEY による HMAC-SHA256 の 16 進表記に "v1=" を付けたものが署名になる。
+// 検証観点: 改ざん（本文・クエリ・アクター）の検出、時刻ずれ（drift）の許容範囲、必須ヘッダー、本文サイズ上限、
+// URL 表記ゆれ、内部 API や open モードでは何もしないこと、ターミナル WebSocket アップグレードの例外扱い。
 public class SignatureAuthFilterTest {
+    // 【補足】テスト用の HMAC 共有鍵（32 文字）。本番では設定 auth.signing-key で与える。
     private static final String KEY =
             "0123456789abcdef0123456789abcdef";
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】拡張機能アーカイブのアップロード（application/octet-stream のバイナリ本文）では、本文が JSON 用の上限
+    // （ここでは 1 バイト）を超えてもディスクに一時保存（spool）して署名検証でき、さらにクエリのメタデータも署名対象に
+    // 含まれることを検証する。@ParameterizedTest + @ValueSource で 5 種類のパスに対して同じテストを繰り返す。
+    // ループで tamper=false（そのまま → 200 で通過）と tamper=true（クエリ改ざん → 401）の両方を確認する。
     @ParameterizedTest
     @ValueSource(strings = {"/v1/agents/workspaces/workspace/extensions",
         "/v1/agents/workspaces/workspace/extensions/imports",
@@ -75,6 +89,8 @@ public class SignatureAuthFilterTest {
         }
     }
 
+    // 【補足】open モード（署名なし）ではフィルターは何もせず Principal を設定しないこと、
+    // フィルターの実行順が HIGHEST_PRECEDENCE + 10（ヘッダーで主体を代用する TrustedActorHeaderFilter より前）であることを検証する。
     @Test
     public void staysOutOfOpenModeAndRunsBeforeTheHeaderStandIn() throws Exception {
         SignatureAuthFilter filter = filter(open());
@@ -89,6 +105,7 @@ public class SignatureAuthFilterTest {
                 .isEqualTo(Ordered.HIGHEST_PRECEDENCE + 10);
     }
 
+    // 【補足】正しい署名なら、後続（chain）が受け取るリクエストに tenant-a / actor-a の Principal が設定されることを検証する。
     @Test
     public void acceptsAValidSignatureAndInstallsThePrincipal() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -111,6 +128,10 @@ public class SignatureAuthFilterTest {
                         });
     }
 
+    // 【補足】3 パターンの拒否を検証する:
+    //   1. 署名ヘッダーなし → 401 authentication_required
+    //   2. 別アクター（attacker）で計算した署名を actor-a として送る（なりすまし）→ 401 invalid_signature
+    //   3. 1 時間前のタイムスタンプ（再送攻撃 replay の想定）→ 401 invalid_signature
     @Test
     public void rejectsMissingAndWrongSignatures() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -150,6 +171,8 @@ public class SignatureAuthFilterTest {
         assertThat(stale.getContentAsString()).contains("invalid_signature");
     }
 
+    // 【補足】ローカルディレクトリ取り込み機能を有効にしても、その API は署名認証の対象のままであることを検証する。
+    // 正しい署名 → 通過、署名なし → 401、アクターだけ差し替え → 401。ローカルのファイルパスを扱う危険な操作のため。
     @Test
     public void localDirectoryImportStillRequiresSignedTenantAndActor() throws Exception {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -196,6 +219,8 @@ public class SignatureAuthFilterTest {
         }
     }
 
+    // 【補足】内部 API（/internal/...）は別の仕組みで保護されるためこのフィルターの対象外であること、
+    // テナントヘッダーが無いリクエストはこのフィルターでは判断せず、そのまま後続に渡す（Principal なし）ことを検証する。
     @Test
     public void doesNotCoverTheInternalSurfaceAndIgnoresAMissingTenant() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -214,6 +239,7 @@ public class SignatureAuthFilterTest {
                 .getUserPrincipal()).isNull();
     }
 
+    // 【補足】数値でないタイムスタンプは例外にならず 401 invalid_signature で拒否されることを検証する。
     @Test
     public void rejectsAnUnparsableTimestamp() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -229,6 +255,7 @@ public class SignatureAuthFilterTest {
                 .contains("invalid_signature");
     }
 
+    // 【補足】本文と冪等キー（Idempotency-Key）も署名対象であることを検証する。同じ署名のまま本文を差し替えると 401。
     @Test
     public void coversBodyQueryAndIdempotencyKey() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -265,6 +292,7 @@ public class SignatureAuthFilterTest {
         assertThat(denied.getStatus()).isEqualTo(401);
     }
 
+    // 【補足】許容する時刻ずれ（allowedDrift）を 1 秒に設定すると、2 秒前のタイムスタンプが拒否されることを検証する（設定値が効くこと）。
     @Test
     public void honorsTheConfiguredDriftWindow() throws Exception {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -293,6 +321,7 @@ public class SignatureAuthFilterTest {
         assertThat(response.getContentAsString()).contains("drift");
     }
 
+    // 【補足】Web Shell 用 API（/api/agent/web-shell/...）も署名必須であることを検証する。署名なし → 401、正しい署名 → 通過。
     @Test
     public void coversTheWebShellSurface() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -318,6 +347,8 @@ public class SignatureAuthFilterTest {
                 .getUserPrincipal()).isNotNull();
     }
 
+    // 【補足】"/v1/agents" そのもの、"%61"（= "a"）のエンコード表記、";jsessionid=..." 付きの表記でも
+    // 署名なしは拒否されることを検証する。表記ゆれで認証を回避されないようにするため。
     @Test
     public void coversTheBareCollectionRouteAndNormalizedSpellings() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -345,6 +376,7 @@ public class SignatureAuthFilterTest {
                 .getUserPrincipal()).isNotNull();
     }
 
+    // 【補足】アクター・署名・タイムスタンプの 3 ヘッダーのうち 1 つでも欠ければ 401 になることを、1 つずつ省いて検証する。
     @Test
     public void requiresEachSignatureHeader() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -375,6 +407,7 @@ public class SignatureAuthFilterTest {
         }
     }
 
+    // 【補足】Idempotency-Key ヘッダーが複数あると、どちらを署名対象にするか曖昧になるため 400 invalid_request で拒否することを検証する。
     @Test
     public void rejectsARepeatedIdempotencyKey() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -394,6 +427,8 @@ public class SignatureAuthFilterTest {
         assertThat(response.getContentAsString()).contains("invalid_request");
     }
 
+    // 【補足】署名検証のために本文をメモリにバッファする際の上限（maxSignedBodyBytes=1024）を検証する。
+    // 2048 バイト → 413 payload_too_large、512 バイト → 署名検証まで進み通過。
     @Test
     public void boundsTheBufferedBody() throws Exception {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -436,6 +471,8 @@ public class SignatureAuthFilterTest {
                 .getUserPrincipal()).isNotNull();
     }
 
+    // 【補足】署名対象はデコード前の生の URI であることを検証する。クライアントとサーバーで URI の解釈がずれないよう、
+    // 送信したそのままの文字列で署名を計算する取り決めになっている。
     @Test
     public void signsTheRawUriOnANormalizedSpelling() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -467,6 +504,7 @@ public class SignatureAuthFilterTest {
         assertThat(refused.getContentAsString()).contains("invalid_signature");
     }
 
+    // 【補足】Content-Length がない（chunked）本文でも、読み取りの上限で 413 にできることを検証する。
     @Test
     public void boundsAChunkedBodyWhoseLengthIsUndeclared() throws Exception {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -501,6 +539,7 @@ public class SignatureAuthFilterTest {
                 .contains("payload_too_large");
     }
 
+    // 【補足】クエリ文字列も署名対象であり、"limit=2" の署名を "limit=100" に流用できないことを検証する。
     @Test
     public void signsTheQueryString() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -534,6 +573,8 @@ public class SignatureAuthFilterTest {
         assertThat(denied.getContentAsString()).contains("invalid_signature");
     }
 
+    // 【補足】テナントヘッダー（TenantContextFilter.HEADER）に tenant-a を付けたリクエストを作る補助メソッド。
+    // 署名にはテナントも含まれるため、各テストの sign(..., "tenant-a", ...) と一致させている。
     private static MockHttpServletRequest request(String method,
             String path) {
         MockHttpServletRequest request = new MockHttpServletRequest(method,
@@ -542,6 +583,8 @@ public class SignatureAuthFilterTest {
         return request;
     }
 
+    // 【補足】ターミナル用 WebSocket のアップグレード要求（GET）は署名を免除し、使い切りチケットで別途認証することを検証する。
+    // ただし同じパスへの POST や、チケットを発行する API には引き続き署名を要求する（免除範囲が広がらないこと）。
     @Test
     public void exemptsTheTerminalUpgradeInSignedMode() throws Exception {
         SignatureAuthFilter filter = filter(signed());
@@ -585,6 +628,8 @@ public class SignatureAuthFilterTest {
         assertThat(blocked.getRequest()).isNull();
     }
 
+    // 【補足】以下はテスト対象の生成と設定（open モード / signed モード）の補助メソッド。
+    // BrokerSecurity は認証モードや鍵などのセキュリティ設定をまとめたもの。
     private static SignatureAuthFilter filter(BrokerSecurity security) {
         return new SignatureAuthFilter(security, JSON);
     }
@@ -604,10 +649,12 @@ public class SignatureAuthFilterTest {
         return new BrokerSecurity(properties, server, new WebMvcProperties());
     }
 
+    // 【補足】現在時刻の UNIX 秒（署名のタイムスタンプ形式）。
     private static String now() {
         return Long.toString(System.currentTimeMillis() / 1000L);
     }
 
+    // 【補足】sign() はクライアント側の署名計算をテスト内で再現したもの。引数の少ない版は本文なし・冪等キーなし・クエリなしの省略形。
     private static String sign(String method, String uri, String tenant,
             String actor, String timestamp) throws Exception {
         return sign(method, uri, tenant, actor, timestamp, new byte[0], null);
@@ -620,6 +667,8 @@ public class SignatureAuthFilterTest {
                 idempotencyKey);
     }
 
+    // 【補足】署名の本体。正規化文字列（canonical）を組み立て、KEY で HMAC-SHA256 を計算して "v1=<16進>" を返す。
+    // サーバー側の SignatureAuthFilter が同じ手順で計算した値と一致すれば認証成功となる。
     private static String sign(String method, String uri, String query,
             String tenant, String actor, String timestamp, byte[] body,
             String idempotencyKey) throws Exception {

@@ -4,10 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 配布パッケージの構成（qwen-extension.json・package.json・examples）を検証するテスト。
+// 拡張機能のマニフェストは「Qwen Code が何を起動し、モデルにどのツールを見せるか」を決める
+// セキュリティ上重要なファイルなので、意図しない変更（ツールの追加、env/trust の付与、
+// 依存パッケージの追加など）が入ったら即座に気付けるよう、値を厳密に固定している。
+
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 
 describe('Mem0 Extension package', () => {
+  // 【補足】マニフェストが MCP サーバー 1 つだけを定義し、公開ツールは context_search のみ
+  // （includeTools で絞る）、settings/hooks/env/trust を持たないことを確認する。
+  // package.json はビルドが単一ファイルにバンドル（--bundle）され dependencies を持たない
+  // （= 自己完結）こと、名前・バージョン・リポジトリ情報が公開用に正しいことを確認する。
   it('is self-contained and exposes only context_search', async () => {
     const manifest = await readJson('../qwen-extension.json');
     const packageJson = await readJson('../package.json');
@@ -41,6 +50,7 @@ describe('Mem0 Extension package', () => {
     });
   });
 
+  // 【補足】npm に公開されるファイル一覧（package.json の files）を完全一致で固定し、余計なファイルの混入を防ぐ。
   it('ships only the runtime, schemas, examples, manifest, and documentation', async () => {
     const packageJson = await readJson('../package.json');
 
@@ -56,6 +66,9 @@ describe('Mem0 Extension package', () => {
     ]);
   });
 
+  // 【補足】管理者向けの Auto Recall 設定例（POSIX 版と Windows/PowerShell 版）が
+  // UserPromptSubmit フックだけを定義し（MCP サーバーは含まない）、コマンド・タイムアウト 8 秒・
+  // 名前・ステータス表示が想定どおりであることを確認する。$platform は it.each の値で置換される。
   it.each([
     {
       platform: 'posix',
@@ -98,6 +111,7 @@ describe('Mem0 Extension package', () => {
   );
 });
 
+// 【補足】テストで参照する qwen-extension.json / 設定例 JSON の項目だけを型定義したもの。
 interface Manifest {
   $version?: number;
   version?: string;
@@ -126,6 +140,7 @@ interface PackageJson {
   files?: string[];
 }
 
+// 【補足】このテストファイルからの相対パスで JSON を読み込む（import.meta.url 基準の URL で解決する）。
 async function readJson(relativePath: string): Promise<Manifest & PackageJson> {
   return JSON.parse(
     await readFile(new URL(relativePath, import.meta.url), 'utf8'),

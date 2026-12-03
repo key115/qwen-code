@@ -13,6 +13,19 @@
 //! `ToolRegistry::invoke` には再入せず、外側で `verify_state` を
 //! 一度受け付けたときの認可が、ポーリングの全期間を受け持つ。
 
+// 【補足】このファイルの役割: MCP ツール `verify_state` の実装。
+// AI エージェントがクリックや入力などの操作をした後に「ウィンドウや UI 要素が期待どおりの
+// 状態になったか」を、OS のウィンドウ一覧とアクセシビリティツリー（UI 要素の木構造）を
+// 一定間隔でポーリング（polling）して判定する。
+// - 呼び出し元: 各プラットフォームのツール登録処理
+//   （crates/platform-macos/src/tools/mod.rs、crates/platform-windows/src/tools/impl_.rs、
+//   crates/platform-linux/src/tools/impl_.rs）が `VerifyStateTool::new(ToolObservationProvider::new(..))`
+//   として登録する。
+// - 入出力の型（VerifyStateInput / VerifyStateOutput / StatePredicate 等）は
+//   別クレート `cua_driver_contract` で定義されている（Java でいう共有 DTO ライブラリ）。
+// - 判定結果は satisfied（満たした）/ unsatisfied（満たさない）/ unknown（判断できない）の 3 値。
+//   「確証が持てないときは成功扱いにせず unknown を返す」という保守的な方針で全体が書かれている。
+
 use async_trait::async_trait;
 use cua_driver_contract::{
     ElementPredicate, PredicateOutcome, StatePredicate, ToolInput, UnknownReason,
@@ -28,12 +41,21 @@ use crate::{
     tool_args::parse_typed_input,
 };
 
+// 【補足】ポーリングの上限値。入力の妥当性チェック（invoke 冒頭）と待機ループで使う。
+// - MAX_TIMEOUT_MS: 待ち時間の上限（10 秒）。
+// - DEFAULT_STABLE_SAMPLES: 「連続で何回満たせば安定とみなすか」の既定値。
+//   一瞬だけ条件を満たした状態（アニメーション途中など）を成功と誤判定しないため。
+// - MAX_PREDICATES: 1 回の呼び出しで検証できる条件（predicate）の最大数。
+// - POLL_INTERVAL_MS: 観測と観測の間隔。
 const MAX_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_STABLE_SAMPLES: u64 = 2;
 const MAX_STABLE_SAMPLES: u64 = 5;
 const MAX_PREDICATES: usize = 8;
 const POLL_INTERVAL_MS: u64 = 100;
 
+// 【補足】1 回の観測で得た「ウィンドウ情報」と「UI 要素一覧」のスナップショット。
+// `Option<T>` は Java の Optional に近く、None なら「取得していない／取得できなかった」を表す。
+// element_source_trusted が false（取得が劣化モード等）のときは、要素に関する判定をせず unknown にする。
 #[derive(Debug, Clone, Default)]
 pub struct ObservationSnapshot {
     pub window: Option<Value>,
@@ -47,12 +69,17 @@ pub struct ObservationSnapshot {
     pub elements_complete: bool,
 }
 
+// 【補足】判定用スナップショットに加え、証拠として返すスクリーンショット画像（visual_evidence）を持つ。
 #[derive(Debug, Default)]
 pub struct ObservationSample {
     pub snapshot: ObservationSnapshot,
     pub visual_evidence: Vec<Content>,
 }
 
+// 【補足】観測処理を抽象化したトレイト（trait。Java のインターフェースに相当）。
+// 本番では ToolObservationProvider、テストでは FakeProvider / TransientProvider を差し込む。
+// `#[async_trait]` は、トレイトに async メソッドを書けるようにするマクロ。
+// `Send + Sync` は「スレッド間で安全に共有できる」ことを要求する制約。
 #[async_trait]
 pub trait ObservationProvider: Send + Sync {
     async fn observe(
@@ -96,6 +123,12 @@ impl ObservationProvider for ToolObservationProvider {
         include_elements: bool,
         include_screenshot: bool,
     ) -> Result<ObservationSample, String> {
+        // 【補足】手順:
+        // 1. list_windows ツールで対象 pid のウィンドウ一覧を取り、window_id と pid が両方一致するものを探す。
+        // 2. window_id は一致するが pid が欠けているウィンドウがあれば、所有プロセスを確認できないのでエラーにする
+        //    （別プロセスのウィンドウを誤って検証しないため）。
+        // 3. ウィンドウが無い、または要素もスクリーンショットも不要なら、ウィンドウ情報だけ返す。
+        // 4. 必要なら get_window_state で UI 要素一覧と画像を取り、degraded / elements_complete フラグを読み取る。
         let listed = self
             .list_windows
             .invoke(json!({"pid": pid, "on_screen_only": false}))
@@ -200,6 +233,7 @@ impl ObservationProvider for ToolObservationProvider {
     }
 }
 
+// 【補足】ツール結果からエラーメッセージ（最初のテキスト）を取り出す。無ければ fallback を使う。
 fn tool_error_text(result: &ToolResult, fallback: &str) -> String {
     result
         .content
@@ -211,6 +245,7 @@ fn tool_error_text(result: &ToolResult, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+// 【補足】MCP ツール `verify_state` 本体。観測処理（provider）を注入して使う（依存性注入）。
 pub struct VerifyStateTool {
     provider: Arc<dyn ObservationProvider>,
 }
@@ -221,6 +256,9 @@ impl VerifyStateTool {
     }
 }
 
+// 【補足】ツール定義（名前・説明・入力 JSON スキーマ）を初回アクセス時に一度だけ作ってキャッシュする。
+// `OnceLock` は Java の遅延初期化シングルトン（double-checked locking）に相当する標準ライブラリ機能。
+// 定義の中身は contract クレートで公開された契約から取るので、各 OS 実装で説明文がずれない。
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
@@ -246,6 +284,9 @@ impl Tool for VerifyStateTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        // 【補足】入力 JSON を型付き構造体に変換し、契約の範囲外の値（pid、条件数、timeout、stable_samples）を
+        // 観測を始める前に弾く。テスト verify_tool_rejects_out_of_contract_polling_bounds が、
+        // ここで弾かれたときに provider が一度も呼ばれないことを確認している。
         let input: VerifyStateInput = match parse_typed_input("verify_state", args) {
             Ok(input) => input,
             Err(error) => return error,
@@ -289,6 +330,13 @@ impl Tool for VerifyStateTool {
         let mut consecutive_satisfied = 0u64;
         let mut stable = false;
 
+        // 【補足】ポーリングループ。Rust の `loop` は `break 値` で値を返せる式なので、
+        // 最後に評価した結果がそのまま last_outcomes に入る。
+        // 1. 観測して全条件を評価する（観測エラーは全条件 unknown 扱いにして、次の周回で再試行する）。
+        // 2. 全体が satisfied なら連続回数を数え、stable_samples に達したら安定と判断して終了。
+        //    1 回でも満たさなければ連続回数を 0 に戻す。
+        // 3. timeout_ms=0（1 回だけ観測）か期限到達なら、その時点の結果で終了。
+        // 4. 期限までの残り時間と POLL_INTERVAL_MS の短い方だけ待つ（tokio の非同期 sleep なのでスレッドは塞がない）。
         let mut last_outcomes = loop {
             samples += 1;
             let outcomes = match self
@@ -316,6 +364,8 @@ impl Tool for VerifyStateTool {
             tokio::time::sleep(remaining.min(Duration::from_millis(POLL_INTERVAL_MS))).await;
         };
 
+        // 【補足】最後の観測では満たしていても、必要な連続回数に届かずに時間切れになった場合は
+        // 「安定性を証明できなかった」として satisfied を unknown（StabilityUnproven）に格下げする。
         let last_status = aggregate_status(&last_outcomes);
         if last_status == VerificationStatus::Satisfied && !stable {
             for outcome in &mut last_outcomes {
@@ -342,6 +392,8 @@ impl Tool for VerifyStateTool {
         ))
         .with_structured(serde_json::to_value(&output).expect("VerifyStateOutput must serialize"));
 
+        // 【補足】スクリーンショットは判定には使わず、証拠として最後に 1 回だけ撮って結果に添付する。
+        // 撮影に失敗しても判定結果は返す（if let Ok で失敗を無視）。
         if input.include_screenshot == Some(true) {
             if let Ok(evidence) = self
                 .provider
@@ -355,6 +407,8 @@ impl Tool for VerifyStateTool {
     }
 }
 
+// 【補足】条件の静的な妥当性チェック。エラーメッセージを返せば invoke が即エラー応答にする。
+// element.exists=false は非対応: 要素一覧は網羅的とは限らず「見つからない＝存在しない」と言えないため。
 fn invalid_predicate_message(expect: &[StatePredicate]) -> Option<String> {
     for (index, predicate) in expect.iter().enumerate() {
         if let Some(element) = predicate.element.as_ref() {
@@ -386,6 +440,7 @@ fn status_label(status: VerificationStatus) -> &'static str {
     }
 }
 
+// 【補足】観測自体に失敗したとき、全条件を unknown（ObservationUnavailable）にしてエラー内容を添える。
 fn unavailable_outcomes(expect: &[StatePredicate], error: &str) -> Vec<PredicateOutcome> {
     expect
         .iter()
@@ -399,6 +454,9 @@ fn unavailable_outcomes(expect: &[StatePredicate], error: &str) -> Vec<Predicate
         .collect()
 }
 
+// 【補足】1 回分のスナップショットに対し、各条件（predicate）を評価して結果リストを返す。
+// 条件は window か element のどちらか一方だけを持つ必要があり、両方／どちらも無しは InvalidPredicate。
+// `match (&a, &b)` はタプルに対するパターンマッチで、Java の switch より柔軟な分岐ができる。
 pub fn evaluate_predicates(
     expect: &[StatePredicate],
     snapshot: &ObservationSnapshot,
@@ -426,6 +484,11 @@ pub fn evaluate_predicates(
         .collect()
 }
 
+// 【補足】ウィンドウ条件の評価。戻り値は (判定, unknown の理由, 観測値 JSON) のタプル。
+// 1. exists も bounds も指定がなければ不正な条件。
+// 2. exists の期待と実際が違えば unsatisfied。
+// 3. ウィンドウが無い場合、「存在しないこと」だけを期待していれば satisfied、それ以外は TargetMissing。
+// 4. bounds 指定があれば x/y/width/height を許容誤差（既定 1px）内で比較する。座標が取れなければ unknown。
 fn evaluate_window(
     predicate: &WindowPredicate,
     window: Option<&Value>,
@@ -510,6 +573,15 @@ fn evaluate_window(
     )
 }
 
+// 【補足】UI 要素条件の評価。「信頼できる根拠がない限り satisfied にしない」ため、unknown の分岐が多い。
+// 1. exists=false や空のセレクタは不正（InvalidPredicate）。
+// 2. ウィンドウが無い → TargetMissing、要素取得が劣化 → UntrustedSource、要素一覧なし → ObservationUnavailable。
+// 3. 一致 0 件: 走査が不完全か Web コンテンツを含む場合は「見落としかもしれない」ので unknown。
+//    完全な走査で exists=true を期待していたときだけ unsatisfied。
+// 4. Web ページ内（WebArea 配下）の要素は、ページ側が自由に作れる＝なりすましが可能なので信頼しない。
+// 5. 信頼できる一致が複数あり、値や状態まで確認したい場合はどれを見るべきか決められないので MultiMatch。
+//    存在確認だけなら複数一致でも satisfied。
+// 6. 一致が 1 件なら value / enabled / selected を比較する。属性が欠けていれば false 扱いせず unknown。
 fn evaluate_element(
     predicate: &ElementPredicate,
     snapshot: &ObservationSnapshot,
@@ -664,6 +736,7 @@ fn evaluate_element(
     )
 }
 
+// 【補足】role（大文字小文字・表記ゆれを正規化して完全一致）と label（大文字小文字を無視した部分一致）で照合する。
 fn selector_matches(selector: &cua_driver_contract::ElementSelector, element: &Value) -> bool {
     if let Some(role) = selector.role.as_deref() {
         if !element
@@ -687,6 +760,9 @@ fn selector_matches(selector: &cua_driver_contract::ElementSelector, element: &V
     true
 }
 
+// 【補足】OS ごとに異なるロール名を共通表記にそろえる。
+// 例: macOS の "AXCheckBox"、Windows の "CheckBox"、Linux の "check box" → すべて "checkbox"。
+// 英数字以外を除去して小文字化し、macOS の "ax" 接頭辞を外し、"pushbutton"→"button" などの別名を統一する。
 fn normalized_role(role: &str) -> String {
     let normalized: String = role
         .chars()
@@ -704,6 +780,9 @@ fn normalized_role(role: &str) -> String {
     }
 }
 
+// 【補足】要素が Web コンテンツ内にあるかを、parent_index をたどって祖先方向に調べる。
+// 自身か祖先に in_web_content=true、または WebArea / Document / embedded 系のロールがあれば true。
+// 循環参照や異常に深い木で無限ループしないよう、たどるのは最大 32 段まで。
 fn target_is_in_web_area(target: &Value, elements: &[Value]) -> bool {
     let by_index: HashMap<u64, &Value> = elements
         .iter()
@@ -742,6 +821,7 @@ fn target_is_in_web_area(target: &Value, elements: &[Value]) -> bool {
     false
 }
 
+// 【補足】結果に含める要素情報を、判定に関係するキーだけに絞り込む（【推測】出力サイズを抑えるため）。
 fn project_element(element: &Value) -> Value {
     let mut projection = serde_json::Map::new();
     for key in [
@@ -760,6 +840,8 @@ fn project_element(element: &Value) -> Value {
     Value::Object(projection)
 }
 
+// 【補足】観測値 JSON を最大 2,000 バイトに切り詰める。
+// UTF-8 の多バイト文字の途中で切ると不正な文字列になるため、is_char_boundary で文字境界まで戻ってから切る。
 fn bounded_json(value: &Value) -> String {
     let mut encoded = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
     if encoded.len() > 2_000 {
@@ -773,6 +855,7 @@ fn bounded_json(value: &Value) -> String {
     encoded
 }
 
+// 【補足】全体の判定: 1 つでも unsatisfied があれば unsatisfied、次に unknown があれば unknown、全部満たせば satisfied。
 fn aggregate_status(outcomes: &[PredicateOutcome]) -> VerificationStatus {
     if outcomes
         .iter()
@@ -789,6 +872,8 @@ fn aggregate_status(outcomes: &[PredicateOutcome]) -> VerificationStatus {
     }
 }
 
+// 【補足】ユニットテスト。`#[cfg(test)]` は `cargo test` のときだけコンパイルされるモジュールを示す。
+// 判定ロジック（evaluate_predicates）の単体テストと、FakeProvider を使った VerifyStateTool 全体のテストがある。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +881,7 @@ mod tests {
         BoundsExpectation, ElementSelector, VerificationStatus, WindowPredicate,
     };
 
+    // 【補足】テスト用の観測ウィンドウ（pid=42、window_id=7、固定の座標）。
     fn window() -> Value {
         json!({
             "window_id": 7,
@@ -804,6 +890,7 @@ mod tests {
         })
     }
 
+    // 【補足】「role=checkbox、ラベルに label を含み、value="1"」を期待する要素条件を作るヘルパー。
     fn element_predicate(label: &str) -> StatePredicate {
         StatePredicate {
             window: None,
@@ -820,6 +907,7 @@ mod tests {
         }
     }
 
+    // 【補足】ウィンドウ位置が 0.5px ずれていても、許容誤差 1px 内なら satisfied になることを確認する。
     #[test]
     fn evaluates_window_bounds_with_tolerance() {
         let predicates = vec![StatePredicate {
@@ -847,6 +935,7 @@ mod tests {
         assert_eq!(outcomes[0].status, VerificationStatus::Satisfied);
     }
 
+    // 【補足】一意に特定できる要素の値が期待どおりなら satisfied になる基本ケース。
     #[test]
     fn unique_element_value_is_satisfied() {
         let outcomes = evaluate_predicates(
@@ -866,6 +955,8 @@ mod tests {
         assert_eq!(outcomes[0].status, VerificationStatus::Satisfied);
     }
 
+    // 【補足】同じ条件に一致する要素が 2 つあるとき、先頭を採用せず MultiMatch の unknown にすることを確認する
+    // （誤った要素を見て成功と判定する事故を防ぐ）。
     #[test]
     fn duplicate_property_target_is_unknown_not_first_match_wins() {
         let element = json!({
@@ -887,6 +978,7 @@ mod tests {
         assert_eq!(outcomes[0].unknown_reason, Some(UnknownReason::MultiMatch));
     }
 
+    // 【補足】AXWebArea の子要素は Web ページ由来で偽装可能なため、値が一致しても UntrustedSource になることを確認する。
     #[test]
     fn web_area_readback_is_unknown() {
         let outcomes = evaluate_predicates(
@@ -918,6 +1010,7 @@ mod tests {
         );
     }
 
+    // 【補足】存在確認だけの条件でも、一致した要素がすべて Web 領域内なら unknown（UntrustedSource）になることを確認する。
     #[test]
     fn web_area_existence_is_unknown_even_with_multiple_matches() {
         let mut predicate = element_predicate("updates");
@@ -952,6 +1045,7 @@ mod tests {
         );
     }
 
+    // 【補足】OS ごとのロール表記（AXCheckBox / CheckBox / check box）が同じ checkbox として扱われることを確認する。
     #[test]
     fn normalizes_native_roles_across_platforms() {
         for native_role in ["AXCheckBox", "CheckBox", "check box"] {
@@ -979,6 +1073,7 @@ mod tests {
         assert_eq!(normalized_role("TabItem"), normalized_role("page tab"));
     }
 
+    // 【補足】Windows / Linux で in_web_content=true が付いた要素は信頼しないことを確認する。
     #[test]
     fn explicit_windows_and_linux_web_markers_are_untrusted() {
         for native_role in ["Document", "document web"] {
@@ -1005,6 +1100,7 @@ mod tests {
         }
     }
 
+    // 【補足】「要素が存在しないこと」の条件は、走査の完全性にかかわらず InvalidPredicate として扱うことを確認する。
     #[test]
     fn negative_element_existence_is_invalid_even_for_incomplete_walks() {
         let predicate = StatePredicate {
@@ -1036,6 +1132,7 @@ mod tests {
         );
     }
 
+    // 【補足】空白だけのセレクタは何にでも一致しかねないので不正な条件として扱うことを確認する。
     #[test]
     fn empty_selector_value_is_invalid() {
         let mut predicate = element_predicate("");
@@ -1056,6 +1153,7 @@ mod tests {
         );
     }
 
+    // 【補足】期待した属性（enabled）が観測データに無い場合、false とみなさず UnsupportedPredicate の unknown になることを確認する。
     #[test]
     fn missing_optional_property_is_unknown_not_false() {
         let mut predicate = element_predicate("updates");
@@ -1082,6 +1180,9 @@ mod tests {
         );
     }
 
+    // 【補足】テスト用モック。常に同じスナップショットを返し、呼ばれた回数を AtomicUsize で数える
+    // （非同期テストからでも安全に数えられるようにアトミック型を使う）。
+    // include_screenshot=true のときだけダミー画像を返す。
     struct FakeProvider {
         calls: std::sync::atomic::AtomicUsize,
         snapshot: ObservationSnapshot,
@@ -1107,6 +1208,8 @@ mod tests {
         }
     }
 
+    // 【補足】安定判定のため 2 回観測し、さらに証拠画像用に 1 回観測する（計 3 回）ことと、
+    // 結果に画像が添付されることを確認する。
     #[tokio::test]
     async fn verify_tool_waits_for_stability_and_returns_visual_evidence() {
         let provider = Arc::new(FakeProvider {
@@ -1160,6 +1263,8 @@ mod tests {
             .any(|content| matches!(content, Content::Image { .. })));
     }
 
+    // 【補足】デーモンが注入する `_session_id` などの内部メタデータ引数があっても、
+    // 入力の解析が失敗せず通常どおり判定できることを確認する。
     #[tokio::test]
     async fn verify_tool_ignores_trusted_transport_metadata() {
         let provider = Arc::new(FakeProvider {
@@ -1189,6 +1294,8 @@ mod tests {
         );
     }
 
+    // 【補足】契約範囲外の入力（timeout 超過、stable_samples=0、timeout=0 で複数サンプル要求、
+    // 空セレクタ、exists=false）はすべてエラーになり、観測が一度も行われないことを確認する。
     #[tokio::test]
     async fn verify_tool_rejects_out_of_contract_polling_bounds() {
         let provider = Arc::new(FakeProvider {
@@ -1232,6 +1339,8 @@ mod tests {
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    // 【補足】timeout が短すぎて 5 回連続の確認ができない場合、最後の観測が成功でも
+    // stable=false・stability_unproven の unknown になることを確認する。
     #[tokio::test]
     async fn satisfied_last_sample_is_not_success_without_required_stability() {
         let provider = Arc::new(FakeProvider {
@@ -1270,6 +1379,7 @@ mod tests {
         );
     }
 
+    // 【補足】1 回目だけ観測に失敗し、2 回目以降は成功するモック（一時的な失敗の再現用）。
     struct TransientProvider {
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -1300,6 +1410,7 @@ mod tests {
         }
     }
 
+    // 【補足】一時的な観測失敗があっても諦めずに再試行し、その後 2 回連続成功で satisfied になることを確認する。
     #[tokio::test]
     async fn transient_observation_failure_is_retried_until_stable() {
         let provider = Arc::new(TransientProvider {
@@ -1325,6 +1436,7 @@ mod tests {
         );
     }
 
+    // 【補足】マルチバイト文字（é は UTF-8 で 2 バイト）を含む長い JSON でも、文字境界で安全に 2,000 バイト以内へ切り詰められることを確認する。
     #[test]
     fn observed_json_utf8_truncation_is_bounded_and_valid() {
         let encoded = bounded_json(&json!({"label": "é".repeat(2_000)}));

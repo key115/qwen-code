@@ -36,6 +36,14 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+// 【補足】このファイルの役割:
+// 画面録画中にマウスカーソルの位置を定期的に記録し、後で録画動画を「カーソルに追従してズーム」
+// する描画処理の入力（cursor.jsonl）を作る。
+// 呼び出し元は crates/cua-driver-core/src/recording.rs（録画開始時に CursorSampler::start()）。
+// 仕組み: 専用 OS スレッド（Java の Thread 相当）がループで位置を取得してファイルへ書き、
+// 停止は共有フラグ（AtomicBool）で伝える。スレッドの戻り値（書いた件数）は join で受け取る。
+// 出力例（1 行 1 件）: {"t_ms":1234.000,"x":512.50,"y":300.00}
+
 /// Sampling rate in Hz. 30 matches the video framerate, so the
 /// per-frame zoom curve can resolve cursor position at frame
 /// granularity without interpolation noise.
@@ -48,6 +56,11 @@ pub const SAMPLE_RATE_HZ: u32 = 30;
 /// One running cursor sampler. Drop or `stop()` to terminate.
 ///
 /// 実行中のカーソルサンプラー。破棄するか `stop()` を呼ぶと終了する。
+// 【補足】フィールドの役割:
+// - handle: サンプリングスレッドのハンドル（JoinHandle、Java の Thread 参照に近い）。
+//   stop()/Drop で take() して二重 join を防ぐため Option にしている。
+// - stop_flag: スレッドへ停止を伝えるフラグ。Arc で呼び出し側とスレッドが共有する。
+// - output_path: 書き込み先 cursor.jsonl のパス（output_path() で参照用に公開）。
 pub struct CursorSampler {
     handle: Option<JoinHandle<usize>>,
     stop_flag: Arc<AtomicBool>,
@@ -63,6 +76,10 @@ impl CursorSampler {
     /// 行 1 件の JSON レコードを書き込む。時間の基準は `session_start` で、
     /// 各サンプルの `t_ms` は `(now - session_start).as_millis()` となる。
     pub fn start(output_path: PathBuf, session_start: Instant) -> std::io::Result<Self> {
+        // 【補足】ファイル作成はスレッド起動前に行い、失敗（権限不足など）を呼び出し元へ
+        // io::Result のエラーとして即座に返す。`move` クロージャで file/フラグ等の所有権を
+        // スレッドへ移す。ループは停止フラグが立つまで約 33ms 間隔で位置取得→1 行書き込みを繰り返す。
+        // 位置が取れない（None）回は書かずに次へ進む。書き込みエラーは `let _ =` で無視する。
         let file = File::create(&output_path)?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let flag_for_thread = stop_flag.clone();
@@ -104,6 +121,9 @@ impl CursorSampler {
     /// Stop the sampler. Returns the number of samples written.
     ///
     /// サンプラーを停止し、書き込んだサンプルの数を返す。
+    // 【補足】`mut self`（値渡し）なので stop() 後は CursorSampler を使えない（所有権が消費される）。
+    // フラグを立てた後、スレッド終了を join で待ち、件数を受け取る。スレッドが panic していたら 0。
+    // 関数終了時に Drop も走るが、handle は既に take() 済みなので二重 join にはならない。
     pub fn stop(mut self) -> usize {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.handle.take().and_then(|h| h.join().ok()).unwrap_or(0)
@@ -114,6 +134,8 @@ impl CursorSampler {
     }
 }
 
+// 【補足】stop() を呼ばずに破棄された場合（エラー経路など）でもスレッドを止めて join する。
+// これがないとスレッドが録画終了後も動き続けてファイルを書き続けてしまう。
 impl Drop for CursorSampler {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
@@ -125,6 +147,10 @@ impl Drop for CursorSampler {
 
 // ── per-platform cursor poll ────────────────────────────────────────────────
 // ── 各プラットフォームでのカーソル位置の取得 ──
+
+// 【補足】`#[cfg(target_os = ...)]` はコンパイル時の条件分岐で、ビルド対象 OS の実装だけが
+// コンパイルされる（Java には無い仕組み。C の #ifdef に近い）。どの OS でも同じシグネチャ
+// sample_cursor() -> Option<(x, y)> を提供する。`unsafe` は OS の C API（FFI）呼び出しのため。
 
 #[cfg(target_os = "windows")]
 fn sample_cursor() -> Option<(f64, f64)> {
@@ -166,6 +192,8 @@ fn sample_cursor() -> Option<(f64, f64)> {
         y: f64,
     }
 
+    // 【補足】CGEventCreate で作ったオブジェクトは呼び出し側に所有権があるため、
+    // 位置を読んだ後 CFRelease で解放する（解放しないと 30 回/秒でメモリリークする）。
     unsafe {
         let event = CGEventCreate(std::ptr::null_mut());
         if event.is_null() {
@@ -195,6 +223,9 @@ fn sample_cursor() -> Option<(f64, f64)> {
     // 常に X11 が含まれるわけではない。X11 が組み込まれていないと
     // ここでは何もしない。レンダラーはクリック位置だけを
     // 使うズームに切り替え、操作の間はカーソルに追従しない。
+
+    // 【注意: 実装との差異】コメントやファイル冒頭の説明では「X11 では XQueryPointer を使う」と
+    // あるが、現在の実装は X11 経路を持たず、Linux では常に None を返す（cursor.jsonl は常に空）。
     None
 }
 

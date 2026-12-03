@@ -30,6 +30,19 @@
 //! すべて無効にし、古い参照には `browser_ref_stale` で拒否を返す。変更操作の
 //! 前には毎回、現在のフレームツリーに照らして対象のフレームを確認し直す。
 
+// 【補足】このファイルの役割: ブラウザー操作ツールが発行する ID（ターゲット・タブ・ページ参照）を
+// セッションごとに保持するメモリ内ストア（Java でいうセッションスコープの Map<String, ...> を
+// synchronized で守ったもの）。
+// - データ構造の入れ子: BrowserStore → セッション名ごとの SessionTargets → TargetRecord（bt-…）
+//   → TabRecord（tab-…）→ SnapshotRecord（p<id>）→ RefEntry（p<id>:<index>）。
+// - 生成: engine.rs の `BrowserEngine::new_with_runtime_services()` が `BrowserStore::new()` で作り、
+//   セッション終了フックで `remove_session()` を呼んで掃除する。
+// - 主な利用: tools.rs（get_browser_state でスナップショット登録、クリック等で `resolve_ref()`）、
+//   download.rs（ダウンロード対象要素の解決）、engine.rs（再接続時の `invalidate_endpoint_generation()`）。
+// - なぜ必要か: LLM（AI エージェント）には CDP の生の backendNodeId を渡さず、セッション内でしか
+//   通用しない不透明な ID だけを渡す。これにより、古い ID・他セッションの ID・ページ遷移後の ID で
+//   誤った要素を操作する事故を「拒否（refusal）」として確実に検出できる。
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -229,6 +242,12 @@ pub struct RefEntry {
     pub frame: FrameRef,
 }
 
+// 【補足】1 回の get_browser_state で撮ったページのスナップショット。`id` が外部参照 `p<id>:…` の
+// 前半になる。`generation` は撮影時の CDP 接続世代で、`resolve_ref()` はターゲットの現在の世代と
+// 一致するものだけを有効とする（再接続をまたいだ古い参照を拒否するため）。
+// `semantic` / `continuations` は v2 の意味的スナップショット（ページ分割された結果の「続き」を
+// 取得するためのトークン → 再開位置）を保持する。`pub(crate)` はクレート内だけ公開する可視性
+// （Java のパッケージプライベートに近い）。
 #[derive(Debug, Clone)]
 pub struct SnapshotRecord {
     pub id: u64,
@@ -243,6 +262,9 @@ pub struct SnapshotRecord {
     pub(crate) continuations: HashMap<String, SemanticContinuation>,
 }
 
+// 【補足】意味的スナップショットの「続きを読む」ための状態。結果が大きすぎて一度に返せない場合に、
+// 次回どこから（offset）、どの検索条件（query）・範囲（scope_backend_node_id）で再開するかを覚えておく。
+// トークン文字列そのものは不透明で、ストア内の辞書のキーとしてだけ使う。
 #[derive(Debug, Clone)]
 pub struct SemanticContinuation {
     pub offset: usize,
@@ -252,6 +274,9 @@ pub struct SemanticContinuation {
     pub oopif_frames: usize,
 }
 
+// 【補足】バインド済みターゲット配下のタブ 1 つ。`tab_id`（tab-<uuid>）が外部に渡す ID で、
+// `cdp_target_id` が CDP 上の実際のページターゲット ID（内部用）。`snapshots` はページ遷移時に
+// `invalidate_tab_snapshots()` で空にされる。
 #[derive(Debug, Clone)]
 pub struct TabRecord {
     pub tab_id: String,
@@ -303,6 +328,8 @@ pub struct TargetRecord {
     pub tabs: HashMap<String, TabRecord>,
 }
 
+// 【補足】1 セッション分のターゲット一覧（ターゲット ID → レコード）。`#[derive(Default)]` により
+// 空の HashMap で初期化でき、`entry(...).or_default()` で初回アクセス時に自動作成される。
 #[derive(Default)]
 struct SessionTargets {
     targets: HashMap<String, TargetRecord>,
@@ -314,6 +341,10 @@ struct SessionTargets {
 ///
 /// `p<snapshot>:<index>` 形式の外部ページ参照を解析する。それ以外は拒否し、アクセシビリティ
 /// の `element_index` や要素トークンのように別の名前空間から来た参照も受け付けない。
+///
+/// 【補足】例: `"p12:5"` → `Some((12, 5))`、`"e12"` や `"p1:+2"` → `None`。
+/// Rust の `?` は Option が None ならその場で None を返す早期リターン（Java の null チェック + return に相当）。
+/// `str::parse` は `+` 付きの数字も受け付けてしまうため、事前に全バイトが数字かを確かめている。
 pub fn parse_ref(external: &str) -> Option<(u64, u32)> {
     let rest = external.strip_prefix('p')?;
     let (snap, idx) = rest.split_once(':')?;
@@ -336,6 +367,11 @@ pub fn format_ref(snapshot_id: u64, index: u32) -> String {
     format!("p{snapshot_id}:{index}")
 }
 
+// 【補足】ストア本体。キーはセッション名（MCP クライアントのセッション ID）。複数のツール呼び出しが
+// 並行して走りうるため `Mutex` で排他制御する。各メソッドは `lock().unwrap()` でロックを取り、
+// 文の終わりで自動的に解放される（RAII。Java の synchronized ブロックに相当）。
+// レコードは `.cloned()` でコピーを返すので、呼び出し側はロックを保持したまま CDP 通信などの
+// 時間のかかる処理をしなくて済む。
 pub struct BrowserStore {
     inner: Mutex<HashMap<String, SessionTargets>>,
 }
@@ -347,6 +383,9 @@ impl BrowserStore {
         }
     }
 
+    // 【補足】スナップショット ID の採番。関数内 `static` はプロセス全体で 1 つだけ存在する変数で、
+    // ストアのインスタンスが複数あっても ID が重複しない（テスト page_refs_do_not_alias_… で確認）。
+    // `AtomicU64::fetch_add` はロック不要のスレッド安全なインクリメント（Java の AtomicLong に相当）。
     fn next(&self) -> u64 {
         static NEXT_BROWSER_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
         NEXT_BROWSER_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed)
@@ -434,6 +473,14 @@ impl BrowserStore {
     ///
     /// 一つのタブの現行スナップショットの名前空間で、
     /// 外部ページ参照に対応する backendNodeId を解決する。
+    ///
+    /// 【補足】tools.rs のクリック・入力・アップロード系ツールや download.rs から呼ばれる。手順:
+    ///   1. `p<snapshot>:<index>` 形式でなければ `browser_ref_stale` で拒否。
+    ///   2. セッション内にターゲットがなければ `browser_binding_stale`（get_target が返す）。
+    ///   3. タブが見つからなければ `browser_tab_not_found`。
+    ///   4. スナップショットが存在しない／世代（generation）が古い／インデックスがない → `browser_ref_stale`。
+    /// 拒否メッセージには「get_browser_state を再実行せよ」という回復手順を含め、AI エージェントが
+    /// 自力で立て直せるようにしている。
     pub fn resolve_ref(
         &self,
         session: &str,
@@ -539,6 +586,10 @@ impl BrowserStore {
     ///
     /// 再接続後の世代が公開される前に、一つの
     /// ブラウザーエンドポイントに対して発行した権限をすべて無効にする。
+    ///
+    /// 【補足】engine.rs の再接続処理（既存プロファイルへの CDP 再接続）から呼ばれる。全セッションを
+    /// 横断し、同じブラウザー PID かつ古い世代のターゲットだけを削除する。戻り値は削除件数。
+    /// これがないと、再接続前に発行したターゲット ID で新しい接続上の要素を誤操作しうる。
     pub fn invalidate_endpoint_generation(&self, pid: i64, generation: u64) -> usize {
         let mut removed = 0;
         for session in self.inner.lock().unwrap().values_mut() {
@@ -569,6 +620,9 @@ impl Default for BrowserStore {
     }
 }
 
+// 【補足】単体テスト。CDP やブラウザーは使わず、ストアの ID 発行・解決・無効化の規則だけを検証する。
+// 共通の前提データは `record()`（ダミーのターゲット）と `store_with_ref()`（セッション sess-a に
+// ターゲット・タブ・スナップショット・参照 1 件を登録済みのストア）で作る。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +634,7 @@ mod tests {
             pid: 42,
             window_id: 7,
             ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
+            // 【補足】ダミーの接続先。ストアのテストでは CDP に接続しない。
             endpoint_owner_pid: 42,
             generation: 0,
             grant_transport_session: None,
@@ -631,6 +686,7 @@ mod tests {
                     cdp_target_id: "CDP1".into(),
                     title: "Example".into(),
                     url: "https://example.test".into(),
+                    // 【補足】タブの現在 URL（テスト用のダミー値）。
                     active: Some(true),
                     generation: 0,
                     snapshots: HashMap::from([(
@@ -639,6 +695,7 @@ mod tests {
                             id: snap_id,
                             generation: 0,
                             url: "https://example.test".into(),
+                            // 【補足】スナップショット撮影時の URL（ダミー値）。
                             refs,
                             semantic: None,
                             semantic_root_identity: None,
@@ -651,6 +708,7 @@ mod tests {
         (store, tid, tab_id, ext)
     }
 
+    // 【補足】`p<数字>:<数字>` だけを受け付け、符号・空白・欠落・別形式（e12 等）を拒否することを確認する。
     #[test]
     fn ref_parsing_accepts_only_the_p_namespace() {
         assert_eq!(parse_ref("p12:5"), Some((12, 5)));
@@ -675,6 +733,7 @@ mod tests {
         );
     }
 
+    // 【補足】JSON 化したとき backendNodeId やフレーム識別情報が外部（AI エージェント）に漏れないことを確認する。
     #[test]
     fn ref_entry_serialization_hides_internal_identifiers() {
         let (store, tid, tab, ext) = store_with_ref();
@@ -684,6 +743,7 @@ mod tests {
         assert!(v.get("frame").is_none(), "frame identity is internal: {v}");
     }
 
+    // 【補足】他セッション（sess-b）から sess-a の ID を使っても解決できない＝セッション分離を確認する。
     #[test]
     fn target_ids_do_not_resolve_in_a_foreign_session() {
         let (store, tid, tab, ext) = store_with_ref();
@@ -693,6 +753,7 @@ mod tests {
         assert_eq!(err.code, BrowserRefusalCode::BrowserBindingStale);
     }
 
+    // 【補足】別のストアインスタンスで発行した参照が衝突・流用されないこと（採番がプロセス全体で一意）を確認する。
     #[test]
     fn page_refs_do_not_alias_across_runtime_owned_stores() {
         let (_store_a, _target_a, _tab_a, ref_a) = store_with_ref();
@@ -731,6 +792,7 @@ mod tests {
         assert_eq!(err.code, BrowserRefusalCode::BrowserTabNotFound);
     }
 
+    // 【補足】ページ遷移相当の無効化後は、それ以前の参照が stale として拒否されることを確認する。
     #[test]
     fn navigation_invalidates_tab_refs() {
         let (store, tid, tab, ext) = store_with_ref();
@@ -750,6 +812,8 @@ mod tests {
         assert_eq!(err.code, BrowserRefusalCode::BrowserBindingStale);
     }
 
+    // 【補足】再接続時の無効化が「同じ PID かつ同じ世代」だけを全セッション横断で消し、
+    // 新しい世代や別プロセスのターゲットは残すことを確認する。
     #[test]
     fn generation_invalidation_is_browser_wide_and_exact() {
         let store = BrowserStore::new();

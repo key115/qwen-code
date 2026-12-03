@@ -28,6 +28,11 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ManagedMcpManagementService（control-plane の catalog パッケージ）の単体テスト。
+// このサービスは公開 API から受けた MCP サーバー管理コマンド（add / restart など）や状態取得を、
+// HarnessConnector 経由で Harness（セッションを実際に動かすエージェント実行プロセス）へ中継する。
+// AgentStateStore（権限・セッション確認）、ManagedAgentService、HarnessConnector はすべて Mockito の
+// モックで、Harness に送られるリクエストの中身と「呼ぶ/呼ばない」の順序を検証する。
 class ManagedMcpManagementServiceTest {
     private final AgentStateStore store = mock(AgentStateStore.class);
     private final ManagedAgentService sessions = mock(ManagedAgentService.class);
@@ -35,6 +40,8 @@ class ManagedMcpManagementServiceTest {
     private final ManagedMcpManagementService service = new ManagedMcpManagementService(sessions, store, harness, new ObjectMapper());
     private final SessionRecord session = mock(SessionRecord.class);
 
+    // 【補足】各テスト前の共通設定: MCP 管理を許可したセッションを返し、Harness は MCP 管理と
+    // ライフサイクル操作に対応している、という「正常系」の前提を作る。個々のテストで必要な部分だけ上書きする。
     @BeforeEach
     void setUp() {
         when(session.toolProfile()).thenReturn("hosted-workspace-shell/1");
@@ -44,6 +51,13 @@ class ManagedMcpManagementServiceTest {
         when(harness.manageMcp(eq("tenant"), eq("session"), any())).thenReturn(snapshot());
     }
 
+    // 【補足】冪等性（idempotency）キーの扱いを確認する。
+    // 1. 同じ actor・session・キーで 2 回送ると、Harness へのリクエストは完全に同一（同じ operationId）。
+    //    Harness 側で重複実行を防げる。
+    // 2. actor が違えば（"second"）同じキーでも別の operationId になり、他人の操作と衝突しない。
+    // 3. リクエストには決まったキーだけが入り、server もピン情報（ID・リビジョン・定義のダイジェスト）だけで
+    //    構成の中身（recipe）はコピーしない。
+    // ArgumentCaptor は、モックに渡された引数を後から取り出して検査する Mockito の仕組み。
     @Test
     void keysOneCommandByActorSessionAndIdempotencyKeyWithoutCopyingRecipes() {
         var command = new ManagedMcpManagementCommand("add", "docs", 0L,
@@ -61,6 +75,8 @@ class ManagedMcpManagementServiceTest {
         assertThat(((Map<?, ?>) values.get(0).get("server")).keySet()).isEqualTo(Set.of("serverId", "serverRevision", "definitionDigest"));
     }
 
+    // 【補足】MCP 管理に未対応の古い Harness の場合: 取得は supported=false を返すだけで Harness に問い合わせず、
+    // コマンド送信は unsupported_feature で拒否する。未対応の相手にセッションを作らせたり読み込ませたりしない。
     @Test
     void oldHarnessAnswersUnsupportedWithoutCreatingOrLoadingASession() {
         when(harness.supportsMcpManagement()).thenReturn(false);
@@ -72,6 +88,9 @@ class ManagedMcpManagementServiceTest {
                         error -> assertThat(error.getCode()).isEqualTo("unsupported_feature"));
     }
 
+    // 【補足】2 点を確認する。
+    // - 操作権限の確認（403 を投げる requireMcpManagement）が、Harness への一覧問い合わせより先に行われる。
+    // - 既存操作の状態取得（operation()）は読み取り専用で、新しいコマンド（manageMcp）を送信しない。
     @Test
     void operatorAdmissionPrecedesInventoryAndAStatusReadNeverSubmits() {
         when(store.requireMcpManagement("tenant", "reader", "session", null)).thenThrow(
@@ -84,6 +103,9 @@ class ManagedMcpManagementServiceTest {
         verify(harness, never()).manageMcp(anyString(), anyString(), any());
     }
 
+    // 【補足】Harness が「先にセッションを明示的にロードせよ」（409 hosted_mcp_session_load_required）と
+    // 答えた場合、サービスは勝手にセッションをロード（createOrLoad）して再試行したりせず、
+    // 利用者向けメッセージ付きの 409 をそのまま返す。暗黙のロードは利用者の意図しない再開につながるため。
     @Test
     void reportsTheRequiredExplicitLoadWithoutRetryingTheOriginalOperation() {
         var refusal = mock(HarnessHttpFailure.class);
@@ -101,6 +123,7 @@ class ManagedMcpManagementServiceTest {
         verify(harness, never()).manageMcp(anyString(), anyString(), any());
     }
 
+    // 【補足】Harness が返す MCP 管理状態のスナップショット（サーバー 0 件）を模したヘルパー。
     private static Map<String, Object> snapshot() {
         return Map.of("sessionId", "session", "revision", 0, "supported", true,
                 "servers", List.of(), "availableServers", List.of());

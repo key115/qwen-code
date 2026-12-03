@@ -18,6 +18,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
+// 【補足】このファイルの役割: Web Shell の画面で「ツール呼び出しの詳細」（read_file / run_shell_command の入力引数と出力）を
+// 表示するために、セッションのジャーナル（ma_session_journal_tx に保存された JSONL 形式の履歴）を新しい方から遡って探す読み取り専用ストア。
+// 呼び出し元: control-plane の ManagedToolDetailsService（API）。
+// 安全策:
+// - 読み取り量の上限 READ_LIMIT（8 MiB）を超えたら 413（tool_details_limit）で打ち切る（巨大な履歴で負荷をかけないため）。
+// - ジャーナルの SHA-256 ダイジェストを照合し、壊れたデータは例外にする。
+// - 表示用の出力は ManagedToolResultProjector.boundPreview() で長さを制限する。
 @Repository
 public class JdbcManagedToolDetailsStore
         implements ManagedToolDetailsStore {
@@ -26,6 +33,7 @@ public class JdbcManagedToolDetailsStore
     private final JdbcManagedExtensionRecordStore resources;
     private final ObjectMapper json;
 
+    // 【補足】古いジャーナルを別領域にまとめた「パック」から読み戻す仕組み。任意の Bean なので無い場合もある（null）。
     private JdbcJournalPacks packs;
 
     public JdbcManagedToolDetailsStore(@Qualifier("managedJdbcTemplate") JdbcTemplate jdbc,
@@ -38,6 +46,13 @@ public class JdbcManagedToolDetailsStore
     @Autowired(required = false)
     void setJournalPacks(JdbcJournalPacks packs) { this.packs = packs; }
 
+    // 【補足】ツール呼び出しの詳細を読む。手順:
+    // 1) ma_message からツール呼び出し項目（item_type='tool_call'）とそのターンのプロンプト ID を取得する。
+    //    対象ツールは read_file と run_shell_command だけ。
+    // 2) beforeRevision() で探索開始位置（その呼び出しを含むジャーナル取引の 1 つ後）を決める。
+    // 3) ジャーナル取引を 1 件ずつ新しい順に読み（最大 512 件）、message.committed イベントのメッセージ本文を開いて、
+    //    functionCall（入力）と functionResponse（出力）の callId が一致するものを探す。
+    // 4) 入力と出力の両方が見つかった時点で返す。片方しか無ければ見つかった分だけ返し、両方無ければ 404。
     public WebShellToolDetails read(String tenant, String workspace,
             String session, String itemId) {
         var items = jdbc.query("SELECT t.prompt_id, m.attributes_json FROM ma_message m"
@@ -74,6 +89,8 @@ public class JdbcManagedToolDetailsStore
                     (row, index) -> new Journal(row.getLong(1), row.getString(2), row.getBytes(3),
                             row.getLong(4), row.getBoolean(5)),
                     remaining, tenant, workspace, session, before);
+            // 【補足】SQL の CASE で、残り読み取り量を超える大きさの record_bytes は NULL にして転送しない。
+            // NULL かつパック済みならパックから読み戻し、それでも無ければ上限超過として扱う。
             if (rows.isEmpty()) {
                 break;
             }
@@ -150,6 +167,9 @@ public class JdbcManagedToolDetailsStore
         return new WebShellToolDetails(input, output, truncated, shellResult);
     }
 
+    // 【補足】シェル実行結果の表示データ（resultDisplay）を検証して WebShellShellResult に変換する。
+    // 形式が想定と違えば null（構造化表示を諦めてテキスト表示にする）。数値は JavaScript の安全な整数範囲内に限る。
+    // 各テキストは項目数で 8 KiB / 200 行を割った大きさに切り詰め、切り詰めが起きたかを truncated で返す。
     private WebShellShellResult shellResult(JsonNode display) {
         if (!"shell_result".equals(display.path("type").asText())
                 || !display.path("version").isIntegralNumber() || !display.path("version").canConvertToInt()
@@ -218,6 +238,8 @@ public class JdbcManagedToolDetailsStore
         return strings;
     }
 
+    // 【補足】ツールの引数から表示に必要な項目だけを取り出す（read_file はパス、シェルはコマンド・ディレクトリ・タイムアウト）。
+    // 4096 バイトを超える場合は表示しない（null ノード）。
     private JsonNode input(String name, JsonNode args) {
         var input = json.createObjectNode();
         var keys = "read_file".equals(name) ? List.of("file_path", "path")
@@ -232,6 +254,7 @@ public class JdbcManagedToolDetailsStore
         return input.toString().getBytes(StandardCharsets.UTF_8).length <= 4096 ? input : json.nullNode();
     }
 
+    // 【補足】ツール応答の output と error を表示用に 1 つの文字列にまとめる（両方あれば空行で連結）。
     private static String text(JsonNode response) {
         JsonNode output = response.path("output");
         JsonNode error = response.path("error");
@@ -244,6 +267,9 @@ public class JdbcManagedToolDetailsStore
         return output.textValue().isEmpty() ? error.textValue() : output.textValue() + "\n\n" + error.textValue();
     }
 
+    // 【補足】探索の開始位置となるジャーナルリビジョンを決める。項目の sourceSequence と、公開イベントの source_key 末尾の
+    // 連番の大きい方を使い、その連番を含むジャーナル取引のリビジョン + 1 を返す（その取引自体も探索対象に含めるため）。
+    // 連番が分からなければ Long.MAX_VALUE（最新から探す）。
     private long beforeRevision(String tenant, String workspace, String session,
             String itemId, JsonNode attributes) {
         long sequence = attributes.path("sourceSequence").asLong(0);
@@ -271,6 +297,8 @@ public class JdbcManagedToolDetailsStore
         return Math.addExact(revisions.getFirst(), 1);
     }
 
+    // 【補足】メッセージ本文のリソースを読む。単一リソース（managed-message）か、複数パーツに分割されたもの
+    // （managed-message-chunks）があり、後者は各パーツを連結する。読み取り量の上限も都度確認する。
     private Message message(String tenant, String session, JsonNode ref, int remaining) {
         String kind = ref.path("kind").asText();
         if (!List.of("managed-message", "managed-message-chunks").contains(kind)) {

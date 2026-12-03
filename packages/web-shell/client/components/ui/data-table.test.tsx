@@ -11,6 +11,16 @@ import { describe, expect, it } from 'vitest';
 
 import { DataTable, type DataTableColumnMeta } from './data-table';
 
+// 【補足】このファイルの役割: ./data-table.tsx（TanStack Table を使った共通テーブル部品）の
+// 列幅計算と列固定（sticky）の挙動を検証する。
+// 列ごとの meta（DataTableColumnMeta）で指定する主な項目:
+// - width: 最小幅（px）。fixedWidth: true なら余り幅を配分せず固定。
+// - fluidWeight: コンテナに余り幅があるとき、その幅を按分する重み（省略時は width が重み）。
+// - fixed: 'left' / 'right' で左右に固定（横スクロールしても見え続ける列）。
+// 各 Harness コンポーネントは、テストごとに異なる列定義でテーブルを組み立てる小さなテスト用部品。
+// `satisfies DataTableColumnMeta` は「型を変えずに、その型の条件を満たすかだけをコンパイル時に検査する」TS 構文。
+
+// 【補足】act() を使うテスト環境だと React に伝えて警告を抑える。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 interface Item {
@@ -18,6 +28,9 @@ interface Item {
   automatic: string;
 }
 
+// 【補足】width 指定あり（200px）の列と、幅指定なしの列が混在するテーブル。
+// TanStack Table の useReactTable はフックなので、コンポーネント内で呼ぶ必要がある（そのための Harness）。
+// columns を useMemo で固定しないと描画ごとに新しい配列になり、テーブルが再計算され続ける。
 function TableHarness() {
   const columns = useMemo<ColumnDef<Item>[]>(
     () => [
@@ -38,6 +51,8 @@ function TableHarness() {
   return <DataTable table={table} />;
 }
 
+// 【補足】左固定列 2 つ（1 列目は伸縮可・2 列目は fixedWidth）＋伸縮可能な通常列 1 つ。
+// 1 列目の幅が余り幅で伸びたとき、2 列目の固定位置（left）がそれに追従するかを見るための構成。
 function FixedTableHarness() {
   const columns = useMemo<ColumnDef<Item>[]>(
     () => [
@@ -76,6 +91,7 @@ function FixedTableHarness() {
   return <DataTable table={table} />;
 }
 
+// 【補足】同じ最小幅 100px で、余り幅の重みが 1 : 3 の 2 列。
 function FluidWeightTableHarness() {
   const columns = useMemo<ColumnDef<Item>[]>(
     () => [
@@ -100,6 +116,8 @@ function FluidWeightTableHarness() {
   return <DataTable table={table} />;
 }
 
+// 【補足】左固定 200px・右固定 200px の間に通常列を挟んだ構成。狭い幅で描画し、
+// 左右の固定領域が重なりそうなときの挙動を見る。
 function NarrowFixedTableHarness() {
   const columns = useMemo<ColumnDef<Item>[]>(
     () => [
@@ -138,6 +156,12 @@ function NarrowFixedTableHarness() {
   return <DataTable table={table} />;
 }
 
+// 【補足】指定した表示幅でテーブルを描画するヘルパー。jsdom には実レイアウトが無いため次の手順で再現する:
+// 1. ResizeObserver を、コールバックを捕まえるだけの偽クラスに差し替える。
+// 2. 描画後、スクロールコンテナ（data-slot="table-container"）の clientWidth/scrollWidth を
+//    指定幅に上書きする（Object.defineProperties で読み取り専用プロパティを差し替える）。
+// 3. 捕まえたコールバックを手動で呼び、「サイズが変わった」と部品に通知して幅計算を走らせる。
+// 戻り値の cleanup でアンマウントと ResizeObserver の復元を行う（各テストの finally で呼ぶ）。
 function renderAtWidth(element: ReactNode, width: number) {
   let resize: ResizeObserverCallback = () => undefined;
   const originalResizeObserver = globalThis.ResizeObserver;
@@ -172,6 +196,8 @@ function renderAtWidth(element: ReactNode, width: number) {
 }
 
 describe('DataTable', () => {
+  // 【補足】横スクロール用コンテナは縦方向をスクロールさせない（overflow-y-hidden）こと。
+  // 縦スクロールは外側（ページや親パネル）に任せ、スクロール領域の入れ子を避ける。
   it('keeps vertical scrolling outside the horizontal table scroller', () => {
     const { container, cleanup } = renderAtWidth(<TableHarness />, 600);
     try {
@@ -183,6 +209,8 @@ describe('DataTable', () => {
     }
   });
 
+  // 【補足】幅未指定の列が 1 つでもあると按分は行わず、指定列は 200px のまま、
+  // 残りの幅はブラウザの自動レイアウトで幅未指定の列に任せる（style.width が空）。
   it('leaves remaining fluid width to columns without an explicit width', () => {
     const { container, cleanup } = renderAtWidth(<TableHarness />, 600);
     try {
@@ -194,6 +222,9 @@ describe('DataTable', () => {
     }
   });
 
+  // 【補足】計算例: 最小幅合計 300px、表示幅 600px → 余り 300px。重みは 1 列目 1・3 列目 1
+  // （2 列目は fixedWidth なので配分対象外）→ 各 +150px。1 列目は 250px、2 列目は 100px のまま。
+  // 2 列目の left は「前にある固定列の実際の幅」= 250px でなければならない（width の 100px ではない）。
   it('offsets fixed columns by the resolved width of preceding columns', () => {
     const { container, cleanup } = renderAtWidth(<FixedTableHarness />, 600);
     try {
@@ -206,6 +237,7 @@ describe('DataTable', () => {
     }
   });
 
+  // 【補足】計算例: 余り 600 - 200 = 400px を 1 : 3 で按分 → +100 / +300 → 200px / 400px。
   it('distributes extra width by fluidWeight', () => {
     const { container, cleanup } = renderAtWidth(
       <FluidWeightTableHarness />,
@@ -220,6 +252,8 @@ describe('DataTable', () => {
     }
   });
 
+  // 【補足】表示幅 350px < 左固定 200 + 右固定 200 = 400px なので、右固定を解除（sticky を外す）する。
+  // 解除しないと左右の固定列が重なり、本文も見えなくなる。左固定は維持される（left = 0px）。
   it('unpins right columns before fixed regions overlap', () => {
     const { container, cleanup } = renderAtWidth(
       <NarrowFixedTableHarness />,

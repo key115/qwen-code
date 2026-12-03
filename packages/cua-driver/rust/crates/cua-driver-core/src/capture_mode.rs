@@ -32,6 +32,16 @@
 //! 拒否されるのを防ぐため、`get_window_state` は今も `capture_mode` を
 //! *受け付ける*。値にかかわらず、ツリーとスクリーンショットを両方返す。
 
+// 【補足】このファイルの役割:
+// get_window_state ツール（対象ウィンドウの要素ツリー＋スクリーンショットを返す）の
+// 入力スキーマのうち、廃止済みパラメーター `capture_mode` の定義だけを一か所にまとめている。
+// 呼び出し元: tool_schema.rs、platform-macos/src/tools/get_window_state.rs、
+// platform-linux / platform-windows の tools/impl_.rs・tools/stubs.rs。
+// 入力スキーマが `additionalProperties:false`（未知のキーを拒否）なので、定義を消すと
+// 古いクライアントが `capture_mode` を送った時点でエラーになる。そのため値は無視しつつ残している。
+// 用語: 「ax」はアクセシビリティ API（OS が提供する UI 要素ツリー）経由、
+// 「px」「vision」は画面のピクセル座標・画像経由の操作を指す。
+
 /// The `capture_mode` JSON-schema fragment, shared by every platform's
 /// `get_window_state` so the (deprecated) param advertises an identical shape
 /// across macOS / Linux / Windows. Retained for back-compat only — see the
@@ -43,6 +53,10 @@
 /// 非推奨パラメーターを同じ形で公開する。後方互換のためだけに残して
 /// いる。詳細はモジュールの説明を参照。今も `ax` または `vision` を
 /// 送るクライアントが検証を通るよう列挙値を維持し、指定された値は無視する。
+///
+/// 【補足】戻り値は serde_json::Value（任意の JSON を表す型。Java の JsonNode に近い）。
+/// `json!` マクロで JSON リテラルをそのまま書ける。description 文字列は MCP クライアント経由で
+/// LLM にも見えるため、「指定しても無意味」と明記して使われないよう誘導している。
 pub fn capture_mode_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "string",
@@ -60,6 +74,8 @@ pub fn capture_mode_schema() -> serde_json::Value {
 mod tests {
     use super::*;
 
+    // 【補足】後方互換のための列挙値が残っていること、説明文が非推奨と「両方返す」ことを
+    // 明示していることを検証する。誤って列挙値を消したり説明を変えたりする退行を防ぐ。
     #[test]
     fn schema_is_marked_deprecated_and_keeps_enum_for_back_compat() {
         let schema = capture_mode_schema();

@@ -25,7 +25,23 @@ import { MemoryDiagnosticsDumper } from './memoryDiagnosticsDumper.js';
 import { MemoryMetricType } from '../telemetry/metrics.js';
 import { content, fnCall, fnResponse } from '../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: MemoryPressureMonitor（memoryPressureMonitor.ts）の単体テスト。
+// MemoryPressureMonitor は、ツール実行後などに RSS / V8 ヒープ使用率を測って
+// 逼迫レベル（normal / soft / hard / critical）を判定し、レベルに応じたクリーンアップ
+// （ファイル読み込みキャッシュの追い出し、会話履歴中の古いツール結果の圧縮、明示的 GC など）を
+// 実行するクラス。config.ts で生成され、coreToolScheduler.ts から scheduleCheck() が呼ばれる。
+// このテストでは次を検証する:
+// 1. 設定値の検証（validateMemoryPressureConfig）と逼迫レベル判定（cgroup v1/v2 の上限考慮を含む）
+// 2. レベルごとのクリーンアップ手順・クールダウン・キューイング・失敗/無効時のイベント発行
+// 3. セッション切り替え時のリセットと、古い非同期処理の無効化
+// 4. 診断ダンプ（MemoryDiagnosticsDumper）やテレメトリ記録との連携
+// OS のメモリ量・cgroup ファイル・V8 ヒープ上限・process.memoryUsage() をすべてモックし、
+// 任意のメモリ状況を再現できるようにしている。
+
 // Hoisted so vi.mock can consume it.
+// vi.mock から参照できるよう巻き上げ（hoist）している。
+// 【補足】vi.mock のファクトリはファイル先頭へ巻き上げられて import より先に実行されるため、
+// 通常の const 変数は参照できない。vi.hoisted() で囲むと同じタイミングで初期化される。
 const { mockDebugLogger } = vi.hoisted(() => ({
   mockDebugLogger: {
     isEnabled: vi.fn().mockReturnValue(true),
@@ -36,6 +52,11 @@ const { mockDebugLogger } = vi.hoisted(() => ({
   },
 }));
 
+// 【補足】OS の総メモリ量・cgroup のメモリ上限・V8 ヒープ上限を、テストごとに書き換えられる
+// 「可変のモック値」として用意する。get* はモック実装から読み出し、set* はテストから値を設定する。
+// cgroup はコンテナ（Docker など）でのメモリ制限で、v2 は /sys/fs/cgroup/memory.max、
+// v1 は /sys/fs/cgroup/memory/memory.limit_in_bytes に書かれている。
+// ファイルが無い場合は ENOENT を投げて「cgroup 制限なし」の環境を再現する。
 const {
   getMockOsTotalmem,
   setOsTotalmem,
@@ -45,10 +66,11 @@ const {
   getMockHeapSizeLimit,
   setHeapSizeLimit,
 } = vi.hoisted(() => {
-  let totalmem = 16 * 1024 * 1024 * 1024; // 16 GB default
+  let totalmem = 16 * 1024 * 1024 * 1024; // 16 GB default （デフォルト 16 GB）
+  // 【補足】cgroup v2 の 'max' は「上限なし」を意味する。
   let cgroupMemoryMax: string | undefined = 'max';
   let cgroupV1MemoryLimit: string | undefined;
-  let heapSizeLimit = 16 * 1024 * 1024 * 1024; // 16 GB default
+  let heapSizeLimit = 16 * 1024 * 1024 * 1024; // 16 GB default （デフォルト 16 GB）
   return {
     getMockOsTotalmem: () => totalmem,
     setOsTotalmem: (v: number) => {
@@ -77,6 +99,9 @@ const {
   };
 });
 
+// 【補足】node:os / node:fs は importOriginal() で本物を読み込んだうえで、一部の関数だけ差し替える
+// （部分モック）。totalmem は上記の可変値を返し、readFileSync は cgroup ファイルの読み込みを模擬する。
+// cpus は CPU 使用率計算でコア数を得るために使われるので 1 コアに固定している。
 vi.mock('node:os', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:os')>()),
   totalmem: () => getMockOsTotalmem(),
@@ -94,12 +119,19 @@ vi.mock('node:v8', () => ({
   }),
 }));
 
+// 【補足】ロガーをモックに置き換え、warn / error などに出たメッセージをテストで検証できるようにする。
 vi.mock('../utils/debugLogger.js', () => ({
   createDebugLogger: () => mockDebugLogger,
 }));
 
 // Partial mock: only the functions the monitor's sampling path calls are
 // replaced; everything else (e.g. the MemoryMetricType enum) stays real.
+//
+// 日本語
+// 部分モック: モニターのサンプリング処理が呼ぶ関数だけを差し替え、それ以外
+// （例: MemoryMetricType 列挙型）は本物のままにする。
+// 【補足】isPerformanceMonitoringActive は既定で false（テレメトリ無効）。
+// テレメトリ記録のテストでだけ true に切り替える。
 const {
   mockIsPerformanceMonitoringActive,
   mockRecordMemoryUsage,
@@ -123,6 +155,11 @@ vi.mock('../telemetry/metrics.js', async (importOriginal) => {
 
 // Must be a dynamic import AFTER vi.mock so the mocked os takes effect.
 // Use let + beforeAll pattern.
+//
+// 日本語
+// モックした os が確実に効くよう、vi.mock の後で動的 import しなければならない。
+// そのため let 変数 + beforeAll のパターンを使う。
+// 【補足】`typeof import('...').X` は「そのモジュールの X の型」を取り出す TypeScript の書き方。
 let MemoryPressureMonitor: typeof import('./memoryPressureMonitor.js').MemoryPressureMonitor;
 
 beforeAll(async () => {
@@ -130,6 +167,12 @@ beforeAll(async () => {
   MemoryPressureMonitor = mod.MemoryPressureMonitor;
 });
 
+// 【補足】モニターが参照する Config のメソッドだけを持つモックを作る。
+// - getFileReadCache: ファイル読み込みキャッシュ（クリーンアップ対象）。既定は何もしないモック
+// - getLlmClient: 会話履歴（chat）を持つ LLM クライアント。履歴圧縮（compact_history）の対象
+//   overrides.llmClient に null を渡すと「クライアント未生成」の状況を再現できる
+// - getMemoryManager: 履歴から追い出したメモリ本文を記録する先
+// - getClearContextOnIdle: 古いツール結果を何件残すか等の設定（履歴圧縮で使われる）
 function createMockConfig(
   overrides: {
     fileReadCache?: Partial<FileReadCache>;
@@ -186,6 +229,8 @@ function createMockConfig(
   } as unknown as Config;
 }
 
+// 【補足】process.memoryUsage() の戻り値を差し替えて、任意の RSS / ヒープ使用量を再現する。
+// 例: 総メモリ 16 GB の環境で setMemUsage(9 * GB) とすると RSS 比率 0.5625 で soft 判定になる。
 function setMemUsage(rssBytes: number, heapUsedBytes = 256 * 1024 * 1024) {
   vi.spyOn(process, 'memoryUsage').mockReturnValue(
     createMemUsage(rssBytes, heapUsedBytes),
@@ -205,9 +250,16 @@ function createMemUsage(
   };
 }
 
+// 【補足】非同期で進むクリーンアップ（各ステップの間に await がある）が最後まで終わるのを待つヘルパー。
+// マイクロタスク（Promise.resolve()）を複数回消化し、さらに setImmediate で
+// 次のマクロタスクまで進めることで、クリーンアップ後のメモリ再計測まで完了させる。
 async function drainCleanupMeasurement(): Promise<void> {
   // Each cleanup step has an await Promise.resolve() boundary; drain enough
   // for up to 4 steps (evict_cold_cache, compact_history, clear_file_cache, trigger_gc).
+  //
+  // 日本語
+  // 各クリーンアップステップには await Promise.resolve() の区切りがある。最大 4 ステップ
+  // （evict_cold_cache, compact_history, clear_file_cache, trigger_gc）分を消化できるだけ回す。
   for (let i = 0; i < 6; i++) await Promise.resolve();
   await new Promise<void>((resolve) => setImmediate(resolve));
   await Promise.resolve();
@@ -218,7 +270,9 @@ const GB = 1024 * MB;
 
 type Monitor = InstanceType<typeof MemoryPressureMonitor>;
 
-/** A monitor over createMockConfig(overrides); cleanup cooldown 0 unless overridden. */
+/** A monitor over createMockConfig(overrides); cleanup cooldown 0 unless overridden. （createMockConfig(overrides) を使うモニターを作る。上書きしない限りクリーンアップのクールダウンは 0。） */
+// 【補足】クールダウン 0 にすることで、連続した performCheck() のたびにクリーンアップが走り、
+// テストが時間経過に依存しなくなる。
 function createMonitor(
   overrides: Parameters<typeof createMockConfig>[0] = {},
   pressure: Partial<typeof DEFAULT_PRESSURE_CONFIG> = {},
@@ -230,6 +284,7 @@ function createMonitor(
   });
 }
 
+// 【補足】ファイル読み込みキャッシュだけを差し替えたモニターを作る短縮ヘルパー。
 function cacheMonitor(
   fileReadCache: Partial<FileReadCache>,
   pressure: Partial<typeof DEFAULT_PRESSURE_CONFIG> = {},
@@ -237,7 +292,7 @@ function cacheMonitor(
   return createMonitor({ fileReadCache }, pressure);
 }
 
-/** Runs `times` checks, letting each one's cleanup finish. */
+/** Runs `times` checks, letting each one's cleanup finish. （チェックを `times` 回実行し、毎回クリーンアップの完了まで待つ。） */
 async function runChecks(monitor: Monitor, times = 1): Promise<void> {
   for (let i = 0; i < times; i++) {
     monitor.performCheck();
@@ -245,6 +300,8 @@ async function runChecks(monitor: Monitor, times = 1): Promise<void> {
   }
 }
 
+// 【補足】指定の RSS に設定してから 1 回チェックする。listen() はイベントを vi.fn() で受け取り、
+// throwingEvict() は呼ぶと必ず例外を投げるキャッシュ追い出し関数（失敗系テスト用）を作る。
 async function checkAt(monitor: Monitor, rss: number): Promise<void> {
   setMemUsage(rss);
   await runChecks(monitor);
@@ -261,19 +318,22 @@ const throwingEvict = () =>
     throw new Error('cache failure');
   });
 
-/** Runs `times` soft-pressure checks on a monitor whose eviction throws. */
+/** Runs `times` soft-pressure checks on a monitor whose eviction throws. （キャッシュ追い出しが例外を投げるモニターで、soft 逼迫のチェックを `times` 回実行する。） */
 async function runFailingChecks(
   times: number,
   onFailed?: () => void,
 ): Promise<Monitor> {
   const monitor = cacheMonitor({ evictNotAccessedSince: throwingEvict() });
   if (onFailed) monitor.on('memory-cleanup-failed', onFailed);
-  setMemUsage(9 * GB); // soft pressure
+  setMemUsage(9 * GB); // soft pressure （soft の逼迫）
   await runChecks(monitor, times);
   return monitor;
 }
 
-/** An LLM client whose chat serves `history`; `getHistory` only when `full` is given. */
+/** An LLM client whose chat serves `history`; `getHistory` only when `full` is given. （chat が `history` を返す LLM クライアントを作る。`getHistory` は `full` 指定時のみ持つ。） */
+// 【補足】getHistoryShallow はコピーせずに履歴を返す軽量版、setHistory は圧縮後の履歴を書き戻す関数。
+// `...(opts.full && { getHistory: opts.full })` は、full が指定されたときだけ
+// getHistory プロパティを追加するスプレッド構文のイディオム（false を展開しても何も追加されない）。
 function chatClient(
   setHistory: ReturnType<typeof vi.fn>,
   history: unknown[],
@@ -294,7 +354,9 @@ function chatClient(
   };
 }
 
-/** Seven read_file call/response pairs (call_0..call_6). */
+/** Seven read_file call/response pairs (call_0..call_6). （read_file の呼び出しと応答のペアを 7 組（call_0〜call_6）並べた会話履歴。） */
+// 【補足】model の functionCall（ツール呼び出し）と user の functionResponse（ツール結果）が交互に並ぶ。
+// 「最新 N 件だけ残して古いツール結果を消す」履歴圧縮のテストに使う。
 function readFileHistory(): Content[] {
   return Array.from({ length: 7 }, (_, i) => [
     content('model', fnCall('read_file', { path: `/f${i}.ts` })),
@@ -309,6 +371,8 @@ function readFileHistory(): Content[] {
 }
 
 describe('MemoryPressureMonitor', () => {
+  // 【補足】各テスト前にロガーの呼び出し記録と cgroup / ヒープ上限のモック値を初期状態に戻し、
+  // テスト間で状態が漏れないようにする。
   beforeEach(() => {
     mockDebugLogger.debug.mockClear();
     mockDebugLogger.info.mockClear();
@@ -324,6 +388,9 @@ describe('MemoryPressureMonitor', () => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】設定値の妥当性チェック。各比率は [0.3, 0.98] の有限値で soft < hard < critical、
+  // クールダウンは 0 以上でなければならない。不正な設定で起動して誤動作するのを防ぐ。
+  // it.each は同じテスト本体を表の各行（タイトル, 引数, 期待するエラー文）で繰り返す書き方。
   describe('validateMemoryPressureConfig', () => {
     const RANGE = 'must be a finite ratio in [0.3, 0.98]';
     const validate =
@@ -381,6 +448,9 @@ describe('MemoryPressureMonitor', () => {
     });
   });
 
+  // 【補足】逼迫レベル判定のテスト。実効メモリ上限（OS 総メモリと cgroup 上限の小さい方）に対する
+  // RSS 比率と、V8 ヒープ上限に対するヒープ使用量の比率の大きい方でレベルが決まる。
+  // 既定の閾値は soft=0.5 / hard=0.65 / critical=0.8。
   describe('getPressureLevel', () => {
     let monitor: Monitor;
 
@@ -389,7 +459,8 @@ describe('MemoryPressureMonitor', () => {
       monitor = new MemoryPressureMonitor(createMockConfig());
     });
 
-    /** Sets host total and cgroup v2/v1 limits, then rebuilds the monitor. */
+    /** Sets host total and cgroup v2/v1 limits, then rebuilds the monitor. （ホストの総メモリと cgroup v2/v1 の上限を設定し、モニターを作り直す。） */
+    // 【補足】実効メモリ上限はコンストラクタで 1 回だけ計算されるため、上限を変えたら作り直す必要がある。
     const withLimits = (total: number, v2: string | undefined, v1?: string) => {
       setOsTotalmem(total);
       setCgroupMemoryMax(v2);
@@ -401,6 +472,8 @@ describe('MemoryPressureMonitor', () => {
       return monitor.getPressureLevel();
     };
 
+    // 【補足】総メモリ 16 GB に対して RSS を 1 / 9 / 11 / 14 GB にしたときのレベルを確認する。
+    // 各行末のコメントは RSS 比率と閾値の比較（例: 9/16 = 0.5625 は soft 閾値 0.50 以上）。
     it.each([
       ['returns normal when RSS is low', 1, 'normal'], // 1/16 = 0.0625 < 0.50
       ['returns soft when RSS exceeds soft ratio', 9, 'soft'], // 9/16 = 0.5625 >= 0.50
@@ -410,6 +483,8 @@ describe('MemoryPressureMonitor', () => {
       expect(levelAt(gb * GB)).toBe(level);
     });
 
+    // 【補足】実効メモリ上限が 0（取得できなかった）場合、0 除算で比率が Infinity になって
+    // 常に critical 扱いにならないよう、RSS 判定を無効にして警告を出すことを検証する。
     it('does not treat a zero effective memory limit as RSS pressure', () => {
       withLimits(0, 'max');
 
@@ -419,6 +494,8 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】process.memoryUsage() 自体が例外を投げても、判定は normal に倒してエラーログを出す。
+    // 監視の失敗で CLI 全体が止まらないようにするため。
     it('returns normal when process memory usage cannot be read', () => {
       vi.spyOn(process, 'memoryUsage').mockImplementation(() => {
         throw new Error('memory API unavailable');
@@ -430,6 +507,9 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】コンテナ内では、ホストに 16 GB あってもコンテナの上限（cgroup）が 2 GB なら
+    // 2 GB を基準に判定しなければ OOM Killer に殺されるまで逼迫を検知できない。
+    // 以下のテストは cgroup v2 → v1 → ホスト総メモリ の優先順と、異常値の無視を検証する。
     it('uses cgroup memory.max when available', () => {
       withLimits(16 * GB, String(2 * GB)); // 2 GB
 
@@ -454,6 +534,8 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】cgroup v1 では「上限なし」が数値の巨大値（ほぼ 2^63）で表現される。
+    // これを上限として扱うと比率がほぼ 0 になり無意味なので、無視してホスト総メモリを使うことを検証する。
     const V1_UNLIMITED = '9223372036854771712';
     const expectV1SentinelIgnored = (total: number) => {
       withLimits(total, undefined, V1_UNLIMITED);
@@ -476,6 +558,8 @@ describe('MemoryPressureMonitor', () => {
       expectV1SentinelIgnored(0);
     });
 
+    // 【補足】'2048garbage' を parseInt のように先頭だけ読んで 2048 バイトと解釈すると誤判定になるため、
+    // 数値として不正な値は丸ごと無視することを検証する。
     it('ignores malformed cgroup limits without partially parsing them', () => {
       withLimits(16 * GB, '2048garbage');
 
@@ -489,6 +573,8 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】cgroup ファイルが存在しない（非コンテナ環境や macOS など）場合は debug ログを出して
+    // ホスト総メモリにフォールバックする。
     it('logs cgroup read failures before falling back to host memory', () => {
       withLimits(16 * GB, undefined);
 
@@ -502,6 +588,8 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】0・負数・非現実的に小さい値（1 バイトなど）の cgroup 上限は無視し、
+    // それぞれ区別できる警告文を出すことを検証する。
     it.each([
       ['logs out-of-range cgroup limits distinctly', '0', 'out-of-range'],
       ['ignores negative cgroup limits as out-of-range', '-1', 'out-of-range'],
@@ -520,6 +608,8 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】cgroup 上限がホスト総メモリより大きい場合は、実際には総メモリが先に尽きるので
+    // 小さい方（ホスト総メモリ）を使う。
     it('ignores safe cgroup limits above host total memory', () => {
       withLimits(16 * GB, String(32 * GB));
 
@@ -530,6 +620,9 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】以下 3 件は V8 ヒープ側の判定。ヒープ上限 0 のときは無視（0 除算回避）、
+    // ヒープ上限はチェックのたびに取り直す（V8 が上限を後から広げることがあるため）、
+    // RSS に余裕があってもヒープ比率が高ければ逼迫と判定する、をそれぞれ検証する。
     it('does not treat heap usage as pressure when V8 heap limit is zero', () => {
       setHeapSizeLimit(0);
       withLimits(16 * GB, 'max');
@@ -538,10 +631,10 @@ describe('MemoryPressureMonitor', () => {
     });
 
     it('refreshes the V8 heap limit for each pressure check', () => {
-      setHeapSizeLimit(GB); // 1 GB at construction
+      setHeapSizeLimit(GB); // 1 GB at construction （生成時は 1 GB）
       withLimits(64 * GB, 'max'); // 64 GB
 
-      setHeapSizeLimit(4 * GB); // V8 grew the limit later
+      setHeapSizeLimit(4 * GB); // V8 grew the limit later （後から V8 が上限を広げた）
       expect(levelAt(512 * MB, 800 * MB)).toBe('normal');
     });
 
@@ -553,6 +646,8 @@ describe('MemoryPressureMonitor', () => {
     });
   });
 
+  // 【補足】scheduleCheck() は複数ツールが同時に完了したときにチェックを 1 回にまとめる。
+  // 3 回連続で呼んでもクリーンアップ（キャッシュ追い出し）が 1 回しか起きないことを確認する。
   describe('scheduleCheck', () => {
     it('only schedules one check per microtask round', async () => {
       setOsTotalmem(16 * GB);
@@ -560,6 +655,7 @@ describe('MemoryPressureMonitor', () => {
       const monitor = cacheMonitor({ evictNotAccessedSince: evictSpy });
 
       // Soft pressure should call evictNotAccessedSince(60).
+      // soft 逼迫なら evictNotAccessedSince(60) が呼ばれるはず。
       vi.spyOn(process, 'memoryUsage').mockReturnValue({
         rss: 9 * GB, // 9/16 = 0.5625 >= 0.50: soft
         heapTotal: 0,
@@ -569,27 +665,37 @@ describe('MemoryPressureMonitor', () => {
       });
 
       // Three rapid calls should be merged into one pending check.
+      // 立て続けの 3 回の呼び出しは、保留中の 1 回のチェックにまとめられるはず。
       monitor.scheduleCheck();
       monitor.scheduleCheck();
       monitor.scheduleCheck();
 
       // Drain microtasks so the queued callback runs.
+      // キューに入ったコールバックが実行されるよう、マイクロタスクを消化する。
       await new Promise<void>((resolve) => queueMicrotask(() => resolve()));
       await new Promise<void>((resolve) => queueMicrotask(() => resolve()));
 
       // Verify evictNotAccessedSince was called exactly once (not 3x).
+      // evictNotAccessedSince がちょうど 1 回（3 回ではなく）呼ばれたことを確認する。
       expect(evictSpy).toHaveBeenCalledTimes(1);
 
       vi.restoreAllMocks();
     });
   });
 
+  // 【補足】performCheck() がレベルに応じたクリーンアップを実行する流れのテスト。
+  // レベルと手順の対応（memoryPressureMonitor.ts の recommendCleanup）:
+  //   soft     → 60 分アクセスの無いキャッシュを追い出す
+  //   hard     → 30 分アクセスの無いキャッシュ追い出し + 履歴圧縮 + ファイルキャッシュのローカル分を破棄
+  //   critical → hard と同様 +（有効なら）明示的 GC
+  // あわせて、実行中に別のチェックが来たときのキューイング、クールダウン、
+  // 効果が無かった/失敗したときのカウントとイベント発行を検証する。
   describe('performCheck with cleanup', () => {
     beforeEach(() => {
       setOsTotalmem(16 * GB);
     });
 
-    /** dropEntries and evictNotAccessedSince (returning 0) as spies. */
+    /** dropEntries and evictNotAccessedSince (returning 0) as spies. （dropEntries と evictNotAccessedSince（0 を返す）をスパイにしたモニターを作る。） */
     const spiedMonitor = (cleanupCooldownMs: number) => {
       const clearSpy = vi.fn();
       const evictSpy = vi.fn().mockReturnValue(0);
@@ -600,6 +706,7 @@ describe('MemoryPressureMonitor', () => {
       return { monitor, clearSpy, evictSpy };
     };
 
+    // 【補足】指定 RSS でチェックし、「何分アクセスの無いエントリを追い出すか」の引数を検証するヘルパー。
     const expectEvictionAt = (rss: number, minutes: number) => {
       const evictSpy = vi.fn().mockReturnValue(5);
       const monitor = cacheMonitor({ evictNotAccessedSince: evictSpy });
@@ -617,6 +724,9 @@ describe('MemoryPressureMonitor', () => {
       expectEvictionAt(11 * GB, 30); // 11/16 = 0.6875 >= 0.65: hard
     });
 
+    // 【補足】critical でも FileReadCache.clear()（全消去）ではなく dropEntries() を使うことを検証する。
+    // 【推測】clear() まで呼ぶと読み込み履歴（モデルがすでに読んだファイルの記録）も消え、
+    // 「未読ファイルの編集」扱いになるなど、他機能に影響するため。
     it('drops local entries without clearing remote reads on critical pressure', async () => {
       const clearSpy = vi.fn();
       const clearHistory = vi.fn();
@@ -626,19 +736,22 @@ describe('MemoryPressureMonitor', () => {
         evictNotAccessedSince: vi.fn(),
       });
 
-      await checkAt(monitor, 14 * GB); // 14/16 = 0.875 >= 0.80: critical
+      await checkAt(monitor, 14 * GB); // 14/16 = 0.875 >= 0.80: critical （critical になる）
       expect(clearSpy).toHaveBeenCalled();
       expect(clearHistory).not.toHaveBeenCalled();
     });
 
+    // 【補足】soft のクリーンアップ実行中に critical へ悪化した場合、より強いクリーンアップは
+    // 即座には走らずキューに入り、soft の完了後に実行されることを検証する。
+    // （クールダウン 60 秒でも、より強いレベルへの昇格はブロックされない。）
     it('runs escalated critical cleanup after lower cleanup finishes', async () => {
       const { monitor, clearSpy, evictSpy } = spiedMonitor(60_000);
 
-      setMemUsage(9 * GB); // soft pressure
+      setMemUsage(9 * GB); // soft pressure （soft の逼迫）
       monitor.performCheck();
       expect(evictSpy).toHaveBeenCalledWith(60);
 
-      setMemUsage(14 * GB); // escalates to critical
+      setMemUsage(14 * GB); // escalates to critical （critical に悪化）
       monitor.performCheck();
       expect(clearSpy).not.toHaveBeenCalled();
 
@@ -646,6 +759,9 @@ describe('MemoryPressureMonitor', () => {
       expect(clearSpy).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】キューは 1 枠だけ。soft 実行中に critical → hard の順で推奨が来た場合、
+    // 後から来た弱い hard で上書きせず、最も強い critical を保持することを検証する。
+    // mockReturnValueOnce は呼び出し 1 回ごとに異なる戻り値を返す設定。
     it('keeps the strongest queued cleanup while cleanup is in progress', async () => {
       const { monitor, clearSpy, evictSpy } = spiedMonitor(60_000);
       vi.spyOn(monitor, 'getPressureLevel')
@@ -660,10 +776,14 @@ describe('MemoryPressureMonitor', () => {
 
       expect(clearSpy).toHaveBeenCalledTimes(1);
       // critical steps now include evict_cold_cache (30 min) before clear_file_cache
+      // critical の手順では clear_file_cache の前に evict_cold_cache（30 分）も実行される
       expect(evictSpy).toHaveBeenCalledWith(60);
       expect(evictSpy).toHaveBeenCalledWith(30);
     });
 
+    // 【補足】キューに critical が入った状態で resetForNewSession() が呼ばれたら、
+    // 古いセッション向けのキューは破棄される（clearSpy が呼ばれない）。
+    // その後の新しいチェックでは通常どおり critical クリーンアップが走ることも確認する。
     it('cancels queued cleanup when the session is reset', async () => {
       const { monitor, clearSpy, evictSpy } = spiedMonitor(60_000);
       vi.spyOn(monitor, 'getPressureLevel')
@@ -684,27 +804,34 @@ describe('MemoryPressureMonitor', () => {
       expect(clearSpy).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】同じレベルのクリーンアップはクールダウン（ここでは 60 秒）内に繰り返さない。
+    // 毎ツール実行後に同じ処理を繰り返して CPU を浪費するのを防ぐ。
     it('blocks same-level cleanup within the cooldown window', async () => {
       const { monitor, evictSpy } = spiedMonitor(60_000);
 
-      setMemUsage(9 * GB); // soft pressure
+      setMemUsage(9 * GB); // soft pressure （soft の逼迫）
       await runChecks(monitor, 2);
 
       expect(evictSpy).toHaveBeenCalledTimes(1);
       expect(evictSpy).toHaveBeenCalledWith(60);
     });
 
+    // 【補足】「RSS が下がらなかった（効果が無かった）」ことと「例外で失敗した」ことは区別する。
+    // 前者は ineffective（無効）としてカウントし、failure（失敗）にはしない。
     it('does not count successful cleanup as a failure when RSS does not drop', async () => {
       const monitor = createMonitor();
       const cleanupFailed = listen(monitor, 'memory-cleanup-failed');
 
-      setMemUsage(9 * GB); // soft pressure, unchanged RSS
+      setMemUsage(9 * GB); // soft pressure, unchanged RSS （soft 逼迫、RSS は変化なし）
       await runChecks(monitor, 3);
 
       expect(monitor.getConsecutiveFailures()).toBe(0);
       expect(cleanupFailed).not.toHaveBeenCalled();
     });
 
+    // 【補足】効果の無いクリーンアップが続いたときの 'memory-cleanup-ineffective' イベントの間引きを検証する。
+    // 発行タイミングは連続 3 回目・10 回目・以降 20 回ごと（shouldEmitRepeatedDiagnostic）なので、
+    // 3 回 → 1 件、10 回 → 2 件、20 回 → 3 件となる。リスナー（UI 通知など）が溢れないようにするため。
     it.each([
       ['emits a diagnostic event after repeated ineffective cleanups', 3, 1],
       ['throttles diagnostic events for continued ineffective cleanup', 10, 2],
@@ -717,7 +844,7 @@ describe('MemoryPressureMonitor', () => {
       const monitor = createMonitor();
       const cleanupIneffective = listen(monitor, 'memory-cleanup-ineffective');
 
-      setMemUsage(9 * GB); // soft pressure, unchanged RSS
+      setMemUsage(9 * GB); // soft pressure, unchanged RSS （soft 逼迫、RSS は変化なし）
       await runChecks(monitor, checks);
 
       expect(cleanupIneffective).toHaveBeenCalledTimes(events);
@@ -729,6 +856,10 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】aggressive（critical 用）クリーンアップが 3 回連続で効果なしだった後は、
+    // クールダウンが基本値 1 秒 × 2^(3-2) = 2 秒に延びる（指数バックオフ）ことを検証する。
+    // 手順: 1 秒ずつ時計を進めて 3 回実行 → 時計を進めずに 4 回目（ブロック）→
+    // さらに 1 秒進めて合計 2 秒経過後の 5 回目（実行される）。
     it('backs off repeated ineffective aggressive cleanup', async () => {
       let now = 1_000;
       vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -738,7 +869,7 @@ describe('MemoryPressureMonitor', () => {
         { cleanupCooldownMs: 1_000 },
       );
 
-      setMemUsage(14 * GB); // critical, unchanged RSS
+      setMemUsage(14 * GB); // critical, unchanged RSS （critical、RSS は変化なし）
 
       for (let i = 0; i < 3; i++) {
         await runChecks(monitor);
@@ -755,6 +886,9 @@ describe('MemoryPressureMonitor', () => {
       expect(clearSpy).toHaveBeenCalledTimes(4);
     });
 
+    // 【補足】soft クリーンアップの効果測定（前後の RSS 差）を済ませてから、キューに入った critical を
+    // 実行することを検証する。evict で RSS が 9→8 GB になるので、light の解放量は 1 GB
+    // （1073741824 バイト）とログに出るはず。critical の効果が soft の結果に混ざると測定が狂う。
     it('measures a cleanup before running a queued escalation', async () => {
       let rss = 9 * GB;
       vi.spyOn(process, 'memoryUsage').mockImplementation(() =>
@@ -788,6 +922,8 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】3 回目の追い出しで RSS が下がる（効果あり）と、無効カウンタが 0 に戻ることを検証する。
+    // その後 2 回効果なしが続いても合計 2 回なので、しきい値 3 に届かずイベントは出ない。
     it('resets ineffective cleanup count after an effective cleanup', async () => {
       let rss = 9 * GB;
       const evictSpy = vi.fn(() => {
@@ -811,6 +947,8 @@ describe('MemoryPressureMonitor', () => {
       expect(cleanupIneffective).not.toHaveBeenCalled();
     });
 
+    // 【補足】キューから取り出した critical（aggressive）クリーンアップが、開始時の RSS 計測で
+    // 例外になった場合も、失敗としてカウント・ログされることを検証する（取りこぼし防止）。
     it('records queued cleanup startup failures', async () => {
       const { monitor } = spiedMonitor(60_000);
       vi.spyOn(monitor, 'getPressureLevel')
@@ -820,6 +958,12 @@ describe('MemoryPressureMonitor', () => {
       // sampling snapshot, light memAfter, then the dequeued aggressive
       // cleanup's memBefore (the throw under test), then the RSS read in
       // recordCleanupFailure.
+      //
+      // 日本語
+      // process.memoryUsage() の呼び出し順: チェック 1 のサンプリング用スナップショット、
+      // light の memBefore、チェック 2 のサンプリング用スナップショット、light の memAfter、
+      // 次にキューから取り出した aggressive クリーンアップの memBefore（ここで例外を投げるのが検証対象）、
+      // 最後に recordCleanupFailure 内での RSS 読み取り。
       vi.spyOn(process, 'memoryUsage')
         .mockReturnValueOnce(createMemUsage(9 * GB))
         .mockReturnValueOnce(createMemUsage(8 * GB))
@@ -841,6 +985,9 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】global.gc は Node を --expose-gc 付きで起動したときだけ存在する。
+    // vi.stubGlobal でグローバル変数 gc を差し替え、無い場合は警告して他の手順は続行すること、
+    // ある場合は 1 回呼ばれることを検証する。
     it('warns when explicit GC is requested but unavailable', async () => {
       vi.stubGlobal('gc', undefined);
       const clearSpy = vi.fn();
@@ -849,7 +996,7 @@ describe('MemoryPressureMonitor', () => {
         { enableExplicitGC: true },
       );
 
-      await checkAt(monitor, 14 * GB); // critical pressure
+      await checkAt(monitor, 14 * GB); // critical pressure （critical の逼迫）
 
       expect(clearSpy).toHaveBeenCalled();
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(
@@ -866,7 +1013,7 @@ describe('MemoryPressureMonitor', () => {
         { enableExplicitGC: true },
       );
 
-      await checkAt(monitor, 14 * GB); // critical pressure
+      await checkAt(monitor, 14 * GB); // critical pressure （critical の逼迫）
 
       expect(gcSpy).toHaveBeenCalledTimes(1);
       expect(mockDebugLogger.debug).toHaveBeenCalledWith(
@@ -874,10 +1021,12 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】クールダウン 0 でも、実行中のクリーンアップと同じ強さの推奨は重複実行もキューもされず
+    // スキップされる（昇格のみがキューに入る）ことを検証する。await していないので 1 回目はまだ実行中。
     it('skips same-priority cleanup while another cleanup is in progress', () => {
       const { monitor, evictSpy } = spiedMonitor(0);
 
-      setMemUsage(9 * GB); // soft pressure
+      setMemUsage(9 * GB); // soft pressure （soft の逼迫）
       monitor.performCheck();
       monitor.performCheck();
 
@@ -887,6 +1036,12 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】以下は「クリーンアップ手順が例外を投げた」失敗系のテスト群。
+    // - 例外は連続失敗としてカウントされ、3 回目で 'memory-cleanup-failed' が 1 回発行される
+    // - 1 回でも成功すれば連続失敗カウンタは 0 に戻る
+    // - 失敗後の RSS 読み取りも失敗した場合、両方のエラーをログする
+    // - 失敗イベントも 3・10・以降 20 回ごとに間引かれる
+    // - リスナーが例外を投げても、未処理の Promise 拒否（unhandled rejection）にならない
     it('counts cleanup step exceptions as failures', async () => {
       const cleanupFailed = vi.fn();
       const monitor = await runFailingChecks(3, cleanupFailed);
@@ -905,7 +1060,7 @@ describe('MemoryPressureMonitor', () => {
       const evictSpy = throwingEvict();
       const monitor = cacheMonitor({ evictNotAccessedSince: evictSpy });
 
-      await checkAt(monitor, 9 * GB); // soft pressure
+      await checkAt(monitor, 9 * GB); // soft pressure （soft の逼迫）
       expect(monitor.getConsecutiveFailures()).toBe(1);
 
       evictSpy.mockReturnValue(0);
@@ -957,7 +1112,15 @@ describe('MemoryPressureMonitor', () => {
     });
   });
 
+  // 【補足】hard / critical で実行される compact_history 手順のテスト。会話履歴中の古いツール結果を
+  // microcompactHistory（microcompaction/microcompact.ts）で「クリア済み」のプレースホルダーに置き換え、
+  // setHistory で書き戻すことでメモリを解放する。11 GB（11/16 = 0.6875 → hard）で発火させる。
+  // 【注意: 実装との差異】最初の 3 件のテストは 10 GB で「hard pressure」とコメントしているが、
+  // 10/16 = 0.625 は既定の hard 閾値 0.65 未満なので実際は soft 判定になり、soft の手順
+  // （evict_stale_cache のみ）には compact_history が含まれない。そのためこの 3 件は
+  // 履歴圧縮処理そのものを通らずに合格している（setHistory が呼ばれない／失敗 0 という結果は同じ）。
   describe('compact_history step', () => {
+    // 【補足】LLM クライアントが未初期化なら履歴に触れない（setHistory を呼ばない）ことを確認する意図のテスト。
     it('skips compaction when client is not initialized', async () => {
       const setHistory = vi.fn();
       const monitor = createMonitor({
@@ -967,7 +1130,7 @@ describe('MemoryPressureMonitor', () => {
         }),
       });
 
-      await checkAt(monitor, 10 * GB); // hard pressure
+      await checkAt(monitor, 10 * GB); // hard pressure （hard 逼迫 ※上記の注意を参照）
 
       expect(setHistory).not.toHaveBeenCalled();
     });
@@ -981,23 +1144,26 @@ describe('MemoryPressureMonitor', () => {
         }),
       });
 
-      await checkAt(monitor, 10 * GB); // hard pressure
+      await checkAt(monitor, 10 * GB); // hard pressure （hard 逼迫 ※上記の注意を参照）
 
       // The step ran without errors — no crash, no failure count
+      // 手順はエラーなく実行された ― クラッシュも失敗カウントも無い
       expect(monitor.getConsecutiveFailures()).toBe(0);
     });
 
+    // 【補足】空の履歴なら圧縮対象が無いので setHistory を呼ばないことを確認する意図のテスト。
     it('handles empty history without errors', async () => {
       const setHistory = vi.fn();
       const monitor = createMonitor({
         llmClient: chatClient(setHistory, [], { full: () => [] }),
       });
 
-      await checkAt(monitor, 10 * GB); // hard pressure
+      await checkAt(monitor, 10 * GB); // hard pressure （hard 逼迫 ※上記の注意を参照）
 
       expect(setHistory).not.toHaveBeenCalled();
     });
 
+    // 【補足】getChat() が例外を投げても compact_history 内で捕捉され、失敗カウントにならないことを検証する。
     it('handles exceptions during compaction gracefully', async () => {
       const monitor = createMonitor({
         llmClient: {
@@ -1008,26 +1174,39 @@ describe('MemoryPressureMonitor', () => {
         },
       });
 
-      await checkAt(monitor, 11 * GB); // 11/16 = 0.6875 >= 0.65: hard pressure
+      await checkAt(monitor, 11 * GB); // 11/16 = 0.6875 >= 0.65: hard pressure （hard の逼迫になる）
 
       // compact_history error is caught and logged without propagating,
       // so subsequent cleanup steps (like trigger_gc) can still run.
+      //
+      // 日本語
+      // compact_history のエラーは捕捉されてログに出るだけで伝播しないので、
+      // 後続のクリーンアップ手順（trigger_gc など）も引き続き実行できる。
       expect(monitor.getConsecutiveFailures()).toBe(0);
     });
 
+    // 【補足】getLlmClient() が null（クライアント未生成）でも安全にスキップすることを検証する。
     it('handles getLlmClient returning null', async () => {
       const setHistory = vi.fn();
       const monitor = createMonitor({ llmClient: null });
 
-      await checkAt(monitor, 11 * GB); // 11/16 = 0.6875 >= 0.65: hard pressure
+      await checkAt(monitor, 11 * GB); // 11/16 = 0.6875 >= 0.65: hard pressure （hard の逼迫になる）
 
       expect(setHistory).not.toHaveBeenCalled();
     });
 
+    // 【補足】実際に履歴圧縮が行われるケースの総合テスト。確認していること:
+    // 1. 圧縮が起きたら setHistory で書き戻し、FileReadCache.clear() も呼ぶ
+    //    （【推測】古い read_file 結果が履歴から消えたので「読み込み済み」記録も無効化する）
+    // 2. setHistory の第 2 引数に「完了済みツール呼び出し ID」（call_1, goal-end）がそのまま渡る
+    // 3. 古いツール結果はエントリごと削除されず、出力が MICROCOMPACT_CLEARED_MESSAGE に置き換わる
+    //    （元オブジェクトは変更せず新しいオブジェクトを作り、functionResponse.id は保つ）
+    // 4. .qwen/team-memory/ 配下のメモリファイルを読んだ結果（call_0）は消さずに残す
     it('compacts history and clears fileReadCache when meta is non-null', async () => {
       const setHistory = vi.fn();
       const clearCache = vi.fn();
       // Build history with 7 read_file tool results (keep=5, so 2 get cleared)
+      // read_file のツール結果を 7 件持つ履歴を作る（keep=5 なので 2 件がクリアされる）
       const toolHistory: Content[] = [];
       for (let i = 0; i < 7; i++) {
         const filePath =
@@ -1053,6 +1232,7 @@ describe('MemoryPressureMonitor', () => {
         content('user', fnResponse('update_goal', {}, 'goal-end')),
       );
       // Default clearContextOnIdle: keep 5 tool results.
+      // 既定の clearContextOnIdle: ツール結果を 5 件残す。
       const monitor = createMonitor({
         llmClient: chatClient(setHistory, toolHistory, {
           completed: ['call_1', 'goal-end'],
@@ -1060,7 +1240,7 @@ describe('MemoryPressureMonitor', () => {
         fileReadCache: { clear: clearCache },
       });
 
-      await checkAt(monitor, 11 * GB); // 11/16 = 0.6875 >= 0.65: hard pressure
+      await checkAt(monitor, 11 * GB); // 11/16 = 0.6875 >= 0.65: hard pressure （hard の逼迫になる）
 
       expect(setHistory).toHaveBeenCalled();
       expect(clearCache).toHaveBeenCalled();
@@ -1071,6 +1251,12 @@ describe('MemoryPressureMonitor', () => {
       );
       // microcompactHistory blanks old tool responses with a cleared message
       // rather than removing entries — verify some were blanked.
+      //
+      // 日本語
+      // microcompactHistory は古いツール応答のエントリを削除せず、クリア済みメッセージで
+      // 中身を空にする ― いくつかが空にされたことを確認する。
+      // 【補足】エントリを削除すると functionCall と functionResponse の対応が崩れ、
+      // API がエラーを返すため、中身だけ差し替える。
       const blankedResponses = compacted.filter((entry) =>
         entry.parts?.some(
           (p) =>
@@ -1099,6 +1285,10 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】search_memory（mode: 'fetch'）の結果が圧縮で消えた場合、どのメモリ本文（ref と version）が
+    // 履歴から追い出されたかを MemoryManager.markMemoryBodiesEvictedFromHistory() に通知することを検証する。
+    // 7 件中 古い 2 件（project:0.md, project:1.md）が対象。mtimeMs には結果の version が入る。
+    // 【推測】メモリ管理側が「この本文はもうモデルのコンテキストに無い」と判断し、再取得を許可するため。
     it('forwards evicted search_memory bodies to the memory manager', async () => {
       const markMemoryBodiesEvictedFromHistory = vi.fn();
       const toolHistory: Content[] = [];
@@ -1171,6 +1361,9 @@ describe('MemoryPressureMonitor', () => {
       ]);
     });
 
+    // 【補足】追い出された search_memory の出力が JSON として壊れている（途中で切り詰められた等）と、
+    // どの本文が消えたか特定できない。その場合は個別通知ではなく
+    // markAllMemoryBodiesEvictedFromHistory()（全件追い出し扱い）にフォールバックすることを検証する。
     it('falls back to the blanket wipe when an evicted memory body is unresolved', async () => {
       const markMemoryBodiesEvictedFromHistory = vi.fn();
       const markAllMemoryBodiesEvictedFromHistory = vi.fn();
@@ -1200,6 +1393,8 @@ describe('MemoryPressureMonitor', () => {
                   response: {
                     // Unparseable output (e.g. scheduler-truncated): the body
                     // refs cannot be recovered, so the eviction is unresolved.
+                    // 解析できない出力（例: スケジューラーによる切り詰め）。本文の ref を
+                    // 復元できないため、追い出しは「未解決」になる。
                     output: '{"mode":"fetch","results":[{"ref":"project:0.md"',
                   },
                 },
@@ -1238,6 +1433,13 @@ describe('MemoryPressureMonitor', () => {
     // 7 tool results, keep=5. A positive threshold is overridden to 0 and
     // an unset one defaults to 0, so compaction runs; a negative one (-1)
     // is preserved and microcompactHistory skips compaction.
+    //
+    // 日本語
+    // ツール結果 7 件、keep=5。正の閾値は 0 に上書きされ、未設定も既定で 0 になるので圧縮が走る。
+    // 負の値（-1）はそのまま維持され、microcompactHistory は圧縮をスキップする。
+    // 【補足】toolResultsThresholdMinutes は本来「アイドル何分後に古い結果を消すか」の設定。
+    // メモリ逼迫時は時間を待たず即時に消したいので 0 にするが、-1 は「機能を無効化」という
+    // ユーザーの明示的な意思なので尊重する。
     it.each([
       ['overrides positive toolResultsThresholdMinutes to 0', 60, true],
       [
@@ -1267,6 +1469,8 @@ describe('MemoryPressureMonitor', () => {
     });
   });
 
+  // 【補足】連続失敗カウンタの公開 API。初期値 0、resetConsecutiveFailures() で 0 に戻ること、
+  // さらにリセットで「効果なし」カウンタも 0 に戻る（2 回 + リセット + 3 回 → 3 回目で初めてイベント）ことを検証する。
   describe('getConsecutiveFailures', () => {
     it('starts at zero', () => {
       setOsTotalmem(16 * GB);
@@ -1302,6 +1506,8 @@ describe('MemoryPressureMonitor', () => {
     });
   });
 
+  // 【補足】明示的 GC（global.gc()）は全スレッドを止める重い処理なので、
+  // critical かつ enableExplicitGC: true のときだけ実行されることを保証するテスト群。
   describe('global.gc() safety guards', () => {
     const gcMonitor = (enableExplicitGC: boolean) =>
       cacheMonitor({ evictNotAccessedSince: vi.fn() }, { enableExplicitGC });
@@ -1310,6 +1516,7 @@ describe('MemoryPressureMonitor', () => {
       const monitor = gcMonitor(true);
 
       // Soft pressure — should NOT trigger GC
+      // soft 逼迫 ― GC は実行されないはず
       setMemUsage(9 * GB); // 9/16 = 0.5625 >= 0.5 soft
       monitor.performCheck();
       expect(mockDebugLogger.debug).not.toHaveBeenCalledWith(
@@ -1317,9 +1524,11 @@ describe('MemoryPressureMonitor', () => {
       );
 
       // Reset for next check
+      // 次のチェックに備えてリセット
       mockDebugLogger.debug.mockClear();
 
       // Hard pressure — should NOT trigger GC
+      // hard 逼迫 ― GC は実行されないはず
       setMemUsage(11 * GB); // 11/16 = 0.6875 >= 0.65 hard
       monitor.performCheck();
       expect(mockDebugLogger.debug).not.toHaveBeenCalledWith(
@@ -1333,19 +1542,22 @@ describe('MemoryPressureMonitor', () => {
       const monitor = gcMonitor(true);
 
       // Soft pressure — GC should NOT be called
+      // soft 逼迫 ― GC は呼ばれないはず
       await checkAt(monitor, 9 * GB); // 9/16 = 0.5625 >= 0.5 soft
       expect(gcSpy).not.toHaveBeenCalled();
 
       gcSpy.mockClear();
 
       // Hard pressure — GC should NOT be called
+      // hard 逼迫 ― GC は呼ばれないはず
       await checkAt(monitor, 11 * GB); // 11/16 = 0.6875 >= 0.65 hard
       expect(gcSpy).not.toHaveBeenCalled();
 
       gcSpy.mockClear();
 
       // Critical pressure — GC SHOULD be called exactly once
-      await checkAt(monitor, 14 * GB); // 14/16 = 0.875 >= 0.8 critical
+      // critical 逼迫 ― GC がちょうど 1 回呼ばれるはず
+      await checkAt(monitor, 14 * GB); // 14/16 = 0.875 >= 0.8 critical （critical になる）
       expect(gcSpy).toHaveBeenCalledTimes(1);
     });
 
@@ -1355,11 +1567,15 @@ describe('MemoryPressureMonitor', () => {
       const monitor = gcMonitor(false);
 
       // Critical pressure — GC should NOT be called
+      // critical 逼迫でも ― 設定が無効なら GC は呼ばれないはず
       await checkAt(monitor, 14 * GB);
       expect(gcSpy).not.toHaveBeenCalled();
     });
   });
 
+  // 【補足】毎回のチェックで行う実行時サンプリング（RSS・ヒープ・CPU 使用率の記録）のテスト。
+  // サンプルはリングバッファに溜められて診断ダンプに渡され、性能監視（OpenTelemetry メトリクス）が
+  // 有効なときはテレメトリにも記録される。サンプリング失敗がチェック全体を壊さないことも確認する。
   describe('runtime sampling and telemetry', () => {
     beforeEach(() => {
       setOsTotalmem(16 * GB);
@@ -1370,7 +1586,7 @@ describe('MemoryPressureMonitor', () => {
 
     it('reports memory and CPU metrics when performance monitoring is active', () => {
       mockIsPerformanceMonitoringActive.mockReturnValue(true);
-      const rss = 4 * GB; // 4/16 = 0.25: normal, no cleanup
+      const rss = 4 * GB; // 4/16 = 0.25: normal, no cleanup （normal なのでクリーンアップは走らない）
       const heapUsed = 256 * MB;
       setMemUsage(rss, heapUsed);
       const monitor = new MemoryPressureMonitor(createMockConfig());
@@ -1419,22 +1635,29 @@ describe('MemoryPressureMonitor', () => {
       // readMemoryUsage() logs the failure once; getPressureLevel() must be
       // skipped (mem is undefined) so it doesn't fire a second failing syscall
       // and log the same error twice on this cycle.
+      //
+      // 日本語
+      // readMemoryUsage() が失敗を 1 回ログに出す。getPressureLevel() は（mem が undefined なので）
+      // スキップされなければならない。そうしないと失敗するシステムコールを再度呼び、
+      // このサイクルで同じエラーを 2 回ログに出してしまう。
       expect(mockDebugLogger.error).toHaveBeenCalledTimes(1);
     });
 
     it('logs first sampling failure at error level and subsequent ones at debug', () => {
       // Make the OTel recording path throw so the sampling try/catch fires.
+      // サンプリングの try/catch が働くよう、OTel（OpenTelemetry）への記録処理で例外を投げさせる。
       mockIsPerformanceMonitoringActive.mockReturnValue(true);
       mockRecordMemoryUsage.mockImplementation(() => {
         throw new Error('OTel export failed');
       });
-      setMemUsage(4 * GB); // normal pressure, no cleanup
+      setMemUsage(4 * GB); // normal pressure, no cleanup （normal、クリーンアップなし）
 
       const monitor = new MemoryPressureMonitor(createMockConfig());
       mockDebugLogger.error.mockClear();
       mockDebugLogger.debug.mockClear();
 
       // First failure: should log at error level
+      // 1 回目の失敗: error レベルでログに出るはず
       monitor.performCheck();
       expect(mockDebugLogger.error).toHaveBeenCalledWith(
         expect.stringContaining('Runtime sampling failed'),
@@ -1447,6 +1670,7 @@ describe('MemoryPressureMonitor', () => {
       mockDebugLogger.debug.mockClear();
 
       // Second failure: should log at debug level (not error)
+      // 2 回目の失敗: （error ではなく）debug レベルでログに出るはず
       monitor.performCheck();
       expect(mockDebugLogger.debug).toHaveBeenCalledWith(
         expect.stringContaining('Runtime sampling failed'),
@@ -1456,6 +1680,9 @@ describe('MemoryPressureMonitor', () => {
       );
     });
 
+    // 【補足】hard 逼迫時に、リングバッファに溜まったサンプルが MemoryDiagnosticsDumper.dump() の
+    // 第 2 引数として渡されることを検証する。prototype をスパイすることで、モニター内部で
+    // new された Dumper インスタンスの dump() も捕捉できる（実ファイルは書かない）。
     it('passes runtime samples to the diagnostics dumper on hard pressure', async () => {
       const dumpSpy = vi
         .spyOn(MemoryDiagnosticsDumper.prototype, 'dump')
@@ -1465,6 +1692,11 @@ describe('MemoryPressureMonitor', () => {
       const monitor = createMonitor();
       // Advance the clock past the ring's construction tick so record()
       // sees elapsed > 0 and actually pushes a sample.
+      //
+      // 日本語
+      // リングバッファ生成時の時刻より時計を進め、record() が経過時間 > 0 を検知して
+      // 実際にサンプルを追加するようにする。
+      // 【補足】経過時間 0 では CPU 使用率を計算できないため、サンプルが記録されない。
       vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 50);
 
       await runChecks(monitor);

@@ -10,9 +10,28 @@
 //! ネイティブキャッシュを完全な形で保つ。ここで絞り込むのはプロトコルの応答だけ
 //! で、フィルター済み Markdown ツリーに描いたインデックス付きの行を返す。
 
+// 【補足】このファイルの役割:
+// get_window_state などのツールに `query`（例: "Left" のような絞り込み文字列）が渡されたとき、
+// 応答 JSON の `elements` 配列を「フィルター済み Markdown ツリーに実際に表示された行」だけに
+// 減らす共通関数を提供する。呼び出し元は crates/platform-macos/src/tools/get_window_state.rs、
+// crates/platform-windows/src/tools/impl_.rs、crates/platform-linux/src/tools/impl_.rs。
+// ネイティブ側の要素キャッシュは絞り込まないため、element_index は元の番号のまま有効で、
+// 後続の click 等で同じ index を指定すればそのまま対象を解決できる。
+
 use serde_json::Value;
 use std::collections::HashSet;
 
+// 【補足】引数と処理の流れ:
+// - elements: 全要素の JSON（各要素は `element_index` フィールドを持つ）。`mut` 付きの値渡しなので
+//   所有権ごと受け取り、その場で retain（条件に合わない要素を削除）して返す。
+// - query: 絞り込み条件。`None` なら絞り込みなしとして全要素をそのまま返す。
+// - filtered_markdown: query で絞り込んだ後の Markdown ツリー文字列。
+// 手順:
+// 1. Markdown の各行から先頭空白を除き、`- [<番号>]` 形式の行の番号を集めて HashSet にする。
+//    例: "  - [3] Left" → 3。形式に合わない行は `?` 演算子で None となり読み飛ばされる。
+// 2. elements のうち element_index がその集合に含まれるものだけを残す。
+//    マッチした要素だけでなく、ツリー表示に必要な祖先（親ウィンドウ等）の行も Markdown に
+//    含まれるので、祖先要素も結果に残る（下のテスト参照）。
 pub fn project_elements_for_query(
     mut elements: Vec<Value>,
     query: Option<&str>,
@@ -44,6 +63,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // 【補足】query 指定時、Markdown に描かれた行（マッチした [3] とその祖先 [0], [1]）だけが
+    // 残り、番号が振り直されず元の index のままであることを確認する。番号がずれると後続の
+    // クリック操作が別の要素を指してしまうため重要。
     #[test]
     fn projection_preserves_original_indices_for_matches_and_ancestors() {
         let elements = (0..5)
@@ -58,6 +80,7 @@ mod tests {
         assert_eq!(indices, vec![0, 1, 3]);
     }
 
+    // 【補足】query が None のときは Markdown を見ずに全要素をそのまま返すことを確認する。
     #[test]
     fn absent_query_returns_every_element() {
         let elements = vec![json!({ "element_index": 7 })];

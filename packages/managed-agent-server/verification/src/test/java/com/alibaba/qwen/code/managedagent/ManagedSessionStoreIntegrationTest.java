@@ -49,6 +49,20 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: 内部 API「Managed Session Store」（/internal/managed-session-store/v1/...）の
+// 結合テスト。このストアは、TypeScript 側のエージェント実行環境（Hosted Harness）がセッションの
+// ジャーナル（会話・イベント履歴を追記していくログ）とリソース（チェックポイント、ツール結果、
+// 分割メッセージ等のバイナリ）を Java の制御プレーンへ永続化するための HTTP 窓口で、実装は
+// persistence モジュールの JdbcManagedSessionStore。
+// 主要な概念:
+//   - writer（書き込み者）: 1 セッションに同時に書けるのは 1 つの writer だけ。writers:acquire でリース
+//     （期限付きの占有権）と世代番号（writerGeneration）を得て、以後の要求は writer トークンヘッダーで本人確認する。
+//     新しい世代の writer が現れると古い writer の書き込みは拒否される（フェンシング、fencing）。
+//   - transaction（ジャーナルトランザクション）: transactions:commit で journalRevision を 1 ずつ進める追記単位。
+//     expectedJournalRevision による楽観的排他と、transactionId / commandId による冪等な再送（replayed）を持つ。
+//   - restore: 再起動時に最新の状態（リビジョン・チェックポイント・回復状態）を読み戻す API。
+//   - バイト予算: 1 リソース・1 トランザクション・1 ページあたりのサイズ上限（ManagedSessionStoreModels の定数）。
+// DB は H2（MySQL 互換モード）で、HTTP 呼び出しは MockMvc で模擬する。
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-session-store;MODE=MySQL;"
                 + "DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
@@ -66,6 +80,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 // タイムアウトした。
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class ManagedSessionStoreIntegrationTest {
+    // 【補足】テスト共通の識別子。TOKEN_A / TOKEN_B は 2 つの writer（書き込み者）を区別するトークン（32 文字）で、
+    // BASE は固定セッション SESSION 用の API パス。多くのテストは衝突を避けるため UUID 付きの別セッションを使う。
     private static final String TENANT = "tenant-store";
     private static final String WORKSPACE = "workspace-store";
     private static final String SESSION = "session-store";
@@ -93,6 +109,12 @@ class ManagedSessionStoreIntegrationTest {
     @Autowired
     private JdbcManagedSessionStore sessionStore;
 
+    // 【補足】ネイティブジャーナルスナップショット（ある時点までのコミット済みジャーナルをまとめた写し。
+    // 復元時に全履歴を再生せずに済ませるためのもの）の公開・読み取り・ページングを検証する:
+    //   1. 公開前の restore にはスナップショットがなく、公開後は includeNativeSnapshot=true のときだけ含まれる。
+    //   2. スナップショット本体とページは現在の writer トークンでのみ読め、トークンなしは 400、別 writer は 409。
+    //   3. 参照先のマニフェスト（ma_resource_ref の行）を消すと、通常の restore は影響を受けないが、
+    //      スナップショットを要求した restore は不整合として 409 になる（壊れた写しを返さない）。
     @Test
     void nativeJournalSnapshotRoutesPublishReadAndPageWithinWriterScope() throws Exception {
         String session = "native-snapshot-" + UUID.randomUUID();
@@ -140,6 +162,10 @@ class ManagedSessionStoreIntegrationTest {
         assertThat(sessionStore.restore(TENANT, WORKSPACE, session, TOKEN_A).compactedThroughRevision()).isZero();
     }
 
+    // 【補足】読み取り専用の問い合わせ API（直近のトランザクション一覧 transactions:recent と、
+    // 操作名＋commandId での検索 transactions:lookup）を検証する。キャッシュ禁止（no-store）で返すこと、
+    // 存在しないリビジョンの指定は 400、別 writer のトークンでは 4xx になることを確認する。
+    // テスト名の通り、これらの読み取りで新しい writer を開いて（＝既存 writer を追い出して）はならない。
     @Test
     void recentAndCommandQueryRoutesReadWithoutOpeningAnotherWriter() throws Exception {
         String session = "recent-query-" + UUID.randomUUID();
@@ -165,6 +191,9 @@ class ManagedSessionStoreIntegrationTest {
                 .andExpect(status().is4xxClientError());
     }
 
+    // 【補足】チェックポイント履歴（ツール実行結果ページ等を参照するチェックポイントの連鎖）のコミットを検証する。
+    // 1 回目のコミットでページリソースを保存し、2 回目は bytesBase64 を省いた参照だけで同じページを再利用できること、
+    // その際に依存リソース（resource-context）を再登録（再集計、recensus）せず、参照行だけが増えることを確認する。
     @Test
     void checkpointHistoryReusesCommittedDependenciesWithoutRecensus() throws Exception {
         String session = "checkpoint-history-" + UUID.randomUUID();
@@ -198,6 +227,13 @@ class ManagedSessionStoreIntegrationTest {
                 Integer.class, session, "page-one")).isEqualTo(2);
     }
 
+    // 【補足】チェックポイント履歴の依存関係が不正な 5 パターンをそれぞれ 400 で拒否し、ジャーナルリビジョンが 1 のまま、
+    // 新しいリソースも一切保存されない（＝全か無か、atomic）ことを検証する:
+    //   - uncommitted: 依存リソースの参照行が存在しない
+    //   - future-owner: 依存リソースが未来のリビジョンに属している
+    //   - foreign: ページが別セッションのものを指している
+    //   - digest: 参照のダイジェスト（SHA-256）が一致しない
+    //   - coverage: ページの toolCount と実際の項目数が合わない
     @Test
     void checkpointHistoryRefusesUncommittedForeignAndCorruptDependenciesAtomically() throws Exception {
         for (String fault : List.of("uncommitted", "future-owner", "foreign", "digest", "coverage")) {
@@ -229,6 +265,8 @@ class ManagedSessionStoreIntegrationTest {
         }
     }
 
+    // 【補足】以下 history* はチェックポイント履歴テスト用のヘルパー。historySession は writer A を取得し、
+    // 初期トランザクション（genesis、リビジョン 1）をコミットして、そのセッションの API ベースパスを返す。
     private String historySession(String session) throws Exception {
         String base = "/internal/managed-session-store/v1/sessions/" + session;
         mvc.perform(post(base + "/writers:acquire").header(TenantContextFilter.HEADER, TENANT)
@@ -244,6 +282,7 @@ class ManagedSessionStoreIntegrationTest {
         return base;
     }
 
+    // 【補足】ツール結果（outcome）1 件を参照する履歴ページの JSON を組み立てる。参照には本文（bytesBase64）を含めない。
     private ObjectNode historyPage(String session, ObjectNode outcome) {
         ObjectNode page = objectMapper.createObjectNode().put("storageProfile", ManagedCheckpointHistory.KIND + "/1")
                 .put("turnId", "turn-history").put("promptId", "prompt-history").put("toolCount", 1).put("bindingCount", 0);
@@ -257,6 +296,7 @@ class ManagedSessionStoreIntegrationTest {
         return page;
     }
 
+    // 【補足】チェックポイントのルート JSON（識別情報と、履歴ページへの参照）を組み立てる。
     private ObjectNode historyRoot(ObjectNode pageResource, ObjectNode page) {
         ObjectNode root = objectMapper.createObjectNode().put("storageProfile", ManagedCheckpointHistory.PROFILE);
         root.putObject("identity").put("checkpointId", "checkpoint-first")
@@ -270,6 +310,7 @@ class ManagedSessionStoreIntegrationTest {
         return root;
     }
 
+    // 【補足】JSON 本文から、長さ・SHA-256・Base64 本文付きのリソース記述を作る。
     private ObjectNode historyResource(String id, String kind, JsonNode body) {
         byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
         return objectMapper.createObjectNode().put("resourceId", id).put("kind", kind).put("schemaVersion", 1)
@@ -277,6 +318,8 @@ class ManagedSessionStoreIntegrationTest {
                 .put("bytesBase64", Base64.getEncoder().encodeToString(bytes));
     }
 
+    // 【補足】ターンイベント 1 件とチェックポイント（ページ＋ルート）を含むコミット要求を作る。previous は直前の
+    // ジャーナルリビジョンで、2 回目以降は previousCommitDigest で前のコミットとの連鎖を示す。
     private ObjectNode historyCommit(String session, ObjectNode root, ObjectNode pageResource, long previous) {
         String records = TurnEventLines.turnBytes(TENANT, WORKSPACE, session)
                 .replace("\"sequence\":1", "\"sequence\":" + previous);
@@ -293,6 +336,9 @@ class ManagedSessionStoreIntegrationTest {
         return request;
     }
 
+    // 【補足】リソース種別ごとのサイズ上限を検証する。managed-checkpoint はイベント上限（MAX_EVENT_BYTES）まで
+    // インラインで保存できるが、同じサイズの managed-context や上限 +1 バイトのチェックポイントは、
+    // 外部オブジェクトストレージ（OSS）が必要になるため、OSS 無効の環境では 501 managed_session_oss_disabled になる。
     @Test
     void checkpointResourcesUseTheReaderBudgetWhileOrdinaryResourcesStaySmall() throws Exception {
         for (String kind : List.of("managed-checkpoint", "managed-context", "oversized-checkpoint")) {
@@ -327,6 +373,12 @@ class ManagedSessionStoreIntegrationTest {
         }
     }
 
+    // 【補足】クライアント（TypeScript 側）が作るリソース台帳（census）を Java 側が受理するかを、言語をまたいで検証する:
+    //   1. 指示文（instructions）・スキル（skills）の公開有無 4 パターンでセッションを用意し、公開済みリソースを JSON に書き出す。
+    //   2. テストリソースの hosted-definition-census.mjs を実際の Node.js で実行し、コミット要求（create / later）を生成させる。
+    //      （@TempDir は JUnit が用意する一時ディレクトリ。node のパスは node.executable プロパティで変更可。）
+    //   3. 生成された要求を commit-v2 へ送り、すべて 200 になることを確認する。
+    // TS 側と Java 側で台帳の計算がずれると、ここで失敗する。
     @Test
     void acceptsClientBuiltCensusAfterTheDefinitionIsCommitted(@TempDir Path directory) throws Exception {
         ArrayNode fixtures = objectMapper.createArrayNode();
@@ -393,6 +445,10 @@ class ManagedSessionStoreIntegrationTest {
         }
     }
 
+    // 【補足】エージェントのスキル定義をセッション単位の不変（immutable）リソースとして公開することを検証する:
+    //   - 同じ内容の再公開は同じ参照を返す（冪等）。読み出した内容・ダイジェスト・長さが一致する。
+    //   - 別ワークスペースからは読めない（セッション単位のスコープ）。
+    //   - DB 上の本文を改ざんすると読み取り時に managed_session_resource_corrupt で検出され、再公開も拒否される。
     @Test
     void publishesStaticSkillsAsImmutableSessionScopedResources() throws Exception {
         String session = "agent-skills-" + UUID.randomUUID();
@@ -419,6 +475,9 @@ class ManagedSessionStoreIntegrationTest {
                 WORKSPACE, session, skills)).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】活動診断（activity diagnostics）と無関係な種別のリソース（hosted-turn-cleanup）をコミットしても、
+    // セッションヘッドの has_activity_diagnostics フラグが立たず、再送は replayed、restore でも false のままであることを検証する。
+    // （このフラグが誤って立つと、診断データがないのに診断を読もうとして余計な処理や誤表示が起きる）
     @Test
     void nonActivityCommitReplaysAndRestoresWithoutTheDiagnosticsFlag() throws Exception {
         String session = "g3-reader-" + UUID.randomUUID();
@@ -448,6 +507,9 @@ class ManagedSessionStoreIntegrationTest {
                 .param("workspaceId", WORKSPACE)).andExpect(status().isOk()).andExpect(jsonPath("$.activityDiagnostics").value(false));
     }
 
+    // 【補足】ワークスペースのストレージ移行中を示すフェンス（storage fence）が立っている間の writers:acquire は、
+    // SSE（text/event-stream）を要求されても JSON の 409 workspace_unavailable（retryable=false、明確な衝突）を返し、
+    // セッションヘッドの writer 情報を一切変えないことを検証する。フェンス解除後は再び取得できる。
     @Test
     void reportsAMigrationFenceAsADefiniteConflictWithoutChangingTheWriter() throws Exception {
         String session = "migration-" + UUID.randomUUID();
@@ -484,6 +546,9 @@ class ManagedSessionStoreIntegrationTest {
                 .andExpect(status().isOk());
     }
 
+    // 【補足】TypeScript 側（正本、authority）が実際に送ったトランザクション列をフィクスチャから再生し、
+    // Java 側がすべて 200 で受理すること、および拡張レコード（タスク）の投影（projection）列が
+    // ジャーナル上のタスクノードと過不足なく一致することを検証する言語間契約テスト。
     @Test
     void acceptsTheStageHTransactionsTheAuthorityWrote() throws Exception {
         // The requests the TypeScript authority sent through its HTTP store,
@@ -550,6 +615,8 @@ class ManagedSessionStoreIntegrationTest {
                 .tasks()).hasSize(tasks.size());
     }
 
+    // 【補足】テナントヘッダーがない要求は 400 invalid_tenant、writer トークンヘッダーがない要求は 400 invalid_request で
+    // 拒否されることを検証する（認証・認可の入口チェック）。
     @Test
     void requiresTrustedTenantAndWriterToken() throws Exception {
         mvc.perform(post(BASE + "/writers:acquire")
@@ -568,6 +635,11 @@ class ManagedSessionStoreIntegrationTest {
                 .andExpect(jsonPath("$.error.code").value("invalid_request"));
     }
 
+    // 【補足】ツール結果（1 MiB のバイナリ）は、ジャーナルのコミット前でも tool-results:publish で先に永続化できることを検証する:
+    //   1. 同じ内容の公開は 2 回とも成功し（冪等）、ジャーナルリビジョンは 0 のまま、リソースは 1 件だけ。
+    //   2. 同じ ID で中身を変えると 409 resource_conflict、ページ種別の上限超過は 413、ダイジェスト不一致は 400。
+    //   3. リースが切れた writer や、新しい writer B に追い出された writer A の公開は 409（フェンシング）。
+    //   4. 既に保存済みのリソースは新しい writer B からも読める（コミット前に保存したので失われない）。
     @Test
     void toolResultsAreDurableBeforeJournalCommitAndRemainWriterFenced() throws Exception {
         String session = "output-" + UUID.randomUUID();
@@ -627,6 +699,13 @@ class ManagedSessionStoreIntegrationTest {
                 .andExpect(status().isOk()).andExpect(content().bytes(bytes));
     }
 
+    // 【補足】大きなメッセージを 60 KiB ずつのパート（managed-message-part）とマニフェスト（managed-message-chunks）に
+    // 分割してコミットする場合を検証する:
+    //   1. 本文を含まないパート（missing-part）が混ざると 409 で、リソースは 1 件も保存されない（全か無か）。
+    //      本文は多バイト文字（中国語・絵文字）にして、UTF-8 のバイト境界でパートが切れても問題ないことも確かめている。
+    //   2. 正しい要求は成功し、再送は replayed=true。
+    //   3. インライン合計がちょうど上限（MAX_INLINE_TRANSACTION_BYTES = 40 MiB）なら受理（同じ commandId なので再生扱い）、
+    //      1 バイトでも超えると 413 で、保存済みリソースの数は変わらない。
     @Test
     void commitsChunkedMessagesAtomicallyAndKeepsTheAggregateBudget() throws Exception {
         String session = SESSION + "-chunked";
@@ -716,6 +795,18 @@ class ManagedSessionStoreIntegrationTest {
                 Integer.class, session)).isEqualTo(resourceCount);
     }
 
+    // 【補足】writer のフェンシングとトランザクションの冪等再送を一連の流れで検証する長いシナリオ:
+    //   1. writer A が世代 1 を取得。A が有効な間、B の restore / acquire は 409 writer_conflict。
+    //   2. genesis コミットと、その完全一致の再送（replayed=true、同じ transactionId）。
+    //      transactionId や内容が違う再送は 409 idempotency_conflict。
+    //   3. 一覧取得・範囲外リビジョン指定（400）・リソース読み出し（ダイジェストヘッダー付き）。
+    //   4. A がリース延長（renew）→ 封印（seal、書き込み終了宣言。再送も冪等）→ B が世代 2 を取得し、A は締め出される。
+    //   5. 世代 1 のままのコミットは 409、B（世代 2）のコミットは成功してリビジョン 2 になる。ページングも確認。
+    //   6. 締め出された A でも、既にコミット済みの genesis の再送は replayed として成功する（クライアントの再試行のため）。
+    //   7. インライン上限を超えるリソースは OSS 無効のため 501。
+    //   8. recovery:block（回復不能状態の記録）は現在の writer だけが行え、同じ内容の再送は replayed、
+    //      異なる内容は 409 recovery_conflict。
+    //   9. DB 上の回復状態や過去のジャーナル行を壊すと、500 head_corrupt / journal_corrupt として検出される。
     @Test
     void fencesWritersAndReplaysExactTransactions() throws Exception {
         JsonNode grantA = json(postWithToken("/writers:acquire", TOKEN_A,
@@ -1074,6 +1165,7 @@ class ManagedSessionStoreIntegrationTest {
                         .value("managed_session_journal_corrupt"));
     }
 
+    // 【補足】回復詳細コード（recoveryDetailCode）の長さ検証を、DB 列幅（VARCHAR(128)）の境界値 129 / 128 で確認する。
     @Test
     void rejectsAnOverlongRecoveryDetailCodeBeforeTheColumnDoes()
             throws Exception {
@@ -1097,6 +1189,11 @@ class ManagedSessionStoreIntegrationTest {
         // A code wider than the VARCHAR(128) column once fell through
         // validation and the strict-mode truncation surfaced 500 with the
         // one-way recovery block never recorded.
+        //
+        // 日本語
+        // かつては VARCHAR(128) 列より長いコードが入力検証をすり抜け、DB の strict モードでの切り詰めエラーが
+        // 500 として表面化し、一方向（一度記録したら戻せない）の回復ブロックが記録されないままになっていた。
+        // 【補足】そのため列幅を超える値は DB に届く前に 400 invalid_request で弾くことを確認している。
         mvc.perform(post(base + "/recovery:block")
                         .header(TenantContextFilter.HEADER, TENANT)
                         .header(ManagedSessionStoreModels.WRITER_TOKEN_HEADER,
@@ -1133,6 +1230,10 @@ class ManagedSessionStoreIntegrationTest {
                 .isEqualTo("x".repeat(128));
     }
 
+    // 【補足】トランザクション一覧（restore 時のページ読み出し）が、件数上限（limit=10）より先に
+    // バイト上限（MAX_TRANSACTION_BYTES、約 8 MiB）でページを区切ることを検証する。
+    // 手順: genesis + 約 1 MB のトランザクション 11 件をコミット → 1 ページ目は 9 件で hasMore=true →
+    // afterRevision=9 からの 2 ページ目で残り 3 件を取得する。
     @Test
     void holdsRestorePagesInsideThePerPageByteBudget() throws Exception {
         String session = "budget-" + UUID.randomUUID();
@@ -1277,6 +1378,7 @@ class ManagedSessionStoreIntegrationTest {
                 .andExpect(jsonPath("$.hasMore").value(false));
     }
 
+    // 【補足】以下は要求 JSON を作るヘルパー。writerRequest は writers:acquire 用（リース 60 秒）。
     private ObjectNode writerRequest(String writerId) {
         return objectMapper.createObjectNode()
                 .put("workspaceId", WORKSPACE)
@@ -1284,6 +1386,8 @@ class ManagedSessionStoreIntegrationTest {
                 .put("leaseMillis", 60_000);
     }
 
+    // 【補足】セッション作成（session.create）の初期トランザクション（リビジョン 0 → 1）を作る。レコード 2 件と
+    // コンテキストリソース（resource-context）1 件を含む。各ダイジェストはテスト内で SHA-256 を計算して付ける。
     private ObjectNode genesisRequest(String records, byte[] resourceBytes) {
         ObjectNode request = objectMapper.createObjectNode()
                 .put("workspaceId", WORKSPACE)
@@ -1314,6 +1418,8 @@ class ManagedSessionStoreIntegrationTest {
         return request;
     }
 
+    // 【補足】ターン送信（turn.submit）のトランザクション（既定でリビジョン 1 → 2、シーケンス 1）を作る。
+    // 各テストは put で必要なフィールドを上書きして使う。
     private ObjectNode transactionRequest(String records, String writerId,
             long generation) {
         return objectMapper.createObjectNode()
@@ -1337,6 +1443,7 @@ class ManagedSessionStoreIntegrationTest {
                 .put("recordDigest", sha256(records));
     }
 
+    // 【補足】固定セッション（BASE）に指定トークンで POST し、200 であることを確認して結果を返す。
     private MvcResult postWithToken(String path, String token,
             JsonNode body) throws Exception {
         return mvc.perform(post(BASE + path)
@@ -1352,6 +1459,7 @@ class ManagedSessionStoreIntegrationTest {
         return objectMapper.readTree(value);
     }
 
+    // 【補足】UTF-8 バイト列の Base64 / SHA-256（16 進小文字）を求める小さなヘルパー。
     private static String base64(String value) {
         return Base64.getEncoder().encodeToString(
                 value.getBytes(StandardCharsets.UTF_8));

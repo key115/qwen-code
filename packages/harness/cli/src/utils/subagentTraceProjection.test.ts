@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: subagentTraceProjection.ts のユニットテスト。
+// サブエージェントの会話記録（Message 配列）を、TUI に表示する「最近のアクティビティ」
+// （ツール呼び出し・会話圧縮の区切りなど）やツール呼び出し表示データへ変換（projection）する処理を検証する。
+// 本体はライブ表示と、セッション再開時の subagentResume.ts の両方から使われる。
+// モックは使わず、手組みのメッセージを純粋関数に渡して結果を比べるだけのテスト。
 import { describe, expect, it } from 'vitest';
 import { ASK_USER_TOOL_NAME, cloneUsage, type Message } from '@qwen-code/core';
 import {
@@ -14,9 +19,18 @@ import {
   projectSubagentRecentActivity,
 } from './subagentTraceProjection.js';
 
+// 【補足】assistant メッセージに必須のトークン使用量（usage）のダミー値。内容はテストに関係しない。
 const usage = { ...cloneUsage(), input_tokens: 1, output_tokens: 1 };
 
 describe('subagentTraceProjection', () => {
+  // 【補足】旧形式の CodeMode（コードセルから複数ツールを呼ぶ機能）の結果は、ポーリングのたびに
+  // 「それまでの全呼び出し（累計）」を保存していたため、そのまま表示すると同じ呼び出しが重複して並ぶ。
+  // ここでは次を確認する:
+  //   1. 状態が pending, pending, completed, completed と推移する 4 件の記録から、表示する calls は
+  //      [1, 0, 1, 0] 件になる（同じ内容の 2 回目は隠し、状態が変わったら再表示する）
+  //   2. 総数 totalCalls は元の件数 1 を保持し、元の messages 配列は書き換えない（JSON 比較で確認）
+  //   3. 途中（slice(2)）から変換し直すと重複判定はリセットされる（巻き戻し対策）
+  //   4. callsMode: 'delta'（差分保存の新形式）や別 cellId の記録は重複排除の対象外
   it('deduplicates legacy CodeMode polls without hiding status changes or changing history', () => {
     const messages: Array<Extract<Message, { type: 'user' }>> = [
       'pending',
@@ -77,6 +91,9 @@ describe('subagentTraceProjection', () => {
         ?.toolUseResult,
     ).toMatchObject({ calls: [{ status: 'completed' }] });
   });
+  // 【補足】並列ツール呼び出しでは 1 つの user メッセージに複数の tool_result が入り、順番は
+  // tool_use の順と一致しない（ここでは grep → read の順）。tool_use_id で正しく対応付け、
+  // toolUseResult 配列の構造化結果も各 ID に割り当てられること、表示説明文が組み立てられることを確認する。
   it('matches parallel tool results by tool_use_id and preserves structured results', () => {
     const messages: Message[] = [
       {
@@ -163,6 +180,9 @@ describe('subagentTraceProjection', () => {
     ]);
   });
 
+  // 【補足】Read の絶対パスは targetDir（作業ディレクトリ）からの相対パスで表示し、offset/limit
+  // （0 始まりの開始位置と行数）は 1 始まりの行範囲 'lines 5-6' に変換されること。
+  // 結果メッセージが無いので状態は 'running'（実行中）になる。
   it('renders absolute Read paths relative to the provided target directory', () => {
     const assistantMessage: Extract<Message, { type: 'assistant' }> = {
       type: 'assistant',
@@ -222,6 +242,8 @@ describe('subagentTraceProjection', () => {
     });
   });
 
+  // 【補足】一覧表示では要約しか出さないが、展開表示（lazy expanded view）で全内容を見せるため、
+  // ツール入力と巨大な結果（約 18 万文字の grep 出力）が切り詰められずに保持されること。
   it('preserves complete tool inputs and results for the lazy expanded view', () => {
     const glob = projectSubagentToolActivity({
       id: 'glob-1',
@@ -264,6 +286,8 @@ describe('subagentTraceProjection', () => {
     expect(JSON.stringify(grep.toolResult)).toContain('large grep payload');
   });
 
+  // 【補足】会話圧縮（compaction: コンテキストウィンドウ節約のため履歴を要約する処理）の区切りも
+  // 'compact' 項目として時系列に残り、圧縮前後のトークン数が表示用に引き継がれること。
   it('keeps compact boundaries in chronological expanded history', () => {
     const messages: Message[] = [
       {
@@ -293,6 +317,9 @@ describe('subagentTraceProjection', () => {
     ]);
   });
 
+  // 【補足】AskUserQuestion（ユーザーに選択肢で質問するツール）の回答は、toolUseResult の構造化データ
+  // （questions / answers）から「Q: 質問 / ヘッダー → 回答」の Markdown 表示に組み立てられること。
+  // 非 ASCII（中国語）の質問文でも崩れないことも兼ねて確認している。
   it('projects AskUserQuestion structured answers for the shared tool renderer', () => {
     const assistantMessage: Extract<Message, { type: 'assistant' }> = {
       type: 'assistant',

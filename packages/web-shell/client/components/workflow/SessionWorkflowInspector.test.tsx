@@ -8,7 +8,23 @@ import type { ACPToolCall, TodoItem } from '../../adapters/types';
 import { I18nProvider } from '../../i18n';
 import { SessionWorkflowInspector } from './SessionWorkflowInspector';
 
+// 【補足】このファイルの役割: チャット横のサイドパネルでワークフローの進行状況を一覧表示する
+// SessionWorkflowInspector（./SessionWorkflowInspector.tsx）の描画・操作テスト。
+// Inspector は「ステップ一覧 → 選択ステップの詳細（依存関係・紐づくエージェント・アクティビティ・成果物）」を
+// リスト形式で見せ、依存グラフ（DAG）が必要な時だけ「Expand dependency graph」で全画面の
+// SessionWorkflowCockpit に切り替える設計になっている。
+// 入力は todos（計画ステップ）・tools（ACP のツール呼び出し履歴）・tasks（デーモンが報告する実行中タスク）・
+// artifacts（成果物）で、コールバックは vi.fn() のモックにして「呼ばれたか・何の引数で」を検証する。
+// 各テストは jsdom 上に div を作って createRoot で描画し、最後に unmount と DOM 除去で後片付けする。
+
 describe('SessionWorkflowInspector', () => {
+  // 【補足】基本シナリオの検証:
+  // 1) 通常はグラフ（data-plan-node-id を持つノード）を描かずリスト表示にする。
+  // 2) 進行中ステップ 'ship' が自動選択され、onSelectedTodoIdChange('ship') で親に通知される。
+  // 3) ステップに紐づくエージェントのツール呼び出し数・トークン数が表示される。
+  // 4) DOM 上でステップ一覧が詳細より前にある（compareDocumentPosition で順序を確認）。
+  // 5) 「Expand dependency graph」ボタンで onExpandGraph、エージェント行のクリックで onOpenSubagent が呼ばれる。
+  // shippingAgent は parentToolCallId で workflow_step 呼び出しの子（subTools）としてぶら下がっている点に注意。
   it('keeps routine workflow inspection in a list and escalates the DAG explicitly', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -106,6 +122,12 @@ describe('SessionWorkflowInspector', () => {
     container.remove();
   });
 
+  // 【補足】サブエージェントのセッションがまだ作成中（subagentSessionReady=false）の間は、
+  // 「紐づくエージェント」と「アクティビティ」の 2 種類の詳細ボタンを開けないようにすること。
+  // - 無効化は disabled 属性ではなく aria-disabled="true" で行う（フォーカスは当てられるが、クリックしても何も起きない）。
+  //   disabled にするとフォーカス移動できずキーボード利用者が状態を読めなくなるため、この方式にしている【推測】。
+  // - 同じボタン要素のまま ready=true で再描画すると、aria-disabled が外れクリックで onOpenSubagent が 2 回呼ばれる。
+  // title="创建中" は zh-CN の「作成中」ツールチップ。
   it('gates both linked-agent and activity detail buttons until ready', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -186,6 +208,12 @@ describe('SessionWorkflowInspector', () => {
   // in_progress Agent tool call, no live daemon tasks. The strip reports
   // "Active agents: 1" via the executionStatus fallback; the summary here
   // must not contradict it with a live-only count of 0.
+  //
+  // 日本語
+  // R11-2（レビュー指摘の番号）: 概要ストリップの「トランスクリプトのみ」ケースと同じ入力 — 進行中の Agent
+  // ツール呼び出しが 1 件あり、デーモンのライブタスクは無い。ストリップは executionStatus からの
+  // フォールバックで「Active agents: 1」と表示するので、ここのサマリーもライブタスクだけ数えた 0 件で
+  // 矛盾した表示をしてはならない。
   it('counts transcript-only agents the same as the overview strip', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -225,6 +253,8 @@ describe('SessionWorkflowInspector', () => {
     container.remove();
   });
 
+  // 【補足】詳細パネルの依存関係チップ（上流＝blockedBy、下流＝このステップを待つもの）の検証。
+  // チップは id ではなく「番号＋タイトル」で表示され、クリックするとそのステップが選択される。
   it('selects the referenced step from a dependency, by number and title', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -262,12 +292,18 @@ describe('SessionWorkflowInspector', () => {
     );
     // The reference reads as the step it points at — the step number the list
     // and graph both show, plus its title — not the bare `prepare` id.
+    // 参照は、指す先のステップとして読めるように表示する — 一覧とグラフの両方に出るステップ番号とタイトルであり、
+    // 素の `prepare` という id ではない。
     expect(upstream).toBeTruthy();
     expect(upstream?.textContent).toContain('1');
     expect(upstream?.textContent).toContain('Prepare inputs');
     // The host keyboard handlers isolate plan controls through this marker
     // (TasksStatusMessage/ToolApproval early-return on it), so these
     // controls must carry it like the graph's own buttons do.
+    // ホスト側のキーボードハンドラーはこのマーカーでプラン操作用コントロールを切り分けている
+    // （TasksStatusMessage/ToolApproval はこれがあると早期 return する）ので、グラフ自身のボタンと同様に
+    // これらのコントロールにも付けなければならない。
+    // 【補足】付け忘れると、チップ上で押したキー（Enter など）がツール承認などのショートカットとして誤作動しうる。
     expect(upstream?.hasAttribute('data-plan-interactive')).toBe(true);
 
     onSelectedTodoIdChange.mockClear();
@@ -277,6 +313,8 @@ describe('SessionWorkflowInspector', () => {
     // Downstream too: the two directions render through the same helper but
     // read from different sources (`blockedBy` vs the projection's
     // `dependentsByTodo`), so covering one does not cover the other.
+    // 下流側も確認する: 2 方向は同じヘルパーで描画されるが、読み出し元が異なる（`blockedBy` と、
+    // プロジェクション（projection）の `dependentsByTodo`）ため、片方をテストしても他方はカバーされない。
     act(() => {
       root.render(
         <I18nProvider language="en">
@@ -310,6 +348,8 @@ describe('SessionWorkflowInspector', () => {
   it('dedups a repeated dependency id in the upstream list', () => {
     // blockedBy is model-authored and can repeat an id; without the dedup
     // the list rendered two links sharing one key.
+    // blockedBy はモデル（LLM）が書くので同じ id が重複しうる。重複除去しないと、一覧に同じ key を持つ
+    // リンクが 2 つ描画されてしまう（React の key 重複警告・描画不整合の原因になる）。
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -354,6 +394,10 @@ describe('SessionWorkflowInspector', () => {
     // inspector's upstream filter must apply the same rule, or a todo
     // naming itself in blockedBy renders a chip that only re-selects the
     // already-selected step.
+    // プロジェクションの dependentsByTodo 構築処理は自己参照（自分自身を blockedBy に書く）を飛ばし
+    // （session-workflow-model.ts）、DAG もその辺を描かない。Inspector の上流フィルタも同じ規則を
+    // 適用しなければならない。さもないと blockedBy に自分を書いた TODO に、すでに選択中のステップを
+    // 選び直すだけのチップが表示されてしまう。
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -395,6 +439,9 @@ describe('SessionWorkflowInspector', () => {
     container.remove();
   });
 
+  // 【補足】アクティビティ一覧はプレビューとして先頭 6 件までに制限されるが、「すべて表示」ボタン
+  // （workflow-activity-show-all）で全 8 件に到達できること。ボタンには総数 8 が表示され、展開後は消える。
+  // activityList() は「時刻（例: 0:01）で始まるボタン」をアクティビティ行とみなして数えるヘルパー。
   it('keeps every activity row reachable past the preview cap', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -448,9 +495,11 @@ describe('SessionWorkflowInspector', () => {
     );
     // The count beside the list reports the true total, so the cap has to be
     // an invitation rather than a silent truncation.
+    // 一覧横の件数は本当の総数を表示するので、上限は黙って切り捨てるのではなく「続きを見る」誘導でなければならない。
     expect(beforeExpand).toBe(6);
     expect(showAll?.textContent).toContain('8');
     // Same host-keyboard isolation as the dependency links above.
+    // 上の依存リンクと同じく、ホストのキーボード処理から切り離すためのマーカー。
     expect(showAll?.hasAttribute('data-plan-interactive')).toBe(true);
 
     act(() => showAll?.click());
@@ -463,6 +512,10 @@ describe('SessionWorkflowInspector', () => {
     container.remove();
   });
 
+  // 【補足】成果物（deliverable）の表示名の規則: ワークスペース内のファイル（workspacePath あり）は
+  // タイトルではなくファイル名で表示し、リンク型（kind: 'link'）の成果物はタイトルを表示する。
+  // `as DaemonSessionArtifact[]` は型アサーション（Java のキャストに近いが実行時チェックはない）で、
+  // テストに不要な必須フィールドを省略するために使っている。
   it('shows a workspace deliverable by filename and keeps a link title', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);

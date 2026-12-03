@@ -68,6 +68,21 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: 「ワークスペース（Workspace）に紐付いたセッション」の受付（admission）規則を
+// 網羅的に検証する大規模テスト。ワークスペースとは、テナント内で共有される作業領域（ストレージ・設定・ポリシーの組）で、
+// 主体（actor）ごとに READER / OPERATOR / OWNER の権限が付与される（ma_workspace / ma_workspace_access）。
+// 主な検証観点:
+//   1. 作成時に固定する束縛（binding）: ワークスペース世代・ストレージ・設定/ポリシー参照などをセッションに焼き付け、
+//      後でレジストリが変わっても同じ冪等キーの再送（replay）は元の結果を返す。
+//   2. 権限ゲート: 権限の取り消し・別主体・READER などに対し、存在を漏らさない一律の拒否（404 / 409）を返す。
+//   3. 冪等性（idempotency）: 同じキーの再送は記録済み結果を再生し、内容や主体が違えば idempotency_conflict など。
+//   4. 実行の前提条件: ワークスペースファイル機能・シェル機能・マウント・ストレージのフェンス（移行中）などが
+//      欠けると新しい作業（ターン投入・名前変更・ライフサイクル操作）を拒否するが、既存の受領記録は保つ。
+//   5. ワークスペース一覧 API のページング・カーソル・既定ワークスペースの扱い。
+// 構成: @SpringBootTest でアプリ全体を H2（MySQL 互換モード）上に起動し、MockMvc で HTTP ルート
+//   （/v1/agents/... と WebShell 用 /api/agent/web-shell/v1/...）を叩く。設定違いのストアやサービスは
+//   VerificationFixtures.managedAgentStore() と new ManagedAgentService(...) でテスト内で組み立てる。
+// テナント ID は各テストで UUID を払い出し、共有 DB 上でもテスト同士のデータが混ざらないようにしている。
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:workspace-admission;MODE=MySQL;"
                 + "DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
@@ -78,6 +93,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 })
 @AutoConfigureMockMvc
 class ManagedWorkspaceAdmissionTest {
+    // 【補足】以下は Spring コンテキストから注入される本物の Bean。store / service は既定設定
+    // （harness 無効・ワークスペースファイル無効）で動くため、機能を有効にした検証ではテスト内で別インスタンスを作る。
     @Autowired
     private MockMvc mvc;
 
@@ -103,6 +120,13 @@ class ManagedWorkspaceAdmissionTest {
     @Qualifier("managedAgentTransactionManager")
     private PlatformTransactionManager transactionManager;
 
+    // 【補足】公開子エージェント（public child agent）の検証。親セッションが子を起動できる設定で作られた後、
+    // 親の承認モード変更やデプロイ設定で子エージェント機能が無効化されても、
+    //   - 起動時スナップショット（承認モード auto-edit・モデル launch-model）どおりに子セッションが作られ、
+    //   - 同じキーの再送は同じ子セッションを返し、
+    //   - スナップショットと矛盾する値（auto）は child_launch_snapshot_invalid で拒否、
+    //   - 子セッションへの通常のターン投入は拒否され、無効化後に新しく作る親セッションには子機能が付かない（version 0）
+    // ことを確認する。
     @Test
     void publicChildrenKeepLaunchPolicyAndModelAfterParentChangesAndDeploymentDisable() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -181,6 +205,8 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(disabled.requireSession(tenant, fresh.sessionId()).publicChildAgentsVersion()).isZero();
     }
 
+    // 【補足】SSH ストレージ（リモートノード上の作業領域）のワークスペースでも、拡張機能の実行を無効にしたまま
+    // 組み込みの公開子エージェントを受け付けられることを確認する。コンテキスト共有の SSH 設定は finally で必ず元に戻す。
     @Test
     void sshRootAdmitsBuiltinPublicChildrenWithoutExtensionExecution() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -255,6 +281,11 @@ class ManagedWorkspaceAdmissionTest {
         }
     }
 
+    // 【補足】内部用「チームリーダー」セッション（INTERNAL_TEAM_LEAD プロファイル）の検証。
+    //   - 作成時の承認モード・ツールプロファイル・作成者/所有者を固定し、設定が変わっても同じキーの再送は同一結果。
+    //   - 機能無効化後の新規作成は workspace_unavailable、同じキーで内容違いや公開用作成ルートとの使い回しは idempotency_conflict
+    //     （内部用と公開用の冪等キー空間を混ぜない）。
+    //   - 子セッションは同じプロファイル・承認モードを引き継ぎ、ライフサイクル操作はプロトコル 0 で受け付ける。
     @ParameterizedTest
     @CsvSource({"false, yolo", "false, default", "false, auto-edit", "true, default", "true, auto-edit"})
     void internalTeamLeadPinsPrivatePolicyAndSeparatesPublicReplay(boolean shellEnabled, String mode) {
@@ -348,6 +379,9 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(close.operation().lifecycleProtocolVersion()).isZero();
     }
 
+    // 【補足】チームリーダーセッションの作成に必要な前提（ファイル機能有効・OPERATOR 権限・マウント設定・
+    // 設定/ポリシー参照の一致・ワークスペースが ACTIVE・ストレージが移行フェンス中でない）のどれか 1 つでも欠けると拒否され、
+    // セッション行も受領記録も一切残らないことを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"files-off", "reader", "missing-mount", "config", "policy", "registry", "migration"})
     void internalTeamLeadCannotMintWithoutWorkspaceExecutionPrerequisites(String refusal) {
@@ -379,6 +413,9 @@ class ManagedWorkspaceAdmissionTest {
                 Integer.class, tenant)).isZero();
     }
 
+    // 【補足】フォアグラウンドシェル機能（foregroundShell）が true になる条件の否定側の検証。ファイル機能が無効か、
+    // 保存済みの承認モードが「都度確認する」モード（default / auto-edit）以外（yolo・未知・plan・空）なら false になること。
+    // 承認なしでシェルを実行できる状態を API が「使える」と表示しないための確認。
     @ParameterizedTest
     @CsvSource({"true, yolo", "true, unknown", "true, plan", "true, ''", "false, default", "false, auto-edit"})
     void foregroundShellRequiresFilesAndPersistedAskingApproval(boolean filesEnabled, String mode) {
@@ -409,6 +446,8 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(projection.getWebShellSession(tenant, "actor-a", session).capabilities().foregroundShell()).isFalse();
     }
 
+    // 【補足】ファイル専用プロファイルのセッションと、ワークスペースに紐付かないセッションでは、作成応答・取得 API・
+    // WebShell 取得 API のいずれでも foreground_shell キー自体を出さない（false ではなく省略）ことを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void sessionReadsOmitForegroundShellForFilesAndUnbound(boolean bound) throws Exception {
@@ -448,6 +487,11 @@ class ManagedWorkspaceAdmissionTest {
                 .andExpect(jsonPath("$.capabilities.foregroundShell").doesNotHaveJsonPath());
     }
 
+    // 【補足】シェル機能を後から無効にしたときの振る舞い。
+    //   - 既存の作成・ターン投入の再送（同じキー）は元の結果を返し、キャンセルも受け付ける。
+    //   - 新しいターン投入は workspace_unavailable、close / archive / delete / unarchive などのライフサイクル操作も拒否。
+    //   - 能力（capabilities）表示もシェル・close・delete を false にする。
+    //   - 一方で新たに作るセッションはファイル専用プロファイルになり、通常どおり使える。
     @ParameterizedTest
     @ValueSource(strings = {"default", "auto-edit"})
     void shellFlagChangesPreserveCreationAndTurnReplayButBlockFreshWorkAndLifecycle(String mode) {
@@ -588,6 +632,9 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(filesOff.getWebShellSession(tenant, "actor-a", files).capabilities().inputAttachments()).isFalse();
     }
 
+    // 【補足】ストレージに移行フェンス（fence_operation_id）が立つと、新しいターン投入や名前変更は
+    // 「Workspace execution authority is unavailable.」で拒否されるが、フェンス前に記録したターン・名前変更の再送は
+    // 記録済み結果を返し続けること（クライアントの再試行が壊れない）を確認する。
     @Test
     void migrationFenceBlocksNewTurnsAndMutationsButPreservesReceipts() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -634,6 +681,12 @@ class ManagedWorkspaceAdmissionTest {
                 String.class, tenant, session)).isEqualTo("original");
     }
 
+    // 【補足】ワークスペース一覧 API（GET /v1/agents/workspaces と WebShell の workspaces/query）の検証。
+    //   - 見えないワークスペース（権限なし）を除外してからページングする（limit=1 でも見える最初の 1 件が返る）。
+    //   - 既定ワークスペースはページとは別枠（default_workspace）で返す。
+    //   - カーソルは発行時の limit などに結び付いており、条件を変えた再利用は invalid_workspace_cursor。
+    //   - 内部情報（物理 ID・設定/ポリシー参照）を応答に含めず、Cache-Control: no-store を付ける。
+    //   - DRAINING は閲覧可だが作成不可、REMOVED の既定は null、権限削除後は 404。
     @Test
     void discoveryFiltersBeforePagingAndKeepsDefaultOutsidePage()
             throws Exception {
@@ -802,6 +855,7 @@ class ManagedWorkspaceAdmissionTest {
                         .value("d-default"));
     }
 
+    // 【補足】ページサイズ limit は 1〜100。範囲外（0 と 101）は両ルートとも 400 になること。
     @ParameterizedTest
     @ValueSource(ints = {0, 101})
     void discoveryRejectsOutOfRangePageSizes(int limit) throws Exception {
@@ -819,6 +873,10 @@ class ManagedWorkspaceAdmissionTest {
                 .andExpect(status().isBadRequest());
     }
 
+    // 【補足】公開 API でのセッション作成時に、ワークスペースの束縛情報（テナント・世代・ストレージ・コンテキスト版数・
+    // 設定参照・ダイジェストなど 7 項目）をセッションへ固定し、cwd_relative を正規化（services/./api → services/api）すること。
+    // その後ワークスペースが世代 2・DRAINING に変わっても、同じキーの再送は元のセッションと束縛を返し、
+    // 新しいキーは workspace_unavailable、主体なしは actor_required になることを確認する。
     @Test
     void publicCreationPinsSevenFieldBindingAndReplaysAfterRegistryChange()
             throws Exception {
@@ -896,6 +954,9 @@ class ManagedWorkspaceAdmissionTest {
                 .andExpect(jsonPath("$.error.code").value("actor_required"));
     }
 
+    // 【補足】ワークスペース権限の取り消しの検証。既定設定（ファイル機能無効）ではターン投入・名前変更が
+    // workspace_unavailable で、受領記録も残らない。権限を削除すると、セッションの取得・一覧・items・events・
+    // トランスクリプト・作成の再送（公開 API と WebShell 両方）・名前変更のすべてが 404（存在を隠す）になることを確認する。
     @Test
     void revocationHidesBoundSessionAndBlocksRetry() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -1004,6 +1065,9 @@ class ManagedWorkspaceAdmissionTest {
                         assertThat(error.getCode()).isEqualTo("session_not_found"));
     }
 
+    // 【補足】記録済みのターン投入（submit）の再生は、そのセッションに権限のある作成者だけに返すことの確認。
+    // 同じテナントの別 OPERATOR（actor-b）には本文の同異にかかわらず workspace_unavailable、
+    // 権限のない actor-c には session_not_found を返す。
     @Test
     void aRecordedSubmitAnswersOnlyToAnActorAuthorizedForTheSession() {
         String tenant = UUID.randomUUID().toString();
@@ -1083,6 +1147,8 @@ class ManagedWorkspaceAdmissionTest {
                                         .isEqualTo("session_not_found")));
     }
 
+    // 【補足】ワークスペースに紐付いたセッションを削除した後でも、作成者による名前変更の再送は、削除前の状態
+    // （closed）を含む記録済み結果を返すこと。作成者以外・権限なしの主体には session_not_found を返すことを確認する。
     @Test
     void aBoundRenameReplaysItsRecordedOutcomeAfterTheSessionWasDeleted() {
         String tenant = UUID.randomUUID().toString();
@@ -1186,6 +1252,12 @@ class ManagedWorkspaceAdmissionTest {
     // window as the COMPLETED read-back below it: a non-creator OPERATOR
     // whose pre-read missed the recorder's row must meet the same creator
     // gate there, never a 200 the COMPLETED arm refuses with 409.
+    // 確定処理（settle）の分岐は、その下の COMPLETED 読み戻しと同じ TOCTOU（確認時と使用時のずれ）の
+    // 時間窓を通って記録済みの結果を返す。事前読み取りで記録者の行を見逃した、作成者でない OPERATOR も、
+    // そこで同じ作成者ゲートに当たらなければならない。COMPLETED の分岐が 409 で拒否するのに、こちらで
+    // 200 を返すことがあってはならない。
+    // 【補足】Mockito の delegatesTo で本物のストアに委譲するモック（racing）を作り、findCommand の初回だけ
+    // 「行が無い」と返させることで、「事前確認の後に別の主体がコミットした」競合タイミングを再現している。
     @Test
     void theSettleArmKeepsTheCreatorGateForANonCreatorOperator() {
         String tenant = UUID.randomUUID().toString();
@@ -1253,6 +1325,8 @@ class ManagedWorkspaceAdmissionTest {
                         org.mockito.AdditionalAnswers.delegatesTo(gated));
         // actor-b's pre-read misses the row the recorder committed after
         // it in the raced timeline; every later read sees the row.
+        // 競合した時系列では、actor-b の事前読み取りは、その後に記録者がコミットした行を見逃す。それ以降の
+        // 読み取りではすべてその行が見える。（AtomicBoolean.compareAndSet で「最初の 1 回だけ」空を返す）
         java.util.concurrent.atomic.AtomicBoolean preRead =
                 new java.util.concurrent.atomic.AtomicBoolean(true);
         org.mockito.Mockito.doAnswer(call -> {
@@ -1271,6 +1345,9 @@ class ManagedWorkspaceAdmissionTest {
         // Through the settle arm: the live-Session creator refusal, not a
         // 200 carrying the recorder's outcome. The pre-read missed the row,
         // so the settlement's own replay-owner gate must refuse actor-b.
+        // 確定処理の分岐を通った場合、返すのは生存中セッションの作成者による拒否であり、記録者の結果を
+        // 載せた 200 ではない。事前読み取りは行を見逃したので、確定処理自身の「再生の所有者」ゲートが
+        // actor-b を拒否しなければならない。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> settleService.renameSession(tenant,
                         "actor-b", "rename", sessionId, "new title"))
@@ -1307,6 +1384,10 @@ class ManagedWorkspaceAdmissionTest {
     // blank, control-bearing — must answer the same 404 a fresh key
     // answers, never the invalid_title the digest evaluation would throw
     // ahead of the actor gates.
+    // 名前変更の再生ゲートのうち「許可を持たない主体」の分岐。キーがこのセッションの完了済み名前変更として
+    // 記録されていても、タイトルが長すぎる・空・制御文字を含むなどどんな形でも、新しいキーと同じ 404 を
+    // 返さなければならない。主体のゲートより先にダイジェスト評価が投げる invalid_title を返してはならない。
+    // 【補足】応答が違うと、権限の無い主体が「そのキーやセッションが存在する」ことを推測できてしまう（情報漏えい）。
     @Test
     void aRecordedRenameAnswers404ToAGrantlessActorForEveryTitleShape() {
         String tenant = UUID.randomUUID().toString();
@@ -1400,6 +1481,11 @@ class ManagedWorkspaceAdmissionTest {
     // retry under a fresh key; the pre-guard probe instead ran the actor
     // gate against the recorded Session X and answered session_not_found for
     // a Session that exists and is actor-b's.
+    // 名前変更のキーはテナント全体で共通である。SESSION_COMMAND の受領記録は（テナント、操作、冪等キー）を
+    // キーとし、セッションや主体を含まない。そのため actor-a のセッション X が消費したキーは、actor-b が自分の
+    // セッション Y に対して送った要求ではなく、再生の判定を発動させてはならない。判定をすり抜けた先では
+    // idempotency_conflict を返し、クライアントに新しいキーでの再試行を促す。以前のガード前の判定は、記録済みの
+    // セッション X に対して主体ゲートを実行してしまい、実在する actor-b 自身のセッションに session_not_found を返していた。
     @Test
     void aKeyConsumedByAnotherSessionAnswersIdempotencyConflict() {
         String tenant = UUID.randomUUID().toString();
@@ -1459,6 +1545,10 @@ class ManagedWorkspaceAdmissionTest {
     // replaying the key while the row is PENDING would settle the recorder's
     // command to COMPLETED and answer 200 replayed — the recorded outcome
     // the contract reserves for the actor who recorded it.
+    // 記録済み名前変更の主体ゲートは、完了済みの結果だけでなく未完了（UNFINISHED）の行にも及ぶ。確定処理は
+    // キー・セッション・ダイジェストを比較するが主体は比較しないので、ゲートがないと、行が PENDING の間に
+    // 記録者以外の OPERATOR がキーを再送すると、記録者のコマンドを COMPLETED に確定させて「200 replayed」を
+    // 返してしまう。この記録済みの結果は、契約上それを記録した主体だけに返すものである。
     @Test
     void aPendingRenameReplayKeepsTheRecorderGate() {
         String tenant = UUID.randomUUID().toString();
@@ -1484,6 +1574,9 @@ class ManagedWorkspaceAdmissionTest {
         // writes it but never driven to completion. The autowired store
         // runs the default workspace-disabled profile, whose rename gate
         // refuses, so the row is written through an enabled one.
+        // 記録者の未完了の行。サービスが書くのとまったく同じ形で書くが、完了までは進めない。自動配線された
+        // ストアは既定の「ワークスペース無効」設定で動き、名前変更ゲートが拒否するため、有効化した設定の
+        // ストア経由で行を書く。
         ManagedAgentProperties enabled = new ManagedAgentProperties();
         enabled.getHarness().setWorkspaceFilesEnabled(true);
         ManagedAgentStore gated = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedAgentStore(jdbc, mapper,
@@ -1533,6 +1626,8 @@ class ManagedWorkspaceAdmissionTest {
     // A different-title replay of the same unfinished row answers the
     // uniform refusal too: without the gate, beginSessionMutation's
     // idempotency_conflict names the live key the answer must keep hidden.
+    // 同じ未完了の行に対して別のタイトルで再送した場合も、一律の拒否を返す。ゲートがないと
+    // beginSessionMutation の idempotency_conflict が、応答で隠すべき有効なキーの存在を明かしてしまう。
     @Test
     void aPendingRenameReplayWithADifferentTitleKeepsTheUniformRefusal() {
         String tenant = UUID.randomUUID().toString();
@@ -1575,6 +1670,9 @@ class ManagedWorkspaceAdmissionTest {
                         }));
     }
 
+    // 【補足】ワークスペース指定を省略して作成すると既定ワークスペース（ws-a）が使われる。その後既定を ws-b に
+    // 変えても、同じキーの再送は元の ws-a のセッションを返し、新しいキーだけが ws-b になる。
+    // ダイジェスト違いの再送は idempotency_conflict。
     @Test
     void retryOfOmittedSelectionKeepsOriginalDefault() {
         String tenant = UUID.randomUUID().toString();
@@ -1612,6 +1710,8 @@ class ManagedWorkspaceAdmissionTest {
                                 .isEqualTo("idempotency_conflict"));
     }
 
+    // 【補足】エージェントのリビジョンが 1 → 2 に上がった後でも、リビジョン 1 を要求した作成の再送は
+    // （リビジョン検査より先に）記録済み結果を返す。新しいキーでリビジョン 1 を要求すると unsupported_feature。
     @Test
     void boundRetriesReplayBeforeCheckingTheRevision() {
         String tenant = UUID.randomUUID().toString();
@@ -1656,6 +1756,9 @@ class ManagedWorkspaceAdmissionTest {
                                 .isEqualTo("unsupported_feature"));
     }
 
+    // 【補足】既定設定（ワークスペースファイル無効）のストアを、サービス層を飛ばして直接呼んでも、
+    // 入力付きの作成・ターン投入・キャンセル・名前変更の開始/完了がすべて workspace_unavailable で拒否され、
+    // ターンや受領記録が書かれないこと（防御の二重化: サービスの検査をすり抜けてもストアが止める）。
     @Test
     void storeCannotCreateOrDispatchBoundTurnsWhenServiceIsBypassed() {
         String tenant = UUID.randomUUID().toString();
@@ -1767,6 +1870,7 @@ class ManagedWorkspaceAdmissionTest {
         }
     }
 
+    // 【補足】セッション行の owner/creator が NULL（異常データ）なら、誰もセッション所有者とみなさない（fail closed）。
     @Test
     void aSessionWithNoPersistedOwnerFailsClosed() {
         String tenant = UUID.randomUUID().toString();
@@ -1792,6 +1896,9 @@ class ManagedWorkspaceAdmissionTest {
                 .isFalse();
     }
 
+    // 【補足】ワークスペースファイル機能を有効にしたストアでの、作成者による 2 回目以降のターン投入の検証。
+    // createdSession() は「その主体がこのセッションを作ったか」だけを判定し、別テナント・別セッションでは false。
+    // 有効化ストアではターン投入・名前変更・キャンセルは通るが、アーカイブ解除は引き続き拒否される。
     @Test
     void enabledStoreAdmitsALaterTurnForTheBoundSessionCreator() {
         String tenant = UUID.randomUUID().toString();
@@ -1886,6 +1993,10 @@ class ManagedWorkspaceAdmissionTest {
                 .isEqualTo(admission.turnId());
     }
 
+    // 【補足】後続ターンを受け付けるかは、セッション作成時に固定した「エージェント」と「プロファイル参照（設定/ポリシー）」で
+    // 判定することの確認。保存済みエージェント定義に固定したセッション（pinned）と、規定のプロファイル参照を持つ
+    // qwen-code のセッション（control）は受付可、プロファイル参照がずれたセッション（drifted）は不可。
+    // ハーネスがファイル機能を提供しない（UnavailableHarnessConnector の既定）サービスから見ると control も不可。
     @Test
     void boundLaterTurnAdmissionReadsTheAgentPinAndFrozenProfile() {
         String tenant = UUID.randomUUID().toString();
@@ -1970,6 +2081,8 @@ class ManagedWorkspaceAdmissionTest {
                 .capabilities().workspaceTurns()).isFalse();
     }
 
+    // 【補足】名前変更時のハーネスへの通知が失敗（4xx）しても、DB のタイトル更新と受領記録の完了は成立し、
+    // PENDING が残って次の名前変更を妨げないこと（通知はベストエフォート）。
     @Test
     void aFailedTitleNotificationStillCompletesTheRenameAndAdmitsTheNextOne() {
         String tenant = UUID.randomUUID().toString();
@@ -2064,6 +2177,9 @@ class ManagedWorkspaceAdmissionTest {
                 sessionId)).isEqualTo("second");
     }
 
+    // 【補足】作成時の防御的な検査: ポリシー参照が規定と違うワークスペース（ws-policy）と、マウント設定が別テナントの
+    // ストレージ（ws-tenant）は「Hosted Workspace execution is not available.」（409）で拒否し、何も書き込まない。
+    // 全条件を満たす ws-valid は同じストアで作成できることを対照として確認する。
     @Test
     void enabledCreationRefusesPolicyDriftAndAnotherTenantsMount() {
         String tenant = UUID.randomUUID().toString();
@@ -2156,6 +2272,8 @@ class ManagedWorkspaceAdmissionTest {
                 .sessionId()).isNotBlank();
     }
 
+    // 【補足】WebShell の作成ルートでは、入力なしのセッションはメタデータとして作成できる（cwdRelative も正規化）が、
+    // 実行の前提が満たされない現状ではターン不可（workspaceTurns=false）で、入力付きの作成は workspace_unavailable。
     @Test
     void webShellCreationIsMetadataOnlyUntilExecutionIsWired()
             throws Exception {
@@ -2213,6 +2331,8 @@ class ManagedWorkspaceAdmissionTest {
                 Integer.class, tenant)).isEqualTo(1);
     }
 
+    // 【補足】同じ冪等キーを「ワークスペース付き作成」と「ワークスペースなし作成」で使い回すと、順序に関係なく
+    // 2 回目が idempotency_conflict になり、セッションは 1 件だけ作られることを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void rejectsIdempotencyKeyReuseAcrossCreationShapes(boolean boundFirst)
@@ -2245,6 +2365,8 @@ class ManagedWorkspaceAdmissionTest {
                 .isEqualTo(boundFirst ? "hosted-workspace-files/1" : null);
     }
 
+    // 【補足】上のケースの並行版。CyclicBarrier で 2 スレッドを同時に開始し、同じキーで「ワークスペース付き」と
+    // 「従来形式」の作成を競わせる。一方だけが成功し、もう一方は idempotency_conflict（DB の一意制約で守られる）。
     @Test
     void concurrentCreationShapesCannotBothCommit() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -2281,6 +2403,8 @@ class ManagedWorkspaceAdmissionTest {
                 + " WHERE tenant_id = ?", Integer.class, tenant)).isEqualTo(1);
     }
 
+    // 【補足】作成の冪等キーは主体ごとに別管理（actor-a と actor-b が同じキーでも別セッション）。同じ主体が
+    // 同じキーでワークスペースや cwd_relative を変えて送ると idempotency_conflict。
     @Test
     void changingWorkspaceIntentConflictsAndActorsKeepSeparateReceipts()
             throws Exception {
@@ -2319,6 +2443,7 @@ class ManagedWorkspaceAdmissionTest {
                 + " WHERE tenant_id = ?", Integer.class, tenant)).isEqualTo(2);
     }
 
+    // 【補足】"workspace": null の明示は、省略（既定ワークスペースを使う）とは区別して 400 invalid_request にする。
     @Test
     void rejectsNullWorkspaceOnBothCreationRoutes() throws Exception {
         mvc.perform(post("/v1/agents/sessions")
@@ -2339,6 +2464,8 @@ class ManagedWorkspaceAdmissionTest {
                 .andExpect(jsonPath("$.error.code").value("invalid_request"));
     }
 
+    // 【補足】作成時のエラーコードの使い分け: 権限なし → workspace_not_found（存在を隠す）、READER → workspace_forbidden、
+    // REMOVED のワークスペース → workspace_unavailable。いずれもセッションは作られない。
     @Test
     void rejectsMissingGrantsCreateDenialAndRemovedWorkspace() {
         String tenant = UUID.randomUUID().toString();
@@ -2402,6 +2529,8 @@ class ManagedWorkspaceAdmissionTest {
                 "cancel-1", sessionId, "turn_missing"), "turn_not_found");
     }
 
+    // 【補足】コンテキスト圧縮（context compression）機能の表示条件: 閲覧者が OPERATOR 以上で、かつ作成者の権限など
+    // 作成時に固定した前提が成り立つこと。READER や、作成者が降格した後は false。
     @Test
     void compressionCapabilityRequiresTheOperatorAndFrozenFacts() {
         String tenant = UUID.randomUUID().toString();
@@ -2424,6 +2553,8 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(enabled.getWebShellSession(tenant, "operator2", session).capabilities().contextCompression()).isFalse();
     }
 
+    // 【補足】名前変更（rename）機能の表示は、ロールと固定済みの前提だけで決まり、ターンの承認モード対応状況
+    // （workspaceTurns が false になる設定）には左右されないこと。
     @Test
     void renameCapabilityUsesTheRoleAndFrozenFactsIndependentlyOfTurnApprovalSupport() {
         String tenant = UUID.randomUUID().toString();
@@ -2445,6 +2576,7 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(enabled.getWebShellSession(tenant, "operator2", session).capabilities().rename()).isFalse();
     }
 
+    // 【補足】ワークスペースの世代・ストレージ ID・状態（DRAINING）のどれかが作成時から変わったら、名前変更は不可になる。
     @ParameterizedTest
     @ValueSource(strings = {"workspace_generation=workspace_generation+1", "storage_id='replacement'", "state='DRAINING'"})
     void renameCapabilityRefusesAChangedWorkspaceBinding(String changedFact) {
@@ -2456,6 +2588,8 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(enabled.getWebShellSession(tenant, "actor-a", session).capabilities().rename()).isFalse();
     }
 
+    // 【補足】名前変更が可能なのは、ハーネスが利用可能・フェンス付きタイトル更新に対応・ワークスペースファイル対応の
+    // 3 条件がすべて true のときだけ（4 通りの組み合わせで確認）。
     @ParameterizedTest
     @CsvSource({"false,true,true", "true,false,true", "true,true,false", "true,true,true"})
     void renameCapabilityRequiresAvailableFencedTitlesAndWorkspaceFiles(boolean available,
@@ -2471,6 +2605,9 @@ class ManagedWorkspaceAdmissionTest {
                 .isEqualTo(available && fencedTitles && workspaceFiles);
     }
 
+    // 【補足】キャンセルと新しい作業の条件の違い。新しいターン投入には作成者の権限などの前提が必要だが、
+    // キャンセル（実行中作業の中断）に必要なのはロールだけ。READER へ降格した作成者は 403 session_operation_forbidden、
+    // OPERATOR の actor-b は投入では 409、キャンセルではターン検索まで進む（turn_not_found）。
     @Test
     void cancellationNeedsOnlyTheRoleWhileNewWorkNeedsTheFacts() {
         String tenant = UUID.randomUUID().toString();
@@ -2523,6 +2660,8 @@ class ManagedWorkspaceAdmissionTest {
                 "workspace_unavailable");
     }
 
+    // 【補足】CLOSED になったセッションでは、もう実行され得ないターンへのキャンセルは workspace_unavailable で拒否し、
+    // CANCEL_TURN の受領記録も書かない。
     @Test
     void cancelRefusesABoundSessionThatCanNoLongerExecute() {
         String tenant = UUID.randomUUID().toString();
@@ -2547,6 +2686,8 @@ class ManagedWorkspaceAdmissionTest {
                 .isZero();
     }
 
+    // 【補足】ワークスペースの再登録（世代の更新、またはストレージの差し替え）後は、ターン投入・名前変更を
+    // コマンドを書く前に拒否する（PENDING が残らない）。キャンセルは引き続きターン検索まで進む。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void reRegistrationRefusesLaterWorkBeforeAnyCommandIsWritten(boolean storageOnly) {
@@ -2576,6 +2717,7 @@ class ManagedWorkspaceAdmissionTest {
                 sessionId, "turn_missing"), "turn_not_found");
     }
 
+    // 【補足】ワークスペースの閲覧権限すらない主体が他人のキーで再送しても、記録済み結果ではなく session_not_found。
     @Test
     void sameKeySubmitReplayRequiresWorkspaceReadAccess() {
         String tenant = UUID.randomUUID().toString();
@@ -2591,6 +2733,8 @@ class ManagedWorkspaceAdmissionTest {
                 "submit-1", sessionId, input), "session_not_found");
     }
 
+    // 【補足】READER の actor-b が他人のキーで再送した場合、内容の同異にかかわらず 403（ロールゲートが再生より先）。
+    // OPERATOR 本人の再送は記録済みのターンを再生する。
     @Test
     void sameKeyReplayStaysBehindTheRoleGate() {
         String tenant = UUID.randomUUID().toString();
@@ -2626,6 +2770,7 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(replay.turnId()).isEqualTo(first.turnId());
     }
 
+    // 【補足】再登録で新規受付ができなくなっても、同じキーのターン投入の再送は記録済みの受付を返す（再生は記録の読み取り）。
     @Test
     void sameKeySubmitReplaysTheRecordedAdmissionAfterReRegistration() {
         String tenant = UUID.randomUUID().toString();
@@ -2656,6 +2801,7 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(second.turnId()).isEqualTo(first.turnId());
     }
 
+    // 【補足】名前変更版。再登録後、新しいキーは workspace_unavailable だが、同じキーの再送は記録済みのタイトルを返す。
     @Test
     void sameKeyRenameReplaysTheRecordedOutcomeAfterReRegistration() {
         String tenant = UUID.randomUUID().toString();
@@ -2681,6 +2827,7 @@ class ManagedWorkspaceAdmissionTest {
                 .containsEntry("title", "renamed title");
     }
 
+    // 【補足】ワークスペースファイル機能が停止していても、記録済みの作成の再送には応答し、新しいキーだけを拒否する。
     @Test
     void aRecordedWorkspaceCreateReplaysWhileWorkspaceFilesAreOff() {
         String tenant = UUID.randomUUID().toString();
@@ -2716,6 +2863,8 @@ class ManagedWorkspaceAdmissionTest {
                 "workspace_unavailable");
     }
 
+    // 【補足】入力なしで作成したセッションだけ、事前にランタイムを温める（warmSession）要求を出す。入力付きの作成は
+    // すぐターンが実行されるため、温め要求は出さない（verify(..., never()) で確認）。
     @Test
     void onlyAWorkspaceCreateWithoutInputRequestsTheSessionCreateWarm() {
         String tenant = UUID.randomUUID().toString();
@@ -2750,6 +2899,8 @@ class ManagedWorkspaceAdmissionTest {
         return workspaceFilesService(tenant, workspaceFiles, null);
     }
 
+    // 【補足】セッション用の Git worktree を準備中（PREPARING）のとき、セッション情報は作業先（.qwen-managed-worktrees/...）と
+    // 状態 changing / preparing を表示するが、追加の入力は worktree_preparing で拒否する。
     @Test
     void preparingWorktreesProjectTheirTargetWithoutAdmittingMoreInput() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -2770,6 +2921,9 @@ class ManagedWorkspaceAdmissionTest {
                 .andExpect(jsonPath("$.worktree.state").value("preparing"));
     }
 
+    // 【補足】worktree が未準備（PREPARING / FAILED / BLOCKED / REMOVING / REMOVED）の間も、キュー済みユーザーメッセージの
+    // 閲覧・編集・取り下げはできるが、新規投入・再開・ターン投入・名前変更は worktree_<状態> で拒否し、
+    // ハーネスのセッション生成（createOrLoad）も呼ばない。
     @ParameterizedTest
     @ValueSource(strings = {"PREPARING", "FAILED", "BLOCKED", "REMOVING", "REMOVED"})
     void unreadyWorktreesAllowQueueManagementButKeepRuntimeActionsGated(String state) throws Exception {
@@ -2815,6 +2969,8 @@ class ManagedWorkspaceAdmissionTest {
         assertRefused(() -> enabled.authorizeUserMessages(tenant, "operator2", session), "workspace_unavailable");
     }
 
+    // 【補足】セッション一覧（公開・WebShell）でも worktree の状態と受付不可を正しく表示する。READY でも保存された識別情報が
+    // 実環境と合わない（テストの偽データ）場合は BLOCKED に落として表示・保存することを確認する。
     @Test
     void sessionPagesPreserveWorktreeGatingAndBlockInvalidReadyIdentities() throws Exception {
         for (String state : List.of("PREPARING", "FAILED", "READY")) {
@@ -2838,6 +2994,8 @@ class ManagedWorkspaceAdmissionTest {
         }
     }
 
+    // 【補足】worktree 準備中はターンの配信（findDispatchable / claimTurn）対象から外れるが、キャンセルされると
+    // 配信対象に戻り、受付前キャンセルとして CANCELLED に確定できること。
     @Test
     void worktreePreparationGatesDispatchButPreservesCancellation() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -2857,6 +3015,7 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(store.findTurn(tenant, session, admission.turnId()).orElseThrow().status()).isEqualTo("CANCELLED");
     }
 
+    // 【補足】worktree が FAILED / BLOCKED でも、実行待ちターンのキャンセル（CANCELLING への遷移）は受け付ける。
     @Test
     @Transactional("managedAgentTransactionManager")
     void failedAndBlockedWorktreesStillAllowCancellation() throws Exception {
@@ -2871,6 +3030,8 @@ class ManagedWorkspaceAdmissionTest {
         }
     }
 
+    // 【補足】worktree 準備失敗時に初回入力のターンを FAILED に確定する処理を 2 回呼んでも、turn.failed イベントは
+    // 1 件だけ（冪等）であることを確認する。
     @Test
     void failedWorktreePreparationSettlesInitialInputOnce() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -2885,6 +3046,8 @@ class ManagedWorkspaceAdmissionTest {
                 + " AND event_type = 'turn.failed'", Integer.class, tenant, session)).isEqualTo(1);
     }
 
+    // 【補足】テスト用に worktree の状態を直接 DB へ書き込むヘルパー。セッションの cwd を worktree 配下に変え、
+    // SESSION_WORKTREE 操作行と ma_session_worktree 行（計画 JSON 付き）を指定状態で作る。識別情報はダミー値。
     private void persistWorktree(String tenant, String session, String state) throws Exception {
         String id = UUID.randomUUID().toString().replace("-", "");
         String cwd = ".qwen-managed-worktrees/" + id;
@@ -2905,6 +3068,7 @@ class ManagedWorkspaceAdmissionTest {
                 id, "actor-a", state, mapper.writeValueAsString(plan), id);
     }
 
+    // 【補足】ファイル機能の有効/無効と、tenant の storage-a を /workspace にマウントする設定でサービスを作るヘルパー。
     private ManagedAgentService workspaceFilesService(String tenant,
             boolean workspaceFiles, HarnessCoordinator coordinator) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -2923,6 +3087,7 @@ class ManagedWorkspaceAdmissionTest {
                 }, registry, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
     }
 
+    // 【補足】ファイル機能有効のストアと「常に利用可能でタイトル更新にも対応する」偽ハーネスでサービスを作るヘルパー。
     private ManagedAgentService boundServiceWithWorkingHarness() {
         return boundServiceWith(new UnavailableHarnessConnector() {
             @Override
@@ -2953,6 +3118,8 @@ class ManagedWorkspaceAdmissionTest {
         });
     }
 
+    // 【補足】ファイル機能有効のストアと、何もしない（dispatch/cancel が空実装の）HarnessCoordinator で、
+    // 指定のハーネスを使うサービスを作る。
     private ManagedAgentService boundServiceWith(HarnessConnector harness) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -2975,6 +3142,7 @@ class ManagedWorkspaceAdmissionTest {
                 noopCoordinator, harness, registry, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
     }
 
+    // 【補足】規定プロファイルの ws-a を登録し、actor-a に OPERATOR を付けて、ワークスペース付きセッションを 1 つ作る。
     private String boundSession(String tenant) {
         register(tenant, "ws-a", "storage-a",
                 WorkspaceExecutionProfile.CONFIG_REF,
@@ -2991,6 +3159,7 @@ class ManagedWorkspaceAdmissionTest {
                 .sessionId();
     }
 
+    // 【補足】coordinator なし（null）でサービスを作る。workspaceFiles でファイル機能の有効/無効を切り替える。
     private ManagedAgentService boundService(boolean workspaceFiles) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setWorkspaceFilesEnabled(workspaceFiles);
@@ -3005,11 +3174,13 @@ class ManagedWorkspaceAdmissionTest {
                 }, registry, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
     }
 
+    // 【補足】ManagedAgentException が投げられ、エラーコードが code と一致することを確認する共通アサーション。
     private static void assertRefused(ThrowingCallable call, String code) {
         assertThatThrownBy(call).isInstanceOfSatisfying(ManagedAgentException.class,
                 error -> assertThat(error.getCode()).isEqualTo(code));
     }
 
+    // 【補足】actor-a によるワークスペース付き作成が、期待したエラーコードで失敗することを確認する。
     private void assertCreateError(String tenant, WorkspaceSelection selection,
             String expected) {
         assertThatThrownBy(() -> store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
@@ -3023,6 +3194,8 @@ class ManagedWorkspaceAdmissionTest {
                         assertThat(error.getCode()).isEqualTo(expected));
     }
 
+    // 【補足】束縛情報の列（workspace_generation / context_revision）は NULL にできない（DB 制約）。また
+    // workspace_config_ref が書き換えられた行を読むと、セッション ID とテナントを含む IllegalStateException で検出する。
     @Test
     void rejectsIncompleteBindingsAndIdentifiesDescriptorDrift() {
         String tenant = UUID.randomUUID().toString();
@@ -3053,6 +3226,7 @@ class ManagedWorkspaceAdmissionTest {
         }
     }
 
+    // 【補足】レジストリの不正データ（空白を含むストレージ ID）は利用者の誤りではなくサーバー側の異常として 500 internal_error。
     @Test
     void invalidRegistryDataIsReportedAsServerFailure() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -3071,6 +3245,7 @@ class ManagedWorkspaceAdmissionTest {
                 .andExpect(jsonPath("$.error.code").value("internal_error"));
     }
 
+    // 【補足】ストレージ行に fence_operation_id を入れて「移行中（フェンス）」状態にする。
     private void fenceStorage(String tenant, String storageId) {
         jdbc.update("INSERT INTO ma_storage"
                         + " (tenant_id,storage_id,fence_operation_id)"
@@ -3078,6 +3253,7 @@ class ManagedWorkspaceAdmissionTest {
                 tenant, storageId, UUID.randomUUID().toString());
     }
 
+    // 【補足】テナントの既定ワークスペースを 1 つに切り替える（全行の is_default を下ろしてから対象だけ立てる）。
     private void setDefaultWorkspace(String tenant, String workspaceId) {
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
             jdbc.update("UPDATE ma_workspace SET is_default = FALSE WHERE tenant_id = ?", tenant);
@@ -3086,6 +3262,8 @@ class ManagedWorkspaceAdmissionTest {
         });
     }
 
+    // 【補足】ワークスペースを登録する（3 引数版は設定/ポリシー参照が規定値と異なる "config-<id>" / "policy-<id>" になる。
+    // 規定のプロファイルが必要なテストは 5 引数版で WorkspaceExecutionProfile の値を渡す）。
     private void register(String tenant, String id, String storageId) {
         register(tenant, id, storageId, "config-" + id, "policy-" + id);
     }
@@ -3099,6 +3277,7 @@ class ManagedWorkspaceAdmissionTest {
                 tenant, id, storageId, id, configRef, policyRef);
     }
 
+    // 【補足】主体に権限を付与する。canCreate=true なら OPERATOR、false なら READER。actor_id は UTF-8 バイト列で保存。
     private void grant(String tenant, String workspaceId, String actorId,
             boolean canCreate) {
         jdbc.update("INSERT INTO ma_workspace_access (tenant_id,"
@@ -3109,6 +3288,7 @@ class ManagedWorkspaceAdmissionTest {
                 canCreate ? "OPERATOR" : "READER");
     }
 
+    // 【補足】MockMvc の principal に渡す、認証済み主体（テナント + 主体 ID）のテスト用実装。
     private static AuthenticatedTenantActor actor(String tenant,
             String actorId) {
         return new AuthenticatedTenantActor() {

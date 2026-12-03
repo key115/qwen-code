@@ -26,7 +26,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** 首次启动失败且原实例已终止时的受控退役；保留 ACTIVE 会话，不迁移已使用过的运行时成员。 */
+// 【補足】このファイルの役割: 一時（ephemeral）外部ワークスペースの Runtime バインディング（Sandbox/Worker との接続）が
+// 「最初の起動に失敗し、元の Sandbox インスタンスがすでに終了している」場合に、そのバインディングを安全に廃止（retire）する処理。
+// 大きな流れ:
+// 1) retire(): 信頼されたホストが TerminationVerifier で「元の Sandbox が Terminated」である証拠（TerminationProof）を取得
+//    → ワークスペースを ACTIVE → DRAINING にし、バインディングを RELEASED にして、操作記録（WorkspaceOperations）に保存。
+// 2) resume(): ホスト側で RETIRED の CAS が成功した後に呼ばれ、ワークスペースを DRAINING → ACTIVE に戻す。
+// 3) inspect(): 同じ retirementId の結果があれば返す（冪等性のため、retire() も最初にこれを確認する）。
+// 安全のため「何か 1 つでも証拠が欠ける／作業中のものが残る」と、すべて 409（external_workspace_retirement_blocked）で拒否する。
+// 設定 external-terminal-retirement-enabled=true のときだけ有効（@ConditionalOnProperty）。
+/** 首次启动失败且原实例已终止时的受控退役；保留 ACTIVE 会话，不迁移已使用过的运行时成员。 （初回起動に失敗し、元のインスタンスが終了済みのときの管理された廃止。ACTIVE のセッションは残し、すでに使われた Runtime のメンバーは移行しない。） */
 @Component
 @ConditionalOnProperty(prefix = "qwen.managed-agent.runtime-broker",
         name = "external-terminal-retirement-enabled", havingValue = "true")
@@ -40,6 +49,8 @@ public final class ExternalWorkspaceRetirementService {
     private final ExternalWorkspaceRecoveryGateway broker;
     private final ObjectMapper json;
 
+    // 【補足】廃止要求。ID 類は BrokerValues.requireId で形式検証し、世代は正、期待バージョンは 0 以上でなければ例外。
+    // expectedVersion はバインディングの楽観ロック用のバージョンで、読み取り時から変わっていれば拒否される。
     public record Request(String tenantId, String ownerUserId, String workspaceId, long workspaceGeneration,
             String bindingId, long runtimeGeneration, long expectedVersion, String retirementId) {
         public Request {
@@ -51,18 +62,22 @@ public final class ExternalWorkspaceRetirementService {
             }
         }
     }
+    // 【補足】廃止対象を一意に特定する情報（どのワークスペース・世代・バインディング・プロバイダー上のどの実体か）。
+    // Identity: 対象の識別情報、TerminationProof: Sandbox が終了済みであることの証拠、Receipt: 廃止結果。
     public record Identity(String tenantId, String workspaceId, long workspaceGeneration, String bindingId,
             long runtimeGeneration, String providerId, String provisionRequestId, String handleIdentity) { }
     public record TerminationProof(Identity identity, String sandboxId, String state, Instant observedAt,
             String auditId, String evidenceSha256) { }
     @FunctionalInterface
     public interface TerminationVerifier {
-        /** 可信宿主须从原分配回执核对身份并重新 GET 同一实例；禁止采纳用户自报状态或创建/删除实例。 */
+        // 【補足】呼び出し側（信頼されたホスト）が実装する関数型インターフェース（ラムダで渡せる）。
+        /** 可信宿主须从原分配回执核对身份并重新 GET 同一实例；禁止采纳用户自报状态或创建/删除实例。 （信頼されたホストは元の割り当て受領記録で身元を照合し、同じインスタンスを改めて GET しなければならない。利用者の自己申告の状態を採用したり、インスタンスを作成・削除したりしてはならない。） */
         TerminationProof verify(Identity identity);
     }
     public record Receipt(String retirementId, Identity identity, String state, long fencedVersion,
             String proofDigest, String sandboxId, String auditId, Instant observedAt, String evidenceSha256,
             boolean resumed) { }
+    // 【補足】操作記録の request_json に保存する内容（version は保存形式のバージョン）。
     private record Plan(int version, Request request, Identity identity) { }
 
     public ExternalWorkspaceRetirementService(@Qualifier("managedJdbcTemplate") JdbcTemplate jdbc,
@@ -71,6 +86,8 @@ public final class ExternalWorkspaceRetirementService {
             ManagedWorkspaceRegistry registry,
             ExternalWorkspaceRecoveryGateway broker,
             @Qualifier("managedAgentObjectMapper") ObjectMapper json) {
+        // 【補足】instanceof のパターンマッチ（Java 16+）。同じ DataSource を使う JDBC 実装でないと、
+        // 同一トランザクション内でのロックが効かないため、起動時に拒否する。
         if (!(bindings instanceof JdbcRuntimeBindingRepository original) || !original.usesDataSource(jdbc.getDataSource())) {
             throw new IllegalArgumentException("Original native JDBC repositories are required");
         }
@@ -90,6 +107,14 @@ public final class ExternalWorkspaceRetirementService {
         return saved == null ? null : receipt(request, saved);
     }
 
+    // 【補足】廃止の本体。手順:
+    // 1) 既に同じ retirementId の結果があればそれを返す（冪等）。
+    // 2) トランザクション外で元のバインディングを読み、識別情報を作り、ホストに終了証拠を検証させる（外部呼び出しは
+    //    ロックを持たずに行う）。
+    // 3) トランザクション内でテナント単位のロック群を取り、再度結果の有無・ワークスペース状態・バインディングの
+    //    バージョンと識別情報・証拠を検査する。
+    // 4) requireIdle() でワークスペース内に未完了の作業が無いことを確認する。
+    // 5) ワークスペースを DRAINING、バインディングを RELEASED にし、操作記録を作成して Receipt を返す。
     public Receipt retire(Request request, TerminationVerifier verifier) {
         Receipt prior = inspect(request);
         if (prior != null) {
@@ -124,6 +149,8 @@ public final class ExternalWorkspaceRetirementService {
             require(identity.equals(identity(request, current)));
             verifyProof(identity, proof);
             // placement、Workspace、Session/head 和 binding 的原生锁覆盖整个检查与提交，不留新准入空窗。
+            // （placement、Workspace、Session/ヘッド、バインディングのネイティブロックが検査からコミットまで全体を覆い、
+            // その隙に新しい受け入れが入り込む余地を残さない。）
             requireIdle(request);
             // The live provision/recovery lease on the binding itself is the
             // one refusal requireIdle does not cover; it must answer 409 like
@@ -152,7 +179,9 @@ public final class ExternalWorkspaceRetirementService {
         });
     }
 
-    /** 宿主原 receipt 的 RETIRED CAS 成功后才调用；不重放旧 turn，也不创建下一代 Worker。 */
+    // 【補足】廃止後の再開。証拠ダイジェストが保存値と一致し、元のバインディングが RELEASED のまま（フェンス時のバージョン）で
+    // あることを確認してから、ワークスペースを ACTIVE に戻す。既に再開済みなら何もせず結果を返す（冪等）。
+    /** 宿主原 receipt 的 RETIRED CAS 成功后才调用；不重放旧 turn，也不创建下一代 Worker。 （ホスト側の元の受領記録で RETIRED への CAS が成功した後にだけ呼ぶ。古いターンは再実行せず、次世代の Worker も作らない。） */
     public Receipt resume(Request request, String proofDigest) {
         return transaction.execute(status -> {
             lock(request);
@@ -184,6 +213,8 @@ public final class ExternalWorkspaceRetirementService {
         });
     }
 
+    // 【補足】テナント単位のロック（移行受け入れ、ツール公開の保持、placement）を一定の順序で取り、
+    // さらに要求者の権限行を FOR UPDATE で読んで OWNER であることを確認する。ロック順の固定はデッドロック防止のため【推測】。
     private void lock(Request request) {
         WorkspaceMigrationAdmission.lockTenant(jdbc, request.tenantId(), 10);
         ToolPublicationRetentionStore.lockTenant(jdbc, request.tenantId(), 10);
@@ -213,6 +244,9 @@ public final class ExternalWorkspaceRetirementService {
         return binding;
     }
 
+    // 【補足】バインディングが「廃止してよい元のバインディング」かを検査する: 外部ワークスペース用・隔離区分 workspace・
+    // テナント／ワークスペース／世代が一致・ドレイン要求なし・状態が PROVISIONING / RECOVERY_BLOCKED / READY のいずれか。
+    // さらに broker 側の検証と、登録が一時ワークスペースであることも確認する（永続的な外部ストレージは対象外）。
     private void requireOriginal(Request request, RuntimeBindingRecord binding) {
         require(binding != null
                 && WorkspaceExecutionProfile.isExternalWorkspaceRequest(
@@ -236,6 +270,10 @@ public final class ExternalWorkspaceRetirementService {
                 binding.getProvisionSeed().getProvisionRequestId(), (String) binding.getResourceHandle().getValue().get("identity"));
     }
 
+    // 【補足】ワークスペースが「何も作業していない（アイドル）」ことを確かめる。すべて FOR UPDATE で読み、確認中に状態が変わらないようにする。
+    // 確認項目: 他の有効なバインディングが無い／各セッションが許可された状態・ツールプロファイル・世代である／
+    // ヘッドが安定状態／ジャーナルが確定済み／未完了のターン・未判定の承認・非終端の操作が無い／
+    // 孤立したヘッドが無い／Runtime セッションやツール実行が残っていない／ストレージ所有者行が空か対象バインディング自身。
     private void requireIdle(Request request) {
         requireNoOtherBinding(request, request.bindingId());
         var members = jdbc.query("SELECT session_id, session_kind, status, tool_profile, workspace_generation,"
@@ -324,6 +362,7 @@ public final class ExternalWorkspaceRetirementService {
                     request.tenantId(), session);
         }
         // 孤立 head 不能当作没有成员；常规 Hosted 写入在同一 placement guard 后串行提交。
+        // （孤立したヘッドを「メンバーがいない」とみなしてはならない。通常の Hosted の書き込みは同じ placement ガードの後で直列にコミットされる。）
         empty("SELECT h.session_id FROM ma_session_head h LEFT JOIN ma_session s ON s.tenant_id = h.tenant_id"
                 + " AND s.session_id = h.session_id AND s.workspace_id = h.workspace_id WHERE h.tenant_id = ?"
                 + " AND h.workspace_id = ? AND s.session_id IS NULL LIMIT 1 FOR UPDATE", request.tenantId(), request.workspaceId());
@@ -358,6 +397,9 @@ public final class ExternalWorkspaceRetirementService {
     // exactly what the fenced binding row carries.
     // JDBC の行全体をマッピングする必要はない。操作の列は、フェンスで保護されたバインディング行に含ま
     // れるものと同じである。
+    // 【注意: 実装との差異】このコメントは直下の databaseNow()（DB の現在時刻をマイクロ秒精度で取得する）とは内容が合わず、
+    // retire() 内の current.hasLiveOperationAt(databaseNow()) の判断理由を述べたものと思われる【推測】。
+    // 【補足】リースの期限判定はアプリサーバーの時計ではなく DB の時計で行う。
     private Instant databaseNow() {
         return jdbc.queryForObject(
                 "SELECT UNIX_TIMESTAMP(), EXTRACT(MICROSECOND FROM CURRENT_TIMESTAMP(6))",
@@ -366,6 +408,8 @@ public final class ExternalWorkspaceRetirementService {
     }
     private void empty(String sql, Object... parameters) { require(WorkspaceOperations.rows(jdbc, sql, parameters).isEmpty()); }
     private WorkspaceOperations operations(Request request) { return new WorkspaceOperations(jdbc, request.tenantId()); }
+    // 【補足】終了証拠の検証: 識別情報が一致し、状態が "Terminated"、観測時刻が未来すぎず（+5 秒まで）2 分以内、
+    // sandboxId / auditId が安全な文字種、evidenceSha256 が 64 桁の 16 進数であること。
     private void verifyProof(Identity identity, TerminationProof proof) {
         require(proof != null && identity.equals(proof.identity()) && "Terminated".equals(proof.state())
                 && proof.observedAt() != null && !proof.observedAt().isAfter(Instant.now().plusSeconds(5))
@@ -374,6 +418,8 @@ public final class ExternalWorkspaceRetirementService {
                 && proof.auditId() != null && proof.auditId().matches("[A-Za-z0-9._-]{1,128}")
                 && proof.evidenceSha256() != null && proof.evidenceSha256().matches("[0-9a-f]{64}"));
     }
+    // 【補足】保存済みの操作記録から Receipt を復元する。保存された要求・証拠・ダイジェストが今回の要求と一致することも検証し、
+    // 同じ retirementId を別内容の要求に使い回すことを防ぐ。
     private Receipt receipt(Request request, Map<String, Object> saved) {
         Plan plan = decode((String) saved.get("request_json"), Plan.class);
         TerminationProof proof = decode((String) saved.get("proof_json"), TerminationProof.class);
@@ -384,6 +430,7 @@ public final class ExternalWorkspaceRetirementService {
                 (String) saved.get("proof_digest"), proof.sandboxId(), proof.auditId(), proof.observedAt(), proof.evidenceSha256(),
                 Boolean.TRUE.equals(saved.get("resumed")));
     }
+    // 【補足】要求と証拠の全項目からハッシュ（ダイジェスト）を作る。resume() で同じ証拠かどうかの照合に使う。
     private static String proofDigest(Request request, TerminationProof proof) {
         Identity id = proof.identity();
         return WorkspaceOperations.hash("external-unacquired-retirement/1", request.retirementId(), request.ownerUserId(),
@@ -405,6 +452,7 @@ public final class ExternalWorkspaceRetirementService {
             throw blocked();
         }
     }
+    // 【補足】条件が偽なら 409（blocked）を投げる小さなヘルパー。このクラスの検査はすべてこれを通る。
     private static void require(boolean value) {
         if (!value) {
             throw blocked();

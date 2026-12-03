@@ -29,8 +29,26 @@ use uuid::Uuid;
 
 use crate::authorization::{ModeBehavior, PermissionMode, RiskClass, ENFORCEMENT_ADAPTERS};
 
+// 【補足】このファイルの役割:
+// エージェントが危険度の高い操作（既存ブラウザプロファイルへの接続、他プロセスの制御など
+// 「保護対象リソース」）を行う前に、信頼できるホストアプリ（組み込み先の UI 等）から
+// 人間の承認（consent）を得て、その承認を「許可（grant）」として一定時間キャッシュする仕組み。
+// 主な構成要素:
+// - ProtectedConsentProvider: 承認を実際に取得するホスト側の実装（例: crates/cua-driver-sdk/src/authorization_host.rs）。
+// - ApprovalBroker: 承認要求（ConsentRequest）を作り、SHA-256 ダイジェストで改ざんを検出しつつ
+//   プロバイダーへ問い合わせる仲介役。
+// - ProtectedResourceGrants: 権限モード（Standard / Bounded / Unrestricted）とアダプター定義に従い、
+//   承認が必要か判定し、得た許可をセッション・リソース単位で保持する。
+// - ProtectedResourceOwnershipStore: Cua 自身が起動したプロセスの記録（PID 再利用対策の指紋付き）。
+// 主な利用箇所: crates/cua-driver-core/src/tool.rs、crates/cua-driver-core/src/browser/engine.rs。
+// セキュリティ上の要点: ツール引数や MCP の入力要求（エージェント側が制御できる経路）から
+// 承認を偽装できないよう、承認はプロセス内で登録された信頼済みプロバイダーからのみ受け付ける。
+
+// 【補足】承認要求の有効期限（2 分）。期限を過ぎた承認は使えない（古い承認の流用を防ぐ）。
 const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(2 * 60);
 
+// 【補足】ユーザーの回答: 承認（Accept）/ 拒否（Decline）/ キャンセル（Cancel）。
+// MCP の elicitation（入力要求）の応答と同じ 3 種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConsentAction {
@@ -39,6 +57,8 @@ pub enum ConsentAction {
     Cancel,
 }
 
+// 【補足】プロバイダーが返す判断。request_digest には「どの要求に対する回答か」を示すため、
+// 受け取った要求のダイジェストをそのまま入れて返す必要がある（別の要求への回答の流用を防ぐ）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderDecision {
     pub action: ConsentAction,
@@ -50,6 +70,14 @@ pub struct ProviderDecision {
 ///
 /// 保護されたプロバイダーが表示する、対象と範囲を限定した要求。呼び出し元が
 /// 型付きで指定する `resource` は、テレメトリや拒否理由の文字列にコピーしない。
+// 【補足】主なフィールド:
+// - nonce / generation / daemon_instance: 要求ごと・デーモン起動ごとに一意な値。同じ内容の要求でも
+//   ダイジェストが毎回変わるので、過去の承認を再利用（リプレイ）できない。
+// - managed_policy_sha256 / user_policy_sha256: 承認時点のポリシーファイルのハッシュ。
+// - operation: 対象アダプター ID（例: "browser_prepare.existing_profile"）。
+// - resource: 対象リソースの詳細 JSON（例: {"pid":42,"window_id":7}）。
+// - human_summary: ホストがユーザーに見せる説明文。
+// - request_digest: 上記全体の SHA-256（digest_request() で計算）。
 #[derive(Debug, Clone, Serialize)]
 pub struct ConsentRequest {
     pub schema: &'static str,
@@ -81,6 +109,8 @@ pub trait ProtectedConsentProvider: Send + Sync + 'static {
     async fn request_consent(&self, request: &ConsentRequest) -> Result<ProviderDecision, String>;
 }
 
+// 【補足】承認によって得られた許可。revoked フラグは Arc で共有されているため、clone した
+// コピーのどれかで revoke() すると全コピーが無効になる（セッション終了時などに一括失効させるため）。
 #[derive(Debug, Clone)]
 pub struct ProtectedGrant {
     pub id: Uuid,
@@ -99,6 +129,8 @@ impl ProtectedGrant {
     }
 }
 
+// 【補足】承認処理の失敗理由。thiserror の `#[error("...")]` で各バリアントの表示メッセージ
+// （Java の例外メッセージに相当）を定義している。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConsentError {
     #[error("no request-bound confirmation provider is available")]
@@ -117,6 +149,8 @@ pub enum ConsentError {
     BoundedResource(String),
 }
 
+// 【補足】承認要求の作成とプロバイダーへの問い合わせを仲介する。provider が None の場合
+// （unavailable()）は、承認が必要な操作はすべて Unavailable エラーになる（fail-closed: 安全側に倒す）。
 #[derive(Clone)]
 pub struct ApprovalBroker {
     daemon_instance: Arc<str>,
@@ -143,6 +177,7 @@ impl ApprovalBroker {
             .map(|provider| provider.provider_id())
     }
 
+    // 【補足】現在のポリシーファイルのハッシュを読み込んで request_bound() を呼ぶ簡易版。
     #[allow(clippy::too_many_arguments)]
     pub fn request(
         &self,
@@ -180,6 +215,8 @@ impl ApprovalBroker {
         managed_policy_sha256: Option<String>,
         user_policy_sha256: Option<String>,
     ) -> ConsentRequest {
+        // 【補足】全フィールドを埋めた後、最後に自分自身のダイジェストを計算して格納する
+        // （request_digest は計算対象に含めない。digest_request() 参照）。
         let expires_unix_ms = now_unix_ms() + DEFAULT_REQUEST_TTL.as_millis();
         let mut request = ConsentRequest {
             schema: "cua-protected-consent-request-v1",
@@ -202,6 +239,14 @@ impl ApprovalBroker {
         request
     }
 
+    // 【補足】承認を求め、得られたら許可（ProtectedGrant）を発行する。手順:
+    // 1. プロバイダー未登録なら Unavailable。
+    // 2. 期限切れ、または要求内容とダイジェストが一致しない（改ざん）なら拒否。
+    // 3. 残り時間をタイムアウトとしてプロバイダーへ問い合わせる（tokio::time::timeout）。
+    //    ユーザーが応答しないまま待ち続けることを防ぐ。
+    // 4. 回答のダイジェストが要求と一致しなければ DigestMismatch。
+    // 5. Accept 以外は Declined / Canceled。
+    // 6. 回答待ちの間に期限切れになっていないか再確認してから許可を発行する。
     pub async fn approve(&self, request: &ConsentRequest) -> Result<ProtectedGrant, ConsentError> {
         let provider = self.provider.as_ref().ok_or(ConsentError::Unavailable)?;
         if request.expires_unix_ms < now_unix_ms() {
@@ -238,6 +283,8 @@ impl ApprovalBroker {
     }
 }
 
+// 【補足】許可をキャッシュする際のキー。ランタイム・セッション・アダプター・リソースのダイジェストの
+// 組が完全一致した場合だけ許可を再利用する（別セッションや別リソースへの流用を防ぐ）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ResourceGrantKey {
     runtime_scope: String,
@@ -247,6 +294,10 @@ struct ResourceGrantKey {
     resource_digest: String,
 }
 
+// 【補足】キャッシュされたリソース単位の許可。有効期限は 2 種類:
+// - idle_ttl: 最後に使ってからの経過時間の上限（使うたびに last_used_at が更新される）。
+// - absolute_ttl: 作成からの経過時間の上限（使い続けても延長されない）。
+// 作成時の権限モードとポリシーのハッシュも保持し、変化したら無効とみなす（lookup() 参照）。
 #[derive(Debug, Clone)]
 pub struct ResourceGrant {
     pub adapter_id: String,
@@ -342,6 +393,8 @@ impl ProtectedResourceOwnershipStore {
         );
     }
 
+    // 【補足】PID だけで判定する簡易チェック（指紋は確認しない）。厳密な確認は
+    // reprove_driver_owned_process() を使う。
     pub fn is_driver_owned_pid(&self, session: &str, pid: i64) -> bool {
         self.processes_by_session
             .lock()
@@ -390,6 +443,20 @@ impl ProtectedResourceGrants {
         }
     }
 
+    // 【補足】保護対象リソースへの操作を許可してよいか判定する中心処理。
+    // 戻り値: Ok(None) = 承認不要で許可 / Ok(Some(grant)) = 承認済みの許可 / Err = 拒否。
+    // 手順:
+    // 1. adapter_id が ENFORCEMENT_ADAPTERS（authorization.rs）に登録済みか確認する。
+    // 2. 能力マニフェスト（capability manifest、セッションで宣言した操作可能範囲）があれば、
+    //    resource がその範囲内か確認する。範囲外なら BoundedResource エラー。
+    // 3. 権限モードとアダプター定義から振る舞いを決める（Standard で Cua 自身が起動したプロセスの
+    //    process_control は特別に Allow）。
+    //    Allow → 承認不要 / Deny → 拒否 / AllowWithoutGrant → マニフェストがあれば承認不要 /
+    //    RequireGrant → 以降の承認フローへ。
+    // 4. キャッシュに有効な許可があれば再利用する。
+    // 5. admission ロック（非同期 Mutex）で承認要求を 1 件ずつに直列化し、待機後にもう一度キャッシュを確認する。
+    //    ユーザーに同じ確認ダイアログが同時に何度も出るのを防ぐため。
+    // 6. 承認要求を作って broker.approve() で承認を得て、許可をキャッシュに保存して返す。
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize(
         &self,
@@ -508,6 +575,8 @@ impl ProtectedResourceGrants {
         Ok(Some(grant))
     }
 
+    // 【補足】キャッシュから許可を探す。期限切れ・取り消し済み・権限モード変更・ポリシー変更の
+    // いずれかなら、その許可を取り消してキャッシュから消し None を返す。有効なら最終使用時刻を更新する。
     fn lookup(
         &self,
         key: &ResourceGrantKey,
@@ -530,6 +599,8 @@ impl ProtectedResourceGrants {
         Some(grant.clone())
     }
 
+    // 【補足】指定セッション（公開セッション名またはトランスポートセッション名が一致）の許可を
+    // すべて取り消して削除し、取り消した許可の一覧を返す（セッション終了時に使う想定【推測】）。
     pub fn revoke_session(&self, session: &str) -> Vec<ProtectedGrant> {
         let mut removed = Vec::new();
         self.grants.lock().unwrap().retain(|key, grant| {
@@ -575,6 +646,8 @@ impl ProtectedResourceGrants {
     }
 }
 
+// 【補足】ストアが破棄されたら（ランタイム終了時など）残っている全許可を取り消す。
+// 許可の clone を他所で保持していても、共有フラグにより無効になる。
 impl Drop for ProtectedResourceGrants {
     fn drop(&mut self) {
         for (_, grant) in self.grants.get_mut().unwrap().drain() {
@@ -583,6 +656,8 @@ impl Drop for ProtectedResourceGrants {
     }
 }
 
+// 【補足】公開セッションは「認可コンテキストのセッション → lifecycle_session → "compatibility"」の
+// 優先順で決める。`.or()` は None のとき代替の Option を使い、`.unwrap_or()` は最後の既定値。
 fn resource_grant_key(
     context: &crate::session_authorization::EffectiveAuthorizationContext,
     lifecycle_session: Option<&str>,
@@ -605,6 +680,8 @@ fn resource_grant_key(
     }
 }
 
+// 【補足】アダプター ID とリソース JSON をまとめて SHA-256 にし、16 進文字列で返す。
+// キャッシュのキーには生のパスやテキストではなくこのダイジェストだけを使う（機密情報を保持しないため）。
 fn digest_resource(adapter_id: &str, resource: &Value) -> String {
     let canonical = serde_json::json!({
         "adapter_id": adapter_id,
@@ -621,6 +698,8 @@ fn now_unix_ms() -> u128 {
         .as_millis()
 }
 
+// 【補足】要求の期限までの残り時間。すでに過ぎている（引き算が負になる＝checked_sub が None）
+// または 0 なら Expired。
 fn remaining(request: &ConsentRequest) -> Result<Duration, ConsentError> {
     let remaining_ms = request
         .expires_unix_ms
@@ -633,6 +712,8 @@ fn remaining(request: &ConsentRequest) -> Result<Duration, ConsentError> {
     Ok(Duration::from_millis(remaining_ms))
 }
 
+// 【補足】request_digest 以外の全フィールドを JSON 化して SHA-256 を取る。
+// プロバイダーとデーモンの双方がこの値で「同じ要求について話しているか」を確認する。
 fn digest_request(request: &ConsentRequest) -> String {
     let canonical = serde_json::json!({
         "schema": request.schema,
@@ -659,6 +740,9 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    // 【補足】テスト用の偽プロバイダー。常に action を返し、replace_digest が true なら
+    // 偽のダイジェスト "forged" を返す（改ざん検出のテスト用）。requests は問い合わせ回数で、
+    // 「承認ダイアログが出なかった」ことを 0 回で確認するのに使う。
     struct FakeProvider {
         action: ConsentAction,
         replace_digest: bool,
@@ -707,6 +791,8 @@ mod tests {
         )
     }
 
+    // 【補足】指定モードの認可コンテキストを作るヘルパー。下の _with_manifest 版は、
+    // pid 42 / window 7 のウィンドウだけを操作対象として宣言したマニフェスト（YAML）を一時ファイルに書いて読み込む。
     fn authorization_context(
         mode: PermissionMode,
     ) -> Arc<crate::session_authorization::EffectiveAuthorizationContext> {
@@ -744,6 +830,8 @@ mod tests {
             .unwrap()
     }
 
+    // 【補足】同じ PID でも開始時刻が違う（PID が再利用された別プロセス）なら所有権の再確認に失敗し、
+    // 記録も削除されることを確認する。
     #[test]
     fn process_ownership_requires_the_same_attested_process_instance() {
         let store = ProtectedResourceOwnershipStore::default();
@@ -766,6 +854,8 @@ mod tests {
         );
     }
 
+    // 【補足】プロバイダーはランタイム（ToolRegistry）ごとに設定され、状態 JSON の
+    // authorization_host に反映される（未設定なら null）ことを確認する。
     #[test]
     fn provider_identity_is_runtime_scoped() {
         let with_provider = crate::tool::ToolRegistry::new_with_protected_consent_provider(Some(
@@ -783,6 +873,8 @@ mod tests {
         );
     }
 
+    // 【補足】Standard モードの通常操作（private_observation）では、何度呼んでもホストへの承認要求が
+    // 発生しない（requests == 0）ことを確認する。`#[tokio::test]` は非同期テストを tokio 上で実行する属性。
     #[tokio::test]
     async fn standard_routine_resources_never_request_host_authorization() {
         let provider = provider(ConsentAction::Accept);
@@ -821,6 +913,8 @@ mod tests {
         assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
     }
 
+    // 【補足】Standard / Unrestricted での desktop_input は承認不要で、許可がキャッシュされないため
+    // セッション取り消し時に取り消す許可も無いことを確認する。
     #[tokio::test]
     async fn standard_and_unrestricted_routine_actions_skip_the_broker() {
         let provider = provider(ConsentAction::Accept);
@@ -862,6 +956,8 @@ mod tests {
         assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
     }
 
+    // 【補足】マニフェストがある場合、宣言されたウィンドウ（7）は許可、宣言外（8）は拒否されること、
+    // かつどちらも承認ダイアログを出さないことを確認する（マニフェストは範囲を狭めるだけ）。
     #[tokio::test]
     async fn capability_manifest_resources_narrow_standard_and_unrestricted_without_prompting() {
         for mode in [PermissionMode::Standard, PermissionMode::Unrestricted] {
@@ -900,6 +996,7 @@ mod tests {
         }
     }
 
+    // 【補足】承認されると有効な許可が発行され、revoke 後は無効になることを確認する。
     #[tokio::test]
     async fn exact_accept_creates_a_revocable_grant() {
         let provider = provider(ConsentAction::Accept);
@@ -910,6 +1007,7 @@ mod tests {
         assert!(!grant.is_live());
     }
 
+    // 【補足】プロバイダー未登録なら承認不可（Unavailable）となり、勝手に許可しないことを確認する。
     #[tokio::test]
     async fn missing_provider_fails_closed() {
         let broker = ApprovalBroker::unavailable();
@@ -919,6 +1017,7 @@ mod tests {
         );
     }
 
+    // 【補足】プロバイダーが別のダイジェストで Accept を返しても許可は発行されないことを確認する。
     #[tokio::test]
     async fn forged_digest_never_activates_a_grant() {
         let fake = FakeProvider {

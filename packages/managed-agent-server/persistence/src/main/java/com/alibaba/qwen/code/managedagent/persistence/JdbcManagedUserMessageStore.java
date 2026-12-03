@@ -27,6 +27,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: 「ユーザーメッセージキュー」の JDBC 実装。エージェントがターンを実行中でも利用者が次のメッセージを
+// 送れるように、メッセージを ma_user_message に順番待ち（queued）として貯め、前のターンが終わったら順に新しいターンとして投入する。
+// メッセージの状態遷移: queued（待機）→ claimed（ターンに取り込まれた）→ consumed（Harness がジャーナルに記録した）。
+// 途中で withdrawn（取り下げ）や recovery_blocked（コンテキストが変わった・ターン失敗などで自動続行できない）にもなる。
+// キュー単位の情報（一時停止 is_paused、次の連番、キューのリビジョン）は ma_user_message_queue に 1 セッション 1 行で持つ。
+// 主な呼び出し元:
+// - server の UserMessageController / ManagedSessionStoreController（API: 一覧、submit / edit / withdraw / resume）
+// - control-plane の UserMessageDispatcher（readySessions() → startNext() で次のターンを投入する定期処理）
+// - JournalCommit.capture()（消費の確定）、AgentLifecycleOperations 等の retireQueued()（セッション終了時の取り下げ）
+// 【推測】クラスの @Qualifier はトランザクションマネージャー指定としては効かず、@Transactional は既定のマネージャーを使う。
 @Service
 @Qualifier("managedAgentTransactionManager")
 public class JdbcManagedUserMessageStore
@@ -40,6 +50,8 @@ public class JdbcManagedUserMessageStore
     private final ObjectMapper json;
     private final RequestDigests digests;
     private final UserMessagePolicy agents;
+    // 【補足】retireClosed() の走査位置（キュー行 ID）と、1 周の終点。インスタンス変数で持つので、
+    // 複数スレッドから呼ばれても壊れないよう retireClosed() は synchronized になっている。
     private long retirementCursor;
     private long retirementRoundEnd;
 
@@ -50,6 +62,7 @@ public class JdbcManagedUserMessageStore
         this.agents = agents;
     }
 
+    // 【補足】キューの現在の状態を返す。読み取りだが、reconcile() で状態の補正（書き込み）を行うためトランザクション内で実行する。
     @Transactional
     public Snapshot queryMessages(String tenant, String actor, String session) {
         agents.authorizeUserMessages(tenant, actor, session);
@@ -61,6 +74,14 @@ public class JdbcManagedUserMessageStore
         return snapshot(tenant, session);
     }
 
+    // 【補足】キューへの操作（submit / edit / withdraw / resume）。手順:
+    // 1) 冪等キー（Idempotency-Key）を検証し、セッション行をロックする。
+    // 2) 同じ利用者・同じキーの過去の実行結果があれば、要求内容が同じ場合に限りその結果を返す（再送対策）。
+    // 3) 権限と機能の対応を確認し、reconcile() で状態を補正してから操作を実行する。
+    //    - submit: キューは最大 32 件。連番を払い出して queued で追加し、セッション一覧用のプレビューも更新する。
+    //    - edit / withdraw: 期待リビジョン（expectedRevision）が一致する場合だけ変更する（楽観ロック）。
+    //    - resume: 一時停止を解除する。回復待ち（recovery_blocked）のものがあれば拒否。
+    // 4) 結果のスナップショットを ma_user_message_command に保存して返す（次回の再送に同じ結果を返すため）。
     @Transactional
     public Snapshot command(String tenant, String actor, String session, String key, Command command) {
         agents.authorizeUserMessageActor(tenant, actor, session);
@@ -94,6 +115,7 @@ public class JdbcManagedUserMessageStore
             throw conflict("unsupported_feature");
         }
         reconcile(tenant, session);
+        // 【補足】アロー形式の switch 文（Java 14+）。case ごとに break 不要で、フォールスルーしない。
         switch (command.action()) {
             case "submit" -> {
                 JdbcSessionWorktreeStore.requireReady(worktreeFiles, jdbc, tenant, session);
@@ -164,6 +186,9 @@ public class JdbcManagedUserMessageStore
         return result;
     }
 
+    // 【補足】Harness がターン実行中にキューのメッセージを取り込む（claim）。initialOnly なら既にそのプロンプトに取り込まれた分だけ返す。
+    // コンテキストのリビジョン（会話の圧縮などで変わる）が送信時と異なるメッセージがあれば、自動で続行せず
+    // recovery_blocked にしてキューを一時停止する（古い前提のメッセージを誤って送らないため）。
     @Transactional
     public List<Message> claim(String tenant, String session, String promptId, boolean initialOnly) {
         lock(tenant, session);
@@ -201,6 +226,8 @@ public class JdbcManagedUserMessageStore
         return read(tenant, session, "state = 'claimed' AND prompt_id = ?", promptId);
     }
 
+    // 【補足】次のメッセージを投入できるセッション（ACTIVE・一時停止なし・待機メッセージあり・実行中ターンなし・
+    // 取り込み中や回復待ちのメッセージなし）を、最後に投入を試みた時刻が古い順に最大 32 件返す（公平性のため）。
     public List<Map<String, String>> readySessions() {
         return jdbc.query("SELECT q.tenant_id, q.session_id, q.last_dispatch_at FROM ma_user_message_queue q JOIN ma_session s"
                 + " ON s.tenant_id = q.tenant_id AND s.session_id = q.session_id WHERE s.status = 'ACTIVE'"
@@ -212,6 +239,7 @@ public class JdbcManagedUserMessageStore
                 + " ORDER BY q.last_dispatch_at, q.tenant_id, q.session_id LIMIT 32", (row, index) -> Map.of("tenant", row.getString(1), "session", row.getString(2)));
     }
 
+    // 【補足】投入を試みた時刻を記録する（readySessions() の並び順に使う）。
     @Transactional
     public void attempted(String tenant, String session) {
         jdbc.update("UPDATE ma_user_message_queue SET last_dispatch_at = "
@@ -219,6 +247,9 @@ public class JdbcManagedUserMessageStore
                 + " WHERE tenant_id = ? AND session_id = ?", tenant, session);
     }
 
+    // 【補足】キュー先頭のメッセージから新しいターンを作る。条件（一時停止なし・全件 queued・実行中ターンなし・
+    // コンテキスト一致）を満たさなければ何もしない。保存形式の入力ブロックを API の InputBlock に戻し、
+    // submitter（ターン投入処理）を同じトランザクション内で呼んだ後、メッセージにターン ID とプロンプト ID を記録する。
     @Transactional
     public void startNext(String tenant, String session, QueuedTurnSubmitter submitter) {
         if (!agents.supportsUserMessageQueue()) {
@@ -258,6 +289,7 @@ public class JdbcManagedUserMessageStore
             if ("text".equals(block.get("type"))) {
                 return new InputBlock("input_text", (String) block.get("text"));
             }
+            // 【補足】テキスト以外はファイル入力。URI 末尾の URL エンコードされたファイル名を復元する。
             Map<?, ?> resource = (Map<?, ?>) block.get("resource");
             String name = URLDecoder.decode(((String) resource.get("uri")).substring("managed-input:///".length()), StandardCharsets.UTF_8);
             return new InputBlock("input_file", (String) resource.get("text"), (String) resource.get("mimeType"), null, name);
@@ -271,6 +303,9 @@ public class JdbcManagedUserMessageStore
         bumpQueueRevision(tenant, session);
     }
 
+    // 【補足】定期処理: ACTIVE でなくなったセッションのキューに残った queued メッセージを withdrawn にする。
+    // 1 回の呼び出しで 32 行ずつ走査し、カーソルを進める（大量の行を一度に処理しない）。ロックされている行は
+    // SKIP LOCKED で飛ばし、次の周回で再確認する。
     @Transactional
     public synchronized void retireClosed() {
         if (retirementCursor == 0) {
@@ -315,6 +350,7 @@ public class JdbcManagedUserMessageStore
                 tenant, session);
     }
 
+    // 【補足】セッション一覧に表示するプレビュー文字列（最初の空でないテキストを最大 1024 文字）。
     private static String previewOf(List<Map<String, Object>> input) {
         for (Map<String, Object> block : input) {
             if (block.get("text") instanceof String value && !value.isBlank()) {
@@ -324,6 +360,7 @@ public class JdbcManagedUserMessageStore
         return null;
     }
 
+    // 【補足】入力ブロックを保存形式に変換・検証する。外部ワークスペースのセッションではファイル入力を受け付けない。
     private List<Map<String, Object>> input(String tenant, String session, List<InputBlock> blocks) {
         List<Map<String, Object>> input = agents.userMessageInput(blocks);
         String profile = jdbc.queryForObject("SELECT tool_profile FROM ma_session WHERE tenant_id = ? AND session_id = ?",
@@ -344,6 +381,7 @@ public class JdbcManagedUserMessageStore
         return status.getFirst();
     }
 
+    // 【補足】セッション行をロックし、ACTIVE でなければ 409。キュー行が無ければこの時点で作る（遅延作成）。
     private void lock(String tenant, String session) {
         if (!"ACTIVE".equals(lockSession(tenant, session))) {
             throw conflict("session_not_active");
@@ -361,6 +399,9 @@ public class JdbcManagedUserMessageStore
         return turns.isEmpty() ? Map.of() : turns.getFirst();
     }
 
+    // 【補足】キューの状態をターンの状態に合わせて補正する。
+    // - 最新ターンが失敗・取り消し・回復待ちで、そのターンに対して resume されていなければキューを一時停止する。
+    // - 取り込まれた（claimed）のにターンが終わってもジャーナルに消費が記録されなかったメッセージは recovery_blocked にする。
     private void reconcile(String tenant, String session) {
         Map<String, String> turn = latestTurn(tenant, session);
         int pausedChanged = 0;
@@ -379,6 +420,7 @@ public class JdbcManagedUserMessageStore
         }
     }
 
+    // 【補足】キューのスナップショット。回復待ちのメッセージが 1 件でもあれば一時停止中として扱う。
     private Snapshot snapshot(String tenant, String session) {
         boolean paused = Boolean.TRUE.equals(jdbc.queryForObject("SELECT is_paused FROM ma_user_message_queue"
                 + " WHERE tenant_id = ? AND session_id = ?", Boolean.class, tenant, session));
@@ -389,6 +431,7 @@ public class JdbcManagedUserMessageStore
         return new Snapshot(paused || messages.stream().anyMatch(message -> "recovery_blocked".equals(message.state())), queueRevision, messages);
     }
 
+    // 【補足】条件（predicate、SQL の断片）に合うメッセージを連番順に読む。predicate は内部の固定文字列だけを渡す前提。
     private List<Message> read(String tenant, String session, String predicate, Object... parameters) {
         List<Object> args = new ArrayList<>(List.of(tenant, session));
         args.addAll(List.of(parameters));
@@ -398,6 +441,9 @@ public class JdbcManagedUserMessageStore
                         decodeInput(row.getString(5)), row.getString(6)), args.toArray());
     }
 
+    // 【補足】ジャーナルの message.committed（role=user）イベントから、キューのメッセージが実際に Harness に取り込まれたことを
+    // 確定させる（consumed）。messageId は "umsg_...:リビジョン" の形式で、リビジョンが一致する行だけを更新する
+    // （編集で内容が変わった後の古い版を誤って消費扱いにしないため）。JournalCommit から呼ばれる。
     public static void capture(JdbcTemplate jdbc, String tenant, String session, List<JsonNode> records) {
         for (JsonNode record : records) {
             JsonNode event = record.path("managedSession");

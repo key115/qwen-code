@@ -9,7 +9,13 @@ import { describe, it, expect, vi } from 'vitest';
 import { requestConsentInteractive } from './skillConsent.js';
 import type { ConfirmationRequest } from '../ui/types.js';
 
+// 【補足】このファイルの役割: requestConsentInteractive()（./skillConsent.ts）の単体テスト。
+// この関数は対話 UI でユーザーに「続行しますか？」の確認モーダルを出し、その回答を Promise<boolean> で返す。
+// ui/commands/skillsCommand.tsx（/skills link など）から、スキル導入前の同意確認に使われる。
+// setConfirmationRequest は React の state 更新関数（モーダルの表示/非表示を切り替える）の代わりのスパイで、
+// 渡された値を calls に記録して「表示 → 閉じる」の 2 段階を検証する。
 describe('requestConsentInteractive', () => {
+  // 【補足】ユーザーが「はい」を選ぶと true で解決し、最後に null を渡してモーダルを閉じることを確認する（退行防止のテスト）。
   it('clears the confirmation request after onConfirm and resolves with the user choice', async () => {
     const calls: Array<ConfirmationRequest | null> = [];
     const setConfirmationRequest = vi.fn(
@@ -45,6 +51,8 @@ describe('requestConsentInteractive', () => {
     expect(setConfirmationRequest).toHaveBeenLastCalledWith(null);
   });
 
+  // 【補足】キャンセル（Esc など）は「いいえ」と同じ扱いで false を返し、モーダルを閉じること。
+  // onCancel は省略可能なプロパティなので `!`（非 null アサーション）を付けて呼んでいる。
   it('treats onCancel as a "No" response and clears the modal', async () => {
     const calls: Array<ConfirmationRequest | null> = [];
     const setConfirmationRequest = vi.fn(

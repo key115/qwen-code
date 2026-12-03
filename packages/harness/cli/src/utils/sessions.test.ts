@@ -361,7 +361,7 @@ describe('listSessions', () => {
         startTime: now.toISOString(),
         lastUpdated: now.toISOString(),
         messageCount: 10,
-        displayName: 'Add dark mode to the app', // Summary （要約）
+        displayName: 'Add dark mode to the app', // Summary （要約を表示名に使う）
         firstUserMessage:
           'How do I add dark mode to my React application with CSS variables?',
         isCurrentSession: false,

@@ -25,7 +25,7 @@ export default {
       // 分析中にフレームを撮って、リアルタイムの進捗を見せる。
       streaming: {
         intervalMs: 5000, // Capture every 5 seconds （5 秒ごとに撮影）
-        count: 50, // Up to 250 seconds of capture （最大 250 秒間撮影）
+        count: 50, // Up to 250 seconds of capture （最大 250 秒間の撮影になる）
       },
     },
   ],

@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: subagentResume.ts のユニットテスト。
+// セッション再開（resume）時に、サブエージェント（親が Agent ツールで起動した子エージェント）の
+// トランスクリプト（会話記録）をディスクから読み、TUI のツール呼び出し表示用データへ復元する処理を検証する。
+// 本体の主な呼び出し元は ui/hooks/useSessionResume.ts。
+// ディスク読み込み関数（loadAllSubagentTranscripts / reconcileAgentTaskRecords）はモックし、
+// 用意したメッセージ配列から期待どおりの表示データが作られるかだけを確認する。
 import { describe, expect, it, vi } from 'vitest';
 import type {
   LoadedSubagentTranscript,
@@ -17,6 +23,8 @@ import {
   loadResumedSubagentHistory,
 } from './subagentResume.js';
 
+// 【補足】core の実装はそのまま使い（importOriginal）、ディスク I/O を伴う 2 関数だけ vi.fn() に差し替える。
+// Java の Mockito でいう「部分モック（spy）」に近い使い方。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -28,6 +36,13 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
 });
 
 describe('loadResumedSubagentHistory', () => {
+  // 【補足】1 体のサブエージェントの会話記録から、次が正しく復元されることを確認する:
+  //   - parent_tool_use_id（親の会話でこのサブエージェントを起動したツール呼び出し ID）
+  //   - Read / Grep の 2 つのツール呼び出しが「最近のアクティビティ」として、人が読める説明文
+  //     （例: 'package.json · lines 11-15'。offset=10, limit=5 は 1 始まりの 11〜15 行目に変換される）付きで並ぶこと
+  //   - タスク記録の status 'completed' と result が進捗状態に反映されること
+  //   - 表示名は invocationName（'repo-check'）が使われること
+  // 会話の流れ: user（指示）→ assistant（ツール 2 つ呼び出し）→ user（ツール結果）→ assistant（最終回答）。
   it('loads transcript-backed subagent traces for tool-group resume', async () => {
     const transcriptMessages: Message[] = [
       {
@@ -132,6 +147,7 @@ describe('loadResumedSubagentHistory', () => {
       },
     ];
 
+    // 【補足】ディスクから読んだことにするトランスクリプトと、永続化されたタスク記録をモックで返す。
     vi.mocked(core.loadAllSubagentTranscripts).mockResolvedValueOnce(
       transcripts,
     );
@@ -194,6 +210,10 @@ describe('loadResumedSubagentHistory', () => {
   });
 });
 
+// 【補足】復元済みのサブエージェント情報を、通常のツール呼び出し表示と同じ形
+// （IndividualToolCallDisplay）に変換する関数のテスト。再開後の画面でも、ライブ実行時と同じ
+// 表示経路（toolDisplayProjection）を通ることを、callId・kind（Agent）・status（Success）・
+// resultDisplay・subagentHistory の中身で確認している。
 describe('buildResumedSubagentToolCall', () => {
   it('projects transcript-backed subagent progress through the shared tool display path', () => {
     const toolCall = buildResumedSubagentToolCall({

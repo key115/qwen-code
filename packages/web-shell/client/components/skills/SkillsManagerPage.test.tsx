@@ -12,8 +12,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonWorkspaceSkillStatus } from '@qwen-code/web-shell/daemon-react-sdk';
 import type { DaemonCapabilities } from '@qwen-code/sdk/daemon';
 
+// 【補足】このファイルの役割: スキル管理画面（./SkillsManagerPage.tsx）の結合テスト。
+// 画面はスキル一覧の表示・絞り込み、スキルの有効/無効切り替え（ワークスペース設定への書き込み）、
+// ZIP からのインストール（SkillInstallDialog 経由）、選択スキルをチャットで参照する「Reference skill」を担う。
+// デーモンとの通信フック（useConnection / useSkills / useWorkspace）はモックに置き換え、テストごとに
+// 戻り値（接続中のワークスペース・スキル一覧・デーモンの対応機能など）を書き換えて挙動を検証する。
+// 主な検証観点:
+// 1. ワークスペース/クライアントの切り替え後に、切り替え前の非同期処理の結果（通知）を表示しないこと
+// 2. 設定書き込み時に clientId を渡すのは「現在のセッションと同じワークスペース」を操作するときだけ
+// 3. 別ワークスペースのスキルは現在のセッションから実行（参照）できないこと
+// 4. 上位スコープの設定でロックされたスキルなど、切り替えても有効にならない場合の案内文
+
+// 【補足】act() を使うテスト環境だと React に伝えて警告を抑える。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】モックが返す可変の状態。vi.hoisted() で作るので vi.mock() のファクトリから参照できる。
+// - connectionState: 現在の接続（クライアント ID、チャット中のセッション ID、セッションのワークスペース）
+// - skillsState: useSkills() の戻り値（スキル一覧と、有効化 setEnabled・設定再読込 reloadConfig・
+//   ランタイム反映 ensureRuntime・インストール install/installArchive 等の操作モック）。
+//   configSkills は設定ファイル上のスキル一覧（未指定なら skills と同じものを使う）
+// - workspaceState: useWorkspace() の戻り値（管理対象ワークスペース、API クライアント、デーモンの対応機能）
+//   capabilities.features に 'workspace_skill_settings_toggle' 等があると、その機能が UI で有効になる
 const { connectionState, skillsState, workspaceState } = vi.hoisted(() => ({
   connectionState: {
     current: {
@@ -62,12 +81,21 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useWorkspace: () => workspaceState.current,
 }));
 
+// 【補足】vi.mock() を確実に先に効かせるため、テスト対象はトップレベル await の動的 import で読み込む。
 const { SkillsManagerPage } = await import('./SkillsManagerPage');
 const { I18nProvider } = await import('../../i18n');
 
 let container: HTMLDivElement;
 let root: Root;
 
+// 【補足】画面操作のヘルパー:
+// - renderPage: 画面を（再）描画する。workspaceCwd を渡すと、そのワークスペースを管理対象に選んだ状態になる
+//   （省略時は useWorkspace() のワークスペース）。同じ root への再描画なので props 変更の再現にも使う
+// - openSkill: 一覧のスキル行（aria-label がスキル名）をクリックして詳細を開く
+// - openDisabledSkill: 状態フィルタを「Disabled」に切り替えてから無効スキルを開く
+// - selectSkillAction: 操作メニュー（Radix のドロップダウン。pointerdown で開く）から項目を選ぶ。
+//   Promise.resolve() を 2 回待つのは、クリック後の非同期処理（setEnabled → reloadConfig）を進めるため
+// - runButton: 「Reference skill」（スキルをチャットで参照する）ボタンを探す
 async function renderPage(
   workspaceCwd?: string,
   onUseSkill = vi.fn(),
@@ -143,6 +171,8 @@ function runButton(): HTMLButtonElement | undefined {
   );
 }
 
+// 【補足】各テストの前に、描画先を作り直し、モックの状態と戻り値を既定値に戻す
+// （setEnabled は既定で { changed: true }＝設定が変更された、を返す）。
 beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -177,6 +207,8 @@ afterEach(() => {
 });
 
 describe('SkillsManagerPage', () => {
+  // 【補足】画面の「Upload」からインストールダイアログを開き、ZIP タブで指定サイズの ZIP を選んで送信する
+  // ヘルパー。サイズは defineProperty で偽装する。送信した File を返す。
   async function uploadArchive(size: number, workspaceCwd?: string) {
     await renderPage(workspaceCwd);
     const open = Array.from(container.querySelectorAll('button')).find(
@@ -207,6 +239,8 @@ describe('SkillsManagerPage', () => {
     return file;
   }
 
+  // 【補足】デーモンが 'skill_archive_install' 機能と上限（10 MiB）を公表していれば、それがダイアログに渡り、
+  // 上限超過の ZIP は送信せずに弾かれること（画面 → ダイアログへの受け渡しの検証）。
   it('passes native capabilities and their advertised limit into the install dialog', async () => {
     workspaceState.current.capabilities.features = [
       'workspace_skill_manage',
@@ -221,6 +255,12 @@ describe('SkillsManagerPage', () => {
     expect(skillsState.current.install).not.toHaveBeenCalled();
   });
 
+  // 【補足】インストールは確定したが、ランタイムへの反映（activation）で警告が出た場合も「成功」として扱う。
+  // 警告の出どころは 2 通り: client = 画面側の ensureRuntime({throwOnError:true}) が失敗、
+  // daemon = デーモンの結果に activationWarning が付く。どちらも「成功しました」＋「反映に失敗」と表示し、
+  // 旧方式の install や試行照会（lookupInstallAttempt）は呼ばない。
+  // ensureRuntime は描画時に 1 回、インストール後に throwOnError 付きで 1 回の計 2 回呼ばれる。
+  // 別ワークスペースに切り替えたら、前のワークスペースの通知は消えること。
   it.each(['client', 'daemon'])(
     'keeps a confirmed archive installation successful with a %s activation warning',
     async (source) => {
@@ -267,6 +307,13 @@ describe('SkillsManagerPage', () => {
     },
   );
 
+  // 【補足】インストール処理の途中で「所有者（owner）」= 管理対象が切り替わった場合のテスト。
+  // 切り替え方: workspace = 別ワークスペースを選ぶ / client = API クライアントが作り直される /
+  // return = 別ワークスペースへ行って元に戻る（元に戻っても古い処理の結果は破棄されるべき）。
+  // 中断する段階（phase）: upload = アップロード中 / refresh = 設定再読込中 / activation = ランタイム反映中。
+  // pending（保留中の Promise）でその段階に処理を止め、切り替え後に finish() で再開させる。
+  // 期待: 古い処理の通知（成功・警告）は表示されず、止まった段階より後の処理も呼ばれない。
+  // その後、新しい所有者で行ったインストールの成功通知は正しく表示される（仕組みが壊れて何も出なくならない）。
   describe.each(['workspace', 'client', 'return'] as const)(
     'when the archive owner changes via %s',
     (change) => {
@@ -348,6 +395,7 @@ describe('SkillsManagerPage', () => {
     },
   );
 
+  // 【補足】以降のテストで使う無効スキル。disabledReason: 'default' は「既定で無効」（設定で有効化できる）。
   const disabledSkill: DaemonWorkspaceSkillStatus = {
     kind: 'skill',
     status: 'disabled',
@@ -358,6 +406,9 @@ describe('SkillsManagerPage', () => {
     disabledReason: 'default',
   };
 
+  // 【補足】有効化した後の設定再読込で、スキルが一覧から消えた（0 skills）場合でも、
+  // 「ワークスペース設定を更新しました」の通知は一覧側に残り、閉じるボタンで消せること。
+  // 詳細ペインに出していた通知が、スキル消失と一緒に消えて結果が分からなくなるのを防ぐ。
   it('keeps the setting notice in the list when the refreshed catalog omits the Skill', async () => {
     skillsState.current.skills = [disabledSkill];
     skillsState.current.reloadConfig.mockImplementation(async () => {
@@ -382,6 +433,8 @@ describe('SkillsManagerPage', () => {
     expect(container.textContent).not.toContain('Workspace setting updated.');
   });
 
+  // 【補足】設定の書き込みが拒否されたら、エラーを表示し、成功通知や再読込は行わず、
+  // 処理中（busy）状態を解除して操作メニューを再び使えるようにすること。無効のままなので実行ボタンは無効。
   it('shows a rejected write and releases the busy state without reporting success', async () => {
     skillsState.current.skills = [disabledSkill];
     skillsState.current.setEnabled.mockRejectedValueOnce(
@@ -403,6 +456,10 @@ describe('SkillsManagerPage', () => {
     expect(runButton()?.disabled).toBe(true);
   });
 
+  // 【補足】上位スコープ（system / user / systemDefaults）の設定でロックされた（disabledReason: 'hard'）スキルでも、
+  // ワークスペース側の宣言を「このワークスペースで無効化」する書き込みはできること。
+  // 実効状態は変わらないので「設定は更新したが、実際の利用可否は変わらない」と案内する。
+  // 別ワークスペース選択中なので clientId は undefined。
   it.each(['system', 'user', 'systemDefaults'] as const)(
     'can disable a workspace declaration while %s settings keep the Skill locked',
     async (lockedScope) => {
@@ -430,6 +487,10 @@ describe('SkillsManagerPage', () => {
     },
   );
 
+  // 【補足】有効/無効の切り替え処理の途中で対象（スコープ）が変わった場合のテスト。
+  // 切り替え方: workspace / client / unmount（画面を閉じる）。止める段階: write = 設定書き込み中、
+  // refresh = 再読込中。再開後、古い結果の通知は出さず、write で止めた場合は再読込もしない。
+  // 画面が残っていれば操作メニューは処理中のまま固まらず、再び使えること。
   describe.each(['workspace', 'client', 'unmount'] as const)(
     'when the toggle scope changes via %s',
     (change) => {
@@ -490,6 +551,8 @@ describe('SkillsManagerPage', () => {
     },
   );
 
+  // 【補足】廃止された旧機能名 'workspace_skill_toggle' しか持たないデーモンでは、設定書き込みに対応している
+  // とみなさず、「Enable」メニューを無効化（data-disabled）すること。新機能名の有無で判定する。
   it('does not treat the retired Skill toggle capability as settings support', async () => {
     workspaceState.current.capabilities.features = ['workspace_skill_toggle'];
     skillsState.current.skills = [
@@ -523,6 +586,8 @@ describe('SkillsManagerPage', () => {
     expect(enable?.hasAttribute('data-disabled')).toBe(true);
   });
 
+  // 【補足】ユーザーが直接呼べない（userInvocable: false、モデル専用）スキルでも、有効/無効の設定変更はできること。
+  // 現在のセッションのワークスペースなので clientId 'client-1' が渡る（セッションのランタイムにも反映させるため）。
   it('allows settings writes for non-user-invocable Skills', async () => {
     const disabledSkill: DaemonWorkspaceSkillStatus = {
       kind: 'skill',
@@ -559,6 +624,10 @@ describe('SkillsManagerPage', () => {
     );
   });
 
+  // 【補足】セッションと異なるワークスペース（secondary）を選んで操作するときは clientId を渡さない
+  // （別ワークスペースの設定変更で、現在のセッションのランタイムを再読込させないため）。
+  // 後半: 接続が secondary に移っても、props 省略時の管理対象は useWorkspace() の '/workspace/demo' のままなので
+  // 一致せず、やはり clientId は undefined になる。
   it('omits the active workspace client id for a selected workspace', async () => {
     skillsState.current.skills = [
       {
@@ -591,6 +660,7 @@ describe('SkillsManagerPage', () => {
     );
   });
 
+  // 【補足】明示的に選んだワークスペースがセッションのワークスペースと一致すれば clientId を渡す。
   it('keeps the client id for an explicitly selected active workspace', async () => {
     connectionState.current.workspaceCwd = '/workspace/secondary';
     skillsState.current.skills = [
@@ -616,6 +686,8 @@ describe('SkillsManagerPage', () => {
     );
   });
 
+  // 【補足】設定ファイル上の一覧（configSkills）に無く、ランタイムが発見しただけのスキル
+  // （デーモン外で追加されたもの）でも、有効化の操作ができること。
   it('keeps runtime-discovered installed Skills manageable', async () => {
     skillsState.current.skills = [
       {
@@ -641,6 +713,9 @@ describe('SkillsManagerPage', () => {
     );
   });
 
+  // 【補足】セッションが secondary にいるのに demo のスキルを表示している場合、「Reference skill」は無効で
+  // 押しても onUseSkill は呼ばれない（セッションの cwd に存在しないスキルを参照させないため）。
+  // secondary を管理対象に選び直すと有効になる。
   it('does not run a Skill from a workspace other than the active session', async () => {
     const onUseSkill = vi.fn();
     skillsState.current.skills = [
@@ -665,6 +740,8 @@ describe('SkillsManagerPage', () => {
     expect(runButton()?.disabled).toBe(false);
   });
 
+  // 【補足】セッション中（sessionId あり）なのにセッションのワークスペースが不明な場合は、
+  // 主ワークスペースと同じだと決めつけない。実行ボタンは無効、設定変更（Disable）は clientId なしで行う。
   it('does not target the primary workspace from a live session', async () => {
     const onUseSkill = vi.fn();
     connectionState.current.sessionId = 'live-session';
@@ -710,6 +787,8 @@ describe('SkillsManagerPage', () => {
     );
   });
 
+  // 【補足】通常の有効化の後は、デーモンから再読込した正式な状態（enabled）を表示し、
+  // 「Skill enabled.」の通知と、実行ボタンの有効化を確認する。
   it('shows the authoritative enabled state after a normal toggle', async () => {
     const disabledSkill: DaemonWorkspaceSkillStatus = {
       kind: 'skill',
@@ -745,6 +824,11 @@ describe('SkillsManagerPage', () => {
     expect(runButton()?.disabled).toBe(false);
   });
 
+  // 【補足】有効化を試みても無効のままになるスキルの案内文を、ケース別に検証する（$label に label が入る）:
+  // - 上位スコープでロック済み・設定変更なし（changed: false）→「既に要求どおりの設定で、何も変更していない」
+  // - 拡張機能が非アクティブ（inactive_extension）・変更なし → 同上
+  // - ワークスペース設定は変わったがロックで実効状態は変わらない（changed: true）→「設定は更新、利用可否は不変」
+  // いずれも再読込は 1 回行い、状態は disabled のまま、実行ボタンは無効のまま。
   it.each([
     {
       label: 'higher-scope locked',

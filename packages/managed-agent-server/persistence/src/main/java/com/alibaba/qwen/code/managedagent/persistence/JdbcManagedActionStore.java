@@ -45,6 +45,17 @@ import static com.alibaba.qwen.code.managedagent.persistence.ManagedActionJourna
 import static com.alibaba.qwen.code.managedagent.persistence.ManagedActionJournalValidation.validAnswers;
 import static com.alibaba.qwen.code.managedagent.persistence.ManagedActionJournalValidation.validateQuestionResources;
 
+// 【補足】このファイルの役割: ManagedActionStore（contracts）の JDBC 実装。「アクション」＝エージェントがツール実行前に
+// 利用者へ求める承認（permission）や質問（question）と、それへの利用者の応答（ACTION_RESPONSE 操作）を DB に保存する。
+// 2 つの入口がある:
+// 1) apply(): Harness（エージェント実行環境）が書いたジャーナル（JSONL）の action.changed イベントを検証して
+//    ma_session_record（record_kind='ACTION'）に投影する。JournalCommit から呼ばれる。
+// 2) admit() ほか: 利用者の応答を受け付け、Harness へ配送するための ma_operation 行を作る。
+//    control-plane の ManagedActionService（API）と ActionResponseCoordinator（配送・確定）から呼ばれる。
+// ジャーナルは外部（Harness）から来るデータなので、closed()/require() で項目の過不足・値の形式を厳格に検証し、
+// 少しでもおかしければ例外にする（不正なデータを DB に取り込まないため）。
+// 【推測】クラスに付いた @Qualifier("managedAgentTransactionManager") は Bean 名の修飾子であり、@Transactional の
+// トランザクションマネージャー指定ではない（指定するなら @Transactional(transactionManager = ...) と書く）。
 @Repository
 @Qualifier("managedAgentTransactionManager")
 public class JdbcManagedActionStore
@@ -57,6 +68,7 @@ public class JdbcManagedActionStore
         this.sessions = sessions;
     }
 
+    // 【補足】セッションの承認モード（ツール実行時にどこまで利用者の承認を求めるか）を読む。
     public String approvalMode(String tenantId, String sessionId) {
         return jdbc.queryForObject(
                 "SELECT approval_mode FROM ma_session WHERE tenant_id = ? AND session_id"
@@ -66,6 +78,7 @@ public class JdbcManagedActionStore
                 sessionId);
     }
 
+    // 【補足】応答の権限判定に使う、セッションの所有者・作成者・ワークスペース・ツールプロファイルを読む（無ければ null）。
     private OwnerRow ownerRow(String tenantId, String sessionId) {
         return DataAccessUtils.nullableSingleResult(jdbc.query(
                 "SELECT owner_actor_key, creator_actor_key, workspace_id, tool_profile"
@@ -78,6 +91,8 @@ public class JdbcManagedActionStore
 
     // Persisted ownership and the anonymous tenant-owned shape precede replay.
     // 永続化された所有関係と、匿名でテナントが所有する形状の確認を再生より先に行う。
+    // 【補足】所有者（無ければ作成者）が記録されていれば actorId と一致するか。どちらも無い場合は、
+    // ワークスペースに属さない（テナント所有の匿名）セッションに限り許可する。
     private boolean ownerIdentityAdmits(OwnerRow session, String actorId) {
         String recorded = session == null ? null
                 : session.owner() != null ? session.owner() : session.creator();
@@ -116,6 +131,7 @@ public class JdbcManagedActionStore
                 "Only the Session's recorded owner may answer its Shell Actions.");
     }
 
+    // 【補足】ジャーナル投影の入口（参照追跡用のマップを新規に作って下のオーバーロードへ委譲）。
     void apply(
             String tenantId,
             String workspaceId,
@@ -129,6 +145,16 @@ public class JdbcManagedActionStore
 
     void apply(String tenantId, String workspaceId, String sessionId, long firstSequence,
             int eventCount, byte[] bytes, Function<String, StoredResource> resources, Map<String, JsonNode> hostedReferences) {
+        // 【補足】処理の流れ（ジャーナル 1 行 = 1 イベント）:
+        // 1) managed_session_event_v1 の action.changed イベント以外は読み飛ばす。
+        // 2) セッション行をロックし、イベントの外枠（バージョン・連番・セッションキー）と payload を厳格に検証する。
+        //    sequence は firstSequence + 行番号と一致しなければならない（欠落・重複の検出）。
+        // 3) optionsRef が指すリソース（選択肢の本文）を読み、question か permission かを判定して項目を検証する。
+        // 4) 状態遷移を検証する: 新規は requested のみ、既存は requested → (decided / expired / cancelled) のみ。
+        // 5) decided なら決定本文（decisionRef）を検証し、受領 ID とダイジェストを作る。公開プランの
+        //    exit_plan_mode が許可された場合は、セッションのプランモードを解除する。
+        // 6) ma_session_record を INSERT / UPDATE し、参照しているリソースの参照行（ma_resource_ref）を置き換え、
+        //    公開セッションなら action.updated の公開イベントを追加する。
         int index = -1;
         for (String line : new String(bytes, StandardCharsets.UTF_8).split("\n")) {
             index++;
@@ -255,6 +281,7 @@ public class JdbcManagedActionStore
                     require(text(option.path("label")));
                 }
             }
+            // 【補足】v3 の拡張機能コマンド入力の場合は、継続情報（continuation）が同じ呼び出しを指しているかを相互に照合する。
             if (options.has("inputRef")) {
                 String inputKind = options.path("inputRef").path("kind").asText();
                 boolean command = options.path("v").asLong() == 3 && "managed-extension-command-input".equals(inputKind);
@@ -362,6 +389,8 @@ public class JdbcManagedActionStore
         }
     }
 
+    // 【補足】アクション記録が参照するリソース（選択肢・入力・継続・決定）の参照行を、いったん全削除して入れ直す。
+    // 参照行があるリソースは GC（ガベージコレクション）で消されないため、ここでの管理がリソースの寿命を決める。
     private void replaceActionReferences(String tenantId, String workspaceId, String sessionId,
             String actionId, long revision, JsonNode optionsRef, JsonNode options, JsonNode decisionRef) {
         String ownerRef = JdbcManagedExtensionRecordStore.sessionRecordOwnerRef(
@@ -388,6 +417,8 @@ public class JdbcManagedActionStore
         }
     }
 
+    // 【補足】このアクションが「公開（トップレベル）セッションのプランモード中ターンでの exit_plan_mode 承認」かを判定する。
+    // プランの承認は通常の承認より強い権限（所有者かつ OPERATOR）を要求するため、admit() でも使う。
     private boolean publicPlanExit(String tenantId, String sessionId, JsonNode options) {
         return options.path("v").asInt() == 3 && options.path("toolName").asText().equals("exit_plan_mode")
                 && jdbc.queryForObject("SELECT COUNT(*) FROM ma_turn t JOIN ma_session s ON s.tenant_id=t.tenant_id"
@@ -415,6 +446,8 @@ public class JdbcManagedActionStore
                 .findFirst();
     }
 
+    // 【補足】親セッションと、その公開子エージェントのセッションにある応答待ちアクションを新しい順に一覧する。
+    // before / beforeSession / beforeId は「前ページの最後の行」を表すカーソル（キーセットページング）。
     public List<ScopedAction> listWithChildren(String tenant, String parent, Long before,
             String beforeSession, String beforeId, int limit) {
         List<Object> args = new ArrayList<>(List.of(tenant, parent, parent));
@@ -438,6 +471,7 @@ public class JdbcManagedActionStore
                                 row.getString("decision_digest"))), args.toArray());
     }
 
+    // 【補足】1 セッション内の応答待ちアクション一覧（カーソル付きページング）。
     public List<Action> list(
             String tenantId, String sessionId, Long before, String beforeId, int limit) {
         List<Object> args = new ArrayList<>(List.of(tenantId, sessionId));
@@ -463,6 +497,15 @@ public class JdbcManagedActionStore
                 args.toArray());
     }
 
+    // 【補足】利用者の応答を受け付ける中心処理。戻り値の OperationAdmission の 2 番目の値は「既存の操作の再生（replay）か」。
+    // 手順:
+    // 1) セッション行を FOR UPDATE でロックし、所有者かどうかを先に判定する。
+    // 2) 同じ冪等キーの操作があれば再生する（内容が違えば 409）。ただし「配送失敗（予算切れ・決定期限切れ）」の場合は、
+    //    条件付きで PENDING に戻して再配送する（resurrect）か、既に同じ決定が反映済みなら COMPLETED に直す（heal）。
+    // 3) 新規なら権限を確認する（Shell の承認は所有者のみ、それ以外は所有者か Workspace の OPERATOR）。
+    // 4) 実行環境・移行フェンス・セッション状態・アクションの存在・応答内容・未終了・期限内を順に検査する。
+    // 5) ACTION_DECISION の受領記録で「1 アクションにつき決定は 1 つ」を保証する（同じ決定なら既存操作を返す）。
+    // 6) ma_operation（PENDING）と受領記録を INSERT し、アクション待ちで止めていたターンを再開可能にする（unpark）。
     @Transactional
     public OperationAdmission admit(
             String tenantId,
@@ -737,6 +780,7 @@ public class JdbcManagedActionStore
             throw new ManagedAgentException(
                     409, "action_expired", "The Action has expired.");
         }
+        // 【補足】受領記録のスコープは「セッション + アクション ID + 入力リビジョン」。同じアクションへの 2 つ目の異なる決定を防ぐ。
         String scope = ManagedSessionStore.sessionScopeKey(tenantId, sessionId);
         String actionScope = ManagedSchemaKeys.key(scope, actionId, Long.toString(o.path("inputRevision").asLong()));
         String decision = ManagedActionStore.decisionDigest(body);
@@ -772,6 +816,7 @@ public class JdbcManagedActionStore
                 sessions.findOperation(tenantId, sessionId, op).orElseThrow(), false);
     }
 
+    // 【補足】Harness 側のプロンプト ID から公開ターン ID を引く。
     public Optional<String> publicTurnId(String tenantId, String sessionId, String promptId) {
         return jdbc
                 .query(
@@ -785,6 +830,7 @@ public class JdbcManagedActionStore
                 .findFirst();
     }
 
+    // 【補足】応答操作 1 件の内容（対象アクション、応答本文、失敗コード、決定受領 ID）を読む。
     public Response response(String tenantId, String sessionId, String op) {
         return jdbc.queryForObject(
                 "SELECT action_id, request_json, failure_code, decision_receipt_id FROM"
@@ -801,6 +847,8 @@ public class JdbcManagedActionStore
                 op);
     }
 
+    // 【補足】配送対象の応答操作を最大 50 件取得する。PENDING で配送可能時刻を過ぎたものと、配送担当のリース（LEASED）が
+    // 期限切れになったもの（担当プロセスが落ちた等）を拾う。ActionResponseCoordinator の定期処理から呼ばれる。
     public List<OperationTarget> deliverable(long now) {
         return jdbc.query(
                 "SELECT tenant_id, session_id, operation_id FROM ma_operation WHERE operation_kind = 'ACTION_RESPONSE' AND ((delivery_state = 'PENDING' AND available_at <= ?) OR (delivery_state = 'LEASED' AND claim_until < " + ManagedSchemaTime.SQL_NOW + ")) AND state IN ('PENDING', 'RUNNING') ORDER BY available_at LIMIT 50",
@@ -808,6 +856,8 @@ public class JdbcManagedActionStore
                 now);
     }
 
+    // 【補足】応答が配送される前にアクション自体が終わった（決定済み・期限切れ・取り消し）ものを確定する。
+    // アクションの決定内容が応答と一致すれば COMPLETED、そうでなければアクションの終了状態に応じた失敗コードで FAILED。
     public void settleEndedResponses(long now) {
         record EndedResponse(OperationTarget target, JsonNode body, String actionState,
                 String decisionDigest, String decisionReceiptId) { }
@@ -836,6 +886,8 @@ public class JdbcManagedActionStore
         }
     }
 
+    // 【補足】配送結果を確定する。リースの所有者（owner）・世代（claim_generation）が一致し、リースが期限内の場合だけ更新する。
+    // これにより、リース切れ後に別プロセスが引き継いだ操作を、古いプロセスが誤って確定するのを防ぐ。
     @Transactional
     public void complete(
             OperationRecord op,

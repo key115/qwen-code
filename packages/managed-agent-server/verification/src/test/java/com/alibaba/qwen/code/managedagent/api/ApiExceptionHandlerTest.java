@@ -40,11 +40,21 @@ import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: api/ApiExceptionHandler（Spring の @RestControllerAdvice 相当の共通例外ハンドラー）のテスト。
+// コントローラーで発生した例外を HTTP ステータスとエラー JSON（{"error":{"code":...,"message":...}}）に変換する処理と、
+// 内部 API（/internal/...）で要求を拒否したときに出す WARN ログの内容を検証する。
+// セキュリティ上の重要点: レスポンスやログに、リクエスト本文の値・バックエンドの詳細（SECRET 相当）を漏らさないこと。
+// ログの検証は Logback の ListAppender をロガーに一時的に追加して出力イベントを捕まえる方式（下の logged() 参照）。
+// ハンドラーのメソッド（objectStore/api/runtime/invalid... 等）は Spring を起動せず直接呼び出してテストしている。
 class ApiExceptionHandlerTest {
+    // 【補足】漏れてはいけない値の目印。レスポンスやログにこの文字列が現れないことを各テストで確認する。
     private static final String SECRET = "sk_live_PRIVATE_BODY_VALUE";
+    // 【補足】スタックトレースのフレームを組み立てる際に使う、アプリケーション側の契約クラスの完全修飾名。
     private static final String CONTRACT =
             "com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract";
 
+    // 【補足】オブジェクトストレージのアクセス拒否（ACCESS_DENIED）は 403 と専用コードで返し、
+    // 原因例外のメッセージ（プロバイダー内部の診断情報）を本文に含めないことを検証する。
     @Test
     void reportsStorageAccessDeniedAsDefiniteRejectionWithoutProviderDetails() {
         var denied = new ToolPublicationStorageException(ToolPublicationStorageException.Reason.ACCESS_DENIED,
@@ -56,6 +66,7 @@ class ApiExceptionHandlerTest {
         assertThat(response.getBody().toString()).doesNotContain("private backend diagnostics");
     }
 
+    // 【補足】それ以外のストレージ障害（FAILURE）は汎用の 500 internal_error のままにし、詳細を隠すことを検証する。
     @Test
     void storageFailuresKeepTheGenericPublicResponse() {
         var failure = new ToolPublicationStorageException(ToolPublicationStorageException.Reason.FAILURE,
@@ -67,6 +78,8 @@ class ApiExceptionHandlerTest {
         assertThat(response.getBody().toString()).doesNotContain("private backend diagnostics");
     }
 
+    // 【補足】レスポンスがすでにコミット済み（SSE 等のストリーム送信を開始済み）の場合、ハンドラーは null を返して
+    // 何も書き込まないことを検証する。途中まで送ったストリームにエラー JSON を混ぜると、クライアント側の解析が壊れるため。
     @Test
     void leavesAStartedStreamAlone() {
         MockHttpServletResponse response = new MockHttpServletResponse();
@@ -81,6 +94,7 @@ class ApiExceptionHandlerTest {
         assertThat(response.getContentAsByteArray()).isEmpty();
     }
 
+    // 【補足】未対応の HTTP メソッドには 405 と、許可されたメソッドを列挙した Allow ヘッダーを返すこと（HTTP 仕様どおり）を検証する。
     @Test
     void answersMethodDispatchErrorsWith405AndTheAllowHeader() {
         var response = new ApiExceptionHandler().methodNotSupported(
@@ -96,6 +110,7 @@ class ApiExceptionHandlerTest {
                 .isEqualTo("method_not_allowed");
     }
 
+    // 【補足】未対応の Content-Type（例: text/plain）には 415 を返すことを検証する。
     @Test
     void answersContentTypeDispatchErrorsWith415() {
         var response = new ApiExceptionHandler().mediaTypeNotSupported(
@@ -109,6 +124,8 @@ class ApiExceptionHandlerTest {
                 .isEqualTo("unsupported_media_type");
     }
 
+    // 【補足】クエリパラメーターの型変換失敗（"abc" を int に）では、どのパラメーター（'limit'）が悪いかをメッセージに含めることを検証する。
+    // MethodParameter を作るために、下部のダミーメソッド sampleEndpoint(int) をリフレクションで参照している。
     @Test
     void namesTheOffendingParameterOnTypeMismatch() throws Exception {
         MethodParameter parameter = new MethodParameter(
@@ -124,6 +141,7 @@ class ApiExceptionHandlerTest {
         assertThat(errorMessage(response.getBody())).contains("'limit'");
     }
 
+    // 【補足】必須パラメーターの欠落でも、欠けたパラメーター名をメッセージに含めることを検証する。
     @Test
     void namesTheMissingParameterOnBindingFailure() {
         var response = new ApiExceptionHandler().invalidParameter(
@@ -136,6 +154,7 @@ class ApiExceptionHandlerTest {
                 .contains("'workspaceId'");
     }
 
+    // 【補足】IllegalArgumentException は本文の不正とは限らないため、「本文が不正」という固定文言で返さないことを検証する。
     @Test
     void doesNotBlameTheBodyForAnIllegalArgument() {
         var response = new ApiExceptionHandler().invalidArgument(
@@ -147,6 +166,9 @@ class ApiExceptionHandlerTest {
                 .isNotEqualTo("The request body is invalid.");
     }
 
+    // 【補足】内部 API で 3 種類の拒否（IllegalArgument / JSON 解析失敗 / Bean Validation 失敗）を起こし、
+    // それぞれ WARN で 1 行ずつ、スタックトレースなし・SECRET なしで「メソッド パス (例外名と発生箇所/項目)」が記録されることを検証する。
+    // 運用者が「どこで拒否されたか」を追えるようにしつつ、リクエスト内容は記録しないのが狙い。
     @Test
     void logsWhereAnInternalRefusalCameFromWithoutQuotingTheRequest() throws Exception {
         String grants = "/internal/managed-tool-publications/v1/sessions/s/grants";
@@ -194,6 +216,9 @@ class ApiExceptionHandlerTest {
                         + " request:ValidRange x1 (4 errors))");
     }
 
+    // 【補足】1000 件超の検証エラーや 6000 文字超のパスでも、ログ 1 行の長さに上限があることを検証する。
+    // 項目は件数の多い順に最大 5 件まで出し、残りは「…」で省略、パスは 256 文字で切って元の長さを併記する。
+    // 攻撃者が巨大なリクエストでログを溢れさせる（ログ肥大化）のを防ぐため。
     @Test
     void boundsTheLineWhateverTheRequestHolds() throws Exception {
         MethodParameter parameter = sampleParameter();
@@ -228,6 +253,7 @@ class ApiExceptionHandlerTest {
                 .hasSizeLessThan(1000);
     }
 
+    // 【補足】境界値テスト: 項目 5 件・パス 256 文字ちょうどなら省略記号「…」を付けず、6 件・257 文字で初めて付くことを検証する。
     @Test
     void marksATruncationOnlyPastItsBound() throws Exception {
         MethodParameter parameter = sampleParameter();
@@ -260,6 +286,8 @@ class ApiExceptionHandlerTest {
                 fourth -> assertThat(fourth).contains("POST " + atBound + "… (257 chars) ("));
     }
 
+    // 【補足】ヘッダー欠落・型不一致・パラメーター欠落・その他のバインド失敗について、ログにはパラメーター名だけを出し、
+    // 値（SECRET）や値を含む例外メッセージは出さないことを検証する。最後の公開パス（/v1/...）はログ対象外なので 4 行になる。
     @Test
     void logsAnInternalBindingFailureByItsParameterNotItsValue() throws Exception {
         String acquire = "/internal/managed-session-store/v1/sessions/s/writers:acquire";
@@ -304,6 +332,9 @@ class ApiExceptionHandlerTest {
                         + " (ServletRequestBindingException)");
     }
 
+    // 【補足】ログ対象の判定が、内部リスナー（ポート 4183）のルーター RoutingFilter が内部経路として通すパスの集合と
+    // 完全に一致することを検証する。%69（= "i" の URL エンコード）や ;x=1（パスパラメーター）のような表記ゆれも含めて比較する。
+    // 判定がずれると、内部経路の拒否がログに残らない／公開経路で余計なログが出る、といった不整合が起きる。
     @Test
     void logsExactlyTheRoutesTheRouterKeepsInternal() throws Exception {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -337,6 +368,9 @@ class ApiExceptionHandlerTest {
         assertThat(logged).isEqualTo(served).containsExactlyElementsOf(spellings.subList(0, 3));
     }
 
+    // 【補足】例外の発生箇所として、JDK や Spring のフレームを除いたアプリケーションのフレームを先頭から 6 件
+    // 「<」でつないで記録することを検証する。共通ヘルパー（require）だけでなく呼び出し元の検査箇所まで分かるようにするため。
+    // アプリケーションのフレームが無い場合は "at no application frame" となる。
     @Test
     void namesTheFramesFromTheThrowingHelperUpToItsCaller() {
         var nested = new IllegalArgumentException("Invalid identifier: " + SECRET);
@@ -379,6 +413,8 @@ class ApiExceptionHandlerTest {
                         + " (IllegalArgumentException at no application frame)");
     }
 
+    // 【補足】内部経路かどうかはルーティング後の（デコード済み）パスで判定するが、ログには生のパスを出すことを検証する。
+    // %0A（改行）をデコードして出すとログ行が分割され、ログ偽装（log injection）につながるため、エンコードのまま残す。
     @Test
     void classifiesTheRoutedPathButLogsTheRawOne() {
         List<ILoggingEvent> events = logged(handler -> {
@@ -407,6 +443,8 @@ class ApiExceptionHandlerTest {
                         "POST /internal;x=1/managed-session-store/v1/sessions/s/writers:acquire ("));
     }
 
+    // 【補足】拒否用の例外を作る補助メソッド。メッセージに SECRET を含めて、ログに漏れないことを確かめる材料にする。
+    // スタックトレースにはこのメソッド（ApiExceptionHandlerTest.refuse）がアプリケーションフレームとして載る。
     private static IllegalArgumentException refuse() {
         return new IllegalArgumentException("Committed publication evidence is missing: " + SECRET);
     }
@@ -423,11 +461,13 @@ class ApiExceptionHandlerTest {
                 null, "rejected: " + SECRET);
     }
 
+    // 【補足】任意のクラス名・メソッド名・行番号でスタックトレースの 1 フレームを作る補助メソッド。
     private static StackTraceElement frame(String type, String method, int line) {
         return new StackTraceElement(type, method, type.substring(type.lastIndexOf('.') + 1)
                 + ".java", line);
     }
 
+    // 【補足】Spring の例外コンストラクターが要求する MethodParameter を、ダミーメソッドの第 1 引数から作る。
     private static MethodParameter sampleParameter() throws NoSuchMethodException {
         return new MethodParameter(ApiExceptionHandlerTest.class.getDeclaredMethod(
                 "sampleEndpoint", int.class), 0);
@@ -451,10 +491,12 @@ class ApiExceptionHandlerTest {
         return logged.list.stream().filter(event -> thread.equals(event.getThreadName())).toList();
     }
 
+    // 【補足】MethodParameter の生成元にするだけのダミーメソッド（実際には呼ばれない）。
     @SuppressWarnings("unused")
     private static void sampleEndpoint(int limit) {
     }
 
+    // 【補足】以下はレスポンス本文 {"error":{"code":..., "message":...}} から値を取り出す補助メソッド。
     private static Object errorCode(Map<String, Object> body) {
         return errorField(body, "code");
     }

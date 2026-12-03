@@ -1317,6 +1317,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'default',
             // Auto-approve touch commands
+            // touch コマンドを自動承認する
             allowedTools: ['ShellTool(touch *)'],
             canUseTool: async (toolName) => {
               canUseToolCalls.push(toolName);
@@ -1358,7 +1359,11 @@ describe('Tool Control Parameters (E2E)', () => {
     );
   });
 
+  // 【補足】coreTools / excludeTools / allowedTools を組み合わせたときの動作を確認するグループ。
   describe('Combined tool control scenarios', () => {
+    // 【補足】coreTools で使えるツールを絞り、その中の write_file を allowedTools で自動承認する組み合わせ。
+    // 許可リスト外の run_shell_command は「active core tools allowlist」エラーになり、ツール定義にも載らない。
+    // allowedTools に無い read_file も実行できるのは、読み取り専用ツールは default モードでも確認不要なため【推測】。
     it(
       'should work with coreTools + allowedTools',
       async () => {
@@ -1400,8 +1405,10 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'default',
             // Limit to specific tools
+            // 使えるツールを特定のものに限定する
             coreTools: ['read_file', 'write_file', 'list_directory'],
             // Auto-approve write operations
+            // 書き込み操作を自動承認する
             allowedTools: ['write_file'],
             debug: false,
           },
@@ -1418,6 +1425,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Should use allowed tools from coreTools
+          // coreTools で許可したツールを使っているはず
           expect(toolNames).toContain('read_file');
           expect(toolNames).toContain('write_file');
 
@@ -1436,6 +1444,8 @@ describe('Tool Control Parameters (E2E)', () => {
 
           // Verify file was actually modified (content changed from original).
           // Don't assert on specific wording — the model may paraphrase.
+          // ファイルが実際に変更された（元の内容から変わった）ことを確認する。
+          // 具体的な文言では検証しない — モデルが言い換えることがあるため。
           const content = await helper.readFile('test.txt');
           expect(content).not.toBe('test');
         } finally {
@@ -1446,6 +1456,8 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】coreTools に edit を含めても excludeTools で除外すれば、edit はツール定義から消え、呼ばせても
+    // 'was declined' のエラーになることを確認する（exclude が coreTools より優先）。
     it(
       'should work with coreTools + excludeTools',
       async () => {
@@ -1485,8 +1497,10 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'yolo',
             // Allow file operations
+            // ファイル操作を許可する
             coreTools: ['read_file', 'write_file', 'edit', 'list_directory'],
             // But exclude edit
+            // ただし edit は除外する
             excludeTools: ['edit'],
             debug: false,
           },
@@ -1503,6 +1517,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Should use non-excluded tools from coreTools
+          // coreTools のうち除外されていないツールを使っているはず
           expect(toolNames).toContain('read_file');
 
           const advertisedTools = advertisedToolNames(fakeServer);
@@ -1519,6 +1534,7 @@ describe('Tool Control Parameters (E2E)', () => {
           expect(advertisedTools).not.toContain('edit');
 
           // File should still exist
+          // ファイルはまだ存在しているはず
           expect(helper.fileExists('test.txt')).toBe(true);
         } finally {
           await q.close();
@@ -1528,6 +1544,10 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】coreTools・excludeTools・allowedTools を同時に使うケース（テスト名は「3 つ全部」だが、実際のオプションは
+    // coreTools と canUseTool。【注意: 実装との差異】excludeTools / allowedTools は指定されていない）。
+    // 確認内容: 許可リスト外の edit はエラー＆ツール定義に載らない、default モードの write_file は canUseTool に
+    // 回されて allow され、ファイルが実際に書き換わる。
     it(
       'should work with all three parameters together',
       async () => {
@@ -1539,6 +1559,8 @@ describe('Tool Control Parameters (E2E)', () => {
           // The read comes back before the write: a write that needs
           // approval checks the read when approval is asked for, and the
           // shared loop asks for a batch's approvals before any call runs.
+          // read を write より前のリクエストで返す: 承認が必要な write は承認を求める時点で「先に read 済みか」を
+          // 確認し、共通のループはバッチ内のどの呼び出しを実行するよりも先に、承認をまとめて求めるため。
           if (requestIndex === 0) {
             return {
               toolCalls: [
@@ -1585,6 +1607,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'default',
             // Limit available tools
+            // 使えるツールを限定する
             coreTools: ['read_file', 'write_file', 'list_directory'],
             canUseTool: async (toolName) => {
               canUseToolCalls.push(toolName);
@@ -1608,6 +1631,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Should use allowed tools
+          // 許可されたツールを使っているはず
           expect(toolNames).toContain('read_file');
           expect(toolNames).toContain('write_file');
 
@@ -1629,10 +1653,13 @@ describe('Tool Control Parameters (E2E)', () => {
           expect(advertisedTools).not.toContain('edit');
 
           // canUseTool should be called for core write tools
+          // coreTools に含まれる書き込み系ツールでは canUseTool が呼ばれるはず
           expect(canUseToolCalls).toContain('write_file');
 
           // Verify file was actually modified (content changed from original).
           // Don't assert on specific wording — the model may paraphrase.
+          // ファイルが実際に変更された（元の内容から変わった）ことを確認する。
+          // 具体的な文言では検証しない — モデルが言い換えることがあるため。
           const content = await helper.readFile('test.txt');
           expect(content).not.toBe('test');
         } finally {
@@ -1644,7 +1671,10 @@ describe('Tool Control Parameters (E2E)', () => {
     );
   });
 
+  // 【補足】境界条件・異常系のグループ。存在しないツール名が設定に混ざっていても CLI が落ちないことを確認する
+  // （設定ファイルのタイプミスや、別バージョンの CLI 向けの設定を想定）。
   describe('Edge cases and error handling', () => {
+    // 【補足】excludeTools に存在しないツール名があっても無視され、read_file が普通に使えることを確認する。
     it(
       'should handle non-existent tool names in excludeTools',
       async () => {
@@ -1673,6 +1703,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'yolo',
             // Non-existent tool names should be ignored
+            // 存在しないツール名は無視されるはず
             excludeTools: ['non_existent_tool', 'another_fake_tool'],
             debug: false,
           },
@@ -1689,6 +1720,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Should work normally
+          // 通常どおり動作するはず
           expect(toolNames).toContain('read_file');
         } finally {
           await q.close();
@@ -1698,6 +1730,7 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】allowedTools に存在しないツール名が混ざっていても無視され、read_file が普通に使えることを確認する。
     it(
       'should handle non-existent tool names in allowedTools',
       async () => {
@@ -1726,6 +1759,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'yolo',
             // Non-existent tool names should be ignored
+            // 存在しないツール名は無視されるはず
             allowedTools: ['non_existent_tool', 'read_file'],
             debug: false,
           },
@@ -1742,6 +1776,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Should work normally
+          // 通常どおり動作するはず
           expect(toolNames).toContain('read_file');
         } finally {
           await q.close();
@@ -1752,7 +1787,12 @@ describe('Tool Control Parameters (E2E)', () => {
     );
   });
 
+  // 【補足】permissionMode と各ツールリストの優先関係を確認するグループ。
   describe('permissionMode priority interactions', () => {
+    // 【補足】permissionMode: 'plan'（計画モード: 読み取りと計画立案だけを行い、変更は一切しない）では、
+    // allowedTools に write_file があっても書き込みはされないことを確認する。
+    // 偽モデルは read_file を呼んだ後に計画テキストを返すだけなので、write_file 呼び出し自体が発生せず、
+    // canUseTool も呼ばれず、ファイルは 'original' のまま、という形で検証している。
     it(
       'permissionMode plan should block all write tools even if allowedTools is set',
       async () => {
@@ -1781,6 +1821,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'plan',
             // allowedTools should be overridden by plan mode
+            // allowedTools は plan モードによって上書き（無効化）されるはず
             allowedTools: ['write_file'],
             canUseTool: async (toolName) => {
               canUseToolCalls.push(toolName);
@@ -1803,6 +1844,7 @@ describe('Tool Control Parameters (E2E)', () => {
           assertSuccessfulCompletion(messages);
 
           // read_file should be allowed in plan mode.
+          // plan モードでも read_file は許可されるはず。
           expect(toolNames).toContain('read_file');
           const readFileResults = findToolResults(messages, 'read_file');
           expect(readFileResults.length).toBeGreaterThan(0);
@@ -1813,6 +1855,8 @@ describe('Tool Control Parameters (E2E)', () => {
 
           // write_file should NOT be called in plan mode.
           // The fake model responds with a plan after reading the file.
+          // plan モードでは write_file は呼ばれないはず。
+          // 偽モデルはファイルを読んだ後、計画（テキスト）を返す。
           expect(toolNames).not.toContain('write_file');
           expect(canUseToolCalls.length).toBe(0);
           expect(await helper.readFile('test.txt')).toBe('original');
@@ -1824,6 +1868,7 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】permissionMode: 'yolo'（すべて自動承認）であっても、excludeTools に入れたツールは拒否されることを確認する。
     it(
       'permissionMode yolo should be overridden by excludeTools',
       async () => {
@@ -1857,6 +1902,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'yolo',
             // Even in yolo mode, excludeTools should block tools
+            // yolo モードでも、excludeTools はツールをブロックするはず
             excludeTools: ['run_shell_command'],
             debug: false,
           },
@@ -1873,9 +1919,11 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Should be able to read
+          // 読み取りはできるはず
           expect(toolNames).toContain('read_file');
 
           // Shell commands should have been blocked by excludeTools
+          // シェルコマンドは excludeTools によってブロックされているはず
           const shellResults = findToolResults(messages, 'run_shell_command');
           if (shellResults.length > 0) {
             for (const result of shellResults) {
@@ -1893,7 +1941,12 @@ describe('Tool Control Parameters (E2E)', () => {
     );
   });
 
+  // 【補足】canUseTool コールバックが返す updatedInput（ツール引数の書き換え）の扱いを確認するグループ。
+  // SDK 利用者は承認時にツールの引数を修正できる（例: 書き込み先パスを安全な場所に変える）。
   describe('canUseTool updatedInput handling', () => {
+    // 【補足】canUseTool が受け取った input を記録し、file_path を 'test.txt' → './test.txt' に書き換えて allow する。
+    // 引数を受け取れていること、書き換え後もファイルが期待どおり作られることを確認する。
+    // シナリオごとに UUID 付きのサブディレクトリを cwd にして、他のケースのファイルと干渉しないようにしている。
     it(
       'should apply updatedInput from canUseTool callback',
       async () => {
@@ -1930,6 +1983,7 @@ describe('Tool Control Parameters (E2E)', () => {
             coreTools: ['write_file'],
             canUseTool: async (_toolName, input) => {
               // Modify the input before allowing
+              // 許可する前に入力（ツール引数）を書き換える
               capturedInput = { ...input };
               const modifiedInput = {
                 ...input,
@@ -1952,9 +2006,11 @@ describe('Tool Control Parameters (E2E)', () => {
           }
 
           // The input should have been captured
+          // 入力が記録されているはず
           expect(Object.keys(capturedInput).length).toBeGreaterThan(0);
 
           // The file should be modified
+          // ファイルが書き込まれているはず
           const content = await helper.readFile(`${scenarioDirName}/test.txt`);
           expect(content).toBe('new content');
         } finally {
@@ -1965,6 +2021,8 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】allowedTools のツールでは canUseTool がそもそも呼ばれないので、canUseTool が別パスへ書き換える
+    // updatedInput を返すよう作ってあっても適用されず、元のパスに書き込まれることを確認する。
     it(
       'canUseTool should not be called for allowedTools even if it would modify input',
       async () => {
@@ -2000,6 +2058,7 @@ describe('Tool Control Parameters (E2E)', () => {
             permissionMode: 'default',
             coreTools: ['write_file'],
             // write_file is in allowedTools, so canUseTool should not be called
+            // write_file は allowedTools に入っているので、canUseTool は呼ばれないはず
             allowedTools: ['write_file'],
             canUseTool: async (toolName, input) => {
               canUseToolCalled = true;
@@ -2020,9 +2079,11 @@ describe('Tool Control Parameters (E2E)', () => {
           }
 
           // canUseTool should NOT have been called for allowed tool
+          // 許可済みツールなので canUseTool は呼ばれていないはず
           expect(canUseToolCalled).toBe(false);
 
           // File should be modified (not redirected to /some/other/path.txt)
+          // ファイルは（/some/other/path.txt にリダイレクトされず）元のパスに書き込まれているはず
           const content = await helper.readFile(`${scenarioDirName}/test.txt`);
           expect(content).toBe('modified');
         } finally {
@@ -2034,7 +2095,11 @@ describe('Tool Control Parameters (E2E)', () => {
     );
   });
 
+  // 【補足】coreTools と excludeTools / allowedTools の相互作用を確認するグループ。
   describe('coreTools interaction with excludeTools and allowedTools', () => {
+    // 【補足】coreTools にも excludeTools にも edit がある場合、edit はブロックされ、list_directory は使えることを確認する。
+    // 【注意: 実装との差異】テスト名は「edit がブロックされる」だが、アサーションは list_directory が使われたことだけで、
+    // edit が拒否されたこと自体は検証していない。
     it(
       'should block tools in excludeTools even if they are in coreTools',
       async () => {
@@ -2068,6 +2133,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'yolo',
             // edit is in coreTools but also in excludeTools
+            // edit は coreTools にあるが、excludeTools にも入っている
             coreTools: ['read_file', 'write_file', 'edit', 'list_directory'],
             excludeTools: ['edit'],
             debug: false,
@@ -2085,6 +2151,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // list_directory should be used
+          // list_directory は使われているはず
           expect(toolNames).toContain('list_directory');
         } finally {
           await q.close();
@@ -2094,6 +2161,9 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】allowedTools に write_file があっても、coreTools（許可リスト）に無ければ使えないことを想定したテスト。
+    // 「自動承認」は「使用可能」より弱く、許可リストの外にあるツールを使えるようにはしない。
+    // アサーションは read_file が使われたことのみ（write_file が拒否されたことまでは検証していない）。
     it(
       'should not auto-approve tools in allowedTools if they are not in coreTools',
       async () => {
@@ -2131,6 +2201,7 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'yolo',
             // write_file is in allowedTools but NOT in coreTools
+            // write_file は allowedTools にはあるが、coreTools には無い
             coreTools: ['read_file'],
             allowedTools: ['write_file'],
             canUseTool: async (_toolName) => {
@@ -2151,6 +2222,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // read_file should be used
+          // read_file は使われているはず
           expect(toolNames).toContain('read_file');
         } finally {
           await q.close();
@@ -2160,6 +2232,8 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】coreTools: ['read_file'] と allowedTools: ['Read(b.txt)'] の組み合わせで、使われたツールが read_file だけで
+    // あることを確認する（allowedTools のパターンが許可リスト外のツールを追加しない）。
     it(
       'should prioritize coreTools as whitelist over allowedTools',
       async () => {
@@ -2194,8 +2268,10 @@ describe('Tool Control Parameters (E2E)', () => {
             cwd: testDir,
             permissionMode: 'yolo',
             // coreTools is the whitelist - only these tools can be used
+            // coreTools はホワイトリスト — ここにあるツールだけが使える
             coreTools: ['read_file'],
             // allowedTools pattern that would match b.txt
+            // b.txt に一致する allowedTools のパターン
             allowedTools: ['Read(b.txt)'],
             debug: false,
           },
@@ -2212,9 +2288,12 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // read_file should be used (in coreTools)
+          // read_file は使われているはず（coreTools にあるため）
           expect(toolNames).toContain('read_file');
 
           // Only read_file should be used, not other tools
+          // 使われたのは read_file だけで、他のツールは使われていないはず
+          // 【補足】Set で重複を除いてから配列に戻し、ツール名の種類だけを比較している。
           const uniqueTools = Array.from(new Set(toolNames));
           expect(uniqueTools).toEqual(['read_file']);
         } finally {
@@ -2226,7 +2305,16 @@ describe('Tool Control Parameters (E2E)', () => {
     );
   });
 
+  // 【補足】prompt に非同期ジェネレーター（ストリーミング入力）を渡した場合でも canUseTool が正しく働くかを
+  // 確認するグループ。ストリーミング入力では CLI の stdin が開いたままになり、権限確認の制御リクエストと
+  // ユーザー発話が同じ経路を流れるため、文字列プロンプトとは別に検証している。
+  // ジェネレーターは 1 通送った後 resultWaiter で result を待つ: 先に終了すると入力ストリームが閉じ、
+  // 権限確認のやり取りができなくなるため。
+  // 偽サーバーは stream が true でないリクエスト（メモリー選択などの補助呼び出し）には空の JSON を返し、
+  // ストリーミングリクエストだけを数えて「1 回目 read → 2 回目 write → 以降 Done.」と応答する。
   describe('canUseTool with asyncGenerator prompt', () => {
+    // 【補足】allowedTools: [] の default モードで、write_file について canUseTool が呼ばれ、allow によって
+    // 書き込みが実行されることを確認する。
     it(
       'should invoke canUseTool callback when using asyncGenerator as prompt',
       async () => {
@@ -2273,6 +2361,7 @@ describe('Tool Control Parameters (E2E)', () => {
         }, FAKE_SERVER_OPTIONS);
 
         // Create an async generator that yields a single message
+        // メッセージを 1 通だけ yield する非同期ジェネレーターを作る
         async function* createPrompt(): AsyncIterable<SDKUserMessage> {
           yield {
             type: 'user',
@@ -2321,6 +2410,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Both tools should have been executed
+          // 両方のツールが実行されているはず
           expect(toolNames).toContain('read_file');
           expect(toolNames).toContain('write_file');
 
@@ -2338,6 +2428,10 @@ describe('Tool Control Parameters (E2E)', () => {
           // sandboxed environments where the file write may not be
           // observable from the test process by the time we check it, and
           // is model-agnostic (the model may paraphrase the content).
+          // write_file の呼び出し自体が、元とは異なる内容を要求していたことを確認する。
+          // 後からファイルを読み直すのではなくツール呼び出しの引数で検証するのは、サンドボックス環境では
+          // 確認時点でファイルの書き込みがテストプロセスから見えないことがあって不安定になるのを避けるため。
+          // また、モデルに依存しない検証にもなる（モデルが内容を言い換えることがあるため）。
           const writeFileCalls = findToolCalls(messages, 'write_file');
           expect(writeFileCalls.length).toBeGreaterThan(0);
           const writtenContent = writeFileCalls.some((tc) => {
@@ -2356,6 +2450,8 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】canUseTool が write_file に deny を返すと、ツール結果が「[Operation Cancelled] Reason: <message>」になり、
+    // ファイルが変更されないことを確認する。read_file には input をそのまま返して allow する。
     it(
       'should deny tool when canUseTool returns deny with asyncGenerator prompt',
       async () => {
@@ -2398,6 +2494,7 @@ describe('Tool Control Parameters (E2E)', () => {
         }, FAKE_SERVER_OPTIONS);
 
         // Create an async generator that yields a single message
+        // メッセージを 1 通だけ yield する非同期ジェネレーターを作る
         async function* createPrompt(): AsyncIterable<SDKUserMessage> {
           yield {
             type: 'user',
@@ -2407,6 +2504,8 @@ describe('Tool Control Parameters (E2E)', () => {
               // Read-first instruction satisfies prior-read enforcement
               // so the deny path is exercised by canUseTool, not by the
               // write tool's pre-write guard.
+              // 「先に読む」指示によって prior-read（書き込み前に読んだか）の強制チェックを満たすので、
+              // 拒否の経路は write ツールの書き込み前ガードではなく canUseTool によって検証される。
               content: 'Read test.txt and then write "modified" to it.',
             },
             parent_tool_use_id: null,
@@ -2431,6 +2530,7 @@ describe('Tool Control Parameters (E2E)', () => {
               }
               // Pass-through: empty `updatedInput` would erase
               // file_path and break the read_file call.
+              // 入力をそのまま返す: 空の `updatedInput` を返すと file_path が消え、read_file の呼び出しが壊れる。
               return { behavior: 'allow', updatedInput: input };
             },
             debug: false,
@@ -2452,11 +2552,16 @@ describe('Tool Control Parameters (E2E)', () => {
           // EDIT_REQUIRES_PRIOR_READ instead of the canUseTool deny
           // message we are asserting on below — fail fast with a
           // clear signal instead of a confusing toContain mismatch.
+          // 「先に読む」依存関係を明示的に確認する: モデルが read_file を飛ばしていたら、prior-read の強制
+          // チェックにより、下で検証する canUseTool の拒否メッセージではなく EDIT_REQUIRES_PRIOR_READ が
+          // 出てしまう。分かりにくい toContain の不一致ではなく、明確な原因で早めに失敗させるため。
           const toolCalls = findToolCalls(messages);
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
           expect(toolNames).toContain('read_file');
 
           // write_file should have been attempted but stream was closed
+          // write_file は試みられたが、ストリームが閉じられた（キャンセルされた）はず
+          // 【補足】実際のアサーションは「canUseTool の deny 理由付きで Operation Cancelled になった」こと。
           const writeFileResults = findToolResults(messages, 'write_file');
           expect(writeFileResults.length).toBeGreaterThan(0);
           for (const result of writeFileResults) {
@@ -2466,6 +2571,7 @@ describe('Tool Control Parameters (E2E)', () => {
           }
 
           // File content should remain unchanged (because write was denied)
+          // 書き込みが拒否されたので、ファイル内容は変わっていないはず
           const content = await helper.readFile('test.txt');
           expect(content).toBe(INITIAL_CONTENT);
         } finally {
@@ -2476,6 +2582,9 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】2 ターンの会話（1 ターン目: 読む、2 ターン目: 追記する）で、2 ターン目の write_file に canUseTool が
+    // 呼ばれ、ファイルが実際に更新されることを確認する。偽サーバーはリクエスト順ではなく会話履歴の内容で応答を
+    // 切り替える（'write-data' 済み → Done、'Now append' あり → write、'read-data' 済み → Done、それ以外 → read）。
     it(
       'should support multi-turn conversation with canUseTool using asyncGenerator',
       async () => {
@@ -2521,6 +2630,7 @@ describe('Tool Control Parameters (E2E)', () => {
         }, FAKE_SERVER_OPTIONS);
 
         // Create an async generator that yields multiple messages
+        // 複数のメッセージを yield する非同期ジェネレーターを作る（各ターンの result を待ってから次を送る）
         async function* createMultiTurnPrompt(): AsyncIterable<SDKUserMessage> {
           const sessionId = crypto.randomUUID();
 
@@ -2562,6 +2672,9 @@ describe('Tool Control Parameters (E2E)', () => {
               // Pass-through: empty `updatedInput` would erase
               // file_path on the SDK→CLI boundary
               // (permissionController.ts:444 truthy-replaces args).
+              // 入力をそのまま返す: 空の `updatedInput` を返すと、SDK→CLI の境界で file_path が消えてしまう
+              // （permissionController.ts:444 が、updatedInput が truthy なら引数を丸ごと置き換えるため）。
+              // 【補足】空オブジェクト {} も JS では truthy なので、「空なら元の引数を使う」とはならない点に注意。
               return { behavior: 'allow', updatedInput: input };
             },
             debug: false,
@@ -2582,6 +2695,7 @@ describe('Tool Control Parameters (E2E)', () => {
           const toolNames = toolCalls.map((tc) => tc.toolUse.name);
 
           // Should have read_file and write_file calls
+          // read_file と write_file の呼び出しがあるはず
           expect(toolNames).toContain('read_file');
           expect(toolNames).toContain('write_file');
 
@@ -2611,7 +2725,20 @@ describe('Tool Control Parameters (E2E)', () => {
   // model request and run through the normal approval flow. Shrinking the
   // eager surface is `tools.eager`'s job, which demotes (never removes)
   // unlisted tools — still discoverable and loadable via tool_search.
+  //
+  // 日本語
+  // #10075 の回帰防止: 既存の `permissions.allow` 設定が、そのルールでカバーされていない組み込みツールを
+  // 削除・格下げ・隠蔽してはならない（0.22.1 ではそれらが登録解除され、/tools に表示されず、tool_search でも
+  // 見つからず、呼び出し時に権限エラーになっていた）。分離後の `permissions.allow` は純粋に「自動承認」だけを
+  // 意味し、ツールレジストリ（登録）を制限しない。`tools.eager` が無ければ、カバーされていないツールも
+  // モデルへの通常（eager）リクエストに載ったまま、通常の承認フローで実行される。eager に載せるツールを
+  // 減らすのは `tools.eager` の役割で、一覧に無いツールは格下げ（遅延扱い）されるだけで削除はされない
+  // — tool_search で引き続き発見・読み込みできる。
+  // 【補足】用語: eager ツール＝最初からモデルへのツール定義に含めるもの。遅延（deferred）ツール＝定義を
+  // 省いてトークンを節約し、モデルが tool_search で検索して tool_call 経由で呼び出すもの。
   describe('permissions.allow from settings never removes built-in tools (#10075)', () => {
+    // 【補足】permissions.allow が read_file とシェルだけをカバーする設定でも、カバー外の write_file / edit が
+    // (a) モデルへのツール定義に載り、(b) yolo モードで呼ばせると権限エラーにならず実行されることを確認する。
     it(
       'keeps uncovered tools registered, advertised, and callable',
       async () => {
@@ -2620,6 +2747,8 @@ describe('Tool Control Parameters (E2E)', () => {
             fastModel: 'openai:fake-model',
             // Covers read_file + shell family only — write_file/edit stay
             // uncovered, exactly the reporter's configuration shape.
+            // read_file とシェル系だけをカバーする — write_file/edit はカバー外のまま。
+            // 不具合の報告者の設定とまったく同じ形。
             permissions: { allow: ['ReadFile', 'Shell'] },
           },
         });
@@ -2637,6 +2766,8 @@ describe('Tool Control Parameters (E2E)', () => {
                 // Uncovered by the allow rules — before the fix this was
                 // permission-errored ("not covered by any permissions.allow
                 // rule"), now it must run through the normal approval flow.
+                // allow ルールでカバーされていない — 修正前はこれが権限エラー（"not covered by any
+                // permissions.allow rule"）になっていたが、今は通常の承認フローで実行されなければならない。
                 fakeToolCall(
                   'write_file',
                   {
@@ -2671,6 +2802,8 @@ describe('Tool Control Parameters (E2E)', () => {
 
           // No tools.eager set — the allow rules demote NOTHING: covered
           // and uncovered tools alike ride in the eager request (#10075).
+          // tools.eager は未設定 — allow ルールは何も格下げしない: カバー内・カバー外のツールのどちらも
+          // eager リクエストに載る（#10075）。
           const advertisedTools = advertisedToolNames(fakeServer);
           expect(advertisedTools).toContain('read_file');
           expect(advertisedTools).toContain('write_file');
@@ -2678,6 +2811,7 @@ describe('Tool Control Parameters (E2E)', () => {
 
           // Capability side (#10075): the uncovered tool executes instead
           // of being permission-errored.
+          // 実行能力の側面（#10075）: カバー外のツールが権限エラーにならず実行される。
           const toolNames = findToolCalls(messages).map(
             (tc) => tc.toolUse.name,
           );
@@ -2697,6 +2831,9 @@ describe('Tool Control Parameters (E2E)', () => {
       TEST_TIMEOUT,
     );
 
+    // 【補足】tools.eager に ReadFile と Shell だけを指定すると、write_file / edit はモデルへのツール定義から外れる
+    // （遅延ツールになる）が、登録自体は残っているので、tool_search（'select:write_file'）で読み込んだ後に
+    // write_file を呼べば正常に実行されることを確認する。流れ: 1 回目 tool_search → 2 回目 write_file → Done。
     it(
       'tools.eager defers uncovered tools; tool_search still discovers and loads them',
       async () => {
@@ -2705,6 +2842,8 @@ describe('Tool Control Parameters (E2E)', () => {
             fastModel: 'openai:fake-model',
             // The eager/deferred boundary is driven solely by tools.eager;
             // the allow rules play no part in it (#10075).
+            // eager と遅延（deferred）の境界は tools.eager だけで決まり、
+            // allow ルールはそれに一切関与しない（#10075）。
             permissions: { allow: ['ReadFile', 'Shell'] },
             tools: { eager: ['ReadFile', 'Shell'] },
           },
@@ -2714,6 +2853,7 @@ describe('Tool Control Parameters (E2E)', () => {
           if (requestIndex === 0) {
             // The model does not see write_file in the eager request; it
             // discovers it on demand via tool_search.
+            // モデルには eager リクエストで write_file が見えないので、必要になったときに tool_search で見つける。
             return {
               toolCalls: [
                 fakeToolCall(
@@ -2761,6 +2901,7 @@ describe('Tool Control Parameters (E2E)', () => {
 
           // Schema-shrink side (#9827): unlisted built-ins stay out of the
           // eager request while remaining registered.
+          // スキーマ縮小の側面（#9827）: 一覧に無い組み込みツールは、登録されたまま eager リクエストからは外れる。
           const advertisedTools = advertisedToolNames(fakeServer);
           expect(advertisedTools).toContain('read_file');
           expect(advertisedTools).not.toContain('write_file');
@@ -2768,11 +2909,13 @@ describe('Tool Control Parameters (E2E)', () => {
 
           // tool_search loads the deferred tool (it must be registered, or
           // the lookup would report it missing).
+          // tool_search が遅延ツールを読み込む（登録されていなければ、検索で「見つからない」と報告されるはず）。
           const searchResults = findToolResults(messages, 'tool_search');
           expect(searchResults.length).toBeGreaterThan(0);
           expect(searchResults[0].isError).toBe(false);
 
           // After discovery the tool executes normally.
+          // 発見された後は、そのツールが通常どおり実行される。
           const writeResults = findToolResults(messages, 'write_file');
           expect(writeResults.length).toBeGreaterThan(0);
           for (const result of writeResults) {

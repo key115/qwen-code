@@ -13,6 +13,21 @@
 //! CDP 固有の仕組みは [`super::engine`] が提供する。すべての
 //! 構造化出力は `{"status": "ok" | "refused", ...}` という共通形式を使う。
 
+// 【補足】このファイルの役割: AI エージェント（MCP クライアント）から呼べる「ブラウザー操作ツール」群の
+// 定義と実装。各ツールは `Tool` トレイト（Java のインターフェースに相当）を実装した構造体で、
+//   - `new()` でツール名・説明文・JSON Schema（入力引数の仕様）を `ToolDef` に詰め、
+//   - `invoke()` で引数を検証 → エンジン（engine.rs の BrowserEngine）経由で CDP を操作 → 結果を返す。
+// 収録ツール: get_browser_state（状態取得・バインド）、browser_prepare（CDP を使える状態にする準備）、
+// browser_navigate（ページ移動）、browser_click、browser_type（文字入力）、browser_dialog
+// （alert/confirm 等への応答）、browser_set_input_files（ファイルアップロード）。
+// download.rs / pointer.rs のツールも `register_browser_tools()` でまとめて登録する。
+// 呼び出し元: 各 OS クレート（platform-macos/src/tools/mod.rs、platform-linux/src/tools/impl_.rs、
+// platform-windows/src/tools/impl_.rs）が `register_browser_tools()` を呼ぶ。
+// 共通方針: 対象（ターゲット・タブ・要素参照）が厳密に確認できない場合は推測せず
+// `{"status": "refused", "code": ...}` を返し、AI 側に get_browser_state のやり直し等を促す。
+// Rust 構文メモ: `async fn` + `#[async_trait]` はトレイト内で非同期メソッドを書くためのマクロ。
+// `match x { Ok(v) => v, Err(e) => return e }` は「エラーなら即座にそれを返す」定型句で多用される。
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -80,6 +95,8 @@ fn require_explicit_session(args: &Value) -> Result<String, ToolResult> {
     Ok(sid)
 }
 
+// 【補足】以下の schema_* は複数ツールの JSON Schema で共有する引数定義。説明文（description）は
+// LLM が読むので、「不透明な ID であり CDP の ID ではない」等の使い方の注意を含めている。
 fn schema_target_id() -> Value {
     json!({
         "type": "string",
@@ -104,6 +121,13 @@ fn schema_ref() -> Value {
     })
 }
 
+// 【補足】保護リソース（ログイン済みブラウザーなど、ユーザーの同意が必要なもの）の所有者判定。
+// `Tool::protected_resource_ownership()` の実装として各ツールから呼ばれ、同意（consent）機構が
+// 「ユーザーの確認を省略してよいか」を決めるのに使う。
+// - 対象 PID がこのセッションでドライバー自身が起動した使い捨てブラウザーなら DriverOwned（確認省略可）。
+// - それ以外（session 未指定、ターゲット不明、ユーザーの既存ブラウザー）は安全側に倒して UserOwned。
+// PID は引数の pid、なければ target_id をストアから引いて得る。`let ... else { return ... };` は
+// パターンに合わなければ早期リターンする Rust の構文。
 pub(crate) fn browser_resource_ownership(
     engine: &BrowserEngine,
     args: &Value,
@@ -134,6 +158,16 @@ pub(crate) fn browser_resource_ownership(
     }
 }
 
+// 【補足】同意を求める／検証する対象リソースの「範囲（scope）」を JSON で組み立てる。
+// `Tool::protected_resource_scope()` の実装として get_browser_state / browser_navigate / browser_click /
+// browser_type / browser_dialog などから呼ばれる。手順:
+//   1. session・target_id・tab_id がすべて明示されていなければエラー（範囲を確定できないため）。
+//   2. engine.attest_protected_tab() で、そのタブが今も同じブラウザー・同じ文書であることを確認し、
+//      現在のオリジン（live_origin）を取得する。
+//   3. ナビゲーションなら移動先 URL のオリジン（requested_origin）も含める。
+//   4. ツール名から操作の分類（action_class: 閲覧 / 遷移 / ダイアログ応答 / 入力）を決める。
+// こうして作った JSON がユーザーへの承認要求や承認済み範囲との照合に使われ、承認後に別タブ・
+// 別サイトへ操作が流用されることを防ぐ。
 pub(crate) async fn browser_protected_resource_scope(
     engine: &BrowserEngine,
     args: &Value,
@@ -212,6 +246,8 @@ pub(crate) async fn browser_protected_resource_scope(
     Ok(Some(resource))
 }
 
+// 【補足】semantic_v2 スナップショットの 1 要素を AI 向けの JSON に変換する。内部の backendNodeId は
+// 含めず、外部参照 `ref`・役割（role）・名前・可能な操作などだけを公開する。
 fn semantic_ref_value(listed: &super::engine::SemanticListedRef) -> Value {
     json!({
         "ref": listed.external,
@@ -225,6 +261,10 @@ fn semantic_ref_value(listed: &super::engine::SemanticListedRef) -> Value {
     })
 }
 
+// 【補足】include_screenshot 指定時に、ツール結果へタブのスクリーンショット（PNG）を付け加える。
+// 画像は content の先頭に入れ、構造化出力には座標系（ビューポートの CSS ピクセル）や
+// 画像ピクセル→CSS ピクセルの倍率を載せる。AI が画像上の位置を操作座標に換算するために必要。
+// "tab_activation": "not_requested" は、撮影のためにタブ切替や前面化をしていないことの明示。
 fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot) -> ToolResult {
     if let Some(structured) = result.structured_content.as_mut() {
         structured["screenshot"] = json!({
@@ -254,6 +294,13 @@ fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot)
 // ── get_browser_state ────────────────────────────────────────────────────────
 // ブラウザーの状態を取得する get_browser_state。
 
+// 【補足】get_browser_state ツール。ブラウザー操作の入口で、2 つのモードがある。
+//   - バインドモード（pid + window_id）: ネイティブウィンドウを CDP ターゲットに対応付け、
+//     セッション限定の target_id と tab_id 群を発行する。以降のツールはこれらの ID を使う。
+//   - スナップショットモード（target_id + tab_id）: ページ内の操作可能な要素を列挙し、
+//     `p<snapshot>:<index>` 形式の参照（ref）を発行する。browser_click などはこの ref を受け取る。
+// 読み取り専用（read_only: true）で、CDP が使えない場合も自動セットアップはせず
+// browser_requires_setup で拒否し、browser_prepare の利用を促す。
 pub struct GetBrowserStateTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -340,6 +387,8 @@ impl Tool for GetBrowserStateTool {
         adapter_id: &str,
         args: &Value,
     ) -> Result<Option<Value>, String> {
+        // 【補足】閲覧も保護対象とするアダプター（private_observation）で、かつスナップショットモード
+        // （target_id あり）のときだけ同意範囲を返す。バインドモードや通常アダプターでは範囲なし（None）。
         if adapter_id == "private_observation"
             && args.get("target_id").and_then(Value::as_str).is_some()
         {
@@ -367,6 +416,11 @@ impl Tool for GetBrowserStateTool {
                     .to_tool_result()
                 }
             };
+            // 【補足】スナップショット形式の選択と引数検証。
+            // - dom_refs_v1（既定・互換用）: 操作可能な DOM 要素の平坦なリスト。
+            // - semantic_v2: アクセシビリティ情報・レイアウト・可視性を統合したアウトラインと型付き ref。
+            //   scope_ref（部分木に限定）、query（名前やテキストで絞り込み）、continuation（続きの取得）は
+            //   semantic_v2 専用なので、v1 で指定されたらエラーにする。
             let snapshot_format = args
                 .opt_str("snapshot_format")
                 .unwrap_or_else(|| "dom_refs_v1".into());
@@ -544,6 +598,10 @@ impl Tool for GetBrowserStateTool {
             Err(e) => return e,
         };
 
+        // 【補足】engine.bind_native() がネイティブウィンドウと CDP ウィンドウを照合してターゲットを発行する。
+        // 結果の binding_quality が "exact" のときだけ mutation_allowed=true（クリック等が可能）。
+        // "heuristic"（タイトル一致のみ）は読み取り専用。binding_route は CDP のウィンドウ単位で対応付けたか、
+        // 埋め込み型の単一ページ（Electron 等）として対応付けたかを示す。
         let transport_session = args.opt_str("_transport_session_id");
         match self
             .engine
@@ -595,6 +653,14 @@ impl Tool for GetBrowserStateTool {
 // ── browser_prepare ──────────────────────────────────────────────────────────
 // ブラウザーを準備する browser_prepare。
 
+// 【補足】browser_prepare ツール。対象ブラウザーで CDP（DevTools エンドポイント）を使える状態にする。
+// get_browser_state が browser_requires_setup で拒否したときに AI が呼ぶ想定。方式は大きく 3 つ:
+//   1. 既にエンドポイントがあれば、副作用なしで検出して返す。
+//   2. allow_launch=true なら、ユーザーのプロファイルに触れず分離プロファイルの別ブラウザーを起動する。
+//   3. strategy.kind=existing_profile なら、ユーザーの既存プロファイルに接続する。これは起動時の
+//      明示的な許可（--grant existing-profile 等）が必要で、MCP 側の通常の承認だけでは許可されない。
+// 画面に見える副作用（タブを開いた等）はすべて side_effects として報告し、曖昧な状況は拒否する。
+// destructive: true / open_world: true は MCP のツール注釈で、クライアントに注意喚起させるための宣言。
 pub struct BrowserPrepareTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -675,6 +741,9 @@ impl Tool for BrowserPrepareTool {
             Ok(session) => session,
             Err(error) => return error,
         };
+        // 【補足】profile / strategy は任意の JSON オブジェクト。`serde_json::from_value` で platform.rs の
+        // 型付き構造体（PrepareProfile / PrepareStrategy）へ変換し、形が不正なら即エラーにする
+        // （Java で Jackson の readValue に失敗したら 400 を返すのと同じ発想）。
         let profile = match args.get("profile") {
             None | Some(Value::Null) => None,
             Some(value) => match serde_json::from_value::<PrepareProfile>(value.clone()) {
@@ -704,6 +773,8 @@ impl Tool for BrowserPrepareTool {
             profile,
             allow_launch: args.opt_bool("allow_launch").unwrap_or(false),
         };
+        // 【補足】実際の準備処理（検出・起動・既存プロファイル接続の判断）は engine.rs の prepare_browser() が行う。
+        // allow_launch は未指定なら false（勝手にブラウザーを起動しない安全側の既定値）。
         match self.engine.prepare_browser(request).await {
             Ok(outcome) => {
                 let prepared = outcome.endpoint.is_some();
@@ -737,6 +808,8 @@ impl Tool for BrowserPrepareTool {
 // ── browser_navigate ─────────────────────────────────────────────────────────
 // ブラウザーのページを移動する browser_navigate。
 
+// 【補足】browser_navigate ツール。厳密にバインド済みのタブを指定 URL に移動させる（CDP の Page.navigate）。
+// 移動すると古い文書の要素参照は無意味になるため、成功時にそのタブのスナップショットを全破棄する。
 pub struct BrowserNavigateTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -793,6 +866,8 @@ impl Tool for BrowserNavigateTool {
         adapter_id: &str,
         args: &Value,
     ) -> Result<Option<Value>, String> {
+        // 【補足】同意・承認の仕組みで「ブラウザー入力」を保護対象とするアダプター（browser_bound_input）の
+        // 場合だけ、所有者判定・承認範囲を返す。他のアダプターでは保護リソースとして扱わない。
         if adapter_id == "browser_bound_input" {
             browser_protected_resource_scope(&self.engine, args, "browser_navigate").await
         } else {
@@ -813,6 +888,8 @@ impl Tool for BrowserNavigateTool {
             Ok(s) => s,
             Err(e) => return e,
         };
+        // 【補足】スキームを http/https/about に限定する。file: や javascript: などを許すと、ローカルファイルの
+        // 読み取りやページ内スクリプト実行に悪用されうるため（セキュリティ上の制限）。
         let lower = url.to_ascii_lowercase();
         if !(lower.starts_with("http://")
             || lower.starts_with("https://")
@@ -823,6 +900,12 @@ impl Tool for BrowserNavigateTool {
             ));
         }
 
+        // 【補足】変更系ツール共通の 2 段階チェック。
+        //   1. lock_mutation(): 実際の CDP ターゲット単位で「再検証→送信→確認」を直列化するロックを取る。戻り値のガードは変数 `_mutation` が
+        //      スコープを抜けるまで保持され、関数終了時に自動解放される（RAII）。`_` 始まりの名前は
+        //      「使わないが保持はする」意味で、`_` 単体にすると即座に破棄されてしまうので注意。
+        //   2. revalidate_for_mutation(): バインド時の証拠（PID・プロセス同一性・エンドポイント所有者・
+        //      ウィンドウ対応・exact 品質）を再確認し、CDP 接続とタブのセッションを得る。
         let _mutation = match self
             .engine
             .lock_mutation(&session, &target_id, &tab_id)
@@ -874,6 +957,12 @@ impl Tool for BrowserNavigateTool {
 // ── browser_click ────────────────────────────────────────────────────────────
 // ブラウザー上でクリックする browser_click。
 
+// 【補足】browser_click ツール。要素参照（ref）か座標（x, y）でクリックする。入力経路は 2 種類:
+//   - trusted（既定）: CDP の Input.dispatchMouseEvent で、人が操作したのと同じ「信頼された」イベントを送る。
+//     ブラウザーを前面に出さないと届かない環境では、前面化せずに拒否する（ユーザーの作業を邪魔しないため）。
+//   - dom_event: JavaScript の el.click() を呼ぶ合成イベント。バックグラウンドで確実に送れるが、
+//     isTrusted=false なので無視するコントロールもあり、「送った」ことしか保証しない。
+// どちらも ref を使う場合は、フレーム/文書の同一性を再確認してから操作する。
 pub struct BrowserClickTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -965,6 +1054,8 @@ impl Tool for BrowserClickTool {
             Ok(s) => s,
             Err(e) => return e,
         };
+        // 【補足】引数の組み合わせ検証。ref と座標のどちらか（両方でも可、その場合 ref 優先）が必須で、
+        // 座標は x と y をそろえる。dom_event は要素オブジェクトが必要なので ref 必須。
         let route = args
             .opt_str("input_route")
             .unwrap_or_else(|| "trusted".into());
@@ -1006,6 +1097,9 @@ impl Tool for BrowserClickTool {
             Ok(v) => v,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        // 【補足】独立したブラウザーウィンドウ（cdp_window_id あり）に trusted 入力を送るとき、プラットフォームが
+        // 「背面のままでは信頼入力を届けられない」制約を報告したら、送信を試みる前に拒否する。
+        // 拒否の detail で代替手段（dom_event + ref）を提示し、AI が自分で切り替えられるようにする。
         if route == "trusted" && validated.record.cdp_window_id.is_some() {
             if let Some(limitation) = self
                 .engine
@@ -1043,6 +1137,8 @@ impl Tool for BrowserClickTool {
                     Ok(entry) => entry,
                     Err(refusal) => return refusal.to_tool_result(),
                 };
+                // 【補足】semantic_v2 の ref は「可能な操作」を宣言している。click を宣言していない要素
+                // （例: ただの見出しテキスト）へのクリックは誤操作とみなして拒否する。旧形式の ref は制限なし。
                 if entry.semantic && !entry.actions.contains(&BrowserActionKind::Click) {
                     return BrowserRefusal::new(
                         BrowserRefusalCode::BrowserActionUnavailable,
@@ -1079,6 +1175,11 @@ impl Tool for BrowserClickTool {
         // dom_event route: explicit opt-in only.
         // dom_event の経路は明示的に選択した場合に限る。
         if route == "dom_event" {
+            // 【補足】dom_event 経路の手順:
+            //   1. DOM.resolveNode で backendNodeId を JavaScript オブジェクト（objectId）に変換。失敗なら stale。
+            //   2. （視覚効果のみ）要素を画面内にスクロールし、中心座標にカーソル演出を表示。
+            //   3. Runtime.callFunctionOn でその要素の this.click() を実行。
+            // 結果は effect: "unverifiable" とし、AI に状態を取り直して結果を確認するよう促す。
             let backend = backend_node_id.expect("checked above");
             let resolved = match conn
                 .call(
@@ -1222,6 +1323,14 @@ impl Tool for BrowserClickTool {
             (None, None) => unreachable!("validated above"),
         };
 
+        // 【補足】trusted 経路の手順:
+        //   1. クリック位置にカーソル演出を表示（ユーザーに何をしたか見せるため）。
+        //   2. Emulation.setFocusEmulationEnabled(true) で、背面のタブでもフォーカスがあるように振る舞わせる。
+        //      25ms 待ってから送信する（設定の反映待ち）。
+        //   3. mousePressed → mouseReleased の 2 イベントを送る（＝1 回の左クリック）。
+        //   4. 成否にかかわらずフォーカスエミュレーションを解除する（Java の finally に相当する後片付け）。
+        //   5. 送信失敗なら拒否（合成イベントへ勝手に切り替えない）。解除だけ失敗した場合は、クリックが
+        //      届いたか不明なので retryable: false で返し、二重クリックの自動再試行を防ぐ。
         self.engine
             .visualize_browser_action(
                 &session,
@@ -1319,6 +1428,9 @@ impl Tool for BrowserClickTool {
 /// Center of the content quad from a `DOM.getBoxModel` result.
 ///
 /// `DOM.getBoxModel` の結果に含まれる、コンテンツ領域を表す四角形の中心。
+///
+/// 【補足】CDP の content クアッドは [x1, y1, x2, y2, x3, y3, x4, y4] の 8 数値（4 頂点）。4 点の平均を
+/// 中心とする（要素が回転・変形していても概ね中央を指す）。形式が想定外なら None。
 fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
     let quad = box_model.get("model")?.get("content")?.as_array()?;
     if quad.len() < 8 {
@@ -1344,6 +1456,11 @@ fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
 /// 編集可能かどうかは、参照先のノードそのもの（`this`）に対して調べる。ノード自身の
 /// ルート（Document または ShadowRoot）を基準にフォーカスを検証するため、メインフレーム、
 /// 合成されたシャドウ DOM、同一プロセスの iframe、OOPIF の子文書で同様に動作する。
+///
+/// 【補足】これは Rust 側の文字列定数で、中身はブラウザー内で実行される JavaScript 関数。
+/// CDP の Runtime.callFunctionOn に渡すと、`this` が対象要素になる。true を返す条件は
+/// 「その要素にフォーカスがあり、かつ編集可能（contentEditable、または無効/読取専用でない
+/// textarea・テキスト系 input）」。行末の `\` は Rust の文字列内改行の継続記号。
 const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
     const root = this.getRootNode(); \
     const active = ('activeElement' in root) ? root.activeElement : null; \
@@ -1356,6 +1473,8 @@ const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
         .includes((this.type || 'text').toLowerCase()); \
 }";
 
+// 【補足】enter_focus_emulation() のポーリングで使う JavaScript。文書自体がフォーカスを持ち（hasFocus）、
+// かつ対象要素がアクティブ要素になっていれば true。背面タブでも入力を受け付ける準備ができた合図。
 const FOCUS_EMULATION_READY_CHECK: &str = "function() { \
     const root = this.getRootNode(); \
     const active = ('activeElement' in root) ? root.activeElement : null; \
@@ -1408,6 +1527,10 @@ const SELECT_ALL_IN_ELEMENT: &str = "function() { \
 /// どちらもキャレットの位置に挿入する。明示的に選択しなければ、すでにテキストを
 /// 含むフィールドの値を設定できず、新しい値は古い値の後ろにつながる。どちらの経路も
 /// 現在の選択部分は置換するため、あらかじめ全選択すれば、挿入操作で値全体を設定できる。
+///
+/// 【補足】browser_type で replace=true のときに呼ばれる。戻り値は選択した文字数（Ok）か、
+/// 選択できない要素だったときのエラー文（Err）。`Result<T, String>` は Java の
+/// 「値を返すか例外を投げる」を戻り値で表したもの。`?` はエラーなら即座に呼び出し元へ返す。
 async fn select_all_in_element(
     conn: &CdpConnection,
     cdp: &str,
@@ -1444,6 +1567,13 @@ async fn select_all_in_element(
 /// 完全に隠れたウィンドウでは、選択を設定するだけでは維持できない。
 /// フォーカスのエミュレーションなしでは、Chromium が `Input.insertText` を
 /// 受け付けても選択を取り消し、置換のつもりの操作が暗黙の追記に戻ることがある。
+///
+/// 【補足】手順:
+///   1. Emulation.setFocusEmulationEnabled(true) を有効化。
+///   2. 最大 20 回（25ms 間隔）、DOM.focus で要素にフォーカスを当て、FOCUS_EMULATION_READY_CHECK で確認。
+///   3. 準備完了なら 100ms 待ってからもう一度 DOM.focus して Ok を返す（状態の定着を待つ）。
+///   4. 失敗やタイムアウトならエミュレーションを解除してから Err を返す（後片付けを残さない）。
+/// 成功時のエミュレーション解除は呼び出し元（BrowserTypeTool::invoke）の責任。
 async fn enter_focus_emulation(
     conn: &CdpConnection,
     cdp: &str,
@@ -1518,6 +1648,12 @@ async fn enter_focus_emulation(
     ))
 }
 
+// 【補足】browser_type ツール。ref で指定した編集可能要素に文字を入力する。
+//   - mode=insert_text（既定）: Input.insertText で一括挿入（IME 確定入力に近い）。
+//   - mode=keystrokes: 1 文字ずつキーイベントを送る（キー入力に反応するページ向け）。
+//   - replace=true: 先に内容を全選択してから入力し、値を「置き換え」る（空文字なら消去）。
+// value への直接代入をしないのは、React 等のフレームワークが input イベントで状態を管理しており、
+// 直接代入では画面上の値と内部状態がずれるため。
 pub struct BrowserTypeTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -1639,6 +1775,13 @@ impl Tool for BrowserTypeTool {
             Err(refusal) => return refusal.to_tool_result(),
         };
 
+        // 【補足】browser_type の全体の流れ:
+        //   1. ロック取得と再検証（browser_navigate と同じ）。
+        //   2. ref を解決し、semantic ref なら type 操作が宣言されているか確認。
+        //   3. フレームの同一性を再確認し、要素が属する CDP セッション（タブ or OOPIF 子）を得る。
+        //   4. DOM.focus → EDITABLE_AND_FOCUSED_CHECK で「フォーカス済みの編集可能要素」であることを確認。
+        //   5. mode に応じて入力（insert_text / keystrokes）。replace なら事前に全選択。
+        //   6. 届いた文字数（delivered_chars）を含めて結果を返す。途中失敗は retryable: false の拒否。
         let ext_ref = match args.require_str("ref") {
             Ok(value) => value,
             Err(error) => return error,
@@ -1773,6 +1916,9 @@ impl Tool for BrowserTypeTool {
             }
         }
 
+        // 【補足】文字数は `chars()`（Unicode のコードポイント単位）で数える。`len()` はバイト数なので
+        // 日本語などのマルチバイト文字で数がずれる（Java の String.length() は UTF-16 単位なのでこれとも異なる）。
+        // insert_text 分岐: replace ならフォーカスエミュレーション → 全選択 → 挿入（または Delete キー）→ 解除。
         let requested_chars = text.chars().count();
         let mut replaced_chars = 0usize;
         let (typed, delivered_chars) = if mode == "insert_text" {
@@ -1868,6 +2014,10 @@ impl Tool for BrowserTypeTool {
                 Err(error) => (Err(error), 0),
             }
         } else {
+            // 【補足】ここから keystrokes 分岐。enter_focus_emulation() と同様のフォーカス準備を行い、
+            // その後 1 文字ずつ keyDown → char → keyUp の 3 イベントを 15ms 間隔で送る。
+            // 改行文字 '\n' は Enter キー（text は "\r"）として送る。途中で失敗したら、そこまでに届いた
+            // 文字数（delivered）を記録して中断し、最後に必ずエミュレーションを解除する。
             if let Err(error) = conn
                 .call(
                     Some(cdp),
@@ -2123,6 +2273,12 @@ impl Tool for BrowserTypeTool {
 // ── browser_dialog ──────────────────────────────────────────────────────────
 // ブラウザーページのダイアログを扱う browser_dialog。
 
+// 【補足】browser_dialog ツール。ページの JavaScript が出す alert / confirm / prompt / beforeunload
+// ダイアログを調べたり（inspect）、OK（accept）/ キャンセル（dismiss）で閉じたりする。
+// ダイアログが開いている間はページ操作が止まるため、AI がこれを解消できないと先へ進めない。
+// 二段階の使い方: inspect で dialog_id（"dialog-<世代番号>"）を受け取り、accept/dismiss でその id を渡す。
+// id が現在のダイアログと一致しなければ拒否し、別のダイアログを誤って閉じる事故を防ぐ。
+// ブラウザー自体の権限確認 UI やファイル選択ダイアログは対象外。
 pub struct BrowserDialogTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -2237,6 +2393,9 @@ impl Tool for BrowserDialogTool {
             Ok(validated) => validated,
             Err(refusal) => return refusal.to_tool_result(),
         };
+        // 【補足】`cfg!(target_os = "linux")` はコンパイル対象 OS が Linux なら true になる定数式。
+        // Linux の Chromium ではネイティブのモーダルを前面化なしに閉じられないため、background 指定なら拒否し、
+        // foreground を明示して再試行するよう促す（ユーザーの画面を勝手に切り替えないため）。
         if cfg!(target_os = "linux") && action != "inspect" && delivery_mode == "background" {
             return BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
@@ -2248,6 +2407,10 @@ impl Tool for BrowserDialogTool {
         let conn = &validated.conn;
         let cdp_session = validated.cdp_session.as_str();
         let cdp_target_id = validated.tab.cdp_target_id.as_str();
+        // 【補足】ダイアログの開閉は CDP のイベント（Page.javascriptDialogOpening 等）でしか分からない。
+        // そのため初回はこのタブをダイアログ監視対象として登録し、Page.enable でイベント配信を有効にする。
+        // 以降は cdp_ws.rs の接続がイベントを受けてダイアログ状態（dialog_state）を更新している。
+        // yield_now() は他の非同期タスクに一度実行を譲り、受信済みイベントの処理を先に進めさせるため。
         if conn.dialog_state(cdp_target_id).is_none() && !conn.has_dialog_session(cdp_target_id) {
             // Register before Page.enable so an opening event delivered before
             // the command reply is still attributed to the exact target.
@@ -2267,6 +2430,7 @@ impl Tool for BrowserDialogTool {
             tokio::task::yield_now().await;
         }
 
+        // 【補足】ダイアログがない場合: inspect なら present: false を正常応答、accept/dismiss なら拒否。
         let Some(dialog) = conn.dialog_state(cdp_target_id) else {
             return if action == "inspect" {
                 ToolResult::text(format!(
@@ -2304,6 +2468,8 @@ impl Tool for BrowserDialogTool {
             )
             .to_tool_result();
         }
+        // 【補足】prompt_text は prompt ダイアログを accept するときだけ有効（入力欄に入れる文字列）。
+        // CDP の Page.handleJavaScriptDialog で閉じ、成功したらその世代のダイアログ状態を消去する。
         let prompt_text = args.opt_str("prompt_text");
         if prompt_text.is_some() && (action != "accept" || dialog.kind != "prompt") {
             return ToolResult::error("prompt_text is valid only when accepting a prompt dialog");
@@ -2340,6 +2506,10 @@ impl Tool for BrowserDialogTool {
 // ── browser_set_input_files ─────────────────────────────────────────────────
 // ファイル入力を設定する browser_set_input_files。
 
+// 【補足】browser_set_input_files ツール。`<input type=file>` 要素に、ローカルファイルを CDP の
+// DOM.setFileInputFiles で直接設定する（OS のファイル選択ダイアログを開かずにアップロード準備ができる）。
+// 任意のファイルをブラウザーに渡せる強い操作なので、パスの検証（validated_upload_paths）と
+// 要素が本当に file input かの確認を厳しく行う。結果にはローカルパスを含めない（情報漏えい防止）。
 pub struct BrowserSetInputFilesTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -2376,6 +2546,14 @@ impl BrowserSetInputFilesTool {
     }
 }
 
+// 【補足】アップロード対象パスの検証。条件:
+//   1. files は 1〜32 件の文字列配列。
+//   2. 各パスは絶対パスで、実在する通常ファイル（シンボリックリンクやディレクトリは不可）。
+//      symlink_metadata はリンクをたどらずにリンク自身の情報を返すので、リンクを確実に検出できる。
+//   3. canonicalize で正規化した絶対パス（.. などを解決したもの）を返す。
+// シンボリックリンクを拒否するのは、許可したつもりのパスから別の機密ファイルへ誘導される攻撃を防ぐため。
+// 戻り値の `.collect()` は `Iterator<Item = Result<..>>` を `Result<Vec<..>>` にまとめ、1 件でも
+// Err があればその Err を返す（Rust の便利な変換）。
 fn validated_upload_paths(args: &Value) -> Result<Vec<String>, ToolResult> {
     let Some(files) = args.get("files").and_then(Value::as_array) else {
         return Err(ToolResult::error(
@@ -2491,6 +2669,9 @@ impl Tool for BrowserSetInputFilesTool {
                 .to_tool_result()
             }
         };
+        // 【補足】DOM.describeNode の attributes は ["name1", "value1", "name2", "value2", ...] という平坦な配列。
+        // chunks_exact(2) で 2 個ずつ組にして type="file" があるかを調べる。タグ名・属性は大小文字を区別しない。
+        // semantic ref の宣言だけでなく、実際のライブ DOM でも file input であることを確認する二重チェック。
         let node = &described["node"];
         let attributes = node["attributes"].as_array().cloned().unwrap_or_default();
         let is_file_input = node["nodeName"]
@@ -2534,6 +2715,10 @@ impl Tool for BrowserSetInputFilesTool {
     }
 }
 
+// 【補足】単体テスト。実ブラウザーは使わず、MockPlatform（偽の OS アダプター）と BrowserEngine を組み合わせ、
+// 「CDP 通信に進む前の段階」で正しく拒否・エラーになるかを中心に検証する。
+// 拒否（refusal）は `structured_content["refusal"]["code"]` に入る安定したコードで判定する。
+// `#[tokio::test]` は非同期テストを tokio ランタイム上で実行する指定（async fn をテストできるようにする）。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2666,6 +2851,9 @@ mod tests {
             .expect("structured content")
     }
 
+    // 【補足】MCP のツール注釈（read_only / destructive / idempotent / open_world）とスキーマの既定値を検証する。
+    // 注釈はクライアントが承認 UI を出すかの判断に使うため、変更系ツールが read_only を名乗らないことが重要。
+    // browser_prepare に consent / approval_token 等の引数がないこと＝許可は引数でなく実行時の権限で決まることも確認する。
     #[test]
     fn tool_annotations_and_schemas() {
         let e = engine();
@@ -2753,6 +2941,7 @@ mod tests {
         assert!(BrowserDownloadTool::new(e.clone()).def().destructive);
     }
 
+    // 【補足】register_browser_tools() が 9 ツールすべてを決まった順序で登録することを確認する。
     #[test]
     fn registration_registers_all_browser_tools() {
         let e = engine();
@@ -2775,6 +2964,7 @@ mod tests {
         );
     }
 
+    // 【補足】一時ファイル（絶対パス）は受け付け、相対パスは拒否することを確認する。
     #[test]
     fn upload_paths_are_absolute_regular_files_and_outputs_need_no_path() {
         let path = std::env::temp_dir().join(format!("cua-upload-{}.txt", uuid::Uuid::new_v4()));
@@ -2787,6 +2977,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    // 【補足】セッション未指定や "default" ではバインドできない（発行した ID の後片付け先がなくなるため）。
     #[tokio::test]
     async fn bind_requires_an_explicit_session() {
         let e = engine();
@@ -2800,6 +2991,7 @@ mod tests {
         }
     }
 
+    // 【補足】include_screenshot に文字列 "yes" を渡すと型エラーになる（暗黙の型変換をしない）。
     #[tokio::test]
     async fn snapshot_rejects_non_boolean_include_screenshot() {
         let result = GetBrowserStateTool::new(engine())
@@ -2817,6 +3009,8 @@ mod tests {
         ));
     }
 
+    // 【補足】公開フィールド `session` だけでもセッション検証を通過することを確認する（PID 2 は非ブラウザーなので
+    // 結果は route_unavailable の拒否だが、エラーではなく拒否であることがポイント）。
     #[tokio::test]
     async fn public_session_field_is_the_primary_capability_namespace() {
         let tool = GetBrowserStateTool::new(engine());
@@ -2834,6 +3028,7 @@ mod tests {
         );
     }
 
+    // 【補足】ブラウザーでないプロセス（PID 2）は browser_route_unavailable で拒否される。
     #[tokio::test]
     async fn non_browser_pid_refuses_route_unavailable() {
         let tool = GetBrowserStateTool::new(engine());
@@ -2846,6 +3041,7 @@ mod tests {
         );
     }
 
+    // 【補足】CDP 非対応の Safari 相当（PID 3）は拒否され、detail にエンジン・製品・制約の理由が入る。
     #[tokio::test]
     async fn cdp_less_browser_refuses_route_unavailable() {
         let tool = GetBrowserStateTool::new(engine());
@@ -2870,6 +3066,7 @@ mod tests {
         );
     }
 
+    // 【補足】Firefox（PID 4）は WebDriver BiDi が必要で起動時に有効化が要る、という理由付きで拒否される。
     #[tokio::test]
     async fn firefox_refusal_names_the_required_protocol_without_probing_the_window() {
         let tool = GetBrowserStateTool::new(engine());
@@ -2887,6 +3084,7 @@ mod tests {
         );
     }
 
+    // 【補足】CDP 対応だがエンドポイントがない場合、get_browser_state は自動準備せず browser_requires_setup を返す。
     #[tokio::test]
     async fn missing_endpoint_refuses_requires_setup_without_preparing() {
         let tool = GetBrowserStateTool::new(engine());
@@ -2898,6 +3096,8 @@ mod tests {
         assert_eq!(s["refusal"]["code"], "browser_requires_setup");
     }
 
+    // 【補足】分離プロファイルでの起動要求がトークン不要で処理され、同意エラーにならないことを確認する。
+    // 【推測】MockPlatform は分離起動に対応していないため、結果は browser_route_unavailable になる。
     #[tokio::test]
     async fn isolated_prepare_uses_runtime_authorization_without_a_token() {
         let tool = BrowserPrepareTool::new(engine());
@@ -2915,6 +3115,7 @@ mod tests {
         );
     }
 
+    // 【補足】既存プロファイルへの接続は、起動時の許可がなければ browser_consent_required で拒否される。
     #[tokio::test]
     async fn existing_profile_requires_runtime_authorization() {
         let tool = BrowserPrepareTool::new(engine());
@@ -2934,6 +3135,7 @@ mod tests {
         );
     }
 
+    // 【補足】existing_profile と isolated_new を同時指定しても、プラットフォームの準備処理に進む前に拒否される。
     #[tokio::test]
     async fn existing_strategy_conflicts_fail_before_platform_setup() {
         let tool = BrowserPrepareTool::new(engine());
@@ -2952,6 +3154,8 @@ mod tests {
         );
     }
 
+    // 【補足】未知のターゲット ID への変更操作は、エラーではなく browser_binding_stale の拒否になる
+    // （AI が get_browser_state をやり直せば回復できる状況であることを伝えるため）。
     #[tokio::test]
     async fn mutations_on_unknown_targets_refuse_binding_stale() {
         let e = engine();
@@ -2960,6 +3164,7 @@ mod tests {
                 .invoke(json!({
                     "target_id": "bt999", "tab_id": "tab1",
                     "url": "https://example.test", "_session_id": "run-1"
+                    // 【補足】存在しないターゲット bt999 なので、URL は使われる前に拒否される。
                 }))
                 .await,
             BrowserClickTool::new(e.clone())
@@ -2983,12 +3188,14 @@ mod tests {
         }
     }
 
+    // 【補足】file: URL や未知の input_route は、ターゲットの検証より前に引数エラーになる。
     #[tokio::test]
     async fn mutations_reject_bad_url_and_bad_route_before_binding() {
         let e = engine();
         let nav = BrowserNavigateTool::new(e.clone())
             .invoke(json!({
                 "target_id": "bt1", "tab_id": "tab1", "url": "file:///etc/passwd",
+                // 【補足】file: スキームはローカルファイル読み取りに悪用されうるため、バインド確認より前にエラーになるべき。
                 "_session_id": "run-1"
             }))
             .await;
@@ -3003,6 +3210,7 @@ mod tests {
         assert_eq!(click.is_error, Some(true));
     }
 
+    // 【補足】heuristic 品質のバインディングをストアに直接作り、browser_type が wrong_target で拒否されることを確認する。
     #[tokio::test]
     async fn heuristic_bindings_refuse_mutation() {
         use crate::browser::types::{BindingQuality, Rect};
@@ -3020,6 +3228,7 @@ mod tests {
                 cdp_target_id: "CDPX".into(),
                 title: "Mock".into(),
                 url: "https://example.test".into(),
+                // 【補足】テスト用のダミー URL（.test は実在しない予約ドメイン）。
                 active: Some(true),
                 generation: 0,
                 snapshots: HashMap::new(),
@@ -3032,6 +3241,7 @@ mod tests {
                 pid: 1,
                 window_id: 7,
                 ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
+                // 【補足】ダミーの接続先。heuristic なので CDP 接続に進む前に拒否され、実際には接続しない。
                 endpoint_owner_pid: 1,
                 generation: 0,
                 grant_transport_session: None,
@@ -3062,6 +3272,7 @@ mod tests {
         );
     }
 
+    // 【補足】バインド時と現在でプロセスの開始時刻が違う（PID 再利用の疑い）場合、CDP 通信の前に拒否する。
     #[tokio::test]
     async fn stale_fingerprint_refuses_before_any_cdp_traffic() {
         use crate::browser::types::{BindingQuality, Rect};
@@ -3077,6 +3288,7 @@ mod tests {
                 cdp_target_id: "CDPX".into(),
                 title: "Mock".into(),
                 url: "https://example.test".into(),
+                // 【補足】テスト用のダミー URL。
                 active: Some(true),
                 generation: 0,
                 snapshots: HashMap::new(),
@@ -3091,6 +3303,7 @@ mod tests {
                 pid: 1,
                 window_id: 7,
                 ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
+                // 【補足】ダミーの接続先。指紋の不一致で CDP 通信の前に拒否されることを検証する。
                 endpoint_owner_pid: 1,
                 generation: 0,
                 grant_transport_session: None,
@@ -3112,6 +3325,7 @@ mod tests {
             .invoke(json!({
                 "target_id": target_id, "tab_id": tab_id,
                 "url": "https://example.test", "_session_id": "run-1"
+                // 【補足】指紋（start_time）が変わっているので、ナビゲーションは送られず binding_stale になる想定。
             }))
             .await;
         assert_eq!(
@@ -3120,6 +3334,7 @@ mod tests {
         );
     }
 
+    // 【補足】セッション終了イベント（fire_session_end）でストアからそのセッションのターゲットが消えることを確認する。
     #[tokio::test]
     async fn session_end_hook_drops_the_capability_namespace() {
         use crate::browser::types::{BindingQuality, Rect};
@@ -3134,6 +3349,7 @@ mod tests {
                 pid: 1,
                 window_id: 7,
                 ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
+                // 【補足】ダミーの接続先。このテストはストアの後片付けだけを確認する。
                 endpoint_owner_pid: 1,
                 generation: 0,
                 grant_transport_session: None,

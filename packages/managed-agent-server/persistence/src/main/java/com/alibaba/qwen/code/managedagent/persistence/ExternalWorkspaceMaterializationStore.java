@@ -17,6 +17,12 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+// 【補足】このファイルの役割: 登録済みの外部ストレージ（または一時ディレクトリ）を、テナント内の「ワークスペース」
+// （ma_workspace 行と所有者の ma_workspace_access 行）として実体化（materialize）する永続化処理。
+// - 呼び出し元: ExternalWorkspaceRegistrationService.ensureRegistered()/ensureEphemeralRegistered()、
+//   server モジュールの ExternalStorageRegistrationController。
+// - 冪等キー（idempotencyKey）ごとに受領記録（ma_request_receipt）を残し、同じキーの再実行には前回の結果をそのまま返す。
+// - 既に他の所有者・ワークスペース・実行バインディングがそのストレージを使っていれば 409（conflict）で拒否する。
 @Component
 public final class ExternalWorkspaceMaterializationStore {
     private static final ReceiptNamespace NAMESPACE = ReceiptNamespace.EXTERNAL_WORKSPACE;
@@ -28,13 +34,23 @@ public final class ExternalWorkspaceMaterializationStore {
             @Qualifier("managedAgentTransactionManager") PlatformTransactionManager manager) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(manager);
+        // 【補足】トランザクションのタイムアウトを 10 秒にし、ロック待ちで長時間ぶら下がらないようにする。
         this.transaction.setTimeout(10);
     }
 
+    // 【補足】実体化の結果。JSON 化して受領記録に保存され、同じ冪等キーでの再実行時にはこれが復元されて返る。
     public record Receipt(String materializationId, String workspaceId, String storageId,
             long workspaceGeneration, String displayName, String ownerActorId, String state, long materializedAt) {
     }
 
+    // 【補足】処理手順:
+    // 1) 入力（テナント ID、エイリアス ID、表示名、所有者、冪等キー）の形式を検証。不正なら 400。
+    // 2) 新しいトランザクションで実行することを確認し、テナント単位のドメインロックを取る（同時実行の直列化）。
+    // 3) 同じ冪等キーの受領記録があれば、要求内容のダイジェストが一致する場合のみ前回の結果を返す（不一致は 409）。
+    // 4) ma_storage の登録行を FOR UPDATE で読み、厳格にデコードする。
+    // 5) 物理 ID・リビジョン・マウント状態（UNVERIFIED かつ誰にも保持されていない）を照合し、さらに既存の
+    //    ワークスペースや実行バインディングが無いことを確認する。どれか 1 つでも崩れていれば 409。
+    // 6) ma_workspace（ACTIVE, ROOT）と所有者権限（OWNER）を挿入し、受領記録に結果 JSON を保存して返す。
     public Receipt materialize(String tenant, String registeredAliasId, String displayName,
             String ownerActorId, String idempotencyKey) {
         try {
@@ -55,6 +71,8 @@ public final class ExternalWorkspaceMaterializationStore {
             throw new RuntimeBrokerException(400, "invalid_external_workspace_materialization",
                     "Invalid external Workspace materialization.", false);
         }
+        // 【補足】ここから下は DB 操作。transaction.execute(...) のラムダ全体が 1 トランザクションになり、
+        // 例外が出れば全てロールバックされる。
         WorkspaceStorageKindGuard.requireFreshTransaction();
         String digest = ManagedSchemaKeys.key(registeredAliasId, displayName, ownerActorId);
         return transaction.execute(status -> {
@@ -133,6 +151,7 @@ public final class ExternalWorkspaceMaterializationStore {
         });
     }
 
+    // 【補足】Receipt を JSON 文字列にする。失敗はサーバー側の異常なので「利用不可」の例外にする。
     private String encode(Object value) {
         try {
             return json.writeValueAsString(value);
@@ -142,6 +161,7 @@ public final class ExternalWorkspaceMaterializationStore {
         }
     }
 
+    // 【補足】保存済み JSON を読み戻す。読めない受領記録は整合性の崩れとして 409 にする。
     private <T> T decode(String value, Class<T> type) {
         try {
             return json.readValue(value, type);

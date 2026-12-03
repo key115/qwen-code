@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: windowTitle.ts（端末のウィンドウ/タブのタイトル文字列生成）のユニットテスト。
+// 本体は ui/AppContainer.tsx から呼ばれ、エージェントの状態（待機中/作業中/確認待ち）とセッション名を
+// 「◇ セッション名 | Ready」のような形でタイトルに表示する。
+// タイトルは常に 80 文字にそろえる（空白で埋める）仕様で、長い場合は '…' で切り詰め、制御文字は除去する。
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { BRAND_CLI_NAME } from '@qwen-code/core';
 import {
@@ -15,6 +19,8 @@ import {
 } from './windowTitle.js';
 import { StreamingState } from '../ui/types.js';
 
+// 【補足】Windows 系の端末ホストかの判定。ネイティブ Windows（win32）か、WSL 等から
+// Windows Terminal 内で動いている（WT_SESSION がある）場合に true になる。
 describe('isWindowsTerminalHost', () => {
   it('detects native Windows', () => {
     expect(isWindowsTerminalHost('win32', undefined)).toBe(true);
@@ -35,6 +41,10 @@ describe('computeTerminalTitle', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】it.each は表形式のパラメータ化テスト（JUnit の @ParameterizedTest に相当）。
+  // 状態ごとの記号と文言（◇ Ready / ✦ Working / ▲ Action Required）と、useDynamicTitle=false の
+  // 旧形式「ブランド名 (セッション名)」を確認する。exact=true の行だけ完全一致、他は部分一致で比較し、
+  // どの場合も長さが 80 文字であることを確かめる。
   it.each([
     {
       description: 'idle state title',
@@ -87,6 +97,7 @@ describe('computeTerminalTitle', () => {
     expect(title.length).toBe(80);
   });
 
+  // 【補足】セッション名が長すぎる場合、状態表示（| Working）を残すためにセッション名側を '…' で切り詰める。
   it('should truncate a long session title before the status description', () => {
     const longSessionTitle = 'A'.repeat(100);
     const title = computeTerminalTitle({
@@ -100,6 +111,8 @@ describe('computeTerminalTitle', () => {
     expect(title).toContain('… | Working');
   });
 
+  // 【補足】NUL・BEL・ESC などの制御文字は空白に置き換える。タイトル設定のエスケープシーケンス
+  // （OSC 0 ... BEL）が途中で終わって端末が誤動作するのを防ぐため。
   it('should strip control characters from the title', () => {
     const title = computeTerminalTitle({
       streamingState: StreamingState.Responding,
@@ -117,6 +130,7 @@ describe('computeTerminalTitle', () => {
     expect(title.length).toBe(80);
   });
 
+  // 【補足】環境変数 CLI_TITLE が設定されていれば、セッション名より優先してタイトルに使う。
   it('should prioritize CLI_TITLE over the session title', () => {
     vi.stubEnv('CLI_TITLE', 'EnvOverride');
 
@@ -132,6 +146,7 @@ describe('computeTerminalTitle', () => {
     expect(title.length).toBe(80);
   });
 
+  // 【補足】セッション名・CLI_TITLE のどちらが長すぎても 80 文字に収まり、'… | Ready' が残ること。
   it.each([
     {
       name: 'session title',
@@ -164,6 +179,7 @@ describe('computeTerminalTitle', () => {
     },
   );
 
+  // 【補足】旧形式でも括弧内のセッション名を切り詰め、閉じ括弧 ')' を残すこと。
   it('should truncate a long session title when useDynamicTitle is false', () => {
     const longSessionTitle = 'C'.repeat(100);
     const title = computeTerminalTitle({
@@ -178,6 +194,8 @@ describe('computeTerminalTitle', () => {
     expect(title).toContain('…)');
   });
 
+  // 【補足】仮タイトル: AI がセッション名を付けるまでの間、ユーザーが送信したプロンプトから
+  // 改行・制御文字・余分な空白を除いた 1 行のタイトルを作る。
   it('creates a compact provisional title from the submitted prompt', () => {
     expect(
       createProvisionalTerminalTitle(
@@ -186,6 +204,7 @@ describe('computeTerminalTitle', () => {
     ).toBe('Fix terminal window titles across platforms');
   });
 
+  // 【補足】仮タイトルは状態表示の余地を残すため最大 60 文字（末尾 '…'）に切り詰める。
   it('truncates provisional titles to leave room for status text', () => {
     const title = createProvisionalTerminalTitle('A'.repeat(100));
 

@@ -24,6 +24,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+// 【補足】このファイルの役割: セッション作成時に確定した「スキル（Skills）一覧のスナップショット」を保存・読み出す
+// ManagedSessionSkills の JDBC 実装。スキルはエージェントが使える手順書・機能の束で、セッション作成後は変わらない（不変）。
+// 保存先は専用テーブルではなく、セッション作成の受領記録（ma_request_receipt, namespace='SESSION_CREATE_ACTOR'）の result_json。
+// JSON の版（version）:
+// - v1: {version, skills, digest}（スキル一覧とそのダイジェスト）
+// - v2: v1 に initialSelection（作成時に選んだ拡張機能の初期インストール指示）を加えたもの
+// - v3: serverLoop=true（サーバー側ループ注入）付き。initialSelection の有無どちらもあり得る
+// ダイジェストで改ざん・破損を検出し、異常なら 409（session_skills_conflict）にする。
+// 呼び出し元: AgentSessionAdmissions / ChildSessionAdmissions（作成時の保存）、AgentSessionPolicies 等（読み出し）。
 @Repository
 public class JdbcManagedSessionSkills
         implements ManagedSessionSkills {
@@ -31,6 +40,7 @@ public class JdbcManagedSessionSkills
     private final ObjectMapper json;
     private final RequestDigests digests;
     private final JdbcManagedAgentDefinitionStore definitions;
+    // 【補足】@Lazy のフィールド注入は、Bean 同士の循環依存を避けるため（実際に使うときに初めて解決される）【推測】。
     @Autowired
     @Lazy
     private JdbcManagedExtensionRecordStore resources;
@@ -43,6 +53,7 @@ public class JdbcManagedSessionSkills
         this.definitions = definitions;
     }
 
+    // 【補足】起動時に渡されたリソース参照（JSON）から、コミット済みのスキル一覧リソースを読み出す。参照が null なら null。
     public List<Map<String, Object>> fromLaunchReference(String tenant, String session,
             JsonNode ref) {
         if (ref.isNull()) {
@@ -61,6 +72,8 @@ public class JdbcManagedSessionSkills
         }
     }
 
+    // 【補足】セッションで実際に有効なスキル一覧。保存済みスナップショットがあればそれを優先し、無ければ
+    // ピン留めされたエージェント定義（agent definition）の skills から求める。定義も無ければ空リスト。
     public List<Map<String, Object>> effective(SessionRecord session) {
         List<Map<String, Object>> saved = snapshot(session.tenantId(), session.sessionId());
         if (saved != null) {
@@ -75,6 +88,7 @@ public class JdbcManagedSessionSkills
         return decode(creationJson(tenant, session), json, digests);
     }
 
+    // 【補足】セッション作成の受領記録の result_json を読む。無ければ null、2 件以上は異常として 409。
     private String creationJson(String tenant, String session) {
         var rows = jdbc.query("SELECT result_json FROM ma_request_receipt WHERE namespace = 'SESSION_CREATE_ACTOR'"
                         + " AND tenant_id = ? AND session_id = ?",
@@ -88,6 +102,8 @@ public class JdbcManagedSessionSkills
         return rows.getFirst();
     }
 
+    // 【補足】保存 JSON を版ごとに検証してスキル一覧を取り出す。キー集合の完全一致とダイジェスト一致を確認し、
+    // 想定外の項目や改ざんがあれば 409。skills が null の場合（v2/v3）は null を返す。
     static List<Map<String, Object>> decode(String value, ObjectMapper json, RequestDigests digests) {
         if (value == null) {
             return null;
@@ -133,6 +149,7 @@ public class JdbcManagedSessionSkills
         }
     }
 
+    // 【補足】サーバー側ループが注入されたセッションか（v3 かつ serverLoop=true）。先に decode() で全体の妥当性も検証する。
     public boolean serverLoopInjected(String tenant, String session) {
         String value = creationJson(tenant, session);
         decode(value, json, digests);
@@ -152,6 +169,8 @@ public class JdbcManagedSessionSkills
         }
     }
 
+    // 【補足】作成時の拡張機能の初期選択（インストール指示）を返す。無ければ null。
+    // operationId と actorKey がテナント:セッションから決定的に導出した値と一致することも確認する（なりすまし・流用防止）。
     public Map<String, Object> initialSelection(String tenant, String session) {
         String value = creationJson(tenant, session);
         if (value == null) {
@@ -179,6 +198,8 @@ public class JdbcManagedSessionSkills
         }
     }
 
+    // 【補足】拡張機能の初期選択を一度だけ保存する。既存スナップショットのスキルと serverLoop を引き継ぎ、v2 または v3 で書き直す。
+    // UPDATE の条件に以前の値（previous）を含めるので、同時に他が書き換えていれば更新 0 件となり 409（楽観ロック）。
     public void saveInitialSelection(String tenant, String session,
             List<ManagedExtensionPackages.Pin> pins) {
         String previous = creationJson(tenant, session);
@@ -212,6 +233,8 @@ public class JdbcManagedSessionSkills
         }
     }
 
+    // 【補足】initialSelection を含むスナップショット（v2/v3）の検証。キー集合・operationId（UUID 形式）・actorKey（SHA-256）・
+    // expectedRevision=0・拡張機能ピンの形式・ダイジェストを確認し、initialSelection の中身（command）を返す。
     private static Map<String, Object> requireCreationIntent(Map<String, Object> snapshot, ObjectMapper json,
             RequestDigests digests, boolean withServerLoop) {
         Set<String> keys = withServerLoop
@@ -252,6 +275,8 @@ public class JdbcManagedSessionSkills
         save(tenant, session, skills, false);
     }
 
+    // 【補足】スキル一覧のスナップショットを保存する。result_json がまだ NULL のときだけ書ける（一度きり＝不変）。
+    // serverLoopInjected なら v3、そうでなければ v1 の形式で保存する。
     public void save(String tenant, String session, List<Map<String, Object>> skills,
             boolean serverLoopInjected) {
         try {

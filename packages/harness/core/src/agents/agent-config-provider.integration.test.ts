@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サブエージェントの「モデル選択・推論努力度（reasoning effort）・サンプリング設定」が、
+// 実際の呼び出し経路を通して LLM への HTTP リクエストまで正しく届くかを確かめる結合テスト（integration test）。
+// 偽物なのはリモートのモデルサーバー（test-utils/provider-http-fixture.ts がローカル HTTP サーバーを立てる）だけで、
+// モデル選択・クエリ実行・ツール・プロトコル変換はすべて本番実装が動く。
+// サブエージェントを起動する 3 つの入口それぞれで検証する:
+//   - 'agent'    : runLocalAgentInvocation()（Agent ツールから直接起動する経路）
+//   - 'skill'    : executeForkedSkillDirect()（context: 'fork' のスキルを別エージェントで実行する経路）
+//   - 'workflow' : invokeWorkflowAgent()（ワークフローから子エージェントを呼ぶ経路）
+// '-temporary' 付きは、登録済みエージェント定義（reviewer）を使わない一時エージェントのケース、
+// 'workflow-env' は環境変数 ENV_SUBAGENT_MODEL でサブエージェントのモデルを指定したケース。
 import { expect, it, vi } from 'vitest';
 import { createProviderHttpFixture } from '../test-utils/provider-http-fixture.js';
 import { setTestSessionPermission } from '../test-utils/config.js';
@@ -26,8 +36,13 @@ it.each([
   'skill-temporary',
   'workflow-temporary',
 ] as const)(
+  // 【補足】it.each(...)(名前, 本体, タイムアウト) の形。%s に各エントリ名が入る。
+  // 実 HTTP 通信を伴うためタイムアウトを 30 秒に延ばしている（末尾の 30000）。
   'reads defaults and passes only runtime requirements through the real %s/HTTP chain',
   async (entry) => {
+    // 【補足】準備: 偽モデルサーバー付きの Config を作り、エージェントレジストリ・ツールレジストリ（Read ツールのみ）・
+    // スキルマネージャーを本物のインスタンスで差し込む。権限は 'Agent' ツールを許可したセッション権限を設定する。
+    // fixture のモデルは fixture/model-a（メイン）・model-b・model-c の 3 つで、effort は low/high に対応。
     const fixture = await createProviderHttpFixture();
     const { config, manager, requests, dir } = fixture;
     const registry = new AgentRegistry(config);
@@ -54,6 +69,8 @@ it.each([
     const temporary = entry.endsWith('-temporary');
     try {
       vi.stubEnv(ENV_SUBAGENT_MODEL, '');
+      // 【補足】一時エージェント以外では、既定値として model-b・temperature 0.2・effort 'low' を持つ
+      // エージェント定義 'reviewer' を SDK 経由で登録する（登録失敗が無いことも確認）。
       if (!temporary) {
         const result = await registry.registerSdkAgents([
           {
@@ -71,6 +88,9 @@ it.each([
         ]);
         expect(result.failed).toEqual([]);
       }
+      // 【補足】manager.select（モデル選択処理）をスパイし、どんな上書き指定（overrideSelection）で呼ばれたかを記録する。
+      // invoke(override) はエントリに応じた入口でサブエージェントを 1 回実行するヘルパー。
+      // override=true なら effort 'high' と（一時エージェント以外は）model-c を呼び出し時に明示指定する。
       const select = vi.spyOn(manager, 'select');
       const invoke = async (override: boolean) => {
         const effort = override ? ('high' as const) : undefined;
@@ -127,6 +147,13 @@ it.each([
           });
         }
       };
+      // 【補足】1 回目: 呼び出し時の明示指定ありで実行。実際に使われるモデルの期待値は次のとおり:
+      //   - workflow-env      : 環境変数 ENV_SUBAGENT_MODEL の model-a が明示指定 model-c より優先される
+      //   - skill-temporary   : モデル指定なし・定義なしなので、メインモデル model-a を引き継ぐ
+      //   - workflow-temporary: ワークフロー実行文脈の modelKey（model-b）を引き継ぐ
+      //   - それ以外          : 明示指定の model-c
+      // どの場合も effort は 'high' がリクエストの reasoning_effort まで届くこと、
+      // またタスク登録しない設定なので taskRegistry が作られないことも確認する。
       if (entry === 'workflow-env')
         vi.stubEnv(ENV_SUBAGENT_MODEL, 'fixture/model-a');
       await invoke(true);
@@ -147,6 +174,9 @@ it.each([
       expect(config.taskRegistry).toBeUndefined();
       if (temporary) return;
 
+      // 【補足】2 回目（登録済み定義を使うケースのみ）: 明示指定なしで実行すると、エージェント定義の既定値
+      // （model-b・effort 'low'・temperature 0.2）が使われること。上書き指定はモデルキーだけで、
+      // サンプリング設定は定義から選択結果に反映されることを select の戻り値で確認する。
       vi.stubEnv(ENV_SUBAGENT_MODEL, '');
       await invoke(false);
       expect(requests[1]).toMatchObject({
@@ -160,6 +190,9 @@ it.each([
         config: { sampling: { temperature: 0.2 } },
       });
 
+      // 【補足】3 回目: ホスト（SDK 利用側アプリ）がモデルポリシーのコールバックを設定している場合、
+      // 呼び出し時の指定（model-c / high）よりホストの決定（model-a / low）が優先されること。
+      // コールバックは 1 回だけ呼ばれ、メインモデルの設定は model-a のまま変わらないことも確認する。
       const host = vi.fn(async () => ({
         model: 'fixture/model-a',
         parameters: { reasoningEffort: 'low' as const },
@@ -173,6 +206,7 @@ it.each([
       expect(host).toHaveBeenCalledOnce();
       expect(manager.getMainModelKey()).toBe('fixture/model-a');
     } finally {
+      // 【補足】セッションのイベントキュー・レジストリ・偽サーバーを必ず後始末する（失敗時もリソースを残さない）。
       disposeSessionEventQueue(config.getSessionId());
       registry.dispose();
       await fixture.dispose();

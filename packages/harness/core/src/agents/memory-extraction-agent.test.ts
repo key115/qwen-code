@@ -11,6 +11,15 @@ import {
   buildMemoryExtractionDirective,
 } from './memory-extraction-agent.js';
 
+// 【補足】このファイルの役割: 自動メモリ抽出（会話から「覚えておくべき事項」を取り出してメモリファイルに
+// 保存する機能）でサブエージェントに渡す指示文を組み立てる関数（memory-extraction-agent.ts）のテスト。
+// 呼び出し元は src/services/autoMemoryExtractionService.ts や
+// src/services/auto-memory-generation/independent-model-incremental-agent.ts。
+// 指示文の内容がそのままエージェントの行動を決めるので、重要な文言が含まれるかを toContain で確認している。
+
+// 【補足】ルートとして USER スコープ（ユーザー全体のメモリ）だけを渡した場合、
+// 指示文が「有効なスコープは USER」と明示し、PROJECT 用のメモリを保存しないよう指示することを確認する。
+// 第 2 引数 4 は「直近の新しいメッセージ数」（抽出の根拠にする範囲）。
 describe('buildMemoryExtractionDirective', () => {
   it('restricts extraction to USER memory when PROJECT scope is disabled', () => {
     const prompt = buildMemoryExtractionDirective(
@@ -32,6 +41,12 @@ describe('buildMemoryExtractionDirective', () => {
   });
 });
 
+// 【補足】独立モデルによる増分抽出用の指示文の検証。前回生成したメモリ（previous content）、
+// 既存ファイル一覧（current.md）、現在の MEMORY.md 索引が含まれること、そして実行を最短にするための指示
+// （変更が無ければツールを呼ばず終了 / 新規ファイルだけなら Read を省く / Read は 1 回の並列バッチで行う /
+// MEMORY.md は読まない）が入っていることを確認する。ツール呼び出し回数＝ターン数・コストに直結するため。
+// また、使えるツールは Read と Edit/Write だけで、Grep/Glob は案内しないこと、
+// 冗長なメモリ種別の詳細（<types> タグ）を含めない「コンパクト版」であることも確認している。
 describe('buildIndependentIncrementalMemoryDirective', () => {
   it('provides a compact prompt with explicit shortest execution paths', () => {
     const prompt = buildIndependentIncrementalMemoryDirective(

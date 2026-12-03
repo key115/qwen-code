@@ -11,6 +11,19 @@
 //! いる。判定の根拠は明示的なフィールドで表し、文字列に真偽値を暗黙に埋め込まない。
 //! すべてに `serde` の derive を使い、アダプターとツールの構造化出力で形をそろえる。
 
+// 【補足】このファイルの役割: ブラウザー操作ツールで使う「ただのデータ」型をまとめた定義ファイル
+// （Java でいう DTO / record 群に相当）。ロジックはほぼ持たない。
+// - 各 OS のアダプター（platform-macos/src/browser/platform.rs、platform-linux/src/browser_platform.rs 等）が
+//   これらの値を作って返し、コア側（binding.rs のウィンドウ対応付け、grant.rs / reconnect.rs の
+//   プロセス同一性チェック、tools.rs のツール実装）がそれを検証する。
+// - 設計の要点は「証明（proof）を値として明示的に持たせる」こと。たとえば「このウィンドウは
+//   この PID のものだ」を bool 1 個ではなく、確認方法（method）と所有 PID を持つ構造体で表し、
+//   コアが自分で照合できるようにしている。曖昧なら操作を拒否する安全側の設計。
+// - Rust 構文メモ: `#[derive(Serialize, Deserialize)]` は serde（Java の Jackson に近い）で JSON との
+//   相互変換コードを自動生成する指定。`#[serde(rename_all = "snake_case")]` は enum の値を
+//   `"google_chrome"` のような snake_case 文字列で JSON 化する指定。`Option<T>` は null 許容の値
+//   （Java の Optional / nullable に相当）。
+
 use serde::{Deserialize, Serialize};
 
 /// A rectangle in screen coordinates. Platform adapters MUST normalize
@@ -48,6 +61,9 @@ impl Rect {
     /// `self` の各辺が `other` の対応する辺から `tolerance` デバイスピクセル以内に
     /// あるか。許容差はネイティブのウィンドウサーバーの矩形と CDP の
     /// ウィンドウの外枠との間で、影や余白により生じる違いを吸収する。
+    ///
+    /// 【補足】binding.rs のウィンドウ対応付け処理から呼ばれ、CDP 側のウィンドウ矩形と
+    /// ネイティブ側の矩形を比べる。境界ちょうど（差 == tolerance）は一致扱い（`<=`）。
     pub fn approx_eq(&self, other: &Rect, tolerance: f64) -> bool {
         (self.x - other.x).abs() <= tolerance
             && (self.y - other.y).abs() <= tolerance
@@ -106,6 +122,9 @@ pub struct BrowserClassification {
     /// Stable product identity used for product-specific setup policy.
     ///
     /// 製品別の設定方針に使用する安定した製品識別情報。
+    ///
+    /// 【補足】`#[serde(default)]` により、古いアダプターが JSON にこのフィールドを含めなくても
+    /// 逆シリアライズが失敗せず、`BrowserProduct::Other`（`#[default]` 指定の値）になる。
     #[serde(default)]
     pub product_kind: BrowserProduct,
     /// Human-readable product name, e.g. "Google Chrome", "Microsoft Edge".
@@ -295,6 +314,17 @@ impl ProcessFingerprint {
     /// 開始時刻や実行ファイルを把握していない場合に限って一致する。これは安全側の
     /// 解釈で、開始時刻を取得できるプラットフォームは毎回それを報告するため、
     /// 値の相違や、以前はあった値の欠落があれば、もはや同じプロセスと確認できない。
+    ///
+    /// 【補足】PID は OS がプロセス終了後に別プロセスへ再割り当てしうるため、PID だけで
+    /// 「同じブラウザー」と判断すると、無関係なプロセスを操作してしまう危険がある。
+    /// grant.rs（操作許可の記録）や reconnect.rs（再接続時の確認）がこの関数で同一性を確かめる。
+    /// 判定手順:
+    ///   1. PID が違えば不一致。
+    ///   2. 開始時刻: 両方あり値が違う → 不一致。片方だけある → 不一致（情報が欠けた＝証明不能）。
+    ///   3. 実行ファイル: 両方あり値が違う → 不一致。片方だけ不明なら判定材料にしない。
+    ///   4. それ以外は一致。
+    /// Rust 構文メモ: `match (&a, &b)` はタプルに対するパターンマッチで、`if a != b` はガード条件。
+    /// `_ => {}` は「その他は何もしない」（Java の switch の default に相当）。
     pub fn matches(&self, other: &ProcessFingerprint) -> bool {
         if self.pid != other.pid {
             return false;
@@ -330,6 +360,11 @@ pub enum BindingQuality {
     Heuristic,
 }
 
+// 【補足】単体テスト。`#[cfg(test)]` はテストビルド（`cargo test`）時だけコンパイルされる指定で、
+// Java でいう src/test 側のクラスを同じファイル内に置く Rust の慣習。
+// - rect_tolerance_is_inclusive: 許容差の境界値（ちょうど等しい／わずかに超える）を確認する。
+// - fingerprint_*: PID 再利用の検出規則（ProcessFingerprint::matches）が安全側に倒れることを確認する。
+// - endpoint_listener_pid_*: 新しく追加した `listener_pid` が旧形式 JSON と互換であることを確認する。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +427,9 @@ mod tests {
         assert!(a.matches(&b));
     }
 
+    // 【補足】`listener_pid` を持たない旧形式の JSON も読めること（`#[serde(default)]`）、
+    // None のときは JSON に出力されないこと（`skip_serializing_if`）、Some なら出力されることを検証する。
+    // アダプターとコアのバージョンがずれても通信形式（wire format）が壊れないことを保証するため。
     #[test]
     fn endpoint_listener_pid_is_wire_compatible_and_optional() {
         let legacy = serde_json::json!({

@@ -34,6 +34,39 @@
 //
 // DEV=true keeps the tsx loader in the frozen child base env (the daemon
 // scrubs loader vars otherwise), mirroring scripts/dev.js.
+//
+// 日本語
+// managed チャネル帰属（channel attribution: このセッションが daemon / desktop / managed のどの経路から
+// 使われたかのラベル付け）を本物の環境で確認するテスト: tsx 経由でソースから起動した本物のデーモンプロセス、
+// 本物の公開 HTTP ルート、本物の `qwen --acp` 子プロセス、本物のローカル「モデル役」ソケットを使う。
+// プロンプトのターンで実際にコミットされたトランスクリプトを、本物のエクスポートルートに通す。
+//
+// 1 ケースごとに 3 つを観測する:
+//  - プロンプトのターンが実際にローカルのモデル役ソケットを叩いている（リクエスト数）。つまりセッションは
+//    スタブではなく、生きたエンドツーエンドの往復である。
+//  - /proc/<子>/environ で、起動された子プロセスが何を引き継いだかを証明する（exec 時点のスナップショット —
+//    子プロセスはデーモンが印の付与/削除をした後に exec するので有効）。子側での「印 → チャネル」の解決は、
+//    同じ環境変数の組み合わせに対する parseArguments と loadCliConfig の単体テストで固定している。
+//  - 本物のエクスポートルートは、デーモン起動時に凍結された起動環境から 1 回だけ解決したチャネル
+//    （hosted プロファイルなら managed、デスクトップ起動の印があれば desktop、それ以外は daemon）で
+//    トランスクリプトにラベルを付ける。だから同居する別のデーモンがラベルを書き換えることはできない。
+//    デーモン自身のプロセス内での印の付与/削除は /proc/<デーモン>/environ には見えない（exec 時の
+//    スナップショットのため）。それがエクスポートのラベルと子の環境変数でこの観測を行う理由である。
+// ループバックのモデル役に対して使う汎用 OpenAI プロバイダーは metadata.channel を送らない（DashScope
+// プロバイダーは公式ホスト/OAuth にしか付けない）ので、通信上のチャネルはここでは観測できない。hosted の
+// プロセス内チャネルは、検証ラウンドの本物の createRumPayload ケースでカバーしている。
+//
+// hosted-harness プロファイルは、公開 API を非公開の managed 契約（CSI ストア + プロトコルヘッダー）の後ろに
+// 置いている。そのプロセス内のターンのチャネルは loadCliConfig の単体テストと検証ラウンドの createRumPayload
+// ケースで固定しており、このテスト環境ではカバーしないことを明記しておく。
+//
+// DEV=true にすると、凍結された子プロセス用の基本環境に tsx ローダーが残る（そうしないとデーモンはローダー関連の
+// 変数を消す）。scripts/dev.js と同じ。
+//
+// 【補足】このファイルの役割（まとめ）: `qwen serve` デーモンを実プロセスとして起動し、起動時の環境変数
+// （QWEN_CODE_MANAGED_RUNTIME / QWEN_CODE_DESKTOP）に応じて、ACP 子プロセスへ渡る環境変数と、
+// セッションのエクスポート結果の metadata.channel が正しくなるかを確認する。/proc を読むので Linux 専用で、
+// 起動とモデル往復を伴うため各テストのタイムアウトは 180 秒と長い。
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -45,6 +78,10 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+// 【補足】CLI_ENTRY: ソースの CLI エントリー（packages/cli/src/cli.ts）。ビルド済み dist ではなく tsx で直接実行する。
+// TSX_LOADER: Node の `--import` に渡す tsx の ESM ローダーの URL（TypeScript をその場で変換して読み込む）。
+// MARKER: managed ランタイム経由で起動されたことを示す環境変数名。
+// ATTRIBUTION_KEYS: チャネル判定に影響する環境変数。テスト実行環境の値が混ざらないよう子に渡す前に除去する。
 const CLI_ENTRY = fileURLToPath(new URL('../cli.ts', import.meta.url));
 const CLI_TSCONFIG = fileURLToPath(
   new URL('../../tsconfig.json', import.meta.url),
@@ -62,6 +99,8 @@ const ATTRIBUTION_KEYS: readonly string[] = [
 ];
 // The test process itself runs under a serve session; its session bindings
 // and tokens must not leak into the daemons under test.
+// このテストのプロセス自体が serve セッション配下で動いていることがあるので、そのセッションの紐付けや
+// トークンをテスト対象のデーモンへ漏らしてはならない。
 const SESSION_BINDING_KEYS: readonly string[] = [
   'QWEN_CODE_SESSION_ID',
   'QWEN_CODE_PROMPT_ID',
@@ -74,6 +113,7 @@ const SESSION_BINDING_KEYS: readonly string[] = [
   'QWEN_CODE_MESSAGING_SOCKET',
 ];
 
+// 【補足】起動したデーモン 1 つ分のハンドル（子プロセス、PID、接続先 URL、停止関数）。
 interface Daemon {
   child: ChildProcess;
   pid: number;
@@ -81,6 +121,8 @@ interface Daemon {
   stop: () => Promise<void>;
 }
 
+// 【補足】Linux の /proc/<pid>/environ（NUL 区切りの KEY=VALUE 列）を読み、プロセスの環境変数を連想配列にする。
+// exec 時点の値なので、起動後にプロセス内で変更した値は反映されない。
 function readProcEnv(pid: number): Record<string, string> {
   const raw = readFileSync(`/proc/${pid}/environ`);
   const env: Record<string, string> = {};
@@ -91,6 +133,8 @@ function readProcEnv(pid: number): Record<string, string> {
   return env;
 }
 
+// 【補足】/proc を走査し、親 PID がデーモンで、コマンドラインに `--acp` を含むプロセス（ACP 子プロセス）を探す。
+// /proc/<pid>/stat の「)」以降の 2 番目の項目が親 PID（コマンド名に空白や括弧が含まれうるので最後の「)」で区切る）。
 function findAcpChild(daemonPid: number): number | undefined {
   for (const entry of readdirSync('/proc')) {
     if (!/^\d+$/.test(entry)) continue;
@@ -105,11 +149,13 @@ function findAcpChild(daemonPid: number): number | undefined {
       if (cmdline.includes('--acp')) return pid;
     } catch {
       // process exited between readdir and read
+      // readdir と read の間にプロセスが終了した
     }
   }
   return undefined;
 }
 
+// 【補足】probe が undefined 以外を返すまで 250ms 間隔で繰り返し、期限を過ぎたら例外を投げる汎用ポーリング。
 async function waitFor<T>(
   probe: () => Promise<T | undefined>,
   timeoutMs: number,
@@ -123,6 +169,7 @@ async function waitFor<T>(
   }
 }
 
+// 【補足】/proc に依存するため Linux 以外ではスキップする。
 describe.skipIf(process.platform !== 'linux')(
   'managed channel attribution (real processes)',
   () => {
@@ -134,6 +181,9 @@ describe.skipIf(process.platform !== 'linux')(
     let modelRequests: number;
     let daemons: Daemon[];
 
+    // 【補足】各テストの準備: 一時ディレクトリにワークスペース・設定（QWEN_HOME）を作り、OpenAI 互換の
+    // ストリーミング応答（SSE: `data: {...}` を 2 チャンク + `[DONE]`）を返す偽モデルサーバーを 127.0.0.1 で起動する。
+    // settings.json でモデルプロバイダーの baseUrl をこの偽サーバーに向け、テレメトリーは無効化する。
     beforeEach(async () => {
       root = await realpath(await mkdtemp(path.join(tmpdir(), 'qwen-attr-')));
       workspace = path.join(root, 'workspace');
@@ -197,6 +247,12 @@ describe.skipIf(process.platform !== 'linux')(
       await rm(root, { recursive: true, force: true });
     }, 60_000);
 
+    // 【補足】デーモンを実プロセスとして起動するヘルパー。手順:
+    // 1. 一時的に listen して空きポート番号を得る（すぐ閉じてデーモンに使わせる）。
+    // 2. 現在の環境変数から VITEST 系・チャネル判定用・セッション紐付け用の変数を除き、テスト用の値と
+    //    ambient（ケースごとの起動環境: managed 印や desktop 印）を足す。
+    // 3. `node --import tsx cli.ts serve ...` で起動し、/health が 500 未満を返すまで最大 90 秒待つ。
+    // stop() は SIGTERM → 15 秒で SIGKILL。
     async function bootDaemon(
       ambient: Record<string, string>,
     ): Promise<Daemon> {
@@ -246,6 +302,7 @@ describe.skipIf(process.platform !== 'linux')(
           workspace,
           // tsx source children need more than the default initialize budget
           // on a cold compile cache.
+          // コンパイルキャッシュが空の状態では、tsx でソース実行する子プロセスの初期化には既定の時間枠では足りない。
           '--initialize-timeout-ms',
           '60000',
         ],
@@ -256,10 +313,12 @@ describe.skipIf(process.platform !== 'linux')(
       const stderrChunks: Buffer[] = [];
       child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
       // Drain stdout so a chatty daemon cannot stall on a full pipe buffer.
+      // stdout を読み捨て、出力の多いデーモンがパイプバッファ満杯で止まらないようにする。
       child.stdout?.resume();
       child.once('exit', () => {
         // Keep the full boot log outside the per-test tmp root so boot
         // failures stay diagnosable after cleanup.
+        // 起動ログ全体をテストごとの一時ルートの外に保存し、後片付け後も起動失敗を調査できるようにする。
         try {
           writeFileSync(
             `/tmp/rig-stderr-${pid}.log`,
@@ -267,6 +326,7 @@ describe.skipIf(process.platform !== 'linux')(
           );
         } catch {
           // best effort diagnostics only
+          // 診断用のベストエフォートにすぎない（失敗しても無視）
         }
         if (child.exitCode !== 0 && child.exitCode !== null) {
           process.stderr.write(
@@ -307,9 +367,13 @@ describe.skipIf(process.platform !== 'linux')(
       return daemon;
     }
 
+    // 【補足】HTTP API でセッションを作成し（POST /session）、プロンプトを送信（POST /session/:id/prompt、202 で受理）、
+    // 偽モデルサーバーに実際にリクエストが届くまで待つ。作成したセッション ID を返す。
     async function promptRound(daemon: Daemon): Promise<string> {
       // The first create can race the tsx child's initialize budget (504
       // init_timeout with retry-after); the bridge re-attaches on retry.
+      // 最初の作成は tsx 子プロセスの初期化時間枠と競合することがある（retry-after 付きの 504
+      // init_timeout）。再試行時にブリッジが再接続する。
       let created: Response | undefined;
       for (let attempt = 0; attempt < 6; attempt++) {
         created = await fetch(`${daemon.baseUrl}/session`, {
@@ -321,6 +385,7 @@ describe.skipIf(process.platform !== 'linux')(
           body: JSON.stringify({ cwd: workspace }),
         });
         // 504 = child initialize budget; 503 = runtime still starting.
+        // 504 = 子プロセスの初期化時間切れ、503 = ランタイムがまだ起動中。
         if (created.status !== 504 && created.status !== 503) break;
         await new Promise((resolve) => setTimeout(resolve, 5000));
       }
@@ -344,16 +409,19 @@ describe.skipIf(process.platform !== 'linux')(
       );
       expect(prompted.status).toBe(202);
       // The turn must really drive the model socket end to end.
+      // ターンが本当にエンドツーエンドでモデルのソケットを叩いていなければならない。
       await waitFor(async () => (modelRequests > 0 ? true : undefined), 60_000);
       return sessionId;
     }
 
+    // 【補足】GET /session/:id/export?format=json でセッションをエクスポートし、metadata.channel（帰属ラベル）を返す。
     async function exportChannel(
       daemon: Daemon,
       sessionId: string,
     ): Promise<string> {
       // The turn commits its transcript asynchronously after the model
       // round; retry until the exporter can load it.
+      // ターンはモデルとの往復の後、非同期にトランスクリプトをコミットする。エクスポーターが読めるまで再試行する。
       const res = await waitFor(async () => {
         const r = await fetch(
           `${daemon.baseUrl}/session/${sessionId}/export?format=json`,
@@ -367,6 +435,7 @@ describe.skipIf(process.platform !== 'linux')(
       return body.metadata?.channel as string;
     }
 
+    // 【補足】印なしで起動した通常のデーモン: 子に managed 印は無く QWEN_CODE_SERVE=1 が付き、チャネルは 'daemon'。
     it('a plain daemon reports daemon in children and exports', async () => {
       const daemon = await bootDaemon({});
       const sessionId = await promptRound(daemon);
@@ -380,6 +449,8 @@ describe.skipIf(process.platform !== 'linux')(
       expect(await exportChannel(daemon, sessionId)).toBe('daemon');
     }, 180_000);
 
+    // 【補足】親から managed 印（QWEN_CODE_MANAGED_RUNTIME=1）を引き継いで起動された独立デーモン:
+    // 印は信用せず子からも削除し、チャネルは 'daemon' のまま（managed を詐称できない）。
     it('an independent daemon dropped an inherited managed marker everywhere', async () => {
       const daemon = await bootDaemon({ [MARKER]: '1' });
       const sessionId = await promptRound(daemon);
@@ -393,6 +464,7 @@ describe.skipIf(process.platform !== 'linux')(
       expect(await exportChannel(daemon, sessionId)).toBe('daemon');
     }, 180_000);
 
+    // 【補足】デスクトップアプリから起動されたデーモン（QWEN_CODE_DESKTOP=1）: 子にも印が残り、チャネルは 'desktop'。
     it('a desktop-shell daemon keeps desktop in children and exports', async () => {
       const daemon = await bootDaemon({ QWEN_CODE_DESKTOP: '1' });
       const sessionId = await promptRound(daemon);

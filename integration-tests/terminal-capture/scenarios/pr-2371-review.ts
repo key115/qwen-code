@@ -17,7 +17,7 @@ export default {
       streaming: {
         delayMs: 5000,
         intervalMs: 10000, // Every 10s （10 秒ごと）
-        count: 60, // 10 minutes total (60 * 10s) （合計 10 分: 60 × 10 秒）
+        count: 60, // 10 minutes total (60 * 10s) （合計 10 分になる: 60 × 10 秒）
       },
     },
   ],

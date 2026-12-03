@@ -33,6 +33,17 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
+// 【補足】このファイルの役割: ツール実行結果（主に run_shell_command の出力や、そこから公開された成果物 Artifact）を
+// 公開セッションのイベント・成果物一覧へ「投影（projection）」するための作業キューと、その結果の読み取りを担う JDBC 実装。
+// 処理の流れ:
+// 1) captureEvents(): JournalCommit がジャーナル確定時に、tool.receipt イベントごとに TOOL_RESULT_PROJECTION 操作を
+//    ma_operation に PENDING で登録する（同じ受領は二重登録しない）。
+// 2) claim(): ManagedToolResultProjector（バックグラウンド処理）が処理すべき操作を 1 件選び、リース（LEASED, 60 秒）を取る。
+// 3) verifySource(): 元のジャーナルが改ざん・欠落していないかを確認する。
+// 4) complete(): 成果物（ma_artifact）と参照行を作り、item.tool_result.updated の公開イベントを追加して READY にする。
+//    失敗時は fail() で RETRYABLE（後で再試行）/ QUARANTINED / UNSUPPORTED / SUPPRESSED にする。
+// 読み取り側: findResult() / findArtifact() / listArtifacts() / listWorkspaceArtifacts()。
+// claim_generation（リースの世代番号）で、古いリース保持者による更新を弾く（フェンシング）。
 @Repository
 public class JdbcManagedToolResultStore
         implements ManagedToolResultStore {
@@ -54,6 +65,8 @@ public class JdbcManagedToolResultStore
     @Autowired(required = false)
     void setJournalPacks(JdbcJournalPacks packs) { this.packs = packs; }
 
+    // 【補足】ツール受領イベントから投影元（Source）を作り、まだ登録されていないものだけ TOOL_RESULT_PROJECTION 操作として
+    // 一括 INSERT する。同じ ID で内容（ダイジェスト）が異なる場合はデータの矛盾として例外にする。
     void captureEvents(String tenant, String workspace, String session, long revision, List<JsonNode> events) {
         Map<String, Source> sources = new LinkedHashMap<>();
         for (JsonNode event : events) {
@@ -103,6 +116,12 @@ public class JdbcManagedToolResultStore
         }
     }
 
+    // 【補足】次に処理すべき投影操作を 1 件確保する。手順:
+    // 1) PENDING / RETRYABLE（available_at が到来）と LEASED（claim_until が期限切れ）のそれぞれから最も古い 1 件を候補にする。
+    // 2) 期限の早い順に並べ、セッションのルート・ヘッドをロックしてから操作行を FOR UPDATE で読み直す（ロック順の統一）。
+    // 3) 候補時と内容が同じで、まだ期限到来の状態なら、claim_generation を +1 して LEASED（60 秒）にし、Claim を返す。
+    // 候補が無ければ空の Optional。
+    // 【補足】下の epoch / bound は分岐しても同じ値になる（書き方の名残と思われる【推測】）。
     public Optional<Claim> claim() {
         return Optional.ofNullable(
                 transactions.execute(
@@ -202,6 +221,8 @@ public class JdbcManagedToolResultStore
                         }));
     }
 
+    // 【補足】投影の失敗を記録する。リースがまだ有効（同じ世代の LEASED）な場合だけ更新し、再試行時刻は
+    // 試行回数 × 5 秒（最大 5 分）後にする（線形バックオフ）。
     public void fail(Claim claim, String state, String code) {
         require(List.of("RETRYABLE", "QUARANTINED", "UNSUPPORTED", "SUPPRESSED").contains(state),
                 "Invalid projection failure state");
@@ -233,6 +254,7 @@ public class JdbcManagedToolResultStore
         fail(new Claim(source, generation), state, code);
     }
 
+    // 【補足】Claim がまだ有効か（同じ世代の LEASED で、保存された投影元と一致するか）をロック付きで確認する。
     boolean admitsLegacyProjection(Claim claim) {
         return Boolean.TRUE.equals(
                 transactions.execute(
@@ -277,6 +299,8 @@ public class JdbcManagedToolResultStore
                 "Projection source identity changed");
     }
 
+    // 【補足】投影元の元ジャーナルを読み直し、SHA-256 が一致すること、そして該当連番の tool.receipt がちょうど 1 件あり
+    // 内容のダイジェストが一致することを確かめる。必要ならパックからジャーナル本文を読み戻す。
     public void verifySource(Source source) {
         var rows =
                 jdbc.query(
@@ -316,6 +340,12 @@ public class JdbcManagedToolResultStore
         require(matches == 1, "Original receipt is missing or ambiguous");
     }
 
+    // 【補足】投影を確定する。成功なら true。手順:
+    // 1) Claim が有効か確認。セッションが廃止済みなら SUPPRESSED。
+    // 2) 出力キャプチャ・セッション・操作行をロックし、リース期限切れなら RETRYABLE に戻す。
+    // 3) セッションが無い・削除中なら SUPPRESSED、公開ポリシーのバージョンが変わっていれば RETRYABLE。
+    // 4) verifyCatalog() で元の公開記録が変わっていないか確認する。
+    // 5) 成果物（ma_artifact）とリソース参照を作り、item.tool_result.updated の公開イベントを追加し、操作を READY にする。
     public boolean complete(Claim claim, Projection projection, String currentPolicyVersion) {
         return Boolean.TRUE.equals(
                 transactions.execute(
@@ -437,6 +467,7 @@ public class JdbcManagedToolResultStore
                             JsonNode descriptor = projection.descriptor();
                             String itemId = descriptor.path("item_id").asText();
                             String execution = descriptor.path("execution_status").asText();
+                            // 【補足】switch 式（Java 14+）。実行状態を公開項目の状態（completed / cancelled / failed）に変換する。
                             String itemStatus = switch (execution) {
                                 case "success" -> "completed";
                                 case "cancelled" -> "cancelled";
@@ -473,6 +504,9 @@ public class JdbcManagedToolResultStore
                         }));
     }
 
+    // 【補足】出力キャプチャ（ma_output_capture）の公開記録が、投影しようとしている内容と一致しているかを検証する。
+    // 実行されなかった（not_started）場合は NOT_STARTED の証拠、それ以外は受領の連番・リビジョン・リソースの一致を確認し、
+    // 隔離（quarantine）された公開から成果物やプレビューを出そうとしていれば例外にする。
     private void verifyCatalog(Source source, Projection projection) {
         var rows =
                 jdbc.query(
@@ -515,6 +549,7 @@ public class JdbcManagedToolResultStore
         }
     }
 
+    // 【補足】ツール呼び出し項目（itemId）の確定済み（READY）投影結果を返す。
     public Optional<JsonNode> findResult(String tenant, String session, String itemId) {
         return jdbc.query(
                         "SELECT result_json FROM ma_operation WHERE operation_kind ="
@@ -536,6 +571,9 @@ public class JdbcManagedToolResultStore
                 .findFirst();
     }
 
+    // 【補足】セッション内の成果物一覧（作成連番の新しい順）。watermark はページングの基準となる「ここまでの連番」で、
+    // 1 ページ目で決めた値を以降のページでも使い、途中で増えた成果物がページ間でずれないようにする。
+    // limit + 1 件読んで、次ページがあるか（hasMore）を判定する。
     public ArtifactPage listArtifacts(String tenant, String session, Long watermark, Long beforeSequence,
             String beforeId, int limit) {
         require(
@@ -571,6 +609,8 @@ public class JdbcManagedToolResultStore
         return new ArtifactPage(List.copyOf(rows.subList(0, Math.min(rows.size(), limit))), through, rows.size() > limit);
     }
 
+    // 【補足】ワークスペース全体の成果物一覧の FROM/WHERE 部分。削除されていない公開セッションのうち、
+    // 所有者限定（owner_only）でないもの、または要求者が所有者のものだけを見せる（アクセス制御）。
     private static final String WORKSPACE_ARTIFACT_SOURCE =
             " FROM ma_artifact a JOIN ma_operation r ON r.operation_kind = 'TOOL_RESULT_PROJECTION'"
                     + " AND r.operation_id = a.result_id JOIN ma_session s ON s.tenant_id = r.tenant_id"
@@ -622,10 +662,13 @@ public class JdbcManagedToolResultStore
                 row.getLong("creation_sequence"));
     }
 
+    // 【補足】成果物・公開の範囲を表す参照キー（テナント + セッション）。他クラスからも使われる。
     static String scope(String tenant, String session) {
         return ManagedIdentityRefs.ref(ManagedIdentityRefs.PUBLICATION_SCOPE_REF_BYTES, tenant, session);
     }
 
+    // 【補足】tool.receipt イベントから投影元 Source を作る。ID は実行呼び出し ID（無ければ連番）から決定的に導出し、
+    // ダイジェストは受領内容全体（参照類は canonical() でキー順を揃えたもの）から計算する。
     private static Source source(String tenant, String workspace, String session, long revision, JsonNode event) {
         JsonNode key = event.path("sessionKey");
         require(
@@ -669,6 +712,8 @@ public class JdbcManagedToolResultStore
                 digest);
     }
 
+    // 【補足】JSON を正規化する（オブジェクトのキーを辞書順に並べ替え、再帰的に処理）。同じ内容なら同じ文字列・
+    // 同じダイジェストになるようにするため。
     private static JsonNode canonical(JsonNode value) {
         if (value.isMissingNode() || value.isNull()) {
             return JSON.nullNode();
@@ -700,6 +745,7 @@ public class JdbcManagedToolResultStore
         return ToolPublicationContract.readJson(json.getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】DB の時計による現在時刻（ミリ秒）。
     private long now() {
         return ToolPublicationRetentionStore.now(jdbc);
     }

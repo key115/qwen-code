@@ -138,13 +138,14 @@ class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest
      * ターンの終端トランザクションがセッションをロックする前に REPEATABLE READ のスナップショットを
      * 確立する場合がある。その間にコミットされたキャンセルは通常の読み取りでは見えないが、
      * 確定処理ではそれを見つけて終了させる必要がある。
+     *
+     * 【補足】手順: ターン終了側のトランザクションで先に SELECT してスナップショットを固定（pinned）
+     * → 別スレッドがキャンセルをコミット → 終了側の通常 SELECT ではキャンセルが見えない（0 件）ことを確認
+     * → それでも failTurn がキャンセルを見つけて FAILED / turn_already_settled / 配送 BLOCKED にすることを検証する。
+     * 【推測】実装側はロック付き読み取り（current read）で最新行を見る必要があり、それを怠ると
+     * キャンセルが永久に保留のまま残る。
      */
     @Test
-    // 【補足】手順: ターン終了側のトランザクションで先に SELECT してスナップショットを固定（pinned）
-    // → 別スレッドがキャンセルをコミット → 終了側の通常 SELECT ではキャンセルが見えない（0 件）ことを確認
-    // → それでも failTurn がキャンセルを見つけて FAILED / turn_already_settled / 配送 BLOCKED にすることを検証する。
-    // 【補足】実装側はロック付き読み取り（current read）で最新行を見る必要があり、それを怠ると
-    // キャンセルが永久に保留のまま残る。
     void aTurnEndingOnAStaleSnapshotSettlesTheCancelCommittedMeanwhile()
             throws Exception {
         Admission turn = admit("submit-1");
@@ -185,11 +186,12 @@ class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest
      *
      * 逆の競合も検証する。ターンの終了後もキャンセル側のスナップショットには実行中と見えている場合、
      * コミット済みのターンに基づいて受付時に確定しなければならない。
+     *
+     * 【補足】手順: キャンセル側のトランザクションで先にスナップショットを固定 → 別スレッドがターンを
+     * 失敗終了させてコミット → スナップショット上ではまだ RUNNING に見える → その状態でキャンセルを受け付けても、
+     * コミット済みの最新状態（終了済み）に基づき受付時点で FAILED / turn_already_settled になることを検証する。
      */
     @Test
-    // 【補足】手順: キャンセル側のトランザクションで先にスナップショットを固定 → 別スレッドがターンを
-    // 失敗終了させてコミット → スナップショット上ではまだ RUNNING に見える → その状態でキャンセルを受け付けても、
-    // コミット済みの最新状態（終了済み）に基づき受付時点で FAILED / turn_already_settled になることを検証する。
     void aCancelAdmittedOnAStaleSnapshotOfAnEndedTurnSettlesAtAdmission() {
         Admission turn = admit("submit-1");
         claim(turn);

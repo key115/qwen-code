@@ -50,6 +50,15 @@ import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+// 【補足】このファイルの役割: ワークスペース上のセッションを「閉じる（close）」API の結合テスト。
+// - Spring Boot アプリ全体をインメモリの H2 DB（MySQL 互換モード）で起動し、MockMvc で HTTP を
+//   擬似的に呼ぶ（実サーバーは立てない）。
+// - close は 2 つの入口（/v1/agents/sessions/{id}/close と Web Shell 用の
+//   /api/agent/web-shell/v1/sessions/close）から受け付け、非同期の CLOSE オペレーションとして
+//   ACTIVE → CLOSING → CLOSED と状態遷移する。
+// - 実際のランタイム停止は下の CloseRuntime（RuntimeWarmer のテスト用実装）で代替し、
+//   CompletableFuture の完了タイミングをテストから制御する。
+// 同じ機能を実 MySQL で検証するのが WorkspaceSessionCloseMySqlIT.java。
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:workspace-close;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
         "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
@@ -66,6 +75,15 @@ class WorkspaceSessionCloseTest {
     @Autowired @Qualifier("managedJdbcTemplate") JdbcTemplate jdbc;
     @Autowired CloseRuntime runtime;
 
+    // 【補足】2 つの API 入口が同じ Idempotency-Key の close を 1 つのオペレーションとして再生
+    // （replay）すること、そしてアクセス権を取り消された後でも永続的な後片付けが完了するまで待つことを検証する。
+    // 手順:
+    // 1. セッションを作り、close の結果 Future を未完了のまま用意（ランタイム停止が「処理中」の状態を作る）
+    // 2. v1 API で close → 202 Accepted、ランタイムにフェンス（新規書き込み遮断）が届き状態は CLOSING
+    // 3. CLOSING 中は新しい書き込み元の取得が workspace_lifecycle_claim_fenced で拒否される
+    // 4. Web Shell API で同じキーの close → 同じ operationId が replayed=true で返る（二重実行しない）
+    // 5. アクセス権を削除してから Future を完了 → それでも CLOSED / COMPLETED まで進む
+    // 6. 権限を戻して再度 close すると同じオペレーションが返り、イベント取得やワークスペース状態も正常
     @Test
     void bothSurfacesReplayOneCloseAndWaitForDurableCleanupAfterRevocation() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -105,6 +123,11 @@ class WorkspaceSessionCloseTest {
                 String.class, tenant)).isEqualTo("ACTIVE");
     }
 
+    // 【補足】close の拒否条件を検証する。
+    // - 閲覧者（reader）は 403、アクセス権のない者は 404（存在自体を隠す）
+    // - 有効期限内のツール承認待ち（ACTION レコード）がある、または実行中（ここでは CANCELLING）の
+    //   ターンがあると 409 turn_active で拒否される
+    // 拒否された場合はセッションは ACTIVE のままで、ランタイムにフェンスも送られないことを確認する。
     @Test
     void readerCannotCloseAndActiveOrPendingApprovalTurnsRemainGated() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -133,6 +156,9 @@ class WorkspaceSessionCloseTest {
         assertThat(runtime.fenced).doesNotContainKey(session);
     }
 
+    // 【補足】期限切れ（expiresAt=1）や期限情報なし（{}）で判断できない承認待ちは close を妨げない
+    // ことを検証する。古い承認待ちが残っているだけでセッションを永久に閉じられなくなるのを防ぐため。
+    // ACTION レコード自体は削除されず 1 件残る（履歴として保持される）ことも確認する。
     @Test
     void expiredOrUndecidableApprovalDoesNotPreventClose() throws Exception {
         for (String options : java.util.List.of("{\"expiresAt\":1}", "{}")) {
@@ -148,6 +174,9 @@ class WorkspaceSessionCloseTest {
         }
     }
 
+    // 【補足】生きている元の書き込み元（writer リースを保持中）がいる間は close が完了せず
+    // CLOSING に留まり（再試行回数 attempt_count だけ増える）、書き込み元が自ら封印（seal）した後に
+    // CLOSED になることを検証する。書き込み途中のジャーナルを残したまま閉じないための安全策。
     @Test
     void liveOriginalWriterPreventsCompletionUntilItSeals() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -174,6 +203,10 @@ class WorkspaceSessionCloseTest {
         await().untilAsserted(() -> assertThat(store.requireSession(tenant, session).status()).isEqualTo("CLOSED"));
     }
 
+    // 【補足】ランタイム停止の成否が確認できない（409 workspace_close_identity_unverified）場合、
+    // オペレーションは RECOVERY_BLOCKED になり失敗コードが API から観測でき、セッションは CLOSING の
+    // まま完了扱いにしないことを検証する。その後停止成功の証拠（完了した Future）が得られれば
+    // 自動再試行で CLOSED になり、失敗コードもクリアされる。
     @Test
     void uncertainStopIsObservableAndNeverCompletesUntilEvidenceArrives() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -195,6 +228,11 @@ class WorkspaceSessionCloseTest {
         assertThat(store.findOperation(tenant, session, operation).orElseThrow().failureCode()).isNull();
     }
 
+    // 【補足】テスト用ヘルパー群:
+    // - seedAction: ツール承認待ち（state=requested）の ACTION レコードを直接 DB に挿入する
+    // - create: ワークスペースを登録し owner に権限を与え、API でセッションを作成して ID を返す
+    // - grant: ワークスペースへのアクセス権（OPERATOR）を付与する
+    // - actor: 認証済みのテナント利用者を表す Principal を作る（MockMvc の principal に渡す）
     private void seedAction(String tenant, String session, String options) {
         String action = "tool_approval_" + UUID.randomUUID().toString().replace("-", "");
         jdbc.update("INSERT INTO ma_session_record (tenant_id,session_id,record_kind,"
@@ -229,6 +267,11 @@ class WorkspaceSessionCloseTest {
         };
     }
 
+    // 【補足】テスト専用の Bean 定義。@Primary で本番の Bean を上書きする。
+    // - HarnessConnector: 実際のエージェント実行基盤（harness）は使わず、ライフサイクル対応だけを
+    //   宣言する無効なコネクター
+    // - CloseRuntime: ランタイム停止をテストから制御できる偽物
+    // - ManagedAgentStore: ワークスペースのファイル機能を有効にした設定で組み立て直す
     @TestConfiguration
     static class Configuration {
         @Bean RuntimeBindingRepository lifecycleBindings(javax.sql.DataSource source) {
@@ -264,6 +307,11 @@ class WorkspaceSessionCloseTest {
         }
     }
 
+    // 【補足】ランタイム（エージェント実行環境）のテスト用偽物。
+    // - results: セッション ID ごとの close 結果。テストが未完了/失敗の Future を入れておけば、
+    //   停止処理を「待ち」や「失敗」にできる。未登録なら即完了。
+    // - fenced: closeWorkspace が呼ばれた（＝フェンスが届いた）セッションを記録する。
+    // 旧方式の requestWorkspaceClose が呼ばれたら AssertionError にして、新方式だけが使われることを保証する。
     static class CloseRuntime implements RuntimeWarmer {
         final ConcurrentHashMap<String, CompletableFuture<Void>> results = new ConcurrentHashMap<>();
         final ConcurrentHashMap<String, String> fenced = new ConcurrentHashMap<>();

@@ -1,11 +1,22 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: ./remote-workspace-add.ts の「リモートの daemon にワークスペース
+// （作業ディレクトリ）を追加する」フローを検証する。大きく 2 つの観点がある:
+// 1. 画面遷移（describe 'remote workspace add navigation'）: 戻り先 URL を sessionStorage
+//    'qwen-remote-workspace-return' に保存して対象 daemon へ移動し（?addRemoteWorkspace=browse）、
+//    完了・キャンセル・放棄（リロードや戻るボタン）時に状態を正しく片付けること
+// 2. プロキシ呼び出し（describe 'remote daemon proxy calls'）: ページを配信している daemon 経由で
+//    リモート daemon へ中継するとき、2 種類のトークンを取り違えずに送ること
+// ./daemon（トークン取得・画面移動）はモックし、window.location は偽オブジェクトに差し替える。
+
+// 【補足】vi.hoisted() で作ったモックは、巻き上げられる vi.mock() ファクトリから参照できる。
 const navigateToDaemon = vi.hoisted(() => vi.fn());
 const confirmDaemonTarget = vi.hoisted(() => vi.fn());
 const getDaemonToken = vi.hoisted(() => vi.fn());
 const persistDaemonToken = vi.hoisted(() => vi.fn());
 const getAllowedDaemonOrigin = vi.hoisted(() =>
+  // 【補足】本物の getAllowedDaemonOrigin の簡易版: http/https の URL ならオリジンを返し、それ以外は ''。
   vi.fn((raw: string) => {
     try {
       const url = new URL(raw);
@@ -31,6 +42,8 @@ vi.mock('./daemon', () => ({
   persistDaemonToken,
 }));
 
+// 【補足】モック定義後に動的 import（トップレベル await）でテスト対象を読み込み、モック済みの
+// ./daemon が確実に使われるようにする。
 const {
   addWorkspaceToDaemon,
   clearRemoteWorkspaceAddStep,
@@ -47,6 +60,8 @@ const originalLocation = window.location;
 const testOrigin = originalLocation.origin;
 const assign = vi.fn();
 
+// 【補足】jsdom の window.location は直接書き換えられないため、必要なプロパティと assign モックを
+// 持つ偽オブジェクトに差し替える（afterEach で元に戻す）。
 function setLocation(href: string): void {
   const url = new URL(href);
   Object.defineProperty(window, 'location', {
@@ -79,6 +94,8 @@ afterEach(() => {
 });
 
 describe('remote workspace add navigation', () => {
+  // 【補足】開始時: 対象 daemon へ continueFlow: 'workspace' で移動し、戻り先（フラグメント除去済み）を
+  // 保存すること。daemon を切り替えても「フォルダー選択を続ける」意図を一回限り引き継ぐ。
   it('carries a one-shot browse request across a daemon switch', () => {
     expect(startRemoteWorkspaceAdd('https://remote.example', 'secret')).toBe(
       true,
@@ -96,6 +113,8 @@ describe('remote workspace add navigation', () => {
     );
   });
 
+  // 【補足】フロー中にフォルダーの参照元（どのコンピューターか）を切り替えても、戻り先は最初に
+  // 保存したページのまま上書きされないことを確認。上書きされると途中の画面に戻ってしまう。
   it('switches folder sources without replacing the original return page', () => {
     expect(startRemoteWorkspaceAdd('https://remote.example')).toBe(true);
     setLocation(
@@ -111,6 +130,8 @@ describe('remote workspace add navigation', () => {
     );
   });
 
+  // 【補足】元のページ自体がリモート daemon（origin.example）を見ていた場合、キャンセルで戻るときに
+  // その daemon を confirmDaemonTarget で再確定してから戻ること。
   it('reconfirms a remote daemon saved in the source page', () => {
     setLocation(
       `${testOrigin}/?daemon=https%3A%2F%2Forigin.example&workspace=source`,
@@ -127,6 +148,7 @@ describe('remote workspace add navigation', () => {
     );
   });
 
+  // 【補足】完了後はフローが非アクティブになり、戻り先キーも削除されること。
   it('removes flow state after a completed add', () => {
     window.history.replaceState(null, '', '/?addRemoteWorkspace=browse');
     window.sessionStorage.setItem(
@@ -146,6 +168,10 @@ describe('remote workspace add navigation', () => {
     // A reload or the Back button abandons the flow: the marker is gone but the
     // key survives, and the next Cancel in any Add-workspace dialog — including
     // a purely local one — would consume that stale location.
+    // リロードや戻るボタンでフローが放棄されると、URL のマーカーは消えるがキーは残る。そのため
+    // 次にどこかの「ワークスペース追加」ダイアログで Cancel すると（純粋にローカルなものでも）、
+    // その古い戻り先を消費してしまう。
+    // 【補足】discardAbandonedRemoteWorkspaceAdd() がその残骸を消し、以後 leave しても遷移しないことを確認。
     window.sessionStorage.setItem(
       'qwen-remote-workspace-return',
       `${testOrigin}/session/original`,
@@ -161,6 +187,7 @@ describe('remote workspace add navigation', () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
+  // 【補足】URL からは addRemoteWorkspace マーカーだけを消し、daemon パラメーターやパスは残すこと。
   it('removes only the flow marker from the live URL', () => {
     setLocation(
       `${testOrigin}/session/current?daemon=https%3A%2F%2Fremote.example&addRemoteWorkspace=browse`,
@@ -175,6 +202,9 @@ describe('remote workspace add navigation', () => {
     );
   });
 
+  // 【補足】マーカー除去時（clear）と daemon への移動失敗時（failed-switch）のどちらでも、
+  // history.state（ホストアプリが入れた host と Web Shell の戻り先情報）を壊さないことを確認する。
+  // Web Shell は他アプリに埋め込まれうるので、ホスト側の履歴状態を消すと戻る操作などが壊れる。
   it.each(['clear', 'failed-switch'] as const)(
     'preserves host state and page return context during %s',
     (operation) => {
@@ -202,6 +232,7 @@ describe('remote workspace add navigation', () => {
     },
   );
 
+  // 【補足】window が存在しない環境（SSR やワーカー等）でも例外にならず false を返すことを確認。
   it('reports the add flow inactive outside a document', () => {
     vi.stubGlobal('window', undefined);
     try {
@@ -213,6 +244,7 @@ describe('remote workspace add navigation', () => {
 });
 
 describe('remote daemon proxy calls', () => {
+  // 【補足】ローカル daemon（ページの配信元）とは別のリモート daemon のアドレス。
   const REMOTE = 'http://127.0.0.1:5199';
 
   /**
@@ -222,6 +254,14 @@ describe('remote daemon proxy calls', () => {
    * token per argument and nothing at all for the no-argument form, so a call
    * that reads the connected daemon's token instead of the page origin's
    * cannot authenticate here.
+   *
+   * 日本語
+   * プロキシのルートは相対 URL なので、ページを配信した daemon が応答する。一方 `?daemon=` は
+   * *転送先（target）* を指す。2 つの認証情報は別物であり、取り違えてはならない:
+   * `getDaemonToken` は引数ごとに異なるトークンを返し、引数なしの形では何も返さないので、
+   * ページのオリジンではなく接続先 daemon のトークンを読んでしまう呼び出しはここで認証できない。
+   * 【補足】つまり Authorization には配信元のトークン（serving-secret）、X-Daemon-Token には
+   * 転送先のトークン（target-secret）が入るのが正しい。
    */
   function stubTokens(): void {
     getDaemonToken.mockImplementation((baseUrl?: string) => {
@@ -231,6 +271,7 @@ describe('remote daemon proxy calls', () => {
     });
   }
 
+  // 【補足】常に成功応答（ディレクトリ候補が空）を返す fetch に差し替え、呼び出し引数を検査できるようにする。
   function stubFetch(): ReturnType<typeof vi.fn> {
     const fetchMock = vi.fn(async () => ({
       ok: true,
@@ -246,6 +287,8 @@ describe('remote daemon proxy calls', () => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】ディレクトリ候補取得プロキシ: 相対 URL に daemon と prefix がエンコードされ、
+  // 2 種類のトークンが正しいヘッダーに入ることを確認。
   it('authenticates the path-suggestion proxy to the daemon serving it', async () => {
     setLocation(`${testOrigin}/?daemon=${encodeURIComponent(REMOTE)}`);
     stubTokens();
@@ -268,6 +311,10 @@ describe('remote daemon proxy calls', () => {
     );
   });
 
+  // 【補足】プロキシ経由の呼び出しが 502 で失敗しても、それは転送先の問題であってローカル daemon の
+  // 障害ではない。ローカルの DaemonAvailability（死活監視）を 'available' のままにし、追加の
+  // ヘルスチェック fetch も発生させない（呼び出し 1 回だけ）ことを確認する。
+  // `await Promise.resolve()` はマイクロタスクを 1 回進め、非同期の副作用が起きる機会を与えるため。
   it('attributes a failed remote proxy call to the target, not the local daemon', async () => {
     setLocation(`${testOrigin}/?daemon=${encodeURIComponent(REMOTE)}`);
     stubTokens();
@@ -312,6 +359,8 @@ describe('remote daemon proxy calls', () => {
     }
   });
 
+  // 【補足】ワークスペース登録プロキシ: POST /remote-workspaces の本文（daemon, cwd, persist,
+  // displayName）とヘッダーを確認。
   it('authenticates the workspace-registration proxy to the daemon serving it', async () => {
     setLocation(`${testOrigin}/?daemon=${encodeURIComponent(REMOTE)}`);
     stubTokens();
@@ -340,6 +389,7 @@ describe('remote daemon proxy calls', () => {
     });
   });
 
+  // 【補足】どちらの daemon もトークン不要なら認証ヘッダーを一切付けず、再認証の画面移動もしない。
   it('sends no credential headers when neither daemon requires a token', async () => {
     setLocation(`${testOrigin}/?daemon=${encodeURIComponent(REMOTE)}`);
     getDaemonToken.mockReturnValue(undefined);
@@ -355,6 +405,9 @@ describe('remote daemon proxy calls', () => {
     expect(navigateToDaemon).not.toHaveBeenCalled();
   });
 
+  // 【補足】転送先のトークンが古く 401 で拒否された場合: 例外を投げ、そのトークンを空文字で消し、
+  // 転送先 daemon の認証画面へ移動して（continueFlow: 'workspace'）フローを再開できるようにする。
+  // ディレクトリ参照とワークスペース登録の両方で同じ挙動になることを it.each で確認している。
   it.each([
     ['directory browse', () => fetchRemotePathSuggestions(REMOTE, '/srv/')],
     [

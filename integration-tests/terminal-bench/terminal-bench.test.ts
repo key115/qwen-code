@@ -200,7 +200,7 @@ describe('terminal-bench integration', () => {
                 reject(new Error(`Process timeout for ${taskId}`));
               },
               Math.max(60_000, DEFAULT_TIMEOUT_MS - 60_000),
-            ); // Leave 1 minute buffer
+            ); // Leave 1 minute buffer （1 分の余裕を残す）
 
             child.on('close', (code) => {
               clearTimeout(to);
@@ -241,7 +241,7 @@ describe('terminal-bench integration', () => {
 
           const results = JSON.parse(readFileSync(resultsFile, 'utf-8'));
           // 【補足】行末コメントの訳: oracle は模範解答を実行するので必ず成功するはず。
-          expect(results.accuracy).toBe(1.0); // Oracle should always succeed
+          expect(results.accuracy).toBe(1.0); // Oracle should always succeed （oracle は常に成功するはず）
           expect(results.n_resolved).toBe(1);
           expect(results.n_unresolved).toBe(0);
         } catch (error) {
@@ -337,7 +337,7 @@ describe('terminal-bench integration', () => {
               reject(new Error(`Process timeout for ${taskId}`));
             },
             Math.max(60_000, DEFAULT_TIMEOUT_MS - 60_000),
-          ); // Leave 1 minute buffer
+          ); // Leave 1 minute buffer （1 分の余裕を残す）
         }).catch((error) => {
           // This is expected if API key is not configured correctly （API キーの設定が正しくない場合はここに来るのが想定どおり）
           if (error instanceof Error && error.message?.includes('API')) {
@@ -365,8 +365,8 @@ describe('terminal-bench integration', () => {
         // Check that the task actually completed successfully （タスクが実際に成功したことを確認する）
         // 【補足】下 2 行の行末コメントの訳: 少なくとも 1 タスクは解決されているはず / 正答率は 0 より大きいはず。
         expect(results).toHaveProperty('accuracy');
-        expect(results.n_resolved).toBeGreaterThan(0); // At least one task should be resolved
-        expect(results.accuracy).toBeGreaterThan(0); // Accuracy should be greater than 0
+        expect(results.n_resolved).toBeGreaterThan(0); // At least one task should be resolved （少なくとも 1 タスクは解決されているはず）
+        expect(results.accuracy).toBeGreaterThan(0); // Accuracy should be greater than 0 （正答率は 0 より大きいはず）
       },
       DEFAULT_TIMEOUT_MS,
     );

@@ -5,10 +5,35 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell のターミナルパネル（./TerminalPanel.tsx）のテスト。
+// パネルは xterm.js で画面を描き、デーモンの `/terminal` WebSocket 経由でデーモン側の PTY（疑似端末）と
+// 入出力をやり取りする。実ブラウザ・実デーモンは使わず、次をすべてモックに置き換えて検証する:
+// - xterm.js の Terminal / FitAddon（書き込み・入力ハンドラ・破棄の呼び出しを記録するだけの偽物）
+// - WebSocket（FakeWebSocket: テストから open/message/closeWith を手動で発火できる）
+// - デーモン可用性（availability）コントローラ（「デーモン停止中 → 復帰」を任意のタイミングで再現）
+// - i18n・テーマ・トークン（固定値）
+// 主な検証観点:
+// 1. 接続 URL・初期サイズ通知などの接続契約
+// 2. 切断時の再接続（指数バックオフ）と、再接続しないクローズコード（4000〜4004）
+// 3. デーモン停止中は再接続を止めて共有の復帰待ちに合流し、復帰後に再開すること
+// 4. タブを閉じたときの PTY 解放（release）が、停止中・アンマウント後も確実に届くこと
+// 5. 再接続時のスナップショット（過去出力）の再生と、端末インスタンスの差し替え手順
+// 6. タブのアクティブ/非アクティブ切り替え時のフォーカス・入力抑止
+// プロトコル: 先頭が NUL（\x00）のテキストフレームは JSON の制御メッセージ、バイナリフレームは端末の入出力。
+
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】vi.hoisted() で作った値は vi.mock() のファクトリ（ファイル先頭へ巻き上げられて import より先に実行される）
+// からも参照できる。workspace はデーモンのベース URL（useWorkspace() の戻り値）。
+// availabilityMock はデーモン可用性の偽コントローラ:
+// - enabled: false なら可用性機能自体が無い扱い（コントローラ undefined）
+// - available: 現在デーモンが使えるか。getSnapshot() がこれを見て 'available'/'unavailable' を返す
+// - waitUntilAvailable(): 解決関数を resumes に溜めて保留する Promise を返す。テストで resumes を
+//   全部呼ぶと「デーモンが復帰した」ことになる
+// - listeners: subscribe() された状態変化リスナー。呼ぶと「状態が変わった」通知になる
+// - check: 可用性の再確認。mockImplementationOnce で「確認したら停止していた」を再現する
 const workspace = vi.hoisted(() => ({ baseUrl: 'http://localhost' }));
 const availabilityMock = vi.hoisted(() => ({
   enabled: false,
@@ -40,6 +65,11 @@ vi.mock('../../daemon/availability', () => ({
     availabilityMock.enabled ? availabilityMock.controller : undefined,
 }));
 
+// 【補足】xterm.js の偽物。最初に生成された Terminal は共有の `terminal`、2 つ目以降（スナップショット
+// 再生用に作り直された端末）は createMockTerminal() の新しいインスタンスになり、すべて terminalInstances に記録される。
+// write の第 2 引数（書き込み完了コールバック）はテストが手動で呼ぶことで「書き込みが終わった」瞬間を再現する。
+// onData（キー入力の購読）・registerCsiHandler（エスケープシーケンス処理の登録）も呼び出しを記録し、
+// 登録されたハンドラをテストから直接呼べるようにしている。
 const fit = vi.hoisted(() => vi.fn());
 const { terminal, terminalInstances, createMockTerminal } = vi.hoisted(() => {
   const createMockTerminal = () => ({
@@ -110,6 +140,10 @@ import {
   TerminalPanel,
 } from './TerminalPanel';
 
+// 【補足】WebSocket の偽物。生成されたインスタンスを instances に記録するので、「何本接続したか」
+// 「何本目が release 専用接続か」を数えて検証できる。
+// - open(): 接続成功を発火 / message(data): 受信を発火 / closeWith(code): 指定コードでの切断を発火
+// - send / close はモック関数で、送信内容や呼び出し順を検証できる
 class FakeWebSocket {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
@@ -154,6 +188,9 @@ describe('TerminalPanel', () => {
   let container: HTMLDivElement;
   let root: Root;
 
+  // 【補足】各テストの前に、偽タイマー（再接続の待ち時間を即時に進めるため）、モックの状態、
+  // 記録用配列をリセットし、WebSocket・ResizeObserver を偽物に差し替える。
+  // requestAnimationFrame は即座にコールバックを呼ぶようにし、「次のフレームでサイズ合わせ」を同期的に実行させる。
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
@@ -188,6 +225,8 @@ describe('TerminalPanel', () => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】パネルを描画し、xterm.js の動的 import（遅延読み込み）が完了するまで待ってから、
+  // 最初に作られた WebSocket を返すヘルパー。vi.dynamicImportSettled() は保留中の動的 import の完了を待つ。
   async function render(active = true): Promise<FakeWebSocket> {
     act(() => {
       root.render(
@@ -202,6 +241,8 @@ describe('TerminalPanel', () => {
     return FakeWebSocket.instances[0]!;
   }
 
+  // 【補足】xterm.js の読み込み完了前にタブが閉じられた場合、端末を作って PTY に接続（attach）することはせず、
+  // release=1 付きの解放専用接続を 1 本だけ開くこと。読み込み中は role="status"（読み込み表示）が出ている。
   it('releases a terminal closed before its runtime loads without attaching', async () => {
     act(() => root.render(<TerminalPanel terminalId="terminal:one" />));
     expect(FakeWebSocket.instances).toHaveLength(0);
@@ -220,6 +261,11 @@ describe('TerminalPanel', () => {
     ).toBe('1');
   });
 
+  // 【補足】デーモン停止中の挙動:
+  // - 接続を試みず（WebSocket 0 本）、「Connection lost — reconnecting…」を 1 回だけ表示して共有の復帰待ちに入る
+  // - 60 秒経っても独自のポーリング再接続はしない。端末も作り直さない
+  // - 停止中に要求された非表示端末の解放（releaseDetachedWebTerminal）も保留される
+  // 復帰後: このパネルの再接続と、保留していた解放専用接続（release=1）の 2 本が開く。端末は破棄されない。
   it('waits for shared recovery without rebuilding the terminal and releases detached PTYs on recovery', async () => {
     availabilityMock.enabled = true;
     availabilityMock.available = false;
@@ -246,6 +292,8 @@ describe('TerminalPanel', () => {
     expect(terminal.dispose).not.toHaveBeenCalled();
   });
 
+  // 【補足】接続中にデーモン停止が通知されたら、生きている WebSocket を自分から閉じる。
+  // すぐ再接続は試みない（停止中に接続を試行し続けるのは無駄なため）。
   it('closes a live socket when the shared daemon becomes unavailable', async () => {
     availabilityMock.enabled = true;
     const ws = await render();
@@ -258,6 +306,8 @@ describe('TerminalPanel', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  // 【補足】予期しない切断（1006: 異常切断）時は可用性を 1 回だけ確認し、停止していると分かったら
+  // 再接続の試行を止めて（park）復帰を待つ。60 秒経っても確認・接続を繰り返さず、復帰後に 1 回だけ再接続する。
   it('checks an unexpected close once and parks websocket retries until shared recovery', async () => {
     availabilityMock.enabled = true;
     const ws = await render();
@@ -282,6 +332,9 @@ describe('TerminalPanel', () => {
     expect(terminalInstances).toHaveLength(1);
   });
 
+  // 【補足】デーモン停止中にタブを閉じて（release）パネルがアンマウントされても、解放要求が失われず、
+  // 復帰後に解放専用接続（release=1）で PTY が解放されることを確認する。
+  // lateClose=true は「アンマウント後に WebSocket の切断通知が遅れて届く」ケース、false は先に切断済みのケース。
   it.each([false, true])(
     'preserves a release across outage and component removal (late close: %s)',
     async (lateClose) => {
@@ -313,6 +366,8 @@ describe('TerminalPanel', () => {
     },
   );
 
+  // 【補足】非表示端末の解放専用接続が失敗し、確認したらデーモンが停止していた場合は、再試行を保留して
+  // 復帰後に再接続する。そこで 4004（解放済み）で閉じられたら、以後は再試行しない。
   it('parks a failed detached release and finishes it once the daemon recovers', async () => {
     availabilityMock.enabled = true;
     releaseDetachedWebTerminal(
@@ -337,6 +392,13 @@ describe('TerminalPanel', () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
+  // 【補足】制御メッセージとして解釈するのは「テキストフレームかつ先頭 NUL」だけで、バイナリフレームは
+  // 中身が制御メッセージに似ていても PTY 出力としてそのまま端末に書く。手順:
+  // 1. snapshot 予告 → 空のバイナリ（スナップショット本体）→ 書き込み完了で新端末 restored に差し替え
+  // 2. バイナリで届いた exit 風の文字列は端末出力として表示される（終了扱いにしない）
+  // 3. テキストの error 制御メッセージは「[Error: denied]」として表示される
+  // 4. ユーザー入力が制御メッセージ風の文字列でも、バイナリ（Uint8Array）として送信される
+  //    （入力を制御メッセージと誤認させる注入を防ぐ）
   it('keeps binary PTY output distinct from text control frames', async () => {
     const ws = await render();
     act(() => ws.open());
@@ -374,6 +436,13 @@ describe('TerminalPanel', () => {
     );
   });
 
+  // 【補足】失敗したセッション（例: リソース上限でデーモンがエラーを返す）でも、スナップショット（保持していた
+  // 出力。空の場合も含む）を正しく再生し、プロトコル不一致扱い（release 送信・切断）にしないこと。
+  // その後 error 制御メッセージ → 4001（再試行不可）で切断されても:
+  // - エラー表示は差し替え後の新端末（restored）に 1 回だけ書かれ、旧端末には書かれない
+  // - release を送らない、自分から close しない、新端末を破棄しない
+  // - 書き込み完了で旧端末が破棄され、新端末の入力購読が始まる
+  // - 再接続しない（4001 は再試行不可コード）
   it.each(['held\r\n', ''])(
     'replays failed-session output %j without a protocol mismatch',
     async (output) => {
@@ -416,6 +485,8 @@ describe('TerminalPanel', () => {
     },
   );
 
+  // 【補足】再試行不可のクローズコード（NON_RETRYABLE_CLOSE_CODES）で閉じられたら、30 秒待っても再接続しない。
+  // 4003 は Managed 中継専用のコードなのでこのローカルパネルのテストには含まれない。
   it.each([4000, 4001, 4002, 4004])(
     'does not reconnect after non-retryable close code %s',
     async (code) => {
@@ -427,6 +498,9 @@ describe('TerminalPanel', () => {
     },
   );
 
+  // 【補足】接続中（まだ open 前）に解放が要求された場合: open した時点で release を送って閉じる。
+  // 正常切断（1000）でもデーモンが解放を確認した保証がないため、解放専用接続（release=1）で念押しする。
+  // それが 4004（解放済み）で閉じたら終了し、PTY への通常の再接続はしない。
   it('confirms an unacknowledged connecting release without reconnecting a PTY', async () => {
     const ws = await render();
     act(() => releaseWebTerminal('terminal:one'));
@@ -443,6 +517,16 @@ describe('TerminalPanel', () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
+  // 【補足】再接続時のスナップショット再生中も、旧端末で入力を受け付け続けることの検証。手順:
+  // 1. 異常切断（1006）→「Connection lost」表示。旧端末は破棄しない。500ms 後に再接続。
+  // 2. 再接続先から snapshot（replay=true）→ 履歴 → ライブ出力が届き、どちらも新端末 restored に書かれる。
+  //    出力中の `ESC ] 11 ; ? BEL`（背景色の問い合わせ）を含むが、再生中の新端末は入力を購読しない
+  //    （履歴への応答を二重に送らないため）。
+  // 3. 再生中に旧端末で打った 'k' は、新しい WebSocket へ送られる。
+  // 4. 書き込み完了コールバックで旧端末を破棄し、新端末の入力購読を開始。
+  //    handlesPrimaryDa=true なので、Primary DA（`ESC [ c`: 端末種別の問い合わせ）は xterm に応答させず
+  //    サーバー側に任せる（CSI ハンドラが true = 処理済み を返す）。
+  // 5. 新端末での入力（'live reply'）は再接続後の WebSocket へ送られる。
   it('keeps the old terminal interactive until reconnect replay finishes', async () => {
     const ws = await render();
     act(() => ws.open());
@@ -489,6 +573,9 @@ describe('TerminalPanel', () => {
     ).toBe('live reply');
   });
 
+  // 【補足】初回接続（replay=false: 新規 PTY）では、スナップショット書き込み中から新端末の入力を購読し、
+  // 出力中の問い合わせへの応答を PTY に届ける。サーバーに DA 応答役がない（handlesPrimaryDa=false）ので、
+  // CSI ハンドラは false を返して xterm（ブラウザ側）自身に `ESC [ c` へ応答させる。
   it('allows first-connection queries and leaves DA to the browser without a server responder', async () => {
     const ws = await render();
     act(() => {
@@ -507,6 +594,8 @@ describe('TerminalPanel', () => {
     );
   });
 
+  // 【補足】スナップショット再生中に切断されたら、作りかけの新端末を破棄する。あとから書き込み完了
+  // コールバックが遅れて呼ばれても、旧端末を破棄したり新端末に差し替えたりしない（古いコールバックを無視する）。
   it('disposes an interrupted replay and ignores its late write callback', async () => {
     const ws = await render();
     act(() => {
@@ -524,6 +613,11 @@ describe('TerminalPanel', () => {
     expect(next.onData).not.toHaveBeenCalled();
   });
 
+  // 【補足】snapshot 予告を送らない古いデーモン（プロトコル不一致）への対応:
+  // 1. release を送ってから（呼び出し順を invocationCallOrder で検証）4002 で自分から切断する
+  // 2. 「デーモンを再起動してページを再読み込みして」という翻訳済みの案内を表示する
+  // 3. その後タブを閉じても、release の再送や解放専用接続の追加は行わない（既に解放済み）
+  // 4. 予告のない出力（'unmarked history'）は端末に書かない
   it('rejects an old server that does not mark the snapshot boundary', async () => {
     const ws = await render();
     act(() => {
@@ -538,6 +632,8 @@ describe('TerminalPanel', () => {
     act(() => ws.closeWith(4002));
     // The localized restart notice is a named deliverable; without pinning it
     // the mock's `?? key` fallback would silently render the raw key instead.
+    // 翻訳済みの再起動案内は明示的な成果物。ここで文言を固定しておかないと、i18n モックの
+    // `?? key` のフォールバックにより、生の翻訳キーが表示されていても気付かずテストが通ってしまう。
     expect(terminal.writeln).toHaveBeenCalledWith(
       expect.stringContaining('Terminal protocol changed'),
     );
@@ -546,10 +642,13 @@ describe('TerminalPanel', () => {
     expect(ws.send).toHaveBeenCalledTimes(sent);
     // The mismatch branch already released this PTY: the releaseRequested flag
     // must keep release() from opening a second, release-only socket.
+    // 不一致の分岐ですでにこの PTY は解放済み。releaseRequested フラグにより、release() が
+    // 2 本目の解放専用ソケットを開かないようにしなければならない。
     expect(FakeWebSocket.instances).toHaveLength(1);
     expect(terminal.write).not.toHaveBeenCalled();
   });
 
+  // 【補足】接続中のタブを閉じたら、同じ接続で release 制御メッセージを送ること。
   it('sends an explicit release control when the tab is closed', async () => {
     const ws = await render();
     act(() => ws.open());
@@ -559,6 +658,8 @@ describe('TerminalPanel', () => {
     expect(ws.send).toHaveBeenCalledWith('\x00{"type":"release"}');
   });
 
+  // 【補足】非表示端末の解放 URL の形式を固定する（ベースパス維持、terminalId と cwd の URL エンコード、
+  // replay=1 と release=1 の付与）。
   it('releases a detached terminal through a release-only socket', () => {
     releaseDetachedWebTerminal(
       'http://localhost/base',
@@ -571,6 +672,8 @@ describe('TerminalPanel', () => {
     );
   });
 
+  // 【補足】ページ再読み込みで復元された非表示タブ（enabled=false）は、表示されるまで接続しない
+  // （開いているタブ数だけ一斉に接続しないため）。有効化されたら通常の接続（release なし）を 1 本開く。
   it('does not connect a restored inactive terminal until it is enabled', async () => {
     act(() => {
       root.render(
@@ -601,6 +704,8 @@ describe('TerminalPanel', () => {
     ).toBe(false);
   });
 
+  // 【補足】一度も有効化されないまま閉じられた復元タブでも、解放専用接続でデーモン側の PTY を解放すること
+  // （解放しないと PTY が残り続ける）。
   it('releases a restored terminal that was never enabled', () => {
     act(() => {
       root.render(
@@ -620,6 +725,8 @@ describe('TerminalPanel', () => {
     ).toBe('1');
   });
 
+  // 【補足】プロセス終了（4000）で切断済みのセッションを閉じた場合は、解放専用接続を開いて release を送る
+  // ハンドシェイクを行う。4004（解放済み）で閉じたら完了で、それ以上接続しない。
   it('releases an exited session through a release handshake', async () => {
     const ws = await render();
     act(() => ws.open());
@@ -636,6 +743,8 @@ describe('TerminalPanel', () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
+  // 【補足】解放専用接続が異常切断（1006）を繰り返す場合、500ms 間隔で再試行するが、合計 3 回で打ち切る
+  // （instances: 通常接続 1 本 + 解放専用 3 本 = 4 本で止まる）。無限に接続し続けないための上限。
   it('retries a failed release handshake a bounded number of times', async () => {
     const ws = await render();
     act(() => ws.open());
@@ -657,6 +766,8 @@ describe('TerminalPanel', () => {
     expect(FakeWebSocket.instances).toHaveLength(4);
   });
 
+  // 【補足】接続契約: バイナリを ArrayBuffer で受け取る設定、URL（/terminal・terminalId・cwd・replay=1）、
+  // 接続直後に初期サイズ（80 桁 × 24 行）を resize 制御メッセージで通知すること。
   it('sends the connection contract and initial terminal size', async () => {
     const ws = await render();
 
@@ -673,6 +784,7 @@ describe('TerminalPanel', () => {
     );
   });
 
+  // 【補足】https のデーモンなら wss:// を使い、ベースパス（/qwen/）配下の /terminal に接続すること。
   it('uses the configured daemon origin and base path', async () => {
     workspace.baseUrl = 'https://daemon.example/qwen/';
     const ws = await render();
@@ -682,6 +794,8 @@ describe('TerminalPanel', () => {
     expect(url.pathname).toBe('/qwen/terminal');
   });
 
+  // 【補足】exit 制御メッセージを受け取った後は、続く切断が異常切断（1006）でも再接続しない。
+  // 「Process exited with code 0」を表示する。
   it('does not reconnect after an exit control frame', async () => {
     const ws = await render();
     act(() => ws.open());
@@ -696,6 +810,9 @@ describe('TerminalPanel', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  // 【補足】非アクティブ → アクティブに切り替わったとき、フォーカス・全行の再描画（0〜23 行）・
+  // コンテナへのサイズ合わせ（fit）・PTY へのサイズ通知をそれぞれ行うこと。
+  // 非表示中は要素サイズが 0 になりうるため、表示時に改めて合わせ直す必要がある。
   it('restores focus when its terminal tab becomes active', async () => {
     const ws = await render(false);
     act(() => ws.open());
@@ -718,6 +835,8 @@ describe('TerminalPanel', () => {
     );
   });
 
+  // 【補足】非アクティブになったらフォーカスを外し（blur）、その間に入力ハンドラが呼ばれても送信しない。
+  // 見えていない端末にキー入力が流れ込む事故を防ぐ。
   it('blurs and suppresses input while its terminal tab is inactive', async () => {
     const ws = await render();
     act(() => ws.open());
@@ -743,6 +862,8 @@ describe('TerminalPanel', () => {
     // xterm falls back to white rgba(255,255,255,0.3) for an unset
     // selectionBackground, which blends into the white terminal background
     // and leaves text selection invisible in the light theme.
+    // xterm は selectionBackground が未設定だと白の rgba(255,255,255,0.3) にフォールバックする。
+    // それは白い端末背景に溶け込み、ライトテーマでテキスト選択が見えなくなる。
     await render();
 
     expect(Terminal).toHaveBeenCalledWith(

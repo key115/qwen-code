@@ -12,6 +12,17 @@
 //! DOM のバックエンド ID は正確な対象を変更する機能を提供する。レイアウトを参照する
 //! ことで、保持されている非表示のアプリ状態が、現在表示中の内容に取って代わるのを防ぐ。
 
+// 【補足】このファイルの役割: AI エージェントに渡す「ページの意味的な要約（セマンティックスナップショット）」を作る純粋関数群。
+// CDP から取った 3 種類の生データを突き合わせ、操作可能な要素の一覧とアウトライン文字列を作る:
+//   - DOM（DOM.getDocument の pierce 結果）→ build_dom_index(): タグ・属性・親子・フレーム ID・静的な非表示判定
+//   - レイアウト（DOMSnapshot.captureSnapshot）→ build_layout_index(): 矩形・計算済みスタイル・描画順
+//   - ビューポート（Page.getLayoutMetrics）→ parse_viewport()
+//   - アクセシビリティツリー（Accessibility.getFullAXTree）→ compose_accessibility_tree() で上記と合成
+// - 呼び出し元: engine.rs の collect_semantic_session() が索引を作って合成し、
+//   get_browser_state 系の処理が SemanticDocument::page() でページ分割した結果をエージェントへ返す。
+//   store.rs は SemanticDocument を保持し、ref（`p<snapshot>:<index>`）から要素を引けるようにする。
+// - 「決定的（deterministic）」= 同じ入力なら常に同じ順序・同じ出力になるよう、BTreeMap や安定ソートを使っている。
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -19,6 +30,9 @@ use serde_json::Value;
 
 use super::store::{BrowserActionKind, BrowserVisibility, FrameRef, RefEntry};
 
+// 【補足】DOMSnapshot.captureSnapshot に要求する計算済みスタイルの一覧。CDP は styles を「この配列と同じ順序の
+// 文字列テーブル上のインデックス」で返すため、build_layout_index() はこの順序に依存して zip で名前を対応付ける。
+// 順序を変えると可視性判定（display/visibility/opacity）や遮蔽判定（position/pointer-events）が壊れる点に注意。
 pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
     "display",
     "visibility",
@@ -30,10 +44,13 @@ pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
     "overflow-x",
     "overflow-y",
 ];
+// 【補足】1 ページあたりに返すノード数の既定値（LLM のコンテキストを圧迫しないための上限）。
+// NEAR_VIEWPORT_MARGIN は「画面外だが近い（1000px 以内）」と判定する余白。MAX_SEMANTIC_TEXT_CHARS は名前・値の最大文字数。
 pub(crate) const DEFAULT_SEMANTIC_NODE_BUDGET: usize = 300;
 const NEAR_VIEWPORT_MARGIN: f64 = 1_000.0;
 const MAX_SEMANTIC_TEXT_CHARS: usize = 1_000;
 
+// 【補足】CSS ピクセル単位の矩形。CDP の [x, y, width, height] 配列から作る。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Rect {
     x: f64,
@@ -73,6 +90,7 @@ impl Rect {
         }
     }
 
+    // 【補足】self が other を完全に包含するか（遮蔽判定で使う）。intersects は一部でも重なるか。
     fn covers(self, other: Self) -> bool {
         self.x <= other.x
             && self.y <= other.y
@@ -81,6 +99,8 @@ impl Rect {
     }
 }
 
+// 【補足】DOM ノード 1 つ分のメタデータ。order は文書順（深さ優先の出現順）、css_hidden は hidden 属性・aria-hidden・
+// インライン style による静的な非表示（祖先から継承）、frame_id は所属フレーム（iframe の contentDocument で切り替わる）。
 #[derive(Debug, Clone, Default)]
 struct DomMeta {
     tag: String,
@@ -91,12 +111,15 @@ struct DomMeta {
     frame_id: Option<String>,
 }
 
+// 【補足】backendNodeId → DomMeta の索引。css_hidden_count は「自分自身が非表示の起点になった要素」の数（省略数の報告用）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DomIndex {
     nodes: HashMap<i64, DomMeta>,
     pub(crate) css_hidden_count: usize,
 }
 
+// 【補足】レイアウト情報。bounds は要素の矩形、client_rect / scroll_rect は表示領域とスクロール可能領域
+// （scroll が client より大きければスクロール可能）、paint_order は描画順（大きいほど手前に描かれる）。
 #[derive(Debug, Clone, Default)]
 struct LayoutMeta {
     bounds: Option<Rect>,
@@ -116,6 +139,9 @@ pub(crate) struct Viewport {
     rect: Option<Rect>,
 }
 
+// 【補足】エージェントに見せる要素 1 つ。ax_id はアクセシビリティノード ID（DOM から補ったものは `dom-<id>`）、
+// backend_node_id は操作時に使う DOM ノード ID、role/name/value/states は意味情報、actions は許可される操作の種類
+// （Click/Type/Upload/Pointer/Scroll）、visibility は画面上の見え方の分類。
 #[derive(Debug, Clone)]
 pub(crate) struct SemanticNode {
     pub(crate) ax_id: String,
@@ -133,6 +159,8 @@ pub(crate) struct SemanticNode {
 }
 
 impl SemanticNode {
+    // 【補足】store.rs の RefEntry（ref から引ける操作対象情報）に変換する。DOM ノードがなければ操作できないので None。
+    // semantic: true にすることで、pointer.rs 等が「宣言された actions の範囲内でのみ操作可」と判断する。
     pub(crate) fn to_ref_entry(&self) -> Option<RefEntry> {
         let backend_node_id = self.backend_node_id?;
         Some(RefEntry {
@@ -147,6 +175,8 @@ impl SemanticNode {
     }
 }
 
+// 【補足】結果から省いた要素の内訳。エージェントに「見えていない要素がこれだけある」ことを知らせ、
+// スクロールや次ページ取得（next_offset）を判断させるため。budget はページ上限で切り捨てた数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OmissionCounts {
     pub(crate) css_hidden: usize,
@@ -158,6 +188,8 @@ pub(crate) struct OmissionCounts {
     pub(crate) unprovable_frame: usize,
 }
 
+// 【補足】page() の結果。outline はインデント付きテキスト（例: `- button "Reply"`）、selected は今回のページの要素、
+// next_offset は続きがある場合の次の開始位置（Java でいうページングのカーソル）。
 #[derive(Debug, Clone)]
 pub(crate) struct SemanticPage {
     pub(crate) outline: String,
@@ -168,6 +200,7 @@ pub(crate) struct SemanticPage {
     pub(crate) omissions: OmissionCounts,
 }
 
+// 【補足】1 回のスナップショットで集めた全ノード。complete は収集が完全だったか（AX ツリーが取れなかった等で false）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SemanticDocument {
     pub(crate) nodes: Vec<SemanticNode>,
@@ -177,6 +210,8 @@ pub(crate) struct SemanticDocument {
 }
 
 impl SemanticDocument {
+    // 【補足】別フレーム（iframe / OOPIF）の文書を連結する。文書順が重複しないよう other の document_order をずらし、
+    // 省略数は合算、complete は両方 true のときだけ true（最初が空なら other の値を引き継ぐ）。
     pub(crate) fn extend(&mut self, mut other: Self) {
         let was_empty = self.nodes.is_empty();
         let offset = self.nodes.len();
@@ -193,6 +228,12 @@ impl SemanticDocument {
         };
     }
 
+    // 【補足】ノード一覧から 1 ページ分を選ぶ。手順:
+    //   1. scoped_indices(): scope（指定要素の子孫）と query（検索語）で候補を絞る。
+    //   2. CSS で非表示・他要素に覆われた要素を除外する。
+    //   3. 並べ替え: クエリ一致度（降順）→ rank()（フォーカス・ダイアログ > 画面内の操作可能要素 > ...）→ 文書順。
+    //   4. offset から budget 件を切り出し、アウトライン表示用に祖先ノードも加えて描画する。
+    //   5. 省略数（可視性別・予算超過）と next_offset を計算する。
     pub(crate) fn page(
         &self,
         offset: usize,
@@ -257,6 +298,8 @@ impl SemanticDocument {
     }
 }
 
+// 【補足】DOM の親子関係の判定。visited は循環（壊れた入力）で無限ループしないための保険。
+// shares_dom_branch は「片方がもう片方の祖先」か（遮蔽判定で、自分の親コンテナを覆いとみなさないため）。
 impl DomIndex {
     fn is_ancestor_of(&self, ancestor: i64, mut descendant: i64) -> bool {
         let mut visited = HashSet::new();
@@ -281,6 +324,11 @@ impl DomIndex {
     }
 }
 
+// 【補足】DOM ツリー（JSON）を深さ優先で走査して DomIndex を作る。内部関数 walk() を再帰的に呼ぶ:
+//   - nodeType 9（Document）ならそのノードの frameId を所属フレームとし、以下に継承する。
+//   - 非表示は祖先から継承（親が非表示なら子も非表示）。
+//   - 子要素 → shadowRoots（user-agent のもの＝ブラウザー内部の部品は除外）→ contentDocument（同一プロセス iframe）の順に辿る。
+//   - backendNodeId を持たないノードは索引に入れず、子から見た親 ID には一つ上の祖先の ID をそのまま渡す。
 pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     fn walk(
         node: &Value,
@@ -373,6 +421,11 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     index
 }
 
+// 【補足】DOMSnapshot.captureSnapshot の結果を backendNodeId → LayoutMeta に変換する。
+// この CDP 応答は容量削減のため「列指向＋文字列テーブル」形式になっている:
+//   - strings: すべての文字列を一度だけ格納する配列。他の場所はそのインデックスで参照する（string_at）。
+//   - layout.nodeIndex[i]: i 番目のレイアウト要素が nodes の何番目か。nodes.backendNodeId[その番号] で DOM と対応付ける。
+//   - layout.bounds[i] / styles[i] / paintOrders[i] 等: i 番目のレイアウト要素の情報（styles は SEMANTIC_COMPUTED_STYLES の順）。
 pub(crate) fn build_layout_index(snapshot: &Value) -> LayoutIndex {
     let Some(strings) = snapshot.get("strings").and_then(Value::as_array) else {
         return LayoutIndex::default();
@@ -461,6 +514,8 @@ pub(crate) fn build_layout_index(snapshot: &Value) -> LayoutIndex {
     out
 }
 
+// 【補足】Page.getLayoutMetrics の結果からビューポート矩形（ページ座標）を得る。新しい cssVisualViewport を優先し、
+// なければ旧形式の visualViewport を使う。幅・高さがなければ rect は None（可視性は Unknown 扱いになる）。
 pub(crate) fn parse_viewport(metrics: &Value) -> Viewport {
     let viewport = metrics
         .get("cssVisualViewport")
@@ -490,6 +545,14 @@ pub(crate) fn parse_viewport(metrics: &Value) -> Viewport {
     }
 }
 
+// 【補足】アクセシビリティツリーを主軸に、DOM・レイアウト索引を合成して SemanticDocument を作る。手順:
+//   1. AX ノードごとに、ignored・ID なし・inlinetextbox（文字単位の細かすぎるノード）を除外する。
+//   2. backendDOMNodeId で DomMeta / LayoutMeta を引き、可視性（classify_visibility）と操作種類（action_kinds）を決める。
+//   3. name/value は clean_semantic_text() で正規化する。
+//   4. supplement_dom_actions(): AX ツリーに現れないが操作可能な DOM 要素（onclick 付き div 等）を補う。
+//   5. apply_page_occlusion(): 手前の固定オーバーレイに覆われた要素を PageOccluded にする。
+//   6. remove_redundant_static_text(): 親と同じ文字列の静的テキストを除去して出力を簡潔にする。
+// AX ツリー自体が取れなければ complete: false の空文書を返す。
 pub(crate) fn compose_accessibility_tree(
     ax_tree: &Value,
     dom: &DomIndex,
@@ -572,6 +635,12 @@ pub(crate) fn compose_accessibility_tree(
     }
 }
 
+// 【補足】画面内の要素が、別要素に完全に覆われていれば PageOccluded にする（例: モーダルの背後にあるボタン）。
+// 「覆っている」とみなす条件（すべて満たす場合のみ）:
+//   - 自分自身でも祖先・子孫でもない（ダイアログが自分の中身を覆う、という誤判定を避ける）。
+//   - 描画順が自分より後（手前）。position が fixed/absolute。pointer-events が none でない。非表示でない。
+//   - 面積があり、自分の矩形を完全に包含する。
+// 覆われた要素をクリックすると実際には手前の要素に当たるため、エージェントに見せないことで誤操作を防ぐ。
 fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &LayoutIndex) {
     for node in nodes {
         if node.visibility != BrowserVisibility::InViewport {
@@ -614,6 +683,11 @@ fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &Lay
     }
 }
 
+// 【補足】AX ツリーにないが操作可能な DOM 要素をノードとして追加する。
+// - 既に AX ノードがある要素、別フレームの要素、非表示・遮蔽された要素は対象外。
+// - role 属性がなければタグ名（a→link, input[type]→checkbox/radio/button/slider/textbox 等）から推定する。
+// - action_kinds() が空（＝操作不可）なら追加しない。名前は aria-label → placeholder → title → name → id の順で採用する。
+// - parent_ax_id は DOM の親に対応する AX ノードがあればそれを使う（アウトラインの階層表示のため）。
 fn supplement_dom_actions(
     nodes: &mut Vec<SemanticNode>,
     dom: &DomIndex,
@@ -704,6 +778,8 @@ fn supplement_dom_actions(
     }
 }
 
+// 【補足】CDP の attributes は ["name1", "value1", "name2", "value2", ...] という平坦な配列なので、
+// chunks_exact(2) で 2 個ずつ組にして HashMap にする（属性名は小文字化）。
 fn attributes(node: &Value) -> HashMap<String, String> {
     node.get("attributes")
         .and_then(Value::as_array)
@@ -721,6 +797,8 @@ fn attributes(node: &Value) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+// 【補足】属性だけで分かる非表示判定（hidden 属性、aria-hidden="true"、インライン style の display:none 等）。
+// 計算済みスタイルによる判定は layout_hidden() が担う。
 fn statically_hidden(attrs: &HashMap<String, String>) -> bool {
     if attrs.contains_key("hidden") || attrs.get("aria-hidden").is_some_and(|v| v == "true") {
         return true;
@@ -753,6 +831,9 @@ fn layout_hidden(layout: &LayoutMeta) -> bool {
             .is_some_and(|opacity| opacity <= 0.0)
 }
 
+// 【補足】要素の見え方を分類する（判定順に）:
+//   CssHidden（非表示）→ Unknown（レイアウト情報なし）→ NoLayout（矩形なし・面積 0）→ Unknown（ビューポート不明）
+//   → InViewport（画面内）→ NearViewport（画面から 1000px 以内）→ Offscreen（それ以外）。
 fn classify_visibility(
     dom: Option<&DomMeta>,
     layout: Option<&LayoutMeta>,
@@ -782,6 +863,12 @@ fn classify_visibility(
     }
 }
 
+// 【補足】要素に許可する操作の種類を決める。ここで宣言された操作だけが semantic ref で実行できる。
+//   1. disabled なら何も許可しない。
+//   2. ボタン・リンク・チェックボックス等の role なら Click。
+//   3. ファイル入力なら Upload（文字入力ではなくファイル選択）、テキスト系・編集可能要素なら Type。
+//   4. まだ何もなければ、onclick 属性・tabindex・cursor:pointer（html/body 以外）を持ち面積がある要素に Click を付ける。
+//   5. 面積があり pointer-events:none でなければ、操作がある要素に Pointer、スクロール可能なら Scroll を付ける。
 fn action_kinds(
     role: &str,
     dom: Option<&DomMeta>,
@@ -875,6 +962,7 @@ fn action_kinds(
     actions
 }
 
+// 【補足】overflow が auto/scroll/overlay で、かつスクロール領域が表示領域より大きい（0.5px の誤差を許容）軸があればスクロール可能。
 fn layout_is_scrollable(layout: &LayoutMeta) -> bool {
     let (Some(client), Some(scroll)) = (layout.client_rect, layout.scroll_rect) else {
         return false;
@@ -895,6 +983,8 @@ fn layout_is_scrollable(layout: &LayoutMeta) -> bool {
         )
 }
 
+// 【補足】AX ノードの properties から、エージェントに有用な状態（checked, disabled, expanded など）だけを抜き出す。
+// BTreeMap（キー順に並ぶ Map。Java の TreeMap に相当）を使うのは出力順を決定的にするため。
 fn ax_states(node: &Value) -> BTreeMap<String, Value> {
     const KEPT: &[&str] = &[
         "checked",
@@ -929,6 +1019,7 @@ fn ax_states(node: &Value) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
+// 【補足】AX の値オブジェクト `{ "type": ..., "value": ... }` から value を文字列として取り出す。
 fn ax_value_string(value: Option<&Value>) -> Option<String> {
     let value = value?.get("value")?;
     match value {
@@ -939,6 +1030,8 @@ fn ax_value_string(value: Option<&Value>) -> Option<String> {
     }
 }
 
+// 【補足】テキストの正規化: ゼロ幅文字・ノーブレークスペース・私用領域（U+E000〜U+F8FF。アイコンフォントの字形に多い）を
+// 空白に置き換え、連続空白を 1 つにまとめ、最大 MAX_SEMANTIC_TEXT_CHARS 文字に切り詰める。空になれば None。
 fn clean_semantic_text(value: String) -> Option<String> {
     let normalized = value
         .chars()
@@ -958,6 +1051,8 @@ fn clean_semantic_text(value: String) -> Option<String> {
     Some(normalized.chars().take(MAX_SEMANTIC_TEXT_CHARS).collect())
 }
 
+// 【補足】statictext/text ロールのノードのうち、名前がないもの、または親と同じ名前のもの（例: ボタン "Reply" の中の
+// テキスト "Reply"）を除去し、アウトラインの重複を減らす。
 fn remove_redundant_static_text(nodes: &mut Vec<SemanticNode>) {
     let names: HashMap<String, String> = nodes
         .iter()
@@ -977,6 +1072,8 @@ fn remove_redundant_static_text(nodes: &mut Vec<SemanticNode>) {
     });
 }
 
+// 【補足】並べ替えの優先度（小さいほど先）。フォーカス中の要素とダイアログを最優先し、次に画面内の操作可能要素、
+// 画面内の非操作要素、画面近く…と続く。エージェントが限られた予算内で「今操作すべきもの」を先に見られるようにする。
 fn rank(node: &SemanticNode) -> u8 {
     let priority_context = node.states.get("focused").and_then(Value::as_bool) == Some(true)
         || matches!(node.role.as_str(), "dialog" | "alertdialog");
@@ -996,6 +1093,9 @@ fn rank(node: &SemanticNode) -> u8 {
     }
 }
 
+// 【補足】候補ノードのインデックスを絞り込む。
+//   - scope 指定時: その要素から child_ax_ids を辿った子孫だけを許可する（スタックによる深さ優先探索）。
+//   - query 指定時: 部分一致するノードが 1 つでもあれば部分一致のみ、なければ単語単位の一致（query_score > 0）で緩く拾う。
 fn scoped_indices(
     nodes: &[SemanticNode],
     query: Option<&str>,
@@ -1050,6 +1150,7 @@ fn scoped_indices(
         .collect()
 }
 
+// 【補足】role・name・value のいずれかに検索語が（大文字小文字を無視して）含まれるか。
 fn node_contains_query(node: &SemanticNode, query: &str) -> bool {
     node.role.to_ascii_lowercase().contains(query)
         || node
@@ -1062,6 +1163,8 @@ fn node_contains_query(node: &SemanticNode, query: &str) -> bool {
             .is_some_and(|value| value.to_ascii_lowercase().contains(query))
 }
 
+// 【補足】一致度スコア。全体が部分一致なら最大値、そうでなければ検索語を英数字以外で区切った単語のうち、
+// いずれかのフィールドに含まれる単語の数を返す。
 fn query_score(node: &SemanticNode, query: &str) -> usize {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -1086,6 +1189,7 @@ fn query_score(node: &SemanticNode, query: &str) -> usize {
         .count()
 }
 
+// 【補足】選ばれたノードに、その祖先ノードを加える（アウトラインで階層構造を保つため）。既に含まれる祖先に達したら打ち切る。
 fn with_ancestors(nodes: &[SemanticNode], selected: &[usize]) -> HashSet<usize> {
     let by_ax_id: HashMap<&str, usize> = nodes
         .iter()
@@ -1108,6 +1212,8 @@ fn with_ancestors(nodes: &[SemanticNode], selected: &[usize]) -> HashSet<usize> 
     keep
 }
 
+// 【補足】選ばれたノードを文書順に並べ、インデント付きのテキストにする。深さは「選ばれている祖先」の数で決める
+// （rootwebarea は除外）。各行は `- role "name": value [state=...]` の形式。例: `  - button "Reply" [focused=true]`。
 fn render_outline(nodes: &[SemanticNode], selected: &HashSet<usize>) -> String {
     let by_ax_id: HashMap<&str, usize> = nodes
         .iter()
@@ -1166,6 +1272,8 @@ mod tests {
 
     use super::*;
 
+    // 【補足】以下は CDP 応答を模した JSON を直接与えるテスト（実ブラウザー不要）。
+    // ファイル入力は role が textbox でも Type ではなく Upload だけを許可することを確認する（任意文字列入力を防ぐ）。
     #[test]
     fn file_inputs_expose_upload_instead_of_text_typing() {
         let dom = DomMeta {
@@ -1187,6 +1295,8 @@ mod tests {
         FrameRef::main_unproven()
     }
 
+    // 【補足】aria-hidden の要素は非表示として省略数に数えられ、操作可能な一覧には表示中の "Reply" だけが入ることを確認する。
+    // SPA が非表示で保持している古い画面の要素を、エージェントが誤って操作しないための検証。
     #[test]
     fn hidden_dom_nodes_do_not_enter_the_visible_working_set() {
         let dom = build_dom_index(&json!({
@@ -1226,6 +1336,8 @@ mod tests {
         assert_eq!(actionable[0].name.as_deref(), Some("Reply"));
     }
 
+    // 【補足】AX ツリーにない div のうち、onclick を持つものだけが Click+Pointer 付きで補われ、
+    // 何の操作の手がかりもない div は追加されないことを確認する。
     #[test]
     fn dom_supplement_adds_only_explicit_visible_custom_actions() {
         let dom = build_dom_index(&json!({
@@ -1273,6 +1385,8 @@ mod tests {
             .all(|node| node.name.as_deref() != Some("Static panel")));
     }
 
+    // 【補足】overflow:scroll で内容がはみ出す div は Scroll だけを許可され（Click は付かない）、
+    // overflow:visible の div は追加されないことを確認する。styles 配列は SEMANTIC_COMPUTED_STYLES の順に strings を参照している。
     #[test]
     fn dom_supplement_exposes_scrollable_containers_without_click_authority() {
         let dom = build_dom_index(&json!({
@@ -1327,6 +1441,7 @@ mod tests {
             .all(|node| node.name.as_deref() != Some("Overflow-visible panel")));
     }
 
+    // 【補足】予算 1 件のとき、画面外（y=5000）のテキストより画面内のボタンが先に選ばれ、next_offset で続きが示されることを確認する。
     #[test]
     fn layout_ranks_in_viewport_actions_before_offscreen_content() {
         let dom = build_dom_index(&json!({
@@ -1368,6 +1483,7 @@ mod tests {
         assert_eq!(page.next_offset, Some(1));
     }
 
+    // 【補足】手前に描かれた position:fixed の全画面 div に覆われたボタンが PageOccluded として一覧から除かれることを確認する。
     #[test]
     fn fixed_painted_overlay_marks_covered_action_as_page_occluded() {
         let dom = build_dom_index(&json!({
@@ -1410,6 +1526,8 @@ mod tests {
         assert_eq!(page.omissions.page_occluded, 1);
     }
 
+    // 【補足】fixed の alertdialog が自分の子ボタン（Cancel/Remove）を覆っていると誤判定しないこと
+    // （shares_dom_branch による祖先除外）を確認する。これがないとモーダルのボタンが操作できなくなる。
     #[test]
     fn dialog_container_does_not_occlude_its_own_actions() {
         let dom = build_dom_index(&json!({
@@ -1473,6 +1591,7 @@ mod tests {
         assert_eq!(page.omissions.page_occluded, 0);
     }
 
+    // 【補足】私用領域のアイコン文字とノーブレークスペースが取り除かれ、通常の空白に正規化されることを確認する。
     #[test]
     fn semantic_text_removes_icon_glyphs_and_nonbreaking_spaces() {
         assert_eq!(

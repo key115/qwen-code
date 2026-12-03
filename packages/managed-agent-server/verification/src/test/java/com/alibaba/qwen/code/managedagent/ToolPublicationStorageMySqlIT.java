@@ -48,8 +48,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
+// 【補足】このファイルの役割: ツール成果物公開（tool publication）の通常処理が、ワークスペースのストレージ
+// メタデータ行（ma_storage = テナントから見たストレージの別名（alias）行、ma_storage_owner = 物理ストレージの
+// 所有者（owner）行）をロックせずに参照し、ストレージ管理側の処理と互いに待ち合わないことを MySQL 上で検証する。
+// - なぜ重要か: 公開処理がストレージ行をロックすると、メンバー数更新やマウント状態変更などのストレージ管理
+//   処理と待ち合い、スループット低下やデッドロックの原因になる。一方で、既に「利用不可」とコミットされた
+//   ストレージ（RETIRED / FENCED）に対しては公開を拒否しなければならない。
+// - 待ちの検出: MySqlLockProbe.lockWaits() で MySQL のロック待ち件数を調べ、1 件でもあれば「ブロックされた」と判定。
+// - DB は IsolatedManagedSchemaMySqlTestDatabase でテストごとに作る専用 DB。@Timeout(30) で各テストを 30 秒で打ち切る。
 @Timeout(30)
 class ToolPublicationStorageMySqlIT {
+    // 【補足】下の PHYSICAL はテスト用の物理ストレージ ID（64 文字のダミーハッシュ）。
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String PHYSICAL = "d".repeat(64);
     private IsolatedManagedSchemaMySqlTestDatabase database;
@@ -69,6 +78,13 @@ class ToolPublicationStorageMySqlIT {
         }
     }
 
+    // 【補足】メインの検証。CSV の各列は (sessionIsolated, row, operation, ambient):
+    //   - sessionIsolated: セッション単位で隔離されたフィクスチャを使うか
+    //   - row:       別接続で FOR UPDATE ロックしておく行（alias = ma_storage、owner = ma_storage_owner）
+    //   - operation: 実行する公開処理（reserve / renew / admission / receipt / replay / admission-and-receipt）
+    //   - ambient:   REPEATABLE READ の外側トランザクション内で実行するか（transaction() 参照）
+    // 手順: 行をロック → 別スレッドで公開処理 → ロック待ちが発生したかを記録 → ロック解放 → 結果を確認。
+    // 最後に「ブロックされなかった（blocked == false）」ことを確認する。System.out の行は CI ログでの診断用。
     @ParameterizedTest
     @CsvSource({"false, alias, reserve, false", "true, owner, reserve, false",
         "false, owner, renew, true", "true, alias, renew, true",
@@ -105,11 +121,15 @@ class ToolPublicationStorageMySqlIT {
         }
     }
 
+    // 【補足】上のパラメータ化テストの代表ケース（owner 行ロック中の reserve）を単独テストとして固定したもの。
     @Test
     void ordinaryReserveDoesNotWaitForExclusiveOwner() throws Exception {
         ordinaryPublicationDoesNotWaitForStorageMetadata(false, "owner", "reserve", false);
     }
 
+    // 【補足】ストレージを事前に「利用不可」へ更新・コミット（alias 行は RETIRED、owner 行は FENCED）した上で
+    // 公開処理を実行すると、"workspace_unavailable" エラーで拒否され、ma_output_capture の内容が
+    // 一切変わらない（途中まで書かれない）ことを確認する。ロックしなくても、確定済みの状態はきちんと見ている証拠。
     @ParameterizedTest
     @CsvSource({"alias, reserve", "owner, reserve", "alias, admission", "owner, admission", "alias, receipt", "owner, receipt"})
     void publicationRejectsAlreadyCommittedUnavailableStorage(String row, String operation) throws Exception {
@@ -123,6 +143,8 @@ class ToolPublicationStorageMySqlIT {
                 .isEqualTo(before);
     }
 
+    // 【補足】逆方向の確認: 公開の予約（reserve）をしたトランザクションを開いたまま、ストレージ側の
+    // メンバー数更新（ma_storage_owner の UPDATE）を実行しても待たされないこと。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void membershipUpdateDoesNotWaitForPublicationTransaction(boolean sessionIsolated) throws Exception {
@@ -144,6 +166,11 @@ class ToolPublicationStorageMySqlIT {
         }
     }
 
+    // 【補足】受付（admission）を経由せず、汎用のセッションジャーナルコミット（JdbcManagedSessionStore.commit）で
+    // 受領記録を直接書こうとした場合の確認:
+    //   - owner 行がロックされていても待たずに処理が進む（ストレージ確認はロックなし）。
+    //   - 受付で登録されるはずのリソースが無いので "managed_session_resource_corrupt" で拒否される。
+    //   - ma_session_head（ジャーナルの版数・シーケンス）は変わらない。
     @Test
     void genericJournalRejectsMissingPublicationResourceWithoutStorageLock() throws Exception {
         fixture(false);
@@ -172,6 +199,14 @@ class ToolPublicationStorageMySqlIT {
         }
     }
 
+    // 【補足】operation 名に応じて「後で別スレッドで実行する公開処理」を Callable として組み立てる。
+    // 準備（reserve、finish、受付準備など）はこのメソッド内で同期的に済ませ、ロック競合を見たい最後の一手だけを
+    // Callable に入れて返す。
+    //   - reserve: 予約そのもの / renew: 予約済みの公開の更新
+    //   - admission: 受付準備（prepareAdmission）
+    //   - receipt: 受領記録のコミット / replay: 一度コミットした受領記録の再送（同じ結果が返るか）
+    //   - admission-and-receipt: 同一トランザクションで受付準備と受領記録（事前の準備はロールバックしておく）
+    //   - generic-receipt: 受付を経由しない汎用コミット（拒否されるべき経路）
     private Callable<JsonNode> work(String operation, boolean ambient) {
         if ("reserve".equals(operation)) {
             return transaction(ambient, journal::reserve);
@@ -261,6 +296,10 @@ class ToolPublicationStorageMySqlIT {
         });
     }
 
+    // 【補足】ambient=true のとき、work を REPEATABLE READ（MySQL の既定分離レベル）の外側トランザクション内で
+    // 実行する。先に ma_storage を普通に SELECT してスナップショット（一貫性読み取りの基準時点）を確定させ、
+    // 「既に開いているトランザクションの中から公開処理が呼ばれる」本番の形を再現する。
+    // チェック例外は AssertionError に包んで投げる（TransactionTemplate のコールバックはチェック例外を投げられないため）。
     private Callable<JsonNode> transaction(boolean ambient, Callable<JsonNode> work) {
         return () -> {
             if (!ambient) {
@@ -281,6 +320,9 @@ class ToolPublicationStorageMySqlIT {
         };
     }
 
+    // 【補足】JdbcManagedSessionStore を、Spring の @Transactional が効く AOP プロキシ（CGLIB によるサブクラス方式）で
+    // 包んで返す。Spring コンテキストを起動せず、TransactionInterceptor を手動で組み立てている。
+    // こうしないと commit() などに付いた @Transactional が無視され、本番とトランザクション境界が変わってしまう。
     private JdbcManagedSessionStore transactionalSessions() {
         var beans = new DefaultListableBeanFactory();
         beans.registerSingleton("managedAgentTransactionManager", journal.manager);
@@ -297,6 +339,8 @@ class ToolPublicationStorageMySqlIT {
         return result;
     }
 
+    // 【補足】公開の前提データ（PublicationJournalFixture）を作り、さらにストレージの alias 行・owner 行を登録して
+    // セッションをそのストレージに紐付ける。schema（現在の DB 名）はロック待ちの調査対象を絞るために使う。
     private void fixture(boolean sessionIsolated) {
         journal = sessionIsolated ? PublicationJournalFixture.createSessionIsolated(database.source())
                 : PublicationJournalFixture.create(database.source());
@@ -310,6 +354,8 @@ class ToolPublicationStorageMySqlIT {
         journal.jdbc.update("UPDATE ma_session SET workspace_storage_id = 'storage' WHERE tenant_id = 'tenant-1'");
     }
 
+    // 【補足】渡された接続（autoCommit=false）で alias 行または owner 行を SELECT ... FOR UPDATE し、
+    // ちょうど 1 行ロックできたことを確認する。ロックは呼び出し元が rollback() するまで保持される。
     private void lock(Connection connection, String row) throws Exception {
         boolean alias = "alias".equals(row);
         String sql = alias
@@ -329,11 +375,14 @@ class ToolPublicationStorageMySqlIT {
         }
     }
 
+    // 【補足】最大 5 秒、処理が終わるかロック待ちが発生するまで Awaitility でポーリングし、
+    // ロック待ちが発生していれば true を返す。
     private boolean waits(Future<?> future) {
         await().atMost(Duration.ofSeconds(5)).until(() -> future.isDone() || MySqlLockProbe.lockWaits(journal.jdbc, schema) > 0);
         return MySqlLockProbe.lockWaits(journal.jdbc, schema) > 0;
     }
 
+    // 【補足】ストレージを「利用不可」にする更新 SQL（alias 行は退役 RETIRED、owner 行は隔離 FENCED）。
     private static String mutationSql(String row) {
         return "alias".equals(row)
                 ? "UPDATE ma_storage SET registration_state = 'RETIRED' WHERE storage_id = 'storage'"

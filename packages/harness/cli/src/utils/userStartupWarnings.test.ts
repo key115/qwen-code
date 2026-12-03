@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: userStartupWarnings.ts の getUserStartupWarnings() のユニットテスト。
+// CLI 起動時に、作業ディレクトリの状況に応じてユーザー向け警告を作る処理を検証する:
+//   - ホームディレクトリで起動した（大量のファイルを読みに行く恐れ）→ 低優先度の警告
+//   - ルートディレクトリ（/ や C:\）で起動した → 高優先度の警告
+//   - ネットワーク上の場所（\\server\share の UNC パス）が作業ディレクトリ → 高優先度の警告
+//   - core 側の互換性警告（getCompatibilityWarnings）の取り込み
+// ホームディレクトリは os.homedir のモックで一時ディレクトリに差し替え、実ファイルシステムで判定させる。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { getUserStartupWarnings } from './userStartupWarnings.js';
 import * as os from 'node:os';
@@ -29,6 +36,8 @@ vi.mock('os', async (importOriginal) => {
   };
 });
 
+// 【補足】core の homedir() もモック済みの os.homedir() を参照させ、互換性警告は既定で空にする。
+// WarningPriority は列挙型の代わりに単純な文字列のオブジェクトで置き換えている。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -43,6 +52,8 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   };
 });
 
+// 【補足】フォルダー信頼（trusted folders: ユーザーが信頼済みとしたディレクトリ）の判定をモック化し、
+// 各テストで「信頼機能が有効か」「このワークスペースが信頼済みか」を自由に設定できるようにする。
 vi.mock('../config/trustedFolders.js', () => ({
   isFolderTrustEnabled: vi.fn(),
   isWorkspaceTrusted: vi.fn(),
@@ -52,6 +63,8 @@ describe('getUserStartupWarnings', () => {
   let testRootDir: string;
   let homeDir: string;
 
+  // 【補足】毎回新しい一時ディレクトリを作り、その下の home を「ホームディレクトリ」に見せかける。
+  // 既定は信頼機能オフ・未信頼・互換性警告なし。
   beforeEach(async () => {
     testRootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'warnings-test-'));
     homeDir = path.join(testRootDir, 'home');
@@ -70,6 +83,8 @@ describe('getUserStartupWarnings', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】ホームディレクトリ判定: ホームで起動したときだけ警告し、設定でオフにしたり、
+  // そのフォルダーを明示的に信頼済みにしたりした場合は警告しない。
   describe('home directory check', () => {
     it('should return a warning when running in home directory', async () => {
       const warnings = await getUserStartupWarnings({}, homeDir);
@@ -111,6 +126,7 @@ describe('getUserStartupWarnings', () => {
     });
   });
 
+  // 【補足】ルートディレクトリ判定。path.parse().root で OS に応じたルート（/ や C:\）を得ている。
   describe('root directory check', () => {
     it('should return a warning when running in a root directory', async () => {
       const rootDir = path.parse(testRootDir).root;
@@ -132,6 +148,9 @@ describe('getUserStartupWarnings', () => {
     });
   });
 
+  // 【補足】ネットワーク上の作業ディレクトリ判定。ファイルアクセスが遅く不安定になりやすいため警告する。
+  // メッセージには該当するパス（追加の workingDirectories 由来でも）を含め、ローカルのパスは含めないこと、
+  // また UNC パスに対して実パス解決（realpath）由来の誤った「検証できない」警告を出さないことを確認する。
   describe('network working directory check', () => {
     it('should warn and name the workspace root when it is a network location', async () => {
       const warnings = await getUserStartupWarnings(
@@ -193,6 +212,8 @@ describe('getUserStartupWarnings', () => {
     });
   });
 
+  // 【補足】存在しないディレクトリでは realpath が失敗する。例外で起動を止めず、ホーム判定とルート判定の
+  // 2 つの検査それぞれが「検証できなかった」警告を 1 件ずつ（計 2 件）返すこと。
   describe('error handling', () => {
     it('should handle errors when checking directory', async () => {
       const nonExistentPath = path.join(testRootDir, 'non-existent');
@@ -206,6 +227,8 @@ describe('getUserStartupWarnings', () => {
     });
   });
 
+  // 【補足】core が返す互換性警告（実行環境の非互換など）を既定では含め、
+  // ui.showCompatibilityWarnings: false の設定時は除外すること。
   describe('compatibility warnings', () => {
     it('should include compatibility warnings by default', async () => {
       const compWarning = {

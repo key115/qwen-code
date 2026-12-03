@@ -83,7 +83,7 @@ Examples:
     }
   }
 
-  // Summary （集計）
+  // Summary （集計を表示する）
   console.log(`\n${'═'.repeat(60)}`);
   console.log('📊 Summary');
   console.log('═'.repeat(60));

@@ -34,7 +34,6 @@ public class HarnessEventProjector {
 
     // 【補足】生イベント 1 件を公開イベントへ変換する。turnId は現在のターン ID（itemId などの組み立てに使う）。
     // ProjectedEvent の引数は (type, data, terminal=ターン終了か, terminalStatus, errorCode, errorMessage)。
-
     public ProjectedEvent project(SourceEvent event, String turnId) {
         if ("turn_complete".equals(event.type())) {
             Map<String, Object> data = object(event.data());

@@ -33,6 +33,16 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 
+// 【補足】このファイルの役割: ワークスペースの「拡張機能パッケージ（extension package）」カタログを MySQL に保存する
+// ExtensionPackageRepository の JDBC 実装。拡張機能はエージェントに追加するスキル・ツール群の配布単位。
+// 主なテーブル:
+// - ma_extension_package: 拡張機能ごと・リビジョンごとのパッケージ（マニフェスト、取り込み元 source、状態 PREPARING/PUBLISHED）。
+// - ma_extension_operation: 公開（publish）や設定変更（settings）の操作記録。operationId と要求ダイジェストで冪等性を保つ。
+// - ma_extension_source_import: 外部ソースからの取り込み要求の記録。
+// - ma_extension_settings: 拡張機能の設定値。SecretProtector で暗号化して保存し、キー名一覧だけ平文で持つ。
+// 呼び出し元: control-plane の ManagedExtensionPackageService（公開・設定）、ManagedSkillCatalogService（カタログ参照）。
+// 公開は「preparePublish()（PREPARING 行を作る）→ 実体のアップロード → finishPublish()（PUBLISHED にする）」の 2 段階。
+// 1 ワークスペースあたりの拡張機能は 256 個まで。
 @Repository
 public class JdbcExtensionPackageRepository implements ExtensionPackageRepository {
     private static final TypeReference<Map<String, String>> SETTINGS = new TypeReference<>() { };
@@ -49,10 +59,19 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         this.transaction = new TransactionTemplate(manager);
         this.readTransaction = new TransactionTemplate(manager);
         this.readTransaction.setReadOnly(true);
+        // 【補足】読み取り専用トランザクションは REPEATABLE READ にし、件数確認と本体の読み取りで同じスナップショットを見るようにする
+        // （findLatestCatalogPackage() で使用）。
         this.readTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         this.json = json;
+        // 【補足】暗号化の仕組み（SecretProtector）は任意構成。無ければ null になり、設定値の保存・読み出しは 409 で拒否される。
         this.secrets = secrets.getIfAvailable();
     }
+    // 【補足】公開の準備（第 1 段階）。手順:
+    // 1) ワークスペース行をロックし、書き込み権限と ACTIVE 状態を確認する。
+    // 2) 同じ operationId の操作が既にあれば、内容（ダイジェスト・マニフェスト・取り込み元）が同じ場合に限りそれを返す（冪等）。
+    // 3) 既存の全リビジョンと照合し、取り込み元の変更や同一リビジョンでの内容差し替え、名前空間（manifest.name）の変更を禁止する。
+    // 4) sessionDefault（セッション既定のスタンドアロンスキル）なら、同一内容の既存リビジョンを再利用する。
+    // 5) 新規なら上限（256 個）を確認し、次のリビジョン番号で PREPARING 行と pending の操作記録を作る。
     public Operation preparePublish(String tenant, String actor, String workspace, String extensionId,
             String id, String digest, String operationId, String requestDigest, String encodedManifest, SourceOrigin source, StandaloneSkill skill, boolean sessionDefault, Access access) {
         return transaction.execute(status -> {
@@ -66,6 +85,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
                 }
                 return existing;
             }
+            // 【補足】メソッド内のローカル record（Java 16+）。既存リビジョンの必要な列だけをまとめて持つ。
             record Binding(SourceOrigin source, Manifest manifest, long revision, String digest, String state, boolean listed, String metadata) { }
             var manifest = decode(encodedManifest, Manifest.class);
             var bindings = jdbc.query("SELECT source_json, manifest_json, package_revision, package_digest, state, is_catalog_listed, standalone_skill_json"
@@ -120,6 +140,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return existingOperation(tenant, actor, workspace, operationId, requestDigest, access);
     }
 
+    // 【補足】外部ソースからの取り込み要求を記録する。同じ operationId で別内容の要求なら 409（冪等キーの使い回し防止）。
     public void prepareSourceImport(String tenant, String actor, String workspace, String operationId,
             String requestDigest, SourceImport command, Access access) {
         transaction.executeWithoutResult(status -> {
@@ -150,6 +171,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return decode(rows.getFirst(), SourceImport.class);
     }
 
+    // 【補足】操作記録が指すパッケージ（状態は問わない）を読む。preparePublish() の冪等判定で使う。
     public Package publication(String tenant, String workspace, Operation operation) {
         var rows = jdbc.query("SELECT manifest_json, byte_length, source_json FROM ma_extension_package"
                         + " WHERE tenant_id = ? AND workspace_id = ? AND extension_id = ? AND package_revision = ? AND package_digest = ?",
@@ -168,6 +190,8 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
                 && left.reference().resourceId().equals(right.reference().resourceId());
     }
 
+    // 【補足】保存済みの取り込み元情報を読み、ダイジェストが 64 桁の 16 進数であるなど形式が正しいか検証する。
+    // 壊れていれば 409（extension_source_corrupt）。
     private SourceOrigin decodeSource(String value) {
         if (value == null) {
             return null;
@@ -181,6 +205,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return source;
     }
 
+    // 【補足】公開の完了（第 2 段階）。パッケージを PUBLISHED にしてサイズを記録し、操作を settled にする。
     public Operation finishPublish(String tenant, String actor, String workspace, String id,
             String digest, String operationId, long length, Operation operation, Access access) {
         return transaction.execute(status -> {
@@ -195,6 +220,9 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         });
     }
 
+    // 【補足】拡張機能の設定値を保存する。期待リビジョン（expectedRevision）が現在値と一致しないと 409（楽観ロック）。
+    // 値は SecretProtector で暗号化し、暗号文と鍵 ID を新しいリビジョンとして INSERT する（上書きせず履歴として積む）。
+    // 暗号化の文脈（context）にテナント・ワークスペース・拡張機能・リビジョンを含めるので、別の行に暗号文を移しても復号できない。
     public Operation saveSettings(String tenant, String actor, String workspace, String extensionId,
             String operationId, String requestDigest, SettingsCommand command, byte[] plaintext, Access access) {
         return transaction.execute(status -> {
@@ -252,6 +280,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return rows.isEmpty() ? new Settings(0, List.of()) : rows.getFirst();
     }
 
+    // 【補足】指定リビジョンの設定値を復号して返す（実行時に拡張機能へ渡す値）。
     public Map<String, String> settingsValues(String tenant, String workspace, String extensionId, long revision) {
         var rows = jdbc.query("SELECT encryption_key_id, encrypted_values FROM ma_extension_settings"
                         + " WHERE tenant_id = ? AND workspace_id = ? AND extension_id = ? AND settings_revision = ?",
@@ -271,6 +300,8 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         }
     }
 
+    // 【補足】ワークスペース行を FOR UPDATE でロックしてから書き込み権限を確認する。
+    // Access は呼び出し元が渡す権限チェック（require(true) は書き込み権限、false は読み取り権限を要求）。
     private void lockWorkspace(String tenant, String actor, String workspace, Access access) {
         var states = jdbc.queryForList("SELECT state FROM ma_workspace WHERE tenant_id = ? AND workspace_id = ? FOR UPDATE",
                 String.class, tenant, workspace);
@@ -295,6 +326,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return (maximum == null ? 0 : maximum) + 1;
     }
 
+    // 【補足】同じ operationId の操作があれば返す（無ければ null）。要求ダイジェストが違えば 409。
     private Operation existingOperation(String tenant, String actor, String workspace, String operationId, String digest, Access access) {
         var rows = jdbc.queryForList("SELECT request_digest FROM ma_extension_operation"
                         + " WHERE tenant_id = ? AND workspace_id = ? AND operation_id = ?",
@@ -345,6 +377,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return ManagedSchemaKeys.key("extension-settings", tenant, workspace, id, Long.toString(revision));
     }
 
+    // 【補足】暗号化・復号に使う関連データ（associated data）の文字列。保存場所と結び付けて改ざんや流用を防ぐ。
     private static String settingsContext(String tenant, String workspace, String id, long revision) {
         return "managed-extension-settings:" + settingsKey(tenant, workspace, id, revision);
     }
@@ -369,6 +402,8 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return new ManagedAgentException(404, "extension_package_not_found", "Extension package was not found.");
     }
 
+    // 【補足】ピン留め（Pin: 拡張機能 ID・リビジョン・ダイジェスト）で公開済みパッケージを取得する。
+    // 9_007_199_254_740_991 は JavaScript の Number.MAX_SAFE_INTEGER。TypeScript 側で数値として安全に扱える範囲に制限している。
     public Package get(String tenant, String workspace, Pin pin) {
         requireId(pin.extensionId());
         requireDigest(pin.packageDigest());
@@ -386,6 +421,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return rows.getFirst();
     }
 
+    // 【補足】パッケージに付随するスタンドアロンスキルの定義（無ければ null）。
     public StandaloneSkill standaloneSkill(String tenant, String workspace, Pin pin) {
         var rows = jdbc.query("SELECT standalone_skill_json FROM ma_extension_package"
                         + " WHERE tenant_id = ? AND workspace_id = ? AND extension_id = ? AND package_revision = ?"
@@ -395,6 +431,7 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
+    // 【補足】カタログに載っている拡張機能の最新リビジョンを返す。カタログ全体が 256 個を超えていれば 409。
     public Optional<Package> findLatestCatalogPackage(String tenant, String workspace, String extensionId) {
         return readTransaction.execute(status -> {
             var ids = jdbc.queryForList("SELECT DISTINCT extension_id FROM ma_extension_package WHERE tenant_id = ?"
@@ -413,6 +450,8 @@ public class JdbcExtensionPackageRepository implements ExtensionPackageRepositor
         });
     }
 
+    // 【補足】カタログ一覧。各拡張機能の最新公開リビジョンだけを相関サブクエリ（MAX）で選ぶ。
+    // 257 件まで読んで 256 を超えたら上限超過と判定する（全件数を数えずに済ませる工夫）。
     public List<Package> list(String tenant, String workspace) {
         var packages = jdbc.query("SELECT p.extension_id, p.package_revision, p.package_digest, p.manifest_json, p.byte_length, p.source_json"
                         + " FROM ma_extension_package p WHERE p.tenant_id = ? AND p.workspace_id = ? AND p.state = 'PUBLISHED' AND p.is_catalog_listed = TRUE"

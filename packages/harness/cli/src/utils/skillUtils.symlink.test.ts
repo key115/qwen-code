@@ -13,11 +13,17 @@ import * as path from 'node:path';
 import { CONFIG_DIR } from '@qwen-code/core';
 import { installSkill } from './skillUtils.js';
 
+// 【補足】このファイルの役割: installSkill()（./skillUtils.ts）が ZIP アーカイブ内のシンボリックリンク（symlink）を
+// 安全に扱うかを検証する結合テスト。/skills install などでスキルを ZIP から展開する際、悪意あるリンクで
+// アーカイブ外のファイル（例: ../../outside）を指させるパストラバーサル（path traversal）攻撃を防ぐ必要がある。
+// Windows ではシンボリックリンクの作成に特別な権限が必要なため、describe.skipIf でテスト全体をスキップする。
 describe.skipIf(process.platform === 'win32')(
   'installSkill archive symlinks',
   () => {
     let tempDir: string;
 
+    // 【補足】一時ディレクトリを作り、process.cwd() をそこに向ける。'workspace' スコープのインストール先
+    // （<cwd>/.qwen/skills/）が一時ディレクトリ配下になり、実プロジェクトを汚さない。
     beforeEach(async () => {
       tempDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'skill-symlink-integration-'),
@@ -30,6 +36,9 @@ describe.skipIf(process.platform === 'win32')(
       await fs.rm(tempDir, { recursive: true, force: true });
     });
 
+    // 【補足】テスト用の ZIP を作る。SKILL.md（スキル定義）と、REFERENCE.md という名前のシンボリックリンクを入れる。
+    // ZIP ではリンク先のパスをファイル本文として格納し、unixPermissions の 0o120777（ファイル種別 = シンボリックリンク）で
+    // リンクであることを表す。0o100644 は通常ファイル。includeTarget が true ならリンク先の実ファイルも同梱する。
     async function writeArchive(
       linkTarget: string,
       includeTarget: boolean,
@@ -56,6 +65,8 @@ describe.skipIf(process.platform === 'win32')(
       return archivePath;
     }
 
+    // 【補足】アーカイブ内を指すリンクは、インストール後も相対パスのシンボリックリンクとして保たれ、
+    // 読み込むとリンク先の内容（'reference'）が得られることを確認する。
     it('rewrites an internal link into the installed Skill', async () => {
       const archivePath = await writeArchive('assets/reference.md', true);
 
@@ -78,6 +89,8 @@ describe.skipIf(process.platform === 'win32')(
       expect(await fs.readFile(installedReference, 'utf8')).toBe('reference');
     });
 
+    // 【補足】'../../outside' のように、パスの字面（lexically）だけでアーカイブ外へ出るリンクは、
+    // インストールを拒否して例外を投げることを確認する。
     it('rejects a link that lexically escapes the archive', async () => {
       const archivePath = await writeArchive('../../outside', false);
 

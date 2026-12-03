@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Auto Recall フックの結合テスト。ビルド済みバンドル dist/auto-recall.js を
+// 実際に子プロセス（node）として起動し、stdin にフック入力 JSON を流して stdout/stderr/終了コードを検証する。
+// ローカルに HTTP サーバー（偽の記憶サービス）や応答しない TCP サーバーを立て、
+// 設定ファイル → ダイアレクト → リクエストエンジン → フック出力までを本物の経路で通す。
+// 前提: 先にパッケージをビルドして dist/auto-recall.js が存在すること。
+// どの失敗ケースでも「終了コード 0・stdout は `{}`・stderr は空」（フェイルオープンかつ静か）であることが要点。
+
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -18,6 +25,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
+// 【補足】テストごとに作った一時ディレクトリ・サーバー・ソケットを記録し、afterEach で確実に片付ける。
 const temporaryDirectories: string[] = [];
 const servers: Server[] = [];
 const sockets: Socket[] = [];
@@ -41,6 +49,8 @@ afterEach(async () => {
 });
 
 describe('Mem0 Auto Recall local provider', () => {
+  // 【補足】壊れた入力（'{'）と、存在しない設定ファイルの 2 パターンで、本物のエントリーポイントが
+  // 何も出力せず `{}` を返して正常終了することを確認する。
   it('runs the real entry point and fails open without stderr', async () => {
     await expect(runAutoRecallProcess('{')).resolves.toEqual({
       exitCode: 0,
@@ -69,6 +79,12 @@ describe('Mem0 Auto Recall local provider', () => {
     });
   }, 20000);
 
+  // 【補足】正常系の端から端まで（end-to-end）の確認。偽 HTTP サーバーが受け取ったリクエストを記録し:
+  //   - Authorization ヘッダーがダイアレクト指定（authorization-token）どおり `Token <資格情報>` であること
+  //   - パス・本文（クエリ、filters.user_id、limit 5）がダイアレクトどおりであること
+  //   - クエリから API_KEY=... が除去され、展開後の prompt が外部に送られていないこと
+  //   - stdout が hookSpecificOutput.additionalContext に検索結果を含む JSON であること
+  // を検証する。
   it('executes the v3 configuration, dialect, request engine, and Hook envelope', async () => {
     const requests: Array<{
       authorization: string | undefined;
@@ -136,6 +152,8 @@ describe('Mem0 Auto Recall local provider', () => {
     });
   }, 10000);
 
+  // 【補足】接続は受け付けるが何も返さない TCP サーバーに https で接続させ、TLS ハンドシェイクが
+  // 止まったままでも timeoutMs（1500ms）で打ち切り、5 秒以内に `{}` で正常終了することを確認する。
   it('exits successfully after a provider timeout during a stalled TLS handshake', async () => {
     let connected = false;
     const server = createTcpServer((socket) => {
@@ -170,6 +188,9 @@ describe('Mem0 Auto Recall local provider', () => {
     expect(performance.now() - startedAt).toBeLessThan(5000);
   }, 10000);
 
+  // 【補足】秘密っぽいキーワードを大量に繰り返した入力（正規表現のバックトラックを誘発しやすい「ニアミス」）でも、
+  // バンドル版の createAutoRecallQuery が 2 秒以内に終わることを確認する。別プロセスで
+  // `node --eval` を実行し、8 秒でタイムアウト（SIGKILL）させるので、無限ループ化してもテストが止まらない。
   it.each(['token', 'api_key', 'password', 'secret'])(
     'bounds repeated %s near misses in the bundle with a process deadline',
     (keyword) => {
@@ -202,6 +223,9 @@ describe('Mem0 Auto Recall local provider', () => {
     10000,
   );
 
+  // 【補足】設定ファイル（またはダイアレクト）のパスに FIFO（名前付きパイプ。書き手が現れるまで読み込みが
+  // 永久に待たされる特殊ファイル）を置き、読み込みが止まっても時間内に `{}` で正常終了することを確認する。
+  // 管理者の設定ミスや悪意あるファイルでフックがハングしないための防御。mkfifo が無い Windows ではスキップ。
   it.skipIf(process.platform === 'win32').each(['instance', 'dialect'])(
     'rejects a stalled %s FIFO and exits successfully',
     async (kind) => {
@@ -246,6 +270,9 @@ describe('Mem0 Auto Recall local provider', () => {
   );
 });
 
+// 【補足】dist/auto-recall.js を子プロセスで起動し、input を stdin に書いて閉じ、終了まで待って
+// 終了コード・シグナル・stdout・stderr を返す。親の環境変数から QWEN_EXTERNAL_CONTEXT_MEM0_CONFIG を
+// 消してから envOverrides を重ねる（開発者の実設定が混入しないように）。8 秒で強制終了する安全策付き。
 async function runAutoRecallProcess(
   input: string,
   envOverrides: NodeJS.ProcessEnv = {},
@@ -287,6 +314,9 @@ async function makeTemporaryDirectory(): Promise<string> {
   return directory;
 }
 
+// 【補足】一時ディレクトリに合成のダイアレクト（POST /v2/memories/search/、Token 認証）と
+// v3 インスタンス設定（repositoryRoot = その一時ディレクトリ）を書き出し、起動用の環境変数を返す。
+// origin が http: のときだけ allowInsecureHttp を true にする（ローカル HTTP サーバー用）。
 async function makeRuntime(origin: string) {
   const directory = await makeTemporaryDirectory();
   const dialectPath = join(directory, 'dialect.json');

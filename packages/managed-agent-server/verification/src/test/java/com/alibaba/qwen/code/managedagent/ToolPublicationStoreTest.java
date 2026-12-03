@@ -79,6 +79,24 @@ import static com.alibaba.qwen.code.managedagent.persistence.PublicationVerifica
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ツール実行結果の「公開（publication）」まわりを H2 上で網羅的に検証する
+// 単体〜結合テスト。対象は主に次のクラス（persistence モジュール）。
+// - ToolPublicationStore: 公開容量の予約と許可の管理。apply() の operation で
+//   reserve（予約）/ renew（延長）/ fence（以後の書き込みを遮断）/ close_not_started（未開始で閉じる）を処理する
+// - ToolPublicationDataStore: 出力本体の書き込み。publishSegment（stdout/stderr の断片）、seal（ストリーム封印）、
+//   prefix（検証済みの先頭部分の確認）、publishResource（page/manifest などのメタデータ）、
+//   finish（終端の結果エンベロープ）、prepareAdmission（ツール結果の受付）、readRange（範囲読み取り）
+// - ToolPublicationAdmissionStore: セッションのジャーナルへ tool.receipt（受領記録）をコミットする
+// - ManagedToolResultProjector / JdbcManagedToolResultStore: 受領記録を公開 API 向けの成果物（artifact）・
+//   公開イベントへ投影（projection）する
+// 用語の目安:
+// - 生成側（producer）＝ツールを実行するワーカー。公開トークン（PUBLICATION_TOKEN）で認可される
+// - 書き込み元（writer）＝セッションのジャーナルを書くエージェント。WRITER_TOKEN で認可される
+// - オブジェクトストア（OSS 等）にバイト列、DB（ma_output_capture / ma_resource / ma_operation）に
+//   カタログとして長さ・ダイジェスト・状態を保存し、読み出し時に再検証して破損を検知したら隔離（quarantine）する
+// 前提データ（セッション、ジャーナル、実行記録、ランタイムの束縛など）は PublicationJournalFixture.java が作る。
+// また apiFixture() / largeApiFixture() は他のテスト（ManagedArtifactApiIntegrationTest 等）からも
+// 共有フィクスチャとして呼ばれる。
 class ToolPublicationStoreTest {
     private static final String MARKER = COMMIT_MARKER;
     private static final String OTHER_SCOPE =
@@ -106,6 +124,7 @@ class ToolPublicationStoreTest {
     private ObjectNode binding;
     private JsonNode checkpoint;
 
+    // 【補足】各テストの前に、テストごとに一意なインメモリ H2 DB を作って全ストアを初期化する。
     @BeforeEach
     void setup() {
         initialize(publicationDataSource());
@@ -115,6 +134,10 @@ class ToolPublicationStoreTest {
         initialize(source, null, false);
     }
 
+    // 【補足】スキーマ作成 → 公開 API 側の投影に使うストア群（publicSessions / publicResults）を作成 →
+    // PublicationJournalFixture でセッション・ジャーナル・ツール実行などの前提データを作り、
+    // そのフィールドをこのテストクラスのフィールドへコピーする。diagnostics=true なら実行診断付きの版を使う。
+    // ワークスペースレジストリは Mockito のモック（このテストでは中身を使わない）。
     private void initialize(javax.sql.DataSource source,
             ToolPublicationObjectStore objects, boolean diagnostics) {
         com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchema.initialize(source);
@@ -138,6 +161,8 @@ class ToolPublicationStoreTest {
         checkpoint = journal.checkpoint;
     }
 
+    // 【補足】MySQL 互換モードの H2。LOCK_TIMEOUT=10000 は、並行テストでロック待ちを観測するために
+    // 待ち時間を十分長く（10 秒）している。
     javax.sql.DataSource publicationDataSource() {
         JdbcDataSource source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:publication-" + UUID.randomUUID()
@@ -145,6 +170,9 @@ class ToolPublicationStoreTest {
         return source;
     }
 
+    // 【補足】別トランザクションがテナント単位のガード（配置ロック runtime_placement と公開ガード
+    // output_publication）を FOR UPDATE で握っていても、通常の reserve はそれを待たずに 3 秒以内に完了する
+    // ことを検証する。通常の公開はセッション単位のロックだけで済み、テナント全体を直列化しないことの確認。
     @Test
     void localReservationDoesNotWaitForLifecyclePlacementOrThePublicationGuard() throws Exception {
         // An ordinary original publishes below its Session root, without either
@@ -168,6 +196,10 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】reserve を含むトランザクションがコミットされるまで、Broker 側の 2 行（ランタイム束縛
+    // ma_runtime_binding とツール実行 ma_tool_execution）の行ロックを保持し続けることを検証する。
+    // 別スレッドの FOR UPDATE が 250ms 待っても取れず、コミット後に取れる。予約の途中で束縛や実行が
+    // 変更（解放など）されないようにするためのロック。
     @Test
     void localReservationHoldsBothBrokerRowsUntilThePublicationCommits() throws Exception {
         var reserved = new CountDownLatch(1);
@@ -205,6 +237,10 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】ランタイム束縛の行ロックを別接続が握っている間 reserve は待たされ、その間に束縛が RELEASED
+    // （退役）に変わってコミットされた場合、reserve はロック取得後に束縛を読み直して
+    // "Runtime cannot authorize publication" で拒否することを検証する。待つ前に読んだ古い値で許可しないため。
+    // キャプチャ行（ma_output_capture）も作られない。
     @Test
     void localReservationRechecksBindingAfterWaitingForRetirement() throws Exception {
         try (var connection = jdbc.getDataSource().getConnection(); var pool = Executors.newSingleThreadExecutor()) {
@@ -234,6 +270,11 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】以下はテスト用ヘルパー:
+    // - memoryData: Map をオブジェクトストア代わりにした ToolPublicationDataStore を作る
+    //   （openRange は guard.run() で権限チェックのコールバックを呼んでから範囲を返す）
+    // - blockedTerminal / blockedOutcome: キャプチャ失敗（storage_failed）で配信が blocked になる結果の雛形
+    // - producerTables: 生成側が触る主要テーブルの全行スナップショット（失敗時に何も変わっていないことの比較用）
     private ToolPublicationDataStore memoryData(Map<String, byte[]> objects) {
         ToolPublicationObjectStore bucket = new ToolPublicationObjectStore() {
             @Override
@@ -286,6 +327,11 @@ class ToolPublicationStoreTest {
         return result;
     }
 
+    // 【補足】予約済みの公開対象（キャプチャ行・束縛 JSON・ランタイム束縛）を 1 項目ずつ改ざんし、fence（apply）と
+    // 受付準備（prepareAdmission）が配置ロックを取る前に IllegalArgumentException で拒否することを検証する。
+    // @CsvSource の各行は「改ざん内容, 操作」の組で、改ざん内容ごとに期待するエラーメッセージが異なる。
+    // 拒否時には配置ガード行が作られず、producerTables() のスナップショットが一切変わらないことも確認する
+    // （不正な要求で副作用を残さない）。runtime-* の場合は束縛リポジトリをモックにし、発見時点の束縛を返させる。
     @ParameterizedTest
     @CsvSource({"row-scope,apply", "row-scope,prepare", "binding-key,apply", "binding-key,prepare",
             "binding-id,apply", "binding-id,prepare", "binding-generation,apply", "binding-generation,prepare",
@@ -354,6 +400,8 @@ class ToolPublicationStoreTest {
         assertThat(producerTables()).usingRecursiveComparison().isEqualTo(before);
     }
 
+    // 【補足】配置ガード行を削除し公開セッションも無い状態で reserve しても、配置ガード行を再作成せずに
+    // OPEN で予約できる（2 回目も同じ）ことを検証する。
     @Test
     void newOrdinaryReservationDoesNotRecreatePlacementWhenPublicSessionIsMissing() {
         // An ordinary original publishes below its Session root, without
@@ -369,6 +417,10 @@ class ToolPublicationStoreTest {
         assertThat(reserve().path("state").asText()).isEqualTo("OPEN");
     }
 
+    // 【補足】finish に渡した終端エンベロープのバイト列が、Jackson で再シリアライズされた形ではなく送信された
+    // そのままの形でダイジェスト計算されることを検証する。例: 制御文字のエスケープ \u000b（小文字）は Jackson では
+    // \u000B（大文字）になる。バイト列が変わるとダイジェスト照合が壊れるため、送信バイトを保存する必要がある。
+    // このテストではオブジェクトストアへの読み書きが起きない（小さい結果は DB に直接保存される【推測】）。
     @Test
     void finishPreservesTheSubmittedTerminalBytes() {
         reserve();
@@ -411,6 +463,9 @@ class ToolPublicationStoreTest {
                 .isEqualTo(envelope);
     }
 
+    // 【補足】オブジェクトストアへの最初の書き込みが失敗すると、元の操作が RETRYABLE として観測できることを検証する。
+    // 同じ操作 ID で再送しても「元のオブジェクト書き込みが未解決」として拒否され、書き込みは 1 回のまま。
+    // OBJECT_PUT 操作の状態は UNKNOWN（書けたかどうか不明）になる。結果不明の書き込みを二重に行わないため。
     @Test
     void failedObjectWriteExposesRetryableOriginalOperation() {
         reserve();
@@ -462,6 +517,13 @@ class ToolPublicationStoreTest {
                 .isEqualTo("UNKNOWN");
     }
 
+    // 【補足】書き込み中に期限切れになった操作を、別インスタンス（replacement）が回復（recoverOperation）できることを
+    // 検証する。terminal=true は finish、false は publishSegment の場合。
+    // 1. 1 つ目のインスタンスでオブジェクト書き込みを途中で止め、DB 上で期限を過去にする → EXPIRED
+    // 2. replacement が回復すると RETRYABLE になり、回復期限はサイズに応じた猶予付きで一度だけ設定される
+    // 3. 別の操作 ID や異なるバイト列での再送は拒否、同じ内容なら完了し OBJECT_PUT は RETURNED
+    // 4. 止めていた元の書き込みを再開させると ManagedAgentException で失敗（古い処理者は結果を確定できない）
+    // 5. バイト数・リソース行・元の期限・使用量（quota）は回復の前後で変わらず、オブジェクトも 1 個だけ
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void recoversExpiredCandidatesWithoutChangingBytesQuotaOrOriginalDeadline(boolean terminal) throws Exception {
@@ -618,6 +680,10 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】オブジェクト書き込みが止まっている間に、操作の期限（deadline、expired=true）または処理権の期限
+    // （claim_until、expired=false）が切れた場合の扱いを検証する。前者は EXPIRED（回復が必要）、後者は RETRYABLE。
+    // 止めていた書き込みは対応するエラーコードで失敗し、リソースは CANDIDATE（候補）のまま残る。
+    // その後、同じ操作を再実行すると候補を再利用して完了し、バイト数・使用量・オブジェクト数は増えない。
     @ParameterizedTest
     @CsvSource({"false,false", "false,true", "true,false", "true,true"})
     void resumesHeldWriteAfterDeadlineOrClaimExpiry(boolean terminal, boolean expired) throws Exception {
@@ -715,6 +781,11 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】回復できない場合を検証する。
+    // - prefix（読み取り専用の確認操作）は期限切れになっても回復できない
+    // - 誤ったトークンでは回復できない
+    // - fence 済みの公開では候補の回復もできず、状態は EXPIRED のまま
+    // fence は生成側の書き込みを以後すべて遮断する操作なので、回復で書き込みを再開させてはならない。
     @Test
     void expiredPrefixRemainsExpiredAndFencedPublicationCannotRecover() {
         reserve();
@@ -756,6 +827,14 @@ class ToolPublicationStoreTest {
                 .path("state").asText()).isEqualTo("EXPIRED");
     }
 
+    // 【補足】64KiB を超える大きなツール結果（blocked）が、DB にインラインで持たずオブジェクトストア上の検証済み
+    // オブジェクトとして受付・コミットされることを検証する。ambient=true は外側のトランザクション内で呼ぶ場合。
+    // - JDBC 接続を動的プロキシ（java.lang.reflect.Proxy）で包み、実行 SQL からテナントガード取得を記録する。
+    //   外側トランザクション内でも通常の受領記録はガードを取らない（lockOrder が空）
+    // - 統計（activity statistics）がセッションレコード削除後の再構築でも同じになり、その際オブジェクトを読み直さない
+    // - 同じ内容の再送は同じ受領記録を返し、内容が違えば拒否
+    // - 公開側の投影は execution_status=error、delivery_status=blocked 等になる
+    // - オブジェクトを破損させると読み取りが verification で失敗し、キャプチャ全体が隔離される
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void commitsLargeBlockedOutcomeThroughVerifiedCatalogObject(boolean ambient) {
@@ -926,6 +1005,17 @@ class ToolPublicationStoreTest {
                 admission.path("resourceId").asText(), WRITER_TOKEN)).hasMessageContaining("verification");
     }
 
+    // 【補足】出力公開の一連の流れ（このファイルで最も大きいテスト）を、@ValueSource の damage ごとに検証する。
+    // 1. publishSegment で stdout の断片を公開。同じ操作の再送は同じ結果（入力配列を後から書き換えても保存済みは不変）
+    // 2. prefix / seal（封印）。封印後の追加や、同じ位置への異なる内容は拒否
+    // 3. page（断片一覧）と manifest（結果全体の目録）を publishResource で公開し、finish で終端結果を記録
+    // 4. fence 後も finished() で結果を読める。prepareAdmission → commitReceipt でジャーナルに tool.receipt を記録
+    // 5. verifyReceipt でトークン・シーケンス・実行 ID の不一致を拒否
+    // 6. damage に応じてページ/断片/封印情報を欠落・破損させ、受領記録の検証が失敗することを確認
+    // 7. intact の場合は readRange の範囲チェック、公開側の投影（preview・artifact 一覧のページング）、
+    //    公開読み取りの途中で権限が取り消された場合の中断、破損検知時の QUARANTINED 化を確認
+    // keepApiFixture=true のときは途中で return し、作った状態を apiFixture() 経由で他テストに提供する。
+    // large-segment / large-content は数 MB の大きな出力、partial は一部欠損（blocked）の場合。
     @ParameterizedTest
     @ValueSource(strings = {"intact", "large-segment", "large-content", "partial", "missing-page", "corrupt-page", "missing-segment",
             "corrupt-segment", "missing-empty-seal"})
@@ -1245,6 +1335,8 @@ class ToolPublicationStoreTest {
                 admission.path("resourceId").asText(), WRITER_TOKEN)).hasMessageContaining("verification");
     }
 
+    // 【補足】公開 API の読み取りストリームが、次の断片に進む前に毎回アクセス権を確認し、取り消されていれば
+    // SecurityException で止まり、出力先バッファに 1 バイトも書かないことを検証する。
     @Test
     void publicReaderStopsBeforeNextSegmentWhenAccessIsRevoked() throws Exception {
         var artifact = preparePublicReader();
@@ -1262,6 +1354,7 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】読み取り途中で公開が隔離（is_quarantined=TRUE）されたら、次の断片を読む前に止まることを検証する。
     @Test
     void publicReaderStopsBeforeNextSegmentWhenPublicationIsQuarantined() throws Exception {
         var artifact = preparePublicReader();
@@ -1276,6 +1369,8 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】2 つ目の断片のオブジェクトを破損させると、ダイジェスト不一致で読み取りが失敗し、破損したバイトは
+    // 一切返さないことを検証する。再試行しても（隔離済みのため）返さず、その断片は QUARANTINED になる。
     @Test
     void publicReaderNeverExposesBytesFromCorruptSegmentEvenWhenRetried() throws Exception {
         var artifact = preparePublicReader();
@@ -1295,6 +1390,8 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】ストレージの一時的な読み取り失敗では、読み取り位置を進めずに例外を返し、再試行すると同じ位置から
+    // 正しいバイト（'c'）を返して最後に EOF（-1）になることを検証する。一時障害でデータを読み飛ばさないため。
     @Test
     void publicReaderDoesNotAdvancePastSegmentWhenStorageReadFails() throws Exception {
         var artifact = preparePublicReader();
@@ -1311,6 +1408,7 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】公開読み取り系テストの準備。intact の公開を作って fixture を残し、stdout の artifact を返す。
     private JdbcManagedToolResultStore.Artifact preparePublicReader() {
         keepApiFixture = true;
         publishesImmutableSegmentAndResourceUnderOriginalAuthorization("intact");
@@ -1318,6 +1416,9 @@ class ToolPublicationStoreTest {
                 .filter(artifact -> artifact.streamId().equals("stdout")).findFirst().orElseThrow();
     }
 
+    // 【補足】書き込み直後の検証で破損が見つかった断片だけを隔離（QUARANTINED）し、公開全体は隔離しない
+    // （is_quarantined=false）ことを検証する。検証済みの先頭部分（prefix、3 バイト）は引き続き使え、
+    // 破損した断片の再送は quarantined で拒否される。
     @Test
     void isolatesCorruptCandidateWithoutBlockingVerifiedPrefix() {
         reserve();
@@ -1373,6 +1474,11 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("quarantined");
     }
 
+    // 【補足】断片公開と封印の拒否理由が、適切なエラーコードで返ることを検証する。
+    // - ダイジェスト不一致 → managed_tool_result_digest_mismatch
+    // - 同じ操作 ID を別の内容に使う → operation conflicts
+    // - 同じ位置に異なる内容 / 存在しない断片数での封印 / 封印内容の変更 → managed_tool_result_conflict
+    // - 封印時の長さの不一致 → managed_tool_result_digest_mismatch
     @Test
     void preservesSegmentAndSealRefusalCodesAcrossCatalogOperations() {
         reserve();
@@ -1434,6 +1540,8 @@ class ToolPublicationStoreTest {
                         assertThat(error.getCode()).isEqualTo("managed_tool_result_conflict"));
     }
 
+    // 【補足】封印時のオブジェクト再検証が遅い（1 バイトごとに 45ms）場合でも、処理権（claim、90ms）を
+    // 読み取り中に延長し続けて封印を完了できることを検証する。延長しないと検証中に処理権が切れて失敗する。
     @Test
     void renewsTheOriginalClaimWhileScanningSlowObjectBytes() {
         reserve();
@@ -1489,6 +1597,8 @@ class ToolPublicationStoreTest {
                 1, segment.length, digest("abc")).path("segmentCount").asInt()).isEqualTo(1);
     }
 
+    // 【補足】書き込み結果不明のまま残っている候補断片（512 バイト）がある場合、finish の期限計算にその検証時間
+    // （512 バイト ÷ 256 バイト/秒 = 2 秒）を含めることを検証する。基本 1 秒 + 2 秒 = 3 秒になる。
     @Test
     void finishBudgetIncludesRetainedUnconfirmedCandidate() {
         reserve();
@@ -1538,6 +1648,9 @@ class ToolPublicationStoreTest {
                 + " WHERE slot_key = 'segment:stdout:0'", String.class)).isEqualTo("CANDIDATE");
     }
 
+    // 【補足】封印時の検証に時間がかかる場合、期限をカタログ上のバイト数から計算して基本期限より延長することを
+    // 検証する。DB 時刻（SQL_NOW）の取得を差し替えて、読み取りに応じて時刻を進める擬似時計にしている。
+    // 1024 バイト ÷ 256 バイト/秒 = 4 秒の検証時間 + 基本 3 秒 = 7 秒が期限になり、封印は SUCCEEDED。
     @Test
     void sealUsesCatalogBytesToFinishBeyondTheBaseDeadline() {
         reserve();
@@ -1625,6 +1738,10 @@ class ToolPublicationStoreTest {
                                         + " operation_id = 'seal'", java.sql.Timestamp.class)).isEqualTo(deadline);
     }
 
+    // 【補足】大きな出力（既定 100MiB、環境変数 O2_STRESS=1 なら 1GiB）を 1MiB 単位の断片で公開し、
+    // 512 断片ごとに page を作り、封印・manifest・finish まで行う。その後、新しく作り直したストア（プロセス再起動の
+    // 模擬）から末尾 64 バイトを読めることを検証する。オブジェクトストアは @TempDir の一時ディレクトリ上のファイルで、
+    // 封印時のメタデータ問い合わせ回数が断片数以上であること（断片ごとに検証すること）も確認する。
     @Test
     void streamsLargeOutputAndReadsItsTailAfterStoreReplacement(@TempDir Path root) throws Exception {
         int segments = "1".equals(System.getenv("O2_STRESS")) ? 1024 : 100;
@@ -1785,6 +1902,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo(java.util.Arrays.copyOf(unit, 64));
     }
 
+    // 【補足】同じ reserve 要求は、ストアを作り直しても、JSON のキー順が違っても同じ結果を返す（冪等）ことを検証する。
+    // 応答にトークンが含まれず、DB にはトークンのハッシュだけが保存されることも確認する（秘密情報の漏えい防止）。
     @Test
     void replaysAcrossRepositoryReplacementAndKeyOrderWithoutLeakingSecret() {
         JsonNode first = reserve();
@@ -1800,6 +1919,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo(ToolPublicationContract.tokenHash(PUBLICATION_TOKEN));
     }
 
+    // 【補足】予約済みの公開に対し、異なるトークン・異なる容量・異なる公開 ID の束縛で reserve すると拒否され、
+    // キャプチャ行が 1 件のまま増えないことを検証する。
     @Test
     void rejectsConflictingTokenCapacityAndRebinding() {
         reserve();
@@ -1816,6 +1937,8 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_output_capture", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】予約の根拠となる正本の証拠（チェックポイント上のモデル呼び出し ID、Broker 上の束縛世代、引数リソース）
+    // が一致しない・破損している場合、reserve を拒否することを検証する。
     @Test
     void refusesMissingChangedAndCorruptAuthoritativeEvidence() {
         binding.put("modelCallId", "other-model");
@@ -1830,6 +1953,8 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_output_capture", Integer.class)).isZero();
     }
 
+    // 【補足】セッションの回復が保留中（BLOCKED_EXECUTION）の間は reserve / renew を拒否するが、fence（遮断）は
+    // できることを検証する。安全側に倒す操作は常に許す設計。
     @Test
     void blockedRecoveryMayFenceButCannotReserveOrRenew() {
         reserve();
@@ -1840,6 +1965,8 @@ class ToolPublicationStoreTest {
         assertThat(store.apply(request("fence"), WRITER_TOKEN, null).path("state").asText()).isEqualTo("FENCED");
     }
 
+    // 【補足】同じアクティベーション期間内に released（解放）イベントがジャーナルに記録されたら、reserve / renew を
+    // "Activation is not active" で拒否することを検証する。
     @Test
     void sameEpochReleasePreventsReserveAndRenew() {
         store = newStore(10 * ALLOCATION, 10);
@@ -1879,6 +2006,8 @@ class ToolPublicationStoreTest {
         reserve();
         // Corrupt committed bytes with a duplicate intent position. The
         // commit validator refuses this pair, so inject it directly.
+        // コミット済みのバイト列を、intent の位置が重複した状態に破損させる。コミット時の検証では
+        // この 2 行は拒否されるため、DB に直接書き込んで再現する。
         byte[] record = jdbc.queryForObject(
                         "SELECT record_bytes FROM ma_session_journal_tx WHERE tenant_id ="
                                 + " 'tenant-1' AND session_id = 'session-1' AND"
@@ -1927,6 +2056,7 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("The event names another Session.");
     }
 
+    // 【補足】イベントのバージョン v が未知（2）の intent 行はコミット時に拒否されることを検証する。
     @Test
     void unknownVersionIntentLinesAreRejectedAtCommit() {
         ObjectNode intent = JSON.createObjectNode().put("executionCallId", "execution-2")
@@ -1968,6 +2098,7 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("Committed publication evidence is missing");
     }
 
+    // 【補足】intent より後のジャーナルのリビジョンが欠けている（穴がある）場合、証拠として使わず拒否することを検証する。
     @Test
     void aJournalHoleAboveTheIntentFencesTheHeadPath() {
         store = newStore(10 * ALLOCATION, 10);
@@ -1987,6 +2118,7 @@ class ToolPublicationStoreTest {
                 });
     }
 
+    // 【補足】intent より後のジャーナル行が破損している場合、500 相当のジャーナル破損として許可を拒否することを検証する。
     @Test
     void aCorruptedJournalRowAboveTheIntentFencesAuthorization() {
         store = newStore(10 * ALLOCATION, 10);
@@ -2013,6 +2145,7 @@ class ToolPublicationStoreTest {
                 });
     }
 
+    // 【補足】ジャーナルのシーケンス範囲が重複している場合、どちらの行か決められないため拒否することを検証する。
     @Test
     void anOverlappingJournalRangeFencesTheHeadPath() {
         store = newStore(10 * ALLOCATION, 10);
@@ -2031,6 +2164,8 @@ class ToolPublicationStoreTest {
                 });
     }
 
+    // 【補足】1 回のコミットに含まれる複数のアクティベーション変更のうち、最後の変更が先頭（ma_session_head）に
+    // 反映されることを検証する。
     @Test
     void oneCommitKeepsTheLastActivationChange() {
         reserve();
@@ -2078,6 +2213,8 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("Original activation is fenced");
     }
 
+    // 【補足】アクティベーションの phase が active でも期限（expiresAt）が過ぎていれば、reserve / renew /
+    // ディスパッチ前の検証（verifyDispatch）をすべて拒否することを検証する。
     @Test
     void activePhaseWithExpiredDeadlinePreventsReserveRenewAndDispatch() {
         reserve();
@@ -2093,6 +2230,8 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("Original activation is fenced");
     }
 
+    // 【補足】activationId / phase に不正な値（空文字、長すぎる文字列、数値、null）を持つ activation.changed は
+    // "must fit the journal head" で拒否され、先頭の値が変わらず、既存の許可も有効なままであることを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"activationId", "phase"})
     void invalidActivationFieldsAreRejectedWithoutChangingTheHead(String field) {
@@ -2116,6 +2255,8 @@ class ToolPublicationStoreTest {
                 "pub-1", PUBLICATION_TOKEN)).isNotNull();
     }
 
+    // 【補足】書き込み元のリースが切れただけで、ディスパッチ前の検証が "Original Session owner is fenced" で
+    // 拒否されることを検証する。
     @Test
     void expiredWriterLeaseAloneFencesDispatch() {
         reserve();
@@ -2130,6 +2271,8 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("Original Session owner is fenced");
     }
 
+    // 【補足】fence 後は renew できず、未開始で閉じる（close_not_started）には実行がキャンセル要求済みであるという
+    // 永続的な証拠が必要なことを検証する。証拠があれば NOT_STARTED になり、以後の再送・fence も同じ結果を返す。
     @Test
     void fencesUnusedCapacityAndRequiresDurableNoStartForFullRelease() {
         reserve();
@@ -2146,6 +2289,7 @@ class ToolPublicationStoreTest {
         assertThatThrownBy(this::reserve).hasMessageContaining("fenced");
     }
 
+    // 【補足】fence 済みのキャプチャは同時キャプチャ数（active captures、上限 1）に数えず、2 つ目を予約できることを検証する。
     @Test
     void fencedProducerDoesNotOccupyAnActiveCaptureSlot() {
         ObjectNode second = addSecondExecution();
@@ -2158,6 +2302,8 @@ class ToolPublicationStoreTest {
                 .path("state").asText()).isEqualTo("OPEN");
     }
 
+    // 【補足】期限切れで未使用の予約は、次の reserve 時に FENCED にされ、確保していたバイト（held）が 0 に戻り、
+    // その容量で新しい予約ができることを検証する（遅延解放）。
     @Test
     void expiredUnusedReservationReleasesCapacityOnTheNextReserve() {
         ObjectNode second = addSecondExecution();
@@ -2177,6 +2323,8 @@ class ToolPublicationStoreTest {
         assertThat(((Number) expired.get("admission_held_bytes")).longValue()).isZero();
     }
 
+    // 【補足】書き込み元が交代した後、新しい書き込み元（writer-2）は元の公開を renew できないが fence はできることを
+    // 検証する。元の書き込み元のトークンも使えない。
     @Test
     void replacementWriterMayFenceButCannotRenewOriginalPublication() {
         reserve();
@@ -2191,6 +2339,9 @@ class ToolPublicationStoreTest {
         assertThat(store.apply(replacement, "b".repeat(32), null).path("state").asText()).isEqualTo("FENCED");
     }
 
+    // 【補足】同じ reserve を 2 スレッドで同時に送っても結果は同じで、容量は 1 回分だけ計上されることを検証する。
+    // また、容量計算には出力本体だけでなくメタデータ分（ALLOCATION に含まれる producer / admission の枠）も含むため、
+    // ALLOCATION - 1 では拒否されることを確認する。
     @Test
     void concurrentReplayChargesOnceAndCapacityIncludesMetadata() throws Exception {
         store = newStore(ALLOCATION, 1);
@@ -2215,6 +2366,8 @@ class ToolPublicationStoreTest {
         assertThat(reserve().path("captureBytes").asLong()).isEqualTo(CAPTURE_BYTES);
     }
 
+    // 【補足】容量不足で拒否する際、集計クエリ（SUM）がテナント単位とセッション単位で 1 回ずつ、計 2 回だけ
+    // 実行されることを検証する。JdbcTemplate をサブクラス化して実行 SQL を記録している。
     @Test
     void capacityRefusalReadsEachScopeAggregateOnce() {
         ObjectNode second = addSecondExecution();
@@ -2242,6 +2395,8 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_output_capture", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】テナントのバイト数・セッションのバイト数・同時キャプチャ数の各上限を超えたとき、それぞれの
+    // 上限名（tenant_bytes / session_bytes / active_captures）で拒否されることを検証する。
     @Test
     void refusesEachExhaustedLimitWithItsOwnCode() {
         ObjectNode second = addSecondExecution();
@@ -2265,6 +2420,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo("OPEN");
     }
 
+    // 【補足】バイト上限とスロット上限が同時に埋まっている場合、拒否理由にはバイト上限を示し、再試行可能（429）と
+    // することを検証する。
     @Test
     void namesTheByteLimitWhenTheCaptureSlotsAreFullToo() {
         ObjectNode second = addSecondExecution();
@@ -2284,6 +2441,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo("OPEN");
     }
 
+    // 【補足】使用済みバイト（解放されない分）だけで上限が埋まる場合に限り、再試行不可（409 retention_exhausted）と
+    // することを検証する。開いているキャプチャの確保分は終了時に戻るので、それが原因なら再試行可能（429）。
     @Test
     void refusesWithoutRetryOnlyWhenUsedBytesAloneFillTheLimit() {
         ObjectNode second = addSecondExecution();
@@ -2314,6 +2473,8 @@ class ToolPublicationStoreTest {
         assertRefused(() -> store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN), true, "session_bytes");
     }
 
+    // 【補足】同じテナントの別セッションの開いているキャプチャが終了してもこのセッションの使用済みバイトは減らないため、
+    // セッション上限で再試行不可と判断することを検証する。
     @Test
     void anotherSessionsOpenCaptureDoesNotFreeThisSessionsRetainedBytes() {
         ObjectNode second = addSecondExecution();
@@ -2342,6 +2503,7 @@ class ToolPublicationStoreTest {
         assertRefused(() -> store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN), true, "session_bytes");
     }
 
+    // 【補足】別セッションの使用済みバイトはこのセッションの上限計算に含めないことを検証する（再試行可能の 429）。
     @Test
     void anotherSessionsUsedBytesDoNotFillThisSessionsLimit() {
         ObjectNode second = addSecondExecution();
@@ -2365,6 +2527,9 @@ class ToolPublicationStoreTest {
         assertRefused(() -> store.apply(firstRequest, WRITER_TOKEN, PUBLICATION_TOKEN), false, "session_bytes");
     }
 
+    // 【補足】終了済みだが受領記録からまだ参照されていない（producer_phase=FINISHED）キャプチャは、未使用の受付分を
+    // 返す可能性があるので使用済み（retained）とみなさず再試行可能とし、REFERENCED になって受付分が確定すれば
+    // 空きができて予約できることを検証する。
     @Test
     void anUnreferencedAdmissionDoesNotCountAsRetained() {
         ObjectNode second = addSecondExecution();
@@ -2389,6 +2554,9 @@ class ToolPublicationStoreTest {
                 .isEqualTo("OPEN");
     }
 
+    // 【補足】容量不足で拒否するたびに、判断材料（上限名、retained、テナント/スコープ、保持量 held・使用量 used・
+    // 要求量 requested・許容量 allowed・受理可能件数 admits）を WARN ログに出すことを検証する。
+    // Logback の ListAppender を一時的に付けてログ出力を捕捉する。
     @Test
     void logsEachRefusalWithWhatItWeighed() {
         Logger log = (Logger) LoggerFactory.getLogger(ToolPublicationStore.class);
@@ -2434,6 +2602,8 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】テナント上限とセッション上限は、それぞれ自分の範囲の合計で判定することを検証する。
+    // 別セッションに移したキャプチャはテナント上限には効くが、セッション上限には効かない。
     @Test
     void eachByteLimitChargesItsOwnSum() {
         ObjectNode second = addSecondExecution();
@@ -2471,6 +2641,9 @@ class ToolPublicationStoreTest {
         assertThat(error.getDetails()).containsEntry("limit", limit).containsOnlyKeys("limit", "admits");
     }
 
+    // 【補足】拒否応答の details.admits に「このセッションが同時に保持できる予約件数」を返すことを検証する（#14518）。
+    // クライアントが一括処理（batch）の件数を調整するための情報。最も厳しい上限で決まり、自セッションの使用済み
+    // バイトは差し引くが別セッションの使用済み分は差し引かず、値は負にならない。
     @Test
     void saysHowManyReservationsTheSessionCouldEverHoldAtOnce() {
         ObjectNode second = addSecondExecution();
@@ -2536,6 +2709,8 @@ class ToolPublicationStoreTest {
                 4 * ALLOCATION - 1, 10), "tenant_bytes", 2);
     }
 
+    // 【補足】スロット上限で拒否したときの admits 計算で、差し引くのは自セッションの使用済みバイトだけであり、
+    // 開いているキャプチャの確保分・別セッションの使用量・終了処理中（FINISHING）の分は差し引かないことを検証する。
     @Test
     void countsOnlyTheSessionsOwnRetainedOutputWhenTheCaptureSlotsRefuse() {
         ObjectNode second = addSecondExecution();
@@ -2603,6 +2778,8 @@ class ToolPublicationStoreTest {
                 to.getBytes(StandardCharsets.UTF_8), from.getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】実行のディスパッチ（ワーカーへの送出）が処理権取得済みになった後の最初の reserve は "before dispatch" で
+    // 拒否されることを検証する。予約はディスパッチ前に済ませる必要がある。
     @Test
     void refusesFirstReservationAfterDispatchHasBeenClaimed() {
         var execution = executions.claimDispatch("execution-1", "dispatcher", java.time.Duration.ofMinutes(1));
@@ -2611,6 +2788,8 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_output_capture", Integer.class)).isZero();
     }
 
+    // 【補足】ディスパッチ前に作った予約は、実行中（EXECUTING）や状態不明（unknown）になっても再送・renew で
+    // 同じ束縛を返し続けることを検証する。
     @Test
     void originalReservationRemainsUsableWhileExecutionIsRunning() {
         JsonNode original = reserve();
@@ -2628,6 +2807,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo(original.path("bindingDigest"));
     }
 
+    // 【補足】ツール 400 件を含む大きなチェックポイント（64KiB 超〜1MiB）が最新でも、新旧どちらの束縛でも
+    // 予約できることを検証する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void acceptsLargeCurrentCheckpointsWithFreshOrOriginalBindings(boolean freshBinding) {
@@ -2651,6 +2832,8 @@ class ToolPublicationStoreTest {
         assertThat(reserve().path("state").asText()).isEqualTo("OPEN");
     }
 
+    // 【補足】別のツールの追加でチェックポイントが進んでも、元の束縛で renew / 再送ができることを検証する。
+    // ただし自分のツールの状態が settled（決着済み）になったチェックポイントの後は renew を拒否する。
     @Test
     void renewsOriginalBindingWhenAnotherToolAdvancesTheWaitCheckpoint() {
         JsonNode original = reserve();
@@ -2672,6 +2855,8 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("Checkpoint execution");
     }
 
+    // 【補足】以前の書き込み元が作った未予約の intent を、新しい書き込み元（writer-2）が自分のものとして予約することは
+    // できないことを検証する。
     @Test
     void cannotAdoptAnUnreservedIntentFromAnEarlierWriter() {
         jdbc.update("UPDATE ma_session_head SET writer_lease_until = 946684800000");
@@ -2684,6 +2869,9 @@ class ToolPublicationStoreTest {
                 .hasMessageContaining("Original intent writer");
     }
 
+    // 【補足】容量 1 件分のところへ異なる 2 件の reserve を同時に送ると、1 件だけ成功し、もう一方は tenant_bytes で
+    // 拒否されること（過剰割り当てしない）を検証する。勝った方を fence すると未使用容量が戻り負けた方が予約でき、
+    // close_not_started を 2 回送っても容量が二重に解放されないことも確認する。
     @Test
     void concurrentDistinctReservationsCannotOversubscribeAndFenceReleasesUnusedCapacity() throws Exception {
         ObjectNode second = addSecondExecution();
@@ -2725,6 +2913,8 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】2 つ目のツール実行（execution-2 / pub-2）を用意するヘルパー。tool.intent をジャーナルに追加し、
+    // チェックポイントに 2 件目のツールを加え、Broker 側の実行記録も作る。戻り値は 2 件目用の束縛 JSON。
     private ObjectNode addSecondExecution() {
         ObjectNode intent = JSON.createObjectNode().put("executionCallId", "execution-2").put("outcomeSource", "runtime");
         intent.set("argsRef", binding.get("argsRef"));
@@ -2759,6 +2949,7 @@ class ToolPublicationStoreTest {
         return second;
     }
 
+    // 【補足】PublicationJournalFixture への薄い委譲ヘルパー群（容量指定のストア作成、reserve、要求 JSON、イベント行の生成）。
     private ToolPublicationStore newStore(long bytes, long count) {
         return journal.newStore(bytes, count);
     }
@@ -2785,6 +2976,10 @@ class ToolPublicationStoreTest {
                 sessionKey, v);
     }
 
+    // 【補足】ApiFixture は公開 API 系テストに渡す依存一式（Java の record で値をまとめたもの）。
+    // largeApiFixture は total バイトの出力を 2 断片で公開・封印・finish・受領記録まで行い、投影済みの状態を返す。
+    // maxRead で 1 回の read が返すバイト数を制限でき、分割読み取りの検証に使える。
+    // 他テストクラス（ManagedArtifactReadIntegrationTest 等）から static メソッドとして呼ばれる。
     record ApiFixture(JdbcTemplate jdbc, DataSourceTransactionManager manager, JdbcManagedToolResultStore results,
             ManagedAgentStore sessions, ToolPublicationArtifactReader reader, ManagedAgentProperties properties,
             ManagedArtifactPolicy policy, JdbcManagedWorkspaceRegistry workspaces,
@@ -3120,6 +3315,9 @@ class ToolPublicationStoreTest {
                 data);
     }
 
+    // 【補足】intact の公開を作った状態の ApiFixture を返す（publishesImmutableSegment... を
+    // keepApiFixture=true で途中まで流用する）。quarantinedApiFixture は投影前に隔離した版。
+    // ManagedArtifactApiIntegrationTest などから共有フィクスチャとして呼ばれる。
     static ApiFixture apiFixture() {
         var fixture = new ToolPublicationStoreTest();
         fixture.setup();
@@ -3147,6 +3345,8 @@ class ToolPublicationStoreTest {
                 fixture.apiPublications);
     }
 
+    // 【補足】完了した公開が書き込み証拠（is_write_evidence かつ is_accepted_complete）として記録され、セッション退役時の
+    // 保持ストア（ToolPublicationRetentionStore）の判定材料になることを検証する。
     @Test
     void acceptedProducerEvidenceFeedsRetirementEligibility() {
         var fixture = apiFixture();
@@ -3165,6 +3365,8 @@ class ToolPublicationStoreTest {
                 .extracting(com.alibaba.qwen.code.managedagent.persistence.ToolPublicationRetentionStore.Candidate::blocker).isEqualTo("resource_referenced");
     }
 
+    // 【補足】すでに決着（SUPPRESSED）した投影操作を complete しようとしても、古い request_json（空）を解析せず
+    // false を返し、操作・成果物・公開イベントの各テーブルを一切変えないことを検証する。
     @Test
     void settledProjectionDoesNotParseObsoleteSourceJson() {
         var fixture = apiFixture();
@@ -3208,6 +3410,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo(events);
     }
 
+    // 【補足】投影の完了時には DB に保存された所有者（テナント）を使い、別テナントを名乗る処理権では
+    // "Claimed projection source conflicts" で拒否し、何も変更しないことを検証する。
     @Test
     void projectionUsesPersistedOwnerAndRejectsForeignActiveClaims() {
         var fixture = apiFixture();
@@ -3268,6 +3472,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo(events);
     }
 
+    // 【補足】セッションが退役（retired）していれば、公開セッションがまだ読める状態でも投影を行わず、
+    // SUPPRESSED / session_retired にして成果物・イベントを作らないことを検証する。
     @Test
     void retiredRootRejectsProjectionWhilePublicSessionIsStillReadable() {
         var fixture = apiFixture();
@@ -3297,6 +3503,8 @@ class ToolPublicationStoreTest {
         assertThat(fixture.sessions().requireSession("tenant-1", "session-1").status()).isNotEqualTo("DELETED");
     }
 
+    // 【補足】プレビュー用に検証が必要な断片が 1MiB を超える場合、自動プレビューを省略して成果物だけを公開する
+    // ことを検証する（投影のコストを抑えるため）。
     @Test
     void skipsAutomaticPreviewWhenItsSegmentVerificationExceedsOneMiB() throws Exception {
         var fixture = largeApiFixture(2 * 1024 * 1024 + 2);
@@ -3309,6 +3517,8 @@ class ToolPublicationStoreTest {
         assertThat(descriptor.path("artifacts")).hasSize(2);
     }
 
+    // 【補足】投影時に各成果物の検証付き読み取り（openReferencedStream）が 1 回ずつ（計 2 回）だけで、プレビュー読み取り
+    // のために重複して検証しないことを検証する。Mockito の spy で呼び出し回数を数えている。
     @Test
     void verifiesEachArtifactOnceIncludingItsPreviewRead() {
         var fixture = apiFixture();
@@ -3331,6 +3541,8 @@ class ToolPublicationStoreTest {
                 .filter(call -> call.getMethod().getName().equals("openReferencedStream")).count()).isEqualTo(2);
     }
 
+    // 【補足】DB の時刻が ±8 時間ずれていても（タイムゾーン設定の誤り等を想定）、成果物の作成時刻は公開用の基準時刻
+    // （アプリの現在時刻）で記録され、公開イベントの時刻と矛盾しないことを検証する。
     @ParameterizedTest
     @ValueSource(longs = {-28_800_000, 28_800_000})
     void artifactCreationTimeUsesPublicEpochDespiteJdbcWallClockOffset(long offset) throws Exception {
@@ -3368,6 +3580,9 @@ class ToolPublicationStoreTest {
         }
     }
 
+    // 【補足】投影のコミット直前に公開が隔離されたら RETRYABLE（tool_result_source_unavailable）にして何も公開せず、
+    // 再試行時には成果物もプレビューも含まないメタデータだけを公開することを検証する。
+    // policy.version() の 2 回目の呼び出しを隔離のタイミングとして利用している。
     @Test
     void quarantineDuringCommitRetriesThenPublishesOnlyMetadata() throws Exception {
         var fixture = apiFixture();
@@ -3409,6 +3624,8 @@ class ToolPublicationStoreTest {
         assertThat(descriptor.has("preview")).isFalse();
     }
 
+    // 【補足】投影中に公開ポリシーのバージョンが変わったら、公開せずに RETRYABLE（publication_policy_changed）にする
+    // ことを検証する。古いポリシーで判断した結果を公開しないため。
     @Test
     void policyChangeDuringCommitRetriesWithoutPublishing() {
         ordinaryNotStartedReceipt();
@@ -3426,6 +3643,7 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_public_event", Long.class)).isZero();
     }
 
+    // 【補足】公開（キャプチャ行）が存在しない受領記録は、対応していない生成側として UNSUPPORTED にすることを検証する。
     @Test
     void missingPublicationIsAnUnsupportedProducer() {
         ordinaryNotStartedReceipt();
@@ -3440,6 +3658,7 @@ class ToolPublicationStoreTest {
                 .containsEntry("state", "UNSUPPORTED").containsEntry("failure_code", "unsupported_receipt_producer");
     }
 
+    // 【補足】6KiB の出力は途中で切り詰めず、全体をプレビュー（truncated=false）として公開することを検証する。
     @Test
     void publishesASixKiBPreviewWithoutPrematureTruncation() throws Exception {
         var fixture = largeApiFixture(6144);
@@ -3455,6 +3674,8 @@ class ToolPublicationStoreTest {
         assertThat(result.path("preview").path("truncated").asBoolean()).isFalse();
     }
 
+    // 【補足】未開始（not_started）で閉じたツールの受領記録が、キャプチャ情報なし・成果物なしで投影されることを検証する。
+    // その後に遅れて届いたツール更新イベントがあっても、メッセージ一覧上の結果は投影済みのものが保たれる。
     @Test
     void projectsOrdinaryNotStartedReceipt() {
         ordinaryNotStartedReceipt();
@@ -3480,6 +3701,8 @@ class ToolPublicationStoreTest {
                 });
     }
 
+    // 【補足】投影前にセッションが削除中（DELETING）なら、公開データの読み取りもポリシー判定もせずに SUPPRESSED に
+    // することを検証する（モックとのやり取りが無いことを verifyNoInteractions で確認）。
     @Test
     void deletionBeforeProjectionSkipsPublicationReads() {
         ordinaryNotStartedReceipt();
@@ -3497,6 +3720,8 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_public_event", Long.class)).isZero();
     }
 
+    // 【補足】投影の読み取り後、コミット前にセッションが削除中になったら、公開イベントをコミットせず SUPPRESSED にする
+    // ことを検証する。ポリシーの publishOriginal 呼び出し中に状態を変えてタイミングを作っている。
     @Test
     void deletionAfterProjectionReadSuppressesPublicCommit() {
         ordinaryNotStartedReceipt();
@@ -3520,6 +3745,8 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_public_event", Long.class)).isZero();
     }
 
+    // 【補足】受領記録をジャーナルに追加したトランザクションがロールバックされたら、同時に作られた投影操作も
+    // 消えることを検証する（同一トランザクションで作られるため）。
     @Test
     void journalRollbackAlsoRollsBackPendingProjectionSource() {
         reserve();
@@ -3541,6 +3768,8 @@ class ToolPublicationStoreTest {
                                         + " 'TOOL_RESULT_PROJECTION'", Long.class)).isZero();
     }
 
+    // 【補足】投影の処理権が切れていたら公開せず、RETRYABLE（projection_claim_lapsed）にして available_at を未来に
+    // ずらす（バックオフ）ことを検証する。
     @Test
     void lapsedCurrentClaimBacksOffWithoutPublishing() {
         ordinaryNotStartedReceipt();
@@ -3569,6 +3798,8 @@ class ToolPublicationStoreTest {
                 .isZero();
     }
 
+    // 【補足】公開ターンとの対応が見つからない場合は、未対応の生成側とは別の失敗コード public_turn_mapping_missing に
+    // なることを検証する（原因を区別できるようにするため）。
     @Test
     void missingPublicTurnIsDistinctFromAnUnsupportedProducer() {
         ordinaryNotStartedReceipt();
@@ -3590,6 +3821,8 @@ class ToolPublicationStoreTest {
                 .isEqualTo("public_turn_mapping_missing");
     }
 
+    // 【補足】定期実行（tick）は成果物機能が有効なときだけ投影を行うことを検証する。無効時は PENDING のまま処理権も
+    // 取らず、有効にすると READY になり公開イベントが 1 件作られる。
     @Test
     void tickPublishesOneReceiptOnlyWhenEnabled() {
         ordinaryNotStartedReceipt();
@@ -3613,6 +3846,11 @@ class ToolPublicationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_public_event", Long.class)).isEqualTo(1);
     }
 
+    // 【補足】以下はテスト用ヘルパー:
+    // - ordinaryNotStartedReceipt: 予約 → キャンセル要求 → close_not_started → not_started の受領記録をジャーナルに追加
+    // - projectPublicReceipt: 投影を実行して結果を返す。途中でクラッシュした処理権（crashedClaim）と引き継いだ処理権
+    //   （replacement）を作り、古い処理権では公開されず新しい処理権だけが 1 回公開することも併せて確認する
+    // - insertPublicSession: セッションを公開セッション化し、公開ターンとイベントストリームを用意する
     private void ordinaryNotStartedReceipt() {
         reserve();
         var execution = executions.findByExecutionCallId("execution-1");
@@ -3690,6 +3928,8 @@ class ToolPublicationStoreTest {
                 "INSERT IGNORE INTO ma_event_stream (tenant_id, session_id, stream_kind, stream_id, covered_sequence, gmt_modified) VALUES (?, ?, 'SESSION', ?, 0, 1)", "tenant-1", "session-1", "");
     }
 
+    // 【補足】投影済みの成果物（ma_artifact と参照 ma_resource_ref）を削除し、投影を再実行できる状態に戻す。
+    // 他テストクラスからも呼ばれる共有ヘルパー。
     static void releaseArtifacts(JdbcTemplate jdbc, DataSourceTransactionManager manager) {
         new TransactionTemplate(manager).executeWithoutResult(status -> {
             var rows = jdbc.query("SELECT scope_ref, artifact_id FROM ma_artifact",
@@ -3727,6 +3967,8 @@ class ToolPublicationStoreTest {
         return beans.getBeanProvider(ToolPublicationDataStore.class);
     }
 
+    // 【補足】テスト用の公開ポリシー。publishOriginal はトランザクション外で呼ばれることも検証する
+    // （外部判定をトランザクション内で行うとロック保持が長引くため【推測】）。
     private static ManagedArtifactPolicy publicationPolicy() {
         return new ManagedArtifactPolicy() {
             public String version() { return "test-v1"; }

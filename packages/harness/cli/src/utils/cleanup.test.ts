@@ -73,6 +73,8 @@ describe('cleanup', () => {
     vi.mocked(ExecutionLifecycleService.terminateAll).mockResolvedValue(
       undefined,
     );
+    // 【補足】cleanup.ts はモジュール内の変数（登録済み関数や「終了処理中」フラグ）で状態を持つので、
+    // テストごとに resetCleanupForTesting() で初期化している。
     resetCleanupForTesting();
   });
 
@@ -87,6 +89,10 @@ describe('cleanup', () => {
   });
 
   it('awaits guard reaping only in a Worker', async () => {
+    // 【補足】Worker スレッドで動く場合だけ、切り離した子プロセスのガードが終了する（reaping = 回収）まで
+    // 待ってから後片付けを完了することを確認。resolve を外に持ち出した Promise で「まだ終わっていない」状態を作り、
+    // guardExited() を呼ぶまで finished が false のままであることを見る。
+    // `let guardExited!: () => void;` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
     threadHost.isMainThread = false;
     let guardExited!: () => void;
     vi.mocked(drainDetachedProcessGuard).mockReturnValue(
@@ -109,6 +115,9 @@ describe('cleanup', () => {
 
   it.each([0, 130])(
     'preserves exit code %i when Worker reaping fails',
+    // 【補足】Worker で子プロセスの回収が失敗しても、指定した終了コード（0 / 130）がすべての
+    // process.exit 呼び出しで保たれ、失敗が警告ログに記録されることを確認する。
+    // process.exit は例外を投げるスパイに置き換え、本当に終了しないようにしている。
     async (code) => {
       threadHost.isMainThread = false;
       const oldExitCode = process.exitCode;
@@ -140,6 +149,7 @@ describe('cleanup', () => {
   );
 
   it('does not start child draining in main-thread CLI, ACP or Daemon cleanup', async () => {
+    // 【補足】メインスレッド（通常の CLI、ACP、Daemon）ではガードを停止するだけで、回収待ち（drain）はしない。
     vi.mocked(drainDetachedProcessGuard).mockReturnValue(Promise.resolve());
     await runExitCleanup();
     expect(stopDetachedProcessGuard).toHaveBeenCalledOnce();
@@ -147,6 +157,10 @@ describe('cleanup', () => {
   });
 
   it('先取消初始化，保留共享服务供 SessionEnd 使用，最后只释放一次', async () => {
+    // 【補足】テスト名の訳:「まず初期化をキャンセルし、共有サービスは SessionEnd のために残しておき、
+    // 最後に 1 回だけ解放する」。実行順序が cancel → SessionEnd → Config 破棄 → framework（共有部品の破棄）
+    // になること、SessionEnd や Config 破棄の時点では共有サービスがまだ生きていること、
+    // runExitCleanup() を 2 回呼んでも同じ Promise が返る（二重実行しない）ことを確認する。
     const order: string[] = [];
     const abort = new AbortController();
     let sharedAlive = true;
@@ -189,6 +203,8 @@ describe('cleanup', () => {
   });
 
   it('does not retain cleanup for a project that has already been replaced', async () => {
+    // 【補足】registerCleanup() は登録解除関数を返す。プロジェクトを切り替えて解除した古い後片付けは、
+    // 終了時に実行されないことを確認する。
     const previousProject = vi.fn();
     const currentProject = vi.fn();
     const unregister = registerCleanup(previousProject);
@@ -222,6 +238,8 @@ describe('cleanup', () => {
   });
 
   it('starts SessionEnd without waiting for a slow general cleanup', async () => {
+    // 【補足】通常の後片付けが終わらない（Promise が解決しない）状態でも、SessionEnd フックは同時に
+    // 開始されることを確認。順番に待つと、遅い後片付けがフックの持ち時間を食いつぶしてしまうため。
     let finishGeneralCleanup!: () => void;
     const generalCleanup = vi.fn(
       () =>
@@ -246,6 +264,7 @@ describe('cleanup', () => {
   });
 
   it('passes the requested reason to SessionEnd cleanup', async () => {
+    // 【補足】終了理由（例: /clear による Clear）が SessionEnd フックにそのまま渡ることを確認。
     const sessionEndCleanup = vi.fn().mockResolvedValue(undefined);
     registerSessionEndCleanup(sessionEndCleanup);
 
@@ -255,6 +274,8 @@ describe('cleanup', () => {
   });
 
   it('should share one in-flight cleanup across concurrent callers', async () => {
+    // 【補足】単一実行（single-flight）の確認。後片付けの実行中に別の呼び出し（例: SIGTERM 受信）が来ても、
+    // 新しく実行せず同じ Promise を返す。後片付け関数が 2 回実行されると、二重解放などの不具合になる。
     let finishCleanup!: () => void;
     const cleanupFn = vi.fn(
       () =>
@@ -286,6 +307,8 @@ describe('cleanup', () => {
   });
 
   it('waits for active executions to terminate before registered cleanup', async () => {
+    // 【補足】実行中のシェルコマンド等（ExecutionLifecycleService が管理）の終了を待ってから、
+    // 登録された後片付けを実行する。子プロセスが使っているリソースを先に片付けないため。
     let finishTermination!: () => void;
     vi.mocked(ExecutionLifecycleService.terminateAll).mockImplementation(
       () =>
@@ -308,6 +331,8 @@ describe('cleanup', () => {
   });
 
   it('starts SessionEnd after the execution termination grace period', async () => {
+    // 【補足】子プロセスの終了が永遠に終わらなくても、猶予時間（2 秒 = EXECUTION_TERMINATION_TIMEOUT_MS）が
+    // 過ぎれば SessionEnd を開始する。1999ms ではまだ呼ばれず、2000ms で呼ばれることを偽タイマーで確認する。
     vi.useFakeTimers();
     vi.mocked(ExecutionLifecycleService.terminateAll).mockImplementation(
       () =>
@@ -329,6 +354,9 @@ describe('cleanup', () => {
   });
 
   it('should terminate executions after draining stdin and before other cleanup', async () => {
+    // 【補足】順序の確認: 標準入力の読み捨て（drain）→ 子プロセス終了（terminateAll）→ 同期クリーンアップ →
+    // 通常クリーンアップ。stdin.resume() の呼び出しを 'drain' として記録しており、それが 2 回あることも
+    // 期待値に含めている（drainStdin() 以外の経路でも resume されるため【推測】）。
     const callOrder: string[] = [];
 
     // Cleanup function
@@ -384,6 +412,7 @@ describe('cleanup', () => {
   });
 
   it('should continue running cleanup functions even if one throws an error', async () => {
+    // 【補足】1 つの後片付けが例外を投げても、残りの後片付けは実行され、全体も例外にならない。
     const errorFn = vi.fn().mockImplementation(() => {
       throw new Error('test error');
     });
@@ -398,6 +427,7 @@ describe('cleanup', () => {
   });
 
   it('disposes borrowed resources before disposing the config', async () => {
+    // 【補足】Config が持つ権限サービス（permission）などの借用リソースを、Config 本体より先に破棄する順序の確認。
     const callOrder: string[] = [];
     const config = {
       permission: {
@@ -429,6 +459,7 @@ describe('cleanup', () => {
   });
 
   it('does not dispose a config unregistered before exit', async () => {
+    // 【補足】すでに終了して登録解除したセッションの Config は、プロセス終了時に二重に破棄しない。
     const endedSession = { dispose: vi.fn().mockResolvedValue(undefined) };
     const liveSession = { dispose: vi.fn().mockResolvedValue(undefined) };
     registerExitConfig(endedSession as never);
@@ -442,6 +473,12 @@ describe('cleanup', () => {
   });
 
   it('bounds a stuck finalizer, preserves notification budget and never disposes borrowed resources', async () => {
+    // 【補足】セッションの後始末（finalizer）が永遠に終わらない場合のシナリオ:
+    //   1. 全体のタイムアウトは drain 10 秒 + 子プロセス終了 2 秒 + 基本 5 秒 + SessionEnd フック 3 秒
+    //   2. drain が 10 秒でタイムアウトしても、SessionEnd フック（通知）は実行される（持ち時間を確保）
+    //   3. ただし、まだ誰かが使っている可能性がある Config や共有部品は破棄せず（dispose 未呼び出し）、
+    //      通常クリーンアップも行わず、エラーとして終了処理を失敗させる
+    //   4. 切り離した子プロセスのガードは停止し、drain タイムアウトを診断ログに残す
     vi.useFakeTimers();
     const hook = vi.fn(async () => { await new Promise((resolve) => setTimeout(resolve, 3_000)); });
     const dispose = vi.fn();
@@ -465,6 +502,8 @@ describe('cleanup', () => {
   });
 
   it('preserves a failure discovered during a successful host close', async () => {
+    // 【補足】gracefulExit(0)（成功で終了）を要求しても、終了処理中に process.exitCode=1 が設定されたら
+    // 終了コード 1 で終わる（後から見つかった失敗を成功で上書きしない）。
     const oldExitCode = process.exitCode;
     const exit = vi.spyOn(process, 'exit').mockReturnValue(undefined as never);
     registerExitCancellation(async () => { process.exitCode = 1; });
@@ -475,6 +514,7 @@ describe('cleanup', () => {
   });
 
   it('forcibly exits with failure after a stuck finalizer instead of reporting success', async () => {
+    // 【補足】後始末が止まったままの場合、成功（0）ではなく失敗（1）で強制終了する。
     vi.useFakeTimers();
     const oldExitCode = process.exitCode;
     const stopped = new Error('process exited');
@@ -489,6 +529,7 @@ describe('cleanup', () => {
   });
 
   it('should report completed when bounded cleanup finishes before timeout', async () => {
+    // 【補足】runExitCleanupWithTimeout は期限内に完了すれば true、期限切れなら false を返す。
     const cleanupFn = vi.fn().mockResolvedValue(undefined);
     registerCleanup(cleanupFn);
 
@@ -518,6 +559,7 @@ describe('cleanup', () => {
   });
 
   it('does not let a stuck config dispose block a bounded exit', async () => {
+    // 【補足】Config の破棄が終わらなくても、期限付きの後片付けは期限（1 秒）で false を返して抜けられる。
     vi.useFakeTimers();
     let finishDispose!: () => void;
     const config = {
@@ -545,6 +587,11 @@ describe('cleanup', () => {
     await inFlightCleanup;
   });
 
+  // 【補足】終了処理の持ち時間（budget）の計算を、2 つの入口（runExitCleanupWithTimeout = bounded、
+  // gracefulExit = graceful）の両方で同じテストにかける。持ち時間は概ね
+  //   セッションの drain（最大 10 秒。実際に掛かった分だけ）+ 子プロセス終了 2 秒 + 基本 5 秒 + SessionEnd フック時間
+  // で、drain が早く終われば余った drain 時間は捨てる（後ろの段階に持ち越さない）。
+  // process.exit は例外を投げるスパイにして、gracefulExit が本当に終了しないようにする。
   describe.each(['bounded', 'graceful'] as const)(
     '%s drain budget',
     (entrypoint) => {
@@ -566,6 +613,7 @@ describe('cleanup', () => {
         process.exitCode = previousExitCode;
       });
 
+      // 【補足】entrypoint に応じて bounded / graceful のどちらかの入口で終了処理を開始するヘルパー。
       function start(timeoutMs?: number): Promise<unknown> {
         const options = timeoutMs === undefined ? {} : { timeoutMs };
         return entrypoint === 'bounded'
@@ -575,6 +623,8 @@ describe('cleanup', () => {
             });
       }
 
+      // 【補足】権限サービスの破棄が finish() を呼ぶまで終わらない Config を登録するヘルパー
+      // （終了処理を意図的に止めて、期限の効き方を観察するため）。hookBudget は SessionEnd フックの持ち時間。
       function holdConfigExit(hookBudget = 0) {
         let finish!: () => void;
         const permissionDispose = vi.fn(
@@ -594,6 +644,9 @@ describe('cleanup', () => {
 
       it.each([0, 100, 9_900])(
         'discards unused drain time after a %ims finalizer',
+        // 【補足】drain に 0 / 100 / 9900ms 掛かった場合、その後の持ち時間は常に 10 秒（2+5+3 秒）。
+        // drain 終了直後に権限サービスの破棄が始まり、10 秒後に期限切れで抜ける。
+        // 期限切れなので Config 本体の破棄はされず、最後にタイマーが残っていないことも確認する。
         async (drainMs) => {
           const session = holdConfigExit(3_000);
           if (drainMs > 0) {
@@ -624,6 +677,9 @@ describe('cleanup', () => {
 
       it.each([false, true])(
         'preserves hook time after drain (stuck=%s)',
+        // 【補足】drain が 9.9 秒で終わる場合も、10 秒でタイムアウトする（stuck）場合も、その直後に
+        // SessionEnd フックが開始され、フックの持ち時間 3 秒が丸ごと確保されることを確認する。
+        // stuck の場合は終了コード 1、Config は破棄せず、drain タイムアウトを診断ログに記録する。
         async (stuck) => {
           registerExitCancellation(
             () =>
@@ -670,6 +726,8 @@ describe('cleanup', () => {
       );
 
       it('does not renew the cleanup budget when joining after drain has finished', async () => {
+        // 【補足】すでに進行中の後片付け（開始から 4 秒経過）に後から合流しても、持ち時間はリセットされず、
+        // 元の期限（開始から 7 秒 = 2+5 秒）で抜ける。合流のたびに延長されると終了がいつまでも遅れるため。
         const session = holdConfigExit();
         const inFlight = runExitCleanup();
         await vi.advanceTimersByTimeAsync(4_000);
@@ -689,6 +747,7 @@ describe('cleanup', () => {
 
       it.each([500, 20_000])(
         'preserves an explicit %ims timeout across the drain boundary',
+        // 【補足】呼び出し側が timeoutMs を明示した場合は、drain の有無にかかわらずその値がそのまま期限になる。
         async (timeoutMs) => {
           const session = holdConfigExit();
           registerExitCancellation(
@@ -712,6 +771,8 @@ describe('cleanup', () => {
   );
 
   it('preserves the execution and cleanup allowance when hook planning fails', async () => {
+    // 【補足】SessionEnd フックの持ち時間の取得が例外になっても、既定の持ち時間（子プロセス 2 秒 + 基本 5 秒）は
+    // 確保される。6 秒掛かる後片付けが、5 秒時点ではまだ未完了、6 秒で完了（true）になることを確認する。
     vi.useFakeTimers();
     const config = {
       getHookSystem: () => ({
@@ -743,6 +804,7 @@ describe('cleanup', () => {
   });
 
   it('extends the default timeout by the largest SessionEnd budget across sessions', async () => {
+    // 【補足】複数セッションの Config が登録されているとき、SessionEnd フックの持ち時間は最大のもの（60 秒）を採用する。
     vi.useFakeTimers();
     const shortBudgetConfig = {
       getHookSystem: () => ({
@@ -781,6 +843,8 @@ describe('cleanup', () => {
   });
 
   it('should keep running cleanup functions after the timeout fires', async () => {
+    // 【補足】期限切れで runExitCleanupWithTimeout が false を返しても、裏の後片付けは中断されず続行する。
+    // 遅い slowFn が終わった後、次に登録された laterFn も実行されることを確認する。
     let resolveSlow!: () => void;
     const slowFn = vi.fn(
       () =>
@@ -805,6 +869,8 @@ describe('cleanup', () => {
   });
 
   describe('sync cleanup', () => {
+    // 【補足】同期クリーンアップ（例: 端末の raw モード解除）は、非同期処理が使えない場面でも確実に実行できるよう
+    // 別枠で管理されている。1 つが例外を投げても残りは実行される。
     it('should run registered sync functions', async () => {
       const syncFn = vi.fn();
       registerSyncCleanup(syncFn);
@@ -828,6 +894,9 @@ describe('cleanup', () => {
 });
 
 describe('signal and TTY handling', () => {
+  // 【補足】シグナル（SIGINT / SIGTERM / SIGHUP）と端末切断の検知のテスト群。
+  // process.on をスパイして登録されたハンドラーを Map に記録し、テストから直接呼び出して
+  // 「シグナルを受け取った」状況を再現する。process.exit は何もしないモックにする。
   let processOnHandlers: Map<
     string,
     Array<(...args: unknown[]) => void | Promise<void>>
@@ -874,6 +943,7 @@ describe('signal and TTY handling', () => {
     });
 
     it('should gracefully shutdown when SIGHUP is received', async () => {
+      // 【補足】SIGHUP（端末が閉じられた）では終了コード 129（POSIX の慣例 128 + シグナル番号 1）で終了する。
       setupSignalHandlers();
 
       const sighupHandlers = processOnHandlers.get('SIGHUP') || [];
@@ -894,6 +964,8 @@ describe('signal and TTY handling', () => {
     });
 
     it('lets a signal own final exit while non-terminal cleanup is running', async () => {
+      // 【補足】通常終了の後片付けの途中で SIGTERM が来た場合、後片付けを二重に走らせず（1 回のまま）、
+      // 最終的な process.exit はシグナル側が 1 回だけ、終了コード 143（128 + 15）で行う。
       let finishCleanup!: () => void;
       const cleanupFn = vi.fn(
         () =>
@@ -923,6 +995,7 @@ describe('signal and TTY handling', () => {
     });
 
     it('keeps the signal exit code when signal shutdown starts first', async () => {
+      // 【補足】先にシグナルで終了が始まった後に通常終了（コード 0）が要求されても、シグナルの終了コード 143 が優先される。
       let finishCleanup!: () => void;
       const cleanupFn = vi.fn(
         () =>
@@ -950,6 +1023,8 @@ describe('signal and TTY handling', () => {
     });
 
     it('pins the exit code and forces exit when cleanup has no active handles', async () => {
+      // 【補足】後片付けが完了しない（しかもタイマー等のハンドルも無いので Node が勝手に終了しかねない）場合でも、
+      // 先に process.exitCode=42 を設定しておき、期限（1 秒）後に process.exit(42) で強制終了する。
       vi.useFakeTimers();
       registerCleanup(
         () =>
@@ -970,6 +1045,8 @@ describe('signal and TTY handling', () => {
     });
 
     it('should allow a configured SessionEnd budget beyond five seconds', async () => {
+      // 【補足】SessionEnd フックの持ち時間を 60 秒に設定していれば、基本の 5 秒を過ぎても終了せず、
+      // 8 秒掛かるフックの完了を待ってから終了する。
       vi.useFakeTimers();
       const config = {
         getHookSystem: () => ({
@@ -999,6 +1076,8 @@ describe('signal and TTY handling', () => {
     });
 
     it('does not let a stuck general cleanup prevent SessionEnd from completing', async () => {
+      // 【補足】通常の後片付けが永遠に終わらなくても SessionEnd フックは 8 秒で完了でき、
+      // 全体はフックの持ち時間を含む期限が来たところで終了コード 143 で強制終了する。
       vi.useFakeTimers();
       const config = {
         getHookSystem: () => ({
@@ -1043,6 +1122,7 @@ describe('signal and TTY handling', () => {
     });
 
     it('runs SessionEnd once when shutdown receives repeated signals', async () => {
+      // 【補足】Ctrl+C の連打のように同じシグナルが繰り返し来ても、SessionEnd も process.exit も 1 回だけ。
       let finishSessionEnd!: () => void;
       const sessionEndCleanup = vi.fn(
         () =>
@@ -1069,6 +1149,9 @@ describe('signal and TTY handling', () => {
   });
 
   describe('setupTtyCheck', () => {
+    // 【補足】setupTtyCheck() は 30 秒ごとに stdin が読めるか・stdout に書けるかを確認し、端末が失われた
+    // （親のターミナルが閉じて孤児になった）場合に終了コード 129 で終了する。放置するとプロセスが残り続けるため。
+    // stdin.readable / stdout.writable を Object.defineProperty で書き換えて状況を作り、偽タイマーで時間を進める。
     let originalStdinReadable: boolean | undefined;
     let originalStdoutWritable: boolean | undefined;
 
@@ -1179,6 +1262,7 @@ describe('signal and TTY handling', () => {
   });
 
   describe('signal exit codes', () => {
+    // 【補足】シグナルごとの終了コード: SIGINT=130、SIGTERM=143、SIGHUP=129（いずれも 128 + シグナル番号）。
     it('should exit 130 (FATAL_CANCELLATION_ERROR) on SIGINT', async () => {
       setupSignalHandlers();
       const handlers = processOnHandlers.get('SIGINT') || [];
@@ -1205,6 +1289,10 @@ describe('signal and TTY handling', () => {
 });
 
 describe('early exit cancellation', () => {
+  // 【補足】registerExitCancellation() で登録したキャンセル処理が、後片付けの待ちより前に 1 回だけ実行されることを確認。
+  // 登録解除済みのキャンセル（removed）は呼ばれず、runExitCleanup() を同時に 2 回呼んでもキャンセルは 1 回。
+  // 後片付け（cleanup）は、キャンセルで解決される pending を待つので、順序は cancel → cleanup になる。
+  // ここでは await import() でモジュールを取り直しているが、vi.mock 済みなので同じモック実装が使われる。
   it('cancels in-flight work before cleanup waits for it, and only once', async () => {
     const { resetCleanupForTesting, registerCleanup, runExitCleanup } = await import('./cleanup.js');
     resetCleanupForTesting();
@@ -1224,6 +1312,8 @@ describe('early exit cancellation', () => {
 });
 
 it('waits for cancelled session finalizers before disposing shared resources', async () => {
+  // 【補足】キャンセル処理が返した Promise（セッションの後始末）が完了するまで、共有リソースを破棄する
+  // 後片付け（dispose）を実行しないことを確認する。後始末中のセッションが使っているリソースを先に壊さないため。
   const { resetCleanupForTesting, registerCleanup, runExitCleanup } = await import('./cleanup.js');
   const { ExecutionLifecycleService } = await import('@qwen-code/core');
   resetCleanupForTesting();

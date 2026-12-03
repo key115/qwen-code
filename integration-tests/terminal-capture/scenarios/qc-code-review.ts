@@ -13,7 +13,7 @@ export default {
       streaming: {
         delayMs: 10000, // Wait for initial model thinking/approval （モデルの最初の思考/承認を待つ）
         intervalMs: 800, // Capture every 800ms （800ms ごとに撮影）
-        count: 30, // Max 30 captures （最大 30 枚）
+        count: 30, // Max 30 captures （最大 30 枚まで撮る）
       },
     },
   ],

@@ -10,6 +10,15 @@
 //! 所有するのはトークンレジストリと、すでに対象を解決したアクションである。そのため一覧の項目を
 //! 差し替えても、進行中のアクションに結び付いたネイティブオブジェクトやメタデータは変わらない。
 
+// 【補足】このファイルの役割:
+// 各プラットフォーム（macOS の AXUIElement、Windows の UI Automation 要素など）の要素キャッシュが
+// 共通で使う「キー → スナップショット」のスレッドセーフな入れ物 `ElementCacheCore` を定義する。
+// 実際の利用箇所は crates/platform-{macos,windows,linux} の cache.rs で、
+// キーは (pid, window_id) 等の CacheKey、値は `Weak<CachedSnapshot>`（弱参照）。
+// 本体（Arc）はトークンレジストリ側が持つので、ここで差し替えても実行中の操作は影響を受けない。Java でいえば `Collections.synchronizedMap(new HashMap<>())` を
+// ジェネリクスで包んだクラスに近い。
+// 値を置き換え・削除した時点で古い値の Drop（Java の close に相当、ここではネイティブ参照の解放）が走る。
+
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Mutex;
@@ -25,6 +34,9 @@ use std::sync::Mutex;
 /// `K: Clone` の制約によって、ラッパーはスタック上に
 /// キーを作って `&K` で検索できる。呼び出し元は
 /// 読み取るたびにキーの所有権を渡す必要がない。
+// 【補足】`K: Eq + Hash` は「キーとして HashMap に入れられる型」という制約（Java の equals/hashCode 相当）。
+// 中身は Mutex で守られた HashMap なので、&self（共有参照）のままでも insert できる
+// （Rust の「内部可変性」パターン）。複数スレッドから同時に呼ばれても安全。
 pub struct ElementCacheCore<K: Eq + Hash, S> {
     inner: Mutex<HashMap<K, S>>,
 }
@@ -49,6 +61,10 @@ impl<K: Eq + Hash, S> ElementCacheCore<K, S> {
     ///
     /// ロックを保持した状態で、`key` のスナップショットに `f` を
     /// 適用する。項目がなければ `None` を返す。
+    // 【補足】スナップショットへの参照を外へ返さず、クロージャ `f` を中で実行させる設計。
+    // 参照を返すとロック解放後も参照が残ってしまうため、ロック中に必要な値だけを取り出して
+    // 戻り値 R として返させる。`.lock().unwrap()` はロックが毒化（他スレッドが保持中に panic）
+    // していたら panic する。
     pub fn with_snapshot<R>(&self, key: &K, f: impl FnOnce(&S) -> R) -> Option<R> {
         let inner = self.inner.lock().unwrap();
         inner.get(key).map(f)
@@ -70,6 +86,8 @@ impl<K: Eq + Hash, S> Default for ElementCacheCore<K, S> {
     }
 }
 
+// 【補足】テスト: 挿入・取得・未登録時の None・置換時/削除時に古い値が Drop されることを確認する。
+// Drop の検証には、Drop されるたびにカウンタを増やすダミー型 DropCounter を使う。
 #[cfg(test)]
 mod tests {
     use super::*;

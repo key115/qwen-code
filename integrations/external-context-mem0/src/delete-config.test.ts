@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 削除機能（context_get / context_forget）用の設定読み込み
+// （delete-config.ts の loadDeleteRuntimeConfiguration と schemas.ts の parseDeleteInstanceConfig /
+// parseDeleteDialect）のテスト。削除用インスタンス設定は schemaVersion 5 で、環境変数
+// QWEN_EXTERNAL_CONTEXT_MEM0_DELETE_CONFIG で場所を指定する。破壊的操作なので検証は特に厳しく、
+//   - 他バージョン（検索 v2 / Auto Recall v3 / 書き込み v4）と取り違えない
+//   - ダイアレクトはレコード単位の GET/DELETE だけ（拡張的な指定は拒否）
+//   - パスや接続先に危険な値（../ や // や %2e、認証情報入り URL 等）を許さない
+//   - 作業ディレクトリが repositoryRoot 配下でなければ動かない
+//   - これらの検証は資格情報（環境変数のトークン）を読む前に行う
+// ことを確認する。fixture は test/fixtures/synthetic-delete-v1.json（合成データ）。
+
 import {
   mkdir,
   mkdtemp,
@@ -34,6 +45,8 @@ afterEach(async () => {
       .map((path) => rm(path, { recursive: true, force: true })),
   );
 });
+// 【補足】一時ディレクトリ（realpath 済み）に instance.json / dialect.json を書き出し、
+// テストで使う各パス・インスタンス設定・環境変数をまとめて返す。repositoryRoot は一時ディレクトリ自身。
 async function configuration() {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), 'mem0-delete-config-')),
@@ -56,6 +69,9 @@ async function configuration() {
 }
 
 describe('Mem0 deletion configuration', () => {
+  // 【補足】正常に v5 設定を読み込めること、endpoint の省略項目に既定値（basePath ''、
+  // allowInsecureHttp false）が入ること、削除用設定を他用途のパーサーに渡すと拒否され、
+  // 逆に schemaVersion 2/3/4 を削除用パーサーに渡しても拒否されることを確認する。
   it('loads V5 and defaults while keeping other versions separate', async () => {
     const config = await configuration();
     const cwd = join(config.root, 'child');
@@ -89,6 +105,8 @@ describe('Mem0 deletion configuration', () => {
       ).toThrow('invalid');
   });
 
+  // 【補足】インスタンス設定の不正値: scope が空・userId が空・未知のスコープキー、timeoutMs が範囲外
+  // （100〜30000 の整数以外）、未定義のプロパティ（delete）を拒否する。%j は値を JSON 表示する書式。
   it.each([
     { scope: {} },
     { scope: { userId: '' } },
@@ -103,6 +121,9 @@ describe('Mem0 deletion configuration', () => {
     ).toThrow('delete configuration is invalid');
   });
 
+  // 【補足】ダイアレクトの record 定義を少しでも広げる変更（パスの形、404 以外を「無い」とみなす、
+  // ID/本文フィールドの差し替え、スコープ位置、HTTP メソッドや本文の追加）を拒否する。
+  // 削除の手順を管理者設定で自由に変えられないよう、許される形を 1 つに固定している。
   it.each([
     { pathPrefix: '/memories' },
     { pathSuffix: '/other' },
@@ -121,6 +142,9 @@ describe('Mem0 deletion configuration', () => {
     ).toThrow('delete dialect is invalid');
   });
 
+  // 【補足】安全でないパス接頭辞（親ディレクトリ参照、別ホストを指す `//`、エンコードされた `.`（%2e）、
+  // バックスラッシュ、`?` や `#`、改行）を拒否する。env を Proxy（プロパティ読み取りを横取りする仕組み）で包み、
+  // 資格情報を読んだ時点で例外を投げることで、「資格情報を読む前に」拒否していることも同時に検証している。
   it.each([
     '/../memories/',
     '//other.example.com/',
@@ -153,6 +177,9 @@ describe('Mem0 deletion configuration', () => {
     },
   );
 
+  // 【補足】作業ディレクトリ（cwd）が別リポジトリ・外部を指すシンボリックリンク（Windows ではジャンクション）・
+  // 相対パス・ファイルの場合は 'outside its repository' で拒否する。repositoryRoot がファイルシステムのルート・
+  // ファイル・存在しないパス・相対パスの場合は 'repository root is invalid' で拒否する。いずれも資格情報を読む前。
   it('rejects roots, outside cwd and symlink escape before credentials', async () => {
     const config = await configuration();
     const outside = await configuration();
@@ -189,6 +216,8 @@ describe('Mem0 deletion configuration', () => {
     }
   });
 
+  // 【補足】危険な接続先を拒否する: 平文 http、URL 内のユーザー名/パスワード、origin へのパスやクエリの混入、
+  // basePath でのパス走査や別ホスト指定。
   it.each([
     { origin: 'http://memory.example.com' },
     { origin: 'https://user:password@memory.example.com' },
@@ -211,6 +240,8 @@ describe('Mem0 deletion configuration', () => {
     ).rejects.toThrow('invalid');
   });
 
+  // 【補足】設定ファイルのパスはディレクトリ・存在しないファイルなら 'unavailable'、相対パスなら拒否。
+  // ファイルが 64 KiB 超（65537 バイト）や壊れた JSON なら拒否。dialectPath も絶対パス必須。
   it('bounds config files and requires absolute regular paths', async () => {
     const config = await configuration();
     for (const file of [config.root, join(config.root, 'missing')])
@@ -250,6 +281,8 @@ describe('Mem0 deletion configuration', () => {
     ).rejects.toThrow('dialect path must be absolute');
   });
 
+  // 【補足】資格情報の環境変数が `${SYNTHETIC_MEMORY_TOKEN}` のような未展開のプレースホルダーのままなら、
+  // 本物のトークンではないので 'unavailable' として拒否する（設定ミスで文字列そのものを送らないように）。
   it('rejects unresolved credentials after loading an otherwise valid binding', async () => {
     const config = await configuration();
     await expect(

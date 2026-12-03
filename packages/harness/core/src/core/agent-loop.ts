@@ -12,6 +12,20 @@
  * Conversation, Llm and Tool handlers (see ../event-bus/), and query() only
  * listens. It yields the durable messages and runtime events of the query and
  * returns its Terminal. Prediction forks take their own single-response path.
+ *
+ * 日本語
+ * query — 1 つのプロンプトと、それが引き起こすツール呼び出し・フック・継続処理（continuation）の全体。
+ *
+ * 実行はイベント駆動である。セッションのイベントバス（event bus）が Conversation・Llm・Tool の
+ * 各ハンドラー間でイベントを中継し（../event-bus/ を参照）、query() 自身は聞いているだけ。
+ * query() はそのクエリで永続化されるメッセージと実行時イベントを yield し、最後に Terminal（終了状態）を返す。
+ * 予測用フォーク（prediction fork）は、応答 1 回だけの別経路を使う。
+ *
+ * 【補足】このファイルの役割: エージェントループの公開入口 query() と、関連する型・関数の再エクスポート。
+ * 実際のループ本体は ../event-bus/query/query-stream.ts の createQueryStream() にある。
+ * AsyncGenerator<QueryEvent, Terminal> は「for await で QueryEvent を順に受け取り、
+ * 最後に return 値として Terminal を返す」非同期ジェネレーター。Java の Iterator を非同期にし、
+ * 終了時に結果値も返せるようにしたものと考えるとよい。
  */
 
 import { readAgentSelectionDefaults } from '../agents/agentModelConfig.js';
@@ -47,6 +61,18 @@ export {
  *         ...
  *     }
  *   }
+ *
+ * 日本語
+ * 使い方: 上の例のように for await で受け取り、event.type で分岐して処理する。
+ * request_start はモデル要求の開始、stream_event はストリーミング中の断片、
+ * assistant_block は確定したアシスタント応答のブロック、assistant/user/system などは
+ * 会話履歴に残るメッセージを表す。
+ *
+ * 【補足】処理の流れ:
+ * 1. compactSelection（会話圧縮用のモデル選択）は compact 用クエリ以外では使えないので例外にする。
+ * 2. サブエージェント（task/fork 用途）なら、エージェント定義の既定モデル選択を読む。
+ * 3. 計測・帰属用の「初期モデル名」を優先順位つきで決める（fork/side_question は親の選択を優先）。
+ * 4. createQueryStream() に処理を委譲し、そのジェネレーターをそのまま返す。
  */
 export function query(
   options: QueryParams,
@@ -71,6 +97,11 @@ export function query(
       : undefined;
   // Before selection, use the existing request intent for attribution.
   // Inference and post-selection diagnostics use the Provider's final selection.
+  //
+  // 日本語
+  // モデル選択が確定する前は、既存のリクエスト意図（指定されたモデル）を帰属情報に使う。
+  // 推論そのものと選択後の診断情報には、Provider（モデル提供側）が最終的に選んだモデルを使う。
+  // 【補足】`a ?? b ?? c` は「最初に null/undefined でない値」を採用する連鎖。最後の '' は全部未指定の場合。
   const initialModel =
     (options.modelPurpose === 'fork' || options.modelPurpose === 'side_question'
       ? options.parentSelection?.model.key

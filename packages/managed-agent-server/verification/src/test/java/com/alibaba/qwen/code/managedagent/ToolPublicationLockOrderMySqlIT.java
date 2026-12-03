@@ -48,9 +48,25 @@ import static com.alibaba.qwen.code.managedagent.PublicationJournalFixture.diges
 import static com.alibaba.qwen.code.managedagent.persistence.PublicationVerification.verified;
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ツール成果物公開（tool publication）まわりの処理が、MySQL 上で正しい順序で
+// 行ロックを取り、ほかの処理とデッドロック・不要なロック待ちを起こさないことを検証する結合テスト。
+// 用語:
+//   - テナントガード（ma_tenant_guard）: テナント単位の排他用の行。guard_domain で用途が分かれる
+//     （'runtime_placement' = ランタイム配置、'output_publication' = 成果物公開／保持（retention）の CAS 行）。
+//   - セッションルート（ma_session の行）: セッション単位の排他の起点。
+//   - 「所有者（owner）」スレッド: ガード行を握ったまま一時停止させる側。「対象（subject）」スレッド: 検証したい処理。
+// デッドロックは「A が X→Y、B が Y→X の順でロックを取る」と起きる。ここでは OwnerPauseDataSource で
+// owner をロック取得直後に止め、その間に subject が待たされず完了することで、ロック順序が安全なことを示す。
+// 実行には本物の MySQL（-Dmysql.url 等）が必要。テストごとに専用 DB を作り、最後に DROP する。
 class ToolPublicationLockOrderMySqlIT {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】ツール結果の投影（TOOL_RESULT_PROJECTION 操作）の完了処理が、成果物公開用のテナントガード
+    // （'output_publication'）を取らないことの確認。
+    //   1. API フィクスチャを MySQL 上に作り、投影操作をやり直し可能な状態（PENDING）に戻してクレームする。
+    //   2. 別トランザクション（hold）で 'output_publication' のガード行を SELECT ... FOR UPDATE で握る。
+    //   3. その間に complete() を別スレッドで実行し、15 秒以内に終わる（＝ガード待ちしない）ことを確認。
+    //   4. 操作は READY、更新イベント 1 件、成果物の件数も元どおりであることを確認。
     @Test
     void projectionCompletionSkipsTheTenantGuard() throws Exception {
         String url = System.getProperty("mysql.url");
@@ -109,6 +125,11 @@ class ToolPublicationLockOrderMySqlIT {
         }
     }
 
+    // 【補足】公開の予約（reserve）/更新（renew）処理が、途中で別スレッドがコミットしたジャーナルの変更を
+    // 正しく見ることの確認。OwnerPauseDataSource.afterSnapshot で、ma_output_capture のスナップショット読み取り
+    // （FOR UPDATE なし）の直後に、別スレッドで activation 更新をジャーナルへ追記・コミットさせる。
+    // それでも結果は OPEN で、ma_session_head の journal_revision がフィクスチャの想定値と一致することを確かめる
+    // （古いスナップショットのまま判断して不整合を起こさないこと）。
     @ParameterizedTest
     @ValueSource(strings = {"reserve", "renew"})
     void publicationSeesJournalCommittedAfterPlacementDiscovery(String operation) throws Exception {
@@ -157,6 +178,18 @@ class ToolPublicationLockOrderMySqlIT {
      * placement request after its root would close a cycle with every owner that locks this root behind
      * placement (design 2026-11-04-managed-publication-placement). Standalone admission and renew are the
      * shapes the HTTP controller uses.
+     *
+     * 日本語
+     * 配置の所有者（placement owner）はテナントの配置ガードを取った後で一時停止する。通常の公開経路は
+     * 代わりにセッションルートを取り、配置を一切要求しないため、所有者がガードを保持している間でも完了する。
+     * もしルートを取った後に配置を要求すると、配置の後ろでこのルートをロックするすべての所有者と循環待ち
+     * （デッドロック）になる（設計 2026-11-04-managed-publication-placement）。単独の受付（admission）と
+     * 更新（renew）は、HTTP コントローラーが使う呼び出し形である。
+     *
+     * 【補足】パラメータの意味:
+     *   - receipt: 受領記録のコミットのみ / admission-and-receipt: 同じトランザクションで受付準備と受領記録
+     *   - admission: 受付準備（prepareAdmission）のみ / renew: 単独の更新 / ambient-renew: 外側のトランザクション内での更新
+     * どれも contend() の中で「owner が配置ガードを保持中」に実行され、10 秒以内に終わり、配置ロックを要求しないことを確認する。
      */
     @ParameterizedTest
     @ValueSource(strings = {"receipt", "admission-and-receipt", "admission", "renew", "ambient-renew"})
@@ -177,6 +210,7 @@ class ToolPublicationLockOrderMySqlIT {
             var journal = PublicationJournalFixture.create(source);
             JsonNode reserved = journal.reserve();
             var transaction = new TransactionTemplate(journal.manager);
+            // 【補足】renew 系はここで完結する（ambient なら既存トランザクション内で apply を呼ぶ）。
             if (operation.endsWith("renew")) {
                 boolean ambient = operation.startsWith("ambient");
                 JsonNode renewed = contend(source, admin, schema, journal, () -> ambient
@@ -188,6 +222,8 @@ class ToolPublicationLockOrderMySqlIT {
             }
             boolean prepareInSameTransaction = "admission-and-receipt".equals(operation);
             var jdbc = journal.jdbc;
+            // 【補足】成果物はすべて DB 内にインライン保存される想定のため、外部オブジェクトストアへの
+            // 書き込み・読み込みが呼ばれたら AssertionError で失敗させるスタブ。
             ToolPublicationObjectStore objects = new ToolPublicationObjectStore() {
                 @Override
                 public InputStream openRange(String key, long offset, long length, Runnable guard) {
@@ -226,6 +262,7 @@ class ToolPublicationLockOrderMySqlIT {
                     .put("timestamp", "2026-10-11T00:00:00Z").put("model", "test");
             history.putArray("parts").addObject().put("text", "Shell capture unavailable");
             outcome.set("history", history);
+            // 【補足】admission のみのケース: 競合下で受付準備をし、もう一度呼んでも同じ結果（冪等）であることを確認。
             if ("admission".equals(operation)) {
                 JsonNode admitted = contend(source, admin, schema, journal,
                         () -> data.prepareAdmission(key, "pub-1", "writer-1", 1, WRITER_TOKEN, outcome));
@@ -255,6 +292,8 @@ class ToolPublicationLockOrderMySqlIT {
                     List.of(new CommitResource(root.path("resourceId").asText(), "managed-tool-outcome", 1,
                             root.path("byteLength").asLong(), root.path("digest").asText(), null)));
             var admission = new ToolPublicationAdmissionStore(jdbc, journal.manager, journal.sessions, data);
+            // 【補足】競合下で受領記録をコミットし、決定は "blocked"、再送も同じ結果、保存されたリソースの中身が
+            // 元の outcome と一致することを確認する。
             JsonNode receipt = contend(source, admin, schema, journal, () -> transaction.execute(status -> {
                 if (prepareInSameTransaction) {
                     assertThat(data.prepareAdmission(key, "pub-1", "writer-1", 1, WRITER_TOKEN, outcome))
@@ -283,6 +322,17 @@ class ToolPublicationLockOrderMySqlIT {
      * read lease that relocks the CAS row) closes a cycle. Here the renew
      * completes while the retention owner holds the CAS row, and neither
      * side deadlocks.
+     *
+     * 日本語
+     * 通常のセッションでは、テナントの CAS 行を保持するすべての経路が、その後でのみセッションルートに到達する。
+     * また通常の適用経路（reserve、renew）は CAS 行をもう取らない。renew は根拠として取る読み取りリース
+     * （read lease）も含めて「配置 → ルート → ヘッド」の順にロックし、保持（retention）経路は「CAS → ルート」の
+     * 順にロックする。どちらかの側でルートの後に CAS 行を取ると（#13800 R1-1 への以前の対応や、CAS 行を
+     * ロックし直す読み取りリースのように）循環待ちになる。このテストでは、保持処理の所有者が CAS 行を保持して
+     * いる間に renew が完了し、どちらの側もデッドロックしないことを確認する。
+     *
+     * 【補足】判定には MySqlLockProbe.innodbDeadlocks()（InnoDB のデッドロック発生回数）の前後差を使い、
+     * 0 であることを確認する。owner は最初の INSERT（CAS 行）の直後で一時停止させる（pauseOwnerOnFirstInsert）。
      */
     @Test
     void ordinaryPublicationBesideARetentionOwnerDoesNotDeadlock() throws Exception {
@@ -358,6 +408,12 @@ class ToolPublicationLockOrderMySqlIT {
         }
     }
 
+    // 【補足】contend() の手順:
+    //   1. "owner" スレッドで JdbcWorkspaceLifecycleStore.lockPlacement() を実行し、配置ガード取得直後で停止させる。
+    //   2. ownerPlacement で停止を確認したら、"subject" スレッドで検証対象を実行する。
+    //   3. 10 秒以内に終わらなければ、MySqlLockProbe.describeLockWaits() で現在のロック待ち状況を添えて失敗させる。
+    //   4. subject が配置ロックを要求していない（subjectPlacementLocks が null）ことを確認し、owner を解放する。
+    // スレッド名 "owner"/"subject" は OwnerPauseDataSource がどちらのスレッドの SQL かを判別するのに使う。
     /** Runs the subject while a placement holder holds the tenant guard by name, then releases it.
      *
      * 指定されたテナントガードを配置の所有者が保持している間に検証対象を実行し、その後解放する。
@@ -397,6 +453,14 @@ class ToolPublicationLockOrderMySqlIT {
         }
     }
 
+    // 【補足】テスト用の DataSource ラッパー。Connection / PreparedStatement を JDK の動的プロキシで包み、
+    // 実行される SQL とスレッド名を見て次のことを行う:
+    //   - subject スレッドが取ろうとしたロックの種類（root / placement / retention）を順に記録する。
+    //     placement を要求した時点で subjectPlacementLocks に記録（通常経路では null のままであるべき）。
+    //   - afterSnapshot が設定されていれば、ma_output_capture のスナップショット読み取り直後に 1 回だけ実行する。
+    //   - owner スレッドが配置ガードを SELECT した直後（または pauseOwnerOnFirstInsert 時は最初の INSERT 直後）に
+    //     合図（ownerPlacement / ownerFirstLock）を出し、releaseOwner まで最大 30 秒停止する。
+    // paused / snapshotRead は AtomicBoolean.compareAndSet で「1 回だけ」を保証するフラグ。
     private static final class OwnerPauseDataSource extends DelegatingDataSource {
         private final CountDownLatch ownerPlacement = new CountDownLatch(1);
         private final CountDownLatch ownerFirstLock = new CountDownLatch(1);

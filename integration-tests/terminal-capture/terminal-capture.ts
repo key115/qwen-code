@@ -210,7 +210,7 @@ export interface TerminalCaptureOptions {
   rows?: number;
   /** Working directory （作業ディレクトリ） */
   cwd?: string;
-  /** Environment variables （環境変数） */
+  /** Environment variables （子プロセスに渡す環境変数） */
   env?: NodeJS.ProcessEnv;
   /** Theme name or custom theme object, default 'dracula' （テーマ名、または独自のテーマオブジェクト。既定 'dracula'） */
   theme?: keyof typeof THEMES | XtermTheme;
@@ -546,7 +546,7 @@ export class TerminalCapture {
     await this.idle(options?.stableMs ?? 300, 5000);
   }
 
-  // ── Capture ────────────────────────────── （撮影）
+  // ── Capture ────────────────────────────── （スクリーンショットの撮影）
 
   /**
    * Capture and save a screenshot. Filenames are deterministic (no timestamps) for easy regression comparison.
@@ -704,7 +704,7 @@ export class TerminalCapture {
     await this.page.setViewportSize({
       width: 1600,
       // 【補足】下の行末コメントの訳: 1 行あたり約 22px（fontSize 14 × lineHeight 1.2 ＋余白）。
-      height: Math.max(expandedRows * 22, 1000), // ~22px per row (fontSize 14 * lineHeight 1.2 + padding)
+      height: Math.max(expandedRows * 22, 1000), // ~22px per row (fontSize 14 * lineHeight 1.2 + padding) （1 行あたり約 22px: fontSize 14 × lineHeight 1.2 ＋余白）
     });
 
     await this.sleep(300);

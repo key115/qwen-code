@@ -99,7 +99,7 @@ export interface FlowStep {
     delayMs?: number;
     /** Interval between captures in milliseconds （撮影間隔（ミリ秒）） */
     intervalMs: number;
-    /** Maximum number of captures （最大撮影枚数） */
+    /** Maximum number of captures （撮影する最大の枚数） */
     count: number;
   };
 }

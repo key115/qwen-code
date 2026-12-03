@@ -3,6 +3,16 @@
 //! ドライバーが所有する Chromium プロファイルの
 //! ために実際の準備を行う `browser_prepare` の実装。
 
+// 【補足】このファイルの役割: MCP ツール `browser_prepare` の実処理（BrowserEngine::prepare_browser）。
+// CDP で操作できるブラウザーのエンドポイント（DevTools の WebSocket URL）を用意する。経路は 3 つ:
+//   1. プラットフォームアダプター（platform.rs の BrowserPlatform 実装）が既存の所有済みエンドポイントを見つけられればそれを使う。
+//   2. 見つからず allow_launch=true なら、ドライバー専用の「分離プロファイル」で新しい Chromium を起動する
+//      （ユーザーの普段のブラウザーには触れない。ManagedBrowser としてセッション終了時に後片付けする）。
+//   3. strategy=existing_profile なら、ユーザーがログイン済みの既存プロファイルへ接続する（attach_existing_profile）。
+//      権限モード・承認・リモートデバッグ有効化の UI 操作・同意ダイアログ処理などを厳密な順序で行う。
+// - 呼び出し元: tools.rs の browser_prepare ツール（`self.engine.prepare_browser(request)`）。
+// - 後片付け: engine.rs のセッション終了フックから cleanup_prepared_session() が呼ばれる。
+
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
@@ -27,9 +37,15 @@ use super::types::{
 };
 use super::BrowserEngine;
 
+// 【補足】ドライバーが作成したプロファイルディレクトリに置く「所有の目印」ファイル名とその形式名。
+// 削除や再利用の前にこのマーカーを確認し、ユーザーの本物のプロファイルを誤って消さないようにする。
 const PROFILE_MARKER: &str = ".qwen-cua-driver-owned-profile.json";
 const PROFILE_SCHEMA: &str = "qwen-cua-driver-browser-profile-v1";
 
+// 【補足】プロファイル指定の検証。
+// - isolated_new: 毎回新規の使い捨てプロファイル。name は指定不可。
+// - isolated_named: 名前付きで再利用されるプロファイル。name は 1〜64 文字の英数字・'-'・'_' のみ
+//   （パス区切りや ".." を含めさせず、ディレクトリトラバーサルを防ぐため）。
 fn validate_profile(profile: &PrepareProfile) -> Result<(), BrowserRefusal> {
     match profile.mode {
         PrepareProfileMode::IsolatedNew => {
@@ -63,6 +79,12 @@ fn validate_profile(profile: &PrepareProfile) -> Result<(), BrowserRefusal> {
     Ok(())
 }
 
+// 【補足】ソケット獲得（claim）と、ブラウザーが出すかもしれない同意ダイアログの処理（consent）を並行して待つ。
+// `tokio::select!` は複数の Future のうち先に完了したほうを採用する（Java の CompletableFuture.anyOf に近い）。
+//   - claim が先に終われば、その結果を返す（同意画面は表示されなかった扱い＝false）。
+//   - consent が先に終わり Accepted なら、同じ claim の完了を待って返す（表示あり＝true）。
+//   - NotPresent（同意画面がなかった）なら claim を待つ（表示なし＝false）。consent がエラーなら拒否を返す。
+// claim を `&mut Pin<Box<..>>` で受けるのは、select! で途中まで進んだ同じ Future を後で続けて await するため。
 async fn claim_with_optional_consent<T, Claim, Consent>(
     claim: &mut Pin<Box<Claim>>,
     consent: Consent,
@@ -81,6 +103,8 @@ where
     }
 }
 
+// 【補足】同意を受け入れた後に限り、失敗した claim を 1 回だけ新しい接続で再試行する（下の Windows Chrome のコメント参照）。
+// 戻り値は（最終結果, 最初の失敗エラー）。同意なし、または初回成功なら retry の Future は一度も await されない。
 async fn retry_claim_after_accepted_consent<T, Retry>(
     initial: anyhow::Result<T>,
     accepted_consent: bool,
@@ -96,6 +120,10 @@ where
     }
 }
 
+// 【補足】既存プロファイルのセットアップで既に起きた副作用（設定ページを開いた、リモートデバッグを有効化した、
+// ウィンドウを前面化した等）を、拒否の detail に記録する。失敗しても「何が変わったか」を呼び出し側
+// （AI エージェントやユーザー）が把握できるようにするため。副作用が一つもなければ元の拒否をそのまま返す。
+// 元の detail は "cause" に退避される。
 fn with_setup_side_effects(
     mut error: BrowserRefusal,
     setup: &ExistingProfileSetupOutcome,
@@ -126,6 +154,7 @@ fn with_setup_side_effects(
     error
 }
 
+// 【補足】上の with_setup_side_effects に加え、同意ダイアログを表示した事実（displayed_consent_prompt）も detail に追記する。
 fn with_prepare_side_effects(
     mut error: BrowserRefusal,
     setup: &ExistingProfileSetupOutcome,
@@ -152,6 +181,9 @@ fn with_prepare_side_effects(
     error
 }
 
+// 【補足】既存プロファイルのセットアップを「確定（commit）するか取り消す（abort）か」まで管理するガード。
+// Java の try-with-resources / finally に近い考え方で、確定前にスコープを抜けると Drop で自動的にロールバックする。
+// request が Some の間は未確定、commit/abort 後は None になる。
 struct PendingExistingProfileSetup {
     platform: Arc<dyn super::platform::BrowserPlatform>,
     request: Option<ExistingProfileSetupRequest>,
@@ -168,6 +200,8 @@ impl PendingExistingProfileSetup {
         }
     }
 
+    // 【補足】セットアップを取り消す（例: 有効化したリモートデバッグ設定を元に戻す）。プラットフォーム側が
+    // 最終的な拒否（取り消し結果を反映したもの）を返す。既に確定済みなら元の error をそのまま返す。
     async fn abort(&mut self, error: BrowserRefusal) -> BrowserRefusal {
         let Some(request) = self.request.clone() else {
             return error;
@@ -180,6 +214,8 @@ impl PendingExistingProfileSetup {
         result
     }
 
+    // 【補足】セットアップを確定する（platform.rs の commit_existing_profile_setup。実装は自分が開いた一時設定タブを閉じる）。
+    // 戻り値の bool は設定タブを閉じたかどうかで、呼び出し側で setup.closed_setup_page に代入される。失敗時は request を残し、Drop でロールバックされる。
     async fn commit(&mut self) -> Result<bool, BrowserRefusal> {
         let request = self.request.clone().ok_or_else(|| {
             refusal(
@@ -195,6 +231,9 @@ impl PendingExistingProfileSetup {
     }
 }
 
+// 【補足】Drop（Java のデストラクタ的なもの。スコープ終了時に自動で呼ばれる）は async にできないため、
+// 現在の tokio ランタイムに取り消し処理を spawn して非同期に実行させる（結果は待たない）。
+// ランタイム外で drop された場合は何もしない。
 impl Drop for PendingExistingProfileSetup {
     fn drop(&mut self) {
         let Some(request) = self.request.take() else {
@@ -213,6 +252,7 @@ impl Drop for PendingExistingProfileSetup {
     }
 }
 
+// 【補足】マーカーファイルの JSON 内容。schema・mode・name がすべて一致したときだけ「ドライバー所有」と認める。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ProfileMarker {
     schema: String,
@@ -221,6 +261,8 @@ struct ProfileMarker {
     name: Option<String>,
 }
 
+// 【補足】prepare_profile() の結果。created は今回新規作成したか、delete_on_cleanup は後片付け時に削除するか
+// （isolated_new のときだけ true。名前付きは再利用するので残す）。
 struct PreparedProfile {
     path: PathBuf,
     created: bool,
@@ -228,6 +270,9 @@ struct PreparedProfile {
     marker: ProfileMarker,
 }
 
+// 【補足】ドライバーが起動した分離ブラウザー 1 つ分の管理情報。engine.rs の managed_browsers に保持され、
+// 所有セッション（owner_sessions）が終了して Vec から取り除かれると Drop でプロセス終了とプロファイル削除が行われる。
+// owned_pid は Child の PID と異なる場合がある（Windows ARM の Edge のようにランチャーから役割が移る場合）。
 pub(crate) struct ManagedBrowser {
     child: Child,
     owned_pid: i64,
@@ -237,6 +282,11 @@ pub(crate) struct ManagedBrowser {
     owner_sessions: Vec<String>,
 }
 
+// 【補足】後片付けの手順:
+//   1. Unix: プロセスグループごと SIGKILL（`-pgid` を kill に渡すとグループ全体が対象）。
+//   2. Windows: owned_pid が Child と違えば taskkill /T でそのプロセスツリーを終了。
+//   3. Child 自体を kill して wait（ゾンビプロセスを残さない）。
+//   4. delete_profile かつマーカーが一致する場合だけプロファイルディレクトリを削除する。
 impl Drop for ManagedBrowser {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -273,12 +323,18 @@ impl Drop for ManagedBrowser {
     }
 }
 
+// 【補足】engine.rs の BrowserEngine.managed_browsers の型。複数タスクから触るため Mutex で保護する。
 pub(crate) type ManagedBrowsers = Mutex<Vec<ManagedBrowser>>;
 
 fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefusal {
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】分離プロファイルを置くルートディレクトリを決める。環境変数 CUA_DRIVER_BROWSER_PROFILE_ROOT が最優先。
+// 既定値は OS ごと: Windows は %LOCALAPPDATA%\QwenCuaDriver\BrowserProfiles、
+// macOS は ~/Library/Application Support/QwenCuaDriver/BrowserProfiles、
+// その他 Unix は $XDG_STATE_HOME（なければ ~/.local/state）/qwen-cua-driver/browser-profiles。
+// `#[cfg(...)]` はコンパイル時の条件分岐で、対象 OS 向けの `let root` だけがビルドに含まれる。
 fn profile_root() -> Result<PathBuf, BrowserRefusal> {
     if let Some(root) = std::env::var_os("CUA_DRIVER_BROWSER_PROFILE_ROOT") {
         return Ok(PathBuf::from(root));
@@ -311,6 +367,8 @@ fn profile_root() -> Result<PathBuf, BrowserRefusal> {
     })
 }
 
+// 【補足】マーカーを読む。パスがシンボリックリンクだったり実ディレクトリでなければ None
+// （symlink を辿らせて別の場所を削除させる攻撃を防ぐため、symlink_metadata で確認している）。
 fn read_profile_marker(path: &Path) -> Option<ProfileMarker> {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return None;
@@ -330,12 +388,15 @@ fn profile_matches_marker(path: &Path, expected: &ProfileMarker) -> bool {
     read_profile_marker(path).is_some_and(|marker| marker == *expected)
 }
 
+// 【補足】起動失敗時などに、今回作った使い捨てプロファイルをマーカー確認のうえ削除する。
 fn cleanup_created_profile(profile: &PreparedProfile) {
     if profile.delete_on_cleanup && profile_matches_marker(&profile.path, &profile.marker) {
         let _ = fs::remove_dir_all(&profile.path);
     }
 }
 
+// 【補足】Linux 用の追加起動オプション。--password-store=basic は OS のキーリング連携を避ける（パスワード入力ダイアログ防止）、
+// --ozone-platform=x11 は X11 で動かす指定。--no-sandbox はテスト VM 用（CUA_E2E_BROWSER_NO_SANDBOX=1 のときのみ）。
 #[cfg(target_os = "linux")]
 fn configure_linux_isolated_browser_command(command: &mut Command, no_sandbox: bool) {
     command.arg("--password-store=basic");
@@ -345,6 +406,11 @@ fn configure_linux_isolated_browser_command(command: &mut Command, no_sandbox: b
     }
 }
 
+// 【補足】分離ブラウザーの起動コマンドを組み立てる。
+// - process_group(0): Unix で新しいプロセスグループにする（ManagedBrowser::drop でグループごと終了できるように）。
+// - --remote-debugging-port=0: 空いているポートを OS に選ばせ、実際のポートはプロファイル内の DevToolsActivePort に書かれる。
+// - --user-data-dir: 専用プロファイル。その他は初回起動画面・拡張機能・バックグラウンド通信などを無効化し、決定的な状態にする。
+// - CUA_E2E_BROWSER_STDERR が設定されていれば stderr を親に流す（デバッグ用）。
 fn isolated_browser_command(executable: &str, profile: &Path) -> Command {
     let mut command = Command::new(executable);
     #[cfg(unix)]
@@ -383,6 +449,8 @@ fn isolated_browser_command(executable: &str, profile: &Path) -> Command {
     command
 }
 
+// 【補足】起動したプロセスが正常終了しても「ランチャーが子孫に役割を渡しただけ」とみなしてよいか。
+// Windows だけ true になりうる（Windows ARM の Edge 対策）。他の OS では正常終了も失敗扱い。
 fn clean_spawn_exit_can_be_launcher_handoff(status: &ExitStatus) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -395,6 +463,8 @@ fn clean_spawn_exit_can_be_launcher_handoff(status: &ExitStatus) -> bool {
     }
 }
 
+// 【補足】マーカーファイルを作成する。create_new(true) で既存ファイルがあれば失敗させ（上書き・競合防止）、
+// Unix ではパーミッション 0600 にする。sync_all() でディスクへの書き込みを確定させる。
 fn write_profile_marker(path: &Path, marker: &ProfileMarker) -> Result<(), BrowserRefusal> {
     let marker_path = path.join(PROFILE_MARKER);
     let mut options = OpenOptions::new();
@@ -421,6 +491,11 @@ fn write_profile_marker(path: &Path, marker: &ProfileMarker) -> Result<(), Brows
         })
 }
 
+// 【補足】分離プロファイルのディレクトリを用意する。手順:
+//   1. 指定を検証し、ルートを作成（Unix では 0700 に制限）。ルートが symlink や非ディレクトリなら拒否。
+//   2. ディレクトリ名を決める: isolated_new は `isolated-<UUID>`、isolated_named は指定名。
+//   3. 既存なら、名前付きモードかつマーカー一致の場合だけ再利用（created=false）。それ以外は拒否。
+//   4. 新規なら作成→権限制限→空であることを確認→マーカーを書き込む（失敗時は作ったディレクトリを消す）。
 fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserRefusal> {
     validate_profile(profile)?;
     let root = profile_root()?;
@@ -519,6 +594,10 @@ fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserR
     })
 }
 
+// 【補足】起動したブラウザーが DevTools エンドポイントを公開するまで最大 20 秒、100ms 間隔でポーリングする。
+// プロファイル内の `DevToolsActivePort` ファイル（1 行目: ポート番号、2 行目: `/devtools/browser/<id>`）を読み、
+// 127.0.0.1 のそのポートへ TCP 接続できたら OwnedEndpoint（所有証明 = SpawnedByDriver）を返す。
+// プロセスが早期終了した場合は（Windows のランチャー引き継ぎを除き）即座に拒否する。
 async fn wait_for_spawned_endpoint(
     child: &mut Child,
     profile: &Path,
@@ -589,6 +668,9 @@ async fn wait_for_spawned_endpoint(
     }
 }
 
+// 【補足】ポートファイルから得たエンドポイントが、本当に起動したプロセス（またはその子孫）のものかを
+// プラットフォームアダプター（discover_spawned_endpoint）で最大 5 秒確認する。別プロセスが同じポートを
+// 偽装していないことを保証するための二重確認。一致しなければ BrowserEndpointOwnerMismatch。
 async fn attest_spawned_endpoint(
     engine: &BrowserEngine,
     child_pid: i64,
@@ -643,17 +725,23 @@ async fn attest_spawned_endpoint(
     }
 }
 
+// 【補足】実際にリスナーを持つプロセスの PID（あれば）を優先し、なければ所有者 PID を返す。
 fn spawned_runtime_pid(ownership: &EndpointOwnershipProof) -> i64 {
     ownership.listener_pid.unwrap_or(ownership.owner_pid)
 }
 
 impl BrowserEngine {
+    // 【補足】指定 PID が、このセッションのためにドライバーが起動した分離ブラウザーかを判定する。
+    // tools.rs から呼ばれ、ドライバー所有のブラウザーかどうかで権限上の扱いを変えるのに使われる。
     pub(crate) fn is_driver_owned_pid_for_session(&self, session: &str, pid: i64) -> bool {
         self.managed_browsers.lock().unwrap().iter().any(|browser| {
             browser.owned_pid == pid && browser.owner_sessions.iter().any(|owner| owner == session)
         })
     }
 
+    // 【補足】セッション終了時の後片付け（engine.rs のセッション終了フックから呼ばれる）。
+    // 保護リソースの所有記録を消し、このセッションが所有する ManagedBrowser を Vec から除去する。
+    // 除去された要素は drop されるので、ManagedBrowser::drop によりプロセス終了とプロファイル削除が走る。
     pub(crate) fn cleanup_prepared_session(&self, session: &str) {
         self.protected_resource_ownership.remove_session(session);
         self.managed_browsers
@@ -662,6 +750,14 @@ impl BrowserEngine {
             .retain(|browser| !browser.owner_sessions.iter().any(|owner| owner == session));
     }
 
+    // 【補足】browser_prepare の本体。手順:
+    //   1. strategy=existing_profile なら attach_existing_profile() へ。他の strategy は未対応として拒否。
+    //   2. プラットフォームの prepare_endpoint() を試し、成功ならそれを返す。BrowserRequiresSetup 以外の拒否はそのまま返す。
+    //   3. allow_launch=false なら「セットアップが必要」で拒否。true なら分離プロファイル指定を検証する。
+    //   4. 対象 PID が CDP 対応の Chromium 系かを分類し、実行ファイルのパスを取得する（同じブラウザー製品を起動するため）。
+    //   5. プロファイルを用意して起動し、エンドポイントの公開と所有を確認する（失敗時はプロセス終了＋プロファイル削除）。
+    //   6. 所有セッション（session と transport_session）にドライバー所有プロセスとして登録し、managed_browsers に追加する。
+    // 元の（ユーザーの）ブラウザープロセスは変更も終了もしない。
     pub(crate) async fn prepare_browser(
         &self,
         request: PrepareRequest,
@@ -783,10 +879,27 @@ impl BrowserEngine {
         })
     }
 
+    // 【補足】既存（ログイン済み）プロファイルへの接続。ユーザーの個人データに触れるため最も慎重に扱う。手順:
+    //   1. 承認経路（ConsentPath）を権限モードから決める:
+    //      - Unrestricted: 無制限モード。追加承認なし。
+    //      - BoundedManifest: 限定モード。承認済み権限マニフェストがこの呼び出し（pid/window_id）を許可していること。
+    //      - LaunchGrant: 起動時に `--grant existing-profile` が与えられている。
+    //      - Protected: 埋め込みホストの承認ブローカーがあり、後でユーザーに承認を求める。
+    //      いずれでもなければ拒否する。
+    //   2. ブラウザーの分類・ネイティブウィンドウ・プロセス識別情報を確認する。
+    //   3. エンドポイントがなければプラットフォームに UI 操作でリモートデバッグを有効化させ（setup）、
+    //      ウィンドウとプロセスが変わっていないことを再確認する。以降の失敗は setup_guard.abort() でロールバックする。
+    //   4. エンドポイントの所有者が承認対象 PID であることを確認する。
+    //   5. Protected 経路ならここで初めてホストに承認を求める。
+    //   6. 許可（grant）を新しい世代で発行し、古い許可の接続・承認を解放する。
+    //   7. ソケットを claim する。500ms で終わらなければブラウザーの同意ダイアログ処理と並行させる。
+    //      同意後に失敗した場合は 1 回だけ再接続する。
+    //   8. セットアップを commit し、古い世代の ref などを無効化して、get_browser_state で再バインドするよう案内する。
     async fn attach_existing_profile(
         &self,
         request: PrepareRequest,
     ) -> Result<PrepareOutcome, BrowserRefusal> {
+        // 【補足】関数内ローカルの enum（Java のローカルクラスのようにこの関数内でだけ使う）。
         enum ConsentPath {
             Protected,
             BoundedManifest,
@@ -800,6 +913,7 @@ impl BrowserEngine {
                 "strategy=existing_profile requires an exact window_id approval anchor",
             )
         })?;
+        // 【補足】権限モードは、現在のツール呼び出しに付随する認可コンテキストがあればそれを、なければ設定値を使う。
         let mode = crate::tool::current_dispatch_authorization_context()
             .map(|context| context.mode())
             .map(Ok)
@@ -1076,6 +1190,9 @@ impl BrowserEngine {
                 self.pool.release_claim_marker(&previous.endpoint_ws_url);
             }
         }
+        // 【補足】まず 500ms だけ claim を単独で待つ。その間に終われば同意画面は出なかったとみなす。
+        // 終わらなければ、ブラウザーが同意ダイアログを出している可能性があるので、プラットフォームの
+        // handle_existing_profile_consent() と並行して待つ（claim_with_optional_consent）。
         let (claimed, displayed_consent_prompt) = {
             let ws_url = endpoint.ws_url.clone();
             let mut claim = Box::pin(self.pool.claim_existing(&ws_url, grant.generation));
@@ -1193,6 +1310,8 @@ impl BrowserEngine {
                 }
             }
         }
+        // 【補足】以前の世代のエンドポイントに紐づくターゲット ID や ref を無効化する。古い接続で発行した参照を
+        // 新しい接続で使ってしまう取り違えを防ぐ（結果の capabilities_invalidated: true がこれを示す）。
         self.store
             .invalidate_endpoint_generation(request.pid, previous_generation);
 
@@ -1227,6 +1346,8 @@ impl BrowserEngine {
 mod tests {
     use super::*;
 
+    // 【補足】以下は同意処理と claim の競合・再試行ロジック、副作用記録、マーカー、起動引数の単体テスト。
+    // claim が先に完了すれば、同意側の結果（ここでは 1 秒後のエラー）を待たずに成功し、表示なし扱いになることを確認する。
     #[tokio::test]
     async fn completed_claim_wins_while_optional_consent_is_absent() {
         let mut claim = Box::pin(async {
@@ -1247,6 +1368,7 @@ mod tests {
         assert!(!displayed);
     }
 
+    // 【補足】同意が Accepted で先に返った場合、新しい接続を作らず同じ claim の完了を待ち、表示あり扱いになることを確認する。
     #[tokio::test]
     async fn accepted_consent_waits_for_the_same_claim() {
         let mut claim = Box::pin(async {
@@ -1261,6 +1383,7 @@ mod tests {
         assert!(displayed);
     }
 
+    // 【補足】同意後に初回 claim が失敗した場合、新しい接続で再試行し、初回エラーも返されることを確認する。
     #[tokio::test]
     async fn accepted_consent_retries_one_failed_claim_with_a_fresh_dial() {
         let (result, initial_error) = retry_claim_after_accepted_consent(
@@ -1276,6 +1399,8 @@ mod tests {
         );
     }
 
+    // 【補足】同意がない失敗は再試行しない（retry の Future が一度も実行されない）ことを AtomicBool で確認する。
+    // 承認されていない状況で接続を繰り返さないための安全性テスト。
     #[tokio::test]
     async fn claim_failure_without_accepted_consent_is_not_retried() {
         let retry_polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1294,6 +1419,7 @@ mod tests {
         assert!(!retry_polled.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    // 【補足】初回 claim が成功していれば、同意があっても再試行しないことを確認する（余計な接続を作らない）。
     #[tokio::test]
     async fn successful_claim_does_not_retry_after_accepted_consent() {
         let retry_polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1309,6 +1435,7 @@ mod tests {
         assert!(!retry_polled.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    // 【補足】再試行も失敗した場合、それ以上は試さず（試行回数 1）、最終エラーと初回エラーの両方を返すことを確認する。
     #[tokio::test]
     async fn accepted_consent_limits_a_failed_fresh_dial_to_one_retry() {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1330,6 +1457,7 @@ mod tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    // 【補足】拒否に副作用の記録が追加され、元の detail が "cause" に保存されることを確認する。
     #[test]
     fn setup_side_effects_are_preserved_on_refusal() {
         let error = with_setup_side_effects(
@@ -1362,6 +1490,8 @@ mod tests {
         assert_eq!(detail["cause"]["original"], true);
     }
 
+    // 【補足】マーカーは mode と name が完全一致したときだけ一致とみなし、既存マーカーの上書き作成は失敗することを
+    // 一時ディレクトリで確認する。別プロファイルを誤って再利用・削除しないための検証。
     #[test]
     fn profile_marker_must_match_mode_and_name_exactly() {
         let path = std::env::temp_dir().join(format!(
@@ -1395,6 +1525,7 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    // 【補足】起動コマンドに、分離プロファイル・ポート自動選択・各種無効化オプションが含まれることを確認する（OS 別の追加引数も）。
     #[test]
     fn isolated_launch_uses_a_deterministic_clean_profile() {
         let profile = Path::new("profile-under-test");
@@ -1425,6 +1556,7 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--password-store=basic"));
     }
 
+    // 【補足】正常終了したプロセスを「ランチャー引き継ぎ」とみなすのは Windows だけであることを、実際に exit 0 するコマンドで確認する。
     #[test]
     fn clean_launcher_exit_is_only_deferred_on_windows() {
         let mut command = if cfg!(target_os = "windows") {
@@ -1443,6 +1575,7 @@ mod tests {
         );
     }
 
+    // 【補足】listener_pid があればそれを実行時 PID とし、なければ owner_pid を使うことを確認する。
     #[test]
     fn spawned_runtime_promotes_a_proven_listener_without_losing_the_root() {
         let proof = EndpointOwnershipProof {
@@ -1461,6 +1594,7 @@ mod tests {
         assert_eq!(spawned_runtime_pid(&root_owned), 42);
     }
 
+    // 【補足】Linux 専用: X11 指定・basic パスワードストア・（テスト VM 用の）--no-sandbox が付与されることを確認する。
     #[cfg(target_os = "linux")]
     #[test]
     fn isolated_launch_selects_x11_and_test_vm_sandbox_mode() {

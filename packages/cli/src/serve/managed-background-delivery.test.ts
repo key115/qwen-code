@@ -44,6 +44,16 @@ import {
   WorkerMonitorPolicy,
 } from './managed-background-delivery.js';
 
+// 【補足】このファイルの役割: managed-background-delivery.ts の単体〜結合テスト。
+// 背景: managed runtime ではバックグラウンド Shell / Monitor の出力キャプチャをワーカーが所有し、
+// 出力を「番号付き配信エントリー（deliverySeq）」としてアウトボックスに積む。配信先は 2 通り:
+// - attached モード: Harness 側の HostedShellPublisher（hosted-shell-publisher.ts）へワーカーが HTTP で push。
+// - held モード: Harness が居ない（停止・再起動中）間は保持し、Broker がロングポーリング（observation-pull ルート）で
+//   pull してステージ（一時保管）し、Harness 復帰時に hosted-background-delivery-recovery.ts が流し込む。
+// どちらの経路でも「欠落なし・重複なし・順序どおり」に child_run / monitor_run レコードへ反映されることを検証する。
+// 前半は実際の HTTP サーバー（ワーカー側 Express + Harness 側パブリッシャー）を立てた結合テスト、
+// 後半（workerIdentity() 以降）は BackgroundDeliveryRun / WorkerBackgroundCaptureSink / WorkerMonitorPolicy を
+// 直接使う単体テスト。実プロセス版は managed-background-delivery.process.test.ts。
 let root: string | undefined;
 let session: ManagedSession | undefined;
 let publisher: HostedShellPublisher | undefined;
@@ -51,6 +61,7 @@ let server: Server | undefined;
 let worker: Server | undefined;
 const publishers: Server[] = [];
 
+// 【補足】テストごとに作ったパブリッシャー・HTTP サーバー群・セッション・一時ディレクトリを後片付けする。
 afterEach(async () => {
   await publisher?.close();
   for (const s of [server, worker, ...publishers.splice(0)]) {
@@ -76,6 +87,9 @@ function resourceStore(
   // Land bytes in the same session resource root a production write leaves,
   // honoring the id-pinned publish the segment store requires, so the
   // authority's resource verification reads the exact layout.
+  // 本番の書き込みと同じセッションリソースのルートにバイト列を置き、セグメントストアが要求する
+  // 「ID を指定した publish」にも従う。これにより、権威ストア（authority）のリソース検証がまったく同じ
+  // ファイル配置を読める。
   return {
     async publish(kind, bytes, resourceId = randomUUID()) {
       const directory = path.join(baseDir, 'resources', sessionId, kind);
@@ -93,6 +107,14 @@ function resourceStore(
   };
 }
 
+// 【補足】結合テスト用の環境一式を組み立てるヘルパー。
+// 1. 一時ディレクトリに managed セッションを作成し Harness を実行可能にする。
+// 2. Harness 側: HostedChildRunSession（child_run の状態記録）、HostedMonitorSession（monitor_run）、
+//    HostedShellPublisher（配信の受け口）を作り、バックグラウンド実行 'execution-bg' のキャプチャを register。
+// 3. ワーカー側: ManagedShellPublisherRegistry を Express で 127.0.0.1 に公開する。
+// 4. install(n): 世代 n のパブリッシャーをワーカーに登録する HTTP 呼び出し（options.install=false なら最初は登録しない）。
+// 5. child_run を admit → dispatchStarted → attach で「実行中」にする。
+// options.kindGated: 本番同様、ツール結果ストアにはキャプチャ種別しか publish できない制限をかける。
 async function rig(options: { install?: boolean; kindGated?: boolean } = {}) {
   root = await mkdtemp(path.join(tmpdir(), 'qwen-worker-delivery-'));
   const key = {
@@ -127,6 +149,8 @@ async function rig(options: { install?: boolean; kindGated?: boolean } = {}) {
   const resources = resourceStore(root, key.sessionId, session.resources);
   // Mirror the production tool-result gate: only the capture kinds publish
   // there, so an observation's notification kinds must take the session lane.
+  // 本番のツール結果ゲートを再現する: そこに publish できるのはキャプチャ種別だけなので、
+  // 観測（observation）の通知用の種別はセッション側の経路を通らなければならない。
   const toolResults: DurableToolResultResourceStore = options.kindGated
     ? {
         publish: (kind, bytes, resourceId) => {
@@ -259,6 +283,10 @@ async function rig(options: { install?: boolean; kindGated?: boolean } = {}) {
   };
 }
 
+// 【補足】基本経路: ワーカーのシンクに出力を書き、finish → プロセス結果 → finalize すると、output エントリーと
+// terminal エントリーが Harness へ配信され、child_run が settled（exitCode=0）になり、マニフェストが共有ストアに残る。
+// accept() の deliveryStatus が 'blocked'（historyRevision なし）なのは、ワーカー所有のバックグラウンド実行では
+// 受領証が会話履歴へのコミットではなく、child_run レコード側の確定で結果を届けるため【推測】。
 it('worker-owned capture delivers output and terminal entries that settle the record', async () => {
   const r = await rig();
   const prepared = await r.registry.prepare(
@@ -285,6 +313,7 @@ it('worker-owned capture delivers output and terminal entries that settle the re
   expect(receipt.deliveryStatus).toBe('blocked');
 
   // The applier published the manifest into the shared store and settled.
+  // 適用側（applier）がマニフェストを共有ストアに publish し、レコードを確定させた。
   const record = r.orchestrator.record(r.executionCallId)!;
   expect(record.run.state).toBe('settled');
   expect(record.exitCode).toBe(0);
@@ -295,10 +324,13 @@ it('worker-owned capture delivers output and terminal entries that settle the re
   expect(manifest.executionStatus).toBe('success');
   expect(manifest.captureId).toBe(prepared.identity.captureId);
   // The stdout content is reconstructable from the delivered manifest.
+  // 配信されたマニフェストから stdout の内容を再構成できる。
   const stdout = manifest.contents.find((c) => c.streamId === 'stdout')!;
   expect(stdout.byteLength).toBe(Buffer.byteLength('hello\n'));
 });
 
+// 【補足】冪等性（idempotent）: 同じ実行に対して prepare / finalize を再度呼んでも、同じシンクが返り、
+// 新しいエントリーは積まれない（再試行で二重記録されない）。
 it('re-delivering an applied batch is idempotent', async () => {
   const r = await rig();
   const prepared = await r.registry.prepare(
@@ -321,6 +353,8 @@ it('re-delivering an applied batch is idempotent', async () => {
   const envelope = await prepared.sink.finalize('success', []);
   // Until the run retires, a second prepare of the same execution returns
   // the same sink and a re-finalize enqueues nothing new.
+  // 実行が引退（retire）するまでは、同じ実行に対する 2 回目の prepare は同じシンクを返し、
+  // 再度の finalize も新しいものを何も積まない。
   const again = await r.registry.prepare(
     r.request as Parameters<ManagedShellPublisherRegistry['prepare']>[0],
   );
@@ -332,6 +366,8 @@ it('re-delivering an applied batch is idempotent', async () => {
   expect(settled.exitCode).toBe(0);
 });
 
+// 【補足】install の応答に含まれる observedRuns（ワーカーが追跡中の実行と適用済み番号）は、実行が確定・引退すると
+// 空になる。終わった実行を再接続のたびに報告し続けないことを確認。
 it('retires a finished run so a later registration no longer reports it', async () => {
   const r = await rig();
   const observed = async (writerGeneration: number) =>
@@ -364,6 +400,8 @@ it('retires a finished run so a later registration no longer reports it', async 
   expect(await observed(3)).toEqual({});
 });
 
+// 【補足】writerGeneration（書き込み権の世代番号）より古い世代のパブリッシャー登録は 409 で拒否する。
+// 再起動前の古い Harness が遅れて登録し、新しい Harness から配信を奪うのを防ぐ。
 it('refuses a publisher registration from an older writer generation', async () => {
   const r = await rig();
   expect((await r.install(5)).status).toBe(200);
@@ -372,6 +410,8 @@ it('refuses a publisher registration from an older writer generation', async () 
   expect((await r.install(5)).status).toBe(200);
 });
 
+// 【補足】detach（切り離し）しても「これまでに見た最大の世代番号（ウォーターマーク）」は保持されるので、
+// 切り離し後に古い世代が登録を試みても拒否される。
 it('refuses a stale writer after a detach because the watermark survives', async () => {
   const r = await rig();
   expect((await r.install(5)).status).toBe(200);
@@ -380,6 +420,9 @@ it('refuses a stale writer after a detach because the watermark survives', async
   expect((await r.install(5)).status).toBe(200);
 });
 
+// 【補足】Monitor（コマンド出力の行を監視してモデルへ通知する機能）の経路。WorkerMonitorPolicy が
+// 出力行から observation エントリーを作り、Harness 側の monitor_run レコードに 1 回だけ反映される
+// （observationSequence=1, notifiedThrough=1）。プロセス終了で stopReason='exited' として確定する。
 it('worker monitor policy delivers an observation entry the applier commits once', async () => {
   const r = await rig();
   const monitorId = 'execution-mon';
@@ -480,6 +523,9 @@ it('worker monitor policy delivers an observation entry the applier commits once
   expect(record.stopReason).toBe('exited');
 });
 
+// 【補足】本番と同じ種別ゲート（kindGated）がある場合でも、observation の通知用リソース（managed-input /
+// managed-admission）はセッションストアへ、ワーカーが付けたリソース ID のまま publish されることを確認。
+// コミット時のリソース検証はその ID の参照を確認するので、ID が変わると不整合になる。
 it('applies a live observation through the production kind gate, keeping the worker resource ids', async () => {
   const r = await rig({ kindGated: true });
   const monitorId = 'execution-mon-gated';
@@ -560,6 +606,8 @@ it('applies a live observation through the production kind gate, keeping the wor
   expect(record.run.state).toBe('settled');
   // The notification kinds must reach the session store under the worker's
   // explicit ids: the commit's resource closure verifies exactly those refs.
+  // 通知用の種別は、ワーカーが明示した ID のままセッションストアに届かなければならない:
+  // コミットのリソース閉包（resource closure）はまさにその参照を検証するため。
   for (const kind of ['managed-input', 'managed-admission']) {
     const index = sessionPublish.mock.calls.findIndex(
       ([published]) => published === kind,
@@ -573,9 +621,13 @@ it('applies a live observation through the production kind gate, keeping the wor
   }
 });
 
+// 【補足】パブリッシャー（Harness）が居ない間は held モードでエントリーを保持し、キャプチャを失敗扱いにしない。
+// 後から登録されると最も古い未確認エントリーから配信を再開し、同じキャプチャ（captureId）が継続する。
 it('keeps the capture in held mode while the publisher is unavailable and resumes on registration', async () => {
   // No publisher installed yet: the worker owns the capture and must not lose
   // it (the legacy RemoteShellCapture would failCapture on a lost publisher).
+  // まだパブリッシャーが登録されていない: キャプチャはワーカーが所有しており、失ってはならない
+  // （旧来の RemoteShellCapture なら、パブリッシャーを見失うと failCapture していた）。
   const r = await rig({ install: false });
   const prepared = await r.registry.prepare(
     r.request as Parameters<ManagedShellPublisherRegistry['prepare']>[0],
@@ -585,6 +637,8 @@ it('keeps the capture in held mode while the publisher is unavailable and resume
   await sink.write('stdout', Buffer.from('part1\n'));
   // Finishing the stream flushes a manifest revision while no publisher is
   // attached: the entry is retained in held mode, the capture is not lost.
+  // パブリッシャーが無い状態でストリームを終えると、マニフェストの改訂がフラッシュされる:
+  // そのエントリーは held モードで保持され、キャプチャは失われない。
   await sink.finish('stdout', true);
   expect(sink.run.deliveryMode).toBe('held');
   expect(sink.run.pendingCount).toBeGreaterThan(0);
@@ -592,6 +646,8 @@ it('keeps the capture in held mode while the publisher is unavailable and resume
 
   // A publisher registers (the Harness comes back): delivery resumes from the
   // oldest unacknowledged entry, the same capture continues.
+  // パブリッシャーが登録される（Harness が戻ってくる）と、最も古い未確認エントリーから配信が再開され、
+  // 同じキャプチャが継続する。
   expect((await r.install(1)).status).toBe(200);
   await sink.write('stderr', Buffer.from('part2\n'));
   await sink.finish('stderr', true);
@@ -627,6 +683,12 @@ it('keeps the capture in held mode while the publisher is unavailable and resume
   expect(manifest.captureId).toBe(prepared.identity.captureId);
 });
 
+// 【補足】Broker が使う observation-pull ルート（ロングポーリング）の挙動をまとめて検証:
+// 1. attached 中は待たずに即 status='attached'・エントリーなしを返す（Harness に直接 push しているため）。
+// 2. 古い世代からの detach は 409、現在の世代からの detach で held モードに切り替わる。
+// 3. 待機中の pull に新しい pull が来ると、古い方は 'superseded'（置き換えられた）で返る（待機者は常に 1 人）。
+// 4. held 中に出力が積まれると、waitMs（5 秒）を待たずに待機中の pull が起こされエントリーを返す。
+// 5. 次の pull の ackThrough で確認済み番号を伝えると、ワーカーはアウトボックスからそこまでを削除する。
 it('long-polls observation-pull while held, supersedes older waiters, returns attached when attached, and trims on ackThrough', async () => {
   const r = await rig({ install: true });
   const prepared = await r.registry.prepare(
@@ -643,6 +705,8 @@ it('long-polls observation-pull while held, supersedes older waiters, returns at
     'x-qwen-managed-lease-id': 'lease-a',
     'x-qwen-managed-lease-epoch': '1',
   };
+  // 【補足】afterSeq: この番号より後のエントリーを要求、ackThrough: ここまで受け取り済み（削除してよい）、
+  // waitMs: エントリーが無いときに待つ最大時間。
   const pull = async (
     afterSeq: number,
     ackThrough = 0,
@@ -665,11 +729,13 @@ it('long-polls observation-pull while held, supersedes older waiters, returns at
   };
 
   // Attached run returns immediately with status = attached and no entries.
+  // attached 中の実行は status = attached・エントリーなしで即座に返る。
   const whileAttached = await pull(0, 0, 5_000);
   expect(whileAttached['status']).toBe('attached');
   expect(whileAttached['entries']).toEqual([]);
 
   // Older generation detach is refused; matching generation switches to held.
+  // 古い世代の detach は拒否される。一致する世代の detach で held に切り替わる。
   expect((await r.install(2)).status).toBe(200);
   const staleDetach = await fetch(
     workerBase + MANAGED_SHELL_PUBLISHER_DETACH_ROUTE.path,
@@ -703,12 +769,14 @@ it('long-polls observation-pull while held, supersedes older waiters, returns at
   expect(sink.run.deliveryMode).toBe('held');
 
   // First long-poll waits; a second long-poll immediately supersedes the first.
+  // 1 つ目のロングポーリングは待機する。2 つ目のロングポーリングが即座に 1 つ目を置き換える。
   const olderPull = pull(0, 0, 5_000);
   await new Promise((resolve) => setTimeout(resolve, 25));
   const newerPull = pull(0, 0, 5_000);
   expect((await olderPull)['status']).toBe('superseded');
 
   // Writing output while held wakes the active long poll without waiting 5s.
+  // held 中に出力を書くと、5 秒待たずに有効なロングポーリングが起こされる。
   await sink.write('stdout', Buffer.from('staged-line\n'));
   await sink.finish('stdout', true);
   const batch = await newerPull;
@@ -719,11 +787,22 @@ it('long-polls observation-pull while held, supersedes older waiters, returns at
   expect(sink.run.pendingCount).toBe(1);
 
   // Next pull carries ackThrough = 1, trimming the outbox on the worker.
+  // 次の pull は ackThrough = 1 を運び、ワーカー側のアウトボックスを削る。
   const acked = await pull(1, 1, 0);
   expect(acked['ackedThrough']).toBe(1);
   expect(sink.run.pendingCount).toBe(0);
 });
 
+// 【補足】最も複雑なシナリオ: Harness の一時停止（suspension）をまたいでも欠落・重複が起きないことを確認する。
+// 1. エントリー 1（stdout）は世代 1 のパブリッシャーへ直接 push され適用される。
+// 2. 一時停止: 世代 1 を detach してパブリッシャーを閉じる。
+// 3. 停止中にエントリー 2（stderr）が積まれ、テストが Broker 役として pull → リソースを保存 → ステージし、ack する。
+// 4. 再接続前に terminal（エントリー 3）を積んでおく。世代 2 の登録直後にワーカーが即座に push するので、
+//    Harness がステージ済みエントリー 2 を流し込み中にエントリー 3 が届く「競合」を作る。
+// 5. 偽の Broker HTTP サーバー（publisher 中継、staged-deliveries の list / acknowledge）を立て、
+//    reattachAndDrainBackgroundDeliveries()（hosted-background-delivery-recovery.ts）で再接続と流し込みを行う。
+// 最終的に stdout/stderr 両方が 1 回ずつ記録され、ステージ行が ack されて空になることを検証する。
+// 冒頭の toolIntent イベントは、再接続処理が runtimeSessionId を引くための「ツール実行意図」記録を用意している。
 it('re-attaches before draining staged deliveries without gaps or duplicate commits across suspension', async () => {
   const r = await rig({ install: true });
   const runtimeSessionId = 'rt-session-1';
@@ -780,15 +859,19 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
   sink.setStarted(21);
 
   // Entry 1 lands directly on the first Harness publisher (generation 1).
+  // エントリー 1 は 1 つ目の Harness パブリッシャー（世代 1）に直接届く。
   await sink.write('stdout', Buffer.from('direct-1\n'));
   await sink.finish('stdout', true);
   // The direct push is an HTTP round trip plus a journal commit: wait for
   // its watermark instead of a fixed sleep a loaded runner can outrun.
+  // 直接 push は HTTP の往復 + ジャーナルのコミットなので、固定時間の sleep（負荷の高い CI では足りない
+  // ことがある）ではなく、そのウォーターマーク（lastApplied）を待つ。
   for (let waited = 0; waited < 5_000 && sink.run.lastApplied < 1; waited += 10)
     await new Promise((resolve) => setTimeout(resolve, 10));
   expect(sink.run.lastApplied).toBe(1);
 
   // Suspend: detach generation 1 and close the first Harness publisher.
+  // 一時停止: 世代 1 を detach し、1 つ目の Harness パブリッシャーを閉じる。
   const workerBase = `http://127.0.0.1:${(worker!.address() as { port: number }).port}`;
   const workerHeaders = {
     authorization: 'Bearer runtime-token',
@@ -813,6 +896,8 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
   // While suspended, worker produces stderr output (entry 2), which the Broker
   // pulls, stores resources into the Session resource store, and stages without
   // inline bytesBase64.
+  // 一時停止中にワーカーが stderr 出力（エントリー 2）を生成する。Broker はそれを pull し、リソースを
+  // セッションのリソースストアに保存し、インラインの bytesBase64 を外した形でステージする。
   await sink.write('stderr', Buffer.from('staged-2\n'));
   await sink.finish('stderr', true);
   const pullRes = await fetch(
@@ -854,6 +939,7 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
     stagedRows.push({ ...entry, resources: [] });
   }
   // Acknowledge stagedThrough = 2 to the worker.
+  // ワーカーへ stagedThrough = 2 を確認応答する。
   await fetch(workerBase + MANAGED_OBSERVATION_PULL_ROUTE.path, {
     method: 'POST',
     headers: workerHeaders,
@@ -870,6 +956,9 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
   // Also enqueue terminal (entry 3) in the worker's outbox BEFORE re-attach:
   // the moment registerPublisher(gen 2) lands, the worker immediately pushes
   // entry 3 while the Harness is still draining entry 2!
+  // 再接続の「前」に terminal（エントリー 3）もワーカーのアウトボックスに積んでおく:
+  // registerPublisher(世代 2) が届いた瞬間、Harness がまだエントリー 2 を流し込んでいる最中に、
+  // ワーカーは即座にエントリー 3 を push してくる！
   sink.setProcessResult({
     exitCode: 0,
     signal: null,
@@ -884,6 +973,8 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
 
   // Mock Broker HTTP server forwarding publisher re-attach to worker and
   // serving staged-deliveries:list + staged-deliveries:acknowledge.
+  // パブリッシャー再接続をワーカーへ中継し、staged-deliveries の list と acknowledge を提供する
+  // 偽の Broker HTTP サーバー。
   const ackedCalls: Array<{ executionCallId: string; throughSeq: number }> = [];
   const brokerApp = express();
   brokerApp.use(express.json());
@@ -922,6 +1013,8 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
     async (_req, res) => {
       // Delay list slightly so the worker's live push of entry 3 arrives at
       // the new publisher BEFORE staged entry 2 finishes draining.
+      // list の応答をわずかに遅らせ、ワーカーによるエントリー 3 のライブ push が、ステージ済みエントリー 2 の
+      // 流し込み完了「前」に新しいパブリッシャーへ届くようにする。
       await new Promise((resolve) => setTimeout(resolve, 30));
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -959,6 +1052,8 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
 
   // A second unsettled run whose binding's worker never prepared it: the
   // reload must not certify its binding as worker-owned.
+  // 2 つ目の未確定の実行。そのバインディングのワーカーはこれを prepare していない:
+  // リロード処理はそのバインディングをワーカー所有と認定してはならない。
   await r.orchestrator.admit({
     shellId: 'execution-other',
     ownerScopeId: r.key.sessionId,
@@ -970,6 +1065,8 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
     generation: '4',
   });
 
+  // 【補足】lane は Hosted シェルレーン（セッションごとの配信受け口の入れ物）を模したもの。
+  // reattachAndDrainBackgroundDeliveries() が新しい publisher と observationBindings をここに設定する。
   const lane: {
     publisher?: HostedShellPublisher;
     readonly resources: DurableToolResultResourceStore;
@@ -996,6 +1093,8 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
   publisher = lane.publisher;
   // The reload re-derives the observation ownership that dispatch records,
   // so the Session can suspend again with the run still live.
+  // リロード処理は dispatch 時に記録される観測の所有関係を導き直すので、実行が生きたままでも
+  // セッションは再び一時停止できる。（binding-b は prepare されていないので含まれない）
   expect(lane.observationBindings).toEqual(new Set(['binding-a@1']));
 
   const envelope = await envelopePromise;
@@ -1018,6 +1117,8 @@ it('re-attaches before draining staged deliveries without gaps or duplicate comm
   expect(stderr.byteLength).toBe(Buffer.byteLength('staged-2\n'));
 });
 
+// 【補足】ここから下は HTTP サーバー（ワーカー側 Registry）を介さず、配信の部品を直接使う単体テスト。
+// workerIdentity(): WorkerBackgroundCaptureSink に渡すキャプチャ識別情報（テスト用の固定値＋ランダム ID）。
 function workerIdentity(executionCallId: string) {
   return {
     tenantId: 'tenant-a',
@@ -1032,7 +1133,9 @@ function workerIdentity(executionCallId: string) {
   };
 }
 
-/** A Harness delivery endpoint that answers each push with `status`. */
+/** A Harness delivery endpoint that answers each push with `status`. （各 push に `status` で応答する Harness 側配信エンドポイントの偽物） */
+// 【補足】push されたリクエストのサイズ（sizes）と、200 で受理したエントリー番号の組（applied）を記録する。
+// status にはエントリー番号の配列を受け取り HTTP ステータスを返す関数を渡し、失敗や遅延を自由に再現できる。
 async function deliveryEndpoint(
   status: (seqs: number[]) => number | Promise<number>,
 ) {
@@ -1071,6 +1174,7 @@ async function deliveryEndpoint(
   };
 }
 
+// 【補足】プロセスが終了コード 0・出力なしで終了したことをシンクに記録するヘルパー。
 function exited(sink: WorkerBackgroundCaptureSink): void {
   sink.setProcessResult({
     exitCode: 0,
@@ -1084,6 +1188,8 @@ function exited(sink: WorkerBackgroundCaptureSink): void {
   });
 }
 
+// 【補足】テスト用の WorkerMonitorPolicy を作るヘルパー。maxEvents: 通知の最大回数、
+// terminate: 上限到達時などにプロセスを止めるため呼ばれるコールバック。
 function monitorPolicy(
   run: BackgroundDeliveryRun,
   maxEvents: number,
@@ -1104,6 +1210,9 @@ function monitorPolicy(
   );
 }
 
+// 【補足】1 回の push のサイズ計算は、エントリー本体だけでなく JSON の外枠や区切り文字まで含めた
+// 「シリアライズ後のリクエスト全体」で行い、MANAGED_DELIVERY_REQUEST_LIMIT_BYTES を超えないことを確認。
+// 2,500 件の観測を積み、複数回の push に分割されても全件が順番どおり届くことも確認する。
 it('sizes a push batch by its serialized request, wrapper and separators included', async () => {
   const harness = await deliveryEndpoint(() => 200);
   const run = new BackgroundDeliveryRun('execution-batch', '1', 'monitor_run');
@@ -1122,6 +1231,8 @@ it('sizes a push batch by its serialized request, wrapper and separators include
   );
 });
 
+// 【補足】古い Harness への push が応答待ちの間に新しい Harness が attach した場合、配信は新しい方へ引き継がれる。
+// また、Harness が接続中に Broker 側から ack が来ても、Harness が適用していないエントリーは削除しない。
 it('hands an in-flight push to a newer attach and keeps what the Broker staged meanwhile', async () => {
   let failOld: ((code: number) => void) | undefined;
   const old = await deliveryEndpoint(
@@ -1138,6 +1249,8 @@ it('hands an in-flight push to a newer attach and keeps what the Broker staged m
   await vi.waitFor(() => expect(failOld).toBeDefined());
   // A staging acknowledgement while a Harness holds the publisher must not
   // trim an entry that Harness never applied.
+  // Harness がパブリッシャーを保持している間のステージング側の確認応答は、その Harness が
+  // 適用していないエントリーを削ってはならない。
   const pulled = await run.pullForStage({ afterSeq: 1, ackThrough: 1 });
   expect(pulled.status).toBe('attached');
   expect(run.pendingCount).toBe(1);
@@ -1148,6 +1261,8 @@ it('hands an in-flight push to a newer attach and keeps what the Broker staged m
   expect(fresh.applied.flat()).toEqual([1]);
 });
 
+// 【補足】push が失敗（500）すると held モードに落ちるが、バックグラウンドで再試行を続ける。その間に Broker が
+// pull・ack しても、その Harness に未配信のエントリーは削除せず、Harness が回復したら配信して attached に戻る。
 it('retries a failed push while held and never trims what that Harness still owes', async () => {
   let refuse = true;
   const harness = await deliveryEndpoint(() => (refuse ? 500 : 200));
@@ -1168,6 +1283,9 @@ it('retries a failed push while held and never trims what that Harness still owe
   run.close();
 });
 
+// 【補足】出力が少しずつ来て部分フラッシュ（flushPartial）が 70 回起きても、ページの上限を超えて壊れず、
+// 1 ページ・70 セグメントの完全なキャプチャになることを確認。中間のマニフェストはエントリーに乗せた時点で
+// 不要になるため、ワーカーに残るリソースは最終マニフェストだけになる。
 it('keeps a background stream healthy across more idle partial flushes than the page bound', async () => {
   const run = new BackgroundDeliveryRun('execution-ticks', '1', 'child_run');
   const sink = new WorkerBackgroundCaptureSink(
@@ -1196,11 +1314,15 @@ it('keeps a background stream healthy across more idle partial flushes than the 
   ).toEqual([70]);
   // Every revision rides an enqueued entry, so the worker keeps only the
   // final manifest the capture reads back.
+  // どの改訂も積まれたエントリーに乗るので、ワーカーが保持し続けるのはキャプチャが読み戻す
+  // 最終マニフェストだけ。
   expect(
     sink.resources.since(-1).map((resource) => resource.ref.resourceId),
   ).toEqual([envelope.capture!.manifest!.resourceId]);
 });
 
+// 【補足】Monitor の observation エントリーには通知用リソース（managed-input / managed-admission）だけを載せ、
+// 大きなキャプチャ出力（128KiB の本文）は output エントリー側に分けることを確認（通知が肥大化しない）。
 it('keeps capture output out of monitor observation entries', async () => {
   const run = new BackgroundDeliveryRun(
     'execution-mon-out',
@@ -1232,6 +1354,9 @@ it('keeps capture output out of monitor observation entries', async () => {
   ]);
 });
 
+// 【補足】デッドロック回避の検証: maxEvents=1 に達して terminate が呼ばれるが、その terminate は
+// 「この finalize の完了」を待つ実装になっている。finalize が terminate を待つと互いに待ち合って固まるので、
+// 2 秒以内に確定する（'hung' にならない）ことを Promise.race で確かめる。
 it('settles a Monitor whose tail reaches maxEvents without waiting on its own completion', async () => {
   const run = new BackgroundDeliveryRun(
     'execution-mon-tail',
@@ -1243,6 +1368,7 @@ it('settles a Monitor whose tail reaches maxEvents without waiting on its own co
     run,
   );
   // terminate resolves with the unit's completion, which is this finalize.
+  // terminate は実行単位の完了とともに解決する。その完了とは、まさにこの finalize のこと。
   const unit: { completion?: Promise<unknown> } = {};
   sink.attachMonitorPolicy(
     monitorPolicy(run, 1, async () => {
@@ -1272,6 +1398,8 @@ it('settles a Monitor whose tail reaches maxEvents without waiting on its own co
   });
 });
 
+// 【補足】maxEvents=1 で 1 件目の通知後に停止した場合、改行で終わっていない末尾（'second'）を
+// 追加の observation として出さず（上限超過になるため）、terminal の停止理由は max_events になることを確認。
 it('drops the tail window after a max_events stop instead of exceeding the quota', async () => {
   const run = new BackgroundDeliveryRun(
     'execution-mon-quota',

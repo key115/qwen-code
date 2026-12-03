@@ -18,7 +18,16 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: テスト用ユーティリティ SchedulerHold（単一スレッドのスケジューラーの
+// 唯一のスレッドを「わざと塞いで」おき、テスト側が好きなタイミングで解放できる仕組み）自体のテスト。
+// - SchedulerHold は HostedSessionRelayFaultGatesIT や HostedAutomationFaultGatesIT などで、
+//   「スケジュール済みの処理がまだ走っていない瞬間」を再現するために使われる。
+// - ここでは、(1) 正しく塞いで解放できること、(2) 塞ぐのに失敗したり (3) 呼び出し元が割り込まれたり
+//   しても、後でスレッドを永久に占有しない（テストがハングしない）ことを確認する。
+// - 各テストの @Timeout(15) は、万一スレッドが塞がったままになってもテストを 15 秒で打ち切る保険。
 class SchedulerHoldTest {
+    // 【補足】正常系: hold() の後に投入した probe タスクは 200ms 待っても実行されない（スレッドが塞がれている）。
+    // release.countDown() で解放すると probe が実行される。
     @Test
     @Timeout(15)
     void parksTheOnlyThreadUntilReleased() throws Exception {
@@ -35,6 +44,9 @@ class SchedulerHoldTest {
         }
     }
 
+    // 【補足】先に busy タスクがスレッドを占有しているため、hold() は 200ms 以内にスレッドを取れず
+    // AssertionError で失敗する。その後 busy を終わらせたとき、キューに残っていた保持タスクが
+    // スレッドを塞がずにすぐ戻り、次の probe が実行されることを確認する。
     @Test
     @Timeout(15)
     void aHoldThatNeverTookLeavesTheThreadFree() throws Exception {
@@ -65,6 +77,9 @@ class SchedulerHoldTest {
         }
     }
 
+    // 【補足】hold() を呼んだスレッド（caller）が、保持タスクの開始を待っている間に割り込まれるケース。
+    // caller は InterruptedException で終わり、その後 busy を解放してもスケジューラーのスレッドが
+    // 塞がれたままにならないこと（probe が実行されること）を確認する。
     @Test
     @Timeout(15)
     void anInterruptedHoldLeavesTheThreadFree() throws Exception {

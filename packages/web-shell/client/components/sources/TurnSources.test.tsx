@@ -18,6 +18,23 @@ import { MessageList } from '../MessageList';
 import type { Message } from '../../adapters/types';
 import { getSourceEntries } from './sourceEntries';
 
+// 【補足】このファイルの役割: アシスタント回答の下に出る「N sources」ボタン（./TurnSources.tsx）と、
+// それを組み込む AssistantMessage / MessageList / WebShellTranscript の結合テスト。主な検証観点:
+// - 表示: ターンごとの情報源件数、フッター（コピーボタン等の行）への配置、脚注（footnote）との区別
+// - 性能: ストリーミング中に過去ターンの情報源を再計算・アイコン再取得しないこと（メモ化）
+// - キーボード/フォーカス: 項目を開いた後のフォーカス復帰、Shadow DOM 内のポータル対応
+// - 安全性: ホスト（埋め込み先アプリ）が返すアイコン URL の検証と例外の封じ込め
+// - データ: 情報源の到着・消失や参照（references）の変化に追従して再描画されること
+
+// 【補足】共通の固定データとヘルパー:
+// - web / file: URL 型とワークスペースファイル型の情報源。entries はその 2 件から作ったパネル用一覧。
+// - selector: 「N sources」ボタン、popup: 開いたときの情報源一覧ポップオーバーの CSS セレクタ。
+// - render: 初回だけ描画先 div と React ルートを作り、以後は同じルートに再描画する（props 変更の再現）。
+//   I18nProvider で英語表示に固定し、文言（'1 source' 等）で検証できるようにしている。
+// - click: 要素が存在することを確認してから act() 内でクリックする。
+// - mask: ボタン内のアイコン要素の CSS mask-image（アイコン画像 URL が入る）を読む。
+// afterEach で描画・偽タイマー・モック（vi.restoreAllMocks）をすべて元に戻す。
+
 const web: SessionSource = {
   id: 'web',
   title: 'Web source',
@@ -64,6 +81,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 【補足】ストリーミング中（回答テキストが少しずつ伸びる）に、確定済みの過去ターンの情報源を
+// 読み直したりアイコン関数を呼び直したりしないことを確認する（毎回の再計算は長い会話で重くなるため）。
+// 仕組み: locator を getter にして読み取りを readLocator モックで数え、アイコン関数 icon も数える。
+// 最初の描画後にカウンタをリセットし、テキストだけ変えて 2 回再描画しても、どちらも呼ばれないことを検証する。
+// StrictMode（開発時に描画を二重実行するモード）でも成り立つことを確認している。
 it('does not revisit historical sources or redraw their icons for streaming text', async () => {
   vi.useFakeTimers();
   const readLocator = vi.fn(() => web.locator);
@@ -116,6 +138,14 @@ it('does not revisit historical sources or redraw their icons for streaming text
   expect(icon).not.toHaveBeenCalled();
 });
 
+// 【補足】上のテストとは逆に、結果に影響する入力が変わったときはメモ化を破棄して再計算することを確認する。
+// 初期状態: ターン 'first' には references 経由で web、record_source 経由で file → '2 sources'。
+// 変更ごとの期待値:
+// - inventory（情報源一覧）を空に → 0 件でボタン自体が消える
+// - references を空に → record_source 由来の file だけ
+// - session を別 ID に → references が対象外になり file だけ
+// - workspace（cwd）を別に → ワークスペースファイルの locator が照合されず web だけ
+// 最後のアイコン関数呼び出しの引数（情報源リスト）も期待どおりかを確認している。
 it.each([
   ['inventory', []],
   ['references', [file.id]],
@@ -188,6 +218,9 @@ it.each([
   },
 );
 
+// 【補足】本文に脚注が無くても、実際の情報源があればボタンを出すこと。ボタンはコピーボタンと同じ
+// フッター行に並ぶ。クリックで一覧が開き、脚注カードではなく情報源の行が並び、行を押すと
+// onSourceOpen に該当エントリが渡されることを確認する。
 it('shows real source entries on a report without footnotes and reuses its open action', () => {
   const open = vi.fn();
   render(
@@ -212,6 +245,8 @@ it('shows real source entries on a report without footnotes and reuses its open 
   expect(open).toHaveBeenCalledWith(entries[0]);
 });
 
+// 【補足】一覧の項目を開いた後、ポップオーバーが閉じてフォーカスがボタン（trigger）へ戻ること。
+// キーボード利用者がフォーカスを見失わないようにするためのアクセシビリティ要件。
 it('returns keyboard focus to the trigger after activating a source', () => {
   const open = vi.fn();
   render(
@@ -234,6 +269,13 @@ it('returns keyboard focus to the trigger after activating a source', () => {
   expect(document.activeElement).toBe(trigger);
 });
 
+// 【補足】Esc キー、または項目の選択でポップオーバーを閉じた後の、ホバー挙動の検証。手順:
+// 1. ホバー → 離脱（250ms 経過）で閉じることをまず確認（閉じる遅延は 200ms）。
+// 2. フォーカスで開き、行にフォーカス → Esc / クリックで閉じ、フォーカスはボタンへ戻る。
+// 3. その後ホバーで開き、離れると閉じる（フォーカスがボタンに残っていても閉じる）ことを 2 回確認。
+//    フォーカス復帰直後の状態が「開きっぱなし」として扱われないことが要点。
+// 4. 一度 blur → 再フォーカスすると通常のフォーカスとして扱われ、ホバーを離れても開いたままになる。
+// pointerover/pointerout は MouseEvent で代用し、relatedTarget で「body へ出た」ことを表している。
 it.each(['Escape', 'source activation'])(
   'dismisses re-hovered sources after %s without losing keyboard focus',
   (action) => {
@@ -299,6 +341,8 @@ it.each(['Escape', 'source activation'])(
   },
 );
 
+// 【補足】ホスト側の onSourceOpen がフォーカスを別の要素（プレビュー画面など）へ移した場合は、
+// それを尊重してボタンへフォーカスを奪い返さないこと。
 it('preserves focus when the host moves it into the source preview', () => {
   const target = document.createElement('button');
   document.body.append(target);
@@ -324,6 +368,9 @@ it('preserves focus when the host moves it into the source preview', () => {
   }
 });
 
+// 【補足】Web Shell が Shadow DOM 内に埋め込まれ、ポップオーバーがシャドウルート内のポータルに
+// 描画されるケース。document.activeElement はシャドウホスト（host）しか返さないため、
+// シャドウ内部まで見てフォーカスを判定・復帰できているかを確認する。
 it('returns focus after activating a source inside a shadow portal', () => {
   const host = document.createElement('div');
   document.body.append(host);
@@ -355,6 +402,8 @@ it('returns focus after activating a source inside a shadow portal', () => {
   }
 });
 
+// 【補足】ターンの情報源が無いとき、脚注の数を代わりに「N sources」として出さないこと。
+// 脚注は本文内の脚注トリガー（'2'）として表示されるだけで、情報源ボタンとは別物。
 it('never substitutes footnote counts when turn sources are absent', () => {
   render(
     <AssistantMessage
@@ -371,6 +420,9 @@ it('never substitutes footnote counts when turn sources are absent', () => {
   ).toBeNull();
 });
 
+// 【補足】カスタマイズの情報源アイコン関数（getAssistantSourcesIcon）にはターンの全情報源リストが渡り、
+// その戻り値がボタンのアイコンに使われる。本文中の脚注アイコン（getInlineFootnoteIcon）とは独立しており、
+// 互いの設定が混ざらないことを確認する（脚注用の位置補正クラス -translate-y-px も付かない）。
 it('passes the full source list to its icon callback independently of inline footnote icons', () => {
   const icon = vi.fn<WebShellSourceIconResolver>(() => '/source-icon.svg');
   const inline = vi.fn(() => '/inline-icon.svg');
@@ -402,6 +454,9 @@ it('passes the full source list to its icon callback independently of inline foo
   ).toContain('/inline-icon.svg');
 });
 
+// 【補足】ホストが返すアイコン値が未指定・空、または危険な URL（javascript: スキーム、data: の SVG）の場合は
+// 採用せず、既定アイコン（カスタマイズ無しで描画したときと同じ mask-image）にフォールバックすること。
+// 任意の URL を CSS に流し込むとスクリプト実行や偽装表示のリスクがあるための安全策。
 it.each([
   undefined,
   null,
@@ -431,6 +486,8 @@ it.each([
   expect(mask()).toBe(fallback);
 });
 
+// 【補足】ホストのアイコン関数が例外を投げても画面全体を壊さない（例外を握りつぶして既定アイコン）こと。
+// さらに、一覧を開いている最中に情報源が 0 件になったら、ボタンと開いていたポップオーバーの両方が消えること。
 it('contains icon exceptions and removes an open source view when the list disappears', () => {
   const customization = {
     getAssistantSourcesIcon: () => {
@@ -454,6 +511,10 @@ it('contains icon exceptions and removes an open source view when the list disap
   expect(document.querySelector(popup)).toBeNull();
 });
 
+// 【補足】トランスクリプト全体（WebShellTranscript）での検証。各ターンの情報源はそのターンにだけ表示され、
+// 途中の assistant ブロック（'step'）や thinking ではなく、ターンの最終回答にだけボタンが付く。
+// 別セッション（'foreign'）の参照は無視されるので、結果は ['1 source', '2 sources'] になる。
+// block はトランスクリプトのブロックを作るヘルパー（必要最小限のフィールドだけ持たせて型アサーション）。
 it('keeps read-only source data scoped to its turn and renders the footer only on final answers', () => {
   const block = (
     id: string,
@@ -495,6 +556,8 @@ it('keeps read-only source data scoped to its turn and renders the footer only o
   ).toEqual(['1 source', '2 sources']);
 });
 
+// 【補足】メッセージ行はキャッシュ（メモ化）されているが、情報源一覧があとから届いたり消えたりしたときは、
+// ユーザー操作なしで行が再描画されることを確認する（0 件 → 1 件 → 0 件）。
 it('updates cached message rows after sources arrive without another user interaction', () => {
   const blocks = [
     {

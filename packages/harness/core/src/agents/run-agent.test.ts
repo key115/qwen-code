@@ -5,6 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: agents/run-agent.ts の単体テスト（vitest）。
+// 対象は主に 3 つの公開関数:
+//   - buildAgentWorktreeSlug(): サブエージェント用 git worktree 名（slug）の生成
+//   - resolveAgentModel(): サブエージェントが使うモデルの決定（環境変数・呼び出し時指定・定義・親モデルの優先順位）
+//   - runAgent(): サブエージェント 1 回分のライフサイクル（worktree 作成→フック→実行→進捗/SDK イベント→
+//     トランスクリプト保存→終了理由の決定→後始末）
+// runAgent() の本番呼び出し元は agents/subagent-tool.ts（Agent ツール）と agents/local-agent-runner.ts。
+// 実際の LLM 通信は行わず、run-subagent.ts の runSubagent()（通常パス）と core/forkedAgent.ts の
+// runForkedAgent()（fork パス）を vi.mock で差し替え、「runAgent() がそれらへ何を渡し、返り値をどう扱うか」を検証する。
+// 【補足】vitest の vi.mock() は Java の Mockito と違い「モジュール単位」で import 先を差し替える。
+// vi.mock の呼び出しはファイル先頭へ自動的に巻き上げ（hoist）られるため、import 文より後に書いてあっても先に効く。
+
 import { readGitHead, resolveGitRepositoryLayout } from '../utils/gitUtils.js';
 import { runLogger } from '../utils/runLogger.js';
 import { getSessionTranscriptPath } from '../services/transcript-paths.js';
@@ -90,13 +102,21 @@ import {
   type WorktreeCreationReservation,
 } from '../services/worktree/creationReservation.js';
 
+// 【補足】ここから下はモック定義。共通方針は「本物の実装を importOriginal() で読み込み、
+// テストで制御したい関数だけを vi.fn() に置き換える」こと（部分モック）。
+// git の HEAD 読み取り・リポジトリ構成の解決は実 git を叩かないようにモック化する。
 vi.mock('../utils/gitUtils.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../utils/gitUtils.js')>()),
   readGitHead: vi.fn(),
   resolveGitRepositoryLayout: vi.fn(),
 }));
 
+// 【補足】fork パスで呼ばれる runForkedAgent() の差し替え先。下の vi.mock('../core/forkedAgent.js') から
+// 遅延呼び出し（(...args) => mockRunForkedAgent(...args)）されるので、hoist されなくても参照できる。
 const mockRunForkedAgent = vi.fn();
+// 【補足】worktree 操作（作成・削除・古い worktree の掃除・変更有無の確認・プロジェクトルート探索）のモック群。
+// vi.mock のファクトリはファイル先頭へ巻き上げられて実行されるため、ファクトリ内で参照する変数は
+// vi.hoisted() で同じく巻き上げておく必要がある（普通の const だと「初期化前に参照」エラーになる）。
 const worktreeServiceMocks = vi.hoisted(() => ({
   createAgentWorktree: vi.fn(),
   removeAgentWorktree: vi.fn(),
@@ -118,6 +138,9 @@ vi.mock('../services/worktreeService.js', async (importOriginal) => {
   };
 });
 
+// 【補足】サブエージェント用のツールレジストリ／システムプロンプト構築（agent-setup.ts）をモック化。
+// 本物は MCP・スキル・権限設定などを読み込んで重いため、Read/Bash の 2 ツールだけを持つ最小のレジストリを返す。
+// schedulerContext は「親の context に子のツールレジストリを差し込んだもの」で、runSubagent() へ渡される。
 vi.mock('./agent-setup.js', () => ({
   buildSubagentRegistries: vi.fn(async (_definition, context) => {
     const toolRegistry = {
@@ -137,6 +160,8 @@ vi.mock('./agent-setup.js', () => ({
   ]),
 }));
 
+// 【補足】サブエージェントの会話履歴（サイドチェーン・トランスクリプト、JSONL ファイル）の書き込みをモック化し、
+// ディスクへ書かずに「どんな引数で記録が呼ばれたか」だけを確認できるようにする。
 vi.mock('../services/subagent-transcript.js', async (importOriginal) => ({
   ...(await importOriginal<
     typeof import('../services/subagent-transcript.js')
@@ -150,11 +175,15 @@ vi.mock('../services/subagent-transcript.js', async (importOriginal) => ({
   writeSubagentMetadata: vi.fn(async () => {}),
 }));
 
+// 【補足】バックグラウンドタスクの永続レコード（再開用の状態ファイル）の更新・完了をモック化。
+// 「セッション永続化が無効なら呼ばれないこと」「ログより後に呼ばれること」などの呼び出し順検証に使う。
 vi.mock('./agent-task-runtime.js', () => ({
   completeAgentTaskRecord: vi.fn(async () => {}),
   updateAgentTaskRecord: vi.fn(async () => {}),
 }));
 
+// 【補足】エージェント定義の skills（事前読み込みスキル）を展開する処理をモック化。
+// スキル本文は空文字、プロンプトは「Base directory for this skill: <skillRoot>」の固定書式にして検証しやすくする。
 vi.mock('../skills/inlineSkillActivation.js', async (importOriginal) => ({
   ...(await importOriginal<
     typeof import('../skills/inlineSkillActivation.js')
@@ -169,6 +198,9 @@ vi.mock('../skills/inlineSkillActivation.js', async (importOriginal) => ({
   ),
 }));
 
+// 【補足】fork（親の会話文脈を引き継いだ子エージェント）用のヘルパーをモック化。
+// 指示文のラップ結果を 'wrapped fork directive: ...' に固定し、wrapWithParentToolSchemas は
+// 子のレジストリをそのまま返す（親のツールスキーマを被せる処理を無効化）。
 vi.mock('./fork-subagent.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./fork-subagent.js')>()),
   FORK_QUERY_SOURCE: 'fork-query',
@@ -182,6 +214,8 @@ vi.mock('./fork-subagent.js', async (importOriginal) => ({
   ),
 }));
 
+// 【補足】fork 時に親の会話履歴から子へ渡すメッセージ列を作る処理。'parent context' という
+// 1 件の user メッセージを返す固定値にし、子へ何が渡ったかをテストで判別できるようにする。
 vi.mock('../utils/forkContextUtils.js', () => ({
   buildForkContextMessages: vi.fn(() => [
     {
@@ -196,6 +230,8 @@ vi.mock('./registry/agentRegistry.js', () => ({
   getModelConfigAlias: vi.fn(() => 'agent:test'),
 }));
 
+// 【補足】AsyncLocalStorage ベースの「現在どのエージェントの中で実行中か」という文脈管理をモック化。
+// runWithAgentContext は渡された関数をそのまま実行するだけにする（文脈の切り替えは本テストの対象外）。
 vi.mock('../utils/agentContext.js', () => ({
   getAgentContext: vi.fn(() => undefined),
   runWithAgentContext: vi.fn(async (_ctx, fn: () => unknown) => await fn()),
@@ -206,6 +242,8 @@ vi.mock('../hooks/sessionHooks.js', () => ({
   registerFrontmatterHooks: vi.fn(),
 }));
 
+// 【補足】最重要のモック。通常パスで実際に LLM とやり取りする runSubagent() を空の vi.fn() にし、
+// 各テストが mockResolvedValueOnce / mockImplementation で「サブエージェントの実行結果」を自由に決める。
 vi.mock('./run-subagent.js', () => ({
   runSubagent: vi.fn(),
 }));
@@ -219,6 +257,9 @@ vi.mock('../utils/task/diskOutput.js', async (importOriginal) => ({
   flushTaskOutput: vi.fn(async () => {}),
 }));
 
+// 【補足】モデルカタログ（ModelProviderManager）を、実際のプロバイダー設定を読まないテスト用サブクラスに差し替える。
+// getModel(key) はどんなキーでもテスト用モデルを返し、listModels() は 'default-model' 1 件だけを返す。
+// resolveAgentModel() のテストでは、さらに vi.spyOn で getModel/listModels の戻り値を個別に上書きする。
 vi.mock('../provider/impl/modelProviderManager.js', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -241,6 +282,8 @@ vi.mock('../provider/impl/modelProviderManager.js', async (importOriginal) => {
   return { ...actual, ModelProviderManager: TestManager };
 });
 
+// 【補足】テスト用の最小エージェント定義（名前 'explore'）。model: 'inherit' は「親のモデルを使う」の意味。
+// maxTurns: 3 / maxTimeMinutes: 1 は、既定値（150 ターン）と区別できるようにわざと小さくしている。
 function createDefinition(): LocalAgentDefinition {
   return {
     kind: 'local',
@@ -259,6 +302,13 @@ function createDefinition(): LocalAgentDefinition {
   };
 }
 
+// 【補足】runAgent() に渡す親エージェントの実行文脈（AgentLoopContext）の偽物を作る。
+// - config: プロジェクトルート '/project'、セッション ID 'session-1'、アクティブモデル 'active-model' などを返す。
+//   sessionPersistence=false にすると、トランスクリプトやタスクレコードを保存しない一時セッションを模擬できる。
+// - toolRegistry: 'Read' ツールだけを返す（進捗表示の「Reading package.json」生成の検証用）。
+// - getConversationMessages: 親会話の user/assistant 1 往復（fork テストで「親履歴を子に渡すか」を確認する素材）。
+// 最後の `as unknown as AgentLoopContext` は、本物のインターフェースの一部しか実装していない
+// オブジェクトを型チェック上だけ通すための二段キャスト（Java の強制キャストに近いが実行時チェックは無い）。
 function createContext(sessionPersistence = true): AgentLoopContext {
   const workspaceContext = {
     addDirectory: vi.fn(),
@@ -361,7 +411,10 @@ function createContext(sessionPersistence = true): AgentLoopContext {
   } as unknown as AgentLoopContext;
 }
 
+// 【補足】worktree 名（slug）は git のブランチ名・ディレクトリ名にもなるため、長さ上限と使用可能文字の制約がある。
+// ここでは「長い名前」「非 ASCII 名」でも validateWorktreeSlug() を通る slug が作られることを確認する。
 describe('buildAgentWorktreeSlug', () => {
+  // 【補足】ワークフロー由来のカスタムエージェント名でも上限内に収まり、agentId 末尾の 16 進 8 桁が接尾辞になること。
   it('keeps workflow custom agent worktree slugs under the git limit', () => {
     const slug = buildAgentWorktreeSlug(
       'workflow-regression-agent',
@@ -373,6 +426,8 @@ describe('buildAgentWorktreeSlug', () => {
     expect(() => validateWorktreeSlug(slug)).not.toThrow();
   });
 
+  // 【補足】非常に長いエージェント名は「名前部分」だけを切り詰め、一意性を保つ接尾辞（-90abcdef）は必ず残すこと。
+  // 切り詰め後の長さがちょうど上限になることも確認する。
   it('truncates very long agent names before appending the unique suffix', () => {
     const slug = buildAgentWorktreeSlug(
       `very-long-agent-name-${'segment-'.repeat(40)}`,
@@ -385,6 +440,8 @@ describe('buildAgentWorktreeSlug', () => {
     expect(() => validateWorktreeSlug(slug)).not.toThrow();
   });
 
+  // 【補足】日本語/中国語・空白・'/' を含む名前は安全な文字だけに整形される（'代码' は除去、空白と '/' は '-'）。
+  // agentId に 16 進接尾辞が無い場合は agentId の SHA-256 から 8 桁を作る。
   it('sanitizes agent names that are not valid worktree slug segments', () => {
     const slug = buildAgentWorktreeSlug(
       '代码 Reviewer / v2',
@@ -397,7 +454,17 @@ describe('buildAgentWorktreeSlug', () => {
   });
 });
 
+// 【補足】runAgent()（とその前段の resolveAgentModel()）の振る舞いをまとめて検証するメインの describe。
 describe('runAgent', () => {
+  // 【補足】実プロセスを使う低速テスト。Windows では動かず、ローカルでは QWEN_RUN_SLOW_TESTS=1 か CI 環境のときだけ実行する。
+  // 検証内容: 2 つのサブエージェント（'exiting' と 'sibling'）が、それぞれバックグラウンドの
+  // シェル（sleep 45）と Monitor ツールを起動する。'exiting' だけを終了させたとき、
+  //   1. 'exiting' が所有するシェル/Monitor の実プロセスだけが kill される（process.kill(pid, 0) が ESRCH）
+  //   2. 'sibling' のものは生き残る（所有者 ownerAgentId 単位での後始末になっている）
+  //   3. 'exiting' 宛ての待ちコマンドがキューに残らず、task_updated(status: killed) の SDK イベントが出る
+  //   4. 最後に 'sibling' も終了すれば、そちらのプロセスも片付く
+  // これが無いと、サブエージェント終了後もバックグラウンドプロセスが孤児として残り続ける（リソースリーク）。
+  // 【補足】gates / release は「各エージェントをテスト側の合図まで終了させない」ための手動制御の Promise。
   it.skipIf(
     process.platform === 'win32' ||
       (process.env['QWEN_RUN_SLOW_TESTS'] !== '1' &&
@@ -580,6 +647,13 @@ describe('runAgent', () => {
       }
     },
   );
+  // 【補足】拡張機能（extension）向けの完了通知コールバック onExtensionResult の検証。
+  // - 渡されるのは選別された 10 項目の「事実」だけで、プロンプト本文（'private prompt'）などは含まない
+  //   （拡張機能へ機密情報を漏らさないため）。
+  // - オブジェクトは凍結（Object.freeze）されていて拡張機能側から書き換えられない。
+  // - throws=true のケースでは、コールバックが例外を投げても runAgent() 自体は失敗しないこと。
+  // 【補足】it.each([false, true]) は引数の各値で同じテストを繰り返す（JUnit の @ParameterizedTest に相当）。
+  // テスト名の %s にその値が入る。
   it.each([false, true])(
     'delivers only selected subagent completion facts and ignores callback failure (%s)',
     async (throws) => {
@@ -643,6 +717,12 @@ describe('runAgent', () => {
       expect(Object.isFrozen(facts)).toBe(true);
     },
   );
+  // 【補足】各テストの前準備:
+  //   1. 一時ディレクトリを設定ホーム（~/.qwen 相当）として使い、本物のホームディレクトリを汚さない
+  //   2. 全モックの呼び出し履歴をクリアし、git/worktree 系のモックに「非 worktree・変更なし・削除成功」の既定値を設定
+  //   3. 前のテストで溜まった SDK イベントを drainSubagentSdkEvents で捨てる
+  //   4. fork パス用の runForkedAgent() は 'done' を返す既定値にする
+  // afterEach で設定ホームの上書き解除・一時ディレクトリ削除・vi.stubEnv で差し替えた環境変数の復元を行う。
   let configHome: string;
   beforeEach(() => {
     configHome = mkdtempSync(join(tmpdir(), 'run-agent-config-'));
@@ -683,6 +763,9 @@ describe('runAgent', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】ここから resolveAgentModel()（モデル決定）のテスト群。優先順位は
+  // 「pinToParentModel → 環境変数 ENV_SUBAGENT_MODEL → 呼び出し時指定 → 定義の model → 親モデル」。
+  // 環境変数（プロセス全体の設定）は、Agent ツール呼び出し時の個別指定よりも優先されること。
   it('gives the process-wide subagent model precedence over an invocation override', async () => {
     const context = createContext();
     vi.stubEnv(ENV_SUBAGENT_MODEL, 'environment-model');
@@ -692,6 +775,10 @@ describe('runAgent', () => {
     ).toBe('environment-model');
   });
 
+  // 【補足】定義が 'inherit' のとき、CLI 起動時の基本モデル（'ultimate'）ではなく、
+  // この Agent ツール呼び出しを発生させた親リクエストのモデル（第 4 引数 parentModel='auto'）を引き継ぐこと。
+  // 直近スナップショット（'previous-request-model'）よりも parentModel が優先される点も確認している。
+  // 【補足】Object.defineProperty は、型上オプショナルなメソッド getCacheSafeQuerySnapshot を後付けするために使っている。
   it('inherits the triggering parent request model instead of the CLI base model', async () => {
     const context = createContext();
     vi.mocked(context.config.getModel).mockReturnValue('ultimate');
@@ -706,6 +793,7 @@ describe('runAgent', () => {
     ).toBe('auto');
   });
 
+  // 【補足】parentModel が渡されない場合は、親の直近クエリのスナップショットのモデル（'auto'）にフォールバックすること。
   it('falls back to the parent query snapshot when no tool model is available', async () => {
     const context = createContext();
     vi.mocked(context.config.getModel).mockReturnValue('ultimate');
@@ -718,6 +806,7 @@ describe('runAgent', () => {
     expect(await resolveAgentModel(context, createDefinition())).toBe('auto');
   });
 
+  // 【補足】エージェント定義で明示したモデルは、親から引き継ぐモデルより優先されること。
   it('keeps an explicit agent model ahead of the inherited parent model', async () => {
     const context = createContext();
     const definition = createDefinition();
@@ -728,6 +817,10 @@ describe('runAgent', () => {
     ).toBe('agent-model');
   });
 
+  // 【補足】モデルを表示名（'GLM-5.3'。環境変数では小文字 'glm-5.3'）で指定しても、定義・呼び出し時・環境変数の
+  // どの経路でも、カタログ上の正式なキー（'gm51model'）に変換されること。
+  // 変換しないと、プロバイダーへ存在しないモデル名を送ってしまう。
+  // 【補足】`as const` は配列をリテラル型のタプルにし、source の型を 'definition' | 'invocation' | 'environment' に絞る。
   it.each(['definition', 'invocation', 'environment'] as const)(
     'resolves the %s display name to its catalog key before running',
     async (source) => {
@@ -756,6 +849,8 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】カタログに無いモデルを明示指定した場合、黙って親モデルに置き換えず、指定値のまま返すこと
+  // （その後の実行時にエラーとして表面化させ、ユーザーが設定ミスに気付けるようにするため）。
   it('does not silently replace an unknown explicit model with the parent model', async () => {
     const context = createContext();
     const manager = context.config.getModelProviderManager();
@@ -770,6 +865,8 @@ describe('runAgent', () => {
     expect(await resolveAgentModel(context, definition)).toBe('missing-model');
   });
 
+  // 【補足】指定文字列が「あるモデルの ID」と「別モデルの表示名」の両方に一致する場合、ID の一致を優先すること。
+  // listModels() の結果だけで解決でき、個別の getModel() 問い合わせは発生しないことも確認する。
   it('prefers an existing model ID over another model with that display name', async () => {
     const context = createContext();
     const manager = context.config.getModelProviderManager();
@@ -789,6 +886,8 @@ describe('runAgent', () => {
     expect(getModel).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ表示名を持つモデルが 2 つある場合は、どちらかを勝手に選ばず 'ambiguous' エラーにすること。
+  // 「even without effort」は、推論強度（reasoning effort）の指定が無い呼び出しでも同様に拒否する、という意味。
   it('rejects an ambiguous display name at execution even without effort', async () => {
     const context = createContext();
     const manager = context.config.getModelProviderManager();
@@ -806,6 +905,9 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】大文字小文字だけが違う ID（'Target' と 'TARGET'）が並存するとき、小文字の 'target' 指定は
+  // どちらとも完全一致しないため曖昧として拒否すること。大文字小文字を無視した緩い getModel() 検索に
+  // 進む前に止める（getModel が呼ばれないこと）のがポイント。3 つの指定経路すべてで確認する。
   it.each(['definition', 'invocation', 'environment'] as const)(
     'rejects an ambiguous model ID from the %s before a loose key lookup',
     async (source) => {
@@ -830,6 +932,7 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】上のテストの対になるケース。ID と完全一致（大文字小文字も同じ）する指定なら、曖昧扱いせずそのまま採用すること。
   it.each(['Target', 'TARGET'])(
     'keeps exact model ID %s authoritative when IDs differ only by case',
     async (key) => {
@@ -849,6 +952,7 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】一覧（listModels）に載らない補助用モデル（'lite' など）も、getModel(key) による直接検索で解決できること。
   it('preserves an unlisted utility model through provider key lookup', async () => {
     const context = createContext();
     const manager = context.config.getModelProviderManager();
@@ -862,6 +966,8 @@ describe('runAgent', () => {
     expect(getModel).toHaveBeenCalledExactlyOnceWith('lite');
   });
 
+  // 【補足】再開（resume）されたエージェントは保存済みのモデル（第 3 引数 'auto'）を使い続け、
+  // その後に親が別モデル（'ultimate'）へ切り替えていても影響を受けないこと。
   it('keeps a restored agent on its saved model after the parent switches', async () => {
     const context = createContext();
 
@@ -870,6 +976,12 @@ describe('runAgent', () => {
     ).toBe('auto');
   });
 
+  // 【補足】ここから runAgent() 本体のテスト。
+  // worktree 作成に失敗したとき:
+  //   1. 元のエラーオブジェクトがそのまま reject される（ラップして情報を失わない）
+  //   2. 起動ログ startup.start → startup.failed（所要時間付き）が出て、startup.finish は出ない
+  //   3. 失敗ログはタスクレコード完了（completeAgentTaskRecord）より前に出る（invocationCallOrder で呼び出し順を比較）
+  //   4. サブエージェント本体（runSubagent）は呼ばれない
   it('logs worktree startup failure before task persistence and preserves the error', async () => {
     const error = new Error('worktree creation failed');
     worktreeServiceMocks.createAgentWorktree.mockRejectedValueOnce(error);
@@ -919,6 +1031,11 @@ describe('runAgent', () => {
     }
   });
 
+  // 【補足】親自身が worktree（'/project/parent-worktree'）内で動いている場合の worktree 隔離:
+  //   - 子の worktree はプロジェクトルート '/project' に作るが、基点は親チェックアウトの HEAD（fromCwd で親の場所を渡す）
+  //   - トランスクリプトには子 worktree のブランチ名が記録される
+  //   - 削除時は作成時の HEAD（baseSha）を渡し、それ以降の変更有無を判定させる
+  //   - 削除に失敗した（removeAgentWorktree が false）場合、worktree は残り、そのパスを結果に含めて利用者へ知らせる
   it('uses the parent checkout HEAD and preserves a worktree when cleanup fails', async () => {
     const context = createContext();
     vi.mocked(context.config.getProjectRoot).mockReturnValue(
@@ -996,6 +1113,14 @@ describe('runAgent', () => {
     });
   });
 
+  // 【補足】ユーザー定義のフック（WorktreeCreate / WorktreeRemove）で worktree を作成・削除する構成での安全性テスト。
+  // 削除フックを呼んでよいのは「誰にも所有されておらず、予約もされず、変更も無い」場合だけ:
+  //   - create-owned: 作成フックが返したパスが既に別セッションの所有 → 起動自体を ownership エラーで中止
+  //   - cleanup-owned: 実行中に別セッションがその worktree を所有した → 削除せず残す
+  //   - cleanup-reserved: 実行中に作成予約（切り替え処理中）が入った → 削除せず残す
+  //   - cleanup-changed: 最初の確認では変更なし、ロック取得後の最終確認で変更あり → 削除せず残す
+  //   - cleanup-unowned: 上記どれにも当たらない → 削除フックを呼び、結果の worktreePath は undefined
+  // これが無いと、他セッションが使用中の作業ツリーやユーザーの未保存変更を消してしまう恐れがある。
   it.each([
     'create-owned',
     'cleanup-owned',
@@ -1045,6 +1170,8 @@ describe('runAgent', () => {
       });
       if (scenario === 'cleanup-changed') {
         // 外层初检后出现新改动，最终持锁检查必须拒绝调用删除 Hook。
+        // （訳）外側の初回チェックの後に新しい変更が発生した場合、ロックを保持した最終チェックで削除フックの呼び出しを拒否しなければならない。
+        // 【補足】hasWorktreeChanges の 1 回目だけ false、2 回目以降は true を返すことでこの競合状態を再現している。
         worktreeServiceMocks.hasWorktreeChanges
           .mockResolvedValueOnce(false)
           .mockResolvedValue(true);
@@ -1058,6 +1185,7 @@ describe('runAgent', () => {
         .mockReset()
         .mockImplementationOnce(async () => {
           // 模拟 Agent 执行期间，目标被会话认领或进入切换事务。
+          // （訳）Agent の実行中に、対象 worktree が別セッションに所有（claim）されるか、切り替えトランザクションに入る状況を模擬する。
           if (scenario === 'cleanup-owned') {
             expect(
               await claimWorktreeOwnership(target, 'owner-session', configHome),
@@ -1119,6 +1247,9 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】SubagentStart フックは、呼び出し時に渡した customContext（テナント情報など任意のキー/値）が
+  // 有効な文脈の中で実行され、フック側から getCustomContextFromContext() で読めること。
+  // 読める値は凍結済みのスナップショットで、フックから書き換えられない。
   it('runs SubagentStart hooks inside the subagent customContext snapshot', async () => {
     let observed: Readonly<Record<string, string>> | undefined;
     const context = createContext();
@@ -1157,6 +1288,8 @@ describe('runAgent', () => {
     expect(Object.isFrozen(observed)).toBe(true);
   });
 
+  // 【補足】定義で maxTurns（最大ターン数＝LLM 往復回数の上限）を省略した場合、既定の 150 が runSubagent() に渡ること。
+  // customContext もそのまま runSubagent() へ転送されることを併せて確認する。
   it('defaults local subagents to 150 turns when maxTurns is omitted', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',
@@ -1193,6 +1326,7 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】定義で maxTurns を明示した場合（createDefinition() の 3）は既定値で上書きされないこと。
   it('preserves an explicitly configured local subagent maxTurns', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',

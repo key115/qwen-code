@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: terminalTheme.ts の setupTerminalAndTheme()（起動時の端末能力検出と
+// 配色テーマ決定）のユニットテスト。端末の背景色（明るい/暗い）を検出し、ui.theme が 'auto' または未設定なら
+// 背景に合うテーマを選び、ユーザーがテーマを固定（pin）している場合は明らかな不一致の時だけ警告する。
+// 端末への実際の問い合わせはスパイで差し替え、背景色を任意の値に固定して結果を確認する。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { coreEvents, makeFakeConfig, type Config } from '@qwen-code/core';
 import os from 'node:os';
@@ -26,6 +30,8 @@ describe('setupTerminalAndTheme', () => {
   let feedback: ReturnType<typeof vi.fn>;
   let originalIsTTY: boolean | undefined;
 
+  // 【補足】端末から検出される背景色を color に固定するヘルパー。detectCapabilities も何もしない
+  // スタブにして、テスト中に端末へ問い合わせ用エスケープシーケンスが書き込まれないようにする。
   const withBackground = (color: string | undefined) => {
     vi.spyOn(
       terminalCapabilityManager,
@@ -49,6 +55,8 @@ describe('setupTerminalAndTheme', () => {
       configurable: true,
       writable: true,
     });
+    // 【補足】警告は coreEvents.emitFeedback で UI に送られるため、これを差し替えて呼び出しを記録する。
+    // themeManager はシングルトンなので、前のテストの状態が残らないよう既定テーマに戻す。
     feedback = vi.fn();
     vi.spyOn(coreEvents, 'emitFeedback').mockImplementation(
       feedback as unknown as typeof coreEvents.emitFeedback,
@@ -66,11 +74,13 @@ describe('setupTerminalAndTheme', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】背景色を固定したうえで、指定した設定オブジェクトで本体を実行する共通手順。
   const setup = async (settingsObj: object, background?: string) => {
     withBackground(background);
     await setupTerminalAndTheme(config, createMockSettings(settingsObj));
   };
 
+  // 【補足】auto + 白背景 → ライトテーマ（Default Light）が選ばれ、警告は出ない。
   it('renders a light theme on a light background when ui.theme is auto', async () => {
     await setup({ ui: { theme: 'auto' } }, '#ffffff');
 
@@ -78,6 +88,7 @@ describe('setupTerminalAndTheme', () => {
     expect(feedback).not.toHaveBeenCalled();
   });
 
+  // 【補足】auto + 黒背景 → 既定のダークテーマのまま、警告なし。
   it('renders a dark theme on a dark background when ui.theme is auto', async () => {
     await setup({ ui: { theme: 'auto' } }, '#000000');
 
@@ -85,6 +96,7 @@ describe('setupTerminalAndTheme', () => {
     expect(feedback).not.toHaveBeenCalled();
   });
 
+  // 【補足】ui.autoThemePair で明暗それぞれのテーマを指定していれば、背景に応じてそちらが使われる。
   it('honours ui.autoThemePair', async () => {
     await setup(
       {
@@ -107,6 +119,8 @@ describe('setupTerminalAndTheme', () => {
     expect(feedback).not.toHaveBeenCalled();
   });
 
+  // 【補足】ユーザーが固定したテーマ（GitHub＝ダーク系）は勝手に変えず、白背景との明白な不一致には
+  // 'might look incorrect' を含む警告を出す。
   it('keeps a pinned theme and warns on an unambiguous mismatch', async () => {
     await setup({ ui: { theme: 'GitHub' } }, '#ffffff');
 
@@ -128,11 +142,13 @@ describe('setupTerminalAndTheme', () => {
     expect(feedback).not.toHaveBeenCalled();
   });
 
+  // 【補足】固定テーマと背景の明暗が一致していれば警告しない。
   it('does not warn when a pinned theme matches the background', async () => {
     await setup({ ui: { theme: 'Default' } }, '#000000');
     expect(feedback).not.toHaveBeenCalled();
   });
 
+  // 【補足】ui.theme 未設定は従来どおり背景から自動決定する（auto と同じ扱い）。
   it('resolves an unset theme from the background, as before', async () => {
     await setup({ ui: {} }, '#ffffff');
 
@@ -140,6 +156,7 @@ describe('setupTerminalAndTheme', () => {
     expect(feedback).not.toHaveBeenCalled();
   });
 
+  // 【補足】背景色を検出できない端末では、既定のダークテーマにフォールバックし警告も出さない。
   it('falls back to the dark default when no background was detected', async () => {
     await setup({ ui: { theme: 'auto' } }, undefined);
 

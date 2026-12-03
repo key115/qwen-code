@@ -7,11 +7,18 @@ import org.springframework.stereotype.Repository;
 
 import java.util.List;
 
+// 【補足】このファイルの役割: SessionRecoveryRepository（contracts モジュールのインターフェース）の JDBC 実装。
+// control-plane の SessionRecoveryService.inspect() から呼ばれ、セッションが「再開可能か／復旧中か／運用者対応が必要か」を
+// 判断するための材料を MySQL のテーブル（ma_session_head, ma_turn, ma_session_record, ma_resource 等）から読む。
+// 読み取り専用で、書き込みは一切しない。JdbcTemplate は Spring の JDBC ヘルパー（"managedJdbcTemplate" という名前の Bean を注入）。
 @Repository
 public class JdbcSessionRecoveryRepository implements SessionRecoveryRepository {
     private final JdbcTemplate jdbc;
     public JdbcSessionRecoveryRepository(@Qualifier("managedJdbcTemplate") JdbcTemplate jdbc) { this.jdbc = jdbc; }
 
+    // 【補足】MANAGED_SESSION 種別のヘッド行を HeadRecovery に変換して返す。
+    // is_wake_pending 等は数値列なので != 0 で boolean 化し、wake_seal_parked_owner が "wake" なら
+    // 「待機中のウェイクを含めて封印した」ことを表す。NULL を許す列は getObject(..., Long.class) で null のまま受け取る。
     @Override
     public List<HeadRecovery> heads(String tenantId, String sessionId) {
         return jdbc.query("SELECT recovery_status, recovery_detail_code, state,"
@@ -54,6 +61,10 @@ public class JdbcSessionRecoveryRepository implements SessionRecoveryRepository 
         // 処理が稼働中に限り非 null なので、本文を読まずに未確定の MCP、Hook、拡張機能、子、Monitor
         // の作業を見つけられる。記録・参照の両分岐で、各テーブルの全索引の先頭にある (tenant_id,
         // session_id) を使う。inspect() は中断した Session の通常の読み取りすべてにこの結果を投影する。
+        // 【補足】判定の流れ:
+        // 1) 確定していないターン（ACCEPTED / RUNNING / CANCELLING）があるか。
+        // 2) backgroundCertified=true（封印時にバックグラウンド作業を証明済み）なら 1) だけで判定する。
+        // 3) そうでなければ、実行中の Runtime 状態を持つ DOMAIN 記録、または未解放の HOSTED_CLEANUP 参照も OR で調べる。
         String turns = "SELECT EXISTS(SELECT 1 FROM ma_turn WHERE tenant_id = ? AND session_id = ?"
                 + " AND status IN ('ACCEPTED', 'RUNNING', 'CANCELLING'))";
         if (backgroundCertified) {
@@ -70,6 +81,8 @@ public class JdbcSessionRecoveryRepository implements SessionRecoveryRepository 
                 Boolean.class, tenantId, sessionId, tenantId, sessionId, tenantId, sessionId));
     }
 
+    // 【補足】Harness 由来（source_key あり）の終端イベントがあるかを調べる。コントロールプレーンが自分で書いた
+    // 終端イベント（source_key が NULL）は除外される。
     @Override
     public boolean hasNativeTerminal(String tenantId, String sessionId, String turnId) {
         return Boolean.TRUE.equals(jdbc.queryForObject(
@@ -79,6 +92,7 @@ public class JdbcSessionRecoveryRepository implements SessionRecoveryRepository 
                 Boolean.class, tenantId, sessionId, turnId));
     }
 
+    // 【補足】「初期ターンではない」ターン数。単に取り消されただけで送信も Harness 処理もされていないターンは数えない。
     @Override
     public long nonInitialTurns(String tenantId, String sessionId) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM ma_turn WHERE tenant_id = ? AND session_id = ?"

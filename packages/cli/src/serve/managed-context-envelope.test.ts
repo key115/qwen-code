@@ -4,10 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-context-envelope.ts（Broker と Runtime ワーカーの間でやり取りする
+// boot / ready / attestation / context installation の各文書を厳密に検証・生成する、managed-context/1 契約の
+// TypeScript 側実装）の適合性テスト。
+// 検証の柱は 2 つの「共有ファイル」:
+// - contracts/managed-context-v1.schema.json: 文書の形を定める JSON Schema（draft 2020-12）
+// - contracts/managed-context-v1.fixtures.json: 入力と期待結果の組（Java 側 packages/managed-agent-server の
+//   適合性テストも同じものを使い、TS と Java の実装が同じ判定をすることを保証する）
+// テストは「フィクスチャが schema に合うか」「実装がフィクスチャどおりに答えるか」「schema と実装の判定が
+// ずれるのは schema で表現できない規則の場合だけか」を確認し、さらに一度だけ読む・トークンを漏らさない・
+// 同時実行時の再確認など、フィクスチャでは表せない実装上の性質を個別に検証する。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Ajv exposes draft 2020-12 through this documented entry point.
+// Ajv は JSON Schema draft 2020-12 をこの文書化されたエントリーポイントで公開している。
+// 【補足】Ajv は JSON Schema の検証ライブラリ（Java の networknt json-schema-validator 等に相当）。
 // eslint-disable-next-line import/no-internal-modules
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
@@ -39,6 +51,8 @@ import {
   type ManagedContextBinding,
 } from './managed-workspace-binding.js';
 
+// 【補足】フィクスチャファイルの型定義。installationSequences は「同じ ManagedContextInstallations に順に
+// 要求を送ったときの期待応答」の列で、冪等性や競合の振る舞いを順序込みで固定する。
 interface InstallationStep {
   readonly request: unknown;
   readonly expected: ManagedContextOutcome<ManagedContextReceipt>;
@@ -85,6 +99,7 @@ interface SchemaDefinition {
   readonly additionalProperties: unknown;
 }
 
+// 【補足】よく使う期待値: 形式不正（400）とコンテキスト競合（409）。
 const INVALID_BOOT_MESSAGE = 'Managed context boot document is invalid.';
 const INVALID = {
   status: 400,
@@ -94,6 +109,7 @@ const CONTEXT_CONFLICT = {
   status: 409,
   code: 'managed_context_conflict',
 } as const;
+// 【補足】「閉じた（追加プロパティ不可で、全プロパティ必須の）」レコード定義の一覧。
 const CLOSED_DEFINITIONS = [
   'bootV2',
   'readyV2',
@@ -109,6 +125,13 @@ const CLOSED_DEFINITIONS = [
  * unit limits, a digest over the binding, or a comparison with the boot
  * document. The 2^63-1 bound and the normal form of a directory are left to
  * the fixtures because patterns could state them only unreadably.
+ *
+ * 日本語
+ * schema は受け入れるが契約（実装）は拒否するフィクスチャケースを、元になるケース名で列挙したもの。
+ * JSON Schema では UTF-8 のバイト数や UTF-16 の単位数の上限、バインディングに対するダイジェスト、
+ * boot 文書との比較を表現できない。2^63-1 の上限やディレクトリの正規形は正規表現で書けなくはないが
+ * 読めたものではなくなるので、フィクスチャに任せている。
+ * 【補足】ここに無いケースで schema と実装の判定がずれたら、どちらかの不具合としてテストが失敗する。
  */
 const BEYOND_SCHEMA = {
   boot: [
@@ -152,7 +175,7 @@ const BEYOND_SCHEMA = {
     'keeps-no-state-after-a-digest-refusal-for-another-session#0',
   ],
 };
-/** The keywords of a closed record definition, and no others. */
+/** The keywords of a closed record definition, and no others. （閉じたレコード定義が持つキーワード。これ以外は持たない） */
 const CLOSED_KEYWORDS = [
   'additionalProperties',
   'properties',
@@ -160,6 +183,8 @@ const CLOSED_KEYWORDS = [
   'type',
 ];
 
+// 【補足】共有の schema とフィクスチャを読み込み、Ajv（strict モード: 未知のキーワード等をエラーにする）で
+// schema をコンパイルする。validateSuite はフィクスチャファイル全体の検証関数。
 const contractDirectory = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   'contracts',
@@ -182,6 +207,7 @@ const schema = JSON.parse(
 const ajv = new Ajv2020({ strict: true });
 const validateSuite = ajv.compile(schema);
 
+// 【補足】schema 内の個別の定義（$defs/<name>）で値を検証するヘルパー。
 function schemaAccepts(definition: string, value: unknown): boolean {
   const validate = ajv.getSchema(`${schema.$id}#/$defs/${definition}`);
   if (!validate) {
@@ -190,6 +216,8 @@ function schemaAccepts(definition: string, value: unknown): boolean {
   return validate(value) as boolean;
 }
 
+// 【補足】テストで共通に使う値: 正常な boot 文書、ready の URL のポート、最初に成功する設置要求。
+// フィクスチャ側の前提が崩れていたらモジュール読み込み時点で例外にする。
 const boot = fixtures.boot;
 const readyPort = Number(new URL(fixtures.ready.url).port);
 const firstInstallation = fixtures.installationSequences.find(
@@ -202,7 +230,8 @@ const installationRequest = firstInstallation.request as Record<
   string,
   unknown
 > & { readonly binding: Record<string, unknown> };
-/** The fixtures leave out step 6, which a real directory answers. */
+/** The fixtures leave out step 6, which a real directory answers. （フィクスチャは手順 6 を省いている。そこは実際のディレクトリが答える部分） */
+// 【補足】install() の第 2 引数は「バインディングのディレクトリが実在するか」の検証関数。ここでは常に成功とする。
 const anyDirectory = async () => true;
 
 function sortedKeys(value: object): string[] {
@@ -212,6 +241,12 @@ function sortedKeys(value: object): string[] {
 /**
  * The W0a digest over a binding's seven fields as given, checking no rule;
  * undefined where a naive encoder has no single answer.
+ *
+ * 日本語
+ * バインディングの 7 項目を、規則を一切確認せずそのまま使って計算した W0a ダイジェスト。
+ * 素朴なエンコーダーでは答えが 1 つに決まらない場合（文字列でも数値でもない、孤立サロゲートを含む）は undefined。
+ * 【補足】計算方法: ドメインタグ + 7 項目を、それぞれ「4 バイトのビッグエンディアン長 + UTF-8 バイト列」として
+ * 順に SHA-256 へ投入する（長さ前置きにより、項目の区切りを曖昧にしない）。
  */
 function rawDigest(binding: Record<string, unknown>): string | undefined {
   const hash = createHash('sha256');
@@ -242,6 +277,10 @@ function rawDigest(binding: Record<string, unknown>): string | undefined {
  * after-an-installation sequence, or an other-identity or other-workspace
  * variant. Every field in which it differs from its base case is itself
  * valid, so the schema judges both alike.
+ *
+ * 日本語
+ * 順序系のケースが派生元とするケース名を返す: after-an-installation 系列の不正な手順、あるいは
+ * other-identity / other-workspace の変種。派生元と異なる項目はそれ自体は妥当なので、schema は両者を同じに判定する。
  */
 function baseCase(id: string): string {
   return id.replace(
@@ -250,11 +289,14 @@ function baseCase(id: string): string {
   );
 }
 
+// 【補足】schema の定義が要求するキーをソートして返す。
 function requiredKeys(definition: string): string[] {
   return [...schema.$defs[definition].required].sort();
 }
 
-/** A copy of `value` whose `field` reads `first` once, then `later`. */
+/** A copy of `value` whose `field` reads `first` once, then `later`. （`field` を 1 回目に読むと `first`、2 回目以降は `later` を返す `value` のコピー） */
+// 【補足】getter で「読むたびに値が変わる」オブジェクトを作る。実装が検証時と使用時で同じ項目を 2 回読むと、
+// 検証済みの値と違う値を使ってしまう（TOCTOU: 確認と使用の間のすり替え）ので、その防止を検査するための道具。
 function withChangingField(
   value: Record<string, unknown>,
   field: string,
@@ -273,12 +315,16 @@ function withChangingField(
   return { value: copy, reads: () => reads };
 }
 
+// 【補足】前半: schema とフィクスチャ自体の整合性。後半: 実装（parse / create / check / install）の振る舞い。
 describe('Managed context envelope contract', () => {
+  // 【補足】フィクスチャファイル全体が schema に適合すること。
   it('validates the shared fixtures against the shared schema', () => {
     expect(validateSuite(fixtures)).toBe(true);
     expect(validateSuite.errors).toBeNull();
   });
 
+  // 【補足】各レコード定義が「additionalProperties: false で、properties と required が一致」していること。
+  // 未知のキーを受け入れる穴が schema に無いことを保証する。
   it('closes every record definition of the schema', () => {
     const actual = CLOSED_DEFINITIONS.map((name) => ({
       name,
@@ -296,6 +342,8 @@ describe('Managed context envelope contract', () => {
     expect(actual).toStrictEqual(expected);
   });
 
+  // 【補足】全フィクスチャについて schema の判定と契約（期待結果）の判定を比べ、ずれるのは BEYOND_SCHEMA に
+  // 列挙したケースだけで、しかも「契約は拒否・schema は受理」の向きだけであることを確認する。
   it('agrees with the schema except where the schema cannot state a rule', () => {
     const disagreements = {
       boot: new Set<string>(),
@@ -305,6 +353,7 @@ describe('Managed context envelope contract', () => {
     };
     // Every disagreement must be a case the contract refuses and the schema
     // accepts; the reverse would put the schema in the wrong.
+    // どの不一致も「契約は拒否し schema は受理する」ケースでなければならない。逆向きなら schema の方が間違っている。
     const acceptedButSchemaInvalid: string[] = [];
     const compare = (
       list: keyof typeof disagreements,
@@ -363,6 +412,7 @@ describe('Managed context envelope contract', () => {
     }).toEqual(BEYOND_SCHEMA);
   });
 
+  // 【補足】フィクスチャのプロトコル名・バージョン・ルート定義が実装の定数と一致すること。
   it('pins the protocol token, versions and routes', () => {
     expect(fixtures.contractVersion).toBe(1);
     expect(fixtures.managedContext).toBe(MANAGED_CONTEXT_PROTOCOL);
@@ -371,6 +421,7 @@ describe('Managed context envelope contract', () => {
     expect(fixtures.routes).toStrictEqual(MANAGED_CONTEXT_ROUTES);
   });
 
+  // 【補足】フィクスチャのケース ID に重複が無いこと（BEYOND_SCHEMA の照合などが ID 前提のため）。
   it('uses each case id once in each list', () => {
     for (const list of [
       fixtures.bootCases,
@@ -384,6 +435,8 @@ describe('Managed context envelope contract', () => {
     }
   });
 
+  // 【補足】it.each の `$id` はフィクスチャオブジェクトの id プロパティをテスト名に埋め込む書式。
+  // 妥当なケースは同じ内容で返り、不正なケースは決まったメッセージで例外になる。
   it.each(fixtures.bootCases)('parses the $id boot case', (fixture) => {
     if (fixture.valid) {
       expect(parseManagedContextBoot(fixture.boot)).toStrictEqual(fixture.boot);
@@ -394,6 +447,7 @@ describe('Managed context envelope contract', () => {
     }
   });
 
+  // 【補足】ready 文書の生成結果がフィクスチャと完全一致し、凍結（Object.freeze）されていること。
   it('builds the shared ready record', () => {
     const ready = createManagedContextReady(boot, readyPort);
 
@@ -401,6 +455,7 @@ describe('Managed context envelope contract', () => {
     expect(Object.isFrozen(ready)).toBe(true);
   });
 
+  // 【補足】ポート番号の境界値（1 と 65535）でも ready を生成・受理できること。
   it.each([1, 65535])(
     'builds and accepts a ready record for port %s',
     (port) => {
@@ -415,6 +470,7 @@ describe('Managed context envelope contract', () => {
     expect(isManagedContextReady(fixture.ready, boot)).toBe(fixture.valid);
   });
 
+  // 【補足】attestation（身元確認）の応答生成と、正常な要求への 200 応答が一致・凍結されていること。
   it('builds the shared attestation response', () => {
     const response = createManagedContextAttestationResponse(boot);
     const outcome = checkManagedContextAttestation(
@@ -428,6 +484,9 @@ describe('Managed context envelope contract', () => {
     expect(Object.isFrozen((outcome as { body: object }).body)).toBe(true);
   });
 
+  // 【補足】拡張機能の設定（managedExtensions: linux-cgroup / developer-process-group）付きの boot に対し、
+  // attestation が設定を完全一致で確認すること: 欠けている・未知のキーがある → 400、値が違う → 409（身元の競合）、
+  // 設定の無い boot に設定付きの要求 → 400。
   it.each([
     {
       capabilityDigest: MANAGED_EXTENSION_LINUX_CAPABILITY_DIGEST,
@@ -451,6 +510,8 @@ describe('Managed context envelope contract', () => {
     (profile) => {
       const configured = parseManagedContextBoot({ ...boot, ...profile });
       // Java ManagedContextProtocol derives both bodies by removing these boot fields.
+      // Java 側の ManagedContextProtocol は、boot からこれらの項目を取り除いて両方の本文を導出する。
+      // 【補足】`type: _type` は分割代入で取り出して捨てる書き方（残り `...responseFields` が目的）。
       const {
         type: _type,
         version: _version,
@@ -517,6 +578,7 @@ describe('Managed context envelope contract', () => {
     },
   );
 
+  // 【補足】attestation の各フィクスチャケースに期待どおり答えること。
   it.each(fixtures.attestationCases)(
     'answers the $id attestation case',
     (fixture) => {
@@ -526,6 +588,7 @@ describe('Managed context envelope contract', () => {
     },
   );
 
+  // 【補足】設置要求の列を 1 つのインスタンスに順に送り、各手順の応答が期待どおりであること（状態の遷移込み）。
   it.each(fixtures.installationSequences)(
     'replays the $id installation sequence',
     async (sequence) => {
@@ -538,6 +601,7 @@ describe('Managed context envelope contract', () => {
     },
   );
 
+  // 【補足】実装が生成する各文書のキーが schema の required と完全一致すること（余計なキーを出さない）。
   it('builds records with exactly the schema keys', async () => {
     const installations = new ManagedContextInstallations(boot);
     const outcome = await installations.install(
@@ -560,6 +624,7 @@ describe('Managed context envelope contract', () => {
     );
   });
 
+  // 【補足】受理されたケースの contextDigest が computeManagedContextDigest()（managed-workspace-binding.ts）と一致すること。
   it('computes each accepted contextDigest with the W0a digest', () => {
     for (const sequence of fixtures.installationSequences) {
       for (const step of sequence.steps) {
@@ -576,9 +641,14 @@ describe('Managed context envelope contract', () => {
     }
   });
 
+  // 【補足】フィクスチャの品質検査: 規則違反のバインディングを持つケースには「生の項目から計算した正しいダイジェスト」が
+  // 付いていること。ダイジェストが間違っていると、ダイジェスト不一致だけで拒否されてしまい、規則の検査を
+  // 実装していないワーカーでもフィクスチャに合格できてしまうため。
   it('gives each binding that breaks a rule the digest of its raw fields', () => {
     // A digest mismatch alone would then refuse the request, and a worker
     // that enforced no binding rule would still pass the fixtures.
+    // （そうでなければ）ダイジェストの不一致だけで要求が拒否され、バインディングの規則を何も強制しない
+    // ワーカーでもフィクスチャに合格してしまう。
     const mismatches: string[] = [];
     let checked = 0;
     for (const sequence of fixtures.installationSequences) {
@@ -612,6 +682,7 @@ describe('Managed context envelope contract', () => {
     expect(checked).toBeGreaterThan(20);
   });
 
+  // 【補足】同じ設置要求の繰り返しには、最初の受領記録（同一オブジェクト）を返す（冪等）。
   it('returns the original receipt when an installation repeats', async () => {
     const installations = new ManagedContextInstallations(boot);
     const first = await installations.install(
@@ -631,6 +702,7 @@ describe('Managed context envelope contract', () => {
     expect(Object.isFrozen((first as { body: unknown }).body)).toBe(true);
   });
 
+  // 【補足】インスタンス（Runtime）ごとに設置状態は独立していること（グローバル状態を共有しない）。
   it('keeps each Runtime its own installations', async () => {
     const first = new ManagedContextInstallations(boot);
     const second = new ManagedContextInstallations(boot);
@@ -642,6 +714,8 @@ describe('Managed context envelope contract', () => {
     expect((await second.install(otherSession, anyDirectory)).status).toBe(200);
   });
 
+  // 【補足】ディレクトリ実在確認（verify）は新規設置のときだけ呼ばれ、繰り返しや拒否される要求では呼ばれないこと。
+  // 渡されるバインディングは凍結済み（verify 中に書き換えられない）。
   it('verifies the directory of a new installation only', async () => {
     const installations = new ManagedContextInstallations(boot);
     const verified: unknown[] = [];
@@ -667,6 +741,7 @@ describe('Managed context envelope contract', () => {
     expect(verified.every((binding) => Object.isFrozen(binding))).toBe(true);
   });
 
+  // 【補足】ディレクトリが確認できなければ 409（利用不可）で、何も記録しない（後で再試行すれば成功できる）。
   it('records nothing when the directory cannot be verified', async () => {
     const installations = new ManagedContextInstallations(boot);
     const sessionId = installationRequest['sessionId'] as string;
@@ -684,6 +759,8 @@ describe('Managed context envelope contract', () => {
     expect(installations.installed('session-2')).toBeUndefined();
   });
 
+  // 【補足】第 3 引数は「受け入れ可能か」の判定関数。verify の非同期待ちの間に受け入れが閉じた（seal）場合は
+  // 拒否する。閉じた後でも、既に設置済みの要求の繰り返しには元の受領記録を返し、新しい要求は拒否する。
   it('rechecks admission after verification and preserves original receipts after seal', async () => {
     const installations = new ManagedContextInstallations(boot);
     let open = true;
@@ -735,6 +812,8 @@ describe('Managed context envelope contract', () => {
     ).toEqual({ status: 409, code: 'managed_context_unavailable' });
   });
 
+  // 【補足】verify を止めた状態で 4 つの要求を同時に送り、verify 完了後の再確認で正しく裁かれることを確認:
+  // 同一要求は同じ受領記録、同じ操作で別セッション・同じ操作で別コンテキストは 409（競合）。
   it('checks the operation and the Session again after the verification', async () => {
     const installations = new ManagedContextInstallations(boot);
     let release!: () => void;
@@ -772,6 +851,7 @@ describe('Managed context envelope contract', () => {
     expect(changed).toStrictEqual(CONTEXT_CONFLICT);
   });
 
+  // 【補足】繰り返し要求の verify が失敗しても、その待ち時間中に元の要求が設置を記録していれば、その受領記録を返す。
   it('answers a failed verification with a receipt recorded meanwhile', async () => {
     const installations = new ManagedContextInstallations(boot);
     let releaseFirst!: () => void;
@@ -801,6 +881,7 @@ describe('Managed context envelope contract', () => {
     );
   });
 
+  // 【補足】parseManagedContextBoot() は入力のコピーを凍結して返すので、呼び出し元が入力を書き換えても影響しない。
   it('returns a frozen copy of the boot document', () => {
     const input = structuredClone(boot) as unknown as Record<string, unknown>;
     const parsed = parseManagedContextBoot(input);
@@ -811,6 +892,8 @@ describe('Managed context envelope contract', () => {
     expect(parsed.mountRoot).toBe(boot.mountRoot);
   });
 
+  // 【補足】withChangingField() で 2 回目の読み取りに不正値を返すようにしても、実装は各項目を 1 回だけ読むので
+  // 検証済みの値が使われる（TOCTOU 対策）。
   it('reads each boot field once, so the checked value is kept', () => {
     for (const field of requiredKeys('bootV2')) {
       const changing = withChangingField(
@@ -825,6 +908,7 @@ describe('Managed context envelope contract', () => {
     }
   });
 
+  // 【補足】設置要求とそのバインディングの各項目も 1 回しか読まないこと。
   it('reads each installation field once, so the checked value is used', async () => {
     for (const field of requiredKeys('installationRequest')) {
       if (field === 'binding') continue;
@@ -862,8 +946,11 @@ describe('Managed context envelope contract', () => {
     }
   });
 
+  // 【補足】JavaScript では関数もオブジェクトなので、Object.assign で必要なキーを全部持たせた関数が作れる。
+  // 「プレーンなオブジェクトか」を確認せずキーだけ見ていると受理してしまうので、それを拒否することを確認する。
   it('refuses a function that carries every key', async () => {
     // Object.keys lists exactly the fixture keys on these functions.
+    // これらの関数に対する Object.keys は、フィクスチャのキーちょうどを列挙する。
     const callable = <T extends object>(value: T) =>
       Object.assign(() => undefined, value);
 
@@ -903,6 +990,7 @@ describe('Managed context envelope contract', () => {
     });
   });
 
+  // 【補足】範囲外・小数・負数・NaN のポートでは ready 文書を作らず例外にする。
   it.each([0, 65536, 1.5, -1, Number.NaN])(
     'refuses to build a ready record for port %s',
     (port) => {
@@ -912,6 +1000,7 @@ describe('Managed context envelope contract', () => {
     },
   );
 
+  // 【補足】boot を受け取るすべての関数・コンストラクターが、渡された boot を毎回検証すること。
   it('validates the boot document wherever one is passed', () => {
     const invalid = { ...boot, version: 1 } as unknown as ManagedContextBoot;
 
@@ -932,6 +1021,7 @@ describe('Managed context envelope contract', () => {
     );
   });
 
+  // 【補足】boot に含まれる Bearer トークン（秘密）が、エラーメッセージやどの応答にも含まれないこと（漏洩防止）。
   it('never echoes the bearer token', async () => {
     const token = 'secret-token-value';
     const secretBoot = { ...boot, token };
@@ -967,10 +1057,15 @@ describe('Managed context envelope contract', () => {
     expect(JSON.stringify(outputs)).not.toContain(token);
   });
 
+  // 【補足】各規則が許す最大の値（JSON にすると膨らむ文字: `"` や `\` は 2 倍、制御文字やサロゲートは 6 バイト）で
+  // 文書を作っても、ルートのリクエスト本文上限（16KiB）に収まることを確認。上限が小さすぎて正当な要求が
+  // 弾かれる事故を防ぐ。
   it('keeps the largest records within their body limits', async () => {
     // Backslashes and quotes double when JSON-encoded; C0 controls and lone
     // surrogates take six bytes. These values are the largest each rule
     // allows.
+    // バックスラッシュと引用符は JSON エンコードで 2 倍になり、C0 制御文字と孤立サロゲートは 6 バイトになる。
+    // これらの値は各規則が許す最大値である。
     const largest = parseManagedContextBoot({
       ...boot,
       runtimeInstanceId: 'i'.repeat(128),
@@ -1038,6 +1133,7 @@ describe('Managed context envelope contract', () => {
     ).toEqual([16384, 16384]);
   });
 
+  // 【補足】フィクスチャに出てくる拒否（ステータス + コード）がすべて、フィクスチャのエラー表に載っていること。
   it('lists every refusal of the fixtures in the error table', () => {
     const table = new Set(
       fixtures.errors.map((error) => `${error.status} ${error.code}`),
