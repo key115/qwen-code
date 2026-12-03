@@ -5,6 +5,17 @@
  * Copyright 2026 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: OpenTUI 版のステータスライン（画面下部のフッター OpenTuiFooter）と、
+// その設定ダイアログ（/statusline で開く OpenTuiStatusLineDialog）の挙動を、ヘッドレス描画で検査するスクリプト。
+// scripts/tui-parity/component-parity.sh から `bun packages/cli/scripts/opentui-statusline-parity.tsx` で呼ばれる。
+// 全 11 シナリオ（scenario() 1 回が 1 シナリオ）:
+//   1. ユーザーのステータスラインコマンドが出力した ANSI（24bit 色・256 色・太字/薄字・OSC 8 リンク）の変換
+//   2. フッターの色の扱い（ユーザー色 / テーマ色 / 薄字）と、最大 2 行に収める表示
+//   3. コンテキスト使用率の表示と、100% 超過時の警告色
+//   4〜5. ダイアログのチェックボックス・絞り込み検索・Esc でのキャンセル（設定ファイルを変更しないこと）
+//   6〜10. 保存先スコープの選択（user / system / workspace / 信頼されていないフォルダ / デフォルトのみ）
+//   11. 端末が小さいときの検索欄の隠し方と、1 行しかなくても全項目に到達できること
+// 設定ファイルは一時ディレクトリに作り、ユーザーの実際の設定には触れない。
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import path from 'node:path';
@@ -38,6 +49,12 @@ import { StreamingState } from '../src/ui/types.js';
 import type { StatusLineState } from '../src/ui/hooks/useStatusLine.js';
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
+// 【補足】1 シナリオ分の実行枠。一時ディレクトリを作り、body に「dir（一時ディレクトリ）」と
+// 「mount（UI を描画してレンダラーを起動する関数）」を渡して実行する。成否に関わらず finally で
+//   1. 失敗時は描画中の全画面を出力（原因調査用）
+//   2. 描画した全レンダラーを破棄
+//   3. 一時ディレクトリを削除し、本当に消えたか確認
+// を行う。後片付けで起きた例外も `failure ??= error`（未設定なら代入）で拾い、最初の失敗を投げ直す。
 async function scenario(
   name: string,
   body: (context: {
@@ -91,6 +108,9 @@ async function scenario(
   console.log(`PASS: ${name}`);
 }
 
+// 【補足】設定のスコープ（どの settings.json か）4 種。System（管理者による強制設定）、SystemDefaults
+// （システムの既定値）、User（~/.qwen/settings.json）、Workspace（プロジェクトの .qwen/settings.json）。
+// preset: テスト用のステータスライン設定（model 項目だけ表示するプリセット）。
 const scopes = [
   SettingScope.System,
   SettingScope.SystemDefaults,
@@ -103,6 +123,9 @@ const preset = {
   useThemeColors: false,
   hideContextIndicator: true,
 };
+// 【補足】一時ディレクトリにスコープごとの設定ファイル（<scope>.json）を書き出し、それらを読み込んだ
+// LoadedSettings を作る。populated に含まれるスコープだけに preset を入れる。trusted はフォルダが信頼済みか
+// （信頼されていないと Workspace 設定は無視される）。structuredClone はオブジェクトの深いコピー。
 function settingsAt(
   dir: string,
   populated = [SettingScope.User],
@@ -132,6 +155,7 @@ function settingsAt(
     new Set(),
   );
 }
+// 【補足】全スコープの設定ファイルの中身（文字列）を取得する。操作前後で比べて「書き換わっていない」ことの確認に使う。
 const bytes = (settings: LoadedSettings) =>
   Object.fromEntries(
     scopes.map((scope) => [
@@ -139,6 +163,8 @@ const bytes = (settings: LoadedSettings) =>
       fs.readFileSync(settings.forScope(scope).path, 'utf8'),
     ]),
   );
+// 【補足】フッター・ダイアログに渡すセッション統計と状態のダミー値。
+// lastPromptTokenCount=250 と、configFor() の contextWindowSize=1000 から、コンテキスト使用率は 25.0% になる。
 const stats = {
   sessionId: 'u3-native-session',
   lastPromptTokenCount: 250,
@@ -151,6 +177,8 @@ const state: StatusLineState = {
   activeWorktree: null,
   streamingState: StreamingState.Idle,
 };
+// 【補足】Config のスタブ。record は会話記録サービスの recordSlashCommand に渡され、
+// ダイアログが「/statusline の結果」を会話ログへ記録したかを観測するためのコールバック。
 function configFor(record: (v: unknown) => void = () => {}) {
   return {
     getTargetDir: () => '/owned/project',
@@ -166,6 +194,9 @@ function configFor(record: (v: unknown) => void = () => {}) {
 async function idle(s: Setup) {
   await act(async () => s.waitForVisualIdle({ maxFrames: 30 }));
 }
+// 【補足】キー入力の模擬。ESC だけは特別扱いする。端末では ESC は他のキー（Alt+x や矢印など）の
+// 先頭バイトでもあるため、デコーダーは少し待ってから「単独の ESC」と判断する。そのため ESC の keypress
+// イベントが実際に発生するまで（最大 1 秒）待ってから次へ進む。待たないと後続の検査が先走って失敗する。
 async function key(s: Setup, value: string) {
   await act(async () => {
     if (value !== 'ESCAPE') {
@@ -193,6 +224,9 @@ async function type(s: Setup, value: string) {
   for (const char of value) await key(s, char);
 }
 const frame = (s: Setup) => s.captureCharFrame();
+// 【補足】画面上で指定文字を含む「スパン」（同じ色・属性で描かれた文字列の塊）を 1 つ取り出す。
+// 文字がちょうど 1 か所にだけ現れることも assert する（色を調べる対象を取り違えないため）。
+// rgb() は色オブジェクトを [R, G, B] の数値配列にする（アルファ値は捨てる）。
 function span(s: Setup, char: string): CapturedSpan {
   const matches = s
     .captureSpans()
@@ -210,6 +244,9 @@ const rgb = (color: CapturedSpan['fg']) => color.toInts().slice(0, 3);
 function nodes(r: Renderable): Renderable[] {
   return [r, ...r.getChildren().flatMap(nodes)];
 }
+// 【補足】ダイアログが region 行の領域に収まっていることの検査。領域より下に描画が無いこと、
+// ダイアログの高さが region 以下であること（overflow で切り取られて「収まって見える」だけでは不合格）、
+// どの描画要素も端末幅を超えないこと、の 3 点を確かめる。
 function regionGeometry(s: Setup, region: number) {
   assert.ok(
     !frame(s)
@@ -231,6 +268,9 @@ function regionGeometry(s: Setup, region: number) {
       `renderable width ${n.width} exceeds terminal`,
     );
 }
+// 【補足】ダイアログを「端末の高さ - 4 行」の領域に置くラッパー。端末サイズに追従する。
+// 型の Omit<..., 'availableTerminalHeight'> は「ダイアログの props から availableTerminalHeight を除いた型」
+// （このラッパーが自分で計算して渡すため）。
 function DialogRegion(
   props: Omit<
     Parameters<typeof OpenTuiStatusLineDialog>[0],
@@ -253,6 +293,7 @@ function DialogRegion(
     </box>
   );
 }
+// 【補足】label を含むチェックボックス行（[ ] または [x]）を探し、チェック状態が selected と一致するか検査する。
 function checked(s: Setup, label: string, selected: boolean) {
   const row = frame(s)
     .split('\n')
@@ -261,7 +302,16 @@ function checked(s: Setup, label: string, selected: boolean) {
   assert.equal(row.includes('[x]'), selected);
 }
 
+// 【補足】現在有効なテーマを OpenTUI に適用してから検査を始める（テーマ色の比較が正しく行えるように）。
 applyOpenTuiTheme(getActiveOpenTuiTheme());
+
+// 【補足】シナリオ 1: statusLineStyledText() が、ステータスラインのコマンド出力に含まれる ANSI エスケープを
+// OpenTUI の装飾付きテキストへ正しく変換するか。
+//   - 24bit 前景色 / 背景色（38;2 / 48;2）、太字+薄字（1;2）と解除（22）、全リセット（0）後は元の色に戻ること
+//   - OSC 8 ハイパーリンク（BEL 終端と ST 終端の両方）がリンクとして付き、閉じた後は付かないこと
+//   - 8bit CSI（\u009b）やコロン区切り（38:2::R:G:B）も解釈し、画面消去（\x1b[2J）などの危険な制御は捨てること
+//   - 256 色（38;5;n）は 0〜255 だけ受け付け、範囲外は無視すること
+// 各変換結果は実際に描画して、文字が正しく画面に出ることも確かめる。
 
 await scenario('styles-rgb-bg-dim-reset-osc8', async ({ mount }) => {
   const ansi =
@@ -344,6 +394,10 @@ await scenario('styles-rgb-bg-dim-reset-osc8', async ({ mount }) => {
   }
 });
 
+// 【補足】シナリオ 2: フッターでの色の方針。respectUserColors（ユーザー指定色をそのまま使う）/
+// useThemeColors（テーマのアクセント色で塗る）/ どちらも無効（薄字 DIM で表示）の 3 通りを検査する。
+// 後半は、全角・絵文字の長い 1 行目 + 3 行の出力を与えても表示は 2 行までに切り詰められ、
+// 3 行目や長い行の末尾が出ず、文字化け（�）も起きないことを、リサイズ後も含めて確かめる。
 await scenario(
   'footer-real-styledtext-color-policy-and-geometry',
   async ({ dir, mount }) => {
@@ -424,6 +478,8 @@ await scenario(
   },
 );
 
+// 【補足】シナリオ 3: コンテキスト使用率の表示文言が Ink 版と同じであること。250/1000 → '25.0% context used'
+// （通常の副次色）、1250/1000 → '>100% context used'（エラー色）になることを確かめる。
 await scenario(
   'footer-context-ink-text-and-warning-color',
   async ({ dir, mount }) => {
@@ -456,6 +512,10 @@ await scenario(
   },
 );
 
+// 【補足】シナリオ 4: ダイアログの基本操作。スペースでチェック切り替え、文字入力で項目を絞り込み、
+// 絞り込み中の Esc は検索のクリア（ダイアログは閉じない）、該当なしの表示、該当なしでの Enter は何もしない、
+// BACKSPACE / DELETE で検索語を編集、最後の Esc でダイアログを閉じる。最後まで保存はしていないので、
+// 設定ファイルは不変・通知（addItem）も会話記録（recorded）も無いことを確かめる。
 await scenario(
   'dialog-checkbox-filter-noresults-escape-cancel',
   async ({ dir, mount }) => {
@@ -509,6 +569,9 @@ await scenario(
   },
 );
 
+// 【補足】シナリオ 5: 端末が低くて検索欄が隠れた状態（'Type to search' が見えない）では、
+// 見えない検索語をクリアするのではなく、Esc 1 回でダイアログを閉じる（キャンセル）ことを確かめる。
+// 見えない状態を Esc で消すだけだと、ユーザーには「Esc が効かない」ように見えてしまうため。
 await scenario(
   'dialog-compact-escape-cancels-hidden-query',
   async ({ dir, mount }) => {
@@ -539,6 +602,11 @@ await scenario(
   },
 );
 
+// 【補足】シナリオ 6〜10: Enter で保存したときの保存先スコープ。各要素は
+// [ラベル, preset を入れておくスコープ, フォルダを信頼するか, 期待する保存先]。
+// 既にステータスライン設定を持つスコープのうち優先度が最も高いもの（System > Workspace > User）に保存し、
+// 信頼されていないフォルダでは Workspace を使わず User に、SystemDefaults にしか無い場合も User に保存する。
+// 保存先以外のファイルは変わらないこと、保存の通知メッセージと /statusline の会話記録が 1 件ずつ残ることも確かめる。
 for (const [label, populated, trusted, expected] of [
   ['user', [SettingScope.User], true, SettingScope.User],
   [
@@ -606,6 +674,10 @@ for (const [label, populated, trusted, expected] of [
     ]);
   });
 
+// 【補足】シナリオ 11: 'identifier' で絞り込んでから何段階かリサイズし、領域内に収まること、
+// 検索欄は領域が 16 行以上のときだけ表示されること（その場合は検索語と結果も表示）を確かめる。
+// 次に Esc で検索をクリアして領域 1 行に縮め、↓ を押しながら全 17 項目が 1 行の窓に順に現れる
+// （スクロールで到達できる）ことを確認し、最後の session-id を選んで保存した結果も検査する。
 await scenario(
   'dialog-resize-hidden-query-and-one-row-reachability',
   async ({ dir, mount }) => {
@@ -665,6 +737,7 @@ await scenario(
       'session-id',
     ];
     // Filtering may have left the cursor on session-id; one down wraps to first.
+    // 絞り込みの影響でカーソルが session-id に残っている場合がある。↓ を 1 回押すと先頭に折り返す。
     if (frame(s).includes('session-id')) await key(s, 'ARROW_DOWN');
     for (let i = 0; i < labels.length; i++) {
       assert.ok(frame(s).includes(labels[i]), `unreachable ${labels[i]}`);

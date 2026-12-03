@@ -26,6 +26,14 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: セキュリティ Issue #13180 で報告された 4 つの穴（gap1〜gap4）を、
+// 修正後の「強化構成」で 1 つずつ攻撃し直す総合回帰テスト。強化構成とは次の 3 つを同時に有効にしたもの:
+//   - auth.mode=signed: 公開 API は HMAC 署名必須（Issue13180SignedModeTest 参照）
+//   - session-store.binding-key: 内部 API の書き込みトークンは WriterCredentialPolicy.issue() 発行分のみ有効
+//   - internal-server.*: 内部 API を専用の 127.0.0.1 リスナーに分離（Issue13180InternalPortTest 参照）
+// 各テストは「元の攻撃が失敗すること」と「正規の利用（対照例 Control）が成功し続けること」の両方を
+// 確認する。対照例がないと、何でも拒否する壊れた実装でもテストが通ってしまうためである。
+
 /**
  * Issue #13180 verification: re-runs the original reproduction's attack
  * scenarios against the hardened configuration (signed auth mode, writer
@@ -85,6 +93,7 @@ class Issue13180HardenedVerificationTest {
     void gap1HeaderAssertedIdentityIsRejected() throws Exception {
         String tenant = UUID.randomUUID().toString();
         // Original attack: tenant header only.
+        // 元の攻撃: テナントヘッダーだけを付けて要求する。
         HttpResponse<String> create = raw(publicPort, "POST",
                 "/v1/agents/sessions", tenant, null,
                 UUID.randomUUID().toString(),
@@ -93,6 +102,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(create.body()).contains("authentication_required");
 
         // Original attack with the old trusted-actor stand-in header added.
+        // 元の攻撃に、以前は信頼済み実行主体の代わりとして扱われていたヘッダー（X-Qwen-Actor-Id）を加えたもの。
         HttpResponse<String> createWithActor = raw(publicPort, "POST",
                 "/v1/agents/sessions", tenant, "attacker",
                 UUID.randomUUID().toString(),
@@ -122,7 +132,10 @@ class Issue13180HardenedVerificationTest {
         assertThat(ok.statusCode()).as(ok.body()).isEqualTo(200);
     }
 
-    /** Gap 2: self-minted writer token takeover during a free lease window. */
+    /** Gap 2: self-minted writer token takeover during a free lease window. （確認項目 2。リースが空いた隙に、自己発行した書き込みトークンで書き手の座を奪う攻撃。） */
+    // 【補足】「書き手（writer）」はセッションのジャーナルに追記できる唯一の Harness インスタンス。
+    // acquire でリース（期限付きの占有権）を取り、writerGeneration（世代番号）が上がるたびに古い書き手は
+    // 無効になる。リースが切れた瞬間に攻撃者が acquire できると、他人のセッション履歴を書き換えられる。
     @Test
     void gap2WriterTakeoverWithSelfMintedTokenFails() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -130,6 +143,7 @@ class Issue13180HardenedVerificationTest {
         String token = credentials.issue(tenant, WORKSPACE, session);
 
         // Victim acquires with the broker-provisioned credential, 1 s lease.
+        // 被害者側がブローカー発行の認証情報で、1 秒のリースを取得する。
         HttpResponse<String> acquire = acquire(internalPort, tenant, session,
                 token, "writer-victim", 1_000);
         assertThat(acquire.statusCode()).as(acquire.body()).isEqualTo(200);
@@ -137,11 +151,14 @@ class Issue13180HardenedVerificationTest {
                 .asLong()).isEqualTo(1);
 
         // Victim commits the genesis transaction.
+        // 被害者側が最初のトランザクション（genesis）をコミットする。
         HttpResponse<String> genesis = commit(internalPort, tenant, session,
                 token, "writer-victim", 1);
         assertThat(genesis.statusCode()).as(genesis.body()).isEqualTo(200);
 
         // The original attack: wait out the lease window, then take over.
+        // 元の攻撃: リースが切れるのを待ってから乗っ取る。
+        // 【補足】1 秒リースに対して 1.5 秒待つので、この時点でリースは空いている。
         Thread.sleep(1_500);
 
         HttpResponse<String> takeover = acquire(internalPort, tenant, session,
@@ -159,6 +176,9 @@ class Issue13180HardenedVerificationTest {
 
         // The internal surface is not signed; a forged tenant header just
         // derives a different expected credential, so the stolen token fails.
+        // 内部インターフェースは署名されないが、テナントヘッダーを偽っても期待される認証情報が
+        // 別の値として導出されるだけなので、盗んだトークンは通らない。
+        // 【補足】トークンは HMAC(テナント, ワークスペース, セッション) なので、スコープが 1 つでも違えば一致しない。
         HttpResponse<String> crossTenant = acquire(internalPort,
                 "tenant-evil", session, token, "writer-attacker", 60_000);
         assertThat(crossTenant.statusCode()).as(crossTenant.body())
@@ -191,6 +211,7 @@ class Issue13180HardenedVerificationTest {
         String token = credentials.issue(tenant, WORKSPACE, session);
 
         // Original attack: writer mutation on the public port.
+        // 元の攻撃: 公開ポートから書き手の状態を変更する。
         HttpResponse<String> onPublic = acquire(publicPort, tenant, session,
                 token, "writer-a", 60_000);
         assertThat(onPublic.statusCode()).as(onPublic.body()).isEqualTo(404);
@@ -214,6 +235,9 @@ class Issue13180HardenedVerificationTest {
     }
 
     /** Gap 4: a hosted approval answers its recorded creator only. （確認項目 4。ホスト型の承認に回答できるのは、記録済みの作成者だけである。） */
+    // 【補足】ツール実行の承認（approval）は、エージェントがファイル書き込み等の前に人間へ許可を求める仕組み。
+    // ここでは ma_session_record に承認待ちアクション（state='requested'）を SQL で直接挿入し、
+    // 誰がその承認に回答できるかを検証する。他人が "allow" を返せると、危険なツール実行を勝手に許可できてしまう。
     @Test
     void gap4HostedApprovalOwnershipIsEnforced() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -253,11 +277,15 @@ class Issue13180HardenedVerificationTest {
                 + "\"option_id\":\"allow\"}";
 
         // Original attack: no principal at all.
+        // 元の攻撃: 認証主体（principal）をまったく付けない。
         HttpResponse<String> anonymous = raw(publicPort, "POST", path, tenant,
                 null, "anon-" + UUID.randomUUID(), body);
         assertThat(anonymous.statusCode()).as(anonymous.body()).isEqualTo(401);
 
         // Original attack: a different, guessable actor identity.
+        // 元の攻撃: 推測しやすい別の実行主体 ID を使う。
+        // 【補足】署名自体は正しいので認証は通るが、作成者ではないため 404 session_not_found になる
+        // （他人のセッションの存在を漏らさないよう 403 ではなく 404 を返す）。
         String intruderTimestamp = now();
         String intruderKey = "intruder-" + UUID.randomUUID();
         HttpResponse<String> intruder = signed(publicPort, "POST", path,
@@ -282,6 +310,11 @@ class Issue13180HardenedVerificationTest {
         assertThat(operation.path("id").asText()).startsWith("op_");
     }
 
+    // 【補足】以下は補助メソッド群。
+    //   createSession: 署名付きで公開 API からセッションを作り、そのセッション ID を返す（作成者＝actor として記録される）。
+    //   acquire / commit: 内部 API（writers:acquire / transactions:commit）へ書き込みトークン付きで要求する。
+    //   internal / raw / signed: それぞれ内部 API 用、署名なし、署名付きの HTTP 要求を組み立てて送る。
+    //   sign: BrokerSignatures で署名値を作る（鍵を指定できる版は誤った鍵での攻撃に使う）。
     private String createSession(String tenant, String actor)
             throws Exception {
         String timestamp = now();
@@ -307,6 +340,8 @@ class Issue13180HardenedVerificationTest {
                         + writer + "\",\"leaseMillis\":" + leaseMillis + "}");
     }
 
+    // 【補足】最小限の genesis トランザクション（ヘッダー記録 2 行、イベント 0 件）を組み立ててコミットする。
+    // generation は writerGeneration で、期待するジャーナルリビジョンは generation - 1 とする。
     private HttpResponse<String> commit(int port, String tenant,
             String session, String token, String writer, long generation)
             throws Exception {

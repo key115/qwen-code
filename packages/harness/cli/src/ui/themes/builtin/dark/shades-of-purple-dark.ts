@@ -10,6 +10,14 @@
  * @author Ahmad Awais <https://twitter.com/mrahmadawais/>
  */
 // Highlight.js 向けの Shades of Purple テーマ。
+// 【補足】このファイルの役割: 組み込みのダークテーマ「Shades Of Purple」（Shades of Purple 配色）を定義する。
+// 構成は 2 つ:
+//  1. shadesOfPurpleColors: テーマの基本パレット（ColorsTheme）。UI の文字色・枠線・差分表示などの意味的な色
+//     （semantic colors）は、Theme のコンストラクターがこのパレットから自動で導出する。
+//  2. new Theme(...) の第 3 引数: highlight.js のクラス名（hljs-keyword など）→ CSS スタイルの対応表。
+//     コードブロックのシンタックスハイライトに使う。Ink（端末描画）では color 以外のプロパティ
+//     （fontStyle、background など）は無視される（theme.ts の _buildColorMap() を参照）。
+// 登録先: ui/themes/theme-manager.ts の availableThemes。ユーザーは /theme などでテーマ名 'Shades Of Purple' を選べる。
 import { type ColorsTheme, Theme } from '../../theme.js';
 import { interpolateColor } from '../../color-utils.js';
 
@@ -29,7 +37,9 @@ const shadesOfPurpleColors: ColorsTheme = {
   DiffAdded: '#383E45',
   DiffRemoved: '#572244',
   Comment: '#B362FF', // Comment color (same as AccentPurple)（コメントの色（AccentPurple と同じ）。）
-  Gray: '#726c86', // Gray color（灰色。）
+  Gray: '#726c86', // Gray color（灰色のテキストに使う色。）
+  // 【補足】DarkGray は Gray と背景色を 50% ずつ混ぜた中間色（interpolateColor の第 3 引数が混合率）。
+  // 目立たせたくない枠線などに使われる。
   DarkGray: interpolateColor('#726c86', '#2d2b57', 0.5),
   GradientColors: ['#4d21fc', '#847ace', '#ff628c'],
 };
@@ -45,6 +55,8 @@ const additionalColors = {
   AccentTeal: '#2ee2fa', // For special constructs（特殊な構文に使う色。）
 };
 
+// 【補足】Theme の引数は順に（テーマ名, 種類 'dark', hljs クラス→スタイルの対応表, 基本パレット）。
+// 意味的な色（第 5 引数 semanticColors）を省略しているので、shadesOfPurpleColors から自動で導出される。
 export const ShadesOfPurple = new Theme(
   'Shades Of Purple',
   'dark',
@@ -79,7 +91,7 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Attributes
-    // 属性。
+    // 属性（attribute）の色。
     'hljs-attr': {
       color: additionalColors.AccentYellowAlt,
       fontStyle: 'italic',
@@ -236,7 +248,7 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Function definitions
-    // 関数定義。
+    // 関数定義の色。
     'hljs-function': {
       color: shadesOfPurpleColors.AccentCyan,
     },
@@ -248,7 +260,7 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Operators
-    // 演算子。
+    // 演算子の色。
     'hljs-operator': {
       color: additionalColors.AccentDarkPurple,
     },
@@ -299,7 +311,7 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Namespaces
-    // 名前空間。
+    // 名前空間の色。
     'hljs-namespace': {
       color: shadesOfPurpleColors.LightBlue,
     },

@@ -1,5 +1,15 @@
 package com.alibaba.qwen.code.managedagent;
 
+// 【補足】このファイルの役割: Shell ツールの出力キャプチャ（大きな stdout/stderr を Resource として
+// 永続化する仕組み）を、障害注入（fault）付きで検証するためのテスト用プローブ（probe = 観測・検査役）。
+// - HostedWorkspaceToolTurnIT（shellOutput モード）と HostedPublicWorkspaceIT から生成される。
+// - コンストラクターで共有のゲート用 HttpServer に "/shell-output/{sessionId}/{phase}" を登録し、
+//   Node.js 側のドライバー（integration-tests/helpers/hosted-*-driver.ts）が節目ごとに POST してくる。
+//   そのタイミングで MySQL（ma_tool_execution / ma_resource / ma_session_journal_tx など）を直接読み、
+//   「実行状態」「1 MiB の出力プレフィックスが永続化済みか」「Workspace の所有者が変わっていないか」を確認する。
+// - fault が "*-kill" の場合は worker プロセス（Runtime）を SIGKILL して、途中で落ちても
+//   Broker 側の実行（execution）が勝手に成功扱いされず UNKNOWN のまま残ることを確かめる。
+// - 内部フィールドへのアクセスには ReflectionTestUtils（Spring のテスト用リフレクションユーティリティ）を使う。
 import com.alibaba.qwen.code.managedagent.config.runtime.EmbeddedRuntimeBroker;
 import com.alibaba.qwen.code.runtimebroker.RuntimeProvisionSeed;
 import com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchemaProjection;
@@ -31,6 +41,13 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class HostedShellOutputProbe implements AutoCloseable {
+    // 【補足】各フィールドの意味:
+    // - sessions: ドライバーと共有する Session 定義（sessionId, fault, directory などを持つ Map）のリスト。
+    // - local: EmbeddedRuntimeBroker 内部のローカル provisioner（worker プロセスを起動・保持する実体）。
+    // - owners: 最初に観測した「Runtime Session と物理ストレージ所有者」の組。後のフェーズで不変か比較する。
+    // - processes: テスト終了時（close()）に確実に kill するため記録しておく worker とその子孫プロセス。
+    // - prefixes / killed: それぞれ「プレフィックスを観測した」「worker を kill した」Session ID の記録。
+    // - failure: HTTP ハンドラー（別スレッド）内で起きた最初の失敗。テストスレッド側で後から検査する。
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
     private final String tenant;
@@ -42,6 +59,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
     private final Set<String> killed = new HashSet<>();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
+    // 【補足】broker → service → provisioner → delegate とリフレクションで辿り、実際にプロセスを
+    // 管理しているローカル provisioner を取り出す。本番コードに公開 API を足さずに内部状態を観測するため。
     HostedShellOutputProbe(JdbcTemplate jdbc, String tenant, List<Map<String, Object>> sessions,
             EmbeddedRuntimeBroker broker, HttpServer server) {
         this.jdbc = jdbc;
@@ -50,6 +69,9 @@ final class HostedShellOutputProbe implements AutoCloseable {
         Object service = ReflectionTestUtils.getField(broker, "service");
         Object provisioner = ReflectionTestUtils.getField(service, "provisioner");
         local = ReflectionTestUtils.getField(provisioner, "delegate");
+        // 【補足】HTTP ハンドラー: パスは "/shell-output/{sessionId}/{phase}" で、split("/") すると
+        // ["", "shell-output", sessionId, phase] の 4 要素になる。check() の結果を JSON で 200 応答し、
+        // 例外・アサーション失敗は failure に保存したうえで 500 を返す（ドライバー側も失敗に気づける）。
         server.createContext("/shell-output/", exchange -> {
             try {
                 assertThat(exchange.getRequestMethod()).isEqualTo("POST");
@@ -71,12 +93,17 @@ final class HostedShellOutputProbe implements AutoCloseable {
         });
     }
 
+    // 【補足】指定 Session のツール実行行（ma_tool_execution）を 1 件だけ取得する。
+    // このテストでは 1 Session につきツール実行は 1 回だけという前提を同時に検証している。
     private Map<String, Object> execution(String id) {
         var rows = jdbc.queryForList("SELECT " + ManagedSchemaProjection.TOOL_EXECUTION.columns() + " FROM ma_tool_execution WHERE harness_session_id = ?", id);
         assertThat(rows).hasSize(1);
         return rows.getFirst();
     }
 
+    // 【補足】Session の「所有者情報」を集める: ma_runtime_session の binding_id / runtime_generation /
+    // runtime_session_id / execution_storage_id に、ma_storage_owner の物理所有者行を "physicalOwner" として付ける。
+    // フェーズ間でこの Map が完全一致すること = 障害後も同じ Workspace 所有者が維持されていること、を意味する。
     private Map<String, Object> owner(Map<String, Object> session) throws Exception {
         String storage = "storage-" + sessions.indexOf(session);
         var physical = jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns("o") + " FROM ma_storage_owner o JOIN ma_storage s ON s.physical_id = o.physical_id WHERE s.tenant_id = ? AND s.storage_id = ?",
@@ -88,10 +115,13 @@ final class HostedShellOutputProbe implements AutoCloseable {
         return member;
     }
 
+    // 【補足】ローカル provisioner が保持している worker 一覧（"owned" マップの値）のスナップショット。
     private List<?> owned() {
         return new ArrayList<>(((Map<?, ?>) ReflectionTestUtils.getField(local, "owned")).values());
     }
 
+    // 【補足】実行行の binding_id（仮 Runtime ID）と runtime_generation（epoch）が一致する worker を
+    // 1 つだけ特定し、その java.lang.Process を返す。別の worker に差し替わっていないことの確認も兼ねる。
     private Process worker(Map<String, Object> execution) {
         var matching = owned().stream().filter(value -> {
             var seed = (RuntimeProvisionSeed) ReflectionTestUtils.getField(value, "seed");
@@ -102,11 +132,21 @@ final class HostedShellOutputProbe implements AutoCloseable {
         return (Process) ReflectionTestUtils.getField(matching.getFirst(), "process");
     }
 
+    // 【補足】worker 本体と子孫プロセス（Shell の子プロセス等）を後片付け対象として記録する。
     private void capture(Process process) {
         processes.add(process.toHandle());
         processes.addAll(process.descendants().toList());
     }
 
+    // 【補足】ドライバーから通知された phase ごとの検証本体。phase の種類:
+    // 1. "state": 現在の execution_state を返すだけ（ドライバーが状態遷移を待つためのポーリング用）。
+    // 2. "prepared": ツール実行が PREPARED になった時点。所有者情報を記録し、worker を後片付け対象に入れる。
+    // 3. "prefix" / "kill-worker": 実行中（EXECUTING）に、出力先頭 1 MiB（'a' の連続）が
+    //    managed-tool-result-content として永続化されていることを確認。"*-kill" の fault では
+    //    実 Shell 子プロセスが生きていることも確認し、"kill-worker" なら worker を SIGKILL する。
+    // 4. "finished": 最終状態。受理されていない Shell 出力では Broker の実行を確定できないので
+    //    execution_state が UNKNOWN のままであること、ジャーナルとキャプチャの中身を検証する。
+    // 最後に共通処理として、dispatch_generation と所有者情報が最初の観測から変わっていないことを確認する。
     private Map<String, Object> check(Map<String, Object> session, String phase) throws Exception {
         String id = session.get("sessionId").toString();
         String fault = session.get("fault").toString();
@@ -132,6 +172,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
                 Process worker = worker(row);
                 assertThat(worker.isAlive()).isTrue();
                 capture(worker);
+                // 【補足】shell.pid はテスト用 Shell コマンドが自分の PID を書き出すファイル。その PID が worker の
+                // 子孫として生きている（＝出力途中で本物の Shell が動いている）ことを確認する。
                 long pid = Long.parseLong(Files.readString(Path.of(session.get("directory").toString()).resolve("shell.pid")));
                 assertThat(worker.descendants().filter(process -> process.pid() == pid && HostedProcessLiveness.running(process)).toList())
                         .as("real Shell child alive at durable-prefix barrier").hasSize(1);
@@ -140,6 +182,7 @@ final class HostedShellOutputProbe implements AutoCloseable {
                 if (phase.equals("kill-worker")) {
                     assertThat(fault).isEqualTo("worker-kill");
                     assertThat(killed.add(id)).isTrue();
+                    // 【補足】destroyForcibly() は SIGKILL 相当。終了コード 137 = 128 + 9（SIGKILL）を期待する。
                     worker.destroyForcibly();
                     assertThat(worker.waitFor(10, TimeUnit.SECONDS)).isTrue();
                     assertThat(worker.exitValue()).isEqualTo(137);
@@ -156,6 +199,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
             assertJournal(session, null);
             assertCapture(session, row);
         }
+        // 【補足】ここからは全フェーズ共通の不変条件。PREPARED 時点では dispatch_generation=0、
+        // 以降は 1 回だけディスパッチされたので 1 になる（再ディスパッチされていないことの確認）。
         assertThat(((Number) row.get("dispatch_generation")).longValue()).isEqualTo(phase.equals("prepared") ? 0 : 1);
         var original = owners.get(id);
         assertThat(original).isNotNull();
@@ -179,6 +224,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
                 tenant, id, kind, tenant, id);
     }
 
+    // 【補足】Resource 1 件を resource_id で取得し、長さと SHA-256 ダイジェストが参照側の値と
+    // 一致することを確認してからバイト列を返す（参照の整合性チェック付きの読み出し）。
     private byte[] resource(String id, String resourceId, String digest, int length) throws Exception {
         var row = jdbc.queryForMap("SELECT " + ManagedSchemaProjection.RESOURCE.columns() + " FROM ma_resource WHERE tenant_id = ? AND session_id = ? AND resource_id = ? AND tenant_id = ? AND session_id = ?",
                 tenant, id, resourceId, tenant, id);
@@ -189,6 +236,12 @@ final class HostedShellOutputProbe implements AutoCloseable {
         return bytes;
     }
 
+    // 【補足】Shell 出力キャプチャの構造を検証する:
+    // - kill 系 fault: マニフェストは作られず、プレフィックスの content 1 件だけが残る。
+    // - それ以外: manifest（JSON）→ contents（stdout/stderr の 2 ストリーム）→ body.pages（ページ参照）
+    //   → segments（実データ Resource）という階層を辿り、全セグメントを連結した結果が期待値
+    //   （stdout = 1 MiB の 'a' + "stdout-tail\n"、stderr = "stderr-tail\n"）と一致するか確かめる。
+    // セグメントの resource_id は [captureId, streamId, ordinal] の JSON を SHA-256 したもので決定的に導出される。
     private void assertCapture(Map<String, Object> session, Map<String, Object> execution) throws Exception {
         String id = session.get("sessionId").toString();
         var manifests = resources(id, "managed-tool-result-manifest");
@@ -246,6 +299,16 @@ final class HostedShellOutputProbe implements AutoCloseable {
         assertThat(streams).containsExactlyInAnyOrder("stdout", "stderr");
     }
 
+    // 【補足】Session ジャーナル（ma_session_journal_tx）の整合性を検証する:
+    // 1. journal_revision が 1 から連番、previous_commit_digest が直前の commit_digest を指す（ハッシュチェーン）。
+    // 2. 各レコードの record_bytes の SHA-256 が record_digest と一致する。
+    // 3. managed_session_event_v1 のイベントは sequence が連番で eventId が重複しない。
+    // 4. イベント種別ごとの件数: input.accepted と tool.intent は 1 件、turn.settled は 0 件（ターンは未確定）、
+    //    tool.receipt は fault が "receipt-reply"（受領が適用された）の場合だけ 1 件。
+    // 5. ツール結果メッセージ（role=tool_result）はコミットされていない。
+    // 6. ma_session_head の revision/sequence/digest がジャーナル末尾と一致し、チェックポイントの
+    //    continuation.phase が "await_runtime"（Runtime の応答待ち）である。
+    // report が非 null（ドライバーのコールドロード結果）の場合は、復元されたトランザクションとの一致も見る。
     private void assertJournal(Map<String, Object> session, JsonNode report) throws Exception {
         String id = session.get("sessionId").toString();
         boolean applied = session.get("fault").equals("receipt-reply");
@@ -343,6 +406,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】Public（公開 API 経由）テスト用: 出力プレフィックスが見えた時点で呼ばれ、所有者情報の記録・
+    // worker の記録・"prefix" フェーズ検証をテストスレッドから直接行う。HostedPublicWorkspaceIT から使われる。
     void observePublicPrefix(Map<String, Object> session) throws Exception {
         try {
             String id = session.get("sessionId").toString();
@@ -355,6 +420,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】Public テストの最終確認: ハンドラー側で失敗が無かったこと、最終状態が UNKNOWN で
+    // 実行行が 1 件のまま（重複実行されていない）であることを確認し、ログ用の行を出力する。
     void assertPublicFault(Map<String, Object> session) throws Exception {
         assertThat(failure.get()).as("public Shell output probe").isNull();
         check(session, "finished");
@@ -366,6 +433,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
                 + " state=UNKNOWN owner=retained");
     }
 
+    // 【補足】ドライバーが出力したレポート（JSON）と DB の状態を突き合わせる最終検証。
+    // receipt-* 系 fault では障害注入が 3 回、それ以外は 1 回、モデル呼び出しは 1 回であることを確認する。
     void assertReport(Map<String, Object> session, JsonNode report) throws Exception {
         assertThat(failure.get()).as("independent Shell output probe").isNull();
         assertThat(report.path("fault").asText()).isEqualTo(session.get("fault"));
@@ -383,6 +452,7 @@ final class HostedShellOutputProbe implements AutoCloseable {
         System.out.println("FG6F_LEDGER " + session.get("fault") + " original=" + row.get("execution_call_id") + " state=UNKNOWN owner=retained");
     }
 
+    // 【補足】期待される出力プレフィックス: 1 MiB 分の 'a'。
     private static byte[] prefixBytes() {
         byte[] bytes = new byte[1024 * 1024];
         Arrays.fill(bytes, (byte) 'a');
@@ -400,6 +470,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
+    // 【補足】AutoCloseable の実装。try-with-resources で必ず呼ばれ、残っている worker と子孫プロセスを
+    // SIGKILL して停止を待つ。テストが失敗してもプロセスがリークしないようにするため。
     @Override
     public void close() throws Exception {
         for (Object value : owned()) {

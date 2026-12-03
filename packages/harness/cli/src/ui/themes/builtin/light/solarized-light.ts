@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 有名な配色「Solarized」の明色版テーマ「Solarized Light」の定義。
+// theme-manager.ts（ThemeManager）が import してテーマ一覧に登録する。
+// 基本パレット（solarizedLightColors）と意味ごとの色（semanticColors）を両方明示している。
 import { type ColorsTheme, Theme, interpolateColor } from '../../theme.js';
 import { type SemanticColors } from '../../semantic-tokens.js';
 import { DEFAULT_SELECTION_OPACITY } from '../../../constants.js';
@@ -28,6 +31,8 @@ const solarizedLightColors: ColorsTheme = {
   GradientColors: ['#268bd2', '#2aa198'],
 };
 
+// 【補足】background.focus は背景色に緑（#859900）を DEFAULT_SELECTION_OPACITY の割合で混ぜて作る。
+// 選択中の行の背景を、背景から浮きすぎない薄い緑にするため。
 const semanticColors: SemanticColors = {
   text: {
     primary: '#657b83',

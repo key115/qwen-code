@@ -20,6 +20,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
+// 【補足】このファイルの役割: HostedProcessCrashIT が「別プロセスの Spring サーバー」を起動するための main クラス。
+// テスト JVM から java -cp <テストのクラスパス> HostedProcessCrashFixtureMain ... として起動され、
+// テスト側はこのプロセスを SIGKILL して「サーバーが突然死んだ」状況を作る（同一 JVM 内では kill できないため別プロセスにする）。
+// 起動が終わると ready.json（または broker-ready.json）を原子的に書き出し、テスト側はそのファイルの出現を待つ。
+// 引数: [0]=作業ルート, [1]=node 実行ファイル, [2]=cli.js, [3]=テナント ID, [4]=fault（構成の種類）,
+//       [5] 以降=ポート番号など（fault によって意味が変わる）。MySQL 接続情報は環境変数 FG6C_MYSQL_* で受け取る。
 public final class HostedProcessCrashFixtureMain {
     private HostedProcessCrashFixtureMain() {
     }
@@ -30,6 +36,11 @@ public final class HostedProcessCrashFixtureMain {
         String cli = args[2];
         String tenant = args[3];
         String fault = args[4];
+        // 【補足】fault による構成の違い:
+        // - coordinator-only    : Runtime Broker 無しのコーディネーター（外部 Harness に接続）。[5]=ポート, [6]=Harness URL
+        // - recovery-broker     : Runtime Broker だけを持つ常駐サイドカー。[7]=ポート
+        // - recovery-settlement : Harness 有効なコーディネーター。Broker は上の常駐サイドカーを使う。[5]=ポート, [6]=Harness プロキシ, [7]=Broker ポート
+        // - その他（harness-* / spring-kill / worker-*）: 組み込み Broker と Harness 無しの Store サーバー。[5]=ポート
         boolean coordinatorRestart = "coordinator-only".equals(fault);
         boolean settlement = "recovery-settlement".equals(fault);
         boolean brokerOnly = "recovery-broker".equals(fault);
@@ -49,6 +60,8 @@ public final class HostedProcessCrashFixtureMain {
             String storeUrl = sharedStore == null ? "http://127.0.0.1:" + port : sharedStore;
             boolean eventIngest = Boolean.parseBoolean(System.getenv("FG6C_EVENT_INGEST"));
             boolean harnessRecovery = Boolean.parseBoolean(System.getenv("FG6C_HARNESS_RECOVERY"));
+            // 【補足】ディスパッチのリース時間。Harness 復旧テストでは 10 秒、共有 Store（レプリカ構成）では 45 秒、
+            // 単独では 3 秒にする。短いほど死んだコーディネーターのターンを早く取り直せる。
             String lease = harnessRecovery ? "10s" : sharedStore == null ? "3s" : "45s";
             arguments.addAll(List.of(
                     "--server.port=" + port,
@@ -73,6 +86,11 @@ public final class HostedProcessCrashFixtureMain {
                 arguments.add("--qwen.managed-agent.events.stream-timeout=35s");
             }
         } else {
+            // 【補足】ワーカー起動用の小さな ESM スクリプトを生成する。内容は
+            //   await import(<hosted-file-read-gate.mjs>);  // ファイル読み取りを一時停止させるテスト用フック
+            //   process.argv[1] = <cli.js>;                 // CLI が自分のパスを正しく認識できるようにする
+            //   await import(<cli.js>);                     // 本物の CLI（managed-runtime-worker）を起動
+            // これを runtime-broker.worker-entry に指定し、Broker が起動するワーカーにテスト用フックを差し込む。
             Path worker = root.resolve("fixture-worker.mjs");
             Path cliPath = Path.of(cli).toAbsolutePath().normalize();
             Files.writeString(worker, "await import("
@@ -116,6 +134,7 @@ public final class HostedProcessCrashFixtureMain {
                         "--qwen.managed-agent.dispatch.lease-renew-interval=1s"));
             }
         }
+        // 【補足】Spring Boot アプリを上で組み立てたコマンドライン引数（--key=value）で起動する。
         var application = new SpringApplicationBuilder(ManagedAgentServerApplication.class);
         if (settlement) {
             // The resident sidecar owns execution; suppress only the optional local prewarm.
@@ -155,6 +174,8 @@ public final class HostedProcessCrashFixtureMain {
                     StandardCopyOption.REPLACE_EXISTING);
             return;
         }
+        // 【補足】通常シナリオ: 初回起動時だけワークスペースとアクセス権を DB に直接作り、セッションを作成して
+        // session-id ファイルに保存する。再起動時はそのファイルから読み、同じセッションを使い続ける。
         Path saved = root.resolve("session-id");
         String sessionId;
         if (Files.exists(saved)) {
@@ -177,6 +198,8 @@ public final class HostedProcessCrashFixtureMain {
                     .build()).sessionId();
             Files.writeString(saved, sessionId);
         }
+        // 【補足】準備完了の通知。一時ファイルに書いてから ATOMIC_MOVE で ready.json に改名するので、
+        // テスト側が書きかけの JSON を読むことはない。
         Path ready = root.resolve("ready.tmp");
         new ObjectMapper().writeValue(ready.toFile(), Map.of(
                 "tenantId", tenant, "sessionId", sessionId, "workspaceId", "workspace",

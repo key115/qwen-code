@@ -14,9 +14,20 @@ import java.util.zip.ZipFile;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ビルド済みの配布物（JAR ファイル）の「中身」を検査するパッケージング結合テスト。
+// verification/pom.xml の artifact-packaging 実行（integration-test フェーズ）でだけ走り、
+// System プロパティ managed.artifact.directory（= server/target）と managed.artifact.version で
+// 検査対象の JAR を特定する。ソースコードのテストでは気付けない「Maven の設定ミスで必要なファイルが
+// JAR に入っていない／不要なものが入っている」といったリリース事故を防ぐのが目的。
 class ManagedAgentPackagingIT {
     @TempDir
     Path directory;
+    // 【補足】ライブラリ JAR と実行用 JAR（exec 分類子）で同梱物が違うことを確認する。
+    // 1. ライブラリ版（qwen-managed-agent-server-<ver>.jar）は他のプロジェクトに組み込まれる想定なので、
+    //    application.yml を含めてはいけない（含むと組み込み先の設定を上書きしてしまう）。
+    // 2. 実行用 JAR（-exec.jar = Spring Boot の fat jar）は単体起動するので、
+    //    BOOT-INF/classes/ に設定ファイルと、IDE 補完等に使う設定メタデータを含める必要がある。
+    // 3. lombok はコンパイル時だけ必要なライブラリなので、実行用 JAR の BOOT-INF/lib/ に入っていてはいけない。
     @Test
     void standaloneArtifactsIncludeConfigurationWhileLibraryDoesNot() throws Exception {
         String prefix = System.getProperty("managed.artifact.directory") + "/qwen-managed-agent-server-" + System.getProperty("managed.artifact.version");
@@ -36,6 +47,12 @@ class ManagedAgentPackagingIT {
         }
     }
 
+    // 【補足】実行用 JAR に、全ランタイムバックエンド（external / local / ssh / static）のモジュール JAR が
+    // 同梱され、それぞれが Java の ServiceLoader 用登録ファイル
+    // （META-INF/services/...RuntimeProviderFactory）で正しい実装クラス名を宣言していることを確認する。
+    // ServiceLoader は Java 標準のプラグイン機構で、この登録ファイルが無い・クラス名が違うと
+    // 実行時にそのバックエンドが「存在しない」扱いになり、設定で選んでも起動できなくなる。
+    // ネストした JAR（fat jar 内の JAR）は ZipFile では直接開けないため JarInputStream で順に読んでいる。
     @Test
     void defaultExecutableIncludesAllBackendRegistrations() throws Exception {
         Path jar = Path.of(System.getProperty("managed.artifact.directory"), "qwen-managed-agent-server-"
@@ -61,6 +78,14 @@ class ManagedAgentPackagingIT {
         }
     }
 
+    // 【補足】運用者向けの復旧コマンド（maintenance.WorkspaceRecoveryCommand）が、ドキュメントに書かれた
+    // 環境変数（QWEN_MANAGED_AGENT_RUNTIME_* / SPRING_DATASOURCE_*）を実際に読むことを、
+    // 別プロセスで JAR を起動して確かめる。
+    // - PropertiesLauncher + -Dloader.main で、Spring Boot の fat jar から既定の main 以外のクラスを起動する。
+    // - 状態ディレクトリにわざと存在しないパス（missing）を渡し、「元の Runtime 状態ディレクトリが無い」
+    //   というエラーで非ゼロ終了することを期待する。このエラーが出る＝環境変数が読まれて
+    //   検証処理まで到達した証拠になる（読まれていなければ別のエラーで落ちる）。
+    // - 資格情報キーはダミー値（Base64 の 32 バイト）。finally で子プロセスを確実に強制終了し、残留を防ぐ。
     @Test
     void operatorRecoveryReadsDocumentedEnvironment() throws Exception {
         Path jar = Path.of(System.getProperty("managed.artifact.directory") + "/qwen-managed-agent-server-" + System.getProperty("managed.artifact.version")

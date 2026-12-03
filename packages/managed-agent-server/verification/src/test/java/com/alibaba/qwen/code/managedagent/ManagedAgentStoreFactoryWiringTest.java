@@ -41,12 +41,25 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: 複数のテスト用 Spring 設定クラス（WorkspaceSessionCloseTest 等の内部 Configuration）が
+// ManagedAgentStore を組み立てるとき、依存オブジェクト（collaborator）を正しく注入しているかを検証する配線テスト。
+// ApplicationContextRunner は Spring Boot のテスト補助で、軽量なアプリケーションコンテキストを
+// その場で起動して Bean の構成を確認できる（@SpringBootTest よりはるかに速い）。
+// 検証の観点:
+// 1. 循環参照を禁止（setAllowCircularReferences(false)）しても起動に失敗しないこと。
+// 2. ManagedAgentStore が AOP プロキシ（@Transactional を効かせるためのラッパー）になっていること。
+// 3. プロキシの中の実体が、コンテキスト上の各 Bean と同一インスタンスを保持していること。
+// 4. configRecords（拡張レコードストア）は @Lazy の遅延プロキシ経由で参照され、生成時点では
+//    まだ実体化されていない（containsSingleton が false）こと。ストア同士が相互に参照し合うため、
+//    遅延解決にしないと循環参照で起動できない。
 class ManagedAgentStoreFactoryWiringTest {
     static Stream<Class<?>> factoryConfigurations() {
         return Stream.of(WorkspaceSessionCloseTest.Configuration.class,
                 WorkspaceSessionRetentionTest.Configuration.class, ManagedActionsTest.Configuration.class);
     }
 
+    // 【補足】@ParameterizedTest + @MethodSource で、上の factoryConfigurations() が返す各設定クラスごとに
+    // 同じ検証を繰り返す（JUnit 5 のパラメータ化テスト）。DataSource はモックなので実 DB 接続は発生しない。
     @ParameterizedTest
     @MethodSource("factoryConfigurations")
     void springFactoriesKeepTheirCollaboratorsAndLazyTransactionProxy(Class<?> factory) {
@@ -91,6 +104,9 @@ class ManagedAgentStoreFactoryWiringTest {
                 });
     }
 
+    // 【補足】テスト用のトランザクション設定。proxyTargetClass = true でインターフェースではなく
+    // クラスを継承した CGLIB プロキシを作らせる（ManagedAgentStore をクラス型のまま getBean できるようにするため）。
+    // factoryRecordStore は @Lazy なので、最初に実際のメソッド呼び出しが起きるまで生成されない。
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement(proxyTargetClass = true)
     static class TransactionConfiguration {

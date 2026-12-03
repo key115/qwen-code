@@ -65,6 +65,7 @@ export function createNonInteractiveUI(): CommandContext['ui'] {
       isOpen: () => false,
     },
     toggleShortcutsHelp: () => {},
+    // 【補足】登録すると「解除関数」を返す API なので、空実装でも空の解除関数を返す形にしている。
     registerCancellable: () => () => {},
   };
 }

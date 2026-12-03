@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/utils/backgroundTaskStatus.ts のテスト。
+// buildBackgroundTaskStatusItems() は、core のタスクレジストリにある各種バックグラウンド処理
+// （Bash コマンド・サブエージェント・ワークフロー・内部エージェント＝メモリ整理/dream）を、
+// ステータス表示用の項目（kind / title / detail）に変換する。getBackgroundTaskStatusCount() はその件数を返す。
+// ui/components/StatusDisplay.tsx や ui/components/AgentSessionRail.tsx、ui/AppContainer.tsx などから使われる。
+// 下の bashTask / agentTask / workflowTask / internalAgentTask は、各タスク型の最小限のテストデータを作るファクトリー。
 import { describe, expect, it } from 'vitest';
 import type {
   AgentUnifiedTask,
@@ -110,11 +116,13 @@ function internalAgentTask(
 }
 
 describe('background task status projection', () => {
+  // 【補足】入力が空（tasks 未指定）なら項目も件数も 0。
   it('returns no items when no live background work exists', () => {
     expect(buildBackgroundTaskStatusItems({})).toEqual([]);
     expect(getBackgroundTaskStatusCount({})).toBe(0);
   });
 
+  // 【補足】Bash タスクは kind 'Bash'、タイトルは実行コマンドそのものになる。
   it('projects registry tasks', () => {
     const items = buildBackgroundTaskStatusItems({
       tasks: [bashTask('b-1', 'npm test -- --runInBand')],
@@ -128,6 +136,7 @@ describe('background task status projection', () => {
     ]);
   });
 
+  // 【補足】終了済み（completed）や停止済み（endTime あり）のタスク、前面で動いているエージェントは「実行中のバックグラウンド作業」ではないので除外する。
   it('filters terminal tasks and foreground agents', () => {
     const tasks: UnifiedTask[] = [
       bashTask('b-1', 'sleep 10'),
@@ -145,6 +154,7 @@ describe('background task status projection', () => {
     });
   });
 
+  // 【補足】サブエージェントは detail にエージェント名、ワークフローは「エージェント数・ツール呼び出し数」を出す。
   it('projects workflow and subagent details for status consumers', () => {
     const items = buildBackgroundTaskStatusItems({
       tasks: [agentTask(), workflowTask()],
@@ -156,6 +166,7 @@ describe('background task status projection', () => {
     ]);
   });
 
+  // 【補足】内部エージェントのメモリ整理（memory）と dream は別タスクだが、表示上は 1 つの Memory 項目にまとめて「Memory · Dreaming」と表示する。
   it('combines registry internal memory and dream agents', () => {
     const tasks: UnifiedTask[] = [
       internalAgentTask(),
@@ -180,6 +191,8 @@ describe('background task status projection', () => {
     ]);
   });
 
+  // 【補足】excludeAgentSessionRailTasks: true のときは、エージェントセッションレール（別の UI 部品）に表示されるメモリ/dream 項目を数えない。
+  // 同じ作業が 2 か所で数えられるのを防ぐため、Bash の 1 件だけが残る。
   it('excludes tasks represented by the agent session rail after memory and dream projection', () => {
     const tasks: UnifiedTask[] = [
       bashTask('b-1', 'sleep 10'),

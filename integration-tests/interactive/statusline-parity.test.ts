@@ -253,6 +253,10 @@ describe.skipIf(process.platform === 'win32')(
           expect(row?.includes('[x]')).toBe(checked);
         };
         try {
+          // 【補足】偽サーバーは 13 入力 / 7 出力トークンの使用量付きで応答する。ステータスラインのコマンドに
+          // この値が届き、表示が更新されるかを確認するため。
+          // ユーザー設定の statusLine は、command なら上記ヘルパーを 1 秒間隔で実行（ユーザーの色指定を尊重）、
+          // preset なら model 項目だけを表示する初期状態にする。
           for (const dir of [cwd, home]) mkdirSync(dir, { recursive: true });
           manifest = artifactFiles(join(root, 'dist'));
           json(join(evidence, 'bundle-manifest.json'), manifest);
@@ -296,6 +300,14 @@ describe.skipIf(process.platform === 'win32')(
           });
           const beforeSettings = snapshot();
           await launch();
+          // 【補足】command 方式の検証手順:
+          // 1. フェーズ A の 2 行が隣り合って表示され、3 行目（STATUS_MUST_CLIP）は表示されない。
+          //    1 行目の各セルの色が RGB #C52553 のまま（ユーザーの色指定が保たれる）。
+          // 2. コマンドが受け取った入力 JSON（作業ディレクトリ、セッション ID、モデル名、バージョン、トークン数 0）を確認。
+          // 3. control を B に書き換えると、定期実行で表示が B に更新される（モデルへのリクエストは 0 件のまま）。
+          // 4. プロンプトを送ると、応答後にトークン数（13 / 7）がコマンドに渡り「in=13 out=7」と表示される。
+          //    モデルへのリクエストは 1 件で、ユーザーメッセージは入力した文そのもの（system-reminder を除く）。
+          // 5. セッション ID は変わらず、設定ファイルは一切書き換えられていない。
           if (kind === 'command') {
             const output = async (phase: string) => {
               await visible(`STATUS_COLOR_${phase}`, `color-${phase}`);
@@ -377,6 +389,14 @@ describe.skipIf(process.platform === 'win32')(
             expect(updated.context_window.current_usage).toBe(13);
             expect(snapshot()).toEqual(beforeSettings);
           } else {
+            // 【補足】preset 方式の検証手順:
+            // 1. /statusline ダイアログを開き、Space で「テーマ色を使う」と「total-input-tokens」項目をオンにする
+            //    （項目名を入力すると一覧が絞り込まれる）。プレビューにモデル名と「0 total in」が出る。
+            // 2. Enter で保存すると、ユーザー設定の ui.statusLine だけが期待どおりに書き換わり、他の設定ファイルは不変。
+            // 3. もう一度開いて項目をオフにしてから Esc → Esc でキャンセルすると、設定は保存時のまま。
+            //    （1 回目の Esc は絞り込み文字列のクリア、2 回目でダイアログを閉じる）
+            // 4. CLI を再起動しても保存内容が表示に反映され、ダイアログ上のチェック状態も保たれている。
+            // この間、モデルへのリクエストは 1 件も発生しない。
             await open();
             await selected('Use theme colors', false);
             await press(' ');
@@ -437,6 +457,8 @@ describe.skipIf(process.platform === 'win32')(
             expect(snapshot()).toEqual(saved);
             expect(server.requests).toHaveLength(0);
           }
+          // 【補足】通常の /quit 後に、ステータスラインのコマンドの子プロセスが 1 つも残っていないこと。
+          // until の第 2 引数は失敗時のエラーメッセージなので、「残ってしまった」という失敗状況を表す文言になっている。
           await quit();
           await until(
             () => records().every((record) => !sameCommand(record, script)),
@@ -445,6 +467,10 @@ describe.skipIf(process.platform === 'win32')(
         } catch (error) {
           failure = error;
         } finally {
+          // 【補足】後片付けと証跡の保存。各処理を cleanup() で包み、1 つが失敗しても残りを続行して
+          // エラーを cleanupErrors に集める。残った子プロセスは SIGKILL し、dist/ が変わっていないことを確認し、
+          // 実行環境の情報（ハッシュ、git の HEAD、未コミット差分のハッシュなど）を result.json に記録する。
+          // 最後に、後片付けのエラーがあれば本来の失敗と合わせて投げる。
           const cleanup = async (action: () => void | Promise<void>) => {
             try {
               await action();

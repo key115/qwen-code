@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 明るい背景向けの標準テーマ「Default Light」の定義。
+// theme-manager.ts（ThemeManager）が import してテーマ一覧に登録し、明るい端末背景での既定候補になる。
+// 基本パレットは共通の lightTheme（../../theme.ts）を使い、意味ごとの色（SemanticColors）だけを
+// 下の定数で明示的に上書きしている。highlight.js 用の対応表はコードブロックの構文ハイライトに使われる。
 import { lightTheme, Theme } from '../../theme.js';
 import type { SemanticColors } from '../../semantic-tokens.js';
 

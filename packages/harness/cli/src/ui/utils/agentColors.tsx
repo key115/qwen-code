@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サブエージェント（親エージェントから委任されて動く子エージェント）や
+// チームメイトの名前を、各エージェントに割り当てた色で表示するための小さな部品。
+// AgentColor（'red' | 'blue' … の色名、core パッケージで定義）を、現在のテーマの実際の色に変換する。
+// 主な利用元: messages/SubagentGroupDisplay.tsx、messages/TeammateMessage.tsx、messages/SubagentProgressDisplay.tsx。
 import type React from 'react';
 import { Text } from 'ink';
 import type { AgentColor } from '@qwen-code/core';
@@ -29,6 +33,8 @@ export function resolveAgentColor(
  */
 // 背景色を指定した場合はエージェント名を色付きバッジとして描画する。
 // それ以外は太字で表示し、前景色は任意で指定できる。
+// 【補足】React.FC<{...}> は「この形の props を受け取る関数コンポーネント」という型。
+// bgColor があれば名前の前後に空白を入れて背景色付きのバッジにし、文字色はバッジ用（theme.agent.badgeText）にする。
 export const AgentNameBadge: React.FC<{
   name: string;
   bgColor?: string;

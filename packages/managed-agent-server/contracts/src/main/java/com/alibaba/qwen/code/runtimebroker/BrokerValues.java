@@ -12,6 +12,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: Runtime Broker 全体で使う「値の検証・変換」ユーティリティ（static メソッドのみ）。
+// 主な用途:
+// 1. require*Id 系: 各種 ID を受け付ける前に、長さ・文字種・末尾空白などを検査し、不正なら IllegalArgumentException
+//    （RuntimeScope, RuntimeLease, ToolExecutionRecord などのコンストラクタから呼ばれる）
+// 2. immutableMap / sameJsonMap: JSON 由来の Map を不変コピーにする／数値型の違いを無視して比較する
+// 3. exactInteger / exactLong: JSON 数値が「厳密な整数」かを判定する
+// 背景知識:
+// - 「PAD SPACE 照合順序（collation）」: MySQL 等の VARCHAR 比較では末尾の空白を無視するため、"abc" と "abc " が
+//   同じ値とみなされる。別々の ID が DB 上で衝突しないよう、末尾空白付きの ID はここで拒否している。
+// - 「well-formed（正しい UTF-16）」: Java の String は UTF-16 で、ペアになっていないサロゲート文字（壊れた文字）を
+//   含み得る。JSON 出力時に '?' に化けて別の ID と同じになるのを防ぐため、これも拒否している。
+// - 各 VARCHAR(n) の長さ上限は DB スキーマのカラム定義に合わせている（超過で INSERT が失敗するのを事前に防ぐ）。
 public final class BrokerValues {
     private static final int MAXIMUM_ID_LENGTH = 512;
     private static final Pattern PATH_SAFE_ID = Pattern.compile(
@@ -21,6 +33,7 @@ public final class BrokerValues {
     private static final int MAXIMUM_DECIMAL_SCALE = 2048;
     // The JDBC codec's reader (fastjson2 2.0.65) refuses a number literal
     // with more digits than this, whatever its scale.
+    // 日本語: JDBC コーデックの読み取り側（fastjson2 2.0.65）は、スケールに関係なく、これより桁数の多い数値リテラルを拒否する。
     private static final int MAXIMUM_NUMBER_DIGITS = 10_000;
     private static final BigInteger MAXIMUM_INTEGER_EXCLUSIVE =
             BigInteger.TEN.pow(MAXIMUM_NUMBER_DIGITS);
@@ -28,6 +41,7 @@ public final class BrokerValues {
     private BrokerValues() {
     }
 
+    // 【補足】最も基本的な ID 検査: null でも空でもなく、512 文字以下で、NUL 文字を含まないこと。検査を通れば値をそのまま返す。
     public static String requireId(String value, String name) {
         if (value == null || value.isEmpty()
                 || value.length() > MAXIMUM_ID_LENGTH
@@ -38,6 +52,7 @@ public final class BrokerValues {
         return value;
     }
 
+    // 【補足】テナント ID は英数字と . _ : - だけの 1〜36 文字（UUID が収まる長さ）。
     public static boolean isTenantId(String value) {
         return value != null && TENANT_ID.matcher(value).matches();
     }
@@ -50,6 +65,7 @@ public final class BrokerValues {
         return value;
     }
 
+    // 【補足】バインディング ID: 1〜128 文字、正しい UTF-16、末尾空白なし。以下の require* も同じ形の検査で、上限文字数だけが違う。
     public static String requireBindingId(String value, String name) {
         String id = requireId(value, name);
         if (!isWellFormed(id) || id.length() > 128 || id.endsWith(" ")) {
@@ -64,6 +80,10 @@ public final class BrokerValues {
      * collations fold trailing spaces, so two distinct ids would compare
      * equal; the boundary refuses them rather than relying on the column to
      * preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(128) カラムに保存する操作の識別子。PAD SPACE 照合順序は末尾の空白を無視するため、異なる 2 つの ID が
+     * 等しいと判定されてしまう。カラムが厳密さを保つことに頼らず、この境界（入口）で拒否する。
      */
     public static String requireOperationId(String value, String name) {
         String id = requireId(value, name);
@@ -81,6 +101,11 @@ public final class BrokerValues {
      * covers it with headroom. PAD SPACE collations fold trailing spaces, so
      * two distinct ids would compare equal; the boundary refuses them rather
      * than relying on the column to preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(256) カラム（record_id、child_run_id、execution_call_id、CHILD_RESULT の delivery_id）に保存する
+     * 子実行（child run）の識別子。生成される最大の形は {@code hostedPromptKey(<=64) + ":" + callId(<=128)} なので、
+     * 256 あれば余裕を持って収まる。末尾空白は PAD SPACE 照合順序で無視されるため、この境界で拒否する。
      */
     public static String requireChildRunId(String value, String name) {
         String id = requireId(value, name);
@@ -97,6 +122,10 @@ public final class BrokerValues {
      * converged contract bound. PAD SPACE collations fold trailing spaces, so
      * two distinct ids would compare equal; the boundary refuses them rather
      * than relying on the column to preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(128) カラム（tool_call_id）に保存する、モデル（LLM）が発行した生のツール呼び出し ID。既知のプロバイダーが
+     * 発行する ID はずっと短く、128 は合意済みの契約上の上限。末尾空白は PAD SPACE 照合順序で無視されるため、この境界で拒否する。
      */
     public static String requireToolCallId(String value, String name) {
         String id = requireId(value, name);
@@ -114,6 +143,11 @@ public final class BrokerValues {
      * PAD SPACE collations fold trailing spaces, so two distinct ids would
      * compare equal; the boundary refuses them rather than relying on the
      * column to preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(128) カラム（runtime_instance_id、runtime_lease_id）に保存する Runtime インスタンスまたはリースの識別子。
+     * 動的な配置ではバインディング ID（128 以下）か UUID（36 文字）を発行し、静的な運用者指定の名前はそれより短い。
+     * 末尾空白は PAD SPACE 照合順序で無視されるため、この境界で拒否する。
      */
     public static String requireRuntimeIdentity(String value, String name) {
         String id = requireId(value, name);
@@ -131,6 +165,11 @@ public final class BrokerValues {
      * UTF-16 units, so the UTF-16 length bounds both. PAD SPACE collations fold
      * trailing spaces, so the boundary refuses them rather than relying on the
      * column to preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(64) カラム（ma_runtime_session / ma_tool_execution / ma_session_head の harness_session_id）に保存する、
+     * 発生元の Harness Session の識別子。MySQL はコードポイント単位、H2 は UTF-16 単位で長さを数えるので、
+     * UTF-16 の長さで制限すれば両方の上限を満たす。末尾空白は PAD SPACE 照合順序で無視されるため、この境界で拒否する。
      */
     public static String requireHarnessSessionId(String value, String name) {
         String id = requireId(value, name);
@@ -147,6 +186,10 @@ public final class BrokerValues {
      * ma_storage_owner.runtime_session_id). PAD SPACE collations fold trailing
      * spaces, so the boundary refuses them rather than relying on the column to
      * preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(128) カラム（ma_runtime_session / ma_tool_execution / ma_storage_owner の runtime_session_id）に保存する
+     * Runtime 実行 Session の識別子。末尾空白は PAD SPACE 照合順序で無視されるため、この境界で拒否する。
      */
     public static String requireRuntimeSessionId(String value, String name) {
         String id = requireId(value, name);
@@ -162,6 +205,10 @@ public final class BrokerValues {
      * (queue keys are not forced to ASCII); PAD SPACE collations fold trailing
      * spaces, so two distinct keys would compare equal and the boundary refuses
      * them rather than relying on the column to preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(128) カラムに保存する冪等キー。Unicode も許可する（キューのキーを ASCII に強制しない）。
+     * 末尾空白は PAD SPACE 照合順序で無視され、異なる 2 つのキーが等しいと判定されるため、この境界で拒否する。
      */
     public static String requireIdempotencyKey(String value, String name) {
         String id = requireId(value, name);
@@ -178,6 +225,10 @@ public final class BrokerValues {
      * boundary refuses them rather than relying on the column to preserve
      * exactness. The 512 budget is the global {@link #requireId} bound that
      * RuntimeScope and automation still admit.
+     *
+     * 日本語
+     * VARCHAR カラムに保存するワークスペースの識別子。末尾空白は PAD SPACE 照合順序で無視されるため、この境界で拒否する。
+     * 上限 512 は、RuntimeScope や automation が今も受け付けている全体共通の {@link #requireId} の上限である。
      */
     public static String requireWorkspaceId(String value, String name) {
         String id = requireId(value, name);
@@ -188,7 +239,7 @@ public final class BrokerValues {
         return id;
     }
 
-    /** A logical storage identity stored in a VARCHAR(256) column. */
+    /** A logical storage identity stored in a VARCHAR(256) column. （VARCHAR(256) カラムに保存する論理ストレージの識別子） */
     public static String requireStorageId(String value, String name) {
         String id = requireId(value, name);
         if (!isWellFormed(id) || id.length() > 256 || id.endsWith(" ")) {
@@ -204,6 +255,10 @@ public final class BrokerValues {
      * event, boot and epoch ids). PAD SPACE collations fold trailing spaces,
      * so two distinct ids would compare equal; the boundary refuses them
      * rather than relying on the column to preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(64) カラムに保存する短い識別子（agent、schedule、message、pack、lease、query、memory-store、receipt、
+     * prompt、turn、event、boot、epoch の各 ID）。末尾空白は PAD SPACE 照合順序で無視されるため、この境界で拒否する。
      */
     public static String requireShortId(String value, String name) {
         String id = requireId(value, name);
@@ -220,6 +275,11 @@ public final class BrokerValues {
      * admits exactly this charset; PAD SPACE collations fold trailing
      * spaces, so the column boundary refuses anything outside it rather
      * than letting two instances compare equal.
+     *
+     * 日本語
+     * VARCHAR(128) カラム（harness_instance_id、claim_instance_id）に保存する Harness プールのインスタンス識別子。
+     * プールのエンドポイント側の境界もちょうどこの文字種だけを受け付ける。PAD SPACE 照合順序で 2 つのインスタンスが
+     * 等しいと判定されないよう、カラムの境界でこの文字種以外を拒否する。
      */
     public static String requireInstanceId(String value, String name) {
         if (value == null || !value.matches("[A-Za-z0-9._:-]{1,128}")) {
@@ -235,6 +295,11 @@ public final class BrokerValues {
      * ASCII prefix+UUID mints; an externally supplied owner must stay
      * bounded, well-formed and free of trailing spaces so a PAD SPACE fold
      * can never release another holder's claim.
+     *
+     * 日本語
+     * VARCHAR(128) カラムに保存するワーカーの claim 識別子（claim / dispatch / lease / builder / operation の各 owner）。
+     * 本番の owner は ASCII の接頭辞＋UUID で発行される。外部から渡される owner も、長さ上限内・正しい UTF-16・
+     * 末尾空白なしでなければならない。そうしないと PAD SPACE による同一視で、他の保持者の claim を解放できてしまう。
      */
     public static String requireWorkerOwner(String value, String name) {
         String id = requireId(value, name);
@@ -251,6 +316,12 @@ public final class BrokerValues {
      * never {@code .} and never containing {@code ..}. The Broker releases
      * every Runtime Session through that envelope, so an id the worker would
      * refuse must not be acquired.
+     *
+     * 日本語
+     * ワーカーがプロバイダーのエンベロープで受け付ける ID。ワーカー側ではファイル名になるため、ASCII 英数字と
+     * {@code .}・{@code _}・{@code -} だけで構成し、{@code .} 単独や {@code ..} を含むものは不可（パストラバーサル対策）。
+     * Broker はすべての Runtime Session をそのエンベロープ経由で解放するので、ワーカーが拒否するような ID で
+     * 確保してはならない（確保できても解放できなくなるため）。
      */
     public static String requirePathSafe(String value, String name) {
         if (value == null || !PATH_SAFE_ID.matcher(value).matches()
@@ -265,6 +336,10 @@ public final class BrokerValues {
     /**
      * Text without an unpaired surrogate: the JSON writer turns one into
      * '?', so two identifiers could reach the Runtime as one.
+     *
+     * 日本語
+     * ペアになっていないサロゲートを含まないテキストであること。JSON 出力はそれを '?' に変換するため、
+     * 2 つの異なる識別子が Runtime には同じ 1 つとして届いてしまう可能性がある。
      */
     public static String requireWellFormed(String value, String name) {
         if (!isWellFormed(value)) {
@@ -281,6 +356,12 @@ public final class BrokerValues {
      * would reach the Runtime, and run, with '?' in place of an unpaired
      * surrogate. Anything else, such as an array or a set the writer would
      * also serialize, answers false.
+     *
+     * 日本語
+     * 値が JSON（文字列キーの Map、List、文字列、数値、真偽値、null）であり、その中の文字列とキーがすべて正しい
+     * テキストであるか。理由は {@link #requireWellFormed} と同じで、ツール入力がペアのないサロゲートを '?' に置き換えた
+     * まま Runtime に届いて実行されてしまうため。それ以外（JSON 出力器が配列や Set もシリアライズできるとしても）は false。
+     * 【補足】Map / List を再帰的にたどって検査する。
      */
     public static boolean isWellFormedJson(Object value) {
         if (value instanceof String text) {
@@ -308,12 +389,16 @@ public final class BrokerValues {
                 || value instanceof Boolean;
     }
 
+    // 【補足】コードポイント単位で見て、サロゲート範囲（U+D800〜U+DFFF）の値が残っていないか確認する。
+    // 正しいサロゲートペアは 1 つのコードポイントに結合されるので、残っているのはペアになっていないものだけ。
     private static boolean isWellFormed(String value) {
         return value.codePoints().noneMatch(point ->
                 point >= Character.MIN_SURROGATE
                         && point <= Character.MAX_SURROGATE);
     }
 
+    // 【補足】URI が HTTP(S) の「オリジン」であることを要求する: scheme は http/https、ホストあり、
+    // ユーザー情報・クエリ・フラグメントなし、パスは空か "/" のみ。戻り値はパスを "/" に正規化したもの。
     public static URI requireOrigin(URI value, String name) {
         if (value == null
                 || (!("http".equalsIgnoreCase(value.getScheme()))
@@ -382,6 +467,10 @@ public final class BrokerValues {
         }
     }
 
+    // 【補足】JSON 由来の Map を、ネストした Map / List まで含めて深くコピーし、変更不可にして返す。
+    // 同時に、キーが文字列であること、数値が有限で桁数・スケールが上限内であること、
+    // 値が JSON として扱える不変な型だけであることを検査する（下の immutableValue）。
+    // レコードに保存した後で呼び出し元が元の Map を書き換えても、レコード側に影響しないようにするため。
     public static Map<String, Object> immutableMap(Map<String, ?> source) {
         Map<String, Object> copy = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : source.entrySet()) {
@@ -535,6 +624,8 @@ public final class BrokerValues {
         return first.equals(second);
     }
 
+    // 【補足】数値の比較。有限なら、それぞれを JSON 文字列化してから BigDecimal にし、値として比較する
+    // （例: Integer 1 と Long 1L と BigDecimal 1.0 は等しい）。NaN / 無限大は equals で比較する。
     private static boolean sameJsonNumber(Number first, Number second) {
         if (!isJsonFinite(first) || !isJsonFinite(second)) {
             return first.equals(second);

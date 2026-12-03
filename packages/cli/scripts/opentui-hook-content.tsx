@@ -1,6 +1,16 @@
 /* eslint-disable react/no-unknown-property */
 /** @jsxImportSource @opentui/react */
-/** Real native frames with mocked keyboard input; this is not a PTY test. */
+/** Real native frames with mocked keyboard input; this is not a PTY test. （本物のネイティブ描画フレームに、模擬したキーボード入力を与える検査。PTY を使うテストではない。） */
+// 【補足】このファイルの役割: OpenTUI 版の /hooks ダイアログ（OpenTuiHooksDialog）と /diff ダイアログ
+// （OpenTuiDiffDialog）が、狭い・低い領域でも内容を取りこぼさず、領域外にはみ出さないことを検査する。
+// scripts/tui-parity/component-parity.sh から `bun packages/cli/scripts/opentui-hook-content.tsx` で呼ばれる。
+// 共通の手法: 端末の高さを「検査したい領域の高さ + 60」にし、ダイアログを高さ region の箱に入れる。
+// こうすると、ダイアログが領域外（下の 60 行）に描いてしまった場合に検出できる（summary() で判定）。
+// 検査の流れ（main と末尾のトップレベル処理）:
+//   1. emptyHooks(): フックが 1 つも無いときの説明文が、狭い幅でも単語単位で読めること
+//   2. /diff: サンドボックス有効時の注意文を End/Home でスクロールできること、無効時の空表示、リサイズ、Esc で閉じること
+//   3. /hooks: 4 段階の画面（events → matchers → handlers → detail）それぞれでリサイズ・スクロール・Esc の戻りを検査
+// 各ケースの結果は JSON 1 行ずつ標準出力に出し、失敗は assert の例外として終了コード 1 にする。
 import { act } from 'react';
 import { DISPLAY_HOOK_EVENTS } from '../src/ui/components/hooks/constants.js';
 import { HookEventName } from '@qwen-code/qwen-code-core/hooks/types.js';
@@ -16,9 +26,14 @@ import { ScrollBoxRenderable, type Renderable } from '@opentui/core';
 import { OpenTuiDiffDialog } from '../src/ui/opentui/dialogs-misc.js';
 import { OpenTuiHooksDialog } from '../src/ui/opentui/dialogs-hooks.js';
 import { dialogAreaWidth } from '../src/ui/opentui/dialogs-shared.js';
+// 【補足】Setup: testRender() の戻り値（Promise の中身）の型。steps: /hooks ダイアログの画面遷移の段階名
+// （Enter で次の段階へ進み、Esc で 1 段戻る）。
 type Setup = Awaited<ReturnType<typeof testRender>>;
 const settings = { merged: {} } as LoadedSettings;
 const steps = ['events', 'matchers', 'handlers', 'detail'];
+// 【補足】literal: フックの command に入れる意地悪な長文。全角（漢字・カナ・ハングル）、キリル文字 80 種
+// （U+0400〜）、記号 § ¶ ¤ を含み、改行も多い。詳細画面でスクロールすれば、これら全ての文字に
+// 必ず到達できる（折り返しや切り捨てで消えない）ことを検査するための目印として使う。
 const literal =
   '§ 甲乙丙 カナ 한글 ' +
   Array.from(
@@ -28,6 +43,9 @@ const literal =
   ' ¶ ' +
   'word '.repeat(80) +
   '¤';
+// 【補足】/hooks ダイアログ用の Config スタブ。フック機能は有効・信頼済みフォルダとし、PreToolUse イベントに
+// 15 個のフック（matcher は 'Read' と 'matcher-1'〜'matcher-14'）を返す。各フックの statusMessage '※' も
+// 到達確認用の目印。
 const config = {
   getDisableAllHooks: () => false,
   isSafeMode: () => false,
@@ -54,6 +72,10 @@ const config = {
 function all(n: Renderable): Renderable[] {
   return [n, ...n.getChildren().flatMap(all)];
 }
+// 【補足】現在の画面を検査・要約する。
+//   - region 行目より下に文字が描かれていないこと（はみ出し無し）
+//   - ダイアログの枠の高さが region 以下であること
+// を assert し、ログ出力用に枠の高さ・描画された行・スクロール領域の状態（高さ・内容の高さ・スクロール位置）を返す。
 function summary(s: Setup, region: number) {
   const painted = s.captureCharFrame().split('\n');
   const nodes = all(s.renderer.root);
@@ -80,6 +102,8 @@ function summary(s: Setup, region: number) {
       })),
   };
 }
+// 【補足】/diff ダイアログを固定サイズで描画する。sandboxed=true のときは「サンドボックス中は差分を出せない」旨の
+// 注意文が出る（getShellExecutionSandbox だけを持つ Config スタブで切り替える）。
 async function renderDiff(width: number, region: number, sandboxed: boolean) {
   let s: Setup | undefined;
   await act(async () => {
@@ -109,6 +133,9 @@ async function renderDiff(width: number, region: number, sandboxed: boolean) {
   await act(async () => setup.waitForVisualIdle());
   return s;
 }
+// 【補足】検査 1: フックが登録されていない状態（config を渡さない）で /hooks を開き、PreToolUse と Stop の
+// イベントをそれぞれ選んで Enter し、いろいろな幅・高さにリサイズする。40×15 のときは 1 行ずつスクロールし、
+// 'event' と 'settings.json' という単語が途中で折り返されずに丸ごと見えるフレームがあることを確かめる。
 async function emptyHooks() {
   for (const event of [HookEventName.PreToolUse, HookEventName.Stop]) {
     let setup: Setup | undefined;
@@ -138,6 +165,7 @@ async function emptyHooks() {
     ready.renderer.start();
     try {
       await act(async () => ready.waitForVisualIdle());
+      // 【補足】イベント一覧の表示順（DISPLAY_HOOK_EVENTS）で目的のイベントの位置まで ↓ を押してから Enter。
       for (let i = 0; i < DISPLAY_HOOK_EVENTS.indexOf(event); i++) {
         await act(async () => ready.mockInput.pressKey('ARROW_DOWN'));
       }
@@ -193,8 +221,11 @@ async function emptyHooks() {
   }
 }
 
+// 【補足】main: 検査 1 の後、/diff と /hooks の検査を順に行う。
 async function main() {
   await emptyHooks();
+  // 【補足】検査 2a: /diff を固定サイズで描画。サンドボックス時は注意文の末尾（'tool.'）まで End で到達でき、
+  // 内容が領域より長ければ実際にスクロールしたこと、Home で先頭に戻ることを確かめる。
   for (const sandboxed of [true, false])
     for (const width of [20, 40, 100])
       for (const region of [1, 2, 3, 4, 5, 6, 15]) {
@@ -237,6 +268,8 @@ async function main() {
           await act(async () => setup.renderer.destroy());
         }
       }
+  // 【補足】検査 2b: /diff を端末サイズに追従させ、何段階かリサイズしても領域内に収まること、
+  // Esc で onClose がちょうど 1 回呼ばれることを確かめる。
   for (const sandboxed of [true, false]) {
     let closes = 0;
     let s: Setup | undefined;
@@ -295,6 +328,8 @@ async function main() {
       await act(async () => setup.renderer.destroy());
     }
   }
+  // 【補足】検査 3: /hooks を各段階まで Enter で進めてから、幅 5 通り × 高さ 8 通りにリサイズして検査する。
+  // 幅 28 と 29 を両方入れているのは、レイアウトが切り替わる境目の前後を確かめるため【推測】。
   for (const step of steps) {
     let closes = 0;
     let s: Setup | undefined;
@@ -349,6 +384,9 @@ async function main() {
               ...summary(setup, region),
             }),
           );
+          // 【補足】matcher 一覧（100×15）: 表示枠に収まるのは matcher-2 まで（matcher-3 は出ない）。
+          // ↓ を 14 回押して最後の 15 番目（matcher-14）が選択マーク › 付きで見え、Enter でそれが確定されることを確かめる。
+          // 検査後は Esc で matcher 一覧に戻し、後続のリサイズ検査に影響しないようにする。
           if (step === 'matchers' && width === 100 && region === 15) {
             assert(
               setup.captureCharFrame().includes('matcher-2'),
@@ -377,6 +415,8 @@ async function main() {
             await act(async () => setup.mockInput.pressEscape());
             await act(async () => setup.waitForVisualIdle());
           }
+          // 【補足】詳細画面: リサイズ直後はスクロール位置が先頭に戻ること、高さ 1 行のときは見出しを省いて
+          // 'Event:' から表示すること、1 行ずつ全範囲をスクロールすれば literal の全ての目印文字に到達できることを確かめる。
           if (step === 'detail') {
             const sb: ScrollBoxRenderable | undefined = all(
               setup.renderer.root,
@@ -453,6 +493,10 @@ async function main() {
                 'detail 29x15: settings.json must be visible as a complete word',
               );
             }
+            // 【補足】高さ 40 のときはキー操作によるスクロールを検査する: Home=先頭、↓/↑=1 行、
+            // \x1b[6~ / \x1b[5~ = PageDown / PageUp（1 画面分）、End=末尾。さらに表示領域が変わらない
+            // リサイズではスクロール位置が保たれること、案内文の末尾（'help.'）まで表示できることも確かめる
+            // （枠線の罫線文字と空白を取り除いてから探すのは、折り返しで単語の間に枠が挟まっても見つけるため）。
             if (region === 40) {
               const press = async (key: string) => {
                 await act(async () => setup.mockInput.pressKey(key));
@@ -504,6 +548,8 @@ async function main() {
             );
           }
         }
+      // 【補足】Esc を段階数 + 1 回押す。最後の 1 回で初めてダイアログが閉じ（closes が 1）、
+      // それまでは 1 段ずつ前の画面に戻るだけ（closes は 0 のまま）であることを確かめる。
       for (let j = 0; j <= steps.indexOf(step); j++) {
         await act(async () => setup.mockInput.pressEscape());
         await act(async () => setup.waitForVisualIdle());
@@ -532,6 +578,10 @@ const originalGitCeiling = process.env['GIT_CEILING_DIRECTORIES'];
 const emptyCwd = await mkdtemp(join(tmpdir(), 'qwen-hook-content-'));
 try {
   // The non-sandbox case is an empty preview, independent of local changes.
+  // サンドボックスなしのケースは、手元の変更に左右されない「空のプレビュー」にする。
+  // 【補足】空の一時ディレクトリへ移動し、GIT_CEILING_DIRECTORIES でその親より上へ git がリポジトリを
+  // 探しに行かないようにする。これで /diff は常に「差分なし」になり、実行環境の作業ツリーに結果が左右されない。
+  // finally で作業ディレクトリと環境変数を元に戻し、一時ディレクトリを削除する。
   process.env['GIT_CEILING_DIRECTORIES'] = dirname(emptyCwd);
   process.chdir(emptyCwd);
   await main();

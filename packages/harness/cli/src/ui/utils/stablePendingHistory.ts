@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 応答中（確定前）の履歴アイテムに、描画のたびに変わらない
+// 「安定したキー（React の key）と ID」を割り当てる。hooks/useConversationContent.tsx から呼ばれる。
+// 確定前の履歴は、ストリーミングでテキストが伸びたり、前のアイテムが確定して抜けたり、
+// 新しいアイテムが挿入されたりして、配列内の位置が頻繁に変わる。配列の添字を key にすると
+// React が別のコンポーネントとみなして作り直し、ちらつきや状態（展開/折りたたみ等）の消失が起きる。
+// そこで「前回のどのアイテムと同じものか」を内容から推定して、前回の key/id を引き継ぐ。
+
 import type { HistoryItemWithoutId } from '../types.js';
 
 export interface StablePendingHistoryItem {
@@ -13,6 +20,10 @@ export interface StablePendingHistoryItem {
   id: number;
 }
 
+// 【補足】scope は会話の識別番号（useConversationContent.tsx が uiState.conversationKey を渡す）。
+// 会話が切り替わる（/clear やセッション再開など【推測】）と値が変わる。
+// scope が変わったら前回の対応付けは捨てて ID を 1 から振り直す。
+// nextId は次に払い出す連番。確定済み履歴の ID と衝突しないよう、実際の id には負数（-id）を使う。
 export interface StablePendingHistoryState {
   scope: number;
   nextId: number;
@@ -46,6 +57,11 @@ export function reconcileStablePendingHistory(
   const previousItems =
     previousState.scope === scope ? previousState.items : [];
   let nextId = previousState.scope === scope ? previousState.nextId : 1;
+  // 【補足】アルゴリズム（貪欲法によるマッチング）:
+  // 1. 「今回の各アイテム × 前回の各アイテム」の全組み合わせについて類似度スコアを計算し、0 より大きいものを候補にする。
+  // 2. 候補をスコアの高い順 → 位置のずれが小さい順 → 添字の小さい順に並べる。
+  // 3. 上から順に、まだ使われていない今回・前回のペアを確定させる（1 対 1 対応）。
+  // 4. 対応が付いた今回アイテムは前回の key/id を引き継ぎ、付かなかったものには新しい key/id を払い出す。
   const candidates: MatchCandidate[] = [];
 
   for (let currentIndex = 0; currentIndex < currentItems.length; currentIndex++) {
@@ -106,6 +122,10 @@ export function reconcileStablePendingHistory(
   return { scope, nextId, items };
 }
 
+// 【補足】2 つのアイテムが「同じもの」である確からしさのスコア（0 = 別物）。目安:
+// 1000 同一オブジェクト / 950 ツール呼び出し ID・リクエスト ID などの識別子が一致 /
+// 900 ツール群の一部が重なる / 850 テキスト完全一致 / 800 テキストが前回の続き（前方一致で伸びた）/
+// 700〜600 種類や属性だけ一致する弱い手がかり。種類（type）が違えば必ず 0。
 function pendingItemMatchScore(
   previous: HistoryItemWithoutId,
   current: HistoryItemWithoutId,
@@ -189,6 +209,8 @@ function pendingItemMatchScore(
   return 0;
 }
 
+// 【補足】ストリーミング中のテキストは前回の内容に追記される形で伸びるので、
+// 「今回が前回で始まり、かつ長い」なら同じアイテムが成長したとみなす。
 function progressiveTextScore(previous: string, current: string): number {
   if (previous === current) return 850;
   if (current.length > previous.length && current.startsWith(previous)) {

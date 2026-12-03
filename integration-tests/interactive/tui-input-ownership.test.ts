@@ -23,6 +23,19 @@ import { pickE2eRenderer, resolveE2eCliCommand } from '../renderer-matrix.js';
 import { InteractiveSession } from './interactive-session.js';
 import { createUntil } from './wait.js';
 
+// 【補足】このファイルの役割: 実際の CLI（dist/cli.js）を擬似端末上で起動する TUI 受け入れテスト。
+// 「入力欄（composer）に打った内容の所有権」が、モデル応答中・待機中・画像貼り付け時のどの場面でも
+// 正しく保たれ、意図したタイミングで意図した内容がモデルへ送られることを確かめる。具体的には:
+//   1. 待機中に Ctrl+Q（QUEUE_MESSAGE: 次ターンへのキュー投入）を押すと、その場で送信される
+//   2. 応答ストリーム中の Ctrl+Q は送信されずに保留され、応答完了後に送られる
+//   3. 貼り付けた画像パスがチップ（clipboard-… 表示）になり、端末サイズを変えても消えない
+//   4. 画像 + キャプションが、待機中は即送信、応答中はキュー経由で送られ、画像バイト列が正しく届く
+// レンダラー（ink / opentui）とランタイム（node / bun）の組み合わせは renderer-matrix.ts が
+// 環境変数から選ぶ。結果は .qwen/e2e-tests/tui-input-ownership/ 配下に証跡として保存される。
+
+// 【補足】root はリポジトリのルート。ESM では Java の getClass().getResource() や CommonJS の __dirname が
+// 直接使えないため、import.meta.url（このファイルの URL）からパスを組み立てる。
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const renderer = pickE2eRenderer();
 const runtime = resolveE2eCliCommand(renderer);
@@ -30,6 +43,8 @@ const sha = (bytes: Buffer | string) =>
   createHash('sha256').update(bytes).digest('hex');
 const json = (file: string, value: unknown) =>
   writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
+// 【補足】1x1 ピクセルの最小 PNG 画像（base64 埋め込み）。貼り付けテストに使い、モデルへ届いた
+// バイト列のハッシュと比較して画像が壊れず送られたかを確認する。
 const image = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
   'base64',
@@ -51,6 +66,7 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
     join(root, '.qwen/e2e-tests/tui-input-ownership');
   for (const directory of [workspace, home, runtimeDir, output])
     mkdirSync(directory, { recursive: true });
+  // 【補足】証跡の出力先。QWEN_TUI_ACCEPTANCE_OUT で上書きでき、実行ごとに一意なサブディレクトリを作る。
   const evidence = mkdtempSync(join(output, `input-${runtime}-${renderer}-`));
   const imagePath = join(workspace, 'image 甲.png');
   writeFileSync(imagePath, image);
@@ -63,6 +79,9 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
     ui: { enableFollowupSuggestions: false },
     memory: E2E_MEMORY_SETTINGS_DEFAULTS,
   });
+  // 【補足】フェイクモデルの応答を「途中で止めておく」ための仕組み。held / heldImage は外から
+  // release() / releaseImage() を呼ぶまで解決しない Promise（Java の CountDownLatch に近い使い方）。
+  // `let release!:` の `!` は「代入はコールバック内で必ず行われる」とコンパイラに伝える明確な代入アサーション。
   let release!: () => void;
   let releaseImage!: () => void;
   const held = new Promise<void>((done) => {
@@ -71,6 +90,10 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
   const heldImage = new Promise<void>((done) => {
     releaseImage = done;
   });
+  // 【補足】フェイクモデルの応答シナリオ（requestIndex はリクエストの通し番号、0 始まり）:
+  //   - 1 番と 4 番: 'HELD_n' を 1 チャンク流した後、held / heldImage が解決するまで停止する
+  //     （= 「モデル応答ストリーム中」の状態を任意の長さだけ作る）
+  //   - それ以外: 'REPLY_n_DONE' を即座に返す
   const server = await startFakeOpenAIServer(({ requestIndex }) =>
     requestIndex === 1 || requestIndex === 4
       ? {
@@ -80,12 +103,17 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
         }
       : { content: `REPLY_${requestIndex}_DONE` },
   );
+  // 【補足】frames は検査時点の画面スナップショット、failure は失敗理由。例外を catch して
+  // failure に記録し、finally で後始末と証跡保存を必ず済ませてから最後に throw し直す構成。
   let session: InteractiveSession | undefined;
   const frames: Record<string, string> = {};
   let failure: string | undefined;
   try {
     json(system, { $version: 4 });
     json(defaults, { $version: 4 });
+    // 【補足】inheritEnv: false で親プロセスの環境変数を引き継がず、必要なものだけを明示的に渡す。
+    // HOME / QWEN_HOME / 設定パスを一時ディレクトリに向け、開発者の実設定の影響を排除する。
+    // --approval-mode default はツール実行時に承認を求める通常モード。
     session = await InteractiveSession.start({
       cwd: workspace,
       cols: 100,
@@ -121,6 +149,12 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
         'default',
       ],
     });
+    // 【補足】テスト内のヘルパー関数:
+    //   - visible(text): 画面に text が出るまで待ち、その画面を frames に記録して描画が落ち着くまで待つ
+    //   - type(text): 1 文字ずつ 8ms 間隔でキー入力する（人間のタイピングに近い入力を再現）
+    //   - pasteImage(): ブラケットペースト（\x1b[200~ … \x1b[201~ で囲む端末の貼り付け方式）で
+    //     画像パスを貼り付け、入力欄で画像チップ（clipboard-…）に変換されるまで待つ
+    // `const active = session;` は、クロージャ内で session が undefined でない型として扱うための代入。
     const active = session;
     const visible = async (text: string) => {
       await until(
@@ -152,10 +186,15 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
       async () => !(await active.viewport()).includes('Initializing...'),
       'initialization completes',
     );
+    // 【補足】シナリオ 1: 待機中の Ctrl+Q（\x11）は即送信される → リクエスト 0 が飛ぶ。
+    // 日本語や絵文字（サロゲートペア）を混ぜ、マルチバイト文字が欠けずに届くことも確かめる。
     await type('IDLE_CTRL_Q_甲🙂');
     active.pressKey('\x11');
     await visible('REPLY_0_DONE');
     expect(server.requests).toHaveLength(1);
+    // 【補足】シナリオ 2: HOLD_TEXT でリクエスト 1 を送り、応答を HELD_1 で止める。その間に
+    // Ctrl+Q で入力した DEFERRED_CTRL_Q はまだ送られない（リクエスト数は 2 のまま）。
+    // release() で応答を完了させると、キューの内容がリクエスト 2 として送られる。
     await active.send('HOLD_TEXT');
     await visible('HELD_1');
     await type('DEFERRED_CTRL_Q');
@@ -166,6 +205,10 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
     await visible('REPLY_2_DONE');
     expect(server.requests).toHaveLength(3);
 
+    // 【補足】シナリオ 3: 画像チップだけの状態で Enter を押してもリクエストは増えない
+    // （キャプション未入力では送信されない）【推測】。続けて端末サイズを 80x12 → 40x10 → 100x30 と変え、
+    // 再描画後もチップが表示され続ける（入力内容が失われない）ことを確認する。
+    // その後キャプションを入力して Enter → 待機中なので即送信（リクエスト 3）。
     await pasteImage();
     active.pressKey('\r');
     await active.idle(500, 1_000);
@@ -183,6 +226,9 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
     await type('FRESH_IMAGE_CAPTION');
     active.pressKey('\r');
     await visible('REPLY_3_DONE');
+    // 【補足】シナリオ 4: HOLD_IMAGE（リクエスト 4）の応答を止めた状態で画像 + キャプションを入力し
+    // Enter → 応答中なのでキューに入り、まだ送られない（リクエスト数 5）。releaseImage() で
+    // 応答を完了させると、キューの画像付きメッセージがリクエスト 5 として送られる。
     await active.send('HOLD_IMAGE');
     await visible('HELD_4');
     await pasteImage();
@@ -194,6 +240,11 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
     await visible('REPLY_5_DONE');
     expect(server.requests).toHaveLength(6);
 
+    // 【補足】最終検証: 各リクエストの最後の user メッセージに、そのとき入力したキャプションが
+    // 含まれること。画像付き（3 と 5）では画像がちょうど 1 枚で、バイト列が期待どおりであること。
+    // レンダラーで期待値が異なる: opentui は元の PNG をそのまま送り、ink は JPEG に変換した
+    // 268 バイトの画像を送る（ハッシュ値で固定）。`as const` は配列要素をタプル型として推論させ、
+    // index と caption の型を分割代入で正しく得るための指定。
     for (const [index, caption] of [
       [0, 'IDLE_CTRL_Q_甲🙂'],
       [2, 'DEFERRED_CTRL_Q'],
@@ -233,6 +284,11 @@ it(`preserves composer ownership through ${runtime}+${renderer} product requests
     failure =
       error instanceof Error ? (error.stack ?? error.message) : String(error);
   } finally {
+    // 【補足】後始末: 止めたままの応答を解放（解放しないとフェイクサーバーが閉じられない）し、
+    // 最終画面の記録 → セッション終了 → サーバー停止 → 一時ディレクトリ削除を順に行う。
+    // 後始末の失敗も failure に追記し、途中で止めずに全ステップを試す。
+    // 最後に端末出力・画面・リクエスト・結果（ソースの commit、未コミット差分やバンドルのハッシュ等、
+    // どのビルドで実行した結果かを後から特定するための情報）を証跡ファイルに書き出す。
     release();
     releaseImage();
     for (const cleanup of [

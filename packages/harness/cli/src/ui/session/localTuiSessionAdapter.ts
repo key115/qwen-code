@@ -71,6 +71,23 @@ import { withExitPlanContent } from '../../utils/exitPlanModeDetails.js';
 import { settleToolConfirmation } from '../../utils/settleToolConfirmation.js';
 import { applyIndependentPlanMode } from '../../session/permissionMode.js';
 
+// 【補足】このファイルの役割: この CLI プロセス内で動く既存の TUI 実行器（useLocalTuiSessionOrchestrator が
+// 管理する runtime・Config・権限キューなど）を、共通のセッション API（LocalSessionHandle / SessionHandle / SessionPort）
+// として見せるアダプター（Adapter パターン）。リモートセッションと同じインターフェースで UI やブリッジから扱えるようにする。
+// 生成元: ui/hooks/useLocalTuiSessionOrchestrator.ts（new LocalTuiSessionAdapter(...)）。
+// 主な仕組み:
+// 1. 状態の読み出し: getState()/getExecutionState() が実行器の現在値から SessionState を組み立てる。
+// 2. 変更通知: TUI が状態を確定（コミット）した後に sync() が呼ばれ、前回の状態との差分を
+//    observeUpdates の購読者へ SessionUpdate として配信する。
+// 3. メッセージ: handleQueryEvent() などが core の QueryEvent をセッションのメッセージイベントに変換し、
+//    observe() の購読者（cliSessionBridge.ts など）へ流す。
+// 4. 操作: submitMessage/interrupt/setModel/applySettings などは実行器や Config への呼び出しに変換する。
+// 非同期処理の途中でセッションが切り替わる可能性が多いため、「開始時の sessionId・認証情報（identity）・
+// bindingRevision を覚えておき、await 後に変わっていたら結果を捨てる/例外にする」という確認が随所にある。
+
+// 【補足】onLocalUserMessage コールバックの引数の型を、別ファイルの関数の型から逆算して取り出している。
+// Parameters<F> は関数 F の引数の型のタプル、NonNullable は undefined/null を除く型。Java にはない型レベルの演算。
+
 type LocalUserMessage = Parameters<
   NonNullable<
     Parameters<typeof useLocalTuiSessionOrchestrator>[0]['onLocalUserMessage']
@@ -112,6 +129,8 @@ export interface LocalTuiSessionSource {
   appendSystemPrompt?: string | null;
 }
 
+// 【補足】ライブ（今まさに実行中）の出来事であることを示す送り元。hasDisplayHistory: true は、
+// 実行器側がすでに表示用の履歴を持っているので、ブリッジ側で二重に履歴を追加しないための目印【推測】。
 const LIVE: SessionMessageSource = {
   delivery: 'live',
   hasDisplayHistory: true,
@@ -120,6 +139,13 @@ const LIVE: SessionMessageSource = {
 /** Adapts the existing local TUI executor. It owns observations, never an input queue. */
 // 既存のローカル TUI 実行器を接続する。
 // 観測は担当するが、入力キューは管理しない。
+// 【補足】主なフィールド:
+// - messages: メッセージイベントの配信チャネル（observe() の購読者へ流す）
+// - updates / executionListeners: 状態更新・実行状態更新の購読者
+// - released / ended: バインド解除済みか、セッション終了済みか（初期値 released = true で、start() で接続状態になる）
+// - bindingRevision / modelRevision / settingsRevision: 非同期処理の途中で状況が変わったかを判定する世代番号
+// - lastState / lastExecution: sync() で差分を取るための前回値
+// - artifactTail / executionTail: 成果物（artifact）処理と実行状態の配信を順番に直列化するための Promise の鎖
 export class LocalTuiSessionAdapter implements LocalSessionHandle {
   private readonly messages = createSessionMessageChannel({
     pendingAssistantText: '',
@@ -168,6 +194,9 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     private readonly readSource: () => LocalTuiSessionSource | null,
   ) {}
 
+  // 【補足】実行器の元データを取得する。バインド先の Config が変わっていたら例外。
+  // allowInactive が false（既定）の場合は、終了・解除・クローズ済みでも例外にする（操作系メソッド用）。
+  // 状態の読み出し系（getState など）は true を渡し、切断中でも現在値を読めるようにしている。
   private source(allowInactive = false): LocalTuiSessionSource {
     const source = this.readSource();
     if (!source || source.config !== this.config)
@@ -180,6 +209,10 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     return source;
   }
 
+  // 【補足】会話内容から LLM でセッションのタイトルを生成する。生成には時間がかかるため、
+  // 完了時に解除・終了・バインドの世代・sessionId・認証情報のどれかが変わっていれば、古い結果として null を返す。
+  // メソッドを `readonly x = async () => {...}` のアロー関数プロパティで定義しているのは、
+  // 関数を切り離して渡しても this がこのインスタンスに固定されるため（Java のメソッド参照に近い挙動になる）。
   readonly generateTitle: LocalSessionHandle['generateTitle'] = async () => {
     const source = this.source();
     const sessionId = this.config.getSessionId();
@@ -208,6 +241,9 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     this.executionTail = Promise.resolve();
   }
 
+  // 【補足】セッションの成果物（artifact）ランタイムを遅延初期化して返す。
+  // `??=` により初回だけ作成・初期化し、2 回目以降は同じ Promise（artifactsReady）を待つ。
+  // 初期化の待機中にセッションが切り替わっていたら例外にする。
   readonly getArtifacts: LocalSessionHandle['getArtifacts'] = async () => {
     const source = this.source();
     const sessionId = this.config.getSessionId();
@@ -232,6 +268,11 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       throw new Error('Local session changed while loading artifacts');
     return artifacts;
   };
+  // 【補足】承認待ち 1 件の詳細（確認ダイアログに出す内容）を作る。詳細の優先順位:
+  // 1. キュー項目にすでにある confirmationDetails（リモートから受け取ったもの）
+  // 2. 繰り返し検知（breaker）用の詳細
+  // 3. ツールレジストリーのツールから buildConfirmationDetails で組み立てる（plan 終了ツールなら計画ファイルのパスも渡す）
+  // 組み立ての await 中にその承認が回答済み・別物に入れ替わっていたら undefined を返す。
   readonly describeApproval: LocalSessionHandle['describeApproval'] = async (
     id,
   ) => {
@@ -256,6 +297,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       ? withExitPlanContent(details)
       : undefined;
   };
+  // 【補足】設定の読み出し。設定ファイルの各層（user/project/local/flag）、統合後の有効値、
+  // 実際に適用されている推論強度などをまとめて返す。読み出し中にモデルやセッションが変わったら例外。
   readonly readSettings: LocalSessionHandle['readSettings'] = async () => {
     const source = this.source();
     const model = this.config.getModel();
@@ -306,6 +349,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
   get toolCallSnapshots(): ToolCallSnapshotSubscriber {
     return this.config.toolCallSnapshots;
   }
+  // 【補足】実行状態: 今メッセージを送れるか（入力受付可・ストリーミング停止中・応答中でない）、応答中か、
+  // 実行待ちのツール呼び出し一覧。終了・クローズ済みなら「送れない・応答していない」を返す。
   readonly getExecutionState = (): SessionExecutionState => {
     if (this.ended)
       return {
@@ -329,6 +374,10 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       pendingToolCalls: source.projection.getToolCalls(),
     };
   };
+  // 【補足】実行器の現在値から SessionState を組み立てる。
+  // pendingHistory と approvals は、元データの参照が前回と同じなら前回作った配列を再利用する。
+  // これにより sync() の `previous[key] !== state[key]`（参照比較）で無駄な変更通知が出ないようにしている。
+  // `as unknown as X` は型を強制的に変換する二段階の型アサーション（実行時の変換・検査はない）。
   readonly getState = (): SessionState => {
     const source = this.source(true);
     const projection = source.projection.getSnapshot();
@@ -422,6 +471,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       approvals: this.approvals,
     };
   };
+  // 【補足】メッセージイベントの購読。登録直後の初期配信（initializing 中）で購読者が例外を投げたら呼び出し元へ伝え、
+  // それ以降の通知での例外はログに残すだけにする（1 つの購読者の失敗で他の処理を止めないため）。
   readonly observe: SessionPort['observe'] = (listener) => {
     let initializing = true;
     const stop = this.messages.observe((change) => {
@@ -449,6 +500,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       this.updates.delete(listener);
     };
   };
+  // 【補足】実行状態の購読。登録時にまず現在のスナップショットを渡し、その最中に届いた更新は pending に溜めて
+  // スナップショットの後に順番どおり渡す（初期状態より古い/新しい更新が前後しないようにするため）。
   readonly observeExecution: LocalSessionHandle['observeExecution'] = (
     listener,
   ) => {
@@ -482,6 +535,9 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       }
     }
   }
+  // 【補足】実行状態の更新を配信する。成果物ランタイムがある場合は、成果物側の処理（artifactTail）が
+  // 終わってから配信するよう Promise の鎖（executionTail）につなぎ、順序を保証する。
+  // その時点の購読者一覧（recipients）を先に固定しておき、配信時にセッションが変わっていれば捨てる。
   private publishExecution(update: SessionExecutionUpdate): void {
     const sessionId = this.config.getSessionId();
     if (!this.artifacts) {
@@ -504,6 +560,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
         runLogger.debug('[session] Execution observation failed', error),
       );
   }
+  // 【補足】キューに積んでから順番に配信する。配信中に購読者が新たな更新を発生させても（再入）、
+  // notifyingExecution フラグにより再帰呼び出しせず、同じ while ループで後から処理する。
   private deliverExecution(
     update: SessionExecutionUpdate,
     recipients: Iterable<(update: SessionExecutionUpdate) => void> = this
@@ -530,6 +588,13 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
 
   /** Called after the TUI commits its latest state, not while React renders. */
   // React の描画中ではなく、TUI の最新の状態がコミットされた後に呼ぶ。
+  // 【補足】差分配信の中心。処理の流れ:
+  // 1. 権限キューが差し替わっていれば購読をつなぎ直す（キューが変わるたびに sync() が再実行される）。
+  // 2. 新しい状態を作り、前回値と比べる。初回またはセッションが変わった（restored）なら初期メッセージを復元し、
+  //    そうでなく実行状態だけ変わったなら status イベントを流す。
+  // 3. モデル・権限モードなどのメタ情報が変わったら snapshot、消えた承認には approval_removed を配信する。
+  // 4. 履歴は、前回の配列が新しい配列の先頭と一致すれば追加分だけ append、そうでなければ丸ごと snapshot で配信する。
+  // 5. タイトル変更、表示用の保留履歴、実行状態（publishExecution）の変化も配信する。
   sync(titleChange?: { title: string; origin?: AiTitleOrigin }): void {
     if (this.released || this.ended) return;
     const source = this.source();
@@ -641,6 +706,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     }
   }
 
+  // 【補足】TUI の入力欄から直接送られたユーザー入力を input_prepared として流す。
+  // submitMessage() 経由で送信中のもの（submittedInputIds にある）は、そちらで流すので二重に流さない。
   handleLocalUserMessage(input: LocalUserMessage): void {
     if (this.released || this.ended || this.submittedInputIds.has(input.uuid))
       return;
@@ -657,6 +724,11 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     });
   }
 
+  // 【補足】core の実行器が出す QueryEvent（LLM とのやり取りの出来事）を受け取り、
+  // 1. 成果物ランタイムへ順番に渡し、2. 実行状態の購読者へ query_event として配信し、
+  // 3. サブエージェント（parent_tool_use_id あり）以外の出来事をメッセージイベントに変換する:
+  //    テキスト/思考の差分 → assistant_stream、リクエスト開始 → status(running)、
+  //    assistant メッセージ → assistant_message（stop_reason が end_turn ならターン終了）、user メッセージ → user_message。
   handleQueryEvent(event: QueryEvent): void {
     if (this.released || this.ended) return;
     this.resetArtifactsIfSessionChanged();
@@ -724,6 +796,13 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     this.publishExecution({ type: 'turn_complete' });
   }
 
+  // 【補足】メッセージ送信。処理の流れ:
+  // 1. 外部ブリッジ（origin.kind === 'bridge'）からの入力は、送信可能な状態でなければ拒否する。
+  // 2. 入力ブロックを SDK 形式から解析する（画像を含む場合だけリッチな内容として渡す）。
+  // 3. input_prepared → send_started を流し、TUI 由来なら submitUserInput、ブリッジ由来なら
+  //    スラッシュコマンドを無効にして（skipSlashCommands）submitQuery で実行器へ渡す。
+  // 4. 失敗時は send_failed を流して例外を再送出、成否にかかわらず send_finished を流す。
+  // 5. まだ同じセッションに結び付いていれば、実行器の実際の状態から running/idle を流し直す。
   readonly submitMessage: SessionPort['submitMessage'] = async (
     message,
     options,
@@ -814,6 +893,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       }
     }
   };
+  // 【補足】中断。権限確認を待っている状態なら、先頭の確認要求を拒否するだけで済ませる。
+  // それ以外は実行中のリクエストをキャンセルする。
   readonly interrupt: SessionPort['interrupt'] = async () => {
     const source = this.source();
     if (
@@ -828,6 +909,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     }
     source.runtime.cancelOngoingRequest();
   };
+  // 【補足】ライフサイクル: start（接続・前回値をリセットして全量配信）→ release（接続解除。世代番号を進めて
+  // 実行中の非同期処理の結果を無効化し、切断を通知）→ end（実行器を破棄してから release。2 回呼ばれても 1 回だけ実行）。
   readonly start = async () => {
     const source = this.source(true);
     if (this.ended || source.isClosed())
@@ -901,6 +984,10 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
   readonly replaceMessages = (
     messages: Parameters<SessionHandle['replaceMessages']>[0],
   ) => this.source().runtime.replaceMessages([...messages]);
+  // 【補足】モデル変更。options がある場合（ローカルの UI 操作）は Config.setModel の結果（保存できたか）を返す。
+  // ない場合は changeModel などで切り替えたうえで、推論強度・コンテキストウィンドウの設定も適用する。
+  // その前に、await 中に別のモデル変更やセッション切り替えが起きていないかを確認し、起きていれば中止する
+  // （例外メッセージは中国語で「セッションの対象が変わったため、モデルの更新を取り消した」の意）。
   readonly setModel: SessionHandle['setModel'] = async (
     model,
     effort,
@@ -956,6 +1043,12 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     await setModelPreference(this.config, { context: { contextWindow } });
     this.config.noteExplicitContextWindowChange();
   };
+  // 【補足】外部（リモート制御など）からの設定一括適用。処理の流れ:
+  // 1. 許可されたキー以外があれば TypeError。各値の型も先に検証する（途中まで適用してから失敗するのを減らすため）。
+  // 2. システムプロンプト → モデル → 推論強度/コンテキストウィンドウ → 権限モード → ultracode → 自動タイトル → plan の順に適用。
+  // 3. 各 await の後で assertOwner/assertCurrent により、中断シグナル（AbortSignal）やセッションの切り替えを確認する。
+  // 4. 最後に sync() で変更を購読者へ配信する。
+  // ultracode を有効にすると推論強度を 'xhigh' に引き上げる。null は上書きを解除して既定に戻す意味。
   readonly applySettings: SessionHandle['applySettings'] = async (
     settings,
     options,
@@ -1179,6 +1272,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
     this.publish({ type: 'models', models });
     return models;
   };
+  // 【補足】外部からの承認回答を、ID で探した権限キューの項目に適用する（すでに消えていれば何もしない）。
+  // options.abort の場合は、プログラムによる拒否（programmatic）として扱う。
   readonly respondToApproval: SessionHandle['respondToApproval'] = async (
     id,
     outcome,

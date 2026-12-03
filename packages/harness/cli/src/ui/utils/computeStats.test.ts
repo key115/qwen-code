@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: computeStats.ts のテスト。/stats コマンドなどで表示するセッション統計
+// （エラー率、平均レイテンシ、キャッシュヒット率、API/ツール時間の割合、ツール承認率など）の計算を検証する。
+// 入力の ModelStats / SessionStats は contexts/SessionContext.tsx で集計される値で、ここでは手書きで用意する。
+// どの関数も「分母が 0 のときは 0 を返す」（NaN や Infinity を画面に出さない）ことを重視して確認している。
 import { describe, it, expect } from 'vitest';
 import {
   calculateAverageLatency,
@@ -17,6 +21,7 @@ import type {
   SessionStats,
 } from '../contexts/SessionContext.js';
 
+// 【補足】エラー率 = totalErrors / totalRequests × 100（%）。リクエスト 0 件なら 0。
 describe('calculateErrorRate', () => {
   it('should return 0 if totalRequests is 0', () => {
     const stats: ModelStats = {
@@ -53,6 +58,7 @@ describe('calculateErrorRate', () => {
   });
 });
 
+// 【補足】平均レイテンシ = totalLatencyMs / totalRequests（ミリ秒）。リクエスト 0 件ならレイテンシ合計があっても 0。
 describe('calculateAverageLatency', () => {
   it('should return 0 if totalRequests is 0', () => {
     const stats: ModelStats = {
@@ -89,6 +95,8 @@ describe('calculateAverageLatency', () => {
   });
 });
 
+// 【補足】キャッシュヒット率 = cached / prompt × 100（%）。プロンプトのトークンのうち、
+// プロバイダー側のプロンプトキャッシュで再利用された割合。例: 50 / 200 = 25%。
 describe('calculateCacheHitRate', () => {
   it('should return 0 if prompt tokens is 0', () => {
     const stats: ModelStats = {
@@ -125,6 +133,7 @@ describe('calculateCacheHitRate', () => {
   });
 });
 
+// 【補足】全モデルの API 時間・トークンと、ツール実行時間・承認結果をまとめて要約値を作る関数のテスト。
 describe('computeSessionStats', () => {
   it('should return all zeros for initial empty stats', () => {
     const stats: SessionStats = {
@@ -163,6 +172,7 @@ describe('computeSessionStats', () => {
     });
   });
 
+  // 【補足】agentActiveTime = API 時間 750ms + ツール時間 250ms = 1000ms。その内訳が 75% と 25% になることを確認する。
   it('should correctly calculate API and tool time percentages', () => {
     const stats: SessionStats = {
       models: {
@@ -239,6 +249,8 @@ describe('computeSessionStats', () => {
     expect(result.cacheEfficiency).toBeCloseTo(33.33); // 50 / 150
   });
 
+  // 【補足】successRate はツール成功数 / 呼び出し数、agreementRate はユーザーが承認（accept）した数 / 判断の総数
+  // （accept + reject + modify）。
   it('should correctly calculate success and agreement rates', () => {
     const stats: SessionStats = {
       models: {},

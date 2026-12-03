@@ -1,4 +1,9 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: 公開 API の OpenAPI 定義にある PublicMcpCatalog スキーマ
+// （Session が使える MCP サーバーごとのツール・リソース・プロンプト一覧）の契約テスト。
+// - MCP（Model Context Protocol）サーバーへの接続情報（ヘッダー・環境変数・認可 grant・内部の世代番号など）は
+//   秘匿・内部情報なので、公開カタログのスキーマでは受け付けないことを確認する。
+// - OpenApiContract.validate() は違反メッセージのリストを返す（空＝適合）。
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -12,6 +17,12 @@ class ManagedMcpCatalogContractTest {
     private static final OpenApiContract CONTRACT = OpenApiContract.load();
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】検証の流れ:
+    // 1. 正しい形のカタログが適合すること。discovery は種類ごとの取得状況（complete / failed / partial）。
+    // 2. connectionGeneration・runtime_binding_id・headers・env などの内部フィールドを足すと不適合になること。
+    // 3. server_revision / catalog_revision は必須かつ 1 以上（欠落・0 はどちらも不適合）。
+    // 4. 例外として catalog_revision は null を許す。まだ一度もカタログ取得が完了していない「保留中」の
+    //    サーバーを表すためで、その場合 discovery は stale（古い・未確定）になる。
     @Test
     void catalogSchemaKeepsPublicRevisionsAndExcludesInternalConnectionData() throws Exception {
         ObjectNode catalog = (ObjectNode) JSON.readTree("""

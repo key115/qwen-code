@@ -27,6 +27,17 @@ import {
   useSidebarSessionCatalogQuery,
 } from '../../test/sidebarHarness';
 
+// 【補足】このファイルの役割: サイドバー（WebShellSidebar）上でのセッションの削除・アーカイブ・複数選択の
+// 振る舞いを検証する UI テスト。特に次の点を重点的に確認している。
+// 1. 「現在開いているセッション」や実行中・バックグラウンド処理中のセッションは削除/アーカイブできないこと
+//    （削除するとデーモン側の実行中ランタイムを止めてしまうため）。
+// 2. 複数選択（selection モード）での一括アーカイブ・ピン留めと、失敗分を選択状態のまま残して再試行できること。
+// 3. 複数ワークスペースで同じセッション ID が存在しても、「ワークスペース + ID」で区別して扱うこと。
+// 4. スタンドアロン（ワークスペース外）セッションのアーカイブ表示や、MCP App の生成 UI 所有者
+//    （McpAppGeneratedUiOwner）への削除通知との連携。
+// デーモン接続・セッションカタログのフックは ../../test/sidebarHarness.ts の共通モックに差し替えている。
+
+// 【補足】モジュールレベルで一度だけ作るモック一式。色の選択肢・ワークスペース内検索を有効にした構成。
 const mocks = createSidebarMocks({
   colorOptions: ['red', 'orange', 'yellow', 'green', 'blue', 'purple'],
   searchWorkspaceSessions: true,
@@ -43,11 +54,16 @@ const {
   useSessionCatalogQueries,
   loadSession,
 } = mocks;
+// 【補足】一括アーカイブ API（archiveSessionsData）のモック。ワークスペースクライアントに後付けで生やし、
+// 呼び出し引数（どのセッション ID を、requireIdle 付きでアーカイブしたか）を検証に使う。
 const archiveSelections = vi.fn();
 Object.assign(workspace.client, { archiveSessionsData: archiveSelections });
 // Stable identity across renders: the sidebar's useLayoutEffect depends on
 // the controller object, and a fresh literal per render re-runs the effect
 // (extra refreshQueries) on each render.
+// 描画をまたいで同一のオブジェクトを保つ。サイドバーの useLayoutEffect はこのコントローラ
+// オブジェクトに依存しており、描画ごとに新しいリテラルを渡すと毎回 effect が再実行され
+// （余計な refreshQueries 呼び出しが発生し）てしまう。
 const sessionCatalogController = {
   refreshQueries: refreshSessionCatalogQueries,
   invalidateWorkspace: vi.fn(),
@@ -56,6 +72,8 @@ const sessionCatalogController = {
   toggleSessionPinned: vi.fn(),
 };
 
+// 【補足】vi.mock() でデーモン接続用の React フック群を差し替える（import より前に巻き上げて実行される）。
+// 各フックは描画時に mocks を参照する遅延アロー関数で、常に同じオブジェクトを返す。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   DAEMON_APPROVAL_MODES,
   useConnection: () => mocks.connection,
@@ -67,6 +85,9 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
     sidebarSessionPage(mocks, options),
 }));
 
+// 【補足】セッションカタログ（一覧取得）フックの差し替え。useSessionCatalogQuery は
+// ワークスペースクライアントのモック（listWorkspaceSessions）から一覧を読む共通実装を使うため、
+// テストごとに workspaceByCwd の戻り値を変えれば、別ワークスペースのセッション一覧を差し込める。
 vi.mock('../../session-catalog/session-catalog-hooks', () => ({
   useWebShellSessions: (options?: {
     enabled?: boolean;
@@ -83,6 +104,9 @@ vi.mock('../../session-catalog/session-catalog-hooks', () => ({
   useSessionCatalogQueries,
 }));
 
+// 【補足】スタンドアロンセッション一覧（StandaloneRecents）を簡易な偽コンポーネントに差し替える。
+// vi.hoisted() で作った値は vi.mock() のファクトリ（巻き上げ実行される）からも参照できる。
+// standaloneArchiveFailure.current を true にすると、アーカイブ一覧の読み込み失敗（error: true）を親に通知する。
 const standaloneArchiveFailure = vi.hoisted(() => ({ current: false }));
 vi.mock('./StandaloneRecents', () => ({
   StandaloneRecents: ({
@@ -109,6 +133,7 @@ vi.mock('./StandaloneRecents', () => ({
   },
 }));
 
+// 【補足】vi.mock() 登録後にトップレベル await で動的 import し、テスト対象がモックを使うようにする。
 const { I18nProvider } = await import('../../i18n');
 const { WebShellSidebar } = await import('./WebShellSidebar');
 
@@ -118,9 +143,14 @@ let root: Root;
 let container: HTMLDivElement;
 let archivedSessionsTarget: HTMLDivElement;
 let generatedUiOwner: McpAppGeneratedUiOwner | undefined;
+// 【補足】workspaceByCwd の既定のモック実装を退避しておき、テストで差し替えた後に元へ戻せるようにする。
+// 末尾の `!` は「null/undefined ではない」とコンパイラに伝える非 null アサーション（実行時の検査はない）。
 const defaultWorkspaceByCwd =
   workspace.client.workspaceByCwd.getMockImplementation()!;
 
+// 【補足】サイドバーを描画するヘルパー。テストごとに必要な props だけ渡せるようにしている。
+// React.Profiler の onRender はコミット（描画確定）のたびに呼ばれるので、onCommit で描画回数を数えられる。
+// McpAppGeneratedUiOwnerContext.Provider で MCP App の生成 UI 所有者を注入し、削除時の連携を検証可能にする。
 function renderSidebar(
   props: {
     onError?: (error: unknown, message?: string) => void;
@@ -171,6 +201,8 @@ function renderSidebar(
               workspaces={props.workspaces}
               // Surface delete as an inline hover button so the row's disabled
               // state is directly assertable without opening the dropdown.
+              // 削除をホバー時のインラインボタンとして出し、ドロップダウンを開かずに行の無効化状態を
+              // 直接検証できるようにする。
               sessionActions={{ inlineItems: ['delete'] }}
             />
           </McpAppGeneratedUiOwnerContext.Provider>
@@ -180,6 +212,8 @@ function renderSidebar(
   });
 }
 
+// 【補足】表示名が一致するセッションタイトル要素から親方向へ DOM をたどり、最初に見つかった
+// aria-label="Delete" のボタン（その行の削除ボタン）を返す。見つからなければ例外でテストを失敗させる。
 function findSessionDeleteButton(displayName: string): HTMLButtonElement {
   const titles = Array.from(
     container.querySelectorAll('[data-web-shell-session-title]'),
@@ -200,12 +234,16 @@ function findSessionDeleteButton(displayName: string): HTMLButtonElement {
 
 // The delete confirmation renders through a radix portal (document.body when
 // no WebShellPortalRoot provider is mounted), not inside the sidebar root.
+// 削除確認ダイアログは Radix のポータル（WebShellPortalRoot が無いときは document.body）に描画され、
+// サイドバーのルート要素の中には入らない。そのため document.body 全体から "Delete" ボタンを探す。
 function confirmDeleteButton(): HTMLButtonElement | undefined {
   return Array.from(document.body.querySelectorAll('button')).find(
     (button) => button.textContent === 'Delete',
   );
 }
 
+// 【補足】MCP App の生成 UI 所有者（McpAppGeneratedUiOwner）のテスト用オブジェクトを作る。
+// captureSessionDeletion は、セッション削除の前に所有者へ通知・確認するためのフックで、テストから注入する。
 function deletionOwner(
   captureSessionDeletion: McpAppGeneratedUiOwner['captureSessionDeletion'],
 ): McpAppGeneratedUiOwner {
@@ -218,6 +256,12 @@ function deletionOwner(
   };
 }
 
+// 【補足】「プライマリ /tmp/project とセカンダリ /tmp/other の両ワークスペースに、同じセッション ID 'same'
+// のセッションがある」状況を作るヘルパー。
+// 1. 複数ワークスペース対応の機能フラグを接続 capabilities に設定する
+// 2. プライマリの一覧に 'Primary same ID'、セカンダリの一覧（workspaceByCwd 経由）に 'Secondary same ID' を置く
+// 3. セカンダリ側の削除 API（deleteSessionsData）のモックと、サイドバーに渡す props を返す
+// locked=true のときは lockedWorkspaceCwd でセカンダリにワークスペースを固定する。
 function secondaryDeletion(
   locked: boolean,
   secondaryOverrides: Partial<DaemonSessionSummary> = {},
@@ -257,6 +301,8 @@ function secondaryDeletion(
   };
 }
 
+// 【補足】ワークスペース一覧の中から "other" を含む折りたたみボタンを探し、閉じていれば開く。
+// セカンダリワークスペースのセッション行を DOM に出すために使う。
 async function expandSecondaryWorkspace(): Promise<void> {
   await flushSidebar();
   const button = Array.from(
@@ -269,6 +315,8 @@ async function expandSecondaryWorkspace(): Promise<void> {
   await flushSidebar();
 }
 
+// 【補足】モックはモジュールレベルで共有されているため、各テスト前に接続状態・一覧・モック関数を
+// 初期状態へ戻す。archiveSelections は既定で「渡した ID をすべてアーカイブ成功」と返す。
 beforeEach(() => {
   window.localStorage.clear();
   container = document.createElement('div');
@@ -313,7 +361,9 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
+// 【補足】セッションの複数選択モード（チェックボックスで選んで一括操作）の検証。
 describe('sidebar session selection', () => {
+  // 【補足】以下は DOM から要素を探す小さなヘルパー。見つからなければ expect で即失敗させる。
   function button(label: string): HTMLButtonElement {
     const result = container.querySelector<HTMLButtonElement>(
       `button[aria-label="${label}"]`,
@@ -338,6 +388,8 @@ describe('sidebar session selection', () => {
     return result!;
   }
 
+  // 【補足】アーカイブ機能（session_archive）と「アイドル時のみアーカイブ」保証（session_archive_idle_guard）
+  // を有効にし、2 つのセッションを置いて描画したうえで、"Select sessions" ボタンで選択モードに入る。
   async function enterSelection(): Promise<void> {
     connection.capabilities = {
       qwenCodeVersion: '1.2.3',
@@ -358,6 +410,8 @@ describe('sidebar session selection', () => {
     act(() => click(button('Select sessions')));
   }
 
+  // 【補足】表示オプションメニュー →「Workspace」サブメニュー（右矢印キーで開く）→ 指定ラベルの項目、
+  // の順にクリックしてワークスペースの絞り込みを切り替える。メニューはポータルに描画されるため document.body から探す。
   async function selectWorkspaceFilter(label: string): Promise<void> {
     await act(async () => click(button('Display options'), true));
     const workspaceTrigger = Array.from(
@@ -378,6 +432,8 @@ describe('sidebar session selection', () => {
     await flushSidebar();
   }
 
+  // 【補足】選択中にワークスペースの絞り込みを変えると、選択モードが解除されアーカイブも実行されないこと。
+  // 画面に見えなくなったセッションを選んだまま一括操作してしまう事故を防ぐ。
   it('clears the selection when the workspace filter changes', async () => {
     await enterSelection();
     act(() => click(selection('First session')));
@@ -411,6 +467,8 @@ describe('sidebar session selection', () => {
     expect(archiveSelections).not.toHaveBeenCalled();
   });
 
+  // 【補足】選択数の表示（"2 sessions selected" など）が正しく、選択クリックでセッションを開かない
+  // （loadSession が呼ばれない）こと、選択モード終了で選択がクリアされることを確認する。
   it('counts selected sessions without navigating and clears them on exit', async () => {
     await enterSelection();
     expect(action('Pin').disabled).toBe(true);
@@ -430,6 +488,7 @@ describe('sidebar session selection', () => {
     expect(container.textContent).toContain('0 sessions selected');
   });
 
+  // 【補足】選択モードの切り替えボタンは aria-pressed で状態を示し、オフにすると選択もクリアされること。
   it('keeps the selection toggle visible and clears selection when toggled off', async () => {
     await enterSelection();
     expect(button('Select sessions').getAttribute('aria-pressed')).toBe('true');
@@ -446,6 +505,7 @@ describe('sidebar session selection', () => {
     );
   });
 
+  // 【補足】Escape キーで選択モードを抜けられること（キーボード操作のアクセシビリティ）。
   it('exits selection with Escape', async () => {
     await enterSelection();
     act(() => click(selection('First session')));
@@ -458,6 +518,8 @@ describe('sidebar session selection', () => {
     expect(button('Select sessions')).toBeDefined();
   });
 
+  // 【補足】一括アーカイブは確認ダイアログなしで即実行され、各セッションごとに requireIdle: true
+  // （アイドルなときだけアーカイブせよ、というデーモンへの条件）付きで API を呼ぶこと。削除は呼ばれないこと。
   it('archives selected sessions immediately without confirmation or deletion', async () => {
     await enterSelection();
     act(() => click(selection('First session')));
@@ -475,6 +537,7 @@ describe('sidebar session selection', () => {
     expect(container.querySelector('[role="checkbox"]')).toBeNull();
   });
 
+  // 【補足】一部のアーカイブが失敗したら、成功分は選択から外し、失敗分だけ選択状態に残して再試行できること。
   it('keeps unsuccessful archives selected for retry', async () => {
     archiveSelections.mockImplementation(async ([id]: string[]) => {
       if (id === 'second') throw new Error('Archive failed');
@@ -494,6 +557,8 @@ describe('sidebar session selection', () => {
     expect(container.textContent).toContain('1 session selected');
   });
 
+  // 【補足】API が例外を投げなくても、結果の notFound に入っている（実際にはアーカイブされていない）
+  // セッションは成功扱いにせず選択状態に残すこと。
   it('keeps missing sessions selected rather than reporting archive success', async () => {
     archiveSelections.mockResolvedValue({
       archived: [],
@@ -510,6 +575,7 @@ describe('sidebar session selection', () => {
     );
   });
 
+  // 【補足】現在開いているセッション（connection.sessionId）は、アイドルであってもアーカイブボタンを無効にすること。
   it('does not archive the current session even when idle', async () => {
     connection.capabilities = {
       qwenCodeVersion: '1.2.3',
@@ -523,6 +589,8 @@ describe('sidebar session selection', () => {
     expect(archiveSelections).not.toHaveBeenCalled();
   });
 
+  // 【補足】デーモンが session_archive_idle_guard 機能を持たない（古いデーモン）場合は、実行中のセッションを
+  // 誤ってアーカイブする危険があるため一括アーカイブを無効にすること。
   it('disables bulk archive when the daemon cannot guarantee idle-only archive', async () => {
     await enterSelection();
     act(() => click(selection('First session')));
@@ -533,6 +601,7 @@ describe('sidebar session selection', () => {
     expect(archiveSelections).not.toHaveBeenCalled();
   });
 
+  // 【補足】一括ピン留めでも、失敗したセッションだけ選択に残ること（成功分は外れる）。
   it('retains failed pins while preserving successful pins', async () => {
     connection.capabilities = {
       qwenCodeVersion: '1.2.3',
@@ -556,6 +625,8 @@ describe('sidebar session selection', () => {
     );
   });
 
+  // 【補足】すでにピン留め済みのセッションだけを選んだときは Pin ボタンが無効。未ピンのものを混ぜると有効になり、
+  // 実行時は未ピンのものだけ isPinned: true で更新する（ピン済みのものをトグルで外してしまわない）こと。
   it('pins unpinned selections without toggling already pinned sessions off', async () => {
     connection.capabilities = {
       qwenCodeVersion: '1.2.3',
@@ -586,8 +657,12 @@ describe('sidebar session selection', () => {
     // The dialog compares session ids; the sidebar must not. A same-id row in
     // another workspace is not the runtime this client would tear down, so a
     // turn there does not block its Delete.
+    // 確認ダイアログはセッション ID で比較するが、サイドバーはそうしてはならない。別ワークスペースにある
+    // 同じ ID の行は、このクライアントが停止させることになるランタイムではないので、そこでターンが
+    // 実行中でも Delete はブロックされない。
     const { props } = secondaryDeletion(false, { hasActivePrompt: true });
     // Both rows run a turn, so only the notion of "current" separates them.
+    // 両方の行でターンが実行中なので、両者を区別するのは「現在のセッションかどうか」だけになる。
     active.sessions = [
       makeSession('same', {
         displayName: 'Primary same ID',
@@ -604,6 +679,8 @@ describe('sidebar session selection', () => {
     expect(secondary.disabled).toBe(false);
     // The eligibility check must agree with the button: clicking it has to
     // reach the confirmation, not be swallowed by an id-based "current".
+    // 削除可否のチェックもボタンの状態と一致していなければならない。クリックしたら確認ダイアログに
+    // 到達すべきで、ID ベースの「現在のセッション」判定に握りつぶされてはいけない。
     act(() => click(secondary));
     await flushSidebar();
     expect(confirmDeleteButton()).toBeDefined();
@@ -612,6 +689,8 @@ describe('sidebar session selection', () => {
   it('blocks a same-id row in another workspace once it has background work', async () => {
     // Background work blocks any row, so the identity distinction above must
     // not turn into a blanket exemption for other workspaces.
+    // バックグラウンド処理はどの行の削除もブロックする。上のテストの「ワークスペースで区別する」扱いが、
+    // 他ワークスペースならすべて削除可という一律の免除になってはいけない。
     const { props } = secondaryDeletion(false, {
       hasRunningBackgroundTasks: true,
       activeWorkState: 'idle',
@@ -627,6 +706,8 @@ describe('sidebar session selection', () => {
     );
   });
 
+  // 【補足】同じ ID でもワークスペースが異なれば別のセッションとして選択され（片方を選んでももう片方は未選択）、
+  // アーカイブ時はそれぞれのワークスペースのクライアント（workspaceByCwd('/tmp/other') など）経由で呼ばれること。
   it('keeps matching session IDs in different workspaces separate', async () => {
     const { props } = secondaryDeletion(false);
     connection.capabilities!.features.push(
@@ -648,6 +729,8 @@ describe('sidebar session selection', () => {
     expect(workspace.client.workspaceByCwd).toHaveBeenCalledWith('/tmp/other');
   });
 
+  // 【補足】選択時はアイドルだったセッションが後から実行中になったら、アーカイブボタンを無効にすること。
+  // 一覧の再描画（renderSidebar の再呼び出し）で最新の状態が選択側にも反映されることを確認している。
   it('disables archiving when a selected idle session starts running', async () => {
     await enterSelection();
     act(() => click(selection('First session')));
@@ -668,6 +751,9 @@ describe('sidebar session selection', () => {
     // The toolbar reads the selection's own copy, so the refresh contract has
     // to carry the background flag in both directions — a monitor grades idle
     // and would otherwise be archived with its work still running.
+    // ツールバーは選択側が保持するセッションのコピーを読むため、一覧の更新でバックグラウンド処理フラグが
+    // 立つ方向・下りる方向の両方とも反映されなければならない。そうでないと、activeWorkState が idle の
+    // モニター型セッションが、処理を走らせたままアーカイブされてしまう。
     await enterSelection();
     act(() => click(selection('First session')));
     expect(action('Archive').disabled).toBe(false);
@@ -691,6 +777,11 @@ describe('sidebar session selection', () => {
     expect(action('Archive').disabled).toBe(false);
   });
 
+  // 【補足】アーカイブ処理中（Promise 未解決）にセッション表示内容（sessionContent）が差し替わった場合、
+  // その後でアーカイブが失敗しても、古い選択を復元しないこと。
+  // 1. archiveSelections を「reject 関数を外に持ち出した未解決 Promise」にして処理中の状態を作る
+  // 2. 別の内容に差し替えて描画 → reject で失敗させる → 元の内容で再描画
+  // 3. 選択モードに入り直すと 0 件選択であることを確認する
   it('does not restore failed selections after changing session content during archiving', async () => {
     let rejectArchive!: (reason: Error) => void;
     archiveSelections.mockImplementation(
@@ -715,6 +806,9 @@ describe('sidebar session selection', () => {
   });
 });
 
+// 【補足】アーカイブ一覧の絞り込みで「Channels」を選ぶと、スタンドアロンセッションのアーカイブ表示と、
+// その読み込み失敗表示（"Failed to load"）が除外されることを確認する。
+// archivedSessionsTarget は、アーカイブ一覧をサイドバー外の DOM 要素へ描画させるための描画先。
 it('excludes standalone archives and their errors from the Channels archive filter', async () => {
   connection.capabilities = {
     qwenCodeVersion: '1.2.3',
@@ -739,6 +833,7 @@ it('excludes standalone archives and their errors from the Channels archive filt
     'button[aria-label="Filter and sort archived conversations"]',
   )!;
   expect(trigger).not.toBeNull();
+  // 【補足】アーカイブ一覧の「絞り込みと並べ替え」メニューを開き、指定ラベルのラジオ項目を選ぶヘルパー。
   const selectArchivedOption = async (label: string) => {
     await act(async () => {
       click(trigger, true);
@@ -759,6 +854,8 @@ it('excludes standalone archives and their errors from the Channels archive filt
   ).toBeNull();
   expect(archivedSessionsTarget.textContent).not.toContain('Failed to load');
   expect(archivedSessionsTarget.textContent).toContain('No archived sessions.');
+  // 【補足】後半: 読み込み失敗を解消してから「Tasks」に切り替えたとき、最初のコミット（描画確定）の時点で
+  // 古い "Failed to load" が一瞬でも残っていないことを、Profiler で記録した描画ごとのテキストで確認する。
   standaloneArchiveFailure.current = false;
   const commits: string[] = [];
   renderSidebar({
@@ -772,6 +869,8 @@ it('excludes standalone archives and their errors from the Channels archive filt
   expect(commits[0]).not.toContain('Failed to load');
 });
 
+// 【補足】一度アーカイブ一覧で読み込みエラーを出した後、描画先を外して（設定画面を閉じた状態に相当）から
+// 再度開いたとき、最初のコミット時点で前回のエラー表示が残っていないこと（ちらつき防止）を確認する。
 it('clears a previous standalone archive error before the next visit commits', async () => {
   workspace.capabilities = {
     qwenCodeVersion: '1.2.3',
@@ -797,6 +896,7 @@ it('clears a previous standalone archive error before the next visit commits', a
   expect(commits[0]).not.toContain('Failed to load');
 });
 
+// 【補足】表示名が空のセッションは、セッション ID ではなく "Untitled session" と表示されること。
 it('renders the untitled label instead of an id for a nameless session', async () => {
   active.sessions = [makeSession('nameless', { displayName: '' })];
   active.data = active.sessions;
@@ -812,7 +912,12 @@ it('renders the untitled label instead of an id for a nameless session', async (
   expect(titles.some((node) => node.textContent === 'nameless')).toBe(false);
 });
 
+// 【補足】Issue #12619 関連: 現在開いているセッションの削除可否と、Managed（クラウド側の管理ワークスペース）
+// 表示と Local（デーモン側）表示が共存するときのサイドバーの振る舞いを検証する。
+// managedWorkspaces / managedArchivedSessions はホスト側から差し込まれる Managed 用の React 要素。
 describe('WebShellSidebar current-session delete (issue #12619)', () => {
+  // 【補足】ローカルのワークスペース一覧を折りたたんだ状態（localStorage に保存）でも、
+  // Managed のナビゲーションは hidden 要素の中に入らず表示されたままであること。
   it('keeps Managed navigation visible when local Workspaces are collapsed', async () => {
     window.localStorage.setItem(
       'qwen.web-shell.sidebar.workspace-expanded:projects',
@@ -832,6 +937,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(managedNavigation?.closest('[hidden]')).toBeNull();
   });
 
+  // 【補足】アーカイブ一覧は archivedSessionsTarget（設定画面側の描画先）にだけ描画され、サイドバー本体には出ないこと。
+  // 絞り込みで Local / Cloud を切り替えるとそれぞれのアーカイブだけが表示され、描画先を null にすると何も残らないこと。
   it('renders Managed and Local archives only in the settings target', async () => {
     connection.capabilities = {
       qwenCodeVersion: '1.2.3',
@@ -899,6 +1006,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(archivedSessionsTarget.textContent).toBe('');
   });
 
+  // 【補足】Managed がある場合でも「New session」ボタンの文言は変わらず、デーモン側のワークスペースには
+  // "Local" のラベルが付いて区別できること。
   it('keeps New task plain and labels daemon workspaces when Managed is available', async () => {
     renderSidebar({
       currentSessionActive: false,
@@ -923,6 +1032,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     await flushSidebar();
     expect(newTask.textContent).toBe('New session');
   });
+  // 【補足】Managed のワークスペースを表示中（currentSessionActive=false）は、ローカルの現在セッション行を
+  // 選択中（aria-current="page"）として扱わない。ローカル表示に戻ると（true）選択中になること。
   it('keeps Local history beside Managed workspace content without selecting the hidden Local conversation', async () => {
     active.sessions = [
       makeSession('session-current', { displayName: 'Current session' }),
@@ -949,6 +1060,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(localRow.getAttribute('aria-current')).toBe('page');
   });
 
+  // 【補足】Managed 表示中でも、実行中のローカル現在セッションは引き続き「このクライアントが接続中」として
+  // 削除を無効にすること（画面が Managed に切り替わっただけで削除できてしまわないように）。
   it('keeps mutation ownership for a running Local session while Managed is selected', async () => {
     active.sessions = [
       makeSession('session-current', {
@@ -967,6 +1080,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
   it('gates the attached session row Delete on background work alone', async () => {
     // Paired with the idle case so this cannot pass by blocking every attached
     // session: #12619 keeps it deletable once nothing runs.
+    // アイドルのケースと対にすることで、「接続中のセッションをすべてブロックする」実装でも通ってしまう
+    // ことを防ぐ。#12619 では、何も実行していなければ削除可能のままにする。
     const renderCurrent = async (overrides: Partial<DaemonSessionSummary>) => {
       active.sessions = [
         makeSession('session-current', {
@@ -997,6 +1112,9 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     // The delete route has no idle guard, so a background-only row that is not
     // the attached session would otherwise kill work it advertises — while the
     // Session Overview card already refuses the same session.
+    // 削除 API にはアイドル確認（idle guard）が無いため、接続中でない行でもバックグラウンド処理だけが動いている
+    // 場合は削除を止めないと、表示上は実行中と示している処理を殺してしまう。Session Overview の
+    // カードでは同じセッションの削除をすでに拒否しているので、サイドバーも揃える。
     const renderOther = async (overrides: Partial<DaemonSessionSummary>) => {
       active.sessions = [
         makeSession('other-session', {
@@ -1023,6 +1141,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(active.deleteSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッション検索ダイアログに入力した文字列が onSearchQueryChange 経由でホスト（Managed 側の
+  // ナビゲーション）にも共有され、Escape で閉じると空文字にリセットされること。
   it('shares dialog search text with Managed navigation and resets it on close', async () => {
     const onSearchQueryChange = vi.fn();
     renderSidebar({
@@ -1042,6 +1162,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
       'input[aria-label="Search sessions"]',
     )!;
     expect(input).not.toBeNull();
+    // 【補足】React が管理する input に値を入れるには、HTMLInputElement.prototype の value セッターを
+    // 直接呼んでから input イベントを発火させる必要がある（input.value = ... だと React が変更を検知しない）。
     await act(async () => {
       Object.getOwnPropertyDescriptor(
         HTMLInputElement.prototype,
@@ -1059,6 +1181,9 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(onSearchQueryChange).toHaveBeenLastCalledWith('');
   });
 
+  // 【補足】検索中にサイドバー自体を折りたたむなど、ダイアログを経由せずに検索が閉じた場合でも、
+  // ホストへ空の検索文字列を通知すること（ホスト側に古い絞り込みが残らないように）。
+  // collapsed を実際に切り替えられるよう、useState を持つ小さなホストコンポーネント CollapsibleHost で包んでいる。
   it('clears the host query when search closes without the dialog', async () => {
     const onSearchQueryChange = vi.fn();
 
@@ -1123,6 +1248,10 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(onSearchQueryChange).toHaveBeenLastCalledWith('');
   });
 
+  // 【補足】Managed のセッション行はホストが createPortal で managedWorkspaces 内の要素へ差し込む。
+  // 検索ダイアログ表示中にその（ポータル経由の）行をクリックしたら、行のクリック処理が実行され、
+  // かつ検索ダイアログが閉じて検索文字列がリセットされることを確認する。
+  // ref={setTarget} は、DOM 要素がマウントされたら state に保存する「コールバック ref」の書き方。
   it('closes session search when a Managed row arrives through a portal', async () => {
     const onSearchQueryChange = vi.fn();
     const selected: string[] = [];
@@ -1201,6 +1330,9 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(onSearchQueryChange).toHaveBeenLastCalledWith('');
   });
 
+  // 【補足】検索ダイアログを開閉しても、Managed のナビゲーションはアンマウント→再マウントされず
+  // （useEffect が 1 回しか走らない = mounts の長さが 1 のまま）、ダイアログ内とサイドバー内を移動するだけであること。
+  // 再マウントされると Managed 側の状態（スクロール位置や読み込み済みデータ）が失われるため。
   it('keeps the Managed navigation mounted across search open and close', async () => {
     const mounts: number[] = [];
 
@@ -1284,6 +1416,8 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】#12619 の本題: 現在開いているセッションでもアイドルなら削除でき、確認ダイアログを経て
+  // deleteSession が呼ばれること。onSessionsDeleted には「接続中だったセッション ID」も渡されること。
   it('deletes the current session from the sidebar row when it is idle', async () => {
     active.sessions = [
       makeSession('session-current', { displayName: 'Current session' }),
@@ -1299,6 +1433,7 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     const deleteButton = findSessionDeleteButton('Current session');
     expect(deleteButton.disabled).toBe(false);
     // No "current session cannot be deleted" tooltip anymore.
+    // 「現在のセッションは削除できません」というツールチップはもう出ない。
     expect(deleteButton.title).toBe('Delete');
 
     act(() => click(deleteButton));
@@ -1314,11 +1449,15 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     // The row is the attached one, so the sidebar reports the id it captured
     // at confirm time: the daemon's terminal `session_closed` frame clears the
     // attachment before the delete response resolves (#12619).
+    // この行は接続中のセッションなので、サイドバーは確認時点で控えておいた ID を報告する。
+    // デーモンが送る終端の `session_closed` フレームによって、削除 API の応答が返る前に接続状態
+    // （connection.sessionId）がクリアされてしまうため（#12619）。
     expect(onSessionsDeleted).toHaveBeenCalledWith(['session-current'], {
       attachedSessionId: 'session-current',
     });
   });
 
+  // 【補足】現在のセッションがプロンプト実行中なら削除ボタンは無効であること。
   it('disables delete for the current session while it is running', async () => {
     active.sessions = [
       makeSession('session-current', {
@@ -1335,6 +1474,7 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
     expect(findSessionDeleteButton('Current session').disabled).toBe(true);
   });
 
+  // 【補足】現在でないセッションの削除は従来どおり動き、attachedSessionId は undefined で通知されること。
   it('still deletes a non-current session unchanged', async () => {
     active.sessions = [
       makeSession('session-current', { displayName: 'Current session' }),
@@ -1366,7 +1506,18 @@ describe('WebShellSidebar current-session delete (issue #12619)', () => {
   });
 });
 
+// 【補足】MCP App の生成 UI（Generated UI）の後始末の検証。セッションを削除すると、そのセッションに
+// 紐づく生成 UI の状態も破棄する必要がある。サイドバーは削除 API を呼ぶ「前」に
+// owner.captureSessionDeletion(workspaceCwd) を呼んで後始末用コールバックを取得しておき、
+// 削除が成功（removed）または既に存在しない（notFound）と判明したら、そのコールバックに ID を渡す。
 describe('WebShellSidebar Generated UI deletion cleanup', () => {
+  // 【補足】セカンダリワークスペースのセッション削除で:
+  // 1. 確認ダイアログで確定するまでは capture を呼ばない
+  // 2. capture はセッションの所属ワークスペース（/tmp/other）で呼ばれ、削除 API より先に呼ばれる
+  //    （invocationCallOrder で呼び出し順を比較）
+  // 3. 削除 API はセカンダリ側のクライアントで呼ばれ、プライマリの deleteSession は呼ばれない
+  // 4. removed でも notFound でも後始末コールバックに ID が渡る
+  // ことを、ワークスペース固定（locked）の有無 × 結果の 4 通りで確認する。
   it.each([
     { locked: false, outcome: 'removed' },
     { locked: false, outcome: 'notFound' },
@@ -1410,6 +1561,9 @@ describe('WebShellSidebar Generated UI deletion cleanup', () => {
     },
   );
 
+  // 【補足】削除 API の応答が遅れている間に生成 UI の所有者（generatedUiOwner）が別のものに入れ替わっても、
+  // 完了時には「削除開始時に capture した」コールバックが使われ、新しい所有者には通知しないこと。
+  // 未解決の Promise を返し、外に取り出した resolveDeletion で後から完了させて遅延を再現している。
   it.each([false, true])(
     'uses the captured owner when a delayed secondary delete finishes (locked: %s)',
     async (locked) => {
@@ -1450,6 +1604,9 @@ describe('WebShellSidebar Generated UI deletion cleanup', () => {
     },
   );
 
+  // 【補足】削除に失敗した場合（結果の errors に入る / リクエスト自体が reject される）は、後始末コールバックに
+  // 何も渡さず（セッションは残っているので生成 UI も残す）、onSessionsDeleted も呼ばず、
+  // onError に「Failed to delete session」として通知すること。
   it.each([
     { locked: false, failure: 'item error' },
     { locked: false, failure: 'request rejection' },

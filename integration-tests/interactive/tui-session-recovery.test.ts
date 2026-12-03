@@ -31,6 +31,18 @@ import {
   sendAboutUntilRendered,
 } from './interactive-session.js';
 
+// 【補足】このファイルの役割: セッションの終了・再開（resume）・復元（restore）・巻き戻し（rewind）が
+// 実際の CLI で正しく動くかを擬似端末上で確かめる TUI 受け入れテスト。シナリオ名の H15 / H02a などは
+// 受け入れ項目の番号【推測】。
+//   - H15: /quit・/exit で終了時に「Interaction Summary」が画面から消される前に表示される
+//   - H02a: 画像付きメッセージが、CLI を終了して --resume で再開（cold resume）した後も履歴に残る
+//   - H02b: @ファイル参照で送った内容が、ファイルを後から変更しても再開後に元の内容のまま残る
+//   - H11e: /restore でチェックポイントのツール呼び出しだけを再実行し、モデルへは送らない
+//   - H01: /rewind で会話を巻き戻し、捨てた分岐（B）が以後のモデル要求に混ざらない
+// 会話の永続化先であるランタイムディレクトリの JSONL（ジャーナル）を直接読み、
+// sessionId / uuid / promptId / parentUuid の連鎖が正しいかまで検証する。
+
+// 【補足】共通の定数とヘルパー: png は 1x1 の最小 PNG、until は wait.ts の共通ポーリング（15 秒基準）。
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const renderer = pickE2eRenderer();
 const runtime = resolveE2eCliCommand(renderer);
@@ -43,6 +55,8 @@ const png = Buffer.from(
 );
 const until = createUntil(15_000);
 
+// 【補足】モデルへ送られるメッセージ（OpenAI 形式）の型と、ディスクに永続化されるジャーナル
+// （1 行 1 レコードの JSONL）のレコード型。parentUuid で前のレコードを指し、会話を木構造でつなぐ。
 type Part = { type: string; text?: string; image_url?: { url: string } };
 type Message = { role: string; content: string | Part[] };
 type Journal = {
@@ -55,12 +69,15 @@ type Journal = {
   message: unknown;
   systemPayload?: { userText: string };
 };
+// 【補足】ディレクトリ配下の全ファイルパスを再帰的に列挙する。
 function files(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const file = join(directory, entry.name);
     return entry.isDirectory() ? files(file) : [file];
   });
 }
+// 【補足】比較用の正規化。CLI が自動で差し込む <system-reminder> だけのテキストパートは
+// ターンごとに内容が変わり得るので取り除き、ユーザーが実際に送った内容だけで比較できるようにする。
 function canonical(message: Message): Message {
   return {
     ...message,
@@ -77,12 +94,16 @@ function canonical(message: Message): Message {
       : message.content,
   };
 }
+// 【補足】メッセージ本文をテキストとして取り出す（パーツ配列ならテキストパートのみであることを確認して連結）。
 function text(message: Message) {
   const content = canonical(message).content;
   if (typeof content === 'string') return content;
   expect(content.every((part) => part.type === 'text')).toBe(true);
   return content.map((part) => part.text).join('');
 }
+// 【補足】ジャーナルレコードの「身元」（sessionId は UUID 形式、uuid / promptId は必須、parentUuid は
+// キーが存在すること）を検証し、その 4 項目だけを取り出す。再開前後で同じレコードが
+// 書き換えられていないかを toEqual で比べるのに使う。
 function identity(record: Journal) {
   expect(record.sessionId).toMatch(
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
@@ -98,6 +119,13 @@ function identity(record: Journal) {
   };
 }
 
+// 【補足】各シナリオの共通ラッパー。setup() で環境を作って action を実行し、成否にかかわらず:
+//   1. 各セッションの端末出力を保存し、すべて終了コード 0・シグナル無しで終わったことを確認
+//   2. セッション・フェイクサーバーを閉じる
+//   3. リクエスト・ジャーナル・画面を証跡に保存し、リクエスト数が想定（expectedRequests）と一致し、
+//      各 HTTP ストリームが最後まで書き切られていたことを確認
+//   4. 一時ディレクトリを削除
+// 後始末中の失敗も AggregateError（複数のエラーをまとめる標準のエラー型）として集約し、最後に throw する。
 async function scenario(
   name: string,
   action: (api: Awaited<ReturnType<typeof setup>>) => Promise<void>,
@@ -147,6 +175,16 @@ async function scenario(
   if (failure) throw failure;
 }
 
+// 【補足】シナリオ用の環境と操作 API を作る。返す api オブジェクトの主なメンバー:
+//   - start(resume?, approvalMode?): CLI を起動（resume に sessionId を渡すと --resume で再開）
+//   - session: 最後に起動したセッション（getter）。再開するたびに sessions に追加される
+//   - visible(text): 画面に text が出るまで待ち、画面を frames に記録
+//   - prompt(text): 送信して回答表示と HTTP ストリーム完了を待ち、そのリクエストの messages を返す
+//   - quit(command): /quit 等で正常終了させる
+//   - journals() / users() / atRecords(): ランタイムディレクトリ内の JSONL を読む
+//   - logs(): logs.json に記録されたユーザー入力履歴（↑キーで呼び出す履歴の元）を読む
+// フェイクモデルは常に RECOVERY_<シナリオ名>_<リクエスト番号>_DONE を返すので、どのリクエストの
+// 回答かを画面上で識別できる。
 async function setup(name: string) {
   const scratch = mkdtempSync(join(tmpdir(), 'qwen-session-recovery-'));
   const workspace = join(scratch, 'workspace');
@@ -309,6 +347,13 @@ async function setup(name: string) {
   return api;
 }
 
+// 【補足】終了時の画面遷移を再現・観察する関数。CLI の生の端末出力（ANSI エスケープ列）を
+// ヘッドレスの xterm（画面を持たない端末エミュレーター）に流し込み、/quit 送信以降で
+// 画面消去（CSI J）・行消去（CSI K）・代替画面バッファからの離脱（CSI ? 47/1047/1049 l）が
+// 実行される「直前」の画面をフレームとして記録する。
+// これにより「サマリーが表示された後、消去される前に一度は画面に存在した」ことを確認できる
+// （最終画面だけ見ると、TUI の後片付けで消えてしまい確認できないため）。
+// ハンドラーが false を返すのは、観察だけして xterm 本来の処理を止めないため。
 async function quitFrames(raw: string, quitOffset: number) {
   const terminal = new xtermHeadless.Terminal({
     cols: 100,
@@ -369,6 +414,7 @@ async function quitFrames(raw: string, quitOffset: number) {
     await write(raw.slice(0, quitOffset));
     afterQuit = true;
     // Preserve every byte while observing frames between destructive controls.
+    // 画面を壊す制御シーケンスの合間のフレームを観察しつつ、出力のバイトは 1 バイトも欠かさず流す。
     await write(raw.slice(quitOffset));
     capture('final');
     return { frames, leftAlternate };
@@ -378,6 +424,10 @@ async function quitFrames(raw: string, quitOffset: number) {
   }
 }
 
+// 【補足】H15: /quit と /exit それぞれで、1 ターン会話した後に終了し、終了処理中のいずれかの
+// フレームに「Agent powering down. Goodbye!」「Interaction Summary」「Wall Time:」が表示され、
+// かつ入力欄はもう表示されていないことを確認する。opentui では代替画面バッファから
+// 抜けることも確認する。終了前の画面にはお別れメッセージがまだ出ていないことも事前に確認する。
 for (const command of ['/quit', '/exit']) {
   it(`H15 ${command} displays summary before teardown (${runtime}+${renderer})`, () =>
     scenario(command.slice(1), async (api) => {
@@ -410,6 +460,8 @@ for (const command of ['/quit', '/exit']) {
     }));
 }
 
+// 【補足】メッセージに画像がちょうど 1 枚含まれ、data URL の MIME とバイト列が期待どおりかを確認する。
+// opentui は元の PNG をそのまま、ink は JPEG（268 バイト、固定ハッシュ）に変換して送る。
 function assertImage(message: Message) {
   expect(Array.isArray(message.content)).toBe(true);
   const images = (message.content as Part[]).filter(
@@ -430,6 +482,13 @@ function assertImage(message: Message) {
   );
 }
 
+// 【補足】H02a の流れ:
+//   1. 画像パスを貼り付けてチップ化（この時点ではまだ送信されない）→ キャプションを付けて送信
+//   2. ジャーナルに user / assistant が保存されるのを待ち、/quit で終了
+//   3. 同じ sessionId で再開し、画面に過去のキャプションと回答が出る（画像の base64 が生で表示されない）
+//   4. 再開しただけではモデルへ送らず、既存レコードも書き換わらない
+//   5. フォローアップを送ると、最初の画像付きメッセージが元と同一の内容で履歴として送られる
+//   6. 新しいレコードは同じ sessionId で、uuid / promptId は新規。入力履歴（logs）も 2 件になる
 it(`H02a image caption survives cold resume (${runtime}+${renderer})`, () =>
   scenario('image', async (api) => {
     const caption = 'RECOVERY_IMAGE_CAPTION';
@@ -481,6 +540,14 @@ it(`H02a image caption survives cold resume (${runtime}+${renderer})`, () =>
     expect(api.sessions).toHaveLength(2);
   }));
 
+// 【補足】H02b の流れ: @owned.txt で参照したファイル内容は送信時点のスナップショットとして
+// 保存されるべき、という検証。
+//   1. 古い内容（OLD_CANARY）のファイルを @ 参照して送信 → at_command の system レコードに
+//      ユーザーが打った元の文字列が保存される
+//   2. 終了後にファイルを NEW_CANARY に書き換えてから再開
+//   3. 再開後の画面・フォローアップ時の履歴には古い内容のみが含まれ、新しい内容は一切読み込まれない
+//   4. ↑キーで入力欄に「打ったとおりの形」（@owned.txt …）が呼び戻される
+//      その後 Ctrl+A（\x01、行頭へ移動）→ Ctrl+K（\x0b、行末まで削除）で入力欄を空にしてから続きを送る
 it(`H02b typed file survives mutation and cold resume (${runtime}+${renderer})`, () =>
   scenario('file', async (api) => {
     const submitted = '@owned.txt RECOVERY_INSPECT_FILE';
@@ -562,8 +629,18 @@ it(`H02b typed file survives mutation and cold resume (${runtime}+${renderer})`,
     expect(api.sessions).toHaveLength(2);
     // Unknown humanInput provenance is covered by input-prompt.test.tsx's
     // fresh/known/unknown seam; the HTTP protocol does not expose that field.
+    // humanInput の出自が不明（unknown）なケースは input-prompt.test.tsx の fresh/known/unknown の
+    // 境界テストでカバーしている。HTTP プロトコル（モデルへの要求）にはそのフィールドが現れないため、
+    // ここでは検証できない。
   }));
 
+// 【補足】H11e: /restore はチェックポイントに保存されたツール呼び出しをローカルで再実行する機能。
+//   1. 対話型シェルを無効化した設定・yolo モード（承認不要）で起動し、/about の描画を待つ
+//   2. core の Storage が示すチェックポイント置き場に、run_shell_command を 1 件含む JSON を自作して置く
+//      （シェルコマンドは実行回数を数えるためファイルに 1 行追記し、標準出力に目印を出す）
+//   3. /restore で一覧に表示されること、/restore <名前> で 1 回だけ実行されること
+//   4. その間モデルへのリクエストは 0 件。その後の通常の入力は普通に 1 回送られる
+//   5. チェックポイントファイル自体は変更されず、再実行も増えない
 it(`H11e tool-only restore completes locally and accepts one explicit followup (${runtime}+${renderer})`, () =>
   scenario('restore-tool-only', async (api) => {
     const settingsFile = join(api.scratch, 'home', 'settings.json');
@@ -608,6 +685,7 @@ it(`H11e tool-only restore completes locally and accepts one explicit followup (
       expect(existsSync(counter)).toBe(false);
       await api.send('/restore owned-h11e-checkpoint');
       // Completion consumes the first Enter; submit after that render settles.
+      // 最初の Enter は入力補完（completion）の確定に使われるので、描画が落ち着いてから改めて Enter で送信する。
       await api.session.idle(150, 750);
       api.session.pressKey('\r');
       await until(
@@ -648,6 +726,16 @@ it(`H11e tool-only restore completes locally and accepts one explicit followup (
     }
   }));
 
+// 【補足】H01: 会話の巻き戻し（rewind）。流れ:
+//   1. A・B の 2 ターンを送信し、ジャーナルの記録を控える
+//   2. /rollback（/rewind の別名）で一覧を開き B を選択した後 Esc でキャンセル
+//      → モデル要求もジャーナルの会話レコードも一切変わらないこと
+//   3. /rewind で B を選んで Enter → 確認画面で「Restore conversation only」（コードは戻さない）を選択
+//      → B の時点まで巻き戻り、入力欄に B の文言が下書きとして戻る（B の回答は画面から消える）
+//   4. 下書きを消して C を送信 → モデルへの履歴は A, C のみで、B やその回答、コマンド文字列は含まれない
+//   5. ジャーナル上、元の A・B のレコードは書き換えられずに残り、C から parentUuid をたどった祖先には
+//      A とその回答・rewind レコード 1 件が含まれ、B 側の分岐は含まれない（= 分岐として保持される）
+// 失敗時は原因調査用に例外情報を証跡ファイルに保存してから投げ直す。
 it(
   `H01 actual conversation rewind preserves the retained branch (${runtime}+${renderer})`,
   () =>
@@ -673,6 +761,8 @@ it(
         api.frames[label] = await api.session.viewport();
         return api.frames[label];
       };
+      // 【補足】画面の最下部の横罫線 2 本に挟まれた 1 行から入力欄の値を読む。
+      // プレースホルダー表示のときは空文字列、判定できないときは undefined を返す。
       const composerValue = (frame: string): string | undefined => {
         const lines = frame.split('\n');
         const borders = lines.flatMap((line, index) =>
@@ -690,6 +780,8 @@ it(
       };
       const draftIs = (value: string, label: string) =>
         frameWhere((frame) => composerValue(frame) === value, label);
+      // 【補足】巻き戻し一覧で B の行（#2）が選択状態（› 記号）になるまで ↑/↓ を押して移動する。
+      // 最大 4 回で収束しなければ失敗とする。
       const selectB = async (label: string) => {
         for (let step = 0; step < 4; step++) {
           const frame = await frameWhere(
@@ -861,6 +953,8 @@ it(
         const cIdentity = identity(currentC);
         expect(cIdentity.sessionId).toBe(aIdentity.sessionId);
         expect(cIdentity.promptId).not.toBe(bIdentity.promptId);
+        // 【補足】C のレコードから parentUuid をたどって祖先を集める（ループ検出のため seen で重複を確認）。
+        // これがアクティブな会話の分岐となる。
         const byUUID = new Map(after.map((record) => [record.uuid, record]));
         const seen = new Set<string>();
         const ancestors: Journal[] = [];

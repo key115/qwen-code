@@ -15,6 +15,14 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { runLogger } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: /diff コマンド（ui/commands/diffCommand.tsx）の差分ブラウザー
+// （components/DiffBrowser.tsx、DiffFileView.tsx）向けに、作業ツリーの変更ファイル一覧と
+// ファイルごとの unified diff を git コマンドで取得する。
+// git は execFileSync（同期・シェルを介さない）で呼ぶ。シェルを介さないことでファイル名に
+// 特殊文字があってもコマンドインジェクションにならない。
+
+// 【補足】一覧の 1 行分。isTruncated は省略可能なフィールドで、このファイル内では設定していない
+// （差分本文の切り詰め有無は fetchGitDiffString() の戻り値 truncated で別途返す）。
 export interface DiffFile {
   path: string;
   linesAdded: number;
@@ -53,6 +61,8 @@ export function fetchGitDiffFiles(): DiffFile[] {
     ) => {
       const lines = output.trim().split('\n').filter(Boolean);
       for (const line of lines) {
+        // 【補足】numstat の 1 行は「追加行数<TAB>削除行数<TAB>パス」。バイナリファイルは "-<TAB>-" になる。
+        // 削除 0・追加あり の場合も新規ファイルとみなす簡易判定を含む。
         const parts = line.split('\t');
         if (parts.length >= 3) {
           const path = parts[2];
@@ -204,6 +214,9 @@ function truncateDiffString(diff: string): {
 
 // Internal reads must not execute repository-selected fsmonitor helpers.
 // 内部の読み取り処理で、リポジトリ側が選んだ fsmonitor ヘルパーを実行しない。
+// 【補足】internalGitArgs()/internalGitEnv() は core が提供する「安全な git 実行」用の引数と環境変数。
+// 信頼できないリポジトリの .git/config に仕込まれた fsmonitor などの外部プログラムを、
+// 差分を見ただけで実行してしまうのを防ぐ（セキュリティ対策）。
 function git(
   args: string[],
   options: Pick<ExecFileSyncOptions, 'stdio' | 'timeout' | 'maxBuffer'> = {},
@@ -234,6 +247,9 @@ type RawDiffResult =
   | { kind: 'synthetic'; filePath: string; content: string }
   | null;
 
+// 【補足】'real' は git が出した本物の差分、'synthetic' は内容全体を「全行追加」として差分を組み立てる素材。
+// --no-ext-diff / --no-textconv は、ユーザー設定の外部 diff ツールや変換フィルターを実行させないため
+// （出力形式を安定させるとともに、任意のプログラム実行を避ける）。
 function resolveRawDiff(filePath: string): RawDiffResult {
   // 1. Unstaged diff
   // 1. 未ステージの差分。

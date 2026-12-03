@@ -13,6 +13,11 @@ import {
   resolveE2eCliCommand,
 } from './renderer-matrix.js';
 
+// 【補足】このファイルの役割: renderer-matrix.ts の単体テスト。環境変数の解釈
+// （既定値・タイプミス拒否・大文字小文字の許容）と、node/bun の選択ロジックを検証する。
+// `bun --version` の実行は spawnSync をモックに差し替えて、実際に bun が入っているかに
+// 依存せず成功・失敗の両方を再現する。vi.hoisted() は vi.mock() のファクトリより先に
+// 変数を初期化するために必要（vi.mock はファイル先頭に巻き上げられて実行されるため）。
 const mockSpawnSync = vi.hoisted(() => vi.fn());
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -44,6 +49,7 @@ describe('renderer-matrix', () => {
       'opentui',
     );
     // Whitespace and case are tolerated — humans type these by hand.
+    // 前後の空白や大文字小文字の違いは許容する（人が手で入力する値なので）。
     expect(pickE2eRenderer({ [E2E_RENDERER_ENV_VAR]: '  OpenTUI ' })).toBe(
       'opentui',
     );

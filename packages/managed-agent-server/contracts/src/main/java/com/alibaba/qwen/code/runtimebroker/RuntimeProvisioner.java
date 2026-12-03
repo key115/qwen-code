@@ -3,9 +3,19 @@ package com.alibaba.qwen.code.runtimebroker;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
-/** Ensures one physical Runtime resource for a claimed placement. */
+// 【補足】このファイルの役割: Runtime（qwen ワーカープロセス）を実際に起動・観測・停止する「プロビジョナー」の契約。
+// 実装例: runtime-local の LocalProcessRuntimeProvisioner（ローカルプロセス）、runtime-ssh の SshRuntimeProvisioner、
+// runtime-static の StaticRuntimeProvisioner（固定エンドポイント）、runtime-external の ExternalRuntimeProvisioner、
+// および種類ごとに振り分ける runtime-broker の RoutingRuntimeProvisioner。
+// 呼び出し元は主に runtime-broker の RuntimeBrokerService。
+// ほとんどのメソッドは default 実装を持ち、「永続的な識別情報を持たない legacy 配置」として最低限動くようになっている。
+// 永続化・復旧（Broker 再起動後に同じ Runtime を見つけ直す）に対応する実装だけが、
+// ensureResource / reconcile / stopDrained などをオーバーライドする。
+// CompletionStage は非同期結果（JS の Promise 相当）。AutoCloseable なので try-with-resources で close() できる。
+
+/** Ensures one physical Runtime resource for a claimed placement. （claim 済みの配置に対して、物理 Runtime リソースを 1 つ確保する） */
 public interface RuntimeProvisioner extends AutoCloseable {
-    /** Retries for the same request must converge on one live resource. */
+    /** Retries for the same request must converge on one live resource. （同じ要求の再試行は、生きている 1 つのリソースに収束しなければならない） */
     public CompletionStage<RuntimeLease> provision(RuntimeProvisionRequest request);
 
     /**
@@ -136,26 +146,28 @@ public interface RuntimeProvisioner extends AutoCloseable {
         return CompletableFuture.completedFuture(null);
     }
 
+    // 【補足】ドレイン済み（実行中の作業を退避・完了させた後）の Runtime を停止する機能（stopDrained）に対応しているか。
     public default boolean supportsDrainedStop() {
         return false;
     }
 
-    /** Implementation eligibility only; a saved original still requires binding proof. */
+    /** Implementation eligibility only; a saved original still requires binding proof. （実装として対応可能かだけを示す。保存済みの元 Runtime を止めるには、引き続きバインディングによる証明が必要） */
     default boolean supportsDrainedStopKind(String kind) {
         return kind != null && supportsKind(kind) && supportsDrainedStop();
     }
 
-    /** Stop eligibility belongs to the saved placement, not another routed provider. */
+    /** Stop eligibility belongs to the saved placement, not another routed provider. （停止できるかは保存済みの配置が決めるもので、ルーティング先の別プロバイダーが決めるものではない） */
     public default boolean supportsDrainedStop(RuntimeBindingRecord binding) {
         return binding != null && supportsKind(binding.getRequest().getProvisionerKind()) && supportsDrainedStop();
     }
 
+    // 【補足】ドレイン済み Runtime を停止し、停止の証明（RuntimeDrainReceipt）を返す。既定は 409 で未対応。
     public default CompletionStage<RuntimeDrainReceipt> stopDrained(RuntimeBindingRecord binding) {
         return CompletableFuture.failedFuture(new RuntimeBrokerException(409,
                 "workspace_close_identity_unverified", "Durable worker stop is unavailable.", false));
     }
 
-    /** Whether saved startup identity can be observed without relaunching it. */
+    /** Whether saved startup identity can be observed without relaunching it. （保存済みの起動時識別情報を、再起動せずに観測できるか） */
     public default boolean supportsStartupRecovery(RuntimeResourceHandle handle) {
         return false;
     }
@@ -163,6 +175,10 @@ public interface RuntimeProvisioner extends AutoCloseable {
     /**
      * Proves a lease this process already treats as ready still answers
      * attestation. The default accepts the in-memory lease.
+     *
+     * 日本語
+     * このプロセスが既に準備完了とみなしているリースが、今も attestation に応答することを証明する。
+     * 既定ではメモリ上のリースをそのまま受け入れる。
      */
     public default CompletionStage<Void> confirm(RuntimeProvisionRequest request,
             RuntimeLease lease) {
@@ -172,6 +188,10 @@ public interface RuntimeProvisioner extends AutoCloseable {
     /**
      * Whether a failed confirmation can be retried against the same owned,
      * still-live resource. Unknown implementations keep the binding fenced.
+     *
+     * 日本語
+     * 失敗した確認（confirm）を、自分が所有する同じ生存中のリソースに対して再試行できるか。
+     * 未対応の実装ではバインディングをフェンス（使用禁止）したままにする。
      */
     public default boolean canRetryFailedConfirm(RuntimeLease lease) {
         return false;
@@ -182,6 +202,11 @@ public interface RuntimeProvisioner extends AutoCloseable {
      * discard, keyed by the complete lease identity so a fenced loser can
      * never kill the winning resource for the same request. The default
      * has nothing to release.
+     *
+     * 日本語
+     * 呼び出し側が破棄すると決めたリースの背後にあるリソースを片付ける。リースの完全な識別情報をキーにするので、
+     * フェンシングで負けた側が、同じ要求に対して勝った側のリソースを誤って停止することは決してない。
+     * 既定では解放するものがない。
      */
     public default CompletionStage<Void> release(RuntimeProvisionRequest request,
             RuntimeLease lease) {
@@ -191,11 +216,15 @@ public interface RuntimeProvisioner extends AutoCloseable {
     /**
      * Cheap local check whether the resource behind a lease is still
      * usable. The default has no resource that can die.
+     *
+     * 日本語
+     * リースの背後にあるリソースがまだ使えるかを、ローカルで安価に確認する。既定では「死ぬ」リソースを持たないので常に true。
      */
     public default boolean isUsable(RuntimeLease lease) {
         return true;
     }
 
+    // 【補足】AutoCloseable の close() を、例外を投げない何もしない実装で上書きしている（Spring の Bean 破棄時などに呼ばれる）。
     @Override
     default void close() {
     }

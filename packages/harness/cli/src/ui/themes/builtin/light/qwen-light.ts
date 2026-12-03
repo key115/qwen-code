@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qwen Code 独自の明色テーマ「Qwen Light」の定義。
+// theme-manager.ts（ThemeManager）が import してテーマ一覧に登録する。
+// 基本パレット（qwenLightColors）に加えて意味ごとの色（qwenLightSemanticColors）を明示し、
+// Theme コンストラクターの自動導出ではなくデザイン指定どおりの色を使う。
 import { type ColorsTheme, Theme } from '../../theme.js';
 import type { SemanticColors } from '../../semantic-tokens.js';
 
@@ -31,6 +35,9 @@ const qwenLightColors: ColorsTheme = {
 
 /** Qwen Code's light chrome palette, matching the client's default tone. */
 // クライアントの既定の色調に合わせた、Qwen Code の画面枠用の明色パレット。
+// 【補足】`qwenLightColors.FocusBackground!` の `!` は非 null アサーション（non-null assertion）。
+// ColorsTheme ではこの項目が省略可能（string | undefined）だが、上で必ず値を入れているので
+// 「undefined ではない」とコンパイラーに伝えている（実行時のチェックは行われない）。
 const qwenLightSemanticColors: SemanticColors = {
   text: {
     primary: '#5c6166',

@@ -19,6 +19,9 @@
 // 移行後は marked.lexer() でトークン列を作り、コードは RenderCodeBlock で構文を強調し、閉じた Mermaid フェンスは MermaidBlock で罫線の図にする。
 // 表は TableRenderer で罫線付きに整え、それ以外は formatToken() の ANSI 文字列を Text に渡す。
 
+// 【補足】このファイルの役割（上の説明の補足）: AI の応答テキストを端末向けに組版して表示する中心的なコンポーネント。
+// 主な呼び出し元: messages/AssistantMessage.tsx（モデル応答）、ExitPlanModeDialog.tsx、BtwDialog.tsx など。
+// isPending（応答をストリーミング受信中か）によって解析方法を切り替え、受信中は差分だけを解析して負荷を抑える。
 import React, { useContext, useRef } from 'react';
 import { Text, Box } from 'ink';
 import type { Token, Tokens } from 'marked';
@@ -42,6 +45,9 @@ import {
   createMarkdownChunkCache,
 } from './markdownChunks.js';
 
+// 【補足】text: 表示する Markdown 本文。isPending: まだ受信途中なら true。
+// availableTerminalHeight: 使える高さ（生 Markdown 表示時の行数制限に使う）。
+// renderMarkdown: false なら組版せず Markdown のソースを色付きで表示する。
 interface MarkdownDisplayProps {
   text: string;
   isPending: boolean;
@@ -64,8 +70,12 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   useThemeRevision();
   const settings = useSettings();
   const isAlternateBuffer = useAlternateBuffer();
+  // 【補足】useRef は再描画をまたいで値を保持する入れ物（再描画の原因にはならない）。
+  // ストリーミング用の解析状態と、整形済みチャンクのキャッシュをここに持ち、毎回の全解析を避ける。
   const streamingLexerState = useRef(createStreamingMarkdownLexerState());
   const chunkCache = useRef(createMarkdownChunkCache());
+  // 【補足】useContext は親コンポーネントが Provider で渡した値を受け取る仕組み（引数で渡さずに深い子まで値を届ける）。
+  // 会話のエクスポート時などは false が渡され、Mermaid 図を描かずソースのまま残す。
   const mermaidAllowed = useContext(MermaidRenderContext);
   // Box-drawing art is noise to assistive tech. Config folds in the
   // --screen-reader flag; many hosts (and test harnesses) render markdown
@@ -82,6 +92,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
     !screenReaderEnabled &&
     settings.merged.ui.renderMermaid !== false;
 
+  // 【補足】<></> は空の Fragment。何も表示しない要素を返している。
   if (!text) return <></>;
 
   // Raw markdown mode - display syntax-highlighted markdown without rendering
@@ -117,6 +128,9 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   let runTokens: Token[] = [];
   let runStartIndex = 0;
 
+  // 【補足】flushRun: 溜めておいた「コードでも表でもないトークン」の連続（run）を
+  // buildMarkdownChunks で ANSI 文字列のチャンクにまとめ、Text 要素として elements に追加する。
+  // コードブロックや表に出会うたびに先に呼び、表示順を保つ。
   const flushRun = () => {
     if (runTokens.length === 0) return;
     const chunks = buildMarkdownChunks(runTokens, chunkCache.current);
@@ -130,6 +144,10 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
     runTokens = [];
   };
 
+  // 【補足】トークンを先頭から順に見て 3 種類に振り分ける:
+  //   1. code  → MermaidBlock（閉じた mermaid フェンスの場合）または RenderCodeBlock
+  //   2. table → RenderTable（TableRenderer）
+  //   3. それ以外 → runTokens に溜めて、後で flushRun でまとめて文字列化
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (token.type === 'code') {
@@ -234,6 +252,7 @@ const RenderTableInternal: React.FC<RenderTableProps> = ({
   <TableRenderer headers={headers} rows={rows} terminalWidth={terminalWidth} />
 );
 
+// 【補足】React.memo で包み、headers/rows/terminalWidth が変わらない限り表の再レイアウトを省く。
 const RenderTable = React.memo(RenderTableInternal);
 
 export const MarkdownDisplay = React.memo(MarkdownDisplayInternal);

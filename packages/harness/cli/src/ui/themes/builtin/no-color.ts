@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 色を一切付けないテーマ「NoColor」の定義。
+// 環境変数 NO_COLOR が設定されているとき、theme-manager.ts（ThemeManager.getActiveTheme）が
+// ユーザーの選択に関係なくこのテーマを返す（NO_COLOR は色出力を止めるための慣習的な環境変数）。
+// すべての色を空文字列 '' にしており、Ink は '' を「色指定なし」として端末の既定色で描画する。
+// ハイライト表では色の代わりに太字・斜体・下線などの文字装飾だけで区別する。
 import { Theme, type ColorsTheme } from '../theme.js';
 import type { SemanticColors } from '../semantic-tokens.js';
 

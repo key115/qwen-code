@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 権限ルールや信頼済みディレクトリの「どこで設定されたか（出所・スコープ）」を
+// 色付きの短いタグ（例: [user]、[project]）にする。呼び出し元: permissions/TrustTab.tsx、
+// permissions/PermissionRulesTab.tsx、shared/DirectoryPathInput.tsx、messages/ToolConfirmationMessage.tsx。
+
 import type { PermissionRuleSource } from '@qwen-code/core';
 import { ToolConfirmationOutcome } from '@qwen-code/core';
 import { theme } from '../semantic-colors.js';
@@ -44,6 +48,10 @@ export interface ScopeTag {
 // session と command は黄の「session」、localSettings はリンク色の「project (local)」、projectSettings はシアンの「project」、userSettings は緑の「user」、cliArg と flagSettings は紫の「cli」と「--settings」、policySettings は赤の「policy」。
 // 不明な出所でのみ null を返す。
 // 信頼タブの一覧（TrustTab.tsx）と追加するディレクトリの候補（DirectoryPathInput.tsx）で共有し、同じ項目に同じ文言と色を使う。
+// 【注意: 実装との差異】上の説明の色・ラベルと実装が一致しない。実装では localSettings は 'local'、
+// localSettings/projectSettings/userSettings はすべて theme.status.success（成功色、多くのテーマで緑）、
+// cliArg のラベルは '--allowed-tools'、cliArg/flagSettings は theme.text.accent になっている。
+// TrustTab.tsx だけでなく PermissionRulesTab.tsx からも使われている。
 export function formatScopeTag(
   source: PermissionRuleSource | undefined,
 ): ScopeTag | null {
@@ -68,6 +76,9 @@ export function formatScopeTag(
   }
 }
 
+// 【補足】ポリシー設定・--settings フラグ・CLI 引数で与えられたルールは、ファイルやコマンドラインが
+// 正本なので UI から編集しても保存先がない。PermissionRulesTab.tsx や RuleDetails.tsx で
+// 削除ボタンなどを出さない判断に使う。ReadonlySet は Java の Collections.unmodifiableSet に相当する型。
 /** Sources that cannot be added/deleted through the UI. */
 // UI で追加・削除できない出所。
 const READ_ONLY_SOURCES: ReadonlySet<PermissionRuleSource> = new Set([
@@ -94,6 +105,8 @@ export function isReadOnlySource(source: PermissionRuleSource): boolean {
 export function formatOutcomeScopeTag(
   outcome: ToolConfirmationOutcome,
 ): ScopeTag | null {
+  // 【補足】「このセッション中は許可」はセッションスコープ、「常に許可（永続化）」はローカル設定
+  // （.qwen/settings.local.json 相当【推測】）に保存されることをタグで示す。一回限りの許可などはタグなし。
   switch (outcome) {
     case ToolConfirmationOutcome.ProceedSession:
       return { label: 'session', color: theme.status.warning };

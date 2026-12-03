@@ -14,6 +14,12 @@ import {
   couldBeMouseSequence as inputCouldBeMouseSequence,
 } from './input.js';
 
+// 【補足】このファイルの役割: 端末から標準入力に届くマウスのエスケープシーケンス（SGR 形式・X11 形式）を
+// 解析し、「左クリック」「ホイール上」などの MouseEvent オブジェクトに変換する。
+// 呼び出し元: ui/contexts/KeypressContext.tsx（入力バイト列からマウス部分を切り出す）、
+// ui/contexts/MouseContext.tsx（マウスイベントを購読しているコンポーネントへ配信する）。
+// マウス報告の有効化・無効化（enableMouseEvents/disableMouseEvents）は core の実装を再エクスポートしている。
+
 export type MouseEventName =
   | 'left-press'
   | 'left-release'
@@ -45,12 +51,16 @@ export interface MouseEvent {
   handled?: boolean;
 }
 
+// 【補足】ハンドラーの戻り値 boolean は「処理した」ことを示す用途【推測】（void でもよい）。
 export type MouseHandler = (event: MouseEvent) => void | boolean;
 
 export function getMouseEventName(
   buttonCode: number,
   isRelease: boolean,
 ): MouseEventName | null {
+  // 【補足】ボタンコードはビットフィールド: 下位 2 ビット = ボタン（0 左 / 1 中 / 2 右 / 3 解放）、
+  // 4 = Shift、8 = Meta、16 = Ctrl、32 = 移動（ドラッグ含む）、64 = ホイール。
+  // 例: 64 = ホイール上、65 = ホイール下、66/67 = 横スクロール、32 = 左ボタンを押したままの移動。
   const isMove = (buttonCode & 32) !== 0;
 
   if (buttonCode === 66) {
@@ -95,6 +105,8 @@ function getButtonFromCode(code: number): MouseEvent['button'] {
   }
 }
 
+// 【補足】SGR 形式（ESC [ < ボタン ; 列 ; 行 M/m）を解析する。末尾が M なら押下、m なら解放。
+// 戻り値の length は消費したバイト数で、呼び出し側が入力バッファから取り除くのに使う。
 export function parseSGRMouseEvent(
   buffer: string,
 ): { event: MouseEvent; length: number } | null {
@@ -133,6 +145,8 @@ export function parseSGRMouseEvent(
   return null;
 }
 
+// 【補足】古い X11 形式（ESC [ M + 3 バイト）を解析する。各バイトは値 + 32 で符号化されている
+// （制御文字を避けるため）ので 32 を引いて戻す。座標は 223 を超えると表現できない制約がある。
 export function parseX11MouseEvent(
   buffer: string,
 ): { event: MouseEvent; length: number } | null {
@@ -220,6 +234,9 @@ export function parseMouseEvent(
   return parseSGRMouseEvent(buffer) || parseX11MouseEvent(buffer);
 }
 
+// 【補足】バッファがマウスシーケンスの「途中まで」しか届いていないかを判定する。true なら呼び出し側は
+// キー入力として解釈せず、続きのバイトが届くのを待つ。これが無いと、分割されて届いたマウス報告の断片が
+// 文字として入力欄に入ってしまう。
 export function isIncompleteMouseSequence(buffer: string): boolean {
   if (!inputCouldBeMouseSequence(buffer)) return false;
 

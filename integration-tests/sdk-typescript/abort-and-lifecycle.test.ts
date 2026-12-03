@@ -1,6 +1,10 @@
 /**
  * E2E tests based on abort-and-lifecycle.ts example
  * Tests AbortController integration and process lifecycle management
+ *
+ * 日本語
+ * abort-and-lifecycle.ts のサンプルを元にした E2E テスト。
+ * AbortController との連携と、CLI プロセスのライフサイクル管理を検証する。
  */
 
 /* eslint-disable @typescript-eslint/no-unused-vars */
@@ -28,14 +32,31 @@ import {
   CONTAINER_SANDBOX_NO_PROXY,
   fakeServerHostOptions,
 } from '../test-helper.js';
+// 【補足】このファイルの役割: TypeScript SDK（@qwen-code/sdk）の query() が、中断（AbortController /
+// interrupt()）・入力ストリームの終了（endInput()）・close() などのライフサイクル操作を正しく扱えるかを、
+// 実際の CLI プロセスを起動して確かめる E2E テスト。
+// - query() は内部で CLI（TEST_CLI_PATH）を子プロセスとして起動し、stdin/stdout の JSON 行で通信する。
+// - LLM は本物ではなく ../fake-openai-server.ts のフェイク OpenAI 互換サーバーを使うので、
+//   応答内容・遅延をテストが完全に制御でき、ネットワークや API キーに依存しない。
+// - テスト用ディレクトリの作成・後片付けは ./test-helper.ts の SDKTestHelper が担当する。
+// 【補足】`for await (const message of q)` は非同期イテレーター（AsyncIterable）を順に読む構文。
+// Java の Iterator に近いが、各要素を待つ（await）点が異なる。中断されるとこのループが AbortError を投げる。
 
+// 【補足】CLI のパス（pathToQwenExecutable）など、全テスト共通の query() オプション。
 const SHARED_TEST_OPTIONS = createSharedTestOptions();
 
+// 【補足】CLI からローカルのフェイクサーバーへの通信がプロキシ経由にならないよう、NO_PROXY に入れるホスト。
+// コンテナサンドボックス（docker/podman）ではホスト側に host.docker.internal で到達するため、それも含める。
 const LOCAL_OPENAI_NO_PROXY = IS_CONTAINER_SANDBOX
   ? CONTAINER_SANDBOX_NO_PROXY
   : '127.0.0.1,localhost';
+// 【補足】コンテナ内からも到達できるよう、必要なら 0.0.0.0 で待ち受けるためのフェイクサーバー起動オプション。
 const FAKE_SERVER_OPTIONS = fakeServerHostOptions();
 
+// 【補足】フェイクサーバーに接続させるための query() オプションを作る。
+// authType: 'openai' で OpenAI 互換プロバイダーを使わせ、env で CLI 子プロセスの環境変数に
+// ダミーの API キーとフェイクサーバーの URL（OPENAI_BASE_URL）を渡す。
+// `'openai' as const` は文字列リテラル型に固定する指定（string に広がらないようにする）。
 function fakeModelOptions(baseUrl: string) {
   return {
     model: 'fake-model',
@@ -51,12 +72,16 @@ function fakeModelOptions(baseUrl: string) {
   };
 }
 
+// 【補足】長いストリーミング応答を作るための 30 個の chunk（"chunk0 " 〜 "chunk29 "）。
+// 途中で中断するテストで「まだ応答が続いている」状態を作るのに使う。
 const LONG_CONTENT_CHUNKS = Array.from({ length: 30 }, (_, i) => `chunk${i} `);
 
 describe('AbortController and Process Lifecycle (E2E)', () => {
   let helper: SDKTestHelper;
   let testDir: string;
 
+  // 【補足】各テストの前に専用のテストディレクトリを作る。settings の fastModel はフェイクモデルを指し、
+  // 補助的な LLM 呼び出しも本物のモデルへ向かわないようにする【推測】。
   beforeEach(async () => {
     helper = new SDKTestHelper();
     testDir = await helper.setup('abort-and-lifecycle', {
@@ -67,7 +92,11 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
   afterEach(async () => {
     await helper.cleanup();
   });
+  // 【補足】AbortController.abort() による基本的な中断を検証するグループ。
   describe('Basic AbortController Usage', () => {
+    // 【補足】ストリーミング中に一定の文字数（50 文字）を受け取った時点で abort() し、
+    // (1) ループが AbortError で終わること、(2) 中断前に十分なテキストを受け取っていたこと、
+    // (3) 中断後に流れてくるメッセージがわずか（10 件未満）であること、を確認する。
     it('should support AbortController cancellation', async () => {
       const controller = new AbortController();
       const TARGET_CHARS = 50;
@@ -97,6 +126,8 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
           }
           if (isSDKPartialAssistantMessage(message)) {
             // Handle partial messages from streaming
+            // ストリーミングで届く部分メッセージ（partial message）を処理する。
+            // 【補足】includePartialMessages: true のときだけ届く。text_delta が文字単位の差分テキスト。
             if (
               message.event.type === 'content_block_delta' &&
               message.event.delta.type === 'text_delta'
@@ -104,12 +135,16 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
               accumulatedText += message.event.delta.text;
 
               // Abort when we have enough content to verify
+              // 検証に十分な量が届いたら中断する。
               if (accumulatedText.length >= TARGET_CHARS) {
                 controller.abort();
               }
             }
           } else if (isSDKAssistantMessage(message)) {
             // Handle complete assistant messages
+            // 完全なアシスタントメッセージを処理する。
+            // 【補足】`(block): block is TextBlock => ...` は型ガード（type guard）。filter の結果が
+            // TextBlock[] 型として扱われる（Java のキャストを自動化したようなもの）。
             const textBlocks = message.message.content.filter(
               (block): block is TextBlock => block.type === 'text',
             );
@@ -117,6 +152,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
             accumulatedText += chunkText;
 
             // Abort when we have enough content to verify
+            // 検証に十分な量が届いたら中断する。
             if (accumulatedText.length >= TARGET_CHARS) {
               controller.abort();
             }
@@ -124,10 +160,13 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         }
 
         // Should not reach here - query should be aborted
+        // ここには到達しないはず（クエリは中断されるべき）。
+        // 【補足】到達したら必ず失敗させるための書き方。
         expect(false).toBe(true);
       } catch (error) {
         expect(isAbortError(error)).toBe(true);
         // Should have accumulated at least TARGET_CHARS before abort
+        // 中断前に少なくとも TARGET_CHARS 文字は受け取っているはず。
         expect(accumulatedText.length).toBeGreaterThanOrEqual(TARGET_CHARS);
         expect(messagesAfterAbort).toBeLessThan(10);
       } finally {
@@ -136,6 +175,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       }
     });
 
+    // 【補足】最初のアシスタントメッセージを受け取った直後に中断し、AbortError（クラス）として投げられることを確認する。
     it('should handle abort during query execution', async () => {
       const controller = new AbortController();
 
@@ -161,6 +201,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
           if (isSDKAssistantMessage(message)) {
             if (!receivedFirstMessage) {
               // Abort immediately after receiving first assistant message
+              // 最初のアシスタントメッセージを受け取ったら即座に中断する。
               receivedFirstMessage = true;
               controller.abort();
             }
@@ -168,11 +209,13 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         }
 
         // Should not reach here - query should be aborted
+        // ここには到達しないはず（クエリは中断されるべき）。
         expect(false).toBe(true);
       } catch (error) {
         expect(isAbortError(error)).toBe(true);
         expect(error instanceof AbortError).toBe(true);
         // Should have received at least one message before abort
+        // 中断前に少なくとも 1 件のメッセージは受け取っているはず。
         expect(receivedFirstMessage).toBe(true);
       } finally {
         await q.close();
@@ -180,11 +223,14 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       }
     });
 
+    // 【補足】クエリ開始直後（200ms 後）の中断でも AbortError で終わることを確認する。
     it('should handle abort immediately after query starts', async () => {
       const controller = new AbortController();
 
       // Hold the model response open so the 200ms abort below lands inside
       // the model request instead of racing CLI startup.
+      // モデルの応答を保留し、下の 200ms 後の中断が CLI の起動処理と競合（race）せず、
+      // モデルへのリクエスト処理中に届くようにする。
       const fakeServer = await startFakeOpenAIServer(async () => {
         await new Promise((resolve) => setTimeout(resolve, 5000));
         return { contentChunks: LONG_CONTENT_CHUNKS };
@@ -202,6 +248,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       });
 
       // Abort immediately after query initialization
+      // クエリの初期化直後に中断する。
       setTimeout(() => {
         controller.abort();
       }, 200);
@@ -209,9 +256,11 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       try {
         for await (const _message of q) {
           // May or may not receive messages before abort
+          // 中断前にメッセージを受け取るかどうかは不定。
         }
 
         // Should not reach here - query should be aborted
+        // ここには到達しないはず（クエリは中断されるべき）。
         expect(false).toBe(true);
       } catch (error) {
         expect(isAbortError(error)).toBe(true);
@@ -223,6 +272,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
     });
   });
 
+  // 【補足】中断しない場合の正常終了と、エラー（中断）後の後片付けを検証するグループ。
   describe('Process Lifecycle Monitoring', () => {
     it('should handle normal process completion', async () => {
       const fakeServer = await startFakeOpenAIServer(() => {
@@ -252,6 +302,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         completedSuccessfully = true;
       } catch (error) {
         // Should not throw for normal completion
+        // 正常終了なら例外は投げられないはず。
         expect(false).toBe(true);
       } finally {
         await q.close();
@@ -261,6 +312,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       }
     });
 
+    // 【補足】最初のメッセージを受け取った時点で abort() し、例外が届くこと・close() で後片付けできることを確認する。
     it('should handle process cleanup after error', async () => {
       const controller = new AbortController();
       const fakeServer = await startFakeOpenAIServer(() => {
@@ -294,7 +346,10 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
     });
   });
 
+  // 【補足】入力ストリーム（CLI の stdin へ送るユーザーメッセージ）の制御を検証するグループ。
   describe('Input Stream Control', () => {
+    // 【補足】endInput() は「これ以上ユーザー入力を送らない」ことを CLI に伝える（stdin を閉じる）。
+    // 応答受信後に呼んでもループが正常に終わることを確認する。
     it('should support endInput() method', async () => {
       const fakeServer = await startFakeOpenAIServer(() => {
         return { content: 'Hello! How can I help you?' };
@@ -319,6 +374,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
             receivedResponse = true;
 
             // End input after receiving first response
+            // 最初の応答を受け取ったら入力を終了する。
             q.endInput();
             endInputCalled = true;
           }
@@ -332,7 +388,14 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       }
     });
 
+    // 【補足】interrupt() は query 全体ではなく「現在のターンだけ」を止める操作。
+    // 流れ:
+    // 1. 1 回目のリクエストはフェイクサーバー側で保留（firstResponseReady が解決するまで返さない）。
+    // 2. CLI がそのリクエストを送ったのを確認してから interrupt() で 1 ターン目を止める。
+    // 3. 保留を解いて 2 つ目のプロンプトを送り、2 ターン目の結果に SECOND_TURN_SURVIVED が含まれることを確認する。
+    // これにより、interrupt 後も同じ query（同じ CLI プロセス）を再利用できることを保証する。
     it('keeps a reusable query alive after interrupting the active turn', async () => {
+      // 【補足】Promise の resolve 関数を外に取り出し、テスト側から好きなタイミングで解決できるようにする定番パターン。
       let releaseFirstResponse: () => void = () => {};
       const firstResponseReady = new Promise<void>((resolve) => {
         releaseFirstResponse = resolve;
@@ -353,6 +416,8 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         releaseSecondPrompt = resolve;
       });
       const sessionId = crypto.randomUUID();
+      // 【補足】async function* は非同期ジェネレーター。prompt に渡すと、yield したメッセージが順に CLI へ送られる。
+      // 2 通目は secondPromptReady が解決するまで送られない。
       async function* createPrompt(): AsyncIterable<SDKUserMessage> {
         yield {
           type: 'user',
@@ -382,12 +447,15 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       let consumeTimeout: ReturnType<typeof setTimeout> | undefined;
 
       try {
+        // 【補足】メッセージの読み取りを別の非同期処理として走らせ、その間に下で interrupt() などを行う。
         const consume = (async () => {
           for await (const message of q) {
             messages.push(message);
           }
         })();
 
+        // 【補足】vi.waitFor はコールバックが例外を投げなくなるまで繰り返し試す。ここでは CLI がフェイクサーバーへ
+        // 最初のリクエストを送るまで待つ。
         await vi.waitFor(
           () => {
             expect(fakeServer.requests.length).toBeGreaterThanOrEqual(1);
@@ -397,6 +465,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         await q.interrupt();
         releaseFirstResponse();
         releaseSecondPrompt();
+        // 【補足】読み取りループの終了と 30 秒のタイムアウトを競わせ、ハングしたら明示的なエラーで失敗させる。
         await Promise.race([
           consume,
           new Promise<never>((_, reject) => {
@@ -429,12 +498,17 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
     });
   });
 
+  // 【補足】prompt に非同期ジェネレーターを渡した場合、入力（stdin）を閉じた後の挙動を検証するグループ。
   describe('Closed stdin behavior (asyncGenerator prompt)', () => {
+    // 【補足】endInput() で stdin を閉じた後は、setPermissionMode() のような制御リクエスト（control request）を
+    // CLI に送れないため、'Input stream closed' で reject されることを確認する。
     it('should reject control requests after stdin closes', async () => {
       const fakeServer = await startFakeOpenAIServer(() => {
         return { content: 'OK' };
       }, FAKE_SERVER_OPTIONS);
 
+      // 【補足】createResultWaiter(1) は「result メッセージを 1 件受け取るまで待つ」ための Promise を用意する。
+      // ジェネレーターは最初の結果が来るまで終了せず待つ（早く終わると入力が閉じてしまうため）。
       const resultWaiter = createResultWaiter(1);
       let promptDoneResolve: () => void = () => {};
       const promptDonePromise = new Promise<void>((resolve) => {
@@ -490,10 +564,19 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       }
     });
 
+    // 【補足】stdin（入力ストリーム）が閉じる前後に、CLI からの権限確認（canUseTool）の制御リクエストへ
+    // SDK が返信する経路が壊れないかを検証する。流れ:
+    // 1. 1 ターン目: "OK" と答えさせて最初の result を待つ。
+    // 2. 2 ターン目: フェイクモデルが read_file → write_file の順にツール呼び出しを返す。
+    // 3. write_file の権限確認（canUseTool）が来たら inputStreamDone を解決 → ジェネレーターが終わり入力が閉じる。
+    // 4. その 1 秒後に allow を返し、それでも 2 つ目の result まで処理が進むことを確認する。
+    // 最後にファイル内容が 'original content' のままであることを確認している。入力が閉じた後の allow 返信は
+    // CLI に届かず書き込みは実行されないが、それでも CLI がハングせず 2 つ目の result を返すことが要点【推測】。
     it('should handle control responses when stdin closes before replies', async () => {
       const testFilePath = await helper.getPath('test.txt');
       await helper.createFile('test.txt', 'original content');
 
+      // 【補足】フェイクモデルの応答ロジック。これまでの会話（messages）を見て次に返す内容を決める。
       const fakeServer = await startFakeOpenAIServer(({ body }) => {
         const messages = (body['messages'] ?? []) as Array<
           Record<string, unknown>
@@ -501,10 +584,13 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         const transcript = JSON.stringify(messages);
         // The second user turn is identified by a quote-free marker: the
         // prompt contains `"updated"`, and JSON.stringify escapes those
+        // 2 ターン目のユーザー発話は、引用符を含まない目印で識別する。プロンプトには `"updated"` が含まれるが、
+        // JSON.stringify はその引用符をエスケープするため、生の `"` を含む検索文字列は決して一致しない。
         // quotes, so a needle containing a raw `"` can never match.
         if (!transcript.includes('Stop if any exception occurs')) {
           return { content: 'OK' };
         }
+        // 【補足】過去のアシスタント発話に、指定名のツール呼び出し（tool_calls）が既にあるかを調べる。
         const alreadyCalled = (name: string) =>
           messages.some(
             (m) =>
@@ -515,6 +601,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
           );
         // write_file refuses to overwrite a file that has not been read in
         // this session, so the script has to read before it writes.
+        // write_file はこのセッションで読んでいないファイルの上書きを拒否するため、書き込む前に読む手順を踏ませる。
         if (!alreadyCalled('read_file')) {
           return {
             toolCalls: [
@@ -544,6 +631,9 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       // `startTimer()` lets each phase begin counting only when its phase
       // actually starts, so slow predecessors don't burn its budget and
       // produce misleading timeout errors.
+      // タイマーの開始と、決着時の解除を明示的に行う、タイムアウト付きの Promise。
+      // `startTimer()` によって各フェーズは自分のフェーズが実際に始まった時点から時間を計り始めるので、
+      // 前のフェーズが遅くても持ち時間を消費されず、紛らわしいタイムアウトエラーにならない。
       const boundedPromise = (label: string, ms: number) => {
         let resolveFn: () => void = () => {};
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -572,6 +662,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         return { promise, resolve: () => resolveFn(), startTimer, clear };
       };
 
+      // 【補足】CI 環境では遅くなりがちなので、各フェーズの持ち時間を 60 秒に延ばす。
       const PHASE_TIMEOUT = process.env['CI'] ? 60000 : 30000;
       const canUseToolCalled = boundedPromise(
         'canUseTool callback not called',
@@ -588,6 +679,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       ];
 
       // firstResult begins as soon as the query starts.
+      // firstResult はクエリ開始と同時に計測を始める。
       firstResult.startTimer();
 
       let secondResultMessage: unknown;
@@ -609,6 +701,8 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
 
         // The second-turn phases only start now; arm their timers here so
         // a slow first turn does not burn their budgets.
+        // 2 ターン目のフェーズはここで初めて始まるので、ここでタイマーを動かし、
+        // 遅い 1 ターン目に持ち時間を消費されないようにする。
         canUseToolCalled.startTimer();
         inputStreamDone.startTimer();
         secondResult.startTimer();
@@ -633,11 +727,16 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
           cwd: testDir,
           permissionMode: 'default',
           coreTools: ['read_file', 'write_file'],
+          // 【補足】canUseTool は CLI がツールを実行してよいか尋ねてきたとき（permissionMode: 'default'）に SDK が呼ぶコールバック。
+          // { behavior: 'allow' } を返すと実行を許可する。
           canUseTool: async (toolName, input) => {
             // Only the write_file call against the target file constitutes
             // the permission-control path under test. Other tool calls
             // (e.g. read_file the model issues to look around first) are
             // allowed silently and must not advance the timing harness.
+            // テスト対象の権限制御の経路は、対象ファイルへの write_file 呼び出しだけである。
+            // それ以外のツール呼び出し（例: モデルが先に様子を見るための read_file）は黙って許可し、
+            // タイミング制御の仕組みを進めてはならない。
             const isTargetCall =
               toolName === 'write_file' &&
               (input as { file_path?: string }).file_path === testFilePath;
@@ -676,6 +775,9 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         // completion alone must NOT short-circuit the awaited milestones,
         // otherwise an iterator that ends before canUseTool is invoked
         // could mask the regression this test is meant to catch.
+        // ループのエラーを「reject 専用」の競争相手として表に出す。ループが完了しただけで、
+        // 待っているマイルストーンを打ち切ってはならない。そうしないと、canUseTool が呼ばれる前に
+        // イテレーターが終わった場合に、このテストが捕まえるべき退行（regression）が隠れてしまう。
         const loopError = new Promise<never>((_, reject) => {
           loopPromise.catch(reject);
         });
@@ -700,7 +802,9 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
     });
   });
 
+  // 【補足】エラー時の挙動（不正な実行パス、AbortError の性質）を検証するグループ。
   describe('Error Handling and Recovery', () => {
+    // 【補足】存在しない CLI パスを渡すと 'Invalid pathToQwenExecutable' のエラーになることを確認する。
     it('should handle invalid executable path', async () => {
       try {
         const q = query({
@@ -712,11 +816,14 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
         });
 
         // Should not reach here - query() should throw immediately
+        // ここには到達しないはず（query() が即座に例外を投げるべき）。
         for await (const _message of q) {
           // Should not reach here
+          // ここには到達しないはず。
         }
 
         // Should not reach here
+        // ここには到達しないはず。
         expect(false).toBe(true);
       } catch (error) {
         expect(error instanceof Error).toBe(true);
@@ -732,6 +839,8 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
 
       // Hold the model response open so the 1000ms abort below lands inside
       // the model request instead of racing CLI startup.
+      // モデルの応答を保留し、下の 1000ms 後の中断が CLI の起動処理と競合せず、
+      // モデルへのリクエスト処理中に届くようにする。
       const fakeServer = await startFakeOpenAIServer(async () => {
         await new Promise((resolve) => setTimeout(resolve, 5000));
         return { contentChunks: LONG_CONTENT_CHUNKS };
@@ -749,17 +858,21 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       });
 
       // Abort after allowing query to start
+      // クエリが開始するのを待ってから中断する。
       setTimeout(() => controller.abort(), 1000);
 
       try {
         for await (const _message of q) {
           // May receive some messages before abort
+          // 中断前にいくつかメッセージを受け取る可能性がある。
         }
 
         // Should not reach here - query should be aborted
+        // ここには到達しないはず（クエリは中断されるべき）。
         expect(false).toBe(true);
       } catch (error) {
         // Verify error type and helper functions
+        // エラーの型と判定ヘルパー関数（isAbortError）を検証する。
         expect(isAbortError(error)).toBe(true);
         expect(error instanceof AbortError).toBe(true);
         expect(error).toBeInstanceOf(Error);
@@ -771,6 +884,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
     });
   });
 
+  // 【補足】stderr コールバックで CLI の標準エラー出力（デバッグログ）を受け取れるかを検証するグループ。
   describe('Debugging with stderr callback', () => {
     it('should capture stderr messages when debug is enabled', async () => {
       const stderrMessages: string[] = [];
@@ -795,6 +909,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       try {
         for await (const _message of q) {
           // Just consume all messages
+          // 全メッセージを読み捨てるだけ。
         }
       } finally {
         await q.close();
@@ -826,16 +941,19 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       try {
         for await (const _message of q) {
           // Consume all messages
+          // 全メッセージを読み捨てる。
         }
       } finally {
         await q.close();
         await fakeServer.close();
         // Should have minimal or no stderr output when debug is false
+        // debug が false のときは stderr 出力はほとんど（またはまったく）無いはず。
         expect(stderrMessages.length).toBeLessThan(10);
       }
     });
   });
 
+  // 【補足】中断後の後片付け（close()）が安全に行えるかを検証するグループ。
   describe('Abort with Cleanup', () => {
     it('should cleanup properly after abort', async () => {
       const controller = new AbortController();
@@ -856,22 +974,24 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       });
 
       // Abort immediately
+      // すぐに中断する。
       setTimeout(() => controller.abort(), 100);
 
       try {
         for await (const _message of q) {
           // May receive some messages before abort
+          // 中断前にいくつかメッセージを受け取る可能性がある。
         }
       } catch (error) {
         if (error instanceof AbortError) {
-          expect(true).toBe(true); // Expected abort error
+          expect(true).toBe(true); // Expected abort error （想定どおりの中断エラー）
         } else {
-          throw error; // Unexpected error
+          throw error; // Unexpected error （想定外のエラーは再送出）
         }
       } finally {
         await q.close();
         await fakeServer.close();
-        expect(true).toBe(true); // Cleanup completed after abort
+        expect(true).toBe(true); // Cleanup completed after abort （中断後の後片付けが完了）
       }
     });
 
@@ -880,6 +1000,8 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
 
       // Hold the model response open so the timer aborts below land inside
       // the model request instead of racing CLI startup.
+      // モデルの応答を保留し、下のタイマーによる中断が CLI の起動処理と競合せず、
+      // モデルへのリクエスト処理中に届くようにする。
       const fakeServer = await startFakeOpenAIServer(async () => {
         await new Promise((resolve) => setTimeout(resolve, 5000));
         return { contentChunks: LONG_CONTENT_CHUNKS };
@@ -897,6 +1019,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       });
 
       // Multiple abort calls
+      // abort() を複数回呼ぶ（2 回目以降は無視されるはず）。
       setTimeout(() => controller.abort(), 100);
       setTimeout(() => controller.abort(), 200);
       setTimeout(() => controller.abort(), 300);
@@ -904,9 +1027,11 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       try {
         for await (const _message of q) {
           // Should be interrupted
+          // 中断されるはず。
         }
 
         // Should not reach here - query should be aborted
+        // ここには到達しないはず（クエリは中断されるべき）。
         expect(false).toBe(true);
       } catch (error) {
         expect(isAbortError(error)).toBe(true);
@@ -917,6 +1042,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
     });
   });
 
+  // 【補足】close() の多重呼び出しや close 後の abort など、資源管理の境界ケースを検証するグループ。
   describe('Resource Management Edge Cases', () => {
     it('should handle close() called multiple times', async () => {
       const fakeServer = await startFakeOpenAIServer(() => {
@@ -934,11 +1060,14 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       });
 
       // Start the query
+      // クエリを開始する。
+      // 【補足】for await を使わず、イテレーターを直接取り出して next() で最初の 1 件だけ読む。
       const iterator = q[Symbol.asyncIterator]();
       await iterator.next();
 
       try {
         // Close multiple times
+        // 複数回 close する（2 回目以降も例外にならないこと＝冪等であることを確認）。
         await q.close();
         await q.close();
         await q.close();
@@ -947,6 +1076,7 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       }
 
       // Should not throw
+      // 例外を投げないはず。
       expect(true).toBe(true);
     });
 
@@ -969,15 +1099,18 @@ describe('AbortController and Process Lifecycle (E2E)', () => {
       });
 
       // Start and close immediately
+      // 開始してすぐ close する。
       const iterator = q[Symbol.asyncIterator]();
       await iterator.next();
       try {
         await q.close();
 
         // Abort after close
+        // close 後に中断する。
         controller.abort();
 
         // Should not throw
+        // 例外を投げないはず。
         expect(true).toBe(true);
       } finally {
         await fakeServer.close();

@@ -15,6 +15,14 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: セキュリティ Issue #13180 の回帰テスト（署名認証モードの観点）。
+// auth.mode=signed では、公開 API の要求ごとに HMAC-SHA256 署名（X-Qwen-Signature ヘッダー）を付ける。
+// 署名対象は「メソッド・パス・クエリ・テナント・実行主体・タイムスタンプ・本文の SHA-256・冪等キー」で、
+// 生成方法はテスト用ヘルパー BrokerSignatures.sign() にある。サーバー側はこれを再計算して照合し、
+// 一致したときだけテナント/実行主体（principal）を信用する。以前はヘッダーの自己申告をそのまま
+// 信じていたため、他テナントになりすませた（#13180 の確認項目 1）。
+// このテストでは binding-key を設定していないため、内部 API は従来の「最初の書き手が勝つ」方式で動く。
+
 /**
  * Issue #13180, gap 1, fixed form: in signed mode the broker authenticates
  * the tenant/actor header pair itself. An unsigned request is answered 401;
@@ -50,6 +58,8 @@ class Issue13180SignedModeTest {
     @LocalServerPort private int port;
     private final HttpClient http = HttpClient.newHttpClient();
 
+    // 【補足】署名なしの要求は 401 authentication_required、誤った鍵で作った署名は 401
+    // invalid_signature になることを確認する（エラーコードで失敗理由を区別できることも検証対象）。
     @Test
     void unsignedPublicTrafficIsRejected() throws Exception {
         HttpResponse<String> created = HttpClient.newHttpClient().send(
@@ -75,6 +85,8 @@ class Issue13180SignedModeTest {
         assertThat(wrongKey.body()).contains("invalid_signature");
     }
 
+    // 【補足】正しく署名すればセッション作成（202 Accepted＝非同期受付）と読み戻し（200）ができ、
+    // 同じ実行主体でもテナントを変えて署名すると 404 になる（存在自体を隠すため 403 ではなく 404）。
     @Test
     void signedTrafficCreatesAndReadsBackWithinTheSignedTenant()
             throws Exception {
@@ -133,10 +145,17 @@ class Issue13180SignedModeTest {
                 HttpResponse.BodyHandlers.ofString());
         // No signature headers: the signature filter does not cover the
         // internal surface, and the unbound store still accepts the token.
+        // 署名ヘッダーは付けていない。署名フィルターは内部インターフェースを対象にせず、
+        // binding-key 未設定（unbound）のストアは従来どおりこのトークンを受け付ける。
+        // 【補足】つまり内部 API の保護は署名ではなく、ポート分離と書き込みトークンで行う設計である
+        // （Issue13180InternalPortTest / Issue13180HardenedVerificationTest 参照）。
         assertThat(acquire.statusCode()).as(acquire.body()).isEqualTo(200);
     }
 
     /** Signed-mode hosted create replays under the recorded actor. （署名モードでのホスト型作成操作は、記録済みの実行主体として再生される。） */
+    // 【補足】同じ Idempotency-Key で作成要求を 2 回送ると、2 回目は新規作成せず 1 回目の結果を返す
+    // （冪等な再実行。レスポンスヘッダー X-Qwen-Idempotent-Replay: true が付く）。
+    // 署名モードでも、記録された実行主体と一致すれば再実行として扱われることを確認する。
     @Test
     void signedHostedCreateReplaysUnderTheSameActor() throws Exception {
         byte[] createBody = "{\"agent_id\":\"qwen-code\",\"input\":[]}"
@@ -176,6 +195,17 @@ class Issue13180SignedModeTest {
      * request persists the same content its signer wrote. The content digest
      * and the idempotency record are both computed over the decoded content,
      * so a charset-switched decode is observable through either.
+     *
+     * 日本語
+     * #13180 のレビュー指摘 R6-1。署名が保護するのは本文の生バイト列であり、Content-Type の charset
+     * は保護対象外である。一方 Spring の Jackson コンバーターは、Unicode 以外の charset が指定されると
+     * それに従ってデコードしてしまう。Broker は宣言された charset に関係なく署名済み JSON を UTF-8 で
+     * デコードしなければならない。そうすれば中継された要求でも署名者が書いた内容がそのまま保存される。
+     * コンテンツダイジェストと冪等レコードはどちらもデコード後の内容から計算されるため、charset を
+     * すり替えたデコードが起きればどちらからでも検出できる。
+     * 【補足】例: "café" の UTF-8 バイト列を ISO-8859-1 として読むと "cafÃ©" になり、署名は通るのに
+     * 保存内容が変わってしまう。テストでは ISO-8859-1 宣言・UTF-8 宣言・新規 UTF-8 の 3 要求で
+     * ダイジェストが一致することを確認する。
      */
     @Test
     void signedJsonDecodesAsUtf8RegardlessOfTheDeclaredCharset()
@@ -276,6 +306,8 @@ class Issue13180SignedModeTest {
         assertThat(signed.statusCode()).as(signed.body()).isEqualTo(202);
     }
 
+    // 【補足】以下は署名付き要求を送る補助メソッド群。call() はヘッダーを組み立てて送信し、
+    // sign() は BrokerSignatures にテスト用の鍵 KEY を渡して署名値（"v1=" + 16 進 HMAC）を作る。
     private HttpResponse<String> call(String method, String path,
             String tenant, String actor, String timestamp, String signature)
             throws Exception {
@@ -305,6 +337,8 @@ class Issue13180SignedModeTest {
                 HttpResponse.BodyHandlers.ofString());
     }
 
+    // 【補足】署名タイムスタンプは UNIX 秒。SignatureAuthFilter（server モジュール）は許容範囲を超えて
+    // ずれた時刻の署名を拒否する（リプレイ攻撃対策）。
     private static String now() {
         return Long.toString(System.currentTimeMillis() / 1000L);
     }

@@ -22,12 +22,15 @@
 // 表示件数の半分を half とし、cursor が half 未満なら先頭は 0、中央付近なら cursor - half、cursor が itemCount - half 以上なら末尾に固定する。
 // cursor は選択中のインデックス、itemCount は項目の総数、windowSize は表示できる件数。
 // 戻り値は表示範囲の先頭インデックス。
+// 【補足】選択リスト（BaseSelectionList.tsx など）で、カーソル移動に合わせて表示範囲をスクロールさせるために使う。
+// 例: itemCount=20, windowSize=5（half=2）のとき、cursor=0〜1 → 0、cursor=7 → 5、cursor=18〜19 → 15。
 export function calculateCenteredWindow(
   cursor: number,
   itemCount: number,
   windowSize: number,
 ): number {
   if (itemCount <= windowSize) return 0;
+  // 【補足】全項目が窓に収まるならスクロール不要なので常に先頭から表示する。
 
   const half = Math.floor(windowSize / 2);
   let start = 0;

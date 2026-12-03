@@ -2,8 +2,17 @@ package com.alibaba.qwen.code.runtimebroker;
 
 import java.time.Instant;
 
-/** Durable identity and lifecycle for one logical Runtime Session. */
+// 【補足】このファイルの役割: 論理的な Runtime Session 1 件の、DB に永続化される識別情報とライフサイクル状態。
+// RuntimeSessionRepository で保存・検索され、runtime-broker の RuntimeBrokerService が状態遷移させる。
+// - bindingId / runtimeGeneration: どの Runtime 割り当て（RuntimeBindingRecord）の何世代目に乗っているか
+// - version: 楽観的ロック用のバージョン番号（compareAndSet で使う）
+// - lastActiveAt: 最終アクティブ時刻（保持期間掃除 RuntimeRetention の判定などに使う）
+// 不変オブジェクトなので、状態変更は withState()/withVersion() で新しいインスタンスを作って行う。
+
+/** Durable identity and lifecycle for one logical Runtime Session. （論理的な Runtime Session 1 件の、永続的な識別情報とライフサイクル） */
 public final class RuntimeSessionRecord {
+    // 【補足】状態遷移: ACQUIRING（Runtime 確保中）→ READY（利用可能）→ RELEASING（解放中）→ RELEASED（解放済み）。
+    // 途中で失敗すると FAILED。RELEASED と FAILED は終端状態。
     public enum State {
         ACQUIRING,
         READY,
@@ -74,10 +83,12 @@ public final class RuntimeSessionRecord {
         return lastActiveAt;
     }
 
+    // 【補足】終端状態（RELEASED / FAILED）でなければアクティブ。
     public boolean isActive() {
         return state != State.RELEASED && state != State.FAILED;
     }
 
+    // 【補足】新たにツール実行等で使ってよい状態か（確保中または準備完了）。解放中は不可。
     public boolean isAcquirable() {
         return state == State.ACQUIRING || state == State.READY;
     }
@@ -93,6 +104,8 @@ public final class RuntimeSessionRecord {
                 runtimeGeneration, state, nextVersion, lastActiveAt);
     }
 
+    // 【補足】状態・バージョン・時刻を除いた「同じセッションか」の比較。
+    // バインディング・世代・Harness Session ID・Runtime Session ID・ターン種別・スコープがすべて一致すれば true。
     public boolean sameIdentity(RuntimeSessionRecord other) {
         if (other == null || !bindingId.equals(other.bindingId)
                 || runtimeGeneration != other.runtimeGeneration) {

@@ -22,6 +22,11 @@
 // コマンド名、引数、bash 入力などユーザー自身が書いたものはそのまま入れる。
 // 外部プロセスの出力したタグをモデルが取り違えないよう、bash の標準出力・標準エラーやローカルコマンドの出力を XML エスケープする。
 
+// 【補足】（上の説明の補足）ユーザーが打ったスラッシュコマンド（/vim など）やシェルモード（! で始まる bash 実行）の
+// 入力と結果は、そのままではモデルから見えない。ここで XML 風のタグで包んだ文字列を作り、会話履歴に挿入することで、
+// 次のターン以降モデルが「ユーザーが何を実行し、何が出力されたか」を参照できるようにする。
+// 主な呼び出し元: hooks/useLocalTuiSessionOrchestrator.ts。
+// 外部出力を escapeXml でエスケープするのはプロンプトインジェクション（出力に紛れた偽のタグでモデルを混乱させる攻撃）対策。
 import {
   buildSlashCommandMetadata,
   escapeXml,
@@ -41,6 +46,7 @@ import { buildSlashCommandMetadataFromRawInvocation } from '../../utils/slashCom
  */
 // スラッシュコマンドの呼び出しをモデル用の会話記録に整形する。
 // commandName は vim など先頭の / を除いた名前、args はコマンド名の後の引数文字列で、空でもよい。
+// 【補足】`args || undefined` は空文字列を undefined に変換し、引数なしとして扱わせるための書き方。
 export function formatCommandInput(commandName: string, args: string): string {
   return buildSlashCommandMetadata(commandName, args || undefined);
 }
@@ -80,6 +86,7 @@ export function formatCommandOutput(output: string): string {
 
 /** Wraps the user's shell command in an XML tag for the LLM transcript. */
 // ユーザーが入力したシェルコマンドを、モデル用の会話記録の XML タグで囲む。
+// 【補足】コマンド文字列はユーザー自身が書いたものなのでエスケープしない（上の Escape policy 参照）。
 export function formatBashInput(command: string): string {
   return `<bash-input>${command}</bash-input>`;
 }

@@ -31,7 +31,19 @@ import {
   shellResultText,
 } from '../utils/shell-result.js';
 
-/** Runs `body` in a fresh temporary directory, removed afterwards. */
+// 【補足】このファイルの役割: container-execution-environment.ts（ツールの実行を Docker / Podman
+// コンテナ内で行う実行環境）のテスト。主にセキュリティ境界（boundary）を検証する。
+//   1. 準備・後始末（cleanup）の失敗時に、元のエラーや実行結果を失わず、後始末の責任を正しく持ち続けること
+//   2. ネットワーク有効のコンテナで実行してよい「純粋なパッケージインストールコマンド」の判定
+//      （isPackageInstallation）。`&&` やコマンド置換などが混ざれば外部通信の抜け道になるので拒否する
+//   3. ワークスペースが CLI バンドル・依存ディレクトリ・Qwen の認証情報ディレクトリ・一時ディレクトリと
+//      重ならないこと（シンボリックリンク経由の別名も含む）。重なるとコンテナ内のツールが信頼済みの
+//      コードや秘密情報を書き換え・読み出せてしまう
+//   4. docker create に渡す引数（workerContainerArguments）がマウント範囲・ネットワーク遮断・
+//      ホスト資格情報の非流出を満たすこと
+// 実際のコンテナは起動しない。内部状態を直接組み立てたインスタンスや、一時ディレクトリでの検証で代用する。
+
+/** Runs `body` in a fresh temporary directory, removed afterwards. （新しい一時ディレクトリで body を実行し、終了後に削除する） */
 async function inTempDir(
   prefix: string,
   body: (directory: string) => Promise<void>,
@@ -45,6 +57,13 @@ async function inTempDir(
 }
 
 describe('container execution boundary', () => {
+  // 【補足】Object.create(prototype) でコンストラクタ（実際のコンテナ起動）を通さずにインスタンスを作り、
+  // Object.assign で内部フィールドを直接差し込む。Java でいえばリフレクションでフィールドを設定する手法に近い。
+  // 準備（prepare）が失敗し、さらにその後始末も失敗した場合に:
+  //   - エラーメッセージに両方の原因が含まれ、cause に元のエラーが入る
+  //   - 後で dispose() を呼ぶと後始末の失敗が改めて報告され、primary.dispose が 1 回だけ呼ばれる
+  //   - git マウントポイントは解放しない（後始末が終わっていないのに共有資源を手放さない）
+  // ことを確認する。
   it('preserves preparation errors and cleanup ownership when release fails', async () => {
     const failure = new Error('invalid working directory');
     const cleanupFailure = new ExecutionCleanupError('removal failed');
@@ -83,6 +102,12 @@ describe('container execution boundary', () => {
     expect(releaseGitMountPoint).not.toHaveBeenCalled();
   });
 
+  // 【補足】インストール用の使い捨てコンテナの後始末（dispose）が失敗しても、ツールの実行結果
+  // （文字列・パーツ配列・エラー付き・shell_result 形式の 4 パターン）を保持し、
+  // 「コンテナの後始末に失敗した。自動で再試行しないこと」という注意をモデル向け・表示向けの両方に追記すること。
+  // また出力予算（outputBudgetApplied）の適用済みフラグは外れ（追記で内容が変わるため）、
+  // 一時ディレクトリは削除されずに残り、後の dispose() で失敗が再度報告されることも確認する。
+  // `satisfies ToolResult[]` は「型を満たすか検査しつつ、推論された具体的な型は保つ」TypeScript の演算子。
   it.each([
     {
       llmContent: 'installed package',
@@ -191,6 +216,7 @@ describe('container execution boundary', () => {
     'pnpm install --frozen-lockfile',
     'yarn install',
   ])('recognizes standalone installation: %s', (command) => {
+    // 【補足】単独のインストールコマンドだけを「ネットワーク許可でよい」と判定する。
     expect(isPackageInstallation(command)).toBe(true);
   });
   it.each([
@@ -211,9 +237,14 @@ describe('container execution boundary', () => {
     'npm install "${TOKEN}"',
     'npm install <(curl example.com)',
   ])('keeps other shell expressions offline: %s', (command) => {
+    // 【補足】連結（&&, ;, 改行, |, &）、リダイレクト、コマンド置換（$(), ``）、プロセス置換 <()、
+    // 変数展開、env や sh -c による包み込みなどを含むものは、ネットワーク無しのまま実行させる。
     expect(isPackageInstallation(command)).toBe(false);
   });
 
+  // 【補足】以下のテストで共通に使うコンテナ設定とワーカー設定。runtimeEnv の OPENAI_API_KEY は
+  // ホスト専用の秘密情報で、コンテナ引数に漏れてはいけないことを後のテストで確認する。
+  // onPosix は Windows では skip する it（シンボリックリンクやパス表記が POSIX 前提のため）。
   const options: ContainerExecutionOptions = {
     runtime: 'docker',
     image: 'trusted-image',
@@ -233,7 +264,7 @@ describe('container execution boundary', () => {
   };
   const onPosix = it.skipIf(process.platform === 'win32');
 
-  /** Creates an environment for `workspace`, overriding `options`. */
+  /** Creates an environment for `workspace`, overriding `options`. （workspace 用の実行環境を、options を上書きして作る） */
   const create = (
     workspace: string,
     overrides: Partial<ContainerExecutionOptions>,
@@ -244,6 +275,8 @@ describe('container execution boundary', () => {
       new AbortController().signal,
     );
 
+  // 【補足】バンドル外の信頼済み依存ディレクトリ（node_modules）に対して、ワークスペースが
+  // 祖先・同一・子孫のいずれでも作成を拒否すること。
   onPosix.each(['ancestor', 'equal', 'descendant'])(
     'rejects a %s workspace of dependencies outside the bundle',
     (relationship) =>
@@ -268,6 +301,8 @@ describe('container execution boundary', () => {
       }),
   );
 
+  // 【補足】信頼済み CLI バンドルとワークスペースの重なりを、シンボリックリンクの別名経由も含めて拒否すること。
+  // 「before runtime access」= docker/podman を呼ぶ前の段階で弾く。
   onPosix.each([
     'ancestor',
     'equal',
@@ -297,6 +332,8 @@ describe('container execution boundary', () => {
       }),
   );
 
+  // 【補足】'project' と 'project-worktree' のように文字列の前方一致だけで重なりと誤判定しないこと。
+  // 重なり検査を通過した結果、次の段階（ワーカースクリプトの存在確認）で ENOENT になることで確認している。
   onPosix('allows disjoint sibling names past the bundle overlap guard', () =>
     inTempDir('execution-bundle-siblings-', async (root) => {
       const bundle = join(root, 'project');
@@ -311,6 +348,8 @@ describe('container execution boundary', () => {
     }),
   );
 
+  // 【補足】Qwen の認証情報ディレクトリやランタイムディレクトリを含むワークスペースはマウントを拒否する。
+  // vi.spyOn(Storage, getter) で保護対象パスをワークスペース配下に向けて再現する。
   onPosix.each(['getGlobalQwenDir', 'getRuntimeBaseDir'] as const)(
     'refuses to mount a workspace containing %s',
     (getter) =>
@@ -328,6 +367,9 @@ describe('container execution boundary', () => {
       }),
   );
 
+  // 【補足】保護対象ディレクトリがまだ存在しない場合でも、存在する祖先（シンボリックリンク）を解決して判定すること。
+  // inside=true ならリンク先がワークスペースなので拒否、false なら通過（次段階で ENOENT）。
+  // どちらの場合も、判定のために保護ディレクトリを作成してしまわないこと（access が ENOENT）も確認する。
   onPosix.each([
     ['getGlobalQwenDir', true],
     ['getGlobalQwenDir', false],
@@ -367,6 +409,8 @@ describe('container execution boundary', () => {
       }),
   );
 
+  // 【補足】一時ディレクトリ（TMPDIR）が書き込み可能なワークスペースの内側・同一・別名である場合は拒否する。
+  // vi.stubEnv で環境変数を一時的に差し替え、finally で必ず元に戻す。
   onPosix.each(['inside', 'equal', 'symlink'])(
     'rejects a temporary root %s the writable workspace',
     (relationship) =>
@@ -395,6 +439,12 @@ describe('container execution boundary', () => {
       }),
   );
 
+  // 【補足】通常のワーカーコンテナの引数を検証する:
+  //   - create --init --interactive --name ... --cap-drop（全 capability 削除）で始まる
+  //   - マウントはワークスペース・出力ディレクトリ・バンドル（読み取り専用）・.git のマスク（読み取り専用）のみ
+  //   - --network none でネットワーク遮断
+  //   - API キーや docker.sock、--privileged を含まない
+  //   - 末尾はイメージ名・ワーカースクリプト・ワーカー設定の JSON
   onPosix(
     'mounts only the workspace, trusted bundle and read-only Git mask, without host credentials',
     () => {
@@ -431,6 +481,8 @@ describe('container execution boundary', () => {
     },
   );
 
+  // 【補足】インストール用ワーカー（第 4 引数 true）だけは --network を付けず通常のネットワークを許可する。
+  // rootless 実行（第 6 引数 true）では --user を付けず、ファイル所有者がずれないようにする。
   onPosix(
     'allows ordinary networking only for the install worker and preserves rootless ownership',
     () => {

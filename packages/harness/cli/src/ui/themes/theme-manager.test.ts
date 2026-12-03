@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/themes/theme-manager.ts のシングルトン themeManager のテスト。
+// themeManager は組み込みテーマ・ユーザー定義テーマ（settings の customThemes）・JSON ファイルのテーマを管理し、
+// 現在のテーマ（setActiveTheme / getActiveTheme）と、端末背景色を反映した色（getColors / getSemanticColors）を UI に提供する。
+// テーマ設定 'auto' の解決（resolveThemeSetting）や、背景とテーマの明暗が食い違う警告（getMismatchedBackgroundType）もここで扱う。
+// 【補足】NO_COLOR 環境変数があると色なしテーマ（NoColor）が強制されるため、テスト環境の値の影響を受けないよう最初に消している。
 // Patch: Unset NO_COLOR at the very top before any imports
 // 修正。
 // すべてのインポートより前、ファイルの先頭で NO_COLOR を解除する。
@@ -26,6 +31,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import type * as osActual from 'node:os';
 
+// 【補足】ファイル読み込み（テーマ JSON）と OS のホームディレクトリをモック化し、実ファイルに依存せずテストする。
+// node:os は本物の実装を保ちつつ homedir/platform だけ差し替えている（importOriginal で元のモジュールを取得）。
 vi.mock('node:fs');
 vi.mock('node:os', async (importOriginal) => {
   const actualOs = await importOriginal<typeof osActual>();
@@ -36,6 +43,7 @@ vi.mock('node:os', async (importOriginal) => {
   };
 });
 
+// 【補足】core の homedir() も上でモックした os.homedir() を返すようにし、「ホーム配下かどうか」の判定をテストで制御できるようにする。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -45,6 +53,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   };
 });
 
+// 【補足】検証を通る最小限のカスタムテーマ定義。色は 16 進・Ink 色名の両方を混ぜている。
 const validCustomTheme: CustomTheme = {
   type: 'custom',
   name: 'MyCustomTheme',
@@ -65,6 +74,7 @@ const validCustomTheme: CustomTheme = {
 
 describe('ThemeManager', () => {
   beforeEach(() => {
+    // 【補足】themeManager はモジュール全体で共有されるシングルトンなので、テストごとに初期状態へ戻す（前のテストの影響を残さない）。
     // Reset themeManager state and inject mocks
     // themeManager の状態をリセットし、モックを注入する。
     themeManager.reinitialize({ fs, homedir: os.homedir });
@@ -77,6 +87,8 @@ describe('ThemeManager', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】購読者への通知の検証。テーマ変更・背景色変更のたびに revision（getSnapshot の値）が 1 増え、通知時点で新しい色が取得できる。
+  // 同じ値の再設定や存在しないテーマの指定では通知しない。購読解除後も通知されない。
   it('notifies subscribers after theme and background colors are invalidated', () => {
     const initialRevision = themeManager.getSnapshot();
     const observed: string[] = [];
@@ -103,6 +115,8 @@ describe('ThemeManager', () => {
     expect(listener).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】使用中のカスタムテーマが設定再読込で書き換わった・削除された場合に、色のキャッシュを無効化して通知すること。
+  // 削除された場合は既定テーマに戻る。
   it('invalidates an active custom theme when it is replaced or removed', () => {
     themeManager.loadCustomThemes({ MyCustomTheme: validCustomTheme });
     themeManager.setActiveTheme('MyCustomTheme');
@@ -177,6 +191,7 @@ describe('ThemeManager', () => {
     expect(themeManager.getTheme('MyCustomTheme')).toBeDefined();
   });
 
+  // 【補足】private な activeTheme を unknown 経由のキャストで直接壊し、不正状態でも既定テーマにフォールバックすることを確認する。
   it('should fall back to default theme if active theme is invalid', () => {
     (themeManager as unknown as { activeTheme: unknown }).activeTheme = {
       name: 'NonExistent',
@@ -196,6 +211,8 @@ describe('ThemeManager', () => {
     }
   });
 
+  // 【補足】テーマ名の代わりにファイルパスを指定してテーマ JSON を読み込む機能のテスト。
+  // セキュリティ上、ホームディレクトリ外のファイルは読み込まない（任意パスの読み込みを防ぐ）。
   describe('when loading a theme from a file', () => {
     const mockThemePath = './my-theme.json';
     const mockTheme: CustomTheme = {
@@ -205,6 +222,7 @@ describe('ThemeManager', () => {
 
     beforeEach(() => {
       vi.mocked(os.homedir).mockReturnValue('/home/user');
+      // 【補足】realpathSync（シンボリックリンク解決）はパスをそのまま返すようにして、パス判定を単純化している。
       vi.spyOn(fs, 'realpathSync').mockImplementation((p) => p as string);
     });
 
@@ -261,7 +279,11 @@ describe('ThemeManager', () => {
     });
   });
 
+  // 【補足】端末の実際の背景色（OSC 11 で検出）でテーマの背景色を上書きする機能のテスト。
+  // テーマと端末の明暗が一致するときだけ上書きし、関連する派生色（枠線・選択背景など）も再計算する。
   describe('terminalBackground override', () => {
+    // 【補足】Qwen Light/Dark で、選択中の項目の色がスラッシュコマンドのアクセント色と揃っていること、
+    // 背景検出後は選択背景が「端末背景とアクセント色の混色（不透明度 DEFAULT_SELECTION_OPACITY）」になることを検証する。
     it.each([
       ['Qwen Light', '#FFFFFF', '#8B5CF6'],
       ['Qwen Dark', '#111111', '#CBA6F7'],
@@ -398,6 +420,7 @@ describe('ThemeManager', () => {
     });
   });
 
+  // 【補足】isAutoThemeSetting: 設定値が「背景に合わせて自動選択」を意味するか。未設定も auto 扱い。
   describe('isAutoThemeSetting', () => {
     it('treats an unset theme as auto', () => {
       // Unset has always been resolved from the background at startup and
@@ -410,6 +433,8 @@ describe('ThemeManager', () => {
     });
   });
 
+  // 【補足】resolveThemeSetting(設定値, 背景色, 明暗の組, 現在のテーマ): 設定値から実際に使うテーマ名を決める。
+  // 具体名ならそのまま、auto（または未設定）なら背景の明暗で Default / Default Light（または指定の組）を選ぶ。
   describe('resolveThemeSetting', () => {
     it('passes concrete theme names through untouched', () => {
       expect(
@@ -472,6 +497,7 @@ describe('ThemeManager', () => {
       warnSpy.mockRestore();
     });
 
+    // 【補足】ヒステリシス: 現在のテーマが渡された場合、背景が明暗どちらとも言えない輝度帯では切り替えずに現状を保つ（ちらつき防止）。
     it('applies hysteresis when re-resolving against a current theme', () => {
       const dark = DEFAULT_THEME.name;
       const light = 'Default Light';
@@ -507,6 +533,8 @@ describe('ThemeManager', () => {
     });
   });
 
+  // 【補足】getMismatchedBackgroundType: テーマと端末背景の明暗が明確に食い違うときだけ背景の種類を返す（警告表示用）。
+  // 自動切り替えと同じヒステリシス帯を使い、「警告したのに切り替わらない」状態を避ける。
   describe('getMismatchedBackgroundType', () => {
     const darkTheme = themeManager.getTheme(DEFAULT_THEME.name)!;
     const lightTheme = themeManager.getTheme('Default Light')!;
@@ -549,6 +577,9 @@ describe('ThemeManager', () => {
       // 現在、型が 'ansi' の組み込みテーマはない。
       // 「ANSI」テーマの型は 'dark' で、NoColorTheme は色にだけ 'ansi' を設定する。
       // そのため、この分岐は実際のテーマではなく代替のテーマで検証する。
+      // 【注意: 実装との差異】上のコメントは「ANSI テーマの型は 'dark'」としているが、現在の builtin/dark/ansi-dark.ts は
+      // 型 'ansi' で定義されており、ansi-themes.test.tsx も type が 'ansi' であることを検証している。コメントが古い可能性がある。
+      // 【補足】Object.create(プロトタイプ) + Object.assign で darkTheme の複製を作り、type だけ 'ansi' に変えた代替テーマ。
       const ansiTheme = Object.assign(
         Object.create(Object.getPrototypeOf(darkTheme) as object),
         darkTheme,

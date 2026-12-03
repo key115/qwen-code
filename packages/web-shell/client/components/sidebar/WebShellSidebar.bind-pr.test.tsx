@@ -684,6 +684,16 @@ describe('WebShellSidebar bind PR', () => {
     expect(menuItem(menu, 'Bind PR')).toBeUndefined();
   });
 
+  // 【補足】セッションに紐付いた PR ごとに、監視（watch）状態に応じた Autofix 項目を出すことを検証する。
+  // 準備するデータ:
+  //   - lists: ワークスペース（キー '' = プライマリ）ごとの監視一覧。#102 は最近チェック済み（監視中）、
+  //     #103 は未チェックで休止中。indexAutofixPrWatches が PR URL をキーに索引（watchIndex）を作る。
+  //   - セッション s1 の PR: #100 merged / #101〜#103 open
+  // 期待される挙動:
+  //   1. マージ済み #100 は項目なし
+  //   2. 監視なしの #101 → 「Autofix PR #101」→ 新セッションで `/autofix-pr <URL>` を開始
+  //   3. 監視中の #102 → 「PR #102 watch (Watching)」→ openWatch で監視詳細を開く
+  //   4. 休止中の #103 → 「Resume autofix PR #103」→ `/autofix-pr resume 103` で再開
   it('offers state-aware autofix-pr items in the session overflow menu for open PRs only', async () => {
     const startInNewSession = vi.fn().mockResolvedValue(undefined);
     const openWatch = vi.fn().mockResolvedValue(undefined);
@@ -824,6 +834,12 @@ describe('WebShellSidebar bind PR', () => {
     });
   });
 
+  // 【補足】サイドバーのナビゲーション項目「PR watches」に出すバッジを検証する:
+  //   1. アクティブな監視が 1 件 → aria-label「PR watches · 1 active」、data-pr-watches-active に「1」
+  //   2. 人間の判断待ち（needsHuman）が 2 件 → 「2 waiting for you」、data-pr-watches-attention に「2」
+  //      （注意を要する状態はアクティブ件数より優先して表示される）
+  //   3. サイドバー折りたたみ時は数字ではなくアイコン角のドットになる（テキストは空）が、
+  //      aria-label には件数が残りスクリーンリーダーで読める
   it('shows active and needsHuman indicators on the PR watches navigation item in expanded and collapsed states', async () => {
     const activeLists = new Map([
       [
@@ -924,6 +940,7 @@ describe('WebShellSidebar bind PR', () => {
     ).toBe('2');
 
     // Collapsed sidebar renders the icon-corner dot instead of a text count.
+    // （訳: 折りたたんだサイドバーでは、件数テキストの代わりにアイコンの角にドットを描画する。）
     renderSidebar({
       collapsed: true,
       onOpenPrWatches: vi.fn(),
@@ -939,6 +956,12 @@ describe('WebShellSidebar bind PR', () => {
     ).toBe('');
   });
 
+  // 【補足】Autofix 項目の細かな条件を検証する:
+  //   1. 監視データが別ワークスペース（'second' → /tmp/second のクローン）にある PR は、
+  //      セッションのワークスペースではなく監視のクローン側 workspaceCwd で新セッションを開始する
+  //   2. inPlace: true の監視（#202）を再起動するときは `--in-place --watch` オプションを引き継ぐ
+  //   3. 監視側で merged と記録された PR（#203）は、セッション上の state が open でも項目を出さない
+  //   4. 監視状態の読み込み中（loaded=false）は、誤った「新規開始」を出さないよう Autofix 項目を隠す
   it('prefers the watch clone workspaceCwd, preserves --in-place --watch, suppresses merged watches, and gates on loaded state in the session menu', async () => {
     const startInNewSession = vi.fn().mockResolvedValue(undefined);
     const lists = new Map([
@@ -1065,6 +1088,7 @@ describe('WebShellSidebar bind PR', () => {
 
     let menu = await openSessionMenu();
     // Merged watch suppresses menu item even when session PR state is still 'open'.
+    // （訳: セッション側の PR 状態がまだ 'open' でも、監視側が merged ならメニュー項目を出さない。）
     expect(menuItem(menu, 'Autofix PR #203')).toBeUndefined();
     const resumeItem = menuItem(menu, 'Resume autofix PR #201')!;
     const restartInPlaceItem = menuItem(menu, 'Autofix PR #202')!;
@@ -1089,6 +1113,7 @@ describe('WebShellSidebar bind PR', () => {
     });
 
     // While watch state is still loading (!loaded), unwatched PRs do not show Autofix.
+    // （訳: 監視状態の読み込み中（!loaded）は、監視されていない PR に Autofix を表示しない。）
     renderSidebar({
       autofixCtx: {
         ...ctx,
@@ -1102,6 +1127,11 @@ describe('WebShellSidebar bind PR', () => {
     expect(menuItem(menu, 'Autofix PR #201')).toBeUndefined();
   });
 
+  // 【補足】アクティブな監視の状態ラベルを区別して表示することを検証する:
+  //   - #301: needsHuman が 2 件 → 「Needs you (2)」（人間の判断待ち）
+  //   - #302: fix.fresh=true → 「Fixing」（新しい修正を実行中）
+  //   - #303: fix.fresh=false → 「Retrying」（セッションが残した放棄済みの修正 'abandonedFix' で、
+  //     次の監視ラウンドでやり直される。utils/autofixPrWatches.ts の watchPhase() 参照）
   it('distinguishes Needs you, Fixing, and Retrying active watch statuses in the session overflow menu', async () => {
     const lists = new Map([
       [

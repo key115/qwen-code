@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: コード文字列を構文ハイライト（syntax highlighting）して Ink の Text 要素に変換する。
+// 処理の流れ:
+//   1. lowlight（highlight.js を使う構文解析ライブラリ）で 1 行ずつ解析し、HAST（HTML 抽象構文木）を得る。
+//   2. renderHastNode() で木をたどり、要素のクラス名（hljs-keyword など）から現在のテーマの色を決める。
+//   3. テキストノードを色付きの <Text> にし、URL 部分は <Link>（端末のハイパーリンク）で包む。
+//   4. 行番号や高さ制限（MaxSizedBox）を付けて返す。
+// 主な呼び出し元: CodeBlock.tsx（RenderCodeBlock）、ThemeDialog.tsx（テーマのプレビュー）、
+// messages/confirmation-bodies.tsx（ツール実行確認画面のコード表示）など。
 import React from 'react';
 import { Text, Box } from 'ink';
 import { common, createLowlight } from 'lowlight';
@@ -27,11 +35,17 @@ import type { LoadedSettings } from '../../config/settings.js';
 import { Link } from '../components/shared/Link.js';
 import { findCodeBlockLinks, type CodeBlockLink } from './codeBlockLinks.js';
 
+// 【補足】1 行の中のリンク位置（links）と、これまでに描画した文字数（offset）を保持する状態。
+// ハイライト済みの行は複数のテキストノードに分かれるため、各ノードが行内のどこに当たるかを offset で追跡する。
 interface LinkState {
   links: CodeBlockLink[];
   offset: number;
 }
 
+// 【補足】テキスト 1 片を描画し、その範囲に重なる URL をリンクとして切り出す。
+// state を省略すればリンク処理なしで単に色付き Text を返す。
+// 手順: このテキストが行内で占める範囲 [start, end) を求め、各リンクとの重なり部分だけを <Link> にし、
+// 前後の残りは通常の <Text> にする。state.offset を進めるので、同じ state を次のテキスト片にも使い回す。
 function renderLinkedText(
   text: string,
   color: string | undefined,
@@ -75,6 +89,8 @@ function renderLinkedText(
   return parts;
 }
 
+// 【補足】構文ハイライトをしない 1 行の描画（色無効時やハイライト失敗時のフォールバック）。
+// linkUrls が false なら文字列をそのまま返す。
 function renderPlainLine(line: string, linkUrls: boolean): React.ReactNode {
   return linkUrls
     ? renderLinkedText(line, undefined, {
@@ -88,6 +104,10 @@ function renderPlainLine(line: string, linkUrls: boolean): React.ReactNode {
 // テーマと解析用の補助処理を設定する。
 const lowlight = createLowlight(common);
 
+// 【補足】lowlight が返す HAST ノードを再帰的に React 要素へ変換する。
+// ノードの種類（node.type）で分岐する。TypeScript では type の値で絞り込むと、
+// 各分岐の中で node が対応する型として扱われる（判別可能なユニオン型、discriminated union）。
+// inheritedColor は親から受け継いだ色で、子孫のテキストノードに伝わっていく。
 function renderHastNode(
   node: Root | Element | HastText | RootContent,
   theme: Theme,
@@ -169,6 +189,9 @@ function renderHastNode(
   return null;
 }
 
+// 【補足】1 行をハイライトして描画する。ANSI エスケープ（端末の色コード）が混ざっていると解析が乱れるので
+// 先に stripAnsi で除去する。言語名が無いか lowlight に未登録なら highlightAuto で言語を推測する。
+// 解析で例外が出ても画面全体を壊さないよう、プレーンテキスト表示に切り替える。
 function highlightAndRenderLine(
   line: string,
   language: string | null,
@@ -199,6 +222,12 @@ function highlightAndRenderLine(
   }
 }
 
+// 【補足】colorizeCode() の引数。主な項目:
+// - availableHeight: 表示できる行数の上限。超えた分は先頭側を隠す（末尾を優先して見せる）。
+// - maxWidth: 描画幅。theme を省略すると themeManager の現在テーマを使う。
+// - hideLineNumbers: true なら設定 ui.showLineNumbers に関係なく行番号を出さない。
+// - returnLines: true なら外枠を付けず行ごとの要素配列を返す（呼び出し側で並べ方を決める場合）。
+// - linkUrls: true ならコード中の URL をクリック可能なリンクにする。
 export interface ColorizeCodeOptions {
   code: string;
   language?: string | null;
@@ -221,6 +250,9 @@ export interface ColorizeCodeOptions {
  */
 // 選択したテーマで構文を強調したコードを Ink アプリに描画する。
 // options に配色の設定を受け取り、強調したコードを Ink の Text 要素で表す React.ReactNode を返す。
+// 【補足】同名関数の宣言が 3 つ並ぶのは TypeScript のオーバーロード（overload）。
+// 上の 2 つは型だけの宣言で、returnLines: true なら配列、それ以外なら単一ノードを返すと型で区別する。
+// 最後の 1 つが実装本体（Java のように本体を複数書くのではなく、本体は 1 つだけ）。
 export function colorizeCode(
   options: ColorizeCodeOptions & { returnLines: true },
 ): React.ReactNode[];
@@ -240,6 +272,7 @@ export function colorizeCode({
   paddingX = 0,
   linkUrls = false,
 }: ColorizeCodeOptions): React.ReactNode | React.ReactNode[] {
+  // 【補足】末尾の改行を 1 つ落とす。残すと split で最後に空行が 1 行増えてしまうため。
   const codeToHighlight = code.replace(/\n$/, '');
   const activeTheme = theme || themeManager.getActiveTheme();
   const showLineNumbers = hideLineNumbers
@@ -253,6 +286,8 @@ export function colorizeCode({
     (!settings.merged.ui.useAlternateBuffer || availableHeight !== undefined) &&
     !returnLines;
 
+  // 【補足】hiddenLinesCount は高さ制限で隠した先頭行の数。行番号を本来の番号で表示するためと、
+  // MaxSizedBox に「… n 行省略」と表示させるために使う。
   let hiddenLinesCount = 0;
   let finalLines = codeToHighlight.split(/\r?\n/);
 
@@ -300,6 +335,7 @@ export function colorizeCode({
       );
     });
 
+    // 【補足】ここから下は戻り値の形の選択: 行配列のまま返す / 高さ制限付きの MaxSizedBox で包む / 単純な縦並びの Box で包む。
     if (returnLines) {
       return renderedLines;
     }

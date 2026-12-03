@@ -13,17 +13,42 @@
  * resolves @opentui/* from the workspace's node_modules.
  *
  * Run with: bun packages/cli/scripts/opentui-demo-harness.tsx
+ *
+ * 日本語
+ * オフラインのちらつき無し（no-flicker）検査用ハーネス: ストリーミング中の会話を模した表示を本物の
+ * CLI レンダラー上にマウントし、PTY（疑似端末）でキャプチャして実際に出力されるバイト列を測れるようにする
+ * （全画面クリアの回数、DEC 2026 の開始/終了の対応）。モデルの認証情報を必要としないので、
+ * secrets.QWEN_API_KEY が使えないフォーク PR でも実行できる。実モデルを使う同等の検査は、
+ * QWEN_TUI_RENDERER=opentui を付けて `packages/cli/dist/index.js` を動かす（opentui-noflicker.scenario.json）。
+ * 自分で正常終了する（ランナーはタイムアウトしたキャプチャを失敗扱いにするため）。
+ *
+ * packages/cli の下に置いているのは（他の opentui パリティスクリプトと同様）、bun が @opentui/* を
+ * このワークスペースの node_modules から解決できるようにするため。
+ *
+ * 実行: bun packages/cli/scripts/opentui-demo-harness.tsx
+ *
+ * 【補足】このファイルの役割: scripts/tui-parity/fixtures/scenarios/opentui-noflicker-offline.scenario.json の
+ * argv から起動され、scripts/tui-parity のランナーが出力バイト列を検査する（CI: .github/workflows/tui-parity.yml）。
+ * 「DEC 2026」は端末の同期出力（synchronized output）モード。描画の開始と終了をこのシーケンスで囲むと、
+ * 端末は途中状態を表示せず一括で反映するので、ちらつきが出ない。開始と終了の数が揃っている（balanced）ことと、
+ * 画面全消去が 0 回であることが合格条件。
  */
 import { useEffect, useState } from 'react';
 import { createCliRenderer } from '@opentui/core';
 import { createRoot } from '@opentui/react';
 
+// 【補足】DEMO_RUN_MS: ハーネス全体の実行時間（20 秒後に自分で終了）。CHUNK_DELAY_MS: 1 行ずつ追加する間隔。
 const DEMO_RUN_MS = 20000;
 const CHUNK_DELAY_MS = 80;
 
 // Scripted "model reply": streamed in line chunks at a chat-like cadence,
 // with a fenced code block and a dim status line so the capture exercises
 // more than one style of frame update.
+//
+// 日本語
+// 台本どおりの「モデルの返答」: チャットらしい間隔で 1 行ずつストリーミング表示する。
+// フェンス付きコードブロックと薄い色のステータス行を含め、キャプチャが複数種類のフレーム更新を
+// 検査できるようにしている。
 const SCRIPT = [
   'The OpenTUI renderer keeps a virtual scrollbox as the single',
   'viewport: ink patch mode and the <Static> escape hatch are',
@@ -50,6 +75,9 @@ const SCRIPT = [
   'measure the renderer without model credentials.',
 ];
 
+// 【補足】React の関数コンポーネント。sent（表示済み行数）を状態に持ち、タイマーで 1 ずつ増やして
+// 再描画させることで、LLM のストリーミング応答と同じ「少しずつ伸びる」画面更新を再現する。
+// useEffect の戻り値はアンマウント時のクリーンアップ（タイマー解除）。依存配列 [] なので初回マウント時に 1 回だけ実行。
 function DemoStream() {
   const [sent, setSent] = useState(1);
   useEffect(() => {
@@ -74,6 +102,9 @@ function DemoStream() {
 
 // Same renderer construction the product entry uses (start-opentui-ui.tsx):
 // no Ctrl-C exit (the harness stops itself), mouse enabled.
+// 製品のエントリ（start-opentui-ui.tsx）と同じ方法でレンダラーを作る:
+// Ctrl-C では終了しない（ハーネスが自分で止まる）、マウス有効。
+// 【補足】トップレベル await（モジュール直下での await）は ESM で使える構文。
 const renderer = await createCliRenderer({
   exitOnCtrlC: false,
   useMouse: true,

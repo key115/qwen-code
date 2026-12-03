@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/themes/color-utils.ts（と theme.ts から再エクスポートされる色関数）のテスト。
+// テーマ設定やユーザー定義テーマ（settings の customThemes）に書かれた色文字列が使えるかの判定（isValidColor）、
+// Ink で描画できる形への変換（resolveColor）、2 色の補間（interpolateColor）、
+// 端末背景色から light/dark を推定する処理（getThemeTypeFromBackgroundColor / getBackgroundTypeWithHysteresis）、
+// 端末の OSC 11 応答（X11 形式の RGB）の解析（parseColor）を検証する。
 import { describe, it, expect } from 'vitest';
 import {
   isValidColor,
@@ -19,6 +24,7 @@ import {
 } from './color-utils.js';
 
 describe('Color Utils', () => {
+  // 【補足】isValidColor: 16 進表記・Ink 対応色名・CSS 色名を大文字小文字を問わず受け付け、それ以外は拒否する。
   describe('isValidColor', () => {
     it('should validate hex colors', () => {
       expect(isValidColor('#ff0000')).toBe(true);
@@ -81,6 +87,7 @@ describe('Color Utils', () => {
     });
   });
 
+  // 【補足】resolveColor: Ink が直接扱える色（16 進・Ink 色名）はそのまま返し、CSS 色名だけ 16 進に変換する。
   describe('resolveColor', () => {
     it('should resolve hex colors', () => {
       expect(resolveColor('#ff0000')).toBe('#ff0000');
@@ -174,6 +181,8 @@ describe('Color Utils', () => {
     });
   });
 
+  // 【補足】「有効と判定した色は必ず解決できる」「無効な色は解決もできない」という 2 関数の整合性を確認する。
+  // ずれていると、検証を通ったテーマ色が描画時に undefined になる不具合が起きる。
   describe('Consistency between validation and resolution', () => {
     it('should have consistent behavior between isValidColor and resolveColor', () => {
       // Test that any color that isValidColor returns true for can be resolved
@@ -227,6 +236,8 @@ describe('Color Utils', () => {
     });
   });
 
+  // 【補足】interpolateColor(開始色, 終了色, 係数 0〜1): グラデーションや背景との混色に使う。範囲外の係数は 0/1 に丸める。
+  // 片方が空文字（端末既定色）のときは補間できないので、係数がちょうど有効な側を選ぶ場合を除き '' を返す。
   describe('interpolateColor', () => {
     it('should interpolate between two colors', () => {
       // Midpoint between black (#000000) and white (#ffffff) should be gray
@@ -287,6 +298,8 @@ describe('Color Utils', () => {
     });
   });
 
+  // 【補足】getLuminance は theme.ts で定義され、WCAG の相対輝度（tinycolor の getLuminance）を 0〜255 に換算した値を返す。
+  // 下の数式は純色の場合の値。灰色ではガンマ補正がかかるため、#808080 でも 128 にはならない点に注意。
   describe('getLuminance', () => {
     it('should calculate luminance correctly', () => {
       // White: 0.2126*255 + 0.7152*255 + 0.0722*255 = 255
@@ -312,33 +325,44 @@ describe('Color Utils', () => {
 
     it('should handle 3-digit hex codes', () => {
       // #fff -> #ffffff -> 255
+      // （訳）#fff は #ffffff と同じ扱いで 255 になる。
       expect(getLuminance('#fff')).toBeCloseTo(255);
       // #000 -> #000000 -> 0
+      // （訳）#000 は #000000 と同じ扱いで 0 になる。
       expect(getLuminance('#000')).toBeCloseTo(0);
       // #f00 -> #ff0000 -> 54.213
+      // （訳）#f00 は #ff0000 と同じ扱いで 54.213 になる。
       expect(getLuminance('#f00')).toBeCloseTo(54.213);
     });
   });
 
+  // 【補足】parseColor: 端末に背景色を問い合わせた応答（OSC 11、例: rgb:ffff/ffff/ffff）の各成分を #rrggbb に変換する。
+  // 成分の桁数は 1〜4 桁がありえるので、桁数に応じて 0〜255 に換算する。
   describe('parseColor', () => {
     it('should parse 1-digit components', () => {
       // F/F/F => #ffffff
+      // （訳）各成分 F（1 桁）は #ffffff になる。
       expect(parseColor('f', 'f', 'f')).toBe('#ffffff');
       // 0/0/0 => #000000
+      // （訳）各成分 0 は #000000 になる。
       expect(parseColor('0', '0', '0')).toBe('#000000');
     });
 
     it('should parse 2-digit components', () => {
       // ff/ff/ff => #ffffff
+      // （訳）各成分 ff（2 桁）は #ffffff になる。
       expect(parseColor('ff', 'ff', 'ff')).toBe('#ffffff');
       // 80/80/80 => #808080
+      // （訳）各成分 80 は #808080 になる。
       expect(parseColor('80', '80', '80')).toBe('#808080');
     });
 
     it('should parse 4-digit components (standard X11)', () => {
       // ffff/ffff/ffff => #ffffff (65535/65535 * 255 = 255)
+      // （訳）4 桁の ffff は最大値 65535 なので、65535/65535 × 255 = 255 で #ffffff になる。
       expect(parseColor('ffff', 'ffff', 'ffff')).toBe('#ffffff');
       // 0000/0000/0000 => #000000
+      // （訳）各成分 0000 は #000000 になる。
       expect(parseColor('0000', '0000', '0000')).toBe('#000000');
       // 7fff/7fff/7fff => approx #7f7f7f (32767/65535 * 255 = 127.498... -> 127 -> 7f)
       // 7fff/7fff/7fff はおよそ #7f7f7f に相当する（32767/65535 × 255 = 127.498… → 127 → 7f）。
@@ -358,6 +382,7 @@ describe('Color Utils', () => {
     // 意図的に getThemeTypeFromBackgroundColor の中間値 128 よりも広い判定区間を取る。
     // 呼び出し側は「自動設定でこのテーマから切り替わるか」を調べるため、自動設定が切り替えを見送る背景色では、ここでも判断を保留する必要がある。
     it('reports light only above the light threshold', () => {
+      // 【補足】行末の数値は各色の輝度。しきい値は light が 140 超、dark が 110 未満（color-utils.ts の定数）。
       expect(getBackgroundTypeWithHysteresis('#c4c4c4')).toBe('light'); // 140.8
       expect(getBackgroundTypeWithHysteresis('#ffffff')).toBe('light'); // 255
     });

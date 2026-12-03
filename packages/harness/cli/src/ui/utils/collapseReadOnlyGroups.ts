@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴の表示で、連続する「読み取り専用ツール（ファイル読み込み・検索・Web 取得）」の
+// 実行結果グループを 1 つにまとめ、画面の行数を減らす。表示専用の変換で、モデルに送る履歴そのものは変えない。
+// 主な呼び出し元: hooks/useConversationContent.tsx、components/TranscriptHistoryView.tsx、utils/exportRenderer.tsx。
+// 読み取り専用の種類は core の READ_ONLY_KINDS（tools/tools.ts、Kind.Read / Search / Fetch）で定義されている。
 import type { HistoryItem, HistoryItemToolGroup } from '../types.js';
 import type { Kind } from '@qwen-code/core';
 import { READ_ONLY_KINDS, CoreToolCallStatus } from '@qwen-code/core';
@@ -29,6 +33,8 @@ function isReadOnlyTool(kind: Kind | undefined): boolean {
  * Check if all tools in a tool_group are read-only AND completed (not still running).
  */
 // tool_group 内の全ツールが読み取り専用で、かつ実行を完了したかを調べる。
+// 【補足】成功・エラー・キャンセルのいずれかで終わっていれば「完了」とみなす（実行中や承認待ちは含まない）。
+// 戻り値の型ガードで、true の場合は item を tool_group 型（id 付き）として扱える。
 function isFullyCompletedReadOnlyGroup(
   item: HistoryItem,
 ): item is HistoryItemToolGroup & { id: number } {
@@ -80,6 +86,12 @@ export function collapseReadOnlyGroups(history: HistoryItem[]): HistoryItem[] {
   let changed = false;
 
   let i = 0;
+  // 【補足】アルゴリズム（外側ループ）:
+  //   1. 完了済みの読み取り専用グループを見つけたら、そこから「連続区間（run）」を集め始める。
+  //   2. 次も読み取り専用グループなら区間に追加し、保留していた付随項目は統合済みとして捨てる（pending.length = 0）。
+  //   3. 区間内のツールに紐づく付随項目（isAncillary、フック警告など）は、いったん pending に保留する。
+  //   4. それ以外の項目が来たら区間を終了。グループが 2 つ以上なら 1 つに統合し、保留項目は後ろに残す。
+  // 例: [Read, Search, 警告(Search に紐づく), Read, Edit] → [Read+Search+Read を統合したグループ, Edit]
   while (i < history.length) {
     const item = history[i];
 
@@ -114,6 +126,8 @@ export function collapseReadOnlyGroups(history: HistoryItem[]): HistoryItem[] {
       // この区間に読み取り専用グループが二つ以上あったときだけ統合する。
       if (groupCount >= 2) {
         changed = true;
+        // 【補足】先頭グループをスプレッド構文でコピーし、ツール一覧を差し替える。
+        // 枠線指定（borderTop/borderBottom）は統合後の見た目に合わないため undefined にして既定に戻す。
         const mergedGroup: HistoryItem = {
           ...item,
           tools: runTools,
@@ -135,5 +149,7 @@ export function collapseReadOnlyGroups(history: HistoryItem[]): HistoryItem[] {
     }
   }
 
+  // 【補足】何も統合しなかったときは元の配列をそのまま返す。参照が変わらないので、
+  // React 側で「変化なし」と判定され、無駄な再描画を避けられる。
   return changed ? result : history;
 }

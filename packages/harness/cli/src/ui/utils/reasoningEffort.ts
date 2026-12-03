@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデルの「推論の強度（reasoning effort）」— 思考にどれだけ計算量を
+// かけるか（none/low/medium/high/xhigh/max）— の並べ替え・表示文字列・既定値の判定を行う。
+// 主な呼び出し元: ui/components/ModelSelector.tsx（/model のモデル選択画面のゲージ表示や切り替え）、
+// ui/commands/modelCommand.ts（切り替え結果メッセージの末尾文言）。
+// 実際に対応している強度の一覧は core の getSupportedReasoningEfforts がモデルのメタデータから求める。
+
 import {
   getSupportedReasoningEfforts,
   type ReasoningEffortLevel,
@@ -37,6 +43,8 @@ export const ORDERED_EFFORT_LEVELS: readonly ReasoningEffortLevel[] = [
 export function getOrderedModelEfforts(
   model: EffortCapableModelMetadata,
 ): ReasoningEffortLevel[] {
+  // 【補足】強度名 → 順位 の Map を作り、それを使って並べ替える。未知の強度は 99 として末尾に回す。
+  // `as const` はタプル [effort, index] を配列ではなく 2 要素のタプル型として推論させるため。
   const rank = new Map(
     ORDERED_EFFORT_LEVELS.map((effort, index) => [effort, index] as const),
   );
@@ -75,6 +83,8 @@ export function formatEffortMeter(
   // 実際に思考する最も弱い設定から段階を数える。
   const scale = orderedEfforts.filter((effort) => effort !== 'none');
   if (scale.length === 0) return ' '.repeat(width);
+  // 【補足】例: scale = [low, medium, high]、current = medium、width = 5 → "■■□  "
+  // （2 マス塗り、1 マス空き、残り 2 マスは空白で幅を揃える）。
   const cells = Math.min(scale.length, width);
   const index =
     current === undefined || current === 'none' ? -1 : scale.indexOf(current);
@@ -86,6 +96,8 @@ export function formatEffortMeter(
   return out + ' '.repeat(width - cells);
 }
 
+// 【補足】強度の判定に必要なモデルのメタデータ。サーバー（snake_case）とクライアント設定（camelCase）
+// の両方の命名で値が来る可能性があるため、両方のフィールドを持たせている。
 export interface EffortCapableModelMetadata {
   efforts?: readonly string[] | null;
   supports_disabled?: boolean | null;
@@ -100,11 +112,14 @@ export function getModelEfforts(
   return getSupportedReasoningEfforts(model);
 }
 
+// 【補足】選択画面などで使う表示名。none だけは「Disabled（思考無効）」と表示する。
 export function formatEffortLabel(effort: ReasoningEffortLevel): string {
   if (effort === 'none') return 'Disabled';
   return effort;
 }
 
+// 【補足】モデルの既定の強度。メタデータの default_effort が対応一覧に含まれていればそれを、
+// 無ければ none 以外で最初の強度を返す。
 export function getDefaultReasoningEffort(
   model: EffortCapableModelMetadata,
 ): ReasoningEffortLevel | undefined {
@@ -116,10 +131,14 @@ export function getDefaultReasoningEffort(
   return efforts.find((effort) => effort !== 'none');
 }
 
+// 【補足】文中に埋め込む小文字の表記（none は 'disabled'）。
 export function formatEffortInline(effort: ReasoningEffortLevel): string {
   return effort === 'none' ? 'disabled' : effort;
 }
 
+// 【補足】モデルの既定強度を「medium effort」のような短い説明にする。思考を有効にできる段階が無く、
+// 無効化だけ可能なモデルなら 'enabled effort'、none だけなら 'disabled effort'、
+// 推論強度に関する情報が無ければ undefined。
 export function formatDefaultEffortInline(
   model: EffortCapableModelMetadata,
 ): string | undefined {
@@ -147,6 +166,7 @@ export function formatDefaultEffortInline(
   return undefined;
 }
 
+// 【補足】/model の結果メッセージに付ける末尾（例: " with high effort"）。強度未指定なら空文字列。
 export function formatEffortCommandSuffix(
   effort: ReasoningEffortLevel | undefined,
 ): string {
@@ -156,6 +176,8 @@ export function formatEffortCommandSuffix(
     : ` with ${effort} effort`;
 }
 
+// 【補足】現在の強度が、切り替え先のモデルでも使えるかを判定する。使えない場合、
+// ModelSelector.tsx は既定の強度に戻すなどの判断をする。
 export function supportsCurrentReasoningEffort(
   model: EffortCapableModelMetadata | undefined,
   effort: ReasoningEffortLevel | undefined,

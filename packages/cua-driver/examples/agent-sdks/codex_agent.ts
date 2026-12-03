@@ -1,4 +1,9 @@
-/** Run a Codex SDK desktop task through Cua Driver's MCP server. */
+/** Run a Codex SDK desktop task through Cua Driver's MCP server. （Codex SDK を使い、Cua Driver の MCP サーバー経由でデスクトップ操作タスクを実行する） */
+
+// 【補足】このファイルの役割: OpenAI Codex の TypeScript SDK から Cua Driver を使うサンプル。
+// Codex SDK は Claude Agent SDK のような同一プロセスのカスタムツール（コールバック）を提供しないため、
+// MCP 経路のみ（`qwen-cua-driver mcp` を子プロセスの MCP サーバーとして起動）。
+// 実行例: `npm run codex -- "<task>"`。Python 版は codex_agent.py。
 
 import process from 'node:process';
 
@@ -12,6 +17,8 @@ function taskFromArgs(): string {
   return task;
 }
 
+// 【補足】エージェントへのプロンプト。cua_driver の MCP ツールだけを使うこと（シェルやファイル操作で
+// 代用しない）、操作前後の観察・検証、タイムアウト後の盲目的な再試行の禁止、不可逆操作の禁止を指示する。
 function agentPrompt(task: string): string {
   return `Complete this desktop task through the cua_driver MCP server:
 
@@ -44,6 +51,10 @@ async function main(): Promise<void> {
       },
     },
   });
+  // 【補足】mcp_servers.cua_driver.required: true は「この MCP サーバーが起動できなければ失敗させる」設定。
+  // スレッドは sandboxMode 'read-only'（ファイル書き込み不可）、approvalPolicy 'never'（承認を求めない）、
+  // skipGitRepoCheck（Git リポジトリ外でも実行可）で開始する。
+  // `...(model ? { model } : {})` は CODEX_MODEL があるときだけ model プロパティを足すスプレッド構文。
   const model = process.env.CODEX_MODEL;
   const thread = codex.startThread({
     ...(model ? { model } : {}),

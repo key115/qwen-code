@@ -13,6 +13,16 @@ import {
   HOSTED_TODO_MAX_SERIALIZED_BYTES,
 } from './hosted-workspace-tool-input.js';
 
+// 【補足】このファイルの役割: hosted-workspace-tool-input.ts の checkHostedTodoWriteInput() のテスト。
+// todo_write はモデルが作業の ToDo リストを書き込むツールで、Hosted セッションでは引数をワークスペースの
+// リソース獲得より前にここで検証する。不正な引数は例外ではなく error 文字列で返され、
+// 「todo_write の引数を直して再試行（retry）せよ」というメッセージとしてモデルに渡る。
+// 検証観点: 受理される最小・空・上限ちょうどのリスト、文字数をコードポイントで数えること、
+// blockedBy: null を「省略」とみなし呼び出し元の入力は書き換えないこと、各種不正入力の拒否と
+// エラーメッセージの内容、エラーが最初の不正項目の番号を指すこと。
+
+// 【補足】正しい todo 項目 1 件を作るヘルパー。overrides で一部のフィールドだけ上書き・追加できる
+// （スプレッド構文で後ろのキーが前のキーを上書きする）。
 const item = (overrides: Record<string, unknown> = {}) => ({
   id: 'a',
   content: 'first',
@@ -21,6 +31,7 @@ const item = (overrides: Record<string, unknown> = {}) => ({
 });
 
 describe('checkHostedTodoWriteInput', () => {
+  // 【補足】最小のリストは受理され、input は元の引数と同じ内容で返る。
   it('accepts a minimal list and returns the input unchanged', () => {
     const args = { todos: [item()] };
     const check = checkHostedTodoWriteInput(args);
@@ -28,10 +39,14 @@ describe('checkHostedTodoWriteInput', () => {
     expect(check.input).toEqual(args);
   });
 
+  // 【補足】空のリストも受理する（ToDo を全部消すリセットとして使われる）。
   it('accepts an empty list as a reset', () => {
     expect(checkHostedTodoWriteInput({ todos: [] }).error).toBeUndefined();
   });
 
+  // 【補足】上限「ちょうど」の値が拒否されないこと（境界値テスト）を確認する:
+  //   blockedBy: [] はそのまま残る / content 1000 文字 + 依存 32 件 / 項目 64 件 / id 500 文字 /
+  //   シリアライズ後 16 KiB 以内に収まる 14 件 × 1000 文字のリスト。
   it('accepts an explicit empty blockedBy and a list at every limit', () => {
     const emptyDependencies = { todos: [item({ blockedBy: [] })] };
     const empty = checkHostedTodoWriteInput(emptyDependencies);
@@ -72,6 +87,9 @@ describe('checkHostedTodoWriteInput', () => {
     expect(checkHostedTodoWriteInput(nearCeiling).error).toBeUndefined();
   });
 
+  // 【補足】content の文字数は UTF-16 のコード単位（String.length）ではなくコードポイントで数える。
+  // 絵文字はコード単位では 2 だがコードポイントでは 1 なので、990 + 絵文字 10 個 = 1000 文字として受理される。
+  // `[...content]` はスプレッドで文字列をコードポイント単位の配列に分解する書き方。
   it('counts content in code points so astral characters fit the declared ceiling', () => {
     const content = 'x'.repeat(990) + '😀'.repeat(10);
     expect([...content].length).toBe(HOSTED_TODO_CONTENT_MAX_CHARS);
@@ -81,6 +99,8 @@ describe('checkHostedTodoWriteInput', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】blockedBy: null は省略扱いとなり、返される input からはキーが消える。
+  // 一方、呼び出し元が渡した args 自体は書き換えられず null のまま残る（新しいオブジェクトを返す）。
   it('treats a null blockedBy as omitted without rewriting the caller input', () => {
     const args = { todos: [item({ blockedBy: null })] };
     const check = checkHostedTodoWriteInput(args);
@@ -91,6 +111,10 @@ describe('checkHostedTodoWriteInput', () => {
     expect((args.todos[0] as Record<string, unknown>)['blockedBy']).toBeNull();
   });
 
+  // 【補足】拒否されるべき入力の一覧。各行は [ラベル, 引数, エラーメッセージに含まれるべき文字列]。
+  // todos 欠落・型違い、項目が null/文字列/配列、未知のキー（トップレベル・項目）、空や長すぎる id、
+  // 空白だけの content、上限超えの content、未知の status、blockedBy の型違い・空 id・数値・件数超過、
+  // 項目数超過、シリアライズ後のバイト数超過（40 件 × 500 文字 > 16 KiB）。
   const refusals: Array<[string, Record<string, unknown>, string]> = [
     ['no todos', {}, 'requires a todos array'],
     ['todos is a string', { todos: 'x' }, 'requires a todos array'],
@@ -177,6 +201,8 @@ describe('checkHostedTodoWriteInput', () => {
     ],
   ];
 
+  // 【補足】どの拒否でもエラーには個別の理由に加え、ツール名 'todo_write' と再試行の指示 'retry' が含まれることを確認する。
+  // モデルが何を直せばよいか分かるメッセージになっているかの検証。
   it.each(refusals)('refuses %s', (_label, args, expected) => {
     const check = checkHostedTodoWriteInput(args as Record<string, unknown>);
     expect(check.error).toBeDefined();
@@ -185,6 +211,7 @@ describe('checkHostedTodoWriteInput', () => {
     expect(check.error).toContain('retry');
   });
 
+  // 【補足】エラーが指す項目番号は 0 始まりで最初の不正項目（3 番目 = item 2）であり、リストの長さではないことを確認する。
   it('reports the index of the first bad item, not the list length', () => {
     const check = checkHostedTodoWriteInput({
       todos: [

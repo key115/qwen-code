@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: macOS でクリップボードの画像（スクリーンショット貼り付けなど）を、
+// ネイティブモジュール @crosscopy/clipboard 経由で高速に読み取る。
+// 呼び出し元は ui/utils/clipboardUtils.ts（画像の有無チェックと読み取り）。
+// ネイティブモジュールが使えない環境・失敗時は undefined を返し、呼び出し側が従来の
+// AppleScript（osascript）による読み取りにフォールバックする、という 3 値の戻り値設計になっている。
+
 import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 import {
@@ -14,6 +20,10 @@ import {
 
 type NativeClipboardModule = typeof import('@crosscopy/clipboard');
 
+// 【補足】ESM では require() が使えないため、createRequire でこのファイル基準の require を作り、
+// ネイティブアドオン（.node）を CommonJS 方式で読み込む。
+// nativeClipboard は 3 状態のキャッシュ: undefined = 未ロード、null = 利用不可と判定済み、
+// それ以外 = ロード済みモジュール。初回呼び出し時に一度だけロードを試みる（遅延ロード）。
 const requireFromHere = createRequire(import.meta.url);
 let nativeClipboard: NativeClipboardModule | null | undefined;
 
@@ -22,6 +32,7 @@ function getNativeClipboard(): NativeClipboardModule | null {
     return nativeClipboard;
   }
 
+  // 【補足】macOS（darwin）以外ではネイティブ経路を使わない。
   if (process.platform !== 'darwin') {
     nativeClipboard = null;
     return nativeClipboard;

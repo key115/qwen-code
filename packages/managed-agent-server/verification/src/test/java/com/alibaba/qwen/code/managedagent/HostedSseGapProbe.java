@@ -1,5 +1,14 @@
 package com.alibaba.qwen.code.managedagent;
 
+// 【補足】このファイルの役割: Hosted Harness の SSE（Server-Sent Events）イベントを公開イベント台帳
+// （ma_public_event）へ中継（relay）する経路で、「ターン終了（terminal）イベントの保存が遅れても
+// 取りこぼしや順序の乱れ（gap）が起きない」ことを検証するテスト用プローブ。FG6e ゲートの一部。
+// - HostedWorkspaceToolTurnIT（sseGaps モード）から生成され、共有ゲート HttpServer に
+//   "/sse-gap/{phase}" を登録する。Node.js ドライバーが phase（start/entered/held/finished/release/ledger）を
+//   順に POST してテストの進行を同期させる。
+// - relay() は本番のリレー処理を模して、Harness の SSE を読み、HarnessEventProjector で公開イベントに
+//   変換して ManagedAgentStore に追記する。terminal イベントの直前で一時停止（hold）し、その間に
+//   DB 上ではツール実行が SETTLED になっているがターン完了イベントはまだ無い、という中間状態を観測する。
 import com.alibaba.qwen.code.managedagent.config.runtime.EmbeddedRuntimeBroker;
 import com.alibaba.qwen.code.managedagent.persistence.ManagedAgentStore;
 import com.alibaba.qwen.code.managedagent.session.HarnessEventProjector;
@@ -24,6 +33,13 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class HostedSseGapProbe implements AutoCloseable {
+    // 【補足】フィールドの意味:
+    // - proof: テスト用ツールが書き込むファイル。ツールが本当に実行されたかの証拠（中身 "xx"）。
+    // - brokerService: close() で worker プロセスを止めるために取得する EmbeddedRuntimeBroker 内部の service。
+    // - terminalHeld: relay が terminal イベントに到達して停止したことを知らせるラッチ。
+    // - releaseTerminal: 停止中の relay を再開させるラッチ（ドライバーの "release" で解放）。
+    // - sourceKeys: relay が追記に使った冪等性キーの順序付き記録（台帳の source_key と照合する）。
+    // - relay: バックグラウンドで動くリレー処理の Future。
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
     private final String tenant;
@@ -45,6 +61,13 @@ final class HostedSseGapProbe implements AutoCloseable {
         this.session = session.get("sessionId").toString();
         proof = Path.of(session.get("directory").toString()).resolve("proof.txt");
         brokerService = ReflectionTestUtils.getField(broker, "service");
+        // 【補足】phase ごとの処理:
+        // - "start": ドライバーが POST /session の応答（baseUrl, bootId 等）を送ってくるので、relay を非同期開始。
+        // - "entered": ツール実行中（EXECUTING）の DB 状態を検証。
+        // - "held": relay が terminal で停止済みかを返す（ドライバーはこれをポーリングする）。
+        // - "finished": ツール実行は SETTLED だが、公開イベントは terminal（turn.completed）の手前までしか無いことを確認。
+        // - "release": relay を再開させる。
+        // - "ledger": relay の完了を待ち、最終的な公開イベント一覧を返す。
         server.createContext("/sse-gap/", exchange -> {
             try {
                 assertThat(exchange.getRequestMethod()).isEqualTo("POST");
@@ -97,6 +120,13 @@ final class HostedSseGapProbe implements AutoCloseable {
         });
     }
 
+    // 【補足】バックグラウンドで動くリレー本体（CompletableFuture.runAsync から実行される）:
+    // 1. HostedGateTestSupport.openRelayStream で Harness の SSE ストリームを開く。
+    // 2. イベントを 1 件ずつ読み、projectEvent で公開イベントへ変換（対象外なら null でスキップ）。
+    // 3. terminal イベントなら、追記する前に terminalHeld を下げ、releaseTerminal が解放されるまで待つ。
+    // 4. appendProjected で冪等性キー付きで台帳に追記し、キーを sourceKeys に記録する。
+    // 5. terminal を追記したら終了。ストリームが途中で終わる（null）のは失敗扱い。
+    // 例外は failure に記録し、HTTP ハンドラーや assertReport() 側で検出する。
     private void relay(JsonNode request, ManagedAgentStore store, HarnessEventProjector projector) {
         try (var relay = HostedGateTestSupport.openRelayStream(request, session,
                 "FG6e actual POST /session response")) {
@@ -123,10 +153,16 @@ final class HostedSseGapProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】Session の公開イベント（ma_public_event）を sequence_id 順に取得する。
     private List<Map<String, Object>> events() {
         return jdbc.queryForList("SELECT " + ManagedSchemaProjection.PUBLIC_EVENT.columns() + " FROM ma_public_event WHERE tenant_id = ? AND session_id = ? ORDER BY sequence_id", tenant, session);
     }
 
+    // 【補足】ツール実行と関連テーブルの状態を検証する。finished=false は実行中、true は完了後:
+    // - ma_tool_execution: 1 件のみで、実行 ID が途中で変わらない。state は EXECUTING → SETTLED、status は null → success。
+    // - ma_runtime_session: 実行中は execution_storage_id が物理ストレージを指し（使用中）、完了後は null（解放）。
+    //   session_state は READY → RELEASED。巻き戻し保留（is_rewind_pending）は無い。
+    // - ジャーナル: input.accepted と tool.intent が 1 件ずつ。tool_result メッセージと turn.settled は完了後のみ 1 件。
     private void assertExecution(boolean finished) throws Exception {
         var rows = jdbc.queryForList("SELECT " + ManagedSchemaProjection.TOOL_EXECUTION.columns() + " FROM ma_tool_execution WHERE harness_session_id = ?", session);
         assertThat(rows).hasSize(1);
@@ -178,6 +214,9 @@ final class HostedSseGapProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】ドライバーの最終レポートと突き合わせる最終検証。公開イベントが 5 件（session.created から
+    // turn.completed まで）で sequence_id が 1〜5 の連番（欠番なし）、かつ session.created 以外の
+    // source_key が relay の追記順と一致することを確認する。
     void assertReport(JsonNode report) throws Exception {
         relay.get(10, TimeUnit.SECONDS);
         assertThat(failure.get()).as("SSE probe").isNull();
@@ -193,6 +232,7 @@ final class HostedSseGapProbe implements AutoCloseable {
         System.out.println("FG6E_LEDGER " + session + " " + report);
     }
 
+    // 【補足】後片付け: 停止中の relay を解放し、Broker が保持している worker プロセスを強制終了して待つ。
     @Override
     public void close() throws Exception {
         releaseTerminal.countDown();

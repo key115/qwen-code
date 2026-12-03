@@ -26,6 +26,18 @@ import {
   slimCompactionInput,
 } from './compactionInputSlimming.js';
 
+// 【補足】このファイルの役割: compactionInputSlimming.ts のテスト。
+// 会話履歴の圧縮（compaction）では、履歴を要約モデルへ送る前に「軽量化（slimming）」する。
+//   - 画像・PDF などのメディアを `[image: image/png]` のようなプレースホルダー文字列に置き換える
+//   - 署名のない思考（thought）パートを取り除く（stripUnsignedThoughts）
+//   - リクエストが大きすぎて HTTP 413（Payload Too Large）になった場合に、長い文字列を
+//     maxTextChars で切り詰める（#10380）。その際 <system-reminder> などのタグが開いたまま
+//     切れると後続のモデル入力が壊れるため、閉じタグを補う
+// 呼び出し元: chatCompressionService.ts（圧縮処理）、core/llm-chat.ts、core/baseLlmClient.ts。
+// また、設定値の解決（環境変数 > settings > 既定値）と、文字数（≒トークン数）の概算関数も検証する。
+// モックは使わず、純粋関数に入力を与えて出力を比べるテストが中心。
+
+// 【補足】テストで操作する環境変数の一覧。前後で必ず削除し、テスト間や実行環境の値が混ざらないようにする。
 const COMPACTION_ENV_KEYS = [
   'QWEN_IMAGE_TOKEN_ESTIMATE',
   'QWEN_COMPACT_MAX_RECENT_FILES',
@@ -43,6 +55,8 @@ describe('compactionInputSlimming', () => {
     for (const k of COMPACTION_ENV_KEYS) delete process.env[k];
   });
 
+  // 【補足】画像 1 枚あたりのトークン見積もり値の解決。優先順位は 環境変数 > settings > 既定値 で、
+  // 不正値（数値でない・最小値未満）は次の候補へフォールバックする。
   describe('resolveSlimmingConfig', () => {
     it('returns defaults when nothing is set', () => {
       const cfg = resolveSlimmingConfig(undefined);
@@ -73,10 +87,13 @@ describe('compactionInputSlimming', () => {
       process.env['QWEN_IMAGE_TOKEN_ESTIMATE'] = '0';
       const cfg = resolveSlimmingConfig(undefined);
       // Falls through to default.
+      // （既定値にフォールバックする）
       expect(cfg.imageTokenEstimate).toBe(DEFAULT_IMAGE_TOKEN_ESTIMATE);
     });
   });
 
+  // 【補足】圧縮後に復元する最近のファイル数・画像数、スクリーンショット起因の自動圧縮の有効／しきい値の解決。
+  // 件数系は 0 以上の安全な整数（Number.isSafeInteger）のみ受け付け、小数や巨大値は無視される。
   describe('resolveCompactionTuning', () => {
     it('returns defaults when nothing is set', () => {
       const t = resolveCompactionTuning(undefined);
@@ -129,6 +146,8 @@ describe('compactionInputSlimming', () => {
       expect(t.screenshotTriggerThreshold).toBe(99);
     });
 
+    // 【補足】表形式で 3 つの環境変数に小数を与え、いずれも settings の値へフォールバックすることを確認する。
+    // `as const` は配列・オブジェクトを読み取り専用かつリテラル型として推論させる TypeScript の指定。
     it('rejects fractional count-like env values', () => {
       const cases = [
         {
@@ -202,6 +221,7 @@ describe('compactionInputSlimming', () => {
         true,
       );
       // Unrecognized env string falls through to the settings value.
+      // （解釈できない文字列は無視され、settings の値が使われる）
       process.env['QWEN_COMPACT_SCREENSHOT_TRIGGER'] = 'yes-please';
       expect(
         resolveCompactionTuning({ enableScreenshotTrigger: false })
@@ -216,6 +236,7 @@ describe('compactionInputSlimming', () => {
           .screenshotTriggerThreshold,
       ).toBe(33);
       // Threshold has a min of 1, so 0 is rejected → default.
+      // （しきい値の最小は 1 なので 0 は拒否され、既定値になる）
       process.env['QWEN_COMPACT_SCREENSHOT_THRESHOLD'] = '0';
       expect(
         resolveCompactionTuning(undefined).screenshotTriggerThreshold,
@@ -223,6 +244,9 @@ describe('compactionInputSlimming', () => {
     });
   });
 
+  // 【補足】estimatePartChars はパート 1 つの「文字数換算サイズ」を見積もる（トークン数 ≒ 文字数 / 4 の前提）。
+  // テキストは長さそのまま、画像等はデータの大きさに関係なく imageTokenEstimate * 4 の固定値、
+  // 関数呼び出し系は JSON 文字列化した長さで数える。base64 の巨大データを長さで数えると過大評価になるため。
   describe('estimatePartChars', () => {
     it('uses text length for text parts', () => {
       expect(estimatePartChars({ text: 'hello' }, 1600)).toBe(5);
@@ -255,6 +279,7 @@ describe('compactionInputSlimming', () => {
       expect(estimatePartChars(call, 1600)).toBe(JSON.stringify(call).length);
     });
 
+    // 【補足】ツール応答のエラー文もモデルに渡るので、その長さ＋固定のオーバーヘッド（64）で数える。
     it('counts model-facing function response errors', () => {
       const error = 'x'.repeat(10_000);
       expect(
@@ -281,12 +306,17 @@ describe('compactionInputSlimming', () => {
         ],
       };
       // text:2 + image:1600*4 = 2 + 6400 = 6402
+      // （テキスト 2 文字＋画像 1600*4 の合計）
       expect(estimateContentChars(c, 1600)).toBe(6402);
     });
 
     it('counts a signed thought part in full', () => {
       // The signature is replayed to the provider beside the thought text,
       // so it takes room in the request (#9455; #15936 R5-1).
+      //
+      // 日本語
+      // 思考の署名（thoughtSignature）は思考テキストと一緒にプロバイダーへ送り返されるため、
+      // リクエスト内で容量を占める。よって署名の長さも数える。
       const c: Content = {
         role: 'model',
         parts: [
@@ -297,6 +327,7 @@ describe('compactionInputSlimming', () => {
       expect(estimateContentChars(c, 1600)).toBe(3 + 1_000 + 4);
     });
 
+    // 【補足】関数呼び出しパートは JSON 化した長さに署名も含まれるので、署名を二重に数えないこと。
     it('counts a signature on a function call part once', () => {
       const call = {
         functionCall: { name: 'read_file', args: { path: '/a' } },
@@ -312,6 +343,8 @@ describe('compactionInputSlimming', () => {
     });
   });
 
+  // 【補足】slimCompactionInput の基本動作（メディアのプレースホルダー化）。
+  // 何も変更がなければ元の配列をそのまま返し（同一参照）、変更する場合も元の履歴は破壊しない（イミュータブル）。
   describe('slimCompactionInput', () => {
     it('returns identity-equal history when nothing changes', () => {
       const history: Content[] = [
@@ -341,6 +374,7 @@ describe('compactionInputSlimming', () => {
         { text: '[image: image/png]' },
       ]);
       // Original was not mutated.
+      // （元の履歴は変更されていない）
       expect(history[0]!.parts![1]!.inlineData).toBeDefined();
     });
 
@@ -362,6 +396,8 @@ describe('compactionInputSlimming', () => {
       });
     });
 
+    // 【補足】第 2 引数は送信先モデルが扱えるモダリティ（入力の種類）。PDF に対応していれば PDF はそのまま残し、
+    // 非対応の画像だけを置き換える。
     it('preserves media supported by the target modalities', () => {
       const history: Content[] = [
         {
@@ -408,6 +444,7 @@ describe('compactionInputSlimming', () => {
         {
           role: 'user',
           // mimeType deliberately undefined
+          // （意図的に mimeType を undefined にしている）
           parts: [
             {
               inlineData: {
@@ -478,6 +515,7 @@ describe('compactionInputSlimming', () => {
       const history: Content[] = [{ role: 'user', parts: [{ text: big }] }];
       const result = slimCompactionInput(history);
       // Large text now passes through unchanged.
+      // （オプション無しでは長いテキストも変更されずにそのまま通る）
       expect(result.slimmedHistory).toBe(history);
       expect(result.stats.imagesStripped).toBe(0);
       expect(result.stats.documentsStripped).toBe(0);
@@ -486,6 +524,10 @@ describe('compactionInputSlimming', () => {
     it('strips media nested in functionResponse.parts (tool-returned images)', () => {
       // Mirrors what coreToolScheduler.convertToFunctionResponse builds
       // when a tool (e.g. read_file) returns an image.
+      //
+      // 日本語
+      // read_file などのツールが画像を返したときに coreToolScheduler.convertToFunctionResponse が
+      // 組み立てる形（functionResponse.parts の中に画像が入れ子になる）を再現している。
       const history: Content[] = [
         {
           role: 'user',
@@ -563,6 +605,9 @@ describe('compactionInputSlimming', () => {
     });
   });
 
+  // 【補足】MIME タイプはファイルや外部入力由来で信用できない。`]` や改行を含む値をそのまま
+  // プレースホルダーに埋め込むと、括弧を閉じて偽の「[SYSTEM: ...]」指示を差し込む
+  // プロンプトインジェクションが可能になるため、危険な文字を除去し長さを 128 文字に制限する。
   describe('sanitizeMimeForPlaceholder', () => {
     it('strips characters that could break out of the placeholder', () => {
       expect(
@@ -625,11 +670,23 @@ describe('compactionInputSlimming', () => {
       const chars = estimatePartChars(part, 1600);
       // Key invariant: nested image is treated as ~6,400 chars
       // (imageTokenEstimate * 4), NOT close to the 1M JSON-stringify size.
+      //
+      // 日本語
+      // 重要な不変条件: 入れ子の画像は約 6,400 文字（imageTokenEstimate * 4）として扱われ、
+      // JSON 文字列化した約 100 万文字のサイズにはならない。
       expect(chars).toBeLessThan(10_000);
       expect(chars).toBeGreaterThanOrEqual(6400);
     });
   });
 
+  // 【補足】リクエストサイズ超過（413）時の圧縮で使う maxTextChars による切り詰め。
+  // 切り詰めた位置には SLIM_TEXT_TRUNCATION_MARKER を付ける。テキストが <system-reminder> や
+  // <task-notification>、フックの <qwen:user-prompt-submit-context> などの「エンベロープ（envelope）」
+  // タグの途中で切れた場合は、閉じタグを補ってタグの対応を保つ。主な規則:
+  //   1. 切断位置で開いているブロックはすべて閉じる（入れ子は内側から）
+  //   2. 閉じタグだけが上限を少しはみ出す場合は切らずにそのまま残す
+  //   3. ツール出力が単に文字列としてタグを引用しているだけ（対応する開きタグがない等）なら閉じタグを足さない
+  //   4. 一度切り詰めて閉じた結果を再度処理しても変化しない（冪等性）
   describe('maxTextChars truncation (payload-overflow compaction, #10380)', () => {
     const bigText = 'T'.repeat(10_000);
 
@@ -654,6 +711,7 @@ describe('compactionInputSlimming', () => {
       expect(stats.textPartsTruncated).toBe(0);
     });
 
+    // 【補足】先頭のリマインダーが上限内で切れる場合、閉じタグを補い、後ろのプロンプトパートは同一参照で残す。
     it.each([500, 4_000])(
       'cuts a long reminder at a %i-character cap and closes it again',
       (maxTextChars) => {
@@ -674,6 +732,7 @@ describe('compactionInputSlimming', () => {
       },
     );
 
+    // 【補足】テキスト 1 パートだけの履歴を maxTextChars で軽量化するヘルパー。
     const slimText = (text: string, maxTextChars: number) =>
       slimCompactionInput([{ role: 'user', parts: [{ text }] }], undefined, {
         maxTextChars,
@@ -682,6 +741,10 @@ describe('compactionInputSlimming', () => {
     it('closes a reminder cut inside the IDE context merged before the prompt', () => {
       // The IDE context is prepended to the prompt's own part, so the part
       // ends with the prompt, not with the reminder's closing tag.
+      //
+      // 日本語
+      // IDE のコンテキストはプロンプト自身のパートの先頭に付け足されるため、
+      // パートの末尾はリマインダーの閉じタグではなくプロンプトになる。
       const original = `<system-reminder>\nopen files ${'x'.repeat(8_000)}\n</system-reminder>\n\nfix the bug`;
 
       const [part] = slimText(original, 500).slimmedHistory[0]!.parts!;
@@ -693,6 +756,7 @@ describe('compactionInputSlimming', () => {
       );
     });
 
+    // 【補足】リマインダーが上限より前で閉じていれば、閉じタグを重ねて付けない。
     it('cuts after a reminder that closes before the cap without closing it twice', () => {
       const original = `<system-reminder>\nopen files\n</system-reminder>\n\n${'q'.repeat(8_000)}`;
 
@@ -717,6 +781,10 @@ describe('compactionInputSlimming', () => {
       (_label, original) => {
         // Only the first envelope at the start, or the last at the end, was
         // looked at, so a cut inside the other one left it open (#15936 R3-3).
+        //
+        // 日本語
+        // 以前は先頭の最初のエンベロープか末尾の最後のエンベロープしか見ていなかったため、
+        // もう一方の中で切れた場合に開いたままになっていた（その回帰テスト）。
         const [part] = slimText(original, 500).slimmedHistory[0]!.parts!;
 
         const count = (tag: string) => part!.text!.split(tag).length - 1;
@@ -732,6 +800,10 @@ describe('compactionInputSlimming', () => {
     it('adds no closing tag for one a tool result only quotes at its end', () => {
       // `grep -n '</system-reminder>'`, or a file whose last line is the tag:
       // with no opening tag, no envelope ends the text (#15936 R3-11).
+      //
+      // 日本語
+      // `grep -n '</system-reminder>'` の結果や、最終行がそのタグであるファイルなど。
+      // 開きタグがないので、テキスト末尾はエンベロープではない（閉じタグを足さない）。
       const original = `${'g'.repeat(8_000)}\n</system-reminder>`;
 
       const [part] = slimText(original, 4_000).slimmedHistory[0]!.parts!;
@@ -741,6 +813,8 @@ describe('compactionInputSlimming', () => {
       );
     });
 
+    // 【補足】フックが付けたコンテキスト（UserPromptSubmit フック）も途中で切れたら閉じ直し、
+    // 切り詰め後もフックコンテキストとして判別できる形を保つ。
     it('closes cut hook context again, keeping the marker inside it', () => {
       const original = wrapUserPromptSubmitContext('h'.repeat(20_000));
 
@@ -779,6 +853,7 @@ describe('compactionInputSlimming', () => {
       },
     );
 
+    // 【補足】冪等性の確認: 一度切り詰め済みのパートを同じ上限で再処理しても同一参照のまま変わらない。
     it('leaves a part an earlier pass cut and closed unchanged', () => {
       const original = `<system-reminder>\nopen files ${'x'.repeat(8_000)}\n</system-reminder>\n\nfix the bug`;
       const [once] = slimText(original, 500).slimmedHistory[0]!.parts!;
@@ -804,6 +879,7 @@ describe('compactionInputSlimming', () => {
 
     it('closes a cut task notification again', () => {
       // A background agent's whole result rides inside one notification.
+      // （バックグラウンドエージェントの結果全体が 1 つの通知タグの中に入っている）
       const original = `<task-notification>\n<task-id>a1</task-id>\n<result>${'n'.repeat(20_000)}</result>\n</task-notification>`;
 
       const [part] = slimText(original, 4_000).slimmedHistory[0]!.parts!;
@@ -815,6 +891,8 @@ describe('compactionInputSlimming', () => {
       );
     });
 
+    // 【補足】ツール結果（functionResponse）を作るヘルパー群。key で output / error のどちらに入れるかを選ぶ。
+    // `{ [key]: value }` は計算プロパティ名（computed property）で、変数の値をキー名に使う構文。
     const toolResult = (key: 'output' | 'error', value: string): Content => ({
       role: 'user',
       parts: [
@@ -837,6 +915,10 @@ describe('compactionInputSlimming', () => {
       (key) => {
         // The scheduler appends skill and rule reminders after the tool's own
         // text, so the envelope ends the string instead of opening it.
+        //
+        // 日本語
+        // スケジューラーはツール自身の出力の後ろにスキルやルールのリマインダーを付け足すため、
+        // エンベロープは文字列の先頭ではなく末尾にある。
         const original = `${'o'.repeat(3_500)}\n\n<system-reminder>\n${'s'.repeat(2_000)}\n</system-reminder>`;
 
         const { slimmedHistory } = slimResult(
@@ -855,6 +937,10 @@ describe('compactionInputSlimming', () => {
     it('closes only the appended reminder of a tool output that quotes the tags', () => {
       // A file the tool read is not escaped, so its own tags come before the
       // envelope's opening, which is found from the end.
+      //
+      // 日本語
+      // ツールが読んだファイルの内容はエスケープされないので、ファイル自身が含むタグが
+      // エンベロープの開きタグより前に現れる。エンベロープの開きタグは末尾側から探す。
       const file = `const OPEN = '<system-reminder>';\nconst CLOSE = '</system-reminder>';\n${'f'.repeat(3_400)}`;
       const original = `${file}\n\n<system-reminder>\n${'s'.repeat(2_000)}\n</system-reminder>`;
 
@@ -898,6 +984,10 @@ describe('compactionInputSlimming', () => {
       // A file that quotes two balanced pairs of the tag. Neither sits at an
       // end of the output the cut reaches, so the pair is found by reading the
       // whole value (#15936 R7-1).
+      //
+      // 日本語
+      // タグの対を 2 組引用しているファイル。どちらも出力の端にはないので、
+      // 値全体を読んで対応を見つける。切断位置が 1 組目の中なら、その閉じタグを補う。
       const original = `${'a'.repeat(3_950)}<system-reminder>${'b'.repeat(50)}</system-reminder>${'c'.repeat(1_000)}<system-reminder>${'d'.repeat(100)}</system-reminder>`;
 
       const { slimmedHistory } = slimResult(
@@ -927,6 +1017,7 @@ describe('compactionInputSlimming', () => {
       );
     });
 
+    // 【補足】切断位置で 2 重に開いている場合は、内側（system-reminder）→ 外側（task-notification）の順に閉じる。
     it('closes every quoted block open at the cut, the inner one first', () => {
       const original = `${'p'.repeat(300)}<task-notification>${'n'.repeat(100)}<system-reminder>${'r'.repeat(400)}</system-reminder>${'n'.repeat(100)}</task-notification>${'q'.repeat(50)}`;
 
@@ -942,6 +1033,9 @@ describe('compactionInputSlimming', () => {
     it('closes a block nested in the envelope that ends the text, the inner one first', () => {
       // The same blocks as above with nothing after them, so the notification
       // is the envelope at the end of the text (#15936 R8-1).
+      //
+      // 日本語
+      // 上と同じブロックだが後ろに何もないので、通知タグがテキスト末尾のエンベロープになるケース。
       const original = `${'p'.repeat(300)}<task-notification>${'n'.repeat(100)}<system-reminder>${'r'.repeat(400)}</system-reminder>${'n'.repeat(100)}</task-notification>`;
 
       const [part] = slimText(original, 500).slimmedHistory[0]!.parts!;
@@ -953,6 +1047,7 @@ describe('compactionInputSlimming', () => {
       );
     });
 
+    // 【補足】同じ種類のタグが入れ子になっている場合も、開いている 2 つ分の閉じタグを付ける。
     it('closes both blocks when the envelope that opens the text nests another of its kind', () => {
       const original = `<system-reminder>${'a'.repeat(200)}<system-reminder>${'b'.repeat(600)}</system-reminder>${'c'.repeat(100)}</system-reminder>\n\nfix the bug`;
 
@@ -968,6 +1063,10 @@ describe('compactionInputSlimming', () => {
     it('closes the outer block when the cut lands on the closing tag of a nested one', () => {
       // The nested block's closing tag spans characters 494 to 512, so it is
       // kept whole and the text ends there with the outer block still open.
+      //
+      // 日本語
+      // 入れ子ブロックの閉じタグは 494〜512 文字目にまたがるので、タグを途中で切らずに丸ごと残し、
+      // そこでテキストを終える。外側のブロックはまだ開いているので、その閉じタグだけを補う。
       const original = `<system-reminder>${'a'.repeat(200)}<system-reminder>${'b'.repeat(260)}</system-reminder>${'c'.repeat(100)}</system-reminder>\n\nfix the bug`;
       const nestedClosedAt = original.indexOf('</system-reminder>') + 18;
 
@@ -992,6 +1091,7 @@ describe('compactionInputSlimming', () => {
       expect(stats.textPartsTruncated).toBe(0);
     });
 
+    // 【補足】テキストパート、ツール結果の output、error の 3 か所すべてが切り詰め対象であること。
     it('truncates oversized text parts and tool-result outputs with maxTextChars', () => {
       const history: Content[] = [
         { role: 'user', parts: [{ text: bigText }] },
@@ -1031,6 +1131,7 @@ describe('compactionInputSlimming', () => {
       expect(stats.textPartsTruncated).toBe(3);
       expect(slimmedHistory).not.toBe(history);
       // Input is never mutated.
+      // （入力は決して書き換えない）
       expect(history[0]!.parts![0]!.text).toBe(bigText);
 
       const textPart = slimmedHistory[0]!.parts![0]!;
@@ -1087,6 +1188,10 @@ describe('compactionInputSlimming', () => {
       // Reasoning histories carry `{ text, thought: true }` parts; the
       // converter pipeline keys off the flag, so truncation must not
       // relabel a thought part as ordinary content (#10380).
+      //
+      // 日本語
+      // 推論（reasoning）モデルの履歴には `{ text, thought: true }` のパートが含まれる。
+      // 変換処理はこのフラグで判断するので、切り詰めで思考パートを通常の内容に変えてはいけない。
       const history: Content[] = [
         {
           role: 'model',
@@ -1109,6 +1214,10 @@ describe('compactionInputSlimming', () => {
     it('truncates oversized functionCall string args (write_file content carrier)', () => {
       // write_file/edit place entire file contents in functionCall.args;
       // estimatePartChars bills them, so the 413 path must slim them too.
+      //
+      // 日本語
+      // write_file や edit はファイル内容全体を functionCall.args に入れる。estimatePartChars は
+      // これもサイズに数えるので、413 時の軽量化でも切り詰める必要がある。
       const history: Content[] = [
         {
           role: 'model',
@@ -1136,12 +1245,15 @@ describe('compactionInputSlimming', () => {
         content: 'T'.repeat(500) + SLIM_TEXT_TRUNCATION_MARKER,
       });
       // Input is never mutated.
+      // （入力は決して書き換えない）
       expect(history[0]!.parts![0]!.functionCall!.args).toEqual({
         file_path: '/tmp/x.txt',
         content: bigText,
       });
     });
 
+    // 【補足】ToolNames.TOOL_CALL は、実ツール名と引数を args.name / args.arguments に包んで渡す
+    // 中継（bridge）用ツール。その内側の引数も切り詰め対象になることを確認する。
     it('truncates oversized args nested in a tool_call bridge envelope', () => {
       const bridgedContent = 'B'.repeat(300_000);
       const history: Content[] = [
@@ -1187,6 +1299,9 @@ describe('compactionInputSlimming', () => {
       ).toBe(bridgedContent);
     });
 
+    // 【補足】ツール呼び出し引数の中で引用されたタグについても、テキストパートと同じ閉じタグ規則が働くこと。
+    // carriers は「直接呼び出し」と「bridge 経由の呼び出し」の 2 通りの運び手（carrier）で、
+    // it.each で両方に同じテストを適用する（$carrier にオブジェクトの carrier プロパティが入る）。
     describe('blocks quoted in tool-call arguments (#15936 R8-1)', () => {
       const directCall = (content: string): Content => ({
         role: 'model',
@@ -1257,6 +1372,10 @@ describe('compactionInputSlimming', () => {
             // The second opening tag sits past the cut and is the nearer
             // partner of the only closing tag, so the pairing over the whole
             // text leaves the first one without a pair.
+            //
+            // 日本語
+            // 2 つ目の開きタグは切断位置より後ろにあり、唯一の閉じタグと近い側で対になる。
+            // そのため全体で対応を取ると 1 つ目の開きタグには相手がおらず、閉じタグを補う必要がある。
             const original = `<system-reminder>${'a'.repeat(700)}<system-reminder>${'b'.repeat(200)}</system-reminder>`;
 
             expect(read(slim([call(original)]))).toBe(
@@ -1327,6 +1446,9 @@ describe('compactionInputSlimming', () => {
       );
     });
 
+    // 【補足】絵文字（🙂）は UTF-16 で 2 コード単位（サロゲートペア）。500 文字目でちょうど分断される位置に置き、
+    // テキスト・関数引数・ツール出力のいずれでもペアを割らずに手前で切ることを確認する
+    // （0xD800 以上の上位サロゲートが末尾に残っていないこと）。
     it('does not split surrogate pairs when truncating text', () => {
       const value = 'a'.repeat(499) + '🙂tail';
       const { slimmedHistory } = slimCompactionInput(
@@ -1368,6 +1490,10 @@ describe('compactionInputSlimming', () => {
     });
   });
 
+  // 【補足】stripUnsignedThoughts: 署名（thoughtSignature）のない思考パートを除去するオプション。
+  // 署名付きの思考はプロバイダーへ送り返す必要があるので一字一句そのまま残す。
+  // パートがすべて消えるメッセージには '[thought omitted]' を入れて、ターン数（メッセージ数）を変えない
+  // （user/model の交互構造を崩さないため）。chatCompressionService.ts が true で呼ぶ。
   describe('stripUnsignedThoughts', () => {
     it('keeps unsigned thought parts by default', () => {
       const history: Content[] = [
@@ -1445,6 +1571,8 @@ describe('compactionInputSlimming', () => {
       expect(result.stats.thoughtsStripped).toBe(1);
     });
 
+    // 【補足】thought フラグ付きでも functionCall を持つパートは消さない。消すとツール呼び出しと
+    // その応答（functionResponse）の対応が崩れ、API エラーになるため。
     it('keeps a thought-flagged part that also carries a functionCall so tool pairing survives', () => {
       const functionCall = { id: 'c2', name: 'read_file', args: { p: 'b' } };
       const history: Content[] = [
@@ -1462,6 +1590,7 @@ describe('compactionInputSlimming', () => {
       expect(result.stats.thoughtsStripped).toBe(0);
     });
 
+    // 【補足】署名付き思考は文字数上限を超えていても切り詰めない（内容を変えると署名が無効になるため）。
     it('keeps a signed thought byte-exact under the text cap (combined strip + cap path)', () => {
       const signed = {
         text: 'r'.repeat(4001),

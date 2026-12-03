@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/utils/MarkdownDisplay.tsx の <MarkdownDisplay> コンポーネントのテスト。
+// MarkdownDisplay はモデルの回答（Markdown テキスト）を端末向けに描画する部品で、見出し・リスト・コードブロック・表・水平線などを
+// Ink の要素に変換する。ストリーミング中（isPending）の未完成テキストも即時表示する。
+// 多くのテストは描画結果をスナップショット（__snapshots__）と比較し、Windows/Unix の改行コード両方で同じ表示になるかを確認する。
 import { createLoadedSettings } from '../../config/settings.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MarkdownDisplay } from './MarkdownDisplay.js';
@@ -17,6 +21,7 @@ import { renderWithProviders } from '../../test-utils/render.js';
 
 // The shared test tokenizer drops colors and OSC 8 styles.
 // 共通のテスト用トークナイザーは、色と OSC 8 の装飾を取り除く。
+// 【補足】色と OSC 8（端末ハイパーリンク）を検証したいので、本物の ansi-tokenize を読み込む。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -24,10 +29,14 @@ vi.mock('@alcalzone/ansi-tokenize', async () => {
     '@alcalzone/ansi-tokenize/package.json',
   );
   const entry = new URL('./build/index.js', pathToFileURL(packagePath)).href;
+  // 【補足】下の import 内の /* @vite-ignore */ は、動的 import のパスを Vite が静的解析しないよう指示する特殊コメント（変更不可）。
   return import(/* @vite-ignore */ entry);
 });
 
 describe('<MarkdownDisplay />', () => {
+  // 【補足】コードブロック内の長い URL が、端末幅（50/160/89 桁）に応じて何行に折り返されても、
+  // 各行の OSC 8 リンクがすべて同じ完全な URL を指し、同じリンク ID（params）を共有することを検証する。
+  // 仮想端末の OSC 8 ハンドラーを登録して、実際に端末へ送られたリンク開始シーケンスを収集している。
   it.each(['text', 'javascript', ''])(
     'keeps full code URL targets at different wrapping widths for %s',
     async (language) => {
@@ -97,6 +106,7 @@ describe('<MarkdownDisplay />', () => {
     unmount();
   });
 
+  // 【補足】ストリーミング中は改行を待たずに、届いた途中の文字列（'unfinished wor'）をすぐ表示すること。
   it('renders an unfinished chunk immediately without waiting for a newline', async () => {
     const renderStreaming = (text: string) => (
       <MarkdownDisplay {...baseProps} text={text} isPending={true} />
@@ -111,6 +121,9 @@ describe('<MarkdownDisplay />', () => {
     streaming.unmount();
   });
 
+  // 【補足】テーマ変更（themeManager の購読通知）だけで、props が変わらなくても Markdown・インライン・表がすべて再描画されることを検証する。
+  // 手順: フルカラーのテーマで RGB 色が使われていることを確認 → ANSI テーマに切り替えて全セルが 16 色以内になる
+  // → 既定テーマに戻すと再び RGB 色になる。メモ化された描画結果がテーマ変更後も古い色のまま残る不具合を防ぐ。
   it.each([
     { isPending: false, renderMarkdown: true },
     { isPending: true, renderMarkdown: true },
@@ -195,6 +208,7 @@ describe('<MarkdownDisplay />', () => {
     }
   });
 
+  // 【補足】Windows（CRLF）と Unix（LF）の改行で同じテストを繰り返す。各テストのテキストは .replace(/\n/g, eol) で改行コードを変換している。
   const lineEndings = [
     { name: 'Windows', eol: '\r\n' },
     { name: 'Unix', eol: '\n' },
@@ -236,6 +250,7 @@ describe('<MarkdownDisplay />', () => {
       unmount();
     });
 
+    // 【補足】閉じられていないコードブロック（ストリーミング途中）でもクラッシュせずに描画できること。
     it('handles unclosed (pending) code blocks', async () => {
       const text = '```typescript\nlet y = 2;'.replace(/\n/g, eol);
       const { lastFrame, unmount } = await renderWithProviders(
@@ -298,6 +313,7 @@ Test
       unmount();
     });
 
+    // （訳）skip: 現在失敗しているためスキップ中。
     // skip: 现存失败
     it.skip('renders tables correctly', async () => {
       const text = `
@@ -313,6 +329,7 @@ Test
       unmount();
     });
 
+    // 【補足】入力の末尾にある（区切り行が不完全な）表でも例外にならず描画できること。
     it('handles a table at the end of the input', async () => {
       const text = `
 Some text before.
@@ -359,6 +376,7 @@ Another paragraph.
       unmount();
     });
 
+    // 【補足】設定 ui.showLineNumbers が false の場合、コードブロックに行番号を付けないこと。下のテストは既定でも行番号なしであることを確認する。
     it('hides line numbers in code blocks when showLineNumbers is false', async () => {
       const text = '```javascript\nconst x = 1;\n```'.replace(/\n/g, eol);
       const settings = createLoadedSettings(

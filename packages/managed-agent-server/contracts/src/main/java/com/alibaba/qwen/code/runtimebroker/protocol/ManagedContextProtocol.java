@@ -30,16 +30,29 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Closed managed-context/1 records shared with the TypeScript Worker. */
+/** Closed managed-context/1 records shared with the TypeScript Worker. （TypeScript の Worker と共有する、閉じた（未知のキーを許さない）managed-context/1 レコード群。） */
+// 【補足】このファイルの役割: 管理サーバーが Runtime（TypeScript の Worker プロセス）を起動・認証・接続する際の
+// 「ハンドシェイク」メッセージを組み立て・検証する。おおまかな流れ:
+// 1. boot(): 起動時に Worker へ渡す boot レコード（リース ID、トークン、エポック、テナント/Workspace 情報など）を作る。
+// 2. Worker が起動完了すると ready レコード（自分の URL を含む）を返し、ready() でそれが boot と一致するか検証する。
+// 3. attestationRequest() / attestationResponse(): ATTEST_PATH での相互確認（attestation）用の本文。
+//    トークンなど秘密情報は取り除いて送る。
+// 4. installation() / receipt(): Session を Workspace コンテキスト（ContextBinding）に紐付ける依頼と、その受領確認。
+// 5. parse() / parseCanonical(): Worker からの応答 JSON の読み取り（後者は厳格版）。
+// 検証失敗は IllegalArgumentException（require()）か、502/409 の RuntimeBrokerException になる。
+// TypeScript 側の対応は packages/cli/src/serve/managed-context-envelope.ts などの managed-context 関連ファイル【推測】。
 public final class ManagedContextProtocol {
     public static final String PROTOCOL = "managed-context/1";
     public static final String ATTEST_PATH = "/internal/managed-runtime/v3/attest";
     public static final String CONTEXT_PATH = "/internal/managed-runtime/v3/context";
     public static final String PUBLISHER_DETACH_PATH = "/internal/managed-runtime/v3/publisher/detach";
     public static final String OBSERVATION_PULL_PATH = "/internal/managed-runtime/v3/observations/pull";
+    // 【補足】2^53 - 1（JavaScript の Number.MAX_SAFE_INTEGER）。TS 側で精度を失わずに扱える最大整数。
     private static final long MAX_EPOCH = 9_007_199_254_740_991L;
     private static final Pattern IDENTIFIER = Pattern.compile(
             "[A-Za-z0-9._:-]{1,128}");
+    // 【補足】Worker が ready で返す URL はループバック（127.0.0.1）の HTTP のみ許可する。
+    // 外部ホストを指す URL を受け入れると、管理サーバーが意図しない宛先へ接続してしまう（SSRF 的なリスク）ため。
     private static final Pattern ORIGIN = Pattern.compile(
             "http://127\\.0\\.0\\.1:([1-9][0-9]{0,4})");
     private static final Set<String> BOOT_KEYS = Set.of("type", "version",
@@ -51,6 +64,10 @@ public final class ManagedContextProtocol {
             "managedContext", "runtimeInstanceId", "runtimeIncarnation",
             "leaseId", "epoch", "url");
 
+    // 【補足】record は Java 16 の不変データクラス（コンストラクタ・getter・equals/hashCode を自動生成）。
+    // `public Boot { ... }` はコンパクトコンストラクタで、フィールド代入前に値を加工できる（ここでは Map を不変化）。
+    // runtimeIncarnation は Worker の「何回目の起動か」を区別する値、epoch はリースの世代番号で、
+    // 古い Worker からの応答を新しいものと取り違えないために使う【推測】。
     public record Boot(String runtimeInstanceId, String runtimeIncarnation,
             String leaseId, String provisionRequestId, String token, long epoch,
             String tenantId, String workspaceId, String workspaceGeneration,
@@ -85,6 +102,8 @@ public final class ManagedContextProtocol {
             return Map.copyOf(wire);
         }
 
+        // 【補足】record 既定の toString() は全フィールドを出力してしまい、token（秘密情報）がログに漏れる。
+        // それを防ぐため、識別に必要な最小限の項目だけを出すよう上書きしている。
         @Override
         public String toString() {
             return "Boot[runtimeInstanceId=" + runtimeInstanceId
@@ -104,6 +123,8 @@ public final class ManagedContextProtocol {
         return value;
     }
 
+    // 【補足】Runtime を用意（provision）する前に、要求のスコープ（テナント/Workspace/世代/作業ディレクトリ/能力ダイジェスト）
+    // が managed-context の形式に合うかだけを検証する。不正なら IllegalArgumentException。
     public static void validateScope(RuntimeProvisionRequest request) {
         RuntimeScope scope = request.getScope();
         identifier(scope.getTenantId());
@@ -118,6 +139,9 @@ public final class ManagedContextProtocol {
         return boot(request, seed, null);
     }
 
+    // 【補足】要求（request: スコープ情報）と種（seed: リース ID・トークン・エポックなど Broker が発行した値）から
+    // boot レコードの Map を組み立て、parseBoot() に通して検証済みの Boot を返す。
+    // 組み立てた直後に自分で検証し直すことで、Worker 側が受け取る形と完全に同じルールで中身を確認できる。
     public static Boot boot(RuntimeProvisionRequest request, RuntimeProvisionSeed seed, Map<String, Object> extensions) {
         require(request != null && request.isManagedContext() && seed != null);
         RuntimeScope scope = request.getScope();
@@ -158,6 +182,10 @@ public final class ManagedContextProtocol {
                 (Map<String, Object>) snapshot.get("managedExtensions"));
     }
 
+    // 【補足】boot レコードの厳密な検証。キー集合の完全一致、各 ID の形式、epoch の範囲、トークンの文字種
+    // （Base64 系）、mountRoot の絶対パス形式などを確認する。
+    // さらに capabilityDigest が「拡張機能（managed extensions）実行可能なプロファイル」を示すなら
+    // managedExtensions 設定が必須で、示さないなら存在してはならない（extended == containsKey の一致チェック）。
     public static void validateBoot(Map<String, Object> boot) {
         Set<String> expectedKeys = new HashSet<>(BOOT_KEYS);
         if (boot.containsKey("managedExtensions")) {
@@ -197,6 +225,8 @@ public final class ManagedContextProtocol {
         }
     }
 
+    // 【補足】Worker から届いた ready レコードを検証する。boot で渡したインスタンス ID・起動回・リース ID・エポックと
+    // 一致することを確認し、別の（古い）Worker の ready を受け入れないようにする。URL はループバックのみ許可。
     public static Ready ready(Map<String, Object> ready, Boot boot) {
         require(ready.keySet().equals(READY_KEYS)
                 && "ready".equals(ready.get("type"))

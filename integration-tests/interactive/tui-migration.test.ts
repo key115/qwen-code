@@ -23,6 +23,18 @@ import { startFakeOpenAIServer } from '../fake-openai-server.js';
 import { pickE2eRenderer, resolveE2eCliCommand } from '../renderer-matrix.js';
 import { InteractiveSession } from './interactive-session.js';
 
+// 【補足】このファイルの役割: TUI のレンダラー移行（ink → OpenTUI）に向けた受け入れテスト。
+// 同じシナリオを ink / opentui の両レンダラーで実行し（renderer-matrix.ts が環境変数から選ぶ）、
+// 移行後も次の基本操作が壊れていないことを確かめる:
+//   1. 複数ターンの会話: 各ターンの入力が欠けずにモデルへ送られ、前ターンの回答が履歴に残る
+//   2. /hooks ダイアログ: Enter で階層を下り、Esc で 1 段ずつ戻り、最後に入力欄へ戻れる
+//   3. 端末サイズ変更（80x12、40x10 → 100x30 に復帰）しても長いフック詳細を最後まで閲覧できる
+// opentui の場合はスクロール操作（End/Home/↑）まで厳密に検証し（strict）、ink では
+// 短い端末での表示切れを既知の挙動として記録するに留める（result.json の inkException）。
+
+// 【補足】prompts / answers は各ターンの入力と、フェイクモデルが返す回答。日本語・中国語・絵文字を
+// 混ぜてマルチバイト文字が途中で欠けたり重複したりしないことも確認する。
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const renderer = pickE2eRenderer();
 const runtime = resolveE2eCliCommand(renderer);
@@ -34,6 +46,9 @@ const writeJson = (path: string, value: unknown) =>
 const prompts = ['migration first 中文🙂', 'migration second turn'];
 const answers = ['FIRST_REPLY_甲乙🙂_DONE', 'SECOND_REPLY_丙丁🙂_DONE'];
 
+// 【補足】ディレクトリを再帰的にたどり、[相対パス, SHA-256] の一覧を名前順で返す。
+// dist/ 配下のビルド成果物の指紋（bundle-manifest.json）として証跡に残し、どのビルドで
+// テストしたかを後から特定できるようにする。
 function artifactFiles(
   directory: string,
   prefix = '',
@@ -49,6 +64,9 @@ function artifactFiles(
     });
 }
 
+// 【補足】画面が predicate を満たすまで 100ms 間隔で最大 20 秒待ち、満たした時点の画面を返す。
+// 待っている間に CLI が終了してしまった場合は、タイムアウトを待たずに即座に失敗させる
+// （原因調査のため終了情報と画面をエラーメッセージに含める）。
 async function visible(
   session: InteractiveSession,
   predicate: (screen: string) => boolean,
@@ -71,6 +89,7 @@ async function visible(
   );
 }
 
+// 【補足】describe.sequential は中のテストを並行させず順番に実行する指定（擬似端末を使う重いテストのため）。
 describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
   it('preserves multi-turn submission and Hooks navigation across resize', async () => {
     const scratch = mkdtempSync(join(tmpdir(), 'qwen-tui-migration-'));
@@ -89,6 +108,9 @@ describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
     const frames: Record<string, string> = {};
     let session: InteractiveSession | undefined;
     let failure: string | undefined;
+    // 【補足】フェイクモデルは n 回目のリクエストに answers[n] を 2 チャンク（先頭 6 文字と残り）に分けて
+    // ストリーミングで返す。分割点がマルチバイト文字の途中になり得る組み合わせで、ストリーム結合の
+    // 正しさも検証する。想定より多いリクエストが来たら目立つ文字列を返す。
     const server = await startFakeOpenAIServer(({ requestIndex }) => ({
       contentChunks:
         requestIndex < answers.length
@@ -106,6 +128,9 @@ describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
         general: { enableAutoUpdate: false, showSessionRecap: false },
         ui: { enableFollowupSuggestions: false },
         memory: E2E_MEMORY_SETTINGS_DEFAULTS,
+        // 【補足】/hooks ダイアログの表示確認用に、非常に長いコマンド文字列を持つ PreToolUse フックを
+        // 定義する。'/usr/bin/true # ...' なので実行されても何もしない。末尾の HOOK_END が画面に
+        // 出せれば、長いコマンドの最後まで表示・スクロールできた証拠になる。
         hooks: {
           PreToolUse: [
             {
@@ -165,6 +190,13 @@ describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
           !screen.includes('Initializing...'),
         'ready prompt must be visible after initialization',
       );
+      // 【補足】複数ターン会話の検証。各ターンで:
+      //   1. 回答が画面にちょうど 1 回だけ表示される（split の結果が 2 要素 = 出現 1 回）
+      //   2. モデルへのリクエスト数がターン数と一致する
+      //   3. リクエスト内の user メッセージが過去ターン分も含めて全て揃い、内容が入力どおり
+      //      （CLI が自動付与する <system-reminder> パートは比較から除外する）
+      //   4. 2 ターン目以降は前ターンの回答が assistant メッセージとして履歴に含まれる
+      // content は文字列またはパーツ配列のどちらもあり得るので、配列形式に正規化してから比べる。
       for (let index = 0; index < prompts.length; index++) {
         await session.idle(300);
         await session.send(prompts[index]);
@@ -200,6 +232,8 @@ describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
       }
 
       await session.idle(300);
+      // 【補足】/hooks ダイアログを開き、Enter で イベント → Matchers → Matcher: → Command:（詳細）と
+      // 階層を下っていく。opentui では End キー（\x1b[F）で詳細の末尾へ移動して HOOK_END を表示させる。
       await session.send('/hooks');
       await visible(
         session,
@@ -224,6 +258,11 @@ describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
         (screen) => screen.includes('HOOK_END'),
         'wide detail shows the complete command',
       );
+      // 【補足】端末を小さくしながら詳細表示を確認する。画面の行数が端末の行数と一致すること
+      // （はみ出して崩れていないこと）を確認し、opentui ではさらに:
+      //   1. End で末尾の操作説明（help.）まで移動できる
+      //   2. ↑（\x1b[A）を最大 40 回押して、長いコマンドの末尾 HOOK_END まで戻れる
+      //   3. Home（\x1b[H）で詳細の先頭（Event:）へ戻れる
       for (const [cols, rows] of [
         [80, 12],
         [40, 10],
@@ -272,6 +311,9 @@ describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
         'restored terminal retains the full detail',
       );
       expect(frames['detail-restored'].split('\n')).toHaveLength(30);
+      // 【補足】元のサイズに戻した後、Esc を押すたびにダイアログ内で 1 階層ずつ戻ること
+      // （ダイアログ自体は閉じないこと）、最後の Esc で入力欄へ戻ることを確認する。
+      // 最後に、ダイアログ操作でモデルへの余計なリクエストが発生していない（2 件のまま）ことを確認する。
       for (const [step, label] of [
         ['handlers', 'Matcher:'],
         ['matchers', 'Matchers'],
@@ -298,6 +340,9 @@ describe.sequential(`TUI migration (${runtime}+${renderer})`, () => {
       failure =
         error instanceof Error ? (error.stack ?? error.message) : String(error);
     } finally {
+      // 【補足】後始末（画面記録 → セッション終了 → サーバー停止 → 一時ディレクトリ削除）を行い、
+      // 失敗は failure に追記する。最後に証跡（端末出力・画面・リクエスト・ビルドやソースのハッシュ・
+      // 実行環境情報）を書き出す。テスト失敗は全ての証跡を保存した後で throw する。
       try {
         if (session) {
           frames['final'] = await session.viewport();

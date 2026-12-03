@@ -6,6 +6,11 @@
  */
 
 import { type ColorsTheme, Theme, lightTheme } from '../../theme.js';
+// 【補足】このファイルの役割: 組み込みテーマ「Google Code」（旧 Google Code のコード表示配色）の定義。
+// theme-manager.ts（ThemeManager）が import してテーマ一覧に登録する。
+// googleCodeColors が UI 全体の基本パレット（ColorsTheme）、new Theme(...) の第 3 引数が
+// コードブロックの構文ハイライト（highlight.js のクラス名 → 色）の対応表。
+// Gray は共通の lightTheme から借り、DarkGray は Gray と白を 50% ずつ混ぜた色を計算して使う。
 import { interpolateColor } from '../../color-utils.js';
 
 const googleCodeColors: ColorsTheme = {

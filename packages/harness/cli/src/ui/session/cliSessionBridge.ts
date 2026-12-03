@@ -54,6 +54,14 @@ import {
   applyMessageInterruption,
 } from '../utils/messageNoticeProjection.js';
 
+// 【補足】このファイルの役割: セッション（SessionPort）から届く出来事（SessionChange）を受け取り、
+// TUI に表示する「今まさに進行中の表示状態」（ストリーミング中の応答テキスト、思考、承認待ちツール、
+// 実行状態など）に変換・保持する橋渡し役。React には依存せず、getSnapshot/subscribe で状態を公開するので、
+// React 側は useSyncExternalStore で読める（ui/session/useSession.ts など）。
+// 確定した会話履歴は addHistoryItem（履歴の書き込み関数）経由で historyManager 側に渡し、ここでは持たない。
+// 作成元: ./prepareSessionUi.ts の createSessionUiBinding()。
+// データの流れ: port.observe → consumeSessionChange（セッションの出来事を分類）→ apply（表示用の変更を反映）→ publish（購読者へ通知）。
+
 /** Inputs used by the terminal's response-state render cache. */
 // 端末の応答状態の描画キャッシュで使う入力。
 export interface CliSessionResponseState {
@@ -86,6 +94,8 @@ type ApprovalToolsUpdate =
 /** CLI display input, not the SessionPort or remote wire protocol. */
 // CLI の表示用入力。
 // SessionPort やリモート通信のプロトコルとは区別する。
+// 【補足】type フィールドで種類を見分ける判別共用体（discriminated union）。Java なら sealed interface と
+// record の組み合わせに近い。switch (change.type) で分岐すると、各 case 内では対応する型に自動で絞り込まれる。
 export type CliSessionDisplayChange =
   | {
       type: 'assistant_stream_delta';
@@ -113,6 +123,13 @@ export type CliSessionDisplayChange =
 
 type HistoryWriter = (item: HistoryItemWithoutId) => void;
 
+// 【補足】ブリッジの公開 API:
+// - getSnapshot/subscribe: React から表示状態を読むためのペア（useSyncExternalStore 用）
+// - observeSession: セッションの出来事の購読を開始し、解除関数を返す
+// - submitMessage/interrupt: ユーザーのメッセージ送信と実行の中断をセッションへ依頼する
+// - apply: 表示用の変更を直接反映する（外部からも呼べる）
+// - initialize: セッションの切り替え・復元時に表示状態を初期化する
+// - getStreamingState/getIsResponding: 「応答中か」などの状態判定
 export interface CliSessionBridge {
   getSnapshot: () => CliSessionDisplaySnapshot;
   observeSession: () => () => void;
@@ -162,6 +179,12 @@ export function createCliSessionBridge({
     message: string,
   ) => string;
 }): CliSessionBridge {
+  // 【補足】内部状態:
+  // - assistantText: ストリーミング中のモデル応答テキスト（確定前）
+  // - thinkingText: モデルの思考（thinking）テキスト
+  // - submissions: 送信中のメッセージ ID → 表示有無と履歴の書き込み先（送信完了で削除）
+  // - state: 承認待ちツール・実行状態・保留中の表示履歴など。update() で常に新しいオブジェクトに置き換える（不変更新）
+  // - snapshot: React に渡す読み取り用のまとめ。内容が変わったときだけ新しいオブジェクトになる
   const assistantText = createPendingAssistantTextStore(
     initialState.pendingAssistantText,
   );
@@ -196,6 +219,9 @@ export function createCliSessionBridge({
     update({ thought: null });
   };
 
+  // 【補足】state から新しいスナップショットを作り、変化があれば true を返す。
+  // 計算の重い activeModelQueue と pendingHistoryItems は、入力（参照）が前回と同じなら前回の結果を再利用する
+  // （メモ化）。全項目が前回と同じなら snapshot を差し替えず false を返し、無駄な再描画を防ぐ。
   const refreshSnapshot = (): boolean => {
     const text = assistantText.getSnapshot();
     const previous = previousState;
@@ -239,6 +265,8 @@ export function createCliSessionBridge({
     return true;
   };
 
+  // 【補足】購読者への通知。ストリームのまとめ適用中（applyingStream）は途中で何度も通知しないよう抑止し、
+  // まとめ適用の最後（onApply の finally）で 1 回だけ通知する。
   const publish = () => {
     if (applyingStream) return;
     if (refreshSnapshot()) {
@@ -251,6 +279,11 @@ export function createCliSessionBridge({
   // Session facts and Core/SDK events remain lossless and unthrottled.
   // 思考の解析や React 用スナップショットの構築に先立ち、表示用の作業をまとめる。
   // セッションの事実や Core/SDK のイベントは取りこぼさず、頻度にも制限を設けない。
+  // 【補足】モデルの応答はトークン単位の細かい差分（delta）で大量に届く。1 件ごとに画面を再描画すると重いので、
+  // 描画間隔（FRAME_INTERVAL_MS）の半分の時間窓で差分をまとめ、onApply で一括反映する。
+  // 他の種類の出来事が来たときは flush()（溜まった分を即反映）で順序を保ち、
+  // スナップショットで状態を丸ごと置き換えるときは discard()（溜まった分を捨てる）する。
+  // `streamSource!` の `!` は「ここでは undefined ではない」とコンパイラーに伝える非 null アサーション。
   const streamBatcher = createStreamDeltaBatcher({
     windowMs: FRAME_INTERVAL_MS / 2,
     now: () => Date.now(),
@@ -276,6 +309,9 @@ export function createCliSessionBridge({
     },
   });
 
+  // 【補足】表示用の変更 1 件を内部状態に反映する中心の関数。writeHistory を省略すると既定の addHistoryItem に書く。
+  // 例外が起きても finally で必ず publish() し、画面の状態が更新されないまま残ることを防ぐ。
+  // 最後の default の checkExhaustive(change) は、新しい type を追加して case を書き忘れたときにコンパイルエラーにする仕掛け。
   const apply: CliSessionBridge['apply'] = (
     change,
     writeHistory = addHistoryItem,
@@ -382,6 +418,14 @@ export function createCliSessionBridge({
     }
   };
 
+  // 【補足】セッションから届く出来事（SessionChange）を、上の apply が扱う表示用の変更（CliSessionDisplayChange）に翻訳する。
+  // 主な対応:
+  // - snapshot: セッション状態の丸ごと再同期（応答テキスト・思考・送信中フラグ・実行状態を置き換え）
+  // - input_prepared: ユーザー入力の準備完了。表示を隠す指定がなければ、ユーザーメッセージとして履歴に出す
+  // - send_started/send_failed/send_finished: 送信の開始・失敗・完了
+  // - user_message/assistant_message: 確定したメッセージを履歴へ（セッション側の表示履歴がある場合は抑止）
+  // - assistant_stream: ストリーミング中の差分。streamBatcher に溜める（送り元が変わったら先に flush）
+  // - status/interrupted/error/connection_closed: 実行状態の変化、中断、エラー、切断
   const consumeSessionChange = (change: SessionChange) => {
     if (change.type === 'snapshot') streamBatcher.discard();
     else if (change.type !== 'assistant_stream') streamBatcher.flush();
@@ -494,6 +538,8 @@ export function createCliSessionBridge({
         checkExhaustive(change);
     }
   };
+  // 【補足】メッセージの送り元（source）に応じた履歴方針（messageHistoryPolicy.ts）で表示履歴を準備する。
+  // 戻り値 suppress が true なら、そのメッセージを個別に履歴へ追加しない（すでに表示履歴として反映済みのため【推測】）。
   const prepareHistoryForMessage = (source: SessionMessageSource) => {
     const suppress = prepareMessageHistory(
       {
@@ -514,6 +560,7 @@ export function createCliSessionBridge({
       stopSessionObservation = undefined;
     };
   };
+  // 【補足】セッション操作の前に port（セッションへの接続口）があることを確かめ、まだなら購読も開始する。
   const requirePort = () => {
     if (!port) throw new Error('Session operations are not connected');
     observeSession();
@@ -523,6 +570,8 @@ export function createCliSessionBridge({
   return {
     getSnapshot: () => snapshot,
     observeSession,
+    // 【補足】送信中はメッセージ ID ごとに「表示を隠すか」「どの書き込み先を使うか」を覚えておき、
+    // consumeSessionChange の input_prepared / send_failed で参照する。送信完了（成功・失敗とも）で finally により削除する。
     submitMessage: async (message, options, writer = addHistoryItem) => {
       const session = requirePort();
       submissions.set(message.id, {
@@ -535,6 +584,7 @@ export function createCliSessionBridge({
         submissions.delete(message.id);
       }
     },
+    // 【補足】中断は投げっぱなし（void）で送り、失敗したときだけエラーメッセージを履歴に出す。
     interrupt: (writer = addHistoryItem) => {
       void requirePort()
         .interrupt()
@@ -583,6 +633,7 @@ export function createCliSessionBridge({
     },
     getStreamingState: (response) =>
       getSessionStreamingState({ ...response, isSubmitting }),
+    // 【補足】承認待ちがある・応答テキストが残っている・実行中・送信中のどれかなら「応答中」とみなす。
     getIsResponding: () =>
       state.pendingApprovalTools.length > 0 ||
       !!assistantText.getSnapshot() ||

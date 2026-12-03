@@ -15,6 +15,11 @@ import { LRU_BUFFER_PERF_CACHE_LIMIT } from '../constants.js';
 import { AT_MENTION_HIGHLIGHT_REGEX_SOURCE } from './atMentionUtils.js';
 import { MID_INPUT_SLASH_SEPARATORS } from './inlineCommandGhost.js';
 
+// 【補足】このファイルの役割: 入力欄（components/InputPrompt.tsx）に打ち込んだテキストを、
+// 色分け表示用のトークン列に分解する。/help などのスラッシュコマンド（'command'）、@ファイル参照
+// （'file'）、大きな貼り付けのプレースホルダー（'paste'）、それ以外（'default'）に分ける。
+// 入力欄はキー入力のたびに再描画されるので、結果を LRU キャッシュに入れて同じ行の再計算を避ける。
+
 export type HighlightToken = {
   text: string;
   type: 'default' | 'command' | 'file' | 'paste';
@@ -58,6 +63,8 @@ const HIGHLIGHT_REGEX = new RegExp(
 // 「use /plan.」や「用 /plan：」のように、文中でコマンドの直後に付くが、名前には含まれない句読点。
 const TRAILING_PUNCTUATION_REGEX = /[.:-]+$/;
 
+// 【補足】LRU（Least Recently Used）キャッシュ: 上限を超えたら最も長く使われていない項目から捨てる。
+// キーは「最初の行か・カーソル位置（変換範囲内のときだけ）・コマンドカタログの ID・行テキスト」。
 const highlightCache = new LRUCache<string, readonly HighlightToken[]>(
   LRU_BUFFER_PERF_CACHE_LIMIT,
 );
@@ -69,6 +76,8 @@ const highlightCache = new LRUCache<string, readonly HighlightToken[]>(
 const commandSetIds = new WeakMap<ReadonlySet<string>, number>();
 let nextCommandSetId = 0;
 
+// 【補足】WeakMap はキーのオブジェクトが不要になれば自動的に GC される Map（Java の WeakHashMap に近い）。
+// カタログ（Set）ごとに連番 ID を振り、キャッシュキーに含める。カタログが無ければ 'NK'。
 function commandSetCacheKey(
   knownCommands: ReadonlySet<string> | undefined,
 ): string {
@@ -111,6 +120,13 @@ function resolveMidLineCommand(
   return null;
 }
 
+// 【補足】入力欄の 1 行（論理行）をトークン列に分解する。
+// - index: 何行目か（0 = 最初の行）。行頭の /command をコマンド扱いするのは最初の行だけ。
+// - transformations: 貼り付けや画像のプレースホルダーなど、表示上は折りたたまれる範囲（text-buffer.ts の Transformation）。
+// - cursorCol: カーソル位置。カーソルが変換範囲の中にあると、折りたたみ表示（collapsedText）ではなく
+//   元のテキスト（logicalText）を見せて編集できるようにする。
+// - knownCommands: 行の途中に出てくる /xxx がコマンドかどうかを判定するためのコマンド名の集合。
+// 処理の流れ: 変換範囲を開始位置順に並べ、その間の通常テキストは正規表現で分解し、変換範囲自体は 'file' トークンにする。
 export function parseInputForHighlighting(
   text: string,
   index: number,
@@ -132,6 +148,8 @@ export function parseInputForHighlighting(
   const cached = highlightCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
+  // 【補足】'g' フラグ付きの正規表現は lastIndex（前回の検索終了位置）を内部に持つ状態付きオブジェクトなので、
+  // 使い回す前に必ず 0 に戻す。戻さないと前回の続きから検索して一致を取りこぼす。
   HIGHLIGHT_REGEX.lastIndex = 0;
 
   if (!text) {
@@ -230,6 +248,10 @@ export function parseInputForHighlighting(
   return tokens;
 }
 
+// 【補足】トークン列から、表示する範囲 [sliceStart, sliceEnd)（コードポイント単位）だけを切り出す。
+// 長い行を端末幅で折り返したり横スクロールしたりするときに、見えている部分の色分けを得るため。
+// 位置は文字列の length（UTF-16 単位）ではなく cpLen/cpSlice（Unicode コードポイント単位）で数え、
+// 絵文字などのサロゲートペアを途中で割らないようにしている。同じ種類のトークンが続けば 1 つに結合する。
 export function parseSegmentsFromTokens(
   tokens: readonly HighlightToken[],
   sliceStart: number,

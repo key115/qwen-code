@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: execution-worker.ts（実行ワーカープロセス本体）の単体テスト。
+// 実行ワーカーは、コンテナ等の隔離環境の中で動き、ホスト（container-execution-environment.ts）から
+// stdin に 1 行 1 JSON で届くツール実行要求を処理して stdout に 1 行 1 JSON で返す。
+// 前半のテストは createExecutionWorkerEnvironment() で作った実物の環境で実際のツール
+// （write_file / glob / shell / read_file）を動かし、ホストから渡した設定がワーカー側で正しく反映されるかを検証する。
+// 最後のテストは runExecutionWorker() の通信プロトコル（並行要求、途中経過の送信、id 指定の取り消し、
+// 入力終了時の後始末）を、モックの環境と PassThrough ストリームで検証する。
 import { PassThrough } from 'node:stream';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -21,7 +28,7 @@ import {
 } from './execution-worker.js';
 import { ToolNames } from '../tools/tool-names.js';
 
-/** Prepares one tool call and executes it under the same signal. */
+/** Prepares one tool call and executes it under the same signal. （1 つのツール呼び出しを準備（prepare）し、同じ中断シグナルで実行（execute）するヘルパー） */
 async function run(
   environment: ExecutionEnvironment,
   id: string,
@@ -33,7 +40,13 @@ async function run(
   return environment.execute(id, signal);
 }
 
+// 【補足】it.each の各テストは「ホスト側の設定がワーカー内でも同じ意味で効くこと」を確認する。
+// ワーカーは別プロセスで最小構成の Config を組み立て直すため、設定の受け渡し漏れが起きやすい。
 describe('execution worker protocol', () => {
+  // 【補足】ワーカーではアーティファクト登録（record_as_artifact）を主張しないこと。旧来の有効化用
+  // 環境変数 QWEN_CODE_ENABLE_ARTIFACT が設定されていても、結果に「アーティファクトとして記録した」と
+  // 書かず artifacts も返さない（ワーカー側には登録先が無いため、LLM に誤った報告をしないように）。
+  // また、ワーカーが process.env を書き換えて副作用を残さないことも確認する。vi.stubEnv で環境変数を一時的に差し替えている。
   it.each([undefined, '1'])(
     'does not claim artifact registration with legacy enable override %s',
     async (enableOverride) => {
@@ -71,6 +84,9 @@ describe('execution worker protocol', () => {
     },
   );
 
+  // 【補足】ホストから渡したファイルフィルタ設定（customIgnoreFiles）と既定のファイルエンコーディング
+  // （utf-8-bom）がワーカー内のツールに反映されること。glob で hidden.txt が除外され、
+  // 新規ファイルの先頭に BOM（EF BB BF）が付くことで確認する。
   it('preserves custom ignore rules and the encoding of newly written files', async () => {
     const workspace = await mkdtemp(join(tmpdir(), 'execution-config-'));
     const environment = createExecutionWorkerEnvironment({
@@ -111,6 +127,12 @@ describe('execution worker protocol', () => {
     }
   });
 
+  // 【補足】シェル出力の切り詰め閾値の 3 パターン:
+  //   - undefined: 既定の閾値が効き、35,000 文字の出力はファイルに退避（persistedOutputFiles）される
+  //   - 0: 切り詰め無効なので全文が llmContent に入る
+  //   - 40000: 明示的な閾値を超えないので全文が入る
+  // JSON.parse(JSON.stringify(...)) で一度シリアライズするのは、プロセス間で JSON として渡される実際の
+  // 経路を模すため（undefined のプロパティは JSON 化で消える）。
   it.each([undefined, 0, 40000])(
     'preserves default, disabled and explicit shell truncation (threshold=%s)',
     async (threshold) => {
@@ -148,6 +170,9 @@ describe('execution worker protocol', () => {
     },
   );
 
+  // 【補足】インストール用ワーカー（別セッション）が出力ディレクトリへ退避したログファイルを、
+  // そのワーカーが終了（dispose）した後でも、主ワーカーの read_file で読めること。
+  // 退避ファイルがワーカー終了時に消されたり、主ワーカーから読めない場所に置かれたりしないことの確認。
   it('keeps installation output readable by the primary worker after installation exits', async () => {
     const root = await mkdtemp(join(tmpdir(), 'execution-output-'));
     const workspace = join(root, 'workspace');
@@ -191,6 +216,13 @@ describe('execution worker protocol', () => {
     }
   }, 20_000);
 
+  // 【補足】runExecutionWorker のプロトコル検証。ExecutionEnvironment はすべて vi.fn() のモックで、
+  // execute だけが id に応じて振る舞いを変える（long: abort されるまで待つ / short: 成功 / bad: 例外）。
+  // 手順:
+  //   1. 3 つの要求 a/b/c を同時に送る（応答を待たずに並行処理されることの確認）
+  //   2. a の途中経過（update）を受け取ったら `{ cancel: 'a' }` を送り、a だけが取り消されることを確認
+  //   3. b は成功結果、c はエラー文字列として返ること（要求同士が干渉しない）
+  //   4. input.end() で入力を閉じると runExecutionWorker が終わり、dispose が 1 回呼ばれること
   it('keeps requests isolated, streams output, cancels by request ID, and disposes on EOF', async () => {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -218,6 +250,8 @@ describe('execution worker protocol', () => {
         return { llmContent: `done:${id}`, returnDisplay: `done:${id}` };
       }),
     };
+    // 【補足】waiting は要求 id → 応答待ちの resolve 関数。output に届いた行を JSON として解析し、
+    // update を含む行は途中経過として集め、それ以外は最終応答として対応する Promise を解決する。
     const waiting = new Map<string, (reply: ExecutionWorkerReply) => void>();
     const updates: ExecutionWorkerReply[] = [];
     let buffered = '';

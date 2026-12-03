@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: macOS で「今どの修飾キー（Shift/Ctrl/Alt/Cmd）が押されているか」を
+// OS に直接問い合わせるネイティブアドオン（native-modifiers/modifiers.c をビルドした modifiers.node）の
+// ラッパー。Terminal.app は Shift+Enter を通常の Enter と同じバイト列で送るため、端末入力だけでは
+// 区別できない。そこで Enter を受け取った瞬間に Shift が押されているかを OS に聞いて判別する。
+// 呼び出し元: ui/contexts/KeypressContext.tsx（prewarm と isModifierPressed）、
+// ui/constants/shortcuts.ts と ui/utils/terminalSetup.ts（利用可否の判定）。
+// macOS 以外・読み込み失敗時は常に「押されていない」を返し、機能を無効化するだけでエラーにはしない。
+
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,12 +30,15 @@ export interface ModifierState {
   cmd: boolean;
 }
 
+// 【補足】ネイティブアドオンが公開している関数の形。prewarm は初回問い合わせの遅延（権限確認や
+// ライブラリ初期化）をキー入力前に済ませておくためのもの。
 interface NativeModifierBinding {
   isModifierPressed(modifier: ModifierName): boolean;
   getModifiers(): ModifierState;
   prewarm(): void;
 }
 
+// 【補足】nativeBinding は 3 状態のキャッシュ: undefined = 未ロード、null = 利用不可、それ以外 = ロード済み。
 const requireFromHere = createRequire(import.meta.url);
 let nativeBinding: NativeModifierBinding | null | undefined;
 
@@ -39,6 +50,9 @@ function nativeRelativePath(): string {
   );
 }
 
+// 【補足】アドオンファイルを探す候補パスを優先順に並べる:
+// 1. Bun の単体バイナリとして配布されている場合、ネイティブ部分を展開したディレクトリ配下。
+// 2. ソース実行・npm 公開版の場合、このファイルからの相対パス（src/native-modifiers または dist/src/native-modifiers）。
 function nativeBindingCandidates(): string[] {
   const relativePath = nativeRelativePath();
   const candidates: string[] = [];
@@ -66,6 +80,8 @@ function nativeBindingCandidates(): string[] {
   return candidates;
 }
 
+// 【補足】require した結果が期待どおりの関数を持つかを実行時に確認する型ガード。
+// 戻り値の `candidate is NativeModifierBinding` により、true の場合 TypeScript が型を絞り込む。
 function isNativeModifierBinding(
   candidate: unknown,
 ): candidate is NativeModifierBinding {
@@ -85,6 +101,8 @@ function getNativeBinding(): NativeModifierBinding | null {
     return nativeBinding;
   }
 
+  // 【補足】候補を順に試し、最初に読み込めたものを採用する。全滅したら null をキャッシュして
+  // 以後は再試行しない（キー入力のたびにファイル探索するのを避ける）。
   let lastError: unknown;
   for (const candidatePath of nativeBindingCandidates()) {
     try {
@@ -107,6 +125,8 @@ function getNativeBinding(): NativeModifierBinding | null {
   return nativeBinding;
 }
 
+// 【補足】ネイティブ呼び出しが一度でも例外を投げたら、このプロセスの間は機能を無効化する。
+// 壊れた状態で毎キー入力ごとに例外とログが出続けるのを防ぐため。
 function disableBindingAfterError(action: string, error: unknown): void {
   nativeBinding = null;
   runLogger.debug(
@@ -129,10 +149,12 @@ export function prewarmNativeModifierDetector(): boolean {
   }
 }
 
+// 【補足】ネイティブ検出が使えるか。ショートカット案内で Shift+Enter を表示するかの判断などに使う。
 export function isNativeModifierDetectionAvailable(): boolean {
   return getNativeBinding() !== null;
 }
 
+// 【補足】指定した修飾キーが今押されているか。KeypressContext.tsx が Enter 受信時に Shift を確認する。
 export function isModifierPressed(modifier: ModifierName): boolean {
   const binding = getNativeBinding();
   if (!binding) return false;
@@ -144,6 +166,7 @@ export function isModifierPressed(modifier: ModifierName): boolean {
   }
 }
 
+// 【補足】全修飾キーの状態をまとめて返す。利用不可なら null。
 export function getPressedModifiers(): ModifierState | null {
   const binding = getNativeBinding();
   if (!binding) return null;

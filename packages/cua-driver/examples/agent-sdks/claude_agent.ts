@@ -1,4 +1,12 @@
-/** Run a Claude Agent SDK desktop task through native Cua tools or MCP. */
+/** Run a Claude Agent SDK desktop task through native Cua tools or MCP. （Claude Agent SDK を使い、ネイティブ Cua ツールまたは MCP 経由でデスクトップ操作タスクを実行する） */
+
+// 【補足】このファイルの役割: claude_agent.py の TypeScript 版。Cua Driver（画面キャプチャ・クリック・
+// キー入力などデスクトップ操作を提供するドライバ）を Claude Agent SDK から使うサンプル。
+//   - native 経路: native-tools.ts の NativeDesktopTools（同一プロセスの @qwen-code/cua-sdk）を
+//     createSdkMcpServer で SDK 内蔵 MCP サーバーのツールとして公開する。
+//   - mcp 経路: `qwen-cua-driver mcp` を子プロセス（stdio の MCP サーバー）として起動する。
+// 実行例: `npm run claude -- --route native "<task>"`（README.md 参照）。
+// 【補足】ファイル末尾でトップレベル await（ESM のモジュール直下での await）を使って実行している。
 
 import {
   createSdkMcpServer,
@@ -12,6 +20,9 @@ import { z } from 'zod';
 import { NativeDesktopTools } from './native-tools.js';
 
 type Route = 'native' | 'mcp';
+
+// 【補足】コマンドライン引数から `--route <値>` を取り出し（既定は 'mcp'）、残りを連結してタスク文にする。
+// splice で --route とその値を配列から取り除いてから join している。
 
 function argumentsFromCli(): { route: Route; task: string } {
   const args = process.argv.slice(2);
@@ -30,6 +41,9 @@ function argumentsFromCli(): { route: Route; task: string } {
   return { route, task };
 }
 
+// 【補足】共通のエージェント実行部。query() は非同期イテレータ（AsyncIterable）を返すので、
+// `for await` でストリーム上のメッセージを順に受け取り、type === 'result' の最終結果だけを保持する。
+// subtype が 'success' 以外（上限ターン到達やエラー）なら例外、成功なら結果テキストを表示する。
 async function runAgent(options: Options, prompt: string): Promise<void> {
   let result: SDKResultMessage | undefined;
   for await (const message of query({ prompt, options })) {
@@ -42,6 +56,9 @@ async function runAgent(options: Options, prompt: string): Promise<void> {
   console.log(result.result);
 }
 
+// 【補足】native 経路用: 4 つの操作を tool() で定義し、SDK 内蔵（同一プロセス）MCP サーバー
+// "cua_native" にまとめる。第 3 引数は zod による入力スキーマ（モデルが渡す引数の型検証に使われ、
+// ハンドラーの引数 { x, y } などの型推論にも効く）。
 function nativeServer(runtime: NativeDesktopTools) {
   return createSdkMcpServer({
     name: 'cua_native',
@@ -75,6 +92,9 @@ function nativeServer(runtime: NativeDesktopTools) {
   });
 }
 
+// 【補足】エージェントへのプロンプト。タスクに加え、操作前の観察と操作後の検証、ミューテーションが
+// タイムアウトしたら結果不明として再観察してから判断する（盲目的に再実行しない）、不可逆操作の禁止、
+// を指示する。
 function taskPrompt(task: string, route: Route): string {
   const lifecycle =
     route === 'mcp'
@@ -93,6 +113,9 @@ purchase, send, delete, expose credentials, or perform another irreversible
 action unless the task explicitly requests it. Name anything unverified.`;
 }
 
+// 【補足】native 経路。tools: [] で組み込みツールを無効化し、strictMcpConfig で渡した MCP サーバー以外を
+// 読み込ませず、allowedTools の 4 ツールだけ許可する。permissionMode 'dontAsk' は許可外ツールを
+// 確認なしで拒否するモード。finally で必ずランタイムを閉じる。
 async function runNative(task: string): Promise<void> {
   const runtime = new NativeDesktopTools();
   try {
@@ -118,6 +141,8 @@ async function runNative(task: string): Promise<void> {
   }
 }
 
+// 【補足】mcp 経路。実行ファイルは環境変数 CUA_DRIVER_BIN（無ければ PATH 上の qwen-cua-driver）。
+// `??` は左辺が null/undefined のときだけ右辺を使う演算子（空文字はそのまま使われる）。
 async function runMcp(task: string): Promise<void> {
   const binary = process.env.CUA_DRIVER_BIN ?? 'qwen-cua-driver';
   await runAgent(
@@ -130,6 +155,8 @@ async function runMcp(task: string): Promise<void> {
       strictMcpConfig: true,
       // A bare MCP server name enables all of its tools. Claude does not
       // support wildcard tool-name globs in this allowlist.
+      // MCP サーバー名だけを書くと、そのサーバーの全ツールが有効になる。Claude はこの許可リストで
+      // ツール名のワイルドカード（glob）指定をサポートしていない。
       allowedTools: ['mcp__cua_driver'],
       permissionMode: 'dontAsk',
       maxTurns: 40,

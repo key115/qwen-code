@@ -10,6 +10,12 @@ import { useLayoutEffect } from 'react';
 import { PassThrough } from 'node:stream';
 import { renderSync, useApp } from '../../ink/index.js';
 
+// 【補足】このファイルの役割: React/Ink のコンポーネントを「画面に出す」のではなく、
+// ANSI エスケープコード付きの文字列として取り出すためのユーティリティ。
+// 主な呼び出し元は ui/utils/exportRenderer.tsx（会話履歴を端末向けテキストとして
+// エクスポートする処理）。通常の TUI 描画（ui/AppContainer.tsx 配下）とは別系統で、
+// 実端末を使わずに一度だけ描画して結果の文字列を返す点が特徴。
+
 /**
  * Wrapper component that exits Ink after a single render frame.
  * Uses useLayoutEffect to ensure React's commit phase completes before exiting.
@@ -18,6 +24,9 @@ import { renderSync, useApp } from '../../ink/index.js';
 // useLayoutEffect を使い、React のコミット段階が完了してから終了する。
 function RenderOnceAndExit({ children }: { children: React.ReactNode }) {
   const { exit } = useApp();
+  // 【補足】setTimeout(exit, 0) で終了を次のイベントループに遅らせている。
+  // 同期的に exit() すると、Ink がレイアウト計算と最終フレームの出力（onFrame）を
+  // 終える前にアプリが閉じ、空や途中の出力になるおそれがあるため。
   useLayoutEffect(() => {
     const timer = setTimeout(exit, 0);
     return () => clearTimeout(timer);
@@ -35,6 +44,9 @@ export async function renderToAnsiString(
   node: React.ReactNode,
   columns?: number,
 ): Promise<string> {
+  // 【補足】pendingOutput は直前のフレーム以降にストリームへ書かれた文字の蓄積、
+  // lastFrame は onFrame で確定した最新の完全なフレーム。最終的に lastFrame を返す。
+  // columns を省略すると Ink の既定幅（80 桁）で折り返される。
   let pendingOutput = '';
   let lastFrame = '';
 
@@ -63,6 +75,8 @@ export async function renderToAnsiString(
     },
   });
 
+  // 【補足】RenderOnceAndExit が exit() するまで待ち、finally で Ink インスタンスと
+  // ストリームを必ず破棄する（リスナーやタイマーが残ってプロセスが終わらない事態を防ぐ）。
   try {
     await instance.waitUntilExit();
     // Ignore unmount's terminal cleanup writes and end each exported chunk

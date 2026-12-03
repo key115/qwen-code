@@ -11,6 +11,16 @@ Usage:
     python build_wheel.py [--version VERSION]
 """
 
+# （上の docstring の訳）プラットフォーム別の cua-driver バイナリをダウンロードし、wheel を作るビルドスクリプト。
+# このスクリプトは次を行う:
+#   1. 現在のプラットフォームを判定する
+#   2. GitHub Releases から該当する cua-driver-rs のバイナリをダウンロードする
+#   3. それを src/cua_driver/bin/ に配置する
+#   4. hatchling で wheel をビルドする
+# 使い方: python build_wheel.py [--version VERSION]（ほかに --arch, --skip-download がある）
+# 【補足】ダウンロードしたアーカイブは checksums.txt の SHA256 と照合してから使う（改ざん・破損対策）。
+# 共有ライブラリ（.dylib/.so/.dll）は bin/ ではなく src/cua_driver/ 直下に移す（UniFFI の _native.py が
+# そこから読み込むため【推測】）。wheel タグは環境変数 CUA_DRIVER_WHEEL_TAG 経由で hatch_build.py に渡す。
 import argparse
 import hashlib
 import os
@@ -24,6 +34,8 @@ import zipfile
 from pathlib import Path
 
 
+# 【補足】（docstring の訳）pyproject.toml からラッパーパッケージのバージョンを読む。
+# TOML パーサーを使わず「version = "x.y.z"」の行を文字列処理で探している。
 def get_default_version() -> str:
     """Read the wrapper package version from pyproject.toml."""
     pyproject = Path(__file__).parent / "pyproject.toml"
@@ -34,6 +46,9 @@ def get_default_version() -> str:
     raise RuntimeError(f"Could not read project version from {pyproject}")
 
 
+# 【補足】（docstring の訳）バイナリ選択のためにプラットフォームとアーキテクチャを判定する。
+# arch_override は任意のアーキテクチャ指定（例: 'arm64', 'x86_64', 'universal'）。
+# 戻り値は (OS 名, アーキテクチャ) のタプル。例: ("linux", "x86_64")。macOS は常に ("darwin", "universal")。
 def get_platform_info(arch_override: str = None):
     """Determine platform and architecture for binary selection.
 
@@ -44,6 +59,7 @@ def get_platform_info(arch_override: str = None):
 
     if arch_override:
         # Normalize arch_override to handle common aliases/casing
+        # よくある別名や大文字小文字の違いを吸収するため、arch_override を正規化する
         arch_lower = arch_override.lower()
         if arch_lower in ("x86_64", "amd64", "x64"):
             arch = "x86_64"
@@ -56,6 +72,7 @@ def get_platform_info(arch_override: str = None):
     else:
         machine = platform.machine().lower()
         # Normalize architecture names
+        # アーキテクチャ名を正規化する
         if machine in ("x86_64", "amd64"):
             arch = "x86_64"
         elif machine in ("arm64", "aarch64"):
@@ -64,8 +81,10 @@ def get_platform_info(arch_override: str = None):
             raise ValueError(f"Unsupported architecture: {machine}")
 
     # Map to cua-driver-rs release naming
+    # cua-driver-rs のリリース資産の命名規則に合わせる
     if system == "darwin":
         # macOS uses universal binary
+        # macOS は universal バイナリ（Intel と Apple Silicon の両方を含む）を使う
         return "darwin", "universal"
     elif system == "linux":
         return "linux", arch
@@ -75,13 +94,19 @@ def get_platform_info(arch_override: str = None):
         raise ValueError(f"Unsupported platform: {system}")
 
 
+# 【補足】（docstring の訳）同梱するバイナリのターゲットに対応する Python wheel タグを返す。
+# タグの形式は「Python タグ-ABI タグ-プラットフォームタグ」。py3-none は「Python 3 ならどの版でも可・
+# CPython の C 拡張 ABI に依存しない」を意味し、プラットフォーム部分だけを固定する。
 def get_wheel_tag(platform_name: str, arch: str) -> str:
     """Return the Python wheel tag for the bundled binary target."""
     if platform_name == "darwin":
         # Keep this aligned with the SDK dylib's LC_BUILD_VERSION minimum.
+        # SDK の dylib に記録された最小 macOS バージョン（LC_BUILD_VERSION）と揃えておくこと。
         return "py3-none-macosx_13_0_universal2"
     if platform_name == "linux":
         # Rust Linux release binaries are built in debian:11, whose glibc floor is 2.31.
+        # Rust の Linux 向けリリースバイナリは debian:11 でビルドされており、必要な glibc の下限は 2.31。
+        # 【補足】manylinux_2_31 は「glibc 2.31 以上の Linux で動く」ことを pip に伝えるタグ。
         if arch == "x86_64":
             return "py3-none-manylinux_2_31_x86_64"
         if arch == "arm64":
@@ -95,6 +120,8 @@ def get_wheel_tag(platform_name: str, arch: str) -> str:
     raise ValueError(f"Unsupported wheel target: {platform_name}-{arch}")
 
 
+# 【補足】（docstring の訳）プラットフォームに対応する GitHub リリースの URL と、アーカイブ内の
+# バイナリ名一覧を返す。戻り値は (ダウンロード URL, バイナリ名のリスト)。
 def get_release_url(version: str, platform_name: str, arch: str) -> tuple[str, list[str]]:
     """Get the GitHub release URL and binary names for the platform.
 
@@ -105,6 +132,7 @@ def get_release_url(version: str, platform_name: str, arch: str) -> tuple[str, l
 
     if platform_name == "darwin":
         # Universal binary tarball
+        # universal バイナリの tar.gz
         filename = f"cua-driver-rs-{version}-darwin-universal-binary.tar.gz"
         binary_names = ["qwen-cua-driver", "libcua_driver_sdk.dylib"]
     elif platform_name == "linux":
@@ -113,6 +141,8 @@ def get_release_url(version: str, platform_name: str, arch: str) -> tuple[str, l
     elif platform_name == "windows":
         filename = f"cua-driver-rs-{version}-windows-{arch}-binary.zip"
         # Windows includes both main executable and UIAccess worker
+        # Windows 版にはメイン実行ファイルと UIAccess ワーカーの両方が含まれる
+        # 【補足】UIAccess は、権限の高いウィンドウにも入力を送るための Windows の仕組み【推測】。
         binary_names = [
             "qwen-cua-driver.exe",
             "qwen-cua-driver-uia.exe",
@@ -124,6 +154,8 @@ def get_release_url(version: str, platform_name: str, arch: str) -> tuple[str, l
     return f"{base_url}/{filename}", binary_names
 
 
+# 【補足】（docstring の訳）ファイルが期待する SHA256 ハッシュと一致するか検証する。
+# 8KB ずつ読んでハッシュを更新するので、大きなファイルでもメモリを使い過ぎない。不一致なら ValueError。
 def verify_sha256(file_path: Path, expected_sha256: str) -> None:
     """Verify file matches expected SHA256 hash."""
     h = hashlib.sha256()
@@ -137,6 +169,8 @@ def verify_sha256(file_path: Path, expected_sha256: str) -> None:
         )
 
 
+# 【補足】（docstring の訳）GitHub リリースの checksums.txt を取得・解析する。
+# 「<SHA256>  <ファイル名>」形式の行から archive_name に一致するものを探してハッシュを返す。
 def get_expected_sha256(version: str, archive_name: str) -> str:
     """Fetch and parse checksums.txt from GitHub release."""
     checksums_url = f"https://github.com/QwenLM/qwen-code/releases/download/cua-driver-rs-v{version}/checksums.txt"
@@ -149,9 +183,11 @@ def get_expected_sha256(version: str, archive_name: str) -> str:
         for line in content.splitlines():
             line = line.strip()
             # Skip empty lines, comments, and headers
+            # 空行・コメント・見出し（Markdown のコードフェンスを含む）を読み飛ばす
             if not line or line.startswith("#") or "Checksums" in line or line.startswith("```"):
                 continue
             # Parse "SHA256  filename" format
+            # 「SHA256  ファイル名」形式を解析する
             parts = line.split()
             if len(parts) >= 2:
                 sha, name = parts[0], parts[-1]
@@ -163,6 +199,9 @@ def get_expected_sha256(version: str, archive_name: str) -> str:
         raise RuntimeError(f"Failed to fetch or parse checksums: {e}")
 
 
+# 【補足】（docstring の訳）進捗を表示しながらファイルをダウンロードし、SHA256 を検証する。
+# 失敗（検証失敗を含む）時は途中のファイルを削除してから RuntimeError を投げる。
+# 壊れたファイルが残ると、次回実行時に「キャッシュ済み」として使われてしまうため。
 def download_file(url: str, dest: Path, expected_sha256: str) -> None:
     """Download a file with progress indication and SHA256 verification."""
     print(f"Downloading {url}...")
@@ -187,6 +226,7 @@ def download_file(url: str, dest: Path, expected_sha256: str) -> None:
         print(f"\nDownloaded to {dest}")
 
         # Verify SHA256
+        # SHA256 を検証する
         print("Verifying SHA256 checksum...")
         verify_sha256(dest, expected_sha256)
         print("[OK] Checksum verified")
@@ -197,6 +237,9 @@ def download_file(url: str, dest: Path, expected_sha256: str) -> None:
         raise RuntimeError(f"Failed to download {url}: {e}")
 
 
+# 【補足】（docstring の訳）アーカイブからバイナリを取り出す。archive_path はアーカイブのパス、
+# binary_names は取り出すバイナリ名の一覧、dest_dir は展開先。戻り値は展開したバイナリのパス一覧。
+# zip（Windows）は名前の完全一致または末尾一致で探し、tar.gz はルート直下にある前提で取り出す。
 def extract_binaries(archive_path: Path, binary_names: list[str], dest_dir: Path) -> list[Path]:
     """Extract the binaries from the archive.
 
@@ -216,8 +259,12 @@ def extract_binaries(archive_path: Path, binary_names: list[str], dest_dir: Path
             for binary_name in binary_names:
                 dest_path = dest_dir / binary_name
                 # Find the binary in the zip (exact match or ends with /<binary_name>)
+                # zip 内のバイナリを探す（完全一致、または /<binary_name> で終わるパス）
+                # 【補足】下の for ... else は Python 特有の構文: break せずにループが終わったときだけ
+                # else 節が実行される。つまり見つからなければ ValueError になる。
                 for name in zf.namelist():
                     # Match exact name or path ending with /binary_name
+                    # 名前の完全一致、または /binary_name で終わるパスに一致させる
                     if name == binary_name or name.endswith(f"/{binary_name}"):
                         with zf.open(name) as src, open(dest_path, "wb") as dst:
                             shutil.copyfileobj(src, dst)
@@ -228,15 +275,18 @@ def extract_binaries(archive_path: Path, binary_names: list[str], dest_dir: Path
                     raise ValueError(f"Binary {binary_name} not found in {archive_path}")
     else:
         # .tar.gz
+        # .tar.gz の場合
         with tarfile.open(archive_path, "r:gz") as tf:
             for binary_name in binary_names:
                 # The -binary tarballs have the binary at the root
+                # 「-binary」付きの tarball はバイナリをルート直下に持っている
                 tf.extract(binary_name, dest_dir)
                 dest_path = dest_dir / binary_name
                 extracted_paths.append(dest_path)
                 print(f"Extracted binary to {dest_path}")
 
     # Make executable on Unix
+    # Unix 系では実行権限を付ける
     if sys.platform != "win32":
         for path in extracted_paths:
             os.chmod(path, 0o755)
@@ -244,6 +294,10 @@ def extract_binaries(archive_path: Path, binary_names: list[str], dest_dir: Path
     return extracted_paths
 
 
+# 【補足】（docstring の訳）hatchling で wheel をビルドする。package_dir は pyproject.toml のある
+# ディレクトリ、wheel_tag は書き込むプラットフォーム固有の wheel タグ、target_arch はクロスコンパイル時の
+# ターゲットアーキテクチャ（x86_64, arm64）。
+# 実体は `python -m build --wheel` をサブプロセスで実行し、環境変数でタグを hatch_build.py に渡す。
 def build_wheel(package_dir: Path, wheel_tag: str, target_arch: str = None) -> None:
     """Build the wheel using hatchling.
 
@@ -258,16 +312,20 @@ def build_wheel(package_dir: Path, wheel_tag: str, target_arch: str = None) -> N
     env["CUA_DRIVER_WHEEL_TAG"] = wheel_tag
 
     # Set platform tag override for cross-compilation
+    # クロスコンパイル用にプラットフォームタグの上書きを設定する
     if target_arch:
         system = platform.system().lower()
         if system == "windows":
             # Override wheel platform tag for Windows cross-compilation
+            # Windows でのクロスコンパイル用に wheel のプラットフォームタグを上書きする
             if target_arch == "arm64":
                 env["_PYTHON_HOST_PLATFORM"] = "win-arm64"
             elif target_arch == "x86_64":
                 env["_PYTHON_HOST_PLATFORM"] = "win-amd64"
         # Linux and macOS don't need overrides for our use case
         # (macOS uses universal binary, Linux builds on native arch)
+        # Linux と macOS は、ここでの用途では上書き不要
+        # （macOS は universal バイナリ、Linux はネイティブのアーキテクチャ上でビルドするため）
 
     subprocess.run(
         [sys.executable, "-m", "build", "--wheel"],
@@ -278,6 +336,13 @@ def build_wheel(package_dir: Path, wheel_tag: str, target_arch: str = None) -> N
     print("Wheel built successfully!")
 
 
+# 【補足】処理の流れ:
+#   1. 引数解析（--version 省略時は pyproject.toml のバージョン）。
+#   2. プラットフォーム判定と wheel タグ決定。
+#   3. --skip-download でなければ、チェックサム取得 → ダウンロード（キャッシュがあれば再検証）→ 展開、
+#      共有ライブラリを src/cua_driver/ 直下へ移動。
+#   4. メインバイナリと共有ライブラリの存在を確認（無ければ FileNotFoundError）。
+#   5. wheel をビルド。
 def main():
     parser = argparse.ArgumentParser(description="Build cua-driver Python wheel with bundled binary")
     parser.add_argument(
@@ -297,6 +362,7 @@ def main():
     version = args.version or get_default_version()
 
     # Determine paths
+    # 各種パスを決める
     script_dir = Path(__file__).parent
     bin_dir = script_dir / "src" / "cua_driver" / "bin"
     download_dir = script_dir / "downloads"
@@ -306,6 +372,7 @@ def main():
 
     if not args.skip_download:
         # Get platform info and download URL
+        # プラットフォーム情報とダウンロード URL を得る
         print(f"Building for {platform_name}-{arch}")
 
         url, binary_names = get_release_url(version, platform_name, arch)
@@ -313,19 +380,24 @@ def main():
         archive_path = download_dir / archive_name
 
         # Get expected SHA256 from checksums.txt
+        # checksums.txt から期待される SHA256 を得る
         expected_sha256 = get_expected_sha256(version, archive_name)
 
         # Download the release archive (or verify cached)
+        # リリースアーカイブをダウンロードする（キャッシュ済みならそれを検証する）
         if not archive_path.exists():
             download_file(url, archive_path, expected_sha256)
         else:
             print(f"Using cached archive: {archive_path}")
             # Verify cached archive too
+            # キャッシュ済みのアーカイブも検証する
             print("Verifying cached archive SHA256...")
             verify_sha256(archive_path, expected_sha256)
             print("[OK] Cached archive checksum verified")
 
         # Extract binaries
+        # バイナリを展開する
+        # 【補足】展開結果から共有ライブラリ（拡張子 .dylib/.so/.dll）を 1 つ選び、パッケージ直下へ移す。
         extracted = extract_binaries(archive_path, binary_names, bin_dir)
         native_library = next(
             path for path in extracted if path.suffix in {".dylib", ".so", ".dll"}
@@ -335,6 +407,7 @@ def main():
         print("Skipping download (using existing binary)")
 
     # Verify main binary exists
+    # メインのバイナリが存在することを確認する
     expected_binary = "qwen-cua-driver.exe" if sys.platform == "win32" else "qwen-cua-driver"
     binary_path = bin_dir / expected_binary
     if not binary_path.exists():
@@ -359,12 +432,14 @@ def main():
     print(f"Binary size: {binary_path.stat().st_size / 1024 / 1024:.2f} MB")
 
     # List all binaries in bin directory
+    # bin ディレクトリ内の全バイナリを一覧表示する
     print(f"\nAll binaries in {bin_dir}:")
     for binary in bin_dir.iterdir():
         if binary.is_file():
             print(f"  - {binary.name} ({binary.stat().st_size / 1024 / 1024:.2f} MB)")
 
     # Build the wheel (pass target arch for cross-compilation)
+    # wheel をビルドする（クロスコンパイル用にターゲットのアーキテクチャを渡す）
     build_wheel(script_dir, wheel_tag, target_arch=arch)
 
 

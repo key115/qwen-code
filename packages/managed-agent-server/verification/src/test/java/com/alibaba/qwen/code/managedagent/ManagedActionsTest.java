@@ -89,6 +89,19 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: 「Action（アクション）」の公開 API と WebShell API を総合的に検証する Spring Boot テスト。
+// Action とは、エージェントのターン中に人間の判断が必要になったときに作られる待ち状態の要求のこと。
+//   - ツール承認（tool_approval_*）: write_file 等を実行してよいか allow/deny を求める
+//   - 質問（ask_user_question）: 選択肢付きの質問に回答を求める
+// 主な流れ:
+//   1. Harness がジャーナルに action イベント（state=requested）をコミットする（テストでは ActionJournal.change() で代用）。
+//   2. JdbcManagedActionStore がそれを ma_session_record に射影し、一覧/詳細 API で見えるようになる。
+//   3. 利用者が POST .../actions/{id}/responses（公開 API）または /api/agent/web-shell/v1/actions/respond で回答する。
+//      回答は非同期の操作（operation, 202 Accepted）として受け付けられる。
+//   4. ActionResponseCoordinator がその操作を Harness へ配送（HarnessConnector.resolveAction）し、
+//      ジャーナルに decided などの結果が記録されたら操作を COMPLETED/FAILED にする。
+// ここでは Harness をモック（createHarness）にし、テストごとに resolveAction の振る舞いを responses マップで差し替える。
+// DB は既定で H2、システムプロパティ d6b.mysql.* を渡すと実 MySQL で実行できる。
 @SpringBootTest(
         properties = {
             "spring.datasource.url=${d6b.mysql.url:jdbc:h2:mem:managed-actions;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE}",
@@ -133,6 +146,8 @@ class ManagedActionsTest {
         logged.stop();
     }
 
+    // 【補足】ManagedAgentStore を、Workspace のファイル操作を有効にした設定で作り直して差し替える（@Primary で優先させる）。
+    // 本番設定のままだとワークスペース関連の分岐（shell プロファイルなど）を検証できないため。
     @TestConfiguration
     static class Configuration {
         @Bean @Primary
@@ -151,8 +166,13 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】Action ID → resolveAction が呼ばれたときの振る舞い。テストごとに「成功させる」「一時エラーを投げる」などを登録する。
+    // 配送は別スレッドで行われるため、スレッドセーフな ConcurrentHashMap を使う。
     private static final Map<String, Answer<Void>> responses = new ConcurrentHashMap<>();
 
+    // 【補足】@TestBean(methodName = "createHarness") から呼ばれ、HarnessConnector の Bean をこのモックに置き換える。
+    // isAvailable は常に true、resolveAction は responses に登録された Answer を実行（未登録なら何もしない）、
+    // それ以外のメソッドは Mockito の既定値を返す。
     static HarnessConnector createHarness() {
         return mock(
                 HarnessConnector.class,
@@ -168,6 +188,13 @@ class ManagedActionsTest {
                 });
     }
 
+    // 【補足】質問型 Action（ask_user_question）の一連の流れを検証する:
+    //   - 公開 API（snake_case）と WebShell API（camelCase）の両方で同じ質問内容が見える（同名ラベルでも option id は q1o1/q1o2 で区別）
+    //   - 作成者以外（other）は 403、別テナントからは 404、存在しない選択肢は 400
+    //   - 正しい回答は 1 回だけ Harness に配送され、WebShell 経由で同じ冪等キーを送っても再配送されず同じ操作 ID が返る
+    //   - 同じ冪等キーで内容を変えると 409 idempotency_conflict
+    // 配送モックがジャーナルに decided を書いた後で例外を投げるのは、「回答は届いたが応答が失われた」状況の再現。
+    // それでもジャーナルに記録済みの結果をもとに操作が COMPLETED になることを確かめている。
     @Test
     void structuredQuestionsSurviveRefreshAndReplayAcrossPublicAndWebShell() throws Exception {
         String tenant = tenant();
@@ -230,6 +257,7 @@ class ManagedActionsTest {
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.error.code").value("idempotency_conflict"));
     }
 
+    // 【補足】キャンセル済み・期限切れ（終端状態）の質問に回答しようとすると 409 になり、状態も変わらないことを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"cancelled", "expired"})
     void terminalQuestionsCannotInventAnAnswer(String state) throws Exception {
@@ -253,6 +281,10 @@ class ManagedActionsTest {
         assertThat(actions.find(tenant, session, journal.id).orElseThrow().state()).isEqualTo(state);
     }
 
+    // 【補足】子エージェント（サブエージェント）のセッションを持つ親セッションで include_children=true を指定すると、
+    // 直接の子セッションの Action も一覧に含まれることを検証する。
+    // カーソルはスコープ（どのセッションか・include_children の有無）に束縛され、別スコープで使うと 400。
+    // また子セッションの Action に親セッションのパスから回答しようとすると 404 になる。
     @Test
     void aggregatesDirectChildActionsWithOwnerAndScopeBoundPagination() throws Exception {
         String tenant = tenant();
@@ -294,6 +326,9 @@ class ManagedActionsTest {
                 .andExpect(status().isNotFound());
     }
 
+    // 【補足】作成時刻が同じ（タイ）Action が複数の子セッションにある場合でも、limit を 1〜全件まで変えて
+    // ページをたどったとき、重複も欠落もなく常に同じ順序（作成時刻の降順、同時刻ならセッション ID・Action ID の降順）で
+    // 全件を取得できることを検証する。
     @Test
     void pagesMultipleChildActionsAcrossSessionAndActionTies() throws Exception {
         String tenant = tenant();
@@ -343,6 +378,10 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】一覧取得 1 回につき、関係する各セッションの読み取り権限チェック（requireReadableSession）が
+    // ちょうど 1 回ずつ行われることを、本物に委譲するモック（delegatesTo）で数えて検証する。
+    // その後、子セッションの 1 つを別の所有者専用に変更すると、一覧全体が 404 session_not_found になる
+    // （読めない子の Action だけ黙って除外すると、存在の有無が漏れたり件数が不正確になるため）。
     @ParameterizedTest
     @ValueSource(ints = {2, 4, 5})
     void authorizesEachDistinctChildOncePerRequestAndRejectsRevokedAccess(int limit) throws Exception {
@@ -393,6 +432,8 @@ class ManagedActionsTest {
                 .andExpect(status().isNotFound()).andExpect(jsonPath("$.error.code").value("session_not_found"));
     }
 
+    // 【補足】子の集約に、親子関係のない別セッション（other）の Action が混ざらないことを、
+    // ストア直接呼び出し（listWithChildren）と HTTP API の両方で確認する。
     @Test
     void childAggregationDoesNotJoinActionsFromAnotherScope() throws Exception {
         String tenant = tenant();
@@ -418,6 +459,10 @@ class ManagedActionsTest {
         assertThat(page.path("has_more").asBoolean()).isFalse();
     }
 
+    // 【補足】承認待ちのツール入力（引数）のプレビュー表示を検証する。プレビュー対象のツールごとに、保存された
+    // 入力 JSON が空白や表記（1e2、\u4e2d など）も含めてそのまま（exact）表示され、truncated=false、
+    // byteLength が UTF-8 バイト数と一致することを、公開/WebShell の一覧・詳細の 4 つのビューすべてで確認する。
+    // 承認者が「何を許可しようとしているか」を正確に見られることが目的。
     @ParameterizedTest
     @ValueSource(strings = {"web_fetch", "read_file", "write_file", "edit", "run_shell_command",
             "todo_write", "loop_wakeup", "cron_create", "cron_list", "cron_delete", "context_search", "context_remember", "context_get", "context_forget",
@@ -468,6 +513,10 @@ class ManagedActionsTest {
                 .andExpect(status().isNotFound());
     }
 
+    // 【補足】プレビューの上限は 8192 バイト（UTF-8）。境界の 3 パターンを検証する:
+    //   exact: ちょうど 8192 バイト → 全文表示、truncated=false
+    //   ascii-over: 8193 バイト → 8192 バイトで切り詰め、truncated=true
+    //   multibyte: 8192 バイト目が絵文字（4 バイト）の途中 → 文字を壊さないよう 8191 バイトで切る
     @Test
     void boundsInputByUtf8BytesWithoutSplittingCodePoints() throws Exception {
         String prefix = "{\"toolName\":\"write_file\",\"input\":{\"file_path\":\"notes.md\",\"content\":\"";
@@ -497,6 +546,10 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】入力リソース（inputRef が指す ma_resource）が欠落・不正・破損していても、Action の読み取り自体は
+    // 失敗せず、プレビューだけを省略することを検証する。fault の種類は参照側の改ざん（missing/kind/digest など）と
+    // リソース側の破損（corrupt/unreferenced/null-bytes）。corruptOptions() で射影済みの options_json を書き換えて
+    // 「コミット後に壊れた」状態を作る。承認画面全体が開けなくなると、利用者がターンを進められなくなるため。
     @Test
     void missingInvalidAndCorruptInputNeverFailsTheActionRead() throws Exception {
         for (String fault : List.of("missing", "null", "scalar", "shape", "kind", "version", "length", "digest",
@@ -559,6 +612,8 @@ class ManagedActionsTest {
         assertThat(logged.list).isEmpty();
     }
 
+    // 【補足】他セッション・他テナントの入力リソースを inputRef で指して秘密の内容を覗く攻撃を防ぐことを検証する。
+    // コミット時に指した場合は managed_session_resource_missing で拒否され、射影後に書き換えた場合はプレビューが出ない。
     @Test
     void refusesCrossSessionAndCrossTenantInputReferences() throws Exception {
         for (boolean otherTenant : List.of(false, true)) {
@@ -585,6 +640,9 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】入力ラッパー（harnessSessionId/runtimeSessionId/payloadJson）の形が不正な場合や、
+    // 内部用の MCP 呼び出し（managed_mcp_call: 内部の認可情報を含む）の入力は、プレビューを出さないことを検証する。
+    // 不正な UTF-8、空、対になっていないサロゲート（\uD800）、重複キー、ツール名の不一致などを網羅する。
     @Test
     void omitsMalformedPayloadsAndInternalMcpInputs() throws Exception {
         for (String fault : List.of("session", "runtime", "extra", "json", "duplicate", "tool",
@@ -620,6 +678,9 @@ class ManagedActionsTest {
                 // decodes it into an unpaired surrogate inside payloadJson: the
                 // wrapper stays valid UTF-8 while the payload text no longer
                 // round-trips through it, which is what the reader must reject.
+                // エスケープはラッパー側のバイト列に置く必要がある。そうすると readJson がそれを payloadJson 内の
+                // 対になっていないサロゲートとしてデコードする。ラッパー自体は正しい UTF-8 のままだが、
+                // ペイロードの文字列はラッパーを往復させると元に戻らなくなる。読み取り側はこれを拒否しなければならない。
                 bytes = ("{\"harnessSessionId\":\"" + session + "\",\"runtimeSessionId\":\"runtime-actions\","
                                 + "\"payloadJson\":\"{\\\"toolName\\\":\\\"write_file\\\","
                                 + "\\\"input\\\":{\\\"content\\\":\\\"\\uD800\\\"}}\"}")
@@ -634,6 +695,9 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】Action の options（v: スキーマバージョン、inputRef など）が不正な場合、コミット自体が
+    // managed_session_action_rejected（参照先が存在しない場合のみ managed_session_resource_missing）で拒否され、
+    // 射影されないことを検証する。読み取り時の寛容さ（上のテスト）とは対照的に、書き込み時は厳格に検証する。
     @Test
     void stillRejectsUnknownOptionsVersionsAndFields() throws Exception {
         for (String fault : List.of("oldExtra", "missingRef", "version", "extra", "danglingRef",
@@ -675,6 +739,8 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】入力参照付きの Action に allow/deny で回答し、操作が COMPLETED になった後の詳細表示を検証する。
+    // 終端状態ではプレビューを出さず、decision_receipt_id（決定の受領 ID）が付き、OpenAPI スキーマに適合する。
     @ParameterizedTest
     @ValueSource(strings = {"allow", "deny"})
     void answersV2WithTheExistingPolicyAndKeepsTerminalDetail(String option) throws Exception {
@@ -698,6 +764,9 @@ class ManagedActionsTest {
         assertThat(OpenApiContract.load().validate("/components/schemas/PublicAction", terminal)).isEmpty();
     }
 
+    // 【補足】ワークスペースのストレージが移行中（フェンス fence が要求された状態）の間は、新しい回答を HTTP の入口で
+    // 409 workspace_unavailable（retryable=false）として拒否し、操作も作らないことを検証する。
+    // フェンス解除（ma_storage 行の削除）後は同じ冪等キーで受け付けられる。
     @Test
     void refusesNewActionResponsesAtTheHttpBoundaryDuringMigration() throws Exception {
         String tenant = tenant();
@@ -733,6 +802,9 @@ class ManagedActionsTest {
                 .content(response("allow"))).andExpect(status().isAccepted());
     }
 
+    // 【補足】ジャーナルのレコード本文を直接改ざん（バージョンを小数、リビジョンを文字列や 2^53 超など）してコミットすると、
+    // ジャーナル層またはアクション層で拒否され、Action が射影されないことを検証する。
+    // 9007199254740992 は 2^53 で、JavaScript の Number で安全に表せる整数の上限を超える値。
     @Test
     void rejectsMalformedActionJournalWithoutProjectingIt() throws Exception {
         for (String field :
@@ -791,6 +863,8 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】存在しない選択肢・異なる inputRevision・異なる policyRevision を含む決定（decided）は拒否され、
+    // 状態が requested のまま残ることを検証する。元の要求と食い違う決定を記録させないため。
     @Test
     void rejectsDecisionThatDoesNotMatchOriginalAction() throws Exception {
         String tenant = tenant();
@@ -821,6 +895,10 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】公開 API と WebShell API の両方で Action が正しく表示・ページングされることを検証する。
+    //   - 一覧の既定は requested のみ（expired の first は一覧に出ないが、詳細 GET では見える）
+    //   - limit=1 でのページングは ID の降順で、公開 API で得たカーソルを WebShell API でも使える
+    //   - 不正なカーソルや limit=101（上限 100 超）は 400、別テナントからの詳細取得は 404
     @Test
     void projectsBothSurfacesPagesRequestedAndKeepsTerminalDetail() throws Exception {
         String tenant = tenant();
@@ -897,6 +975,12 @@ class ManagedActionsTest {
                 .andExpect(status().isBadRequest());
     }
 
+    // 【補足】ツール承認への回答の中心的なシナリオ。shell=true ではワークスペース付き（shell プロファイル）のセッションで行う。
+    //   1. 作成者以外の回答は 403 action_forbidden
+    //   2. 作成者の回答は 202 で操作が作られ、配送モックは decided を記録した後に例外を投げる（応答喪失の再現）
+    //   3. それでもジャーナルの決定をもとに操作は COMPLETED、action_resolution に decided と受領 ID が入る
+    //   4. WebShell からの同じ冪等キーの再送は同じ操作を返し（replayed=true）、配送は 1 回だけ
+    //   5. 同じキーで内容違いは idempotency_conflict、別キーでの再回答は action_already_resolved
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void ownerResponseReplaysAcrossSurfacesAndUsesCommittedDecisionAfterLostAnswer(boolean shell)
@@ -1002,6 +1086,9 @@ class ManagedActionsTest {
         assertThat(sessions.requireSession(tenant, session).status()).isEqualTo("ACTIVE");
     }
 
+    // 【補足】WebShell の requestId がレスポンスヘッダー X-Request-Id に反映されること（追跡用）、
+    // 1 回目の配送が一時エラーでも再試行されて 2 回目で決定されること、
+    // 期限切れの Action への回答は 409 action_expired、不正な選択肢は 400 になることを検証する。
     @Test
     void webShellRequestIdValidationAndRetryWaitForAuthority() throws Exception {
         String tenant = tenant();
@@ -1066,6 +1153,10 @@ class ManagedActionsTest {
                 .andExpect(status().isBadRequest());
     }
 
+    // 【補足】配送時のワークスペース受け入れ失敗の種類によって扱いが変わることを検証する。
+    //   permanent（恒久的な利用不可）: 再試行せず操作は FAILED、failure_code=workspace_unavailable
+    //   retryable（一時的な失敗）/ other-code（workspace_unavailable 以外のエラーコード）: 再試行され 2 回目で COMPLETED
+    // 公開 API と WebShell API の両方で操作の状態表示が一致し、スキーマに適合することも確認する。
     @ParameterizedTest
     @ValueSource(strings = {"permanent", "retryable", "other-code"})
     void workspaceAdmissionFailureFollowsRetryability(String failure) throws Exception {
@@ -1127,6 +1218,9 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】配送が失敗し続けても、Action の期限（expiry）を過ぎただけでは操作を FAILED にせず RUNNING のまま待つ。
+    // ジャーナルに expired が記録されて初めて FAILED（action_expired）にすることを検証する。
+    // 時計だけで判断すると、実は Harness 側で回答が反映済みだった場合に誤った結果を返してしまうためである。
     @Test
     void recoveryBlockedResponsesStayRunningUntilJournalProvesTheOutcome() throws Exception {
         String tenant = tenant();
@@ -1176,6 +1270,9 @@ class ManagedActionsTest {
                 .isEmpty();
     }
 
+    // 【補足】Harness が利用できないレプリカ（UnavailableHarnessConnector を持つ ActionResponseCoordinator）の recover() は、
+    // ジャーナルで終了が証明された Action（ended: expired）の操作だけを FAILED に確定し、
+    // 未決の Action（pending）の操作には一切手を付けない（DB 行が完全に同じまま）ことを検証する。
     @Test
     void disabledReplicaSettlesOnlyJournalProvenEndedResponses() throws Exception {
         doReturn(false).when(harness).isAvailable();
@@ -1214,6 +1311,11 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】配送中の操作は「リース（lease: 期限付きの処理権）」で 1 つのレプリカだけが処理する。
+    // 配送が長引いてもリースが定期更新（renew）され、別レプリカ（sibling や competing-replica）に処理権を奪われず、
+    // 配送が二重に行われない（calls == 1）ことを検証する。
+    // 手順: resolveAction の中で release ラッチを待って配送を保留 → リース期間＋更新 6 回分待つ →
+    //       他レプリカの取得が失敗することを確認 → 保留を解除して COMPLETED を確認。
     @Test
     void approvalLeaseRenewsWhileDeliveryIsHeldPastItsInitialDeadline() throws Exception {
         doReturn(false).when(harness).isAvailable();
@@ -1233,6 +1335,13 @@ class ManagedActionsTest {
         // test pins the clamp. Two seconds of renewal slack per period —
         // matching current `main` — keep scheduler jitter on a loaded CI
         // runner from lapsing the lease mid-hold (#14476).
+        // 4 秒は leaseDuration/3 より大きいため、更新周期はコーディネーターの上限制御（min により 1 秒）で決まる。
+        // renewInterval を leaseDuration より大きくしているのは意図的で（下でアサートしている）、こうして初めて
+        // 上限制御を逆にした誤実装（max により 4 秒）がリースを枯渇させる。最初の更新がリース失効後になって延長できず、
+        // 競合するレプリカが処理権を取れてしまうからだ。HarnessCoordinator はこの範囲を拒否する（更新は lease/2 以下
+        // でなければならない）が、ActionResponseCoordinator は代わりに上限制御するので、このテストでその挙動を固定する。
+        // 周期ごとに 2 秒の更新余裕（現在の main と同じ）を持たせ、負荷の高い CI ランナーでのスケジューラーの揺らぎで
+        // 保留中にリースが失効しないようにしている（#14476）。
         properties.getDispatch().setLeaseRenewInterval(Duration.ofSeconds(4));
         // Deriving the hold as lease + 6 clamped renewal periods keeps "hold
         // outlasts the lease" structural under rescale and leaves six renewal
@@ -1321,6 +1430,8 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】配送中に Action がキャンセルされた（ターン中断など）場合、回答の操作は FAILED（action_cancelled）になり、
+    // action_resolution は付かないことを検証する。
     @Test
     void cancelledActionsFailTheResponseWithActionCancelled() throws Exception {
         String tenant = tenant();
@@ -1358,6 +1469,8 @@ class ManagedActionsTest {
         assertThat(result.has("action_resolution")).isFalse();
     }
 
+    // 【補足】allow の回答が配送中（未決）のときに deny の回答を送ると 409 action_already_resolved で拒否される。
+    // その後ジャーナルに allow の決定が記録されると allow の操作が COMPLETED になり、操作は 1 件だけ存在することを検証する。
     @Test
     void competingResponsesReconcileWithTheSingleRecordedDecision() throws Exception {
         String tenant = tenant();
@@ -1387,6 +1500,8 @@ class ManagedActionsTest {
                 Long.class, tenant, session)).isEqualTo(1);
     }
 
+    // 【補足】回答の本文を厳格に検証することを確認する。input_revision の小数や不一致、policy_revision の不一致、
+    // 未知のフィールドはすべて 400 で、操作は 1 件も作られない。Action ID の末尾に空白があれば別物として 404。
     @Test
     void closedRequestsAndOriginalRevisionAreValidated() throws Exception {
         String tenant = tenant();
@@ -1419,6 +1534,12 @@ class ManagedActionsTest {
                 .isZero();
     }
 
+    // 【補足】以下はツール入力（プレビュー）関連の補助メソッド。
+    //   inputBytes: Harness が保存する入力ラッパー JSON（セッション ID・ランタイムセッション ID・ペイロード文字列）を作る
+    //   inputJournal / inputAction: 入力参照付きの Action を準備する（inputAction は requested までコミットする）
+    //   corruptOptions: 射影済みの options_json を直接書き換え、コミット後の破損を再現する
+    //   inputViews: 公開詳細・WebShell 詳細・公開一覧・WebShell 一覧の 4 ビューを取得し、OpenAPI スキーマ適合も確認する
+    //   assertNoInputPreview: 4 ビューすべてでプレビューがなく、状態が requested であることを確認する
     private byte[] inputBytes(String session, String payload) throws Exception {
         return json.writeValueAsBytes(Map.of("harnessSessionId", session,
                 "runtimeSessionId", "runtime-actions", "payloadJson", payload));
@@ -1465,6 +1586,9 @@ class ManagedActionsTest {
         }
     }
 
+    // 【補足】Hosted セッションで Action に回答できる人を検証する（#13180 の確認項目 4 に対応）。
+    // 作成者が記録されていないセッションではテナント内の誰でも回答できるが、作成者が記録されたセッションでは
+    // 作成者だけが回答でき、他人や認証主体なしの要求は 404 session_not_found になる。
     @Test
     void hostedSessionsAnswerThroughTheirRecordedCreator() throws Exception {
         String tenant = tenant();
@@ -1510,6 +1634,8 @@ class ManagedActionsTest {
                         .content(response("allow")));
     }
 
+    // 【補足】WebShell API からセッションを作成した場合も、作成者（creator_actor_key）が記録されることを検証する。
+    // 記録されないと、上のテストの「作成者だけが回答できる」制約が WebShell 経由のセッションで効かなくなる。
     @Test
     void webShellHostedCreateRecordsTheCreator() throws Exception {
         String tenant = tenant();
@@ -1532,6 +1658,10 @@ class ManagedActionsTest {
                 .isEqualTo("owner");
     }
 
+    // 【補足】以下はセッション・Action を準備する補助メソッド群。
+    //   hostedSession: 公開 API でセッションを作る（actor を渡すと認証主体付きで作成者として記録される）
+    //   action: 既定の承認型 Action を作って requested までコミットする
+    //   childSession: 新しいセッションを作り、root の直接の子（child_depth=1）として DB 上で関連付ける
     private String hostedSession(String tenant, String actor)
             throws Exception {
         MockHttpServletRequestBuilder create = post("/v1/agents/sessions")
@@ -1563,6 +1693,8 @@ class ManagedActionsTest {
         return child;
     }
 
+    // 【補足】テスト共通のセッションを作る。actor-a として作成した後、SQL で作成者を "owner" に付け替え、
+    // 冪等レコード（ma_request_receipt）も owner のものとして挿入する。こうして多くのテストで "owner" を正規の回答者として扱える。
     private String session(String tenant) throws Exception {
         String session =
                 readAccepted(
@@ -1618,6 +1750,8 @@ class ManagedActionsTest {
                         .getContentAsString());
     }
 
+    // 【補足】MockMvc の要求にテナントヘッダーと認証主体（AuthenticatedTenantActor を実装した匿名クラス）を付ける。
+    // 実際の認証フィルター（署名検証など）を通さず、「認証済みの tenant/actor」として API を呼ぶためのもの。
     private MockHttpServletRequestBuilder auth(
             MockHttpServletRequestBuilder request, String tenant, String actor) {
         return request.header(TenantContextFilter.HEADER, tenant)
@@ -1645,6 +1779,7 @@ class ManagedActionsTest {
         return UUID.randomUUID().toString();
     }
 
+    // 【補足】公開 API 用のツール承認回答 JSON（snake_case）。webResponse は WebShell API 用（camelCase、requestId 付き）。
     private static String response(String option) {
         return "{\"kind\":\"permission\",\"input_revision\":1,\"policy_revision\":\"hosted-tool-approval/1\",\"option_id\":\""
                 + option

@@ -18,6 +18,15 @@ import {
 } from '../fake-openai-server.js';
 import { InteractiveSession } from './interactive-session.js';
 
+// 【補足】このファイルの役割: 受け入れ項目 DW04「セッション単位のワークフローモード」の TUI テスト。
+// `/workflows mode on` でモードを有効にすると、以後のターンではキーワードが無くても
+// モデル向けに「Workflow mode is enabled for this session.」という案内が付く
+// （文面の生成は packages/core/src/core/workflow-mode.ts）。確認すること:
+//   1. モードの切り替えは CLI 内のローカル操作で、モデルへの要求を発生させない
+//   2. 有効中の新しいターンでは、最後の user メッセージに案内が付き、画面には表示されない
+//   3. /clear で会話をリセットするとモードも off に戻る（/workflows mode status で確認）
+// 環境構築・後始末は workflow-intent.test.ts とほぼ同じ構成。
+
 const renderer = pickE2eRenderer();
 
 describe(`DW04: ${renderer === 'opentui' ? 'OpenTUI' : 'Ink'} session Workflow mode`, () => {
@@ -26,6 +35,7 @@ describe(`DW04: ${renderer === 'opentui' ? 'OpenTUI' : 'Ink'} session Workflow m
   let session: InteractiveSession | undefined;
   let restoreProxy: (() => void) | undefined;
 
+  // 【補足】失敗時の調査用に、モデルへの要求一覧と最終画面を保存してから後始末する。
   afterEach(async () => {
     if (rig?.testDir && server) {
       rig.createFile(
@@ -42,6 +52,8 @@ describe(`DW04: ${renderer === 'opentui' ? 'OpenTUI' : 'Ink'} session Workflow m
     restoreProxy?.();
   });
 
+  // 【補足】テスト環境を作り CLI を起動する。フェイクモデルはストリーミング要求ごとに
+  // DW04_TUI_DONE_<連番> を返す。vimMode 引数はこのファイルでは使われていない（共通形の名残）【推測】。
   async function start(vimMode = false) {
     restoreProxy = applyContainerSandboxNoProxy();
     rig = new TestRig();
@@ -110,6 +122,8 @@ describe(`DW04: ${renderer === 'opentui' ? 'OpenTUI' : 'Ink'} session Workflow m
     }
   }
 
+  // 【補足】モード on → 1 ターン送信して案内付与を確認 → /clear → status で off を確認。
+  // 最後にストリーミング要求が 1 件のまま（/clear や status がモデルを呼ばない）ことを確認する。
   it('changes the persistent mode locally, guides a fresh turn, and clears to off', async () => {
     await start();
     await session!.send('/workflows mode on');

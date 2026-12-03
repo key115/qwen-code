@@ -64,6 +64,15 @@ import static org.awaitility.Awaitility.await;
 // 接続を切る。再開後は同じ台帳を重複なく読み続ける必要がある。公開ルートは Last-Event-ID、WebShell
 // は afterSequence で再開する。カーソルが無視されれば、読み取り結果を合わせたときに重複を検出して
 // 失敗する。FG12e のケースでは呼び出しを保留したまま Runtime の MCP 接続自体を置き換える。
+// 【補足】このファイルの役割（読み方の手引き）: クライアントがイベントストリーム（SSE）を読んでいる最中に接続が切れても、
+// 再接続したクライアントが「欠落なし・重複なし」で続きを受け取れることを、MCP ツール呼び出しを保留した状態で検証する。
+// テストの基本形:
+// 1. Observer（SSE 読み取りクライアント）を開き、ターン（EXT_HOLD）を投入する。
+// 2. stdio の MCP フィクスチャー（hosted-extension-process.mjs）がツール呼び出しの途中で停止（mcp.hold）する。
+// 3. ツール呼び出し開始フレームを受け取った Observer を切断（abort）し、EXT_HOLD.release を書いて呼び出しを再開させる。
+// 4. ターン完了後、最後に受け取った sequence から新しい Observer で再開し、両者を合わせたフレーム列が
+//    DB の公開イベント台帳（ma_public_event）と 1 から連番で完全一致することを確認する（continueFrom）。
+// 公開 API は Last-Event-ID ヘッダー、WebShell API は本文の afterSequence で再開位置を伝える。
 class HostedMcpStreamGapIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     private static final String TOKEN = "extension-process-fixture-token";
@@ -98,6 +107,9 @@ class HostedMcpStreamGapIT {
     private JdbcTemplate jdbc;
     private Process harness;
 
+    // 【補足】各テスト前の準備: ワークスペース等のディレクトリ作成、MCP フィクスチャーのコピーと rev 1/2 の定義（mcp.json）、
+    // ワーカー起動スクリプトの生成、偽モデル・Spring（組み込み Broker 付き）・Harness の起動。
+    // HostedMcpStoreFaultGatesIT とほぼ同じ構成だが、Broker プロキシは挟まない（brokerPort = Spring のポート）。
     @BeforeEach
     void boot() throws Exception {
         assertThat(System.getProperty("mysql.url"))
@@ -157,6 +169,8 @@ class HostedMcpStreamGapIT {
         startHarness();
     }
 
+    // 【補足】公開ストリーム（/v1/agents/sessions/<id>/events?stream=true）を Last-Event-ID で再開したとき、
+    // ツール結果がちょうど 1 回届き、副作用も 1 回だけであることを検証する。
     @Test
     @Timeout(240)
     void publicStreamResumesTheHeldToolCallWithLastEventIdOnMySql()
@@ -178,6 +192,8 @@ class HostedMcpStreamGapIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】同じ検証を WebShell 用ストリーム（POST /api/agent/web-shell/v1/events/stream、afterSequence 指定）で行う。
+    // WebShell 側はフィールド名が camelCase、created_at がミリ秒という違いがある（served() 参照）。
     @Test
     @Timeout(240)
     void webShellStreamResumesTheHeldToolCallWithAfterSequenceOnMySql()
@@ -200,6 +216,8 @@ class HostedMcpStreamGapIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】呼び出し保留中に Agent 定義を MCP rev 2 に更新しても、実行中のセッションは rev 1 のまま
+    // （agent_revision=1、MCP サーバーの起動も 1 回だけ）で、ストリームも欠落・重複なく再開できることを検証する。
     @Test
     @Timeout(240)
     void configurationReplacementDuringTheHeldCallKeepsTheStreamOnMySql()
@@ -260,6 +278,10 @@ class HostedMcpStreamGapIT {
      * 保留中の呼び出しを完了してから 1 を廃止する。両ストリームは欠落・重複なく再開し、
      * 保留した呼び出しには開始時の接続が一度だけ応答し、次の呼び出しは後継の接続で実行される。
      */
+    // 【補足】確認の流れ: 公開・WebShell の両ストリームを切断 → Harness 内部 API で rev 2 を設定 →
+    // rev 2 のサーバープロセスが新たに起動し、rev 1 は保留中の呼び出しのため生存（retiring）していることを確認 →
+    // 解放後、保留した呼び出しは rev 1 の PID が応答し、その後 rev 1 は終了 →
+    // 次のプロンプト（EXT_REPLACED）は rev 2 で実行され、保留した呼び出しは繰り返されない。
     @Test
     @Timeout(240)
     void runtimeConnectionReplacementDuringTheHeldCallKeepsBothStreamsOnMySql()
@@ -407,12 +429,14 @@ class HostedMcpStreamGapIT {
                 .hasSize(1);
     }
 
+    // 【補足】フィクスチャーがツール呼び出しを保留した（mcp.hold 証跡が 1 件出た）ことを待つ。
     private void holdParked() throws Exception {
         waitFor(() -> assertThat(events("mcp.hold"))
                 .as("the fixture parked the call")
                 .hasSize(1));
     }
 
+    // 【補足】EXT_HOLD.release ファイルを書き、保留中のツール呼び出しを再開させる合図にする。
     private void release() throws IOException {
         Files.writeString(workspace.resolve("EXT_HOLD.release"), "release");
     }
@@ -446,6 +470,8 @@ class HostedMcpStreamGapIT {
                 .hasSize(1);
     }
 
+    // 【補足】Agent 定義（公開 API の POST /v1/agents 用）。MCP プロファイルのツールと、指定リビジョンの MCP サーバーを使う。
+    // approval_mode=yolo でツール実行の承認待ちを省く。
     private Map<String, Object> definition(int revision) {
         return Map.of("model", Map.of(), "instructions",
                 "Call the published MCP proof tool.",
@@ -477,6 +503,11 @@ class HostedMcpStreamGapIT {
                 String.class, tenant, session, turn);
     }
 
+    // 【補足】偽モデル。会話履歴から最後の EXT_* プロンプトとツール結果を取り出し、
+    // - まだツール結果が無ければ: 唯一の mcp_* ツールを value=<プロンプト> で呼ぶ tool_calls を返す
+    // - 結果があれば: 結果に EXT_MCP_<rev>_<プロンプト> が含まれる（正しいリビジョンが応答した）ことを確認し、
+    //   "FG12F_DONE_<プロンプト>" で終了する
+    // 失敗は modelFailure に記録し、waitFor() の failFast で即座にテストを落とす。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -541,6 +572,7 @@ class HostedMcpStreamGapIT {
         }
     }
 
+    // 【補足】テスト JVM 内で Spring サーバーを起動する（Store と組み込み Runtime Broker を有効、Harness 機能は外部プロセス）。
     private void startSpring() {
         spring = (ServletWebServerApplicationContext) new SpringApplicationBuilder(
                 ManagedAgentServerApplication.class).run(
@@ -603,6 +635,8 @@ class HostedMcpStreamGapIT {
                 "actor".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】qwen CLI を `serve --profile hosted-harness` で別プロセス起動し、/capabilities が 200 になるまで待つ。
+    // 起動のたびに HOME を分ける（home-<n>）ので、前回の状態が残らない。
     private void startHarness() throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home-" + ++boots));
         Path config = Files.createDirectory(home.resolve(".qwen"));
@@ -656,6 +690,7 @@ class HostedMcpStreamGapIT {
         });
     }
 
+    // 【補足】MCP フィクスチャーの証跡ファイル（processes.jsonl）から、指定種類（mcp.start / mcp.hold / mcp.effect）の行を返す。
     private List<JsonNode> events(String kind) throws Exception {
         if (!Files.exists(evidence)) {
             return List.of();
@@ -716,6 +751,7 @@ class HostedMcpStreamGapIT {
         return json.readTree(json.writeValueAsString(node));
     }
 
+    // 【補足】Spring の公開 API を呼ぶヘルパー。int... expected は可変長引数（Java の varargs）で、許容するステータスを複数指定できる。
     private JsonNode api(String method, String path, Object body, String key,
             int... expected) throws Exception {
         var request = HttpRequest.newBuilder(URI.create(
@@ -803,6 +839,9 @@ class HostedMcpStreamGapIT {
             observers.add(this);
         }
 
+        // 【補足】SSE の行を読み、空行でイベントを確定させて frames に追加する（id / event / data の組）。
+        // id と JSON の sequence、event と type が一致しなければ不正として例外にする。
+        // abort() による切断で起きる例外は正常なので記録しない。
         private void read(InputStream body) {
             try (BufferedReader lines = new BufferedReader(
                     new InputStreamReader(body, StandardCharsets.UTF_8))) {
@@ -856,6 +895,7 @@ class HostedMcpStreamGapIT {
                     });
         }
 
+        // 【補足】HttpClient を強制停止してストリームを途中で切り、読み取りスレッドの終了を確認する。
         void abort() throws InterruptedException {
             aborted = true;
             client.shutdownNow();
@@ -902,6 +942,7 @@ class HostedMcpStreamGapIT {
         }
     }
 
+    // 【補足】後片付け: 全 Observer の接続を閉じ、証跡を保存し、偽モデル・Harness・Spring・永続ワーカーを止める。
     @AfterEach
     void stop() {
         for (Observer observer : observers) {
@@ -939,6 +980,8 @@ class HostedMcpStreamGapIT {
         http.close();
     }
 
+    // 【補足】調査用に、各 Observer が受け取ったフレーム・公開イベント一覧・モデルへのリクエストを
+    // target/fg12-cases/fg12f/<tenant>/ に保存する。
     private void saveEvidence() {
         if (jdbc == null) {
             return;

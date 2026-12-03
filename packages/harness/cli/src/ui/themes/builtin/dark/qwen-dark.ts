@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みのダークテーマ「Qwen Dark」を定義する。
+// 構成:
+//  - qwenDarkColors: 基本パレット（ColorsTheme）。主にコードのシンタックスハイライトの色の元になる。
+//  - qwenDarkSemanticColors: UI の意味的な色（文字・背景・枠線・選択・状態表示など）を明示的に指定する。
+//    パレットからの自動導出ではなく、Qwen Code クライアントと揃えた色を使うため。
+//  - new Theme(...) の第 3 引数: highlight.js のクラス名（hljs-keyword など）→ CSS スタイルの対応表。
+//    コードブロックのシンタックスハイライトに使う。Ink（端末描画）では color 以外のプロパティ
+//    （fontStyle、background など）は無視される（theme.ts の _buildColorMap() を参照）。
+// 登録先: ui/themes/theme-manager.ts の availableThemes。
+
 import { type ColorsTheme, Theme } from '../../theme.js';
 import type { SemanticColors } from '../../semantic-tokens.js';
 
@@ -35,6 +45,8 @@ const qwenDarkColors: ColorsTheme = {
  */
 // Qwen Code の画面枠に使う暗色パレット。
 // エディターのトークンには上の Qwen Dark パレットを、UI の枠には Qwen Code クライアントと同じ色調を使う。
+// 【補足】`qwenDarkColors.FocusColor!` の `!` は非 null アサーション。ColorsTheme では省略可能なプロパティだが、
+// 上の qwenDarkColors で定義済みなので undefined ではないとコンパイラーに伝えている。
 const qwenDarkSemanticColors: SemanticColors = {
   text: {
     primary: '#bfbdb6',
@@ -84,6 +96,7 @@ const qwenDarkSemanticColors: SemanticColors = {
   },
 };
 
+// 【補足】Theme の引数は順に（テーマ名, 種類, hljs 対応表, 基本パレット, 意味的な色）。
 export const QwenDark: Theme = new Theme(
   'Qwen Dark',
   'dark',

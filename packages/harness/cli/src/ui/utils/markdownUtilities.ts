@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Markdown テキストを「書式を壊さずに分割できる位置」で区切るための
+// ヘルパー。ストリーミングで届くモデル応答を、確定済み部分（再描画しない静的領域）と
+// 末尾の更新中部分に分けるときなどに使う想定。
+// 【補足】現時点で harness/cli 内の本番コードから findLastSafeSplitPoint を import している箇所は
+// 見当たらず、markdownUtilities.test.ts だけが使っている（Grep で確認）。
+
 /*
 **Background & Purpose:**
 
@@ -42,6 +48,10 @@ This function aims to find an *intelligent* or "safe" index within the provided 
 // これで最初の部分を空にしてもブロック全体を後ろに残せる。
 // それ以外では上限から手前へ調べ、ブロック外でまず段落末の二重改行、次に単一改行を優先する。
 // 上限以前に安全な区切りがない長い行などでは、書式を損なわないよう idealMaxLength より大きい長さを返す場合もある。
+// 【注意: 実装との差異】上の説明は findSafeSplitPoint(content, idealMaxLength) という関数を前提に
+// しているが、このファイルに実装されているのは引数が content だけの findLastSafeSplitPoint で、
+// idealMaxLength による上限は無い。実装は「末尾がコードブロック内ならその開始位置、そうでなければ
+// コードブロック外の最後の二重改行の直後、どちらも無ければ content.length」を返す。
 
 /**
  * Checks if a given character index within a string is inside a fenced (```) code block.
@@ -54,6 +64,9 @@ const isIndexInsideCodeBlock = (
   content: string,
   indexToTest: number,
 ): boolean => {
+  // 【補足】先頭から indexToTest より前にある ``` の個数を数える。奇数個なら「開いたまま閉じていない」
+  // ＝コードブロック内。例: "a ```js x``` b" の x の位置では ``` が 1 個 → 内側。
+  // 簡易判定なので ~~~ フェンスや、インラインコード中の ``` までは区別しない。
   let fenceCount = 0;
   let searchPos = 0;
   while (searchPos < content.length) {
@@ -83,6 +96,8 @@ const findEnclosingCodeBlockStart = (
   if (!isIndexInsideCodeBlock(content, index)) {
     return -1;
   }
+  // 【補足】``` の開始と終了をペアで読み進め、index を囲むペア（終了が無い＝未閉鎖も含む）の
+  // 開始位置を返す。
   let currentSearchPos = 0;
   while (currentSearchPos < index) {
     const blockStartIndex = content.indexOf('```', currentSearchPos);

@@ -4,11 +4,17 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: ui/utils/TableRenderer.tsx の <TableRenderer> のテスト。
+// TableRenderer は Markdown の表（| a | b |）を罫線付きの表として端末に描画する部品で、MarkdownDisplay.tsx から呼ばれる。
+// 端末幅に収まるよう列幅を計算し、長いセルは折り返す。セル内の Markdown（太字・リンク・コード等）は装飾に変換し、
+// 列幅は「記号を除いた表示上の文字幅」で計算する（絵文字や CJK 文字は 2 桁幅として扱う）。
+// 各テストは文字列の包含チェックに加え、SVG スナップショット（toMatchSvgSnapshot）で見た目全体を固定している。
 import { describe, it, expect } from 'vitest';
 import { TableRenderer } from './TableRenderer.js';
 import { renderWithProviders } from '../../test-utils/render.js';
 
 describe('TableRenderer', () => {
+  // 【補足】基本形: 見出し + 3 行の表。'├' で始まる区切り線が行数ぶん（見出し下 + 行間）あることも確認する。
   it('renders a 3x3 table correctly', async () => {
     const headers = ['Header 1', 'Header 2', 'Header 3'];
     const rows = [
@@ -69,6 +75,7 @@ describe('TableRenderer', () => {
     unmount();
   });
 
+  // 【補足】長いセルが複数行に折り返されても、その行の内容がすべて出てから区切り線が入り、次の行が続くこと（行の境界が崩れない）。
   it('wraps long cell content correctly', async () => {
     const headers = ['Col 1', 'Col 2', 'Col 3'];
     const rows = [
@@ -189,6 +196,7 @@ describe('TableRenderer', () => {
     unmount();
   });
 
+  // 【補足】見出しの **太字** 記号は表示せず、太字の装飾として描画する。
   it('strips bold markers from headers and renders them correctly', async () => {
     const headers = ['**Bold Header**', 'Normal Header', '**Another Bold**'];
     const rows = [['Data 1', 'Data 2', 'Data 3']];
@@ -237,6 +245,7 @@ describe('TableRenderer', () => {
     unmount();
   });
 
+  // 【補足】非常に長い見出しや段落（\n\n）を含むセルを 8 列・幅 160 で描画しても、内容が欠落しないことを確認する負荷的なケース。
   it('renders a complex table with mixed content lengths correctly', async () => {
     const headers = [
       'Comprehensive Architectural Specification for the Distributed Infrastructure Layer',
@@ -290,6 +299,7 @@ describe('TableRenderer', () => {
     unmount();
   });
 
+  // 【補足】絵文字・中国語・日本語・韓国語などの全角（表示幅 2）文字を含む表で、列幅の計算と罫線の位置がずれないことを確認する。
   it.each([
     {
       name: 'handles non-ASCII characters (emojis and Asian scripts) correctly',
@@ -349,6 +359,7 @@ describe('TableRenderer', () => {
     unmount();
   });
 
+  // 【補足】見出しが空、または見出しの数が行の列数より多いなど、不揃いな表でも落ちずに描画できること。
   it.each([
     {
       name: 'renders correctly when headers are empty but rows have data',
@@ -381,6 +392,11 @@ describe('TableRenderer', () => {
     unmount();
   });
 
+  // 【補足】セル内の Markdown の扱いを検証する一連のケース:
+  // - 太字・斜体・取り消し線・下線・リンク・インラインコードを装飾に変換し、記号は表示しない（リンクは「名前 (URL)」形式）。
+  // - 列幅は記号を除いた表示上の文字数で計算する（**123456** は 6 文字として扱う）。
+  // - 入れ子の装飾も再帰的に処理する。
+  // - インラインコード `...` の中は Markdown として解釈しない。
   it.each([
     {
       name: 'renders complex markdown in rows and calculates widths correctly',

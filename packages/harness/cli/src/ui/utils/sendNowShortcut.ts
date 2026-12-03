@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 処理中に入力して待機キューに積んだメッセージを
+// 「今すぐ送信（send now）」するショートカットの表示ラベルを決める。Composer.tsx から呼ばれる。
+
 import { Command, type KeyBindingConfig } from '../key/keyBindings.js';
 import { formatKeyBinding } from '../key/keybindingUtils.js';
 import { terminalCapabilityManager } from './terminalCapabilityManager.js';
@@ -23,6 +26,8 @@ export function getSendNowShortcut(
   config: KeyBindingConfig,
   canDistinguishModifiedEnter: boolean = terminalCapabilityManager.canDistinguishModifiedEnter(),
 ): string {
+  // 【補足】canDistinguishModifiedEnter の既定値は端末能力の検出結果。引数で渡せるのはテスト用。
+  // SEND_NOW に割り当てられた最初のキーだけを表示対象にする。割り当てが無ければヒント自体を出さない。
   const binding = config.get(Command.SEND_NOW)?.[0];
   if (!binding) return '';
 

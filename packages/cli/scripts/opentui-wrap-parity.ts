@@ -8,6 +8,20 @@
  * frames for the approval dialog and the editor dialog in the acceptance
  * matrix, and 0.5.8 breaks all three differently, so re-pinning the renderer
  * to that release turns this gate red.
+ *
+ * 日本語
+ * 折り返し位置のパリティ用ゴールデン（golden: 期待値の正解データ）: OpenTUI レンダラーが、0.5.8 → 0.5.10 への
+ * バージョン更新のきっかけとなった段落をどこで改行するかを固定（pin）する。
+ * 実行: bun packages/cli/scripts/opentui-wrap-parity.ts
+ * 終了コード 0 = 固定したレンダラーのバージョンが、今も Ink と同じ位置で改行している。
+ *
+ * ゴールデンは、受け入れ検査表（acceptance matrix）にある承認ダイアログとエディターダイアログについて、
+ * Ink レンダラー自身のフレームから測った改行桁位置。0.5.8 は 3 ケースとも違う位置で改行するので、
+ * レンダラーをそのリリースに戻すとこのゲートが赤（失敗）になる。
+ *
+ * 【補足】このファイルの役割: @opentui の依存バージョンが誤って古いもの（0.5.8）に戻される「退行」を検出する番人。
+ * scripts/tui-parity/component-parity.sh から呼ばれる。各ケースは「幅 width の箱に text を入れたとき、
+ * expected の各行に分かれること」を検査する。長い 1 行が 80 桁を超えているのは比較対象の文字列そのものだから。
  */
 import { createElement } from 'react';
 import { testRender } from '@opentui/react/test-utils';
@@ -42,6 +56,7 @@ const CASES = [
   },
 ];
 
+// 【補足】キャプチャしたフレームを行配列にし、各行末の空白と空行を除く（端末幅の余りを比較から外すため）。
 const lines = (frame: string) =>
   frame
     .split('\n')
@@ -51,6 +66,8 @@ const lines = (frame: string) =>
 async function main() {
   let failed = 0;
   for (const c of CASES) {
+    // 【補足】幅 c.width の box の中に text を置いて描画する。端末幅は box より 2 桁広く取り、
+    // 端末側の幅制限ではなく box の幅で折り返しが起きるようにしている。
     const setup = await testRender(
       createElement(
         'box',
@@ -65,6 +82,7 @@ async function main() {
     const actual = lines(
       (setup as { captureCharFrame: () => string }).captureCharFrame(),
     );
+    // 【補足】ケースごとにレンダラーを止めて後始末する（次のケースに状態を持ち越さないため）。
     (setup as { stop?: () => void }).stop?.();
     const ok = actual.join('\n') === c.expected.join('\n');
     console.log(`${ok ? 'PASS' : 'FAIL'}  ${c.name}`);

@@ -18,6 +18,13 @@
 // 以前の手書きの正規表現パーサーを構文木ベースの解析に置き換えた。
 // Markdown テキストを marked.lexer() でトークン列にし、formatToken() で ANSI 文字列にする。
 // コードブロックと表は MarkdownDisplay の React コンポーネントが描画する。
+//
+// 【補足】このファイルの役割: モデル応答などの Markdown 文字列を marked ライブラリでトークン（構文木の要素）に
+// 分解し、見出し・太字・リスト・引用・リンクなどを chalk で ANSI 装飾付きの端末文字列に変換する。
+// 主な呼び出し元:
+// - ui/utils/MarkdownDisplay.tsx: lexMarkdown / lexStreamingMarkdown でトークン化し、コード・表・mermaid は
+//   自前の React コンポーネントで、それ以外は formatToken（markdownChunks.ts 経由）で描画する。
+// - ui/utils/InlineMarkdownRenderer.tsx、TableRenderer.tsx: applyMarkdown で短い文字列を一括変換する。
 
 import chalk from 'chalk';
 import { marked, type Token, type Tokens } from 'marked';
@@ -33,6 +40,7 @@ const BLOCKQUOTE_BAR = '│';
 // ---------------------------------------------------------------------------
 // marked の設定。
 
+// 【補足】marked はモジュール全体で共有されるシングルトンなので、拡張（marked.use）は 1 回だけ登録する。
 let markedConfigured = false;
 
 /**
@@ -47,6 +55,8 @@ export function configureMarked(): void {
   marked.use({
     tokenizer: {
       del(src: string): Tokens.Del | undefined {
+        // 【補足】正規表現の意味: 先頭が ~~、直後は空白でも ~ でもない文字、本文（\ によるエスケープを許す）、
+        // 本文の最後は空白・~ 以外、閉じの ~~ の後ろに ~ が続かない。例: "~~消す~~" は取り消し線、"3~5" はそのまま。
         // Keep marked's content/escape rules, but require a double delimiter.
         // marked の内容とエスケープの規則を保ち、区切り記号だけを二重に限定する。
         const match =
@@ -90,6 +100,7 @@ export function hasMarkdownSyntax(content: string): boolean {
 // Tokenization
 // ---------------------------------------------------------------------------
 // 字句解析。
+// 【補足】ここからは Markdown 文字列をトークン列に変換する処理（ストリーミング向けの差分解析を含む）。
 
 /**
  * Tokenize markdown content into a `marked` AST.
@@ -153,6 +164,13 @@ export function lexStreamingMarkdown(
     state.stableTokens = [];
   }
 
+  // 【補足】差分解析の手順:
+  // 1. 確定済み部分（stablePrefix）より後ろだけを marked で解析する。
+  // 2. 末尾の space トークンを飛ばして「最後の内容トークン」を見つける。それはまだ伸びる可能性があるので確定しない。
+  // 3. それより前のトークンを確定済みとして stableTokens に追加し、stablePrefix をその raw 長さ分だけ進める。
+  // 4. 確定済みトークン + 未確定トークンを返す。
+  // 例: "# 見出し\n\n本文の途中" → 見出しトークンは確定、"本文の途中" の段落は次回も再解析される。
+  // 確定済みトークンは同じオブジェクトが毎回返るため、markdownChunks.ts の WeakMap キャッシュが効く。
   const boundary = state.stablePrefix.length;
   const suffixTokens = lexMarkdown(content.slice(boundary));
 
@@ -203,6 +221,8 @@ const OPEN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
 // marked は受信中や未閉鎖の場合にも code トークンを返すが、その raw には閉じる行がない。
 // CommonMark に従い、閉じる行は開始行とは独立に空白 0～3 個で字下げでき、開始と同じ文字を同数以上使う必要がある。
 // 字下げによるコードブロックは未閉鎖と判定する。
+// 【補足】MarkdownDisplay.tsx は、閉じていないコードブロック（受信途中）のシンタックスハイライトや
+// mermaid 図の描画を後回しにする判断などにこれを使う【推測】。
 export function isFencedCodeClosed(token: Tokens.Code): boolean {
   const lines = token.raw.replace(/\n$/, '').split('\n');
   if (lines.length < 2) return false;
@@ -236,6 +256,8 @@ export function isMermaidLang(lang: string | null | undefined): boolean {
  * the way Ink resolves color values.
  */
 // Ink の色解決と整合するよう、ANSI エスケープコードで意味に応じた色をテキストに付ける。
+// 【補足】テーマの色指定は '#rrggbb' 形式か色名（'red' など）。16 進なら chalk.hex、
+// 既知の色名なら対応する chalk の関数、どちらでもなければ色を付けずにそのまま返す。
 function applyColor(text: string, color: string | undefined): string {
   if (!color) return text;
   const resolved = resolveColor(color);
@@ -324,6 +346,9 @@ export function formatToken(
     par: Token | null = null,
   ) => formatToken(t, depth, num, par, defaultColor, codespanColor);
 
+  // 【補足】token.type で分岐し、子トークン（token.tokens）があれば fmt で再帰的に整形して連結する。
+  // listDepth はリストのネストの深さ（インデント量）、orderedListNumber は番号付きリストの番号（無ければ null）、
+  // parent は親トークン（リスト項目内のテキストに「- 」や「1. 」を付ける判定に使う）。
   switch (token.type) {
     // ----- Block-level tokens -----
     // ブロック単位のトークン。
@@ -499,6 +524,8 @@ export function formatToken(
 // Markdown の内容を解析し、書式を適用した ANSI 文字列を返す。
 // コードブロックと表はプレーンテキストとして表示する。
 // 完全な描画には lexMarkdown と React コンポーネント内でのトークン別処理を使う。
+// 【注意: 実装との差異】上の説明では表もプレーンテキストとして表示するとあるが、formatToken の
+// 'table' 分岐は空文字列を返すため、この関数では表の内容は出力されない（コードブロックは本文がそのまま出る）。
 export function applyMarkdown(
   content: string,
   defaultColor?: string,

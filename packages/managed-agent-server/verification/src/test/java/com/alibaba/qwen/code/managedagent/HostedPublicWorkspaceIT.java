@@ -90,7 +90,21 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+// 【補足】このファイルの役割: 公開 API（/v1/agents/...）と Web Shell API（/api/agent/web-shell/v1/...）の
+// 両方から、ワークスペース（Workspace）に紐づいた Session を実際に動かす大規模な統合テスト（IT）。
+// 1 つのテストの中で次の実物を起動して組み合わせる:
+//   - Spring 制御プレーン（ManagedAgentServerApplication。この JVM 内で起動。必要に応じて 2 台目のレプリカも）
+//   - Hosted Harness（node で qwen CLI を `serve --profile hosted-harness` 起動した子プロセス）
+//   - 偽 LLM / 偽メモリーサービス（この中の HttpServer。プロンプト中の "G0_..." マーカーで応答を切り替える）
+//   - DB（-Dmysql.url があれば MySQL、無ければ H2 のメモリー DB）
+// 検証対象は主に、承認（Action）・質問・子エージェント・個人メモリー・Shell 実行と出力の公開・
+// Session の削除/クローズ・Harness や Java の再起動/プール切り替え時の復旧（parking = 承認待ちで Harness を手放す状態）。
+// テストごとに下のフラグ（shell, approvals, pullQuestion など）を立ててから boot() を呼び、起動構成を切り替える。
+// 主な補助クラス: HostedGateTestSupport、HostedParkedAction、HostedLifecycleRelay、HostedEventStreamRelay。
 class HostedPublicWorkspaceIT {
+    // 【補足】TOKEN は Harness/Broker 間の共有トークン、DIGEST は Harness の能力ダイジェスト（固定のダミー値）。
+    // PARK_IMAGE は 1x1 の PNG（画像付き入力の検証用）。WORK_POLL/WORK_REPLY は Harness が Java に
+    // 作業を取りに来る「プル型」経路（harness-pull）のエンドポイント。
     private static final String TOKEN = "g0-local-fixture";
     private static final String DIGEST = "sha256:" + "a".repeat(64);
     private static final String PARK_IMAGE =
@@ -101,6 +115,8 @@ class HostedPublicWorkspaceIT {
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newHttpClient();
     private final String tenant = UUID.randomUUID().toString();
+    // 【補足】modelRequests は偽 LLM が受け取った全リクエスト（呼び出し回数＝LLM 呼び出し回数の検証に使う）。
+    // modelFailure は HttpServer スレッド側で起きた検証失敗の記録。各テストは await 中に null であることを確認する。
     private final List<JsonNode> modelRequests = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
     // Holds the model reply to a G0_CANCEL prompt so the test can cancel a running Turn.
@@ -112,6 +128,8 @@ class HostedPublicWorkspaceIT {
     private ServletWebServerApplicationContext spring;
     private HttpServer model;
     private Process harness;
+    // 【補足】以下は「Harness プール」（pool-a / pool-b の 2 台）とプル型配置を検証するテスト用の状態。
+    // poolSuccessor は 2 台目の Harness（pool-b）、pullReplica は 2 台目の Java（Spring）レプリカ。
     private Process poolSuccessor;
     private int poolSuccessorPort;
     private IsolatedManagedSchemaMySqlTestDatabase poolDatabase;
@@ -128,6 +146,8 @@ class HostedPublicWorkspaceIT {
     // 新しい Session の配置は取得要求で決まる。B が各 Java レプリカを順番にポーリングするため、最初の
     // Turn はどちらからでもディスパッチできる。
     private boolean firstPlacement;
+    // 【補足】relayWorkPoll()/relayWorkReply() が観測した内容の記録（どのレプリカへポーリングしたか、
+    // 捨てた claim 応答、再提示された claim、捨てたキャンセル要求/応答など）。テスト本体が後で検証する。
     private final AtomicInteger successorPolls = new AtomicInteger();
     private final Set<Integer> successorPollTargets = ConcurrentHashMap.newKeySet();
     private final AtomicReference<JsonNode> firstPullClaim = new AtomicReference<>();
@@ -138,10 +158,19 @@ class HostedPublicWorkspaceIT {
     private final CountDownLatch cancelReplyRetried = new CountDownLatch(1);
     private volatile String pullCancelTurn;
     private final AtomicReference<HttpRequest> predecessorCommit = new AtomicReference<>();
+    // 【補足】jdbc は Spring の DB に直接 SQL を投げて状態を確認するため。port は Spring の HTTP ポート
+    // （Session Store と Runtime Broker も同じポートで提供される）。decoy は Harness の既定作業ディレクトリで、
+    // ワークスペースの解決を誤るとここにファイルができるので検出できる。
     private JdbcTemplate jdbc;
     private int port;
     private Path decoy;
     private String node;
+    // 【補足】以下の boolean/String フィールドは「起動構成フラグ」。各テストが boot() 前に設定し、
+    // controlPlaneArguments()（Spring のプロパティ）、startHarness()（環境変数）、modelReply()（偽 LLM の振る舞い）が参照する。
+    //   approvals: 承認モードを default にして承認待ちを発生させる / shell: Shell ツールを有効化
+    //   parkedShellOutcome・parkingSlice: 承認待ちで Harness を手放す（parking）シナリオとその種類
+    //   durableClose: worker を永続プロセスにしてクローズ時の停止を検証 / shellLifecycleV2: 出力公開ありの新ライフサイクル
+    //   publicChildren 系: 子エージェント / personalMemory: 個人メモリー / holdRuntimeStartup: worker 起動を止めておく
     private boolean approvals;
     private boolean shell;
     private String parkedShellOutcome;
@@ -176,6 +205,7 @@ class HostedPublicWorkspaceIT {
     private Map<String, Object> faultSession;
     private final List<byte[]> receiptRequests = new CopyOnWriteArrayList<>();
     private final AtomicInteger receiptResponses = new AtomicInteger();
+    // 【補足】answered は既に応答した承認 ID（同じ承認に二重応答しないため）。
     private final java.util.Set<String> answered = new java.util.HashSet<>();
     // Sessions whose first approval was answered by the operator who is not
     // the Session owner, proving R1's second-operator handoff.
@@ -184,6 +214,9 @@ class HostedPublicWorkspaceIT {
     private final java.util.Set<String> operatorAnswered = new java.util.HashSet<>();
     private final java.util.Set<String> fixedAnswered = new java.util.HashSet<>();
 
+    // 【補足】ask_user_question（構造化された質問）で止まったターンが、Harness と Spring の両方を再起動した後も
+    // 同じ actionId・inputRevision で取り出せ、回答（複数選択＋自由記述）すると完了まで進むことを確認する。
+    // 同じ idempotencyKey で回答を再送しても同じ operationId が返る（冪等性）ことも見る。
     @Test
     @Timeout(180)
     void structuredQuestionSurvivesJavaAndHarnessRestart() throws Exception {
@@ -248,6 +281,10 @@ class HostedPublicWorkspaceIT {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_tool_execution WHERE harness_session_id = ?", Long.class, session)).isZero();
     }
 
+    // 【補足】Harness プール（pool-a/pool-b）と Java レプリカ 2 台の構成で、pool-a で質問待ちになり手放された（parked）ターンを、
+    // プル型でポーリングする pool-b が引き取り（claim）、別レプリカ経由の回答で完了させられることを確認する。
+    // loseClaimReply=true では最初の claim 応答を捨て、次のポーリングで同じ配置世代（placementEpoch）の claim が
+    // 再提示されることを確認する。旧担当（pool-a）の遅れたコミットは writer_credential_invalid（403）で拒否されること。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @Timeout(150)
@@ -341,6 +378,9 @@ class HostedPublicWorkspaceIT {
         assertThat(pullSuccessorRelay.faults()).isEmpty();
     }
 
+    // 【補足】Java のプール設定に載っていない（アドレスを知らない）ポーリング側 B が、質問待ちのターンを引き取り、
+    // 回答の配送もキャンセルも B 自身のポーリング経由だけで届くことを確認する。キャンセル要求とその応答を
+    // 1 回ずつ捨てても、再試行で CANCELLED に収束すること、Java から B へ直接の呼び出しが無いことも見る。
     @Test
     @Timeout(210)
     void anOutOfPoolPollerServesTheParkedQuestionAndACancelOnlyThroughItsPollOnMySql() throws Exception {
@@ -463,6 +503,8 @@ class HostedPublicWorkspaceIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】新しい Session の最初の配置（first placement）を、プール外のポーリング側 B が claim で受け取れることを確認する。
+    // B が両方の Java レプリカをポーリングするまで待ってから Session を作り、配置先が pool-b・世代 1 になることを見る。
     @Test
     @Timeout(180)
     void anOutOfPoolPollerPlacesANewSessionByClaimOnMySql() throws Exception {
@@ -517,9 +559,11 @@ class HostedPublicWorkspaceIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】公開イベントの SSE（Server-Sent Events）を Last-Event-ID=cursor から読み、stop が真になるイベントまで集めて返す。
+    // SSE は "id: <番号>" と "data: <JSON>" の行の組で届くので、id と JSON 内の sequence が一致することも確認する。
     private List<JsonNode> publicEvents(int replica, String route, long cursor, Predicate<JsonNode> stop)
             throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + replica + route))
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + replica + route)) // 【補足】replica は問い合わせ先 Java レプリカのポート
                 .timeout(Duration.ofSeconds(20)).header("Accept", "text/event-stream")
                 .header("X-Qwen-Tenant-Id", tenant).header("X-G0-Fixture-Actor", "actor")
                 .header("Last-Event-ID", Long.toString(cursor)).build();
@@ -546,6 +590,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】親エージェントが起動した 2 つの子エージェントがそれぞれ質問で止まったとき、2 番目の子に先に回答しても
+    // その子だけが進み、1 番目の子は元のバインディングのまま待ち続ける（順序に依存しない）ことを確認する。
     @Test
     @Timeout(240)
     void publicChildQuestionsAllowTheSecondChildToAnswerFirst() throws Exception {
@@ -653,6 +699,9 @@ class HostedPublicWorkspaceIT {
                 Integer.class, tenant, parent)).isEqualTo(2);
     }
 
+    // 【補足】個人メモリー（memory store）の保存が承認待ちの間に再起動を挟んでも完了し、別ワークスペースの Session から
+    // 思い出せる（recall）こと、メモリーを選ばない Session ではメモリーサービスを呼ばないこと、
+    // 他ユーザー（operator2/reader）からは Session が見えない（404）ことを確認する。
     @Test
     @Timeout(240)
     void personalMemorySurvivesApprovalRecoveryAndRecallsAcrossWorkspaces() throws Exception {
@@ -713,6 +762,7 @@ class HostedPublicWorkspaceIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】以下 4 つは個人メモリーテスト用のヘルパー（Session 作成、ターン投入、承認待ちの取得、完了待ち）。
     private String memorySession(String workspace, String store, String key) throws Exception {
         Map<String, Object> body = new java.util.LinkedHashMap<>(Map.of("agent_id", "qwen-code", "input", List.of(),
                 "workspace", Map.of("workspace_id", workspace, "cwd_relative", "child")));
@@ -748,6 +798,9 @@ class HostedPublicWorkspaceIT {
         });
     }
 
+    // 【補足】公開 Session の子エージェントが書き込み系ツールを実行でき、その承認が親 Session の一覧（includeChildren）に
+    // 集約されて回答できることを確認する。background=true では Web Shell API で作成し、子をバックグラウンド実行にする。
+    // 完了後、子は CLOSED になり、子の Session には新しいターンを送れない（409）こと。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @Timeout(240)
@@ -817,6 +870,9 @@ class HostedPublicWorkspaceIT {
                 "forbidden-child-turn", "actor", 409);
     }
 
+    // 【補足】既定モデル（g0-source）が過負荷（503）で失敗してフォールバックモデル（g0-fixture）に切り替わったとき、
+    // 子エージェントを含むフォールバック先への要求すべてに、元モデルのサンプリング設定（temperature=0.2）が
+    // 付いたままである（実行時に選ばれたモデル設定を子も保持する）ことを確認する。
     @Test
     @Timeout(240)
     void publicChildKeepsTheFallbackRuntimeModel() throws Exception {
@@ -827,6 +883,8 @@ class HostedPublicWorkspaceIT {
                 .isNotEmpty().allSatisfy(body -> assertThat(body.path("temperature").asDouble()).isEqualTo(0.2));
     }
 
+    // 【補足】子エージェントの承認待ち中に Java と Harness を再起動しても同じ承認が残り、親ターンのキャンセル
+    // （2 回送っても冪等）で子も含めて CANCELLED/CLOSED に収束することを確認する。
     @Test
     @Timeout(240)
     void publicChildApprovalAndParentStopSurviveJavaAndHarnessRestart() throws Exception {
@@ -902,12 +960,17 @@ class HostedPublicWorkspaceIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】公開 API で作成した Session が、本番と同じワークスペースバインディング経由でファイルツールを実行できることを確認する
+    // （中身は runFiles() に集約）。
     @Test
     @Timeout(150)
     void publicCreationRunsFilesThroughProductionWorkspaceBinding() throws Exception {
         runFiles();
     }
 
+    // 【補足】ワークスペースの準備（worker 起動）が受付の待ち時間予算より長くかかっても、準備中は Harness に
+    // ターンを投入せず、準備完了（environment.ready）後に再試行回数 0 で正常に実行されることを確認する。
+    // worker の起動は holdRuntimeStartup のバリア（worker-release ファイル）で止めている。
     @Test
     @Timeout(90)
     void workspacePreparationOutlivesAdmissionBudgetOnMySql() throws Exception {
@@ -945,6 +1008,8 @@ class HostedPublicWorkspaceIT {
         assertThat(ready).isLessThan(firstModel);
     }
 
+    // 【補足】ワークスペース準備中にターンをキャンセルした場合、後から準備が完了しても、キャンセル済みターンが
+    // Harness に投入されない（遅れて届いた ready で誤って実行しない）ことを確認する。
     @Test
     @Timeout(90)
     void cancelDuringWorkspacePreparationNeverAdmitsAfterLateReadyOnMySql() throws Exception {
@@ -976,6 +1041,8 @@ class HostedPublicWorkspaceIT {
                         + " AND is_terminal = TRUE", Integer.class, tenant, session)).isEqualTo(1);
     }
 
+    // 【補足】本物の HarnessConnector を Mockito の spy 相当（delegatesTo）で包み、HarnessCoordinator の private フィールドを
+    // 差し替える。実際の処理はそのまま行いつつ、Harness への createOrLoad/submit が「呼ばれたか・呼ばれていないか」を検証できる。
     private HarnessConnector observePreparationHarness() {
         HarnessConnector observed = mock(HarnessConnector.class, delegatesTo(spring.getBean(HarnessConnector.class)));
         ReflectionTestUtils.setField(spring.getBean(HarnessCoordinator.class), "harness", observed);
@@ -990,6 +1057,7 @@ class HostedPublicWorkspaceIT {
                 "preparing-workspace", "actor", 202).path("id").asText();
     }
 
+    // 【補足】worker 起動（バインディングが PROVISIONING）で止まっている間、2 秒間ずっと Harness への投入が起きないことを確認する。
     private void assertPreparationHeld(String session, HarnessConnector observed) {
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                 assertThat(temporary.resolve("worker-started")).exists());
@@ -1017,6 +1085,7 @@ class HostedPublicWorkspaceIT {
                 Integer.class, session)).isZero();
     }
 
+    // 【補足】承認モードで runFiles() を実行し、公開 API と Web Shell API の両方から承認に回答できることを確認する。
     @Test
     @Timeout(150)
     void ownerAnswersHostedApprovalsThroughBothSurfaces() throws Exception {
@@ -1032,6 +1101,8 @@ class HostedPublicWorkspaceIT {
         assertThat(operatorAnswered).hasSize(2);
     }
 
+    // 【補足】実行中ターンの承認モードをその場で変更（default → auto-edit → yolo）したとき、新しいモードで
+    // 許可されるツールの承認待ちだけが解放されることを確認する。ターン自体の記録は開始時のモード（default/revision 0）のまま。
     @Test
     @Timeout(240)
     void liveApprovalChangesReleaseOnlyThePermittedPendingToolsOnMySql() throws Exception {
@@ -1089,6 +1160,8 @@ class HostedPublicWorkspaceIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】保存済みエージェント定義で作った Session について、承認モードを順に切り替えながらターンを実行し、
+    // モードごとに発生する承認の数（2/0/1/2）が期待どおりで、同じターンの再送は LLM を再度呼ばない（冪等）ことを確認する。
     @Test
     @Timeout(240)
     void storedDefinitionApprovalSelectionRoundTripsThroughRealWorkspaceToolsOnMySql() throws Exception {
@@ -1205,6 +1278,7 @@ class HostedPublicWorkspaceIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】新しい Shell ライフサイクル（出力公開あり）で、Session 削除が出力キャプチャーの回収（GC）まで正しく進むことを確認する。
     @Test
     @EnabledOnOs(OS.LINUX)
     @Timeout(360)
@@ -1215,6 +1289,9 @@ class HostedPublicWorkspaceIT {
         publicForegroundShellUsesMandatoryApprovalOnBothSurfaces("allow");
     }
 
+    // 【補足】フォアグラウンドの Shell 実行には必ず承認が要り、allow なら 1 回だけ実行され、deny なら実行されないことを
+    // 公開 API（ワークスペース 0）と Web Shell API（ワークスペース 1）の両方で確認する。旧ライフサイクルでは
+    // Shell を使った Session の close/archive/delete が workspace_unavailable（409）で拒否されること。
     @ParameterizedTest
     @ValueSource(strings = {"allow", "deny"})
     @Timeout(150)
@@ -1294,6 +1371,8 @@ class HostedPublicWorkspaceIT {
         assertThat(modelRequests).hasSize(4);
     }
 
+    // 【補足】子エージェントありの構成で、Shell 承認待ちのまま parking し Harness を入れ替えた後に、
+    // 各結果（許可・拒否・キャンセル・モード変更・期限切れ）で正しく確定することを確認する（本体は shellApprovalSettlesAfterParking()）。
     @ParameterizedTest
     @ValueSource(strings = {"allow", "deny", "cancel", "mode-change", "expiry"})
     @Timeout(150)
@@ -1301,6 +1380,8 @@ class HostedPublicWorkspaceIT {
         shellApprovalSettlesAfterParking(outcome, true, true);
     }
 
+    // 【補足】Harness との接続情報をまだ持たない（コールドな）2 台目の Java レプリカに承認の回答を送っても、
+    // その回答が元の稼働中 Harness に届いて処理されることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"allow", "deny"})
     @Timeout(120)
@@ -1375,6 +1456,8 @@ class HostedPublicWorkspaceIT {
                 + " WHERE tenant_id = ? AND session_id = ? AND head_kind = 'MANAGED_SESSION'", Long.class, tenant, session);
     }
 
+    // 【補足】子エージェント機能なし（バージョン 0）の Session で、出力公開の有無と結果の組み合わせごとに
+    // parking → Harness 入れ替え → 承認の確定が正しく行われることを確認する。
     @ParameterizedTest(name = "publication={0}, outcome={1}")
     @CsvSource({"false, allow", "false, deny", "true, allow", "true, deny"})
     @Timeout(150)
@@ -1383,6 +1466,8 @@ class HostedPublicWorkspaceIT {
         shellApprovalSettlesAfterParking(outcome, false, publication);
     }
 
+    // 【補足】画像だけを含む入力のターンでも parking と Harness 入れ替えを越えて承認が確定し、
+    // LLM に画像（data URL）がそのまま渡ることを確認する。
     @Test
     @Timeout(120)
     void imageOnlyApprovalSurvivesParkingAndHarnessReplacementOnMySql() throws Exception {
@@ -1398,6 +1483,7 @@ class HostedPublicWorkspaceIT {
                 assertThat(body.path("messages").findValuesAsText("url")).contains(imageUrl));
     }
 
+    // 【補足】拡張機能（extension）のカスタムコマンドが Shell を実行する場合の承認も、parking と Harness 入れ替えを越えて確定することを確認する。
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
     @Timeout(120)
@@ -1425,6 +1511,8 @@ class HostedPublicWorkspaceIT {
         });
     }
 
+    // 【補足】Shell を実行するカスタムコマンド（run.md）を持つ拡張機能を tar.gz に固めてインポートし、Session に指定するための Pin を返す。
+    // COPYFILE_DISABLE=1 は macOS の tar が隠しメタデータファイル（._*）を混ぜないようにするため。
     private Pin publishParkingExtension() throws Exception {
         Path source = Files.createDirectory(temporary.resolve("extension-source"));
         Files.writeString(source.resolve("qwen-extension.json"), """
@@ -1466,6 +1554,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】バックグラウンド Shell が動いている Session で別の承認待ちが parking されても、Harness 入れ替え後に
+    // 承認が確定し、バックグラウンド処理も最後まで完了することを確認する。
     @Test
     @EnabledOnOs(OS.LINUX)
     @Timeout(120)
@@ -1498,6 +1588,7 @@ class HostedPublicWorkspaceIT {
         });
     }
 
+    // 【補足】子エージェント側の承認待ちが parking されても、Harness 入れ替え後に確定できることを確認する。
     @Test
     @Timeout(120)
     void childApprovalSurvivesParkingAndHarnessReplacementOnMySql() throws Exception {
@@ -1527,6 +1618,7 @@ class HostedPublicWorkspaceIT {
         decideParkedShellAfterReplacement(child, turn, workspace, parked);
     }
 
+    // 【補足】monitor ツールの出力をきっかけに起きた（wake）ターンの承認待ちについて、parking と入れ替えを検証する。
     @Test
     @EnabledOnOs(OS.LINUX)
     @Timeout(120)
@@ -1534,6 +1626,8 @@ class HostedPublicWorkspaceIT {
         wakeApprovalSurvivesParkingAndHarnessReplacementOnMySql("monitor");
     }
 
+    // 【補足】外部イベント（チャンネルのメール受信、PR イベント、monitor 出力）で起こされた（wake）ターンが承認待ちで
+    // parking されても、Harness 入れ替え後に承認して完了できることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"channel", "pr_event"})
     @Timeout(120)
@@ -1603,6 +1697,7 @@ class HostedPublicWorkspaceIT {
         });
     }
 
+    // 【補足】Session ジャーナル（JSON Lines）から当該ターンの turn.settled レコードを拾い、結果を確認する。
     private void assertWakeTurnCompleted(String session, String prompt) throws IOException {
         List<String> outcomes = new ArrayList<>();
         for (String records : jdbc.queryForList("""
@@ -1620,6 +1715,9 @@ class HostedPublicWorkspaceIT {
         assertThat(outcomes).containsExactly("completed");
     }
 
+    // 【補足】parking 系テストの共通起動。専用の分離 DB を作り、Shell・承認・公開を有効にして boot() する。
+    // background/monitor では、release ファイルが置かれるまで待つ Node スクリプト（parking.cjs）をワークスペースに置き、
+    // テストが任意のタイミングで処理を進められるようにする。Linux では cgroup で子プロセスを管理する（hookRoot）。
     private Path bootParkingSlice(String slice) throws Exception {
         parkingSlice = slice;
         parkingDatabase = new IsolatedManagedSchemaMySqlTestDatabase();
@@ -1692,6 +1790,7 @@ class HostedPublicWorkspaceIT {
         return !answered.isEmpty();
     }
 
+    // 【補足】ターンが承認待ちで parking されるのを待ち、その記録（HostedParkedAction）を返す。
     private HostedParkedAction awaitParkedTurn(String session, String turn) {
         AtomicReference<HostedParkedAction> parked = new AtomicReference<>();
         await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
@@ -1705,6 +1804,7 @@ class HostedPublicWorkspaceIT {
         decideParkedShellAfterReplacement(session, turn, workspace, awaitParkedTurn(session, turn));
     }
 
+    // 【補足】Harness を入れ替えてから parking 中の Shell 承認を allow し、ターン完了と実行記録の確定を待つ。
     private void decideParkedShellAfterReplacement(String session, String turn, Path workspace,
             HostedParkedAction parked) throws Exception {
         assertThat(workspace.resolve("park-proof.txt")).doesNotExist();
@@ -1757,6 +1857,7 @@ class HostedPublicWorkspaceIT {
                         .at("/action_resolution/outcome").asText()).isEqualTo("decided"));
     }
 
+    // 【補足】Harness プロセスを強制終了し、同じポートで新しいプロセスを起動する（pid が変わることを確認）。
     private void replaceParkingHarness() throws Exception {
         var settings = spring.getBean(com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties.class);
         long oldPid = harness.pid();
@@ -1767,6 +1868,7 @@ class HostedPublicWorkspaceIT {
         assertThat(harness.pid()).isNotEqualTo(oldPid);
     }
 
+    // 【補足】外部チャンネル（メール）または PR イベント由来の入力を模した本文を作る。ターンを起こす（wake）きっかけとして使う。
     private Map<String, Object> parkingChannelInput(String source) {
         var body = new java.util.LinkedHashMap<String, Object>();
         body.put("operationId", UUID.randomUUID().toString());
@@ -1811,6 +1913,8 @@ class HostedPublicWorkspaceIT {
                 tenant, "mail-1", 1, "1700:90", 1);
     }
 
+    // 【補足】Harness プールが健全な状態でも、parking された Shell 承認が旧担当のリース期限切れを待たずに
+    // 後継（pool-b）へ引き継がれ、確定することを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"allow", "deny"})
     @Timeout(120)
@@ -1820,6 +1924,8 @@ class HostedPublicWorkspaceIT {
         shellApprovalSettlesAfterParking(outcome, true, true);
     }
 
+    // 【補足】イベントを Java に届ける 2 方式（ストリーム方式と ingest 方式）で、parking を含む同じシナリオを実行し、
+    // 公開イベント列が同じになることを確認する。ストリーム側は別インスタンスで実行して結果を比較する。
     @Test
     @Timeout(200)
     void parkedToolApprovalHasTheSamePublicEventsWithIngestAndStreamOnMySql() throws Exception {
@@ -1836,6 +1942,8 @@ class HostedPublicWorkspaceIT {
         assertThat(runParkingParity(true)).containsExactlyElementsOf(expected);
     }
 
+    // 【補足】parking の終了通知（end=parked）が ingest 経由で何回届いたかを数える中継を Session Store の前に挟み、
+    // 共通シナリオを実行して公開イベントを返す。
     private List<JsonNode> runParkingParity(boolean ingest) throws Exception {
         parkingDatabase = new IsolatedManagedSchemaMySqlTestDatabase();
         parkingIngest = ingest;
@@ -1853,6 +1961,12 @@ class HostedPublicWorkspaceIT {
         return shellApprovalSettlesAfterParking("allow", false, false);
     }
 
+    // 【補足】parking 系の共通シナリオ。処理の流れ:
+    //   1. Shell を要求するターンを投入し、承認待ちで parking されるのを待つ（この時点で Shell は未実行）。
+    //   2. プール構成なら pool-b へ、それ以外は Harness（必要なら Java も）を再起動して入れ替える。
+    //   3. outcome に応じて allow/deny で回答・承認モード変更・キャンセル・期限切れ待ちのいずれかを行う。
+    //   4. allow/モード変更なら Shell が 1 回だけ実行され、それ以外なら実行されないことを確認する。
+    // 戻り値は公開イベント列（ingest/stream の比較に使う）。
     private List<JsonNode> shellApprovalSettlesAfterParking(String outcome, boolean children, boolean publication) throws Exception {
         assertThat(System.getProperty("mysql.url")).startsWith("jdbc:mysql:");
         parkedShellOutcome = outcome;
@@ -1925,7 +2039,7 @@ class HostedPublicWorkspaceIT {
         if (parkingStore != null) {
             assertThat(parkMarkers).hasValue(parkingIngest ? 1 : 0);
             decisionPort = startParkingReplica(roots, harnessPort);
-            parkingStore.backend(URI.create("http://127.0.0.1:" + decisionPort));
+            parkingStore.backend(URI.create("http://127.0.0.1:" + decisionPort)); // 【補足】Session Store の中継先を 2 台目の Java に切り替える
         }
         final int actionPort = decisionPort;
         String actionRoute = route + "/actions/" + parked.actionId();
@@ -2000,6 +2114,7 @@ class HostedPublicWorkspaceIT {
         return HostedGateTestSupport.comparablePublicEvents(events.valueStream().toList());
     }
 
+    // 【補足】2 台目の Java（Spring）を別プロセスで起動し、そのポートを返す。承認の回答をこちらで受けて処理させる。
     private int startParkingReplica(List<Path> roots, int harnessPort) throws Exception {
         Path ready = temporary.resolve("parking-replica-ready.json");
         Path log = temporary.resolve("parking-replica.log");
@@ -2024,6 +2139,7 @@ class HostedPublicWorkspaceIT {
         return address.path("port").asInt();
     }
 
+    // 【補足】プールの 2 台の Harness（pool-a / pool-b）が別プロセスで生きていて、どちらも ACCEPTING 状態であることを確認する。
     private void assertPoolMembersAccepting(int harnessPort) {
         assertThat(harness.isAlive()).isTrue();
         assertThat(poolSuccessor.isAlive()).isTrue();
@@ -2033,13 +2149,15 @@ class HostedPublicWorkspaceIT {
     }
 
     private void assertPoolMemberAccepting(int memberPort, String instanceId) {
-        try (var client = HostedHarnessClient.builder().baseUri(URI.create("http://127.0.0.1:" + memberPort))
+        try (var client = HostedHarnessClient.builder().baseUri(URI.create("http://127.0.0.1:" + memberPort)) // 【補足】Harness 管理 API に直接問い合わせる
                 .bearerToken(TOKEN).capabilityDigest(DIGEST).heartbeatInterval(Duration.ZERO).build()) {
             assertThat(client.capabilities().getInstanceId()).isEqualTo(instanceId);
             assertThat(client.readInstance().get("state")).isEqualTo("ACCEPTING");
         }
     }
 
+    // 【補足】Shell 出力の公開（publication）を確認してから Session を削除し、退役した Session の出力オブジェクトが
+    // 回収（COLLECTED）されて偽 OSS から消えること、Shell の副作用（marker）は 1 回きりで残ることを確認する。
     private void deleteShellAndAwaitCollection(String session, String workspace, boolean web, Path marker) throws Exception {
         var publications = jdbc.queryForList("SELECT publication_id FROM ma_output_capture"
                 + " WHERE tenant_id = ? AND session_id = ? AND capture_bytes = 1048576", String.class, tenant, session);
@@ -2100,6 +2218,9 @@ class HostedPublicWorkspaceIT {
         assertThat(Files.readString(marker)).isEqualTo("once\n");
     }
 
+    // 【補足】Shell 実行の受領（tool.receipt）の保存が失敗する障害（receipt-failure: MySQL トリガーで保存を拒否）と、
+    // 保存は成功したが応答が失われる障害（receipt-reply: relayStore() で応答を捨てる）を注入しても、
+    // Shell が再実行されず（副作用は 1 回きり）、Harness が再試行上限（3 回）で復旧ブロック状態に入ることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"receipt-failure", "receipt-reply"})
     @Timeout(150)
@@ -2194,6 +2315,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】永続 worker を使う Session をクローズすると、元の worker が停止・退役し、履歴とファイルは残ることを確認する。
+    // crash=true では途中で worker を強制終了した場合も同様に収束することを見る（本体は runDurableClose()）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @EnabledOnOs(OS.LINUX)
@@ -2202,6 +2325,7 @@ class HostedPublicWorkspaceIT {
         runDurableClose(crash);
     }
 
+    // 【補足】Shell プロファイルの Session でも、ファイルツール実行後に両方の API からクローズできることを確認する。
     @Test
     @EnabledOnOs(OS.LINUX)
     @Timeout(150)
@@ -2216,6 +2340,8 @@ class HostedPublicWorkspaceIT {
                 Integer.class, tenant)).isZero();
     }
 
+    // 【補足】runFiles() で作った各 Session について、worker の生存を確認してからクローズし、worker の停止・退役（RETIRED）、
+    // drain 受領の記録、バインディングの解放、成果物（ma_resource）の保持を確認する。
     private void runDurableClose(boolean crash) throws Exception {
         durableClose = true;
         runFiles();
@@ -2295,6 +2421,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】旧形式の「作業ディレクトリ変更」操作（DB に直接投入）が完了し、その後のターンが新しいディレクトリ（child2）で
+    // 実行されることを確認する。session.context.changed イベントが 1 回だけ出ることも見る。
     @Test
     @Timeout(480)
     void legacyWorkspaceCwdOperationsSettleAndPivotLaterTurns() throws Exception {
@@ -2390,6 +2518,11 @@ class HostedPublicWorkspaceIT {
                 + " WHERE session_id = ? AND turn_id = ?", String.class,
                 session, turnId);
     }
+    // 【補足】全テスト共通の起動処理。フラグに応じて次を行い、ワークスペースのルート 2 つ（workspace-a/b）を返す:
+    //   1. CLI・node の確認。holdRuntimeStartup なら worker-release ファイルが現れるまで node 起動を待つラッパーを作る。
+    //   2. decoy・broker・ワークスペースのディレクトリを作る。
+    //   3. 空きポートを確保し、偽 LLM（とメモリーサービス）を起動。障害注入やプル型が必要なら Session Store の中継も起動。
+    //   4. Spring（必要ならプル型用の 2 台目レプリカも）と Harness（プール構成なら pool-b も）を起動する。
     private List<Path> boot() throws Exception {
         Path cli = Path.of(System.getProperty("qwen.cli.entry", "../../dist/cli.js")).toAbsolutePath();
         assertThat(cli).as("Build and bundle the CLI first").isRegularFile();
@@ -2484,6 +2617,9 @@ class HostedPublicWorkspaceIT {
         return roots;
     }
 
+    // 【補足】ファイルツールの基本シナリオ（多くのテストが流用）。ワークスペースごとに Session を作り、
+    // write → edit → read のターンが正しいディレクトリで実行されることに加え、ロール（OPERATOR/READER）ごとの
+    // 後続ターン・キャンセル・改名の可否や、作成者の権限変更時の扱いを詳細に確認する。
     private void runFiles() throws Exception {
         List<Path> roots = boot();
 
@@ -2827,7 +2963,7 @@ class HostedPublicWorkspaceIT {
         register("unmounted", "unmounted-storage");
         unknown.put("workspace", Map.of("workspace_id", "unmounted"));
         assertUnavailable(request("POST", "/v1/agents/sessions", unknown, "unmounted", "actor", 409));
-        var crossTenant = http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/agents/sessions"))
+        var crossTenant = http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/agents/sessions")) // 【補足】別テナントを名乗る要求は 403
                 .timeout(Duration.ofSeconds(10)).header("X-Qwen-Tenant-Id", "other-tenant")
                 .header("X-G0-Fixture-Actor", "actor").build(), HttpResponse.BodyHandlers.ofString());
         assertThat(crossTenant.statusCode()).isEqualTo(403);
@@ -2841,6 +2977,8 @@ class HostedPublicWorkspaceIT {
         assertThat(modelRequests).hasSize(approvals ? 16 : 30);
     }
 
+    // 【補足】メインの Spring を起動して jdbc を取得する。初回起動時（restarted=false）は、ワークスペースのストレージ識別情報を
+    // WorkspaceStorageGuard に登録する（再起動時は DB に残っているので不要）。
     private void startSpring(Path cli, List<Path> roots, int harnessPort) throws IOException {
         spring = startControlPlane(cli, roots, harnessPort, port, temporary.resolve("broker"),
                 coldApprovalReplica ? "120s" : null);
@@ -2854,6 +2992,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】Spring 制御プレーンを同一 JVM 内で起動する。初期化時にテスト用認証フィルターを登録し、
+    // 出力公開が有効なら偽 OSS（メモリー上の Map）に差し替える。
     private ServletWebServerApplicationContext startControlPlane(Path cli, List<Path> roots, int harnessPort,
             int httpPort, Path brokerDirectory, String scanDelay) throws IOException {
         return (ServletWebServerApplicationContext) new SpringApplicationBuilder(ManagedAgentServerApplication.class)
@@ -2870,6 +3010,9 @@ class HostedPublicWorkspaceIT {
                 .run(controlPlaneArguments(cli, roots, harnessPort, httpPort, brokerDirectory, scanDelay).toArray(String[]::new));
     }
 
+    // 【補足】起動構成フラグから Spring のコマンドライン引数（--key=value）を組み立てる。
+    // DB は分離 DB → -Dmysql.url → H2 メモリー DB の順に選ぶ。background/monitor の parking では、環境変数を設定してから
+    // 本物の CLI を import する小さな worker エントリ（parking-worker.mjs）を作って使う。
     private List<String> controlPlaneArguments(Path cli, List<Path> roots, int harnessPort,
             int httpPort, Path brokerDirectory, String scanDelay) throws IOException {
         boolean mysql = System.getProperty("mysql.url") != null;
@@ -2893,11 +3036,11 @@ class HostedPublicWorkspaceIT {
                 "--spring.datasource.password=" + System.getProperty("mysql.password", ""),
                 "--qwen.managed-agent.session-store.enabled=true",
                 "--qwen.managed-agent.session-store.base-url=" + (parkingStore != null ? parkingStore.uri()
-                        : "http://127.0.0.1:" + (storeRelay == null ? port : storeRelay.getAddress().getPort())),
+                        : "http://127.0.0.1:" + (storeRelay == null ? port : storeRelay.getAddress().getPort())), // 【補足】障害注入用の中継があればそこを経由させる
                 "--qwen.managed-agent.session-store.workspace-id=unused-global-workspace",
                 "--qwen.managed-agent.harness.enabled=true",
                 "--qwen.managed-agent.harness.workspace-files-enabled=true",
-                "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort,
+                "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort, // 【補足】Java → Harness の接続先
                 "--qwen.managed-agent.harness.token=" + TOKEN,
                 "--qwen.managed-agent.harness.capability-digest=" + DIGEST,
                 "--qwen.managed-agent.runtime-broker.enabled=true",
@@ -2921,10 +3064,10 @@ class HostedPublicWorkspaceIT {
                     "--qwen.managed-agent.harness.heartbeat-interval=PT0S",
                     "--qwen.managed-agent.harness.pool.enabled=true",
                     "--qwen.managed-agent.harness.pool.instances[0].instance-id=pool-a",
-                    "--qwen.managed-agent.harness.pool.instances[0].base-url=http://127.0.0.1:" + harnessPort));
+                    "--qwen.managed-agent.harness.pool.instances[0].base-url=http://127.0.0.1:" + harnessPort)); // 【補足】プール 1 台目（pool-a）
             if (!pullOutOfPool) {
                 arguments.addAll(List.of("--qwen.managed-agent.harness.pool.instances[1].instance-id=pool-b",
-                        "--qwen.managed-agent.harness.pool.instances[1].base-url=http://127.0.0.1:" + successorAddress));
+                        "--qwen.managed-agent.harness.pool.instances[1].base-url=http://127.0.0.1:" + successorAddress)); // 【補足】プール 2 台目（pool-b）。プール外テストでは登録しない
             }
         }
         if (holdRuntimeStartup) {
@@ -2942,7 +3085,7 @@ class HostedPublicWorkspaceIT {
         }
         if (personalMemory) {
             arguments.add("--qwen.managed-agent.memory.enabled=true");
-            arguments.add("--qwen.managed-agent.memory.endpoint=http://127.0.0.1:" + model.getAddress().getPort());
+            arguments.add("--qwen.managed-agent.memory.endpoint=http://127.0.0.1:" + model.getAddress().getPort()); // 【補足】偽 LLM と同じ HttpServer がメモリーサービスも兼ねる
             arguments.add("--qwen.managed-agent.memory.api-key=synthetic-memory-key");
         }
         if (shell) {
@@ -3000,6 +3143,8 @@ class HostedPublicWorkspaceIT {
         return arguments;
     }
 
+    // 【補足】テスト用の認証フィルター。X-G0-Fixture-Actor ヘッダーの値をログインユーザー（actorId）とみなす。
+    // これで "actor"（所有者）、"operator2"、"reader" などを切り替えて権限を検証できる。
     private FilterRegistrationBean<Filter> authentication() {
         FilterRegistrationBean<Filter> filter = new FilterRegistrationBean<>((request, response, chain) ->
                 chain.doFilter(new HttpServletRequestWrapper((HttpServletRequest) request) {
@@ -3019,6 +3164,7 @@ class HostedPublicWorkspaceIT {
         return filter;
     }
 
+    // 【補足】ワークスペースと、そのアクセス権（actor=OPERATOR、reader=READER、operator2=OPERATOR）を DB に直接登録する。
     private void register(String workspace, String storage) {
         jdbc.update("INSERT INTO ma_workspace (tenant_id, workspace_id, workspace_generation,"
                         + " storage_id, display_name, config_ref, policy_ref, state) VALUES (?, ?, 1, ?, 'G0', ?, ?, 'ACTIVE')",
@@ -3043,6 +3189,8 @@ class HostedPublicWorkspaceIT {
                 "operator2".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】承認待ちに回答するヘルパー。await().untilAsserted() の中で呼ばれるため、AssertionError のままだと
+    // 条件が満たされるまで再試行されてしまう。回答済み ID を記録した後の再試行は誤りなので、別の例外に包んで即失敗させる。
     private void answerActions(String session, boolean web) throws Exception {
         try {
             doAnswerActions(session, web);
@@ -3053,6 +3201,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】承認待ちを 1 件取得し、次を確認しながら回答する: reader は 403、回答は 202、同じキーの再送は同じ操作（replayed=true）、
+    // 操作は decided で完了する。
     private void doAnswerActions(String session, boolean web) throws Exception {
         JsonNode capability = request("GET", "/v1/agents/sessions/" + session, null, null, "actor", 200);
         assertThat(capability.at("/capabilities/actions").asBoolean()).isTrue();
@@ -3105,11 +3255,14 @@ class HostedPublicWorkspaceIT {
         startHarness(cli, harnessPort, brokerPort, poolDatabase == null ? null : "pool-a");
     }
 
+    // 【補足】Hosted Harness（node の子プロセス）を起動する。HOME/QWEN_HOME を一時ディレクトリにして settings.json を置き、
+    // モデル接続先を偽 LLM に向ける。環境変数は一旦すべて消して必要なものだけ渡す（開発者の環境に影響されないように）。
+    // instanceId が pool-b のときは後継 Harness として別の HOME・ログを使う。/capabilities が 200 になるまで待つ。
     private void startHarness(Path cli, int harnessPort, int brokerPort, String instanceId) throws Exception {
         boolean successor = "pool-b".equals(instanceId);
         Path home = Files.createDirectories(temporary.resolve(successor ? "pool-b-home" : "home"));
         Path config = Files.createDirectories(home.resolve(".qwen"));
-        String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() + "/v1";
+        String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() + "/v1"; // 【補足】偽 LLM の OpenAI 互換ベース URL
         List<Map<String, Object>> models = new ArrayList<>(List.of(Map.of(
                 "id", "g0-fixture", "envKey", "OPENAI_API_KEY", "baseUrl", modelUrl)));
         if ("image".equals(parkingSlice)) {
@@ -3130,7 +3283,7 @@ class HostedPublicWorkspaceIT {
         ProcessBuilder builder = new ProcessBuilder(node, cli.toString(),
                 "serve", "--profile", "hosted-harness", "--http-bridge", "--hostname", "127.0.0.1", "--port",
                 Integer.toString(harnessPort), "--require-auth", "--no-web", "--workspace", decoy.toString(),
-                "--managed-runtime-broker-url", "http://127.0.0.1:" + brokerPort,
+                "--managed-runtime-broker-url", "http://127.0.0.1:" + brokerPort, // 【補足】Broker は Spring と同じポート
                 "--managed-runtime-broker-token", TOKEN)
                 .directory(decoy.toFile()).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()));
         Map<String, String> environment = builder.environment();
@@ -3148,7 +3301,7 @@ class HostedPublicWorkspaceIT {
             environment.put("QWEN_HOSTED_HARNESS_INSTANCE_ID", instanceId);
         }
         if (pullQuestion) {
-            environment.put("QWEN_MANAGED_HARNESS_WORK_URL", "http://127.0.0.1:" + storeRelay.getAddress().getPort());
+            environment.put("QWEN_MANAGED_HARNESS_WORK_URL", "http://127.0.0.1:" + storeRelay.getAddress().getPort()); // 【補足】プル型の作業取得は中継経由
         }
         if (parkedShellOutcome != null || pullQuestion) {
             environment.put("QWEN_E2E_IDLE_SUSPEND_MS", successor ? "60000" : "3000");
@@ -3175,12 +3328,15 @@ class HostedPublicWorkspaceIT {
             if (!process.isAlive()) {
                 throw new AssertionError("Hosted Harness exited: " + Files.readString(log));
             }
-            assertThat(http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort + "/capabilities"))
+            assertThat(http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort + "/capabilities")) // 【補足】起動完了の確認
                     .timeout(Duration.ofSeconds(2)).header("Authorization", "Bearer " + TOKEN).build(),
                     HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
         });
     }
 
+    // 【補足】偽 LLM（OpenAI 互換 /v1/chat/completions）の本体。リクエストを記録し、テストの種類に応じて応答を作る。
+    // 提示されたツール一覧が構成どおりか（Shell や子エージェントの有無）も毎回検証する。ユーザーメッセージ中の
+    // "G0_..." マーカー（G0_FILES、G0_SHELL、G0_CANCEL など）と直前のツール結果の数から、次に返すツール呼び出しを決める。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode body = json.readTree(exchange.getRequestBody());
@@ -3357,6 +3513,7 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】parking 系テスト用の偽 LLM 応答。"G0_PARK_..." マーカーに応じて Shell・子エージェント・monitor などの呼び出しを返す。
     private void parkingModelReply(HttpExchange exchange, JsonNode request) throws IOException {
         String prompt = "";
         boolean toolResult = false;
@@ -3426,6 +3583,7 @@ class HostedPublicWorkspaceIT {
                 .map(message -> message.path("content").toString()).distinct().toList();
     }
 
+    // 【補足】個人メモリーテスト用の偽 LLM 応答。"G0_MEMORY_..." マーカーに応じてメモリー保存/検索ツールを呼ぶ。
     private void memoryModelReply(HttpExchange exchange, JsonNode body) throws IOException {
         List<String> tools = new ArrayList<>();
         body.path("tools").forEach(tool -> tools.add(tool.at("/function/name").asText()));
@@ -3482,6 +3640,7 @@ class HostedPublicWorkspaceIT {
         exchange.getResponseBody().write(response);
     }
 
+    // 【補足】偽のメモリーサービス（mem0 互換の /v1/memories/ と /v2/memories/search/）。memoryEntries に保存・検索する。
     private void memoryReply(HttpExchange exchange) throws IOException {
         try {
             memoryRequests.incrementAndGet();
@@ -3529,6 +3688,7 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】pool-b への /load（プッシュ）を、ポーリング側が予約（claim）を消費し終えるまで待たせる中継フック。
     private void waitForPullWriterBeforePushLoad(String request) {
         if (!request.startsWith("POST /session/") || !request.endsWith("/load HTTP/1.1")) {
             return;
@@ -3544,6 +3704,12 @@ class HostedPublicWorkspaceIT {
                 """, Long.class, tenant, session) == 0);
     }
 
+    // 【補足】Harness のポーリング（WORK_POLL）を中継し、どの Java レプリカに届けるかを制御する。
+    //   - pool-a のポーリングは空きスロット 0 に書き換え、新規配置を受けられるのを B だけにする。
+    //   - B のポーリングは、条件に応じてレプリカを交互に／再試行は別レプリカへ振り分ける。
+    //   - dropPullClaim なら最初の claim 応答を捨てる（予約は DB にコミット済みのまま）。
+    //   - プール外テストでは、B 宛てのキャンセル要求を 1 回だけ捨てる。
+    // 例外は HttpServer スレッドで起きるので modelFailure に記録する。
     private void relayWorkPoll(HttpExchange exchange) {
         try (exchange) {
             var poll = (ObjectNode) json.readTree(exchange.getRequestBody());
@@ -3564,7 +3730,7 @@ class HostedPublicWorkspaceIT {
             if (successor) {
                 successorPollTargets.add(targetPort);
             }
-            var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + targetPort + WORK_POLL))
+            var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + targetPort + WORK_POLL)) // 【補足】選んだレプリカへ転送
                     .timeout(Duration.ofSeconds(25))
                     .header("Authorization", exchange.getRequestHeaders().getFirst("Authorization"))
                     .header("Content-Type", "application/json")
@@ -3614,6 +3780,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】Harness からの作業応答（WORK_REPLY）を Java へ中継する。プール外テストでは、キャンセルへの応答を 1 回だけ捨て、
+    // 再試行の応答が 204 で受理されることを確認する。
     private void relayWorkReply(HttpExchange exchange) {
         try (exchange) {
             byte[] body = exchange.getRequestBody().readAllBytes();
@@ -3653,6 +3821,10 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】Harness → Session Store の要求を中継し、障害を注入する:
+    //   - キャンセル中ターンの終了イベントを、キャンセル応答の再試行が終わるまで遅らせる。
+    //   - shellFault 指定時、Shell の受領（tool.receipt）を含むコミットを記録し、receipt-reply なら成功応答を捨てる。
+    //   - プル型テストでは、旧担当の成功コミットを控えておき後で再送する（フェンシングの確認用）。
     private void relayStore(HttpExchange exchange) throws IOException {
         boolean receipt = false;
         try {
@@ -3682,7 +3854,7 @@ class HostedPublicWorkspaceIT {
                 receiptRequests.add(body);
                 assertThat(receiptRequests).as("Harness receipt retry budget").hasSizeLessThanOrEqualTo(3);
             }
-            HttpRequest.Builder forwarded = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + exchange.getRequestURI()))
+            HttpRequest.Builder forwarded = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + exchange.getRequestURI())) // 【補足】本物の Session Store（Spring）へ転送
                     .timeout(Duration.ofSeconds(15)).method(exchange.getRequestMethod(), body.length == 0
                             ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
             exchange.getRequestHeaders().forEach((name, values) -> {
@@ -3723,6 +3895,8 @@ class HostedPublicWorkspaceIT {
         }
     }
 
+    // 【補足】API 呼び出しのヘルパー群。テナントはヘッダー、ユーザーは X-G0-Fixture-Actor、冪等キーは Idempotency-Key で渡す。
+    // request() は期待ステータスを検証して JSON を返し、rawRequest() は生の応答を返す。port 引数付きは別レプリカ宛て。
     private HttpResponse<String> rawRequest(String method, String path, Object body, String key, String actor)
             throws Exception {
         return rawRequest(port, method, path, body, key, actor);
@@ -3730,7 +3904,7 @@ class HostedPublicWorkspaceIT {
 
     private HttpResponse<String> rawRequest(int httpPort, String method, String path, Object body, String key, String actor)
             throws Exception {
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + httpPort + path))
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + httpPort + path)) // 【補足】httpPort は呼び出し先の Java
                 .timeout(Duration.ofSeconds(10)).header("X-Qwen-Tenant-Id", tenant)
                 .header("Accept", "application/json").header("Content-Type", "application/json")
                 .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
@@ -3762,6 +3936,8 @@ class HostedPublicWorkspaceIT {
         assertThat(refusal.path("error").path("code").asText()).isEqualTo("workspace_unavailable");
     }
 
+    // 【補足】各テスト後の後片付け。起動した可能性のある全リソース（プロセス・Spring・中継・DB・cgroup）を順に止める。
+    // 1 つが失敗しても残りを実行し、最初の失敗に後続の失敗を suppressed として付けて最後に投げ直す。
     @AfterEach
     void stop() throws Exception {
         Throwable failure = null;

@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 現在の会話がモデルのコンテキストウィンドウ（1 回のリクエストで扱える最大トークン数）を
+// どれだけ使っているかを、画面表示用に判定する関数群。
+// 実際の上限計算・しきい値は core パッケージの関数に任せ、ここでは「モデル情報がない場合は 0 / false」などの
+// UI 向けの安全な既定値を加えるだけ。
+// 主な利用元: components/ContextUsageDisplay.tsx（使用率表示）、hooks/useComposerStatus.ts、components/StatusLineDefault.tsx。
+// resolvedContextWindow はユーザーがセッションで選んだウィンドウサイズで、指定があればモデル既定値より優先する。
 import {
   calculateTokenWarningState,
   calculateTokenWarningStateForContextWindow,
@@ -42,6 +48,8 @@ export function getContextUsagePercentage(
  */
 // 使用量が自動圧縮のしきい値より上の警告用の余裕分を超えると true。
 // 黄と赤の表示色の切り替えにも同じ段階を使う。
+// 【補足】三項演算子で 2 通りに分岐: ウィンドウサイズが未指定ならモデル情報から、
+// 指定済みならそのサイズ（余裕分を差し引いた実効サイズ）から警告状態を計算する。
 export function isContextUsageHigh(
   promptTokenCount: number,
   model: Model | undefined,

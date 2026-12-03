@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 履歴表示の並び順を整える。TranscriptHistoryView.tsx と
+// hooks/useConversationContent.tsx が描画直前に呼ぶ。
+
 import type { HistoryItem } from '../types.js';
 
 /**
@@ -26,6 +29,13 @@ import type { HistoryItem } from '../types.js';
 export function reorderHistoryItems(history: HistoryItem[]): HistoryItem[] {
   if (history.length === 0) return history;
 
+  // 【補足】アルゴリズム（O(n)）:
+  // 1. 各 tool_group について「ツール呼び出し ID → その tool_group の配列内位置」の表を作る。
+  // 2. 付随アイテム（isAncillary かつ toolCallId あり）のうち、対応する tool_group が自分より前にあるものを
+  //    元の位置から取り除く印（removed）を付け、挿入先（tool_group の位置）ごとにまとめる。
+  // 3. 配列を作り直し、各 tool_group の直後にまとめた付随アイテムを差し込む。
+  // 例: [tool_group(A), assistant, warning(A)] → [tool_group(A), warning(A), assistant]
+  // 変更が無ければ同じ参照を返すので、React の再描画判定（参照比較）で無駄な更新を避けられる。
   const callIdToGroupIndex = new Map<string, number>();
   for (let i = 0; i < history.length; i++) {
     const item = history[i];

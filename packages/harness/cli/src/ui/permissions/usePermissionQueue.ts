@@ -59,6 +59,7 @@ const GET_EMPTY = (): readonly QueuedPermissionPrompt[] => EMPTY_SNAPSHOT;
 export function usePermissionQueue(
   store: PermissionQueueStore,
 ): readonly QueuedPermissionPrompt[] {
+  // 【補足】第 3 引数はサーバー側描画（SSR）用のスナップショットを返す関数。CLI では呼ばれないが、空配列を返すようにしている。
   return useSyncExternalStore(
     store.subscribe,
     store.getSnapshot,

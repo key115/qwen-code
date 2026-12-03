@@ -16,11 +16,18 @@ import {
 import { type ReactNode } from 'react';
 import { type RunEventNotificationEvent } from '../../utils/terminalNotifications.js';
 
+// 【補足】このファイルの役割: 「ユーザーの操作待ち」状態を検出して、端末通知（デスクトップ通知や
+// ベル）として送るイベントを組み立てる。hooks/useRunEventNotifications.ts から呼ばれる。
+// ユーザーが別ウィンドウで作業していても、エージェントが承認や回答を待っていることに気づけるようにする。
+
+// 【補足】key は同じ待ち状態に対して通知を重複送信しないための識別子（呼び出し側で前回値と比較）。
 export interface PendingAttentionNotification {
   key: string;
   event: RunEventNotificationEvent;
 }
 
+// 【補足】確認プロンプトは ReactNode（文字列・数値・配列・JSX 要素など）なので、そこから
+// 重複判定用の文字列キーを作る。JSX 要素は中身を文字列化できないので固定の 'react-node' にする。
 function keyFromReactNode(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') {
     return String(node);
@@ -37,6 +44,8 @@ export function getPendingAttentionNotification(
   authConsentRequest: ConfirmationRequest | null,
   hasConfirmUpdateExtensionRequests: boolean,
 ): PendingAttentionNotification | null {
+  // 【補足】優先順位: (1) ツールの承認待ち（ask_user ツールなら「質問への回答待ち」として区別）、
+  // (2) スラッシュコマンドの確認、(3) 認証の同意、(4) 拡張機能アップデートの確認。最初に該当したものだけを返す。
   for (const item of pendingHistoryItems) {
     if (item.type !== 'tool_group') continue;
     const awaitingTool = item.tools.find(

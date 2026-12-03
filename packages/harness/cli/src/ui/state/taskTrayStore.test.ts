@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/state/taskTrayStore.ts の TaskTrayStore のテスト。
+// TaskTrayStore は core の TaskStore（エージェントが作る TODO/タスク一覧の永続化層）を監視し、
+// 画面下部のタスクトレイ（ui/components/messages/Todo.tsx）に表示するスナップショットを提供する。
+// 更新のきっかけは 3 つ: (1) 同一プロセス内の変更通知 onDidChange、(2) ファイル監視 watch、
+// (3) 未完了タスクがある間の 5 秒ごとのウォッチドッグ（watchdog）再読込。
+// TaskStore は必要なメソッドだけ持つオブジェクトを `as unknown as TaskStore` で型を合わせたモックにしている。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   TaskListItem,
@@ -12,6 +18,7 @@ import type {
 } from '@qwen-code/core';
 import { TaskTrayStore } from './taskTrayStore.js';
 
+// 【補足】実行中（in_progress）のタスク 1 件を作るテスト用データ。
 function runningTask(): TaskListItem {
   return {
     id: '1',
@@ -23,15 +30,23 @@ function runningTask(): TaskListItem {
   };
 }
 
+// 【補足】スプレッド構文 `{ ...obj, status }` で runningTask をコピーし status だけ completed に変えたもの。
 function completedTask(): TaskListItem {
   return { ...runningTask(), status: 'completed' };
 }
 
 describe('TaskTrayStore', () => {
+  // 【補足】一部のテストで vi.useFakeTimers()（偽の時計）を使うので、毎回本物のタイマーに戻して他テストへの影響を防ぐ。
   afterEach(() => {
     vi.useRealTimers();
   });
 
+  // 【補足】デバウンスとウォッチドッグの時間を偽タイマーで厳密に検証する:
+  // 1. 購読開始直後に 1 回読込。
+  // 2. 変更通知が 3 回続いても 50ms 経つまで読まず、50ms で 1 回だけ読む（デバウンス）。
+  // 3. 実行中タスクがあるので、さらに 5 秒後にウォッチドッグで再読込。
+  // 4. 購読解除（dispose）後はタイマーが止まり、もう読まない。
+  // advanceTimersByTimeAsync は偽の時計を進めつつ、その間の Promise も処理する。
   it('debounces change signals and uses a five-second active-task watchdog', async () => {
     vi.useFakeTimers();
     let notifyLocalChange: (() => void) | undefined;
@@ -72,6 +87,7 @@ describe('TaskTrayStore', () => {
     expect(store.listTasks).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】metadata だけが変わってもトレイ表示には影響しないので、新しいスナップショットを作らず通知もしない（無駄な再描画を防ぐ）。
   it('does not publish a new snapshot for metadata-only changes', async () => {
     let notifyLocalChange: (() => void) | undefined;
     const first = runningTask();
@@ -102,6 +118,7 @@ describe('TaskTrayStore', () => {
     dispose();
   });
 
+  // 【補足】タスクが空でファイル監視も動いている場合は、ポーリング（定期読込）をしない。60 秒進めても初回の 1 回だけ。
   it('does not poll an empty task list while file watching is available', async () => {
     vi.useFakeTimers();
     const store = {
@@ -119,6 +136,8 @@ describe('TaskTrayStore', () => {
     dispose();
   });
 
+  // 【補足】全タスクが完了したら、5 秒後に永続化されたタスク一覧を clearCompletedTasks で消し、トレイも空になる。
+  // 完了直後にすぐ消すとユーザーが完了状態を確認できないので猶予を置いている。
   it('clears the persisted task list five seconds after all tasks complete', async () => {
     vi.useFakeTimers();
     let persistedTasks: TaskListItem[] = [completedTask()];
@@ -145,6 +164,7 @@ describe('TaskTrayStore', () => {
     dispose();
   });
 
+  // 【補足】完了タスクの削除が失敗（例: 一時的なファイル I/O エラー）しても、5 秒後にもう一度試してトレイを片付けること。
   it('retries completed task cleanup after a failure', async () => {
     vi.useFakeTimers();
     let persistedTasks: TaskListItem[] = [completedTask()];
@@ -176,6 +196,8 @@ describe('TaskTrayStore', () => {
     dispose();
   });
 
+  // 【補足】購読を解除して再開（ストア再起動）した後に、古い読込の結果が遅れて届いても捨てること。
+  // 古い結果で上書きすると、最新の一覧（'Current snapshot'）が古い内容（'Stale snapshot'）に戻ってしまう。
   it('discards a refresh that completes after the store restarts', async () => {
     let resolveStaleRefresh:
       | ((tasks: TaskListItem[]) => void)

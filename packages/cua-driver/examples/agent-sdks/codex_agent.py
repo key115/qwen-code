@@ -1,4 +1,8 @@
 """Run a Codex Python SDK desktop task through Cua Driver's MCP boundary."""
+# （上の docstring の訳）Codex の Python SDK を使い、Cua Driver の MCP 境界経由でデスクトップ操作タスクを実行する。
+# 【補足】このファイルの役割: codex_agent.ts の Python 版。Codex SDK は同一プロセスのカスタムツールを
+# 提供しないため MCP 経路のみ。`qwen-cua-driver mcp` を MCP サーバーとして Codex に登録し、
+# 読み取り専用サンドボックスのスレッドでタスクを実行して最終応答を表示する。
 
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+# 【補足】環境変数 CUA_DRIVER_BIN を優先し、無ければ PATH から qwen-cua-driver を探す。
 def driver_binary() -> str:
     configured = os.environ.get("CUA_DRIVER_BIN")
     if configured:
@@ -30,6 +35,8 @@ def driver_binary() -> str:
 async def main() -> None:
     args = parse_args()
     binary = driver_binary()
+    # 【補足】Codex の設定を「キー=値」形式の上書き（config_overrides）で渡す。値は TOML として解釈されるため、
+    # パスは json.dumps で引用符付き文字列にしている。required=true で MCP サーバー起動失敗をエラーにする。
     config = CodexConfig(
         config_overrides=(
             f"mcp_servers.cua_driver.command={json.dumps(binary)}",

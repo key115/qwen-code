@@ -8,6 +8,20 @@
 import { describe, vi, beforeEach, it, expect } from 'vitest';
 import { useInputState } from '../contexts/InputContext.js';
 
+// 【補足】このファイルの役割: DefaultAppLayout.tsx（対話モードのメイン画面の骨組み）が、UIState に応じて
+// 「全画面ダイアログ / 会話履歴＋ダイアログ / 入力欄（Composer） / 終了表示 / 詳細トランスクリプト」を
+// 正しく出し分けることを検証する。子コンポーネントはほぼすべて固定文字列を出すだけのモックに置き換え、
+// 出力フレームにどの名前が現れるかで「何が描画されたか」を判定する。
+// なお MainControls（components/MainControls.tsx）は実物のままで、入力欄に戻るときに
+// ink の useApp().requestViewportReset() を呼ぶ挙動もここで検証している。
+
+// 【補足】vi.mock はファイル先頭へ自動的に巻き上げ（hoist）られ、import より先に実行される。
+// そのためモック工場（factory）内で使う変数は vi.hoisted() で作る必要がある（通常の const だと未初期化）。
+// 以下 4 つはテスト中に値を書き換えたり呼び出しを検査したりするための共有オブジェクト。
+// - keyboardContextMocks: キーボードコンテキスト登録（'Dialog' など）の呼び出しを記録
+// - inkAppMocks: 画面バッファの再構築要求 requestViewportReset の呼び出しを記録
+// - permissionQueueMocks: 権限確認キュー（ツール実行の許可待ち）の項目
+// - dialogManagerMocks: DialogManager モックが自前で上余白を持つかどうか
 vi.mock('../contexts/InputContext.js');
 import { StreamingState } from '../types.js';
 import { Box, Text } from 'ink';
@@ -28,6 +42,7 @@ const dialogManagerMocks = vi.hoisted(() => ({
   hasOwnTopSpacing: false,
 }));
 
+// 【補足】ink は本物を使いつつ、useApp だけを差し替える部分モック（importOriginal で元のモジュールを取得）。
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
   return {
@@ -70,6 +85,7 @@ const createMockUIState = (): UIState =>
     activeShellId: null,
   }) as unknown as UIState;
 
+// 【補足】useUIState() が返す値。各テストで書き換えて画面状態を作り、beforeEach で初期値に戻す。
 let mockUIState = createMockUIState();
 
 vi.mock('../contexts/UIStateContext.js', () => ({
@@ -134,6 +150,8 @@ describe('<DefaultAppLayout />', () => {
     dialogManagerMocks.hasOwnTopSpacing = false;
   });
 
+  // 【補足】全画面ダイアログ表示中は 'Dialog' キーボードコンテキストが有効化され、Esc などが
+  // ダイアログ側で処理されることを検証（ui/key/contextResolver.ts の判定に効く）。
   it('activates Dialog keyboard context for full-screen dialogs', async () => {
     mockUIState.fullScreenDialog = <Text>Fullscreen panel</Text>;
 
@@ -146,6 +164,9 @@ describe('<DefaultAppLayout />', () => {
     unmount();
   });
 
+  // 【補足】権限確認 UI（ダイアログ）から入力欄（Composer）に戻ったときに、ちょうど 1 回だけ
+  // 画面の再構築を要求することを検証。大きなダイアログが消えた後に端末上の描画残りが出ないようにするため。
+  // rerender は同じコンポーネントを新しい状態で再描画するテスト API。
   it('requests a viewport rebuild when permission controls collapse to composer', async () => {
     mockUIState.dialogsVisible = true;
     permissionQueueMocks.items = [{ id: 'permission' }];
@@ -165,6 +186,7 @@ describe('<DefaultAppLayout />', () => {
     unmount();
   });
 
+  // 【補足】ずっと入力欄のままの再描画では再構築を要求しない（無駄なちらつきを防ぐ）。
   it('does not request a viewport rebuild for steady composer renders', async () => {
     const { rerender, unmount } = await render(<DefaultAppLayout />);
 
@@ -174,6 +196,8 @@ describe('<DefaultAppLayout />', () => {
     unmount();
   });
 
+  // 【補足】以下 3 つは会話履歴とダイアログの間の余白を検証する。ちょうど空行 1 つ
+  // （'\n\n' = 改行 2 つ）で区切られ、ダイアログ側が自前で上余白を持つ場合も 2 行空かないこと。
   it('separates custom dialogs from main content by one blank line', async () => {
     mockUIState.customDialog = <Text>CustomDialog</Text>;
 
@@ -204,6 +228,7 @@ describe('<DefaultAppLayout />', () => {
     unmount();
   });
 
+  // 【補足】/quit などで終了中は、会話履歴を残したまま入力欄だけを終了表示に差し替える。
   it('keeps main content mounted while replacing controls with the quitting display', async () => {
     mockUIState.quittingMessages = [{ id: 1, type: 'user', text: '/quit' }];
 
@@ -215,6 +240,7 @@ describe('<DefaultAppLayout />', () => {
     unmount();
   });
 
+  // 【補足】詳細トランスクリプト表示（Ctrl+O で切り替え）中は入力欄を隠し、戻り方の案内を表示する。
   it('replaces the composer with a return hint in detailed transcript mode', async () => {
     mockUIState.conversationScreen = 'transcript';
 
@@ -228,6 +254,7 @@ describe('<DefaultAppLayout />', () => {
     unmount();
   });
 
+  // 【補足】全画面ダイアログはトランスクリプト表示より優先され、レイアウト全体を置き換える。
   it('keeps full-screen dialogs above detailed transcript mode', async () => {
     mockUIState.conversationScreen = 'transcript';
     mockUIState.fullScreenDialog = <Text>Fullscreen panel</Text>;
@@ -240,6 +267,8 @@ describe('<DefaultAppLayout />', () => {
     unmount();
   });
 
+  // 【補足】案内文が UI 言語設定（zh-CN）に従って翻訳されることを検証。
+  // renderWithI18n の第 4 引数に設定を渡して、その設定に基づく i18n サービスで描画している。
   it('localizes the detailed transcript return hint', async () => {
     mockUIState.conversationScreen = 'transcript';
     const settings = createMockSettings({

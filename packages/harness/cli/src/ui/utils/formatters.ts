@@ -10,6 +10,11 @@ import {
   REFERENCE_CONTENT_END,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: バイト数・経過時間・相対時刻・リセット時刻などを、TUI に表示する
+// 短い文字列に整形する汎用関数群。例: MemoryUsageDisplay.tsx（メモリ使用量）、
+// StatsDisplay.tsx / LoadingIndicator.tsx（経過時間）、utils/sessionUtils.ts（参照ブロック除去）。
+
+// 【補足】バイト数を KB/MB/GB 表記にする（1 MB 未満は KB、1 GB 未満は MB、それ以上は GB）。
 export const formatBytes = (bytes: number): string => {
   const gb = bytes / (1024 * 1024 * 1024);
   if (bytes < 1024 * 1024) {
@@ -72,6 +77,8 @@ export const formatDuration = (milliseconds: number): string => {
   return parts.join(' ');
 };
 
+// 【補足】キュー待ち時間を「45s」「3min」のような表記にする。60 秒以下は秒、それ超は分。
+// round = 'ceil' は「残り時間」向けに切り上げ（最低 1）、'floor' は「経過時間」向けに切り捨てる。
 export const formatQueueDuration = (
   milliseconds: number,
   round: 'ceil' | 'floor',
@@ -90,6 +97,8 @@ export const formatQueueDuration = (
   return `${minutes}min`;
 };
 
+// 【補足】過去の日時を「just now」（1 分未満）や「5m 3s ago」のような相対表現にする。
+// 解析できない日付は 'invalid date'。
 export const formatTimeAgo = (date: string | number | Date): string => {
   const past = new Date(date);
   if (isNaN(past.getTime())) {
@@ -118,11 +127,20 @@ const REFERENCE_CONTENT_PATTERN = new RegExp(
   'g',
 );
 
+// 【補足】@ファイル参照などでユーザー入力に自動挿入された参照内容（マーカーで囲まれた部分）を除き、
+// ユーザーが実際に打った文だけを取り出す。セッション一覧のタイトル表示などで使う
+// （utils/sessionUtils.ts）。マーカーが無ければ正規表現を走らせず trim だけする（高速化）。
+// 正規表現の [\s\S]*? は「改行を含む任意の文字の最短一致」で、複数ブロックを個別に除去するため。
 export function stripReferenceContent(text: string): string {
   if (!text.includes(REFERENCE_CONTENT_START)) return text.trim();
   return text.replace(REFERENCE_CONTENT_PATTERN, '').trim();
 }
 
+// 【補足】レート制限・利用上限などのリセット時刻（ISO 文字列）までの残り時間を整形する。
+// 過去・不正値・未指定なら空文字列。format の違い:
+// - 'terse': 「2h 15m」だけ
+// - 'column': 「3:45 PM (2h 15m)」（表の列表示向け）
+// - 'full': 「2 hours 15 minutes at 3:45 PM PST」
 export const formatResetTime = (
   resetTime: string | undefined,
   format: 'terse' | 'column' | 'full' = 'full',

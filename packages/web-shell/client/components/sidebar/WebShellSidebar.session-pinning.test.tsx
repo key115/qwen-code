@@ -17,6 +17,22 @@ import {
 import { TOUCH_COMPOSER_QUERY } from '../../hooks/useIsTouchComposer';
 import { WebShellPortalRootContext } from '../../portalRoot';
 
+// 【補足】このファイルの役割: Web Shell サイドバー（WebShellSidebar.tsx）のセッション「ピン留め」まわりを
+// 中心とした大きめの結合テスト。主な describe:
+//   1. session pinning (issue #9465): Pinned セクションの並び順（ピン留め時刻順）、楽観的更新（optimistic update:
+//      サーバー応答を待たずに UI へ反映）と失敗時のロールバック、カタログ再取得とのすれ違い（race）で
+//      行が重複・消失・復活しないこと
+//   2. ポータル/Shadow DOM 内のメニューを閉じたときのフォーカス復帰
+//   3. pinned group members (issue #10391): ピン留めされたグループ所属セッションがグループ欄から消えないこと、
+//      2 か所に描画される行で名前変更フォームが 1 つしかマウントされないこと
+//   4. content-search ghosts: 会話内容検索でサイドバーに無いセッション（ghost）がヒットした場合の表示
+//   5. PR badge rows: PR バッジ付きの行のボタン領域幅
+//   6. session tree: 派生セッション（親子関係）の折りたたみ表示
+// 「pinned ページ」と「all（active）ページ」はデーモンのセッション一覧 API の 2 種類の取得結果で、
+// ピン留め行は両方に含まれ得る。サイドバーはこれらを合成して Pinned セクションと通常一覧を描く。
+//
+// 【補足】mocks は共通ハーネス（test/sidebarHarness.ts）の共有モック。active / pinned / archived が
+// それぞれ「全セッション」「ピン留め」「アーカイブ済み」ページの取得結果を表し、各テストが書き換える。
 const mocks = createSidebarMocks({
   colorOptions: ['red', 'orange', 'yellow', 'green', 'blue', 'purple'],
   searchWorkspaceSessions: true,
@@ -34,6 +50,7 @@ const {
   loadSession,
 } = mocks;
 
+// 【補足】デーモン接続系フックはハーネスのモックに委譲する（mocks はアロー関数で遅延参照。vi.mock の巻き上げ対策）。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   DAEMON_APPROVAL_MODES,
   useConnection: () => mocks.connection,
@@ -59,6 +76,10 @@ vi.mock('../../session-catalog/session-catalog-hooks', () => ({
     // Emulates SessionCatalogStore.applySessionPinToggle on the fixtures:
     // the pinned page gains or loses the row, the all-sessions page patches
     // it in place, unloaded pages stay untouched.
+    // 本物の SessionCatalogStore.applySessionPinToggle（セッションカタログのストアがピン切替を
+    // 各ページへ反映する処理）をテスト用データ上で再現する: pinned ページは行が増減し、
+    // 全セッション（all-sessions）ページは該当行をその場で書き換え、未読込のページ（data === undefined）は触らない。
+    // 【補足】ピン留め時は pinnedAt（ピン留め時刻）を付け、解除時は削除する。
     toggleSessionPinned: (
       _workspaceCwd: string,
       session: DaemonSessionSummary,
@@ -117,6 +138,7 @@ const { WebShellSidebar } = await import('./WebShellSidebar');
 
 installSidebarDomShims();
 
+// 【補足】ピン留め・グループなどの「セッション整理」機能だけを広告するデーモン構成（多くのテストの既定）。
 const organizationCapabilities = {
   qwenCodeVersion: '1.2.3',
   features: ['session_organization'],
@@ -126,6 +148,8 @@ let root: Root;
 let container: HTMLDivElement;
 let portalHostForCleanup: HTMLElement | undefined;
 
+// 【補足】サイドバーを描画する。portalRoot でメニュー等のポータル先（Shadow DOM 内など）を、
+// archivedSessionsTarget でアーカイブ一覧パネルの描画先を指定できる。行内アクションは既定でピン留めボタン。
 function renderSidebar(
   props: {
     onError?: (error: unknown, message?: string) => void;
@@ -162,6 +186,8 @@ function renderSidebar(
   });
 }
 
+// 【補足】「Pinned」見出しのセクション内にあるセッション表示名を、表示順で返す。
+// 見出しが無ければ（Pinned セクション非表示）空配列。
 function pinnedListTitles(): string[] {
   const header = Array.from(
     container.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'),
@@ -178,12 +204,14 @@ function pinnedListTitles(): string[] {
   ).map((node) => node.textContent ?? '');
 }
 
+// 【補足】指定の表示名の行がサイドバー全体で何回描画されているか（重複・消失の検出用）。
 function sessionTitleCount(displayName: string): number {
   return Array.from(
     container.querySelectorAll('[data-web-shell-session-title]'),
   ).filter((node) => node.textContent === displayName).length;
 }
 
+// 【補足】Display options → Workspace サブメニュー（ArrowRight で開く）からフィルターを選ぶ。
 async function selectWorkspaceFilter(label: string): Promise<void> {
   const display = container.querySelector<HTMLElement>(
     'button[aria-label="Display options"]',
@@ -208,6 +236,7 @@ async function selectWorkspaceFilter(label: string): Promise<void> {
   await flushSidebar();
 }
 
+// 【補足】表示名の要素から親方向へ辿り、最初に見つかった Pin/Unpin ボタンを返す。
 function findSessionPinButton(displayName: string): HTMLButtonElement {
   const titles = Array.from(
     container.querySelectorAll('[data-web-shell-session-title]'),
@@ -226,6 +255,7 @@ function findSessionPinButton(displayName: string): HTMLButtonElement {
   throw new Error(`No pin button found for ${displayName}`);
 }
 
+// 【補足】各テストの前に、セッション整理機能ありの構成・空の各ページ・成功を返すピン保存 API に戻す。
 beforeEach(() => {
   window.localStorage.clear();
   container = document.createElement('div');
@@ -258,6 +288,12 @@ afterEach(() => {
 });
 
 describe('WebShellSidebar session pinning (issue #9465)', () => {
+  // 【補足】アーカイブ一覧パネル（archivedSessionsTarget に描画）の並び替え設定は、サイドバー本体の並び替えとは
+  // 独立していることを検証する。手順:
+  //   1. 2 ワークスペース構成で、セカンダリ（/tmp/other）のアーカイブ取得クエリの sortBy を
+  //      useSessionCatalogQueries の呼び出し履歴から取り出す（初期値 'updatedAt'）
+  //   2. サイドバーの Display options で「Last question」順にしても、アーカイブのクエリは 'updatedAt' のまま
+  //   3. アーカイブパネル側のフィルター/並び替えで「Last question」を選ぶと 'lastUserPromptAt' に変わる
   it('carries the archived panel question sort into secondary archive queries independently of sidebar sort', async () => {
     connection.capabilities = {
       ...organizationCapabilities,
@@ -333,6 +369,11 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     }
   });
 
+  // 【補足】アクティビティ表示で「Mark all as read」した「完了したが未読」マーカーが、後から旧来の
+  // セッション一覧（legacy catalog: active ページ）が同じ完了状態に追いついて再描画されても復活しないこと。
+  // 手順: 実行中セッション → アクティビティ表示を開く → 完了（hasActivePrompt=false）で未読マーカーが出る →
+  // 全既読 → active ページも完了状態に更新 → マーカーは出ないまま → 表示を閉じても出ない。
+  // 既読化はローカル状態のみで、サーバーのセッション整理 API は呼ばない。
   it('does not restore cleared activity unread when the legacy catalog catches up', async () => {
     const running = makeSession('background', {
       displayName: 'Background result',
@@ -404,6 +445,9 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     // The daemon returns the pinned page sorted by activity (updatedAt
     // descending): "recent" was active most recently but was pinned AFTER
     // "older". Pin-time order keeps "older" first and appends "recent".
+    // デーモンは pinned ページを最終活動時刻（updatedAt 降順）で返す。"recent" は最も最近に活動したが、
+    // ピン留めしたのは "older" より後。ピン留め時刻順なら "older" が先頭で、"recent" は後ろに付く。
+    // 【補足】活動のたびにピン留め行の順番が入れ替わると、ユーザーが並べた位置が安定しないため。
     pinned.sessions = [
       makeSession('recent', {
         displayName: 'Recent activity',
@@ -411,6 +455,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
         pinnedAt: '2026-01-02T00:00:00.000Z',
         createdAt: '2026-01-01T00:00:00.000Z',
         // pinned LAST, but with the NEWEST activity time
+        // ピン留めは最後だが、活動時刻は最新
         updatedAt: '2026-01-05T00:00:00.000Z',
       }),
       makeSession('older', {
@@ -419,6 +464,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
         pinnedAt: '2026-01-01T00:00:00.000Z',
         createdAt: '2026-01-01T00:00:00.000Z',
         // pinned FIRST, but with the OLDEST activity time
+        // ピン留めは最初だが、活動時刻は最古
         updatedAt: '2026-01-01T00:00:00.000Z',
       }),
     ];
@@ -435,6 +481,9 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     // comparator must still be deterministic for missing/invalid values:
     // such rows sort before timestamped pins, by sessionId — never by
     // activity time.
+    // 現行のデーモンは pinnedAt の無いピン留め行を返さないが、比較関数は値の欠落・不正にも
+    // 決定的（毎回同じ結果）でなければならない: そうした行は時刻付きのピンより前に、sessionId 順で並べる。
+    // 活動時刻では決して並べない。
     pinned.sessions = [
       makeSession('b-legacy', {
         displayName: 'Legacy B',
@@ -477,10 +526,13 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     ]);
   });
 
+  // 【補足】楽観的ピン留め: 保存 API（updateSessionOrganization）が応答しない（永遠に pending の Promise）
+  // 状態でも、Pin を押した直後に Pinned セクションへ移り、通常一覧から消えて 1 回だけ描画されること。
   it('reflects pinning immediately without waiting for the daemon RPC', async () => {
     active.sessions = [makeSession('plain', { displayName: 'Plain session' })];
     active.data = active.sessions;
     // RPC stays in flight: the sidebar must still show the pinned state.
+    // RPC（デーモンへの API 呼び出し）は応答待ちのまま。それでもサイドバーはピン留め状態を表示しなければならない。
     workspaceActions.updateSessionOrganization.mockReturnValue(
       new Promise(() => {}),
     );
@@ -498,10 +550,14 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     );
     // Optimistically pinned: shown in the pinned section exactly once and
     // hidden from the unpinned list while the RPC is in flight.
+    // 楽観的にピン留め済み: RPC 応答待ちの間、Pinned セクションにちょうど 1 回表示され、
+    // ピン留めされていない一覧からは隠れる。
     expect(pinnedListTitles()).toEqual(['Plain session']);
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】応答待ちの楽観的ピンがあるときにワークスペースフィルターを別のワークスペースに切り替えたら、
+  // そのピン（元ワークスペースのセッション）は Pinned セクションから除外されること。
   it('filters an in-flight optimistic pin when the workspace changes', async () => {
     const workspaceCapabilities = {
       ...organizationCapabilities,
@@ -536,6 +592,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(pinnedListTitles()).toEqual([]);
   });
 
+  // 【補足】楽観的に追加したピンは、既存のピン留め行より下（末尾）に置く（ピン留め時刻順と一致させる）。
   it('appends an optimistic pin below existing pinned sessions', async () => {
     pinned.sessions = [
       makeSession('existing', {
@@ -559,9 +616,11 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(pinnedListTitles()).toEqual(['Existing pin', 'Plain session']);
   });
 
+  // 【補足】楽観的ピン解除: 応答待ちでも Unpin 直後に Pinned セクションから消え、通常一覧に 1 回だけ戻ること。
   it('reflects unpinning immediately without waiting for the daemon RPC', async () => {
     // The daemon's "all" page carries pinned rows too, so the session is
     // present in both pages while pinned.
+    // デーモンの "all" ページにもピン留め行が含まれるため、ピン留め中はセッションが両方のページに存在する。
     const pinnedSession = makeSession('pinned-session', {
       displayName: 'Pinned session',
       isPinned: true,
@@ -588,10 +647,13 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     );
     // Optimistically unpinned: gone from the pinned section, back in the
     // unpinned list, while the RPC is in flight.
+    // 楽観的にピン解除済み: RPC 応答待ちの間、Pinned セクションから消え、ピン留めされていない一覧に戻る。
     expect(pinnedListTitles()).toEqual([]);
     expect(sessionTitleCount('Pinned session')).toBe(1);
   });
 
+  // 【補足】保存 API が失敗（reject）したら楽観的ピンを取り消し（ロールバック）、onError でユーザーに通知する。
+  // 失敗したのにピン留めされて見えると、サーバーとの状態がずれたままになるため。
   it('rolls the optimistic pin back when the daemon RPC fails', async () => {
     active.sessions = [makeSession('plain', { displayName: 'Plain session' })];
     active.data = active.sessions;
@@ -611,6 +673,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】ピン解除の失敗時も同様に、Pinned セクションへ戻して onError で通知する。
   it('rolls the optimistic unpin back when the daemon RPC fails', async () => {
     const row = makeSession('pinned-session', {
       displayName: 'Pinned session',
@@ -638,6 +701,9 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Pinned session')).toBe(1);
   });
 
+  // 【補足】保存は成功したが、その後に再取得したカタログ（サーバーの正式なデータ = authoritative）が
+  // 「ピン留めされていない」と示した場合は、サーバー側を正として楽観的ピンを捨てる
+  // （例: 別クライアントが直後にピン解除した場合）。
   it('drops an optimistic pin when the refreshed catalog contradicts it', async () => {
     active.sessions = [makeSession('plain', { displayName: 'Plain session' })];
     active.data = active.sessions;
@@ -662,6 +728,8 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】pinned ページが未読込（data === undefined）の間は、空の sessions を「ピンが無い」という
+  // 正式な証拠とみなさず、楽観的ピンを維持すること。
   it('keeps an optimistic pin while the pinned catalog is unloaded', async () => {
     active.sessions = [makeSession('plain', { displayName: 'Plain session' })];
     active.data = active.sessions;
@@ -677,12 +745,16 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     // The real catalog hook returns a fresh sessions=[] on each render while
     // data remains undefined. Render churn must not count as authoritative
     // evidence that contradicts the successful pin.
+    // 本物のカタログフックは、data が undefined のままの間も描画ごとに新しい sessions=[] を返す。
+    // こうした描画の揺れ（churn）を、成功したピンと矛盾する正式な証拠として扱ってはならない。
     renderSidebar();
     await flushSidebar();
     expect(pinnedListTitles()).toEqual(['Plain session']);
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】ピン解除後、正式な再取得が all ページ → pinned ページと時間差で届いても、
+  // 途中で Pinned セクションに行が復活（ちらつき）しないこと。
   it('keeps an unpin cleared across staggered page refetches', async () => {
     const row = makeSession('pinned-session', {
       displayName: 'Pinned session',
@@ -704,6 +776,8 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     // The store cleared every loaded page at toggle time; the authoritative
     // refetches then land one page at a time and must never re-expose the
     // row in the pinned section.
+    // ストアは切替時点で読込済みの全ページから行を消している。その後の正式な再取得は 1 ページずつ届くが、
+    // どの時点でも Pinned セクションに行を再び出してはならない。
     active.sessions = [
       makeSession('pinned-session', {
         displayName: 'Pinned session',
@@ -724,6 +798,9 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Pinned session')).toBe(1);
   });
 
+  // 【補足】RPC 応答待ちの間に all ページが別の更新で差し替わっても（churn）、ピン状態は失われず、
+  // その後 RPC が完了しても Pinned セクションに 1 行だけ残ること。
+  // resolvePin に resolve 関数を保存し、任意のタイミングで RPC を完了させている。
   it('keeps an optimistic pin when a page churns while the RPC is in flight', async () => {
     active.sessions = [makeSession('plain', { displayName: 'Plain session' })];
     active.data = active.sessions;
@@ -743,6 +820,8 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     // Churn swaps the all-sessions page while the RPC is pending. The store
     // owns the optimistic toggle in the page data, so churned pages carry
     // the pin state forward — here modeled by the store-patched row.
+    // RPC 応答待ちの間に、churn で全セッションページが差し替わる。楽観的な切替はストアがページデータ内で
+    // 保持しているので、差し替わったページもピン状態を引き継ぐ — ここではストアが書き換えた行（isPinned: true）で表現。
     active.sessions = [
       makeSession('plain', {
         displayName: 'Plain session',
@@ -761,6 +840,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】楽観的ピンの後に正式な pinned ページ（同じ行を含む）が届いても、行が二重にならないこと。
   it('keeps one row when the authoritative pinned page lands after an optimistic pin', async () => {
     active.sessions = [makeSession('plain', { displayName: 'Plain session' })];
     active.data = active.sessions;
@@ -775,6 +855,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
 
     // The post-toggle catalog refresh lands: the pinned page now carries the
     // authoritative row. No duplicate row may appear.
+    // 切替後のカタログ再取得が届き、pinned ページが正式な行を含むようになる。重複行が出てはならない。
     pinned.sessions = [
       makeSession('plain', {
         displayName: 'Plain session',
@@ -792,11 +873,15 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】確定済みピンの行だけが別の理由（応答生成開始 hasActivePrompt=true など）で更新されてもピンが残ること。
   it('keeps a settled pin when churn refreshes only the row-carrying page', async () => {
     // patchSession (prompt admission, rename) and live-state ticks recreate
     // only the pages carrying the touched row and never touch isPinned. The
     // store owns the optimistic toggle in the page data, so the churned page
     // still carries the pin state and the settled pin must survive it.
+    // patchSession（プロンプト受付・名前変更）やライブ状態の定期更新は、変更された行を含むページだけを作り直し、
+    // isPinned には触れない。楽観的な切替はストアがページデータ内で保持しているので、作り直されたページも
+    // ピン状態を持っており、確定済み（settled: RPC 成功済み）のピンはそれを乗り越えて残らなければならない。
     active.sessions = [makeSession('plain', { displayName: 'Plain session' })];
     active.data = active.sessions;
     workspaceActions.updateSessionOrganization.mockResolvedValue({});
@@ -822,11 +907,16 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】レビュー指摘 R5-1 の回帰テスト: 別のピン留め行の更新で pinned ページが差し替わっても、
+  // 直前に成功した楽観的ピンが正式な再取得前に消えないこと。
   it('keeps a settled pin when an unrelated pinned row churns (R5-1)', async () => {
     // The R5-1 regression: churn of ANOTHER pinned row (rename, prompt
     // admission, live-state tick) must not drop a successful optimistic pin
     // before its authoritative refetch lands. With store-owned pages the
     // churned pinned page still carries the pinned row.
+    // R5-1 の回帰: 「別の」ピン留め行の churn（名前変更、プロンプト受付、ライブ状態の更新）によって、
+    // 正式な再取得が届く前に成功済みの楽観的ピンが落ちてはならない。ストアがページを所有するので、
+    // 差し替わった pinned ページにもピン留め行は含まれている。
     pinned.sessions = [
       makeSession('other', {
         displayName: 'Existing pin renamed',
@@ -857,6 +947,8 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
 
     // patchSession-style churn of the other pinned row: a fresh pinned-page
     // reference that never touches the toggled row's pin state.
+    // patchSession 風の、別ピン留め行の churn: pinned ページの参照は新しくなるが、
+    // 切り替えた行のピン状態には触れない。
     pinned.sessions = [
       makeSession('other', {
         displayName: 'Existing pin renamed',
@@ -880,10 +972,14 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】ピン解除後、pinned ページだけ先に再取得された時点で、まだ古い all ページの行（isPinned のまま）が
+  // Pinned セクションに出てこないこと。
   it('keeps a settled unpin while only the pinned page has refreshed', async () => {
     // The row is carried by both pages. When the pinned-page refetch lands
     // first, the stale all-sessions row (still isPinned) must not surface in
     // the pinned section until its own page refreshes.
+    // 行は両方のページに含まれる。pinned ページの再取得が先に届いたとき、古い全セッションページの行
+    // （まだ isPinned）は、そのページ自身が更新されるまで Pinned セクションに現れてはならない。
     const row = makeSession('pinned-session', {
       displayName: 'Pinned session',
       isPinned: true,
@@ -912,11 +1008,16 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Pinned session')).toBe(1);
   });
 
+  // 【補足】ピン解除後に表示範囲（スコープ、例: ワークスペースフィルター）を切り替えて戻しても、
+  // 古いページからピン留め行が復活しないこと。
   it('keeps a settled unpin across a scope shift and does not re-expose stale pages', async () => {
     // Switching scopes disables the pinned query (page becomes undefined) and
     // reshapes the all-sessions page into one that cannot carry the row. The
     // store-owned toggle already cleared the row from the store's pages, so
     // switching back to those pages must not re-expose the pinned row.
+    // スコープを切り替えると pinned クエリが無効になり（ページは undefined）、全セッションページも
+    // 行を含み得ない形に変わる。ストアが所有する切替で既にストアのページから行は消えているので、
+    // それらのページに戻ってもピン留め行を再表示してはならない。
     const row = makeSession('plain', {
       displayName: 'Plain session',
       isPinned: true,
@@ -935,10 +1036,12 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(pinnedListTitles()).toEqual([]);
 
     // The store applied the unpin to its pages: capture that state.
+    // ストアはピン解除を自分のページに適用済み: その状態を退避しておく。
     const pinnedAfterToggle = pinned.sessions;
     const activeAfterToggle = active.sessions;
 
     // Scope shift: pinned query disabled, reshaped all-page drops the row.
+    // スコープ切替: pinned クエリは無効、形の変わった all ページには行が無い。
     pinned.data = undefined;
     active.sessions = [];
     active.data = active.sessions;
@@ -947,6 +1050,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(pinnedListTitles()).toEqual([]);
 
     // Switching back re-exposes the store-owned pages, still toggled.
+    // 元に戻すと、ストア所有のページ（ピン解除が適用済みのまま）が再び使われる。
     pinned.sessions = pinnedAfterToggle;
     pinned.data = pinned.sessions;
     active.sessions = activeAfterToggle;
@@ -958,12 +1062,17 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(sessionTitleCount('Plain session')).toBe(1);
   });
 
+  // 【補足】pinned ページにしか無い行（例: セカンダリワークスペースの行）をピン解除し、再取得で行が消えた後、
+  // 別クライアントが再びピン留めした結果が届いたら、古い「解除済み」記録で隠さず表示すること。
   it('reconciles an unpin whose row leaves every list, and never hides a later re-pin', async () => {
     // Rows that exist only in the pinned page (e.g. secondary-workspace rows
     // are absent from the primary all-sessions page): the store-owned unpin
     // drops them from the pinned page at toggle time. A later cross-client
     // re-pin landing in the authoritative page must never be masked by the
     // settled overlay entry.
+    // pinned ページにしか無い行（例: セカンダリワークスペースの行はプライマリの全セッションページに無い）は、
+    // ストア所有のピン解除によって切替時点で pinned ページから消える。後から別クライアントが再ピン留めし、
+    // それが正式なページに届いた場合、確定済みのオーバーレイ（楽観的状態の上書き記録）で隠してはならない。
     const row = makeSession('only-pinned', {
       displayName: 'Only pinned',
       isPinned: true,
@@ -982,6 +1091,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
     expect(pinnedListTitles()).toEqual([]);
 
     // The refresh lands and the pinned page drops the row.
+    // 再取得が届き、pinned ページから行が消える。
     pinned.sessions = [];
     pinned.data = pinned.sessions;
     renderSidebar();
@@ -989,6 +1099,7 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
 
     // Another client re-pins the session; a stale optimistic unpin entry
     // must not hide it.
+    // 別クライアントがセッションを再ピン留めする。古い楽観的ピン解除の記録でそれを隠してはならない。
     pinned.sessions = [
       makeSession('only-pinned', {
         displayName: 'Only pinned',
@@ -1004,6 +1115,10 @@ describe('WebShellSidebar session pinning (issue #9465)', () => {
   });
 });
 
+// 【補足】ここからはポータル先が Shadow DOM（attachShadow で作るカプセル化された DOM。他アプリへの埋め込み時に
+// スタイルを隔離するため使われる）にある場合のフォーカス制御の検証。
+// この it: More → Group で開いたグループ選択メニューを Escape で閉じると、フォーカスが行の More ボタンに戻ること。
+// Shadow DOM 内の要素は document.activeElement から直接見えないため、フォーカス復帰処理が壊れやすい。
 it('restores More focus after Escape with a shadow portal', async () => {
   active.sessions = [
     makeSession('group-shadow', { displayName: 'Shadow group' }),
@@ -1062,6 +1177,8 @@ it('restores More focus after Escape with a shadow portal', async () => {
   expect(document.activeElement).toBe(more);
 });
 
+// 【補足】Shadow DOM のポータルを用意してサイドバーを描画し、指定セッションの More → Group で
+// グループ選択メニューを開き、選択肢にフォーカスが入るまで待つ共通ヘルパー。下の 2 テストで使う。
 async function openShadowGroup(displayName: string) {
   connection.capabilities = {
     ...organizationCapabilities,
@@ -1104,6 +1221,8 @@ async function openShadowGroup(displayName: string) {
   return { more, portalRoot };
 }
 
+// 【補足】ユーザーがサイドバー外の入力欄にフォーカスを移した後で Escape によりグループメニューが閉じても、
+// フォーカスを More ボタンに奪い返さないこと（別の場所で入力中のユーザーを邪魔しない）。
 it('does not steal external focus when Escape closes a Group menu', async () => {
   const { more } = await openShadowGroup('External focus');
   const input = document.createElement('input');
@@ -1128,6 +1247,8 @@ it('does not steal external focus when Escape closes a Group menu', async () => 
   input.remove();
 });
 
+// 【補足】グループメニューが開いたまま More をキーボード（ArrowDown）で開き直して Rename を選ぶと、
+// 名前変更の入力欄にフォーカスが入ること（グループメニューのフォーカス復帰処理が後から奪わない）。
 it('keeps Rename focused when More reopens while a Group menu is mounted', async () => {
   const { more, portalRoot } = await openShadowGroup('Rename focus');
 
@@ -1155,6 +1276,9 @@ it('keeps Rename focused when More reopens while a Group menu is mounted', async
   expect(document.activeElement).toBe(input);
 });
 
+// 【補足】issue #10391: グループ（ユーザーが作るセッションのまとまり）や色タグに属するセッションをピン留めすると、
+// Pinned セクションに移るだけでグループ欄から消え、グループが「· 0」（0 件）と表示される不具合の回帰テスト群。
+// 修正後は、ピン留めメンバーは Pinned セクションとグループ欄の両方に描画される（2 か所表示）。
 describe('WebShellSidebar pinned group members (issue #10391)', () => {
   const defaultGroupsCatalog = {
     groups: [],

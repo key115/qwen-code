@@ -69,6 +69,15 @@ import static org.awaitility.Awaitility.await;
 // の失敗後に何が残るかを観測する。Harness、永続ワーカー、stdio フィクスチャーの起動は FG12c と同じ。
 // ローカルの MySQL 8.0.46 と CI の MySQL 8.4.6 で実行し、MariaDB では実行できない。FG12c
 // のケース自体は元のクラスに置く。
+// 【補足】このファイルの役割（読み方の手引き）: MCP（Model Context Protocol、外部ツールサーバーとの接続規約）の
+// 設定・操作レコードを DB にコミットする瞬間だけを失敗させ、その後の永続状態と再試行・復旧の挙動を検証する結合テスト。
+// - StoreFaultGate.INSTANCE : テスト専用のストアラッパー（下の @Configuration で Bean を差し替え）。
+//   arm(phase, id) で「この ID のこの段階のコミットを拒否する」と仕込み、attempts() で発火回数を見る。
+// - MCP レコードの状態遷移（phase）: INTENT（意図の記録）→ CONFIGURE/OPERATION_DISPATCH（ワーカーへ送る前）→
+//   SETTLED（結果確定）、解放は RELEASING → DRAINED → RELEASED。
+// - 構成: 実 MySQL 上の Spring（Store・組み込み Broker）、別プロセスの Harness（qwen CLI）、偽モデル HTTP サーバー、
+//   Broker への通信を記録する中継プロキシ（brokerProxy）、stdio の MCP フィクスチャー（hosted-mcp-fault-process.mjs）。
+// 各テストは「障害が実際に発火したこと」を確認してから、残った状態（所有者・レコード・副作用）を検査する。
 class HostedMcpStoreFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     private static final String CASE_LETTER = "fg12b";
@@ -79,6 +88,8 @@ class HostedMcpStoreFaultGatesIT {
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(3)).build();
     private final String tenant = UUID.randomUUID().toString();
+    // 【補足】proxyCalls = Broker 中継プロキシを通った制御呼び出しの記録、wire = ワーカーとの生の通信記録。
+    // *Sequence は記録の通し番号で、*Baseline は「基準状態を作るまでの記録」を検査対象から除外するための境界値。
     private final List<ProxyCall> proxyCalls = new CopyOnWriteArrayList<>();
     private final java.util.concurrent.atomic.AtomicInteger proxySequence =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -111,6 +122,12 @@ class HostedMcpStoreFaultGatesIT {
     private ManagedAgentStore store;
     private Process harness;
 
+    // 【補足】各テスト前の準備:
+    // 1. 障害ゲートを初期化し、MySQL・node・cli.js が使えることを確認する。
+    // 2. ワークスペース・おとり（decoy）ディレクトリ・Broker 状態ディレクトリ（所有者のみアクセス可 rwx------）を作る。
+    // 3. MCP フィクスチャーをリソースからコピーし、revision 1 と 2 のサーバー定義を mcp.json に書く。
+    // 4. ワーカー起動スクリプト worker.mjs を生成する（環境変数 QWEN_MANAGED_MCP_CONFIG を設定して cli.js を読み込む）。
+    // 5. 偽モデル → Spring → Broker プロキシ → Harness の順に起動する。
     @BeforeEach
     void boot() throws Exception {
         StoreFaultGate.INSTANCE.clear();
@@ -179,6 +196,8 @@ class HostedMcpStoreFaultGatesIT {
     // FG12b（#14447）。実際の Session ストアトランザクション内で MCP レコードのコミットが拒否される。
     // ラッパーは例外を投げる前に試行を記録し、各ケースはまず障害が発生したかを確認してから、残った永続
     // 状態を検査する。
+    // 【補足】INTENT 段階の拒否: 設定変更（rev 2）の意図記録が失敗すると、ワーカーへの configure 制御は送られず、
+    // MCP サーバーも新たに起動されず、レコードは基準（rev 1）の 1 件のままであることを確認する。
     @Test
     @Timeout(600)
     void storeRejectIntentLeavesNoConfigureOnMySql() throws Exception {
@@ -206,6 +225,8 @@ class HostedMcpStoreFaultGatesIT {
         storeFault().clear();
     }
 
+    // 【補足】CONFIGURE_DISPATCH 段階の拒否: 送信直前のコミットが失敗したら制御は送られず、
+    // Runtime の所有者（runtime_session_id:世代）とストレージ保持者が基準時と完全に同じままであることを確認する。
     @Test
     @Timeout(600)
     void storeRejectConfigureDispatchKeepsTheAcquiredOwnerOnMySql()
@@ -236,6 +257,8 @@ class HostedMcpStoreFaultGatesIT {
         storeFault().clear();
     }
 
+    // 【補足】OPERATION_DISPATCH 段階の拒否: MCP 操作（resource_read）の送信前コミットが失敗したら、
+    // invoke は送られず副作用（リソース読み取り）も起きず、所有者・保持者も変わらないことを確認する。
     @Test
     @Timeout(600)
     void storeRejectOperationDispatchKeepsTheAcquiredOwnerOnMySql()
@@ -265,6 +288,13 @@ class HostedMcpStoreFaultGatesIT {
         storeFault().clear();
     }
 
+    // 【補足】SETTLED 段階の拒否（最も複雑なケース）。手順:
+    // 1. ext://hold を読む操作を送り、フィクスチャーが読み取り途中で止まる（mcp.hold）まで待ってから解放ファイルを書く。
+    // 2. 読み取りは実際に 1 回起きるが、結果確定のコミットが拒否され、レコードは dispatch_started のまま、
+    //    応答リソースもロールバックされる（引数リソースは残る）。
+    // 3. Harness を強制終了し、元の Runtime と操作 ID を固定して再ロードする（reloadPinned）。
+    // 4. 状態照会で、ワーカーへの問い合わせ（mcp-status）が元の ID でちょうど 1 回だけ行われ、
+    //    読み取りを再実行せずに settled へ到達することを確認する（＝副作用の二重実行なし）。
     @Test
     @Timeout(600)
     void storeRejectSettledLeavesOneLookupAndAnOrphanResponseOnMySql()
@@ -359,6 +389,9 @@ class HostedMcpStoreFaultGatesIT {
         storeFault().clear();
     }
 
+    // 【補足】RELEASING 段階の拒否: セッションクローズ時の MCP 解放で、releasing のコミットが失敗すると
+    // レコードは active のまま、解放制御は送られない。Harness 再起動後の確定（settle）で、
+    // 元の解放 ID（<configurationId>:release）による解放がちょうど 1 回送られて released になることを確認する。
     @Test
     @Timeout(600)
     void storeRejectReleasingResumesTheOriginalReleaseOnMySql()
@@ -418,6 +451,9 @@ class HostedMcpStoreFaultGatesIT {
         assertThat(controls("mcp-invoke")).isEmpty();
     }
 
+    // 【補足】DRAINED 段階の拒否: releasing までは進むが drained のコミットが失敗した場合、
+    // Broker の所有者とストレージ保持者は残り、ドレイン受領証（drain_receipt_json）は捏造されない。
+    // その後 Harness を再起動して確定すれば released に到達することを確認する。
     @Test
     @Timeout(600)
     void storeRejectDrainedKeepsTheOwnerAndHasNoDrainReceiptOnMySql()
@@ -467,6 +503,9 @@ class HostedMcpStoreFaultGatesIT {
     // MySQL 8.x で確認済み。markReleased は broker.release() の後にコミットするので、released
     // のコミットを拒否するとレコードは drained のまま、所有者は解放済みになる。次の切り離しが同じ解放
     // 要求を一度再送する。この順序を検査し、再送の欠落・二重送信・409 応答を失敗とする。
+    // 【補足】手順: RELEASED の障害を仕込み、障害が発火するまで settle_resources を繰り返す →
+    // レコードは drained、ストレージ保持は 0（Broker 側の解放は済）を確認 → Harness を再起動して確定 →
+    // 通信記録（wire）から所有者解放（.../tool-sessions/<id>:release）の再送回数を数える。
     @Test
     @Timeout(600)
     void storeRejectReleasedResendsTheOwnerReleaseOnMySql() throws Exception {
@@ -563,6 +602,8 @@ class HostedMcpStoreFaultGatesIT {
                 "released").asBoolean()).isTrue();
     }
 
+    // 【補足】INTENT 拒否の後、Harness を再起動して同じ設定 ID で再試行すると 202 で受理され、rev 2 として確定し、
+    // DB 上は ID ごとに 1 本のレコード連鎖しか無い（重複行ができない）ことを確認する。
     @Test
     @Timeout(600)
     void storeRejectReloadChainKeepsOneRecordPerIdOnMySql() throws Exception {
@@ -614,6 +655,8 @@ class HostedMcpStoreFaultGatesIT {
         assertThat(keys).as("no duplicate configuration chain").isEqualTo(2);
     }
 
+    // 【補足】Harness の MCP 設定 API に、revision の MCP サーバー定義を指定して設定変更を送る。
+    // expectedRevision に「1 つ前」を渡す楽観的排他制御（他の変更と競合したら拒否される）。
     private HttpResponse<String> configure(SessionRef session,
             String configuration, int revision) throws Exception {
         Map<String, Object> body = Map.of("operationId", configuration,
@@ -633,6 +676,7 @@ class HostedMcpStoreFaultGatesIT {
         return StoreFaultGate.INSTANCE;
     }
 
+    // 【補足】仕込んだ障害が少なくとも 1 回発火するまで待つ。
     private void waitForRejection() {
         waitFor(() -> assertThat(storeFault().attempts())
                 .as("the store wrapper fired")
@@ -661,6 +705,8 @@ class HostedMcpStoreFaultGatesIT {
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
+    // 【補足】ストレージ保持者（実行ストレージを紐付けているランタイムセッション）を
+    // binding:世代:runtime_session:storage の文字列として返す。比較用の識別子。
     private String holderIdentity() {
         List<String> rows = jdbc.queryForList("SELECT CONCAT(CONVERT(binding_id USING utf8mb4),"
                 + " ':', runtime_generation, ':', CONVERT(runtime_session_id USING utf8mb4),"
@@ -689,9 +735,13 @@ class HostedMcpStoreFaultGatesIT {
         return count == null ? 0 : count;
     }
 
+    // 【補足】セッションクローズ操作の ID と、その操作を取得（claim）したときの世代番号の組。
     private record CloseRef(String operationId, long claimGeneration) {
     }
 
+    // 【補足】セッションクローズのライフサイクルを「リソース解放の直前」まで進める。
+    // ツールプロファイルを MCP 用に設定 → クローズ操作を受理 → effects フェーズ → ヘッドを DRAINING に →
+    // prepare_resources フェーズ。テストはこの後 settle_resources で解放を試みる。
     private CloseRef prepareClose(SessionRef session) throws Exception {
         jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id ="
                 + " ? AND session_id = ?", PROFILE, tenant, session.id());
@@ -707,6 +757,8 @@ class HostedMcpStoreFaultGatesIT {
         return new CloseRef(close.operationId(), close.claimGeneration());
     }
 
+    // 【補足】settle_resources を 200 になるまで最大 60 回（1 秒間隔）再試行する。
+    // 409 hosted_turn_active（ターンがまだ動いている）と 503（一時的な利用不可）だけを再試行対象とする。
     private HttpResponse<String> settle(SessionRef session, CloseRef close)
             throws Exception {
         HttpResponse<String> settled = null;
@@ -733,6 +785,7 @@ class HostedMcpStoreFaultGatesIT {
         return settled;
     }
 
+    // 【補足】Harness プロセスを強制終了し、終了を確認してから後継を起動できるようにする。
     private void killHarness() throws Exception {
         Process dead = harness;
         dead.destroyForcibly();
@@ -741,6 +794,7 @@ class HostedMcpStoreFaultGatesIT {
                 .isTrue();
     }
 
+    // 【補足】<evidence>.release ファイルを作り、読み取り途中で止まっている MCP フィクスチャーを再開させる合図にする。
     private String writeRelease() throws IOException {
         Path release = Path.of(evidence + ".release");
         Files.createFile(release);
@@ -752,6 +806,9 @@ class HostedMcpStoreFaultGatesIT {
                 "definitionDigest", DigestUtils.sha256Hex(mcpDigest + revision));
     }
 
+    // 【補足】各テスト共通の基準状態を作る: プロンプト FG12C_BASE を 1 回流してターン内で MCP rev 1 を設定させ、
+    // 設定レコードが 1 件・settled になり、Harness にアクティブなプロンプトが無くなるまで待つ。
+    // 最後に記録の通し番号を控え、ここまでの通信を以降の検査から除外する。
     private void baseline(SessionRef session) throws Exception {
         List<Map<String, Object>> prompt = List.of(
                 Map.of("type", "text", "text", "FG12C_BASE"));
@@ -798,6 +855,8 @@ class HostedMcpStoreFaultGatesIT {
                 "mcp_operation");
     }
 
+    // 【補足】MCP フィクスチャーが processes.jsonl に 1 行 1 JSON で書く証跡（mcp.start / mcp.hold / mcp.effect など）を
+    // 種類で絞り込んで返す。実プロセス側で何が起きたかを確認するための情報源。
     private List<JsonNode> fixtureEvents(String kind) {
         if (evidence == null || !Files.exists(evidence)) {
             return List.of();
@@ -816,12 +875,14 @@ class HostedMcpStoreFaultGatesIT {
         }
     }
 
+    // 【補足】実際に起きた副作用（mcp.effect）のうち、指定種類（例: resource_read）の値一覧。二重実行の検出に使う。
     private List<String> effects(String kind) {
         return fixtureEvents("mcp.effect").stream()
                 .filter(event -> kind.equals(event.path("kind").asText()))
                 .map(event -> event.path("value").asText()).toList();
     }
 
+    // 【補足】参照（resourceId）が指す公開済みリソース（ma_resource.inline_bytes）を JSON として読む。
     private JsonNode published(String session, JsonNode ref) {
         String body = jdbc.queryForObject(
                 "SELECT CONVERT(inline_bytes USING utf8mb4) FROM ma_resource"
@@ -837,6 +898,7 @@ class HostedMcpStoreFaultGatesIT {
         }
     }
 
+    // 【補足】基準状態以降に Broker プロキシを通った、指定種類（mcp-configure / mcp-invoke / mcp-release など）の制御呼び出し。
     private List<ProxyCall> controls(String kind) {
         return proxyCalls.stream().filter(call -> kind.equals(call.kind()))
                 .filter(call -> call.seq() > controlBaseline).toList();
@@ -854,6 +916,8 @@ class HostedMcpStoreFaultGatesIT {
                 + "/mcp/operations/" + operationId, null, session.clientId());
     }
 
+    // 【補足】セッションクローズ操作を DB トランザクション内で受理・取得（claim）する。ターン実行中やジャーナル未検証の間は
+    // 失敗するので、その 2 種類のエラーだけ 0.5 秒間隔で最大 60 回再試行する。
     private OperationRecord admitClose(SessionRef session) {
         var transactions = new org.springframework.transaction.support.TransactionTemplate(
                 spring.getBean(org.springframework.transaction.PlatformTransactionManager.class));
@@ -881,6 +945,8 @@ class HostedMcpStoreFaultGatesIT {
         throw new AssertionError("close admission never became idle", last);
     }
 
+    // 【補足】Harness の /session/<id>/lifecycle に送るライフサイクル要求の本文。
+    // authority（operationId と claimGeneration）で「このクローズ操作の正当な実行者」であることを示す。
     private Map<String, Object> lifecycleBody(SessionRef session,
             String operationId, long claimGeneration, String phase) {
         return Map.of(
@@ -924,6 +990,8 @@ class HostedMcpStoreFaultGatesIT {
     private record SessionRef(String id, String clientId) {
     }
 
+    // 【補足】Harness に渡す「永続セッションストア」の接続情報。Harness はこの Store（Spring の HTTP API）に
+    // writerId（起動 ID）を書き手としてジャーナルを書き込む。
     private Map<String, Object> storeDescriptor() {
         Map<String, Object> store = new LinkedHashMap<>();
         store.put("baseUrl", "http://127.0.0.1:" + port);
@@ -938,6 +1006,8 @@ class HostedMcpStoreFaultGatesIT {
         return store;
     }
 
+    // 【補足】DB にワークスペースセッションを作成し、Harness 側にも同じ ID で MCP rev 1 付きのセッションを作る。
+    // 返る clientId は以降の Harness API 呼び出しで X-Qwen-Client-Id ヘッダーとして使う。
     private SessionRef createSession() throws Exception {
         String key = uuid();
         String session = store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
@@ -1049,6 +1119,8 @@ class HostedMcpStoreFaultGatesIT {
                 Duration.ofSeconds(30));
     }
 
+    // 【補足】Harness の HTTP API を直接呼ぶ低レベルヘルパー。認証トークン・プロトコル版・起動 ID ヘッダーを付ける。
+    // ステータスコードは検査せず呼び出し側が判定する（障害時の 409 / 503 などを観測するため）。
     private HttpResponse<String> rawRequest(String method, String path,
             String payload, String clientId, Duration timeout)
             throws Exception {
@@ -1098,6 +1170,9 @@ class HostedMcpStoreFaultGatesIT {
                 : json.readTree(response.body());
     }
 
+    // 【補足】テスト JVM 内で Spring サーバーを起動する。StoreFaultConfiguration を追加ソースとして渡し、
+    // レコードストアを障害注入ラッパーに差し替える。Harness 機能は無効、組み込み Runtime Broker は有効。
+    // 起動後、ストレージ登録・ワークスペース・アクセス権を DB に用意する。
     private void startSpring() {
         spring = (ServletWebServerApplicationContext) new SpringApplicationBuilder(
                 ManagedAgentServerApplication.class)
@@ -1158,6 +1233,8 @@ class HostedMcpStoreFaultGatesIT {
                 "actor".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】偽モデル（OpenAI 互換の /v1/chat/completions）。SSE 形式で "FG12C_DONE" を返して即座に終了する
+    // 固定応答。ツール呼び出しはしないので、ターンは MCP 設定の確定だけを行って終わる。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             json.readTree(exchange.getRequestBody());
@@ -1194,6 +1271,9 @@ class HostedMcpStoreFaultGatesIT {
         brokerProxy.start();
     }
 
+    // 【補足】Harness → Broker の HTTP を中継するプロキシ。リクエストの操作種別と操作 ID を proxyCalls に、
+    // リクエスト・応答の全文を wire に記録してから、ホップバイホップ系ヘッダーを除いて本来の Broker に転送する。
+    // 転送に失敗したら 502 を返す。テストはこの記録で「何が何回ワーカーに送られたか」を検証する。
     private void relay(HttpExchange exchange) throws IOException {
         byte[] body = exchange.getRequestBody().readAllBytes();
         String path = exchange.getRequestURI().getPath();
@@ -1276,6 +1356,10 @@ class HostedMcpStoreFaultGatesIT {
         }
     }
 
+    // 【補足】qwen CLI を `serve --profile hosted-harness` で別プロセスとして起動する（Harness 役）。
+    // HOME を一時ディレクトリにし、settings.json で偽モデルを使うよう設定する。環境変数は clear() してから必要な物だけ渡し、
+    // 開発者の環境に影響されないようにする。/capabilities が 200 を返し bootId が取れるまで待つ。
+    // 強制終了後の再起動（reload）でもこのメソッドが再度呼ばれ、新しい bootId になる。
     private void startHarness() throws Exception {
         if (home == null) {
             home = Files.createDirectory(temporary.resolve("home"));
@@ -1357,6 +1441,8 @@ class HostedMcpStoreFaultGatesIT {
         });
     }
 
+    // 【補足】Awaitility で最大 120 秒、アサーションが通るまで繰り返す。接続拒否は無視し、
+    // 偽モデルで失敗が起きていたら即座に失敗させる（failFast）。
     private void waitFor(org.junit.jupiter.api.function.Executable assertion) {
         await().atMost(Duration.ofSeconds(120)).ignoreException(
                 java.net.ConnectException.class).failFast(() -> {
@@ -1367,6 +1453,9 @@ class HostedMcpStoreFaultGatesIT {
                 }).untilAsserted(assertion::execute);
     }
 
+    // 【補足】後片付け: 障害ゲートをリセットし、Spring・プロキシ・偽モデル・Harness・永続ワーカー・
+    // MCP フィクスチャープロセスを止め、最後に証跡を target/fg12-cases/ に保存する。
+    // 各手順は失敗しても次へ進む（後片付けの失敗でテスト本来の失敗を隠さないため）。
     @AfterEach
     void stop() {
         StoreFaultGate.INSTANCE.clear();
@@ -1430,6 +1519,7 @@ class HostedMcpStoreFaultGatesIT {
         }
     }
 
+    // 【補足】調査用に、プロキシ記録・通信記録・Harness ログ・フィクスチャー証跡を target/fg12-cases/<case>/<tenant>/ にコピーする。
     private void saveEvidence() {
         try {
             Path destination = Files.createDirectories(Path.of(
@@ -1468,6 +1558,7 @@ class HostedMcpStoreFaultGatesIT {
         }
     }
 
+    // 【補足】プロキシを通った 1 回の呼び出しの記録。status は転送完了後に complete() で埋める（record は不変なので作り直す）。
     private record ProxyCall(String method, String path, String kind,
             int status, String operationId, int seq) {
         ProxyCall complete(int value) {

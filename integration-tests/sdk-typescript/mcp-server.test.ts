@@ -7,6 +7,17 @@
 /**
  * E2E tests for MCP (Model Context Protocol) server integration via SDK
  * Tests that the SDK can properly interact with MCP servers configured in qwen-code
+ *
+ * 日本語
+ * SDK 経由での MCP（Model Context Protocol）サーバー連携の E2E テスト。
+ * qwen-code に設定した MCP サーバーと SDK が正しくやり取りできることを検証する。
+ *
+ * 【補足】このファイルの役割: query() の mcpServers オプションで「外部プロセスとして起動する MCP サーバー」
+ * （ここでは足し算・掛け算ツールを持つ数学サーバー）を CLI に渡し、モデルがその MCP ツールを呼び出せるか、
+ * system の init メッセージに MCP サーバーが載るか、などを確かめる。MCP サーバーのスクリプトは
+ * ./test-helper.ts の createMCPServer() がテストディレクトリに .cjs ファイルとして書き出す。
+ * フェイクサーバーではなく実際のモデルを使うため、応答テキストの検証は「数字が含まれるか」程度に緩めている。
+ * SDK 内で直接ツールを定義する方式（createSdkMcpServer）は sdk-mcp-server.test.ts 側で扱う。
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -30,15 +41,20 @@ import {
   createResultWaiter,
 } from './test-helper.js';
 
+// 【補足】permissionMode: 'yolo' はツール実行時の確認をすべて省略するモード。権限確認を検証しないテストで使う。
 const SHARED_TEST_OPTIONS = {
   ...createSharedTestOptions(),
   permissionMode: 'yolo' as const,
 };
 
 // MCP tool names are generated with the pattern: mcp__<serverName>__<toolName>
+// MCP ツール名は mcp__<サーバー名>__<ツール名> というパターンで生成される。
 const MCP_ADD_TOOL = 'mcp__test-math-server__add';
 const MCP_MULTIPLY_TOOL = 'mcp__test-math-server__multiply';
 
+// 【補足】ツール呼び出しブロックから「実際に呼ばれたツール名」を取り出す。
+// モデルが汎用の 'tool_call' ツール（別のツールを名前指定で呼び出すための中継ツール）を使った場合は、
+// 本当の対象ツール名が input.name に入っているので、そちらを返す【推測】。それ以外は block.name をそのまま返す。
 function getInvokedToolName(block: ToolUseBlock): string {
   if (
     block.name !== 'tool_call' ||
@@ -52,6 +68,8 @@ function getInvokedToolName(block: ToolUseBlock): string {
   return typeof targetName === 'string' ? targetName : block.name;
 }
 
+// 【補足】メッセージ中のツール呼び出しのうち、指定した MCP ツールを呼んでいるものだけを返す。
+// `Parameters<typeof findToolUseBlocks>[0]` は「findToolUseBlocks の第 1 引数の型」を取り出す型演算。
 function findMcpToolUseBlocks(
   message: Parameters<typeof findToolUseBlocks>[0],
   toolName: string,
@@ -68,19 +86,24 @@ describe('MCP Server Integration (E2E)', () => {
 
   beforeEach(async () => {
     // Create isolated test environment using SDKTestHelper
+    // SDKTestHelper で隔離されたテスト環境を作る。
     helper = new SDKTestHelper();
     testDir = await helper.setup('mcp-server-integration');
 
     // Create MCP server using the helper utility
+    // ヘルパーで MCP サーバー（のスクリプト）を作る。
     const mcpServer = await createMCPServer(helper, 'math', 'test-math-server');
     serverScriptPath = mcpServer.scriptPath;
   });
 
   afterEach(async () => {
     // Cleanup test directory
+    // テストディレクトリを後片付けする。
     await helper.cleanup();
   });
 
+  // 【補足】MCP ツールを 1 回呼ぶ基本ケースのグループ。mcpServers に「node <スクリプト>」で起動する
+  // stdio 方式の MCP サーバーを登録している。
   describe('Basic MCP Tool Usage', () => {
     it('should use MCP add tool to add two numbers', async () => {
       const q = query({
@@ -117,12 +140,15 @@ describe('MCP Server Integration (E2E)', () => {
         }
 
         // Validate tool was called
+        // ツールが呼ばれたことを確認する。
         expect(foundToolUse).toBe(true);
 
         // Validate result contains expected answer
+        // 結果に期待した答えが含まれることを確認する。
         expect(assistantText).toMatch(/15/);
 
         // Validate successful completion
+        // 正常に完了したことを確認する。
         const lastMessage = messages[messages.length - 1];
         expect(isSDKResultMessage(lastMessage)).toBe(true);
         if (isSDKResultMessage(lastMessage)) {
@@ -171,12 +197,15 @@ describe('MCP Server Integration (E2E)', () => {
         }
 
         // Validate tool was called
+        // ツールが呼ばれたことを確認する。
         expect(foundToolUse).toBe(true);
 
         // Validate result contains expected answer
+        // 結果に期待した答えが含まれることを確認する。
         expect(assistantText).toMatch(/42/);
 
         // Validate successful completion
+        // 正常に完了したことを確認する。
         const lastMessage = messages[messages.length - 1];
         expect(isSDKResultMessage(lastMessage)).toBe(true);
       } finally {
@@ -185,6 +214,7 @@ describe('MCP Server Integration (E2E)', () => {
     });
   });
 
+  // 【補足】MCP サーバーが CLI に認識され、init メッセージの mcp_servers に一覧として載ることを確認するグループ。
   describe('MCP Server Discovery', () => {
     it('should list MCP servers in system init message', async () => {
       const q = query({
@@ -213,11 +243,13 @@ describe('MCP Server Integration (E2E)', () => {
         }
 
         // Validate MCP server is listed
+        // MCP サーバーが一覧に載っていることを確認する。
         expect(systemMessage).not.toBeNull();
         expect(systemMessage!.mcp_servers).toBeDefined();
         expect(Array.isArray(systemMessage!.mcp_servers)).toBe(true);
 
         // Find our test server
+        // テスト用サーバーを探す。
         const testServer = systemMessage!.mcp_servers?.find(
           (server) => server.name === 'test-math-server',
         );
@@ -225,12 +257,15 @@ describe('MCP Server Integration (E2E)', () => {
 
         // Note: tools are not exposed in the mcp_servers array in system message
         // They are available through the MCP protocol but not in the init message
+        // 注意: system メッセージの mcp_servers 配列にはツールは含まれない。
+        // ツールは MCP プロトコル経由では利用できるが、init メッセージには載らない。
       } finally {
         await q.close();
       }
     });
   });
 
+  // 【補足】複数回・複数ターンにわたる MCP ツール呼び出しを検証するグループ。
   describe('Complex MCP Operations', () => {
     it('should chain multiple MCP tool calls', async () => {
       const q = query({
@@ -267,13 +302,16 @@ describe('MCP Server Integration (E2E)', () => {
         }
 
         // Validate both tools were called
+        // 両方のツールが呼ばれたことを確認する。
         expect(toolCalls).toContain(MCP_ADD_TOOL);
         expect(toolCalls).toContain(MCP_MULTIPLY_TOOL);
 
         // Validate result: (10 + 5) * 2 = 30
+        // 結果を確認する: (10 + 5) * 2 = 30
         expect(assistantText).toMatch(/30/);
 
         // Validate successful completion
+        // 正常に完了したことを確認する。
         const lastMessage = messages[messages.length - 1];
         expect(isSDKResultMessage(lastMessage)).toBe(true);
       } finally {
@@ -314,13 +352,16 @@ describe('MCP Server Integration (E2E)', () => {
         }
 
         // Validate add tool was called at least twice
+        // add ツールが少なくとも 2 回呼ばれたことを確認する。
         expect(addToolCalls.length).toBeGreaterThanOrEqual(2);
 
         // Validate results contain expected answers: 3 and 7
+        // 結果に期待した答え（3 と 7）が含まれることを確認する。
         expect(assistantText).toMatch(/3/);
         expect(assistantText).toMatch(/7/);
 
         // Validate successful completion
+        // 正常に完了したことを確認する。
         const lastMessage = messages[messages.length - 1];
         expect(isSDKResultMessage(lastMessage)).toBe(true);
       } finally {
@@ -328,6 +369,8 @@ describe('MCP Server Integration (E2E)', () => {
       }
     });
 
+    // 【補足】非同期ジェネレーターで 2 ターンに分けてプロンプトを送り、各ターンで別の MCP ツールが使えることを確認する。
+    // ジェネレーターは各ターンの result を受け取る（resultWaiter）まで次のメッセージを送らない。
     it('should support multi-turn asyncGenerator prompt with MCP tools', async () => {
       const resultWaiter = createResultWaiter(2);
 
@@ -407,6 +450,8 @@ describe('MCP Server Integration (E2E)', () => {
       }
     });
 
+    // 【補足】permissionMode: 'default' にして、MCP ツールの実行前に canUseTool コールバックが呼ばれることを確認する。
+    // 呼ばれたツール名を記録し、add と multiply の両方について許可確認があったことを検証する。
     it('should support multi-turn MCP tools with canUseTool', async () => {
       const canUseToolCalls: Array<{ toolName: string }> = [];
       const resultWaiter = createResultWaiter(2);
@@ -499,6 +544,8 @@ describe('MCP Server Integration (E2E)', () => {
     });
   });
 
+  // 【補足】MCP ツール使用時のメッセージの流れ（system → assistant(tool_use) → user(tool_result) → result）を検証するグループ。
+  // ツール実行結果は「user」メッセージとして返ってくる点に注意（Anthropic 形式のメッセージ表現）。
   describe('MCP Tool Message Flow', () => {
     it('should receive proper message sequence for MCP tool usage', async () => {
       const q = query({
@@ -537,6 +584,7 @@ describe('MCP Server Integration (E2E)', () => {
         }
 
         // Validate message flow
+        // メッセージの流れを確認する。
         expect(addToolUseId).toBeDefined();
         const addToolResult = addToolUseId
           ? findToolResult(messages, addToolUseId)
@@ -548,6 +596,7 @@ describe('MCP Server Integration (E2E)', () => {
         expect(messageTypes).toContain('result');
 
         // Result should be last message
+        // 最後のメッセージは result であるはず。
         expect(messageTypes[messageTypes.length - 1]).toBe('result');
       } finally {
         await q.close();
@@ -555,6 +604,7 @@ describe('MCP Server Integration (E2E)', () => {
     });
   });
 
+  // 【補足】存在しない MCP ツールを頼まれた場合でも、クラッシュせずに result まで到達することを確認するグループ。
   describe('Error Handling', () => {
     it('should handle gracefully when MCP tool is not available', async () => {
       const q = query({
@@ -585,10 +635,12 @@ describe('MCP Server Integration (E2E)', () => {
         }
 
         // Should complete without crashing
+        // クラッシュせずに完了するはず。
         const lastMessage = messages[messages.length - 1];
         expect(isSDKResultMessage(lastMessage)).toBe(true);
 
         // Assistant should indicate tool is not available or provide alternative
+        // アシスタントはツールが無いことを伝えるか、代替案を示すはず。
         expect(assistantText.length).toBeGreaterThan(0);
       } finally {
         await q.close();

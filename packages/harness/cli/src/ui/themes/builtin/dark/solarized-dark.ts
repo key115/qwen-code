@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みのダークテーマ「Solarized Dark」（定番の Solarized 配色）を定義する。
+// 構成:
+//  - solarizedDarkColors: 基本パレット（ColorsTheme）。
+//  - semanticColors: UI の意味的な色（文字・背景・枠線・状態表示・サブエージェントのバッジ色）を明示的に指定する。
+//  - new Theme(...) の第 3 引数: highlight.js のクラス名（hljs-keyword など）→ CSS スタイルの対応表。
+//    コードブロックのシンタックスハイライトに使う。Ink（端末描画）では color 以外のプロパティ
+//    （fontStyle、background など）は無視される（theme.ts の _buildColorMap() を参照）。
+// 登録先: ui/themes/theme-manager.ts の availableThemes。
+
 import { type ColorsTheme, Theme, interpolateColor } from '../../theme.js';
 import { type SemanticColors } from '../../semantic-tokens.js';
 import { DEFAULT_SELECTION_OPACITY } from '../../../constants.js';
@@ -39,6 +48,7 @@ const semanticColors: SemanticColors = {
   background: {
     primary: '#002b36',
     message: '#073642',
+    // 【補足】フォーカス中の背景は、背景色に緑（#859900）を DEFAULT_SELECTION_OPACITY（0.2 = 20%）だけ混ぜた色。
     focus: interpolateColor('#002b36', '#859900', DEFAULT_SELECTION_OPACITY),
     diff: {
       added: '#00382f',
@@ -75,6 +85,7 @@ const semanticColors: SemanticColors = {
   },
 };
 
+// 【補足】Theme の引数は順に（テーマ名, 種類, hljs 対応表, 基本パレット, 意味的な色）。
 export const SolarizedDark: Theme = new Theme(
   'Solarized Dark',
   'dark',

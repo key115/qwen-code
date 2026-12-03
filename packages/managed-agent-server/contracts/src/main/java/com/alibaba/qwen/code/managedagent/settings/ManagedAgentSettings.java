@@ -4,6 +4,19 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
+// 【補足】このファイルの役割: Managed Agent Server 全体の設定値を読み取るためのインターフェース群（設定のツリー構造）。
+// 実装は server モジュールの managedagent/config/ManagedAgentProperties.java で、
+// Spring Boot の @ConfigurationProperties("qwen.managed-agent") により application.yml 等の
+// `qwen.managed-agent.*` から値が流し込まれる。
+// contracts モジュールにインターフェースだけを置くことで、runtime-ssh などの各モジュールが
+// Spring の設定クラスに直接依存せずに設定を参照できる（依存方向を contracts 向きに揃えるための分離）。
+// 主なネスト:
+// - Harness / HarnessPool: エージェント本体（TypeScript 製 Harness）への接続設定
+// - SessionStore / ClientFiles / ToolPublication / SessionResources / Artifacts: 保存・ファイル・出力公開
+// - Dispatch / Events / EventTransport: ターン実行の配送・イベント配信
+// - RuntimeBroker: ツールを実行する Runtime の払い出し・保持期間・SSH 設定
+// - Automation / Channels: 定期実行や外部チャネル連携
+// default メソッドは「設定がなければ機能オフ」を表す既定値。
 public interface ManagedAgentSettings {
     public Harness getHarness();
     public boolean admitsPublicChildAgents();
@@ -12,6 +25,11 @@ public interface ManagedAgentSettings {
      * Static configuration eligibility for the external foreground-Shell
      * profile (#15512 slice C). Separate from the files verdict: it requires
      * its own explicit switch, so enabling files never enables Shell.
+     *
+     * 日本語
+     * 外部フォアグラウンド Shell プロファイル（#15512 スライス C）を使える静的な設定条件が揃っているか。
+     * ファイル機能の判定とは別で、専用の明示的なスイッチを必要とするため、ファイル機能を有効にしても
+     * Shell が有効になることは決してない（安全側の設計）。
      */
     public default boolean isExternalWorkspaceShellConfigured() {
         return false;
@@ -22,7 +40,7 @@ public interface ManagedAgentSettings {
     public SessionStore getSessionStore();
     public ClientFiles getClientFiles();
     public ToolPublication getToolPublication();
-    /** Null means session-resource OSS externalization and journal compaction are disabled. */
+    /** Null means session-resource OSS externalization and journal compaction are disabled. （null は、セッションリソースの OSS（オブジェクトストレージ）への外部化とジャーナル圧縮が無効であることを意味する） */
     public default SessionResources getSessionResources() { return null; }
     public Artifacts getArtifacts();
     public ManagedExtensions getManagedExtensions();
@@ -31,7 +49,7 @@ public interface ManagedAgentSettings {
     public Events getEvents();
     public RuntimeBroker getRuntimeBroker();
     public String getAgentRevision();
-    /** The account the server runs as; blank means the launching account. */
+    /** The account the server runs as; blank means the launching account. （サーバーが動作する OS アカウント。空なら起動したアカウントのまま） */
     public default String getServiceUser() { return ""; }
     public List<String> getDefinitionToolProfiles();
     public List<String> getDefinitionModels();
@@ -55,6 +73,11 @@ public interface ManagedAgentSettings {
          * slice C). Deliberately separate from {@link #isWorkspaceShellEnabled()},
          * which enables the local Workspace Shell surface (background
          * commands, monitors) that external workers must never gain.
+         *
+         * 日本語
+         * 外部フォアグラウンド Shell プロファイル（#15512 スライス C）用の明示的なスイッチ。
+         * {@link #isWorkspaceShellEnabled()} とは意図的に分けている。あちらはローカルのワークスペース Shell 機能
+         * （バックグラウンドコマンドやモニター）を有効にするもので、外部ワーカーには決して与えてはならない。
          */
         public default boolean isExternalWorkspaceShellEnabled() {
             return false;
@@ -168,6 +191,12 @@ public interface ManagedAgentSettings {
         public int getBatchMaxBytes();
         public boolean isReplayFloorEnabled();
     }
+    // 【補足】Runtime Broker（ツール実行用 Runtime の払い出し・管理）の設定。
+    // - getProvisioner(): 使うプロビジョナー種別（local / ssh / static / external など）
+    // - Retention: 古いレコードの掃除（RuntimeRetention）、McpParking: ジャーナルが封印（sealed）された Session に
+    //   残ったままの MCP 所有者（マウント保持者）を一定時間後に片付ける処理（ParkedMcpOwners 参照）
+    // - static* / external*: 固定エンドポイント・外部プロバイダー方式の接続情報
+    // - getCredentialKey() 等: 保存する資格情報を暗号化する鍵（previous は鍵のローテーション用の旧鍵）
     public interface RuntimeBroker {
         public SshSettings getSsh();
         public Retention getRetention();
@@ -198,7 +227,7 @@ public interface ManagedAgentSettings {
             return false;
         }
 
-        /** Whether placed Workspaces gain the user-terminal surface. */
+        /** Whether placed Workspaces gain the user-terminal surface. （配置されたワークスペースにユーザー向けターミナル機能を付けるか） */
         public default boolean isWebTerminal() {
             return false;
         }

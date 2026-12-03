@@ -1,5 +1,12 @@
 package com.alibaba.qwen.code.managedagent;
 
+// 【補足】このファイルの役割: FG10a ゲート（ワークフロー起動エンベロープのダイジェスト整合性）を、
+// 実 MySQL・Spring Boot の Managed Agent Server・配布版 CLI（dist/cli.js）・Node.js ドライバー
+// （integration-tests/helpers/hosted-workflow-fault-driver.ts）の複数プロセス構成で検証する結合テスト。
+// 流れ: runLetter() がサーバーを起動 → ケースごとに Workspace と Session を DB に用意 →
+// HostedWorkflowProbe（/fg10/...）を立てる → ドライバーを起動して結果 JSON を受け取る →
+// assertCase() でケースごとに DB の実データと突き合わせる。
+// 実行には -Dmysql.url / -Dmysql.user / -Dnode.executable の指定が必要（README のテストプロファイル参照）。
 import com.alibaba.qwen.code.managedagent.contracts.session.SessionCreationCommand;
 import com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceSelection;
 import com.alibaba.qwen.code.managedagent.persistence.ManagedAgentStore;
@@ -50,12 +57,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 class HostedWorkflowFaultGatesIT {
     private final ObjectMapper json = new ObjectMapper();
 
+    // 【補足】@TempDir は JUnit 5 がテストごとに作成・削除する一時ディレクトリを注入するアノテーション。
     @TempDir
     private Path temporary;
 
     private ServletWebServerApplicationContext spring;
     private HttpServer gateServer;
 
+    // 【補足】各テスト後の後片付け。Spring コンテキストを閉じ、例外が出ても finally でゲート HttpServer を止める。
     @AfterEach
     void tearDown() {
         try {
@@ -77,6 +86,11 @@ class HostedWorkflowFaultGatesIT {
         }
     }
 
+    // 【補足】FG10a の 4 ケースをまとめて実行するテスト（最大 600 秒）:
+    // - tampered-script-refused: スクリプトを 1 バイト壊すと子ターンが拒否される。
+    // - same-length-substitution-refused: 同じ長さの別スクリプトに置換しても拒否される。
+    // - fractional-args-admitted: 小数（非正規化数 5e-324 を含む）引数でもダイジェストが一致し受理される。
+    // - substitute-script-baseline: 置換用スクリプト自体は正しく動く（拒否の原因がダイジェストだけである根拠）。
     @Test
     @Timeout(600)
     void fg10aDigestIntegrityHoldsAcrossTamperAndFractionalArgsOnMySql()
@@ -87,6 +101,8 @@ class HostedWorkflowFaultGatesIT {
                 "substitute-script-baseline"));
     }
 
+    // 【補足】1 つの「letter」（ゲート名、ここでは fg10a）を実行する共通処理。
+    // -Dqwen.fg10a.case=<ケース名> を指定すると 1 ケースだけに絞れる（デバッグ用）。
     private void runLetter(String letter, List<String> allCases)
             throws Exception {
         assertThat(System.getProperty("mysql.url"))
@@ -124,6 +140,9 @@ class HostedWorkflowFaultGatesIT {
         int storeProxyPort = reservePort();
         int harnessPort = reservePort();
 
+        // 【補足】Spring Boot のコマンドライン引数で設定を上書きして起動する。Session Store は
+        // ドライバーのストアプロキシ経由、Harness は配布版 CLI、Runtime Broker はローカルプロセスで動かす。
+        // 資格情報・トークンはすべてテスト用の固定値。
         var arguments = new ArrayList<>(List.of("--server.address=127.0.0.1",
                 "--server.port=" + port,
                 "--spring.datasource.url=" + System.getProperty("mysql.url"),
@@ -161,6 +180,10 @@ class HostedWorkflowFaultGatesIT {
             // The tamper must land before the relay's first read of the
             // envelope: hold the scheduled scan out of the letter entirely
             // and let the probe drive the walk after the rewrite.
+            //
+            // 日本語
+            // 改ざんはリレーがエンベロープを最初に読む前に入れる必要がある。そのため定期走査はこの letter の間
+            // 一切動かないようにし（3600 秒遅延）、書き換え後の処理はプローブ（HostedWorkflowProbe の relay-create）に進めさせる。
             arguments.add(
                     "--qwen.managed-agent.child-relay.scan-delay=3600s");
         }
@@ -174,6 +197,7 @@ class HostedWorkflowFaultGatesIT {
             Path workspace = Files.createDirectory(
                     casesRoot.resolve(cases.get(index)));
             workspaces.add(workspace);
+            // 【補足】ケースごとに Runtime Broker の Workspace マウント（tenant/storage-N/ルートディレクトリ）を登録する。
             String prefix = "--qwen.managed-agent.runtime-broker.workspace-mounts["
                     + index + "].";
             arguments.add(prefix + "tenant-id=" + tenant);
@@ -192,6 +216,7 @@ class HostedWorkflowFaultGatesIT {
                 arguments.toArray(String[]::new));
         JdbcTemplate jdbc = spring.getBean("managedJdbcTemplate", JdbcTemplate.class);
         ManagedAgentStore store = spring.getBean(ManagedAgentStore.class);
+        // 【補足】Linux では物理ストレージ保護（WorkspaceStorageGuard）に各ストレージを登録する。
         if ("Linux".equals(System.getProperty("os.name"))) {
             var guard = spring.getBean(
                     com.alibaba.qwen.code.managedagent.persistence.WorkspaceStorageGuard.class);
@@ -200,6 +225,8 @@ class HostedWorkflowFaultGatesIT {
                         UUID.randomUUID().toString());
             }
         }
+        // 【補足】テストデータ投入: ケースごとに Workspace 行・アクセス権行を直接 INSERT し、
+        // ストア API（insertWorkspaceSessionCommand）で Session を作成する。この情報がドライバー設定の cases になる。
         var sessions = new ArrayList<Map<String, Object>>();
         for (int index = 0; index < cases.size(); index++) {
             String workspaceId = "workspace-" + index;
@@ -233,6 +260,9 @@ class HostedWorkflowFaultGatesIT {
                 spring.getBean(ChildResultRelay.class), gateServer);
         gateServer.start();
         try (probe) {
+            // 【補足】ドライバー設定ファイル（driver.json）を書き出してドライバーを起動し、最大 480 秒待つ。
+            // ドライバーは "FG10_DIGEST_GATE_OK" をログに出力し、ケースごとの結果を results.json に書く。
+            // finally で子孫プロセスまで強制終了し、プロセスのリークを防ぐ。
             Path config = temporary.resolve("driver.json");
             Path resultFile = temporary.resolve("results.json");
             Map<String, Object> driverConfig = new LinkedHashMap<>();
@@ -284,6 +314,9 @@ class HostedWorkflowFaultGatesIT {
         }
     }
 
+    // 【補足】ケース 1 件分の検証。共通部分として child_run レコードの kind が "workflow" で、pin された
+    // definitionDigest がドライバーの計算したスクリプトの SHA-256 と一致することを確認し、
+    // その後ケース名ごとの期待結果（switch）を確認する。
     private void assertCase(String letter, JdbcTemplate jdbc, String tenant,
             Map<String, Object> session, JsonNode report) throws Exception {
         String sessionId = session.get("sessionId").toString();
@@ -368,6 +401,11 @@ class HostedWorkflowFaultGatesIT {
                 // honestly it completes and returns its own sentinel.
                 // This is what makes the substitution case's refusal
                 // attributable to the digest mismatch alone.
+                //
+                // 日本語
+                // 置換による改ざんで注入されるスクリプトは、構文的に正しく実行可能なワークフローである。正規に起動すれば
+                // 完了して自身の目印（sentinel）を返す。これがあるからこそ、置換ケースでの拒否はダイジェスト不一致だけが
+                // 原因だと言える。
                 assertThat(report.path("childTurnStatus").asText())
                         .as(name + " child Turn completed")
                         .isEqualTo("COMPLETED");
@@ -379,6 +417,8 @@ class HostedWorkflowFaultGatesIT {
         }
     }
 
+    // 【補足】ディレクトリを再帰削除する。深い階層（getNameCount が大きい）から順に消すことで、
+    // 空になったディレクトリを後から削除できる。
     private static void deleteRecursively(Path root) throws java.io.IOException {
         if (!Files.exists(root)) {
             return;
@@ -391,6 +431,8 @@ class HostedWorkflowFaultGatesIT {
         }
     }
 
+    // 【補足】配布版 CLI のエントリーポイント。-Dqwen.cli.entry 未指定なら ../../dist/cli.js。
+    // 事前に npm run build && npm run bundle が必要。repoRoot() はその 2 階層上をリポジトリルートとみなす。
     private static Path cliEntry() {
         Path cli = Path.of(System.getProperty("qwen.cli.entry",
                 "../../dist/cli.js")).toAbsolutePath().normalize();

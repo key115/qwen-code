@@ -41,4 +41,5 @@ export {
 } from './PermissionQueueContext.js';
 export type { PermissionQueueProviderProps } from './PermissionQueueContext.js';
 
+// 【補足】確認ダイアログを描画する React コンポーネント本体。
 export { PermissionQueue } from './PermissionQueue.js';

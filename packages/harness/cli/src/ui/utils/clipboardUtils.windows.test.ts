@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: clipboardUtils.ts の Windows 向け処理のテスト。Windows ではクリップボードの
+// 読み書きを PowerShell スクリプトで行うため、生成されるスクリプトの内容（パスのエスケープ、対応する画像形式、
+// 実行オプション）を文字列として検証する。実際の PowerShell は起動せず、spawnAsync をモックして引数だけを調べる。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Buffer } from 'node:buffer';
 import * as fs from 'node:fs/promises';
@@ -16,6 +19,9 @@ import {
 
 // Mock dependencies
 // 依存先をモックに置き換える。
+// 【補足】ファイル操作（mkdir/stat）は自動モック化し、実ディスクに触れないようにする。
+// @qwen-code/core は本物を読み込んだうえで（importOriginal）、外部プロセス起動の spawnAsync と
+// 一時ディレクトリを決める Storage だけを差し替える。部分モックにすることで他の機能はそのまま使える。
 vi.mock('node:fs/promises');
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
@@ -30,6 +36,8 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   };
 });
 
+// 【補足】PowerShell の -EncodedCommand 引数は「UTF-16LE の文字列を Base64 化したもの」。
+// 引用符のエスケープ問題を避けるためにこの形式で渡しているので、テストでは逆変換して元のスクリプトを取り出す。
 function decodePowerShellScript(args: string[]): string {
   const encodedCommandIndex = args.indexOf('-EncodedCommand');
   expect(encodedCommandIndex).toBeGreaterThan(-1);
@@ -42,6 +50,8 @@ function decodePowerShellScript(args: string[]): string {
 describe('saveClipboardImage Windows Path Escaping', () => {
   const originalPlatform = process.platform;
 
+  // 【補足】process.platform は通常読み取り専用なので Object.defineProperty で 'win32' に書き換え、
+  // Linux/macOS 上でも Windows 向けの分岐を通るようにする。afterEach で元の値に戻し、他のテストへの影響を防ぐ。
   beforeEach(() => {
     vi.resetAllMocks();
     Object.defineProperty(process, 'platform', {
@@ -61,6 +71,8 @@ describe('saveClipboardImage Windows Path Escaping', () => {
     });
   });
 
+  // 【補足】PowerShell のシングルクォート文字列では ' を '' と重ねてエスケープする。
+  // パスに ' を含むユーザー名（例: User's Files）でもスクリプトが壊れず、意図しないコマンドが実行されないことを確認する。
   it('should escape single quotes in path for PowerShell script', async () => {
     const { spawnAsync } = await import('@qwen-code/core');
     vi.mocked(spawnAsync).mockResolvedValue({
@@ -85,6 +97,9 @@ describe('saveClipboardImage Windows Path Escaping', () => {
   });
 
   // skip: 现存失败
+  // 【補足】上のコメントは中国語で「現在失敗しているためスキップ」の意味。
+  // このテストはテキスト読み出しを STA モード（クリップボード API に必要なシングルスレッドモデル）で、
+  // 非対話・実行ポリシー回避のオプション付きで実行することを確認するものだが、現在は it.skip で無効化されている。
   it.skip('should run Windows clipboard PowerShell in STA mode', async () => {
     const { spawnAsync } = await import('@qwen-code/core');
     vi.mocked(spawnAsync).mockResolvedValue({
@@ -109,6 +124,8 @@ describe('saveClipboardImage Windows Path Escaping', () => {
     expect(decodePowerShellScript(args)).toContain('Get-Clipboard -Raw');
   });
 
+  // 【補足】ブラウザーからコピーした画像は標準の Bitmap ではなく 'PNG' や 'JFIF' といった生の形式で
+  // クリップボードに入ることがある。画像の有無の判定スクリプトがそれらの形式とファイルのドロップ（FileDrop）も調べることを確認する。
   it('should detect raw browser image clipboard formats on Windows', async () => {
     const { spawnAsync } = await import('@qwen-code/core');
     vi.mocked(spawnAsync).mockResolvedValue({
@@ -127,6 +144,10 @@ describe('saveClipboardImage Windows Path Escaping', () => {
     expect(script).toContain('DataFormats]::FileDrop');
   });
 
+  // 【補足】画像保存スクリプトに、生バイト列からの画像復元、保存失敗時のエラー出力（image-save-error:）、
+  // FileDrop 経由の画像ファイル読み込みなどが含まれることを確認する。
+  // not.toContain の 2 行は、PowerShell で配列が展開されて壊れる古い書き方や、戻り値の扱いを誤る書き方に
+  // 戻っていないことを確かめる回帰テスト（regression test）。
   it('should save raw browser image clipboard formats on Windows', async () => {
     const { spawnAsync } = await import('@qwen-code/core');
     vi.mocked(spawnAsync).mockResolvedValue({

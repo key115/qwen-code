@@ -6,8 +6,15 @@
  */
 
 import { type ColorsTheme, Theme } from '../../theme.js';
+// 【補足】このファイルの役割: 組み込みテーマ「Ayu Light」（エディターの Ayu 配色の明色版）の定義。
+// theme-manager.ts（ThemeManager）が import してテーマ一覧に登録する。
+// ayuLightColors が UI 全体の基本パレット（ColorsTheme）、new Theme(...) の第 3 引数が
+// コードブロックの構文ハイライト（highlight.js のクラス名 → 色）の対応表。
+// SemanticColors（意味ごとの色）は省略しているため、Theme コンストラクターがパレットから自動導出する。
 import { interpolateColor } from '../../color-utils.js';
 
+// 【補足】DarkGray は固定値ではなく、Gray と背景色を 50% ずつ混ぜた中間色を
+// interpolateColor で計算している（背景に馴染む控えめな枠線色にするため）。
 const ayuLightColors: ColorsTheme = {
   type: 'light',
   Background: '#f8f9fa',

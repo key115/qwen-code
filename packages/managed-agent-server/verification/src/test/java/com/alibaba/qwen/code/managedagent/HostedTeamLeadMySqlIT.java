@@ -1,4 +1,12 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: エージェントチーム機能（リーダー Session がメンバー＝子 Session を起動し、
+// 共有タスクボードで協調する機能）の「リーダー側」を、実 MySQL・Spring Boot サーバー・配布版 CLI の
+// Hosted Harness プロセス・組み込み Runtime Broker を全部つないだ状態で端から端まで検証する結合テスト。
+// - LLM は本物を使わず、このクラス内の HttpServer（modelReply）が OpenAI 互換 API を模して、
+//   シナリオに沿ったツール呼び出し（team_create / agent / task_* / team_delete）を台本どおり返す。
+// - 検証は「モデルが受け取ったツール結果のテキスト」と「DB（ma_session_record 等）の実データ」の両面で行う。
+// - メンバー側（子 Session からのコマンド）の検証は HostedTeamMemberCommandMySqlIT が担当する。
+// 実行には -Dmysql.url / -Dmysql.user / -Dnode.executable とビルド済みの dist/cli.js が必要。
 import com.alibaba.qwen.code.managedagent.api.AuthenticatedTenantActor;
 import com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceSelection;
 import com.alibaba.qwen.code.managedagent.persistence.ManagedAgentStore;
@@ -81,6 +89,11 @@ import static org.awaitility.Awaitility.await;
  * 以降はすべて公開の Session、Action、操作のルートを使用する。
  */
 class HostedTeamLeadMySqlIT {
+    // 【補足】定数と正規表現:
+    // - TEAM_TOOLS: リーダーのモデル要求に必ず宣言されているべきチーム系ツール名。
+    // - LEAD: 最初のユーザーメッセージ "H4EB1_LEAD_<シナリオ>" からシナリオ名（LIFECYCLE/CLOSE/APPROVAL）を取り出す。
+    // - MEMBER: メンバーのプロンプト "H4EB1_MEMBER_<名前>_<動作>" から名前と動作（WAIT/HOLD/DONE）を取り出す。
+    // - TEAMMATE: メンバーの報告に付く <teammate>名前</teammate> ラベルを取り出す。
     private static final String TOKEN = "h4eb1-fixture";
     private static final String DIGEST = "sha256:" + "a".repeat(64);
     private static final List<String> TEAM_TOOLS =
@@ -92,11 +105,16 @@ class HostedTeamLeadMySqlIT {
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newHttpClient();
     private final String tenant = UUID.randomUUID().toString();
+    // 【補足】modelRequests: 模擬モデルが受け取った全リクエスト。モデルが何を見たか（ツール一覧・ツール結果）を
+    // 後から検証するために保存する。modelFailure: 模擬モデル内（別スレッド）で起きた最初の失敗。
     private final List<JsonNode> modelRequests = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
     // WAIT replies after release; HOLD ends after cancellation without replying.
     // WAIT は解放後に応答する。HOLD はキャンセル後、応答せずに終了する。
+    // 【補足】releases: メンバー名 → 応答を保留しているラッチ。テスト側が countDown() するまでメンバーの
+    // モデル応答を返さないことで、「メンバー実行中」の状態を確実に作る。
     private final Map<String, CountDownLatch> releases = new ConcurrentHashMap<>();
+    // 【補足】CleanupMode.ON_SUCCESS: 成功時だけ一時ディレクトリを消す（失敗時は harness.log 等を調査用に残す）。
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
     private ServletWebServerApplicationContext spring;
@@ -115,6 +133,8 @@ class HostedTeamLeadMySqlIT {
     // only place a failed one shows; CI keeps a failed case's output.
     // ウェイク Turn は ma_turn 行を残さないので、その失敗が現れるのは Harness ログだけである。
     // CI は失敗したケースの出力を保管する。
+    // 【補足】@RegisterExtension で JUnit 5 の拡張をフィールドとして登録する。テスト失敗時に
+    // harness.log の末尾 20,000 文字を標準出力へ出し、CI ログから原因を追えるようにする。
     @RegisterExtension
     final AfterTestExecutionCallback harnessLogOnFailure = context -> {
         Path log = temporary == null ? null : temporary.resolve("harness.log");
@@ -134,6 +154,12 @@ class HostedTeamLeadMySqlIT {
      * メンバーの実行中は team_delete を拒否する。名前の付いた両者の報告を受けた後にタスクを完了し
      * （一方は所有者を維持し、他方はメンバー完了後にだけ所有者を設定）、最後にチームを削除する。
      */
+    // 【補足】シナリオ LIFECYCLE の流れ（台本は leadStep() の "LIFECYCLE" 分岐）:
+    // 1. 最初の Turn: team_create → alice/bob を agent で起動 → タスク 2 件作成 → #1 を alice に割り当て
+    //    → task_list → team_delete（メンバー実行中なので拒否される）。ここで alice/bob の応答保留を解除。
+    // 2. 各メンバーの報告がウェイク（wake）Turn としてリーダーに届き、タスクを完了させる。
+    // 3. 両者の報告が揃ったら task_list → team_delete（今度は成功）。
+    // 最後に、ツール結果の文面と team_state / team_task のリビジョン・所有者・状態を DB で確認する。
     @Test
     @Timeout(80)
     void leadRunsATeamThroughTwoNamedMembers() throws Exception {
@@ -208,6 +234,8 @@ class HostedTeamLeadMySqlIT {
         // 作成時に拒否された所有指定は何も記録しない。
         assertThat(((Number) tasks.get(0).get("revision")).longValue()).isEqualTo(3);
         assertThat(((Number) tasks.get(1).get("revision")).longValue()).isEqualTo(2);
+        // 【補足】子 Session（メンバー）はちょうど 2 件で、チーム関連レコードはリーダー Session にだけ存在する
+        // （メンバー側に team_state 等が複製されていない）ことを確認する。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session WHERE tenant_id = ?"
                 + " AND parent_session_id = ?", Integer.class, tenant, lead)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_record"
@@ -224,6 +252,9 @@ class HostedTeamLeadMySqlIT {
      * リーダーのクローズは H4b の連鎖処理で実行中のメンバーをキャンセルする。モデルの応答を保留した
      * ままメンバーの Turn をキャンセルし、チームの記録はそのまま保ち、リーダーを再び起動しない。
      */
+    // 【補足】シナリオ CLOSE: carol は HOLD（応答しない）で起動される。リーダーを公開 API で close すると、
+    // child_run に stopRequested が立ち → close 操作が completed → 子 Session が CLOSED・子 Turn が CANCELLED に
+    // なることを確認する。carol の応答は最後まで保留されたまま（＝自然終了ではなくキャンセルで止まった）。
     @Test
     @Timeout(80)
     void leadCloseCancelsItsRunningMember() throws Exception {
@@ -252,6 +283,7 @@ class HostedTeamLeadMySqlIT {
             // the cascade this case watches lives behind it — abort there.
             // Workspace 実行が使えないとクローズ操作を紐付けられず、このケースの対象の連鎖処理に到達
             // しない。その条件ではここで打ち切る。
+            // 【補足】Assumptions.assumeTrue が false だとテストは「失敗」ではなく「スキップ」扱いになる。
             org.junit.jupiter.api.Assumptions.assumeTrue(
                     !String.valueOf(failure.getMessage()).contains("workspace_unavailable"),
                     "workspace execution unavailable under the runtime broker's opt-out");
@@ -303,6 +335,9 @@ class HostedTeamLeadMySqlIT {
      * 既定の承認モードではチームへの書き込みと名前指定の起動は、それぞれの入力をカードに示して承認を
      * 求める。task_list は確認なしで実行する。
      */
+    // 【補足】シナリオ APPROVAL: approval-mode=default で起動し、承認待ちの Action（カード）を公開 API で
+    // 取得して "allow" で応答し続ける。最終的に、承認を求めたのが team_create / task_create / task_update / agent
+    // の 4 つだけで、それぞれのカードに自分の入力がプレビューされていることを確認する。
     @Test
     @Timeout(80)
     void teamCallsAskWithTheirInputInDefaultMode() throws Exception {
@@ -357,6 +392,11 @@ class HostedTeamLeadMySqlIT {
     // ------------------------------------------------------------ the model
     // モデル
 
+    // 【補足】模擬モデル（OpenAI 互換 /v1/chat/completions）のハンドラー:
+    // - メンバーの要求（MEMBER にマッチ）: WAIT/HOLD は releases のラッチが下りるまで待つ。
+    //   WAIT と DONE は "<名前大文字>_REPORT all clean" を返し、HOLD は何も返さず接続を閉じる。
+    // - リーダーの要求（LEAD にマッチ）: leadStep() で次の一手（ツール呼び出し or 最終テキスト）を決めて返す。
+    // 失敗は modelFailure に記録し、ハーネス側が詰まらないようダミー応答を返す。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode body = json.readTree(exchange.getRequestBody());
@@ -393,6 +433,8 @@ class HostedTeamLeadMySqlIT {
         }
     }
 
+    // 【補足】Step: 模擬モデルの 1 回の応答。ツール呼び出しの並び（calls）か、最終テキスト（text）のどちらか。
+    // Java の record（不変のデータクラス）で、calls()/text() は生成用のファクトリーメソッド。
     private record Step(List<Map<String, Object>> calls, String text) {
         @SafeVarargs
         static Step calls(Map<String, Object>... calls) {
@@ -404,11 +446,17 @@ class HostedTeamLeadMySqlIT {
         }
     }
 
+    // 【補足】ツール呼び出し 1 件分（id / 関数名 / 引数）を表す Map を作る。
     private static Map<String, Object> call(String id, String name, Map<String, Object> args) {
         return Map.of("id", id, "name", name, "args", args);
     }
 
     /** The lead's next move, from the tool results of its current Turn. （現在の Turn のツール結果からリーダーの次の動作を決める。） */
+    // 【補足】台本の進め方: 現在の Turn 内にあるツール結果（role=tool）の数 results を数え、シナリオの
+    // plan（Step の列）の先頭から各 Step の呼び出し数を足していき、累計が results と一致した Step を返す。
+    // 例: plan = [1 呼び出し, 2 呼び出し, ...] で results=3 なら 3 番目の Step。すべて消化したら最終テキストを返す。
+    // wake は「メンバー完了通知（task-notification）で起きた Turn か」、reportedNow/reportedEver は
+    // 今回の Turn／これまでに報告してきたメンバー名。
     private Step leadStep(String kind, JsonNode body) {
         List<JsonNode> messages = new ArrayList<>();
         body.path("messages").forEach(messages::add);
@@ -525,6 +573,8 @@ class HostedTeamLeadMySqlIT {
         return Step.text("LEAD_" + kind + (wake ? "_WAKE" : "") + "_DONE");
     }
 
+    // 【補足】OpenAI 互換の SSE ストリーム応答を作る。1 つ目のチャンクで content またはツール呼び出しを送り、
+    // 2 つ目のチャンクで finish_reason（"stop" または "tool_calls"）を送り、最後に "data: [DONE]" で終える。
     private void reply(HttpExchange exchange, List<Map<String, Object>> calls, String text) throws IOException {
         ObjectNode chunk = json.createObjectNode().put("id", "h4eb1").put("object", "chat.completion.chunk")
                 .put("created", 0).put("model", "h4eb1-fixture");
@@ -555,6 +605,8 @@ class HostedTeamLeadMySqlIT {
     // ------------------------------------------------------------- queries
     // 状態の照会
 
+    // 【補足】テキスト中の <teammate>名前</teammate> を集める。JSON 文字列化で < > が < > に
+    // エスケープされている場合もあるので、先に戻してから照合する。
     private static Set<String> teammates(String text) {
         Set<String> names = new LinkedHashSet<>();
         Matcher matcher = TEAMMATE.matcher(text.replace("\\u003c", "<").replace("\\u003e", ">"));
@@ -564,6 +616,7 @@ class HostedTeamLeadMySqlIT {
         return names;
     }
 
+    // 【補足】リクエスト内で "H4EB1_" マーカーを含む最初のユーザーメッセージを返す（シナリオ判定用）。
     private static String firstUserText(JsonNode body) {
         for (JsonNode message : body.path("messages")) {
             if (!"user".equals(message.path("role").asText())) {
@@ -578,16 +631,19 @@ class HostedTeamLeadMySqlIT {
         return "";
     }
 
+    // 【補足】指定マーカーを持つ（＝特定のリーダー／メンバーの）モデル要求だけを抽出する。
     private List<JsonNode> requestsOf(String marker) {
         return modelRequests.stream().filter(body -> firstUserText(body).contains(marker)).toList();
     }
 
+    // 【補足】モデル要求に宣言されたツール名の一覧。
     private static List<String> toolNames(JsonNode body) {
         List<String> names = new ArrayList<>();
         body.path("tools").forEach(tool -> names.add(tool.path("function").path("name").asText()));
         return names;
     }
 
+    // 【補足】agent ツールのパラメーター名の一覧（"name" 引数でメンバー名を指定できるかの確認用）。
     private static List<String> agentProperties(JsonNode body) {
         List<String> names = new ArrayList<>();
         body.path("tools").forEach(tool -> {
@@ -598,6 +654,7 @@ class HostedTeamLeadMySqlIT {
         return names;
     }
 
+    // 【補足】最新のリーダー要求に含まれるユーザーメッセージ（メンバー報告を含む）の一覧。
     private List<String> leadUserMessages(String marker) {
         List<JsonNode> requests = requestsOf(marker);
         List<String> texts = new ArrayList<>();
@@ -644,6 +701,8 @@ class HostedTeamLeadMySqlIT {
         return out;
     }
 
+    // 【補足】Session レコード（ma_session_record）を domain 指定で取得し、本体 JSON（ma_resource.inline_bytes）
+    // も結合して返す。domain の例: team_state（チーム状態）、team_task（タスク）、child_run（子実行）。
     private List<Map<String, Object>> rows(String session, String domain) {
         return jdbc.queryForList("SELECT r.record_id, r.revision, CAST(res.inline_bytes AS CHAR) AS body"
                 + " FROM ma_session_record r JOIN ma_resource res"
@@ -660,6 +719,7 @@ class HostedTeamLeadMySqlIT {
         }
     }
 
+    // 【補足】team(): チーム状態の JSON、revision(): レコードのリビジョン（更新回数）を返す。
     private JsonNode team(String session) {
         List<Map<String, Object>> rows = rows(session, "team_state");
         return rows.isEmpty() ? null : body(rows.get(0));
@@ -731,6 +791,8 @@ class HostedTeamLeadMySqlIT {
     // ------------------------------------------------------------ the stack
     // 検証用の構成
 
+    // 【補足】リーダー Session を作る。公開 API では Shell レーンの Session を作れないため、ストアの内部コマンドで
+    // トランザクション内に作成し、その後は公開 API でマーカー文字列を入力メッセージとして送る（失敗時は再試行）。
     private String createLead(String marker) throws Exception {
         TransactionTemplate transaction = new TransactionTemplate(spring.getBean(PlatformTransactionManager.class));
         ManagedAgentStore store = spring.getBean(ManagedAgentStore.class);
@@ -789,6 +851,8 @@ class HostedTeamLeadMySqlIT {
         awaitTenantSettled();
     }
 
+    // 【補足】テナント全体の後始末が済んだか確認する: 未配送の操作、未完了の子 Session 開始/終了、
+    // リレー未取得の child_run、未完了の Turn がいずれも残っていないこと。
     private void awaitTenantSettled() {
         waiting().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(500)).untilAsserted(() -> {
             assertThat(jdbc.queryForList("SELECT operation_kind, state, delivery_state FROM ma_operation"
@@ -825,6 +889,9 @@ class HostedTeamLeadMySqlIT {
                 .failFast("The case's @Timeout interrupted it", () -> Thread.currentThread().isInterrupted());
     }
 
+    // 【補足】テスト環境の起動: 一時ディレクトリ（decoy＝Harness の作業ディレクトリ、broker 状態、Workspace）を
+    // 用意し、模擬モデルサーバーを起動したうえで、Spring サーバー → Workspace 行投入 → Harness の順に起動する。
+    // ポート競合時は最大 3 回まで新しいポートでやり直す。
     private void boot() throws Exception {
         Path cli = Path.of(System.getProperty("qwen.cli.entry", "../../dist/cli.js")).toAbsolutePath();
         assertThat(cli).as("Build and bundle the CLI first").isRegularFile();
@@ -889,6 +956,8 @@ class HostedTeamLeadMySqlIT {
         }
     }
 
+    // 【補足】Spring Boot サーバー（Managed Agent Server）を起動する。Session Store・Harness 接続・Runtime Broker を
+    // 有効化し、Workspace マウントを 1 つ登録する。認証は authentication() のテスト用フィルターで置き換える。
     private void startSpring(Path cli, String node, Path decoy, Path workspace, int harnessPort,
             String storageOperation) throws IOException {
         List<String> arguments = new ArrayList<>(List.of("--server.address=127.0.0.1", "--server.port=" + port,
@@ -902,6 +971,7 @@ class HostedTeamLeadMySqlIT {
                 "--qwen.managed-agent.harness.enabled=true",
                 "--qwen.managed-agent.harness.workspace-files-enabled=true",
                 "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort,
+                // 【補足】↑ Harness は別プロセス（startHarness）として起動し、この harnessPort で待ち受ける。
                 "--qwen.managed-agent.harness.token=" + TOKEN,
                 "--qwen.managed-agent.harness.capability-digest=" + DIGEST,
                 "--qwen.managed-agent.runtime-broker.enabled=true",
@@ -943,10 +1013,13 @@ class HostedTeamLeadMySqlIT {
         }
     }
 
+    // 【補足】配布版 CLI を "serve --profile hosted-harness" で起動する。HOME/QWEN_HOME を一時ディレクトリに向け、
+    // settings.json でモデルプロバイダーを模擬モデルサーバーに設定する。起動後は /capabilities が 200 を返すまで待つ。
     private void startHarness(Path cli, String node, Path decoy, int harnessPort, int brokerPort) throws Exception {
         Path home = Files.createDirectories(temporary.resolve("home"));
         Path config = Files.createDirectories(home.resolve(".qwen"));
         String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() + "/v1";
+        // 【補足】↑ 模擬モデルサーバーの URL。settings.json と OPENAI_BASE_URL の両方に設定する。
         Files.writeString(config.resolve("settings.json"), json.writeValueAsString(Map.of(
                 "security", Map.of("auth", Map.of("selectedType", "openai")), "model", Map.of("name", "h4eb1-fixture"),
                 "telemetry", Map.of("enabled", false), "modelProviders", Map.of("openai", List.of(Map.of(
@@ -998,6 +1071,9 @@ class HostedTeamLeadMySqlIT {
         });
     }
 
+    // 【補足】テスト用の認証フィルター: X-H4eb1-Fixture-Actor ヘッダーの値をアクター、このテストの tenant を
+    // テナントとする Principal（AuthenticatedTenantActor）を返すようにリクエストをラップする。
+    // 本番の認証基盤なしで公開 API（/v1/agents/*）を呼べるようにするため。
     private FilterRegistrationBean<Filter> authentication() {
         FilterRegistrationBean<Filter> filter = new FilterRegistrationBean<>((request, response, chain) ->
                 chain.doFilter(new HttpServletRequestWrapper((HttpServletRequest) request) {
@@ -1017,6 +1093,8 @@ class HostedTeamLeadMySqlIT {
         return filter;
     }
 
+    // 【補足】公開 API を呼ぶヘルパー。テナント・アクターのヘッダーと任意の Idempotency-Key を付け、
+    // ステータスが expected でなければアサーション失敗にする。応答 JSON を返す。
     private JsonNode request(String method, String path, Object body, String key, int expected) throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(15)).header("X-Qwen-Tenant-Id", tenant)
@@ -1032,6 +1110,7 @@ class HostedTeamLeadMySqlIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】例外の原因チェーンをたどり、ポート競合（BindException、Harness のポート使用中）かどうかを判定する。
     private static boolean bindConflict(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             if (cause instanceof BindException
@@ -1049,6 +1128,7 @@ class HostedTeamLeadMySqlIT {
         }
     }
 
+    // 【補足】Harness プロセスとその子孫を強制終了する。
     private void destroyHarness() throws InterruptedException {
         if (harness == null) {
             return;
@@ -1121,6 +1201,8 @@ class HostedTeamLeadMySqlIT {
                 + " AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')", tenant);
     }
 
+    // 【補足】各テスト後の後片付け: 保留中のメンバー応答を全部解放 → Harness 停止 → テナントの未完了作業を確定
+    // → Spring とワーカー停止 → 模擬モデルサーバー停止。各段階を finally でつなぎ、途中で失敗しても次を実行する。
     @AfterEach
     void stop() throws Exception {
         releases.values().forEach(CountDownLatch::countDown);

@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/state/AppFocusStateMachine.ts のテスト。
+// この状態機械は「基底フォーカス（baseFocus、通常は Chat）」と、その上に積まれる
+// 「オーバーレイ（overlayStack: Fullscreen や Dialog）」を管理し、最前面を effectiveFocus として返す。
+// getActiveContexts() の結果は AppFocusContext.tsx の useAppFocusContextSync 経由で KeyboardContextRegistry に反映され、
+// どのキーバインドが効くかが決まる。subscribe() は React の useSyncExternalStore 等から購読される【推測】。
 import { describe, expect, it, vi } from 'vitest';
 
 import { AppFocusStateMachine } from './AppFocusStateMachine.js';
@@ -12,6 +17,7 @@ import { AppFocusStateMachine } from './AppFocusStateMachine.js';
 describe('AppFocusStateMachine', () => {
   // ── Construction ──────────────────────────────────────────────────
   // 初期化。
+  // 【補足】ここからは生成（Construction）直後の初期状態を確認するテスト。
 
   describe('construction', () => {
     it('defaults to Chat base focus with no overlays', () => {
@@ -26,6 +32,7 @@ describe('AppFocusStateMachine', () => {
   // 基底のフォーカス状態の遷移。
 
   describe('base focus transitions', () => {
+    // 【補足】既に同じ状態への遷移は何もせず、購読者にも通知しない（無駄な再描画を防ぐ）。
     it('FOCUS_CHAT is idempotent when already Chat', () => {
       const sm = new AppFocusStateMachine();
       const listener = vi.fn();
@@ -76,6 +83,7 @@ describe('AppFocusStateMachine', () => {
       expect(sm.effectiveFocus).toBe('Chat'); // back to base（基底の状態に戻る。）
     });
 
+    // 【補足】同じオーバーレイを 2 回積んでも 1 つにまとめる。二重 push で pop が 1 回足りなくなる不具合を防ぐ。
     it('deduplicates overlays', () => {
       const sm = new AppFocusStateMachine();
       sm.pushDialog();
@@ -126,6 +134,7 @@ describe('AppFocusStateMachine', () => {
     });
   });
 
+  // ── getActiveContexts ───（有効なキーボードコンテキストの集合を求める）
   // ── getActiveContexts ─────────────────────────────────────────────
 
   describe('getActiveContexts', () => {
@@ -135,6 +144,7 @@ describe('AppFocusStateMachine', () => {
       expect(contexts).toEqual(new Set(['Global', 'Chat']));
     });
 
+    // 【補足】Dialog は「ブロッキング」なオーバーレイなので、下にある Chat のキー操作を無効にする。
     it('Dialog overlay blocks base context', () => {
       const sm = new AppFocusStateMachine();
       sm.pushDialog();
@@ -178,9 +188,12 @@ describe('AppFocusStateMachine', () => {
     });
   });
 
+  // ── getSnapshot ───（不変のスナップショット取得）
   // ── getSnapshot ───────────────────────────────────────────────────
 
   describe('getSnapshot', () => {
+    // 【補足】スナップショットは取得時点の値のコピーで、後の状態変化や外部からの書き換えの影響を受けないこと。
+    // React はスナップショットの参照が変わったかで再描画を判断するので、不変であることが重要。
     it('returns immutable snapshot', () => {
       const sm = new AppFocusStateMachine();
       const s1 = sm.getSnapshot();
@@ -217,6 +230,7 @@ describe('AppFocusStateMachine', () => {
 
       sm.pushDialog();
       expect(listener).toHaveBeenCalledTimes(1);
+      // 【補足】リスナーは (新しい状態, 直前の状態) の 2 引数で呼ばれる。
       expect(listener).toHaveBeenCalledWith(
         expect.objectContaining({ overlayStack: ['Dialog'] }),
         expect.objectContaining({ overlayStack: [] }),

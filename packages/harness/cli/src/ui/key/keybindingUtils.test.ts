@@ -18,7 +18,14 @@ import {
   KeyBinding,
 } from './keyBindings.js';
 
+// 【補足】このファイルの役割: keybindingUtils.ts の「キー割り当てを人が読める表記にする」関数群を検証する。
+// ヘルプ画面やフッターのヒント（例: 「Ctrl+C で終了」）に表示する文字列がここで作られる。
+// OS ごとに修飾キーの呼び名が違う（macOS の Option/Cmd、Windows の Win、Linux の Super）ため、
+// platform 引数（'darwin' / 'win32' / 'linux' / 'default'）ごとの表記を確認している。
+
 describe('keybindingUtils', () => {
+  // 【補足】1 つの KeyBinding を OS ごとの表記に変換する formatKeyBinding の検証。
+  // testCases の各行 × 4 プラットフォームで、ネストした describe / it を動的に生成する。
   describe('formatKeyBinding', () => {
     const testCases: Array<{
       name: string;
@@ -130,6 +137,8 @@ describe('keybindingUtils', () => {
     });
   });
 
+  // 【補足】コマンドに割り当てられたキーのうち「先頭の 1 つ」を表記する formatCommand の検証。
+  // 第 2 引数 undefined は既定の割り当て（defaultKeyBindingConfig）を使う意味。
   describe('formatCommand', () => {
     it('formats default commands (using default platform behavior)', () => {
       expect(formatCommand(Command.QUIT, undefined, 'default')).toBe('Ctrl+C');
@@ -139,6 +148,8 @@ describe('keybindingUtils', () => {
       ).toBe('Ctrl+B');
     });
 
+    // 【補足】存在しないコマンドでは例外にせず空文字を返す（表示側で何も出さないだけで済む）。
+    // `as unknown as Command` は型チェックをわざと回避して不正値を渡すためのテスト用キャスト。
     it('returns empty string for unknown commands', () => {
       expect(
         formatCommand(
@@ -150,7 +161,10 @@ describe('keybindingUtils', () => {
     });
   });
 
+  // 【補足】コマンドに割り当てられた全キーを表記する formatCommandAll の検証（主に貼り付け系）。
   describe('formatCommandAll', () => {
+    // 【補足】Windows ではテキスト貼り付けをターミナル側に任せる（アプリ独自のキーが無い）ので、
+    // ヒントにも何も表示しない（空文字）。存在しないショートカットを案内しないため。
     it('hides the application text paste shortcut on win32', () => {
       const windowsConfig = new Map(defaultKeyBindingConfig);
       windowsConfig.set(
@@ -194,6 +208,9 @@ describe('keybindingUtils', () => {
   });
 });
 
+// 【補足】元に戻す（UNDO）のヒント表記を全 OS で検証する。ターミナルでは Ctrl+Z がジョブ一時停止
+// （SIGTSTP）に使われるため、実際に届くキー（Ctrl+_ / Ctrl+Shift+- / Alt(Option)+Z）を案内する。
+// formatCommand は先頭の Ctrl+_ だけ、formatCommandAll は全候補を ' / ' 区切りで返す。
 describe('undo hints in terminals', () => {
   it.each(['win32', 'linux', 'darwin'])(
     'shows reachable input undo bindings on %s',

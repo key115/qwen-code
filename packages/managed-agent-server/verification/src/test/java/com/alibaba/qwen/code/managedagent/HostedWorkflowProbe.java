@@ -21,11 +21,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 // (FG10a runs with the relay scan held at 3600 s, so this endpoint is the
 // only walk the row ever gets); `relay-drive` then steps the relay until
 // the record settles. No SSE relay here — the letter gates no stream.
+//
+// 日本語
+// FG10（issue #14165）: ワークフローの child_run（子 Session 実行）障害ゲートのうち、ゲート（Java）側の半分。
+// `state` はドライバーが手順を進める判断に使う JDBC 上の実データ（ground truth）を返す。
+// `tamper-envelope` は、child_run レコードがコミットされた後、リレー（ChildResultRelay）がそれを読む前に、
+// 固定（pin）された起動エンベロープ（launch envelope）のスクリプトのバイト列を書き換える
+// （FG10a はリレーの定期走査を 3600 秒に止めて実行するので、このエンドポイントが行を処理する唯一の機会になる）。
+// その後 `relay-drive` がレコードが確定するまでリレーを進める。ここには SSE リレーは無い — この仕様書（letter）は
+// ストリームをゲート対象にしていないため。
+// 【注意: 実装との差異】実際のルートは `relay-drive` ではなく `relay-create` で、レコード確定まで繰り返すのではなく
+// relay.scan() を 1 回だけ実行する（relayCreate() のコメント参照）。また `child-turn-output` ルートもある。
+//
+// 【補足】このファイルの役割: HostedWorkflowFaultGatesIT が生成し、共有ゲート HttpServer に
+// "/fg10/{sessionId}/{操作}" を登録する。Node.js ドライバーが POST で呼び出し、DB の観測・改ざん注入・
+// リレーの 1 回走査・子ターン出力の取得を行う。目的は「起動後にスクリプトが改ざんされても、起動時の
+// definitionDigest 再検証で実行が拒否される」ことの検証。
 final class HostedWorkflowProbe implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
     private final String tenant;
     private final ChildResultRelay relay;
+    // 【補足】failure: HTTP ハンドラー（別スレッド）で起きた失敗。volatile で可視性を保証し、close() で再送出する。
     private volatile Throwable failure;
 
     HostedWorkflowProbe(JdbcTemplate jdbc, String tenant,
@@ -63,6 +80,8 @@ final class HostedWorkflowProbe implements AutoCloseable {
         });
     }
 
+    // 【補足】ドライバーがポーリングする現在状態: child_run 拡張レコード、子 Session の開始/終了操作
+    // （ma_operation）、Session 一覧（親子関係と状態）、ターン一覧をまとめて返す。
     private Map<String, Object> state(String sessionId) {
         return Map.of(
                 "childRuns", HostedGateTestSupport.extensionRecords(jdbc,
@@ -87,6 +106,14 @@ final class HostedWorkflowProbe implements AutoCloseable {
     // the resource row self-consistent (sha256 and byte_length track the
     // new bytes), so the only thing that refuses it is the launch's own
     // re-verification.
+    //
+    // 日本語
+    // FG10a の障害注入: エンベロープのスクリプトのバイト列は変わるが、pin された definitionDigest は変わらない。
+    // 書き換え後もスクリプトのバイト長は同じに保つ — ダイジェスト以外では検出できないようにするため。さらに
+    // Resource 行自体の整合性も保つ（sha256 と byte_length は新しいバイト列に合わせて更新する）ので、
+    // これを拒否できるのは起動処理自身による再検証だけ、という状況になる。
+    // 【補足】mode が "substitute" ならドライバー指定の別スクリプトへ丸ごと置換、それ以外は 1 バイトだけ破損させる。
+    // 戻り値の shaBefore/shaAfter/pinnedDigest はドライバーが「改ざんが入った」「pin は古いまま」を確認するのに使う。
     private Map<String, Object> tamperEnvelope(String sessionId,
             JsonNode request) throws Exception {
         boolean substitute = "substitute".equals(request.path("mode")
@@ -101,6 +128,10 @@ final class HostedWorkflowProbe implements AutoCloseable {
         // The tamper must land before the relay's first read, or the gate
         // passes vacuously: the letter holds the relay scan at 3600 s, so
         // no ledger row may exist yet.
+        //
+        // 日本語
+        // 改ざんはリレーが最初に読む前に入らなければならない。そうでないとゲートは中身のないまま合格してしまう。
+        // 仕様ではリレー走査を 3600 秒止めているので、この時点ではまだ台帳（ma_operation）の行が存在してはならない。
         Integer claimed = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_operation WHERE tenant_id = ?"
                         + " AND operation_kind = 'CHILD_SESSION_START'"
@@ -115,6 +146,11 @@ final class HostedWorkflowProbe implements AutoCloseable {
         // left stale here on purpose: the tamper simulates the stored
         // bytes diverging from every pin, and the launch's definition
         // digest is the one the gate needs to see catch it.
+        //
+        // 日本語
+        // レコードの inputRef はエンベロープに対する独自のダイジェストを持つが、ここでは意図的に古いまま残す。
+        // この改ざんは「保存されたバイト列がすべての pin とずれた」状況を模しており、ゲートが確認したいのは
+        // 起動時の definitionDigest がそれを検出することだからである。
         String resourceId = record.required("inputRef")
                 .required("resourceId").asText();
         var envelopeRows = jdbc.queryForList(
@@ -133,9 +169,17 @@ final class HostedWorkflowProbe implements AutoCloseable {
             // substitute-script-baseline case proves it runs to
             // completion under a matching digest, so the refusal here is
             // attributable to the digest alone, never to a parse error.
+            //
+            // 日本語
+            // ドライバーが用意した、構文的に正しく実行可能な同じ長さのスクリプトへ丸ごと置換する。仕様の
+            // substitute-script-baseline ケースで、このスクリプトはダイジェストが一致すれば最後まで実行できることが
+            // 証明されているので、ここで拒否されたならその原因はダイジェストだけであり、構文エラーではないと言える。
             rewritten = request.required("script").asText();
         } else {
             // A single-byte corruption inside the sentinel.
+            // 目印（sentinel）の中の 1 バイトだけを壊す。
+            // 【補足】"FG10_SHOULD_NEVER_RUN" の 8 文字目の 'O'（英字のオー）を '0'（数字のゼロ）に置き換える。
+            // index - "FG10_SH".length() から目印が始まっている位置の 'O' だけが対象になる。
             StringBuilder flipped = new StringBuilder(script.length());
             for (int index = 0; index < script.length(); index++) {
                 char c = script.charAt(index);
@@ -182,6 +226,13 @@ final class HostedWorkflowProbe implements AutoCloseable {
     // Turn. Never a second scan: bind() would drive an operation on the
     // driver-held parent and wedge on its attach. The letter holds the
     // scheduled scan at 3600 s, so this single call is the row's only walk.
+    //
+    // 日本語
+    // FG10a はリレー走査をちょうど 1 回だけ実行する。この走査で作成処理が動き（改ざんされている可能性のある
+    // エンベロープを読む）、子の最初のターンがディスパッチされる。2 回目の走査は決してしない: bind() が
+    // ドライバーの保持している親 Session に対して操作を進めようとし、その attach で詰まってしまうため。
+    // 仕様では定期走査を 3600 秒に止めているので、この 1 回の呼び出しが行を処理する唯一の機会になる。
+    // 【補足】子 Session が作られたら 30 秒以内（250ms 間隔のポーリング）にその ID を返し、作られなければ例外。
     private Map<String, Object> relayCreate(String sessionId)
             throws Exception {
         relay.scan();
@@ -247,6 +298,7 @@ final class HostedWorkflowProbe implements AutoCloseable {
         return Map.of("text", texts.getFirst());
     }
 
+    // 【補足】SHA-256 の 16 進文字列。チェック例外 NoSuchAlgorithmException を非チェック例外に包んでいる。
     private static String sha256Hex(byte[] bytes) {
         try {
             return java.util.HexFormat.of().formatHex(
@@ -256,6 +308,7 @@ final class HostedWorkflowProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】try-with-resources の終了時に、ハンドラー内で失敗があればテストを失敗させる。
     @Override
     public void close() {
         if (failure != null) {

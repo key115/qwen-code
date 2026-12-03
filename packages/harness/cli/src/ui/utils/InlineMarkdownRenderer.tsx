@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 1 行程度の短いテキストに含まれるインライン Markdown（**太字**、`コード` など）を
+// ANSI 装飾付き文字列に変換して Ink の Text で表示する小さなコンポーネント。
+// 見出しや表などブロック単位の Markdown は扱わない（それは MarkdownDisplay.tsx の役割）。
+// 主な利用元: messages/ErrorMessage.tsx・InfoMessage.tsx・WarningMessage.tsx、AskUserDialog.tsx。
 import React from 'react';
 import { Text } from 'ink';
 import { useThemeRevision } from '../hooks/useThemeRevision.js';
@@ -23,6 +27,8 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
   codespanColor,
 }) => {
   useThemeRevision();
+  // 【補足】stripUnsafeCharacters は、端末の表示を乱す制御文字などを取り除く（textUtils.ts）。
+  // モデルやツールの出力をそのまま描画しても端末が壊れないようにするための前処理。
   const text = stripUnsafeCharacters(rawText);
   // Apply defaultColor via the React Text prop instead of chalk-encoding it
   // into the string. Ink's wrap path (trim:false, hard:true) only emits the

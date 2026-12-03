@@ -23,6 +23,28 @@
  *      context injection, and the [SPEAK_TO_USER] + response.create speech
  *      request all arrive on the provider socket in order;
  *   f. SIGTERM removes the discovery file.
+ *
+ * 日本語
+ * qwen-live M1 — 本物の子プロセスを相手にした、1 回の通話の端から端まで（E2E）のテスト。
+ * 相手は本物の `qwen serve`（モデル側は偽 OpenAI サーバー）、本物の `qwen-live` デーモン、
+ * 偽の DashScope リアルタイムエンドポイント、プロトコル v9 の FakeHost。
+ *
+ *   a. discovery ファイルが、仕様どおりのフィールドを持って存在する。
+ *   b. FakeHost の接続 → hello → host.welcome が成立する。
+ *   c. `toggle` でリアルタイム接続が開き（認証ヘッダーとクエリの model を確認）、既定の
+ *      16 個のツールを含む session.update が送られ、通話が `listening` 状態になる。
+ *   d. 直接応答の経路: ホストの入力音声フレームが input_audio_buffer.append として
+ *      プロバイダーに届き、プロバイダーの出力音声がヘッダー無しの PCM フレームとしてホストに届く。
+ *   e. 作業引き渡し（handoff）の経路: handoff の関数呼び出しが本物の serve デーモンに
+ *      プロンプトとして届く。受領通知（function_call_output）、[COMPLETE] のコンテキスト注入、
+ *      [SPEAK_TO_USER] + response.create による発話要求が、この順でプロバイダーのソケットに届く。
+ *   f. SIGTERM で discovery ファイルが削除される。
+ *
+ * 【補足】このファイルの役割: 音声アシスタント qwen-live の基本経路を一通り確認する最初のテスト。
+ * 「handoff」は、音声 LLM（DashScope の omni realtime モデル）が自分では処理できない
+ * コーディング作業を、qwen serve 上の Qwen Code エージェントに依頼する仕組み。
+ * 各 it は前の it の状態（接続 conn や callEpoch）を引き継ぐので、順番に実行される前提。
+ * テスト環境の組み立ては qwen-live-harness.ts の bootLiveStack を参照。
  */
 
 import { existsSync } from 'node:fs';
@@ -45,6 +67,11 @@ import {
 // path is part of scenario f). Container sandboxes: the serve daemon's ACP
 // child cannot reach the host-loopback fake OpenAI server (same skip as
 // qwen-serve-streaming.test.ts).
+//
+// 日本語
+// Windows: このハーネスは POSIX のプロセスの振る舞いに依存する（SIGTERM による終了経路は
+// シナリオ f の一部）。コンテナのサンドボックス: serve デーモンの ACP 子プロセスから、
+// ホストのループバックで動く偽 OpenAI サーバーに到達できない（qwen-serve-streaming.test.ts と同じ理由でスキップ）。
 const SKIP =
   process.platform === 'win32' ||
   Boolean(
@@ -53,6 +80,8 @@ const SKIP =
   );
 const describeE2E = SKIP ? describe.skip : describe;
 
+// 【補足】通話開始時に音声 LLM へ登録されるべきツール名の一覧（ソート済み）。
+// デーモン側でツールを追加・削除したらここも更新が必要（意図しない増減の検出が目的）。
 const EXPECTED_TOOL_NAMES = [
   'appshot',
   'cancel_proactive_task',
@@ -77,6 +106,9 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
   let conn: FakeDashScopeConnection;
   let callEpoch = 0;
 
+  // 【補足】全テストで共有する環境を 1 回だけ起動する（子プロセスを多数起動するので最大 180 秒）。
+  // 偽 OpenAI は常に固定テキスト「m1 backend turn complete」を返すので、handoff した作業の
+  // 結果としてこの文字列が音声 LLM 側に戻ってくるかを後で検証できる。
   beforeAll(async () => {
     stack = await bootLiveStack({
       makeOpenAIHandler: () => () => ({
@@ -89,6 +121,8 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     await stack?.dispose();
   }, 60_000);
 
+  // 【補足】シナリオ a: デスクトップアプリが接続先を見つけるための daemon.json の中身を検証。
+  // URL・PID が実際の起動結果と一致し、トークンとノンスが空でない（ノンスは 16〜256 文字の URL 安全文字）こと。
   it('publishes a discovery record with the documented fields', async () => {
     const record = JSON.parse(
       await readFile(liveDiscoveryPath(stack.discoveryDir), 'utf8'),
@@ -101,6 +135,8 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     expect(String(record['instanceNonce'])).toMatch(/^[A-Za-z0-9_-]{16,256}$/);
   });
 
+  // 【補足】シナリオ b: bootLiveStack 内の host.connect() で受け取った host.welcome を検証。
+  // 待機中（idle）で利用可能、かつ記憶（memory）機能の既定設定が含まれていること。
   it('answers host.hello with host.welcome', () => {
     const welcome = stack.host.states.find(
       (entry) => entry.type === 'host.welcome',
@@ -122,6 +158,10 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     });
   });
 
+  // 【補足】シナリオ c: 通話開始。デーモンが音声 LLM に接続する際の認証・モデル指定・URL と、
+  // 最初に送る session.update（ツール一覧とシステム指示 instructions）を検証する。
+  // instructions には記憶由来の各セクション（<user_profile> 等）のタグが含まれるべき。
+  // 最後に listening 状態になったときのエポックを callEpoch に保存し、後続の音声送信で使う。
   it('toggle connects to the realtime provider and reaches listening', async () => {
     const stateIndex = stack.host.states.length;
     const connection = stack.fakeDash.waitForConnection(20_000);
@@ -163,6 +203,11 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     expect(callEpoch).toBeGreaterThan(0);
   });
 
+  // 【補足】シナリオ d: 音声の中継をバイト単位で検証する。
+  //   上り: 規則的なパターンで埋めた PCM をホストから送り、プロバイダー側に base64 で
+  //         同じバイト列が届くこと。
+  //   下り: プロバイダーから別パターンの音声を返し、ホストにヘッダーを除いた同じバイト列が届くこと。
+  // 送信前に inbox / audioFrames の長さを控え、fromIndex で「送信後に来たもの」だけを待つ。
   it('routes Host input audio up and provider output audio down', async () => {
     const pcmIn = Buffer.alloc(3_200);
     for (let i = 0; i < pcmIn.length; i++) pcmIn[i] = i % 251;
@@ -186,6 +231,10 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     expect(frame.equals(pcmOut)).toBe(true);
   });
 
+  // 【補足】シナリオ e: handoff の往復。音声 LLM が handoff ツールを呼ぶよう予約し、ユーザーの
+  // 発話を模擬すると、デーモンが response.create を送った時点で予約した関数呼び出しが返る。
+  // その後、受領通知 → serve への依頼到達 → [COMPLETE] 注入 → [SPEAK_TO_USER] 発話要求、
+  // の順に起こることを確認する。
   it('hands off to the real serve daemon and injects the result back', async () => {
     const inboxIndex = stack.fakeDash.inbox.length;
     conn.queueFunctionCall({
@@ -196,6 +245,7 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     conn.speakTranscript('fix the failing test');
 
     // Receipt: the handoff was admitted by qwen serve.
+    // 受領通知: handoff が qwen serve に受け付けられた（ツール結果として status=accepted と job ID が返る）。
     const receiptMessage = await stack.fakeDash.waitForMessage(
       (message) => functionCallOutputOf(message)?.callId === 'call-1',
       {
@@ -211,6 +261,8 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     expect(receipt['job']).toBe('job_1');
 
     // The real serve daemon received the prompt (model side = fake OpenAI).
+    // 本物の serve デーモンがプロンプトを受け取った（そのモデル側＝偽 OpenAI へのリクエストに依頼文が含まれる）。
+    // 【補足】expect.poll は条件が満たされるまで値を繰り返し評価するアサーション（ポーリング待機）。
     await expect
       .poll(
         () =>
@@ -224,6 +276,8 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
       .toBe(true);
 
     // The turn's conclusion flows back as a silent [COMPLETE] context item…
+    // ターンの結論が、読み上げない（silent）[COMPLETE] コンテキスト項目として戻ってくる…
+    // 【補足】本文は [BACKEND] で始まり、偽 OpenAI の応答文を含み、受領通知より後に届くこと。
     const completeMessage = await stack.fakeDash.waitForMessage(
       (message) => {
         const text = contextTextOf(message);
@@ -244,6 +298,9 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
 
     // …and as a spoken line: a [SPEAK_TO_USER] item followed by
     // response.create (speakToUser wire shape in realtime-session.ts).
+    // …さらに発話としても戻る: [SPEAK_TO_USER] 項目の後に response.create が続く
+    // （realtime-session.ts の speakToUser の送信形式）。
+    // 【補足】ユーザーに読み上げる文は自然言語で「作業が終わった」ことを伝え、内部 ID（job_1）は含めない。
     const speakMessage = await stack.fakeDash.waitForMessage(
       (message) => {
         const text = contextTextOf(message);
@@ -270,10 +327,12 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
     );
   });
 
+  // 【補足】シナリオ f: 正常終了時に discovery ファイルを消すこと（消さないと、デスクトップアプリが
+  // 既に居ないデーモンに接続しようとしてしまう）。
   it('removes the discovery file on SIGTERM', async () => {
     const discoveryFile = liveDiscoveryPath(stack.discoveryDir);
     expect(existsSync(discoveryFile)).toBe(true);
-    await stack.live.dispose(); // SIGTERM → graceful stop
+    await stack.live.dispose(); // SIGTERM → graceful stop （SIGTERM → 正常停止）
     expect(existsSync(discoveryFile)).toBe(false);
   });
 });

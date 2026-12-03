@@ -22,6 +22,20 @@ import {
 import styles from '../SessionPrStateIcon.module.css';
 import { SidebarHoverSuppressionContext } from './sidebar-hover-suppression';
 
+// 【補足】このファイルの役割: SessionDetailsTooltip.tsx（セッション詳細をホバー/クリックでポップオーバー表示する部品）のテスト。
+// 検証の柱:
+// 1. 状態ラベルの優先順位: 「承認待ち」「入力待ち」などのブロック状態 > 実行中 > 完了（未読）> アイドル、
+//    およびバックグラウンドタスク実行中を示す「· Background tasks running」接尾辞がちょうど 1 回だけ付くこと
+//    （サイドバー行の状態ドットと同じ優先順位になっているか）
+// 2. 開閉の挙動: ホバー（300ms 遅延）/クリック、キーボードでの閉じ方、ポータル、別オーナーのホバーとの干渉、フォーカス復帰
+// 3. 表示内容: ワークスペース・ブランチ/worktree・PR リンクと状態アイコン・PR が閉じる Issue 一覧
+// 4. セッション ID のコピー（クリップボード）、タッチ入力の無視、PR 自動修正（autofix）ボタン
+// 呼び出し元は WebShellSidebar.tsx / WorkspaceSection.tsx / SessionOverviewPanel.tsx / ChatPane.tsx など。
+
+// 【補足】PopoverContent をスパイ付きのラッパーに差し替える。importOriginal() で本物のモジュールを取得し、
+// PopoverContent だけ「受け取った props を popoverContentProps に記録してから本物を描画する」ものに置き換える。
+// これで本物の挙動を保ったまま、どんな props（フォーカス制御のコールバック等）が渡されたかをテストから検査できる。
+// forwardRef で ref も本物へ転送している（Radix が ref を必要とするため）。
 const popoverContentProps = vi.hoisted(() => vi.fn());
 vi.mock('../ui/popover', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ui/popover')>();
@@ -37,8 +51,11 @@ vi.mock('../ui/popover', async (importOriginal) => {
   };
 });
 
+// 【補足】React に act() を使うテスト環境であることを知らせるフラグ。
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】外部から resolve / reject できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// クリップボード書き込みなどの非同期処理の完了タイミングをテスト側で制御するために使う。
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -53,6 +70,8 @@ function deferred<T>(): {
   return { promise, resolve, reject };
 }
 
+// 【補足】トリガーボタンに pointerover（ホバー開始）を送り、偽タイマーで 300ms 進めてポップオーバーを開くヘルパー。
+// 実装はホバー後 300ms 待ってから開く（マウスが通過しただけで開かないようにするため）。呼ぶ前に vi.useFakeTimers() が必要。
 async function openDetails(container: HTMLElement) {
   const trigger = container.querySelector('button');
   if (!trigger) throw new Error('trigger was not rendered');
@@ -63,6 +82,7 @@ async function openDetails(container: HTMLElement) {
   });
 }
 
+// 【補足】各テスト後に本物のタイマーへ戻し、テストで差し込んだ navigator.clipboard を削除し、body を空にする。
 afterEach(() => {
   vi.useRealTimers();
   Reflect.deleteProperty(navigator, 'clipboard');
@@ -70,6 +90,10 @@ afterEach(() => {
 });
 
 describe('SessionDetailsTooltip', () => {
+  // 【補足】未読でない場合の状態ラベルの優先順位を検証する（%s にはフラグの組み合わせが入る）:
+  // - 承認待ち（Needs approval）> ユーザー入力待ち（User input needed）> 実行中（Running）
+  // - ブロック状態にバックグラウンドタスクがあれば「· Background tasks running」を付ける
+  // - ターンが無くても activeWorkState が 'active' なら「Active work」、'unknown' なら「Background activity unknown」
   it.each([
     [
       {
@@ -86,6 +110,8 @@ describe('SessionDetailsTooltip', () => {
     [{ hasActivePrompt: true, activeWorkState: 'active' as const }, 'Running'],
     // A plain running turn must not claim background work: `toContain` alone
     // cannot catch an unconditional composition, so this row also rejects it.
+    // 単なる実行中のターンは、バックグラウンド作業ありと表示してはならない。`toContain` だけでは
+    // 「常に接尾辞を付けてしまう」実装を検出できないので、このケースでは接尾辞が無いことも確認する。
     [{ hasActivePrompt: true, hasRunningBackgroundTasks: false }, 'Running'],
     [
       { isWaitingForPermission: true, hasRunningBackgroundTasks: true },
@@ -136,9 +162,12 @@ describe('SessionDetailsTooltip', () => {
     },
   );
 
+  // 【補足】完了未読（completedUnread）の場合の優先順位。サイドバー行の状態ドットと同じ規則になっていることを確認する。
+  // 第 2 要素が表示されるべきラベル、第 3 要素が表示されてはいけないラベル。
   it.each([
     // The row shows the unread dot instead of the running dot once a turn
     // completes unread, even if a new prompt is already in flight.
+    // ターンが未読のまま完了したら、新しいプロンプトが既に実行中でも、行には実行中ドットではなく未読ドットを出す。
     [{ hasActivePrompt: true }, 'Finished', 'Running'],
     [{ activeWorkState: 'active' as const }, 'Finished', 'Active work'],
     [
@@ -147,6 +176,7 @@ describe('SessionDetailsTooltip', () => {
       'Background activity unknown',
     ],
     // The background dot outranks the unread dot on the row.
+    // 行の表示では、バックグラウンドのドットが未読ドットより優先される。
     [
       { hasRunningBackgroundTasks: true },
       'Background tasks running',
@@ -154,12 +184,14 @@ describe('SessionDetailsTooltip', () => {
     ],
     // Unread dot with a turn in flight: the hidden background dot is named
     // by the suffix, exactly as in the running arm.
+    // 未読ドット表示中にターンが実行中の場合: 隠れたバックグラウンドのドットは、実行中の場合と同じく接尾辞で示す。
     [
       { hasActivePrompt: true, hasRunningBackgroundTasks: true },
       'Finished · Background tasks running',
       undefined,
     ],
     // Blocked states stay pinned above the unread dot.
+    // ブロック状態（承認待ち・入力待ち）は常に未読ドットより上位に固定される。
     [{ isWaitingForPermission: true }, 'Needs approval', 'Finished'],
     [{ isWaitingForUserQuestion: true }, 'User input needed', 'Finished'],
     [{}, 'Finished', 'Idle'],
@@ -199,6 +231,7 @@ describe('SessionDetailsTooltip', () => {
     },
   );
 
+  // 【補足】呼び出し側が statusLabel で独自ラベル（'Custom'）を指定しても、バックグラウンド実行中なら接尾辞は付けること。
   it.each([
     [true, 'Custom · Background tasks running'],
     [false, 'Custom'],
@@ -242,6 +275,8 @@ describe('SessionDetailsTooltip', () => {
     },
   );
 
+  // 【補足】バックグラウンドタスクだけが動いている場合は「Background tasks running」が主ラベルになり、
+  // 「· Background tasks running」のように接尾辞として重複表示しないこと（文字列を分割して出現回数を数えている）。
   it('names the background-only arm exactly once', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -279,6 +314,7 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】接尾辞が付く各状態（承認待ち・入力待ち・実行中・完了未読）で、接尾辞がちょうど 1 回だけ付くこと。
   it.each([
     [{ isWaitingForPermission: true }, false, 'Needs approval'],
     [{ isWaitingForUserQuestion: true }, false, 'User input needed'],
@@ -326,6 +362,7 @@ describe('SessionDetailsTooltip', () => {
     },
   );
 
+  // 【補足】独自ラベル指定時も接尾辞はちょうど 1 回だけであること。
   it('composes the background suffix exactly once under an override label', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -365,6 +402,7 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】ターン実行中かつバックグラウンドタスク実行中なら「Running · Background tasks running」と両方を示すこと。
   it('names background work alongside a running turn', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -401,6 +439,14 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】クリックで開くモード（openOnClick）の総合検証:
+  // 1. 子要素の Button に渡した ref がそのまま実 DOM のボタンを指す（ref 転送 forwardRef が壊れていない）
+  // 2. クリックで開くと aria-expanded が true になり、ポップオーバーは Web Shell のポータル先（portal）に描画される
+  // 3. 開いた直後はセッション ID のコピーボタンにフォーカスが移る（キーボード操作しやすくするため）
+  // 4. ポインターが外れても（pointerout）クリックで開いたものは閉じず、コピーボタンでクリップボードに ID が書かれ、
+  //    クリックが親の行（onRowClick）へ伝播しない（行クリックでセッションが開いてしまうのを防ぐ）
+  // 5. Escape で閉じると、フォーカスがトリガーボタンに戻る
+  // navigator.clipboard は jsdom に無いので Object.defineProperty でモックを差し込んでいる（afterEach で削除）。
   it('supports a ref-forwarding click trigger, keyboard dismissal and the host portal', async () => {
     const container = document.createElement('div');
     container.setAttribute('data-web-shell-root', '');
@@ -472,6 +518,8 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】クリックで固定表示した Alpha の詳細を開いている間に、別のオーナー（別のツールチップ）の Bravo にホバーしても、
+  // Alpha は閉じず、フォーカスも Alpha のコピーボタンに残ること。Bravo のホバー表示は別に開いてよい。
   it("leaves another owner's pinned details open and focused on hover", async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -515,6 +563,7 @@ describe('SessionDetailsTooltip', () => {
       await act(async () => vi.advanceTimersByTime(0));
       // A hover from a different owner must not steal focus from — or
       // dismiss — this pinned popover.
+      // 別オーナーからのホバーが、この固定表示されたポップオーバーのフォーカスを奪ったり閉じたりしてはならない。
       expect(
         document.querySelector('[role="dialog"][aria-label="Bravo"]'),
       ).not.toBeNull();
@@ -525,6 +574,14 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】同じ ownerToken（'overview'）を共有する 2 つのツールチップ（同時に 1 つしか開かない）の検証。手順:
+  // 1. Alpha をクリックで開く → Escape で閉じる → フォーカスは Alpha のボタンに戻る
+  // 2. もう一度 Alpha を開く
+  // 3. 直近の Alpha の PopoverContent に渡された onCloseAutoFocus を直接呼び、preventDefault されること
+  //    （＝閉じたときの自動フォーカス復帰を抑止する仕組みが働く）を確認する
+  // 4. Bravo にホバーすると、開いているのは Bravo だけになり、フォーカスは古い Alpha のボタンへ引き戻されずホバー元に残る
+  // 共有オーナー間で開閉が切り替わると、古いポップオーバーの「閉じたらフォーカスを戻す」処理が遅れて働き、
+  // ユーザーが操作中の場所からフォーカスを奪ってしまう問題を防ぐためのテスト。
   it('suppresses stale focus restoration after reopening shared-owner details', async () => {
     vi.useFakeTimers();
     popoverContentProps.mockClear();
@@ -583,6 +640,7 @@ describe('SessionDetailsTooltip', () => {
         .filter(([props]) => props['aria-label'] === 'Alpha')
         .at(-1)![0];
       // Check our cancellation independently of Radix's outside-focus guard.
+      // Radix 側の「外部フォーカス時のガード」とは独立に、こちらの実装による取り消しが効いているかを確認する。
       const closeEvent = new Event('closeAutoFocus', { cancelable: true });
       outgoingProps.onCloseAutoFocus(closeEvent);
       expect(closeEvent.defaultPrevented).toBe(true);
@@ -601,6 +659,8 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】ホバーで開いた詳細の内容: 右側（side: 'right'）に表示され、タイトル・相対時刻・ワークスペース名
+  // （title 属性にフルパス）・ブランチ名・接続クライアント数・吹き出しの矢印（svg）が含まれること。
   it('shows the same structured details on row hover', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -644,6 +704,7 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】git worktree がブランチなし（detached HEAD）の場合は、ブランチ名の代わりに worktree の識別名（slug）を表示すること。
   it('shows the worktree slug when a detached worktree has no branch', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -682,6 +743,8 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】サイドバーから workspaceLabel（例: 「No workspace」）が渡されたら、内部的な cwd（/internal/fallback）ではなく
+  // そのラベルを表示すること（スタンドアロンセッションに内部パスを見せないため）。
   it('preserves the standalone workspace label from the sidebar', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -715,6 +778,8 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】セッションに紐付く PR を新しいリンクから順に表示し（配列の後ろほど新しい）、別タブ（target=_blank）で開くこと。
+  // javascript: のような http(s) 以外の URL は除外すること（XSS 防止。PR バッジ側 SessionPrBadge と同じ規則）。
   it('shows the bound pull request as a link', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -734,6 +799,8 @@ describe('SessionDetailsTooltip', () => {
                 { number: 9517, url: 'https://github.com/o/r/pull/9517' },
                 // A hand-edited sidecar can carry non-openable schemes; the
                 // tooltip must filter them exactly like SessionPrBadge does.
+                // 手で編集されたサイドカー（sidecar）ファイルには開けないスキームが入り得るので、
+                // ツールチップでも SessionPrBadge と全く同じように除外しなければならない。
                 { number: 9999, url: 'javascript:alert(1)' },
               ],
             }}
@@ -758,17 +825,22 @@ describe('SessionDetailsTooltip', () => {
     expect(link).not.toBeNull();
     expect(link?.getAttribute('target')).toBe('_blank');
     // Latest binding listed first.
+    // 最後に紐付けられたものが先頭に並ぶ。
     const links = details?.querySelectorAll('a[href*="/pull/"]');
     expect(links?.[0]?.getAttribute('href')).toBe(
       'https://github.com/o/r/pull/9517',
     );
     // Non-http(s) bindings are dropped, matching the badge surface.
+    // http(s) 以外の紐付けは、バッジ表示と同じく除外される。
     expect(details?.querySelector('a[href="javascript:alert(1)"]')).toBeNull();
     expect(details?.textContent).not.toContain('#9999');
 
     act(() => root.unmount());
   });
 
+  // 【補足】PR の状態（merged / closed / open / 不明）を GitHub 風のアイコンと色クラスで示すこと。
+  // 画面上の文字は「Pull Request #番号」だけで、状態はスクリーンリーダー専用（sr-only）の「 · Merged」等で伝えること。
+  // styles は CSS Modules（クラス名がビルド時に一意化される）なので、styles.xxx で実際のクラス名を参照して比較している。
   it('marks pull request state with GitHub-style icons', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -837,6 +909,8 @@ describe('SessionDetailsTooltip', () => {
     );
     // A state-less binding keeps the neutral icon without a state color;
     // swapped or dropped state branches are the exact regression this pins.
+    // 状態の無い紐付けは中立のアイコンのままで、状態色を付けない。
+    // 状態の分岐が入れ替わったり抜け落ちたりする不具合こそ、このテストが防ぐ回帰（regression）である。
     expect(rowIcon(9503)?.classList.contains('lucide-git-pull-request')).toBe(
       true,
     );
@@ -844,6 +918,8 @@ describe('SessionDetailsTooltip', () => {
 
     // State lives in the icon; visible text stays the bare PR label, with an
     // sr-only " · State" suffix so screen readers keep the information.
+    // 状態はアイコンで表し、見える文字は PR ラベルだけにする。ただしスクリーンリーダー向けに
+    // sr-only の「 · 状態」接尾辞を付けて情報を失わないようにする。
     expect(byNumber(9500)?.textContent).toBe('Pull Request #9500 · Merged');
     expect(byNumber(9501)?.textContent).toBe('Pull Request #9501 · Closed');
     expect(byNumber(9502)?.textContent).toBe('Pull Request #9502');
@@ -851,6 +927,12 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】紐付く PR が「閉じる（close する）」Issue の一覧表示を検証する:
+  // 1. 新しい PR の Issue から順に並べ、同じ URL の Issue は新しい PR 側の情報（状態）を優先して 1 回だけ表示（重複除去）
+  // 2. 番号が同じでも別リポジトリの Issue は別物として扱う（URL で判定）
+  // 3. javascript: の PR は、その PR に属する Issue ごと除外。javascript: の Issue も除外
+  // 4. 状態アイコン: completed=チェック、not_planned=斜線、open=緑の丸、状態不明=色なしの丸
+  // 5. Issue のリンクは PR のリンクより後ろに並ぶ
   it('lists the issues the bound pull requests close, once each, with state icons', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -867,6 +949,7 @@ describe('SessionDetailsTooltip', () => {
               clientCount: 1,
               // Binding order, not number order: the lower-numbered PR
               // was bound last and is therefore the newest.
+              // 番号順ではなく紐付け順: 番号の小さい PR が最後に紐付けられたので、それが最も新しい。
               prs: [
                 {
                   number: 9517,
@@ -874,12 +957,14 @@ describe('SessionDetailsTooltip', () => {
                   state: 'open',
                   issues: [
                     // The older PR's copy of #7 carries a stale state.
+                    // 古い PR 側の #7 は古い状態を持っている。
                     {
                       number: 7,
                       url: 'https://github.com/o/r/issues/7',
                       state: 'open',
                     },
                     // Same number in another repository: a distinct issue.
+                    // 別リポジトリの同じ番号: 別の Issue として扱う。
                     {
                       number: 7,
                       url: 'https://github.com/other-org/other-repo/issues/7',
@@ -899,6 +984,7 @@ describe('SessionDetailsTooltip', () => {
                 },
                 // A hand-edited sidecar can carry non-openable schemes; a
                 // filtered PR takes its issues with it.
+                // 手で編集されたサイドカーには開けないスキームが入り得る。除外された PR は、その Issue も道連れで除外される。
                 {
                   number: 9998,
                   url: 'javascript:alert(1)',
@@ -916,6 +1002,7 @@ describe('SessionDetailsTooltip', () => {
                   state: 'merged',
                   issues: [
                     // Newest PR: its copy of #7 wins the dedupe.
+                    // 最新の PR: 重複除去ではこちらの #7 が採用される。
                     {
                       number: 7,
                       url: 'https://github.com/o/r/issues/7',
@@ -947,6 +1034,7 @@ describe('SessionDetailsTooltip', () => {
     const issueLinks = details?.querySelectorAll('a[href*="/issues/"]');
     // Newest PR's issues first (binding order, not number order), then the
     // older PR's, minus the url-deduped copy of #7.
+    // 最新の PR の Issue が先（番号順ではなく紐付け順）、次に古い PR の Issue。ただし URL で重複除去された #7 は除く。
     expect(
       [...(issueLinks ?? [])].map((link) => link.getAttribute('href')),
     ).toEqual([
@@ -976,6 +1064,8 @@ describe('SessionDetailsTooltip', () => {
     ).toBe(true);
     // State-less: the neutral glyph with no state color (an SVG's
     // className is an SVGAnimatedString in jsdom, so check the token list).
+    // 状態なし: 中立のアイコンで状態色なし（jsdom では SVG の className が文字列ではなく SVGAnimatedString なので、
+    // classList のトークン一覧で確認する）。
     expect(rowIcon(9)?.classList.contains('lucide-circle-dot')).toBe(true);
     for (const stateClass of [
       styles.sessionIssueStateOpen,
@@ -985,6 +1075,7 @@ describe('SessionDetailsTooltip', () => {
       expect(rowIcon(9)?.classList.contains(stateClass)).toBe(false);
     }
     // Open is the dominant live state: green circle-dot, no sr-only suffix.
+    // open は最も一般的な進行中の状態: 緑の丸アイコンで、sr-only の接尾辞は付けない。
     expect(rowIcon(10)?.classList.contains('lucide-circle-dot')).toBe(true);
     expect(rowIcon(10)?.classList.contains(styles.sessionIssueStateOpen)).toBe(
       true,
@@ -995,6 +1086,7 @@ describe('SessionDetailsTooltip', () => {
     expect(byNumber(10)?.textContent).toBe('Issue #10');
     expect(byNumber(11)?.textContent).toBe('Issue #11 · Completed');
     // Issues follow the PR rows.
+    // Issue は PR の行の後に続く。
     const links = [...(details?.querySelectorAll('a[href^="https://"]') ?? [])];
     expect(links.map((link) => link.getAttribute('href'))).toEqual([
       'https://github.com/o/r/pull/9500',
@@ -1010,6 +1102,11 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】SidebarHoverSuppressionContext が true の間（例: サイドバーのスクロール中やドラッグ中）のホバー抑止を検証する。手順:
+  // 1. ホバー開始後、300ms 経つ前に抑止が始まったら、待機中（queued）のホバー表示は開かない
+  // 2. 待機中に一瞬でも抑止されたら、抑止解除後に残り時間が経っても開かない（タイマーをやり直させる）
+  // 3. 既にホバーで開いている詳細は、抑止が始まったら閉じる
+  // 4. ただしクリックで開くモード（openOnClick）は抑止中でもクリックで開ける（明示的な操作は妨げない）
   it('suppresses queued and existing hover without blocking click details', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -1082,6 +1179,9 @@ describe('SessionDetailsTooltip', () => {
     }
   });
 
+  // 【補足】行の中の操作ボタン（「More」）を押すと詳細は閉じ、その後ポータル内のメニュー項目（Rename）にホバーしても
+  // 再び開かないこと。React のポータル内のイベントは React ツリー上の親（ツールチップ）へバブリングするため、
+  // 対策しないとメニュー操作中に詳細ポップオーバーが重なって出てしまう。
   it('does not reopen after a row action opens its menu', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -1138,6 +1238,10 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】ホバーで開くパネルはポインター専用（キーボードのフォーカスだけでは開かない）で、
+  // コピーボタンは tabIndex=-1（Tab 移動の対象外）、フォーカスはトリガーに残ること。
+  // コピーを押すとセッション ID 全体がクリップボードに書かれ、アイコンがチェックに変わり（読み上げ用の aria-live 領域は sr-only）、
+  // 2 秒後にコピーアイコンへ戻ることを確認する。
   it('copies the complete session ID from the pointer-only panel', async () => {
     vi.useFakeTimers();
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -1196,6 +1300,8 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】コピーを 2 回連続で押し、2 回目が先に成功、1 回目が後から失敗した場合でも、
+  // 最新（2 回目）の結果である「成功」表示を保つこと（古い結果で表示を上書きしない競合状態対策）。
   it('keeps only the latest copy result', async () => {
     vi.useFakeTimers();
     const first = deferred<void>();
@@ -1246,6 +1352,7 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】コピー処理の完了前に詳細を閉じた場合、後から完了しても詳細を再表示しないこと。
   it('ignores a pending copy result after the details close', async () => {
     vi.useFakeTimers();
     const pending = deferred<void>();
@@ -1290,6 +1397,8 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】navigator.clipboard が無い（またはコピーに失敗した）場合、「Failed to copy session ID」と表示すること。
+  // このテストでは clipboard を定義しないので、失敗経路を通る。
   it('reports clipboard failures', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -1324,6 +1433,9 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】タッチ（pointerType='touch'）のホバー相当イベントでは開かず、ペンとマウスのホバーでは開くこと。
+  // タッチ端末ではタップ時に pointerover も発生するため、そのまま開くとタップのたびに詳細が出てしまう。
+  // jsdom の MouseEvent には pointerType が無いので Object.defineProperty で後付けしている。
   it('ignores touch pointerenter while keeping pen and mouse hover working', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
@@ -1363,6 +1475,7 @@ describe('SessionDetailsTooltip', () => {
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 
     // Close and confirm mouse hover also opens.
+    // いったん閉じて、マウスのホバーでも開くことを確認する。
     await act(async () => {
       trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
     });
@@ -1380,6 +1493,13 @@ describe('SessionDetailsTooltip', () => {
     container.remove();
   });
 
+  // 【補足】PR 自動修正（autofix-pr）ボタンの表示条件と動作:
+  // 1. open の PR 行にだけボタンを出し、merged の PR には出さない（3 件中 2 件）
+  // 2. 既に監視（watch）中の PR #9517 は「Watching」、未監視の #9501 は「Autofix」と表示する
+  // 3. 「Autofix」を押すと '/autofix-pr <PR URL>' を実行する新しいセッションを開始し、詳細を閉じる
+  // 4. 「Watching」を押すと監視画面を開く（openWatch）
+  // 5. readOnly（閲覧専用）の場合はボタンを一切出さない
+  // AutofixPrContext.Provider で、監視一覧（lists）とその索引（indexAutofixPrWatches の結果）を持つ偽のコンテキストを渡している。
   it('shows autofix-pr actions on open PR rows and hides them for merged or read-only rows', async () => {
     vi.useFakeTimers();
     const startInNewSession = vi.fn().mockResolvedValue(undefined);
@@ -1545,6 +1665,8 @@ describe('SessionDetailsTooltip', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】クリックで開いたとき、DOM 上でコピーボタンより前に自動修正ボタンがあっても、
+  // 初期フォーカスは「最初のフォーカス可能要素」ではなくコピーボタンに当たること。
   it('keeps click-opened focus on Copy Session ID even when open PR autofix buttons precede it', () => {
     const lists = new Map([['', { available: true, watches: [] }]]);
     const ctx: AutofixPrContextValue = {

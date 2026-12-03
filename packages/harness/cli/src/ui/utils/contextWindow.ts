@@ -5,11 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデルごとのコンテキストウィンドウ（扱える最大トークン数）の候補や既定値を求め、
+// 「200K」「1M」のような表示ラベルに整形する。複数のウィンドウサイズから選べるモデル向けの機能で、
+// 機能フラグ isContextWindowSelectionEnabled() が無効なら選択肢は空になる。
+// 主な利用元: components/ModelSelector.tsx、commands/modelCommand.ts、commands/modelOptionsCommandUtils.ts。
 import {
   getSupportedContextWindows,
   isContextWindowSelectionEnabled,
 } from '@qwen-code/core';
 
+// 【補足】同じ意味の項目が snake_case（available_context_windows）と camelCase（availableContextWindows）の
+// 両方で定義されている。サーバー応答の JSON 形式と内部オブジェクトの形式のどちらでも受け取れるようにするため【推測】。
+// `??` で snake_case 側を優先して読む。
 export interface ContextWindowCapableModel {
   key: string;
   display_name: string;
@@ -21,6 +28,7 @@ export interface ContextWindowCapableModel {
   maxInputTokens?: number | null;
 }
 
+// 【補足】モデルが明示する既定ウィンドウを返す。正の整数でなければ（null や不正値）undefined にする。
 export function getDefaultContextWindow(
   model: ContextWindowCapableModel | undefined,
 ): number | undefined {
@@ -76,6 +84,7 @@ export function getEffectiveDefaultContextWindow(
   return getMaxInputContextWindow(model) ?? getModelContextWindows(model)[0];
 }
 
+// 【補足】例: 1000000 → "1M"、200000 → "200K"、131072 → "131,072"（割り切れない値は桁区切りで表示）。
 export function formatContextWindowValueLabel(value?: number): string {
   if (value === undefined) return '';
   // Decimal SI units: 1K = 1,000 / 1M = 1,000,000. The server returns tier
@@ -105,6 +114,7 @@ export function getModelContextWindows(
   return getSupportedContextWindows(model);
 }
 
+// 【補足】コマンドの表示に付ける接尾辞。例: 200000 → " (context: 200K)"、未指定なら空文字列。
 export function formatContextWindowCommandSuffix(
   contextWindow?: number,
 ): string {

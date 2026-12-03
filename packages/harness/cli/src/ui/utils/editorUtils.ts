@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ユーザーの外部エディター（VS Code、Cursor、vim など）でファイルを開き、
+// 閉じられるまで待つ。入力欄の長文編集（components/shared/text-buffer.ts の Ctrl+X 相当）、
+// メモリファイル編集（views/MemoryManager.tsx）、プラン・ツール確認の編集（ExitPlanModeDialog.tsx、
+// messages/ToolConfirmationMessage.tsx）などから openFileInEditor() が呼ばれる。
+// 大きく 2 系統ある:
+// - 端末エディター（vim/nano）: spawnSync で同期起動し端末を丸ごと明け渡す。終了までプロセスがブロックする。
+// - GUI エディター: spawn で非同期起動し --wait 系フラグでファイルが閉じられるまで待つ。その間も TUI は描画を続け、
+//   キー入力は KeypressContext.tsx 側でロックされる。ウィンドウを見失ったときは relaunchActiveExternalEditor() で開き直せる。
+
 import { spawn, spawnSync } from 'node:child_process';
 import { basename } from 'node:path';
 import type { ReadStream } from 'node:tty';
@@ -134,12 +143,15 @@ const FALLBACK_EDITORS: readonly EditorType[] = [
 // editorCommands.vim の一覧には vim しかないため、BusyBox や最小構成の SSH 接続先など vi だけを備える環境では、この確認がないと PATH 上にエディターがあるのに利用不能とされる。
 const RAW_TERMINAL_FALLBACKS = ['vi', 'nano'];
 
+// 【補足】パスからファイル名だけを取り出し、小文字化と Windows の拡張子除去をして照合用の名前にする。
+// 例: "C:\Program Files\Code.EXE" → "code"。
 function commandBasename(executable: string): string {
   return basename(executable)
     .toLowerCase()
     .replace(/\.(exe|cmd|bat)$/, '');
 }
 
+// 【補足】設定で選ばれたエディター種別（EditorType）に渡す追加引数。GUI なら --wait、vim 系なら -i NONE。
 function argsForEditorType(editor: EditorType): string[] {
   if (isGuiEditor(editor)) {
     return ['--wait'];
@@ -156,6 +168,9 @@ function fromEditorType(editor: EditorType): ResolvedExternalEditor {
   };
 }
 
+// 【補足】$VISUAL / $EDITOR の値（例: "code --wait"、"/usr/bin/nvim"）を実行ファイルと引数に分け、
+// GUI エディターならファイルが閉じるまで待つフラグを、vim 系なら -i NONE を補う。
+// 注意: 空白で単純に分割するので、空白を含むパスやクォートには対応しない。
 function fromEnvCommand(command: string): ResolvedExternalEditor {
   const [executable = '', ...args] = command.split(/\s+/);
   const name = commandBasename(executable);
@@ -257,6 +272,8 @@ export function resolveExternalEditor(
   // 設定がない場合は、実在するエディターを GUI 優先で探す。
   // GUI は独立したウィンドウを使い、端末の引き渡しは不要。
   // 引き渡しに失敗する環境では vi が端末を引き受けられず、すぐに終了コード 1 を返してしまう。
+  // 【補足】VS Code などの統合ターミナル内で動いているならそのエディターを最優先で試し、
+  // 次に FALLBACK_EDITORS の順。indexOf による条件は同じエディターの二重チェックを避けるため。
   const hostGui = guiEditorForHostIde();
   const order = hostGui ? [hostGui, ...FALLBACK_EDITORS] : FALLBACK_EDITORS;
   const probed = order.find(
@@ -326,6 +343,12 @@ export async function openFileInEditor(
     throw err;
   }
 
+  // 【補足】ここから先の流れ:
+  // 1. ExternalEditorOpening イベントを出す → Ink 側が stdin を止める（端末エディターなら画面も明け渡す）。
+  // 2. 端末エディター: spawnSync（stdio: 'inherit'）で同期実行。起動失敗・非 0 終了は fail() で通知して例外。
+  // 3. GUI エディター: spawn して 'close' イベントを Promise で待つ。待機中は activeGuiSession に記録して再オープン可能にする。
+  // 4. 成否にかかわらず finally で ExternalEditorClosed を出し、入力を再開させる。
+  // fail() は警告をユーザーに表示（emitFeedback）したうえで Error を返すヘルパー。
   const { executable, args, isTerminal, displayName } = editor;
   const spawnArgs = [...args, filePath];
   const hint = 'Run /editor to pick a different editor.';

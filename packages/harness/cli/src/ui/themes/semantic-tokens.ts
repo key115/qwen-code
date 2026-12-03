@@ -5,8 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「意味ごとの色」（セマンティックカラー、semantic colors）の型と既定値を定義する。
+// UI コンポーネントは「青」「赤」のような具体色ではなく text.link や status.error のような
+// 用途名で色を参照するので、テーマを切り替えても各コンポーネントを書き換えずに済む。
+// 各テーマの Theme インスタンスが semanticColors を持ち（theme.ts の Theme コンストラクターで
+// 未指定ならパレットから自動導出）、theme-manager.ts を経由して ui/semantic-colors.ts の theme オブジェクトとして参照される。
 import { lightTheme, darkTheme } from './theme.js';
 
+// 【補足】TypeScript の interface は入れ子のオブジェクト構造をそのまま型として書ける
+// （Java なら入れ子クラスを作るところ）。`selection?:` の `?` は省略可能なプロパティを表す。
 export interface SemanticColors {
   text: {
     primary: string;
@@ -62,6 +69,8 @@ export interface SemanticColors {
   };
 }
 
+// 【補足】lightTheme（明色の基本パレット）から機械的に作った既定のセマンティックカラー。
+// 末尾の `!`（非 null アサーション）は、省略可能な項目だが lightTheme では必ず値があることをコンパイラーに伝えるもの。
 export const lightSemanticColors: SemanticColors = {
   text: {
     primary: lightTheme.Foreground,
@@ -109,6 +118,8 @@ export const lightSemanticColors: SemanticColors = {
   },
 };
 
+// 【補足】darkTheme（暗色の基本パレット）から作った既定値。lightSemanticColors と同じ構造で、
+// バッジ文字色だけ暗い背景向けの配色に合わせて '#000000' にしている。
 export const darkSemanticColors: SemanticColors = {
   text: {
     primary: darkTheme.Foreground,

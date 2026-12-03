@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: TUI の入力欄（composer / エディター）のキー操作が、Ink と OpenTUI の
+// どちらのレンダラーでも同じ結果になること（パリティ）を確かめる E2E テスト群。
+// 確認する操作の例:
+//   - カーソル移動（Home、Ctrl+A、単語移動、絵文字や結合文字を含む Unicode）と行削除（Ctrl+K / Ctrl+U）
+//   - Undo / Redo、プロンプト履歴（Ctrl+P / Ctrl+N）、逆方向検索（Ctrl+R）
+//   - 外部エディター（Ctrl+X で $VISUAL を起動）、シェルモード（! で始める）の履歴と永続化
+//   - Ctrl+C / Ctrl+D の「1 回目はクリア・キャンセル、時間内の 2 回目で終了」という二度押し仕様
+//   - Vim モード、/permissions ダイアログ内の入力欄
+// 検証方法は「入力欄を操作して Enter → 偽モデルに届いた user テキストが期待どおりか」が中心で、
+// 画面（フレーム）・入力履歴・リクエスト・ビルドのハッシュなどを証跡として .qwen/e2e-tests/ に残す。
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -40,6 +50,8 @@ const sha = (bytes: string | Buffer) =>
   createHash('sha256').update(bytes).digest('hex');
 const json = (file: string, value: unknown) =>
   writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
+// 【補足】端末がキー入力として送るエスケープシーケンス。矢印キー・Home/End は ANSI の CSI シーケンス、
+// undo は Ctrl+Z（'\x1a'）、editor は Ctrl+X（'\x18'）。
 const keys = {
   left: '\x1b[D',
   right: '\x1b[C',
@@ -49,12 +61,19 @@ const keys = {
   end: '\x1b[F',
   undo: '\x1a',
   // modifyOtherKeys is decoded by both renderers without Kitty negotiation.
+  // modifyOtherKeys 形式（xterm の拡張キー表現）は、Kitty キーボードプロトコルのネゴシエーションなしで
+  // 両方のレンダラーが解釈できる。
+  // 【補足】'\x1b[27;6;122~' は「修飾 6 = Ctrl+Shift、文字コード 122 = 'z'」つまり Ctrl+Shift+Z（Redo）。
   redo: '\x1b[27;6;122~',
   editor: '\x18',
 };
 
+// 【補足】条件待ちの既定上限は 12 秒（CI の速度に応じて伸縮。./wait.ts 参照）。
 const until = createUntil(12_000);
 
+// 【補足】偽サーバーが最後に受け取ったリクエストから、最後の user メッセージの本文を取り出す
+// （<system-reminder> だけのパートは除く）。「入力欄で編集した結果がそのままモデルに届いたか」を見るのに使う。
+// `'role' in value` は型ガードの一種で、unknown 型の値にそのプロパティがあると TypeScript に伝える。
 function lastUser(server: FakeOpenAIServer): string {
   const messages = server.requests.at(-1)?.body['messages'];
   if (!Array.isArray(messages)) throw new Error('missing wire messages');
@@ -79,6 +98,13 @@ function lastUser(server: FakeOpenAIServer): string {
     .join('');
 }
 
+// 【補足】各シナリオ本体に渡される道具一式:
+//   session / server: 起動中の TUI と偽モデル
+//   editorLog / ownedTemp / sentinel: 外部エディターのログ、TUI 用の一時ディレクトリ、実行されてはいけないコマンドの痕跡ファイル
+//   release: 保留中のモデル応答を再開する、restart: 同じ環境で TUI を再起動する
+//   control: 偽エディターの振る舞いを切り替える、frame: 現在の画面を取得して証跡に記録する
+//   press / type / paste: キー送信・1 文字ずつ入力・ブラケットペースト
+//   submit: Enter（または指定キー）で送信し、モデルに expected が届いたことを確認する
 type Context = {
   session: InteractiveSession;
   server: FakeOpenAIServer;
@@ -96,12 +122,22 @@ type Context = {
   submit: (expected: string, sequence?: string) => Promise<void>;
 };
 
+// 【補足】全テスト共通の土台。隔離環境で TUI を起動し、run(context) にシナリオ本体を実行させ、
+// 成否にかかわらず証跡を保存して後片付けする。
+//   cols: 端末の桁数（折り返し位置に影響する）
+//   responseMode: 偽モデルの 1 回目の応答
+//     'normal'       … `U2B_REPLY_<番号>` を返すだけ
+//     'held'         … HELD_HEAD を 1 チャンク送った後、release() まで保留（ストリーミング中の操作用）
+//     'confirmation' … シェルコマンドのツール呼び出しを返し、承認ダイアログを出させる
+//                      （コマンドは sentinel ファイルを作るので、実行されたら検出できる）
 async function scenario(
   name: string,
   run: (context: Context) => Promise<void>,
   cols = 100,
   responseMode: 'normal' | 'held' | 'confirmation' = 'normal',
 ) {
+  // 【補足】QWEN_TEST_EXPECTED_HEAD が指定されていれば、検証対象のコミットと一致するか確認する
+  // （証跡がどのソースに対するものかを保証するため）。
   const expectedHead = process.env['QWEN_TEST_EXPECTED_HEAD'];
   const head = execFileSync('git', ['rev-parse', 'HEAD'], {
     cwd: root,
@@ -123,6 +159,9 @@ async function scenario(
   const defaults = join(scratch, 'defaults.json');
   const temp = join(scratch, 'temp');
   for (const dir of [workspace, home, runtimeDir, temp]) mkdirSync(dir);
+  // 【補足】偽の外部エディター（fixtures/owned-editor.mjs）を一時ディレクトリにコピーし、実行権限を付ける。
+  // 制御ファイル（editor-control.json）の behavior に従って、内容を書き換える / 変更しない /
+  // 非ゼロ終了 / シグナルで終了 / 遅延してから書き換える、のいずれかを行い、起動記録をログに残す。
   const editor = join(scratch, 'owned-editor.mjs');
   copyFileSync(join(here, 'fixtures/owned-editor.mjs'), editor);
   chmodSync(editor, 0o700);
@@ -143,11 +182,13 @@ async function scenario(
     ui: { enableFollowupSuggestions: false },
     memory: E2E_MEMORY_SETTINGS_DEFAULTS,
   });
+  // 【補足】証跡用: ラベル付きの画面スナップショットと、送ったキー入力の時系列。
   const frames: Record<string, string> = {};
   const inputs: Array<{ kind: string; value: string; atMs: number }> = [];
   let session: InteractiveSession | undefined;
   let server: FakeOpenAIServer | undefined;
   let failure: string | undefined;
+  // 【補足】submit() が成功した回数。偽モデルの応答 `U2B_REPLY_<番号>` とリクエスト件数の照合に使う。
   let submittedCount = 0;
   const closedSessions: Array<
     { exitCode: number; signal?: number } | undefined
@@ -158,6 +199,8 @@ async function scenario(
     frames[label] = value;
     return value;
   };
+  // 【補足】キー列をまとめて送る。settle=true なら前後で画面が落ち着くのを待つ。
+  // 二度押しの時間窓（約 1 秒）を測るケースでは settle=false にして待ち時間を入れない。
   const press = async (value: string, settle = true) => {
     if (settle) await session!.idle(150, 500);
     inputs.push({ kind: 'key', value, atMs: Date.now() });
@@ -173,7 +216,11 @@ async function scenario(
     }
     await session!.idle(150, 500);
   };
+  // 【補足】ブラケットペースト（'\x1b[200~' … '\x1b[201~'）で貼り付ける。改行を含むテキストを
+  // 送信せずに入力欄へ入れられる。
   const paste = (value: string) => press('\x1b[200~' + value + '\x1b[201~');
+  // 【補足】送信して検証する: 送信前のリクエスト数が submittedCount と一致すること → キー送信 →
+  // リクエストが 1 件増え、その応答が画面に出ること → 届いた user テキストが expected と完全一致すること。
   const submit = async (expected: string, sequence = '\r') => {
     const before = submittedCount;
     expect(server!.requests).toHaveLength(before);
@@ -247,6 +294,8 @@ async function scenario(
           TMPDIR: temp,
           TMP: temp,
           TEMP: temp,
+          // 【補足】$VISUAL は $EDITOR より優先される（一般的な Unix の慣習）。EDITOR には存在しない
+          // パスを入れておき、もし EDITOR が使われたら起動に失敗して気づけるようにしている。
           VISUAL: editor,
           EDITOR: join(scratch, 'must-not-win'),
           QWEN_U2B_EDITOR_CONTROL: controlFile,
@@ -272,6 +321,9 @@ async function scenario(
     session = await launch();
     await ready();
     await frame('ready');
+    // 【補足】シナリオ本体を実行する。restart() は現在のセッションを閉じて証跡を保存し、
+    // 同じ HOME・設定・偽サーバーのまま新しい TUI を起動する（履歴の永続化テスト用）。
+    // ownedTemp は realpathSync でシンボリックリンクを解決した実パス（【推測】macOS の /var → /private/var のようなリンクがあっても、エディターが報告する実パスと比較できるようにするため）。
     await run({
       session,
       server,
@@ -300,6 +352,8 @@ async function scenario(
     failure =
       error instanceof Error ? (error.stack ?? error.message) : String(error);
   } finally {
+    // 【補足】後片付けの手順を [ラベル, 処理] の配列にして順に実行し、失敗はラベル付きで cleanupErrors に積む。
+    // その後、端末出力・画面・入力・リクエスト・ソース/ビルドのハッシュ等を result.json などに保存する。
     release();
     const steps: Array<[string, () => void | Promise<unknown>]> = [
       [
@@ -374,6 +428,13 @@ async function scenario(
   if (failure) throw new Error(failure);
 }
 
+// 【補足】単純なカーソル操作のテスト群。複数行テキストを貼り付け、キー操作の後に 'X' を打って送信し、
+// X が挿入された位置（＝カーソル位置）と削除結果を確認する。
+//   home-multiline     : Home は現在行（2 行目）の先頭へ移動する
+//   ctrl-a-idempotent  : Ctrl+A を 2 回押しても前の行には移らない（冪等）
+//   ctrl-k-joins-newline: 1 行目の末尾で Ctrl+K（行末まで削除）すると改行が消えて行が結合される
+//   ctrl-u-joins-newline: 2 行目の先頭で Ctrl+U（行頭まで削除）すると直前の改行が消えて結合される
+//   unicode-caret      : 左キー 1 回で書記素（grapheme）1 つ分戻る。絵文字や結合文字 e+◌́ を壊さない
 for (const test of [
   {
     name: 'home-multiline',
@@ -416,6 +477,11 @@ for (const test of [
   );
 }
 
+// 【補足】単語単位のカーソル移動。漢字・絵文字・句読点・改行が混ざったテキストで、
+// Ctrl+←/→（'\x1b[1;5D/C'）、Alt+←/→（'\x1b[1;3D/C'）、Meta+b / Meta+f（'\x1bb' / '\x1bf'、Emacs 風）を
+// 試し、移動後に挿入した WORD_MARK の位置が期待するコードポイント位置（index）になることを確認する。
+// fromStart=true のときは先に左キーで先頭まで戻してから右方向に移動する。
+// `[...mixed]` は文字列をコードポイント単位の配列にする書き方（絵文字が 2 つに割れない）。
 it('word-movement-cjk-punctuation-newline', () =>
   scenario(
     'word-movement-cjk-punctuation-newline',
@@ -445,6 +511,8 @@ it('word-movement-cjk-punctuation-newline', () =>
     },
   ));
 
+// 【補足】Undo / Redo: 'base' と打ち、左へ 1 つ戻って Backspace で 's' を消す（'bae'）。
+// Ctrl+Z で 'base' に戻り、さらに Redo（Ctrl+Shift+Z）すれば再び 'bae' になる。
 for (const redo of [false, true]) {
   const name = redo ? 'redo-edit' : 'undo-edit';
   it(name, () =>
@@ -459,6 +527,10 @@ for (const redo of [false, true]) {
   );
 }
 
+// 【補足】プロンプト履歴: 2 件送信した後、下書き（DRAFT）を入力中に Ctrl+A（'\x01'、行頭へ）→
+// Ctrl+P（'\x10'、前の履歴）で直前の HISTORY_BETA が呼び出される。後半は SUCCESSOR を書きかけで
+// 履歴に移動し、Ctrl+E（'\x05'、行末へ）→ Ctrl+N（'\x0e'、次の履歴）で戻ると書きかけの下書きが復元される。
+// 【推測】Ctrl+A を先に押すのは、カーソルが先頭にあるときだけ Ctrl+P / Ctrl+N が履歴移動として扱われるため。
 it('ordinary-history-restores-draft', () =>
   scenario(
     'ordinary-history-restores-draft',
@@ -480,6 +552,13 @@ it('ordinary-history-restores-draft', () =>
     },
   ));
 
+// 【補足】履歴の逆方向検索（Ctrl+R = '\x12'。画面に '(r:)' が出る）の各操作を確認する:
+//   1. 検索中に Ctrl+P / Ctrl+N / Shift+↑ / Shift+↓ を押しても、Enter で一致した履歴（SEARCH_BETA）を送信できる。
+//   2. Tab（'\t'）や Shift+Tab（'\x1b[Z'）は一致候補を入力欄に取り込むだけで送信しない（続けて追記できる）。
+//   3. Esc の直後に Enter（'\x1b\r'）でも一致候補を送信できる。
+//   4. 一致しない語で検索して Esc で抜けると、元の下書きとカーソル位置（ORIG|INAL）に戻る。
+//   5. 長い候補は 150 文字 + '...' に省略され '→' が付く。Ctrl/Alt+→ で全文展開（'←'）、Ctrl/Alt+← で再び省略。
+//      展開・省略の操作ではモデルへのリクエストは発生しない。
 it('search-tab-enter-and-escape', () =>
   scenario(
     'search-tab-enter-and-escape',
@@ -539,6 +618,8 @@ it('search-tab-enter-and-escape', () =>
           async () => (await candidate('ready')).includes('→'),
           'long search candidate must expose expand arrow',
         );
+        // 【補足】画面上の候補行（'> LONG_' で始まる行とその次の行）をつなげ、
+        // 先頭の '> ' と展開/省略の矢印を取り除いた表示テキストを返す。
         const label = (body: string) => {
           const rows = body.split('\n').map((line) => line.trim());
           const start = rows.findIndex((line) => line.startsWith('> LONG_'));
@@ -568,6 +649,16 @@ it('search-tab-enter-and-escape', () =>
     },
   ));
 
+// 【補足】外部エディター連携（Ctrl+X）。偽エディターの振る舞いを 5 通りに変えて確認する:
+//   changed: 内容を書き換える / unchanged: 変更しない / nonzero: 終了コード 7 / signal: SIGTERM で終了 /
+//   delay: 750ms 待ってから書き換える
+// 共通の確認事項:
+//   - エディターが起動され、端末がエディターに引き渡される（エディターの出力が端末に出る）
+//   - 一時ファイルは所有者だけが読み書きできる権限（0600）で、中身は編集前の入力（ORIGINAL）
+//   - 一時ファイルは TUI 用の TMPDIR 配下に作られ、終了後にディレクトリごと削除される
+//   - 戻った後に端末サイズを変えても TUI が描画を再開し、続けて入力できる
+// 送信結果: 書き換えたケースではエディターの内容（CRLF は LF に正規化）+ '_AFTER'、
+// それ以外（未変更・異常終了）では元の 'ORIGINAL' + '_AFTER' のまま。
 for (const behavior of ['changed', 'unchanged', 'nonzero', 'signal', 'delay']) {
   it(`external-editor-${behavior}`, () =>
     scenario(
@@ -621,6 +712,13 @@ for (const behavior of ['changed', 'unchanged', 'nonzero', 'signal', 'delay']) {
     ));
 }
 
+// 【補足】シェルモードの履歴。'!' を入力するとシェルモードになり、入力はモデルではなくシェルで実行される
+// （そのためモデルへのリクエストは 0 件）。手順:
+//   1. a・b を追記する 2 つのコマンドを実行 → 内容 'ab'
+//   2. ↑ で直近のシェルコマンド（b）を呼び戻して実行 → 'abb'
+//   3. TUI を再起動し、シェルモードで ↑ を 2 回 → 最も古いコマンド（a）が出る → 'abba'
+// 3. で 2 回目に a が出るのは、履歴が再起動後も保存されており、重複（b の 2 回目）がまとめられているため。
+// シェル履歴はプロンプト履歴とは別の「ドメイン」として管理される。
 it('shell-history-domain-and-persistence', () =>
   scenario(
     'shell-history-domain-and-persistence',
@@ -658,6 +756,8 @@ it('shell-history-domain-and-persistence', () =>
     },
   ));
 
+// 【補足】入力欄が空でないときの Ctrl+D（'\x04'）は「カーソル位置の 1 文字を削除」であり、終了しない。
+// 'ABCD' で左に 2 つ戻って 2 回押すと C と D が消えて 'AB' になる。
 it('ctrl-d-nonempty-does-not-exit', () =>
   scenario(
     'ctrl-d-nonempty-does-not-exit',
@@ -674,6 +774,8 @@ it('ctrl-d-nonempty-does-not-exit', () =>
     },
   ));
 
+// 【補足】Ctrl+C の二度押し: 1 回目は入力欄をクリアするだけで終了しない（700ms 以内に描画されること）。
+// 1 回目から 1000ms の時間窓（Ink の仕様）内に 2 回目を押すと終了コード 0 で終了する。
 it('ctrl-c-clear-then-exit', () =>
   scenario(
     'ctrl-c-clear-then-exit',
@@ -709,6 +811,12 @@ it('ctrl-c-clear-then-exit', () =>
     },
   ));
 
+// 【補足】モデル応答のストリーミング中（responseMode='held' で保留中）に Ctrl+C / Ctrl+D を押す:
+//   c: 1 回目で応答をキャンセルし（終了しない）、時間窓内の 2 回目で終了する。
+//   d: 1 回目で応答をキャンセルし、送ったプロンプトが入力欄に戻る。入力欄が空でない間の Ctrl+D は
+//      何もしない（行末なので削除する文字もない）。Backspace で空にしてから 2 回押すと終了する。
+// どちらもモデルへのリクエストは最初の 1 件だけ。
+// `as const` を付けると配列要素の型が string ではなく 'c' | 'd' のリテラル型になる。
 for (const key of ['c', 'd'] as const) {
   it(`streaming-cancel-${key}`, () =>
     scenario(
@@ -764,6 +872,11 @@ for (const key of ['c', 'd'] as const) {
     ));
 }
 
+// 【補足】ツール承認ダイアログ表示中（responseMode='confirmation'）の Ctrl+D → Ctrl+C / Ctrl+D:
+// 1 回目の Ctrl+D ではダイアログは閉じず、終了もせず、ツールも実行されない（sentinel ファイルが無い）。
+//   c: 続く Ctrl+C でダイアログがキャンセルされ、さらにもう 1 回の Ctrl+C で終了する。
+//   d: 時間窓内の 2 回目の Ctrl+D で終了する。
+// 最後まで sentinel が作られない＝承認していないコマンドが実行されていないことを確認する。
 for (const key of ['c', 'd'] as const) {
   it(`confirmation-d-then-${key}`, () =>
     scenario(
@@ -810,6 +923,7 @@ for (const key of ['c', 'd'] as const) {
     ));
 }
 
+// 【補足】/vim コマンドで Vim モードを有効にし、NORMAL モードの表示を確認する共通処理（モデルは呼ばない）。
 async function enableVim(context: Context) {
   await context.type('/vim');
   await context.press('\r');
@@ -823,6 +937,9 @@ async function enableVim(context: Context) {
   expect(context.server.requests).toHaveLength(0);
 }
 
+// 【補足】Vim の回数付き削除 '2dw'（2 単語削除）。キーを 1 つずつ送る場合（paced）と、
+// 1 回の書き込みでまとめて届く場合（single-write）の両方で 'one two three' → 'three' になることを確認する。
+// 端末入力は分割されて届くこともまとめて届くこともあるので、どちらでも同じ解釈になる必要がある。
 for (const paced of [false, true]) {
   const name = `vim-counted-delete-${paced ? 'paced' : 'single-write'}`;
   it(name, () =>
@@ -851,6 +968,8 @@ for (const paced of [false, true]) {
   );
 }
 
+// 【補足】Vim で次の 1 文字を待つコマンド（r: 置換、f/F/t/T: 文字検索）の直後の Enter は、
+// その「待っている文字」として消費され、送信にはならない。下書きはそのまま残り、リクエストも発生しない。
 it('vim-pending-character-keeps-enter-and-draft', () =>
   scenario('vim-pending-character-keeps-enter-and-draft', async (context) => {
     await enableVim(context);
@@ -874,12 +993,17 @@ it('vim-pending-character-keeps-enter-and-draft', () =>
     expect(context.server.requests).toHaveLength(1);
   }));
 
+// 【補足】Vim の INSERT モードでは Ctrl+K / Ctrl+U / Ctrl+X を押しても、行削除や外部エディター起動は
+// 行われない（エディターのログも作られない）。その後 /vim をもう一度実行すると Vim モードが解除され、
+// 通常の入力・送信に戻る。
 it('vim-insert-controls-and-disable', () =>
   scenario('vim-insert-controls-and-disable', async (context) => {
     await enableVim(context);
     await context.press('i');
     await context.type('甲🙂tail');
     // Ink's Vim INSERT dispatcher consumes these without readline kill/editor actions.
+    // Ink の Vim INSERT モードのディスパッチャーは、これらのキーを readline 風の行削除やエディター起動を
+    // 行わずに消費する。
     await context.press('\x0b\x15\x18');
     expect(await context.frame('insert-controls')).toContain('甲🙂tail');
     expect(existsSync(context.editorLog)).toBe(false);
@@ -892,6 +1016,13 @@ it('vim-insert-controls-and-disable', () =>
     expect(context.server.requests).toHaveLength(2);
   }));
 
+// 【補足】/permissions ダイアログ内の入力欄の編集とパス補完（モデルは一切呼ばない）:
+//   1. 「Add a new rule」で 'Bash(lx)' を貼り付け、← → Backspace → 's' と編集して 'Bash(ls)' にし、保存先を選ぶ。
+//      ワークスペースの .qwen/settings.json の permissions.allow が正確に ['Bash(ls)'] になる（途中の値が残らない）。
+//   2. Tab で「ワークスペース（ディレクトリ）」タブに移り、「Add directory」でパスを入力すると補完候補が出る。
+//      候補は可視ディレクトリ（alpha/）だけで、隠しディレクトリや通常ファイルは出ない。
+//   3. 候補を選んで確定すると context.includeDirectories にその実パスだけが保存され、先に保存したルールも残っている。
+//   4. もう一度フォームを開いて Esc でキャンセルすると、設定ファイルは 1 バイトも変わらない。
 it(
   'permissions-edits-and-completes-without-model',
   () =>
@@ -993,6 +1124,9 @@ it(
         // directory commit: a commit that rewrote the file from a stale
         // snapshot, or wrote only `context`, would drop it while every
         // context-only assertion below still passed.
+        // 2 つの書き込みは同じ設定ファイルに入る。ディレクトリの確定後にルールを読み直す。
+        // 古いスナップショットからファイルを書き直したり、`context` だけを書いたりする実装だと、
+        // 以下の context だけを見る検査は通ってもルールが消えてしまうため。
         expect(settings().permissions?.allow).toEqual(['Bash(ls)']);
         const beforeCancel = readFileSync(settingsFile, 'utf8');
         await press('\r');
@@ -1026,6 +1160,11 @@ it(
   90_000,
 );
 
+// 【補足】/permissions のルール入力欄での Ctrl+C と Undo:
+//   1. 'WebFetch' を貼り付ける → Ctrl+C で入力欄だけがクリアされ、「もう一度押すと終了」の案内が出る（終了はしない）。
+//   2. Ctrl+Z（Undo）で 'WebFetch' 全体が元に戻る。
+//   3. 案内が消える（二度押しの時間窓が切れる）のを待ってから再び Ctrl+C でクリアし、'Read' を保存する。
+// 入力欄の行は桁位置まで正規表現で厳密に照合し、レイアウト崩れ（余計な 1 桁）も検出する。
 it(
   'permissions-clear-undo-replace-without-model',
   () =>
@@ -1045,6 +1184,13 @@ it(
         // layout regression this case exists to catch. Only the whitespace
         // outside the frame stays tolerant: ink trims the row tail, OpenTUI
         // pads it to the terminal.
+        //
+        // 日本語
+        // 値の部分は、このシナリオで固定した 100 桁において桁単位で厳密に照合する。
+        // Ink は `> ` の接頭辞に 2 桁使うので空白の並びは 79 桁、OpenTUI は 81 桁（キャレットのセルを含む）。
+        // ここを `[ \t]*` にしてしまうと、空のキャレット部分が余計な 1 桁を描いてしまうレイアウトの
+        // リグレッション（このケースが捕まえたいもの）を吸収して見逃してしまう。
+        // 枠の外側の空白だけは寛容にしておく。Ink は行末を切り詰め、OpenTUI は端末幅まで空白で埋めるため。
         const originalRuleRow =
           renderer === 'ink'
             ? /^[ \t]*│[ \t]*│ > WebFetch {79}│[ \t]*│[ \t]*$/m
@@ -1087,6 +1233,8 @@ it(
         );
         // Observe the existing guard expiry before another deliberate clear.
         // Otherwise its second C would correctly confirm process exit.
+        // 次の意図的なクリアの前に、既存のガード（二度押しの時間窓）が切れたことを確認する。
+        // そうしないと 2 回目の Ctrl+C は（仕様どおり正しく）プロセスの終了として扱われてしまう。
         await until(
           async () => !(await frame('clear-expired')).includes(exitHint),
           'first C guard expires before the separate replacement edit',
@@ -1134,6 +1282,8 @@ it(
   90_000,
 );
 
+// 【補足】/permissions の入力欄に値がある状態でも、1000ms 以内の Ctrl+C 二度押しでプロセスが終了すること。
+// 入力欄のクリア処理がグローバルな終了キーを横取りしてはいけない、という契約の後半を確認する。
 it(
   'permissions-second-control-c-exits-without-model',
   () =>
@@ -1166,6 +1316,12 @@ it(
         // guard window still quits. The sibling clear/Undo case pins the first
         // press's placeholder and exit hint; no frame is polled between these
         // two presses because that round-trip can outlast the window.
+        //
+        // 日本語
+        // Ctrl+C の契約の「確定」側: 入力欄のクリアがプロセス全体の終了キーを飲み込んではならず、
+        // 1000ms のガード時間窓内に 2 回目を押せば終了する。1 回目のプレースホルダー表示と終了案内は
+        // 兄弟ケース（clear/Undo のケース）が固定している。この 2 回の間に画面を確認しないのは、
+        // その往復だけで時間窓を超えてしまうことがあるため。
         const firstKeyAt = Date.now();
         await press('\x03', false);
         await sleep(300);

@@ -1,4 +1,10 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: 公開 API の OpenAPI 定義（openapi/managed-agent-public-api.openapi.json）にある
+// PublicHookCatalog スキーマが「外部へ見せてよい Hook 情報だけ」を許すかを検証する契約テスト（contract test）。
+// - Hook はツール実行前後などのイベントで動く処理。中身（プロンプト本文・コマンド・環境変数など）は
+//   秘匿情報を含み得るため、公開カタログでは ID・イベント名・種類・動作フラグだけを返す設計になっている。
+// - OpenApiContract（同ディレクトリ）がスキーマを読み込み、validate() が違反メッセージの一覧を返す
+//   （空リスト＝適合）。サーバー実装ではなく「API 仕様そのもの」を検証している点に注意。
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -12,6 +18,13 @@ class ManagedHookCatalogContractTest {
     private static final OpenApiContract CONTRACT = OpenApiContract.load();
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】検証の流れ:
+    // 1. 正しい形の公開カタログ JSON がスキーマに適合すること（違反が空）。
+    // 2. prompt / command / headers / env など内部・秘匿用のフィールドを 1 つずつ足すと不適合になること
+    //    （スキーマが additionalProperties を禁止して「閉じている」ことの確認。漏洩防止）。
+    //    deepCopy() で毎回元の JSON を複製し、1 項目ずつ独立に試す。as(field) は失敗時にどの項目かを表示する。
+    // 3. catalog_revision=0 は不正（リビジョンは 1 以上）。
+    // 4. matcher に文字列ではなくオブジェクトを入れて秘匿値を紛れ込ませる形も拒否されること。
     @Test
     void closesThePublicCatalogAndExcludesPrivateRecipesAndExecutionFields() throws Exception {
         ObjectNode catalog = (ObjectNode) JSON.readTree("""

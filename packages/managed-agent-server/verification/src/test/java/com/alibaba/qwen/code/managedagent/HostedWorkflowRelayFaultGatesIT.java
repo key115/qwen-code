@@ -4,6 +4,18 @@
  */
 
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: FG10b〜f ゲート。チームリーダーが `workflow` ツールでスクリプトを起動し、
+// 子結果リレー（ChildResultRelay）が子 Session の作成 → 子 Turn でのスクリプト実行 → 結果の確定 →
+// リーダーへの通知、と進める一連の流れを、障害（応答の消失・保留、DB 書き込み拒否、プロセス強制終了、
+// キャンセル、ストリーム切断）を注入しながら検証する結合テスト。実 MySQL・Spring Boot サーバー・
+// 配布版 CLI の Hosted Harness を使い、LLM はこのクラス内の HttpServer（modelReply）で模擬する。
+// 障害注入の手段:
+// - storeProxy / publicProxy（HostedSessionRelayForwardingProxy）: Session Store／公開 API への HTTP を
+//   中継し、条件に合う要求の応答を保留（hold）・破棄（drop）・握りつぶし（swallow）する。
+// - refuse(): MySQL のトリガーで特定のレコード書き込みを SQL エラーにする。
+// - killHarness()/restartHarness(): Harness プロセスを SIGKILL してコールド起動する。
+// 合否は「ワークフローが 1 回しか実行されない」「通知は 1 回だけ」などを JDBC で DB を直接見て判定する。
+// 関連: FG10a は HostedWorkflowFaultGatesIT、リレー本体は ChildResultRelay（managedagent.workspace パッケージ）。
 
 import com.alibaba.qwen.code.managedagent.api.AuthenticatedTenantActor;
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionProjection;
@@ -183,6 +195,15 @@ class HostedWorkflowRelayFaultGatesIT {
     private final HttpClient http = HttpClient.newHttpClient();
     private final AtomicReference<Throwable> modelFailure =
             new AtomicReference<>();
+    // 【補足】模擬モデル側の観測値と制御用ラッチ:
+    // - subagentCalls: agent() ディスパッチ（サブエージェントへのモデル要求）の回数。再実行されていないことの確認用。
+    // - wakeRounds: リーダーが通知（task-notification）を読んで起きたラウンドの回数。
+    // - subagentHold: 非 null の間、サブエージェントへの応答を保留する（実行中の状態を作るため）。
+    // - subagentHeld: サブエージェント要求がモデルに到着したことを知らせるラッチ。
+    // - slotTenants / caseSlot: ケースごとに別テナント・別 Workspace（スロット）を割り当てるための一覧と次の番号。
+    // - refusals: refuse() で作成した MySQL トリガー名（後で DROP する）。
+    // - subagentAborted / subagentAbortExpected: 保留中のサブエージェント要求がクライアント側から切断されたこと、
+    //   およびその切断が想定内かどうか。
     private final AtomicInteger subagentCalls = new AtomicInteger();
     private final AtomicInteger wakeRounds = new AtomicInteger();
     private final AtomicReference<CountDownLatch> subagentHold =
@@ -222,6 +243,8 @@ class HostedWorkflowRelayFaultGatesIT {
         }
     };
 
+    // 【補足】各テスト後の後片付け: ストリーム観測クライアント停止 → 保留解除 → Harness 強制終了 →
+    // テスト用トリガー・テーブル削除 → プロキシ停止 → Spring 停止 → 模擬モデル停止。
     @AfterEach
     void tearDown() {
         observers.forEach(observer -> observer.client.shutdownNow());
@@ -258,6 +281,8 @@ class HostedWorkflowRelayFaultGatesIT {
         }
     }
 
+    // 【補足】各 @Test は 1 つの letter（ゲート群）を表し、runLetter() でその letter の全ケースを順に実行する。
+    // ケースは同じサーバー・Harness 上で、ケースごとに別テナントを使って独立させている。
     @Test
     @Timeout(600)
     void fg10bLostRepliesNeverRunAWorkflowTwiceOnMySql() throws Exception {
@@ -299,6 +324,8 @@ class HostedWorkflowRelayFaultGatesIT {
     // ---------------------------------------------------------- letters
     // 個別の検証ケース
 
+    // 【補足】letter の全ケースを実行する。-Dqwen.<letter>.case=<ケース名> で 1 ケースに絞れる。
+    // boot() で環境を 1 度だけ起動し、ケースごとに模擬モデルの観測値をリセットしてからケース本体を呼ぶ。
     private void runLetter(String letter, List<String> caseNames)
             throws Exception {
         String selected = System.getProperty("qwen." + letter + ".case");
@@ -353,6 +380,8 @@ class HostedWorkflowRelayFaultGatesIT {
      * れ、子セッションの作成もスクリプトの実行も 1 回だけとなる。
      * the script runs once. */
     private void dispatchReply() throws Exception {
+        // 【補足】matchChildRunCommit(2): child_run レコードのリビジョン 2（ディスパッチ）のコミット要求を対象に、
+        // 1 件目の応答をプロキシで保留する。DB には書き込まれるが、リレーには応答が返らない状況を作る。
         storeProxy.arm(HostedSessionRelayForwardingProxy.Rule.hold(
                 matchChildRunCommit(2), "dispatch-hold", 1));
         String lead = launch("dispatch");
@@ -448,6 +477,12 @@ class HostedWorkflowRelayFaultGatesIT {
      * そのカーソルを使って再開する。それぞれが観測した全内容は台帳と正確に一致する必要がある。
      */
     private void childStreamResume() throws Exception {
+        // 【補足】手順:
+        // 1. サブエージェント応答を保留した状態で起動し、子 Session に公開／WebShell の 2 本のストリームを接続。
+        // 2. 両方が台帳（ma_public_event）に追いついたら接続を切断（abort）。
+        // 3. 保留を解除して処理を最後まで進め、切断中にイベントがコミットされたことを確認。
+        // 4. 各ストリームを最後に受け取った sequence から再接続し、切断前後を連結した内容が台帳と完全一致し、
+        //    終端（terminal）イベントが 1 回だけ現れることを確認する。
         CountDownLatch hold = new CountDownLatch(1);
         subagentHold.set(hold);
         String lead;
@@ -512,6 +547,9 @@ class HostedWorkflowRelayFaultGatesIT {
      */
     private void refusedAfterChild(String name, String event,
             String condition) throws Exception {
+        // 【補足】手順: サブエージェントを保留 → リーダーの Turn 確定を待つ → トリガーで書き込み拒否を仕掛ける →
+        // 保留解除 → 拒否が再試行上限回数以上発火するのを待つ → レコードが進んでいない（通知なし・起床なし）ことを確認 →
+        // トリガー削除 → Harness 再起動 → 最終的に 1 回だけ実行・確定・消費されることを確認。
         CountDownLatch hold = new CountDownLatch(1);
         subagentHold.set(hold);
         String lead;
@@ -580,6 +618,12 @@ class HostedWorkflowRelayFaultGatesIT {
      * recovery_blocked で確定し、台帳を unknown に分類して、この状態をリーダーに 1 回通知する。
      */
     private void killMidWorkflow(boolean afterWork) throws Exception {
+        // 【補足】手順:
+        // 1. サブエージェント応答を保留して起動し、子 Turn が running_attached（Harness に接続して実行中）になるまで待つ。
+        // 2. afterWork=true: 子 Turn の確定コミットをプロキシで握りつぶし（swallow）、保留を解除して作業だけ終わらせる。
+        //    afterWork=false: サブエージェント要求が保留中のまま（切断は想定内として扱う）。
+        // 3. Harness を SIGKILL し、何も Turn を確定していない（RUNNING のまま）ことを確認してコールド起動する。
+        // 4. レコードが recovery_blocked / outcome_unknown で確定し、再実行も二重通知も無いことを確認する。
         CountDownLatch hold = new CountDownLatch(1);
         subagentHold.set(hold);
         String lead;
@@ -749,6 +793,9 @@ class HostedWorkflowRelayFaultGatesIT {
      * キャンセルをコミットした後に応答を失い、クライアントが同じキャンセルを再送する。
      * committed and the client re-issues the same cancel. */
     private void cancelInFlight(boolean replyLost) throws Exception {
+        // 【補足】replyLost=true の場合: 公開 API 用プロキシでキャンセル要求の応答を破棄し（クライアントは IOException）、
+        // 同じ Idempotency-Key で再送する。再送の応答は replayed=true（既にコミット済みのキャンセルの再生）になるはず。
+        // いずれの場合も、キャンセル後に子 Turn が CANCELLED、レコードが cancelled になり、通知・起床が無いことを確認する。
         CountDownLatch hold = new CountDownLatch(1);
         subagentHold.set(hold);
         String lead;
@@ -863,6 +910,8 @@ class HostedWorkflowRelayFaultGatesIT {
      * 新しいテナントとチームリーダーを用意する。リーダーは最初のモデルラウンドで SCRIPT を使って
      * workflow を呼ぶ。
      * `workflow` with {@link #SCRIPT}. */
+    // 【補足】ケースごとに次のスロット（テナント + Workspace）を割り当て、Workspace 行を投入してリーダーを作成する。
+    // マーカー "FG10_LEAD_<ケース>" が模擬モデルのリーダー判定に使われる。
     private String launch(String caseKey) throws Exception {
         int slot = caseSlot.getAndIncrement();
         tenant = slotTenants.get(slot);
@@ -1125,6 +1174,12 @@ class HostedWorkflowRelayFaultGatesIT {
      * する。
      */
     private void refuse(String name, String event, String condition) {
+        // 【補足】作成されるトリガーの例（擬似 SQL）:
+        //   CREATE TRIGGER fg10c_xxx BEFORE UPDATE ON ma_session_record FOR EACH ROW BEGIN
+        //     IF NEW.tenant_id = '<tenant>' AND <condition> THEN
+        //       INSERT INTO fg10c_fire ...;  SIGNAL SQLSTATE '45000' ...;  -- 書き込みをエラーにする
+        //     END IF; END
+        // MyISAM はトランザクション非対応なので、SIGNAL によるロールバック後も fg10c_fire の記録が残る。
         jdbc.execute("CREATE TABLE IF NOT EXISTS fg10c_fire (case_name"
                 + " VARCHAR(64) NOT NULL, fired_at TIMESTAMP(6) NOT NULL"
                 + " DEFAULT CURRENT_TIMESTAMP(6)) ENGINE = MyISAM");
@@ -1139,6 +1194,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 + name.toUpperCase().replace('-', '_') + "'; END IF; END");
     }
 
+    // 【補足】作成したトリガーをすべて削除する（拒否の解除）。
     private void dropRefusals() {
         for (String trigger : refusals) {
             jdbc.execute("DROP TRIGGER IF EXISTS " + trigger);
@@ -1146,6 +1202,7 @@ class HostedWorkflowRelayFaultGatesIT {
         refusals.clear();
     }
 
+    // 【補足】指定ケースのトリガーが発火した回数。
     private int fired(String name) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM fg10c_fire WHERE"
                 + " case_name = ?", Integer.class, name);
@@ -1367,6 +1424,9 @@ class HostedWorkflowRelayFaultGatesIT {
         private final Thread reader;
         private volatile boolean aborted;
 
+        // 【補足】surface="public" は GET {events}?stream=true（再開位置は Last-Event-ID ヘッダー）、
+        // "webshell" は POST /api/agent/web-shell/v1/events/stream（再開位置は afterSequence）で SSE を購読する。
+        // 受信は専用のデーモンスレッド（read）で行い、テストスレッドはブロックしない。
         Observer(String surface, String session, long after)
                 throws Exception {
             this.surface = surface;
@@ -1399,6 +1459,8 @@ class HostedWorkflowRelayFaultGatesIT {
             observers.add(this);
         }
 
+        // 【補足】SSE の行単位パーサー: "id:" "event:" "data:" を集め、空行でフレーム確定。data の JSON の
+        // sequence / type が SSE の id / event と一致することも検証する。abort() による切断で起きた例外は無視する。
         private void read(InputStream body) {
             try (BufferedReader lines = new BufferedReader(
                     new InputStreamReader(body, StandardCharsets.UTF_8))) {
@@ -1452,6 +1514,7 @@ class HostedWorkflowRelayFaultGatesIT {
                     });
         }
 
+        // 【補足】HttpClient を強制停止して接続を途中で切り、読み取りスレッドの終了を待つ（クライアント喪失の再現）。
         void abort() throws InterruptedException {
             aborted = true;
             client.shutdownNow();
@@ -1535,6 +1598,9 @@ class HostedWorkflowRelayFaultGatesIT {
     // ------------------------------------------------------------- stack
     // テストを構成するサービス
 
+    // 【補足】テスト環境の起動: 一時ディレクトリ → 模擬モデルサーバー → ケース数分のテナント名 →
+    // Store/公開 API 用プロキシ → Spring サーバー（ポート 0 で空きポートを自動割り当て）→ プロキシの転送先設定 →
+    // Harness の順。ケースの証跡（ログ）は CI 成果物に残るよう target/fg10-cases/<letter> に書く。
     private void boot(String letter, int caseCount) throws Exception {
         Path cli = Path.of(System.getProperty("qwen.cli.entry",
                 "../../../dist/cli.js")).toAbsolutePath();
@@ -1591,6 +1657,7 @@ class HostedWorkflowRelayFaultGatesIT {
         startHarness();
     }
 
+    // 【補足】スロット番号に対応する Workspace 行とアクセス権行を、現在のケースのテナントで投入する。
     private void seedWorkspace(int slot) {
         String workspaceId = "workspace-" + slot;
         jdbc.update(
@@ -1608,6 +1675,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 "actor".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】リーダー Session をストアの内部コマンドで作成し、マーカーを入力メッセージとして公開 API で送る。
     private String createLead(int slot, String marker) throws Exception {
         ManagedAgentStore store = spring.getBean(ManagedAgentStore.class);
         String workspaceId = "workspace-" + slot;
@@ -1629,6 +1697,8 @@ class HostedWorkflowRelayFaultGatesIT {
         return lead;
     }
 
+    // 【補足】Spring Boot サーバーをコマンドライン引数で設定して起動する。Session Store の base-url は
+    // storeProxy を指すので、サーバー（リレー含む）からストアへの通信はすべてプロキシを経由し障害注入の対象になる。
     private void startSpring(Path cli, String node, int caseCount,
             String letter) {
         List<String> arguments = new ArrayList<>(List.of(
@@ -1649,6 +1719,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 "--qwen.managed-agent.harness.workspace-files-enabled=true",
                 "--qwen.managed-agent.harness.base-url="
                         + "http://127.0.0.1:" + harnessPort,
+                // 【補足】↑ Harness は startHarness() で別プロセスとして起動され、このポートで待ち受ける。
                 "--qwen.managed-agent.harness.token=" + TOKEN,
                 "--qwen.managed-agent.harness.capability-digest=" + DIGEST,
                 "--qwen.managed-agent.runtime-broker.enabled=true",
@@ -1700,6 +1771,8 @@ class HostedWorkflowRelayFaultGatesIT {
         jdbc = spring.getBean(JdbcTemplate.class);
     }
 
+    // 【補足】配布版 CLI を "serve --profile hosted-harness" で起動する（再起動でも呼ばれるので HOME は毎回新規）。
+    // ログは harnessLog に追記（appendTo）し、再起動前後のログを 1 ファイルで追えるようにする。/health が 200 になるまで待つ。
     private void startHarness() throws Exception {
         String node = System.getProperty("node.executable");
         Path cli = Path.of(System.getProperty("qwen.cli.entry",
@@ -1895,6 +1968,7 @@ class HostedWorkflowRelayFaultGatesIT {
         }
     }
 
+    // 【補足】リクエスト内のツール結果（role=tool）の件数。0 ならリーダーの最初のラウンド（workflow を呼ぶ番）。
     private static long countRoleTool(JsonNode body) {
         long results = 0;
         for (JsonNode message : body.path("messages")) {
@@ -1954,6 +2028,7 @@ class HostedWorkflowRelayFaultGatesIT {
         exchange.getResponseBody().write(response);
     }
 
+    // 【補足】OpenAI 互換の SSE 本文を作る: 内容チャンク → finish_reason チャンク → "data: [DONE]"。
     private byte[] completion(List<Map<String, Object>> calls, String text)
             throws IOException {
         ObjectNode chunk = json.createObjectNode().put("id", "fg10")

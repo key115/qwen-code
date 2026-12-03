@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: テーマまわりの色計算ユーティリティ。
+// theme.ts の関数を再エクスポート（export { ... }）して import 先を 1 か所にまとめ、
+// 加えて色の妥当性チェック・低色数端末向けの枠色計算・背景の明暗判定・OSC 11 応答の色変換を提供する。
+// 主な利用元: theme-manager.ts（自動テーマ切り替え）、hooks/useTerminalTheme.ts と
+// utils/terminalCapabilityManager.ts（端末背景色の取得）、components/shared/InputFrame.tsx（入力枠の色）。
 import {
   resolveColor,
   interpolateColor,
@@ -71,6 +76,8 @@ export function isValidColor(color: string): boolean {
 // 表示できる色数の少ない端末で入力枠に使える基準色を返す。
 // 端末の背景色と少し異なる色合いを選び、主テキスト色と混ぜた後にも枠が見えるようにする。
 // 標準の黒と白には個別に選んだ値を使い、色をまったく解決できない場合だけ undefined を返す。
+// 【補足】components/shared/InputFrame.tsx から呼ばれる。256 色以下の端末では半透明の重ね塗りができないため、
+// 背景と見分けのつく枠の色をここで先に決めておく。戻り値が undefined なら呼び出し側は theme.border.default を使う。
 export function getSafeLowColorFrameBase(
   terminalBg: string,
 ): string | undefined {
@@ -110,6 +117,9 @@ export function getSafeLowColorFrameBase(
 // Hysteresis thresholds to prevent flickering when the background color
 // is ambiguous (near the midpoint).
 // 背景色が明暗の中間付近で判定しにくいとき、ちらつきを防ぐために使う切り替えのしきい値。
+// 【補足】ヒステリシス（hysteresis）とは、切り替えの「上がり」と「下がり」で別のしきい値を使う方式。
+// 例: 輝度 145 → light に切り替え、その後 125 に下がっても 110 未満になるまでは dark に戻さない。
+// これにより中間付近の背景で light/dark が行ったり来たりするのを防ぐ。
 export const LIGHT_THEME_LUMINANCE_THRESHOLD = 140;
 export const DARK_THEME_LUMINANCE_THRESHOLD = 110;
 
@@ -130,6 +140,8 @@ export const DARK_THEME_LUMINANCE_THRESHOLD = 110;
 // 端末背景 backgroundColor を、getThemeTypeFromBackgroundColor の単純な中間値 128 で分けず、テーマの自動切り替えと同じ境界範囲で分類する。
 // 判定が明確なら light または dark、曖昧なら undefined を返す。
 // 背景とテーマが合わないという警告と実際の切り替えの判断をそろえ、輝度が (128, 140] や [110, 128) のときに、切り替えが行われないまま警告だけが残るのを防ぐ。
+// 【補足】theme-manager.ts から呼ばれ、端末背景とテーマの種類が食い違うかの判定に使われる。
+// 戻り値の型 'light' | 'dark' | undefined は文字列リテラル型のユニオン（Java の enum に近いが、値は単なる文字列）。
 export function getBackgroundTypeWithHysteresis(
   backgroundColor: string | undefined,
 ): 'light' | 'dark' | undefined {
@@ -163,6 +175,10 @@ export function getBackgroundTypeWithHysteresis(
  */
 // OSC 11 などの X11 の RGB 文字列を #RRGGBB 形式の色に変換する。
 // rHex、gHex、bHex は赤、緑、青の各成分で、F、FF、FFF、FFFF のように 1～4 桁の 16 進値を使える。
+// 【補足】端末に OSC 11（背景色を問い合わせるエスケープシーケンス）を送ると
+// 「rgb:ffff/ffff/ffff」のような応答が返る。hooks/useTerminalTheme.ts や
+// utils/terminalCapabilityManager.ts がその各成分を正規表現で取り出してこの関数に渡す。
+// 桁数ごとに最大値（F=15、FFF=4095、FFFF=65535）で割って 0〜255 に正規化してから 2 桁の 16 進に直す。
 export function parseColor(rHex: string, gHex: string, bHex: string): string {
   const parseComponent = (hex: string) => {
     const val = parseInt(hex, 16);

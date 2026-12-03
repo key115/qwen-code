@@ -7,6 +7,17 @@ import java.util.Objects;
  * workspace generation grows whenever the Workspace is replaced, for example
  * when its storage changes; Sessions pin the generation they were admitted
  * with.
+ *
+ * 日本語
+ * 管理者が登録した 1 つの Workspace についての、不変（immutable）な Registry レコード。
+ * Workspace が置き換えられる（例: ストレージが変わる）たびに workspace generation（世代番号）が増える。
+ * 各 Session は受け付け時の世代番号を固定して保持する。
+ *
+ * 【補足】このファイルの役割: Workspace Registry（DB テーブル）の 1 行をそのまま表す値オブジェクト。
+ * storageId（実体ストレージの ID）、policyRef / configRef（ポリシー・設定への参照）など内部情報を含むため、
+ * 一般ユーザー向けの一覧表示には内部参照を除いた WorkspaceView を使う。
+ * 世代番号は ContextBinding のダイジェストにも含まれ、Workspace の置き換え前に作られた Session を
+ * 新しい Workspace と取り違えないための目印になる。
  */
 public final class WorkspaceRecord {
     public static final int MAXIMUM_STORAGE_ID_LENGTH = 256;

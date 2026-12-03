@@ -18,6 +18,11 @@
 // プロンプトで綴りを検査する単語を慎重に選ぶ。
 // ファイル名、フラグ、API 名に誤った下線を引くよりは下線がない方がよいので、コード、パス、識別子、他の文字体系の可能性がある部分は丸ごと除き、文章の単語だけを残す。
 // 位置には正規表現が返す UTF-16 インデックスではなく、バッファーと同じコードポイントを使う。
+//
+// 【補足】このファイルの役割: 入力欄のスペルチェック（綴り誤りへの下線表示）で、辞書と照合すべき単語を
+// 入力テキストから抜き出す。呼び出し元: ui/hooks/useSpellcheckHighlights.ts（抜き出した単語を辞書で
+// 判定し、誤りの位置を入力欄のハイライトに反映する）。
+// 日本語・中国語などラテン文字用の辞書で判定できない文字や、コードっぽい語は対象外にする。
 
 import { runLogger } from '@qwen-code/core';
 
@@ -81,6 +86,7 @@ const CHUNK_TRIM_REGEX = /^["'“”‘’(,.!?;:]+|["'“”‘’),.!?;:]+$/g;
 // この長さを超えると、利用者が校正しているプロンプトとは考えにくく、キーを押すたびに字句解析する負荷が機能の利点を上回る。
 export const MAX_SPELLCHECK_TEXT_LENGTH = 10_000;
 
+// 【補足】長すぎる入力の警告をプロセス内で 1 回だけ出すためのフラグ（キー入力ごとにログが溢れないように）。
 let warnedTooLong = false;
 
 /** Test seam: the oversize warning is one-shot. */
@@ -111,6 +117,8 @@ function buildCodePointIndex(text: string): (utf16Index: number) => number {
   }
   if (!hasAstral) return (utf16Index) => utf16Index;
 
+  // 【補足】サロゲートペア（絵文字など U+10000 以上の文字は UTF-16 で 2 単位）がある場合だけ、
+  // 「UTF-16 位置 → コードポイント位置」の対応表を作る。例: "😀ab" では a の UTF-16 位置 2 → コードポイント位置 1。
   const codePointByUtf16 = new Int32Array(text.length + 1);
   let cp = 0;
   for (let i = 0; i < text.length; ) {
@@ -124,6 +132,8 @@ function buildCodePointIndex(text: string): (utf16Index: number) => number {
   return (utf16Index) => codePointByUtf16[utf16Index] ?? cp;
 }
 
+// 【補足】`...` や ```...``` で囲まれた範囲（UTF-16 位置の [開始, 終了)）を列挙する。閉じていない場合は行末・文末まで。
+// 空一致で無限ループしないよう、長さ 0 の一致では lastIndex を 1 進める。
 function findCodeSpans(text: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
   CODE_SPAN_REGEX.lastIndex = 0;
@@ -165,6 +175,10 @@ export function extractWords(text: string): ExtractedWord[] {
     return [];
   }
 
+  // 【補足】単語ごとの除外判定（すべて通過したものだけを返す）:
+  // 1. コードスパン内にある  2. 2 文字未満または 64 文字超  3. 2 文字目以降に大文字がある（CamelCase・略語）
+  // 4. 漢字・かな・ハングルなどを含む  5. 単語を含む空白区切りのまとまり（例: "--verbose"、"src/main.ts"）がコードっぽい
+  // 5 の判定結果は同じまとまりについて chunkVerdicts にキャッシュして、同じ語の繰り返しで再計算しない。
   const toCodePoint = buildCodePointIndex(text);
   const codeSpans = findCodeSpans(text);
   const chunkVerdicts = new Map<string, boolean>();

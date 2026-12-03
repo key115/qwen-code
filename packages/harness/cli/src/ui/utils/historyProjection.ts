@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴を画面に描画する前の「表示用の下ごしらえ」を行う純粋関数群。
+// - computeSuppressNarrationFlags / projectHistoryForDisplay: hooks/useConversationContent.tsx と
+//   components/TranscriptHistoryView.tsx が、各アイテムの余白や見出しの出し方を決めるのに使う。
+// - buildPendingHistoryItems: ui/session/cliSessionBridge.ts が、確定前（応答中）のアイテム一覧を組み立てる。
+
 import { getSpacingCategory } from '../constants/messageLayout.js';
 import type { SpacingCategory } from '../constants/messageLayout.js';
 import {
@@ -15,6 +20,12 @@ import {
   type ThoughtSummary,
 } from '../types.js';
 
+// 【補足】履歴 1 件 + 表示用メタデータ。
+// isFirstThinking: 連続する思考ブロックの先頭か（見出しを 1 回だけ出すため）。
+// isToolGroupBoundary: ツールグループ自身か、その直後か（区切り線や余白の調整用）。
+// suppressNarration: 語り（説明テキスト）を非表示にするか。
+// category / prevCategory: 自分と直前のアイテムの余白カテゴリ（アイテム間の空行数を決める）。
+// `<T = HistoryItem>` はジェネリクスの既定型引数で、Java の総称型に既定値を付けられるようなもの。
 export interface ProjectedHistoryItem<T = HistoryItem> {
   item: T;
   isFirstThinking: boolean;
@@ -24,6 +35,13 @@ export interface ProjectedHistoryItem<T = HistoryItem> {
   prevCategory: SpacingCategory | undefined;
 }
 
+// 【補足】「トピック更新ツール（update_topic）」を呼んだターンでは、その前に出たモデルの語り
+// （thinking / gemini 応答 / カスタム表示）を隠すためのフラグ配列を作る。トピック表示が要約の役割を
+// 果たすので、冗長な語りを重ねて表示しないための機能（enabled が false なら全部 false）。
+// アルゴリズム: 履歴を末尾から先頭へ逆順に走査する。
+// 1. tool_group に当たったら「それがトピックツールを含むか」を toolGroupInTurn に記録する。
+// 2. 語り系のアイテムは、その直後（時系列で後ろ）の tool_group がトピックツールなら隠す。
+// 3. user / user_shell（ユーザー入力）に当たったらターンの境界なのでリセットする。
 export function computeSuppressNarrationFlags(
   history: readonly HistoryItemWithoutId[],
   enabled: boolean,
@@ -64,6 +82,9 @@ export function projectHistoryForDisplay<T extends HistoryItemWithoutId>(
   suppressNarrationFlags: readonly boolean[],
   previousHistoryItem?: HistoryItemWithoutId,
 ): Array<ProjectedHistoryItem<T>> {
+  // 【補足】描画対象は履歴の一部（ウィンドウ）だけのことがあるため、先頭アイテムの「直前」は
+  // 引数 previousHistoryItem（ウィンドウ外の 1 件）で補う。これが無いと、スクロール位置によって
+  // 先頭アイテムの余白や見出しが変わってしまう。
   return history.map((item, index) => {
     const previousItem =
       index === 0 ? previousHistoryItem : history[index - 1];
@@ -97,6 +118,13 @@ export function buildPendingHistoryItems({
   pendingApprovalTools: IndividualToolCallDisplay[];
   thought: ThoughtSummary | null;
 }): HistoryItemWithoutId[] {
+  // 【補足】組み立ての方針:
+  // A. サーバーから表示用スナップショット（pendingDisplayHistory）が届いていればそれを正とする。
+  //    キュー待ち表示（MODEL_QUEUE）は別の場所に出すので除外し、承認待ちツールのうち
+  //    スナップショットにまだ含まれないものだけを末尾の tool_group として補う。
+  //    同一ツールの判定は correlationId（どちらかにあれば）→ 無ければ callId で行う。
+  // B. スナップショットが無ければ、思考サマリー・応答テキスト・承認待ちツールから自前で組み立てる。
+  // 承認待ちツールを必ず表示に含めないと、ユーザーが承認ダイアログを見られず処理が止まってしまう。
   const approvalItem =
     pendingApprovalTools.length > 0
       ? ({

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/session/useSession.ts の React フック useSession() のテスト。
+// useSession は「セッション（SessionHandle: モデルとの対話を進める本体）」を UI に結び付け、
+// 履歴・ストリーミング状態・権限承認キュー・モデル/権限モードの楽観的更新などを React の state として公開する。
+// バインディング（createSessionUiBinding, ui/session/prepareSessionUi.ts）には kind があり、
+// - 'local': 同じ CLI プロセス内のセッション（ui/AppContainer.tsx から作られる）。履歴や承認はセッション側が UI に直接書くので、フックは二重に書かない。
+// - 未指定（= 'external'）: 外部セッション。フックが履歴追加・承認キュー登録などを代行する。
+// この違いが多くのテストで it.each([undefined, 'local']) として両方検証されている。
 import { act } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -30,6 +37,13 @@ import { StreamingState } from '../types.js';
 import { createPermissionQueueStore } from '../permissions/permissionQueueStore.js';
 import { PermissionQueueProvider } from '../permissions/PermissionQueueContext.js';
 
+// 【補足】テスト用のフェイク一式を作るヘルパー。
+// - channel: セッションのメッセージ通知路（observe/applyEvent）。submitMessage を呼ぶと
+//   input_prepared → send_started → send_finished のイベントを流し、送信が完了したように見せる。
+// - state: SessionState の固定値。テスト中に Object.assign で書き換えて「セッション側の状態が変わった」ことを表現する。
+// - changes: observeUpdates() に登録されたリスナー集合。テストはここに直接 SessionUpdate を流し込み、
+//   セッションから更新が届いた状況を再現する。
+// - config: core の Config の必要最小限だけを持つスタブ（as unknown as で型を合わせている。Java でいう無理なキャスト）。
 function fixture(kind?: 'local') {
   const channel = createSessionMessageChannel({
     pendingAssistantText: '',
@@ -98,7 +112,11 @@ function fixture(kind?: 'local') {
   };
 }
 
+// 【補足】「意味的（semantic）セッション UI」= 具体的なプロトコルに依存せず、SessionHandle の抽象 API だけで動く UI 層のテスト群。
 describe('semantic session UI', () => {
+  // 【補足】確定済み履歴（kind: 'append'）は、UI が書き込み先を持つ external の場合だけ addHistoryItem で書く。
+  // local ではセッション自身が書くので 0 回（書くと履歴が二重になる）。
+  // 一方、ストリーミング中の未確定履歴（kind: 'pending'）はどちらでも pendingHistoryItems に出ることを確認する。
   it.each([undefined, 'local'] as const)(
     'writes committed history only when the UI owns its destination (%s)',
     async (kind) => {
@@ -141,6 +159,10 @@ describe('semantic session UI', () => {
     },
   );
 
+  // 【補足】セッションから渡された実行状態（activity）をそのまま使い、
+  // 「UI がビジーだからモデルのターン中だろう」と推測しないことを検証する。
+  // isResponding=true でも isModelTurnActive=false ならそのまま false を返すべき。
+  // また getIsResponding() は React の再描画を待たずに最新のハンドル状態を読む（ガード処理で使うため）。
   it.each([undefined, 'local'] as const)(
     'uses supplied execution facts without inferring a model turn from busy UI (%s)',
     async (kind) => {
@@ -197,6 +219,8 @@ describe('semantic session UI', () => {
       }
     },
   );
+  // 【補足】local セッションで setModel が false（保存失敗）を返した場合、その false を呼び出し元に返し、
+  // 「選択したモデル」を先回りで表示（楽観的更新）しないことを検証する。空文字のモデル名も同じ扱い。
   it.each(['next', ''])(
     'returns native model save failure for %s without publishing an optimistic model',
     async (model) => {
@@ -236,6 +260,9 @@ describe('semantic session UI', () => {
       }
     },
   );
+  // 【補足】local セッションのスナップショットに承認待ち（approvals）が含まれていても、
+  // フックが権限キューに代理（proxied）の承認を登録したり pending 行を作ったりしないこと。
+  // local では承認 UI をセッション側が直接出すため、ここで出すと承認ダイアログが二重になる。
   it('does not invent proxied approvals or pending rows for a native snapshot', async () => {
     const h = fixture('local');
     const store = createPermissionQueueStore();
@@ -281,6 +308,9 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】キューに積まれていたコマンド（queuedCommands）の再送時に、貼り付け内容（pastedContents）や
+  // キュー情報を同じオブジェクト参照のまま submitMessage に渡すこと、メッセージ ID はキューの uuid を引き継ぐことを検証する。
+  // 画像の読み込み準備はセッション側で行うので、フック側で二度準備しない（sourcePath を読まない）ことも意図している。
   it('preserves local paste and queue context without preparing images a second time', async () => {
     const h = fixture('local');
     const pastedContents: Record<number, PastedContent> = {
@@ -337,6 +367,8 @@ describe('semantic session UI', () => {
     }
   });
 
+  // 【補足】呼び出し元が指定したメッセージ ID（uuid）・タイムスタンプ・明示的なコンテンツブロックが
+  // そのまま submitMessage に渡ることを検証する（フックが勝手に ID を振り直さない）。
   it('preserves local caller message identity, timestamp and explicit content blocks', async () => {
     const h = fixture('local');
     const contentBlocks = [{ type: 'text' as const, text: 'explicit input' }];
@@ -369,6 +401,8 @@ describe('semantic session UI', () => {
     }
   });
 
+  // 【補足】local の場合、権限モードの設定はセッション側が持つので、スナップショットで 'yolo' に変わっても
+  // フックは表示値を更新するだけで coreEvents.emitPermissionModeChanged を再発火しない（イベント二重発火の防止）。
   it('does not emit a second permission-mode event for locally owned configuration', async () => {
     const h = fixture('local');
     const emit = vi.spyOn(coreEvents, 'emitPermissionModeChanged');
@@ -398,6 +432,12 @@ describe('semantic session UI', () => {
       emit.mockRestore();
     }
   });
+  // 【補足】external セッションで、フックが自分で権限キューに登録した承認だけを管理することを検証する。手順:
+  // 1. 'approval' 更新で登録 → スナップショットに同じ承認があっても重複登録しない。
+  // 2. replace: true の更新で入力内容が差し替わる（件数は 1 のまま）。
+  // 3. 承認すると respondToApproval が 1 回呼ばれ、キューから消える。
+  // 4. スナップショットから消えた／approvals_cleared／アンマウント のいずれでもキューから片付けられる。
+  // 5. アンマウントしてもセッション自体は release されない（バインディングの所有者が後で dispose する）。
   it('owns only the proxied approvals that this UI creates', async () => {
     const h = fixture();
     const store = createPermissionQueueStore();
@@ -469,6 +509,9 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】キューに既に別経路（presentProxied）で登録済みの承認がある場合、
+  // フックはそれを読んで「確認待ち」状態を表示するだけで、差し替えたりアンマウント時に削除したりしない。
+  // 自分が作っていないエントリを消すと、元の登録者の承認フローが壊れるため。
   it('reads an existing approval without replacing or removing its local queue entry', async () => {
     const h = fixture();
     const store = createPermissionQueueStore();
@@ -536,8 +579,12 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】setModel の楽観的更新（optimistic update）とロールバックの検証。
+  // 呼び出した直後は UI 上の currentModel が 'selected' になるが、セッション本体の state はまだ元のまま。
+  // setModel の Promise が reject されたら UI 表示を元の 'local-test' に戻す。
   it('keeps optimistic settings and rollback in the UI operation handle', async () => {
     const h = fixture();
+    // 【補足】`let reject!:` の `!` は「後で必ず代入される」と TypeScript に伝える明確な代入アサーション（definite assignment assertion）。
     let reject!: (error: Error) => void;
     const apply = vi.fn(
       () =>
@@ -575,6 +622,8 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】/model コマンド以外（プログラム）からモデルが切り替わっても、coreEvents の modelChanged イベントを
+  // 受けて Config の最新値を表示に反映することを検証する。
   it('follows programmatic model changes from the live config', async () => {
     const h = fixture();
     let liveModel = 'local-test';
@@ -602,6 +651,10 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】権限モード変更の経路全体の検証: createSessionConfig（UI 用 Config ビュー）→ useSession のハンドル → セッション。
+  // setPermissionMode('yolo') を呼ぶと即座に UI・インジケーター・ビューが 'yolo' になり、
+  // リクエストが成功ならそのまま、失敗なら reportError でエラー表示し 'default' に巻き戻す。
+  // どちらの場合もセッションへのリクエストは 1 回だけ（再送や二重送信がない）。
   it.each(['accepted', 'rejected'] as const)(
     'keeps uiConfig permission updates and indicator rollback with one %s request',
     async (outcome) => {
@@ -616,6 +669,8 @@ describe('semantic session UI', () => {
           }),
       );
       h.binding.session.setPermissionMode = setPermissionMode;
+      // 【補足】configBinding.current はフックの描画ごとに最新のハンドル・設定で上書きされる（下の renderHook 内）。
+      // createSessionConfig はこれを参照するので、常に UI と同じ値を返せる。
       const configBinding = {
         current: {
           session: h.binding.session,
@@ -681,6 +736,8 @@ describe('semantic session UI', () => {
     },
   );
 
+  // 【補足】UI のハンドル経由で submitMessage を呼んだ時、メッセージオブジェクトとオプション（timestamp, hideFromDisplay）が
+  // 加工されず同じ参照のまま元のセッションに転送されることを検証する。
   it('forwards submission metadata through the UI operation handle', async () => {
     const h = fixture();
     let rendered!: Awaited<
@@ -721,6 +778,8 @@ describe('semantic session UI', () => {
     }
   });
 
+  // 【補足】enabled: false のときはバインディングが渡されていても一切触らない（start/submit/release を呼ばない）。
+  // 複数のセッション UI を切り替えて使う場面で、非アクティブ側が誤ってセッションを動かさないため。
   it('does not touch a supplied binding while inactive', async () => {
     const h = fixture();
     const history = vi.fn();
@@ -747,6 +806,9 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】製品固有の役割やプロトコル固有メソッドを持たない最小限のセッション実装でも UI が動くことを検証する一連の流れ:
+  // 起動（start）→ 送信（ユーザー履歴が追加される）→ assistant_message イベントで回答履歴（type: 'gemini'）が追加
+  // → アンマウントで購読解除（changes が空）→ release はバインディングの dispose 時に初めて呼ばれる。
   it('renders a session implementation with no product role or protocol methods', async () => {
     const h = fixture();
     const history = vi.fn();
@@ -793,6 +855,8 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】restoreData（セッション復元用の入力）が変わったら同じセッションの restore() に中身を解釈せずそのまま渡すこと。
+  // 初回描画では restore しない。入力の形はプロバイダーごとに違うので UI 側は不透明（opaque）な値として扱う。
   it('restores through the same semantic session while leaving its input opaque', async () => {
     const h = fixture();
     const first = { initial: true };
@@ -824,6 +888,7 @@ describe('semantic session UI', () => {
       await h.binding.dispose();
     }
   });
+  // 【補足】無効なエントリは何もせず、表示上も Idle・応答中でない・Config のモデル名、という安全な既定値を返すことを検証する。
   it('keeps a disabled entry inert even if a binding is supplied', async () => {
     const h = fixture();
     let rendered!: Awaited<

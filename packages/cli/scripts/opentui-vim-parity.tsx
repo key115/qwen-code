@@ -1,5 +1,16 @@
 /** @jsxImportSource @opentui/react */
-/** Real native view + shared Ink text/undo owner, compared with the Ink reference. */
+/** Real native view + shared Ink text/undo owner, compared with the Ink reference. （本物のネイティブ表示 + Ink と共有するテキスト/undo の所有者を、Ink の基準実装と比較する。） */
+// 【補足】このファイルの役割: OpenTUI 版入力欄の Vim モードが、Ink 版と全く同じ編集結果になるかを検査する。
+// scripts/tui-parity/component-parity.sh から `bun packages/cli/scripts/opentui-vim-parity.tsx` で呼ばれる。
+// 前提となる設計: OpenTUI 版はテキストと undo 履歴の「所有者（owner）」として Ink 版と同じ TextBuffer
+// （src/ui/components/shared/text-buffer.ts の useTextBuffer）を使い、OpenTUI の textarea はそれを映す
+// 「表示（view）」にすぎない（projectTextBuffer で反映）。Vim の操作は createVimBuffer（src/ui/opentui/vim-buffer.ts）
+// というアダプター経由で TextBuffer に適用される。
+// 検査は大きく 2 部構成:
+//   前半（Harness）: Ink 用 TextBuffer（ink）と OpenTUI 用の所有者（owned）+ アダプター（adapter）を並べ、
+//     同じ Vim 操作・キー入力を両方に与えて、テキスト・カーソル・モードが常に一致することを same() で確かめる。
+//   後半（Composer）: 製品と同じ OpenTuiInputPrompt を使い、送信、モーダル表示中のキー、Vim の切り替え、
+//     キーボード/マウスでの選択、大きな貼り付けのプレースホルダーと undo などを検査する。
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import * as childProcess from 'node:child_process';
 import { act, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import type { OpenTuiComposerHandle } from '../src/ui/opentui/input-submission.js';
+// 【補足】次の行の特殊コメントは、Bun 専用モジュール bun:test の型が Node 向けビルドに無いことによる
+// 型エラーを抑止するもの（訳: Bun 専用のネイティブ実行器）。
 // @ts-expect-error Bun-only native runner.
 import { mock } from 'bun:test';
 import { TextareaRenderable, type Renderable } from '@opentui/core';
@@ -17,6 +30,9 @@ import type { LoadedSettings } from '../src/config/settings.js';
 import type { TextBuffer } from '../src/ui/components/shared/text-buffer.js';
 import type { VimBuffer } from '../src/ui/hooks/vim.js';
 
+// 【補足】ホーム・設定・キャッシュ・一時ディレクトリ（dirKeys）と、システム設定ファイルのパス（fileKeys）を
+// すべて一時ディレクトリ配下に差し替え、ユーザーの実環境の設定を読まない・書かないようにする。
+// 元の値は savedEnv に退避し、最後の finally で復元する。
 const scratch = await mkdtemp(join(tmpdir(), 'qwen-native-vim-'));
 const here = dirname(fileURLToPath(import.meta.url));
 const dirKeys = [
@@ -35,6 +51,13 @@ const envKeys = [...dirKeys, ...fileKeys];
 const savedEnv = Object.fromEntries(
   envKeys.map((key) => [key, process.env[key]]),
 );
+// 【補足】検査で共有する状態:
+//   - clipboardCalls: OS のクリップボードへのアクセス試行の記録（実際のアクセスはモックで阻止する）
+//   - ink / owned / adapter / native: Ink 側バッファ、OpenTUI 側の所有者バッファ、その Vim アダプター、textarea 表示
+//   - modes: [Ink 側, OpenTUI 側] の Vim モード（NORMAL / INSERT）
+//   - submissions: [Ink 側, OpenTUI 側] で送信されたテキスト
+//   - decoded: キーボードイベントとして解釈された回数（入力が過不足なく 1 回ずつ処理されたかの確認用）
+// `let ink!: TextBuffer` の `!` は「使う前に必ず代入される」と型チェッカーに伝える明確な代入アサーション。
 const clipboardCalls: unknown[][] = [];
 let ui: Awaited<ReturnType<typeof testRender>> | undefined;
 let ink!: TextBuffer;
@@ -58,6 +81,10 @@ try {
     process.env[key] = join(scratch, key.toLowerCase() + '.json');
     await writeFile(process.env[key]!, '{}');
   }
+  // 【補足】モジュールのモック（対象を import する前に登録する必要がある）:
+  //   - child_process: クリップボードコマンド（pbcopy 等）の実行を記録したうえで例外にして阻止する
+  //   - clipboardUtils: 端末経由のクリップボード書き込み（OSC 52）も記録して失敗扱いにする
+  //   - slash-dispatch: スラッシュコマンド一覧を空にする
   mock.module('child_process', () => ({
     ...childProcess,
     execFile: (...args: unknown[]) => {
@@ -96,6 +123,11 @@ try {
     merged: { general: { vimMode: true } },
     setValue: () => {},
   } as unknown as LoadedSettings;
+  // 【補足】前半用のハーネス。同じ初期テキストで TextBuffer を 2 つ作る（ink: Ink 版の基準、owned: OpenTUI 版の所有者）。
+  // useLayoutEffect で毎回の描画後に owned の内容を textarea（native）へ投影する。
+  // キー入力は useKeyboard で受け、OpenTUI のキーイベントを Ink 形式に変換（toOriginalKey）して両方の useVim に渡し、
+  // 「そのキーを処理したか」の戻り値まで一致することを assert する。preventDefault で textarea 自身の既定処理は止める
+  // （止めないと textarea も文字を挿入して二重入力になる）。
   function Harness({ text }: { text: string }) {
     ink = useTextBuffer({
       initialText: text,
@@ -142,6 +174,11 @@ try {
     });
     await idle();
   };
+  // 【補足】same(): Ink 側と OpenTUI 側が一致しているかの中心的な検査。テキスト、textarea に投影された文字、
+  // コードポイント単位のカーソル位置、Vim モードの 4 点を比べる。
+  // mount(): ハーネスを作り直す（前のレンダラーは破棄し、カウンター類もリセット）。
+  // send(): 生のバイト列を端末入力として流し、count が指定されていれば、その数のキーイベントが解釈されるまで
+  //   最大 1 秒待ってから一致を検査する（一度に流した複数キーが、まとめて正しく分解されるかの確認）。
   const same = (label: string) => {
     assert.equal(adapter.text, ink.text, `${label}: text`);
     assert.equal(native.plainText, ink.text, `${label}: projected native text`);
@@ -185,6 +222,10 @@ try {
   };
 
   // Every production Vim adapter method is exercised, including no-op and line boundaries.
+  // 製品の Vim アダプターの全メソッドを実行する（何も起きない場合や行の境界のケースも含む）。
+  // 【補足】各操作について: 2 行目の '甲' の直後にカーソルを置いて操作 → 一致確認 → undo → 一致確認 → redo → 一致確認。
+  // 33 個の操作（PASS メッセージの「33 Vim actions」）。redo だけ adapter ではなく owned に直接行っているのは、
+  // アダプターと所有者が同じ undo 履歴を共有していることを確かめるため【推測】。
   const actions: Array<[string, (buffer: VimBuffer) => void]> = [
     ['dw', (b) => b.vimDeleteWordForward(2)],
     ['db', (b) => b.vimDeleteWordBackward(2)],
@@ -240,6 +281,9 @@ try {
     });
     same(`${label} redo`);
   }
+  // 【補足】キー列の解釈の検査。[初期テキスト, 入力キー列, 期待テキスト, 期待カーソル列]。
+  // 数値前置（2dw）、繰り返し（.）、文字検索の繰り返し（fx;）、挿入→ESC を、まとめて一度に送る場合と
+  // 1 文字ずつ送る場合（paced）の両方で試し、結果が同じであること、送信やクリップボード操作が起きないことを確かめる。
   for (const [seed, bytes, text, col] of [
     ['one two three', '2dw', 'three', 0],
     ['one two three four five', '2dw.', 'five', 0],
@@ -261,6 +305,9 @@ try {
       );
     }
   }
+  // 【補足】次の 1 文字を待つコマンド（r: 置換、f/F/t/T: 文字検索）の直後の Enter は、その「1 文字」として
+  // 消費され、送信にならないこと。ESC で待ち状態を抜けた後の Enter で初めて送信されることを確かめる。
+  // 送信後もテキストが 'pending' のまま残るのは、ハーネスには送信を受理してクリアする役（admission owner）が居ないため。
   for (const command of ['r', 'f', 'F', 't', 'T']) {
     await mount('pending');
     await send(command + '\r', 2);
@@ -275,6 +322,7 @@ try {
       'admission owner alone clears the draft',
     );
   }
+  // 【補足】空にしてから dd した場合の undo が、空 → 'base' の順に 1 段ずつ戻ること。
   await mount('base');
   await change(() => {
     ink.setText('');
@@ -290,6 +338,7 @@ try {
     same('empty dd undo');
     assert.equal(adapter.text, expected);
   }
+  // 【補足】行頭（Ctrl+A = \x01）での Backspace（\x7f）は何も削除せず、undo 履歴の 1 段も消費しないこと。
   await mount('base');
   await send('iX', 2);
   assert.equal(
@@ -307,6 +356,9 @@ try {
   });
   same('origin Backspace does not occupy an undo step');
   assert.equal(adapter.text, 'base');
+  // 【補足】INSERT モードでの Unicode と制御キーの検査。[入力（文字列か分割した配列）, 解釈されるキーイベント数]。
+  // 全角・絵文字・結合文字（e + \u0301）・ZWJ で結合した家族の絵文字（👨‍👩‍👧‍👦、7 コードポイント）、
+  // Ctrl+A/E/K/U/X/W、Backspace、Alt+d（\x1bd）、Ctrl+← などを送り、イベント数と、undo 後の一致を確かめる。
   for (const [bytes, count] of [
     ['i甲🙂e\u0301\x1b', 6],
     ['i甲🙂e\u0301Z', 6],
@@ -333,6 +385,7 @@ try {
       assert.equal(decoded, count, 'complete Unicode sequence event count');
     }
     // Native receives the real decoded event once; unrecognized controls are consumed.
+    // ネイティブ側は実際に解釈されたイベントを 1 回だけ受け取る。認識できない制御キーは消費される（無視される）。
     await change(() => {
       ink.undo();
       adapter.undo();
@@ -340,6 +393,11 @@ try {
     same('INSERT undo');
   }
   // Real composer owner: the native default handler must not insert/delete twice.
+  // ここからは本物の入力欄（composer）を所有者として使う。ネイティブの既定ハンドラーが挿入/削除を二重に行ってはならない。
+  // 【補足】Composer は製品の構成（useVim + createVimBuffer + OpenTuiInputPrompt）を再現したコンポーネント。
+  // テストから操作するため、Vim の切り替え・フォーカス・モーダル表示・内部バッファの取得関数を外側の変数に公開している。
+  // modal=true のときは入力欄の代わりに 'Owned modal' を表示し、入力欄をアンマウントする（ダイアログ表示中の再現）。
+  // onSubmit は accepted に記録し、admit の値（受理するか）を返す。
   await act(async () => ui!.renderer.destroy());
   const { OpenTuiInputPrompt } = await import(
     '../src/ui/opentui/input-prompt.js'
@@ -405,6 +463,7 @@ try {
     (node): node is TextareaRenderable => node instanceof TextareaRenderable,
   )!;
   assert(native);
+  // 【補足】composerInput(): 生入力を流し、文字数ぶんのキーイベントが解釈されるまで最大 1 秒待つ。
   const composerInput = async (bytes: string) => {
     const target = decoded + [...bytes].length;
     await change(() => {
@@ -417,6 +476,12 @@ try {
     }
     assert.equal(decoded, target, 'real composer decoded input');
   };
+  // 【補足】送信と所有権の検査:
+  //   1. NORMAL モードの Enter で送信されるが、受理されなければ（admit=false）下書きは残る
+  //   2. NORMAL モードの生 Backspace は Vim の解釈器が処理する（文字は消えない）
+  //   3. 'r' の直後の Enter は置換文字として消費され、送信されない
+  //   4. INSERT モードの Backspace は 1 文字だけ消す（二重削除しない）
+  //   5. 受理された送信（admit=true）のときだけ入力欄がクリアされる
   await composerInput('ione two three');
   await composerInput('\x1b');
   await composerInput('02dw\r');
@@ -447,6 +512,10 @@ try {
   await composerInput('\r');
   assert.deepEqual(accepted, ['three', 'threex']);
   assert.equal(native.plainText, '', 'only successful admission clears');
+  // 【補足】モーダルをまたいだ状態保持の検査: yw（ヤンク）は OS クリップボードへの書き込みも試みる（モックで阻止）。
+  // 数値前置 '2' を入力した状態でモーダルを開くと入力欄はアンマウントされ、参照も残らないこと、モーダル中のキーは
+  // Vim に届かないことを確かめる。モーダルを閉じた後、数値前置（2w → 2 単語移動）、ドット繰り返し（.）、
+  // 内部のヤンクレジスタ（P で貼り付け）が保たれ、貼り付けに OS のクリップボードを使わないことを確かめる。
   await composerInput('ione two three');
   await composerInput('\x1b');
   await composerInput('0yw');
@@ -503,6 +572,10 @@ try {
     'paste uses retained register, not OS',
   );
 
+  // 【補足】結合文字を含む入力でのカーソルの扱い。'甲🙂é'（é は e + 結合アクセント）は 4 コードポイントだが、
+  // 表示上は 5 セル（全角 2 + 絵文字 2 + é 1）。所有者のカーソルはコードポイント単位（[0, 4]）、
+  // textarea はセル単位（col 5）で持つ。続けて Z 入力 / ESC + x（結合アクセントだけ削除）/ ESC + aZ を行い、
+  // テキストとコードポイント単位のカーソルが正確であること、u（undo）で元に戻ることを確かめる。
   for (const [suffix, expected, cursor] of [
     ['Z', '甲🙂e\u0301Z', 5],
     ['\x1bx', '甲🙂e', 3],
@@ -539,11 +612,15 @@ try {
     await composerInput('u');
     assert.equal(native.plainText, '甲🙂e\u0301');
     // Undo restores the existing Ink snapshot, not a display-derived caret.
+    // undo は表示から逆算したカーソルではなく、Ink 側に保存済みのスナップショットを復元する。
     assert.deepEqual(getComposerBuffer()!.cursor, [
       0,
       suffix === '\x1bx' ? 3 : 4,
     ]);
   }
+  // 【補足】ZWJ で結合した家族の絵文字はコードポイントでは 7 つだが、textarea では 1 つの文字（2 セル）として扱う。
+  // 続いて Vim モードを実行中に切り替え（hot toggle）ても、通常入力・Ctrl+Z の undo が同じ所有者で動き、
+  // textarea が作り直されない（同じオブジェクトのまま）ことを確かめる。
   await change(() => getComposerHandle()!.setText(''));
   await composerInput('i👨‍👩‍👧‍👦');
   assert.deepEqual(getComposerBuffer()!.cursor, [0, 7]);
@@ -583,6 +660,9 @@ try {
     assert.equal(await toggleVim(), false);
   });
 
+  // 【補足】ここから Vim 無効の状態で、キーボードによる範囲選択（Shift+矢印 / Shift+End）を検査する。
+  // 選択中に文字を入力すると選択範囲が置き換わり、その置き換えが Ctrl+Z の 1 回で戻ること、
+  // 所有者側（getComposerBuffer）のテキストも一致していることを確かめる。
   await change(() => getComposerHandle()!.setText('abcd'));
   await change(() => ui!.mockInput.pressKey('HOME'));
   await change(() => ui!.mockInput.pressArrow('right', { shift: true }));
@@ -606,6 +686,8 @@ try {
   );
   const beforeRedo = decoded;
   // Legacy mock input drops Shift for Ctrl+letters; CSI-u preserves it.
+  // 従来形式の模擬入力では Ctrl+文字 の Shift が落ちてしまう。CSI-u 形式なら Shift が保たれる。
+  // 【補足】\x1b[122;6u は CSI-u（kitty キーボードプロトコル）で「文字コード 122 ('z')、修飾 6 (Ctrl+Shift)」= Ctrl+Shift+Z（やり直し）。
   await change(() => {
     ui!.renderer.stdin.emit('data', Buffer.from('\x1b[122;6u'));
   });
@@ -633,6 +715,7 @@ try {
   assert.equal(native.plainText, 'abcd', 'full-line replacement is one undo');
   assert.equal(getComposerBuffer()!.text, 'abcd');
 
+  // 【補足】Shift+→ 1 回で選択されるのは「見た目の 1 文字」丸ごと（全角 1 文字や、e + 結合アクセント）であること。
   for (const [text, selected, replaced] of [
     ['甲乙', '甲', 'Z乙'],
     ['e\u0301x', 'e\u0301', 'Zx'],
@@ -652,6 +735,8 @@ try {
     assert.equal(getComposerBuffer()!.text, text);
   }
 
+  // 【補足】マウス操作: クリック位置が所有者のカーソルに反映されること、ドラッグで選択した範囲が
+  // 貼り付けで 1 回だけ置き換わることを確かめる。
   await change(() => getComposerHandle()!.setText('abcd'));
   await act(async () => {
     await ui!.mockMouse.click(native.x + 1, native.y);
@@ -682,6 +767,9 @@ try {
   await composerInput('Z');
   assert.equal(native.plainText, '甲🙂e\u0301Zcd');
 
+  // 【補足】フォーカスが無い入力欄はキー入力で編集されないこと。マウスホイールでのスクロールは、
+  // 1 行しかなければカーソルを動かさず（結合文字の手前という論理位置も保つ）、複数行なら実際にカーソルが動き、
+  // 次の入力はその位置に入ること。リサイズしてもコードポイント単位のカーソルが変わらないことを確かめる。
   await change(() => getComposerHandle()!.setText('unchanged'));
   await change(() => setFocus(false));
   await change(() => ui!.mockInput.pressKey('X'));
@@ -745,6 +833,15 @@ try {
   await composerInput('Z');
   assert.equal(native.plainText, '甲🙂e\u0301'.repeat(20) + 'Z');
 
+  // 【補足】大きな貼り付け（1500 文字）の検査。入力欄には本文の代わりにプレースホルダー
+  // '[Pasted Content 1500 chars]'（2 つ目以降は ' #2' 等の番号付き）が表示され、送信時にはモデル向けに
+  // <clipboard-paste> で囲んだ本文と注意書き（プロンプトインジェクション対策の説明文）に展開される。
+  // expectedModelPaste() はその展開後の期待値。文字列は製品側（input-prompt.tsx）と完全一致する必要がある。
+  // Vim 無効 / 有効（INSERT）の両方で、以下を確かめる:
+  //   - 通常の Backspace は 1 文字だけ消す。プレースホルダーの直後の Backspace はプレースホルダー全体を 1 回で消す
+  //   - 2 つ目だけ消すと番号 #2 が空き、次の貼り付けで再利用される。全部消した後の Enter は送信しない
+  //   - 範囲選択がある場合は、プレースホルダー削除より選択範囲の削除が優先される
+  //   - NORMAL モードの Backspace は Vim が処理し、文字を消さない
   const expectedModelPaste = (letter: string) =>
     [
       '<clipboard-paste>',
@@ -830,6 +927,10 @@ try {
       assert.equal(native.plainText, 'keep', 'NORMAL still owns Backspace');
     }
   }
+  // 【補足】プレースホルダーの番号が再利用されても、undo/redo で戻した版の本文が正しく送信されることの検査。
+  // 'a' を貼って消し、'b' を貼る（同じ番号のプレースホルダーになる）→ u で空、もう一度 u で 'a' の版に戻る。
+  // expected='a' はそのまま送信して 'a' 本文になること、expected='b' は Vim を切って Ctrl+Shift+Z で 2 回やり直し、
+  // 'b' の版に戻ってから送信して 'b' 本文になることを確かめる（同じ見た目のトークンでも履歴の版ごとに本文が違う）。
   admit = false;
   for (const expected of ['a', 'b']) {
     if (getComposerMode() !== 'NORMAL') await composerInput('\x1b');
@@ -880,6 +981,8 @@ try {
       'actual submission uses this history version, not the reused token',
     );
   }
+  // 【補足】Ctrl+C（入力欄のクリア）や受理された送信の後でも、Ctrl+Z で戻したプレースホルダーを送信すると
+  // 元と同じ本文に展開されることを確かめる（クリア・送信で貼り付け本文の対応表が失われていないこと）。
   await change(() => getComposerHandle()!.setText(''));
   await change(() => ui!.mockInput.pasteBracketedText('c'.repeat(1500)));
   await change(() => ui!.mockInput.pressKey('c', { ctrl: true }));
@@ -916,6 +1019,8 @@ try {
     'explicit undo of accepted submit restores its exact payload',
   );
 } catch (error) {
+  // 【補足】失敗時は画面を出力して原因を残す。後片付け（レンダラー破棄・一時ディレクトリ削除）は
+  // 1 つが失敗しても他を続け、その失敗もメッセージに追記する。最後に環境変数を復元してから失敗を投げる。
   if (ui) console.error(ui.captureCharFrame());
   failure = error;
 } finally {

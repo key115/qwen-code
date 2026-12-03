@@ -20,6 +20,10 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: ManagedAgentStore（セッション・ターン・イベントを DB に保存する中核クラス）が、
+// JVM のデフォルトロケールに左右されずにステータス文字列を正規化できることを検証する回帰テスト。
+// Java の String.toLowerCase() は引数なしだとデフォルトロケールを使うため、トルコ語では
+// 「I」が点なしの「ı」になる、という有名な落とし穴（Turkish I problem）を対象にしている。
 class ManagedAgentStoreLocaleTest {
     // Under a Turkish/Azeri default locale the default-locale fold turns
     // "FAILED" into "faıled", missing the switch arms and persisting the
@@ -29,6 +33,13 @@ class ManagedAgentStoreLocaleTest {
     // プロトコルトークンの大小文字変換には Locale.ROOT を使う必要がある。
     @Test
     void foldsHarnessStatusesWithTheRootLocaleUnderATurkishDefault() {
+        // 【補足】手順:
+        // 1. MySQL 互換モードの H2 インメモリ DB を毎回ユニーク名で作り、本番と同じスキーマを初期化する。
+        // 2. セッション作成コマンドとターン投入（SUBMIT）コマンドを登録する。
+        // 3. デフォルトロケールを tr_TR に切り替えた状態で、status=FAILED（大文字）のツール呼び出し更新イベントを
+        //    追加し、materializeNextBatch でイベントを ma_message テーブルへ反映（具体化）させる。
+        // 4. ロケールは finally で必ず元に戻す（他テストへの影響防止）。
+        // 5. 保存された item_status が "failed"（ASCII の小文字）になっていることを確認する。
         JdbcDataSource source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:locale-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE"

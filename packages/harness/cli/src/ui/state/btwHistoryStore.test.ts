@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/state/btwHistoryStore.ts の BtwHistoryStore（/btw 横道質問の状態ストア）のテスト。
+// 実際の LLM 呼び出し（core の runSideQuestion）は使わず、コンストラクタに差し込める runner を
+// 「呼ばれたら Promise を保留し、テストが手動で resolve/reject する」フェイクに置き換えている。
+// これにより、ストリーミング途中・再試行中・キャンセル後の遅延回答など、タイミング依存の状況を決定的に再現できる。
 import { describe, expect, it, vi } from 'vitest';
 import type {
   QueryEvent,
@@ -13,12 +17,15 @@ import type {
 } from '@qwen-code/core';
 import { BTW_HISTORY_LIMIT, BtwHistoryStore } from './btwHistoryStore.js';
 
+// 【補足】runner が受け取った引数と、その Promise を外から完了させる関数の組。calls[n] が n 回目の ask に対応する。
 interface PendingCall {
   params: SideQuestionParams;
   resolve: (result: SideQuestionResult) => void;
   reject: (error: unknown) => void;
 }
 
+// 【補足】ストアとフェイク runner を作る。now は現在時刻を返す関数で、再試行予定時刻（retryAt）の計算を固定値にするために差し替え可能。
+// `1_000` の `_` は数値の桁区切り（Java と同じ書き方）。
 function createStore(now: () => number = () => 1_000) {
   const calls: PendingCall[] = [];
   const runner = vi.fn(
@@ -30,6 +37,7 @@ function createStore(now: () => number = () => 1_000) {
   return { store: new BtwHistoryStore(runner, now), runner, calls };
 }
 
+// 【補足】runSideQuestion の戻り値を模したオブジェクトを作る。synthetic=true は「API エラー等で実回答ではなく合成された文言」を表す。
 function result(textContent: string, synthetic = false): SideQuestionResult {
   return {
     textContent,
@@ -38,6 +46,7 @@ function result(textContent: string, synthetic = false): SideQuestionResult {
   };
 }
 
+// 【補足】ストリーミング中に届くテキスト差分イベント（content_block_delta / text_delta）を作る。
 function textDelta(text: string): QueryEvent {
   return {
     type: 'stream_event',
@@ -49,6 +58,7 @@ function textDelta(text: string): QueryEvent {
   };
 }
 
+// 【補足】API が 429（レート制限）を返し、delayMs 後に再試行することを知らせる system イベントを作る。
 function apiRetry(delayMs: number): QueryEvent {
   return {
     type: 'system',
@@ -63,9 +73,12 @@ function apiRetry(delayMs: number): QueryEvent {
   } as unknown as QueryEvent;
 }
 
+// 【補足】setImmediate を待つことで、resolve 済み Promise の then 処理（マイクロタスク）をすべて流し切ってから検証に進む。
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 describe('BtwHistoryStore', () => {
+  // 【補足】回答が 1 回だけ exchanges に記録され、次の質問で history としてモデルへ渡ることを検証する。
+  // model を指定していないので params に model プロパティが含まれない（セッションの既定モデルを使う）ことも確認する。
   it('records an answer once and threads it into the next question', async () => {
     const { store, calls } = createStore();
 
@@ -100,6 +113,8 @@ describe('BtwHistoryStore', () => {
     expect(calls[1].params).not.toHaveProperty('model');
   });
 
+  // 【補足】合成回答（API エラー文言）・空白だけの回答・失敗した要求は、次の質問の文脈（exchanges）に混ぜない。
+  // 混ぜるとエラー文言などがモデルへの会話履歴として送られてしまう。outcome の種類は正しく区別して残す。
   it('keeps synthetic, empty and failed outcomes out of history', async () => {
     const { store, calls } = createStore();
 
@@ -132,6 +147,11 @@ describe('BtwHistoryStore', () => {
     expect(outcomeOf(failedId)).toEqual({ kind: 'failed', error: 'boom' });
   });
 
+  // 【補足】ストリーミング文字列の巻き戻し処理を検証する。流れ:
+  // 1. 'Hello ' を受信後に request_start（2 回目の API 呼び出し開始）→ 'partial' を受信。
+  // 2. result_text_reset が来たら、直近の呼び出し分（'partial'）だけ捨てて 'Hello ' に戻す。
+  // 3. 'again' 受信後に api_retry が来たら、その呼び出し分も捨て、retry 情報（retryAt = now + 遅延）を記録する。
+  // 4. 次のテキストが届いたら再試行は終わったとみなし retry を null に戻す。
   it('streams text, rolls back retried calls and clears retry state', () => {
     let now = 1_000;
     const { store, calls } = createStore(() => now);
@@ -166,6 +186,8 @@ describe('BtwHistoryStore', () => {
     expect(request()?.retry).toBeNull();
   });
 
+  // 【補足】abort() で実行中の要求を中断すると AbortSignal が aborted になり、途中テキストが消え、
+  // 後から届いた回答は無視されて outcome は 'cancelled' のままになることを検証する。
   it('cancels a running request and ignores its late answer', async () => {
     const { store, calls } = createStore();
     const id = store.ask('q', {
@@ -185,6 +207,8 @@ describe('BtwHistoryStore', () => {
     expect(requests[0].outcome).toEqual({ kind: 'cancelled' });
   });
 
+  // 【補足】同じセッション ID の再バインドでは履歴を保つが、別セッション（/clear や /new 相当）に変わると
+  // 実行中の要求を中断し、履歴も要求も全部破棄する。古いセッションの回答が新セッションに紛れ込まないため。
   it('drops history and late answers when the session changes', async () => {
     const { store, calls } = createStore();
     store.bindSession('session-a');
@@ -209,6 +233,8 @@ describe('BtwHistoryStore', () => {
     expect(store.getSnapshot()).toEqual({ exchanges: [], requests: [] });
   });
 
+  // 【補足】reset() 後に、古い要求から遅れて届いたイベント・再試行・回答が新しい状態を一切変えないこと
+  // （スナップショットが同じ参照のまま＝更新通知もない）を検証する。
   it('ignores old events and completions while a new session request runs', async () => {
     const { store, calls } = createStore();
     store.ask('old question', {
@@ -233,6 +259,7 @@ describe('BtwHistoryStore', () => {
     expect(calls[1].params.signal?.aborted).toBe(true);
   });
 
+  // 【補足】BTW_HISTORY_LIMIT を超えたら古いものから捨て、最新の上限件数だけ残す（モデルに送る文脈が際限なく増えないように）。
   it('caps history at the most recent exchanges', async () => {
     const { store, calls } = createStore();
     for (let index = 0; index < BTW_HISTORY_LIMIT + 3; index += 1) {
@@ -250,6 +277,7 @@ describe('BtwHistoryStore', () => {
     expect(requests).toHaveLength(BTW_HISTORY_LIMIT);
   });
 
+  // 【補足】removeExchanges() は指定 ID のやり取りだけ削除する（BtwDialog の x キー操作に対応）。
   it('removes only the given exchanges', async () => {
     const { store, calls } = createStore();
     const first = store.ask('first', {
@@ -271,6 +299,8 @@ describe('BtwHistoryStore', () => {
     ]);
   });
 
+  // 【補足】引数なしの /btw で再表示する対象を選ぶ getReopenTargetId() の検証。実行中の要求があればそれを優先し、
+  // なければ最後に回答済みの要求を返す。
   it('reopens the newest running request before the last answer', async () => {
     const { store, calls } = createStore();
     expect(store.getReopenTargetId()).toBeUndefined();

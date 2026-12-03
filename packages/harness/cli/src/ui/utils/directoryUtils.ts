@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ディレクトリパスの扱いに関するユーティリティ。
+//   - expandHomeDir: "~" や "%userprofile%" をホームディレクトリに展開する
+//   - getDirectorySuggestions: 入力途中のパスからディレクトリ名の補完候補を返す
+//   - batchAddDirectories: 複数のディレクトリをワークスペース（エージェントが読み書きできる範囲）に追加する
+// 主な利用元: hooks/useIncludeDirsTrust.tsx、components/MultiFolderTrustDialog.tsx。
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { opendir } from 'node:fs/promises';
@@ -14,9 +19,12 @@ import {
   type WorkspaceContext,
 } from '@qwen-code/core';
 
+// 【補足】候補は最大 50 件。並べ替えてから上位を返すため、列挙はその 3 倍（150 件）まで集めて打ち切る。
 const MAX_SUGGESTIONS = 50;
 const MATCH_BUFFER_MULTIPLIER = 3;
 
+// 【補足】"~" / "~/..." はホームディレクトリに、Windows 風の "%USERPROFILE%..."（大文字小文字は無視）も展開する。
+// 最後に path.normalize で "a/./b" や重複区切りを整える。"~user" のような他ユーザーの表記は展開しない。
 export function expandHomeDir(p: string): string {
   if (!p) {
     return '';
@@ -30,6 +38,8 @@ export function expandHomeDir(p: string): string {
   return path.normalize(expandedPath);
 }
 
+// 【補足】searchDir: 実際に中身を列挙するディレクトリ。filter: 候補を絞り込む名前の先頭部分。
+// resultPrefix: 候補を返すときに頭に付ける、ユーザーが入力したままの親パス部分（"~" を展開前の表記で保つため）。
 interface ParsedPath {
   searchDir: string;
   filter: string;
@@ -37,6 +47,10 @@ interface ParsedPath {
   resultPrefix: string;
 }
 
+// 【補足】例:
+//   "src/co" → searchDir = "src", filter = "co", resultPrefix = "src/"
+//   "src/"   → searchDir = "src", filter = "",   resultPrefix = "src/"
+//   "~do"    → searchDir = ホーム, filter = "do", resultPrefix = "~/"（Windows では "~\"）
 function parsePartialPath(partialPath: string): ParsedPath {
   const isHomeExpansion = partialPath.startsWith('~');
   const expandedPath = expandHomeDir(partialPath || '.');
@@ -113,6 +127,9 @@ export async function getDirectorySuggestions(
     const matches: string[] = [];
     const filterLower = filter.toLowerCase();
     const showHidden = filter.startsWith('.');
+    // 【補足】opendir + for await...of は、ディレクトリの項目を 1 件ずつ非同期に読み出す方法。
+    // 全件を一度に配列に読み込む readdir と違い、巨大なディレクトリでも途中で打ち切れる。
+    // finally で必ずディレクトリハンドルを閉じる（Java の try-with-resources に相当）。
     const dir = await opendir(searchDir);
 
     try {
@@ -147,6 +164,7 @@ export async function getDirectorySuggestions(
       .slice(0, MAX_SUGGESTIONS)
       .map((name) => resultPrefix + name + userSep);
   } catch {
+    // 【補足】権限エラーなどが起きても補完機能を止めないよう、例外は握りつぶして空の候補を返す。
     return [];
   }
 }
@@ -162,6 +180,8 @@ export interface BatchAddResult {
  */
 // 複数のディレクトリをワークスペースのコンテキストへまとめて追加する。
 // パスの展開とエラーの整形を扱う。
+// 【補足】実際の追加と検証（存在確認など）は core の WorkspaceContext.addDirectories が行い、
+// 成功したパス（added）と失敗（failed）を返す。ここでは失敗を表示用のエラーメッセージ文字列に変換する。
 export function batchAddDirectories(
   workspaceContext: WorkspaceContext,
   paths: string[],

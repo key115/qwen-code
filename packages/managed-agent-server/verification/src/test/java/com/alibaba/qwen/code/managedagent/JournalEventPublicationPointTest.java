@@ -34,6 +34,17 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: セッションジャーナルのコミット後に、コミット済みレコードがイベント転送
+// （JournalEventTransport）へ「1 回だけ」渡されることを検証する。
+// 呼び出し経路は 内部 API transactions:commit → persistence モジュールの JournalCommit →
+// publishJournalAfterCommit() → JournalEventTransport.publishCommitted()（本番実装は adapters の
+// LiteTopicEventTransport、メッセージキューへ配信）。
+// 確認したいことは 2 つ:
+//   1. 初回コミット（replayed=false）ではコミット済みのレコードのバイト列がそのまま転送される。
+//   2. 同じトランザクションを再送した場合（replayed=true、冪等な再実行）は転送しない。
+//      再送のたびに配信すると、購読側に同じイベントが重複して届いてしまう。
+// DB は H2 の MySQL 互換モード（インメモリ）、HTTP は MockMvc（実ソケットを使わない Spring の疑似 HTTP 呼び出し）を使う。
+
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:publication-point;MODE=MySQL;"
                 + "DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
@@ -68,9 +79,15 @@ class JournalEventPublicationPointTest {
     // mapping of the published record is covered by LiteTopicEventTransportTest.
     // ここでは代替実装でストア側の引き渡しを検証する。公開されたレコードを LiteTopic にマッピングする
     // 処理は LiteTopicEventTransportTest で確認する。
+    // 【補足】@MockitoBean は Spring コンテキスト内の該当 Bean を Mockito のモックに差し替える。
+    // これにより実際のメッセージキューなしで「publishCommitted が何回・何の引数で呼ばれたか」を検証できる。
     @MockitoBean
     private JournalEventTransport journalEventTransport;
 
+    // 【補足】手順: (1) ma_session に SQL で直接セッション行を作る → (2) writers:acquire で書き手リースを取る
+    // → (3) genesis トランザクションをコミットし転送 1 回を確認 → (4) 同じ内容を再コミットし、
+    // replayed=true かつ転送回数が 1 回のままであることを確認する。
+    // TOKEN は任意の文字列だが、この構成は binding-key 未設定（unbound）なので最初の書き手のトークンとして受け付けられる。
     @Test
     void publishesTheCommittedJournalAfterCommitButNotOnReplay()
             throws Exception {
@@ -105,6 +122,7 @@ class JournalEventPublicationPointTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.replayed").value(false));
 
+        // 【補足】ArgumentCaptor でモックに渡された引数を取り出し、RECORDS と完全一致することを確認する。
         ArgumentCaptor<byte[]> published =
                 ArgumentCaptor.forClass(byte[].class);
         verify(journalEventTransport).publishCommitted(published.capture());
@@ -134,6 +152,9 @@ class JournalEventPublicationPointTest {
                 .put("leaseMillis", 60_000);
     }
 
+    // 【補足】セッション最初のトランザクション（genesis）の要求本文を組み立てる。
+    // RECORDS（2 行の JSONL）を Base64 化して送り、その SHA-256 を recordDigest/contentDigest に入れる。
+    // さらにコンテキスト用リソース（managed-context）を 1 件添付する。イベントは 0 件。
     private ObjectNode genesisRequest() {
         byte[] resourceBytes = "pubpoint-context"
                 .getBytes(StandardCharsets.UTF_8);

@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: cronTasksFile.ts（永続 cron タスクファイル `scheduled_tasks.json` の
+// 読み書き・検証・ロック・削除墓標 `.deletions`）の単体テスト。
+// - 実ファイルシステムを使い、Storage.setRuntimeBaseDir() で保存先を一時ディレクトリへ差し替える
+//   （本物の ~/.qwen を汚さないため）。
+// - node:fs/promises の access / rename だけをフック可能なラッパーに差し替え、
+//   「チェックとリネームの隙間に別プロセスが割り込む」競合状態を決定的に再現する。
+// - 検証の柱: (1) 壊れたファイルを空扱いせず例外にする fail-closed の読み取り、
+//   (2) 実行履歴リング（runs）の純粋関数、(3) ロックによる直列化と古いロックの奪取、
+//   (4) 削除世代（deletion generation）の観測と、それが失われた場合の検出。
+// 実装の呼び出し元は cronScheduler.ts や packages/cli/src/serve/routes/scheduled-tasks.ts。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -27,19 +37,26 @@ import {
 import { Storage } from '../config/storage.js';
 import { getProjectHash } from '../utils/paths.js';
 
-/** Writes `raw` to `file`, creating its parent dir. */
+/** Writes `raw` to `file`, creating its parent dir. （`raw` を `file` に書き込む。親ディレクトリも作成する） */
 async function seedFile(file: string, raw: string): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, raw);
 }
 
-/** Seeds the on-disk tasks file directly, creating its (now hashed) dir. */
+/** Seeds the on-disk tasks file directly, creating its (now hashed) dir. （タスクファイルを直接仕込む。保存先はプロジェクトのハッシュ名ディレクトリ） */
 const seedTasksFile = (projectRoot: string, raw: string) =>
   seedFile(getCronFilePath(projectRoot), raw);
 
 // Hook for the stale-lock race test: runs just before the implementation
 // renames a stale update lock aside, so a test can interleave a competing
 // takeover between the stat and the rename. Pass-through while null.
+//
+// 日本語
+// 古いロックの競合テスト用フック: 実装が古い更新ロックを脇へ rename する直前に呼ばれるので、
+// テストは stat と rename の間に「別プロセスによるロック奪取」を割り込ませられる。null の間は素通し。
+// 【補足】vi.hoisted() を使うのは、vi.mock() のファクトリーがファイル先頭へ巻き上げ（hoist）られて
+// import より先に実行されるため。通常の const だとファクトリー実行時点でまだ初期化されていない。
+// accessHook も同様で、removeCronTasks がファイル存在確認（access）した直後に割り込むために使う。
 const renameHook = vi.hoisted(() => ({
   current: null as ((src: string) => Promise<void>) | null,
 }));
@@ -47,6 +64,9 @@ const accessHook = vi.hoisted(() => ({
   current: null as ((target: string) => Promise<void>) | null,
 }));
 
+// 【補足】node:fs/promises をモジュールごとモックするが、access と rename 以外は本物
+// （importOriginal で取得した actual）をそのまま使う部分モック。フックが設定されていれば
+// 本物の処理の前に await し、テスト側が任意のタイミングで割り込めるようにしている。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
@@ -65,6 +85,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
+// 【補足】テスト用の最小限の有効なタスクを作るファクトリー。overrides で一部フィールドだけ上書きする。
+// Partial<T> は「T の全プロパティを省略可能にした型」（Java には無い TypeScript のユーティリティ型）。
 function makeTask(overrides?: Partial<DurableCronTask>): DurableCronTask {
   return {
     id: 'test001',
@@ -85,9 +107,15 @@ describe('cronTasksFile', () => {
     // Durable tasks live under the user runtime dir, not the working tree.
     // Redirect that base into the test temp dir so the per-project hash dir
     // lands under tmpDir instead of the real ~/.qwen.
+    //
+    // 日本語
+    // 永続タスクは作業ツリーではなくユーザーの実行時ディレクトリに置かれる。その基準を
+    // テスト用一時ディレクトリへ差し替え、プロジェクトごとのハッシュ名ディレクトリが本物の ~/.qwen
+    // ではなく tmpDir 配下にできるようにする。
     Storage.setRuntimeBaseDir(tmpDir);
   });
 
+  // 【補足】フックと保存先の差し替えを毎回元に戻し、テスト間で状態が漏れないようにする。
   afterEach(async () => {
     renameHook.current = null;
     accessHook.current = null;
@@ -95,6 +123,7 @@ describe('cronTasksFile', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】ID だけ違うタスク群を書き込む／読み出して ID 一覧を返す小さなヘルパー。
   const writeIds = (...ids: string[]) =>
     writeCronTasks(
       tmpDir,
@@ -102,6 +131,9 @@ describe('cronTasksFile', () => {
     );
   const readIds = async () => (await readCronTasks(tmpDir)).map((t) => t.id);
 
+  // 【補足】タスクファイルがプロジェクトの作業ツリー内ではなく、ユーザーの実行時ディレクトリ
+  // （~/.qwen/tmp/<project-hash>/）に置かれることを検証。リポジトリにコミットされて
+  // プロンプトインジェクションの入口になるのを防ぐ設計の確認。
   describe('getCronFilePath', () => {
     it('resolves to the per-project runtime dir, not the working tree', () => {
       const file = getCronFilePath('/project');
@@ -113,11 +145,15 @@ describe('cronTasksFile', () => {
         ),
       );
       // Crucially, not in the project working tree.
+      // 重要: プロジェクトの作業ツリー内ではないこと。
       expect(file.startsWith('/project')).toBe(false);
       expect(file).not.toContain(`${path.sep}.qwen${path.sep}scheduled_tasks`);
     });
   });
 
+  // 【補足】削除墓標のキー（通常のタスク ID、`session:` 付きセッションキー、JSON 配列形式の
+  // 所有者キー、`legacy:` 付きキー）が互いに衝突しないことを検証。衝突すると、別のタスクの削除を
+  // 誤って「このタスクが削除された」と判定してしまう。
   describe('deletion guard ids', () => {
     it('does not collide ordinary, owner, session or tagged guards', () => {
       const composite = JSON.stringify(['session-a', 'shared']);
@@ -145,6 +181,8 @@ describe('cronTasksFile', () => {
     });
   });
 
+  // 【補足】readCronTasks の検証。正しいデータは往復（write → read）で同一になること、
+  // 不正なデータはファイル単位で例外にすること（一部だけ捨てて読み込まない）を確かめる。
   describe('readCronTasks', () => {
     const seedTask = (fields: object) =>
       seedTasksFile(tmpDir, JSON.stringify([{ ...makeTask(), ...fields }]));
@@ -175,6 +213,11 @@ describe('cronTasksFile', () => {
     // A file that exists but doesn't parse must throw, not read as an
     // empty schedule: [] would let a reload reconcile every loaded job
     // away and let the next write clobber the user's recoverable file.
+    //
+    // 日本語
+    // 存在するのにパースできないファイルは、空のスケジュールとして読まず例外にしなければならない:
+    // [] を返すと、リロード時に読み込み済みのジョブが全部削除扱いに整合（reconcile）され、
+    // 次の書き込みでユーザーが手で復旧できたはずのファイルを上書きしてしまう。
     it('throws for malformed JSON', async () => {
       await seedTasksFile(tmpDir, 'NOT JSON{{{');
       await expect(readCronTasks(tmpDir)).rejects.toThrow(/Malformed JSON/);
@@ -199,6 +242,10 @@ describe('cronTasksFile', () => {
       // JSON.parse turns -1e999 into -Infinity — typeof number, but it
       // poisons date math downstream (new Date(-Infinity).toISOString()
       // throws mid-load). Must be rejected like any other corrupt field.
+      //
+      // 日本語
+      // JSON.parse は -1e999 を -Infinity に変換する。typeof は number だが、後続の日付計算を壊す
+      // （new Date(-Infinity).toISOString() は読み込み途中で例外を投げる）。他の壊れたフィールドと同様に拒否する。
       const raw = (createdAt: string, lastFiredAt: string) =>
         `[{"id":"t1","cron":"* * * * *","prompt":"p","recurring":true,` +
         `"createdAt":${createdAt},"lastFiredAt":${lastFiredAt}}]`;
@@ -226,6 +273,8 @@ describe('cronTasksFile', () => {
         },
       }));
 
+    // 【補足】配送先（delivery）メタデータの不正パターン: channelName の位置が違う、未知の type（topic）、
+    // 未対応の threadId を含む。it.each は配列の各要素で同じテストを繰り返す（%# は要素番号）。
     it.each([
       {
         kind: 'channel',
@@ -251,7 +300,7 @@ describe('cronTasksFile', () => {
     });
 
     it('accepts legacy tasks with no name/enabled fields', async () => {
-      // A task written before the fields existed must still read back.
+      // A task written before the fields existed must still read back. （フィールド追加前に書かれたタスクも読めなければならない）
       const legacy = makeTask();
       await seedTasksFile(tmpDir, JSON.stringify([legacy]));
       const result = await readCronTasks(tmpDir);
@@ -259,6 +308,8 @@ describe('cronTasksFile', () => {
       expect(result[0]!.enabled).toBeUndefined();
     });
 
+    // 【補足】ゲート（gate: 発火前に実行して配信可否を決めるスクリプト）とその状態・実行履歴が
+    // 往復できること。withTaskGate は gate と同じ値を condition（古いバージョン向けのヒューズ）にも書く。
     it('round-trips a gate, its status and a gated run', async () => {
       const gated = withTaskGate(
         makeTask({
@@ -289,11 +340,16 @@ describe('cronTasksFile', () => {
       expect(taskHasLegacyCondition(gated)).toBe(false);
       // Removing the gate removes the fuse with it, so this version does not
       // withhold the task as legacy afterwards.
+      // ゲートを外すとヒューズ（condition）も一緒に外れるので、このバージョンがその後タスクを
+      // 旧形式として保留することはない。
       const cleared = withTaskGate(gated, undefined);
       expect(cleared).not.toHaveProperty('gate');
       expect(cleared).not.toHaveProperty('condition');
       // A fuse written by this version but read by an older one stays a
       // legacy condition there: a bare `condition` is still fail-closed here.
+      // このバージョンが書いたヒューズを古いバージョンが読むと旧前提条件として扱われる:
+      // gate の無い素の `condition` は、このバージョンでも安全側（発火しない）に倒される。
+      // 【補足】これにより古いバイナリへダウングレードしても、ゲートを無視して無条件に発火することがない。
       expect(
         taskHasLegacyCondition({
           ...makeTask(),
@@ -302,6 +358,7 @@ describe('cronTasksFile', () => {
       ).toBe(true);
     });
 
+    // 【補足】ゲート関連フィールドの不正値（空文字、非文字列、未知の結果値）はファイル全体の読み込みエラーになる。
     it.each([
       ['rejects an empty gate', { gate: '' }],
       ['rejects a non-string gate', { gate: 7 }],
@@ -325,6 +382,7 @@ describe('cronTasksFile', () => {
       await expect(readCronTasks(tmpDir)).rejects.toThrow();
     });
 
+    // 【補足】各フィールドの型違反（name が文字列でない、enabled が真偽値でない等）を一括で検証する。
     it.each([
       ['rejects a task whose name is not a string', { name: 123 }],
       ['rejects a task whose enabled is not a boolean', { enabled: 'yes' }],
@@ -357,6 +415,8 @@ describe('cronTasksFile', () => {
         ],
       }));
 
+    // 【補足】ルーティング ID が上限長を超える、または改行（制御文字）を含む場合は拒否する。
+    // 改行を許すとログや出力に偽の行（'qwen serve: forged'）を差し込めてしまうため。
     it.each(['modelServiceId', 'groupId'] as const)(
       'rejects an unsafe %s',
       async (field) => {
@@ -375,6 +435,11 @@ describe('cronTasksFile', () => {
       // non-per-run task. They are inert without per-run dispatch, so read
       // normalizes them away — the same normalization the PATCH route applies
       // on write — rather than making the whole schedule unreadable.
+      //
+      // 日本語
+      // バージョンのダウングレードや手編集で、per_run でないタスクにルーティング用フィールドが
+      // 取り残されることがある。per-run ディスパッチが無ければ効果が無いので、読み込み時に取り除いて
+      // 正規化する（PATCH ルートが書き込み時に行うのと同じ正規化）。スケジュール全体を読めなくはしない。
       await seedTask({
         sessionMode: 'persistent',
         modelServiceId: 'qwen-max(openai)',
@@ -390,6 +455,8 @@ describe('cronTasksFile', () => {
 
     // 129–256 characters: session creation always allowed these, so the task
     // file must too, or a valid session model id could never be scheduled.
+    // 129〜256 文字: セッション作成では以前からこの長さを許していたので、タスクファイルも許さなければ
+    // 有効なセッションのモデル ID がスケジュールできなくなる。
     it('accepts a routing id within the shared session cap', () =>
       expectRoundTrip({
         sessionMode: 'per_run',
@@ -415,7 +482,7 @@ describe('cronTasksFile', () => {
     it('rejects a run entry with a non-finite/absent timestamp', async () => {
       await seedTask({ runs: [{ kind: 'scheduled' }] });
       await expectInvalidEntry();
-      // -Infinity (from -1e999) is typeof number but not finite — must reject.
+      // -Infinity (from -1e999) is typeof number but not finite — must reject. （-1e999 由来の -Infinity は number 型だが有限でないので拒否する）
       await seedTasksFile(
         tmpDir,
         `[{"id":"t1","cron":"* * * * *","prompt":"p","recurring":true,` +
@@ -431,10 +498,14 @@ describe('cronTasksFile', () => {
       }));
   });
 
+  // 【補足】実行履歴リング（runs）に 1 件追加する純粋関数 appendCronRun の検証:
+  // 時刻順の挿入、undefined を空配列扱い、入力を変更しない（イミュータブル）、上限 MAX_TASK_RUNS で古い順に捨てる。
   describe('appendCronRun', () => {
     it('keeps the ring in time order when an older slot is booked late', () => {
       // A gated fire is booked when its gate settles, under its own slot,
       // after a manual run booked meanwhile.
+      // ゲート付きの発火はゲートの結果が確定した時点で、自分のスロット時刻で記録される。
+      // その間に手動実行が先に記録されていても、履歴は時刻順に並ぶ必要がある。
       const runs = appendCronRun(
         appendCronRun([{ at: 60_000, kind: 'scheduled' }], {
           at: 150_500,
@@ -468,12 +539,14 @@ describe('cronTasksFile', () => {
         runs = appendCronRun(runs, { at: i });
       }
       expect(runs).toHaveLength(MAX_TASK_RUNS);
-      // Oldest five dropped: the window is the last MAX_TASK_RUNS entries.
+      // Oldest five dropped: the window is the last MAX_TASK_RUNS entries. （最古の 5 件が捨てられ、末尾 MAX_TASK_RUNS 件が残る）
       expect(runs[0]!.at).toBe(5);
       expect(runs[runs.length - 1]!.at).toBe(MAX_TASK_RUNS + 4);
     });
   });
 
+  // 【補足】per_run モードで、発火時刻に対応する実行記録へ「実際に実行されたセッション ID」と
+  // 「新規セッション作成の失敗」を書き込む annotateCronRunSession の検証。
   describe('annotateCronRunSession', () => {
     const task = makeTask({
       runs: [
@@ -488,7 +561,7 @@ describe('cronTasksFile', () => {
         { at: 1, kind: 'scheduled', sessionId: 'controller' },
         { at: 2, kind: 'scheduled', sessionId: 'child-1' },
       ]);
-      // Pure — the stored task and its runs are untouched.
+      // Pure — the stored task and its runs are untouched. （純粋関数: 保存済みタスクとその runs は変更されない）
       expect(task.runs![1]).toEqual({ at: 2, kind: 'scheduled' });
     });
 
@@ -503,7 +576,7 @@ describe('cronTasksFile', () => {
         sessionId: 'controller',
         sessionDispatchFailed: true,
       });
-      // A later success clears the marker and replaces the session.
+      // A later success clears the marker and replaces the session. （後で成功すれば失敗マーカーは消え、セッション ID も置き換わる）
       const recovered = annotateCronRunSession(failed, 1, {
         sessionId: 'child-2',
       });
@@ -514,6 +587,8 @@ describe('cronTasksFile', () => {
       });
     });
 
+    // 【補足】一致する実行が無いときは同一参照（toBe）を返すこと。呼び出し側は参照の同一性で
+    // 「変更なし＝書き込み不要」を判断するため重要。
     it('returns the task unchanged when no run matches', () => {
       expect(annotateCronRunSession(task, 3, { sessionId: 'x' })).toBe(task);
       const bare = makeTask();
@@ -521,6 +596,8 @@ describe('cronTasksFile', () => {
     });
   });
 
+  // 【補足】writeCronTasks の検証。特にシンボリックリンクを経由して外部ファイルを上書きしない
+  // （アトミック書き込みでリンク自体を置き換える）というセキュリティ上の性質を確認する。
   describe('writeCronTasks', () => {
     const readFileJson = async () =>
       JSON.parse(await fs.readFile(getCronFilePath(tmpDir), 'utf-8'));
@@ -539,6 +616,8 @@ describe('cronTasksFile', () => {
     it('replaces a symlink at the tasks path instead of writing through it', async () => {
       // A pre-placed symlink at the tasks path (e.g. a tampered runtime dir)
       // must be replaced, not written through to clobber its target.
+      // タスクファイルの位置に事前に置かれたシンボリックリンク（例: 改ざんされた実行時ディレクトリ）は、
+      // リンク先へ書き込んで上書きするのではなく、リンク自体を置き換えなければならない。
       await fs.mkdir(path.dirname(getCronFilePath(tmpDir)), {
         recursive: true,
       });
@@ -548,7 +627,7 @@ describe('cronTasksFile', () => {
 
       await writeCronTasks(tmpDir, [makeTask()]);
 
-      // Target untouched; the tasks path is now a regular file with the tasks.
+      // Target untouched; the tasks path is now a regular file with the tasks. （リンク先は無傷で、タスクファイルの位置は今やタスクが入った通常ファイルになっている）
       expect(await fs.readFile(outside, 'utf-8')).toBe('PROTECTED');
       expect((await fs.lstat(getCronFilePath(tmpDir))).isSymbolicLink()).toBe(
         false,
@@ -566,6 +645,7 @@ describe('cronTasksFile', () => {
       expect(tasks[1]!.id).toBe('second');
     });
 
+    // 【補足】同じ ID のタスクを追加すると例外になり、既存タスクが重複・上書きされないこと。
     it('rejects an id collision without duplicating the existing task', async () => {
       await addCronTask(tmpDir, makeTask({ id: 'shared-id' }));
 
@@ -605,13 +685,17 @@ describe('cronTasksFile', () => {
     });
 
     it('leaves no trace when nothing matches', async () => {
-      // A miss must not create the tasks dir or touch a lock file.
+      // A miss must not create the tasks dir or touch a lock file. （一致が無ければタスクディレクトリを作らず、ロックファイルにも触れない）
       expect(await removeCronTasks(tmpDir, ['ghost'])).toBe(0);
       await expect(
         fs.stat(path.dirname(getCronFilePath(tmpDir))),
       ).rejects.toThrow();
     });
 
+    // 【補足】競合状態の再現: removeCronTasks はまずロック無しでファイルの存在を確認（access）し、
+    // 一致が無ければ早期に抜ける最適化がある。その確認の直後に別の書き手が 'restored' を書き戻した場合でも、
+    // ロック下で再読み込みして確実に削除することを検証する。
+    // 手順: 1) access フックで停止 → 2) その間に 'restored' を書き込む → 3) 停止を解除 → 4) 削除件数 1 を確認。
     it('removes a task restored after the initial file check', async () => {
       const filePath = getCronFilePath(tmpDir);
       await writeIds('keep');
@@ -639,6 +723,8 @@ describe('cronTasksFile', () => {
     });
   });
 
+  // 【補足】UUID 形式のセッション ID は小文字に正規化されるが、UUID でない ID（旧形式やエージェント
+  // アリーナ用の `<uuid>-agent-A`）は大文字小文字を区別したまま残すこと。
   it('canonicalizes UUID deletion keys while keeping legacy and Arena IDs distinct', () => {
     const uuid = 'ABCDEF12-3456-4789-ABCD-123456789ABC';
     expect(cronTaskSessionDeletionId(uuid)).toBe(
@@ -652,7 +738,11 @@ describe('cronTasksFile', () => {
     );
   });
 
+  // 【補足】updateCronTasks（ロック付き read-modify-write）の検証。削除墓標ファイル `.deletions` の
+  // 世代管理、破損時の再構築、プロセス間ロック、競合時の安全性を中心に確認する。
   describe('updateCronTasks', () => {
+    // 【補足】`.deletions` サイドカーファイルの JSON 形（テストで直接読むための型）。
+    // entries は [タスク ID, 削除世代番号] の組の配列。
     type DeletionState = {
       version: number;
       incarnation: string;
@@ -664,6 +754,8 @@ describe('cronTasksFile', () => {
     const statePath = () => `${getCronFilePath(tmpDir)}.deletions`;
     const readState = async () =>
       JSON.parse(await fs.readFile(statePath(), 'utf8')) as DeletionState;
+    // 【補足】クラッシュしたプロセスが残したような「古い」ロックファイルを作る。mtime を 60 秒前にして
+    // 期限切れ（stale）と判定されるようにする。
     const seedStaleLock = async () => {
       const lockPath = `${getCronFilePath(tmpDir)}.lock`;
       await seedFile(lockPath, '99999');
@@ -672,6 +764,9 @@ describe('cronTasksFile', () => {
       return lockPath;
     };
 
+    // 【補足】墓標は最大 10,000 件。旧形式（version 2）を読み込んで新形式（version 3）へ移行しつつ、
+    // 上限超過時は最古のエントリを追い出し、その世代番号を evictedThrough に記録する。
+    // 追い出された ID（old-0）を再削除しても、古い世代番号を再利用せず新しい番号（3）を払い出すことを確認。
     it('bounds deletion generations without reusing an evicted generation', async () => {
       await writeCronTasks(tmpDir, []);
       await seedFile(
@@ -711,6 +806,14 @@ describe('cronTasksFile', () => {
       // one-shot wedges as a zombie. The state is rebuilt from empty; a
       // pre-corruption generation an in-flight restore observed can no
       // longer match, so the restore declines safely.
+      //
+      // 日本語
+      // スケジューラーの tick による発火／削除の永続化はこの経路に乗っているので、途中で切れた
+      // サイドカー（アトミック書き込みのその場上書きフォールバックがクラッシュ後に残しうる）が
+      // タスクの書き込みを拒否してはならない。拒否すると削除が失われ、ワンショットタスクがゾンビとして
+      // 居座る。状態は空から再構築される。破損前の世代を観測していた進行中の復元処理は、もはや
+      // 一致しなくなるので安全に復元を見送る。
+      // 【補足】再構築したことは historyLost: true として記録される。
       await writeIds('task-1');
       await seedFile(statePath(), JSON.stringify({ version: 1, entries: [] }));
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -735,6 +838,10 @@ describe('cronTasksFile', () => {
       });
     });
 
+    // 【補足】isCronTaskDeletionObservationIntact の総合シナリオ。「観測 → 何か起きる → 再観測」を繰り返し、
+    // 次の 3 つの履歴喪失（破損による再構築、上限超過の追い出し、サイドカー削除）を「変化あり」と判定し、
+    // 無関係な ID の削除だけなら「変化なし」と判定することを確認する。
+    // observe() は updateCronTasks の observeDeletionIds / onDeletionGenerations で現在の世代を取得するヘルパー。
     it('treats lost deletion history from corrupt rebuild, eviction, or sidecar removal as changed while keeping intact controls valid', async () => {
       const observe = async (ids: string[]) => {
         let observation: CronTaskDeletionObservation | undefined;
@@ -756,7 +863,7 @@ describe('cronTasksFile', () => {
         historyLost: false,
       });
 
-      // Intact no-delete and unrelated-delete controls stay valid.
+      // Intact no-delete and unrelated-delete controls stay valid. （削除なし・無関係な削除という正常系の対照ケースは「変化なし」のまま）
       expect(
         isCronTaskDeletionObservationIntact(
           atEnoent,
@@ -774,7 +881,7 @@ describe('cronTasksFile', () => {
         ]),
       ).toBe(true);
 
-      // Corrupt rebuild after deleting target rejects both ENOENT and pre-rebuild observations.
+      // Corrupt rebuild after deleting target rejects both ENOENT and pre-rebuild observations. （target 削除後に破損→再構築されると、ファイル未作成時点・再構築前のどちらの観測も否定される）
       await updateCronTasks(tmpDir, (tasks) => tasks, {
         deletionIds: ['target'],
       });
@@ -798,7 +905,7 @@ describe('cronTasksFile', () => {
         ]),
       ).toBe(false);
 
-      // New observations taken after rebuild still allow intact unrelated deletes.
+      // New observations taken after rebuild still allow intact unrelated deletes. （再構築後に取り直した観測なら、無関係な削除は引き続き「変化なし」）
       await updateCronTasks(tmpDir, (tasks) => tasks, {
         deletionIds: ['unrelated-2'],
       });
@@ -811,7 +918,7 @@ describe('cronTasksFile', () => {
         ),
       ).toBe(true);
 
-      // Evicting target past the 10,000-entry cap rejects pre-eviction observations.
+      // Evicting target past the 10,000-entry cap rejects pre-eviction observations. （10,000 件の上限を超えて target が追い出されると、追い出し前の観測は否定される）
       await updateCronTasks(tmpDir, (tasks) => tasks, {
         deletionIds: ['target'],
       });
@@ -828,7 +935,7 @@ describe('cronTasksFile', () => {
         ),
       ).toBe(false);
 
-      // An observation taken after eviction still allows a newer unrelated delete.
+      // An observation taken after eviction still allows a newer unrelated delete. （追い出し後に取った観測なら、その後の無関係な削除は許容される）
       await updateCronTasks(tmpDir, (tasks) => tasks, {
         deletionIds: ['unrelated-after-eviction'],
       });
@@ -841,7 +948,7 @@ describe('cronTasksFile', () => {
         ),
       ).toBe(true);
 
-      // Removing the sidecar file invalidates any prior non-ENOENT observation.
+      // Removing the sidecar file invalidates any prior non-ENOENT observation. （サイドカーファイルを削除すると、ファイルが存在した時点の観測はすべて無効になる）
       await fs.rm(statePath(), { force: true });
       const afterSidecarRemoved = await observe(['target']);
       expect(
@@ -856,6 +963,8 @@ describe('cronTasksFile', () => {
     it('skips the deletion observation when the sidecar is unreadable', async () => {
       // "Unknown" must not be fabricated into "never deleted" (generation 0):
       // with no observation recorded, a consumer declines to restore.
+      // 「不明」を「一度も削除されていない」（世代 0）にでっち上げてはならない:
+      // 観測が記録されなければ、利用側は復元を見送る。
       await writeIds('task-1');
       await seedFile(statePath(), '{torn');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -868,13 +977,15 @@ describe('cronTasksFile', () => {
         });
 
         expect(onDeletionGenerations).not.toHaveBeenCalled();
-        // The tasks file itself is untouched and still readable.
+        // The tasks file itself is untouched and still readable. （タスクファイル自体は手付かずで、引き続き読める）
         expect(await readCronTasks(tmpDir)).toHaveLength(1);
       } finally {
         warn.mockRestore();
       }
     });
 
+    // 【補足】削除世代がメモリではなくファイルで共有されることの検証。vi.resetModules() で
+    // モジュールを読み直し「別プロセス」を模擬して削除し、元のモジュールから世代 0 → 1 の変化が見えることを確認する。
     it('shares deletion generations across module instances', async () => {
       const taskId = 'cross-process-delete';
       const observedGeneration = async () => {
@@ -918,12 +1029,16 @@ describe('cronTasksFile', () => {
       expect(tasks[0]!.lastFiredAt).toBe(9999999);
     });
 
+    // 【補足】10 件の addCronTask を Promise.all で同時に走らせても、ミューテックス＋ロックで直列化されるため
+    // 1 件も失われない（後勝ちの上書きが起きない）ことを確認。
     it('does not lose mutations under concurrent updates', async () => {
       const ids = Array.from({ length: 10 }, (_, i) => `task-${i}`);
       await Promise.all(ids.map((id) => addCronTask(tmpDir, makeTask({ id }))));
       expect((await readIds()).sort()).toEqual([...ids].sort());
     });
 
+    // 【補足】mutate が入力配列をそのまま返したら書き込みを省略すること。mtime を過去にしておき、
+    // 更新されていないことで確認する。不要な書き込みは他セッションのファイル監視による無駄なリロードを招く。
     it('skips the write when mutate returns the input unchanged', async () => {
       await writeCronTasks(tmpDir, [makeTask()]);
       const filePath = getCronFilePath(tmpDir);
@@ -936,6 +1051,8 @@ describe('cronTasksFile', () => {
       expect(stat.mtimeMs).toBeLessThan(Date.now() - 30_000);
     });
 
+    // 【補足】assertCanCommit は「書き込む直前」に呼ばれる呼び出し元のガード。例外を投げたら
+    // 書き込みは行われない（例: スケジューラーの世代が既に閉じられた後の古い更新を捨てる）。
     it('checks the caller guard at the commit boundary', async () => {
       await writeIds('existing');
       const assertCanCommit = vi.fn(() => {
@@ -954,18 +1071,20 @@ describe('cronTasksFile', () => {
       expect(await readIds()).toEqual(['existing']);
     });
 
+    // 【補足】クラッシュしたプロセスが残した古いロックは奪取され、更新が永久に止まらないこと。
     it('steals a stale update lock left by a crashed holder', async () => {
       await seedStaleLock();
       await addCronTask(tmpDir, makeTask());
       expect(await readCronTasks(tmpDir)).toHaveLength(1);
     });
 
+    // 【補足】壊れたファイルの上では更新を拒否し、手で復旧できる内容を上書きしないこと。
     it('refuses to clobber a malformed file', async () => {
       await seedTasksFile(tmpDir, 'NOT JSON{{{');
       await expect(
         updateCronTasks(tmpDir, (tasks) => tasks.filter(() => true)),
       ).rejects.toThrow(/Malformed JSON/);
-      // The corrupted (hand-recoverable) content survives untouched.
+      // The corrupted (hand-recoverable) content survives untouched. （壊れた＝手で復旧可能な内容は手付かずのまま残る）
       expect(await fs.readFile(getCronFilePath(tmpDir), 'utf-8')).toBe(
         'NOT JSON{{{',
       );
@@ -983,16 +1102,21 @@ describe('cronTasksFile', () => {
       expect(await fs.readFile(getCronFilePath(tmpDir), 'utf-8')).toBe(raw);
     });
 
+    // 【補足】古いロック奪取の競合: 実装は「stat で古いと判定 → 脇へ rename → 移動したものが新しければ link で戻す」。
+    // rename の直前に別プロセスが新しいロックを作った場合、それを壊さず元に戻し、更新はそのロックが
+    // 解放されるまで待機し続けることを検証する。
     it('does not displace a fresh lock created after the stale inspection', async () => {
       const lockPath = await seedStaleLock();
 
       // Between the stat seeing a stale lock and the rename-aside, a
       // competing process clears the stale lock and creates a fresh one.
+      // stat が古いロックを見てから脇へ rename するまでの間に、競合するプロセスが古いロックを消して
+      // 新しいロックを作る。
       renameHook.current = async (src) => {
         if (src !== lockPath) return;
         renameHook.current = null;
         await fs.rm(lockPath, { force: true });
-        await fs.writeFile(lockPath, '88888'); // fresh mtime — live holder
+        await fs.writeFile(lockPath, '88888'); // fresh mtime — live holder （mtime が新しい＝生きている保持者）
       };
 
       const update = updateCronTasks(tmpDir, (tasks) => [
@@ -1002,6 +1126,7 @@ describe('cronTasksFile', () => {
 
       // The yanked fresh lock must be restored, not destroyed, and the
       // update must stay blocked behind it.
+      // 横取りされた新しいロックは破棄されずに元へ戻され、更新はその後ろで待たされ続けなければならない。
       await vi.waitFor(async () => {
         expect(await fs.readFile(lockPath, 'utf-8')).toBe('88888');
         const entries = await fs.readdir(path.dirname(lockPath));
@@ -1010,7 +1135,7 @@ describe('cronTasksFile', () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(await fs.readFile(lockPath, 'utf-8')).toBe('88888');
 
-      // The live holder releases; the blocked update proceeds.
+      // The live holder releases; the blocked update proceeds. （生きている保持者がロックを解放すると、待っていた更新が進む）
       await fs.unlink(lockPath);
       await update;
       expect(await readIds()).toContain('after-race');
@@ -1028,6 +1153,8 @@ describe('cronTasksFile', () => {
       );
       // 36^8 space — 200 draws essentially never collide (P ~ 1e-8). Assert
       // near-uniqueness with a tiny margin so this can't flake.
+      // 36^8 の空間から 200 個引いてもまず衝突しない（確率 約 1e-8）。わずかな余裕を持たせて
+      // 「ほぼ一意」を確認し、テストが不安定（flaky）にならないようにする。
       expect(ids.size).toBeGreaterThan(195);
     });
   });

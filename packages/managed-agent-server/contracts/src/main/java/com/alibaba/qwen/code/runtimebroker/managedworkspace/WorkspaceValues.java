@@ -4,6 +4,10 @@ import com.alibaba.qwen.code.runtimebroker.BrokerValues;
 
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: Workspace 関連の値（ID、テナント ID、actor、表示名、参照文字列、正の整数）の
+// 入力検証ヘルパー集。requireXxx() は不正なら IllegalArgumentException を投げ、正しければ値をそのまま返すので、
+// コンストラクタ内で「this.x = requireXxx(x, "x")」のように代入と検証を一行で書ける。
+// 主な呼び出し元: WorkspaceRecord / ContextBinding / WorkspaceActor のコンストラクタ、WorkspaceRelativePath.normalize()。
 public final class WorkspaceValues {
     public static final int MAXIMUM_TEXT_CODE_POINTS = 512;
     private static final int MAXIMUM_ACTOR_UTF16_UNITS = 36;
@@ -40,6 +44,12 @@ public final class WorkspaceValues {
      * PAD SPACE collations fold trailing spaces, so two distinct actors would
      * compare equal; the boundary refuses them rather than relying on the
      * column to preserve exactness.
+     *
+     * 日本語
+     * VARCHAR(36) 列に保存される actor の識別子。MySQL はコードポイント数で、H2 は UTF-16 単位数で長さを数えるため、
+     * UTF-16 長で上限を課せば両方の制約を満たせる（UTF-16 長 ≥ コードポイント数）。
+     * PAD SPACE 照合順序（collation）では末尾空白が無視されるので、"bob" と "bob " という別の actor が等しいと
+     * 判定されてしまう。列が厳密さを保つことには頼らず、境界（この検証）で末尾空白を拒否する。
      */
     static String requireActor(String value, String name) {
         String actor = requireText(value, name);
@@ -53,6 +63,8 @@ public final class WorkspaceValues {
         return actor;
     }
 
+    // 【補足】0x21（'!'）〜0x7E（'~'）の印字可能 ASCII のみを許可（空白 0x20 も不可）。
+    // storageId や policyRef / configRef のような機械用の参照文字列に使う。
     public static String requirePrintableAscii(String value, String name,
             int maximumLength) {
         boolean valid = value != null && !value.isEmpty()
@@ -88,6 +100,9 @@ public final class WorkspaceValues {
         return value;
     }
 
+    // 【補足】Java の String は UTF-16 なので、上位サロゲート（high surrogate）と下位サロゲート（low surrogate）が
+    // 正しくペアになっているかを確認する。孤立したサロゲートがあると UTF-8 に変換できず、
+    // ダイジェスト計算や DB 保存で TypeScript 側と結果が食い違うため、ここで弾く。
     public static boolean isWellFormed(String value) {
         int index = 0;
         while (index < value.length()) {
@@ -108,6 +123,7 @@ public final class WorkspaceValues {
     }
 
     // Unicode category Cc: C0 controls, DEL and C1 controls.
+    // Unicode カテゴリ Cc（C0 制御文字、DEL、C1 制御文字）を含むかどうか。
     public static boolean hasControl(String value) {
         return value.codePoints().anyMatch(Character::isISOControl);
     }

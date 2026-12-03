@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ui/utils/CodeColorizer.tsx の colorizeCode() のテスト。
+// colorizeCode はコードブロック（Markdown の ``` や diff・ファイル表示）を lowlight（highlight.js の構文木版）で
+// 構文ハイライトし、Ink の <Text> 要素の配列に変換する。主に MarkdownDisplay.tsx などのメッセージ表示から呼ばれる。
+// 検証内容: (1) ANSI テーマで拡張色を出さない、(2) linkUrls 指定時に URL をクリック可能な Link にする
+// （ハイライトで分割されても URL 全体を 1 つのリンク先にする）、(3) 空行の保持、(4) 行配列での返却。
 import { createLoadedSettings } from '../../config/settings.js';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import React, { act } from 'react';
@@ -18,7 +23,10 @@ import { renderWithProviders } from '../../test-utils/render.js';
 import { createMockSettings } from '../../test-utils/settings.js';
 import { Link } from '../components/shared/Link.js';
 
+// 【補足】vi.hoisted は vi.mock より先に評価される値を作る。モックの中から参照するハイライトの挙動切替フラグ。
+// 'normal'=本物どおり、'empty'=空の構文木を返す、'throw'=例外を投げる（ハイライト失敗時のフォールバック検証用）。
 const highlightMode = vi.hoisted(() => ({ value: 'normal' }));
+// 【補足】lowlight の createLowlight をラップし、上のフラグに応じて highlight/highlightAuto の結果を差し替えるモック。
 vi.mock('lowlight', async (importOriginal) => {
   const original = await importOriginal<typeof import('lowlight')>();
   return {
@@ -48,6 +56,8 @@ vi.mock('lowlight', async (importOriginal) => {
   };
 });
 
+// 【補足】colorizeCode が返す React 要素ツリーを再帰的にたどり、[テキスト, リンク先 href, 色] の並びに平らにする検証用ヘルパー。
+// Link 要素の内側なら href を引き継ぎ、Text 要素ならその color を付ける。これで「どの文字がどの色・どのリンクか」を比較できる。
 function textRuns(
   node: React.ReactNode,
   href?: string,
@@ -89,6 +99,8 @@ vi.mock('@alcalzone/ansi-tokenize', async () => {
 });
 
 describe('colorizeCode', () => {
+  // 【補足】ANSI テーマでは、構文ハイライトの色が基本 16 色（SGR 30〜37 / 90〜97）だけで出力され、
+  // 256 色・フルカラー（38;5 / 38;2 など）を使わないことを実際の ANSI 出力で検証する。
   it.each([ANSI, ANSILight])('uses $name slots', async (theme) => {
     const settings = createLoadedSettings(
       { path: '', settings: {}, originalSettings: {} },
@@ -122,6 +134,8 @@ describe('colorizeCode', () => {
     }
   });
 
+  // 【補足】テンプレート文字列内の `${name}` 部分（hljs-subst）は端末既定の前景色（SGR 39）に戻ること。
+  // 戻さないと、外側の文字列の色が埋め込み式にまで漏れてしまう。
   it.each([ANSI, ANSILight])('restores default foreground for $name string interpolation', async (theme) => {
     const settings = createLoadedSettings(
       { path: '', settings: {}, originalSettings: {} },
@@ -153,9 +167,13 @@ describe('colorizeCode', () => {
     }
   });
 
+  // 【補足】以下の URL リンク化テストで使う共通データ。クエリ・エンコード文字・フラグメントを含む URL。
   const url = 'https://example.com/path?x=%2F&y=1#part';
   const code = `  const url = "${url}";`;
 
+  // 【補足】言語指定あり・プレーンテキスト・言語なし・色無効の各場合で、
+  // 表示文字列が元のコードと完全に一致し、URL 部分だけが完全な URL をリンク先とする Link になることを確認する。
+  // maxWidth: 25 で行が折り返されても、リンク先が途中で切れないことも確認している。
   it.each([
     { language: 'javascript', disableColor: false },
     { language: 'text', disableColor: false },
@@ -183,6 +201,7 @@ describe('colorizeCode', () => {
     },
   );
 
+  // 【補足】引用符で囲まれた URL が ')' で終わる場合でも、閉じ括弧を URL の一部として正しく残すこと（各種引用符で検証）。
   it.each(["'", '"', '`'])(
     'preserves quoted URL targets ending in a closing parenthesis with %s',
     (quote) => {
@@ -209,6 +228,9 @@ describe('colorizeCode', () => {
     },
   );
 
+  // 【補足】ハイライトで URL が複数の色の断片に分かれても、全断片が同じ URL へのリンクになり、
+  // しかもリンク化の有無で文字ごとの色が変わらないこと。行番号（'2'）はリンクにしない。
+  // 中国語や絵文字（サロゲートペア）を前に置き、文字位置の計算がずれないことも確認する。
   it('maps one URL across syntax-highlight leaves without changing colors or line numbers', () => {
     const settings = createMockSettings({ ui: { showLineNumbers: true } });
     const source = `中😀\n  const target = ${url} `;
@@ -231,6 +253,7 @@ describe('colorizeCode', () => {
     expect(linked.some((run) => run.text === '2' && !run.href)).toBe(true);
   });
 
+  // 【補足】コード中の ANSI エスケープを取り除いた後の文字位置で URL の範囲を計算していること（ずれると別の文字がリンクになる）。
   it('handles ANSI stripping before mapping highlighted offsets', () => {
     const source = `\u001b[31m中😀\u001b[0m "${url}"`;
     const runs = textRuns(
@@ -253,6 +276,7 @@ describe('colorizeCode', () => {
     ).toBe(url);
   });
 
+  // 【補足】ハイライトが空・例外の場合も、プレーンテキストとして表示し URL はリンク化すること（フォールバック）。
   it.each(['empty', 'throw'])(
     'links plain text when highlighting returns %s',
     (mode) => {
@@ -277,6 +301,7 @@ describe('colorizeCode', () => {
     },
   );
 
+  // 【補足】linkUrls を指定しない呼び出し元では自動リンクしない（既存の利用箇所の挙動を変えないため）。
   it('does not auto-link other colorizeCode callers by default', () => {
     const runs = textRuns(
       colorizeCode({
@@ -289,6 +314,8 @@ describe('colorizeCode', () => {
     expect(runs.every((run) => !run.href)).toBe(true);
   });
 
+  // 【補足】制御文字（\u0007 = ベル）を含む URL はリンクにしない。端末のハイパーリンク（OSC 8）に制御文字を入れると、
+  // 端末への不正なエスケープシーケンス注入につながる恐れがあるため。
   it('rejects control characters in uncolored URL targets', () => {
     const source = 'https://example.com/a\u0007b';
     const runs = textRuns(
@@ -306,6 +333,7 @@ describe('colorizeCode', () => {
     expect(runs.every((run) => !run.href)).toBe(true);
   });
 
+  // 【補足】代替画面バッファ（alternate buffer）モードで空行が消えずに描画されることを確認する回帰テスト。
   it('renders empty lines correctly when useAlternateBuffer is true', async () => {
     const code = 'line 1\n\nline 3';
     const settings = createLoadedSettings(
@@ -349,6 +377,8 @@ describe('colorizeCode', () => {
     unmount();
   });
 
+  // （訳）skip: 現在失敗しているためスキップ中。
+  // 【補足】コード中の ANSI 背景色（\x1b[41m）がハイライト結果に漏れ出さないことを SVG スナップショットで確認するテスト（現状は無効化）。
   // skip: 现存失败
   it.skip('does not let colors from ansi escape codes leak into colorized code', async () => {
     const code = 'line 1\n\x1b[41mline 2 with red background\x1b[0m\nline 3';
@@ -381,6 +411,7 @@ describe('colorizeCode', () => {
     renderResult.unmount();
   });
 
+  // 【補足】returnLines: true のときは 1 つの要素ではなく、行ごとの要素の配列を返す（呼び出し側で行単位にレイアウトするため）。
   it('returns an array of lines when returnLines is true', () => {
     const code = 'line 1\nline 2\nline 3';
     const settings = createLoadedSettings(

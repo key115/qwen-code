@@ -43,6 +43,12 @@
 // 分割点は行ごとの折り返しを保つ改行、かつ複数行にまたがる chalk の装飾を分断しない要素境界に限る。
 // また各チャンクを最低 MARKDOWN_CHUNK_MIN_LINES 行とし、ANSI コードが多くても小さなノードが大量にできないよう文字数ではなく行数で測る。
 
+// 【補足】このファイルの役割: ui/utils/MarkdownDisplay.tsx（モデル応答の Markdown を端末に描画する
+// コンポーネント）から呼ばれ、コード・表以外の部分を「16 行以上ずつの文字列チャンク」に分ける。
+// 各チャンクは別々の Ink の <Text> ノードになるので、ストリーミングで末尾が伸びても、
+// 確定済みの前半チャンクは文字列が変わらず再計測（幅計算・折り返し）されない。
+// 例: 200 行の応答に 1 行追記されたとき、従来は 200 行分を再計測していたが、今は末尾チャンク分だけで済む。
+
 import chalk from 'chalk';
 import type { Token, Tokens } from 'marked';
 import { formatToken } from './markdownTokenizer.js';
@@ -58,11 +64,14 @@ import { themeManager } from '../themes/theme-manager.js';
 // 長い履歴でノード数が問題になったら、この定数で調整を戻せる。
 export const MARKDOWN_CHUNK_MIN_LINES = 16;
 
+// 【補足】1 トークン分の整形済み文字列（ANSI カラー付き）と、その中の改行数。
 interface FormattedPart {
   text: string;
   lines: number;
 }
 
+// 【補足】MarkdownDisplay.tsx のコンポーネントごとに 1 つ保持するキャッシュ。
+// themeToken と chalkLevel（色の出力レベル）は、キャッシュ作成時の配色を覚えておき変化を検知するためのもの。
 export interface MarkdownChunkCache {
   formatted: WeakMap<Token, FormattedPart>;
   themeToken: unknown;
@@ -104,6 +113,8 @@ function ensureCacheFresh(cache: MarkdownChunkCache): void {
   }
 }
 
+// 【補足】トークンオブジェクトをキーに整形結果をキャッシュする。WeakMap なので、トークンが
+// 不要になれば（応答が置き換わるなど）エントリも自動的に GC される。
 function cachedPart(
   token: Token,
   cache: MarkdownChunkCache,
@@ -178,6 +189,11 @@ export function buildMarkdownChunks(
     appendPartsForToken(token, cache, parts);
   }
 
+  // 【補足】手順:
+  // 1. 各パーツを連結して 1 本の文字列にし、各パーツの終端位置と累積行数を bounds に記録する（＝切ってよい候補位置）。
+  // 2. 先頭・末尾の改行を除いた範囲 [start, end) を対象にする。
+  // 3. 候補位置のうち「直前が改行」かつ「前回の切れ目から 16 行以上」のところで切り、その改行 1 文字は捨てる。
+  // 4. 残りを最後のチャンクにする。
   let text = '';
   let lineTotal = 0;
   const bounds: Array<{ offset: number; lines: number }> = [];

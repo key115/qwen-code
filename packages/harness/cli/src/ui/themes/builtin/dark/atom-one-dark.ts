@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みのダークテーマ「Atom One」（Atom エディターの定番配色「One Dark」）を定義する。
+// 構成は 2 つ:
+//  1. atomOneDarkColors: テーマの基本パレット（ColorsTheme）。UI の文字色・枠線・差分表示などの意味的な色
+//     （semantic colors）は、Theme のコンストラクターがこのパレットから自動で導出する。
+//  2. new Theme(...) の第 3 引数: highlight.js のクラス名（hljs-keyword など）→ CSS スタイルの対応表。
+//     コードブロックのシンタックスハイライトに使う。Ink（端末描画）では color 以外のプロパティ
+//     （fontStyle、background など）は無視される（theme.ts の _buildColorMap() を参照）。
+// 登録先: ui/themes/theme-manager.ts の availableThemes。ユーザーは /theme などでテーマ名 'Atom One' を選べる。
+
 import { type ColorsTheme, Theme } from '../../theme.js';
 import { interpolateColor } from '../../color-utils.js';
 
@@ -23,10 +32,14 @@ const atomOneDarkColors: ColorsTheme = {
   DiffRemoved: '#562B2F',
   Comment: '#5c6370',
   Gray: '#5c6370',
+  // 【補足】DarkGray は Gray と背景色を 50% ずつ混ぜた中間色（interpolateColor の第 3 引数が混合率）。
+  // 目立たせたくない枠線などに使われる。
   DarkGray: interpolateColor('#5c6370', '#282c34', 0.5),
   GradientColors: ['#61aeee', '#98c379'],
 };
 
+// 【補足】Theme の引数は順に（テーマ名, 種類 'dark', hljs クラス→スタイルの対応表, 基本パレット）。
+// 意味的な色（第 5 引数 semanticColors）を省略しているので、atomOneDarkColors から自動で導出される。
 export const AtomOneDark: Theme = new Theme(
   'Atom One',
   'dark',

@@ -4,6 +4,15 @@
  */
 
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: エージェントチームの「メンバー側」から共有タスクボードを操作するコマンド
+// （member command）を、実 MySQL・Spring Boot サーバー・配布版 CLI の Hosted Harness で端から端まで検証する結合テスト。
+// - メンバー（子 Session）が task_create / task_update / task_list を呼ぶと、その操作は session_command
+//   レコードとしてメンバー側に planned で記録され、リレー（message relay）がリーダー Session へ引き渡して実行し、
+//   結果をメンバーへ返す（planned → accepted → consumed）。ボード自体はリーダー Session にだけ存在する。
+// - 2 つ目のテストでは、コマンドの応答待ち中に Harness プロセスを強制終了・再起動しても、新しいワーカーが
+//   Session を引き継いで待機を再開し、結果が失われないことを確認する。
+// - モデルは本物を使わず、このクラス内の HttpServer（modelReply）が台本どおりのツール呼び出しを返す。
+// リーダー側の検証は HostedTeamLeadMySqlIT が担当する。
 
 import com.alibaba.qwen.code.managedagent.api.AuthenticatedTenantActor;
 import com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceSelection;
@@ -95,6 +104,8 @@ import static org.awaitility.Awaitility.await;
 class HostedTeamMemberCommandMySqlIT {
     private static final String TOKEN = "h4eb3-fixture";
     private static final String DIGEST = "sha256:" + "b".repeat(64);
+    // 【補足】MEMBER: メンバーのプロンプト "H4EB3_CMD_MEMBER_<名前>_<動作>" から名前を取り出す。
+    // TEAMMATE: リーダーに届く報告の <teammate>名前</teammate> ラベルを取り出す。
     private static final Pattern MEMBER = Pattern.compile(
             "H4EB3_CMD_MEMBER_([a-z]+)_([A-Z]+)");
     private static final Pattern TEAMMATE = Pattern.compile(
@@ -113,6 +124,8 @@ class HostedTeamMemberCommandMySqlIT {
     // 各要求が示すのはその起動の原因となった報告だけで、ターン間でタグは蓄積しない。「全報告が届いた」
     // という記録は要求ごとの解析ではなく、複数の要求をまたいで集約する。
     private final Set<String> seenReports = new CopyOnWriteArraySet<>();
+    // 【補足】bobLaunched / boardReadFired: リーダーの台本で「bob の起動」「ボードの読み取り」を一度だけ
+    // 行うためのフラグ。compareAndSet(false, true) で最初の 1 回だけ true を返す（スレッド安全）。
     private final AtomicBoolean bobLaunched = new AtomicBoolean();
     private final AtomicBoolean boardReadFired = new AtomicBoolean();
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
@@ -127,6 +140,7 @@ class HostedTeamMemberCommandMySqlIT {
     private int brokerPort;
     private int port;
 
+    // 【補足】テスト失敗時に harness.log の末尾 20,000 文字を出力する JUnit 5 拡張。
     @RegisterExtension
     final AfterTestExecutionCallback harnessLogOnFailure = context -> {
         Path log = temporary.resolve("harness.log");
@@ -138,6 +152,7 @@ class HostedTeamMemberCommandMySqlIT {
         }
     };
 
+    // 【補足】各テスト後の後片付け: Harness → Spring → 模擬モデルサーバーの順に停止する。
     @AfterEach
     void tearDown() throws Exception {
         if (harness != null) {
@@ -183,6 +198,9 @@ class HostedTeamMemberCommandMySqlIT {
     // 残る Process.waitFor、リレー保留のラッチ、HttpClient.send も割り込み時は例外を投げる。
     @Timeout(240)
     void membersReadAndWriteTheBoardTheirLeadReads() throws Exception {
+        // 【補足】流れ: リーダーが team_create → alice を起動。alice はタスク作成 → 自分で in_progress に取得 → 一覧。
+        // alice の報告が届いたら bob を起動し、bob はタスク作成 → 一覧。両者の報告が揃ったらリーダーが task_list。
+        // その後、ボード（リーダー側の team_task レコード）の内容と、session_command が全て消化済みであることを確認する。
         boot();
         String lead = createLead("H4EB3_CMD_LIFECYCLE");
         waiting().atMost(Duration.ofSeconds(180))
@@ -250,6 +268,13 @@ class HostedTeamMemberCommandMySqlIT {
     // ボードのケースで示したフォークの時間配分に従い、各待機の合計約 465 秒より短い上限を設定する。
     @Timeout(180)
     void memberHarnessRestartDuringCommandWait() throws Exception {
+        // 【補足】流れ（番号は実行順）:
+        // 1. リレーを保留（holdMessageRelay）してからリーダーを作成。carol は task_create をコマンドとしてコミットし、
+        //    await_command チェックポイントで応答待ち（parked）になる。
+        // 2. リーダーの Turn が確定し、carol のコマンドが planned のままであることを確認して、その時点の書き込み世代を記録。
+        // 3. Harness（とその子孫）を強制終了し、新しい Harness を起動する。
+        // 4. 新しいワーカーが carol の Session を引き継ぎ、書き込み世代（writer_generation）が増えるまで待つ。
+        // 5. リレーを解放し、carol の報告がリーダーに受理され、コマンドが consumed になることを確認する。
         boot();
         CountDownLatch releaseRelay = holdMessageRelay();
         try {
@@ -328,6 +353,8 @@ class HostedTeamMemberCommandMySqlIT {
      * させるとラッチ解放まですべてのスキャンとコマンドの引き渡しが止まる。
      */
     private CountDownLatch holdMessageRelay() throws InterruptedException {
+        // 【補足】SchedulerHold（同パッケージのテスト用ユーティリティ）が、単一スレッドのスケジューラーに
+        // ブロックするタスクを投入して走査を止める。戻り値のラッチを countDown() すると再開する。
         return SchedulerHold.hold(spring.getBean(
                 "messageRelayScheduler", ThreadPoolTaskScheduler.class),
                 Duration.ofSeconds(30));
@@ -345,6 +372,8 @@ class HostedTeamMemberCommandMySqlIT {
     // ------------------------------------------------------------ scenario plumbing
     // シナリオの準備
 
+    // 【補足】リーダー Session を作成する。公開 API では作れないため、ストアの内部コマンドでトランザクション内に
+    // 作成し、その後マーカー文字列を公開 API の入力メッセージとして送る（Session 準備中の失敗は無視して再試行）。
     private String createLead(String marker) throws Exception {
         TransactionTemplate transaction = new TransactionTemplate(
                 spring.getBean(PlatformTransactionManager.class));
@@ -375,6 +404,8 @@ class HostedTeamMemberCommandMySqlIT {
         return leadSession;
     }
 
+    // 【補足】リーダーを公開 API で close し、操作の完了と、テナントに未完了の操作・子 Session 操作・Turn が
+    // 残っていないことを確認する（次のテストの Spring コンテキストに残作業を拾わせないため）。
     private void closeAndSettle(String lead) throws Exception {
         // A workspace Session's close operation needs the runtime
         // broker's workspace execution, unavailable under this suite's
@@ -434,6 +465,9 @@ class HostedTeamMemberCommandMySqlIT {
     // ------------------------------------------------------------ the model
     // モデル
 
+    // 【補足】模擬モデル（OpenAI 互換 /v1/chat/completions）のハンドラー。最初のユーザーメッセージの
+    // マーカーでメンバー／リーダー（LIFECYCLE / RESTART）を判別し、それぞれの台本（memberPlan / leadPlan）の
+    // 次の一手を SSE で返す。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode body = json.readTree(exchange.getRequestBody());
@@ -485,6 +519,8 @@ class HostedTeamMemberCommandMySqlIT {
      * には、各メンバーのウェイク時にリーダーがアイドルである必要がある。
      */
     private Step leadPlan(String kind, JsonNode body) {
+        // 【補足】rounds はリクエスト内のツール結果（role=tool）の数＝これまでに何手進んだか。
+        // ウェイク前（まだ誰も報告していない）は rounds=0 で team_create、rounds=1 でメンバー起動、それ以降は空応答で終了。
         long rounds = countRoleTool(body);
         seenReports.addAll(reportedIn(body));
         Set<String> reported = new LinkedHashSet<>(seenReports);
@@ -590,6 +626,7 @@ class HostedTeamMemberCommandMySqlIT {
     }
 
     private record Step(List<Map<String, Object>> calls, String text) {
+    // 【補足】模擬モデルの 1 回分の応答: ツール呼び出しの並び（calls）か最終テキスト（text）。
     }
 
     /** A tool answer as plain text, whatever JSON escaping carried it.
@@ -627,6 +664,7 @@ class HostedTeamMemberCommandMySqlIT {
         return name.toUpperCase() + "_REPORT all clean";
     }
 
+    // 【補足】リクエスト内のツール結果（role=tool）の件数を数える。台本の進行位置の判定に使う。
     private static long countRoleTool(JsonNode body) {
         long results = 0;
         for (JsonNode message : body.path("messages")) {
@@ -642,6 +680,8 @@ class HostedTeamMemberCommandMySqlIT {
         return Map.of("id", id, "name", name, "args", args);
     }
 
+    // 【補足】OpenAI 互換の SSE 応答を作る。1 つ目のチャンクで内容（テキストまたは tool_calls）、2 つ目で
+    // finish_reason（"stop" / "tool_calls"）を送り、"data: [DONE]" で終える。
     private void reply(HttpExchange exchange, Step step) throws IOException {
         reply(exchange, step.calls(), step.text());
     }
@@ -689,8 +729,9 @@ class HostedTeamMemberCommandMySqlIT {
     }
 
     // ------------------------------------------------------------- queries
-    // 照会処理
+    // 照会処理（モデル要求や DB から状態を読み取るヘルパー群）
 
+    // 【補足】"H4EB3_" マーカーを含む最初のユーザーメッセージ（シナリオ・メンバー判別用）を返す。
     private static String firstUserText(JsonNode body) {
         for (JsonNode message : body.path("messages")) {
             if (!"user".equals(message.path("role").asText())) {
@@ -706,6 +747,7 @@ class HostedTeamMemberCommandMySqlIT {
         return "";
     }
 
+    // 【補足】<teammate>名前</teammate> を集める（JSON エスケープされた < > も元に戻して照合）。
     private static Set<String> teammates(String text) {
         Set<String> names = new LinkedHashSet<>();
         Matcher matcher = TEAMMATE.matcher(text.replace("\\u003c", "<")
@@ -720,6 +762,9 @@ class HostedTeamMemberCommandMySqlIT {
      * メンバーがコミットしたすべてのコマンド系列について、それぞれの最新リビジョンを返す。
      */
     private List<JsonNode> commandsOf(String lead, String member) {
+        // 【補足】実装上は、子 Session を順に見て session_command を持つ最初の子のコマンドを返す（チーム状態に
+        // member の名前が含まれることだけ確認しており、どの子が member 本人かは照合していない）。
+        // メンバーが 1 人だけの再起動テストで使う前提の簡略化と考えられる【推測】。
         List<String> children = jdbc.queryForList(
                 "SELECT session_id FROM ma_session"
                         + " WHERE tenant_id = ? AND parent_session_id = ?",
@@ -742,6 +787,7 @@ class HostedTeamMemberCommandMySqlIT {
         return List.of();
     }
 
+    // 【補足】Session レコード（ma_session_record）を domain 指定で取得し、本体 JSON（ma_resource）も結合して返す。
     private List<Map<String, Object>> rows(String session, String domain) {
         return jdbc.queryForList(
                 "SELECT r.record_id, r.revision, CAST(res.inline_bytes AS CHAR)"
@@ -857,6 +903,9 @@ class HostedTeamMemberCommandMySqlIT {
     // ------------------------------------------------------------- the stack
     // テストを構成するサービス
 
+    // 【補足】テスト環境の起動: 一時ディレクトリ準備 → 模擬モデルサーバー起動 → Spring サーバー起動 →
+    // Workspace 行・アクセス権行の投入 → Harness 起動。brokerPort は Spring サーバーと同じポート
+    // （Runtime Broker が Spring 内に組み込まれているため）。
     private void boot() throws Exception {
         Path cli = Path.of(System.getProperty("qwen.cli.entry",
                 "../../dist/cli.js")).toAbsolutePath();
@@ -904,6 +953,8 @@ class HostedTeamMemberCommandMySqlIT {
         startHarness();
     }
 
+    // 【補足】Spring Boot サーバーをコマンドライン引数で設定して起動する。durable-local-process=false で
+    // 永続ワーカーを使わない構成にしている。認証は authentication() のテスト用フィルターで置き換える。
     private void startSpring(Path cli, String node, Path workspace) {
         List<String> arguments = new ArrayList<>(List.of(
                 "--server.address=127.0.0.1", "--server.port=" + port,
@@ -957,6 +1008,9 @@ class HostedTeamMemberCommandMySqlIT {
         jdbc = spring.getBean(JdbcTemplate.class);
     }
 
+    // 【補足】配布版 CLI を "serve --profile hosted-harness" で起動する。再起動テストで複数回呼ばれるので、
+    // HOME は毎回新しいディレクトリを作る。settings.json でモデルの接続先を模擬モデルサーバーに向け、
+    // 環境変数は PATH 以外を消して開発者環境の影響を排除する。/health が 200 を返すまで待つ。
     private void startHarness() throws Exception {
         String node = System.getProperty("node.executable");
         Path cli = Path.of(System.getProperty("qwen.cli.entry",
@@ -964,6 +1018,7 @@ class HostedTeamMemberCommandMySqlIT {
         Path home = Files.createDirectory(
                 temporary.resolve("home-" + UUID.randomUUID()));
         Path config = Files.createDirectory(home.resolve(".qwen"));
+        // 【補足】模擬モデルサーバーの URL（settings.json と OPENAI_BASE_URL に設定する）。
         String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort()
                 + "/v1";
         Files.writeString(config.resolve("settings.json"),
@@ -1036,6 +1091,8 @@ class HostedTeamMemberCommandMySqlIT {
         });
     }
 
+    // 【補足】公開 API を呼ぶヘルパー。テナント・アクターのヘッダーと任意の Idempotency-Key を付け、
+    // ステータスが expected と一致することを確認して応答 JSON を返す。
     private JsonNode request(String method, String path, Object body,
             String key, int expected) throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder(
@@ -1060,6 +1117,8 @@ class HostedTeamMemberCommandMySqlIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】テスト用の認証フィルター: X-H4eb3-Fixture-Actor ヘッダーからアクターを作り、
+    // このテストの tenant に属する Principal として公開 API（/v1/agents/*）に渡す。
     private FilterRegistrationBean<Filter> authentication() {
         FilterRegistrationBean<Filter> filter = new FilterRegistrationBean<>(
                 (request, response, chain) -> chain.doFilter(
@@ -1091,6 +1150,8 @@ class HostedTeamMemberCommandMySqlIT {
         return filter;
     }
 
+    // 【補足】Awaitility の待機条件の共通設定。DB ロック取得失敗（CannotAcquireLockException）は一時的なものとして
+    // 無視して再試行し、@Timeout による割り込みを検知したら即座に失敗させる。
     private static ConditionFactory waiting() {
         return await().ignoreExceptionsInstanceOf(CannotAcquireLockException.class)
                 .failFast("The case's @Timeout interrupted it", () -> Thread.currentThread().isInterrupted());

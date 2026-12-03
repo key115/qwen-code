@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: FileDiscoveryService（fileDiscoveryService.ts）の単体テスト。
+// このサービスは .gitignore と .qwenignore 系（.qwenignore / .agentignore / .aiignore / 設定で指定した
+// 独自ファイル）を読み込み、glob・read_many_files・@ファイル参照などのツールが対象ファイルを選ぶ際に
+// 「無視すべきファイル」を除外するために使われる。
+// 実ファイルシステム上に一時プロジェクトを作り、モックなしで実際のパターン判定の効果を確認する。
+// 注意点: .gitignore は .git ディレクトリがある（git リポジトリである）場合だけ読み込まれる。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -14,6 +20,7 @@ describe('FileDiscoveryService', () => {
   let testRootDir: string;
   let projectRoot: string;
 
+  // 【補足】プロジェクト配下に（必要なら親ディレクトリも作って）テスト用ファイルを作るヘルパー。
   async function createTestFile(filePath: string, content = '') {
     const fullPath = path.join(projectRoot, filePath);
     await fs.mkdir(path.dirname(fullPath), { recursive: true });
@@ -33,26 +40,28 @@ describe('FileDiscoveryService', () => {
     await fs.rm(testRootDir, { recursive: true, force: true });
   });
 
+  // 【補足】コンストラクタでどの ignore ファイルが読み込まれるかの検証。
   describe('initialization', () => {
     it('should initialize git ignore parser by default in a git repo', async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
       await createTestFile('.gitignore', 'node_modules/');
 
       const service = new FileDiscoveryService(projectRoot);
-      // Let's check the effect of the parser instead of mocking it.
+      // Let's check the effect of the parser instead of mocking it. （パーサーをモックせず、パーサーの効果そのものを確認する）
       expect(service.shouldGitIgnoreFile('node_modules/foo.js')).toBe(true);
       expect(service.shouldGitIgnoreFile('src/foo.js')).toBe(false);
     });
 
     it('should not load git repo patterns when not in a git repo', async () => {
-      // No .git directory
+      // No .git directory （.git ディレクトリなし）
       await createTestFile('.gitignore', 'node_modules/');
       const service = new FileDiscoveryService(projectRoot);
 
-      // .gitignore is not loaded in non-git repos
+      // .gitignore is not loaded in non-git repos （git リポジトリでなければ .gitignore は読み込まれない）
       expect(service.shouldGitIgnoreFile('node_modules/foo.js')).toBe(false);
     });
 
+    // 【補足】.qwenignore は git と無関係に読み込まれ、どの ignore ファイルが該当したかを表示用に取得できること。
     it('should load .qwenignore patterns even when not in a git repo', async () => {
       await createTestFile('.qwenignore', 'secrets.txt');
       const service = new FileDiscoveryService(projectRoot);
@@ -64,6 +73,7 @@ describe('FileDiscoveryService', () => {
       expect(service.shouldQwenIgnoreFile('src/index.js')).toBe(false);
     });
 
+    // 【補足】既定では他の AI ツール向けの ignore ファイル（.agentignore / .aiignore）も尊重する。
     it('should load .agentignore and .aiignore patterns', async () => {
       await createTestFile('.agentignore', 'agent-secret.txt');
       await createTestFile('.aiignore', 'ai-secret.txt');
@@ -80,6 +90,8 @@ describe('FileDiscoveryService', () => {
       expect(service.shouldQwenIgnoreFile('src/index.js')).toBe(false);
     });
 
+    // 【補足】独自の ignore ファイル名を設定すると、既定の .agentignore / .aiignore の代わりにそれが使われる
+    // （.qwenignore は常に読み込まれる）。そのため agent-secret.txt は除外されなくなる。
     it('should load configured custom qwen ignore file patterns', async () => {
       await createTestFile('.cursorignore', 'cursor-secret.txt');
       await createTestFile('.agentignore', 'agent-secret.txt');
@@ -97,6 +109,8 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】filterFiles のオプション（respectGitIgnore / respectQwenIgnore）で、どちらの ignore を
+  // 適用するかを個別に切り替えられることの検証。既定では両方適用する。
   describe('filterFiles', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -133,7 +147,7 @@ describe('FileDiscoveryService', () => {
 
       const filtered = service.filterFiles(files, {
         respectGitIgnore: false,
-        respectQwenIgnore: true, // still respect this one
+        respectQwenIgnore: true, // still respect this one （こちらは引き続き尊重する）
       });
 
       expect(filtered).toEqual(
@@ -171,6 +185,7 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】絶対パスを渡しても、プロジェクトルートからの相対パスとして正しく判定されること。
   describe('shouldGitIgnoreFile & shouldQwenIgnoreFile', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -213,6 +228,7 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】相対パスのプロジェクトルートや、options に undefined を渡した場合（既定値が使われる）の検証。
   describe('edge cases', () => {
     it('should handle relative project root paths', async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));

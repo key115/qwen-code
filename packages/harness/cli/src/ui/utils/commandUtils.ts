@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄・スラッシュコマンドまわりの小さなユーティリティ集。
+//   - isSlashCommand: 入力が「/コマンド」形式か（InputPrompt.tsx や補完フックが使う）
+//   - copyToClipboard: テキストをクリップボードへコピー（/copy コマンド copyCommand.ts、BtwDialog.tsx など）
+//   - getUrlOpenCommand: OS ごとの URL を開くコマンド名
+//   - isAutoExecutableCommand: 補完で選んだコマンドを Enter で即実行するか（InputPrompt.tsx）
+// コピー処理の大半は OSC 52 の実装。OSC 52 は「端末に特殊なエスケープシーケンスを送ると、
+// 端末ソフト側が受け取った文字列をクリップボードに入れてくれる」仕組みで、
+// SSH 先のリモートマシンからでも手元の PC のクリップボードにコピーできる。
 import {
   isSlashCommandStyleUserPromptText,
   runLogger,
@@ -25,6 +33,8 @@ import type { Settings } from '../../config/settingsSchema.js';
 // 入力 query がスラッシュコマンドの候補かを判定する。
 // 先頭が / なら対象だが、行コメントやブロックコメントの開始記号は除く。
 // コマンドの形なら true、それ以外は false。
+// 【補足】先頭に空白がある入力（" /help" など）はコマンドとみなさない。
+// 具体的な判定（"//" や "/*" の除外など）は core の isSlashCommandStyleUserPromptText に任せている。
 export const isSlashCommand = (
   query: string,
   options: SlashCommandStyleOptions = {},
@@ -35,10 +45,15 @@ export const isSlashCommand = (
   return isSlashCommandStyleUserPromptText(query, options);
 };
 
+// 【補足】ESC はエスケープ文字、BEL はベル文字、ST は「String Terminator」（ESC + \）。
+// いずれも端末制御シーケンスの開始・終了を表すのに使う。
 const ESC = '\u001B';
 const BEL = '\u0007';
 const ST = '\u001B\\';
 
+// 【補足】端末によっては長すぎる OSC 52 を無視するため、シーケンス全体を約 100 KB に抑える。
+// 本文は Base64（3 バイト → 4 文字）でエンコードするので、元データの上限は「本文上限 ÷ 4 × 3」で求めている。
+// 100_000 の `_` は数値の桁区切り（Java と同じ）。
 const MAX_OSC52_SEQUENCE_BYTES = 100_000;
 const OSC52_HEADER = `${ESC}]52;c;`;
 const OSC52_FOOTER = BEL;
@@ -52,8 +67,13 @@ const MAX_OSC52_DATA_BYTES = Math.floor(MAX_OSC52_BODY_B64_BYTES / 4) * 3;
 // GNU screen の DCS パススルーに使う、余裕を持たせた小さめのチャンクサイズ。
 const SCREEN_DCS_CHUNK_SIZE = 240;
 
+// 【補足】エスケープシーケンスの書き込み先。closeAfter が true なら自分で開いた /dev/tty なので書き込み後に閉じる。
+// 書き込める端末が見つからなければ null。
 type TtyTarget = { stream: Writable; closeAfter: boolean } | null;
 
+// 【補足】書き込み先の端末を選ぶ。優先順位: 1. /dev/tty（Unix 系のみ）→ 2. 標準エラー/標準出力（getStdioTty）。
+// /dev/tty を開く処理はイベント（'open' / 'error'）で結果が通知される非同期処理なので、
+// new Promise で包み、どれか 1 つのイベント（または 100ms のタイムアウト）で resolve する。
 const pickTty = (): Promise<TtyTarget> =>
   new Promise((resolve) => {
     // /dev/tty is only available on Unix-like systems (Linux, macOS, BSD, etc.)
@@ -130,6 +150,8 @@ const getStdioTty = (): TtyTarget => {
   return null;
 };
 
+// 【補足】ここから下は環境の判定。環境変数から tmux / GNU screen の中か、SSH 接続か、WSL か、
+// Windows Terminal か、色も制御もできない dumb 端末かを推定する。
 const inTmux = (): boolean =>
   Boolean(
     process.env['TMUX'] || (process.env['TERM'] ?? '').startsWith('tmux'),
@@ -159,6 +181,9 @@ const isWindowsTerminal = (): boolean =>
 
 const isDumbTerm = (): boolean => (process.env['TERM'] ?? '') === 'dumb';
 
+// 【補足】OSC 52 を使う条件: 書き込める端末があり、dumb 端末ではなく、かつ
+// 「設定 experimental.useOSC52Copy が有効」または「SSH / WSL / Windows Terminal 上」。
+// それ以外（ローカルの通常端末）は clipboardy（OS のクリップボードコマンドを呼ぶライブラリ）を使う。
 const shouldUseOsc52 = (tty: TtyTarget, settings?: Settings): boolean =>
   Boolean(tty) &&
   !isDumbTerm() &&
@@ -167,6 +192,8 @@ const shouldUseOsc52 = (tty: TtyTarget, settings?: Settings): boolean =>
     isWSL() ||
     isWindowsTerminal());
 
+// 【補足】上限を超えるテキストを切り詰める。マルチバイト文字（日本語など）の途中で切ると文字化けするので、
+// 継続バイトを避けて文字の境目まで戻ってから切る。
 const safeUtf8Truncate = (buf: Buffer, maxBytes: number): Buffer => {
   if (buf.length <= maxBytes) return buf;
   let end = maxBytes;
@@ -183,6 +210,9 @@ const buildOsc52 = (text: string): string => {
   return `${OSC52_HEADER}${b64}${OSC52_FOOTER}`;
 };
 
+// 【補足】tmux や screen の中では、内側のアプリが出したエスケープシーケンスを tmux/screen 自身が解釈してしまい
+// 外側の端末に届かない。そこで「パススルー（DCS: Device Control String）」で包んで素通りさせる。
+// tmux は ESC P tmux; ... ESC \ で包み、中の ESC を二重にする決まり。
 const wrapForTmux = (seq: string): string => {
   // Double ESC bytes in payload without a control-character regex.
   // 制御文字に対する正規表現を使わず、データ内の ESC バイトをそれぞれ二重にする。
@@ -190,6 +220,7 @@ const wrapForTmux = (seq: string): string => {
   return `${ESC}Ptmux;${doubledEsc}${ST}`;
 };
 
+// 【補足】GNU screen は 1 つの DCS で送れる長さに制限があるため、240 文字ずつに分けて複数の DCS で包む。
 const wrapForScreen = (seq: string): string => {
   let out = '';
   for (let i = 0; i < seq.length; i += SCREEN_DCS_CHUNK_SIZE) {
@@ -198,6 +229,9 @@ const wrapForScreen = (seq: string): string => {
   return out;
 };
 
+// 【補足】ストリームに書き込み、書き終わるまで待つ Promise を返す。
+// Node.js の stream.write() は内部バッファーがいっぱいだと false を返すので、その場合は 'drain'
+// （バッファーが空いた）イベントを待ってから resolve する。エラーなら reject する。
 const writeAll = (stream: Writable, data: string): Promise<void> =>
   new Promise<void>((resolve, reject) => {
     // On Windows, writing directly to the underlying file descriptor bypasses
@@ -248,6 +282,9 @@ const writeAll = (stream: Writable, data: string): Promise<void> =>
 
 // Copies a string snippet to the clipboard with robust OSC-52 support.
 // OSC-52 に対応し、文字列の一部をクリップボードにコピーする。
+// 【補足】手順: 1. 書き込み先の端末を選ぶ → 2. OSC 52 を使う条件なら、tmux/screen 用に包んだシーケンスを端末に書く
+// → 3. そうでなければ clipboardy で OS のクリップボードに直接書く。
+// `tty!` の `!` は「shouldUseOsc52 が true なら tty は null でない」ことをコンパイラーに伝える非 null アサーション。
 export const copyToClipboard = async (
   text: string,
   settings?: Settings,
@@ -277,6 +314,8 @@ export const copyToClipboard = async (
   await clipboardy.write(text);
 };
 
+// 【補足】ブラウザーで URL を開くときに実行する OS コマンド名を返す（macOS: open、Windows: start、Linux: xdg-open）。
+// 【補足】この harness/cli パッケージ内では現在テスト（commandUtils.test.ts）からのみ参照されている（packages/cli 側の同名ファイルでは /setup-github コマンドが使用）。
 export const getUrlOpenCommand = (): string => {
   // --- Determine the OS-specific command to open URLs ---
   // OS ごとに URL を開くコマンドを決める。

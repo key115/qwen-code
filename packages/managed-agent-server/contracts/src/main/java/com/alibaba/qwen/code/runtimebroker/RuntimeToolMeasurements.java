@@ -15,10 +15,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Private v4 transport metadata; never part of a legacy tool-result envelope. */
+// 【補足】このファイルの役割: 「結果プロトコル v4（計測付き）」のツール実行結果に付く診断メタデータ（diagnostics）を扱う。
+// v4 では Runtime がツール結果に計測値（measurements: 実行時間やサイズ等）と結果ダイジェスト（SHA-256）を付けて返し、
+// Broker はダイジェストを再計算して改ざん・破損がないかを検証してから、結果に "diagnostics" フィールドとして添付する。
+// 呼び出し元: runtime-broker の RuntimeBrokerService.java / RuntimeToolAcknowledgements.java、
+// persistence の JdbcToolExecutionRepository.java など。
+// canonical() は TypeScript 側（packages/core/src/managed-runtime の計測処理）と同じ「正規化 JSON」を作るための実装で、
+// 言語間でダイジェストを一致させるため、JavaScript の JSON.stringify と数値表記の規則を忠実に再現している。
+
+/** Private v4 transport metadata; never part of a legacy tool-result envelope. （v4 通信専用の内部メタデータ。旧来のツール結果エンベロープには決して含めない） */
 public final class RuntimeToolMeasurements {
     public static final String FIELD = "diagnostics";
 
+    // 【補足】diagnostics フィールドの中身。wireValue() で通信用の Map に変換する。
     public record Metadata(Object protocolVersion, Object executionProtocol,
             Object measurements, Object resultDigest) {
         public Map<String, Object> wireValue() {
@@ -33,10 +42,12 @@ public final class RuntimeToolMeasurements {
 
     private RuntimeToolMeasurements() {}
 
+    // 【補足】要求（reference）が結果プロトコル v4 を選んでいるか。
     public static boolean selected(Map<String, Object> reference) {
         return Integer.valueOf(4).equals(reference.get("resultProtocol"));
     }
 
+    // 【補足】実行プロトコルの版を判定する。deferred_v3 dispatch または runtimeProtocol=3 なら 3、それ以外は 2。
     public static int executionProtocol(Map<String, Object> reference) {
         return "deferred_v3".equals(reference.get("dispatchMode"))
                         || Integer.valueOf(3).equals(reference.get("runtimeProtocol"))
@@ -44,6 +55,8 @@ public final class RuntimeToolMeasurements {
                 : 2;
     }
 
+    // 【補足】v4 を使うには、セッションのスコープが計測付きプロファイル（WorkspaceExecutionProfile.isMeasured）であること。
+    // そうでなければ 501（未対応）。
     public static void requireProfile(RuntimeSession session) {
         if (session == null
                 || !WorkspaceExecutionProfile.isMeasured(
@@ -56,12 +69,19 @@ public final class RuntimeToolMeasurements {
         }
     }
 
+    // 【補足】結果から diagnostics を取り除いた「素の結果」を返す。
     public static Map<String, Object> base(Map<String, Object> result) {
         Map<String, Object> base = new LinkedHashMap<>(result);
         base.remove(FIELD);
         return BrokerValues.immutableMap(base);
     }
 
+    // 【補足】結果に diagnostics を添付する。手順:
+    // 1. digest が 64 桁の小文字 16 進文字列であることを確認
+    // 2. {executionProtocol, result, measurements} を正規化 JSON にして SHA-256 を計算し、digest と一致するか確認
+    //    （一致しなければ Runtime の応答が不正として 502）
+    // 3. measurements があれば形式を検証（ManagedToolMeasurements.requireMeasurements）
+    // 4. 結果のコピーに "diagnostics" を追加して不変 Map で返す
     public static Map<String, Object> attach(
             int protocol, Map<String, Object> result, Object measurements, Object digest) {
         if (!(digest instanceof String value) || !value.matches("[0-9a-f]{64}")) {
@@ -90,6 +110,7 @@ public final class RuntimeToolMeasurements {
         return BrokerValues.immutableMap(combined);
     }
 
+    // 【補足】保存済み結果から diagnostics を取り出す。キー集合が正確に 4 つでなければ 409（元の計測結果が無い）。
     public static Metadata metadata(Map<String, Object> result) {
         Object raw = result.get(FIELD);
         if (!(raw instanceof Map<?, ?> map)
@@ -110,6 +131,11 @@ public final class RuntimeToolMeasurements {
                 map.get("measurements"), map.get("resultDigest"));
     }
 
+    // 【補足】JSON を正規化した文字列にする（ダイジェスト計算用）。規則:
+    // - オブジェクトはキーを文字列順にソートし、空白なしで出力
+    // - 配列は順序どおり、文字列は quote() でエスケープ、数値は canonicalNumber() で JS と同じ表記
+    // - null / boolean はそのまま。それ以外（不正なノード）は 502
+    // 例: {"b":1,"a":[true,"x"]} → {"a":[true,"x"],"b":1}
     public static String canonical(JsonNode node) {
         requireValid(node != null);
         if (node.isObject()) {
@@ -137,6 +163,11 @@ public final class RuntimeToolMeasurements {
         return node.toString();
     }
 
+    // 【補足】数値を JavaScript の Number#toString と同じ表記にする。
+    // - 0 は "0"（-0 も "0"）、NaN/Infinity は不正
+    // - 指数が -6 以上 21 未満なら通常表記（例: 0.000001, 100）、それ以外は指数表記（例: 1e+21, 1e-7）
+    // - precision==2 の分岐は、Java の Double.toString が 2 桁で表す値でも、1 桁で同じ double に戻る
+    //   （最短表現がある）場合はそちらを選ぶための補正。JS は常に最短の往復可能表現を使うため【推測】。
     private static String canonicalNumber(double value) {
         requireValid(Double.isFinite(value));
         if (value == 0) {
@@ -171,6 +202,8 @@ public final class RuntimeToolMeasurements {
         return value < 0 ? "-" + encoded : encoded;
     }
 
+    // 【補足】文字列を JSON.stringify と同じ規則でエスケープする。
+    // 制御文字（0x20 未満）と、ペアになっていないサロゲート（不正な UTF-16）は「バックスラッシュ + u + 16 進 4 桁」の形式にする。
     private static String quote(String text) {
         StringBuilder result = new StringBuilder("\"");
         for (int index = 0; index < text.length(); index++) {

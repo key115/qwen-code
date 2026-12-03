@@ -24,6 +24,9 @@
 // 読み込み中や失敗時は通常のコードブロックと同じ表示にする。
 // 対象はライブラリの例外、未対応の種類を示す null、解析できない文を捨てて誤った図を描く恐れがある警告、空または MERMAID_MAX_SOURCE_BYTES を超えるソース、表示可能な列数を超える幅または MERMAID_MAX_ROWS を超える高さの図。
 
+// 【補足】このファイルの役割（上の説明の補足）: MarkdownDisplay.tsx から、閉じた ```mermaid フェンスに対して使われる。
+// lovely-mermaid（Mermaid 記法を端末用の文字図に変換する外部ライブラリ）を遅延読み込みし、
+// 結果をキャッシュして、条件を満たさなければ普通のコードブロック（CodeBlock.tsx の RenderCodeBlock）で表示する。
 import React, { createContext, useEffect, useSyncExternalStore } from 'react';
 import { Box, Text } from 'ink';
 import type { MermaidArt, Role } from 'lovely-mermaid';
@@ -32,6 +35,8 @@ import { theme } from '../semantic-colors.js';
 import { useThemeRevision } from '../hooks/useThemeRevision.js';
 import { CODE_BLOCK_PREFIX_PADDING, RenderCodeBlock } from './CodeBlock.js';
 
+// 【補足】MERMAID_MAX_ROWS: 図の最大行数。MERMAID_MAX_SOURCE_BYTES: 図にするソースの最大サイズ（8 KiB）。
+// ART_CACHE_LIMIT: 罫線図キャッシュの最大件数。大きな図の計算や表示で端末が重くなるのを防ぐ上限。
 export const MERMAID_MAX_ROWS = 80;
 export const MERMAID_MAX_SOURCE_BYTES = 8 * 1024;
 const ART_CACHE_LIMIT = 64;
@@ -49,9 +54,15 @@ export const MermaidRenderContext = createContext(true);
 // ---------------------------------------------------------------------------
 // 描画ライブラリの遅延読み込み。
 
+// 【補足】typeof import('...') は「そのモジュールを動的 import したときに得られるオブジェクトの型」。
+// 型だけを参照するので、この行でライブラリが読み込まれることはない。
+// LoadState はライブラリの読み込み状態を表す文字列リテラルのユニオン型（idle → loading → ready / failed）。
 type MermaidModule = typeof import('lovely-mermaid');
 type LoadState = 'idle' | 'loading' | 'ready' | 'failed';
 
+// 【補足】読み込み状態はモジュール内の変数（プロセス全体で 1 つ）で共有する。
+// 複数の MermaidBlock が同時に表示されてもライブラリの読み込みは 1 回だけで済む。
+// loadListeners は状態変化を知らせる購読者の集合で、下の useSyncExternalStore が登録する。
 let loadState: LoadState = 'idle';
 let mermaidModule: MermaidModule | null = null;
 let loadPromise: Promise<void> | null = null;
@@ -75,6 +86,9 @@ function setLoadState(next: LoadState): void {
 
 /** Starts loading the renderer once; later calls return the same promise. */
 // 描画ライブラリの読み込みを一度だけ開始し、以降の呼び出しでは同じ Promise を返す。
+// 【補足】import('lovely-mermaid') は動的 import（実行時に必要になってから読み込む ESM の機能）で、Promise を返す。
+// then の第 1 引数が成功時、第 2 引数が失敗時の処理。失敗してもログを残して 'failed' にするだけで、
+// 表示はコードブロックにフォールバックする（例外を外に投げない）。
 export function loadMermaidRenderer(): Promise<void> {
   if (loadPromise) return loadPromise;
   setLoadState('loading');
@@ -112,6 +126,11 @@ export function clearMermaidArtCache(): void {
   artCache.clear();
 }
 
+// 【補足】ソースから罫線図を生成する（キャッシュ付き）。手順:
+//   1. 空のソース・サイズ超過は null（図にしない）。
+//   2. キャッシュにあればそれを返す（null も「図にできない」という結果として保存されている）。
+//   3. mermaid.render() で生成。例外や警告があれば null 扱い。
+//   4. キャッシュが上限なら最も古い項目を 1 件消してから保存する（Map は追加順を保つので keys() の先頭が最古）。
 function getMermaidArt(
   source: string,
   mermaid: MermaidModule,
@@ -144,6 +163,8 @@ function getMermaidArt(
 /** Theme color for a diagram cell role; `none` stays uncolored. */
 // 図のセルの役割に対応するテーマ色。
 // none は色を付けない。
+// 【補足】lovely-mermaid は図の各文字片に役割（Role: 枠線・テキスト・矢印など）を付けて返すので、
+// それを現在のテーマのセマンティックカラー（../semantic-colors.ts の theme）に対応付ける。
 export function mermaidRoleColor(role: Role): string | undefined {
   switch (role) {
     case 'border':
@@ -171,6 +192,11 @@ interface MermaidBlockProps {
   shrinkToContent?: boolean;
 }
 
+// 【補足】描画の流れ:
+//   1. useSyncExternalStore で上のモジュール変数 loadState を購読する（外部の状態を React の再描画に結び付ける標準フック）。
+//   2. まだ読み込み前（idle）なら useEffect で読み込みを開始する（描画後に実行される副作用）。
+//   3. 準備ができていれば図を生成し、幅や高さが収まらなければコードブロック表示に切り替える。
+//   4. 収まる場合は行ごと・文字片ごとに色付きの Text を並べて図を描く。
 const MermaidBlockInternal: React.FC<MermaidBlockProps> = ({
   source,
   lang,

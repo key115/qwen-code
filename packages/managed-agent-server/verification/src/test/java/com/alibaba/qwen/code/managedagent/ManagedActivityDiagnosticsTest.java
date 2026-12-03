@@ -41,6 +41,18 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: 「アクティビティ診断（activity diagnostics）」の永続化・集計・復旧を検証する単体テスト。
+// アクティビティ診断とは、エージェントが要求したツール呼び出しごとに
+//   admission（許可されたか: allowed/denied…）、execution（実行結果: success/error/cancelled…）、
+//   delivery（結果がモデルへ届いたか: complete/partial…）、対象ファイル・スキル
+// といった「事実（fact）」を記録し、セッション単位の統計（tools/files/skills の件数）と一覧を提供する仕組み。
+// データの流れ:
+//   1. Harness がメッセージをジャーナルにコミットする際、診断の証拠（evidence, KIND=managed-execution-diagnostics）
+//      をリソースとして添付する（このテストでは message()/results() で組み立てる）。
+//   2. コミット時に JdbcManagedExtensionRecordStore が証拠を集約し、ma_session_record に
+//      一覧行と統計（射影 projection）を書く。集約ロジックは contracts の ManagedActivityDiagnostics。
+//   3. 射影が失われても、書き手の再取得（journal.acquire()）時にジャーナルから再構築（rebuild）できる。
+// 公開 API からは ManagedSessionActivityService 経由で読む。MySQL での同じ検証は ManagedActivityDiagnosticsMySqlIT（このクラスを継承）。
 class ManagedActivityDiagnosticsTest {
     private static final String TENANT = "activity-tenant";
     private static final String SESSION = "activity-session";
@@ -51,12 +63,16 @@ class ManagedActivityDiagnosticsTest {
     private TransactionTemplate transactions;
     private ExtensionRecordJournal journal;
 
+    // 【補足】テスト用 DB。既定はテストごとに一意な H2 インメモリ DB（MySQL 互換モード）。
+    // サブクラス ManagedActivityDiagnosticsMySqlIT がオーバーライドして実 MySQL に差し替える。
     protected DataSource dataSource() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:activity-" + UUID.randomUUID() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
         return source;
     }
 
+    // 【補足】各テスト前に、スキーマ作成 → SQL 監視付き JdbcTemplate（ObservedJdbc）→ ストア群 → セッション行の作成
+    // → ExtensionRecordJournal（テスト用の書き手。acquire と genesis コミットを行う）を準備する。
     @BeforeEach
     void setup() {
         DataSource source = dataSource();
@@ -69,6 +85,10 @@ class ManagedActivityDiagnosticsTest {
         journal = transactions.execute(status -> new ExtensionRecordJournal(sessions, TENANT, "w1", SESSION).open());
     }
 
+    // 【補足】TypeScript 側（packages/core/src/managed-runtime/contracts）と共有するフィクスチャ JSON を読み、
+    // Java 側でも同じ invocationId（UTF-8 を含む ID から決定的に計算）になること、
+    // また未知のフィールド（例: credential）を含む証拠は拒否されることを確認する。
+    // 言語をまたいで計算結果がずれると、同じツール呼び出しが別物として二重計上されてしまう。
     @Test
     void sharedFixturePreservesUtf8IdentityAndRejectsOpaqueFields() throws Exception {
         JsonNode fixture = json.readTree(Files.readString(Path.of("..", "..", "core", "src", "managed-runtime", "contracts", "managed-execution-diagnostics-v1.fixtures.json")));
@@ -81,6 +101,9 @@ class ManagedActivityDiagnosticsTest {
         assertThatThrownBy(() -> ManagedActivityDiagnostics.requireEvidence(bad)).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】ツール要求 4 件（read_file/edit/run_shell_command/skill）と、その結果をコミットした後の統計を検証する。
+    // 結果コミットを 2 回行い（2 回目は冪等な再実行）、件数が二重に増えないことも確認する。
+    // さらにページング、他テナントからは見えないこと、ストアを作り直しても（再起動相当）同じ統計が読めることを見る。
     @Test
     void committedOccurrencesAndTypedOutcomesRemainDurableAndReplaySafe() {
         commitRequests();
@@ -107,6 +130,9 @@ class ManagedActivityDiagnosticsTest {
         assertThat(restarted.findActivityStatistics(TENANT, SESSION)).isEqualTo(summary);
     }
 
+    // 【補足】ツール実行の計測値（measurements: 実行時間、追加行数など）を recordIntent → recordToolMeasurements の
+    // 順でコミットし、統計に反映されることを検証する。再実行しても二重計上しないこと、公開 API の応答に
+    // 内部用フィールド（_measurementEvidenceDigest など）が漏れないこと、射影を消しても acquire で再構築されることも確認する。
     @Test
     void measuredExecutionCommitsWithItsProjectionAndReplaysWithoutDoubleCounting() throws Exception {
         commitRequests();
@@ -157,6 +183,8 @@ class ManagedActivityDiagnosticsTest {
         assertThat(records.findActivityStatistics(TENANT, SESSION)).isEqualTo(summary);
     }
 
+    // 【補足】既存の要求と矛盾する証拠（invocationId を不正な値にしたもの）をコミットすると例外になり、
+    // ジャーナル・一覧・統計がすべてロールバックされる（トランザクション件数が genesis + 要求の 2 のまま）ことを検証する。
     @Test
     void conflictingSourceRollsBackJournalDetailsAndSummary() {
         commitRequests();
@@ -171,6 +199,11 @@ class ManagedActivityDiagnosticsTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_journal_tx", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】2 つの性質を検証する:
+    //   1. ツール別バケット（toolBuckets）は最大 64 種類で、それを超えた分は otherTools にまとめても合計は正確なまま。
+    //      統計 JSON は 64 KiB 未満に収まる（無制限に増えないための上限）。
+    //   2. merge() は「弱い情報で強い情報を上書きしない」。確定した success は not_started で上書きされず、
+    //      delivery の unknown は既知の値を上書きしない。
     @Test
     void unknownDeliveryCannotOverwriteConfirmedExecutionAndBucketOverflowStaysExact() {
         ObjectNode summary = ManagedActivityDiagnostics.summary(evidence("message:assistant"), 1, 1000);
@@ -197,6 +230,8 @@ class ManagedActivityDiagnosticsTest {
         assertThat(ManagedActivityDiagnostics.merge(last, partial, false).path("delivery").asText()).isEqualTo("partial");
     }
 
+    // 【補足】merge() の第 3 引数 executorAuthority の意味を検証する。通常の観測では確定済みの execution（error）は
+    // 変えずに conflictingEvidence（矛盾あり）を立てるだけだが、実行者（executor）自身の証拠なら success へ訂正できる。
     @Test
     void executorEvidenceCanCorrectAWeakerTerminalObservation() {
         ObjectNode before = fact(0, "read_file").put("execution", "error").put("delivery", "partial");
@@ -208,6 +243,9 @@ class ManagedActivityDiagnosticsTest {
         assertThat(merged.path("delivery").asText()).isEqualTo("partial");
     }
 
+    // 【補足】同名スキル "review" でも pin（バージョン固定値）が違えば別バケットとして集計され、
+    // 拡張コマンド（extension_command）はスキル読み込みとは別に数えられることを検証する。
+    // バケットの識別子には origin/delivery のような状態を含めない（含めると同じスキルが分裂してしまう）。
     @Test
     void sameNameSkillsAtDifferentPinsAndCommandExpansionHaveSeparateMetrics() {
         ObjectNode summary = ManagedActivityDiagnostics.summary(evidence("message:assistant"), 1, 1000);
@@ -229,6 +267,8 @@ class ManagedActivityDiagnosticsTest {
         }
     }
 
+    // 【補足】ファイル/スキルのリソース情報について、既知の path を別の値で上書きせず矛盾として記録すること、
+    // および partial の delivery が pending や unknown で後退しないことを検証する。
     @Test
     void resourceEvidenceRetainsKnownPathsAndPartialSkillDelivery() {
         ObjectNode before = fact(0, "read_file").put("delivery", "partial");
@@ -249,6 +289,9 @@ class ManagedActivityDiagnosticsTest {
         assertThat(ManagedActivityDiagnostics.merge(skill, weaker, false).path("skill").path("delivery").asText()).isEqualTo("partial");
     }
 
+    // 【補足】公開 API（ManagedSessionActivityService）の認可とカーソルの束縛を検証する。
+    // 次ページ用カーソルは発行した実行主体と種類（tools/files）に結び付いており、別の実行主体や別の種類で
+    // 使うと拒否される。ManagedAgentService はモックで、requireReadableSession が 404 を投げると統計取得も失敗する。
     @Test
     void passiveQueriesAuthorizeAndBindPaginationToActorAndKind() {
         commitRequests();
@@ -264,6 +307,11 @@ class ManagedActivityDiagnosticsTest {
         verify(authorization).requireReadableSession(TENANT, "denied", SESSION);
     }
 
+    // 【補足】射影（一覧・統計）を全削除した後、journal.acquire()（書き手の受け入れ）で再構築され、
+    // 削除前と完全に同じ内容に戻ることを検証する。あわせて実行された SQL を ObservedJdbc で数え、
+    //   - サイズ確認クエリは 32 リビジョンずつ（65 件 → 32, 32, 1）
+    //   - 本文の読み込みは 1 バッチで 65 件
+    // となること、つまり 1 件ずつ問い合わせる N+1 や無制限の読み込みをしていないことを確認する。
     @Test
     void writerAdmissionRebuildsMissingDerivedStateFromCommittedSource() {
         commitRebuildHistory();
@@ -280,6 +328,9 @@ class ManagedActivityDiagnosticsTest {
         assertThat(rebuildBodyReadsPerBatch()).containsExactly(65);
     }
 
+    // 【補足】再構築は 1 バッチあたり 8 MiB の予算で区切って読む。ダミーのリソース参照（addBudgetReference）で
+    // サイズを水増しし、予算ちょうどの境界でバッチがどう分割されるかを検証する。
+    // 別の owner_kind・別の owner・別テナントの参照は予算に数えてはいけない（スコープ外の巨大データで誤判定しないため）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void rebuildPreservesEightMiBTransactionAndBatchBoundaries(boolean fullTransactionBudget) {
@@ -310,6 +361,8 @@ class ManagedActivityDiagnosticsTest {
         }
     }
 
+    // 【補足】最初のトランザクション単体で 8 MiB を 1 バイト超える場合、再構築は本文を 1 件も読まずに失敗し、
+    // 統計の readiness は "rebuilding" のまま残る（不完全な統計を ready として公開しない）。
     @Test
     void rebuildRejectsOversizedFirstTransactionWithoutScanningAllCandidatesOrReadingBodies() {
         commitRebuildHistory();
@@ -326,6 +379,9 @@ class ManagedActivityDiagnosticsTest {
         assertThat(rebuildBodyReadsPerBatch()).containsExactly(0);
     }
 
+    // 【補足】ヘッダーには「診断あり」と記録されているのに射影が消えている状態では、新しいコミットは
+    // managed_activity_rebuilding で拒否される。acquire で再構築して ready になれば受け付けられる。
+    // 再構築前に追記を許すと、欠けた統計に新しい分だけ足されて不正確になるためである。
     @Test
     void commitIsRefusedWhileTheActivityProjectionRebuildsAndAdmittedOnceReady() {
         commitRequests();
@@ -344,6 +400,9 @@ class ManagedActivityDiagnosticsTest {
         commit(next);
     }
 
+    // 【補足】listActivity の第 4 引数 upperSequence（ここでは 1 や 2）は、一覧に含めるイベントシーケンスの上限。
+    // 上限 1 で取った後に結果（シーケンス 2）をコミットしても、上限 1 の一覧には混ざらないことを検証する。
+    // これにより、ページをめくっている途中で新しい行が割り込んで順序や件数がずれることを防ぐ。
     @Test
     void pagingMembershipDoesNotAdmitRowsCreatedAfterTheFirstPage() {
         commitRequests();
@@ -354,6 +413,9 @@ class ManagedActivityDiagnosticsTest {
         assertThat(records.listActivity(TENANT, SESSION, ManagedActivityDiagnostics.FILES, 2, null, null, 100).items()).hasSize(2);
     }
 
+    // 【補足】ジャーナルの途中のリビジョン（2 または 33＝2 つ目のサイズ確認クエリの先頭）を削除すると、
+    // 再構築は「source chain is incomplete」で失敗する。欠けたまま集計して少なすぎる合計を ready として公開しないため。
+    // 欠落位置の直前までしか本文を読まないことも確認する。
     @ParameterizedTest
     @ValueSource(ints = {2, 33})
     void rebuildRejectsMissingMiddleTransactionsInsteadOfPublishingSmallerTotals(int missingRevision) {
@@ -368,6 +430,8 @@ class ManagedActivityDiagnosticsTest {
         assertThat(rebuildBodyReadsPerBatch()).containsExactly(missingRevision - 1);
     }
 
+    // 【補足】範囲外の候補行を 512 件直接挿入し、1 ページ目は候補走査の上限に達して空・partial=true になるが、
+    // カーソルで次へ進めば本来の 4 件に到達できることを検証する（走査量を有限に保ちつつ取りこぼさない）。
     @Test
     void paginationBoundsCandidateScanningAndAdvancesPastNewMembers() {
         commitRequests();
@@ -386,6 +450,9 @@ class ManagedActivityDiagnosticsTest {
         assertThat(next.hasMore()).isFalse();
     }
 
+    // 【補足】以下はテスト用の補助メソッド群。
+    // commitRebuildHistory: 要求・結果に加えて 62 件のメッセージをコミットし、ジャーナルを計 65 トランザクションにする
+    // （genesis 1 + 要求 1 + 結果 1 + 62）。サイズ確認クエリの 32 件区切りをまたぐ件数にするため。
     private void commitRebuildHistory() {
         commitRequests();
         commit(results());
@@ -397,6 +464,7 @@ class ManagedActivityDiagnosticsTest {
                 Integer.class, TENANT, SESSION)).isEqualTo(65);
     }
 
+    // 【補足】射影（ma_session_record とそのリソース参照）だけを削除し、ジャーナル本体は残す。再構築テストの前提作り。
     private void clearActivity() {
         transactions.executeWithoutResult(status -> {
             jdbc.update("DELETE FROM ma_resource_ref WHERE owner_kind = 'SESSION_RECORD' AND session_id = ?", SESSION);
@@ -404,6 +472,7 @@ class ManagedActivityDiagnosticsTest {
         });
     }
 
+    // 【補足】指定リビジョンを再構築するのに必要なバイト数（トランザクション本文＋参照リソースの合計）を DB から計算する。
     private long rebuildCost(long revision) {
         String journalOwner = ManagedIdentityRefs.ref(ManagedIdentityRefs.OWNER_REF_BYTES, TENANT, SESSION);
         return jdbc.queryForObject("SELECT byte_length FROM ma_session_journal_tx WHERE tenant_id = ? AND session_id = ? AND journal_revision = ?",
@@ -414,6 +483,7 @@ class ManagedActivityDiagnosticsTest {
                         + " AND f.owner_ref = ? AND f.owner_revision = ?", Long.class, TENANT, SESSION, journalOwner, revision);
     }
 
+    // 【補足】サイズだけを持つ外部リソース（OBJECT_STORE 上にある想定）とその参照行を直接挿入し、予算計算を水増しする。
     private void addBudgetReference(String tenant, String ownerKind, String ownerRef, long revision, String id, long bytes) {
         // Size-only external resources are not diagnostic evidence and must never be fetched by the reducer.
         // サイズしか示さない外部リソースは診断の証拠ではなく、リデューサーが取得してはならない。
@@ -425,6 +495,8 @@ class ManagedActivityDiagnosticsTest {
                         + " tenant_id, workspace_id, session_id, resource_id, gmt_create) VALUES (?, ?, ?, ?, 'w1', ?, ?, 1)", ownerKind, ownerRef, revision, tenant, SESSION, id);
     }
 
+    // 【補足】記録した SQL のうちサイズ集計クエリ（SUM(r.byte_length)）の数と、各クエリの IN 句のリビジョン数
+    // （プレースホルダー ? の数 - 固定の 3 個）を検証する。本文列（record_bytes 等）を読んでいないことも確認する。
     private void assertResourceSizeQueries(int... revisionsPerQuery) {
         var queries = jdbc.queries.stream().filter(sql -> sql.contains("SUM(r.byte_length)")).toList();
         assertThat(queries).hasSize(revisionsPerQuery.length);
@@ -436,6 +508,7 @@ class ManagedActivityDiagnosticsTest {
         }
     }
 
+    // 【補足】記録した SQL から「バッチ開始クエリ」ごとに区切って、各バッチで本文読み込みクエリが何回走ったかを数える。
     private List<Integer> rebuildBodyReadsPerBatch() {
         List<Integer> counts = new ArrayList<>();
         for (String sql : jdbc.queries) {
@@ -448,6 +521,8 @@ class ManagedActivityDiagnosticsTest {
         return counts;
     }
 
+    // 【補足】query() をオーバーライドして実行された SQL 文字列を記録するテスト用 JdbcTemplate。
+    // 再構築が何回・どんな SQL を発行したかを検証するために使う（モックではなく実 DB に流しつつ観測する）。
     private static final class ObservedJdbc extends ManagedSchemaJdbcTemplate {
         private final List<String> queries = new ArrayList<>();
 
@@ -462,6 +537,7 @@ class ManagedActivityDiagnosticsTest {
         }
     }
 
+    // 【補足】アシスタントが 4 つのツール（call-0〜call-3）を呼ぶメッセージをコミットする。統計上は「要求 4 件」になる。
     private void commitRequests() {
         var parts = json.createArrayNode();
         int ordinal = 0;
@@ -471,6 +547,11 @@ class ManagedActivityDiagnosticsTest {
         commit(message("assistant", "assistant", evidence("message:assistant"), parts));
     }
 
+    // 【補足】4 件のツール結果メッセージを作る。ordinal ごとの事実は次のとおり:
+    //   0 read_file: 許可・成功・partial（ファイル docs/说明.md を read）
+    //   1 edit: 拒否（denied）・未実行・complete（同ファイルを edit）
+    //   2 run_shell_command: 許可・キャンセル・complete
+    //   3 skill: 許可・成功・partial（スキル review）
     private CommitTransactionRequest results() {
         ObjectNode evidence = evidence("message:results");
         var parts = json.createArrayNode();
@@ -492,6 +573,7 @@ class ManagedActivityDiagnosticsTest {
         return message("results", "tool_result", evidence, parts);
     }
 
+    // 【補足】1 件のツール呼び出しの初期事実を作る。requestSequence/requestedAt はコミット時に決まる値なので取り除く。
     private ObjectNode fact(int ordinal, String name) {
         ObjectNode call = json.createObjectNode().put("id", "call-" + ordinal).put("name", name);
         ObjectNode fact = ManagedActivityDiagnostics.request(TENANT, SESSION, "assistant", ordinal, call, 1, 1000);
@@ -499,6 +581,7 @@ class ManagedActivityDiagnosticsTest {
         return fact.put("toolKind", "builtin");
     }
 
+    // 【補足】診断の証拠（evidence）の外枠を作る。observations に事実を追加して使う。
     private ObjectNode evidence(String source) {
         ObjectNode value = json.createObjectNode().put("schemaVersion", 1).put("reducerVersion", 1).put("epochId", "epoch-1")
                 .put("startEventId", "message:assistant").put("sourceEventId", source).put("omittedObservationCount", 0);
@@ -507,6 +590,9 @@ class ManagedActivityDiagnosticsTest {
         return value;
     }
 
+    // 【補足】メッセージ本文と診断証拠を 2 つのリソースとして添付した commitMessage トランザクションを組み立てる。
+    // contentDigest は本文ダイジェストと診断参照を合わせた値（ManagedActivityDiagnostics.commitDigest）に差し替える。
+    // Java の record はイミュータブルなので、1 項目変えるだけでも全引数を渡して作り直している。
     private CommitTransactionRequest message(String id, String role, ObjectNode evidence, JsonNode parts) {
         ObjectNode message = json.createObjectNode().put("uuid", id).put("type", role);
         message.putObject("message").set("parts", parts);
@@ -526,6 +612,7 @@ class ManagedActivityDiagnosticsTest {
                 base.activationEpoch(), base.latestCheckpointResourceId(), base.recordCount(), base.recordBytesBase64(), base.recordDigest(), List.of(content, diagnostics));
     }
 
+    // 【補足】本文をインラインに持つ（Base64）コミット用リソースを作る。ID は "種類:SHA-256"。
     private CommitResource resource(String kind, byte[] body) {
         return new CommitResource(kind + ":" + ExtensionRecordJournal.sha256(body), kind, 1, body.length,
                 ExtensionRecordJournal.sha256(body), Base64.getEncoder().encodeToString(body));
@@ -538,6 +625,7 @@ class ManagedActivityDiagnosticsTest {
                 base.activationEpoch(), base.latestCheckpointResourceId(), base.recordCount(), base.recordBytesBase64(), base.recordDigest(), resources);
     }
 
+    // 【補足】トランザクション内でコミットし、テスト用ジャーナルの内部状態（リビジョン・シーケンス）を進める。
     private void commit(CommitTransactionRequest request) {
         transactions.executeWithoutResult(status -> journal.commit(request));
         journal.committed(request);

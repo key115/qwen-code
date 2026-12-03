@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力の途中（行頭以外）に打った「/コマンド名の一部」に対して、
+// 続きを薄い文字（ゴーストテキスト / ghost text）で表示する補完ロジック。
+// 例: 「これを /pl」と打つと「an」が淡色で出て、Tab で「/plan 」が確定する。
+// 呼び出し元: ui/hooks/useInlineCommandGhost.ts（入力欄の状態からクエリを取り出し、候補を描画・確定する）。
+// 行頭の / は別の仕組み（ドロップダウンのあいまい検索）が担当し、こちらは前方一致だけを扱う。
+
 import type { SlashCommand } from '../commands/types.js';
 
 /**
@@ -100,12 +106,14 @@ export interface CommandGhostMatch {
 // findCommandByPart と commandMatchTier に合わせ、name、displayName、altName の順にする。
 const CANDIDATE_TIERS = ['name', 'displayName', 'altName'] as const;
 
+// 【補足】補完候補 1 つ。text は照合する綴り、tier は優先度（0 = 正式名、1 = 表示名、2 = 別名）。
 interface Candidate {
   text: string;
   tier: number;
   command: SlashCommand;
 }
 
+// 【補足】1 つのコマンドから、正式名・表示名・別名をそれぞれ候補として取り出す。
 function collectCandidates(cmd: SlashCommand): Candidate[] {
   const candidates: Candidate[] = [
     { text: cmd.name, tier: CANDIDATE_TIERS.indexOf('name'), command: cmd },
@@ -201,6 +209,11 @@ export function findBestCommandGhostMatch(
     return null;
   }
 
+  // 【補足】全体の手順:
+  // 1. 非表示（hidden）でない全コマンドの候補から、大文字小文字を無視して query で始まるものを集める。
+  // 2. 最も優先度の高い tier の候補だけに絞る。
+  // 3. 同じコマンドの候補は最短の綴り 1 つに絞る。
+  // 4. 残りが 1 つなら一意な補完、複数なら共通接頭辞、共通部分が無ければ最短の候補を一意でない補完として返す。
   const lowerQuery = query.toLowerCase();
   const matches: Candidate[] = [];
 

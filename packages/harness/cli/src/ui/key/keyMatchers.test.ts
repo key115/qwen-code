@@ -23,6 +23,13 @@ import {
 } from './keyBindings.js';
 import type { Key } from '../hooks/useKeypress.js';
 
+// 【補足】このファイルの役割: keyMatchers.ts を検証する。keyMatchers は「コマンド（Command 列挙）→
+// そのキーが押されたかを判定する関数」の対応表で、入力欄などのコンポーネントが
+// `keyMatchers[Command.RETURN](key)` のように使う。既定の割り当ては keyBindings.ts の
+// defaultKeyBindingConfig、ユーザー独自の割り当ては keybindings.json（Storage.getUserKeybindingsPath()）から読む。
+
+// 【補足】テスト用の Key（キー押下イベント）を作るヘルパー。修飾キーはすべて false が既定で、
+// mods で必要なものだけ上書きする。
 const createKey = (name: string, mods: Partial<Key> = {}): Key => ({
   name,
   shift: false,
@@ -37,6 +44,8 @@ const createKey = (name: string, mods: Partial<Key> = {}): Key => ({
 describe('keyMatchers', () => {
   // Test data for each command with positive and negative test cases
   // 各コマンドに対して、一致する場合としない場合のテストデータを用意する。
+  // 【補足】データ駆動テスト用の表。positive は「一致すべきキー」、negative は「一致してはいけないキー」。
+  // negative には似ているが違うキー（修飾キー付き、別の文字など）を入れ、誤爆しないことを確かめている。
   const testCases = [
     // Basic bindings
     // 基本のキー割り当て
@@ -283,6 +292,7 @@ describe('keyMatchers', () => {
 
     // Auto-completion
     // 自動補完
+    // 【補足】補完候補の一覧が出ているときに、候補を確定・選択するためのキー。
     {
       command: Command.ACCEPT_SUGGESTION,
       positive: [createKey('tab'), createKey('enter')],
@@ -445,6 +455,8 @@ describe('keyMatchers', () => {
     },
   ];
 
+  // 【補足】上の testCases の各行について 1 つずつ it を生成して検証する（コマンドごとにテスト結果が出る）。
+  // expect の第 2 引数は失敗時のメッセージで、どのキーで失敗したかを JSON で表示する。
   describe('Data-driven key binding matches original logic', () => {
     testCases.forEach(({ command, positive, negative }) => {
       it(`should match ${command} correctly`, () => {
@@ -465,7 +477,12 @@ describe('keyMatchers', () => {
     });
   });
 
+  // 【補足】既定設定のコピー（new Map(...)）を書き換えて createKeyMatchers に渡し、
+  // 独自の割り当てが反映されることを検証するグループ。
   describe('Custom key bindings', () => {
+    // 【補足】Windows のターミナルでは Ctrl+V をターミナル自身の貼り付けに任せるため、既定の
+    // テキスト貼り付け（PASTE_CLIPBOARD）は Ctrl+V に一致しない。画像貼り付けは Alt+V。
+    // ユーザーが明示的に ctrl+v を設定した場合だけ一致するようになることも確認する。
     it('leaves Windows Ctrl+V to the terminal unless explicitly configured', () => {
       const windowsConfig = new Map(defaultKeyBindingConfig);
       windowsConfig.set(
@@ -492,6 +509,7 @@ describe('keyMatchers', () => {
       ).toBe(true);
     });
 
+    // 【補足】HOME を ctrl+h と 0 に置き換えると、新しいキーに一致し、元の Ctrl+A には一致しなくなる。
     it('should work with custom configuration', () => {
       const customConfig = new Map(defaultKeyBindingConfig);
       customConfig.set(Command.HOME, [
@@ -510,6 +528,7 @@ describe('keyMatchers', () => {
       );
     });
 
+    // 【補足】1 つのコマンドに複数のキーを割り当てられる（どちらでも一致する）。
     it('should support multiple key bindings for same command', () => {
       const config = new Map(defaultKeyBindingConfig);
       config.set(Command.QUIT, [
@@ -521,6 +540,7 @@ describe('keyMatchers', () => {
       expect(matchers[Command.QUIT](createKey('q', { ctrl: true }))).toBe(true);
       expect(matchers[Command.QUIT](createKey('q', { alt: true }))).toBe(true);
     });
+    // 【補足】ASCII 以外の文字（Å や韓国語の 가）もキーとして割り当てられることを検証。
     it('should support matching non-ASCII and CJK characters', () => {
       const config = new Map(defaultKeyBindingConfig);
       config.set(Command.QUIT, [new KeyBinding('Å'), new KeyBinding('가')]);
@@ -541,6 +561,7 @@ describe('keyMatchers', () => {
     });
   });
 
+  // 【補足】割り当てを空配列にしたコマンドは、どのキーにも一致しない（無効化できる）。
   describe('Edge Cases', () => {
     it('should handle empty binding arrays', () => {
       const config = new Map(defaultKeyBindingConfig);
@@ -554,6 +575,9 @@ describe('keyMatchers', () => {
   });
 });
 
+// 【補足】実ファイルを使った結合テスト。一時ディレクトリに keybindings.json を書き、
+// Storage.getUserKeybindingsPath() をスパイで差し替えてそのファイルを読ませる
+// （ユーザーの本物の ~/.qwen/keybindings.json に触れないため）。afterEach で一時ディレクトリを削除する。
 describe('loadKeyMatchers integration', () => {
   let tempDir: string;
   let tempFilePath: string;
@@ -571,6 +595,7 @@ describe('loadKeyMatchers integration', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】ユーザー設定の割り当て（ctrl+y で QUIT）が追加され、既定（ctrl+c）も残ることを検証。
   it('loads matchers from a real file on disk', async () => {
     const customJson = JSON.stringify([
       { command: Command.QUIT, key: 'ctrl+y' },
@@ -588,6 +613,7 @@ describe('loadKeyMatchers integration', () => {
     expect(matchers[Command.QUIT](createKey('c', { ctrl: true }))).toBe(true);
   });
 
+  // 【補足】JSON が壊れていても例外で落ちず、errors 配列で問題を返すことを検証（CLI 起動を止めないため）。
   it('returns errors when the file on disk is invalid', async () => {
     await fs.writeFile(tempFilePath, 'invalid json {', 'utf8');
 

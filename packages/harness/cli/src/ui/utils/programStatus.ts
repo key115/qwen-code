@@ -15,6 +15,13 @@
 // セッションの状態を OSC 7501 のプログラム状態レコードに対応付ける。
 // プライバシーのため msg に含めるのは定型句、エラーの先頭行、またはユーザーが明示したセッション名だけ。
 // この経路でプロンプトやモデルの出力を TUI の外に出すことはない。
+//
+// 【補足】このファイルの役割: OSC 7501（端末に「作業中/ユーザー入力待ち/完了/エラー」などの状態を
+// 知らせるエスケープシーケンス）で送る内容を、セッション状態から決める純粋関数群。
+// 端末側はタブのバッジや通知などに使える【推測】。シーケンスの文字列化は ink/termio/programStatus.ts、
+// 実際の stdout への送信（前回との差分だけ）は ui/hooks/useProgramStatus.ts が行い、
+// 入力の収集は ui/AppContainer.tsx が行う。
+// 構成: メイン（ルート）レコード 1 件 + バックグラウンドのサブエージェントごとの子レコード（最大 32 件）。
 
 import {
   ASK_USER_TOOL_NAME,
@@ -55,6 +62,7 @@ export interface ProgramStatusBlockerInput {
   otherApprovalPending: boolean;
 }
 
+// 【補足】msg に載せる定型句。プライバシーのため、ここ以外の自由文（プロンプト本文など）は送らない。
 export const PROGRAM_STATUS_MESSAGES = {
   signIn: 'Sign-in required',
   authConsent: 'Authentication confirmation required',
@@ -69,6 +77,10 @@ export const PROGRAM_STATUS_MESSAGES = {
 export function getProgramStatusBlocker(
   input: ProgramStatusBlockerInput,
 ): ProgramStatusBlocker | undefined {
+  // 【補足】優先順位: (1) サインイン要求 → (2) 認証の同意 → (3) エージェントからの質問（ask_user ツール）
+  // → (4) ツール実行の承認 → (5) スラッシュコマンドの確認 → (6) その他の承認。
+  // 質問をツール承認より優先するのは、ユーザーに求める行動（回答を書く）が異なるため【推測】。
+  // 質問は確定前の履歴中のツール、または権限キューのどちらに居ても検出する。
   if (input.signInRequired) {
     return { kind: 'auth', msg: PROGRAM_STATUS_MESSAGES.signIn };
   }
@@ -120,6 +132,7 @@ export interface MainProgramStatusInput {
   customSessionTitle?: string;
 }
 
+// 【補足】最初の空行でない行を返す（エラーメッセージの 1 行目だけを送るため）。
 function firstLine(text: string): string {
   return text.split('\n').find((line) => line.trim() !== '') ?? text;
 }
@@ -130,6 +143,8 @@ function firstLine(text: string): string {
 export function toMainProgramStatus(
   input: MainProgramStatusInput,
 ): ProgramStatus {
+  // 【補足】状態の決め方: ユーザー待ちがあれば blocked、応答中またはキューに入力が残っていれば working、
+  // 直前のターンが正常完了なら done、未実行・キャンセルなら idle、エラー終了なら error（1 行目だけ）。
   if (input.blocker) {
     return { state: 'blocked', kind: input.blocker.kind, msg: input.blocker.msg };
   }
@@ -144,6 +159,8 @@ export function toMainProgramStatus(
   return { state: 'error', msg: firstLine(end.error) };
 }
 
+// 【補足】子レコードとして報告するタスクの種類（ローカルのサブエージェント、同一プロセス内の
+// チームメンバー、ワークフロー）。端末側の表示が溢れないよう件数を MAX_SUBAGENT_RECORDS で制限する。
 const SUBAGENT_TASK_TYPES = new Set<UnifiedTask['type']>([
   'local_agent',
   'in_process_teammate',
@@ -157,6 +174,9 @@ export function toSubagentProgramStatuses(
   tasks: readonly UnifiedTask[],
 ): Array<ProgramStatus & { id: string }> {
   const records: Array<ProgramStatus & { id: string }> = [];
+  // 【補足】稼働中または一時停止中のタスクだけを対象にし、待機中（isIdle）のチームメンバーや
+  // プロトコルで使えない ID のタスクは除外する。ID 順に並べるのは、毎回同じ順で比較・送信して
+  // 不要な再送を避けるため【推測】。
   for (const task of tasks) {
     if (!SUBAGENT_TASK_TYPES.has(task.type)) continue;
     if (!isActiveStatus(task.status) && task.status !== 'paused') continue;
@@ -185,6 +205,7 @@ export const ROOT_RECORD_KEY = '';
 
 /** Encodes the wanted records as key → full escape sequence. */
 // 出力したいレコードを、キーと完全なエスケープシーケンスの対応表に符号化する。
+// 【補足】useProgramStatus.ts はこの Map を前回送った Map と比較し、変化したキーだけを出力する。
 export function encodeProgramStatusRecords(
   main: ProgramStatus,
   subagents: ReadonlyArray<ProgramStatus & { id: string }>,

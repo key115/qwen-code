@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みのダークテーマ「Tokyo Night」を定義する。
+// 構成:
+//  - palette: Tokyo Night 配色の元の色見本（名前付きの色）。以下の定義はすべてここから色を選ぶ。
+//  - tokyoNightColors: palette の色を ColorsTheme の各役割に割り当てた基本パレット。
+//    UI の意味的な色は Theme のコンストラクターがここから自動で導出する（第 5 引数を渡していないため）。
+//  - new Theme(...) の第 3 引数: highlight.js のクラス名（hljs-keyword など）→ CSS スタイルの対応表。
+//    コードブロックのシンタックスハイライトに使う。Ink（端末描画）では color 以外のプロパティ
+//    （fontStyle、background など）は無視される（theme.ts の _buildColorMap() を参照）。
+// 登録先: ui/themes/theme-manager.ts の availableThemes。
+
 import { type ColorsTheme, Theme } from '../../theme.js';
 import { interpolateColor } from '../../color-utils.js';
 
@@ -43,6 +53,8 @@ const palette = {
   },
 };
 
+// 【補足】役割名と palette の色名は一致しないことがある（例: AccentBlue に magenta、AccentPurple に blue）。
+// 役割名は UI 上の用途を表す名前であり、実際の色味とは独立している。
 const tokyoNightColors: ColorsTheme = {
   type: 'dark',
   Background: palette.bg,

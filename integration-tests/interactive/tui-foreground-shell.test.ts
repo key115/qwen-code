@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデルが run_shell_command で起動した「フォアグラウンドのシェル（対話型 PTY）」と
+// TUI のやり取りを、本物の CLI で確認する受け入れ E2E テスト。
+// 設定 tools.shell.enableInteractiveShell=true のとき、シェルコマンドは疑似端末（PTY）上で動き、
+// ユーザーは Ctrl+F でキー入力の宛先を「シェル（子プロセス）」と「TUI の入力欄（composer）」の間で切り替えられる。
+// 子プロセスには fixtures/owned-shell-child.mjs を使う。これは受け取った入力バイト（16 進）・生存通知・
+// 端末サイズ変更（SIGWINCH）・終了を child-events.jsonl に記録し、RELEASE ファイルが置かれると自然終了する。
+// テストケース:
+//   1. Ctrl+B でフォアグラウンドのシェルをバックグラウンドタスクに昇格（promote）し、/tasks で追跡できる
+//   2. Ctrl+F で入力の宛先を切り替えたとき、バイト列と下書きがそれぞれ正しい持ち主に届く
+//   3. シェルにフォーカスがあっても、最初の Ctrl+C は TUI のグローバルなガードが受けてシェルをキャンセルする
+//   4. （OpenTUI のみ）外側の端末サイズを変えると、子プロセスの PTY もリサイズされる
+// POSIX の exec を使うので Windows ではスキップする。
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -33,15 +45,23 @@ const root = resolve(here, '../..');
 const renderer = pickE2eRenderer();
 const runtime = resolveE2eCliCommand(renderer);
 const child = join(here, 'fixtures/owned-shell-child.mjs');
+// 【補足】子プロセスが受け取るべき入力バイト列（16 進表記）の期待値。各段階で累積していく:
+//   firstInput   = "INNER_A"(494e4e45525f41) + ←(1b5b44) + Enter(0d)
+//   resumedInput = firstInput + "INNER_B"(494e4e45525f42)
+//   shiftedInput = resumedInput + 09（Shift+Tab 押下時に PTY へ届くバイト）
+//   pastedInput  = shiftedInput + "PASTE_甲"(50415354455f + UTF-8 の e794b2。ペーストの括弧シーケンスは含まない)
 const firstInput = '494e4e45525f411b5b440d';
 const resumedInput = '494e4e45525f411b5b440d494e4e45525f42';
 const shiftedInput = '494e4e45525f411b5b440d494e4e45525f4209';
 const pastedInput = '494e4e45525f411b5b440d494e4e45525f420950415354455fe794b2';
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+// 【補足】空白をすべて取り除く。画面の折り返しや桁揃えの空白に左右されずに文字列を探すため。
 const compact = (text: string) => text.replace(/\s/gu, '');
+// 【補足】POSIX シェル用のシングルクォート。中の ' は '\'' に置き換えて安全に埋め込む。
 const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
 const json = (file: string, value: unknown) =>
   writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
+// 【補足】プロセスが生きているかを調べる。シグナル 0 は実際には何も送らず、存在確認だけを行う慣用句。
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -51,6 +71,8 @@ const alive = (pid: number) => {
   }
 };
 const until = createUntil(8_000);
+// 【補足】子プロセスが child-events.jsonl に書くイベント。kind は 'ready'（起動・TTY 情報）/'input'（受信バイト）/
+// 'alive'（約 1 秒ごとの生存通知）/'resize'（SIGWINCH 受信時の桁数・行数）/'exit'（終了理由とコード）。
 type ChildEvent = {
   kind: string;
   token: string;
@@ -64,6 +86,14 @@ type ChildEvent = {
   columns?: number;
   rows?: number;
 };
+// 【補足】各テスト本体に渡す道具一式。
+//   pid / command / reply: 子プロセスの PID、実行コマンド、偽モデルの最終回答
+//   events / bytes: 子プロセスのイベント一覧と、受信した入力バイトの 16 進連結
+//   toolMessage: モデルへ返されたこのシェル呼び出しのツール結果（無ければ undefined）
+//   stage: 現在の段階名を記録（失敗時にどこで落ちたかを RESULT.json に残す）
+//   key / type / send / frame: キー送信・1 文字ずつ入力・送信・画面記録
+//   taskText: セル単位で画面を読み、/tasks の表示を文字列化する
+//   release / releaseExists: RELEASE ファイルを置いて子を自然終了させる / 置いたか確認する
 type ShellContext = {
   session: InteractiveSession;
   server: FakeOpenAIServer;
@@ -83,6 +113,14 @@ type ShellContext = {
   releaseExists: () => boolean;
 };
 
+// 【補足】全テスト共通の土台。手順:
+//   1. 隔離ディレクトリと設定（対話シェル有効）を用意し、偽モデルが 1 回目に子プロセスを起動する
+//      run_shell_command（フォアグラウンド、タイムアウト 60 秒）を返すようにする。2 回目以降は最終回答。
+//   2. CLI を YOLO モード（承認なし）で起動してプロンプトを送り、子が 'ready' を報告するまで待つ。
+//      子の stdin/stdout が TTY であること、まだ入力バイトが届いていないことを確認する。
+//   3. check(context) でテスト本体を実行する。
+//   4. finally で RELEASE を置いて子を終了させ、Ctrl+A → Ctrl+K で入力欄を空にしてから /quit で
+//      自然終了させる。子プロセスが 1 つも残っていないこと、CLI が終了コード 0 で終わったことを確認し、証跡を保存する。
 async function withForegroundShell(
   name: string,
   check: (context: ShellContext) => Promise<void>,
@@ -115,6 +153,10 @@ async function withForegroundShell(
     tools: { shell: { enableInteractiveShell: true } },
     memory: E2E_MEMORY_SETTINGS_DEFAULTS,
   });
+  // 【補足】実行ごとに一意なトークン。子プロセスのイベントや呼び出し ID・回答文に埋め込み、
+  // 他の実行や無関係なプロセスの出力と取り違えないようにする。
+  // command は `exec node owned-shell-child.mjs <dir> <token>`。exec によりシェル自身が子に置き換わるので、
+  // シェルの PID ＝ 子の PID となり、PID の一致で「同じプロセス」を追跡できる。
   const token = 'S_' + randomUUID().replaceAll('-', '').slice(0, 10);
   const callId = 'owned_foreground_' + token;
   const reply = 'FOREGROUND_REPLY_' + token;
@@ -134,6 +176,7 @@ async function withForegroundShell(
       .filter((event) => event.kind === 'input')
       .map((event) => event.hex ?? '')
       .join('');
+  // 【補足】証跡用の記録: 画面テキスト、セル単位の画面、OpenTUI のスクロールバー部分を除外した位置、送ったキー。
   const frames: Record<string, string> = {};
   const cells: Record<string, unknown> = {};
   const gutterMasks: Array<{ frame: string; row: number; column: number }> = [];
@@ -142,7 +185,9 @@ async function withForegroundShell(
   let pid: number | undefined;
   let phase = 'SETUP';
   let failure: unknown;
+  // 【補足】/quit で自然終了できず、close() で強制終了したか（true なら FAIL 扱い）。
   let forcedClose = false;
+  // 【補足】後片付けで RELEASE を置く前に子が既に終了していたか（キャンセルのテストで子が殺されたかの記録）。
   let childGoneBeforeCleanupRelease = false;
   const cleanupErrors: string[] = [];
   const server = await startFakeOpenAIServer(({ requestIndex }) =>
@@ -163,6 +208,8 @@ async function withForegroundShell(
         }
       : { content: reply },
   );
+  // 【補足】2 件目以降のリクエストから、このシェル呼び出し（callId）に対する role='tool' のメッセージを探す。
+  // 見つかれば「シェルの結果（または昇格の通知）がモデルへ返された」ことを意味する。
   const toolMessage = () =>
     server.requests
       .slice(1)
@@ -178,6 +225,7 @@ async function withForegroundShell(
           message.tool_call_id === callId,
       );
   try {
+    // 【補足】実行条件（コミット、ビルドや子プロセス・テストのハッシュ、コマンド、期待バイト列など）を証跡に残す。
     const sha = (file: string) =>
       createHash('sha256').update(readFileSync(file)).digest('hex');
     json(join(evidence, 'INPUTS.json'), {
@@ -257,6 +305,7 @@ async function withForegroundShell(
       frames[label] = text;
       return text;
     };
+    // 【補足】キーを送る。guardKey=true のときは前後の待ち時間を短くする（Ctrl+C の時間窓を測るケース用）。
     const key = async (text: string, guardKey = false) => {
       await current.idle(guardKey ? 20 : 150, guardKey ? 40 : 500);
       keys.push({ kind: 'key', text, at: Date.now() });
@@ -295,6 +344,8 @@ async function withForegroundShell(
     expect(new Set(events().map((event) => event.pid)).size).toBe(1);
     expect(server.requests).toHaveLength(1);
     expect(bytes()).toBe('');
+    // 【補足】RELEASE ファイルを作って子を自然終了させ、終了理由が 'owned-release-file'・終了コード 0 で、
+    // PID が消えたことまで確認する。flag 'wx' は「既に存在すれば失敗する」排他的な新規作成。
     const release = async () => {
       if (!existsSync(releaseFile))
         writeFileSync(releaseFile, token, { flag: 'wx' });
@@ -328,6 +379,8 @@ async function withForegroundShell(
       frame,
       release,
       releaseExists: () => existsSync(releaseFile),
+      // 【補足】画面をセル単位で読み、各行が 100 セルであることを確認しながら文字列化する。
+      // OpenTUI では右端（99 桁目）にスクロールバーの '█' が描かれることがあるので、そこは空にして記録する。
       taskText: async (label) => {
         const rows = await current.viewportCells();
         frames[label] = rows.map((row) => row.text).join('\n');
@@ -352,6 +405,11 @@ async function withForegroundShell(
   } catch (error) {
     failure = error;
   } finally {
+    // 【補足】後片付け。失敗したテストでも子プロセスや CLI を残さないよう、次の順に行う:
+    //   1. RELEASE を置いて子の終了を待つ。
+    //   2. CLI がまだ動いていれば Ctrl+A → Ctrl+K で入力欄の残りを消してから /quit で自然終了させる。
+    //   3. このトークンを持つ子プロセスがすべて終了したことを確認する。
+    //   4. 端末出力を保存して PTY とサーバーを閉じ、終了状態と証跡を書き出す。
     childGoneBeforeCleanupRelease = pid !== undefined && !alive(pid);
     if (!existsSync(releaseFile))
       writeFileSync(releaseFile, token, { flag: 'wx' });
@@ -444,7 +502,14 @@ async function withForegroundShell(
 }
 
 // The fixture uses POSIX exec. Windows delivery remains a separate acceptance gate.
+// フィクスチャは POSIX の exec を使う。Windows での動作は別の受け入れゲートで確認する。
 const shellTest = it.skipIf(process.platform === 'win32');
+// 【補足】昇格（promotion）のテスト:
+//   1. 実行中に Ctrl+B（'\x02'）を押すと、シェルはバックグラウンドタスクに昇格し、モデルには
+//      「昇格した」旨とタスク ID（bg_xxxxxxxx）を含むツール結果が返る。子プロセスは同じ PID のまま動き続ける。
+//   2. エージェントは待たずに次へ進み、最終回答（reply）を表示する。
+//   3. /tasks に同じタスク ID・PID・完全なコマンドが running として表示される。
+//   4. RELEASE で子を終了させると、/tasks の表示が completed(exit 0) に変わる。
 shellTest(
   'promotes a live foreground shell and exposes its real task lifetime',
   { retry: 0, timeout: 90000 },
@@ -480,6 +545,8 @@ shellTest(
         async () => (await c.frame('agent-unblocked')).includes(c.reply),
         'Agent did not continue after promotion',
       );
+      // 【補足】/tasks の表示から `[<タスクID>]` の最後の出現以降・次のタスクまでを 1 行分として切り出し、
+      // 状態が status で始まり、pid とコマンド全体を含むかを判定する（空白は compact で無視）。
       const shows = (text: string, status: string) => {
         const value = compact(text),
           marker = `[${id}]`,
@@ -512,6 +579,13 @@ shellTest(
   },
 );
 
+// 【補足】入力の宛先（フォーカス）のテスト。Ctrl+F（'\x06'）を押すたびに宛先がシェル ⇔ 入力欄で切り替わる:
+//   1. シェルにフォーカス → 'INNER_A' ← Enter のバイトがそのまま子に届く（モデルには何も送られない）。
+//   2. 入力欄に戻して 'DRAFT_OWNED' と打つ → 画面の入力欄に下書きが出るが、子には届かない。
+//   3. 再びシェルへ → 'INNER_B' が子に届く。
+//   4. シェルにフォーカスがある間の Shift+Tab は、承認モードの表示（YOLO → plan）を切り替えつつ、子にも届く。
+//   5. シェルへのペーストは、括弧シーケンスを除いた本文だけが UTF-8 のバイトで子に届く。
+//   6. 子を終了させるとフォーカスが入力欄に戻り、保持されていた下書きを Enter で送るとモデルに 'DRAFT_OWNED' が届く。
 shellTest(
   'keeps PTY bytes and composer drafts with their actual input owner',
   { retry: 0, timeout: 90000 },
@@ -534,6 +608,9 @@ shellTest(
       // The frame is a snapshot, not a wait: on a loaded host the draft can
       // still be one repaint behind when it is captured (nightly run
       // 42069115052 failed the same way on the footer below).
+      // frame はスナップショットであり待機ではない。負荷の高いホストでは、取得した時点でまだ下書きの
+      // 再描画が 1 回分遅れていることがある（nightly の実行 42069115052 も下のフッターで同じ失敗をした）。
+      // そのため until で表示されるまで待つ。
       await until(
         async () =>
           compact(await c.frame('draft-held')).includes('DRAFT_OWNED'),
@@ -553,6 +630,8 @@ shellTest(
       // Same hazard as the draft: the approval footer is a later repaint than
       // the PTY write this test just awaited, so poll for it instead of
       // asserting on one snapshot (#15712, run 42069115052).
+      // 下書きと同じ危険がある。承認モードのフッターは、直前に待った PTY への書き込みより後の再描画で
+      // 出るので、1 回のスナップショットで検査せずにポーリングする（#15712、実行 42069115052）。
       await until(
         async () => compact(await c.frame('mode-before')).includes('YOLOmode'),
         'Focused approval footer did not show YOLO mode',
@@ -620,6 +699,12 @@ shellTest(
   },
 );
 
+// 【補足】キャンセルのテスト。シェルにフォーカスがある状態で Ctrl+C を押しても、そのバイト（0x03）は子へ
+// 書き込まれず、TUI のグローバルな Ctrl+C ガードが受け取る:
+//   - 「Press Ctrl+C again to exit.」が 650ms 以内に表示され、CLI は終了しない
+//   - 子プロセスはキャンセルされて終了する（RELEASE やタイムアウトによる自然終了ではない）
+//   - 子が受け取ったバイトは 'FOCUS_C'（464f4355535f43）だけで、03 は含まれない
+//   - 1.1 秒待ってガードの時間窓が過ぎても CLI は終了せず、モデルへの追加リクエストも無い
 shellTest(
   'cancels a focused shell through the global first-Ctrl+C guard before writing03',
   { retry: 0, timeout: 90000 },
@@ -670,6 +755,9 @@ shellTest(
 );
 
 // Ink's current resize failure is retained in the comparison matrix, not called a pass here.
+// Ink で現在リサイズが失敗する件は比較表（comparison matrix）に記録として残しており、ここで合格扱いにはしない。
+// 【補足】そのため OpenTUI でのみ実行する。外側の端末を 72 桁にすると、同じ PID の子が SIGWINCH を受け取り、
+// 64 桁にリサイズされることを確認する（【推測】72 桁から TUI の枠や余白の分を引いた幅）。その後、子を終了させて通常どおり完了させる。
 it.skipIf(process.platform === 'win32' || renderer !== 'opentui')(
   'resizes the actual current native shell after the outer viewport changes',
   { retry: 0, timeout: 90000 },

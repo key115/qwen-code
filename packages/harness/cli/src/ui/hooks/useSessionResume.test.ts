@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: useSessionResume フック（useSessionResume.ts）の単体テスト。
+// このフックは ui/AppContainer.tsx から使われ、過去の会話（セッション）を現在の CLI に読み込んで「再開」する。
+// 再開の入口は 2 つ:
+//   - 起動時の --resume / --continue: resumedSessionData を渡すとマウント後に自動で再開する。
+//   - /resume コマンドやセッション一覧からの選択: 返り値の loadHistoryForResume(uiHistory, resumedData) を呼ぶ。
+// 再開の大まかな流れ（各テストはこの順序や失敗時の扱いを検証する）:
+//   1. 別プロジェクトのセッションなら onProjectResume に委譲する。
+//   2. replaceMessages でランタイム（LLM に送る会話履歴と transcript の書き込み先）を再開先に切り替える＝「コミット」。
+//   3. UI 履歴を一括で入れ替え、モデル・コンテキストウィンドウ・タイトルなどを復元し、トークン数を数え直す。
+//   4. 起動時の worktree 指定があれば適用する。
+// 処理中は isResuming=true になり、初期プロンプトやキューの自動送信を止める（再開前の状態に送ってしまわないため）。
+// Config・履歴管理・core の統計サービスなどはほぼすべてモックで、「何がどの順で呼ばれたか」を検証するテストが多い。
+// mock.invocationCallOrder は各呼び出しの通し番号で、異なるモック間の呼び出し順序の比較に使う。
 import { act, useEffect, useLayoutEffect, useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '../../test-utils/render.js';
@@ -33,6 +46,8 @@ import type { HistoryItemWithoutId } from '../types.js';
 import * as subagentResume from '../../utils/subagentResume.js';
 import { testListedModel } from '../../../../core/src/test-utils/listed-model.js';
 
+// 【補足】起動時の worktree 指定（例: 新しい git worktree を作ってその中で作業する）を適用する関数のモック。
+// 本物は git 操作を伴うため、呼ばれた回数・順序だけを観測できるようにする。
 const mockApplyWorktreeStartupRequest = vi.hoisted(() =>
   vi.fn(async () => undefined),
 );
@@ -48,6 +63,8 @@ vi.mock('../../utils/worktreeStartupRequest.js', async (importOriginal) => {
   };
 });
 
+// 【補足】古い形式の会話ログを模した型。'gemini' はアシスタントの発言を表す（Gemini CLI から引き継いだ名残の型名）。
+// ユニオン型（A | B）で、type フィールドの値によってどちらの形かを区別する（判別可能なユニオン）。
 type LegacyResumeMessage =
   | {
       id: string;
@@ -70,9 +87,12 @@ type LegacyResumeConversation = {
   messages: LegacyResumeMessage[];
 };
 
+// 【補足】ユーザーがツール実行を拒否・中断したときにツール結果として記録される定型文。キャンセルされた Agent ツールの再現に使う。
 const REJECT_MESSAGE =
   "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.";
 
+// 【補足】外から resolve / reject できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// 「処理が途中で止まっている状態」を作り、その間の isResuming などを観測するために使う。
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: unknown) => void;
@@ -83,6 +103,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+// 【補足】セッション統計（トークン数など）のサービスと、最新の使用量の読み込みをモックにする。他の core 機能は本物。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -100,6 +121,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
 
 describe('useSessionResume', () => {
   const mockFireSessionEndEvent = vi.fn().mockResolvedValue(undefined);
+  // 【補足】モデル一覧・モデル設定を管理するプロバイダーマネージャーのモック。モデル復元のテストで呼び出しを確認する。
   const manager = {
     getModel: vi.fn(async (key: string) =>
       testListedModel(key, {
@@ -111,6 +133,7 @@ describe('useSessionResume', () => {
     getModelConfig: vi.fn(() => undefined),
     setModelConfig: vi.fn(() => true),
   };
+  // 【補足】Config（CLI 全体の設定とランタイム状態を持つ中心オブジェクト）の偽物。テストに必要なメソッドだけを用意している。
   const mockConfig = {
     setSessionId: vi.fn(),
     getModel: vi.fn().mockReturnValue('current-model'),
@@ -161,6 +184,8 @@ describe('useSessionResume', () => {
   const mockSetQuittingMessages = vi.fn();
   const mockReplaceMessages = vi.fn();
 
+  // 【補足】古い形式の会話を、現在の transcript メッセージ形式（Message[]）に変換するテスト用ヘルパー。
+  // reduce で 1 件ずつ user / assistant メッセージを作って配列に積み上げる。
   const toMessages = (conversation: LegacyResumeConversation): Message[] =>
     conversation.messages.reduce<Message[]>((messages, message, index) => {
       const timestamp = message.timestamp ?? `2025-01-01T00:00:0${index}Z`;
@@ -210,6 +235,7 @@ describe('useSessionResume', () => {
     }, []);
 
   const mockRefreshContextTokenCount = vi.fn(async () => {});
+  // 【補足】フックに渡す既定の引数。各テストはスプレッド構文（...getDefaultProps()）で一部だけ上書きして使う。
   const getDefaultProps = () => ({
     config: mockConfig as unknown as Config,
     historyManager: mockHistoryManager,
@@ -222,6 +248,8 @@ describe('useSessionResume', () => {
     refreshContextTokenCount: mockRefreshContextTokenCount,
   });
 
+  // 【補足】モックの戻り値をテストごとに初期状態へ戻す。replaceMessages は、setConfigSessionId が指定されたら
+  // Config のセッション ID を切り替える、という本物の振る舞いを最低限まねている。
   beforeEach(() => {
     vi.clearAllMocks();
     mockConfig.getWorktreeSettings.mockReturnValue(undefined);
@@ -244,6 +272,8 @@ describe('useSessionResume', () => {
     );
   });
 
+  // 【補足】再開先が別プロジェクト（originalCwd が違う）なら、現在のランタイムには一切触れず（replaceMessages を呼ばず）
+  // onProjectResume に処理を任せ、その完了まで isResuming=true で入力を止め続けることを確認する。
   it('delegates cross-project resume before touching the outgoing runtime and keeps input blocked', async () => {
     const replacement = deferred<boolean>();
     const onProjectResume = vi.fn(() => replacement.promise);
@@ -273,6 +303,8 @@ describe('useSessionResume', () => {
     unmount();
   });
 
+  // 【補足】現在のプロジェクトルートが同じプロジェクト内の worktree（.qwen/worktrees/...）なだけなら、
+  // 別プロジェクト扱いにせず、今のランタイムを再利用して再開することを確認する。
   it('reuses the resource runtime when only worktreeCwd differs', async () => {
     const onProjectResume = vi.fn();
     mockConfig.getProjectRoot.mockReturnValueOnce(
@@ -296,6 +328,9 @@ describe('useSessionResume', () => {
     unmount();
   });
 
+  // 【補足】再開したセッションの worktree（checkout-a）と、その後に起動指定で入った worktree（checkout-b）の両方が
+  // 「セッション成果物（ワークフロー記録など）を探す場所」として Config に登録されることを確認する。
+  // 片方が漏れると、その worktree で作った成果物が一覧に出なくなる。
   it('includes the resolved legacy subdirectory and a subsequently entered checkout in session artifact roots', async () => {
     const sessionId = 'selected';
     const sessionPath = '/artifact-bucket/selected.jsonl';
@@ -373,6 +408,8 @@ describe('useSessionResume', () => {
     unmount();
   });
 
+  // 【補足】指定されたセッションタイトルは、transcript の書き込み先が再開先に切り替わった後で保存することを確認する。
+  // 先に保存すると、切り替え前の（別の）セッションにタイトルが書かれてしまう。
   it('persists the requested title only after the target writer has resumed', async () => {
     const { result, unmount } = await renderHook(() =>
       useSessionResume(getDefaultProps()),
@@ -395,6 +432,9 @@ describe('useSessionResume', () => {
     unmount();
   });
 
+  // 【補足】起動時の --resume では、ランタイム準備完了の最初の描画から、再開（と worktree 適用）が終わるまで
+  // 自動入力（初期プロンプトやキュー）を送らせないことを、worktree 指定なし/ありの 2 通りで確認する。
+  // submitted は「自動入力が送られた」ことを表すスパイで、isResuming が false になって初めて呼ばれるべき。
   it.each([false, true])(
     'blocks automatic input from the first ready render through historical resume (explicit worktree: %s)',
     async (enterWorktree) => {
@@ -416,6 +456,8 @@ describe('useSessionResume', () => {
         ({ ready }: { ready: boolean }) => {
           const state = useSessionResume({ ...props, isRuntimeReady: ready });
           // 自动 Prompt 和队列在后续 effect 中消费同一就绪条件，不能只检查重渲染后的状态。
+          // （訳）自動送信のプロンプトとキューは、後続の effect で同じ「準備完了」条件を見て消費される。
+          // そのため再描画後の状態だけを確認するのでは不十分で、effect 内で送信が起きないことまで確かめる必要がある。
           useEffect(() => {
             if (ready && !state.isResuming) submitted();
           }, [ready, state.isResuming]);
@@ -449,6 +491,10 @@ describe('useSessionResume', () => {
     },
   );
 
+  // 【補足】起動時の再開で、モデル設定の復元は「ランタイム準備完了（ready）」かつ「起動の保留解除（held=false、認証中などでない）」
+  // になるまで始めないこと、さらにモデル一覧（カタログ）の取得が終わるまで入力を止め続けることを確認する。
+  // 手順: held 中は何もしない → 解除で listModels 開始 → 一覧が返ったらモデル・温度・推論強度・コンテキストウィンドウを復元
+  //       → 完了通知（onInitialResumeComplete）→ その後に初めて自動入力が送られる（最後の setModelConfig より後）。
   it('defers initial model restoration until runtime and startup gates open and keeps input blocked through catalog readiness', async () => {
     const modelsReady = deferred<Model[]>();
     manager.listModels.mockReturnValueOnce(modelsReady.promise);
@@ -537,6 +583,7 @@ describe('useSessionResume', () => {
     }
   });
 
+  // 【補足】手動再開（/resume など）の入口 loadHistoryForResume の詳細な振る舞い。戻り値は再開に成功したかどうか（boolean）。
   describe('loadHistoryForResume', () => {
     it('should return a loadHistoryForResume callback', async () => {
       const { result } = await renderHook(() =>
@@ -546,6 +593,7 @@ describe('useSessionResume', () => {
       expect(result.current.loadHistoryForResume).toBeInstanceOf(Function);
     });
 
+    // 【補足】再開したセッションに付けられていた名前（customTitle）を、ランタイム切り替えの後で通知することを確認する。
     it('reports the resumed custom title after the runtime switch', async () => {
       const onResumedCustomTitle = vi.fn();
       const { result } = await renderHook(() =>
@@ -570,6 +618,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】名前の無いセッションでも undefined で通知する（前のセッションの名前表示を消すため）。
     it('reports an undefined custom title for an unnamed session', async () => {
       const onResumedCustomTitle = vi.fn();
       const { result } = await renderHook(() =>
@@ -589,6 +638,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】ランタイム切り替えに失敗したら false を返し、タイトルも通知しない（実際には切り替わっていないので）。
     it('does not report a custom title when the runtime switch fails', async () => {
       const onResumedCustomTitle = vi.fn();
       mockReplaceMessages.mockRejectedValueOnce(new Error('switch failed'));
@@ -609,6 +659,8 @@ describe('useSessionResume', () => {
       expect(onResumedCustomTitle).not.toHaveBeenCalled();
     });
 
+    // 【補足】正常系の総合確認: セッション ID の切り替え、統計の復元、終了メッセージのクリア、UI 履歴の一括読み込み、
+    // 画面の再描画要求（requestTranscriptReplacement）、replaceMessages に渡す引数一式を確認する。
     it('should clear history and add items when loading history', async () => {
       const { result } = await renderHook(() =>
         useSessionResume(getDefaultProps()),
@@ -667,6 +719,8 @@ describe('useSessionResume', () => {
       });
     });
 
+    // 【補足】endOutgoingSession 指定時は、切り替え前のセッションに対して SessionEnd フック（理由: Resume）を発火してから
+    // ランタイムを切り替えることを確認する。順序が逆だと、フックが新しいセッションの終了として扱われてしまう。
     it('fires SessionEnd before command-driven branch resume switches runtime state', async () => {
       const { result } = await renderHook(() =>
         useSessionResume(getDefaultProps()),
@@ -690,6 +744,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】起動時の worktree 指定は、再開を 2 回呼んでも 1 回だけ、かつランタイム切り替えの後に適用されることを確認する。
     it('applies a startup worktree request once after the resumed writer switch', async () => {
       const worktreeStartupRequest = {
         kind: 'create' as const,
@@ -721,6 +776,8 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】--resume なしで worktree 指定だけがある起動では、まず新規セッションの書き込み先を用意
+    // （restoreExistingSession: false）してから worktree を適用することを確認する。
     it('applies a startup worktree request after provisioning a new session writer', async () => {
       const worktreeStartupRequest = {
         kind: 'create' as const,
@@ -752,6 +809,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】worktree の適用（非同期）が終わるまで isResuming=true で入力を止めることを確認する。
     it('blocks input until an initial startup worktree request settles', async () => {
       const worktreeOperation = deferred<undefined>();
       mockApplyWorktreeStartupRequest.mockReturnValueOnce(
@@ -786,6 +844,9 @@ describe('useSessionResume', () => {
       expect(wasBlockedBeforeWorktreeSettled).toBe(true);
     });
 
+    // 【補足】worktree の適用に失敗したら、isResuming は false に戻す（操作はできる）が、自動入力は止めたまま
+    // （isAutomaticInputBlocked=true）にし、「自動入力を一時停止した」旨の警告を出すことを確認する。
+    // 意図しないディレクトリで初期プロンプトが勝手に実行されるのを防ぐため。
     it('unblocks input and reports feedback when an initial startup worktree request fails', async () => {
       const worktreeError = new Error('worktree unavailable');
       const worktreeOperation = deferred<undefined>();
@@ -825,6 +886,7 @@ describe('useSessionResume', () => {
       });
     });
 
+    // 【補足】--resume と worktree 指定が両方ある場合も、worktree 失敗時は同じ警告を 1 回出して自動入力を止めることを確認する。
     it('reports a failed startup worktree request once after the session has resumed', async () => {
       const worktreeError = new Error('worktree unavailable');
       mockApplyWorktreeStartupRequest.mockRejectedValueOnce(worktreeError);
@@ -858,6 +920,7 @@ describe('useSessionResume', () => {
       });
     });
 
+    // 【補足】モデル復元: CLI の --model 指定が無ければ、再開したセッションで使っていたモデルに戻す。
     it('restores the resumed transcript model when no CLI model override is set', async () => {
       const { result } = await renderHook(() =>
         useSessionResume(getDefaultProps()),
@@ -879,6 +942,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】CLI で --model を明示した場合は、そちらを優先してセッションのモデルには戻さない。
     it('keeps the CLI model override when resuming a transcript model', async () => {
       mockConfig.getCliModel.mockReturnValue('explicit-cli-model');
 
@@ -899,6 +963,7 @@ describe('useSessionResume', () => {
       expect(mockConfig.setModel).not.toHaveBeenCalled();
     });
 
+    // 【補足】コンテキストウィンドウ（一度に扱えるトークン数）も、CLI 指定が無ければセッションの値に戻す。
     it('restores the resumed context window when no CLI override is set', async () => {
       mockConfig.getAvailableContextWindows.mockReturnValue([128000, 256000]);
 
@@ -923,6 +988,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】CLI でコンテキストウィンドウを指定した場合は、セッションの値で上書きしない。
     it('keeps the CLI context window override when resuming', async () => {
       mockConfig.getCliContextWindow.mockReturnValue('128000');
 
@@ -943,6 +1009,9 @@ describe('useSessionResume', () => {
       expect(manager.setModelConfig).not.toHaveBeenCalled();
     });
 
+    // 【補足】会話を圧縮（compact）した境界メッセージには「圧縮後のトークン数」（postTokens）が記録されているが、
+    // それを信用せず、履歴の設置とモデル復元が済んだ後に実際のプロンプトでトークン数を数え直すことを確認する。
+    // モデルが変わるとトークナイザーも変わり、記録された数値が正しくなくなるため。
     it('recounts after installing history and restoring the model instead of using boundary tokens', async () => {
       const { result } = await renderHook(() =>
         useSessionResume(getDefaultProps()),
@@ -980,6 +1049,7 @@ describe('useSessionResume', () => {
       ).not.toHaveBeenCalledWith(1);
     });
 
+    // 【補足】トークン数の再計算に失敗しても、再開自体は成功（true）とし、トークン数は 0 にリセットして続行することを確認する。
     it('keeps a committed resume usable when prompt counting cannot be refreshed', async () => {
       mockRefreshContextTokenCount.mockRejectedValueOnce(
         new Error('prompt unavailable'),
@@ -1001,6 +1071,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】ランタイムの準備ができていなければ何もせず false を返す（中途半端に状態を変えない）。
     it('should not load history if runtime is not ready', async () => {
       const { result } = await renderHook(() =>
         useSessionResume({
@@ -1034,6 +1105,7 @@ describe('useSessionResume', () => {
       expect(sessionStatsService.hydrateFromMessages).not.toHaveBeenCalled();
     });
 
+    // 【補足】UI 履歴が空でも正常に再開できる（空配列で一括読み込みする）ことを確認する。
     it('should handle empty history arrays', async () => {
       const { result } = await renderHook(() =>
         useSessionResume(getDefaultProps()),
@@ -1073,6 +1145,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】ランタイムの切り替え（コミット）前に失敗したら false を返し、「再開に失敗した」エラーを表示する。
     it('returns false when replaceMessages fails', async () => {
       mockReplaceMessages.mockRejectedValueOnce(new Error('resume failed'));
       const emitFeedbackSpy = vi.spyOn(coreEvents, 'emitFeedback');
@@ -1098,6 +1171,8 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】ランタイム切り替え後に画面の更新だけが失敗した場合は、セッション自体は切り替わっているので true を返し、
+    // 「再開はしたが画面の更新が完了しなかった」という警告にとどめる。false を返すと呼び出し側が再開失敗と誤解する。
     it('returns true when interface refresh fails after the runtime switch commits', async () => {
       const refreshError = new Error('terminal refresh failed');
       mockRequestTranscriptReplacement.mockImplementationOnce(() => {
@@ -1126,6 +1201,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】さらに、その警告の表示処理まで例外を投げた場合でも true を返し、例外を外に漏らさないことを確認する。
     it('returns true when post-commit feedback rendering also fails', async () => {
       const refreshError = new Error('history rendering failed');
       const feedbackError = new Error('warning rendering failed');
@@ -1164,6 +1240,8 @@ describe('useSessionResume', () => {
       expect(feedbackListener).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】フォーク（分岐）したセッションを再開する場合、サブエージェント記録と計画（plan）ファイルは
+    // 分岐元のセッション（sourceSessionId）から読み込み、新しいセッション ID へ引き継ぐことを確認する。
     it('uses the source session when loading a forked session', async () => {
       const loadSubagentHistorySpy = vi
         .spyOn(subagentResume, 'loadResumedSubagentHistory')
@@ -1223,6 +1301,8 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】フォーク用の transcript が既に書き出し済み（forkTranscriptPath あり）なら、ファイル変更履歴の
+    // スナップショットを再度書き込んだりバックアップをコピーしたりしない（二重記録を防ぐ）。
     it('skips file-history persistence when resuming a prewritten fork transcript', async () => {
       vi.spyOn(
         subagentResume,
@@ -1272,6 +1352,9 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】再開したセッションで追加されていた作業ディレクトリは、現在のワークスペースに直接追加せず
+    // （addDirectories を呼ばず）、replaceMessages の引数として切り替え処理の中でまとめて反映する。
+    // 切り替えに失敗したときに、現在のセッションのワークスペースだけが変わってしまうのを防ぐため。
     it('passes restored directories to the writer transaction without changing the outgoing workspace', async () => {
       const mockAddDirectories = vi
         .fn()
@@ -1316,6 +1399,7 @@ describe('useSessionResume', () => {
       });
     });
 
+    // 【補足】追加ディレクトリの記録が無ければ、何も追加しない。
     it('should not call addDirectories when no directories in resumed session', async () => {
       const mockAddDirectories = vi.fn();
       const mockWorkspaceContext = {
@@ -1345,6 +1429,8 @@ describe('useSessionResume', () => {
       expect(mockAddDirectories).not.toHaveBeenCalled();
     });
 
+    // 【補足】サブエージェントの実行記録は、それを起動した Agent ツール呼び出し（callId が一致する tool_group）に結合される。
+    // 新しい行として末尾に追加されるのではなく、該当ツールの表示（resultDisplay）に進捗情報として入ることを確認する。
     it('anchors resumed subagent history after the matching tool group', async () => {
       vi.spyOn(
         subagentResume,
@@ -1419,6 +1505,8 @@ describe('useSessionResume', () => {
       expect(loadedItems[2]).toEqual(uiHistory[2]);
     });
 
+    // 【補足】親の Agent ツールがキャンセル（Error 状態）だった場合も、ステータスは Error のまま残しつつ、
+    // サブエージェントの詳細（実行したツールの履歴 subagentHistory）は結合して表示できることを確認する。
     it('keeps cancelled parent Agent results as errors while attaching resumed subagent details', async () => {
       vi.spyOn(
         subagentResume,
@@ -1507,6 +1595,8 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】並列に起動した 3 つのサブエージェント（隣り合う 3 つの tool_group）が 1 つにまとめられず、
+    // それぞれ別の項目として、各自の記録（completed / cancelled）と正しく対応付けられることを確認する。
     it('preserves adjacent resumed Agent tool groups as separate transcript entries', async () => {
       vi.spyOn(
         subagentResume,
@@ -1633,6 +1723,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】対応する親ツールが UI 履歴に無い（例: 会話の圧縮で消えた【推測】）場合は、サブエージェント記録を宙に浮いた形で追加しない。
     it('does not append resumed subagent history when the parent tool group is missing from resumed ui history', async () => {
       vi.spyOn(
         subagentResume,
@@ -1676,6 +1767,8 @@ describe('useSessionResume', () => {
     });
   });
 
+  // 【補足】loadHistoryForResume は useCallback で作られる。依存値が同じなら同じ関数参照を返し（無駄な再描画を防ぐ）、
+  // config が変わったら作り直す（古い config を使い続けないため）ことを確認する。
   describe('callback stability', () => {
     it('should maintain stable loadHistoryForResume reference across renders', async () => {
       const { result, rerender } = await renderHook(() =>
@@ -1711,7 +1804,10 @@ describe('useSessionResume', () => {
     });
   });
 
+  // 【補足】起動時の --resume（resumedSessionData あり）による自動再開の振る舞い。
   describe('automatic resume on mount', () => {
+    // 【補足】再開完了後は、フックが余計な再描画を発生させないことを確認する。
+    // 親の表示更新（ストリーミング中の思考テキストなど）1 回につき描画が 2 回（初期値 → 新しい値）だけ起きることで判定している。
     it('settles display updates after resume without scheduling another render', async () => {
       const resumedSessionData: SessionResumeData = {
         sessionId: 'resumed-session',
@@ -1744,6 +1840,7 @@ describe('useSessionResume', () => {
       unmount();
     });
 
+    // 【補足】再開データが無ければ何もしない。
     it('should not resume when resumedSessionData is not provided', async () => {
       await renderHook(() => useSessionResume(getDefaultProps()));
 
@@ -1752,6 +1849,7 @@ describe('useSessionResume', () => {
       expect(mockReplaceMessages).not.toHaveBeenCalled();
     });
 
+    // 【補足】起動が保留中（isStartupHeld: 認証ダイアログ表示中など）の間は再開を始めない。
     it('should not resume when user is authenticating', async () => {
       const conversation: LegacyResumeConversation = {
         sessionId: 'auto-resume-123',
@@ -1784,6 +1882,7 @@ describe('useSessionResume', () => {
       expect(mockReplaceMessages).not.toHaveBeenCalled();
     });
 
+    // 【補足】ランタイムの準備ができていない間も再開を始めない。
     it('should not resume when runtime is not ready', async () => {
       const conversation: LegacyResumeConversation = {
         sessionId: 'auto-resume-123',
@@ -1816,6 +1915,7 @@ describe('useSessionResume', () => {
       expect(mockReplaceMessages).not.toHaveBeenCalled();
     });
 
+    // 【補足】条件が揃えば自動で再開し、メッセージが UI 履歴（user / gemini の表示項目）に変換されて 1 回で読み込まれることを確認する。
     it('should automatically resume session when resumedSessionData is provided', async () => {
       const conversation: LegacyResumeConversation = {
         sessionId: 'auto-resume-123',
@@ -1868,6 +1968,8 @@ describe('useSessionResume', () => {
       expect(mockReplaceMessages).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】再開後に props（コールバック）が変わって effect が再実行されても、再開を繰り返さないことを確認する。
+    // 繰り返すと、ユーザーが再開後に話した内容が古い履歴で上書きされてしまう。
     it('should only resume once even if props change', async () => {
       const conversation: LegacyResumeConversation = {
         sessionId: 'auto-resume-123',
@@ -1936,6 +2038,7 @@ describe('useSessionResume', () => {
       );
     });
 
+    // 【補足】'/help' のようなスラッシュコマンドのユーザー入力も、通常のユーザーメッセージとして履歴に復元されることを確認する。
     it('should convert session messages correctly during auto-resume', async () => {
       const conversation: LegacyResumeConversation = {
         sessionId: 'auto-resume-with-tools',

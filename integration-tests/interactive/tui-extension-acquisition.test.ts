@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 拡張機能（extension）を TUI の `/extensions manage` 画面から取得・インストールする
+// 一連の流れを、本物の CLI で確認する受け入れ E2E テスト。モデルは一切呼ばれない（リクエスト 0 件を常に確認）。
+// 流れ:
+//   1. 一時ディレクトリに Claude 形式のマーケットプレイス（.claude-plugin/marketplace.json と 2 つのプラグイン）を作る。
+//   2. Installed / Discover / Sources タブが空であることを確認する。
+//   3. 「Add Marketplace」の入力欄で行編集（Ctrl+K / Ctrl+U / Undo / Redo / Ctrl+C クリア）を試し、
+//      Esc でキャンセルすると拡張機能関連の状態ファイルが一切変わらないことを確認する。
+//   4. マーケットプレイスのパスを登録し、一覧から owned-command を選んでインストール確認で一度「No」、
+//      次に「Yes」を選んでユーザースコープにインストールする。
+//   5. CLI を終了・再起動（コールドリロード）し、インストール済み拡張のスラッシュコマンド（/owned-proof）が
+//      補完候補に出ること、登録内容が保持されていることを確認する。
+// 状態ファイル: marketplaces.json（登録済みマーケットプレイス）、extension-store/state.json（拡張の有効化ポリシー）、
+// extension-preferences.json（インストールスコープ）、extension-enablement.json（有効/無効）。
 import {
   existsSync,
   mkdirSync,
@@ -39,9 +52,21 @@ const until = createUntil(15_000);
  * `source-undo` from `bZ` to ` bZ` — a leading empty `before` node costs a
  * column, while a trailing empty `after` node collapses to zero. Values are
  * the plain ASCII this scenario types.
+ *
+ * 日本語
+ * このセッションで固定した 120 桁における、枠付きの Sources 入力行。枠線の内側では値とその後ろの空白が
+ * キャレットのセルを含めて 95 桁を占め、両方のレンダラーが同じ幅まで空白で埋める。Ink は行末を切り詰め、
+ * OpenTUI は端末幅まで埋めるので、枠の外側の空白だけは寛容に扱う。
+ * 値の部分は桁単位で厳密でなければならない。`[ \t]*` にすると、ガードされていない空のキャレット部分が
+ * 作る余計な 1 桁を吸収してしまう。ガードを元に戻すと `source-undo` の表示が `bZ` から ` bZ` にずれる
+ * （先頭側の空の `before` ノードは 1 桁を消費し、末尾側の空の `after` ノードは 0 桁に潰れるため）。
+ * 値はこのシナリオで入力する単純な ASCII 文字だけである。
+ * 【補足】例: sourceRow('abZ') は「│ > abZ」の後に空白がちょうど 92 個続いて「│」で終わる行にマッチする。
+ * 値はそのまま正規表現に埋め込むので、正規表現の特殊文字を含まない ASCII に限っている。
  */
 const sourceRow = (value: string) =>
   new RegExp(`^[ \\t]*│ > ${value} {${95 - value.length}}│[ \\t]*$`, 'm');
+// 【補足】extension-store/state.json に保存される拡張ごとの有効化ポリシー（このテストで見るフィールドだけ）。
 type Policy = {
   name: string;
   defaultActivation: string;
@@ -61,14 +86,19 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
   const workspace = join(scratch, 'workspace');
   const runtimeDir = join(scratch, 'runtime');
   const market = join(scratch, 'market');
+  // 【補足】マーケットプレイス配下にファイルを作る。文字列ならそのまま、オブジェクトなら JSON として書く。
   const write = (relative: string, value: unknown) => {
     const file = join(market, relative);
     mkdirSync(dirname(file), { recursive: true });
     if (typeof value === 'string') writeFileSync(file, value);
     else json(file, value);
   };
+  // 【補足】プラグインが提供するスラッシュコマンドの定義（YAML フロントマター付き Markdown）。
+  // インストール後に /owned-proof として補完候補に出るはず。
   const command =
     '---\ndescription: Owned fixture command\n---\nReply OWNED_EXTENSION_COMMAND_OK\n';
+  // 【補足】信頼済みフォルダーの一覧。ワークスペースを事前に信頼済みにして、フォルダー信頼のダイアログを出さない
+  // （settings.json で folderTrust を有効にしているため。【推測】未信頼のフォルダーでは拡張機能が読み込まれない）。
   const trust = join(scratch, 'trusted-folders.json');
   const registry = join(home, 'extensions', 'marketplaces.json');
   const state = join(home, 'extension-store', 'state.json');
@@ -79,6 +109,8 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
   const sessions: InteractiveSession[] = [];
   const cleanupErrors: string[] = [];
   const sourceStates: Record<string, Record<string, string | null>> = {};
+  // 【補足】拡張機能関連の状態ファイル 4 つの現在の中身（無ければ null）をまとめて取得する。
+  // キャンセル操作の前後で比較し、「キャンセルしたら何も書き込まれていない」ことを確かめるのに使う。
   const sourceState = () =>
     Object.fromEntries(
       Object.entries({
@@ -94,6 +126,7 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
   let session: InteractiveSession | undefined;
   let server: Awaited<ReturnType<typeof startFakeOpenAIServer>> | undefined;
   let failure: unknown;
+  // 【補足】state.json から owned-command のポリシーだけを取り出す（未インストールなら空配列）。
   const policies = (): Policy[] =>
     existsSync(state)
       ? Object.values(
@@ -104,6 +137,7 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
           ).extensions,
         ).filter((value) => value.name === 'owned-command')
       : [];
+  // 【補足】マーケットプレイスがちょうど 1 件、名前・パス・種類（local）・追加日時付きで登録されていること。
   const checkSource = () => {
     const entries = JSON.parse(readFileSync(registry, 'utf8')) as Array<{
       name: string;
@@ -119,6 +153,10 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     });
     expect(Number.isFinite(Date.parse(entries[0].addedAt))).toBe(true);
   };
+  // 【補足】インストール結果の確認: owned-command のマニフェスト（qwen-extension.json）とコマンドファイルが
+  // ホームの extensions/ 配下に置かれ、選ばなかった owned-choice は入っていないこと。
+  // ポリシーは既定で有効（enabled）・ワークスペースごとの上書きなし、スコープは 'user'。
+  // 【補足】Claude 形式のプラグイン（plugin.json）が Qwen の拡張形式（qwen-extension.json）に変換されて保存される点に注目。
   const checkInstalled = () => {
     expect(
       JSON.parse(readFileSync(join(installed, 'qwen-extension.json'), 'utf8')),
@@ -134,6 +172,8 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
       JSON.parse(readFileSync(preferences, 'utf8')).scopes['owned-command'],
     ).toBe('user');
   };
+  // 【補足】画面に text のすべてが出るまで待ち、その画面を label で記録する。
+  // 毎回「モデルへのリクエストが 0 件」であることも確認する（拡張の取得は HTTP でモデルを呼ばない）。
   const screen = async (label: string, text: string[]) => {
     await until(async () => {
       frames[label] = await session!.viewport();
@@ -149,6 +189,7 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     await session!.idle(150, 2000);
     await session!.send(value);
   };
+  // 【補足】Esc で管理画面を閉じて入力欄に戻り、/quit で正常終了させる（終了コード 0）。
   const quit = async (label: string) => {
     await key('\x1b');
     await screen(label + '-composer', ['Type your message']);
@@ -165,6 +206,7 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
   try {
     for (const directory of [home, workspace, runtimeDir, market])
       mkdirSync(directory, { recursive: true });
+    // 【補足】マーケットプレイスの定義: 2 つのプラグイン（owned-command はコマンド付き、owned-choice は比較用）。
     write('.claude-plugin/marketplace.json', {
       name: 'owned-source-market',
       owner: { name: 'Owned Fixture' },
@@ -200,6 +242,7 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
       ui: { enableFollowupSuggestions: false },
       memory: E2E_MEMORY_SETTINGS_DEFAULTS,
     });
+    // 【補足】偽モデルは呼ばれてはいけない。呼ばれた場合に備えて目立つ文言を返すだけ。
     server = await startFakeOpenAIServer(() => ({
       content: 'UNEXPECTED_ACQUISITION_HTTP',
     }));
@@ -246,6 +289,9 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
       sessions.push(session);
       await screen(`startup-${sessions.length}`, ['Type your message']);
     };
+    // 【補足】1 回目の起動。管理画面を開き、Tab で Installed → Discover → Sources と移って全部空であることを確認する。
+    // 管理画面を開くと state.json と extension-enablement.json が初期値（空）で作られるが、
+    // marketplaces.json と preferences は起動直後から変わっていないことも確認する。
     await start();
     sourceStates['startup'] = sourceState();
     await submit('/extensions manage');
@@ -271,6 +317,9 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     for (const name of ['registry', 'preferences']) {
       expect(sourceStates['pre-add'][name]).toBe(sourceStates['startup'][name]);
     }
+    // 【補足】↓ + Enter で「Add Marketplace」の入力欄を開き、行編集を確認する:
+    //   'abc' → ←（c の前へ）→ Ctrl+K（カーソルから行末を削除）→ 'Z' で 'abZ'
+    //   Ctrl+A（先頭へ）→ →（a の後へ）→ Ctrl+U（カーソルから行頭を削除）→ 'Q' で 'QbZ'
     await key('\x1b[B');
     await key('\r');
     await screen('source-input', [
@@ -286,6 +335,9 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     await session!.idle(150, 2000);
     await screen('source-kill-left', ['Add Marketplace', 'QbZ']);
     expect(frames['source-kill-left']).toMatch(sourceRow('QbZ'));
+    // 【補足】Undo / Redo の履歴を確認する:
+    //   Ctrl+Z で 'Q' の入力を取り消し 'bZ' → Redo（Ctrl+Shift+Z）で 'QbZ' →
+    //   Undo してから 'R' を打つと履歴が分岐して 'RbZ' → その後の Redo は古い分岐を復活させず 'RbZ' のまま。
     for (const [label, sequence, expected] of [
       ['source-undo', '\x1a', sourceRow('bZ')],
       ['source-redo', '\x1b[27;6;122~', sourceRow('QbZ')],
@@ -303,6 +355,9 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
       }, label);
       expect(server!.requests).toHaveLength(0);
     }
+    // 【補足】Ctrl+C で入力欄がクリアされ、「もう一度押すと終了」の案内が出る（終了はしない）。
+    // 続く Ctrl+Z でクリア前の 'RbZ' に戻る。最後に Esc で追加をキャンセルし、状態ファイルが
+    // 管理画面を開いた直後（pre-add）から一切変わっていないことを確認する。
     await key('\x03');
     await until(async () => {
       frames['source-clear-empty'] = await session!.viewport();
@@ -328,6 +383,8 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     await screen('source-add-cancelled', ['No marketplaces added yet.']);
     sourceStates['post-cancel'] = sourceState();
     expect(sourceStates['post-cancel']).toEqual(sourceStates['pre-add']);
+    // 【補足】もう一度入力欄を開き、今度はマーケットプレイスのパスを送信して登録する。
+    // 登録しただけではまだ何もインストールされない。
     await key('\r');
     await screen('source-input-reopened', [
       'Add Marketplace',
@@ -337,6 +394,8 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     await screen('source-added', ['Added marketplace "owned-source-market".']);
     checkSource();
     expect(existsSync(installed)).toBe(false);
+    // 【補足】登録したマーケットプレイスの詳細 →「Browse extensions (2)」→ 一覧で owned-command を検索・選択し、
+    // プラグイン詳細の「Install for you (user scope)」まで進む。
     await key('\x1b[B');
     await key('\r');
     await screen('source-detail', [
@@ -347,6 +406,9 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     await screen('browse', ['owned-command', 'owned-choice']);
     await submit('owned-command');
     await screen('plugin-detail', ['Install for you (user scope)']);
+    // 【補足】インストールの同意ダイアログを開く。ダイアログには拡張名・含まれるコマンド・Yes/No が表示される。
+    // 1 回目は ↓ で No を選んで拒否し、何もインストールされない（ファイルもポリシーも無い）ことを確認する。
+    // 2 回目は Enter（既定の Yes）で承認し、インストール結果を確認する。
     const consent = async (label: string) => {
       await key('\r');
       await screen(label, [
@@ -373,6 +435,10 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     checkInstalled();
     checkSource();
     const persistedSource = readFileSync(registry, 'utf8');
+    // 【補足】コールドリロード: CLI を終了して起動し直す。インストール済み一覧・登録内容が保持され、
+    // 入力欄で '/owned-pr' と打つと拡張のコマンド（説明文付き）が補完候補に出る。
+    // Ctrl+U で入力を消した後、管理画面の Discover には未インストールの owned-choice、
+    // Sources には登録済みの local マーケットプレイスが 1 件表示されることを確認する。
     await quit('first');
     await start();
     await submit('/extensions manage');
@@ -397,6 +463,8 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
     await screen('cold-discover', ['Discover extensions', 'owned-choice']);
     await key('\t');
     await screen('cold-sources', ['Marketplaces (1)', '(local)']);
+    // 【補足】最後に、モデルへのリクエストが 0 件、正常終了が 2 回、信頼済みフォルダーの設定が
+    // 書き換えられていないことを確認する。
     await quit('cold');
     expect(server.requests).toHaveLength(0);
     expect(exits).toHaveLength(2);
@@ -406,6 +474,9 @@ it(`acquires a real source through Discover and cold reload on ${runtime}+${rend
   } catch (error) {
     failure = error;
   } finally {
+    // 【補足】後片付けと証跡保存。preserve() は各処理の例外を握りつぶさずに cleanupErrors に記録し、
+    // 最初の失敗が無ければそれを failure とする（`??=`）。端末出力・リクエスト・画面・状態ファイルを
+    // 証跡に保存してから、セッションとサーバーを閉じ、一時ディレクトリが消えたことまで確認する。
     const preserve = async (action: () => unknown) => {
       try {
         await action();

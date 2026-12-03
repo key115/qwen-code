@@ -23,6 +23,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+// 【補足】このファイルの役割: Managed Agent Server の HTTP API で使うリクエスト／レスポンスの型（DTO）を
+// まとめて定義したクラス。中身は record（不変のデータクラス）の集まりで、ロジックはほとんど持たない。
+// - 命名規則: Public* は公開 API（/v1/agents/...、JSON キーは snake_case。@JsonProperty で個別に指定）、
+//   WebShell* は Web Shell 用 API（/api/agent/web-shell/...、キーは Java のフィールド名どおり camelCase）。
+// - 主な利用元: server の PublicAgentController / WebShellAgentController などのコントローラーと、
+//   control-plane の ManagedAgentService（応答の組み立て）。
+// - よく出るアノテーション:
+//   @JsonProperty("x"): JSON 上のキー名、@JsonInclude(NON_NULL): null の項目は出力しない、
+//   @NotBlank / @Size / @Min / @Max / @Pattern / @Valid: Bean Validation（コントローラーの @Valid で検査され、違反は 400）、
+//   @JsonAnySetter で例外を投げる rejectUnknown(): 未知のフィールドを黙って無視せず拒否する（タイプミスや古いクライアントの検出）。
+// - record に複数のコンストラクタがあるのは、後から項目が増えた際に既存の呼び出し元を壊さないための
+//   互換用（足りない項目に null や既定値を入れて本体のコンストラクタへ委譲する）。
+// - 9_007_199_254_740_991 は JavaScript の Number.MAX_SAFE_INTEGER（2^53-1）。Web 側の JS で誤差なく扱える上限。
 public final class ApiModels {
     private ApiModels() {
     }
@@ -30,6 +43,13 @@ public final class ApiModels {
     // The per-block cap is enforced in ManagedAgentService, counted in
     // code points to match the published schema's maxLength; @Size counts
     // UTF-16 units and would disagree on astral-plane text.
+    //
+    // 日本語
+    // ブロックごとの長さ上限は ManagedAgentService で検査し、公開スキーマの maxLength に合わせてコードポイント単位で数える。
+    // @Size は UTF-16 単位で数えるため、絵文字などの補助面（astral plane）の文字では結果が食い違ってしまう。
+    // 【補足】InputBlock はユーザー入力 1 ブロック。type により使う項目が決まる:
+    //   "input_text"/"text" → text、"input_file" → text・name・mime_type、"input_image" → data（Base64）・mime_type。
+    // 厳密な形の検査は下の InputBlockDeserializer が行う（2 引数コンストラクタはテキストブロック用の簡易版）。
     @JsonDeserialize(using = InputBlockDeserializer.class)
     public record InputBlock(@NotBlank String type, String text,
             @JsonProperty("mime_type") String mimeType, String data, String name) {
@@ -38,6 +58,9 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】InputBlock 専用の JSON デシリアライザー（Jackson の StdDeserializer を継承）。
+    // type ごとに許すフィールドの集合を決め、過不足なくそのフィールドだけを持ち、全て文字列であることを確認する。
+    // 未知の type は許すフィールドが空集合になるので必ず拒否される。
     public static final class InputBlockDeserializer extends StdDeserializer<InputBlock> {
         public InputBlockDeserializer() { super(InputBlock.class); }
 
@@ -64,6 +87,10 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】公開 API のセッション作成要求。agent_id / agent_revision で使うエージェント定義（とその版）を、
+    // input で最初の入力を、workspace で作業場所（WorkspaceSelection.parse で解析）を、skills / extensionPins で
+    // 追加のスキル・拡張機能を、worktree でセッション専用 worktree の作成を、model_config でモデル接続設定
+    // （SessionModelConfig.parse で解析）を、tool_profile でツールプロファイル（WorkspaceToolProfiles）を指定する。
     public record CreateSessionRequest(
             @JsonProperty("agent_id") @NotBlank @Size(max = 128)
                     String agentId,
@@ -80,6 +107,7 @@ public final class ApiModels {
             @JsonProperty("tool_profile") @Size(max = 128) String toolProfile) {
     }
 
+    // 【補足】セッションへのイベント送信（新しいユーザー入力の投入など）。turn_id は対象のターン（取り消し等で使う）。
     public record SessionEventRequest(@NotBlank String type,
             @Size(max = 100) List<@Valid InputBlock> input,
             @JsonProperty("turn_id") String turnId) {
@@ -90,9 +118,15 @@ public final class ApiModels {
             // (256 + control-characters + non-blank), so the rename route
             // answers the specific invalid_title code instead of bean
             // validation's generic envelope.
+            //
+            // 日本語
+            // 検証の担当は ManagedAgentService.validRenameTitle の 1 か所だけ（256 文字以内・制御文字なし・空白のみでない）。
+            // そのため名前変更のルートは、Bean Validation の汎用エラーではなく、具体的な invalid_title コードで応答できる。
             String title) {
     }
 
+    // 【補足】コマンド（ターン送信など）の受け付け結果。replayed=true は同じ冪等キーの既存結果を返したこと。
+    // admission_stage / delivery_state は、受け付けが Java 側の永続化まで進んだか、Harness まで届いたかなどの段階。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record CommandAdmission(
             @JsonProperty("session_id") String sessionId,
@@ -108,6 +142,7 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】ターン（ユーザー入力 1 回とそれに対するエージェントの応答処理）1 件の公開表現。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicTurn(@JsonProperty("id") String turnId,
             @JsonProperty("object") String object,
@@ -138,6 +173,9 @@ public final class ApiModels {
             @JsonProperty("error_code") String errorCode) {
     }
 
+    // 【補足】このセッションで使える機能のフラグ一覧（UI がボタンの表示・非表示を決めるのに使う）。
+    // 例: tasks（タスク一覧）、actions（承認要求）、session_close など各ライフサイクル操作、btw / recap（サイドクエリ）。
+    // Boolean（ラッパー型）の項目は null なら JSON に出さない（古いクライアントへの互換のため）。
     public record SessionCapabilities(
             boolean items,
             boolean snapshots,
@@ -173,6 +211,10 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】セッション 1 件の公開表現。last_event_id は最新イベントの sequence、replay_floor_sequence はこれより前の
+    // イベントを個別に再生できない境界、snapshot_through_sequence はメッセージのスナップショットが反映済みの位置。
+    // record は不変なので、withRecovery() / withWorktree() は一部の項目だけ差し替えた新しいインスタンスを返す
+    // （Java の record には Kotlin の copy() のような仕組みが無いため手書きしている）。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicSession(String id, String object,
             @JsonProperty("agent_id") String agentId,
@@ -215,6 +257,9 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】セッション復旧ビュー（SessionRecoveryService が判定）。state は ready / recovering / operator_required、
+    // reasonCode はその理由、actions は UI に出せる操作（再確認・取り消し・新しいセッションで続ける）、
+    // nextRecheckAt は次に再確認すべき時刻。
     public record SessionRecoveryActions(boolean recheck, boolean cancel,
             boolean continueInNewSession) {
     }
@@ -234,6 +279,8 @@ public final class ApiModels {
             @NotBlank @Size(max = 128) String turnId) {
     }
 
+    // 【補足】非同期操作（承認応答・タスク取り消しなど）の状態。receipt_id は確定時の受領 ID、
+    // action_resolution は承認要求がどう解決されたか、failure_code は失敗時のコード。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicCommandOperation(
             String id,
@@ -256,11 +303,14 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】公開 API の汎用一覧レスポンス（ジェネリクス T で要素型を指定する）。カーソル方式のページング。
     public record PublicList<T>(String object, List<T> data,
             @JsonProperty("has_more") boolean hasMore,
             @JsonProperty("next_cursor") String nextCursor) {
     }
 
+    // 【補足】セッションのイベントストリームの 1 イベント（SSE などで配信される）。sequence は通し番号、
+    // item_id / content_part_id は会話項目とその部分（ストリーミング中のテキスト断片など）、terminal はターン終端か。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicEvent(
             @JsonProperty("schema_version") int schemaVersion,
@@ -277,6 +327,8 @@ public final class ApiModels {
             boolean terminal) {
     }
 
+    // 【補足】クライアントが要求した位置のイベントがもう再生できない（再生下限より古い）ときに返す「再同期が必要」通知。
+    // クライアントはスナップショット（メッセージ一覧）を読み直してから、その続きのイベントを購読し直す。
     public record SessionResyncRequired(String type,
             @JsonProperty("session_id") String sessionId,
             @JsonProperty("replay_floor_sequence") long replayFloorSequence,
@@ -291,6 +343,8 @@ public final class ApiModels {
             @JsonProperty("last_sequence") long lastSequence) {
     }
 
+    // 【補足】会話項目（メッセージやツール呼び出し）1 件。content は本文の部分の並び、first/last_sequence は
+    // この項目を構成するイベントの範囲。PublicContentPart はその部分 1 つ。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicItem(String id, String object,
             @JsonProperty("session_id") String sessionId,
@@ -331,6 +385,8 @@ public final class ApiModels {
     public record WebShellActivityQueryRequest(@NotBlank String sessionId, @NotBlank String kind,
             String cursor, Integer limit) { }
 
+    // 【補足】MCP サーバー管理。ManagedMcpServerPin は MCP サーバー定義の特定の版（serverRevision と定義の
+    // SHA-256 ダイジェスト）、ManagedMcpManagementCommand はその追加・削除などの操作。expectedRevision は楽観的排他制御用。
     public record ManagedMcpServerPin(@NotBlank @Pattern(regexp = "[A-Za-z0-9._:-]{1,128}") String serverId,
             @Min(1) @Max(9_007_199_254_740_991L) long serverRevision,
             @NotBlank @Pattern(regexp = "[a-f0-9]{64}") String definitionDigest) { }
@@ -372,6 +428,9 @@ public final class ApiModels {
             Long afterSequence) {
     }
 
+    // 【補足】Web Shell のセッション作成要求。公開 API の CreateSessionRequest とほぼ同じ内容に加え、title、
+    // approvalMode（承認モード）、planMode（計画モード）、modelId（選択モデル）などを持つ。requestId は追跡用。
+    // 下の補助コンストラクタは後から増えた項目（memoryStoreId, toolProfile など）を省略して呼べる互換用。
     public record WebShellCreateRequest(@Size(max = 128) String requestId,
             @NotBlank String idempotencyKey,
             @NotBlank @Size(max = 128) String agentId,
@@ -412,6 +471,7 @@ public final class ApiModels {
     public record WebShellSessionOptionsRequest(@NotBlank @Size(max = 128) String agentId) {
     }
 
+    // 【補足】セッション作成画面に出す選択肢（既定の承認モード、選べる承認モード、計画モード・添付・スキル・モデル選択の可否）。
     public record WebShellSessionOptions(String approvalMode, List<String> availableApprovalModes,
             boolean planModeSupported, boolean inputAttachments, boolean skillsSupported,
             boolean modelSelectionSupported) {
@@ -428,6 +488,8 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】承認モード関連。mode は承認モード、revision は変更のたびに増える版（楽観的排他制御用）、planMode は計画モード
+    // （実行前に計画を立てるモード）、permissionRules はツールごとの許可・拒否ルール（例: {"allow": [...], "ask": [...], "deny": [...]}）。
     public record WebShellApprovalSelection(String mode, long revision, boolean planMode,
             @JsonInclude(JsonInclude.Include.NON_NULL) Map<String, List<String>> permissionRules) {
         public WebShellApprovalSelection(String mode, long revision, boolean planMode) {
@@ -463,6 +525,7 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】モデル選択関連（選べるモデルの一覧、現在の選択とその版、変更要求と結果）。
     public record WebShellModelOption(String modelId, String label) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -482,6 +545,7 @@ public final class ApiModels {
     public record WebShellModelChangeResult(String sessionId,
             WebShellModelSelection modelSelection, boolean replayed) {}
 
+    // 【補足】ターンの送信と取り消し。idempotencyKey により、通信エラーで再送しても二重に送信されない。
     public record WebShellSubmitRequest(@Size(max = 128) String requestId,
             @NotBlank String idempotencyKey, @NotBlank String sessionId,
             @Size(max = 100) List<@Valid InputBlock> input,
@@ -504,6 +568,8 @@ public final class ApiModels {
             @Size(max = 128) String requestId) {
     }
 
+    // 【補足】コンテキスト圧縮（会話履歴を要約してコンテキストウィンドウの使用量を減らす操作）の要求と結果。
+    // expected_compaction_revision は現在の圧縮リビジョンで、他の圧縮と競合したら拒否する（楽観的排他制御）。
     public record CompressSessionRequest(
             @NotNull @JsonProperty("expected_compaction_revision") Long expectedCompactionRevision) {
     }
@@ -528,6 +594,8 @@ public final class ApiModels {
             Long compactionRevision, String outcome, String failureCode, boolean replayed) {
     }
 
+    // 【補足】作業ディレクトリ（cwd）変更操作の状態。expected_context_revision は変更前のコンテキストの版、
+    // result_context_revision は変更後の版。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicCwdOperation(
             String id,
@@ -611,11 +679,14 @@ public final class ApiModels {
             String errorCode) {
     }
 
+    // 【補足】モデルのコンテキスト使用状況（直近の入力トークン数とコンテキストウィンドウのサイズ）。UI の使用率表示用。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record WebShellModelContext(String modelId, Long inputTokens,
             Long contextWindowSize, long observedAt) {
     }
 
+    // 【補足】Web Shell 向けのセッション 1 件。PublicSession の情報に加え、承認モード・モデル選択・計画モード・
+    // 進行中のライフサイクル操作など、画面表示に必要な情報をまとめて持つ。項目が多いため補助コンストラクタが多数ある。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record WebShellSession(String sessionId, String title,
             String agentId, String status, long createdAt, long updatedAt,
@@ -807,6 +878,9 @@ public final class ApiModels {
             @JsonProperty("updated_at") long updatedAt) {
     }
 
+    // 【補足】タスク（バックグラウンドのシェルや子エージェントなど）1 件。state はタスクの状態、runtime_state は実行環境側の
+    // 状態、output_cursor は出力イベントを読むためのカーソル、action_capabilities は可能な操作（取り消しなど）、
+    // child_session_id は子エージェントの場合の子セッション。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicTask(String id, String object,
             @JsonProperty("session_id") String sessionId, String kind,
@@ -848,6 +922,7 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】タスクのイベント 1 件（ManagedTaskEventStore.TaskEvent の公開表現）。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicTaskEvent(
             @JsonProperty("schema_version") int schemaVersion,
@@ -874,6 +949,9 @@ public final class ApiModels {
             Integer limit) {
     }
 
+    // 【補足】承認要求（アクション）への利用者の応答。kind="permission" なら option_id（選んだ選択肢）、
+    // kind="question" なら answers（質問への回答の配列）を持つ。input_revision / policy_revision は、応答時に
+    // 利用者が見ていた入力・ポリシーの版で、古い画面からの応答を検出するのに使う。
     @JsonDeserialize(using = PermissionResponseDeserializer.class)
     public record PermissionResponse(
             @NotBlank String kind,
@@ -928,6 +1006,9 @@ public final class ApiModels {
         }
     }
 
+    // 【補足】承認応答の JSON の形を厳密に検査する共通処理（web=true なら camelCase のキー名）。
+    // 必須のキーは kind・入力版・ポリシー版と、permission なら選択肢 ID / question なら answers の 4 つちょうどで、
+    // 余分なキーや型の違いがあれば拒否する。
     private static JsonNode actionResponse(JsonParser parser, DeserializationContext context, boolean web) throws IOException {
         JsonNode node = parser.getCodec().readTree(parser);
         String revision = web ? "inputRevision" : "input_revision";
@@ -981,6 +1062,8 @@ public final class ApiModels {
             @JsonProperty("has_more") boolean hasMore,
             @JsonProperty("next_cursor") String nextCursor) {}
 
+    // 【補足】ツール結果・成果物の読み取り応答。ArtifactAccess.canReadContent は本文を読めるか（権限や保存先の有無による）。
+    // WebShellShellResult はシェル実行の結果（終了コード・シグナル・PID・出力など）。
     public record ArtifactAccess(@JsonProperty("can_read_content") boolean canReadContent) { }
 
     public record ToolResultResponse(JsonNode result, ArtifactAccess access) { }
@@ -1093,6 +1176,8 @@ public final class ApiModels {
             boolean hasMore, long snapshotThroughSequence) {
     }
 
+    // 【補足】Web Shell の会話履歴。items は実体化済みのメッセージ、events はまだメッセージに反映されていない
+    // 新しいイベント、coveredSequence はメッセージが反映済みの位置、olderCursor はさらに古い履歴を読むためのカーソル。
     public record WebShellTranscript(List<WebShellItem> items,
             List<WebShellEvent> events, long coveredSequence,
             String olderCursor, boolean hasMore, long lastSequence) {
@@ -1123,6 +1208,7 @@ public final class ApiModels {
             Map<String, Object> metadata) {
     }
 
+    // 【補足】エージェント定義の作成・更新結果（本文は返さず、ID・リビジョン・ダイジェスト・メタデータだけ）。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record AgentDefinition(String id, String object, String revision,
             String digest, @JsonProperty("created_at") long createdAt,

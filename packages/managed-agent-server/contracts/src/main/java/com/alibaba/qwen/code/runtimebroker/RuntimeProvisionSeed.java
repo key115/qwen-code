@@ -7,11 +7,25 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: 物理 Runtime を起動する「前」に Broker が決めておく識別情報と認証トークン（シード）。
+// 流れ:
+// 1. Broker が create(bindingId, generation) でシードを作り、encode() で DB に保存する
+// 2. プロビジョナーはこのシードの値（Runtime ID・leaseId・epoch・token）を使って Runtime を起動する
+// 3. Broker が再起動した後でも、DB のシードを decode() し、Runtime の attestation や RuntimeLease と
+//    matches() で照合することで「同じ Runtime だ」と証明できる
+// 起動前に ID を決めておくことで、起動途中で Broker が落ちても二重起動や取り違えを防げる。
+
 /**
  * Credentials fixed before one physical Runtime is provisioned.
  *
  * <p>Durable encoding stays with the later reconcile slice. Attestation only
  * needs the identity this seed already binds.
+ *
+ * 日本語
+ * 物理 Runtime 1 台を払い出す前に確定させる資格情報。
+ *
+ * <p>永続化用のエンコード（形式の確定）は後続の reconcile（照合）の作業単位に任せる。
+ * attestation に必要なのは、このシードが既に結び付けている識別情報だけである。
  */
 public final class RuntimeProvisionSeed {
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -43,6 +57,14 @@ public final class RuntimeProvisionSeed {
     /**
      * Creates fresh credentials bound to one binding generation, so a retried
      * provision for the same binding keeps a stable identity.
+     *
+     * 日本語
+     * 1 つのバインディング世代に結び付いた新しい資格情報を作る。同じバインディングへの払い出しを
+     * 再試行しても、識別情報が安定して変わらないようにするため。
+     *
+     * 【補足】provisionRequestId と gatewayIncarnation は "bindingId:generation"、Runtime ID は bindingId、
+     * epoch は generation から決定的に作る（再試行しても同じ）。一方 leaseId（UUID）と token（32 バイトの
+     * 暗号学的乱数を Base64URL 化）は毎回ランダム。
      */
     public static RuntimeProvisionSeed create(String bindingId,
             long generation) {
@@ -83,6 +105,7 @@ public final class RuntimeProvisionSeed {
         return token;
     }
 
+    // 【補足】リースがこのシードから作られたもの（leaseId・epoch・token・Runtime ID が一致）かを判定する。
     public boolean matches(RuntimeLease lease) {
         return lease != null && leaseId.equals(lease.getLeaseId())
                 && epoch == lease.getEpoch()
@@ -90,6 +113,7 @@ public final class RuntimeProvisionSeed {
                 && provisionalRuntimeId.equals(lease.getRuntimeInstanceId());
     }
 
+    // 【補足】DB 保存用の JSON（6 フィールド）にする。token を含むため保存先の扱いに注意が必要な値。
     public byte[] encode() {
         Map<String, Object> value = new LinkedHashMap<>();
         value.put("provisionRequestId", provisionRequestId);
@@ -101,6 +125,8 @@ public final class RuntimeProvisionSeed {
         return JsonCodec.encode(value);
     }
 
+    // 【補足】encode() の逆。フィールド数がちょうど 6、epoch が正確な整数、各文字列が妥当であることを確認し、
+    // 不正なら IllegalStateException（保存データの破損＝恒久的な異常）として扱う。
     public static RuntimeProvisionSeed decode(byte[] encoded) {
         Map<String, Object> value = JsonCodec.parseObject(encoded,
                 "Runtime provision seed");

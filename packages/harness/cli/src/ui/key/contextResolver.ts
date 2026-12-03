@@ -328,6 +328,8 @@ export function mergeBindingIndex(
       b.keyBinding.equals(userBinding.keyBinding),
     );
 
+    // 【補足】例: 既定で Chat の 'shift+enter' は input:newline。ユーザーが Chat の 'shift+enter' に別アクションを
+    // 指定すると、その位置のまま置き換わる。そのキーの割り当てがなかった場合は先頭に追加される。
     if (existingIdx >= 0) {
       // Replace existing binding
       // 既存の割り当てを置き換える。
