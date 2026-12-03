@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 設定スキーマ（どの設定キーがあり、型・既定値・説明は何か）の
+// CLI 側の入口。スキーマ本体は @qwen-code/resource の SettingsService が持ち、ここでは
+// CLI/core の定数（既定の最大ターン数、シェルツール名など）を SETTINGS_DEFAULTS として渡して
+// 具体的なスキーマを得る。settings.ts・settings-validation.ts・createCliSettingsService.ts・
+// ui/components/SettingsDialog.tsx などから参照される。
+
 // --------------------------------------------------------------------------
 // IMPORTANT: After adding or updating settings, run `npm run schema:settings`
 // to regenerate the settings JSON schema.
@@ -52,6 +58,9 @@ export type {
   CustomProviderSetting,
 } from '@qwen-code/resource';
 
+// 【補足】スキーマ生成に必要な既定値の注入口。resource パッケージは core に依存しない設計のため、
+// core 側の定数をここで集めて渡す（依存性注入）。getCliName を関数にしているのは、
+// ブランド名を必要になった時点で評価するため【推測】。
 export const SETTINGS_DEFAULTS: SettingsSchemaDefaults = {
   DEFAULT_MAX_TURNS,
   DEFAULT_CHAT_MODEL_MAX_ATTEMPTS,

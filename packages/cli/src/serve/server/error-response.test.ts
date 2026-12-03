@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./error-response.ts の sendBridgeError()（qwen serve デーモンの HTTP ルートで
+// 発生した例外を「HTTP ステータス + JSON 本文（error/code/…）」へ変換して返す共通関数）の単体テスト。
+// 呼び出し元は packages/cli/src/serve/routes/session.ts・standalone-sessions.ts・
+// workspace-runtime-stop.ts など多数のルート。クライアント（Web Shell や SDK）は code/errorKind/retryable を
+// 見て再試行や画面表示を決めるため、ここで「公開契約」としてのマッピングを固定している。
+// 検証の観点:
+//   - エラー種別（クラス、または ACP の RequestError の data.errorKind）ごとのステータスと本文
+//   - JSON-RPC 経由で直列化され（クラス情報が失われ）たエラーでも同じ結果になること
+//   - 内部の詳細（パス、ロック情報、cause）をクライアントへ漏らさないこと
+//   - Retry-After ヘッダー、デーモンログ（warn/error）の出し分け、OpenTelemetry スパンへの例外記録
 import type { Response } from 'express';
 import { trace, type Span } from '@opentelemetry/api';
 import { RequestError } from '@agentclientprotocol/sdk';
@@ -45,6 +55,9 @@ import {
 import { StandaloneSessionServiceError } from '../conversations/standalone-session-service.js';
 import { ConversationRuntimeOwnershipError } from '../conversations/conversation-runtime-errors.js';
 
+// 【補足】Express の Response の偽物。set/status/json を vi.fn() にし、それぞれ自分自身を返すことで
+// `res.status(500).json({...})` のようなメソッドチェーンを可能にする。テストでは status と json の
+// 引数、Retry-After 用の set の呼び出し有無を検証する。
 function responseMock(): {
   response: Response;
   set: ReturnType<typeof vi.fn>;
@@ -61,7 +74,10 @@ function responseMock(): {
   return { response: response as unknown as Response, set, status, json };
 }
 
+// 【補足】作業ディレクトリ変更（POST /session/:id/cd）で、指定パスが存在しない・ワークスペース外の場合の扱い。
 describe('session cd errors', () => {
+  // 【補足】cd ルートの文脈では、パス検証エラーを 400 + code（directory_not_found / containment_violation）+ path に変換する。
+  // it.each は Java の JUnit @ParameterizedTest に相当し、配列の各値でテストを繰り返す（%s に値が入る）。
   it.each(['directory_not_found', 'containment_violation'])(
     'maps %s to a path validation response',
     (errorKind) => {
@@ -84,6 +100,9 @@ describe('session cd errors', () => {
     },
   );
 
+  // 【補足】同じ containment_violation でも cd 以外のルート（または文脈なし）では特別扱いせず、
+  // 予期しない失敗として 500 + 元の JSON-RPC コード（-32004）+ data を返し、daemonLog.error に記録する。
+  // cd 専用のマッピングが他ルートへ漏れていないことの確認。
   it.each([
     undefined,
     'POST /session',
@@ -115,7 +134,10 @@ describe('session cd errors', () => {
   });
 });
 
+// 【補足】セッションの保存領域・成果物（artifact）ライブラリに関するエラー。
 describe('artifact library errors', () => {
+  // 【補足】foreign_project（別プロジェクトのセッション）は存在を明かさないよう 404 session_not_found、
+  // それ以外（曖昧・不明なプロジェクト、通常ファイルでない）は 409 session_storage_conflict。
   it.each([
     'foreign_project',
     'ambiguous_project',
@@ -139,6 +161,7 @@ describe('artifact library errors', () => {
       }),
     );
   });
+  // 【補足】成果物の変更をマネージドセッションの権限外から行おうとした拒否は、再開失敗とは別の固有コードで 409 にする。
   it('keeps artifact mutation refusal distinct from resume failures', () => {
     const { response, status, json } = responseMock();
     sendBridgeError(
@@ -157,7 +180,10 @@ describe('artifact library errors', () => {
   });
 });
 
+// 【補足】メッセージ削除まわりのエラー。
 describe('message deletion errors', () => {
+  // 【補足】履歴コンテキストの回復が必要な状態では 503 を返し、persisted（永続化済み）フラグを付けない。
+  // 後続のリクエストが永続化済みだと誤認されないようにするため。
   it('does not certify a later request as persisted while context recovery is required', () => {
     const { response, status, json } = responseMock();
     sendBridgeError(
@@ -173,6 +199,8 @@ describe('message deletion errors', () => {
     });
   });
 
+  // 【補足】削除自体はディスクに確定したがコンテキストの再構築ができなかった場合、503 でも
+  // persisted: true と削除済みのグループ ID・プロンプト ID を返し、クライアントが表示を同期できるようにする。
   it('preserves committed deletion identities in the 503 response', () => {
     const { response, status, json } = responseMock();
     sendBridgeError(
@@ -193,6 +221,7 @@ describe('message deletion errors', () => {
     });
   });
 
+  // 【補足】JSON-RPC の -32602（不正パラメータ）でも、保存済み履歴が壊れている場合は 400 ではなく 409 message_history_invalid。
   it('reports invalid stored history separately from invalid selections', () => {
     const { response, status, json } = responseMock();
     sendBridgeError(
@@ -209,7 +238,10 @@ describe('message deletion errors', () => {
   });
 });
 
+// 【補足】セッションへの添付ファイルアップロードのエラー。
 describe('session attachment upload errors', () => {
+  // 【補足】保存失敗（500）は cause（EACCES とファイル名を含む）をデーモンログには error で残すが、
+  // クライアントへの JSON には汎用メッセージとコードだけを返す（内部情報の漏えい防止）。
   it('records storage failures with their cause without exposing it to clients', () => {
     const { response, status, json } = responseMock();
     const cause = Object.assign(new Error('EACCES: data.csv'), {
@@ -246,6 +278,7 @@ describe('session attachment upload errors', () => {
     });
   });
 
+  // 【補足】容量超過（429）は想定内のエラーなので error ではなく warn で記録する。
   it('records capacity failures as expected errors', () => {
     const { response, status } = responseMock();
     const daemonLog = {
@@ -272,6 +305,7 @@ describe('session attachment upload errors', () => {
     expect(status).toHaveBeenCalledWith(429);
   });
 
+  // 【補足】保存領域がコピー中で使用中（503）の場合は retryable: true を付け、クライアントに再試行を促す。
   it('marks a busy store as retryable', () => {
     const { response, status, json } = responseMock();
     const daemonLog = { error: vi.fn() } as unknown as DaemonLogger;
@@ -297,6 +331,8 @@ describe('session attachment upload errors', () => {
   });
 });
 
+// 【補足】esbuild でバンドルが分かれると同じクラスでも instanceof が効かないことがある。そのため
+// name と code（安定した契約）だけを持つ普通の Error でも正しく 400 / 422 にマッピングされることを確認する。
 describe('startup errors across bundle boundaries', () => {
   it.each([
     ['invalid_startup_config', 400],
@@ -313,7 +349,10 @@ describe('startup errors across bundle boundaries', () => {
   });
 });
 
+// 【補足】ワークフロー実行のパラメータ・状態エラー。
 describe('workflow parameter errors', () => {
+  // 【補足】RequestError のインスタンス（request）と、toErrorResponse() を JSON 往復させてクラス情報を
+  // 失った素のオブジェクト（wire＝通信路を通った後の形）の両方で、400 workflow_invalid_params になること。
   it.each(['request', 'wire'] as const)(
     'preserves parameter details from a %s error',
     (transport) => {
@@ -337,6 +376,7 @@ describe('workflow parameter errors', () => {
     },
   );
 
+  // 【補足】ジャーナル・引数が無い、別の場所で実行中、といった状態の競合は 409 とメッセージを返す。
   it.each([
     'workflow_journal_unavailable',
     'workflow_args_unavailable',
@@ -357,6 +397,7 @@ describe('workflow parameter errors', () => {
     });
   });
 
+  // 【補足】実行再開の記録に失敗した場合は一時的な障害として 503。
   it('answers workflow_not_recorded with 503 and its message', () => {
     const source = RequestError.invalidParams(
       { errorKind: 'workflow_not_recorded' },
@@ -373,6 +414,7 @@ describe('workflow parameter errors', () => {
     });
   });
 
+  // 【補足】分類されないエラー（素の Error、errorKind の無い invalidParams、未知の errorKind）は 500 にフォールバックする。
   it.each([
     new Error('Unexpected workflow failure'),
     RequestError.invalidParams(undefined, 'Unclassified parameter error'),
@@ -393,7 +435,10 @@ describe('workflow parameter errors', () => {
   });
 });
 
+// 【補足】ACP 子プロセス（エージェント実行プロセス）の同時実行数上限に関するエラー。
 describe('child capacity errors', () => {
+  // 【補足】容量超過エラーを直接投げても、ワークスペースランタイム初期化エラーに包まれていても、
+  // 503 と上限値・使用数を返すこと。Retry-After は付けない（いつ空くか分からないため【推測】）。
   it.each([false, true])(
     'preserves capacity through runtime wrapper=%s',
     (wrapped) => {
@@ -414,6 +459,8 @@ describe('child capacity errors', () => {
       expect(set).not.toHaveBeenCalled();
     },
   );
+  // 【補足】スタンドアロンセッション作成がロールバック済みで、その原因が容量超過だった場合、
+  // capacity 情報と retryable: true を本文に残し、Retry-After は付けない。
   it('retains a verified standalone rollback and its capacity cause without Retry-After', () => {
     const capacity = {
       code: 'acp_child_capacity_exhausted' as const,
@@ -444,7 +491,10 @@ describe('child capacity errors', () => {
   });
 });
 
+// 【補足】セッションの書き込み・ソース・エンジン・ランタイムなど、多様なエラー種別のマッピング。
 describe('sendBridgeError session writer errors', () => {
+  // 【補足】セッションソース（参照資料）のエラーを、ローカルのクラス（local）と JSON-RPC 越しの data.errorKind（rpc）の
+  // 両方で検証する。invalid_source は利用者の誤りなので 400 + warn、永続化不能は障害なので 503 + error ログ。
   it.each(['local', 'rpc'] as const)(
     'records %s source failures with request context',
     (transport) => {
@@ -491,6 +541,8 @@ describe('sendBridgeError session writer errors', () => {
     },
   );
 
+  // 【補足】daemonLog が渡されないときは process.stderr へ「ルート session=ID」付きで書き出すこと。
+  // stderr.write をスパイして黙らせ、finally で必ず元に戻す。
   it('logs unavailable source persistence to stderr without a daemon logger', () => {
     const { response } = responseMock();
     const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
@@ -511,6 +563,7 @@ describe('sendBridgeError session writer errors', () => {
     }
   });
 
+  // 【補足】MCP サーバーの認証が既に進行中なら 409。
   it('maps concurrent MCP authentication to conflict', () => {
     const { response, status, json } = responseMock();
 
@@ -523,6 +576,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】セッション終了処理中の SessionNotFoundError は 404 だが、code に session_closing を載せて区別できるようにする。
   it('serializes the structured session-closing code', () => {
     const { response, status, json } = responseMock();
 
@@ -543,6 +597,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】デーモンが停止準備（draining）中でセッション保守を受け付けないときは 503 daemon_draining。
   it('maps sealed session maintenance to daemon_draining', () => {
     const { response, status, json } = responseMock();
 
@@ -557,6 +612,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】newSession の初期化タイムアウトは 504 + Retry-After（タイムアウト秒数の 10）+ retryable: true。
   it('maps session initialization timeouts with the public retry contract', () => {
     const { response, status, json, set } = responseMock();
     const error = new BridgeTimeoutError('newSession', 10_000);
@@ -574,6 +630,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】initialize（ACP チャネル初期化）のタイムアウトは Retry-After も retryable も付けず、phase を示す縮小版の本文にする。
   it('maps channel initialization timeouts without caller context to the reduced contract', () => {
     const { response, status, json, set } = responseMock();
     const error = new BridgeTimeoutError('initialize', 10_000);
@@ -591,6 +648,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】Conversations 機能のランタイム所有権エラーはすべて 503。retryable はエラー側の値をそのまま返す。
   it.each([
     ['conversation_runtime_in_use', true],
     ['conversation_runtime_unavailable', true],
@@ -613,6 +671,8 @@ describe('sendBridgeError session writer errors', () => {
     },
   );
 
+  // 【補足】スタンドアロンセッションサービスのエラーコードごとの HTTP ステータス表。
+  // retryable のときだけ Retry-After が設定される（set の呼び出し回数で確認）。
   it.each([
     ['invalid_request', 400, false],
     ['standalone_session_not_found', 404, false],
@@ -650,6 +710,7 @@ describe('sendBridgeError session writer errors', () => {
     },
   );
 
+  // 【補足】500 系のスタンドアロン失敗も、ルートとセッション ID 付きで warn ログに残る。
   it('records 500-class standalone failures with request context', () => {
     const { response } = responseMock();
     const daemonLog = {
@@ -675,6 +736,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】大文字小文字だけが異なる複数の永続セッションが一致した場合は 409 session_conflict。
   it('maps case-only persisted conflicts without active/archive guidance', () => {
     const { response, status, json } = responseMock();
     const sessionId = '550e8400-e29b-41d4-a716-446655440000';
@@ -689,6 +751,8 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】書き込み所有権（同じセッションを複数プロセスで開かない仕組み）のエラー。
+  // 内部の診断情報（cause のロック詳細など）を出さず、固定の公開メッセージを返す。
   it.each([
     {
       error: new SessionWriterConflictError(),
@@ -732,6 +796,7 @@ describe('sendBridgeError session writer errors', () => {
     },
   );
 
+  // 【補足】直列化されたエラー（data.errorKind のみ）でも、元のメッセージ（private lock details）ではなく固定メッセージを使う。
   it('maps a serialized writer error with the fixed public message', () => {
     const { response, status, json } = responseMock();
     const error = Object.assign(new Error('private lock details'), {
@@ -748,6 +813,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】セッションが Managed 実行エンジンに属していて現在のエンジンで再開できない場合は 409（JSON-RPC コード -32024）。
   it('maps a Managed engine rejection to HTTP 409', () => {
     const { response, status, json } = responseMock();
     const error = new RequestError(-32024, 'belongs to managed', {
@@ -765,6 +831,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】ホスト側で検出した所有者の競合（SessionExecutionEngineError）も同じ 409 と公開メッセージにそろえる。
   it('maps a paired host owner rejection to the same HTTP 409', () => {
     const { response, status, json } = responseMock();
 
@@ -782,6 +849,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】Managed エンジンの隔離（quarantine）は一時的状態なので 503。理由のメッセージはそのまま残す。
   it('maps a Managed engine quarantine to HTTP 503 with the reason kept', () => {
     const { response, status, json } = responseMock();
     const error = new RequestError(
@@ -806,6 +874,11 @@ describe('sendBridgeError session writer errors', () => {
     // liftable refusal reaches a daemon route after the bindAndRelease
     // translation; it must satisfy 503=retry-later the same way the raw
     // child refusal does, never fall to the default 409.
+    //
+    // 日本語
+    // StandaloneSessionServiceError('managed_engine_quarantined') は、解除可能な拒否が bindAndRelease の
+    // 変換を経てデーモンのルートに届くときの形である。子プロセスからの生の拒否と同じく
+    // 「503＝後で再試行」の契約を満たさねばならず、既定の 409 に落ちてはならない。
     const { response, status, json } = responseMock();
     const error = new StandaloneSessionServiceError(
       'managed_engine_quarantined',
@@ -827,6 +900,8 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】エンジン拒否の 2 経路（ホスト側のクラス・子プロセスからの RequestError）とも、理由を warn ログに残すこと。
+  // toHaveBeenNthCalledWith(n, ...) は n 回目の呼び出し引数を検証する。
   it('logs why an execution engine rejection happened', () => {
     const daemonLog = { warn: vi.fn() } as unknown as DaemonLogger;
     const ctx = { route: 'POST /session/:id/load', sessionId: 'session-1' };
@@ -862,6 +937,7 @@ describe('sendBridgeError session writer errors', () => {
     );
   });
 
+  // 【補足】クライアントが指定したセッション ID が不正なら 400、既に稼働中の ID なら 409（conflict: 'live'）。
   it('maps a Bridge rejection of an invalid requested ID to HTTP 400', () => {
     const { response, status, json } = responseMock();
 
@@ -894,6 +970,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】Managed エンジンのセッションは分岐（branch）をサポートしないため 409。
   it('maps an unsupported Managed branch to HTTP 409', () => {
     const { response, status, json } = responseMock();
 
@@ -911,6 +988,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】トランスクリプトのターン位置（anchor）が不正なら 400 invalid_turn_anchor。クラス版と直列化版の両方を確認する。
   it('maps an invalid transcript turn anchor to the public 400 contract', () => {
     const { response, status, json } = responseMock();
 
@@ -941,6 +1019,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】セッションが提供しない操作（例: Managed セッションでの cd）は利用者側の誤りとして 400、error ログには出さない。
   it('maps an operation the session does not offer to 400', () => {
     const { response, status, json } = responseMock();
     const daemonLog = { error: vi.fn() } as unknown as DaemonLogger;
@@ -964,9 +1043,11 @@ describe('sendBridgeError session writer errors', () => {
       code: 'unsupported_operation',
     });
     // Not reported as an unexpected bridge failure.
+    // 予期しないブリッジ障害としては報告しない。
     expect(daemonLog.error).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペースランタイムが起動中なら 503 + Retry-After: 5。
   it('maps runtime still starting to 503 with Retry-After', () => {
     const { response, set, status, json } = responseMock();
     const daemonLog = {
@@ -993,6 +1074,7 @@ describe('sendBridgeError session writer errors', () => {
     );
   });
 
+  // 【補足】ランタイム初期化失敗は、ラッパーではなく根本原因（cause）をログに記録し、クライアントには汎用メッセージ + 503。
   it('logs the cause of runtime initialization failures', () => {
     const { response, set, status, json } = responseMock();
     const cause = new Error('child initialize failed');
@@ -1020,6 +1102,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】ワークスペース削除中（draining）の応答に隠れた実際の失敗原因（preheat failed）もログに残ること。
   it('logs the cause of a runtime failure hidden by workspace draining', () => {
     const { response, set, status, json } = responseMock();
     const cause = new Error('preheat failed');
@@ -1046,6 +1129,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】信頼されていないワークスペース（フォルダの信頼設定）は data.httpStatus に従い 403。
   it('maps an untrusted workspace bridge error to 403', () => {
     const { response, status, json } = responseMock();
     const error = Object.assign(new Error('Workspace is not trusted'), {
@@ -1061,6 +1145,8 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】子プロセス由来のエラーメッセージ（ここでは '/private/path leaked'）や data.path を本文に出さず、
+  // errorKind ごとの固定メッセージで 409 を返すこと（パス情報の漏えい防止）。
   it.each([
     {
       kind: 'session_busy',
@@ -1099,6 +1185,7 @@ describe('sendBridgeError session writer errors', () => {
     },
   );
 
+  // 【補足】Goal（目標管理）機能のエラー。競合・不正な状態遷移は 409、永続化失敗は 500。
   it.each([
     ['goal_conflict', 409],
     ['goal_invalid_transition', 409],
@@ -1107,6 +1194,10 @@ describe('sendBridgeError session writer errors', () => {
     // A persistence failure is not retryable; surfacing it as a 409 sends the
     // client back to re-sync `current` and retry a write that cannot succeed,
     // and the inverse turns an ordinary conflict into a 500.
+    //
+    // 日本語
+    // 永続化の失敗は再試行しても成功しない。これを 409 で返すとクライアントは `current` を再同期して
+    // 成功しえない書き込みを再試行してしまうし、逆（競合を 500 にする）だと普通の競合が 500 になってしまう。
     const { response, status, json } = responseMock();
     const error = Object.assign(new Error('goal control failed'), {
       data: { errorKind: kind },
@@ -1124,6 +1215,10 @@ describe('sendBridgeError session writer errors', () => {
   it('forwards the current Goal snapshot on a conflict', () => {
     // The client re-syncs from `current` before retrying; dropping it leaves it
     // retrying against the revision the daemon just rejected.
+    //
+    // 日本語
+    // クライアントは再試行前に `current`（最新の Goal スナップショット）から再同期する。これを落とすと、
+    // デーモンがたった今拒否したリビジョンに対して再試行し続けることになる。
     const { response, json } = responseMock();
     const current = { v: 2, activity: 'idle', goal: null };
     const error = Object.assign(new Error('goal revision changed'), {
@@ -1139,6 +1234,7 @@ describe('sendBridgeError session writer errors', () => {
     });
   });
 
+  // 【補足】添付ファイル参照が不正なら 400、既に消えている（gone）なら 410。
   it.each([
     ['invalid_session_attachment_reference', 400],
     ['session_attachment_gone', 410],
@@ -1156,7 +1252,13 @@ describe('sendBridgeError session writer errors', () => {
   });
 });
 
+// 【補足】OpenTelemetry のスパンへの例外記録（recordException）が、元のスタックトレースと code を保ちつつ
+// 秘密情報を漏らさないことを検証する。
 describe('standalone telemetry fidelity', () => {
+  // 【補足】trace.getSpan をスパイして偽スパンを返し、recordException に渡された例外を調べる。
+  //   - creation=false（削除失敗）: 元の例外オブジェクトをそのまま記録する
+  //   - creation=true（作成ロールバック）: creationDiagnostic を持つため、stack・name・code だけを写した
+  //     別オブジェクトを記録し、cause や privatePayload（SECRET_*）は含めない。元の例外の cause は変更しない。
   it.each([false, true])(
     'preserves stack and exception code for creation=%s',
     (creation) => {
@@ -1210,6 +1312,8 @@ describe('standalone telemetry fidelity', () => {
     },
   );
 
+  // 【補足】負荷制御による受付拒否（SystemOverloadedError）は 503 + Retry-After: 15。応答本文には
+  // workspaceCwd を含めないが、ログにはエラーに後付けされた（stamped）sessionId・operation・workspaceCwd を残す。
   it('logs the stamped sessionId fallback for SystemOverloadedError without leaking workspaceCwd', () => {
     const { response, set, status, json } = responseMock();
     const warn = vi.fn();

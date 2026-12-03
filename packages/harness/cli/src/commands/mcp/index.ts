@@ -7,6 +7,10 @@
 
 // File for 'qwen mcp' command
 // 'qwen mcp' コマンドの実装。
+// 【補足】このファイルの役割: `qwen mcp` の親コマンドを組み立て、add / add-json / remove / get /
+// list / enable / disable / reset-project-choices の各サブコマンドを登録する。
+// 呼び出し元: commands/index.ts の `.addCommand(createMcpCommand())`。
+// plugin-commands.ts からも再エクスポートされ、外部製品が options を渡して流用できる。
 import { Command } from '@commander-js/extra-typings';
 import type { McpCommandOptions } from './options.js';
 import { createAddCommand } from './add.js';
@@ -23,6 +27,9 @@ export function createMcpCommand(options: McpCommandOptions = {}): Command {
     'Configure and manage MCP servers',
   );
 
+  // 【補足】preAction フックは、どのサブコマンドのアクションが走る直前にも呼ばれる。
+  // core が発行する Output イベントを stdout/stderr へ流すリスナーを登録し、
+  // それまでに溜まった出力をフラッシュする（utils/outputListeners.ts）。
   cmd.hook('preAction', async () => {
     const { initializeOutputListenersAndFlush } = await import(
       '../../utils/outputListeners.js'
@@ -41,8 +48,8 @@ export function createMcpCommand(options: McpCommandOptions = {}): Command {
 
   // `qwen mcp` with no subcommand prints the help text
   // directly (no "Error: ..." prefix, no non-zero exit).
-  // サブコマンドなしの `qwen mcp` は、"Error: ...
-  // " の接頭辞なしでヘルプ本文を直接表示し、終了コードは 0 になる。
+  // サブコマンドなしの `qwen mcp` は、"Error: ..." の接頭辞を付けずに
+  // ヘルプ本文を直接表示し、終了コードも 0（正常終了）にする。
   cmd.action(async () => {
     const { exitCli } = await import('../../utils/exitCli.js');
     cmd.outputHelp();

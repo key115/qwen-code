@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LocalManagedSessionAuthority.submitInput() の
+// 「ループ起床（loop wakeup）」用の振る舞いを検証するテスト。/loop コマンドによる
+// 自己ペースの定期実行では「未発火の入力は常に 1 つだけ」という不変条件があり、
+// 次の起床を予約する際に古い未発火入力を cancelled で決着（settle）させてから
+// 新しい入力を受け付ける処理を 1 トランザクションで行う。
+// 実運用の呼び出し元: packages/cli/src/serve/hosted-loop-session.ts（submitInput に
+// replacement を渡す）。被テスト本体: ./managed-session-authority.ts。
+// 各テストは一時ディレクトリに実ファイルのジャーナル（JSONL）を作って検証する（モックは使わない）。
+
 import { LocalJsonlManagedSessionJournalStore } from './local-jsonl-managed-session-journal-store.js';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
@@ -23,6 +32,14 @@ import { LocalManagedSessionResourceStore } from './managed-session-resources.js
 // optional replacement settles the replaced unfired input and commits the
 // new one in a single transaction (the single-unfired invariant). See
 // docs/design/2026-11-10-managed-loop-wakeup.md, decision 4.
+//
+// 日本語
+// 自己ペース型ループ起床のジャーナル上の基本操作: 置き換え（replacement）を任意で
+// 指定した submitInput は、置き換えられる未発火の入力を決着させ、新しい入力を
+// 単一のトランザクションでコミットする（「未発火の入力は 1 つだけ」という不変条件）。
+// docs/design/2026-11-10-managed-loop-wakeup.md の決定事項 4 を参照。
+// 【補足】temporaryDirectories はテストごとに作った一時ディレクトリを記録し、
+// afterEach で削除するためのもの。
 const temporaryDirectories = new Set<string>();
 
 afterEach(async () => {
@@ -39,6 +56,9 @@ const sessionKey = {
   sessionId,
 };
 
+// 【補足】ここでの Harness はテスト用の作業環境（一時ディレクトリ・リソースストア・
+// 疑似時計 now）をまとめたもので、本番コードの「Harness（エージェント実行体）」とは別物。
+// now を可変にしておき、authority の now() から参照させることで時刻を固定・操作できる。
 interface Harness {
   readonly runtimeBaseDir: string;
   readonly transcriptPath: string;
@@ -64,6 +84,10 @@ async function createHarness(): Promise<Harness> {
   };
 }
 
+// 【補足】書き込みリース（SessionWriterLease）を取得して authority を開き（create 指定で
+// 新規セッションを作成）、run を実行した後、必ずリースを解放するヘルパー。
+// Java の try-with-resources に相当する後始末パターン。ジェネリクス <T> で run の戻り値型を
+// そのまま返す。
 async function withAuthority<T>(
   harness: Harness,
   run: (authority: LocalManagedSessionAuthority) => Promise<T>,
@@ -102,6 +126,10 @@ async function withAuthority<T>(
   }
 }
 
+// 【補足】ループ起床用の入力リクエストを組み立てる。inputId/turnId は 'loop:<wakeupId>'
+// 形式、source は 'loop'。notBefore は「この時刻（ミリ秒）より前には実行しない」という
+// 遅延起床の指定で、null も許される。contentRef / admissionRef はリソースストアに
+// 公開した本体への参照。
 async function loopInput(
   harness: Harness,
   wakeupId: string,
@@ -130,6 +158,12 @@ async function loopInput(
  * The replacement's turn-result body, shaped like the close path's
  * model-free settle (settlePendingMonitorInputs): a cancelled turn_result
  * record the reader-facing fence accepts.
+ *
+ * 日本語
+ * 置き換え用のターン結果（turn-result）本体。クローズ経路のモデル不要な決着処理
+ * （settlePendingMonitorInputs）と同じ形をしている: 読み手側のフェンスが受け入れる、
+ * キャンセル済みの turn_result レコード。
+ * 【補足】settlePendingMonitorInputs は packages/cli/src/serve/hosted-monitor-wake.ts に定義。
  */
 async function loopReplacement(
   harness: Harness,
@@ -162,6 +196,8 @@ async function loopReplacement(
   };
 }
 
+// 【補足】submitInput 用のコマンド（冪等性キー commandId を含む）。contentDigest は
+// テストではダミーの 64 桁ハッシュ。
 function command(commandId: string) {
   return {
     operation: 'submitInput',
@@ -171,11 +207,14 @@ function command(commandId: string) {
   };
 }
 
+// 【補足】コミット済みの全イベントを先頭（sequence 1）から順に取得するヘルパー。
 function events(authority: LocalManagedSessionAuthority) {
   return authority.eventsInSequenceRange(1, authority.committedSequence);
 }
 
 describe('submitInput loop wakeup', () => {
+  // 【補足】置き換え無しの基本ケース: input.accepted と wake.requested の 2 イベントが
+  // この順でコミットされ、notBefore が入力イベントに、ターン ID が wake の subject に入ることを確認。
   it('commits the input and its wake with notBefore, no replacement', async () => {
     const harness = await createHarness();
     await withAuthority(harness, async (authority) => {
@@ -200,6 +239,8 @@ describe('submitInput loop wakeup', () => {
     });
   });
 
+  // 【補足】notBefore 未指定（undefined）の場合、ペイロードに notBefore キー自体が
+  // 出力されないこと（null でも書かれないこと）を検証する。後方互換性のため。
   it('omits notBefore for callers that do not set it (closed readers)', async () => {
     const harness = await createHarness();
     await withAuthority(harness, async (authority) => {
@@ -215,6 +256,10 @@ describe('submitInput loop wakeup', () => {
       // Closed readers (the CSI native-activation proof, older parsers)
       // require exactly the six legacy fields; an explicit null would be a
       // seventh field and break ordinary input admission.
+      // 日本語
+      // 閉じた（未知フィールドを拒否する）読み手（CSI ネイティブ有効化の証明や古いパーサー）は
+      // 従来の 6 フィールドちょうどを要求する。明示的な null は 7 番目のフィールドとなり、
+      // 通常の入力受け付けを壊してしまう。
       expect('notBefore' in accepted!.payload).toBe(false);
       expect(Object.keys(accepted!.payload).sort()).toEqual(
         [
@@ -229,6 +274,9 @@ describe('submitInput loop wakeup', () => {
     });
   });
 
+  // 【補足】置き換え付きの場合、turn.settled → input.accepted → wake.requested の 3 イベントが
+  // 連続した sequence で 1 トランザクションとして書かれること、settle のイベント ID が
+  // 'turn:<turnId>' 固定であること、wake の requiredSequence が新入力のものであることを確認。
   it('settles the replaced input and arms the new one in one transaction', async () => {
     const harness = await createHarness();
     await withAuthority(harness, async (authority) => {
@@ -249,6 +297,7 @@ describe('submitInput loop wakeup', () => {
       );
       const added = events(authority).filter((e) => e.sequence > before);
       // One contiguous transaction: settle, then the new input and wake.
+      // 1 つの連続したトランザクション: まず決着、続いて新しい入力と起床要求。
       expect(added.map((e) => e.kind)).toEqual([
         'turn.settled',
         'input.accepted',
@@ -268,10 +317,13 @@ describe('submitInput loop wakeup', () => {
       });
       expect(added[1].payload['notBefore']).toBe(121_000);
       // The wake requires the new input's own sequence, not the settle's.
+      // 起床要求が必要とするのは新しい入力自身の sequence であり、決着イベントのものではない。
       expect(added[2].payload['requiredSequence']).toBe(before + 2);
     });
   });
 
+  // 【補足】置き換え後、「受け付け済みだが未決着」の入力が新しい loop:w2 だけであること
+  // （= 未発火入力は 1 つだけ、という不変条件）を、イベント列から計算して確認する。
   it('the replacement consumes the old input, leaving only the new one pending', async () => {
     const harness = await createHarness();
     await withAuthority(harness, async (authority) => {
@@ -298,6 +350,8 @@ describe('submitInput loop wakeup', () => {
     });
   });
 
+  // 【補足】すでに決着済みのターン（loop:w1）を再度置き換えようとすると
+  // ManagedSessionConflictError で拒否されることを検証する（二重決着の防止）。
   it('refuses to replace a turn that already settled', async () => {
     const harness = await createHarness();
     await withAuthority(harness, async (authority) => {
@@ -311,6 +365,7 @@ describe('submitInput loop wakeup', () => {
         await loopReplacement(harness, 'loop:w1', 'loop_replaced'),
       );
       // loop:w1 already carries its fixed turn:<turnId> settle.
+      // loop:w1 には、固定 ID turn:<turnId> の決着イベントがすでに存在する。
       await expect(
         authority.submitInput(
           command('arm-w3'),
@@ -321,6 +376,8 @@ describe('submitInput loop wakeup', () => {
     });
   });
 
+  // 【補足】拒否された置き換えはトランザクション全体が書かれず、committedSequence が
+  // 変化しない（新しい入力も部分的に書かれない）ことを検証する。原子性の確認。
   it('a rejected replacement leaves the journal unchanged', async () => {
     const harness = await createHarness();
     await withAuthority(harness, async (authority) => {

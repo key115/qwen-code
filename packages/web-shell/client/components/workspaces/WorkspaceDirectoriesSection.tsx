@@ -17,6 +17,12 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Spinner } from '../ui/spinner';
 
+// 【補足】このファイルの役割: 設定パネルで、選択中ワークスペースの「追加ディレクトリ」
+// （プライマリの作業ディレクトリ以外にエージェントがアクセスできるディレクトリ）の一覧表示・追加・
+// 削除を行う UI。データ操作は daemon-react-sdk の useWorkspaceActions() 経由で daemon の
+// workspace-directory ルートを呼ぶ。呼び出し元: client/App.tsx（設定パネル）。
+// 追加には components/dialogs/AddWorkspaceDialog.tsx を流用する。
+
 interface DirectoriesState {
   status: 'loading' | 'ready' | 'error';
   primaryDirectory?: string;
@@ -27,6 +33,11 @@ interface DirectoriesState {
  * Extra directories of the selected workspace, presented in the Settings
  * panel. Adds and removes go through the daemon's workspace-directory route,
  * which applies them to live sessions and persists the workspace setting.
+ *
+ * 日本語
+ * 選択中ワークスペースの追加ディレクトリを設定パネルに表示する。追加・削除は daemon の
+ * workspace-directory ルートを経由し、daemon は実行中のセッションへ反映したうえで
+ * ワークスペース設定として永続化する。
  */
 export function WorkspaceDirectoriesSection({
   workspaceCwd: requestedWorkspaceCwd,
@@ -41,6 +52,9 @@ export function WorkspaceDirectoriesSection({
   // Registration rewrites an `ssh://` URL to a local mirror directory, so the
   // cwd never carries that scheme; the workspace entry's SSH marker is the
   // signal the rest of the shell uses.
+  // 日本語: 登録時に `ssh://` URL はローカルのミラーディレクトリに書き換えられるため、cwd にその
+  // スキームは残らない。シェルの他の部分と同様、ワークスペースエントリの SSH マーカーで判定する。
+  // 【補足】SSH ワークスペースや機能（feature）未対応の daemon では、このセクション自体を出さない。
   const sshWorkspace =
     workspace.capabilities?.workspaces?.find(
       (entry) => entry.cwd === workspaceCwd,
@@ -53,6 +67,9 @@ export function WorkspaceDirectoriesSection({
   // The picker is an independent, host-probed capability: a headless daemon
   // still serves this section but answers the picker with 501, so Browse must
   // stay hidden there instead of failing on every click.
+  // 日本語: ディレクトリ選択ダイアログ（ピッカー）は独立した、ホスト側で検出される機能である。
+  // ヘッドレスの daemon はこのセクション自体は提供するがピッカーには 501 を返すので、
+  // クリックのたびに失敗しないよう「参照（Browse）」を非表示にしておく必要がある。
   const pickerSupported =
     connection.capabilities?.features?.includes('native_directory_picker') ===
     true;
@@ -68,6 +85,12 @@ export function WorkspaceDirectoriesSection({
   // in-flight requests can lose one another: whichever write lands last wins
   // and the loser's change is silently gone. One gate covers both directions;
   // the ref makes it effective within the same tick, before state re-renders.
+  // 日本語: 変更処理は永続化済みリストの読み取り→変更→書き込み（read-modify-write）なので、
+  // 2 つのリクエストが同時に走ると片方が失われ得る（最後に書いた方が勝ち、負けた方の変更は
+  // 黙って消える）。追加・削除の両方を 1 つのゲートで防ぐ。state ではなく ref を使うのは、
+  // 再レンダーを待たず同じティック内で効かせるため。
+  // 【補足】requestRef は一覧取得の世代番号。workspaceCwd が変わって古い応答が後から届いても、
+  // 番号が一致しなければ捨てる（レースコンディション対策）。
   const mutatingRef = useRef(false);
   const requestRef = useRef(0);
 
@@ -96,6 +119,8 @@ export function WorkspaceDirectoriesSection({
     };
   }, [actions, supported, workspaceCwd]);
 
+  // 【補足】addDirectory は例外を握りつぶさず呼び出し元（AddWorkspaceDialog）へ伝播させ、
+  // ダイアログ側でエラー表示させる。removeDirectory は自前で notice に失敗メッセージを出す。
   const addDirectory = useCallback(
     async (path: string) => {
       if (!workspaceCwd || mutatingRef.current) return;

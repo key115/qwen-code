@@ -12,12 +12,26 @@ import { SERVE_CONTROL_EXT_METHODS } from './status.js';
 import { SessionAttachmentStore } from './sessionAttachments.js';
 import { makeBridge, makeChannel, WS_A } from './internal/testUtils.js';
 
+// 【補足】このファイルの役割: セッションの「ソース」（参照資料として紐付ける URL・添付ファイル等。
+// core の services/session-sources.ts で定義）に関するブリッジ側の振る舞いの単体テスト。
+// ブリッジ（packages/acp-bridge/src/session-control-plane.ts の getSessionSources / upsertSessionSource /
+// removeSessionSource / branchSession）は、クライアント ID・添付の所有権・入力形式を自分で検証してから
+// 子プロセス（エージェント）へ ACP 拡張メソッド `qwen/session/sources/*` を転送する。
+// 検証点: スタンドアロンセッションの未有効化時の拒否、フォーク時のソースコピー（1 回だけ）と警告の扱い、
+// 非同期の存在確認中にセッションが差し替わった場合の安全性、エラーの対応付け、子からの通知の検証。
+// makeChannel() は偽のエージェント（handle.agent が呼び出しを記録）を持つインメモリのチャネルを作る。
+
+// 【補足】テストで使う URL 型ソースの入力。`'url' as const` でリテラル型に固定している。
 const link = {
   title: 'Requirements',
   locator: { type: 'url' as const, url: 'https://example.com/spec#part' },
 };
 
 describe('session source bridge', () => {
+  // 【補足】スタンドアロンセッション（作成元 'standalone'）は、作業ディレクトリのバインドが解放
+  // （有効化）されるまで、ソースの取得・追加・削除のすべてを working_directory_missing で拒否し、
+  // 子プロセスには 1 件も転送しないことを検証する。Promise.allSettled は全 Promise の成否を待って
+  // 結果の配列を返す（1 つが失敗しても他を待つ点が Promise.all と異なる）。
   it('blocks all source operations before standalone workspace activation', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -48,6 +62,13 @@ describe('session source bridge', () => {
     }
   });
 
+  // 【補足】セッションのフォーク（branchSession）時に、ソースのコピー要求 `qwen/session/sources/copy` が
+  // ちょうど 1 回だけ送られることを 4 通りの組み合わせで検証する:
+  // - persistedOnly: atRecordId 指定のフォーク。永続化だけでライブセッションとして復元しない（loadSession 0 回）
+  // - attachmentRoot: 添付をディスクに保存する設定（sessionAttachmentsRoot）があるか
+  // 添付 ID がコピー対象に含まれるのは、添付が新セッションへコピーされる（ディスク保存あり）か、
+  // ライブ復元されるフォークの場合。永続化専用かつ保存先なしでは空配列になる。
+  // 子が返した warnings はそのまま fork.sourceWarnings に載る。
   it.each([
     { persistedOnly: false, attachmentRoot: false },
     { persistedOnly: false, attachmentRoot: true },
@@ -114,6 +135,9 @@ describe('session source bridge', () => {
     },
   );
 
+  // 【補足】ソースコピーの結果と警告の対応を検証する: 警告なしの成功なら sourceWarnings プロパティ自体を
+  // 付けない。sourceError が返った場合は、エラーの種類にかかわらず内部詳細を出さない汎用メッセージ
+  // 'Session sources could not be copied.' 1 件に置き換える（フォーク自体は成功扱い）。
   it.each([
     { result: { warnings: [] }, warning: false },
     {
@@ -149,6 +173,14 @@ describe('session source bridge', () => {
     },
   );
 
+  // 【補足】競合状態（race condition）のテスト。添付型ソースの upsert は添付一覧（SessionAttachmentStore.list）を
+  // 非同期に確認するが、その待機中にセッションが閉じられ、同じ ID で新しいセッション（別のチャネル）に
+  // 差し替わった場合、古い要求を新しい所有者へ送ってはならない。手順:
+  // 1. list をスパイして、呼ばれたら started() で通知し、release を呼ぶまで保留する Promise を返す。
+  // 2. 保留中に closeSession → 同じワークスペースで spawnOrAttach（同じ sessionId が再利用される）。
+  // 3. release で一覧を返すと、ブリッジは byId のエントリが入れ替わったことを検出して SessionNotFoundError。
+  // 4. どのチャネルにも `qwen/session/sources/upsert` が送られていないことを確認する。
+  // 【補足】`mutation.catch(...)` を先に付けておくのは、reject が未処理（unhandled rejection）扱いになるのを防ぐため。
   it('never sends an attachment mutation to a replaced owner after the existence check', async () => {
     const handles: Array<ReturnType<typeof makeChannel>> = [];
     const bridge = makeBridge({
@@ -212,6 +244,8 @@ describe('session source bridge', () => {
     }
   });
 
+  // 【補足】子プロセスが JSON-RPC のエラー応答ではなく、正常応答の中に `sourceError`（code と message）を
+  // 入れて返した場合でも、ブリッジがそれを code / message を持つ例外に変換して reject することを検証する。
   it('maps private source errors without requiring raw-payload RPC errors', async () => {
     const handle = makeChannel({
       extMethodImpl: () => ({
@@ -237,6 +271,13 @@ describe('session source bridge', () => {
     }
   });
 
+  // 【補足】正常系では list / upsert / remove が対応する拡張メソッドとして、正しい sessionId 付きで
+  // 子へ転送されることを確認する。続いてブリッジ側の事前検証で弾かれるケースを確認する:
+  // 他クライアントの ID → InvalidClientIdError、クライアント ID なし → client_id_required、
+  // 存在しない添付 → source_attachment_not_found、余計なフィールド付きの入力 → invalid_source。
+  // 最後に、拒否された要求は子へ 1 件も転送されていない（転送は正常系の 3 件のみ）ことを確認する。
+  // 【補足】`as typeof link` は型アサーション（Java のキャストに近いが実行時の検査は無い）で、
+  // 不正な入力をわざと型チェックを通して渡すために使っている。
   it('forwards to the bound child and validates clients and attachment ownership first', async () => {
     const handle = makeChannel({
       extMethodImpl: (_method, params) => ({
@@ -306,6 +347,9 @@ describe('session source bridge', () => {
     }
   });
 
+  // 【補足】同じセッションに保存済みの添付を参照するソースは受け入れて子へ転送するが、ブリッジは
+  // 添付の中身を読まず、メタデータ（attachmentId）だけを渡すことを検証する。その副作用として
+  // セッションの成果物（artifacts）が作られていないことも確認する。
   it('forwards accepted same-session attachment metadata without reading its contents', async () => {
     const handle = makeChannel({
       extMethodImpl: (_method, params) => ({
@@ -342,6 +386,10 @@ describe('session source bridge', () => {
     }
   });
 
+  // 【補足】子からの通知 `qwen/notify/session/sources-changed` のうち、別セッション宛て（foreign）や
+  // 不正な revision（負数）は捨て、正しいものだけをセッションのイベント（source_changed）として
+  // ライブジャーナルに発行することを検証する。クライアントはこのイベントを受けてソース一覧を取り直す。
+  // 通知の処理は bridgeClient.ts の extNotification が担う。
   it('drops foreign and malformed child notifications and publishes a metadata invalidation', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -360,6 +408,7 @@ describe('session source bridge', () => {
         { sessionId: session.sessionId, revision: 2 },
       );
       // The following RPC waits behind the notifications on the same transport.
+      // 次の RPC は同じ通信路上で通知の後ろに並ぶので、これを待てば通知がすべて処理済みになる。
       await bridge.getSessionSources(session.sessionId);
       const sources = bridge
         .getSessionReplaySnapshot(session.sessionId)

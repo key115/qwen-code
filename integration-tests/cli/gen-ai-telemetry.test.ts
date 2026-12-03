@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenTelemetry の GenAI セマンティック規約（`gen_ai.*` 属性）に沿った
+// テレメトリ出力を、ビルド済み CLI + 偽の OpenAI 互換サーバーで E2E 検証する統合テスト。
+// - 対象スパン: `qwen-code.interaction`（1 ターン全体、invoke_agent）、`qwen-code.llm_request`（モデル呼び出し、chat）、
+//   `qwen-code.tool`（ツール実行、execute_tool）。
+// - TestRig の設定で telemetry.target='local' となり、スパンは作業ディレクトリの telemetry.log に JSON で書き出される。
+// - 関連実装: packages/core/src/telemetry/gen-ai-request.ts（リクエスト属性の組み立て）、
+//   packages/core/src/telemetry/config.ts（QWEN_TELEMETRY_USER_ID 等の環境変数の読み込み）。
 import { afterEach, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import { TestRig } from '../test-helper.js';
@@ -13,6 +20,8 @@ import {
   type FakeOpenAIServer,
 } from '../fake-openai-server.js';
 
+// 【補足】telemetry.log に出力されるスパン 1 件分のうち、テストが参照するフィールドだけを型にしたもの。
+// `?:` はオプショナルプロパティ（存在しない可能性がある）。_spanContext / parentSpanContext で親子関係を確かめる。
 type TelemetryRecord = {
   name?: string;
   attributes?: Record<string, unknown>;
@@ -25,6 +34,8 @@ type TelemetryRecord = {
   };
 };
 
+// 【補足】Windows とコンテナ型サンドボックス有効時はスキップ（ホスト上の偽モデルサーバーに届かないため）。
+// describeLocal は条件に応じて describe / describe.skip を切り替える別名。
 const SKIP =
   process.platform === 'win32' ||
   Boolean(
@@ -36,6 +47,8 @@ const describeLocal = SKIP ? describe.skip : describe;
 let rig: TestRig | undefined;
 let server: FakeOpenAIServer | undefined;
 
+// 【補足】telemetry.log は JSON オブジェクトを `}\n{` 区切りで連結した形式（JSON Lines ではなく複数行に整形された
+// オブジェクトの連続）なので、区切りで分割して括弧を補い、1 件ずつ JSON.parse する。壊れた断片は捨てる。
 function parseTelemetry(content: string): TelemetryRecord[] {
   return content
     .split(/}\n{/)
@@ -54,6 +67,8 @@ function parseTelemetry(content: string): TelemetryRecord[] {
     });
 }
 
+// 【補足】process.env を一時的に書き換え、元に戻す関数を返す（undefined は「変数を削除」の意味）。
+// 子プロセスとして起動される CLI はこの環境変数を継承する。vi.stubEnv を使わず手動で退避・復元している。
 function setEnvironment(
   values: Record<string, string | undefined>,
 ): () => void {
@@ -79,6 +94,9 @@ afterEach(async () => {
 });
 
 describeLocal('GenAI telemetry fields', () => {
+  // 【補足】ツール呼び出しを 1 回含む完全な 1 ターンで、LLM スパンとツールスパンの GenAI 属性が揃っていることを検証する。
+  // 偽モデルは 1 回目にテキスト + run_shell_command(pwd) のツール呼び出しを返し、
+  // 2 回目は n=2 に対応して 2 つの選択肢（choice）を返す（1 つ目はストリーミングの分割チャンク）。
   it('exports aligned LLM and tool fields across a complete tool turn', async () => {
     server = await startFakeOpenAIServer(({ requestIndex }) =>
       requestIndex === 0
@@ -142,11 +160,18 @@ describeLocal('GenAI telemetry fields', () => {
         ui: { enableFollowupSuggestions: false },
         outboundCorrelation: { propagateTraceContext: true },
         // The background memory extractor fires after tool-completing
+        //
+        // 日本語
+        // バックグラウンドの記憶抽出（memory extractor）はツールを完了したターンの後に動作し、
+        // 3 本目の llm_request スパンとリクエストを追加してしまうため無効化する。
         // turns and would add a third llm_request span and request.
         memory: { enableManagedAutoMemory: false },
       },
     });
 
+    // 【補足】偽サーバーへ向けるための環境変数。プロキシ系は削除してローカル通信がプロキシを経由しないようにする。
+    // QWEN_TELEMETRY_INCLUDE_SENSITIVE_SPAN_ATTRIBUTES=true でプロンプト・応答・ツール引数等の機微情報もスパンに含める。
+    // QWEN_TELEMETRY_USER_ID はスパン属性 gen_ai.user.id に入るユーザー ID。
     const restoreEnvironment = setEnvironment({
       HOME: rig.testDir!,
       QWEN_HOME: join(rig.testDir!, '.qwen'),
@@ -177,6 +202,18 @@ describeLocal('GenAI telemetry fields', () => {
       restoreEnvironment();
     }
 
+    // 【補足】ここから検証。主な観点:
+    // 1. interaction スパンは 1 本で、ユーザー入力と最終回答（最初の choice のみ）を持ち、
+    //    途中のテキスト・別 choice・ツール呼び出し ID は含まない。モデル名は qwen-code.model に入れる。
+    // 2. llm_request スパンは 2 本で、リクエストパラメーター（n, max_tokens, temperature 等）、
+    //    応答モデル名、finish_reason、トークン使用量（キャッシュ読み取り含む）が gen_ai.* 名で記録される。
+    // 3. 入力メッセージの role 列が実際の API リクエストと一致し、2 回目の入力にはツール結果が含まれる。
+    // 4. gen_ai.tool.definitions が実際に送ったツール定義と一致する。
+    // 5. 旧形式の独自属性名（input_tokens, temperature など）が残っていない。
+    // 6. tool スパンにツール名・呼び出し ID・引数・結果が入り、旧属性名は無い。
+    // 7. すべての子スパンが interaction スパンを親とし同じトレース ID を持ち、ステータスは OK（0）。
+    // 8. ユーザー ID は 3 種の正規スパンにだけ付き、リソース属性や他のスパンには漏れない。
+    // 9. 偽サーバーへのリクエストに W3C traceparent ヘッダーが付き、baggage にユーザー ID が漏れない。
     const records = parseTelemetry(rig.readFile('telemetry.log'));
     const llmSpans = records.filter(
       (record) => record.name === 'qwen-code.llm_request',
@@ -467,6 +504,8 @@ describeLocal('GenAI telemetry fields', () => {
     }
   });
 
+  // 【補足】QWEN_TELEMETRY_USER_ID を未設定にしたとき、interaction / llm_request スパンに gen_ai.user.id が付かないことを検証する。
+  // （ARMS は Alibaba Cloud のアプリケーション監視サービス。このユーザー ID はその連携向けの属性）
   it('omits the ARMS user ID when it is not configured', async () => {
     server = await startFakeOpenAIServer(() => ({
       model: 'provider-model',
@@ -525,6 +564,9 @@ describeLocal('GenAI telemetry fields', () => {
     expect(llmSpan?.attributes ?? {}).not.toHaveProperty('gen_ai.user.id');
   });
 
+  // 【補足】n=1（既定値）のときは gen_ai.request.choice.count を出さないこと、および
+  // 機微情報の出力を無効（false）にしたとき、メッセージ本文・システム指示・ツール定義・ツール引数/結果が
+  // スパンに含まれないことを検証する（ツールの説明文は機微情報ではないので残る）。
   it('omits the default choice count and sensitive tool payloads', async () => {
     server = await startFakeOpenAIServer(({ requestIndex }) =>
       requestIndex === 0
@@ -566,6 +608,9 @@ describeLocal('GenAI telemetry fields', () => {
         },
         ui: { enableFollowupSuggestions: false },
         // The background memory extractor fires after tool-completing
+        //
+        // 日本語
+        // バックグラウンドの記憶抽出はツール完了ターンの後に動作し、3 本目の llm_request スパンとリクエストを追加してしまうため無効化する。
         // turns and would add a third llm_request span and request.
         memory: { enableManagedAutoMemory: false },
       },

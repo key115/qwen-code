@@ -12,6 +12,19 @@ import { DialogShell } from '../dialogs/DialogShell';
 import { Button } from '../ui/button';
 import { RadioGroup, RadioGroupItem } from '../ui/radio-group';
 
+// 【補足】このファイルの役割: daemon の ACP 子プロセス（エージェント実行ランタイム）が同時実行数の
+// 上限に達してセッション開始に失敗したとき、ユーザーに「他のワークスペースのランタイムを停止して
+// 枠を空ける」選択肢を提示する回復ダイアログ。
+// 1. 開いた時点で daemon の runtimeStopOptions() から停止候補一覧を取得
+// 2. ユーザーがワークスペースを 1 つ選び、stopRuntime() で停止（楽観的並行性制御のため
+//    channelId / runtimeEpoch / stopToken / セッション ID 一覧を「期待値」として送る）
+// 3. 停止かつ枠解放（released）が確認できたら intent.resume() で元の操作を再開する
+// 呼び出し元: hooks/useCapacityRecovery.ts が intent を生成し、client/App.tsx が本ダイアログを描画する。
+
+// 【補足】回復の「意図（intent）」。失敗した操作を後で再開するための情報を保持する。
+// - requesterCwd: 枠を必要としているワークスペース（自分自身は停止候補から除外する）
+// - isCurrent(): この intent がまだ有効か（接続先の切り替えやアンマウントで無効になる）
+// - resume(): 失敗した操作（セッションの読み込み／再開）を再実行する
 export interface CapacityRecoveryIntent {
   client: DaemonClient;
   requesterCwd?: string;
@@ -43,6 +56,10 @@ export function CapacityRecoveryDialog({
   const target = useRef<{ workspaceId: string; token: string } | undefined>(
     undefined,
   );
+  // 【補足】mounted: アンマウント後の setState 防止。inFlight: stop() の多重実行防止。
+  // consumed: resume() を 1 回だけ実行するためのラッチ。target: 直前に停止要求した
+  // ワークスペースとトークン（refresh() 時に lastStop レシートと突き合わせて結果を復元する）。
+  // remotePending: 停止結果が不明・停止中・失敗したが未解放のいずれかで、daemon 側の処理待ちの状態。
   const releasePending = outcome?.state === 'failed' && !outcome.released;
   const remotePending =
     unknownOutcome || outcome?.state === 'stopping' || releasePending;
@@ -80,6 +97,7 @@ export function CapacityRecoveryDialog({
       mounted.current = false;
     };
     // Each dialog instance belongs to one captured recovery intent.
+    // 日本語: 各ダイアログのインスタンスは捕捉した 1 つの回復 intent に属する（依存配列は intent のみで十分）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [intent]);
 
@@ -94,11 +112,18 @@ export function CapacityRecoveryDialog({
       if (!mounted.current) return;
       // A rejected continuation never consumed the intent: release the latch
       // so Continue stays retryable instead of leaving an inert dialog.
+      // 日本語: 再開（continuation）が reject された場合は intent を消費していないので、ラッチを外して
+      // 「続行」を再試行可能にする（反応しないダイアログを残さないため）。
       consumed.current = false;
       setContinued(false);
       setError(cause instanceof Error ? cause.message : String(cause));
     }
   };
+  // 【補足】stop(): 選択中のワークスペースのランタイムを停止する。自ワークスペースや停止不可の候補、
+  // 無効になった intent では何もしない。リクエスト前に unknownOutcome=true としておき、
+  // 応答が得られなかった（ネットワーク断など）場合は「結果不明」として扱う。
+  // エラー時、認可エラー（401/403/404）や「確実に停止していない」ことを示すエラーコードなら
+  // 結果不明フラグを下ろす。最後に refresh() で最新状態（lastStop レシート）を取り直す。
   const stop = async () => {
     if (
       inFlight.current ||

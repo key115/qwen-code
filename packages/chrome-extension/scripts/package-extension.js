@@ -10,6 +10,12 @@ import { cp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// 【補足】このファイルの役割: ビルド済み拡張（dist/extension）を zip に固めて配布物を作る。
+// - package.json の `package`（→ chrome-extension.zip）と `package:store`（--store → chrome-extension-store.zip）から、
+//   `npm run build` の後に実行される。テストは package-extension.test.js
+// - ストア版は manifest.json から `key` を取り除いたコピー（dist/store-extension）を作ってから zip にする
+// - zip 化は外部コマンド（POSIX の zip）を子プロセスで実行して行う
+
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -22,6 +28,14 @@ const packageRoot = path.resolve(
  * It lands next to the build it copies, so the release scan can read it the
  * same way it reads dist/extension; a caller packaging from elsewhere passes
  * its own path rather than writing into the package's build tree.
+ *
+ * 日本語
+ * manifest の `key` を除いたビルド済み拡張のコピーを用意（ステージング）する。key はソースから読み込んだ
+ * ビルドの拡張 ID を固定するためのもので、Chrome ウェブストアは key を含むアップロードを拒否し、
+ * 代わりにストア自身の鍵でアイテムを識別する。
+ * コピーはコピー元ビルドの隣に置かれるので、リリーススキャン（artifact-scan.js）は dist/extension と
+ * 同じ方法で読める。別の場所からパッケージングする呼び出し元は、パッケージのビルドツリーに書き込む代わりに
+ * 自分のパスを渡す。
  */
 async function stageStoreBuild(source, staged) {
   // Checked before the staging directory is removed, because everything below
@@ -30,6 +44,14 @@ async function stageStoreBuild(source, staged) {
   // unbuilt. The manifest is what makes a directory a build, so a missing,
   // empty or non-directory source all fail the same named way rather than
   // deleting the staged copy on the way to an ENOENT.
+  //
+  // 日本語
+  // 以下の処理はすべて破壊的なので、ステージング用ディレクトリを削除する前にチェックする。
+  // このスクリプトはここで唯一 EXTENSION_OUT_DIR に従わないので、ビルド先を変えた呼び出し元では `source` が
+  // 未ビルドのままになる。ディレクトリをビルドたらしめるのは manifest なので、source が存在しない・空・
+  // ディレクトリでない、のいずれも同じ名前付きエラーで失敗させる（ENOENT に至る途中でステージング済みコピーを
+  // 消してしまうことはしない）。
+  // 【補足】source と staged が同じパスだと、rm で元のビルドを消してしまうので拒否する。
   if (!existsSync(path.join(source, 'manifest.json'))) {
     throw new Error('Nothing to package: ' + source + ' has no manifest.json');
   }
@@ -45,6 +67,10 @@ async function stageStoreBuild(source, staged) {
   return staged;
 }
 
+// 【補足】zip を作る本体。引数はオブジェクトの分割代入（destructuring）＋既定値で受け取り、
+// 引数省略時は `= {}` で空オブジェクトになる（Java のオーバーロードや Builder の代わり）。
+// 処理: 1) store なら key 抜きコピーを作る → 2) 既存 zip を削除 → 3) source をカレントにして `zip -r archive .` を実行。
+// spawn の 'error'（コマンド自体が見つからない ENOENT 等）と 'exit'（終了コード）を Promise に変換している。
 export async function packageExtension({
   source = path.join(packageRoot, 'dist/extension'),
   archive = path.join(packageRoot, 'chrome-extension.zip'),
@@ -79,6 +105,8 @@ export async function packageExtension({
 
 // Node realpaths the ESM main entry but not process.argv[1], so comparing the
 // raw paths silently skips the packaging step under a symlinked checkout.
+// Node は ESM のメインエントリーを realpath 化するが process.argv[1] はしないため、生のパス同士を比べると
+// シンボリックリンク経由のチェックアウトでパッケージング処理が黙ってスキップされてしまう。
 const isMainEntry = () =>
   Boolean(process.argv[1]) &&
   fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);

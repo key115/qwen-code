@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: settings.json の内容を検証するための Zod スキーマを、
+// 設定スキーマ定義（settingsSchema.ts / @qwen-code/resource の SETTINGS_SCHEMA）から自動生成する。
+// Zod は TypeScript 向けの実行時バリデーションライブラリ（Java の Bean Validation に近い役割）。
+// 主な利用箇所:
+// - config/createCliSettingsService.ts・config/config.ts（createValidation: getSettingsZodSchema として登録）
+// - config/settings.ts（読み込み時の検証と formatValidationError によるエラー表示）
+// - config/settingsContentValidator.ts（ファイル内容の検証メッセージ生成）
+// - config/settingsCompatibility.ts（validateSettings で互換性判定）
+// 構成: 「定義 → Zod スキーマ」変換関数群（build*）と、生成結果のキャッシュ（getSettingsZodSchema）、
+// エラー整形（formatValidationError）の 3 つに分かれる。
+
 import { z } from 'zod';
 import type {
   SettingsDefinition,
@@ -20,6 +31,9 @@ import {
   SETTINGS_SCHEMA_REFERENCES,
 } from './settingsSchema.js';
 
+// 【補足】SettingsService に設定規則（スキーマ・既定値・検証器）が登録済みであることを保証して
+// その定義を返す。未設定のまま CLI の設定を解決しようとするのはプログラムの誤りなので例外にする。
+// config/settings.ts や thread-manager の configurationHandlers.ts から呼ばれる。
 export function requireSettingsDefinition(
   service: SettingsService,
 ): Readonly<SettingsDefinition> {
@@ -39,6 +53,9 @@ interface NumberConstraints {
   exclusiveMaximum?: number;
 }
 
+// 【補足】JSON Schema 風の数値制約（minimum / exclusiveMinimum など）を Zod の
+// .min() / .gt() などに対応付ける。integer が true なら整数のみ許可する。
+// Zod のスキーマは不変（immutable）で、各メソッドは新しいスキーマを返すので再代入している。
 function buildNumberSchema(
   source?: NumberConstraints,
   integer = false,
@@ -59,6 +76,8 @@ function buildNumberSchema(
   return schema;
 }
 
+// 【補足】未知のキーの扱い。passthrough は未知キーをそのまま残し、strip は取り除く。
+// ReferenceSchemas は「参照名（例: MCPServerConfig）→ Zod スキーマ」の登録表。
 type UnknownKeysMode = 'passthrough' | 'strip';
 type ReferenceSchemas = Map<string, z.ZodTypeAny>;
 
@@ -66,6 +85,7 @@ type ReferenceSchemas = Map<string, z.ZodTypeAny>;
 // JSON Schema に似た定義から Zod スキーマを作る補助関数。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function buildZodSchemaFromJsonSchema(
+  // 【補足】def は JSON Schema 風の任意構造なので any で受ける（下の行は lint 抑止の特殊コメント）。
   // oxlint-disable-next-line typescript/no-explicit-any
   def: any,
   refs: ReferenceSchemas,
@@ -75,6 +95,8 @@ function buildZodSchemaFromJsonSchema(
   // this validator's registry, which is still being populated.
   // 検証器のレジストリはまだ構築中なので、遅延解決にする。
   // これにより、宣言順にかかわらず入れ子の参照を解決できる。
+  // 【補足】z.lazy() は「スキーマを使う瞬間に初めて関数を呼ぶ」遅延評価。参照先が
+  // 後から refs に登録されても、検証時点で引けるので問題ない（相互参照・再帰型にも対応できる）。
   if (typeof def.ref === 'string') {
     const ref: string = def.ref;
     return z.lazy(() => {
@@ -85,6 +107,7 @@ function buildZodSchemaFromJsonSchema(
   }
   if (def.anyOf) {
     return z.union(
+      // 【補足】anyOf は「いずれかに一致すればよい」なので z.union に変換する（次の 2 行は lint 抑止）。
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       // oxlint-disable-next-line typescript/no-explicit-any
       def.anyOf.map((d: any) =>
@@ -119,6 +142,7 @@ function buildZodSchemaFromJsonSchema(
     let schema;
     if (def.properties) {
       const shape: Record<string, z.ZodTypeAny> = {};
+      // 【補足】各プロパティを再帰的に変換し、required に含まれないものは optional にする（次の 2 行は lint 抑止）。
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       // oxlint-disable-next-line typescript/no-explicit-any
       for (const [key, propDef] of Object.entries(def.properties) as any) {
@@ -147,6 +171,8 @@ function buildZodSchemaFromJsonSchema(
       schema = z.object({}).passthrough();
     }
 
+    // 【補足】additionalProperties が false なら未知キーをエラーにし（strict）、
+    // オブジェクトなら未知キーの値をそのスキーマで検証する（catchall）。
     if (def.additionalProperties === false) {
       schema = schema.strict();
     } else if (typeof def.additionalProperties === 'object') {
@@ -234,6 +260,10 @@ function buildPrimitiveSchema(
   }
 }
 
+// 【補足】SETTINGS_SCHEMA_REFERENCES.definitions に宣言された共有型（MCPServerConfig など）を
+// Zod スキーマに変換して登録表を作る。fieldValidators があれば superRefine で
+// フィールド単位の独自検証を追加し、投げられた例外を Zod の issue（エラー項目）に変換する。
+// MCPServerConfig だけ 'strip' にしているのは、未宣言のフィールドを MCP クライアントへ渡さないため。
 function buildReferenceSchemas(
   references: SettingsSchemaReferences,
 ): ReferenceSchemas {
@@ -281,6 +311,7 @@ function buildZodSchemaFromDefinition(
 
   // Handle refs using registry
   // レジストリで参照を解決する。
+  // 【補足】`a && b` は a が偽なら a、真なら b を返す（Java の && と違い boolean 以外も返る）。
   const reference = definition.ref && refs.get(definition.ref);
   if (reference) return reference.optional();
 
@@ -378,6 +409,8 @@ function buildZodSchemaFromCollection(
           refs,
         );
         const schema = z.object(shape).passthrough();
+        // 【補足】forbiddenProperties は削除済みになった旧フィールド（カスタムプロバイダー設定の旧項目）。
+        // 書かれていたら、移行方法を案内する専用メッセージで検証エラーにする。
         const forbiddenProperties = collection.forbiddenProperties;
         if (!forbiddenProperties?.length) return schema;
         return schema.superRefine((value, context) => {
@@ -416,6 +449,9 @@ function buildSettingsZodSchema(
   return z.object(shape).passthrough();
 }
 
+// 【補足】スキーマ → 参照定義 → 生成済み Zod スキーマ の 2 段 WeakMap キャッシュ。
+// Zod スキーマの生成は設定項目数に比例して重いので、同じ組み合わせでは 1 度だけ作る。
+// キーにオブジェクトそのものを使うので、異なるサービス（テスト用スキーマなど）が混ざらない。
 const validationSchemas = new WeakMap<
   SettingsSchema,
   WeakMap<SettingsSchemaReferences, z.ZodObject<Record<string, z.ZodTypeAny>>>
@@ -485,6 +521,14 @@ export function formatValidationError(
   filePath: string,
   data?: unknown,
 ): string {
+  // 【補足】出力例:
+  //   Invalid configuration in ~/.qwen/settings.json:
+  //
+  //   Error in: ui.theme
+  //       Expected string, received number
+  //   Expected: string, but received: number
+  // issue.path（例: ['mcpServers', 'foo', 'args', 0]）を "mcpServers.foo.args[0]" に整形し、
+  // 表示件数は最大 5 件に抑える。
   const lines: string[] = [];
   lines.push(`Invalid configuration in ${filePath}:`);
   lines.push('');

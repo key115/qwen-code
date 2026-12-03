@@ -12,6 +12,11 @@ import { createMarketplaceListCommand } from './list.js';
 import { createMarketplaceUpdateCommand } from './update.js';
 import type { PluginManagerFactory } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen plugins marketplace`（別名 `mp`）コマンドグループの組み立て。
+// add / remove / list / update の各サブコマンドを登録する。plugins/index.ts の
+// createPluginsCommand() から `cmd.addCommand(createMarketplaceCommand(options))` で登録される。
+// options（pluginManagerFactory）は remove サブコマンドにだけ渡される。
+
 export function createMarketplaceCommand(options?: {
   pluginManagerFactory?: PluginManagerFactory;
 }) {
@@ -24,6 +29,7 @@ export function createMarketplaceCommand(options?: {
   cmd.addCommand(createMarketplaceListCommand());
   cmd.addCommand(createMarketplaceUpdateCommand());
 
+  // 【補足】サブコマンド無しで実行された場合はヘルプを表示して正常終了する。
   cmd.action(async () => {
     const { exitCli } = await import('../../../utils/exitCli.js');
     cmd.outputHelp();

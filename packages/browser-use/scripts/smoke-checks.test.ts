@@ -22,6 +22,17 @@ import { transformSync } from 'esbuild';
 import { BrowserRuntimeError } from '../src/bridge/errors.js';
 import { jpegDimensions } from '../src/playwright/runtime-helpers.js';
 
+// 【補足】このファイルの役割: E2E スモークスクリプト（scripts/managed-chrome-preflight.ts と
+// scripts/smoke-qwen-saucedemo.ts）に埋め込まれた「判定ロジック」だけを、実ブラウザーや LLM を使わずに検証する。
+// それらのスクリプトはトップレベル await で即実行されるため import できない。そこで次の手法を取る:
+//   1. スクリプトのソースを文字列として読み込み、indexOf / 正規表現で対象の関数・式の範囲を切り出す
+//   2. esbuild の transformSync() で TypeScript → JavaScript に変換する
+//   3. node:vm の runInNewContext() で、必要な依存だけを入れた隔離コンテキストで評価する
+// 切り出しの目印（'const packageRoot =' など）がスクリプト側で変わると assert.ok で即失敗し、
+// 「判定ロジックが検証されないまま残る」ことを防ぐ。
+
+// 【補足】preflight スクリプトから「スクリーンショットの検証式」（const screenshotBytes = ... から
+// 次の playwright.evaluate 呼び出しの直前まで）を正規表現の先読み (?=...) で切り出す。
 const preflight = readFileSync(
   new URL('./managed-chrome-preflight.ts', import.meta.url),
   'utf8',
@@ -31,6 +42,9 @@ const screenshotCheck = preflight.match(
 )?.[0];
 assert.ok(screenshotCheck, 'Preflight screenshot assertion must be exercised');
 
+// 【補足】切り出した検証式を、screenshot 変数（base64 と MIME タイプ）を差し込んだ VM コンテキストで実行する。
+// 検証失敗時は式中の assert が例外を投げるので、テストでは toThrow で判定できる。
+// `screenshotCheck!` の `!` は非 null アサーション（直前の assert.ok で存在を保証済みと型に伝える）。
 function validateScreenshot(bytes: Buffer, mimeType = 'image/jpeg'): void {
   runInNewContext(screenshotCheck!, {
     Buffer,
@@ -40,26 +54,36 @@ function validateScreenshot(bytes: Buffer, mimeType = 'image/jpeg'): void {
   });
 }
 
+// 【補足】preflight が「スクリーンショットは 100x50 の JPEG（CSS ピクセルのクリップ契約どおり）」を
+// 正しく判定できるかを検証する。
 describe('preflight screenshot validation', () => {
   // JPEG SOF dimensions, independently encoded for the required 100x50 clip.
+  // 必要な 100x50 のクリップに合わせて、独立に組み立てた JPEG の SOF（Start Of Frame）寸法情報。
+  // 【補足】バイト列の内訳: FFD8=SOI（画像開始）, FFC0=SOF0, 0x000B=セグメント長, 8=精度,
+  // 0x0032=高さ 50, 0x0064=幅 100, 以降コンポーネント情報, FFD9=EOI（画像終了）。
   const jpeg = Buffer.from([
     0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 50, 0, 100, 1, 1, 0x11, 0, 0xff, 0xd9,
   ]);
 
+  // 【補足】正しい 100x50 の JPEG は受理されること。
   it('accepts the JPEG clip returned by the screenshot contract', () => {
     expect(() => validateScreenshot(jpeg)).not.toThrow();
   });
 
+  // 【補足】オフセット 9（幅フィールド）を 200 に書き換え、寸法違いを拒否すること。
   it('rejects the wrong decoded dimensions', () => {
     const oversized = Buffer.from(jpeg);
     oversized.writeUInt16BE(200, 9);
     expect(() => validateScreenshot(oversized)).toThrow();
   });
 
+  // 【補足】中身が JPEG でも MIME タイプが image/png と申告されていれば拒否すること。
   it('rejects a mismatched MIME type', () => {
     expect(() => validateScreenshot(jpeg, 'image/png')).toThrow();
   });
 
+  // 【補足】PNG シグネチャ + IHDR に 100x50 を書いた PNG でも、JPEG 契約に反するので拒否すること
+  // （寸法だけ合っていれば通る、という抜け穴が無いことの確認）。
   it('rejects a PNG header even with the expected IHDR dimensions', () => {
     const png = Buffer.alloc(24);
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png);
@@ -69,7 +93,14 @@ describe('preflight screenshot validation', () => {
   });
 });
 
+// 【補足】smoke-qwen-saucedemo.ts 冒頭の「ビルド成果物の存在確認」部分（'const packageRoot =' から
+// withManagedChrome 呼び出しの直前まで）を検証する。
+// 一時ディレクトリに偽のリポジトリ構成（dist/cli.js、node-repl、import 専用 exports を持つ cua-sdk、
+// その配下の browser-use と playwright-core）を作り、切り出したコードを別 Node プロセスで実行する。
+// 狙い: `@qwen-code/cua-sdk/runtime` のように exports に "import" 条件しか無いパッケージでも
+// 解決でき、そこから辿った browser-use の native-host.js 欠落を検出できること。
 describe('smoke artifact preflight', () => {
+  // 【補足】missingHost=false なら終了コード 0、true なら ENOENT と native-host.js を含むエラーで失敗することを期待。
   it.each([false, true])(
     'resolves import-only CUA exports before checking Browser SDK artifacts (missing host: %s)',
     (missingHost) => {
@@ -103,6 +134,10 @@ describe('smoke artifact preflight', () => {
           new URL('./smoke-qwen-saucedemo.ts', import.meta.url),
           'utf8',
         );
+        // 【補足】import.meta.url を「偽リポジトリ内のビルド済みスクリプトの URL」に置換し、
+        // packageRoot / repositoryRoot が一時ディレクトリを指すようにする。
+        // 切り出したコードが使う import 文は --eval の文字列側で補い、cwd は tmpdir() にして
+        // 作業ディレクトリに依存しない解決であることも確かめる。
         const start = smoke.indexOf('const packageRoot =');
         const end = smoke.indexOf("await withManagedChrome('sauce'");
         assert.ok(start >= 0 && end > start);
@@ -150,6 +185,9 @@ describe('smoke artifact preflight', () => {
   );
 });
 
+// 【補足】smoke-qwen-saucedemo.ts の最終判定オブジェクト `checks` と、そこで使う
+// preloadedBrowserUsed()（エージェントが事前読み込み済みブラウザーを正しく使ったか）を検証する。
+// エージェント（LLM）の自己申告ではなく、実際のツール呼び出し履歴から判定できているかが要点。
 describe('smoke observation claims', () => {
   const smoke = readFileSync(
     new URL('./smoke-qwen-saucedemo.ts', import.meta.url),

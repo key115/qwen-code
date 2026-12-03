@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 現在のワークスペースが「信頼済みフォルダー」かを判定する。
+// 信頼されていない場合、settings.ts の mergeSettings() が Project/Local 設定を無視し、
+// loadEnvironment() がプロジェクト .env の危険な変数を読み込まない。
+// 呼び出し元: config/settings.ts（loadEnvironment）、config/createCliSettingsService.ts、
+// config/config.ts、ui/hooks/useFolderTrust.ts、ui/AppContainer.tsx。
+// 信頼済みディレクトリは settings の permissions.trustDirectories / additionalDirectories で指定する。
+
 import * as fs from 'node:fs';
 import {
   isFsTouchUnsafePath,
@@ -14,11 +21,15 @@ import {
 } from '@qwen-code/core';
 import type { Settings } from './settings.js';
 
+// 【補足】isTrusted は true（信頼済み）か undefined（判定材料なし＝呼び出し側で未信頼扱い）。
+// false を返す経路は現状ない。source: 'file' は設定ファイルの指定で信頼されたことを示す。
 export interface TrustResult {
   isTrusted: boolean | undefined;
   source: 'file' | undefined;
 }
 
+// 【補足】シンボリックリンクを解決した実パスのキャッシュ。判定のたびに realpathSync
+// （ファイルシステムへの問い合わせ）を繰り返さないため。
 const realPathCache = new Map<string, string>();
 
 /**
@@ -79,6 +90,10 @@ function getWorkspaceTrustFromLocalConfig(
     ...((settings.permissions?.additionalDirectories as string[]) ?? []),
   ];
 
+  // 【補足】ワークスペースと各信頼ディレクトリをどちらも実パスに直してから比較する。
+  // シンボリックリンク経由で開いた場合でも同じディレクトリとして判定するため。
+  // 【補足】longestTrustedLen は最長一致の長さを記録しているが、現状は「1 件でも一致したか」
+  // （>= 0）しか使っていない。
   const realWorkspace = getRealPath(workspaceDir);
 
   let longestTrustedLen = -1;
@@ -96,6 +111,11 @@ function getWorkspaceTrustFromLocalConfig(
   return { isTrusted: undefined, source: undefined };
 }
 
+// 【補足】判定順:
+// 1. ヘッドレス（非対話）モードなら常に信頼（ダイアログで確認できないため）
+// 2. security.folderTrust.enabled が false なら常に信頼（機能自体が無効）
+// 3. それ以外は信頼ディレクトリの設定と照合する
+// _trustConfig は未使用の引数（先頭の _ は意図的に使わないことを示す慣習）。
 export function isWorkspaceTrusted(
   settings: Settings,
   workspaceDir: string = process.cwd(),

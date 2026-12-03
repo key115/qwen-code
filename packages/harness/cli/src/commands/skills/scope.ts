@@ -7,6 +7,11 @@
 
 import { Option } from '@commander-js/extra-typings';
 
+// 【補足】このファイルの役割: `skills` サブコマンド群で共通に使うスコープ指定（`-s, --scope`）の定義。
+// install / link / uninstall / disable から使われ、CLI 上の値（user / workspace / project）を
+// 内部のスコープ値（user / workspace）に正規化する。plugins コマンドの scope（user/project/local）とは
+// 別体系である点に注意。
+
 /**
  * Scope values accepted on the `skills` command line.
  *
@@ -22,6 +27,8 @@ export const SKILL_SCOPE_CHOICES = ['user', 'workspace', 'project'] as const;
 
 /** Raw scope value as parsed from the command line. */
 // コマンドラインで指定された、変換前のスコープ値。
+// 【補足】`(typeof X)[number]` は配列 X の要素型を取り出す書き方。`as const` と組み合わせると
+// 'user' | 'workspace' | 'project' というユニオン型になり、配列と型を一箇所で定義できる。
 export type SkillScopeInput = (typeof SKILL_SCOPE_CHOICES)[number];
 
 /** Scope value used by the skill install/link/uninstall/settings helpers. */
@@ -30,6 +37,7 @@ export type SkillScope = 'user' | 'workspace';
 
 /** Maps a command-line scope value onto the internal scope value. */
 // コマンドラインで指定したスコープ値を、内部で使う値に変換する。
+// 【補足】未指定や想定外の値は 'user' として扱う。
 export function normalizeSkillScope(scope?: string): SkillScope {
   return scope === 'workspace' || scope === 'project' ? 'workspace' : 'user';
 }

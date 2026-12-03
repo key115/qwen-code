@@ -1,5 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// 【補足】このファイルの役割: Qwen Code デスクトップアプリ（Tauri 2 製、旧 Electron 版の後継）の
+// Rust 側エントリポイント。メインウィンドウ（WebView）を作り、同梱の Node.js ランタイムで
+// `qwen serve` デーモンを起動して（runtime.rs の DesktopRuntime）、その Web Shell を WebView に表示する。
+// - 起動直後やエラー時は bootstrap/index.html（起動画面、bootstrap/bootstrap.js）を表示し、
+//   そこから #[tauri::command] の各コマンド（choose_workspace / restart_runtime など）を invoke で呼ぶ。
+// - ウィンドウ位置・サイズ・ズーム倍率・ワークスペースは desktop_state.rs の SettingsStore で永続化する。
+// - ナビゲーション先を起動画面とデーモンのオリジン（127.0.0.1）に制限するなど、WebView のセキュリティ境界もここで管理する。
+// - 先頭の #![cfg_attr(...)] はリリースビルドの Windows でコンソール窓を出さないための属性（クレート全体に効く内部属性）。
+// テストは末尾の mod tests にあり、`npm test`（cargo test）で実行される。
+
 mod desktop_state;
 mod runtime;
 
@@ -22,10 +32,16 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use url::Url;
 
+// 【補足】起動画面（アプリ同梱の静的ページ）のオリジン。Tauri は OS ごとにカスタムスキームの表し方が違い、
+// Windows の WebView2 では http://tauri.localhost、それ以外では tauri://localhost になる。
+// #[cfg(...)] は Java にはない条件付きコンパイルで、対象 OS 向けのどちらか一方だけがビルドされる。
 #[cfg(target_os = "windows")]
-const BOOTSTRAP_URL: &str = "http://tauri.localhost";
+const BOOTSTRAP_URL: &str = "http://tauri.localhost"; // 【補足】Windows 用の起動画面 URL
 #[cfg(not(target_os = "windows"))]
-const BOOTSTRAP_URL: &str = "tauri://localhost";
+const BOOTSTRAP_URL: &str = "tauri://localhost"; // 【補足】macOS / Linux 用の起動画面 URL
+// 【補足】macOS でフルスクリーン中にウィンドウを閉じた場合の「解除後に隠す」処理の状態。
+// PENDING は隠す予約があるか、GENERATION は予約の世代番号で、古い予約が後から実行されるのを防ぐ。
+// static + Atomic* はスレッド間で共有できるロック不要のグローバル変数（Java の AtomicBoolean に相当）。
 #[cfg(target_os = "macos")]
 static FULLSCREEN_HIDE_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
@@ -52,6 +68,19 @@ const DISABLE_UPDATES_ENV: &str = "QWEN_DESKTOP_DISABLE_UPDATES";
 // WebView とデーモン配信の Web Shell には倍率を操作する UI がないため、ページがショートカットを受け取り、
 // 倍率を管理・保存するシェルに渡す。Tauri の zoom_hotkeys_enabled はページの読み込みごとに倍率をリセットし、
 // 保存値で初期化できないためここでは使わない。
+//
+// 【補足】この文字列は WebView の各文書に注入される JavaScript（initialization_script で setup_app から登録）。
+// 文字列の中身は実行時の値なので、中の英語コメントの訳はここに書く:
+// - 「A trackpad pinch ...」: トラックパッドのピンチ操作は deltaY の小さい ctrlKey 付き wheel イベントが
+//   連続して届き、マウスホイールは 1 ノッチで大きな値が 1 回届く。差分を累積し、1 ノッチ分の移動で
+//   1 段階ズームさせる。イベントごとに 1 段階動かすと、軽いピンチでも上限まで振り切って保存されてしまう。
+// - 「A horizontal swipe ...」: 横スワイプは deltaY を持たないので、そのイベントとスクロールには手を出さない。
+// - 「The gesture is ours ...」: ズームと判定した最初のイベントから、そのジェスチャー全体をシェルが扱う。
+//   preventDefault はネイティブのスクロールを止めるだけなので、stopPropagation もしないとページ側の
+//   wheel ハンドラーが実際には起きないスクロールとして解釈し、トランスクリプトの選択やアンカーを外したり
+//   履歴を読み込んだりしてしまう。対象外の操作は前の早期 return で抜けるので、そのまま伝播する。
+// 【補足】Ctrl/Cmd + '-' / '=' / '+' / '0' とピンチを捕捉し、change_zoom コマンドを invoke する。
+// iframe（window.self !== window.top）では何もしない。
 const ZOOM_HOTKEY_SCRIPT: &str = r#"
 (() => {
   if (window.self !== window.top) return;
@@ -110,9 +139,15 @@ const ZOOM_HOTKEY_SCRIPT: &str = r#"
   );
 })();
 "#;
+// 【補足】macOS ではタイトルバーをコンテンツに重ねる（TitleBarStyle::Overlay）ため、
+// ページ側がこのフラグを見てタイトルバー代わりのドラッグ領域を出す
+// （bootstrap/bootstrap.js の #macos-titlebar-drag-region、packages/web-shell/client/main.tsx が参照）。
 #[cfg(target_os = "macos")]
 const MACOS_TITLEBAR_INIT_SCRIPT: &str = "window.__QWEN_CODE_MACOS_TITLEBAR__ = true;";
 
+// 【補足】bootstrap_state コマンドが起動画面（bootstrap/bootstrap.js）へ返す状態。
+// #[derive(Serialize)] + rename_all = "camelCase" で desktopVersion のような JSON キーに変換される
+// （Java の Jackson のアノテーションに近い）。status は "ready" / "starting" / "idle" のいずれか。
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BootstrapState {
@@ -132,6 +167,8 @@ enum ZoomAction {
     Reset,
 }
 
+// 【補足】runtime.rs の monitor_runtime がデーモン終了時に送る "runtime-process-stopped" イベントのペイロード。
+// setup_app のリスナーで受け取り、現在のランタイムの ID と一致するときだけ起動画面に戻す。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeStopped {
@@ -158,6 +195,14 @@ impl PendingRuntime {
     }
 }
 
+// 【補足】アプリ全体で共有する状態。setup_app で handle.manage() により Tauri に登録し、
+// コマンドの引数 State<'_, ApplicationState> や app.state::<ApplicationState>() で取り出す（DI コンテナのシングルトンに近い）。
+// - runtime: 起動完了したデーモン / pending_runtime: 起動待ち中のデーモン
+// - origin: 表示を許可するデーモンのオリジン（is_allowed_navigation で参照）
+// - last_error / last_workspace: 起動画面に表示するエラーと、最後に起動を試みたワークスペース（作成要否フラグ付き）
+// - window_dirty: ウィンドウ移動・リサイズ・ズーム変更があったか（spawn_window_state_flusher が保存）
+// - start_generation: 起動要求ごとに増える世代番号。古い起動処理の結果を捨てるのに使う
+// - starting: 起動中の世代番号（0 なら起動中でない）
 struct ApplicationState {
     runtime: Mutex<Option<DesktopRuntime>>,
     pending_runtime: Mutex<Option<PendingRuntime>>,
@@ -171,6 +216,13 @@ struct ApplicationState {
     starting: AtomicU64,
 }
 
+// 【補足】アプリのエントリポイント。処理の流れ:
+// 1. tauri::Builder にプラグイン（多重起動防止、ダイアログ、外部オープン、自動更新）と
+//    JS から invoke できるコマンド一覧（generate_handler!）を登録し、setup_app を初期化処理に指定する。
+// 2. build() でアプリを構築し、run() のクロージャでイベントループのイベントを処理する。
+//    - ウィンドウの移動・リサイズ: window_dirty を立てる（保存は spawn_window_state_flusher が 300ms 周期で行う）
+//    - 閉じる要求: 状態を保存。macOS ではアプリを終了せずウィンドウを隠す（Dock から再表示できる）
+//    - 終了: 状態を保存し、デーモンを停止する
 fn main() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -217,6 +269,9 @@ fn main() {
                     if FULLSCREEN_HIDE_PENDING.load(Ordering::Acquire) {
                         return;
                     }
+                    // 【補足】フルスクリーン中なら先にフルスクリーンを解除し（【推測】そのまま隠すと空のスペースが残るため）、
+                    // 解除アニメーションを待って（2 秒後）から隠す。待機中に再フォーカスされたら
+                    // cancel_pending_fullscreen_hide で世代番号を進め、この予約を無効にする。
                     if window.is_fullscreen().unwrap_or(false) {
                         if window.set_fullscreen(false).is_err() {
                             FULLSCREEN_HIDE_PENDING.store(false, Ordering::Release);
@@ -267,6 +322,13 @@ fn main() {
     });
 }
 
+// 【補足】Tauri の setup フックで 1 回だけ呼ばれる初期化処理:
+// 1. 設定（desktop-state.json）を読み込み、ログファイル desktop-runtime.log を空にする
+// 2. デーモン終了イベント "runtime-process-stopped" のリスナーを登録する
+// 3. メインウィンドウを作成する（ズーム用スクリプト注入、ナビゲーション・新規ウィンドウ・ダウンロードの制限）
+// 4. ApplicationState を登録し、初期ワークスペースでランタイムを非同期起動する
+// 5. 更新確認とウィンドウ状態の定期保存スレッドを開始する
+// 戻り値の Box<dyn std::error::Error> は「任意のエラー型」を表す（Java の throws Exception に近い）。
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     let settings = SettingsStore::load(&handle).map_err(std::io::Error::other)?;
@@ -277,6 +339,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(&log_path, b"");
+    // 【補足】origin は ApplicationState と on_navigation のクロージャで共有するため Arc（参照カウント付き共有ポインタ）で包む。
     let origin = Arc::new(Mutex::new(None));
     let navigation_origin = Arc::clone(&origin);
     let runtime_exit_handle = handle.clone();
@@ -321,6 +384,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = webview.set_zoom(state.settings.zoom().unwrap_or(DEFAULT_ZOOM));
             }
         })
+        // 【補足】以下はセキュリティ上の制限。ページ遷移は起動画面・デーモンのオリジン・srcdoc のみ許可し、
+        // 新規ウィンドウ（target=_blank 等）は安全なスキームなら既定ブラウザで開いてアプリ内では常に拒否する。
+        // ダウンロードは、デーモンのページ自身が作った blob: URL のみ許可する。
         .on_navigation(move |url| is_allowed_navigation(url, &navigation_origin))
         .on_new_window(|url, _features| {
             if is_safe_external_url(&url) {
@@ -367,6 +433,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         starting: AtomicU64::new(0),
     });
 
+    // 【補足】初期ワークスペースが決まればランタイムを別スレッドで起動する。決まらなければ
+    // エラーを記録し "runtime-failed" イベントで起動画面に知らせる（起動画面は bootstrap_state でも取得できる）。
     match initial_workspace(&handle) {
         Ok((workspace, create_if_missing)) => {
             start_runtime_async(handle.clone(), workspace, create_if_missing)
@@ -381,6 +449,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// 【補足】以下の #[tauri::command] 関数は JS から invoke('コマンド名') で呼べる IPC エンドポイント。
+// bootstrap_state は起動画面（bootstrap/bootstrap.js）が初期表示時に現在の状態を取得するために呼ぶ。
+// 冒頭の require_bootstrap_origin で、起動画面以外（デーモンが配信する Web Shell など）からの呼び出しを拒否する。
 #[tauri::command]
 fn bootstrap_state(
     webview: WebviewWindow,
@@ -407,6 +478,8 @@ fn bootstrap_state(
     })
 }
 
+// 【補足】起動画面に表示するワークスペースを決める。起動を試みた（または試行中の）ワークスペースを優先し、
+// なければ設定ファイルに保存されたものを使う。
 fn bootstrap_workspace(
     last_workspace: Option<(PathBuf, bool)>,
     persisted_workspace: Option<PathBuf>,
@@ -428,6 +501,8 @@ fn change_zoom(
     state: State<'_, ApplicationState>,
     action: ZoomAction,
 ) -> Result<(), String> {
+    // 【補足】新しい倍率を WebView に適用し、設定はメモリ上で更新するだけにして window_dirty を立てる。
+    // ファイルへの書き込みは spawn_window_state_flusher がまとめて行う（stage_zoom の説明を参照）。
     let current = state.settings.zoom().unwrap_or(DEFAULT_ZOOM);
     let zoom = match action {
         ZoomAction::In => zoom_after(current, 1),
@@ -442,6 +517,9 @@ fn change_zoom(
     Ok(())
 }
 
+// 【補足】起動画面の「ワークスペースを選択」から呼ばれる。フォルダー選択ダイアログはブロッキング API なので
+// spawn_blocking で別スレッドに逃がし、.await で結果を待つ。キャンセル時は Ok(None)、選択されたら
+// そのフォルダーでランタイムを起動し直し、パスを返す。
 #[tauri::command]
 async fn choose_workspace(
     webview: WebviewWindow,
@@ -469,6 +547,7 @@ async fn choose_workspace(
     Ok(Some(workspace.to_string_lossy().into_owned()))
 }
 
+// 【補足】起動画面の「再試行」から呼ばれる。最後に試したワークスペースがあればそれで、なければ初期ワークスペースで起動し直す。
 #[tauri::command]
 fn restart_runtime(webview: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_bootstrap_origin(&webview)?;
@@ -481,6 +560,8 @@ fn restart_runtime(webview: WebviewWindow, app: AppHandle) -> Result<(), String>
     Ok(())
 }
 
+// 【補足】起動画面の「ログを開く」から呼ばれる。デーモンの出力を記録した desktop-runtime.log を
+// OS の既定アプリで開く（ファイルが無ければ空ファイルを作ってから開く）。
 #[tauri::command]
 fn open_logs(
     webview: WebviewWindow,
@@ -499,6 +580,8 @@ fn open_logs(
         .map_err(|error| format!("Failed to open desktop logs: {error}"))
 }
 
+// 【補足】起動画面の「更新」ボタンから呼ばれる。更新を再確認し、確認ダイアログで承認されたら
+// ダウンロード・インストールしてアプリを再起動する（tauri_plugin_updater を利用）。
 #[tauri::command]
 async fn install_update(webview: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_bootstrap_origin(&webview)?;
@@ -535,6 +618,16 @@ async fn install_update(webview: WebviewWindow, app: AppHandle) -> Result<(), St
     Ok(())
 }
 
+// 【補足】ランタイム（qwen serve デーモン）を別スレッドで起動し、成功したら WebView を Web Shell へ遷移させる。
+// setup_app / choose_workspace / restart_runtime から呼ばれる。手順:
+// 1. 既存のランタイムを止め、世代番号 generation を採番して starting に記録し、"runtime-starting" を通知する
+// 2. spawn_blocking のスレッドで、必要ならワークスペースを作成し、正規化して設定に保存する
+// 3. DesktopRuntime::start でデーモンを起動する。プロセス生成直後のコールバックで PendingRuntime を登録し、
+//    起動待ちの間に停止要求が来ても止められるようにする
+// 4. 起動後、オリジン（127.0.0.1 限定）を記録し、トークン付き URL へ navigate する
+// 5. runtime に保存して "runtime-ready" を通知する
+// 各段階で start_generation が変わっていたら（より新しい起動要求や停止が来た）、自分の結果を破棄して止める。
+// これにより、素早く連続して起動し直しても古いデーモンが残ったり、古い結果で上書きしたりしない。
 fn start_runtime_async(app: AppHandle, workspace: PathBuf, create_if_missing: bool) {
     stop_runtime(&app);
     let generation = {
@@ -622,6 +715,7 @@ fn start_runtime_async(app: AppHandle, workspace: PathBuf, create_if_missing: bo
                     );
                     return;
                 }
+                // 【補足】ロックを取ってから世代を再確認し、確認と保存の間に stop_runtime が割り込まないようにする。
                 let mut runtime_slot = lock(&state.runtime);
                 if state.start_generation.load(Ordering::SeqCst) != generation {
                     drop(runtime_slot);
@@ -648,6 +742,8 @@ fn start_runtime_async(app: AppHandle, workspace: PathBuf, create_if_missing: bo
     });
 }
 
+// 【補足】起動失敗を通知する。古い世代の失敗は無視し、最新の起動要求の失敗だけを
+// last_error に記録して起動画面へ戻し、"runtime-failed" イベントを送る。
 fn emit_runtime_failure(app: &AppHandle, generation: u64, error: String) {
     let state = app.state::<ApplicationState>();
     if state.start_generation.load(Ordering::SeqCst) != generation {
@@ -663,6 +759,9 @@ fn emit_runtime_failure(app: &AppHandle, generation: u64, error: String) {
     let _ = app.emit("runtime-failed", error);
 }
 
+// 【補足】稼働中・起動待ちのランタイムをすべて止める。世代番号を進めるので、
+// 実行中の start_runtime_async は以降の確認で自分が古いと判断して処理を打ち切る。
+// アプリ終了時（main の RunEvent::Exit）やデーモン異常終了時、新しい起動の前に呼ばれる。
 fn stop_runtime(app: &AppHandle) {
     let state = app.state::<ApplicationState>();
     state.start_generation.fetch_add(1, Ordering::SeqCst);
@@ -682,6 +781,7 @@ fn stop_runtime(app: &AppHandle) {
     }
 }
 
+// 【補足】起動待ちスロットが自分の世代のものなら空にする（新しい世代の登録は消さない）。
 fn clear_pending_runtime(state: &ApplicationState, generation: u64) {
     let mut pending = lock(&state.pending_runtime);
     if pending.as_ref().map(|runtime| runtime.generation) == Some(generation) {
@@ -695,6 +795,8 @@ fn clear_pending_runtime(state: &ApplicationState, generation: u64) {
 // because the first touch of ~/Documents can trigger the macOS TCC prompt.
 // 初期ワークスペースのパスと、起動前に作成が必要な初回既定値かを返す。
 // ~/Documents に初めて触れると macOS の TCC 確認が出るため、ディレクトリは start_runtime_async でメインスレッドの外から作成する。
+// 【補足】優先順位: 環境変数 QWEN_DESKTOP_WORKSPACE → 保存済みのワークスペース → 既定（~/Documents/Qwen）。
+// 戻り値の bool が true のときだけ、起動前にディレクトリを作成する。
 fn initial_workspace(app: &AppHandle) -> Result<(PathBuf, bool), String> {
     if let Some(workspace) = std::env::var_os("QWEN_DESKTOP_WORKSPACE") {
         return Ok((PathBuf::from(workspace), false));
@@ -765,6 +867,9 @@ fn save_window_state(app: &AppHandle) {
     }
 }
 
+// 【補足】300ms ごとに window_dirty を確認し、立っていればウィンドウ状態（とステージ済みのズーム）を保存する
+// バックグラウンドスレッド。swap(false) で「読み取りとクリア」を不可分に行う。移動・リサイズ・ズームの
+// 連続イベントのたびにファイルを書かないための間引き（debounce に近い）。
 fn spawn_window_state_flusher(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -775,6 +880,7 @@ fn spawn_window_state_flusher(app: AppHandle) {
     });
 }
 
+// 【補足】メインウィンドウを前面に出す。二重起動時（single_instance プラグイン）や macOS の Dock からの再表示で呼ばれる。
 fn focus_main_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     cancel_pending_fullscreen_hide();
@@ -791,17 +897,22 @@ fn cancel_pending_fullscreen_hide() {
     FULLSCREEN_HIDE_PENDING.store(false, Ordering::Release);
 }
 
+// 【補足】予約時の世代が最新で、かつ予約が残っている場合だけ true を返して予約を消費する。
+// 待機中に cancel_pending_fullscreen_hide が呼ばれていれば世代が変わるので false になる。
 #[cfg(target_os = "macos")]
 fn take_pending_fullscreen_hide(generation: u64) -> bool {
     FULLSCREEN_HIDE_GENERATION.load(Ordering::Acquire) == generation
         && FULLSCREEN_HIDE_PENDING.swap(false, Ordering::AcqRel)
 }
 
+// 【補足】Dock アイコンのクリック（RunEvent::Reopen）でメインウィンドウを再表示すべきかを判定する。
+// 表示中のウィンドウが無い、メインウィンドウが隠れている・最小化されている、または隠す予約中なら true。
 #[cfg(target_os = "macos")]
 fn should_restore_main_window(has_visible_windows: bool, main_needs_restore: bool) -> bool {
     !has_visible_windows || main_needs_restore || FULLSCREEN_HIDE_PENDING.load(Ordering::Relaxed)
 }
 
+// 【補足】メインウィンドウを起動画面へ戻す（デーモンの停止・起動失敗時の復旧画面として使う）。
 fn navigate_to_bootstrap(app: &AppHandle) -> Result<(), String> {
     let url = Url::parse(BOOTSTRAP_URL)
         .map_err(|error| format!("Failed to construct bootstrap URL: {error}"))?;
@@ -811,6 +922,9 @@ fn navigate_to_bootstrap(app: &AppHandle) -> Result<(), String> {
         .map_err(|error| format!("Failed to show desktop recovery page: {error}"))
 }
 
+// 【補足】認可チェック。呼び出し元 WebView の現在 URL が起動画面のときだけ Ok を返す。
+// デーモンが配信する Web Shell（外部からの入力を表示しうるページ）にワークスペース変更や
+// 更新インストールなどの強い操作をさせないための防御。
 fn require_bootstrap_origin(webview: &WebviewWindow) -> Result<(), String> {
     let url = webview
         .url()
@@ -822,6 +936,8 @@ fn require_bootstrap_origin(webview: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+// 【補足】メインウィンドウ内の遷移を許可するかの判定（on_navigation から呼ばれる）。
+// 許可するのは 起動画面 / about:srcdoc / 記録済みのデーモンのオリジンと同一オリジン の 3 種類だけ。
 fn is_allowed_navigation(url: &Url, origin: &Mutex<Option<Url>>) -> bool {
     is_bootstrap_url(url)
         // Untrusted srcdoc previews in packages/web-shell rely on CSP and
@@ -844,6 +960,8 @@ fn is_bootstrap_url(url: &Url) -> bool {
         && url.host_str() == Some("tauri.localhost")
 }
 
+// 【補足】URL からパス・クエリ・フラグメントを除いたオリジンを作る。デーモンは必ずループバック
+// （http://127.0.0.1）で待ち受ける前提なので、それ以外はエラーにして外部ホストを信頼しない。
 fn origin_of(url: &Url) -> Result<Url, String> {
     let mut origin = url.clone();
     origin.set_path("/");
@@ -855,6 +973,7 @@ fn origin_of(url: &Url) -> Result<Url, String> {
     Ok(origin)
 }
 
+// 【補足】スキーム・ホスト・ポートがすべて一致すれば同一オリジン（ポート省略時は既定ポートで比較）。
 fn is_same_origin(url: &Url, origin: &Url) -> bool {
     url.scheme() == origin.scheme()
         && url.host_str() == origin.host_str()
@@ -865,10 +984,14 @@ fn updates_disabled() -> bool {
     updates_disabled_value(std::env::var_os(DISABLE_UPDATES_ENV).as_deref())
 }
 
+// 【補足】値がちょうど "1" のときだけ無効化する（"0" や空文字は無効化しない）。テストしやすいよう環境変数の読み取りと分けている。
 fn updates_disabled_value(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
+// 【補足】起動時の自動更新確認（setup_app から呼ばれる）。デバッグビルドや QWEN_DESKTOP_DISABLE_UPDATES=1 では行わない。
+// 非同期タスクで更新を確認し、あれば "update-available" を起動画面に通知したうえで確認ダイアログを出す。
+// 承認されればインストールして再起動し、失敗したらエラーダイアログを表示する。確認失敗は黙って無視する。
 fn check_updates_silently(app: AppHandle) {
     if cfg!(debug_assertions) || updates_disabled() {
         return;
@@ -931,10 +1054,13 @@ async fn check_for_update(app: &AppHandle) -> Result<Option<Update>, String> {
         .map_err(|error| format!("Failed to check for updates: {error}"))
 }
 
+// 【補足】外部ブラウザで開いてよいスキームの許可リスト。file: や javascript: などは開かない。
 fn is_safe_external_url(url: &Url) -> bool {
     matches!(url.scheme(), "https" | "http" | "mailto")
 }
 
+// 【補足】Mutex をロックするヘルパー。別スレッドがロック保持中にパニックすると Mutex は「毒された（poisoned）」
+// 状態になり lock() が Err を返すが、ここでは中身をそのまま取り出して処理を続ける。
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
@@ -942,6 +1068,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+// 【補足】main.rs のユニットテスト。Tauri のウィンドウを使わずに検証できる純粋関数
+// （ワークスペース解決、URL・オリジン判定、更新無効化、フルスクリーン隠し予約の状態遷移）を確認する。
+// #[cfg(test)] で `cargo test` 時のみコンパイルされる（Java の src/test に相当するが同じファイル内に書く）。
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "macos")]

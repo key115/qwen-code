@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: プロジェクト直下の `.mcp.json`（Claude Code などと共通の
+// MCP 設定ファイル形式）を読み書きする。
+// - 読み込み: config/config.ts（起動時の MCP サーバー一覧の構築）と config/localSettings.ts
+// - 書き込み: config/localSettings.ts（`qwen mcp add` などでプロジェクトにサーバーを追加するとき）
+// ここで読んだサーバーは無条件には接続されず、projectMcpApproval.ts の承認判定を通る。
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import stripJsonComments from 'strip-json-comments';
@@ -29,6 +35,8 @@ export function getProjectMcpJsonPath(projectDir: string): string {
   return path.join(projectDir, PROJECT_MCP_CONFIG_FILE);
 }
 
+// 【補足】サーバー設定 1 件を検証し、不正なら例外を投げるオブジェクトの型。
+// 実体は MCP マネージャーやコマンド規則（config/config.ts から渡される）。
 export interface ProjectMcpConfigValidator {
   validateServerConfig(config: MCPServerConfig): void;
 }
@@ -38,6 +46,10 @@ interface CachedProjectMcpConfig {
   validated: WeakMap<ProjectMcpConfigValidator, Record<string, MCPServerConfig>>;
 }
 
+// 【補足】`.mcp.json` の読み込み結果をディレクトリごとに 5 秒（defaultTtl: 5000 ミリ秒）キャッシュする。
+// 起動時に config.ts から何度も読まれるため、同じファイルの再読込と再パースを避ける。
+// validated は「検証器ごとの検証済み結果」で、WeakMap なので検証器が GC されれば自動的に消える
+// （Java の WeakHashMap に相当）。
 const projectMcpJsonCache = createCache<string, CachedProjectMcpConfig>({
   storage: 'map',
   defaultTtl: 5000,
@@ -64,6 +76,11 @@ export function loadProjectMcpJson(
   projectDir: string,
   validator?: ProjectMcpConfigValidator,
 ): Record<string, MCPServerConfig> {
+  // 【補足】処理の流れ:
+  // 1. 生ファイルの内容をキャッシュから取得（無ければ _doLoadProjectMcpJson で読む）
+  // 2. validator 未指定なら未検証のまま返す
+  // 3. 指定されていれば、その validator で検証済みの結果をキャッシュから返すか、
+  //    各サーバーを検証して不正なものだけ警告ログを出して除外する（1 件の誤りで全体を捨てない）
   const cached = projectMcpJsonCache.getOrCreate(projectDir, () => ({
     servers: _doLoadProjectMcpJson(projectDir),
     validated: new WeakMap(),
@@ -108,6 +125,9 @@ function _doLoadProjectMcpJson(
       }
       throw readErr;
     }
+    // 【補足】ENOENT 以外の読み込みエラー（権限不足など）は再スローされ、外側の catch で
+    // 警告ログを出して空オブジェクトを返す。つまりどの失敗でも起動は止めない。
+    // JSON にはコメントを書けないが、stripJsonComments で `//` コメントを許容している。
     const parsed: unknown = JSON.parse(stripJsonComments(content));
     if (
       typeof parsed !== 'object' ||

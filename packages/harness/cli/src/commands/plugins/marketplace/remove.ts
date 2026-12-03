@@ -15,6 +15,14 @@ import {
 } from '@qwen-code/core/plugin-management';
 import type { PluginManagerFactory } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen plugins marketplace remove <name> [--scope]`（別名 `rm`）の実装。
+// 設定ファイルからマーケットプレイスの宣言を取り除く。marketplace/index.ts から登録される。
+// 実処理は core の pluginManagement.ts の removeMarketplaceForCommand()。
+// --scope を省略すると全スコープから削除し、指定すると該当スコープからのみ削除する
+// （他のスコープにも宣言が残る場合は、インストール済みプラグインは保持される）。
+
+// 【補足】remove コマンドの本体。pluginManagerFactory が渡されればそれでプラグイン管理を生成する
+// （createPluginsCommand() 経由で外部から注入できる唯一のサブコマンド）。
 async function handleMarketplaceRemove(args: {
   name: string;
   scope?: PluginCliScope;
@@ -31,6 +39,7 @@ async function handleMarketplaceRemove(args: {
         ? `Removing marketplace "${args.name}" from ${args.scope} settings...\n`
         : `Removing marketplace "${args.name}"...\n`,
     );
+    // 【補足】createCorePluginManager() で設定に紐づくプラグイン管理を作り、明示的に渡している。
     const message = await removeMarketplaceForCommand({
       settings,
       name: args.name,
@@ -41,6 +50,7 @@ async function handleMarketplaceRemove(args: {
     });
     process.stdout.write(chalk.green(message) + '\n');
   } catch (error) {
+    // 【補足】失敗時はエラーを表示し、終了コンテキストを記録して終了コード 1 で終了する。
     process.stderr.write(chalk.red(getErrorMessage(error)) + '\n');
     sessionLogger.setExitContext({
       reason: 'fatal_error',
@@ -54,6 +64,7 @@ async function handleMarketplaceRemove(args: {
   }
 }
 
+// 【補足】commander の `marketplace remove` サブコマンド定義。managerOptions は index.ts から受け取る。
 export function createMarketplaceRemoveCommand(managerOptions?: {
   pluginManagerFactory?: PluginManagerFactory;
 }) {

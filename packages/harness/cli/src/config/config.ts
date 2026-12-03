@@ -77,6 +77,18 @@ import { getTrimmedEnv } from './cliEnvironment.js';
 import { isMultiSessionHost } from '../startup/determineStartupMode.js';
 import { isPlanModeRequest } from '../session/permissionMode.js';
 
+// 【補足】このファイルの役割: CLI 引数（CliArgs）と読み込み済み設定（LoadedSettings）から、
+// core のセッション設定オブジェクト Config を組み立てる中心モジュール。
+// - loadCliConfig(): Config を生成する本体。startup/rootCommandHandler.ts（通常起動）、
+//   interactiveProjectRuntime.ts（プロジェクト切り替え）、thread-manager/thread-session/threadSession.ts
+//   （マルチセッション）、commands/skills/list.ts などから呼ばれる。
+// - MCP サーバー定義の収集（設定ファイル各層 + .mcp.json + --mcp-config + 環境変数）と承認フィルター、
+//   推論強度（reasoning effort）・思考（thinking）・コンテキストウィンドウ等の起動フラグの検証、
+//   ツールの除外、プランモード開始、リソースビューの準備までを行う。
+// - refreshMcpServersFromDisk(): 起動後に MCP 設定をディスクから読み直す（/mcp コマンド等から）。
+
+// 【補足】起動時に参照する環境変数名。BRAND_ENV_PREFIX は製品ごとの接頭辞（既定 'QWEN_'）で、
+// 例えば ENV_MODEL は既定で 'QWEN_MODEL' になる。ENV_MCP_LAZY だけは製品に依存しない固定接頭辞を使う。
 export const ENV_MCP_CONFIG = `${BRAND_ENV_PREFIX}MCP_CONFIG`;
 export const ENV_MCP_LAZY = `${BRAND_FIXED_ENV_PREFIX}MCP_LAZY`;
 export const ENV_WORKING_DIR = `${BRAND_ENV_PREFIX}WORKING_DIR`;
@@ -86,6 +98,9 @@ export const ENV_PERMISSION_MODE = `${BRAND_ENV_PREFIX}PERMISSION_MODE`;
 export const ENV_MODEL = `${BRAND_ENV_PREFIX}MODEL`;
 export const ENV_APPEND_SYSTEM_PROMPT = `${BRAND_ENV_PREFIX}APPEND_SYSTEM_PROMPT`;
 
+// 【補足】コマンドラインから解析した引数をまとめた型。commands/index.ts で commander が解析した結果を
+// この形に詰め、loadCliConfig() に渡す。`string | undefined` の必須プロパティと `?:` の任意プロパティが
+// 混在するのは、古い引数解析（yargs）時代の名残と思われる【推測】。
 export interface CliArgs {
   /** Commander option attribute names explicitly supplied on the command line. */
   // コマンドラインで明示した Commander オプションの属性名。
@@ -95,7 +110,7 @@ export interface CliArgs {
   environmentOptionNames?: string[];
   query: string | undefined;
   model: string | undefined;
-  /** SDK 宿主显式提供的代理地址；SDK 模式未提供时为直连。 */
+  /** SDK 宿主显式提供的代理地址；SDK 模式未提供时为直连。 （SDK のホストが明示的に指定したプロキシのアドレス。SDK モードで未指定なら直接接続する。） */
   proxy?: string;
   debug: boolean | undefined;
   prompt: string | undefined;
@@ -111,7 +126,7 @@ export interface CliArgs {
   allowedMcpServerNames: string[] | undefined;
   tools: string[] | undefined;
   acp?: boolean;
-  /** SDK daemon 入口；开源 CLI 保留该 flag，但未安装产品 runner 时直接报不支持。 */
+  /** SDK daemon 入口；开源 CLI 保留该 flag，但未安装产品 runner 时直接报不支持。 （SDK デーモンの入口。オープンソース版 CLI もこのフラグを残しているが、製品用のランナーが無い場合は未対応としてエラーにする。） */
   sdk?: boolean;
   extensions: string[] | undefined;
   pluginDir?: string[];
@@ -213,6 +228,7 @@ export interface CliArgs {
   maxModelRequestRetries?: string;
 }
 
+// 【補足】環境変数 <接頭辞>WORKING_DIR から作業ディレクトリを取得する（qwen.tsx から呼ばれる）。
 export function getWorkingDirFromEnv(): string | undefined {
   return getTrimmedEnv(ENV_WORKING_DIR);
 }
@@ -227,6 +243,9 @@ export function getWorkingDirFromEnv(): string | undefined {
 // 有効な値は user（個人）、project、local、plugin。
 // 補足：'local' は settings.local.json の読み込みを制御する有効な設定元である。
 // ただし、AgentSource には対応しないので、エージェントを絞り込むときは通知せずに読み飛ばす。
+// 【注意: 実装との差異】コメントでは有効値に plugin を挙げているが、実装の validSettingSources は
+// user / project / local のみで、'plugin' を渡すと例外になる（エラーメッセージも user, project, local のみ）。
+// 【補足】空文字は読み飛ばす（`--setting-sources ""` や末尾カンマ対策）。
 export function parseSettingSourcesFlag(sources: string[]): AgentSource[] {
   const sourceMap: Record<string, AgentSource> = {
     user: 'user',
@@ -279,6 +298,8 @@ function resolveSystemPromptArg(
   }
 }
 
+// 【補足】`--debug` フラグ、または環境変数 DEBUG / DEBUG_MODE が 'true' か '1' ならデバッグモード。
+// loadCliConfig() でログの最小レベル（runLogger.minLevel）を決めるのに使われる。
 export function isDebugMode(argv: CliArgs): boolean {
   return (
     argv.debug ||
@@ -294,6 +315,8 @@ export function isDebugMode(argv: CliArgs): boolean {
  */
 // 承認状態が 'pending' のプロジェクト単位の MCP サーバーを返す。
 // 起動時に承認ダイアログを表示するため、UI が利用する。
+// 【補足】呼び出し元は ui/AppContainer.tsx。リポジトリ由来（project / local / .mcp.json）の MCP サーバーは
+// 任意コマンドを実行し得るため、利用者が承認するまで起動しない設計。
 export function getPendingProjectMcpServers(
   loaded: LoadedSettings,
   cwd: string,
@@ -326,6 +349,9 @@ export function getPendingProjectMcpServers(
 // `QODER_MCP_CONFIG` でセッションに直接渡された MCP サーバーを、
 // 起動時の絞り込みと正規化が済んだ状態で保持する。設定ファイルにもプラグインに
 // も属さないため、設定の再読み込み後に優先して重ね直す。
+// 【補足】コメント中の `QODER_MCP_CONFIG` は製品ごとの名前で、実装上は ENV_MCP_CONFIG
+// （`${BRAND_ENV_PREFIX}MCP_CONFIG`、既定では QWEN_MCP_CONFIG）を指す。
+// WeakMap のキーを Config にしているので、Config が破棄されればこの記録も自動的に回収される。
 const explicitMcpServersByConfig = new WeakMap<
   Config,
   Record<string, MCPServerConfig>
@@ -333,6 +359,8 @@ const explicitMcpServersByConfig = new WeakMap<
 
 /** Keeps the explicit servers that survived startup, with their final config. */
 // 起動時の処理を通った明示指定のサーバーを、その時点の最終設定で保持する。
+// 【補足】loadCliConfig() の Config 生成直後に呼ばれ、明示指定されたサーバー名のうち
+// 承認フィルター・正規化を経て最終的に残ったものだけを、その最終設定とともに記録する。
 function rememberExplicitMcpServers(config: Config, names: readonly string[]) {
   const assembled = config.getDiskMcpServers() ?? {};
   explicitMcpServersByConfig.set(
@@ -379,6 +407,13 @@ function rememberExplicitMcpServers(config: Config, names: readonly string[]) {
 // や .mcp.json の読み込み元を再導入せずに済む。
 // まだ承認待ちのプロジェクト単位のサーバーを返し、呼び出し元が `MCP server approval`
 // ダイアログを表示できるようにする。
+// 【補足】呼び出し元: ui/commands/mcpCommand.tsx（/mcp の再読み込み）、thread-manager/mcp/sessionControl.ts。
+// 処理手順:
+//   1. 設定由来の MCP が無効（--strict-mcp-config）なら、現在の値をそのまま返す。
+//   2. 設定ファイルを再読み込み（loaded.reload()）し、各層 + .mcp.json の定義を集める。
+//   3. 承認フィルターで approved / pending に分ける。
+//   4. approved に明示指定サーバーを上書きし、プラグイン由来のサーバーは以前の値から引き継ぐ。
+//   5. 正規化して Config に書き戻し、approved と pending を返す。
 export function refreshMcpServersFromDisk(
   config: Config,
   cwd: string,
@@ -435,6 +470,9 @@ export function refreshMcpServersFromDisk(
   return { approved: next, pending };
 }
 
+// 【補足】設定ファイル由来の MCP サーバー定義を 1 つのオブジェクトにまとめる。
+// tagScope() で各定義に出所スコープの印を付け、スプレッドの後勝ちで優先度を表現する:
+// user < project(settings.json) < project(.mcp.json) < local（信頼済みのみ）< flag（--settings）。
 function resolveSettingsBackedMcpServers(
   cwd: string,
   loaded: LoadedSettings,
@@ -468,6 +506,9 @@ function resolveSettingsBackedMcpServers(
   };
 }
 
+// 【補足】`skills.loadFromAgentsDirectory`（.agents ディレクトリからスキルを読むか）を、
+// flag → local（信頼済みのみ）→ project → user の順に、明示的な boolean が見つかった時点で採用する。
+// どこにも無ければ SDK モード以外で true（SDK では既定で読まない）。
 function resolveLoadSkillsFromAgentsDirectory(loaded: LoadedSettings): boolean {
   // Read explicit sources: the merged schema default cannot distinguish an
   // SDK opt-in from omission. Both modes use the same source precedence.
@@ -487,10 +528,15 @@ function resolveLoadSkillsFromAgentsDirectory(loaded: LoadedSettings): boolean {
   return !isSDKMode();
 }
 
+// 【補足】loadCliConfig() の第 4 引数。主に「プロセス全体で共有する部品（MCP プール、権限管理、
+// リソースサービス、プロバイダー工場など）をセッションに貸し出す」ための注入口。
+// `import('@qwen-code/core').X` は型だけを参照するインライン import 型。
+// `{ [K in HookEventName]?: HookDefinition[] }` はマップ型（mapped type）で、
+// 「各フックイベント名をキーに、フック定義の配列を値に持つオブジェクト」を表す。
 export interface LoadCliConfigOptions {
   pluginManagerFactory?: import('@qwen-code/core').PluginManagerFactory;
   managedResourcesProvider?: import('@qwen-code/core').ManagedResourcesProvider;
-  /** Host 不绑定会话项目；会话配置必须在收到 cwd 后独立加载。 */
+  /** Host 不绑定会话项目；会话配置必须在收到 cwd 后独立加载。 （ホストはセッションのプロジェクトに結び付かない。セッションの設定は cwd を受け取った後に個別に読み込む必要がある。） */
   scope?: 'host' | 'session';
   cwd?: string;
   projectHooks?: { [K in HookEventName]?: HookDefinition[] } & {
@@ -503,7 +549,7 @@ export interface LoadCliConfigOptions {
   /** Pre-resolved trust for non-interactive sessions; omitted uses CLI rules. */
   // 非対話セッション向けに事前に判定した信頼状態。省略時は CLI の規則を使う。
   trustedFolder?: boolean;
-  /** 会话所属的产品启动面（含 SDK daemon 的 'sdk' 语义），不等于 CLI 路由。 */
+  /** 会话所属的产品启动面（含 SDK daemon 的 'sdk' 语义），不等于 CLI 路由。 （セッションが属する製品の起動形態（SDK デーモンの 'sdk' の意味を含む）。CLI のルーティングとは一致しない。） */
   startupMode?:
     | 'interactive'
     | 'headless'
@@ -518,25 +564,30 @@ export interface LoadCliConfigOptions {
   /** Process-level MCP pool; session configs borrow it from the framework. */
   // プロセス単位で共有する MCP プール。セッションの設定はフレームワークから借りて使う。
   mcpManager?: import('@qwen-code/core').McpManager;
-  /** 会话级调用方从 Config/params 借共享成员时直接传入；Config 只释放自己的项目 handle。 */
+  /** 会话级调用方从 Config/params 借共享成员时直接传入；Config 只释放自己的项目 handle。 （セッション単位の呼び出し元が Config/params から共有メンバーを借りる場合に直接渡す。Config は自分のプロジェクトのハンドルだけを解放する。） */
   resourceService?: ResourceService;
   settingsService?: import('@qwen-code/resource').SettingsService;
   /**
    * 会话级 provider 工厂；缺省时从 framework 借用。Config 构造时调用，实例归本会话。
+   *
+   * 日本語
+   * セッション単位のプロバイダー（provider）生成関数。省略時はフレームワークから借りる。
+   * Config の生成時に呼ばれ、生成されたインスタンスはこのセッションが所有する。
    */
 
   modelProviderFactory?: import('@qwen-code/core').ConfigParameters['modelProviderFactory'];
-  /** 进程级权限管理器；会话只从它派生自己的会话对象。 */
+  /** 进程级权限管理器；会话只从它派生自己的会话对象。 （プロセス単位の権限マネージャー。セッションはここから自分用のセッションオブジェクトを派生させるだけ。） */
   permissionManager?: import('@qwen-code/core').PermissionManager;
-  /** 进程级 transport 查找面；缺省时使用通用注册表。 */
+  /** 进程级 transport 查找面；缺省时使用通用注册表。 （プロセス単位のトランスポート（transport）検索口。省略時は汎用のレジストリを使う。） */
   modelTransportManager?: import('@qwen-code/core').ModelTransportManager;
   customProviderManager?: import('@qwen-code/core').CustomProviderManager;
   builtinPlugins?: import('@qwen-code/core').BuiltinPluginContributions;
   builtinPluginsInitialization?: Promise<unknown>;
-  /** 接收启动阶段记录，写入会话阶段日志。 */
+  /** 接收启动阶段记录，写入会话阶段日志。 （起動フェーズの記録を受け取り、セッションのフェーズログに書き込む。） */
   startupPhaseObserver?: StartupPhaseObserver;
 }
 
+// 【補足】JSON 値から `{ "mcpServers": { ... } }` の mcpServers 部分を取り出す。形が違えば null。
 function extractMcpServers(
   parsed: unknown,
 ): Record<string, MCPServerConfig> | null {
@@ -556,6 +607,9 @@ function extractMcpServers(
   return servers as Record<string, MCPServerConfig>;
 }
 
+// 【補足】`--mcp-config` / 環境変数 MCP_CONFIG の 1 項目を解決する。
+// `{` で始まればインライン JSON、それ以外は cwd 基準のファイルパスとして読む。
+// 形式不正・読み込み失敗は起動時の致命的な設定エラーとして、終了コード 1 で即時終了する。
 function resolveMcpConfigEntry(
   entry: string,
   cwd: string,
@@ -616,6 +670,7 @@ function resolveMcpConfigEntry(
   }
 }
 
+// 【補足】旧来の `--max-output-tokens` 値（'16k' / '32k' のみ）をトークン数に変換する。それ以外は無視。
 function parseLegacyMaxOutputTokens(
   maxOutputTokens: string | undefined,
 ): number | undefined {
@@ -639,6 +694,12 @@ const AUTO_EFFORT = 'auto';
  */
 // --thinking / --thinking-budget を解析し、起動時の推論設定の差分を作る。
 // `auto` は保存済みの思考モードを消去する（undefined を明示）。
+// 【補足】組み合わせの規則（mode = --thinking、budget = --thinking-budget）:
+// - mode なし・budget あり → enabled + budget
+// - auto → 保存済み設定を消す（{ thinking: undefined }）
+// - adaptive / disabled → budget との併用はエラー
+// - enabled → budget が必須
+// 戻り値が undefined なら「指定なし」、{ thinking: undefined } なら「明示的に消去」と区別される。
 function parseCliThinking(
   rawMode: string | undefined,
   rawBudget: string | undefined,
@@ -687,10 +748,13 @@ function parsePositiveIntegerFlag(
   if (typeof value === 'number') {
     return Number.isInteger(value) && value > 0 ? value : undefined;
   }
+  // 【補足】parseInt は "10abc" を 10 と解釈してしまうため、文字列に戻して元の値と一致するかも確認する
+  // （"010" や "1e3" も不一致として拒否される）。
   const parsed = Number.parseInt(value, 10);
   return String(parsed) === value.trim() && parsed > 0 ? parsed : undefined;
 }
 
+// 【補足】`--max-model-request-retries` を数値に変換する（空なら未指定、数値でなければ undefined）。
 function parseModelRequestRetries(
   value: string | undefined,
 ): number | undefined {
@@ -701,6 +765,8 @@ function parseModelRequestRetries(
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+// 【補足】「再試行回数」を「最大試行回数」（初回 + 再試行）に変換する。負数は 0、小数は切り捨て、
+// オーバーフローしないよう上限を Number.MAX_SAFE_INTEGER - 1 に丸めてから 1 を足す。
 function modelMaxAttemptsFromRetries(value: number): number {
   const retries = Math.min(
     Math.max(0, Math.trunc(value)),
@@ -711,6 +777,9 @@ function modelMaxAttemptsFromRetries(value: number): number {
 
 /** Resolves the interactive behavior configured for a CLI invocation. */
 // CLI の呼び出しで使用する対話動作を決定する。
+// 【補足】`-i`（promptInteractive）や ACP モードなら対話、それ以外はヘッドレス判定（core の
+// utils/headless.ts の isHeadlessMode: CI 環境、TTY でない、プロンプト指定、stream-json 入力、--print など）に
+// 該当しなければ対話とみなす。
 export function resolveConfigInteractive(argv: CliArgs): boolean {
   return (
     !!argv.promptInteractive ||
@@ -748,6 +817,15 @@ export async function initializeUserResources(
   });
 }
 
+// 【補足】Config を組み立てる本体。大まかな流れ:
+//   1. 設定サービスを確定させ（無ければ createCliSettingsService で作成）、LoadedSettings に結び付ける。
+//   2. ホスト用（scope 'host'、daemon 以外）または `--bare` なら、最小限の Config を作ってすぐ返す。
+//   3. フォルダー信頼・ファイル探索・追加ディレクトリ・プラグイン読み込みを準備する。
+//   4. 推論強度 / 思考 / コンテキストウィンドウ / 再試行回数などの起動フラグを検証し、
+//      セッション限りのモデル設定差分（launchModelConfig）を作る。
+//   5. MCP サーバー定義を集めて承認フィルター・正規化を行う。
+//   6. 巨大な configParams を組み立てて new Config(...) し、プランモード開始とリソースビュー準備をして返す。
+// 不正なフラグ値は Error を投げ、呼び出し側（起動処理）がエラーとして表示する。
 export async function loadCliConfig(
   loadedSettings: LoadedSettings,
   sessionId: string,
@@ -838,6 +916,13 @@ export async function loadCliConfig(
   if (useHostConfig) {
     // ACP 的 Config 暂承载认证、Store 和 ResourceService，不加载未来会话的资源。
     // daemon 查询接口仍需要用户级资源投影，沿用下方完整加载，但不读取会话项目。
+    //
+    // 日本語
+    // ACP の Config は当面、認証・Store・ResourceService だけを担い、将来のセッションのリソースは読み込まない。
+    // daemon の問い合わせ API にはユーザー単位のリソースビューが必要なため、下の完全な読み込みを使うが、
+    // セッションのプロジェクトは読まない。
+    // 【補足】このホスト用 Config ではエージェント・スキル・自動メモリー・設定/プラグイン由来の MCP を
+    // すべて無効にし、設定元も user のみに限定している。
     const config = new Config({
       loadedSettings,
       sessionId,
@@ -893,6 +978,8 @@ export async function loadCliConfig(
 
   const worktreeSettings = options.worktreeSettings;
 
+  // 【補足】folderTrust はフォルダー信頼機能そのものの有効/無効（統合テストや vitest 実行中は常に無効）。
+  // trustedFolder はこの cwd が信頼済みかどうかの判定結果（呼び出し側で事前判定済みならその値を使う）。
   const folderTrust =
     readBrandEnv(ENV_INTEGRATION_TEST) === 'true' ||
     process.env['VITEST'] === 'true'
@@ -943,12 +1030,25 @@ export async function loadCliConfig(
     // 只跳 root 这一次：下面 config.reloadPlugins 里的常规重载不跳（身份落地后企业
     // 加载因「已认证」短路，不会换身份），会话级 Config（startupMode 'sdk'）也不跳——
     // 那里的加载发生在身份落地之后。
+    //
+    // 日本語
+    // daemon の経路: ルートでのこの読み込みでは企業向けプラグインに触れないため、ログイン状態にも触れない。
+    // 企業向けプラグインの遅延認証（lazy auth）の初期化はプロセス単位の authManager シングルトンを認証してしまうが、
+    // daemon の身元（identity）は SDK のハンドシェイクフレームが届くまで決まらず、しかもそのフレーム内の
+    // 資格情報から得なければならない。managed プラグインのダウンロード/同期は、プロセス単位の
+    // ManagedPluginsService が認証状態に従って自動的に開始・停止する。アカウント側の一覧はディスクから
+    // 読み取り専用でマージする（accountQueries.listPlugins）。
+    //
+    // スキップするのはルートでのこの 1 回だけ。下の config.reloadPlugins による通常の再読み込みはスキップしない
+    // （身元の確定後は企業向けの読み込みが「認証済み」で短絡するため、身元が入れ替わらない）。
+    // セッション単位の Config（startupMode 'sdk'）もスキップしない。そちらの読み込みは身元の確定後に行われるため。
     skipAdditionalPlugins: options.startupMode === 'daemon',
   });
   pluginsDone();
 
   const extensionPlanSettings = undefined;
 
+  // 【補足】`-i` の初期プロンプト、または `-p` のプロンプト。どちらも無ければ空文字。
   const question = argv.promptInteractive || argv.prompt || '';
 
   const interactive = resolveConfigInteractive(argv);
@@ -990,12 +1090,18 @@ export async function loadCliConfig(
 
   // 主模型求解归口在 MainModelAnchor：此处只透传 `--model` 入参，settings 档与
   // 兜底档由锚点在初始化时按优先级求解。
+  //
+  // 日本語
+  // メインモデルの決定は MainModelAnchor に集約している。ここでは `--model` の値を渡すだけで、
+  // 設定ファイルの値とフォールバック値は、初期化時にアンカー（anchor）が優先順位に従って決める。
   const resolvedModel = argv.model ?? '';
   // ACP does not inherit new interactive/session policies from the shared
   // Config assembly path. It must be enabled through an ACP-specific design.
   // 共有の Config 組み立て処理に対話・セッション用の方針を追加しても、
   // ACP には自動的に適用しない。ACP 専用の設計で有効にする必要がある。
   const ultracodeAllowed = !isAcpMode;
+  // 【補足】`--reasoning-effort` の検証。有効値は auto（保存値の消去）、REASONING_EFFORT_LEVELS の各段階、
+  // および ACP 以外での 'ultracode'（内部的には effort 'xhigh' + ultracode モードとして扱う）。
   const rawCliEffort = argv.reasoningEffort?.trim().toLowerCase();
   const cliRequestsUltracode = rawCliEffort === 'ultracode';
   const cliEnablesUltracode = ultracodeAllowed && cliRequestsUltracode;
@@ -1031,6 +1137,7 @@ export async function loadCliConfig(
         : rawCliEffort !== undefined
           ? { effort: parseReasoningEffortLevel(rawCliEffort) }
           : undefined;
+  // 【補足】`--context-window` は機能が有効な場合だけ受け付け、正の整数でなければエラーにする。
   const rawContextWindow = isContextWindowSelectionEnabled()
     ? argv.contextWindow
     : undefined;
@@ -1091,6 +1198,9 @@ export async function loadCliConfig(
   const mcpEnablementCallbacks =
     mcpEnablementManager.getEnablementCallbacks(loadedSettings);
 
+  // 【補足】MCP の遅延読み込み（lazy load）: 環境変数 MCP_LAZY=1 なら必ず有効、設定ファイルで明示されていれば
+  // その値、どちらも無ければ既定で有効（下の configParams.mcpLazyLoad を参照）。
+  // --strict-mcp-config 指定時は設定ファイル由来の MCP を一切読まず、明示指定のサーバーだけを使う。
   const mcpServerCommand = settings.mcp?.serverCommand;
   const mcpLazyLoadFromEnvironment = process.env[ENV_MCP_LAZY] === '1';
   const mcpLazyLoadFromSettings = hasExplicitMcpLazyLoadSetting(loadedSettings);
@@ -1221,6 +1331,8 @@ export async function loadCliConfig(
       (settings.general as { outputStyle?: string }).outputStyle) ||
     undefined;
 
+  // 【補足】カスタムプロバイダー（利用者が設定で定義する LLM 接続先）の利用可否。
+  // リモートワーカーでは無効、SDK 起動では 'sdk'、それ以外は 'local'。
   const customProviderAccessMode = isRemoteWorkerMode()
     ? 'disabled'
     : options.startupMode === 'sdk'
@@ -1248,6 +1360,9 @@ export async function loadCliConfig(
     await initializeUserResources(resourceService, loadedSettings);
     userResourcesDone();
   }
+  // 【補足】Config のコンストラクター引数。CLI 引数（argv）が設定ファイル（settings）より優先される項目が多い。
+  // onModelChange / onReload / onManualSettingsReload などのコールバックで、Config 側から設定の保存や
+  // 再読み込みを依頼できるようにしている（core が CLI の設定実装に直接依存しないための依存性逆転）。
   const configParams = {
     pluginManagerFactory: options.pluginManagerFactory,
     managedResourcesProvider: options.managedResourcesProvider,
@@ -1487,6 +1602,8 @@ export async function loadCliConfig(
   // 生成する書き込みを Edit/Write ツールで拒否する。
   config.setSettingsContentValidator(validateSettingsContent);
 
+  // 【補足】「素の」ヘッドレス = 非対話で、外部の権限確認手段（stdio 権限プロンプトや MCP ツール）も無い状態。
+  // この場合は ask_user などの対話ツールを隠し、プランモードも使わない。
   let isPlainHeadless = false;
 
   isPlainHeadless =
@@ -1540,6 +1657,8 @@ export async function loadCliConfig(
   return config;
 }
 
+// 【補足】いずれかの設定ファイル層で `mcp.lazyLoad` が明示されているか。
+// マージ後の設定ではスキーマ既定値と区別できないため、各層を直接調べる。
 function hasExplicitMcpLazyLoadSetting(
   loadedSettings: LoadedSettings,
 ): boolean {
@@ -1551,6 +1670,7 @@ function hasExplicitMcpLazyLoadSetting(
   ].some((source) => source.settings.mcp?.lazyLoad !== undefined);
 }
 
+// 【補足】設定の tools.exclude と追加の除外ツール（非対話時の ask_user など）を Set で重複排除して結合する。
 function mergeExcludeTools(
   settings: MergedSettings,
   extraExcludes: string[] = [],

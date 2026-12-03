@@ -8,6 +8,15 @@ import {
   persistDaemonToken,
 } from './daemon';
 
+// 【補足】このファイルの役割: 「リモートの daemon にワークスペースを追加する」ための処理群。
+// 1. ページ遷移なしで、ページ自身の daemon のプロキシルート（/remote-workspace-path-suggestions、
+//    /remote-workspaces）経由でリモート daemon のフォルダ候補を取得・ワークスペースを登録する
+//    （ブラウザの CSP によりページから直接リモートへ fetch できないため）
+// 2. 旧来の「リモート daemon のページへ遷移してフォルダを選び、元のページに戻る」フローの
+//    開始・継続・離脱・完了を URL パラメーター（?addRemoteWorkspace=browse）と sessionStorage の
+//    戻り先 URL で管理する
+// 呼び出し元: client/App.tsx（追加ダイアログの候補取得・登録、起動時の後片付け）、
+// components/StandaloneAuth.tsx、config/daemon.ts。
 const FLOW_PARAM = 'addRemoteWorkspace';
 const RETURN_URL_KEY = 'qwen-remote-workspace-return';
 
@@ -35,6 +44,19 @@ export interface RemotePathSuggestions {
  * target's credential to the serving daemon's gate whenever the shell is
  * pointed at another computer, which is exactly the case these routes exist
  * for.
+ *
+ * 日本語
+ * ページ自身の daemon の、リモートワークスペース用プロキシルートを呼ぶ際のヘッダー。
+ *
+ * 2 種類の異なる認証情報を一緒に送り、両者は交換できない: `Authorization` はプロキシルートを
+ * *提供する* daemon に対する認証で（ルートはその daemon のグローバルな Bearer 認証ゲートの後ろに
+ * 登録されているので、`--token` 付きで起動した daemon では省略すると 401 になる）、
+ * `X-Daemon-Token` はプロキシが上流へ転送する *ターゲット* daemon の認証情報を運ぶ。
+ *
+ * 提供側の daemon は常にページのオリジンであり、`getDaemonBaseUrl()` ではない。プロキシの URL は
+ * 相対パスで、`?daemon=` による上書きはプロキシの転送先を示すものであって応答するホストではない。
+ * 引数無しでトークンを読むと、シェルが別のコンピューターを向いているとき（まさにこれらのルートが
+ * 存在する理由のケース）にターゲットの認証情報を提供側 daemon のゲートへ渡してしまう。
  */
 function remoteProxyHeaders(
   targetOrigin: string,
@@ -48,6 +70,8 @@ function remoteProxyHeaders(
   return headers;
 }
 
+// 【補足】ターゲット daemon が 401 を返したとき: 保存済みトークンを消去し、そのリモートの場所を
+// 選び直させる（ページ遷移してトークンを再取得するフローへ進む）。
 function recoverRejectedTargetCredential(daemonOrigin: string): void {
   persistDaemonToken('', daemonOrigin);
   selectRemoteWorkspaceLocation(daemonOrigin);
@@ -59,6 +83,12 @@ function recoverRejectedTargetCredential(daemonOrigin: string): void {
  * so the user can browse a remote daemon's folders in place.
  *
  * Goes through the current daemon's proxy route to avoid CSP issues.
+ *
+ * 日本語
+ * ページを遷移せずに、任意の daemon オリジンからディレクトリ候補を取得する。ワークスペース追加
+ * ダイアログの場所切り替えで使い、ユーザーがその場でリモート daemon のフォルダを参照できるようにする。
+ *
+ * CSP の問題を避けるため、現在の daemon のプロキシルートを経由する。
  */
 export async function fetchRemotePathSuggestions(
   daemonOrigin: string,
@@ -67,6 +97,8 @@ export async function fetchRemotePathSuggestions(
   const query = new URLSearchParams({ daemon: daemonOrigin, prefix });
   // The proxy answers for a remote target, so its failures must not be
   // attributed to the local daemon's availability.
+  // 日本語: プロキシはリモートのターゲットの代わりに応答するので、その失敗をローカル daemon の
+  // 可用性（availability）の問題として扱ってはならない（第 4 引数 true がその指定）。
   const res = await createDaemonRestRequest(
     '',
     getDaemonToken(window.location.origin),
@@ -92,6 +124,13 @@ export async function fetchRemotePathSuggestions(
  * daemon's folders in place and then confirms the add.
  *
  * Goes through the current daemon's proxy route to avoid CSP issues.
+ *
+ * 日本語
+ * ページを遷移せずに、任意の daemon オリジンにワークスペースを登録する。ワークスペース追加
+ * ダイアログで、ユーザーがその場でリモート daemon のフォルダを参照して追加を確定したときに使う。
+ *
+ * CSP の問題を避けるため、現在の daemon のプロキシルートを経由する。
+ * 【補足】persist: true ならワークスペースを daemon 側の設定に永続化する。displayName は任意。
  */
 export async function addWorkspaceToDaemon(
   daemonOrigin: string,
@@ -141,6 +180,8 @@ export function clearRemoteWorkspaceAddStep(): void {
   window.history.replaceState(window.history.state, '', url);
 }
 
+// 【補足】遷移型フローの開始: 戻り先 URL を sessionStorage に保存してからリモート daemon のページへ
+// 遷移する（continueFlow: 'workspace'）。遷移できなければ URL と保存内容を元に戻して false を返す。
 export function startRemoteWorkspaceAdd(
   daemonOrigin: string,
   token?: string,
@@ -166,10 +207,13 @@ export function startRemoteWorkspaceAdd(
     window.sessionStorage.removeItem(RETURN_URL_KEY);
   } catch {
     // The write above succeeded; removal is best-effort after a failed switch.
+    // 日本語: 上の書き込みは成功している。切り替え失敗後の削除はベストエフォートでよい。
   }
   return false;
 }
 
+// 【補足】既にフロー中（戻り先が保存済み）なら戻り先を上書きせずにそのまま別の daemon へ遷移し、
+// そうでなければ新たにフローを開始する。
 export function selectRemoteWorkspaceLocation(
   daemonOrigin: string,
   token?: string,
@@ -186,6 +230,8 @@ export function selectRemoteWorkspaceLocation(
   return startRemoteWorkspaceAdd(daemonOrigin, token);
 }
 
+// 【補足】フローを中断して元のページへ戻る。戻り先は同一オリジンのみ許可し（オープンリダイレクト防止）、
+// 戻り先が向いていた daemon を接続先として確定してから遷移する。戻れなければ false。
 export function leaveRemoteWorkspaceAdd(): boolean {
   clearRemoteWorkspaceAddStep();
   let saved: string | null = null;
@@ -222,6 +268,7 @@ export function completeRemoteWorkspaceAdd(): void {
     window.sessionStorage.removeItem(RETURN_URL_KEY);
   } catch {
     // The completed add does not depend on cleaning up its return location.
+    // 日本語: 追加の完了は、戻り先の後片付けの成否に依存しない。
   }
 }
 
@@ -234,11 +281,22 @@ export function completeRemoteWorkspaceAdd(): void {
  * browser's Back button strips the dialog but leaves this key behind, and the
  * next Cancel in any Add-workspace dialog would consume the stale location and
  * navigate the whole shell back to it.
+ *
+ * 日本語
+ * 完了ではなく放棄されたフローの戻り先を破棄する。
+ *
+ * このキーは `FLOW_PARAM` を伴う遷移の直前にしか書き込まれない（startRemoteWorkspaceAdd と
+ * navigateToDaemon を参照）ので、そのマーカー無しで起動したということは引き継ぎが放棄されたことを
+ * 意味する。再読み込みやブラウザの戻るボタンはダイアログを消すがこのキーを残してしまい、次に
+ * いずれかのワークスペース追加ダイアログでキャンセルしたとき、古い戻り先が消費されてシェル全体が
+ * そこへ遷移してしまう。
+ * 【補足】マーカーの有無の判定は呼び出し側（client/App.tsx の起動処理）が行い、本関数は無条件に削除する。
  */
 export function discardAbandonedRemoteWorkspaceAdd(): void {
   try {
     window.sessionStorage.removeItem(RETURN_URL_KEY);
   } catch {
     // Nothing to discard when storage is unavailable.
+    // 日本語: ストレージが使えないなら破棄すべきものも無い。
   }
 }

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-extension-package.ts のワイヤー形式パーサーの単体テスト。
+// - parseManagedExtensionPin(s): 拡張パッケージのピン（extensionId + リビジョン + ダイジェスト）
+// - parseManagedExtensionApplyCommand: 拡張選択や MCP サーバー変更を適用するコマンド
+// - parseManagedExtensionEffectiveBundle: 適用後の実効設定バンドル
+// 外部（HTTP 経由のクライアントや Java サーバー）から届く値を信頼せず、形式・上限・秘密情報の混入を
+// 厳密に拒否できるか、またバンドルが HTTP ストアのインライン上限（http-managed-session-store.ts の
+// managedSessionInlineResourceBytes()）に収まるかを確認する。
+
 import { describe, expect, it } from 'vitest';
 import {
   parseManagedExtensionApplyCommand,
@@ -13,6 +21,7 @@ import {
 } from './managed-extension-package.js';
 import { managedSessionInlineResourceBytes } from './http-managed-session-store.js';
 
+// 【補足】テスト用の正常なピン。packageDigest は小文字 64 桁 hex（SHA-256）。
 const pin = {
   extensionId: 'reviewer',
   packageRevision: 2,
@@ -20,6 +29,8 @@ const pin = {
 };
 
 describe('Managed extension pins', () => {
+  // 【補足】パース結果が入力のコピーであり（入力を後から書き換えても影響しない）、
+  // Object.freeze で凍結（Java の不変オブジェクト相当）されていることを検証する。
   it('copies and freezes the complete package and settings identity', () => {
     const input = { ...pin, settingsRevision: 3 };
     const parsed = parseManagedExtensionPin(input);
@@ -35,10 +46,14 @@ describe('Managed extension pins', () => {
     { ...pin, extensionId: '../other-workspace' },
     { ...pin, settingsRevision: 0 },
     { ...pin, settings: { secret: 'must-not-be-in-a-pin' } },
+    // 【補足】リビジョン 0 や安全な整数範囲外、大文字のダイジェスト、パストラバーサルを含む ID、
+    // そしてピンに含めてはいけない設定値（秘密情報になり得る settings）を拒否することを検証する。
   ])('rejects an invalid or non-public pin %j', (input) => {
     expect(() => parseManagedExtensionPin(input)).toThrow();
   });
 
+  // 【補足】同じ extensionId が重複した一覧は「後勝ち」で黙って選ばず、エラーにすることを検証する。
+  // 空配列は正当（拡張なし）。
   it('rejects duplicate identities instead of selecting the last version', () => {
     expect(() =>
       parseManagedExtensionPins([pin, { ...pin, packageRevision: 3 }]),
@@ -55,6 +70,8 @@ describe('Managed extension apply commands', () => {
     extensions: [pin],
   };
 
+  // 【補足】適用コマンドの extensions は差分ではなく「選択の全置換」なので、
+  // 空配列（全拡張の解除）もそのまま保持されることを検証する。
   it('retains a complete replacement selection, including an empty one', () => {
     expect(parseManagedExtensionApplyCommand(command)).toEqual(command);
     expect(
@@ -68,10 +85,13 @@ describe('Managed extension apply commands', () => {
     { ...command, operationId: 'retry-with-new-operation' },
     { ...command, actorKey: '' },
     { ...command, force: true },
+    // 【補足】負の期待リビジョン、UUID でない operationId、空の actorKey、未知のフィールド（force）を拒否する。
   ])('refuses invalid operation identity or revision %j', (input) => {
     expect(() => parseManagedExtensionApplyCommand(input)).toThrow();
   });
 
+  // 【補足】MCP サーバー選択の上限（有効な＝live なエントリ 32 件）について、
+  // 削除済みの墓標（tombstone、state='removed'）は上限に数えないことを検証する。
   it('charges only live MCP selections against the 32-entry capacity', () => {
     const server = (index: number, state: string) => ({
       serverId: `server-${index}`,
@@ -89,6 +109,7 @@ describe('Managed extension apply commands', () => {
       },
     });
     // 32 live + 1 tombstone: the tombstone does not count against the cap.
+    // 有効 32 件 + 墓標 1 件: 墓標は上限に数えない。
     const accepted = parseManagedExtensionApplyCommand(
       mcpChangeFor([
         ...Array.from({ length: 32 }, (_, index) => server(index, 'disabled')),
@@ -97,6 +118,7 @@ describe('Managed extension apply commands', () => {
     );
     expect(accepted.mcpChange?.servers).toHaveLength(33);
     // 33 live (all disabled, so the 16-enabled quota cannot fire): rejected.
+    // 有効 33 件（すべて disabled なので「enabled は 16 件まで」の制限は発動しない）: 拒否される。
     expect(() =>
       parseManagedExtensionApplyCommand(
         mcpChangeFor(
@@ -106,6 +128,8 @@ describe('Managed extension apply commands', () => {
     ).toThrow(/MCP selection/);
   });
 
+  // 【補足】墓標を含めた MCP スナップショット全体の上限（MAX_MCP_SELECTION_ENTRIES = 96 件）を検証する。
+  // 有効 32 + 墓標 64 = 96 件は受理、墓標が 65 件で 97 件になると拒否される。
   it('bounds the retained MCP snapshot including tombstones', () => {
     const server = (index: number, state: string) => ({
       serverId: `server-${index}`,
@@ -145,6 +169,9 @@ describe('Managed extension apply commands', () => {
     ).toThrow(/MCP selection/);
   });
 
+  // 【補足】ID を最大長（128 文字）、リビジョンを最大値近くにした「最悪ケース」のバンドルでも
+  // JSON のバイト数がインラインリソース上限に収まること、適用コマンド側の mcpChange が
+  // バンドルに二重に埋め込まれていないことを検証する。
   it('composes the retained snapshot once, inside the bundle byte limit', () => {
     const widestId = (prefix: string, index: number) =>
       `${prefix}${index}`.padEnd(128, 'x');
@@ -195,6 +222,8 @@ describe('Managed extension apply commands', () => {
     );
   });
 
+  // 【補足】バンドルの JSON バイト数を具体値（66259 / 57812）で固定（pin）するテスト。
+  // スキーマ変更でサイズが変わればこのテストが落ち、上限との関係を見直すきっかけになる。
   it('pins the fully-optioned byte boundary and the reachable content-only shape', () => {
     const widestId = (prefix: string, index: number) =>
       `${prefix}${index}`.padEnd(128, 'x');
@@ -248,17 +277,26 @@ describe('Managed extension apply commands', () => {
     // plus a full effective MCP list) exceeds the inline bound; the
     // publish-time capacity guard rejects that corner fail-closed, as it did
     // before this field existed for other oversized shapes.
+    //
+    // 日本語
+    // 全オプションを載せた段階形（全パッケージピンに settingsRevision があり、かつ実効 MCP 一覧が満杯）は
+    // インライン上限を超える。この境界ケースは publish 時の容量ガードが安全側（fail-closed）で拒否する。
+    // これは、このフィールドが追加される前から他の過大な形に対して行われていた扱いと同じである。
     const fullyOptioned = parseManagedExtensionEffectiveBundle(bundle(false));
     expect(Buffer.byteLength(JSON.stringify(fullyOptioned))).toBe(66259);
     expect(66259).toBeGreaterThan(limit);
     // Content-only always prepares an empty effective MCP list, so its
     // reachable worst case stays inside the bound.
+    // コンテンツのみ（content-only）のモードは常に空の実効 MCP 一覧を用意するので、
+    // 実際に到達し得る最悪ケースは上限内に収まる。
     const contentOnly = parseManagedExtensionEffectiveBundle(bundle(true));
     expect(Buffer.byteLength(JSON.stringify(contentOnly))).toBe(57812);
     expect(57812).toBeLessThanOrEqual(limit);
   });
 });
 
+// 【補足】パッケージビューの degradedComponents（その拡張で機能低下した構成要素。'mcp' / 'hooks'）の
+// 正規化と検証のテスト。
 describe('Managed extension package degradation', () => {
   const packageView = (degraded?: unknown) => ({
     pin,
@@ -286,6 +324,7 @@ describe('Managed extension package degradation', () => {
     hookCatalog: null,
   });
 
+  // 【補足】入力順にかかわらず正規順（mcp → hooks）に並べ替えられることを検証する。
   it('normalizes degraded components to canonical order', () => {
     const bundle = parseManagedExtensionEffectiveBundle(
       bundleWith([packageView(['hooks', 'mcp'])]),
@@ -297,6 +336,7 @@ describe('Managed extension package degradation', () => {
     ).toEqual(['hooks']);
   });
 
+  // 【補足】機能低下がない場合はフィールド自体が出力 JSON に含まれないことを検証する（空配列にはしない）。
   it('omits the field for packages without degradation', () => {
     const bundle = parseManagedExtensionEffectiveBundle(
       bundleWith([packageView()]),
@@ -311,6 +351,7 @@ describe('Managed extension package degradation', () => {
     [['mcp', 'hooks', 'mcp']],
     ['mcp'],
     [[null]],
+    // 【補足】未知の要素名、重複、配列でない値、null 要素を拒否する。
   ])('rejects invalid degradation %j', (degraded) => {
     expect(() =>
       parseManagedExtensionEffectiveBundle(bundleWith([packageView(degraded)])),

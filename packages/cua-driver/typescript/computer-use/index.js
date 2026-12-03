@@ -1,13 +1,24 @@
-/** Thin session transport for the driver-owned Computer Use interface. */
+/** Thin session transport for the driver-owned Computer Use interface. （driver が所有する Computer Use インターフェースへの薄いセッション転送層） */
+// 【補足】このファイルの役割: ネイティブ（Rust 製、UniFFI でバインドされた）CUA driver SDK
+// `@qwen-code/cua-sdk` とのセッションを管理する ComputerUse クラスを提供する。
+// 主な責務: セッションの生成/接続、各呼び出しの操作ライフサイクル（accepted→dispatched→committed→completed）管理、
+// 中断シグナル（AbortSignal）の扱い、セッション失効時の再接続、ツール結果のエラー変換、終了処理。
+// 呼び出し元: runtime.js の createCua()（ComputerUse.create）と app.js の ComputerUseApp（appCall）。
+// 型定義は index.d.ts、テストは test/computer-use.test.mjs 等。
 import { randomUUID } from 'node:crypto';
 import { ComputerUseApp } from './app.js';
 import manifest from './interface.json' with { type: 'json' };
 
+// 【補足】TTL（有効期限）を明示的に要求された場合の既定値: セッション全体 1 時間、無操作 5 分。
+// どちらも指定されなければ TTL 0（無期限）になる（sessionOptions() 参照）。
 const DEFAULT_EXPLICIT_SESSION_TTL_SECONDS = 60 * 60;
 const DEFAULT_EXPLICIT_IDLE_TTL_SECONDS = 5 * 60;
+// 【補足】このエラーコードが返ったら、読み取り専用の呼び出しに限りセッションを作り直して 1 回だけ再試行する（#invoke 参照）。
 const RECONNECTABLE_SESSION_CODES = new Set(['authorization_context_expired', 'session_unavailable']);
 async function loadCuaDriver() { return import('@qwen-code/cua-sdk'); }
 
+// 【補足】driver 由来のエラー情報（code, reason, sent=送信済みか, next=次に取るべき行動, details）を保持する例外クラス。
+// README にある通り、MCP 直呼びでも JS 経由でも同じフィールドが保たれる。
 export class ComputerUseError extends Error {
   constructor(message, info = {}) {
     super(message);
@@ -20,6 +31,8 @@ export class ComputerUseError extends Error {
   }
 }
 
+// 【補足】driver の生のツール結果を { text, structured, images, operation } に正規化する。
+// structuredJson（JSON 文字列）があればパースし、isError なら ComputerUseError に変換して投げる。
 function unwrapToolResult(tool, result, operation) {
   const structured = result.structuredJson ? JSON.parse(result.structuredJson) : undefined;
   if (result.isError) {
@@ -64,6 +77,9 @@ function operationSnapshot(operation) {
   });
 }
 
+// 【補足】1 回の呼び出しを表す操作レコードを作る。AbortSignal が発火すると cancellationRequested を立てるだけで、
+// 実行中の処理を強制停止はしない（どの段階で中断を反映するかは呼び出し側が判断する）。
+// release() でリスナーを外すことを必ず finally で行う（リスナーのリーク防止）。
 function beginOperation(method, signal) {
   requireAbortSignal(signal);
   const operation = {
@@ -92,6 +108,7 @@ function cancelledBeforeDispatch(method, operation) {
   });
 }
 
+// 【補足】まだ何も送信していない段階で、シグナルが既に中断済みなら call_cancelled で即失敗させる。
 function requireDispatchableSignal(method, signal) {
   const lifecycle = beginOperation(method, signal);
   try {
@@ -103,6 +120,8 @@ function requireDispatchableSignal(method, signal) {
   }
 }
 
+// 【補足】ネイティブ呼び出しの最終結果を待つ。signal.waitUntil があれば（Node REPL が提供する
+// キャンセル用バリア）それを通して待つことで、REPL 側がネイティブ処理の完了まで後片付けを待てるようにする。
 function awaitNativeTerminal(value, signal) {
   const promise = Promise.resolve(value);
   const waitUntil = signal?.waitUntil;
@@ -125,6 +144,10 @@ function requireNonEmptyString(name, value) {
   return value;
 }
 
+// 【補足】セッション生成オプションを組み立てる。TTL は「どちらかが指定されたら両方とも有限（既定値で補完）、
+// どちらも未指定なら 0（無期限）」。idle TTL がセッション TTL を超えるのは矛盾なのでエラー。
+// publicSession はセッション名（未指定なら PID と乱数から生成）。権限モードは常に Standard。
+// TTL を BigInt にするのは、Rust 側の u64 を UniFFI が BigInt として受け取るため【推測】。
 function sessionOptions(sdk, options) {
   const finiteLifetimeRequested =
     options.sessionTtlSeconds !== undefined || options.idleTtlSeconds !== undefined;
@@ -156,6 +179,8 @@ function sessionOptions(sdk, options) {
   };
 }
 
+// 【補足】埋め込み driver の設定。許可する権限モードを Standard のみに絞り、Unrestricted は承認しない。
+// TTL の上限をこのセッションの TTL と同じにする（セキュリティ上の権限最小化）。
 function configuredDriverOptions(sdk, options) {
   const session = sessionOptions(sdk, options);
   return {
@@ -175,6 +200,8 @@ function configuredDriverOptions(sdk, options) {
   };
 }
 
+// 【補足】driver 所有者（ランタイム/クライアント）を破棄する。shutdown と uniffiDestroy（ネイティブメモリ解放）の
+// 両方を必ず試し、最初に起きたエラーだけを最後に投げる（`??=` で最初のエラーを保持）。
 async function destroyOwner(owner) {
   let failure;
   if (typeof owner?.shutdown === "function") {
@@ -194,6 +221,7 @@ async function destroyOwner(owner) {
   if (failure) throw failure;
 }
 
+// 【補足】セッションハンドルを閉じる。非同期 closeAsync を優先し、無ければ同期 close。その後ネイティブ資源を解放する。
 async function destroySessionHandle(session) {
   let failure;
   if (typeof session?.closeAsync === "function") {
@@ -219,6 +247,10 @@ async function destroySessionHandle(session) {
   if (failure) throw failure;
 }
 
+// 【補足】ネイティブ driver セッション 1 つを表すクラス。
+// #driver: 現在のセッション（再接続中は undefined になりうる）、#owner: driver ランタイム、
+// #connectionGeneration: 再接続のたびに増える世代番号（古い世代での再接続要求を無視するため）、
+// #reconnectPromise: 進行中の再接続（並行呼び出しが同じ再接続を共有する）、#apps: アプリ ID → ComputerUseApp。
 export class ComputerUse {
   #driver;
   #owner;
@@ -231,7 +263,7 @@ export class ComputerUse {
   #closed = false;
   #apps = new Map();
 
-  /** Internal injection seam for hermetic tests. Use create/connect in applications. */
+  /** Internal injection seam for hermetic tests. Use create/connect in applications. （外部依存のないテスト用の内部注入口。アプリケーションでは create/connect を使うこと） */
   constructor(
     driver,
     {
@@ -253,7 +285,11 @@ export class ComputerUse {
     this.#sessionFactory = sessionFactory;
   }
 
-  /** Create a same-process configured runtime and one bound standard session. */
+  /** Create a same-process configured runtime and one bound standard session. （同一プロセス内に設定済みランタイムを作り、Standard セッションを 1 つ結び付ける） */
+  // 【補足】手順: 1. 中断済みでないか確認 → 2. SDK を動的 import → 3. 埋め込み driver を生成
+  // → 4. 再度中断確認 → 5. 信頼済みセッションを非同期生成 → 6. 再接続用の sessionFactory を持たせて返す。
+  // 途中で失敗したら生成した driver（owner）を必ず破棄してから例外を再送出する。
+  // 【補足】コンストラクタに environment: process.env を渡しているが、コンストラクタの分割代入では受け取っておらず未使用。
   static async create(options = {}) {
     const signal = options.signal;
     requireDispatchableSignal("createTrustedSession", signal);
@@ -284,7 +320,8 @@ export class ComputerUse {
     }
   }
 
-  /** Compatibility factory; ordinary serve daemons reject trusted session binding. */
+  /** Compatibility factory; ordinary serve daemons reject trusted session binding. （互換用ファクトリ。通常の serve デーモンは信頼済みセッションの結び付けを拒否する） */
+  // 【補足】create() との違いは driver を埋め込まず、socketPath の既存デーモンに CuaDriver.connect() で接続する点のみ。
   static async connect(options = {}) {
     const signal = options.signal;
     requireDispatchableSignal("createTrustedSession", signal);
@@ -319,6 +356,11 @@ export class ComputerUse {
     if (this.#closed) throw new ComputerUseError("ComputerUse instance is closed");
   }
 
+  // 【補足】driver メソッドを 1 回呼ぶ中核処理。操作状態を管理し、「送信前の中断」と「送信後の中断」を区別する:
+  //   - 送信（dispatch）前に中断 → call_cancelled（何も起きていないことが確定）。
+  //   - 送信後は中断しても結果を待ち切る。その後エラーなら「未コミットとは断定できない」旨のエラーにする。
+  // mutating（変更系）で拒否（Refused）されず成功したら committed とみなす。
+  // 進行中の再接続があれば待ち、driver が無ければ（前回再接続に失敗等）先に再接続を試みる。
   async #call(method, input, { signal, mutating = false, onDispatch } = {}) {
     this.#requireOpen();
     const lifecycle = beginOperation(method, signal);
@@ -350,6 +392,13 @@ export class ComputerUse {
       // Do not hand caller cancellation to UniFFI after dispatch. UniFFI drops
       // the Rust future immediately, while platform work may continue. Awaiting
       // the native terminal result is what prevents ambiguous late actions.
+      //
+      // 日本語
+      // 送信後は呼び出し元のキャンセルを UniFFI に渡さないこと。UniFFI は Rust の future を即座に破棄するが、
+      // OS 側の処理は続く可能性がある。ネイティブの最終結果を待ち切ることで、
+      // 「キャンセルしたはずの操作が後から実行される」という曖昧な遅延動作を防いでいる。
+      // 【補足】callTool は (ツール名, JSON 文字列の引数) という別シグネチャなので分岐している。
+      // ActionEffect.Refused が SDK に無い場合は 4 をフォールバック値として使う。
       const pending = method === "callTool"
         ? call.call(driver, input.name, JSON.stringify(input.args))
         : call.call(driver, input);
@@ -380,6 +429,9 @@ export class ComputerUse {
     }
   }
 
+  // 【補足】#call を包み、読み取り専用の呼び出しに限ってセッション失効系エラー時に 1 回だけ再接続・再試行する。
+  // 変更系の操作は二重実行の危険があるため自動再試行しない（README:「A dispatched action is never automatically replayed」）。
+  // dispatchedGeneration を渡すのは、失敗した世代と現在の世代が違えば（他の呼び出しが既に再接続済み）再接続を省くため。
   async #invoke(method, input, { readOnly = false, afterReconnect, signal, onDispatch } = {}) {
     let activeInput = input;
     let retried = false;
@@ -415,6 +467,7 @@ export class ComputerUse {
     return this.#connectionGeneration;
   }
 
+  // 【補足】driver の listToolsJson() から実行中のプラットフォーム（macos/windows/linux）を取得する。
   async getPlatform(options = {}) {
     this.#requireOpen();
     requireDispatchableSignal("getPlatform", options.signal);
@@ -455,6 +508,11 @@ export class ComputerUse {
     return this.#reconnect(this.#connectionGeneration, options);
   }
 
+  // 【補足】セッションの作り直し。手順:
+  //   1. expectedGeneration が古ければ既に誰かが再接続済みなので何もしない。進行中なら同じ Promise を返す（多重実行防止）。
+  //   2. 旧セッションを破棄 → sessionFactory で新セッション生成（公開セッション名は新しい UUID）。
+  //   3. その間に close() されたか世代が変わっていれば新セッションを破棄する。
+  //   4. 問題なければ差し替えて世代番号を +1。完了後に #reconnectPromise をクリアする。
   async #reconnect(expectedGeneration, { signal } = {}) {
     this.#requireOpen();
     if (expectedGeneration !== this.#connectionGeneration) {
@@ -523,15 +581,19 @@ export class ComputerUse {
     return operation;
   }
 
+  // 【補足】interface.json の read_only 定義でツールが読み取り専用か判定し、callTool として呼ぶ（app.js / runtime.js から使われる）。
   async appCall(name, args = {}, { signal } = {}) {
     const readOnly = manifest.tools.find((tool) => tool.name === name)?.read_only === true;
     return this.#invoke('callTool', { name, args }, { signal, readOnly });
   }
 
+  // 【補足】options に readOnly: true を足しているが、appCall は第 3 引数から signal しか取り出さないため実際には使われない
+  // （読み取り専用かどうかは appCall 内で interface.json を参照して決まる）。
   async getState(options = {}) {
     return this.appCall('get_state', {}, { ...options, readOnly: true });
   }
 
+  // 【補足】get_app でアプリを解決し、driver が返したアプリ ID ごとに ComputerUseApp を 1 つだけ作ってキャッシュする。
   async getApp(selector, options = {}) {
     const initial = await this.appCall('get_app', { app: selector }, options);
     const id = initial.structured.app;
@@ -541,7 +603,8 @@ export class ComputerUse {
     return { app: this.#apps.get(id), initial };
   }
 
-  /** Close the bound session, then the owning runtime/client handle. */
+  /** Close the bound session, then the owning runtime/client handle. （結び付いたセッションを閉じ、次に所有するランタイム/クライアントのハンドルを閉じる） */
+  // 【補足】自分が作ったセッションなら endSession → ハンドル破棄、最後に owner を破棄。途中で失敗しても全段階を実行し、最初のエラーを投げる。
   async close() {
     if (this.#closed) return;
     this.#closed = true;

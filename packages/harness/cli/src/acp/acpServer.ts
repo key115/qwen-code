@@ -10,7 +10,23 @@
  * 与 SDK daemon 同构：`AcpServer` 只负责 ACP 的连接、认证方式、方法路由、协议错误与
  * per-session 协议状态；会话的全部业务语义（装配、执行、权限、MCP、回滚、后台任务）
  * 由 `ThreadManager` 承担。会话级 `ThreadHost` 适配器在 `acpSessionHost.ts`。
+ *
+ * 日本語
+ * ACP ホスト: プロトコルの入口であり、接着層（glue layer）。
+ *
+ * SDK デーモンと同じ構造で、`AcpServer` が担当するのは ACP の接続、認証方式、メソッドのルーティング、
+ * プロトコルエラー、セッション単位のプロトコル状態だけ。セッションの業務的な意味（組み立て、実行、
+ * 権限、MCP、巻き戻し、バックグラウンドタスク）はすべて `ThreadManager` が受け持つ。
+ * セッション単位の `ThreadHost` アダプターは `acpSessionHost.ts` にある。
  */
+// 【補足】このファイルの役割: `qwen --acp` 起動時の ACP（Agent Client Protocol）サーバー本体。
+// エディタ（Zed / JetBrains / VS Code 拡張など）と stdin/stdout 上の改行区切り JSON-RPC（ndjson）で通信する。
+// - src/startup/options/acp.ts が runAcpServer() を呼び、src/framework/acpAppFramework.ts が
+//   `new AcpServer(params)` でインスタンスを作る（製品版は acp.ts 経由でこのクラスを継承できる）。
+// - クライアントからの各リクエスト（initialize / session/new / session/load / session/prompt など）は
+//   @agentclientprotocol/sdk の AgentSideConnection が同名メソッド（newSession, prompt …）へ振り分ける。
+// - 実際の会話処理は ThreadManager（../thread-manager/threadManager.ts）に委譲し、
+//   ストリーミング出力のクライアント送信は acpSessionHost.ts の ThreadHost 実装が担う。
 
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
@@ -88,11 +104,13 @@ export interface AcpServerParams {
   readonly argv: CliArgs;
   readonly connection: acp.AgentSideConnection;
   readonly manager: ThreadManager;
-  /** Framework 发起的 ThreadManager 初始化；会话 open 之前等它结算。 */
+  /** Framework 发起的 ThreadManager 初始化；会话 open 之前等它结算。 （フレームワークが開始した ThreadManager の初期化処理。セッションを open する前に、これが完了（settle）するのを待つ） */
   readonly managerReady: Promise<unknown>;
   readonly worktreeStartupRequest?: WorktreeStartupRequest;
 }
 
+// 【補足】additionalDirectories（作業ディレクトリ以外に追加で扱うディレクトリ）を引数に取りうる
+// ACP メソッド名の集合。下の createAcpStream() で null 値の正規化対象を絞るために使う。
 const sessionDirectoryMethods = new Set<string>([
   acp.AGENT_METHODS.session_new,
   acp.AGENT_METHODS.session_load,
@@ -100,6 +118,10 @@ const sessionDirectoryMethods = new Set<string>([
   acp.AGENT_METHODS.session_fork,
 ]);
 
+// 【補足】stdin/stdout（Web Streams API の ReadableStream/WritableStream）から ACP 用の
+// メッセージストリームを作る。acp.ndJsonStream が「1 行 = 1 JSON メッセージ」に分解し、
+// さらに TransformStream を挟んで、受信メッセージの additionalDirectories: null を undefined に
+// 置き換えてから SDK に渡す（一部クライアントが null を送ってくるため。そのままだと SDK が拒否する）。
 export function createAcpStream(
   stdout: WritableStream<Uint8Array>,
   stdin: ReadableStream<Uint8Array>,
@@ -134,7 +156,13 @@ export function createAcpStream(
   return { ...stream, readable };
 }
 
-/** ACP 连接胶水：建立 stdio 流、创建产品 AcpServer、在断连时释放资源。 */
+/** ACP 连接胶水：建立 stdio 流、创建产品 AcpServer、在断连时释放资源。 （ACP 接続の接着処理: stdio ストリームを用意し、製品の AcpServer を生成し、切断時にリソースを解放する） */
+// 【補足】src/startup/options/acp.ts から呼ばれる。createServer はファクトリ関数で、
+// SDK が接続（AgentSideConnection）を作った時点で呼ばれ AcpServer を返す。
+// createWorkingStdio() は本来の stdout を ACP 専用に確保する仕組み【推測】で、
+// ログなどが stdout に混ざって JSON-RPC を壊さないようにしている。
+// connection.closed（接続終了で解決する Promise）を await し、終了時に server.dispose() と
+// 終了時クリーンアップを実行する。プロセス終了シグナル時にも dispose されるよう登録しておく。
 export async function runAcpServer(
   createServer: (connection: acp.AgentSideConnection) => AcpServer,
 ): Promise<void> {
@@ -164,6 +192,8 @@ export async function runAcpServer(
   }
 }
 
+// 【補足】サーバーの dispose と終了時クリーンアップを両方必ず試み、失敗が 1 件ならその例外を、
+// 複数なら AggregateError（複数の例外をまとめる標準エラー型）として投げ直す。
 async function disposeAcpConnectionResources(
   server: AcpServer | undefined,
 ): Promise<void> {
@@ -189,6 +219,13 @@ async function disposeAcpConnectionResources(
   }
 }
 
+// 【補足】ACP のエージェント側ハンドラ。SDK の AgentSideConnection が、受信した JSON-RPC メソッドを
+// このクラスの同名メソッド（initialize, newSession, prompt, cancel …）に振り分ける。
+// `protected` のフック（prepareAuth, buildAuthMethods, ensureAuthenticated など）は製品版サブクラスが
+// オーバーライドして認証などを差し込むための拡張点で、オープン版では何もしない既定実装になっている。
+// 主な状態:
+// - sessions: セッション ID → AcpSessionState（acpSessionHost.ts で定義。ホストや中断用コントローラ等を持つ）
+// - sessionLifecycleOperations: 同じセッション ID への new/load/close/fork/delete を直列化するための Promise チェーン
 export class AcpServer {
   private readonly sessions = new Map<string, AcpSessionState>();
   private readonly sessionLifecycleOperations = new Map<
@@ -212,6 +249,9 @@ export class AcpServer {
     this.pendingWorktreeStartupRequest = params.worktreeStartupRequest;
     this.worktreeStartupRequestResolved =
       params.worktreeStartupRequest !== undefined;
+    // 【補足】ThreadManager がセッション用のホスト（出力先）を必要としたとき、
+    // このサーバーが作った AcpSessionState のホストを返すよう登録する。
+    // また、セッション終了イベント（sessionTerminated）を購読し、対応する状態を破棄する。
     this.manager.provideHost({
       createHost: (sessionId) => this.requireSessionState(sessionId).host,
     });
@@ -227,6 +267,8 @@ export class AcpServer {
     });
   }
 
+  // 【補足】ACP の最初のハンドシェイク（initialize）。クライアントの能力（ファイル読み書き可否など）を
+  // 記録し、プロトコルバージョン・認証方式・エージェント情報・エージェントの能力を返す。
   async initialize(
     args: acp.InitializeRequest,
   ): Promise<acp.InitializeResponse> {
@@ -262,6 +304,8 @@ export class AcpServer {
     };
   }
 
+  // 【補足】クライアントに通知するエージェントの能力。セッションの load/close/delete/fork/list/resume、
+  // プロンプト中の画像・埋め込みコンテキスト、MCP の HTTP/SSE トランスポートに対応していることを示す。
   protected buildAgentCapabilities(): acp.AgentCapabilities {
     return {
       loadSession: true,
@@ -291,6 +335,10 @@ export class AcpServer {
     );
   }
 
+  // 【補足】以下のセッション系メソッドはすべて runSessionLifecycle() を通し、
+  // 同じセッション ID への操作が並行実行されないよう直列化している。
+  // loadSession は履歴をクライアントへ再送（replay）し、resumeSession は再送しない点が違う。
+  // `unstable_` 接頭辞のメソッドは SDK 側でまだ不安定扱いの API 名に対応する。
   newSession(params: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
     const sessionId = randomUUID();
     return this.runSessionLifecycle(sessionId, () =>
@@ -357,6 +405,8 @@ export class AcpServer {
       title: session.getDisplayName(),
       updatedAt: session.getUpdatedAt(),
     }));
+    // 【補足】ディスク上の記録にまだ無い（まだ保存されていない）稼働中セッションも一覧に加える。
+    // cwd 指定がある場合は、シンボリックリンク等も考慮して同じプロジェクトかを判定する。
     const seen = new Set(infos.map((session) => session.sessionId));
     for (const sessionId of this.manager.getActiveSessionIds()) {
       if (seen.has(sessionId)) continue;
@@ -378,6 +428,13 @@ export class AcpServer {
     return { sessions: infos };
   }
 
+  // 【補足】session/prompt: ユーザー入力 1 回分を処理する ACP の中心メソッド。流れは次のとおり。
+  // 1. 製品版で禁止されたスラッシュコマンドなら「Unknown command」を即返す。
+  // 2. `/rewind <message-id>` なら会話の巻き戻しを実行して終わる。
+  // 3. resolveAcpPromptContent() でプロンプト（テキスト・画像・リソース参照）をモデル入力形式に変換する。
+  // 4. host.beginPrompt() で応答完了を待つハンドルを作り、ThreadManager.submitMessage() に投入する。
+  // 5. 戻り値 handle.promise は、モデルのターンが終わった時点（stopReason 確定時）に解決する。
+  //    途中経過（テキスト断片・ツール呼び出し）は host が session/update 通知として逐次送る。
   async prompt(params: acp.PromptRequest): Promise<acp.PromptResponse> {
     await this.ensureAuthenticated();
     const state = this.requireSessionState(params.sessionId);
@@ -432,6 +489,8 @@ export class AcpServer {
     return handle.promise;
   }
 
+  // 【補足】session/cancel 通知（応答不要）。実行中のターンを中断し、キュー済みの入力も取り消したうえで、
+  // 待機中の prompt() の Promise を「cancelled」で終わらせる。
   async cancel(params: acp.CancelNotification): Promise<void> {
     const state = this.sessions.get(params.sessionId);
     if (!state) {
@@ -475,6 +534,8 @@ export class AcpServer {
         `Invalid or unavailable mode: ${params.modeId}`,
       );
     }
+    // 【補足】identity はモデル要求の「世代」を表す値。await の間に別の操作でモデル設定が変わったり
+    // セッションが破棄されたりした場合は、古い結果をクライアントへ送らないよう途中で打ち切る。
     const config = this.requireConfig(state);
     const identity = config.getModelRequestIdentity();
     await this.manager.setPermissionMode(state.callContext, state.sessionId, {
@@ -532,6 +593,8 @@ export class AcpServer {
     return {};
   }
 
+  // 【補足】汎用の設定変更 API。configId が mode / model / reasoning_effort のいずれかで、
+  // 値を検証した後、それぞれ専用メソッドへ振り分ける。
   async setSessionConfigOption(
     params: acp.SetSessionConfigOptionRequest,
   ): Promise<acp.SetSessionConfigOptionResponse> {
@@ -586,6 +649,8 @@ export class AcpServer {
     return { configOptions: state.configOptions };
   }
 
+  // 【補足】`??=` は「未設定（null/undefined）のときだけ代入」する演算子。これにより dispose() を
+  // 何度呼んでも破棄処理は 1 回だけ実行され、同じ Promise が返る（冪等）。
   async dispose(): Promise<void> {
     this.disposalPromise ??= (async () => {
       const states = [...this.sessions.values()];
@@ -613,6 +678,8 @@ export class AcpServer {
     return this.disposalPromise;
   }
 
+  // 【補足】session/new の本体。起動引数 --worktree の要求があれば最初のセッションにだけ適用し、
+  // セッション状態を作って ThreadManager で open する。失敗時は作りかけの状態とセッションを片付ける。
   private async createSession(
     sessionId: string,
     request: acp.NewSessionRequest,
@@ -646,6 +713,10 @@ export class AcpServer {
     }
   }
 
+  // 【補足】session/load と session/resume の共通処理。ディスク上のトランスクリプト（会話記録）を
+  // 同じリポジトリ内から探し、記録された元の cwd（worktree なら元のプロジェクト）でセッションを開き直す。
+  // resumeCandidate/resumeAttempt は記録の安全な読み込みを管理するオブジェクトで、
+  // 読み込み中にファイルが差し替わった等の不整合があれば ResumeReadError('unsafe') で中止する。
   private async resumeSessionInternal(
     request: acp.ResumeSessionRequest,
     replayHistory: boolean,
@@ -700,11 +771,16 @@ export class AcpServer {
       throw this.toRequestError(error);
     } finally {
       // openAcpSession 已等待 runner 完成；成功由会话释放，其他出口在此幂等兜底。
+      // openAcpSession は runner の準備完了まで待っている。成功時はセッション側が解放するが、
+      // それ以外の経路でもここで冪等（何度呼んでも安全）に後始末する。
       resolved.resumeCandidate?.attempt.finish();
       resolved.resumeAttempt?.finish();
     }
   }
 
+  // 【補足】session/fork: 既存セッションの記録をコピー元として、新しい ID のセッションを作る。
+  // 元セッションが worktree 上なら、フォーク先も同じ worktree に紐づける。
+  // 記録サイズが保持上限（maxRetainedBytes）を超える場合は安全のため拒否する。
   private async forkSession(
     request: acp.ForkSessionRequest,
   ): Promise<acp.ForkSessionResponse> {
@@ -788,6 +864,8 @@ export class AcpServer {
     await this.ensureAuthenticated();
     this.discardPendingWorktreeStartupRequest();
 
+    // 【補足】セキュリティ対策: セッション ID はファイル名に使われるため、パス区切りなどを含む
+    // 危険な値（パストラバーサル）や数字だけの ID を拒否する。
     if (
       !isSafeSessionFileStem(request.sessionId) ||
       /^\d+$/.test(request.sessionId)
@@ -800,6 +878,10 @@ export class AcpServer {
 
     const active = this.sessions.get(request.sessionId);
     // ACP 删除请求不带 cwd：先按 sessionId 找磁盘记录拿会话项目根，再全量扫 transcript。
+    // ACP の削除リクエストには cwd が含まれない。まず sessionId でディスク上の記録を探して
+    // セッションのプロジェクトルートを得て、その後トランスクリプトを全体走査する。
+    // 【補足】以降で、稼働中かどうかに応じて「一時ディレクトリ」「トランスクリプトのパス」を決め、
+    // セッション本体・サブエージェントの記録・関連成果物（artifacts）を順に削除する。
     const inactiveRecord = active
       ? undefined
       : (await this.manager.listSessions()).find(
@@ -866,6 +948,9 @@ export class AcpServer {
     }
   }
 
+  // 【補足】セッション 1 つ分の ACP 側状態と ThreadHost を作り、sessions に登録する。
+  // ここで渡すコールバック（認証確認、推論前準備、Config 取得、プランモード終了時のモード変更）は、
+  // acpSessionHost.ts 側から必要なときに呼び戻される。
   private createSessionState(params: {
     sessionId: string;
     cwd: string;
@@ -889,6 +974,12 @@ export class AcpServer {
     return state;
   }
 
+  // 【補足】ThreadManager 上でセッションを実際に開く共通処理（new/load/resume/fork から呼ばれる）。
+  // 1. ThreadManager の初期化（managerReady）完了を待つ（再開時は中断シグナルと競争させる）。
+  // 2. manager.open(): CLI 引数、ACP 用の起動モード、クライアントがファイル操作に対応していれば
+  //    エディタ経由でファイルを読み書きする AcpFileSystemService、クライアント指定の MCP サーバーを渡す。
+  // 3. worktree 要求の適用、認証後の起動処理、ユーザーへの質問ツールの無効化（クライアント非対応時）。
+  // 4. manager.initialize() で宣言を渡し、ACP 状態（モード・モデル・設定項目）を更新する。
   private async openAcpSession(
     state: AcpSessionState,
     options: {
@@ -978,9 +1069,15 @@ export class AcpServer {
     this.scheduleAfterResponse(state, initialized);
     // 与旧 ACP 一样在 newSession 阶段把执行内核装配好：transcript writer 与
     // Config 的标题持久化都依赖它，编辑器可能在首个 prompt 之前就 resume/rename。
+    // 旧 ACP と同様に、newSession の段階で実行カーネル（QueryRunner）を組み立てておく。
+    // トランスクリプトの書き込みや Config のタイトル永続化がこれに依存しており、エディタは
+    // 最初の prompt より前に resume や名前変更を行うことがあるため。
     await this.manager.requireSession(state.sessionId).getQueryRunner();
   }
 
+  // 【補足】ACP セッション用の CLI 引数を組み立てる。内部的には SDK（stream-json 入出力）モードと
+  // 同じ経路で動かすため、入出力形式や権限確認の方式（stdio）をここで固定している。
+  // `as CliArgs` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
   private buildCliArgs(
     state: AcpSessionState,
     options: {
@@ -1009,6 +1106,8 @@ export class AcpServer {
     } as CliArgs;
   }
 
+  // 【補足】setTimeout(…, 0) で現在の処理（＝ACP 応答の返送）が終わった後のイベントループに回し、
+  // 応答送信後に行うべき処理（afterResponseSent）を実行する。失敗はログに残すだけで握りつぶす。
   private scheduleAfterResponse(
     state: AcpSessionState,
     initialized: ThreadInitializeResult,
@@ -1050,6 +1149,8 @@ export class AcpServer {
     }
   }
 
+  // 【補足】`/rewind <message-id>` の実行。指定メッセージより前まで会話とファイル（scope: 'both'）を戻し、
+  // 結果（拒否 / 準備のみ / 完了と復元ファイル数）をテキストとしてクライアントに直接返す。
   private async executeRewind(
     state: AcpSessionState,
     messageId: string | undefined,
@@ -1100,6 +1201,9 @@ export class AcpServer {
     const modelKey = config.getModel();
     const identity = config.getModelRequestIdentity();
     const model = await config.getModelProviderManager().getModel(modelKey);
+    // 【補足】await の間に Config・モデル・要求 identity のいずれかが変わっていたら、
+    // 古い前提での更新を避けるため中止する（エラーメッセージは中国語で「セッションの対象が変わったため
+    // 設定更新を取り消した」の意）。
     if (
       config !== this.requireConfig(state) ||
       modelKey !== config.getModel() ||
@@ -1143,6 +1247,9 @@ export class AcpServer {
     return this.manager.requireSession(state.sessionId).requireConfig();
   }
 
+  // 【補足】セッション ID ごとの簡易ミューテックス。直前の操作の Promise にチェーンして順番に実行する
+  // （直前の失敗は .catch で無視し、後続を止めない）。完了後、自分が最新ならマップから取り除く。
+  // `<T>` はジェネリクスで、operation の戻り値型をそのまま返す。
   private runSessionLifecycle<T>(
     sessionId: string,
     operation: () => Promise<T>,
@@ -1161,6 +1268,8 @@ export class AcpServer {
     return next;
   }
 
+  // 【補足】以下の protected メソッドは製品版サブクラス向けの拡張点（テンプレートメソッドパターン）。
+  // オープン版では「何もしない」「既定値を返す」実装になっている。
   protected findBlockedPromptCommand(
     _prompt: readonly acp.ContentBlock[],
   ): string | null {
@@ -1183,6 +1292,8 @@ export class AcpServer {
     return createDefaultAcpModelAdapter();
   }
 
+  // 【補足】起動引数 --worktree の要求を 1 回だけ取り出す。最初に開かれるセッションに適用し、
+  // 以降のセッションには undefined を返す。
   private takeWorktreeStartupRequest(
     cwd: string,
   ): WorktreeStartupRequest | undefined {
@@ -1212,6 +1323,8 @@ export class AcpServer {
     }
   }
 
+  // 【補足】親プロセスから引き継いだ worktree（restore-inherited）の場合、要求された cwd が
+  // その worktree と同じプロジェクトかを確認し、元のプロジェクトディレクトリを返す。別プロジェクトなら拒否する。
   private async resolveWorktreeStartupResourceRoot(
     request: WorktreeStartupRequest | undefined,
     cwd: string,
@@ -1264,6 +1377,8 @@ export class AcpServer {
     return directories;
   }
 
+  // 【補足】core の resolveSameRepoTranscriptSession() の例外を ACP の RequestError に変換する。
+  // 不正な ID は -32602（Invalid params）、それ以外（見つからない等）は -32002 として返す。
   private async resolveAcpTranscriptSession(
     projectRoot: string,
     sessionId: string,
@@ -1298,6 +1413,9 @@ export class AcpServer {
   }
 }
 
+// 【補足】クライアントが session/new 等で渡した MCP サーバー定義を、core の MCPServerConfig に変換する。
+// SSE/HTTP 型は URL とヘッダー、stdio 型はコマンド・引数・環境変数・cwd を設定する
+// （MCPServerConfig のコンストラクタは位置引数なので undefined で穴埋めしている）。
 function buildDynamicMcpServers(
   servers: readonly acp.McpServer[],
   cwd: string,
@@ -1333,6 +1451,9 @@ function buildDynamicMcpServers(
   return dynamicMcpServers;
 }
 
+// 【補足】2 つのパスが同じ場所を指すかを判定する。まず正規化した文字列で比較し、違えば
+// realpath でシンボリックリンクを解決して再比較する。危険なパス（触るとハングしうる特殊パス等【推測】）は
+// ファイルシステムに触れず false にする。Windows では大文字小文字を区別しない。
 async function pathsReferToSameProject(
   left: string,
   right: string,

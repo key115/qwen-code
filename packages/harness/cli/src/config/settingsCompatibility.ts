@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 設定ファイルの「多少の誤り」で CLI 全体が起動不能にならないよう、
+// 検証前・検証後に設定オブジェクトを補正する互換性レイヤー。
+// - normalizeLegacySettingsShape: 旧形式（例: "model": "qwen-max" という文字列）を現行形式に変換
+// - skipInvalidMcpServerConfigs: 不正な MCP サーバー定義だけを個別に除外
+// - sanitizeRecoverableSettingsValidationIssues: 検証エラーの箇所を削除しながら再検証を繰り返す
+// 呼び出し元: config/settings.ts の loadSettingsFile() と createLoadedSettings() の runtimeValues。
+// いずれも渡されたオブジェクトを直接書き換える（破壊的変更）ので、呼び出し側で原本を
+// structuredClone で別に保持している。
+
 import type { ZodError, ZodIssue } from 'zod';
 import {
   originalHookSettingsPath,
@@ -61,8 +70,11 @@ export interface RecoverableSettingsValidationResult {
   validationResult: ReturnType<typeof validateSettings>;
 }
 
+// 【補足】削除→再検証のループ回数の上限。想定外の検証エラーで無限ループになるのを防ぐ。
 const MAX_RECOVERABLE_SETTINGS_VALIDATION_PASSES = 20;
 
+// 【補足】MCP サーバー 1 件分の検証エラーを警告メッセージに整形する。issue.path の
+// 先頭 2 要素（'mcpServers' とサーバー名）を除き、サーバー内の相対パスで表示する。
 function formatMcpValidationReason(
   serverName: string,
   error: ZodError,
@@ -108,6 +120,8 @@ function formatSettingsIssuePath(path: ReadonlyArray<string | number>): string {
   return rendered || '(root)';
 }
 
+// 【補足】['ui', 'theme'] や ['hooks', 'x', 0] のようなパスで値をたどる。途中で型が合わなければ
+// undefined。hasOwn で自身のプロパティだけを見るので、プロトタイプ上の値（toString 等）は拾わない。
 function getValueAtPath(
   root: Record<string, unknown>,
   path: ReadonlyArray<string | number>,
@@ -144,6 +158,8 @@ function deleteAtPath(
     if (!Array.isArray(parent) || key < 0 || key >= parent.length) {
       return false;
     }
+    // 【補足】配列要素を消すと後続の添字がずれるため、hooks 配列の場合は削除を記録し、
+    // 後で originalHookSettingsPath() が元の添字を復元できるようにする（resource パッケージ側）。
     rememberHookArrayRemoval(parent, key, path);
     parent.splice(key, 1);
     return true;
@@ -176,6 +192,10 @@ function isMissingRequiredIssue(
   );
 }
 
+// 【補足】検証エラー 1 件に対して「どこを削除すれば回復できるか」を決める。
+// - パスに配列の添字が含まれる → その配列要素ごと削除（例: hooks.x[0].command が不正なら hooks.x[0]）
+// - 必須項目の欠落 → 親オブジェクトごと削除
+// - それ以外 → エラーの値そのものを削除
 function getDeletionPathForIssue(
   settings: Record<string, unknown>,
   issue: ZodIssue,
@@ -265,11 +285,18 @@ function pruneRecoverableSettingsIssue(
   };
 }
 
+// 【補足】ルート自体の型エラー（パスが空）は削除で回復できないので対象外にする。
 function isRecoverableSettingsIssue(issue: ZodIssue): boolean {
   const root = issue.path[0];
   return typeof root === 'string';
 }
 
+// 【補足】回復可能な検証エラーを 1 件ずつ取り除きながら再検証するループ。
+// 1. 検証して成功ならそのまま返す
+// 2. 最初の回復可能な issue を 1 件だけ削除し（break）、もう一度検証する
+//    （1 件消すと他の issue の位置や有無が変わり得るので、毎回検証し直す）
+// 3. 何も削除できなくなったら、残ったエラーを含む検証結果を返す
+// ignoredIssues は利用者に警告として表示される（settings.ts の loadSettingsFile 参照）。
 export function sanitizeRecoverableSettingsValidationIssues(
   settings: Record<string, unknown>,
   validate: typeof validateSettings = validateSettings,
@@ -331,6 +358,9 @@ export function sanitizeRecoverableSettingsValidationIssues(
   };
 }
 
+// 【補足】mcpServers の各エントリを 1 件ずつ単独で検証し、不正なものだけ削除する。
+// 成功時は Zod が整形した値（MCPServerConfig は未宣言フィールドを strip 済み）で置き換える。
+// 1 つの MCP サーバー定義の誤りで他のサーバーや設定全体が使えなくなるのを防ぐ。
 export function skipInvalidMcpServerConfigs(
   settings: Record<string, unknown>,
   validate: typeof validateSettings = validateSettings,

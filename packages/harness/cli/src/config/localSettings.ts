@@ -23,6 +23,14 @@ import type { CommandSettings } from './createCliSettingsService.js';
 // - `project` → <cwd>/.mcp.json（VCS で共有するツール間の標準形式）。
 // 互換性のため <cwd>/${CONFIG_DIR}
 // /settings.json からも読み込むが、新規の書き込み先は .mcp.json。
+// 【補足】上の訳では `user` の行が抜けている: `user` → ~/${CONFIG_DIR}/settings.json（ユーザー全体の設定）。
+//
+// 【補足】このファイルの役割: `qwen mcp add/remove/enable/disable` などの MCP（Model Context Protocol）
+// サーバー設定を、スコープごとの設定ファイルへ読み書きする補助関数群。ファイル名は localSettings だが、
+// 内容は MCP サーバー設定の CRUD。主な利用元は commands/mcp/（save.ts、remove.ts、enable.ts、
+// disable.ts）と ui/components/McpBrowser.tsx。
+// project スコープだけは「旧来の .qwen/settings.json」と「.mcp.json」の 2 ファイルにまたがるため、
+// 読み込みはマージ、書き込みは .mcp.json、削除・無効化は実際に定義があるファイルに対して行う。
 
 import {
   homedir,
@@ -43,6 +51,8 @@ import {
 
 export type McpScope = 'user' | 'local' | 'project';
 
+// 【補足】CLI のスコープ名を設定サービスの SettingScope 列挙値に変換する。
+// default 分岐は型上は到達しないが、不正値が来た場合に local へ寄せる防御。
 function toSettingScope(scope: McpScope): LoadableSettingScope {
   switch (scope) {
     case 'user':
@@ -67,6 +77,8 @@ function readProjectSettingsMcpServers(
   return { ...(file.settings.mcpServers ?? {}) };
 }
 
+// 【補足】スコープの MCP サーバー定義を「コピー」として返す（スプレッド `{ ...obj }` で浅いコピー）。
+// 呼び出し側が戻り値を書き換えても元の設定オブジェクトには影響しない。
 function readMcpServers(
   scope: McpScope,
   cwd: string,
@@ -112,6 +124,9 @@ export function upsertMcpServer(
   settings: CommandSettings,
   validator?: ProjectMcpConfigValidator,
 ): boolean {
+  // 【補足】project スコープ: 旧 settings.json と .mcp.json のマージ結果に追加して .mcp.json に書き出す。
+  // そのため旧 settings.json にだけあった定義も、ここで .mcp.json 側へ移されることになる。
+  // rejectExisting が true で既存なら、書き込まずに true（既存）を返す。
   if (scope === 'project') {
     const servers = readMcpServers(scope, cwd, settings, validator);
     const existed = !!servers[name];
@@ -121,6 +136,9 @@ export function upsertMcpServer(
     return existed;
   }
 
+  // 【補足】user / local スコープ: mutateScope() で該当の設定ファイルをまとめて編集する。
+  // コールバック内の editor はパス配列（['mcpServers', name]）で値を読み書きする。
+  // stripScope() は設定に保存すべきでない内部用のスコープ情報を取り除く【推測】。
   const settingScope = toSettingScope(scope);
   let existed = false;
   const success = settings.mutateScope(
@@ -175,6 +193,8 @@ export function removeMcpServer(
   );
 }
 
+// 【補足】設定ファイル 1 つから mcpServers[name] を削除し、削除した定義を配列で返す（無ければ空配列）。
+// `Parameters<F>[0]` は関数型 F の第 1 引数の型を取り出す型演算（ここでは forScope の scope 引数の型）。
 function removeSettingsEntry(
   name: string,
   scope: Parameters<CommandSettings['forScope']>[0],
@@ -263,6 +283,8 @@ export function getProjectSourcePaths(
  */
 // cwd がホームディレクトリなら local/project スコープへの設定の
 // 書き込みを防ぐ。確認に失敗した場合はエラーメッセージを出して終了する。
+// 【補足】ホームディレクトリで local/project を使うと、~/.qwen/settings.json（＝ user 設定）と
+// プロジェクト設定のパスが重なってしまうため、明示的に user スコープを使うよう求めている【推測】。
 export function guardHomeDirScope(scope: string, cwd: string): void {
   if ((scope === 'local' || scope === 'project') && cwd === homedir()) {
     process.stderr.write(
@@ -301,6 +323,8 @@ function updateServerInSource(
     writeProjectMcpJson(cwd, servers);
     return true;
   }
+  // 【補足】設定スコープの場合、updateValue() に現在値を受け取る更新関数を渡す。
+  // 定義がオブジェクトでなければ何もせず現在値を返し（found は false のまま）、見つかれば updater を適用する。
   let found = false;
   const success = settings.updateValue(
     source,
@@ -348,6 +372,8 @@ export async function persistentEnableMcpServer(
       serverName,
       cwd,
       source,
+      // 【補足】分割代入で disabled だけを取り出して捨て、残り（rest）を新しい定義にする。
+      // 変数名の先頭 `_` は「未使用」を示す慣習で、lint の未使用変数警告を避けるため。
       (server) => {
         const { disabled: _disabled, ...rest } = server;
         return rest as MCPServerConfig;

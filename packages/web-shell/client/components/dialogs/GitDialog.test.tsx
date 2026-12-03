@@ -14,12 +14,29 @@ import {
   type AutofixPrContextValue,
 } from '../autofixPr/AutofixPrContext';
 
+// 【補足】このファイルの役割: Git 操作をタブでまとめた GitDialog（./GitDialog.tsx）の単体テスト。
+// GitDialog は 1 つの DialogShell の中で Changes（diff）/ History（log）/ Pull requests（prs）/
+// Worktrees / Commit のタブを切り替える。PR タブと Worktrees タブは、デーモンが
+// capabilities.features で機能（'workspace_github_prs' / 'workspace_git_worktrees'）を
+// 公開している場合だけ表示される。
+// 検証内容: タブの ARIA セマンティクスと矢印キー操作、機能フラグによるタブ表示と
+// フォールバック、worktree 用 gitCwd/sessionId の SDK 呼び出しへの転送、Commit タブでの
+// コミット・プッシュ・PR 作成フォーム（ベースブランチ選択・AI による PR 文面生成など）。
+// デーモン SDK の各 workspaceGit* メソッドはすべて vi.fn() でモックしている。
+
+// 【補足】React の act() をテスト環境内として扱わせるフラグ（無いと act 警告が出る）。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】jsdom には scrollIntoView が無いため空関数で補う（polyfill）。
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
 
+// 【補足】vi.hoisted() で、巻き上げられる vi.mock() ファクトリから参照できるモック群を作る。
+// workspaceClient.workspaceByCwd() は毎回同じモック関数群を返す（参照の安定性が必要）。
+// btwSession は本会話に影響しない「ついで質問（btw）」のサイドクエリで、GitDialog.tsx では
+// LLM にコミットメッセージ等を生成させるのに使う。stale なセッション ID ならリトライする。
+// mockState.capabilities はテストごとにデーモンの機能フラグを切り替えるための入れ物。
 const {
   workspaceGitDiff,
   workspaceGitLog,
@@ -91,6 +108,8 @@ const {
   };
 });
 
+// 【補足】importOriginal で本物の SDK モジュールを読み込み、useWorkspace だけ差し替える
+// 部分モック。他のエクスポート（型や補助関数）は本物のまま使える。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -105,17 +124,21 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', async (importOriginal) => {
   };
 });
 
+// 【補足】モック登録後に動的 import（トップレベル await）して、モック済み依存で読み込む。
 const { GitDialog } = await import('./GitDialog');
 
 let container: HTMLDivElement;
 let root: Root;
 
+// 【補足】setTimeout(0) を act 内で待ち、モック Promise の解決と再描画を反映させる。
 async function flush() {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
 
+// 【補足】initialView で最初に開くタブを指定して GitDialog を描画する。gitCwd/sessionId は
+// セッションが git worktree 上で動いている場合の作業ディレクトリとセッション ID。
 function mount(
   initialView: 'diff' | 'log' | 'prs' | 'worktrees' = 'diff',
   gitCwd?: string,
@@ -139,6 +162,7 @@ function mount(
   });
 }
 
+// 【補足】同じ root に再描画する（mockState.capabilities 変更後の反映に使う）。
 function rerender(initialView: 'diff' | 'log' | 'prs' = 'diff') {
   act(() => {
     root.render(
@@ -161,6 +185,9 @@ afterEach(() => {
 });
 
 describe('GitDialog', () => {
+  // 【補足】タブを切り替えてもダイアログは 1 つのまま（開き直さない）で、タブの
+  // aria-selected、パネルの role="tabpanel" と aria-labelledby（どのタブのパネルか）が
+  // 正しく更新され、History タブ表示時に git log の取得が走ることを検証する。
   it('switches views inside one dialog with complete tab semantics', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -207,6 +234,7 @@ describe('GitDialog', () => {
     });
   });
 
+  // 【補足】WAI-ARIA のタブパターンに従い、ArrowRight で次のタブへ移動・選択できることを検証する。
   it('supports arrow-key tab navigation', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -243,6 +271,8 @@ describe('GitDialog', () => {
     ).toBe('true');
   });
 
+  // 【補足】GitDialog に渡した gitCwd/sessionId が、子の diff タブと log タブの
+  // SDK 呼び出しへそのまま伝わることを検証する。
   it('forwards gitCwd to both diff and log SDK calls', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -284,6 +314,8 @@ describe('GitDialog', () => {
     );
   });
 
+  // 【補足】PR タブは機能フラグ 'workspace_github_prs' があるときだけ表示・取得される
+  // ことを検証する（古いデーモンには PR API が無いため、呼ぶとエラーになる）。
   it('shows the pull requests tab only when the daemon advertises the capability', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -297,6 +329,7 @@ describe('GitDialog', () => {
     });
 
     // Without the capability: two tabs, no PR fetch.
+    // （訳）機能フラグなし: タブは 2 つで、PR の取得も行わない。
     mount();
     await flush();
     expect(document.getElementById('git-dialog-tab-prs')).toBeNull();
@@ -306,6 +339,7 @@ describe('GitDialog', () => {
     container.remove();
 
     // With the capability: third tab fetches and renders PRs.
+    // （訳）機能フラグあり: 3 つ目のタブが PR を取得して描画する。
     mockState.capabilities = { features: ['workspace_github_prs'] };
     workspaceGitHubPullRequests.mockResolvedValue({
       v: 1,
@@ -334,6 +368,8 @@ describe('GitDialog', () => {
     expect(document.body.textContent).toContain('Fix the flaky test');
   });
 
+  // 【補足】Worktrees タブも機能フラグ 'workspace_git_worktrees' があるときだけ表示され、
+  // 無いのに worktrees ビューを要求すると diff ビューに落とされる（clamp）ことを検証する。
   it('shows the Worktrees tab only when the daemon advertises the capability', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -349,6 +385,7 @@ describe('GitDialog', () => {
     await flush();
     expect(document.getElementById('git-dialog-tab-worktrees')).toBeNull();
     // Without the capability the request clamps to the diff view.
+    // （訳）機能フラグが無ければ、要求されたビューは diff ビューに切り詰められる。
     expect(
       document
         .getElementById('git-dialog-tab-diff')
@@ -384,11 +421,15 @@ describe('GitDialog', () => {
     // A row, not a phrase: "this workspace" is also a substring of the
     // "Git is not available for this workspace" placeholder, so asserting it
     // passes even when the tab renders nothing.
+    // （訳）文言ではなく行で確認する: "this workspace" は「Git is not available for this workspace」
+    // というプレースホルダーの部分文字列でもあるので、それを検証してもタブが何も描画しない
+    // 場合でも通ってしまう。
     expect(
       document.body.querySelectorAll('[data-testid="git-worktree-row"]'),
     ).toHaveLength(1);
   });
 
+  // 【補足】機能フラグが無いのに initialView='prs' で開いた場合、diff タブが選択されることを検証する。
   it('falls back to the diff view when PRs are requested without the capability', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -411,6 +452,8 @@ describe('GitDialog', () => {
     ).toBe('true');
   });
 
+  // 【補足】3 タブ構成で、端での矢印キーの折り返し（最後→最初、最初→最後）と
+  // Home/End による両端へのジャンプを検証する。
   it('wraps arrow-key navigation across all three tabs', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -440,6 +483,7 @@ describe('GitDialog', () => {
       });
 
     // ArrowRight on the last tab wraps to the first.
+    // （訳）最後のタブで ArrowRight を押すと最初のタブへ折り返す。
     await press('git-dialog-tab-prs', 'ArrowRight');
     await flush();
     expect(
@@ -449,6 +493,7 @@ describe('GitDialog', () => {
     ).toBe('true');
 
     // ArrowLeft on the first tab wraps to the last.
+    // （訳）最初のタブで ArrowLeft を押すと最後のタブへ折り返す。
     await press('git-dialog-tab-diff', 'ArrowLeft');
     await flush();
     expect(
@@ -458,6 +503,7 @@ describe('GitDialog', () => {
     ).toBe('true');
 
     // Home/End jump to the ends of the three-tab list.
+    // （訳）Home/End で 3 タブの一覧の先頭／末尾へジャンプする。
     await press('git-dialog-tab-prs', 'Home');
     await flush();
     expect(
@@ -474,6 +520,9 @@ describe('GitDialog', () => {
     ).toBe('true');
   });
 
+  // 【補足】Commit タブで「Commit and Push」を押すと、workspaceGitCommit(メッセージ, {all:true}, gitCwd, sessionId)
+  // と workspaceGitPush({setUpstream:true}, gitCwd, sessionId) が順に呼ばれ、worktree 用の
+  // gitCwd/sessionId が両方に渡ることを検証する。
   it('passes gitCwd to commit and push SDK calls in the commit view', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -518,6 +567,9 @@ describe('GitDialog', () => {
     expect(textarea).toBeTruthy();
 
     // Set the commit message via React's onChange.
+    // （訳）React の onChange を経由してコミットメッセージを設定する。
+    // 【補足】プロトタイプの value セッターを直接呼ぶのは、textarea.value = ... だと React が
+    // 変更を検知しないため（React は値の変化を内部のトラッカーで比較している）。
     await act(async () => {
       const nativeSetter = Object.getOwnPropertyDescriptor(
         HTMLTextAreaElement.prototype,
@@ -529,6 +581,7 @@ describe('GitDialog', () => {
     await flush();
 
     // Click "Commit & Push".
+    // （訳）「Commit & Push」ボタンをクリックする。
     const buttons = document.body.querySelectorAll(
       '[data-web-shell-dialog] button',
     );
@@ -555,6 +608,8 @@ describe('GitDialog', () => {
     );
   });
 
+  // 【補足】PR タブ表示中に機能フラグが消えた（デーモン再接続で capabilities が undefined に
+  // 戻った）場合、PR タブが消えて diff タブに戻り、ARIA の紐付けも壊れないことを検証する。
   it('clamps to the diff view when the capability is withdrawn mid-session', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -584,6 +639,8 @@ describe('GitDialog', () => {
     // A daemon reconnect resets capabilities to undefined; the PR tab must
     // disappear and the dialog must fall back to a rendered, selected tab
     // with intact ARIA wiring.
+    // （訳）デーモンに再接続すると capabilities は undefined にリセットされる。PR タブは消え、
+    // ダイアログは描画済みで選択状態のタブへ、ARIA の紐付けを保ったまま戻らなければならない。
     mockState.capabilities = undefined;
     rerender('prs');
     await flush();
@@ -601,6 +658,8 @@ describe('GitDialog', () => {
     ).toBe('git-dialog-tab-diff');
   });
 
+  // 【補足】Commit タブ（右端の特別なタブ）から ArrowLeft で通常タブ（ここでは log）へ
+  // 移動できる（キー入力が握りつぶされない）ことを検証する。
   it('lets arrow keys leave the commit tab back to the regular tabs', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -635,6 +694,8 @@ describe('GitDialog', () => {
     // Commit is the rightmost tab; ArrowLeft moves to the last regular tab
     // (log, since the PR tab is absent without the capability) instead of
     // being swallowed.
+    // （訳）Commit は一番右のタブである。ArrowLeft はキー入力を握りつぶさずに、最後の通常タブ
+    // （機能フラグが無く PR タブが無いので log）へ移動する。
     await act(async () => {
       commitTab?.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }),
@@ -654,6 +715,10 @@ describe('GitDialog', () => {
     ).toBe('true');
   });
 
+  // 【補足】Commit タブの PR 作成フォームで、ベースブランチ一覧（workspaceGitBranches）の
+  // 取得が失敗したとき、「読み込み中」のまま固まらずにエラーと Retry ボタンを出し、
+  // Retry で再取得に成功すれば一覧が表示されることを検証する。
+  // mockRejectedValueOnce で 1 回目だけ失敗させている。
   it('offers a retry when the PR base-branch list fails to load', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -687,6 +752,7 @@ describe('GitDialog', () => {
     await flush();
 
     // Open the PR form so the base-branch dropdown fetches (and fails).
+    // （訳）PR フォームを開き、ベースブランチのドロップダウンに取得させる（そして失敗させる）。
     const createPrBtn = Array.from(
       document.body.querySelectorAll('[data-web-shell-dialog] button'),
     ).find((b) => b.textContent?.includes('Create Pull Request'));
@@ -698,6 +764,7 @@ describe('GitDialog', () => {
 
     // Open the base-branch dropdown: it must show an error + retry, not a
     // permanent "Loading…".
+    // （訳）ベースブランチのドロップダウンを開く: 永遠に「Loading…」ではなく、エラーと再試行を表示しなければならない。
     const branchTrigger = document.body.querySelector(
       'button[aria-label="Base branch"]',
     );
@@ -714,6 +781,7 @@ describe('GitDialog', () => {
     expect(retryBtn).toBeTruthy();
 
     // Retry succeeds and renders the fetched branches.
+    // （訳）再試行は成功し、取得したブランチを描画する。
     workspaceGitBranches.mockResolvedValue({
       local: [{ name: 'main' }],
       remote: [{ name: 'origin/main' }],
@@ -727,6 +795,8 @@ describe('GitDialog', () => {
     expect(workspaceGitBranches).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】「Commit」ボタン単体ではコミットだけ行い、プッシュはしないことを検証する。
+  // ボタン検索では、テキストに Push を含むボタンとタブ（role="tab" の「Commit」タブ）を除外している。
   it('commits without pushing when only the Commit button is clicked', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -802,6 +872,8 @@ describe('GitDialog', () => {
     expect(document.body.textContent).toContain('Committed abc1234');
   });
 
+  // 【補足】コミットは成功したがプッシュが失敗した場合、「コミット済み（SHA def5678）」と
+  // 「プッシュ失敗の理由」の両方を表示する（コミット成功を失敗扱いで隠さない）ことを検証する。
   it('reports commit-success-push-failed when the push rejects', async () => {
     workspaceGitCommit.mockResolvedValue({
       sha: 'def5678',
@@ -857,6 +929,10 @@ describe('GitDialog', () => {
     expect(document.body.textContent).toContain('network unreachable');
   });
 
+  // 【補足】PR 作成の正常系: 「Create Pull Request」でフォームを開き、タイトルを入力して
+  // 送信すると workspaceGitHubCreatePullRequest({title, body, base}, gitCwd, sessionId) が呼ばれ、
+  // 作成された PR 番号（#99）が表示されることを検証する。
+  // ベースブランチはデフォルトブランチ 'origin/main' からリモート名を除いた 'main' になる。
   it('creates a pull request via the SDK', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
@@ -897,6 +973,7 @@ describe('GitDialog', () => {
     await flush();
 
     // Open the PR form.
+    // （訳）PR フォームを開く。
     const createPrBtn = Array.from(
       document.body.querySelectorAll('[data-web-shell-dialog] button'),
     ).find((b) => b.textContent?.includes('Create Pull Request'));
@@ -907,6 +984,7 @@ describe('GitDialog', () => {
     await flush();
 
     // Fill in the PR title.
+    // （訳）PR のタイトルを入力する。
     const titleInput = document.body.querySelector(
       '[data-web-shell-dialog] input',
     );
@@ -922,6 +1000,9 @@ describe('GitDialog', () => {
     await flush();
 
     // Submit the PR.
+    // （訳）PR を送信する。
+    // 【補足】送信ボタンは「Create」を含み「Pull Request」を含まないボタンとして探す
+    // （フォームを開く「Create Pull Request」ボタンと区別するため）。
     const submitBtn = Array.from(
       document.body.querySelectorAll('[data-web-shell-dialog] button'),
     ).find(
@@ -947,6 +1028,9 @@ describe('GitDialog', () => {
     expect(document.body.textContent).toContain('#99');
   });
 
+  // 【補足】sessionId を渡して PR を作成すると、updateSessionMetadata で PR 情報
+  // （番号・URL・state: 'open'）をそのセッションのメタデータに紐付けることを検証する。
+  // この紐付けにより、セッション一覧の PR 番号フィルター等で PR とセッションを関連付けられる。
   it('binds the created PR to the current session', async () => {
     workspaceGitDiff.mockResolvedValue({
       files: [],

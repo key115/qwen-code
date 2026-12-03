@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell（ブラウザ UI）から daemon（qwen-code のサーバープロセス）上の
+// セッションを操作する「アクション群」を生成する。中心は createDaemonSessionActions() で、
+// プロンプト送信（sendPrompt）、キャンセル、権限応答（permission）、モデル／モード／設定変更、
+// セッションの新規作成・切り替え・復元（load/resume）・fork・branch・rewind、
+// mid-turn メッセージ、アーティファクト、ゴール制御などの操作を DaemonSessionActions として返す。
+// 呼び出し元: packages/web-shell/client/daemon/session/DaemonSessionProvider.tsx の useMemo 内で
+// createDaemonSessionActions({...}) として組み立てられ、React Context 経由で UI コンポーネントに配られる。
+// 状態は React の setState（setConnection 等）と、ref（RefBox: 再レンダーを起こさない可変参照）で共有する。
+// 関連: ./types.ts（型定義）、./mappers.ts（daemon 応答 → UI 状態の変換）、./session-config-sync.ts（設定同期）、
+// ./clientLifecycle.ts（clientId の永続化）、@qwen-code/sdk/daemon（daemon との HTTP/SSE 通信クライアント）。
 import type { Dispatch, SetStateAction } from 'react';
 import type { McpAppGeneratedUiInvalidation } from '../../mcpAppHostContext.js';
 import type {
@@ -115,12 +125,19 @@ import type {
 } from './types.js';
 import type { WebShellSessionAdapter } from './session-adapter.js';
 
+// 【補足】React の useRef() が返すオブジェクトと同じ形（{ current: T }）。React に依存させずに
+// 「値を書き換えても再レンダーしない共有の可変箱」として受け取るための最小インターフェース。
 interface RefBox<T> {
   current: T;
 }
 
+// 【補足】daemon がプロンプトを受理（admission）した結果。promptId はターンの識別子、
+// completion はそのターンが終わるまで待てる Promise（後で解決される場合のみ存在）。
 type PromptAdmission = { promptId: string; completion?: Promise<void> };
 
+// 【補足】daemon との接続断を示すエラーかを判定する。SDK の DaemonTransportClosedError（SSE/HTTP 切断）か、
+// ブラウザごとに文言が違う fetch のネットワーク失敗（Chrome: "Failed to fetch"、Firefox: "NetworkError"、
+// Safari: "Load failed"、Node: "fetch failed"）の TypeError を拾う。
 function isDaemonSessionDisconnectedError(error: unknown): boolean {
   return (
     error instanceof DaemonTransportClosedError ||
@@ -131,6 +148,10 @@ function isDaemonSessionDisconnectedError(error: unknown): boolean {
   );
 }
 
+// 【補足】UI から渡された添付ファイル（DaemonPromptFile）を送信用の統一形式に正規化する。
+// data（Blob）が無ければ text から Blob を作り、MIME 型は mimeType / mediaType / media_type の順で拾い
+// （呼び出し元ごとに命名が揺れているため）、どれも無ければ 'text/plain' とする。
+// `...(cond ? {...} : {})` は「条件を満たすときだけプロパティを追加する」TypeScript/JS の定番イディオム。
 function normalizePromptFiles(
   files: readonly DaemonPromptFile[] | undefined,
 ): Array<{ name: string; data: Blob; text?: string; mimeType: string }> {
@@ -143,10 +164,12 @@ function normalizePromptFiles(
   }));
 }
 
+// 【補足】'image/png; charset=...' のようなパラメータ付き MIME 型から本体部分だけを小文字で取り出す。
 function imageAttachmentMimeType(mimeType: string): string {
   return mimeType.split(';', 1)[0]?.trim().toLowerCase() || mimeType;
 }
 
+// 【補足】画像添付のファイル名を MIME 型から作る（例: image/svg+xml → image.svg、image/jpg → image.jpeg）。
 function imageAttachmentName(mimeType: string): string {
   const extension = imageAttachmentMimeType(mimeType)
     .slice('image/'.length)
@@ -154,6 +177,8 @@ function imageAttachmentName(mimeType: string): string {
   return `image.${extension === 'jpg' ? 'jpeg' : extension || 'img'}`;
 }
 
+// 【補足】トランスクリプト（会話ログ表示用のストア）に記録する添付ファイル情報を作る。
+// アップロード済みなら attachmentId を名前として使い、includeData が true のときだけ Blob 本体も含める。
 function promptFilesForTranscript(
   files: ReturnType<typeof normalizePromptFiles>,
   fileReferences: ReadonlyArray<DaemonSessionAttachmentReference | undefined>,
@@ -170,22 +195,37 @@ function promptFilesForTranscript(
   }));
 }
 
+// 【補足】添付ファイルのアップロード失敗を、プロンプト送信自体の失敗と区別するための専用エラー型。
+// `constructor(readonly reason: unknown)` は TypeScript のパラメータプロパティ構文で、
+// 引数宣言と同時に読み取り専用フィールド reason を定義する（Java ならフィールド宣言＋代入に相当）。
 class AttachmentUploadError extends Error {
   constructor(readonly reason: unknown) {
     super(reason instanceof Error ? reason.message : String(reason));
   }
 }
 
+// 【補足】セッション復元（restore）のタイムアウト関連定数。
+// - DEFAULT_RESTORE_SERVER_TIMEOUT_MS: daemon が capabilities で上限を広告しない場合の既定値（60 秒）。
+// - REQUEST_HEADROOM_MS / WATCHDOG_HEADROOM_MS: サーバー側の上限より少し長く待つための余裕。
+//   HTTP リクエストのタイムアウト（+10 秒）より UI の監視タイマー（watchdog, +15 秒）を長くし、
+//   サーバーが先にタイムアウト応答を返せるようにしている。
+// - MAX_TIMER_DELAY_MS: setTimeout が扱える最大値（2^31-1 ミリ秒、約 24.8 日）。
 const DEFAULT_RESTORE_SERVER_TIMEOUT_MS = 60_000;
 const REQUEST_HEADROOM_MS = 10_000;
 const WATCHDOG_HEADROOM_MS = 15_000;
 // The SDK charges a capability preflight to its generic request deadline rather
 // than to the session budget, so a cold create chain spans both. Keep in sync
 // with DEFAULT_FETCH_TIMEOUT_MS in sdk-typescript's DaemonClient.ts.
+// SDK は capability のプリフライト（事前確認）を、セッション予算ではなく汎用リクエストの期限に計上する。
+// そのため冷えた状態からの作成チェーンは両方の時間にまたがる。
+// sdk-typescript の DaemonClient.ts にある DEFAULT_FETCH_TIMEOUT_MS と値を揃えておくこと。
 const CAPABILITY_PREFLIGHT_BUDGET_MS = 30_000;
+// 【補足】既存セッションへの attach 操作を UI 側で打ち切るまでの時間。
 const ATTACH_WATCHDOG_TIMEOUT_MS = 30_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
+// 【補足】daemon が capabilities.limits.sessionRestoreTimeoutMs で広告した復元タイムアウトを採用する。
+// 正の整数でなければ既定値（60 秒）にフォールバックする。
 function resolveAdvertisedServerTimeoutMs(
   capabilities: DaemonCapabilities | undefined,
 ): number {
@@ -197,6 +237,9 @@ function resolveAdvertisedServerTimeoutMs(
     : DEFAULT_RESTORE_SERVER_TIMEOUT_MS;
 }
 
+// 【補足】セッション復元時の HTTP リクエストタイムアウトと UI 監視（watchdog）タイムアウトを算出する。
+// setTimeout の上限を超える場合は、リクエスト側は 0（= タイムアウト無し）、watchdog 側は undefined（監視しない）にする。
+// 呼び出し元: DaemonSessionProvider.tsx の復元処理、および本ファイル内の load/resume 系アクション。
 export function resolveSessionRestoreTimeouts(
   capabilities: DaemonCapabilities | undefined,
 ): { requestTimeoutMs: number; watchdogTimeoutMs: number | undefined } {
@@ -216,12 +259,21 @@ export function resolveSessionRestoreTimeouts(
  * then for the create request. The SDK sizes that request from the same
  * advertised session budget as a restore, so an action limit below the sum of
  * the two reports a timeout on a spawn the daemon is still finishing.
+ *
+ * 日本語
+ * ワークスペースのセッション作成（create）に対する UI 側の制限時間。作成は capability のプリフライトを待ち、
+ * その後に作成リクエストを待つ。SDK はそのリクエストの期限を復元と同じ広告済みセッション予算から決めるため、
+ * アクションの制限時間が両者の合計より短いと、daemon がまだ起動処理中のセッション生成（spawn）を
+ * タイムアウトとして報告してしまう。
+ * 【補足】合計 = プリフライト（30 秒）+ 作成リクエスト（max(広告値+10 秒, 30 秒)）+ 余裕 15 秒。
  */
 export function resolveCreateWatchdogTimeoutMs(
   capabilities: DaemonCapabilities | undefined,
 ): number {
   // The SDK floors a spawn deadline at its generic request budget, so a restore
   // budget pinned below that must not shrink the create half of this chain.
+  // SDK は spawn の期限を汎用リクエスト予算で下限処理する（それより短くしない）。そのため、それより低く
+  // 設定された復元予算によって、このチェーンの作成部分を縮めてはならない。
   const createRequestMs = Math.max(
     resolveAdvertisedServerTimeoutMs(capabilities) + REQUEST_HEADROOM_MS,
     CAPABILITY_PREFLIGHT_BUDGET_MS,
@@ -230,6 +282,8 @@ export function resolveCreateWatchdogTimeoutMs(
     CAPABILITY_PREFLIGHT_BUDGET_MS + createRequestMs + WATCHDOG_HEADROOM_MS;
   // setTimeout treats a delay above the 32-bit ceiling as 1ms and fires at once,
   // which would report a timeout on a create that had barely started.
+  // setTimeout は 32 ビット上限を超える遅延を 1ms として扱い即座に発火するため、
+  // ほとんど始まっていない作成をタイムアウトとして報告してしまう。
   return Math.min(watchdogTimeoutMs, MAX_TIMER_DELAY_MS);
 }
 
@@ -237,6 +291,8 @@ function clearPendingLoadTimeout(load: PendingSessionLoad): void {
   if (load.timeout !== undefined) clearTimeout(load.timeout);
 }
 
+// 【補足】保留中の読み込み（PendingSessionLoad）が抱えている「復元済みだがまだ採用されていない」
+// セッションを取り出し、元の参照はクリアする（所有権の移譲。二重に detach/使用されるのを防ぐ）。
 export function takePendingRestoredSession(
   load: PendingSessionLoad | undefined,
 ): DaemonSessionClient | undefined {
@@ -246,6 +302,9 @@ export function takePendingRestoredSession(
   return restored;
 }
 
+// 【補足】採用されなかった worktree 復元セッションを daemon から切り離す（リソースリーク防止）。
+// `void promise.catch(...)` は「結果を待たずに投げっぱなしにする（fire-and-forget）」ことを明示する書き方で、
+// 失敗はコンソール警告のみに留める。
 export function detachPendingRestoredSession(
   load: PendingSessionLoad | undefined,
 ): void {
@@ -259,6 +318,12 @@ export function detachPendingRestoredSession(
   });
 }
 
+// 【補足】createDaemonSessionActions() に DaemonSessionProvider.tsx から渡される依存一式。
+// - *Ref: React の useRef で保持された可変状態（現在のセッション、実行中プロンプト、保留中ロード等）。
+// - set*: React の setState 関数。UI 状態（接続状態、プロンプト状態、復元対象など）を更新する。
+// - create*/restore*: daemon 上にセッションを作る・復元するファクトリ関数。
+// - on*: プロンプト受理・完了・削除などのイベントをプロバイダー側へ通知するコールバック（省略可能）。
+// 関数を引数で受け取る設計により、このファイル自体は React コンポーネントに依存せずテストしやすくなっている【推測】。
 export interface CreateDaemonSessionActionsArgs {
   store: DaemonTranscriptStore;
   sessionRef: RefBox<DaemonSessionClient | undefined>;
@@ -279,6 +344,12 @@ export interface CreateDaemonSessionActionsArgs {
    * `undefined` means no authority is available (a daemon without
    * `workspace_session_live_state`, or a host that never wires it) and the
    * silence-based heuristics stay in charge.
+   *
+   * 日本語
+   * 「プロンプトが実行中かどうか」とその所有者について、daemon が権威を持つ状態。ホストが
+   * `setDaemonActivePrompt` を通じて公開する。`undefined` は権威情報が得られないこと
+   * （`workspace_session_live_state` を持たない daemon、またはこれを配線していないホスト）を意味し、
+   * その場合はイベントが途絶えたかどうかに基づくヒューリスティック判定が引き続き使われる。
    */
   daemonActivePromptRef: RefBox<DaemonActivePromptState | undefined>;
   /**
@@ -287,6 +358,12 @@ export interface CreateDaemonSessionActionsArgs {
    * browser — it can only be settled by the event stream — so the
    * `setDaemonActivePrompt` backstop settles it when the daemon reports the
    * turn finished. Returns whether a restored prompt was settled.
+   *
+   * 日本語
+   * 現在のセッションの「復元されたプロンプト」スナップショット（`/load` が返した `hasActivePrompt` フラグ）を
+   * 完了扱いにする。復元されたプロンプトはこのブラウザ上に終了処理を持たず、イベントストリームでしか
+   * 完了できない。そのため daemon がターン終了を報告したとき、`setDaemonActivePrompt` の
+   * バックストップ（最後の砦）がこれを完了させる。復元プロンプトを完了させたかどうかを返す。
    */
   settleRestoredActivePrompt: () => boolean;
   /**
@@ -294,6 +371,12 @@ export interface CreateDaemonSessionActionsArgs {
    * so a read of the store sees every event delivered so far. Every
    * provider-side settle path flushes first; an action that settles a turn has
    * to do the same or it reads a store up to one batch window stale.
+   *
+   * 日本語
+   * プロバイダーがバッファリングしているトランスクリプトのバッチ（`TRANSCRIPT_DISPATCH_BATCH_MS`）を適用し、
+   * ストアを読んだときにこれまで届いたすべてのイベントが見えるようにする。プロバイダー側の完了処理は
+   * すべて最初に flush する。ターンを完了させるアクションも同じことをしないと、最大 1 バッチ分古い
+   * ストアを読むことになる。
    */
   flushTranscript: () => void;
   getCreateSessionRequest: () => CreateSessionRequest;
@@ -359,10 +442,15 @@ export interface CreateDaemonSessionActionsArgs {
     // stale-session branch routes to `session.client.removePendingPrompt` and
     // hands over the foreign owner session id, since `session` there is the
     // *current* session, not the prompt's owner).
+    // セッションオブジェクトを経由せずに削除した場合にのみ渡される（古いセッション向けの分岐では
+    // `session.client.removePendingPrompt` に回し、所有元である別セッションの ID を渡す。
+    // そこでの `session` はプロンプトの所有者ではなく *現在の* セッションだから）。
     sessionId?: string,
   ) => void;
 }
 
+// 【補足】セッションをクリアした後に UI に残すモデル一覧を決める。ワークスペース文脈（またはコンテキスト未設定）なら
+// プロバイダー状態から再計算した一覧（無ければ現在の一覧）を残し、それ以外（Live/standalone 等）なら undefined にする。
 export function getWorkspaceModelsAfterSessionClear(
   current: DaemonConnectionState,
 ): DaemonConnectionState['models'] {
@@ -377,6 +465,9 @@ export function getWorkspaceModelsAfterSessionClear(
     : current.models;
 }
 
+// 【補足】推論強度（reasoning_effort）の設定オプションを、対象モデルのプロバイダー情報に反映した
+// 新しい providers を返す（イミュータブル更新）。変更が無ければ元のオブジェクトをそのまま返し、
+// React の不要な再レンダーを避ける。モデル切り替え前に UI で推論設定をプレビュー表示するために使う【推測】。
 function withPersistedReasoningPreview(
   providers: DaemonConnectionState['providers'],
   modelId: string | undefined,
@@ -420,6 +511,15 @@ function withPersistedReasoningPreview(
   return changed ? { ...providers, providers: nextProviders } : providers;
 }
 
+// 【補足】セッションをクリア（新規チャット開始・削除・切り離し等）したときの接続状態（DaemonConnectionState）を作る。
+// 手順:
+//   1. clearedSessionId が無いか現在のセッションと一致する場合のみ、セッション固有のフィールドを削除する。
+//   2. dropSessionContext が true ならセッションコンテキスト（Live など）も捨てる。
+//   3. preserveWorkspaceMetadata が true ならワークスペース単位のコマンド/スキル/モデルを残し、
+//      false ならそれらも削除する。
+//   4. 最後に status を 'connected' に戻し、ロード中・エラー等の一時状態をリセットする。
+// 引数の既定値（`= current.sessionContext === undefined || ...`）は前の引数を参照できる点が Java と異なる。
+// 呼び出し元: DaemonSessionProvider.tsx（セッション消失時など）と本ファイル内の clear 系アクション。
 export function getConnectionAfterSessionClear(
   current: DaemonConnectionState,
   clearedSessionId: string | undefined,
@@ -450,6 +550,8 @@ export function getConnectionAfterSessionClear(
     // Drop the session-scoped raw snapshots (both carry the cleared
     // sessionId), which also makes the effect's canReuseSessionMetadata
     // check refetch fresh data for the next session.
+    // セッション単位の生スナップショット（どちらもクリアされた sessionId を持つ）を捨てる。これにより
+    // effect 側の canReuseSessionMetadata チェックも、次のセッション用に新しいデータを取り直すようになる。
     delete next.supportedCommands;
     delete next.context;
     delete next.reasoning;
@@ -462,6 +564,10 @@ export function getConnectionAfterSessionClear(
       // connection" downstream, so a cleared connection that still advertises
       // the old context sends the next prompt straight back into it —
       // `createSession` then rejects a live context (#12620).
+      // コンテキスト（実際には Live）から離れることは、本当の状態変化でなければならない。
+      // 保留中のセッションコンテキストが undefined だと下流では「接続から継承する」を意味するため、
+      // 古いコンテキストを広告したままのクリア済み接続は、次のプロンプトをそのまま元のコンテキストへ
+      // 送り返してしまい、`createSession` が Live コンテキストを拒否する（#12620）。
       delete next.sessionContext;
     }
     if (preserveWorkspaceMetadata) {
@@ -473,6 +579,12 @@ export function getConnectionAfterSessionClear(
       // slash commands like /review autocompleting in that window — the same
       // guarantee #6153 added for the initial deferred connect. The next
       // session's available_commands_update refreshes them once it lands.
+      // `commands`/`skills` は残す。これらはワークスペース単位（スキル、カスタム、MCP プロンプト、ワークフローの
+      // スラッシュコマンドはすべてセッションではなくワークスペース/設定のレベルにある）なので、セッションを
+      // クリアした後も有効。クリアすると最初のプロンプトまで作成されない遅延セッションが始まる（#6066）。
+      // これらを残すことで、その間も /review のようなスキル由来のスラッシュコマンドが補完され続ける
+      // （初回の遅延接続について #6153 が追加したのと同じ保証）。次のセッションの available_commands_update が
+      // 届いた時点でこれらは更新される。
       next.models = getWorkspaceModelsAfterSessionClear(current);
     } else {
       delete next.commands;
@@ -498,6 +610,9 @@ export function getConnectionAfterSessionClear(
   };
 }
 
+// 【補足】セッションごとの「復旧世代番号」を 1 進めて返す。非同期の復旧処理が完了したとき、
+// 自分の世代が最新かどうかを比べて、古い（後から追い越された）処理の結果を捨てるために使う。
+// WeakMap はキー（セッションオブジェクト）が GC されるとエントリも自動で消えるため、メモリリークしない。
 export function advanceSessionRecoveryGeneration(
   generations: WeakMap<DaemonSessionClient, number>,
   session: DaemonSessionClient,
@@ -507,6 +622,12 @@ export function advanceSessionRecoveryGeneration(
   return generation;
 }
 
+// 【補足】Web Shell のセッション操作 API（DaemonSessionActions）を生成するファクトリ関数。
+// 引数は DaemonSessionProvider.tsx から渡される依存一式（CreateDaemonSessionActionsArgs）で、
+// `({ store, sessionRef, ... }: 型)` は引数オブジェクトの分割代入（Java には無い構文）。
+// 戻り値は sendPrompt / cancel / setModel / newSession / loadSession などのメソッドを持つオブジェクト。
+// 関数内の let 変数（トークン・世代番号など）はクロージャで共有され、各アクション間の競合
+// （古い非同期処理の結果が新しい操作を上書きすること）を検出するために使われる。
 export function createDaemonSessionActions({
   store,
   sessionRef,
@@ -552,6 +673,12 @@ export function createDaemonSessionActions({
   onContinuationAdmitted,
   onPromptRemoved,
 }: CreateDaemonSessionActionsArgs): DaemonSessionActions {
+  // 【補足】以下はアクション間で共有するクロージャ状態。
+  // - silentHardFailureNoticeKeys: 既に通知済みの致命的エラーのキー（同じ通知を繰り返さないため）。
+  // - reasoningActionToken / appliedReasoningActionToken: 推論強度変更の新旧判定用トークン。
+  // - modelMutationGeneration: モデル変更の世代番号（古い変更結果の適用を防ぐ）。
+  // - branchInFlight: branch 操作の多重実行防止フラグ。
+  // - attachment*: 添付ファイルをアップロードした daemon クライアント/セッション/clientId の記録。
   const silentHardFailureNoticeKeys = new Set<string>();
   let noticeOwner = sessionRef.current;
   let reasoningActionToken = 0;
@@ -564,6 +691,8 @@ export function createDaemonSessionActions({
   let attachmentSessionId = sessionRef.current?.sessionId;
   let attachmentClientId = sessionRef.current?.clientId;
 
+  // 【補足】standalone セッション（ワークスペースに属さない単独セッション）の場合だけ、
+  // ホストが提供するセッションアダプター（WebShellSessionAdapter）を返す。それ以外は undefined。
   const adapterFor = (session: DaemonSessionClient) => {
     const adapter = getSessionAdapter?.();
     return adapter && session.restoreStrategy?.kind === 'standalone'
@@ -571,6 +700,10 @@ export function createDaemonSessionActions({
       : undefined;
   };
 
+  // 【補足】プロンプトを daemon に送信（submit）し、受理結果（PromptAdmission）を返す。
+  // アダプターがあればそちらに委譲し、無ければ DaemonSessionClient.submitPrompt を直接呼ぶ。
+  // beforeDispatch は送信直前に clientId を受け取るフック（受理前に UI 側の準備をするため）。
+  // signal（AbortSignal）が中断済みなら throwIfAborted() で即座に例外を投げる。
   async function submitSessionPrompt(
     session: DaemonSessionClient,
     request: PromptRequest,
@@ -590,6 +723,9 @@ export function createDaemonSessionActions({
     return session.submitPrompt(request);
   }
 
+  // 【補足】セッションのコンテキスト（session.context()）を取り直し、接続状態の recovery 情報を更新する。
+  // 世代番号（generation）と sessionRef の一致を await の前後・setState の中で二重にチェックし、
+  // 待っている間にセッションが切り替わった／新しい復旧が始まった場合は結果を捨てる。
   async function refreshSessionRecovery(session: DaemonSessionClient) {
     const generation = advanceSessionRecoveryGeneration(
       sessionRecoveryGeneration,
@@ -629,6 +765,8 @@ export function createDaemonSessionActions({
     }
   }
 
+  // 【補足】standalone セッションの作業ディレクトリが消えた／危険な状態（missing/compromised）という
+  // daemon のエラーコードだけを拾い、接続状態の standaloneSession.errorCode に反映して UI に表示させる。
   function publishStandaloneWorkingDirectoryError(
     sessionId: string,
     error: unknown,
@@ -654,6 +792,9 @@ export function createDaemonSessionActions({
     );
   }
 
+  // 【補足】呼び出し時点の「設定の所有者」情報（セッション、クライアント、clientId、イベント epoch、
+  // 設定同期状態、sessionId、セッションコンテキスト）を記録し、後で「まだ同じ所有者か」を判定する
+  // 関数を返す（クロージャ）。非同期処理の完了後に、別セッションへ設定を誤適用しないための安全装置。
   function captureConfigOwner(session: DaemonSessionClient) {
     const before = getConnection();
     const state = getSessionConfigSync(sessionConfigGeneration, session);
@@ -671,6 +812,8 @@ export function createDaemonSessionActions({
         sessionContextKey(before.sessionContext);
   }
 
+  // 【補足】daemon からセッション設定（context）を読み直して UI の設定状態と突き合わせる（reconcile）。
+  // 読み込みに失敗した、または sessionId が食い違う場合は workflowModeStatus を 'unknown' にする。
   async function reconcileSessionConfig(
     session: DaemonSessionClient,
     isOwner: ReturnType<typeof captureConfigOwner>,
@@ -698,6 +841,9 @@ export function createDaemonSessionActions({
     }
   }
 
+  // 【補足】設定変更（モデル・モード等）の Promise をタイムアウト付きで待ち、終了時（成功・失敗問わず
+  // finally）に変更中フラグを解除する。reconcile が true で所有者が変わっていなければ、
+  // daemon 側の実際の設定を読み直す処理をキューに積む。`<T>` はジェネリクス（Java と同様）。
   async function trackSessionConfigMutation<T>(
     session: DaemonSessionClient,
     operation: Promise<T>,
@@ -722,6 +868,10 @@ export function createDaemonSessionActions({
     }
   }
 
+  // 【補足】入力テキストがスラッシュコマンド（/xxx）で、そのコマンドが組み込み（builtin-command）なら
+  // true を返す＝添付ファイルを捨てる（組み込みコマンドは添付を使わないため）。
+  // `//` や `/*` で始まる文やパス風の名前はコマンドとみなさない。コマンド一覧が未ロードで判定できない場合は
+  // daemon から一覧を取り直す（その場合は Promise<boolean> を返すので、戻り値型がユニオン型になっている）。
   function discardsSlashCommandAttachments(
     session: DaemonSessionClient,
     text: string,
@@ -741,6 +891,11 @@ export function createDaemonSessionActions({
     // The connection's snapshot belongs to the current session only; a
     // detached client must classify against its own catalog (the async read
     // below), not the session the user navigated to.
+    // この字句的な判定と 2 段階の検索（name → altNames）は、daemon の isSlashCommand/parseSlashCommand の
+    // 挙動と揃えておくこと。組み込みエントリの存在は「コマンド一覧のスナップショットが完全にロード済み」の
+    // 目印であり、それまでは解決できないコマンドを安全側（fail closed）に倒す。
+    // 接続が持つスナップショットは現在のセッションだけのもの。切り離されたクライアントは、ユーザーが
+    // 移動した先のセッションではなく、自分のカタログ（下の非同期読み込み）に照らして分類しなければならない。
     let commands =
       sessionRef.current === session ? getConnection().commands : undefined;
     const findCommand = () =>
@@ -755,6 +910,8 @@ export function createDaemonSessionActions({
       // The classification read bounds below the default action timeout and
       // races the caller's abort so a cancelled prompt settles immediately
       // instead of after the round trip.
+      // 分類のための読み込みは既定のアクションタイムアウトより短く（5 秒）制限し、呼び出し側の中断（abort）と
+      // 競争（race）させる。これによりキャンセルされたプロンプトは往復を待たずに即座に決着する。
       const request = withActionTimeout(
         session.supportedCommands(),
         'Loading commands timed out',
@@ -786,6 +943,16 @@ export function createDaemonSessionActions({
     );
   }
 
+  // 【補足】プロンプト本文と添付（画像・ファイル）から daemon に送る content ブロック列を組み立てる。
+  // 手順:
+  //   1. discardAttachments（組み込みコマンド）なら本文だけ。
+  //   2. daemon が 'session_attachments' 機能を持ち uploadAttachment があれば、画像とファイルを事前アップロードする。
+  //      持たない場合、ファイル添付はエラー、画像はインライン（base64）で送る。
+  //   3. Promise.allSettled で全アップロードを並行実行し、全成功なら本文の先頭テキストに添付トークンを埋め込み、
+  //      アップロード参照ブロックを本文の直後に挿入する。
+  //   4. 一部でも失敗したら成功分を削除（ロールバック）し、404（エンドポイント無し）で画像だけならインライン送信に
+  //      フォールバック、それ以外は AttachmentUploadError を投げる。
+  // 戻り値の references は全参照、fileReferences はファイル（画像以外）の参照だけ。
   async function promptContentWithUploadedAttachments(
     session: DaemonSessionClient,
     text: string,
@@ -895,6 +1062,7 @@ export function createDaemonSessionActions({
     throw new AttachmentUploadError(failure.reason);
   }
 
+  // 【補足】アップロード済み添付を daemon から削除する（失敗しても無視するベストエフォート）。
   async function removeUploadedAttachments(
     session: DaemonSessionClient,
     references: readonly DaemonSessionAttachmentReference[],
@@ -906,8 +1074,12 @@ export function createDaemonSessionActions({
     );
   }
 
+  // 【補足】プロンプト受理（admission）が一時的に失敗したときの再試行間隔（1 回目 400ms、2 回目 1200ms）。
+  // `as const` は配列を読み取り専用のタプル型（readonly [400, 1200]）として推論させる指定。
   const PROMPT_ADMISSION_RETRY_DELAYS_MS = [400, 1200] as const;
 
+  // 【補足】指定ミリ秒待つ Promise。待機中に signal が中断されたらタイマーを解除して即 reject する
+  // （中断可能な sleep）。{ once: true } でリスナーは 1 回呼ばれたら自動解除される。
   function waitForAdmissionRetryDelay(
     ms: number,
     signal: AbortSignal,
@@ -930,6 +1102,10 @@ export function createDaemonSessionActions({
     });
   }
 
+  // 【補足】プロンプトが受理された後、アップロード済み添付を daemon の「セッションソース（session sources）」
+  // として登録する（daemon が 'session_sources' 機能を持つ場合のみ）。失敗したものは、再試行しても無駄な
+  // エラー（上限到達・不正・添付消失）を除いて remaining に残し、警告通知の sourceRetry ボタンから
+  // 再試行できるようにする。送信自体は成功しているので、通知は「送信済みだが一部保存できなかった」という扱い。
   const registerAcceptedAttachmentSources = (
     session: DaemonSessionClient,
     references: readonly DaemonSessionAttachmentReference[],
@@ -989,11 +1165,15 @@ export function createDaemonSessionActions({
     void retry().catch(() => {});
   };
 
+  // 【補足】既に現在のセッションではなくなった（stale）セッション向けの通知は UI に出さず捨てる、
+  // addNotice と同じシグネチャのダミー関数。
   const ignoreStaleNotice: AddDaemonSessionNotice = (notice) => ({
     ...notice,
     id: notice.id ?? 'stale-session-notice',
     createdAt: notice.createdAt ?? 0,
   });
+  // 【補足】セッションに応じた通知関数を返す。現在のセッションなら本物の addNotice、そうでなければ破棄用。
+  // 通知の所有セッションが変わったら、抑制済みエラーキーの集合をリセットする。
   const noticeForSession = (session: DaemonSessionClient) => {
     if (sessionRef.current !== session) return ignoreStaleNotice;
     if (noticeOwner !== session) silentHardFailureNoticeKeys.clear();
@@ -1001,6 +1181,9 @@ export function createDaemonSessionActions({
     return addNotice;
   };
 
+  // 【補足】現在のセッションに紐づくブラウザ側の一時状態をすべて破棄する。実行中プロンプトを
+  // AbortController で中断、完了記録を消去、保留中のロードがあればタイマー解除・復元セッション切り離し・
+  // AbortError で reject し、トランスクリプトストアと復元対象をリセットする。新規セッション開始時などに使う。
   function clearActiveSessionState() {
     clearLiveJournalRepair();
     silentHardFailureNoticeKeys.clear();
@@ -1030,6 +1213,14 @@ export function createDaemonSessionActions({
     setRestoreSessionContext(undefined);
   }
 
+  // 【補足】セッション読み込み（load/resume/attach）の「保留中ロード」を登録し、その完了を待つ Promise を返す。
+  // 実際の読み込みは DaemonSessionProvider.tsx 側の effect（restoreSessionNonce 等の変化で起動）が行い、
+  // 終わったら pendingSessionLoadRef.current.resolve/reject を呼んでこの Promise を決着させる。
+  // - loadId で世代を管理し、前の保留中ロードは「新しい要求に置き換えられた」AbortError で reject する。
+  // - watchdog タイマー（attach は 30 秒、load/resume は広告値ベース）が切れたら、接続を disconnected に戻して
+  //   タイムアウトエラーで reject する（ただし既にそのセッションが現在のセッションになっていれば接続状態は触らない）。
+  // `new Promise((resolve, reject) => ...)` の resolve/reject を外部（ref）に保存するのは
+  // 「外から決着させられる Promise（deferred パターン）」の典型。
   function startPendingSessionLoad(
     sessionId: string,
     mode: PendingSessionLoad['mode'],
@@ -1112,6 +1303,17 @@ export function createDaemonSessionActions({
     return loadPromise;
   }
 
+  // 【補足】別セッション（または同じセッションの再読み込み）へ切り替える中核処理。
+  // 手順:
+  //   1. 中断済みなら即 reject。採用されなかった復元セッション（restoredSession）は detach する。
+  //   2. 現在のコンテキストと引数から切り替え先のセッションコンテキスト/ワークスペースを決め、保留中ロードを登録する。
+  //   3. 現在のセッションの実行中プロンプト待ちを中断し、daemon 権威のアクティブプロンプト状態もリセットする。
+  //   4. 現在のセッションを detach（同じセッションの再読み込みなら、ロード成功後に detach）。
+  //   5. 接続状態を 'connecting' にし、セッション固有フィールドをクリア。standalone/Live をまたぐ場合は
+  //      ワークスペースのメタデータも捨てる。
+  //   6. setRestoreSessionNonce を進めて Provider 側の復元 effect を起動する。
+  //   7. 失敗時は接続にエラーを記録（失敗した対象は表示したまま）し、エラーを再送出する。
+  // 呼び出し元: 本ファイルの loadSession / resumeSession 等のアクション。
   function startSessionSwitch(
     sessionId: string,
     mode: 'load' | 'resume',
@@ -1271,6 +1473,9 @@ export function createDaemonSessionActions({
           // Click-time artifact count from the list summary, keyed like the
           // restored snapshot so the optimistic switch cannot leak it across
           // sessions. Both fields move together; no hint clears any stale one.
+          // 一覧サマリーから得たクリック時点のアーティファクト数。復元スナップショットと同様に sessionId で
+          // キー付けし、楽観的な切り替えでセッション間に漏れないようにする。2 つのフィールドは常に一緒に動き、
+          // ヒントが無い場合は古いヒントを消す。
           artifactCountHint: options?.artifactCountHint,
           artifactCountHintSessionId:
             options?.artifactCountHint !== undefined ? sessionId : undefined,
@@ -1300,6 +1505,10 @@ export function createDaemonSessionActions({
       // connection so it cannot inherit this target's workspace. While this
       // load is still the current one — a superseding load has already
       // replaced the connecting state.
+      // 失敗した対象（sessionId + workspaceCwd）は表示したままにし、UI がその文脈でロードエラーを描画できるようにする。
+      // 接続を失敗状態としてマークするだけにする。次の切り替えでのワークスペース導出は失敗した接続を
+      // 飛ばすので、この対象のワークスペースを引き継ぐことはない。これを行うのはこのロードがまだ現行のもので
+      // ある間だけ（後続のロードが既に connecting 状態を置き換えている場合は行わない）。
       if (
         !isAbortError(error) &&
         (pendingSessionLoadRef.current === undefined ||
@@ -1328,6 +1537,8 @@ export function createDaemonSessionActions({
           // The failed target stays visible (sessionId + workspaceCwd
           // above), but its click-time count must not outlive the load:
           // no snapshot or cache entry will ever retire it on this path.
+          // 失敗した対象は（上の sessionId + workspaceCwd で）表示したままだが、クリック時点の件数はロードより
+          // 長生きさせてはならない。この経路ではスナップショットもキャッシュエントリもそれを破棄しないため。
           artifactCountHint: undefined,
           artifactCountHintSessionId: undefined,
         }));
@@ -1345,7 +1556,17 @@ export function createDaemonSessionActions({
     });
   }
 
+  // 【補足】ここから下が外部に公開するアクション（DaemonSessionActions）の実装。
+  // 各メソッドは types.ts の DaemonSessionActions インターフェースに沿っており、引数の型はそこから推論される。
   return {
+    // 【補足】daemon のライブ状態ポーリング（workspace_session_live_state）から得た「プロンプト実行中か」を
+    // 受け取り、UI のプロンプト状態を補正する。主な目的は、終了イベントが届かなかったターン
+    // （ストリーム切断・daemon 再起動）でスピナーが回り続けるのを防ぐ「バックストップ」。
+    // - owner（workspaceCwd + sessionId）が現在のセッションと違う、または古いリクエストの結果なら無視する。
+    // - backgroundTurn（バックグラウンドで続くターン）情報を接続状態に反映する。
+    // - active が false（または true → 不明への変化）で、このブラウザが送ったプロンプトでなければ、
+    //   トランスクリプトを flush してアシスタント出力を完了扱いにし、プロンプト状態を idle にする。
+    // - active が undefined（権威喪失）で UI がまだ実行中なら、セッションを再読み込みして実態と突き合わせる。
     setDaemonActivePrompt(
       active,
       owner = {
@@ -1388,6 +1609,7 @@ export function createDaemonSessionActions({
         active !== false
       ) {
         // Completion observed during recovery outranks older active samples.
+        // 復旧中に観測された「完了」は、それより古い「実行中」のサンプルより優先する。
         return;
       }
       daemonActivePromptRef.current = { active, ...owner };
@@ -1425,6 +1647,15 @@ export function createDaemonSessionActions({
       // for one poll interval after every turn_complete. A turn that really is
       // still running is revived by its next event, as it was before this
       // signal existed.
+      //
+      // 日本語
+      // このプロバイダーが直前の `true` を見ていなくても、新しい `false` は完了（settle）のシグナルである。
+      // 復元されたプロンプトは、attach 後最初のライブ状態ポーリングでこうして解放される。ブリッジは
+      // その新しいポーリングまでキャッシュ済みの回答を保留する。以前に分かっていた `true` を失うと、
+      // 実行中のオブザーバーを新しいロードスナップショットと突き合わせる。
+      // `true` を得ても、終わったターンを復活させることはない。ライブ状態のポーリングはイベントストリームより
+      // 遅れるため、復活させると turn_complete のたびに 1 ポーリング間隔だけインジケーターが再点灯してしまう。
+      // 本当にまだ実行中のターンは、このシグナルが存在する前と同様、次のイベントによって復活する。
       const lostAuthority =
         previous?.active === true &&
         previous.workspaceCwd === owner.workspaceCwd &&
@@ -1447,6 +1678,13 @@ export function createDaemonSessionActions({
       // (the /load snapshot after a refresh) has no local terminal handling —
       // the event stream is its only settle path, which is exactly the failure
       // this backstop covers — so settle it here rather than deferring to it.
+      // 通常は終了イベントがこれよりずっと前にターンを完了させる。これは届かなかった終了イベント
+      // （ストリーム断、ターン途中の daemon 再起動）に対するバックストップで、ツール実行中の無音の間も
+      // 生かされていたペインが、daemon 側では既に終わったターンで止まったままにならないようにする（#9487）。
+      // このブラウザが送信したプロンプトは自身の終了処理で完了するので、遅れて届いたライブ状態のサンプルで
+      // 途中で打ち切ってはならない。*復元された* プロンプト（リフレッシュ後の /load スナップショット）は
+      // ローカルの終了処理を持たず、イベントストリームが唯一の完了経路であり、それこそがこのバックストップが
+      // カバーする失敗なので、イベントストリームに任せずここで完了させる。
       if (
         hasLocallySubmittedPrompt(
           activePromptsRef.current,
@@ -1478,6 +1716,10 @@ export function createDaemonSessionActions({
       // `streaming: true` block that nothing is left to close — the final
       // message then renders a streaming cursor forever. Flushing first folds
       // that burst into the block this settle closes.
+      // ストアを読む前にバッファ済みのバッチを確定させる。これが無いと読み込みが 16ms の窓と競合する。
+      // 切り替え時点でまだバッファにあるチャンクの塊が下の `assistant.done` の *後に* 着地し、
+      // reducer が誰も閉じない新しい `streaming: true` ブロックを作ってしまう。すると最終メッセージに
+      // ストリーミングカーソルが永遠に表示される。先に flush すれば、その塊はこの完了処理が閉じるブロックに取り込まれる。
       flushTranscript();
       if (store.getSnapshot().activeAssistantBlockId) {
         store.dispatch({ type: 'assistant.done', reason: 'daemon_idle' });
@@ -1489,6 +1731,10 @@ export function createDaemonSessionActions({
       // A turn settled from live state rather than from a terminal event is
       // the interesting case for an oncall report: it says the event stream
       // never delivered one.
+      // flush 後もアクティブなブロックが無い場合: 閉じるものは無く、仕掛けられた受動タイマー（もしあれば）は
+      // そのままでも無害（アクティブなブロックが無ければ何もしない）。
+      // 終了イベントではなくライブ状態からターンを完了させたケースは、オンコール報告で注目すべきもの。
+      // イベントストリームが終了イベントを届けなかったことを意味するため。
       console.debug(
         '[DaemonSessionActions] settled turn from daemon prompt state (sessionId=%s, daemonActivePrompt=%s)',
         backstopSession.sessionId,
@@ -1497,6 +1743,17 @@ export function createDaemonSessionActions({
       setPromptStatus('idle');
     },
 
+    // 【補足】ユーザーのプロンプトを現在のセッションに送信するメインのアクション。
+    // 流れ:
+    //   1. 現在のセッションを取得（無ければエラー通知）。同じセッションで実行中なら拒否。
+    //   2. AbortController を作って activePromptsRef に登録し、プロンプト状態を 'waiting' にする。
+    //   3. 画像・ファイルを正規化し、組み込みスラッシュコマンドなら添付を捨てる判定をする。
+    //   4. 添付が無い等の条件なら、楽観的（optimistic）にユーザーメッセージを先にトランスクリプトへ追加する。
+    //   5. 添付をアップロードし、PromptRequest（本文・idempotencyKey・_meta 等）を組み立てて送信する。
+    //      idempotencyKey がある場合だけ、一時的な失敗を最大 2 回（400ms/1200ms 後）再試行する
+    //      （同じキーなら daemon 側で重複受理されないため安全に再送できる）。
+    //   6. 受理後はターン完了（completion）を待ち、完了・失敗・キャンセルに応じて状態と通知を更新する。
+    // 呼び出し元: UI の入力欄（Composer 系コンポーネント）から DaemonSessionProvider 経由で呼ばれる【推測】。
     async sendPrompt(text, options) {
       const session = requireSessionForAction(
         addNotice,
@@ -1526,6 +1783,7 @@ export function createDaemonSessionActions({
       let beforeDispatchFailed = false;
       try {
         // Normalize images once and pass the same array to both calls
+        // 画像の正規化は一度だけ行い、同じ配列を両方の呼び出しに渡す
         const normalizedImages: Array<{ data: string; mimeType: string }> = (
           options?.images ?? []
         ).map((img) => ({
@@ -1648,6 +1906,9 @@ export function createDaemonSessionActions({
           promptRequest['suppressInputHistory'] = true;
         }
         let accepted: PromptAdmission;
+        // 【補足】呼び出し側の beforeDispatch をラップし、その中で例外（同期・非同期どちらも）が起きたかを
+        // beforeDispatchFailed に記録する。beforeDispatch 自体の失敗は再試行せず、トランスクリプトへの
+        // ユーザーメッセージ追加も行わないために区別している。
         const guardedBeforeDispatch = options?.beforeDispatch
           ? (clientId: string | undefined): void | Promise<void> => {
               beforeDispatchFailed = false;

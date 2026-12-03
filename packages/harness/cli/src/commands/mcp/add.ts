@@ -7,6 +7,11 @@
 
 // File for 'qwen mcp add' command
 // 'qwen mcp add' コマンドの実装。
+// 【補足】このファイルの役割: `qwen mcp add <name> <commandOrUrl> [args...]` を定義する。
+// 流れ: Commander が解析したオプション → readAddCommandOptions() で正規化 →
+// buildMcpServerConfig() で MCPServerConfig を組み立て → save.ts の saveNewMcpServer() で保存。
+// 構文定義（createMcpAddCommandBase）と各部品は plugin-commands.ts から外部製品にも公開され、
+// 製品側が独自アクションで差し替えられる。登録元は mcp/index.ts の createMcpCommand()。
 import type { McpCommandOptions } from './options.js';
 import { Command, Option } from '@commander-js/extra-typings';
 import type { MCPServerConfig } from '@qwen-code/core';
@@ -27,6 +32,10 @@ function splitCommaList(values: string[]): string[] {
   );
 }
 
+// 【補足】AddServerOptions は正規化済みのオプション（数値は number、カンマ区切りは配列に変換済み）。
+// AddCommandParsedOptions は Commander から受け取った生の値（すべて文字列ベース）。
+// transportExplicit は利用者が -t/--type を明示したかどうか（URL からの自動判定と区別するため）。
+// `field: T | undefined` は「キーは必須だが値は undefined 可」、`field?: T` は「キー自体を省略可」という違いがある。
 export interface AddServerOptions {
   scope: string;
   transport: string | undefined;
@@ -63,6 +72,10 @@ export interface AddCommandParsedOptions {
   excludeTools?: string[];
 }
 
+// 【補足】Commander の生オプションを AddServerOptions へ変換する。
+// `--type` は `--transport` の隠し別名で、`??`（null 合体演算子。左辺が null/undefined のときだけ右辺）で
+// --transport を優先する。--always-allow は 1 つの文字列、--include-tools/--exclude-tools は可変長
+// （`<x...>`）なので配列で受け取り、どちらも splitCommaList() でカンマ区切りを展開する。
 export function readAddCommandOptions(
   options: AddCommandParsedOptions,
 ): AddServerOptions {
@@ -99,6 +112,13 @@ export interface AddServerConfig {
   readonly transport: string;
 }
 
+// 【補足】コマンド/URL・引数・正規化済みオプションから、保存する MCPServerConfig を組み立てる。
+// 1. 通信方式（transport）を決める: 明示指定 > URL らしければ 'http' > それ以外は 'stdio'。
+// 2. -H "Key: Value" をヘッダーのオブジェクトに変換（値に ':' を含む場合も join で復元）。
+// 3. sse/http/ws ならリモートサーバーとして url・headers・oauth を設定。
+//    stdio ならローカルコマンドとして command・args・env（KEY=value）を設定。
+// 4. undefined の項目を取り除いて返す（設定ファイルに不要なキーを書かないため）。
+// 戻り値の transport は保存成功メッセージの表示用。
 export async function buildMcpServerConfig(
   commandOrUrl: string,
   args: Array<string | number> | undefined,
@@ -134,6 +154,8 @@ export async function buildMcpServerConfig(
   // 明示的な指定がない場合は URL からトランスポートを自動検出する。
   const transport = explicitTransport ?? (looksLikeUrl ? 'http' : 'stdio');
 
+  // 【補足】`header?.reduce(...)` はオプショナルチェーン。header が undefined なら reduce を呼ばず
+  // headers も undefined になる（Java なら事前の null チェックが必要な箇所）。
   const headers = header?.reduce(
     (acc, curr) => {
       const [key, ...valueParts] = curr.split(':');
@@ -202,6 +224,7 @@ export async function buildMcpServerConfig(
         args: args?.map(String),
         env: env?.reduce(
           (acc, curr) => {
+            // 【補足】split('=') の 2 要素目だけを使うため、値に '=' を含む場合は最初の '=' 以降が切り捨てられる。
             const [key, value] = curr.split('=');
             if (key && value) {
               acc[key] = value;
@@ -230,6 +253,10 @@ export async function buildMcpServerConfig(
   return { config, transport };
 }
 
+// 【補足】アクションを持たない構文定義だけのコマンド。allowUnknownOption() は未知のオプションを
+// エラーにしない設定。サーバーコマンド側のオプションは `qwen mcp add s npx -- -y pkg` のように
+// `--` の後ろに置くと args として確実に渡せる（add.test.ts で検証済み）。
+// --timeout / --trust などは hideHelp() でヘルプには出さないが利用は可能な隠しオプション。
 export function createMcpAddCommandBase() {
   return new Command('add')
     .description('Add a server')
@@ -308,6 +335,8 @@ export function createMcpAddCommandBase() {
     );
 }
 
+// 【補足】標準アクション付きの `add` コマンド。commandOrUrl が無ければ例外を投げ、
+// 正常時は保存後に exitCli() で終了する。commandOptions からは projectConfigValidator だけを使う。
 export function createAddCommand(commandOptions: McpCommandOptions = {}) {
   return createMcpAddCommandBase().action(
     async (name, commandOrUrl, args, options) => {

@@ -9,6 +9,14 @@ import chalk from 'chalk';
 import { Command } from '@commander-js/extra-typings';
 import { getErrorMessage, sessionLogger } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen plugins marketplace update [name]` の実装。
+// マーケットプレイスを取得元（git など）から再取得して最新化する。name 省略時は全件を更新する。
+// marketplace/index.ts から登録され、実処理は core の pluginManagement.ts の
+// updateMarketplaceForCommand()（更新後にプラグインのキャッシュもクリアする）。
+// 他のコマンドと違い、設定ファイル（settings）を読み込まずに実行する。
+
+// 【補足】TTY 向けの進捗表示（残りタイムアウト秒数付き）。add.ts の同名関数と同じ実装の複製。
+// 非 TTY では何もしない関数を返す。onProgress のたびにタイムアウト計測の起点をリセットする。
 async function startMarketplaceProgress(
   action: string,
   target?: string,
@@ -40,6 +48,7 @@ async function startMarketplaceProgress(
 
   render();
   const timer = setInterval(render, 1000);
+  // 【補足】unref() でこのタイマーがプロセス終了を引き止めないようにする。
   timer.unref?.();
 
   return {
@@ -55,6 +64,7 @@ async function startMarketplaceProgress(
   };
 }
 
+// 【補足】update コマンドの本体。成功時は progress を undefined に戻し、catch 側での二重 stop() を防ぐ。
 async function handleMarketplaceUpdate(args: { name?: string }) {
   const { updateMarketplaceForCommand } = await import(
     '@qwen-code/core/plugin-management'
@@ -70,6 +80,7 @@ async function handleMarketplaceUpdate(args: { name?: string }) {
     progress = undefined;
     process.stdout.write(chalk.green(message) + '\n');
   } catch (error) {
+    // 【補足】進捗行を消してからエラーを表示する。
     progress?.stop();
     process.stderr.write(chalk.red(getErrorMessage(error)) + '\n');
     sessionLogger.setExitContext({
@@ -84,6 +95,7 @@ async function handleMarketplaceUpdate(args: { name?: string }) {
   }
 }
 
+// 【補足】commander の `marketplace update` サブコマンド定義。`[name]` は角括弧なので省略可能な引数。
 export function createMarketplaceUpdateCommand() {
   return new Command('update')
     .description('Update marketplace(s) from their source; updates all if omitted.')

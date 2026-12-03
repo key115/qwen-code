@@ -2186,6 +2186,14 @@ describe('Repository-only channel access config', () => {
  * `privatePolicy` without `pairing`, so the registry injects `groupPolicy` and
  * the other shared access fields but no private policy. The parity suite drives
  * the real plugin; this fixture keeps the projection cases readable.
+ *
+ * 日本語
+ * デーモンが配布するとおりの Email チャネル記述子。プラグインは `pairing` を含まない独自の
+ * `privatePolicy` を宣言しているため、レジストリは `groupPolicy` などの共通アクセスフィールドは
+ * 注入するが、プライベート（DM）ポリシーは注入しない。パリティ（parity）スイートは実プラグインを
+ * 動かして検証し、このフィクスチャは射影（projection）系のケースを読みやすく保つためのもの。
+ * 【補足】Email は「DM 専用（private-only）」チャネルで、グループの概念を持たない。そのためエディタは
+ * groupPolicy を描画せず、保存時にも書き込まない／既存値を壊さない、というのが下の describe の検証対象。
  */
 const EMAIL: DaemonChannelTypeDescriptor = {
   type: 'email',
@@ -2259,6 +2267,9 @@ const EMAIL: DaemonChannelTypeDescriptor = {
   ],
 };
 
+// 【補足】DM 専用チャネル（Email）のアクセス設定。注入された groupPolicy を保存しない・検証しない・
+// 既存の groupPolicy/groups を壊さない、パスワード 2 種の preserve、proactiveRecipients の往復を検証する。
+// 最後の it はグループ対応チャネル（DingTalk）では従来どおり groupPolicy を書くこと（対照群）を確認する。
 describe('Private-only channel access config', () => {
   function emailDraft(): ChannelEditorDraft {
     const draft = createChannelEditorDraft(EMAIL);
@@ -2303,6 +2314,8 @@ describe('Private-only channel access config', () => {
     expect(draft.values['privatePolicy']).toBe('allowlist');
     // '' selects the descriptor-declared enum instead of the four-card radio
     // group, which is the only place `pairing` is offered.
+    // （訳）'' は 4 枚のカード型ラジオグループ（`pairing` を選べる唯一の場所）ではなく、
+    // 記述子が宣言した enum を使うことを意味する。
     expect(draft.privatePolicy).toBe('');
     expect(draft.values).not.toHaveProperty('groupPolicy');
   });
@@ -2315,6 +2328,9 @@ describe('Private-only channel access config', () => {
     // Pins the validator's private-only skip: with a blank groupPolicy value
     // present, the required-check would otherwise report 'required' for a
     // control the editor never renders. Without the skip this goes red.
+    // （訳）検証関数の「DM 専用ならスキップ」を固定するテスト。空の groupPolicy 値があると、
+    // スキップが無ければエディタが描画しない項目に対して 'required' エラーを出してしまう。
+    // スキップを外すとこのテストは失敗する。
     const draft = emailDraft();
     draft.values['groupPolicy'] = '';
     expect(
@@ -2326,6 +2342,9 @@ describe('Private-only channel access config', () => {
     // Pins the save-path private-only guard: without it, assignGroups() would
     // rebuild groups and coerce a non-record entry to {}, rewriting stored
     // data the editor does not model. Email has no invalidGroupEntry backstop.
+    // （訳）保存経路の「DM 専用ガード」を固定する。これが無いと assignGroups() が groups を再構築し、
+    // レコードでないエントリを {} に変換して、エディタが扱わない保存済みデータを書き換えてしまう。
+    // Email には invalidGroupEntry による最終防衛線（バックストップ）が無い。
     const instance = emailInstance({
       groupPolicy: 'allowlist',
       groups: { g1: 'not-a-record' },
@@ -2338,6 +2357,8 @@ describe('Private-only channel access config', () => {
   it('preserves a stored group policy and groups on an unrelated save', () => {
     // Skipping the field in the draft but not in the save would let
     // assignField() read an absent key as empty and delete both.
+    // （訳）下書きではフィールドをスキップし保存ではスキップしないと、assignField() が
+    // 存在しないキーを空として読み、groupPolicy と groups の両方を削除してしまう。
     const instance = emailInstance({
       groupPolicy: 'allowlist',
       groups: { 'legacy-group': { senders: 'open' } },
@@ -2353,6 +2374,7 @@ describe('Private-only channel access config', () => {
     expect(request.config['address']).toBe('renamed@example.com');
   });
 
+  // 【補足】Email の groupPolicy enum に無い値でも、DM 専用なので検証エラーにせずそのまま保持すること。
   it('preserves a stored pairing group policy without validating against it', () => {
     const instance = emailInstance({
       groupPolicy: 'pairing',
@@ -2380,6 +2402,7 @@ describe('Private-only channel access config', () => {
     });
   });
 
+  // 【補足】string-list 種別はフォーム上ではカンマ区切り文字列、保存時は配列。その相互変換が往復で一致すること。
   it('round-trips proactive recipients through the comma-separated input', () => {
     const draft = emailDraft();
     draft.values.proactiveRecipients = 'a@x.com, b@x.com';
@@ -2416,6 +2439,13 @@ describe('Private-only channel access config', () => {
  * Stored per-repository shapes the sweeps cross with edits and policies. Shared
  * by the override, non-Allowlist and conflicting-alias sweeps so a new shape
  * reaches every one of them.
+ *
+ * 日本語
+ * スイープ（総当たり）テストが編集操作やポリシーと掛け合わせる、保存済みのリポジトリ単位設定の形。
+ * 上書き（override）・非 Allowlist・衝突エイリアスの各スイープで共有しているので、
+ * 新しい形を追加すればそのすべてに行き渡る。
+ * 【補足】各要素は [ラベル, groups["owner/repo"] に保存されている値] のタプル。'unmodelled' は
+ * フォームが扱わないキー（dispatchMode など）、'mixed-types' は不正な型を含む値で、保存で壊さないかを見る。
  */
 const SWEEP_SHAPES: Array<[string, Record<string, unknown>]> = [
   ['empty', {}],
@@ -2432,6 +2462,10 @@ const SWEEP_SHAPES: Array<[string, Record<string, unknown>]> = [
   ['mixed-types', { senders: 'allowlist', allowedUsers: ['alice', 42] }],
 ];
 
+// 【補足】GitHub チャネルのリポジトリ単位上書き（groups["owner/repo"] の requireMention / senders / allowedUsers）。
+// 下書き（groupOverrides）への読み込み、''（= 継承 inherit）の扱い、未編集保存で値を「具体化（materialize）」
+// しないこと、明示した値だけを書き込み inherit で削除すること、等を検証する。
+// draftFor() は allowlist（allowedGroupIds）を指定した下書きを作るヘルパー。
 describe('Per-repository overrides', () => {
   function githubInstance(
     groups: Record<string, unknown>,
@@ -2476,6 +2510,8 @@ describe('Per-repository overrides', () => {
   it('keys the draft overrides by the canonical repository id', () => {
     // The rows are looked up by the canonical id the allowlist produces, so a
     // mixed-case stored key must not leave its own row showing "inherit".
+    // （訳）各行は allowlist が生成する正規 ID で引かれるため、大文字混在で保存されたキーの行が
+    // 「inherit（継承）」表示のまま取り残されてはいけない。
     const instance = githubInstance({
       'QwenLM/Qwen-Code': { requireMention: false },
     });
@@ -2485,6 +2521,7 @@ describe('Per-repository overrides', () => {
     ]);
   });
 
+  // 【補足】キーが無い＝継承。'*'（全リポジトリ共通設定）から解決した値を下書きに入れてはいけない。
   it('reads an absent key as inherit rather than as the resolved default', () => {
     const instance = githubInstance({
       '*': { requireMention: false, senders: 'allowlist' },
@@ -2501,6 +2538,8 @@ describe('Per-repository overrides', () => {
   it('round-trips an untouched channel without materializing inherited values', () => {
     // Writing the resolved default into every repository would freeze today's
     // inheritance and stop a later change to "*" from reaching them.
+    // （訳）解決済みの既定値を各リポジトリに書き込むと現在の継承関係が固定され、
+    // 後で "*" を変更しても各リポジトリに反映されなくなる。
     const groups = {
       '*': {
         requireMention: false,
@@ -2512,6 +2551,8 @@ describe('Per-repository overrides', () => {
     };
     // Clone into the instance: comparing against the same reference would let
     // an in-place mutation of the stored config satisfy the assertion.
+    // （訳）インスタンスには複製を渡す。同じ参照と比較すると、保存済み設定をその場で書き換える
+    // バグがあってもアサーションが通ってしまうため。
     const instance = githubInstance(structuredClone(groups));
 
     const request = buildChannelUpsertRequest(
@@ -2528,6 +2569,9 @@ describe('Per-repository overrides', () => {
     // An empty allowlist means "nobody", and a list with no policy beside it
     // inherits the policy but overrides the members. Neither may be normalized
     // away by a save the operator meant as a no-op.
+    // （訳）空の allowlist は「誰も許可しない」を意味し、ポリシー無しでリストだけある形は
+    // ポリシーを継承しつつメンバーだけ上書きする。運用者が何も変えないつもりの保存で、
+    // これらが正規化されて消えてはいけない。
     const groups = {
       'qwenlm/qwen-code': { senders: 'allowlist', allowedUsers: [] },
       'acme/widgets': { allowedUsers: ['alice'] },
@@ -2544,6 +2588,7 @@ describe('Per-repository overrides', () => {
     expect(request.config['groups']).toEqual(groups);
   });
 
+  // 【補足】フォームの文字列 'true'/'false' は真偽値として保存され、''（継承）に戻すとキー自体が削除されること。
   it('writes an explicit require-mention as a boolean and deletes it on inherit', () => {
     const instance = githubInstance({ 'qwenlm/qwen-code': {} });
     const draft = draftFor(instance);
@@ -2570,6 +2615,7 @@ describe('Per-repository overrides', () => {
     ).toEqual({ 'qwenlm/qwen-code': {} });
   });
 
+  // 【補足】カンマ区切りの発言者リスト入力が文字列配列として保存されること。
   it('writes an explicit speaker allowlist as a string array', () => {
     const instance = githubInstance({ 'qwenlm/qwen-code': {} });
     const draft = draftFor(instance);
@@ -2589,6 +2635,8 @@ describe('Per-repository overrides', () => {
     });
   });
 
+  // 【補足】明示 allowlist のリストを空にしたら「誰も許可しない（[]）」として保存し、キー削除（= '*' からの継承）にしないこと。
+  // 継承にしてしまうと '*' のメンバー（op）が許可され、意図せずアクセスが広がる。
   it('treats an emptied explicit allowlist as nobody, not as inherit', () => {
     const instance = githubInstance({
       '*': { senders: 'allowlist', allowedUsers: ['op'] },
@@ -2613,6 +2661,9 @@ describe('Per-repository overrides', () => {
     // would hand the channel-wide list back through the runtime's `??`
     // fallback, so the most restrictive action available would silently keep
     // the wider audience while the row claims "empty means nobody".
+    // （訳）運用者はポリシーだけを変え、テキストは触っていない。ここでキーを省略すると、
+    // 実行時の `??` フォールバックによってチャネル全体のリストが戻ってきてしまう。つまり最も厳しい
+    // 操作のつもりが、行の表示は「空 = 誰も許可しない」なのに、黙ってより広い対象を許したままになる。
     const instance = githubInstance({
       '*': { senders: 'allowlist', allowedUsers: ['op'] },
       'qwenlm/qwen-code': {},
@@ -2635,6 +2686,9 @@ describe('Per-repository overrides', () => {
     // A stored policy with no list legitimately means "allowlist, members
     // inherited". Writing [] here would narrow a channel nobody edited, so the
     // empty-list rule fires only when the operator actually changed the policy.
+    // （訳）リスト無しで保存されたポリシーは「allowlist、メンバーは継承」という正当な意味を持つ。
+    // ここで [] を書くと誰も編集していないチャネルを狭めてしまうため、空リストのルールは
+    // 運用者が実際にポリシーを変更したときだけ発動する。
     const groups = {
       '*': { senders: 'allowlist', allowedUsers: ['op'] },
       'qwenlm/qwen-code': { senders: 'allowlist' },
@@ -2655,6 +2709,8 @@ describe('Per-repository overrides', () => {
     // The mirror of the case above. An empty array is not nullish, so leaving
     // it behind keeps denying everyone while the row reads "Inherit" and the
     // hint promises the channel-wide list is back.
+    // （訳）上のケースの鏡像。空配列は nullish（null/undefined）ではないので、残したままだと
+    // 行は「Inherit」と表示され、ヒントもチャネル全体のリストに戻ったと約束しているのに、全員を拒否し続ける。
     const instance = githubInstance({
       '*': { senders: 'allowlist', allowedUsers: ['op'] },
       'qwenlm/qwen-code': { senders: 'allowlist', allowedUsers: [] },
@@ -2676,6 +2732,8 @@ describe('Per-repository overrides', () => {
   it('keeps a typed speaker list when the policy is set back to inherit', () => {
     // The box still shows the list, so keeping it matches what the operator
     // sees; only an empty box means "no per-repository list".
+    // （訳）入力欄にはまだリストが表示されているので、それを保持するのが運用者の見ている内容と一致する。
+    // 入力欄が空のときだけ「リポジトリ単位のリスト無し」を意味する。
     const instance = githubInstance({
       '*': { senders: 'allowlist', allowedUsers: ['op'] },
       'qwenlm/qwen-code': { senders: 'allowlist', allowedUsers: ['alice'] },
@@ -2697,6 +2755,7 @@ describe('Per-repository overrides', () => {
   it('keeps a stored list when the policy moves to an allowlist without editing the text', () => {
     // A row that already carries members must not have them clobbered with []
     // just because the policy moved.
+    // （訳）すでにメンバーを持つ行は、ポリシーが変わったというだけで [] に上書きされてはならない。
     const instance = githubInstance({
       'qwenlm/qwen-code': { senders: 'open', allowedUsers: ['alice'] },
     });
@@ -2713,6 +2772,7 @@ describe('Per-repository overrides', () => {
     });
   });
 
+  // 【補足】requireMention と senders を両方 ''（継承）に戻すと、エントリは空オブジェクトになること。
   it('returns a stored require-mention and policy to inheritance', () => {
     const instance = githubInstance({
       'qwenlm/qwen-code': { requireMention: true, senders: 'open' },
@@ -2731,6 +2791,7 @@ describe('Per-repository overrides', () => {
 
   it('writes a speaker list while the policy stays inherited', () => {
     // The reason the speaker box is shown for an inheriting row at all.
+    // （訳）継承中の行にも発言者リスト欄が表示されている理由そのもの（ポリシーは継承しつつメンバーだけ上書きできる）。
     const instance = githubInstance({
       '*': { senders: 'allowlist', allowedUsers: ['op'] },
       'qwenlm/qwen-code': {},
@@ -2749,6 +2810,7 @@ describe('Per-repository overrides', () => {
     });
   });
 
+  // 【補足】継承ポリシーの行でリストを空にした場合は「誰も許可しない」ではなく、リポジトリ単位リストの削除（継承へ戻す）になること。
   it('drops the per-repository list when an inheriting row is cleared', () => {
     const instance = githubInstance({
       '*': { senders: 'allowlist', allowedUsers: ['op'] },
@@ -2768,6 +2830,7 @@ describe('Per-repository overrides', () => {
     });
   });
 
+  // 【補足】フォームが扱わないキー（dispatchMode / groupHistoryLimit）は、同じエントリの別キーを編集しても消えないこと。
   it('preserves unmodelled keys beside an edited one', () => {
     const instance = githubInstance({
       'qwenlm/qwen-code': { dispatchMode: 'collect', groupHistoryLimit: 25 },
@@ -2794,6 +2857,9 @@ describe('Per-repository overrides', () => {
       // Unmodelled keys on purpose: with only `requireMention` the draft would
       // reproduce the entry even if the save path stopped folding the stored
       // keys, so the case-fold itself would go unwitnessed.
+      // （訳）あえてフォーム対象外のキーを入れている。`requireMention` だけだと、保存経路が保存済みキーの
+      // 大文字小文字の畳み込み（case-fold）をやめても下書きからエントリが再現されてしまい、
+      // 畳み込み自体を検証できなくなるため。
       'QwenLM/Qwen-Code': {
         requireMention: false,
         dispatchMode: 'collect',
@@ -2815,6 +2881,7 @@ describe('Per-repository overrides', () => {
     });
   });
 
+  // 【補足】allowlist から外したリポジトリの上書きエントリは保存時に削除されること。
   it('drops the entry of a repository removed from the allowlist', () => {
     const instance = githubInstance({
       'qwenlm/qwen-code': { requireMention: false },
@@ -2834,6 +2901,9 @@ describe('Per-repository overrides', () => {
     // the edit and the runtime keeps resolving these entries under open and
     // pairing. Rebuilding groups from the stored config would report success
     // while silently restoring the value the operator just changed.
+    // （訳）ポリシーが Allowlist 以外になると行は非表示になるが、下書きには編集が残っており、
+    // 実行時も open や pairing の下でこれらのエントリを解決し続ける。保存済み設定から groups を
+    // 再構築すると、成功と報告しつつ運用者が今変更した値を黙って元に戻してしまう。
     const instance = githubInstance({
       '*': {},
       'acme/widgets': { requireMention: true },
@@ -2852,6 +2922,8 @@ describe('Per-repository overrides', () => {
   it('still drops empty entries when the policy leaves allowlist', () => {
     // Projecting the edits must not start retaining entries that carry nothing:
     // acceptance criterion 9 keeps stored settings, not empty placeholders.
+    // （訳）編集内容を反映する（projection）処理が、何も持たないエントリを残し始めてはならない。
+    // 受け入れ基準 9 が保持を求めているのは保存済みの設定であり、空のプレースホルダーではない。
     const instance = githubInstance({
       '*': {},
       'acme/widgets': {},
@@ -2867,6 +2939,8 @@ describe('Per-repository overrides', () => {
     ).toEqual({ '*': {}, 'qwenlm/qwen-code': { requireMention: true } });
   });
 
+  // 【補足】リポジトリ単位上書きは GitHub/GitLab 専用。チャット系（DingTalk）では groupOverrides を作らず、
+  // グループ ID の大文字小文字も変えずに groups をそのまま往復させること（回帰防止）。
   it('leaves chat platforms reading and writing groups exactly as before', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'chat-bot',
@@ -2878,6 +2952,8 @@ describe('Per-repository overrides', () => {
         // Mixed case on purpose: chat group IDs are case-sensitive, so a
         // lower-cased fixture could not detect the repository case-fold
         // leaking into other platforms.
+        // （訳）あえて大文字混在にしている。チャットのグループ ID は大文字小文字を区別するため、
+        // 小文字だけのフィクスチャではリポジトリ用の case-fold が他プラットフォームに漏れても検出できない。
         groups: { 'Group-A': { requireMention: false } },
       },
       secrets: {},
@@ -2894,6 +2970,8 @@ describe('Per-repository overrides', () => {
     ).toEqual({ 'Group-A': { requireMention: false } });
   });
 
+  // 【補足】repositoryAllowlistIds は allowlist 入力から「実際に許可され得るリポジトリ ID」だけを
+  // 小文字化・重複排除して返す（GitHub では owner/repo 形式以外を除外）。上書き行の一覧表示に使われる。
   it('names only the repositories the allowlist can actually admit', () => {
     expect(
       repositoryAllowlistIds(
@@ -2903,6 +2981,7 @@ describe('Per-repository overrides', () => {
     ).toEqual(['qwenlm/qwen-code', 'acme/widgets']);
   });
 
+  // 【補足】GitLab はサブグループを含む多階層パス（group/sub/project）を許容し、1 セグメントだけのものは除外すること。
   it('names nested GitLab project paths the allowlist can admit', () => {
     expect(
       repositoryAllowlistIds(
@@ -2915,6 +2994,8 @@ describe('Per-repository overrides', () => {
   it('keeps GitHub strict to owner/repo while GitLab accepts nested paths', () => {
     // The same multi-segment id is rejected for GitHub (no repository has that
     // shape) but admitted for GitLab (a project in a subgroup).
+    // （訳）同じ多セグメントの ID でも、GitHub では拒否（その形のリポジトリは存在しない）、
+    // GitLab では許可（サブグループ内のプロジェクト）される。
     expect(repositoryAllowlistIds('owner/repo/extra', 'github')).toEqual([]);
     expect(repositoryAllowlistIds('owner/repo/extra', 'gitlab')).toEqual([
       'owner/repo/extra',
@@ -2924,6 +3005,11 @@ describe('Per-repository overrides', () => {
   // Invariant sweep over stored shapes x single-field edits, run through the
   // real save path. The cases above pin individual decisions; these assert the
   // rules those decisions have to keep holding for shapes nobody enumerated.
+  // （訳）保存済みの形 × 単一フィールド編集の不変条件（invariant）スイープ。実際の保存経路を通して実行する。
+  // 上のケースは個々の判断を固定するもので、こちらは誰も列挙していない形についても
+  // それらの判断が守り続けるべきルールをアサートする。
+  // 【補足】SWEEP_WILDCARD は '*' の設定、SWEEP_SENDERS / USERS / MENTION は各入力欄が取り得る値の候補。
+  // sweepDraft / sweepGroups は「保存済み形 + 任意の行編集」を保存経路に通した結果の groups を返すヘルパー。
   const SWEEP_WILDCARD = {
     senders: 'allowlist',
     allowedUsers: ['op', 'release-bot'],
@@ -2955,6 +3041,9 @@ describe('Per-repository overrides', () => {
 
   // The runtime resolves each key per-repository -> "*" -> built-in, so an
   // absent list is the wildcard's members, not an empty set.
+  // （訳）実行時は各キーを リポジトリ単位 → "*" → 組み込み既定 の順で解決するため、
+  // リストが無いことは空集合ではなく、ワイルドカード（"*"）のメンバーを意味する。
+  // 【補足】sweepAdmits はこの解決規則を模して、保存後のエントリで who が許可されるかを判定する。
   function sweepAdmits(entry: Record<string, unknown>, who: string): boolean {
     const policy =
       (entry['senders'] as string | undefined) ?? SWEEP_WILDCARD.senders;
@@ -2967,6 +3056,7 @@ describe('Per-repository overrides', () => {
     return members.includes(who);
   }
 
+  // 【補足】行を編集しなければ、どの保存済み形も JSON 文字列として完全一致で保存し直されること。
   it('reproduces every stored shape byte-for-byte when the row is untouched', () => {
     const violations: string[] = [];
     for (const [name, stored] of SWEEP_SHAPES) {
@@ -2980,6 +3070,8 @@ describe('Per-repository overrides', () => {
     expect(violations).toEqual([]);
   });
 
+  // 【補足】入力欄が空のときダイアログが出すヒント（「誰も許可しない」or「チャネル全体のリストを継承」）が、
+  // 実際に保存される内容と矛盾しないことを全組み合わせで検証する。
   it('keeps the empty-box hint honest about what the save admits', () => {
     const violations: string[] = [];
     for (const [name, stored] of SWEEP_SHAPES) {
@@ -2988,6 +3080,7 @@ describe('Per-repository overrides', () => {
           for (const mention of SWEEP_MENTION) {
             // The dialog derives the hint from an EMPTY box, so sweep that
             // hypothetical rather than the draft the operator is typing in.
+            // （訳）ダイアログは「空の」入力欄からヒントを導くので、運用者が入力中の下書きではなく、その仮定のケースをスイープする。
             const saved = sweepGroups(stored, {
               requireMention: mention,
               senders,
@@ -3004,6 +3097,8 @@ describe('Per-repository overrides', () => {
               SWEEP_WILDCARD.allowedUsers;
             // Owning a list is what makes the hint say "nobody", so an owned
             // list has to be empty and an absent one has to inherit members.
+            // （訳）ヒントが「誰も許可しない」となるのは自前のリストを持つ場合なので、自前のリストなら空、
+            // リストが無いならメンバーを継承していなければならない。
             if (
               Array.isArray(saved['allowedUsers']) !==
               (members.length === 0)
@@ -3020,6 +3115,9 @@ describe('Per-repository overrides', () => {
     expect(violations).toEqual([]);
   });
 
+  // 【補足】セキュリティ上最重要の不変条件: 行で明示的に求めない限り、許可されるユーザー集合が保存によって広がらないこと。
+  // 保存前に拒否されていた who が保存後に許可されたら、それが「open を選んだ」「名前を入力した」等の
+  // 明示的な拡大操作によるものかを askedWider で判定し、そうでなければ違反として記録する。
   it('never widens the admitted set without the row asking for it', () => {
     const violations: string[] = [];
     for (const [name, stored] of SWEEP_SHAPES) {
@@ -3037,6 +3135,8 @@ describe('Per-repository overrides', () => {
           const after = saved['qwenlm/qwen-code'];
           // Every identity any fixture names: the stored one, the typed ones,
           // and both channel-wide members a silent inheritance would admit.
+          // （訳）フィクスチャに登場するすべての ID: 保存済みのもの、入力されたもの、そして黙って継承した場合に許可される
+          // チャネル全体の 2 メンバー。
           for (const who of ['alice', 'bob', 'op', 'release-bot']) {
             if (sweepAdmits(stored, who) || !sweepAdmits(after, who)) {
               continue;
@@ -3049,6 +3149,9 @@ describe('Per-repository overrides', () => {
               // the channel-wide list, and the row's hint says exactly that. An
               // explicit allowlist is the opposite promise — empty means nobody
               // — so it must never be excused by the list it ended up without.
+              // （訳）継承ポリシーのまま入力欄を空にすると、リポジトリにはチャネル全体のリストが渡り、行のヒントもそう表示する。
+              // 明示 allowlist はその逆の約束（空 = 誰も許可しない）なので、結果的にリストを失ったことを理由に
+              // 拡大が許容されてはならない。
               (users === '' &&
                 after['senders'] !== 'allowlist' &&
                 !Array.isArray(after['allowedUsers']));
@@ -3068,6 +3171,11 @@ describe('Per-repository overrides', () => {
   // The dimension the sweep above missed: it only ever ran under Allowlist. The
   // runtime resolves senders and members without consulting groupPolicy, so the
   // policy a save lands on must not change what a row writes or who it admits.
+  // （訳）上のスイープが見落としていた次元: それは Allowlist ポリシーの下でしか実行していなかった。
+  // 実行時は groupPolicy を参照せずに senders とメンバーを解決するため、保存先のポリシーが何であっても、
+  // 行が書き込む内容や許可する相手が変わってはならない。
+  // 【補足】sweepPolicyGroups は「保存済みポリシー storedPolicy → 保存時ポリシー finalPolicy」の切り替えを
+  // 加えた保存結果を返す。draftOnly は今回の編集で追加された（保存済みエントリの無い）リポジトリ acme/new 用。
   const SWEEP_POLICIES = ['allowlist', 'open', 'pairing', 'disabled'] as const;
 
   function sweepPolicyGroups(
@@ -3090,6 +3198,8 @@ describe('Per-repository overrides', () => {
     if (draftOnly) {
       // A repository typed during this visit: a draft with no stored entry,
       // which is the shape iterating storage alone cannot see.
+      // （訳）今回の訪問中に入力されたリポジトリ: 保存済みエントリの無い下書きで、保存済みデータだけを
+      // 反復しても見えない形。
       draft.allowedGroupIds = 'qwenlm/qwen-code, acme/new';
       draft.groupOverrides['acme/new'] = draftOnly;
     }
@@ -3101,6 +3211,9 @@ describe('Per-repository overrides', () => {
   // An empty entry is membership under Allowlist and carries nothing once the
   // policy leaves it, so the two paths differ in whether they keep the key —
   // never in what it admits.
+  // （訳）空のエントリは Allowlist 下では「メンバーである」印だが、ポリシーが Allowlist でなくなれば何も意味しない。
+  // そのため 2 つの経路はキーを残すかどうかが異なるだけで、許可する対象は決して変わらない。
+  // 【補足】sweepEntry はキーが無い場合を {} として扱い、両経路を同じ土俵で比較できるようにする。
   function sweepEntry(
     groups: Record<string, unknown>,
     repositoryId = 'qwenlm/qwen-code',
@@ -3108,6 +3221,8 @@ describe('Per-repository overrides', () => {
     return (groups[repositoryId] ?? {}) as Record<string, unknown>;
   }
 
+  // 【補足】Allowlist→Allowlist で保存した結果を基準（reference）とし、保存済み/保存時ポリシーを変えても
+  // 既存リポジトリ・新規リポジトリ（acme/new）のエントリ内容が同一であることを総当たりで検証する。
   it('writes the same repository entry whatever policy the save lands on', () => {
     const violations: string[] = [];
     for (const [name, stored] of SWEEP_SHAPES) {
@@ -3158,6 +3273,7 @@ describe('Per-repository overrides', () => {
     expect(violations).toEqual([]);
   });
 
+  // 【補足】行を編集せずポリシーだけを切り替えた保存で、各 ID の許可/拒否が保存前と変わらないこと。
   it('admits the same people after an untouched policy switch', () => {
     const violations: string[] = [];
     const identities = ['alice', 'bob', 'op', 'release-bot'];
@@ -3182,12 +3298,19 @@ describe('Per-repository overrides', () => {
   });
 });
 
+// 【補足】ポリシーが Open / Pairing 等（Allowlist 以外）のときのリポジトリ単位設定の保存。
+// 行が非表示でも実行時には効き続けるので、編集の取りこぼしや意図しないアクセス拡大が無いことを、
+// admits()（実行時の解決規則の模倣）で「誰が許可されるか」まで確認する。
 describe('Repository settings under a non-Allowlist policy', () => {
   // Per-repository senders and members are resolved without consulting
   // groupPolicy (ChannelBase.groupSendersFor / groupAllowedUsersFor), so these
   // entries keep deciding who may drive the agent under open and pairing. Each
   // case asserts the admitted set, not just the saved shape: every one of these
   // paths used to widen a repository while reporting a successful save.
+  // （訳）リポジトリ単位の senders とメンバーは groupPolicy を参照せずに解決される
+  // （ChannelBase.groupSendersFor / groupAllowedUsersFor）ため、これらのエントリは open や pairing の下でも
+  // 誰がエージェントを操作できるかを決め続ける。各ケースは保存された形だけでなく許可される集合をアサートする:
+  // これらの経路はどれも、かつては保存成功と報告しながらリポジトリのアクセスを広げてしまっていた。
   function admits(
     groups: Record<string, unknown>,
     repositoryId: string,
@@ -3232,6 +3355,9 @@ describe('Repository settings under a non-Allowlist policy', () => {
     // The alert tells the operator to switch back to Allowlist to edit a row, so
     // "switch, narrow, switch back, save" is a flow the UI invites. Gating the
     // write on the STORED policy dropped the edit and left the repository open.
+    // （訳）警告表示は行を編集するには Allowlist に戻すよう運用者に促すので、「切り替え→絞り込み→元に戻す→保存」は
+    // UI が誘導する操作フローである。書き込み可否を「保存済み」ポリシーで判定していたため、編集が捨てられ
+    // リポジトリが open のまま残っていた。
     const instance = githubStored(
       { '*': { senders: 'open' }, 'acme/widgets': { senders: 'open' } },
       'open',
@@ -3257,6 +3383,8 @@ describe('Repository settings under a non-Allowlist policy', () => {
   it('keeps a repository added while Allowlist when the save lands on Open', () => {
     // Iterating stored groups alone cannot see a repository that only exists in
     // the draft, so its restriction vanished and it fell back to the wildcard.
+    // （訳）保存済み groups だけを反復すると下書きにしか無いリポジトリが見えないため、その制限が消えて
+    // ワイルドカード（"*"）にフォールバックしていた。
     const instance = githubStored(
       { '*': { senders: 'open' }, 'acme/widgets': {} },
       'allowlist',
@@ -3283,6 +3411,9 @@ describe('Repository settings under a non-Allowlist policy', () => {
     // spelling an edit was meant for. Projecting the last alias's draft onto
     // both turned an alice-only repository open while validation stayed silent,
     // because the conflict check only runs when the final policy is Allowlist.
+    // （訳）下書きは小文字化した ID ごとに 1 エントリしか持たないため、編集がどの綴りに対するものか判別できない。
+    // 最後のエイリアスの下書きを両方に反映すると、alice 専用だったリポジトリが open になるのに検証は何も言わなかった。
+    // 衝突チェックは最終ポリシーが Allowlist のときしか実行されないためである。
     const instance = githubStored(
       {
         '*': { senders: 'allowlist', allowedUsers: ['op'] },
@@ -3301,9 +3432,11 @@ describe('Repository settings under a non-Allowlist policy', () => {
     });
     expect(groups['acme/widgets']).toEqual({ senders: 'open' });
     // The runtime prefers an exact key, and GitHub keeps the repository's case.
+    // （訳）実行時は完全一致するキーを優先し、GitHub はリポジトリ名の大文字小文字を保持する。
     expect(admits(groups, 'Acme/Widgets', 'bob')).toBe(false);
   });
 
+  // 【補足】ポリシーが Allowlist のままなら、大文字小文字違いの衝突エイリアスは従来どおり検証エラー（conflictingRepoAliases）になること。
   it('still refuses the same conflict when the policy stays Allowlist', () => {
     const instance = githubStored(
       {
@@ -3320,6 +3453,7 @@ describe('Repository settings under a non-Allowlist policy', () => {
     });
   });
 
+  // 【補足】非 Allowlist のチャネルを何も編集せず保存したら、groups がキー順を含めて完全一致で再現されること。
   it('reproduces an untouched non-Allowlist channel byte-for-byte', () => {
     const groups = {
       '*': { senders: 'open' },
@@ -3341,6 +3475,10 @@ describe('Repository settings under a non-Allowlist policy', () => {
     // rewrote settings.json on an edit that never touched groups. Admission is
     // the same either way — an absent key and an empty entry both fall through
     // to "*" — which is why this is about the file, not about access.
+    // （訳）このチャネルは一度も allowlist を持たなかったので、保存済みエントリはこの保存で掃除してよい
+    // メンバー印ではない。空のエントリを削除すると、groups に触れていない編集で settings.json が書き換わっていた。
+    // 許可の結果はどちらでも同じ（キーが無いのも空エントリも "*" にフォールスルーする）なので、
+    // これはアクセスの問題ではなくファイル内容の問題である。
     const stored = { '*': { senders: 'open' }, 'acme/widgets': {} };
     const instance = githubStored(structuredClone(stored), 'open');
     const draft = createChannelEditorDraft(GITHUB, instance);
@@ -3355,6 +3493,8 @@ describe('Repository settings under a non-Allowlist policy', () => {
   it('still drops a draft-only repository that carries no settings', () => {
     // Preserving stored empty entries must not materialize new ones: a
     // repository typed into the allowlist with nothing set has no entry to keep.
+    // （訳）保存済みの空エントリを保持することが、新しいエントリの具体化につながってはならない:
+    // 何も設定せず allowlist に入力しただけのリポジトリには、保持すべきエントリが無い。
     const instance = githubStored({ '*': { senders: 'open' } }, 'open');
     const draft = createChannelEditorDraft(GITHUB, instance);
     draft.allowedGroupIds = 'acme/widgets';
@@ -3368,6 +3508,9 @@ describe('Repository settings under a non-Allowlist policy', () => {
     // With only one spelling there is no alias ambiguity, so that exemption
     // does not apply — but an entry the form cannot represent is still not
     // ours to delete. Validation refuses the save and names it instead.
+    // （訳）綴りが 1 つだけならエイリアスの曖昧さは無いので、その例外は当てはまらない。それでもフォームで
+    // 表現できないエントリを勝手に削除してよいわけではない。代わりに検証が保存を拒否し、そのエントリ名を示す。
+    // 【補足】invalidRepositoryGroupEntries はレコード（オブジェクト）でないリポジトリエントリのキー一覧を返す。
     const instance = githubStored(
       {
         '*': { senders: 'allowlist', allowedUsers: ['op'] },
@@ -3391,6 +3534,8 @@ describe('Repository settings under a non-Allowlist policy', () => {
     // The union with the typed allowlist is repository-only: chat group ids are
     // case-sensitive and are not derived from that field once the policy leaves
     // Allowlist.
+    // （訳）入力された allowlist との和集合を取るのはリポジトリ系だけ。チャットのグループ ID は大文字小文字を
+    // 区別し、ポリシーが Allowlist でなくなった後はその欄から導出されない。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'chat-bot',
       config: {
@@ -3420,6 +3565,9 @@ describe('Repository settings under a non-Allowlist policy', () => {
   });
 });
 
+// 【補足】同じリポジトリの大文字小文字違いの 2 つのキー（エイリアス）が食い違う設定を持つ場合の、ポリシー別の扱い。
+// resolveEntry / aliasAdmits は実行時（ChannelBase.groupConfigFor）の解決順を模したヘルパー、
+// aliasSave は「'Acme/Widgets' = upper, 'acme/widgets' = open」の保存済み設定に対し編集・ポリシー変更・検証・保存を行う。
 describe('Conflicting repository aliases across policies', () => {
   // Two spellings of one repository that disagree. The draft keeps a single
   // lower-cased entry, so it cannot say which spelling an edit was meant for,
@@ -3427,6 +3575,10 @@ describe('Conflicting repository aliases across policies', () => {
   // the first case-insensitive match (ChannelBase.groupConfigFor). Both facts
   // are load-bearing: an empty exact entry inherits "*", while deleting it lets
   // the fallback reach a wider alias.
+  // （訳）同じリポジトリの 2 つの綴りが食い違うケース。下書きは小文字化した 1 エントリしか持たないので、
+  // 編集がどちらの綴り向けか判別できない。また実行時はまず完全一致する自身のキーを解決し、無い場合にだけ
+  // 大文字小文字を無視した最初の一致にフォールバックする（ChannelBase.groupConfigFor）。どちらの事実も重要で、
+  // 空の完全一致エントリは "*" を継承するが、それを削除するとフォールバックがより広いエイリアスに届いてしまう。
   const ALIAS_WILDCARD = { senders: 'allowlist', allowedUsers: ['op'] };
   const OPEN_ALIAS = { senders: 'open' };
   const OTHER_POLICIES = ['open', 'pairing', 'disabled'] as const;
@@ -3509,6 +3661,9 @@ describe('Conflicting repository aliases across policies', () => {
     // allowlist. Dropping it as "carrying nothing" hands the repository to the
     // open alias through the case-insensitive fallback, on a save that changed
     // nothing at all.
+    // （訳）完全一致キーがワイルドカードの allowlist を継承するのは、この空エントリがあるから。
+    // 「何も持たない」として削除すると、何も変えていない保存なのに、大文字小文字を無視したフォールバックで
+    // リポジトリが open なエイリアスに渡ってしまう。
     const { errors, groups, stored } = aliasSave({}, 'open', 'open');
 
     expect(errors).toEqual({});
@@ -3525,6 +3680,8 @@ describe('Conflicting repository aliases across policies', () => {
     // The visible row is the canonical id, which shows the open alias. Editing
     // it and switching away used to save successfully while discarding the
     // edit, so the hint's "Empty means nobody" never happened.
+    // （訳）表示される行は正規 ID で、open なエイリアスの内容を表示している。それを編集して Allowlist から
+    // 切り替えると、以前は編集を捨てたまま保存に成功し、ヒントの「空 = 誰も許可しない」が実現されなかった。
     for (const allowedUsers of ['', 'alice']) {
       const { errors } = aliasSave(
         { senders: 'allowlist', allowedUsers: ['alice'] },
@@ -3536,6 +3693,7 @@ describe('Conflicting repository aliases across policies', () => {
     }
   });
 
+  // 【補足】曖昧な行では requireMention の編集だけでも、非 Allowlist への切り替え時に保存を拒否すること。
   it('refuses an edited mention on an ambiguous row too', () => {
     const { errors } = aliasSave(
       { senders: 'allowlist', allowedUsers: ['alice'] },
@@ -3546,6 +3704,7 @@ describe('Conflicting repository aliases across policies', () => {
     expect(errors).toEqual({ groupPolicy: 'conflictingRepoAliases' });
   });
 
+  // 【補足】曖昧な行を編集せずポリシーだけ切り替えた場合は保存を許可し、両方の綴りを保存済みのまま残すこと。
   it('still saves an untouched ambiguous switch and keeps both spellings', () => {
     const { errors, groups, stored } = aliasSave(
       { senders: 'allowlist', allowedUsers: ['alice'] },
@@ -3558,6 +3717,7 @@ describe('Conflicting repository aliases across policies', () => {
     expect(aliasAdmits(groups, 'Acme/Widgets', 'bob')).toBe(false);
   });
 
+  // 【補足】Allowlist のままなら、編集の有無にかかわらず曖昧なエイリアスは allowedGroupIds の検証エラーになること。
   it('still refuses any ambiguous save while the policy is Allowlist', () => {
     const instance = aliasInstance({ senders: 'allowlist' }, 'allowlist');
     const draft = createChannelEditorDraft(GITHUB, instance);
@@ -3573,6 +3733,10 @@ describe('Conflicting repository aliases across policies', () => {
     // it — so this cannot be promised as a no-op. Deleting the entry instead
     // would remove the exact key and let the case-insensitive fallback reach
     // the open alias. Refuse with the entry named, and still do not delete it.
+    // （訳）ストアは変更の有無にかかわらず、すべての保存でレコードでないグループエントリを拒否する
+    // （寛容に扱うのは `groups` 値全体であって、その中のエントリではない）ため、これを no-op（何もしない保存）として
+    // 約束することはできない。かといってエントリを削除すると完全一致キーが消え、大文字小文字を無視した
+    // フォールバックが open なエイリアスに届いてしまう。エントリ名を示して拒否し、それでも削除はしない。
     const { errors, groups, stored } = aliasSave(
       'hand-written-garbage',
       'open',
@@ -3591,6 +3755,8 @@ describe('Conflicting repository aliases across policies', () => {
   it('still drops a non-ambiguous empty entry when the policy leaves Allowlist', () => {
     // The exemption is for aliases the draft cannot tell apart, not for every
     // empty entry: a lone repository returned to inherit must not leave a stub.
+    // （訳）例外は下書きが区別できないエイリアスに対するもので、すべての空エントリが対象ではない:
+    // 単独のリポジトリが継承に戻ったなら、空の残骸（stub）を残してはならない。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
       config: {
@@ -3617,6 +3783,10 @@ describe('Conflicting repository aliases across policies', () => {
   // as the upper spelling, against a fixed open lower spelling, over every
   // stored and final policy. An untouched save must be a no-op and an edited
   // row must be refused — the two failures this path actually shipped.
+  // （訳）これまでのスイープが掛け合わせていなかったエイリアスの次元: 保存済みのあらゆる形を大文字側の綴りとし、
+  // 固定の open な小文字側の綴りと対にして、すべての保存済み/最終ポリシーで試す。未編集の保存は no-op でなければならず、
+  // 編集された行は拒否されなければならない — この経路で実際に出荷されてしまった 2 種類の不具合。
+  // 【補足】noopViolations は「未編集なのに内容・許可が変わった／拒否された」、editViolations は「編集したのに拒否されなかった」を集める。
   it('is a no-op untouched and refuses an edit, for every shape and policy', () => {
     const noopViolations: string[] = [];
     const editViolations: string[] = [];
@@ -3653,6 +3823,8 @@ describe('Conflicting repository aliases across policies', () => {
           // Whether an edit is real depends on the shape: the draft collapses
           // to the open alias, so "choose open" is a no-op for most shapes and
           // must still save. Assert both directions rather than assuming.
+          // （訳）編集が実質的な変更かどうかは形に依存する: 下書きは open なエイリアスに畳まれるので、
+          // 多くの形で「open を選ぶ」は no-op であり、保存できなければならない。決めつけず両方向をアサートする。
           const seeded = createChannelEditorDraft(
             GITHUB,
             aliasInstance(shape, storedPolicy),
@@ -3690,6 +3862,9 @@ describe('Conflicting repository aliases across policies', () => {
   });
 });
 
+// 【補足】retainedRepositorySettings（保存後も効き続けるリポジトリ単位設定の一覧）の検証。ダイアログは
+// ポリシーを Allowlist 以外にして保存するとき、この一覧を運用者に告知する。applies は「今も挙動を変えるか」。
+// announce() は保存済み groups / ポリシーと編集から下書きを作り、その結果を返すヘルパー。
 describe('Retained repository settings announcement', () => {
   function announce(
     storedGroups: Record<string, unknown>,
@@ -3718,6 +3893,8 @@ describe('Retained repository settings announcement', () => {
     // Typing a repository, narrowing its row and switching the policy away
     // writes an entry that keeps deciding who may drive it. Enumerating stored
     // groups named nothing, so the dialog reported success in silence.
+    // （訳）リポジトリを入力して行を絞り込み、ポリシーを切り替えると、誰が操作できるかを決め続けるエントリが書き込まれる。
+    // 保存済み groups だけを列挙すると何も挙がらず、ダイアログは黙って成功を報告していた。
     const named = announce(
       { '*': { senders: 'allowlist', allowedUsers: ['op'] } },
       'allowlist',
@@ -3738,6 +3915,8 @@ describe('Retained repository settings announcement', () => {
   it('does not announce a speaker list the resolved policy makes inert', () => {
     // senderGateFor builds an allowlist only when the resolved policy is
     // allowlist, so an array beside an inherited open policy restricts nobody.
+    // （訳）senderGateFor は解決後のポリシーが allowlist のときだけ allowlist を構築するので、
+    // 継承した open ポリシーの横にある配列は誰も制限しない（applies: false）。
     const named = announce(
       {
         '*': { senders: 'open' },
@@ -3750,6 +3929,7 @@ describe('Retained repository settings announcement', () => {
     expect(named).toEqual([{ repositoryId: 'acme/widgets', applies: false }]);
   });
 
+  // 【補足】フォーム対象外のキーしか無いエントリは、アクセス制御に影響しないので applies: false になること。
   it('does not announce an entry whose only keys are unmodelled', () => {
     const named = announce(
       { '*': { senders: 'open' }, 'acme/widgets': { groupHistoryLimit: 25 } },
@@ -3760,6 +3940,7 @@ describe('Retained repository settings announcement', () => {
     expect(named).toEqual([{ repositoryId: 'acme/widgets', applies: false }]);
   });
 
+  // 【補足】エントリ固有の senders / requireMention が継承値と異なれば applies: true、同じなら false になること。
   it('announces an entry-level policy or mention that still changes behaviour', () => {
     const named = announce(
       {
@@ -3776,15 +3957,19 @@ describe('Retained repository settings announcement', () => {
       { repositoryId: 'acme/policy', applies: true },
       { repositoryId: 'acme/mention', applies: true },
       // Equal to the inherited value, so it changes nothing today.
+      // （訳）継承値と同じなので、現時点では何も変えない。
       { repositoryId: 'acme/same', applies: false },
     ]);
   });
 
+  // 【補足】リポジトリ単位のエントリが無ければ告知は空配列。
   it('announces nothing when the save keeps no repository settings', () => {
     expect(announce({ '*': { senders: 'open' } }, 'open', 'open')).toEqual([]);
   });
 });
 
+// 【補足】GitHub チャネルのポーリング間隔（pollInterval、ミリ秒）フィールド。新規時は未設定のままにする、
+// 数値として保存、空でキー削除、範囲外（0 以下 / 1 日超）の拒否、既存の許容値で無関係な編集を妨げない、を検証する。
 describe('GitHub poll interval', () => {
   const GITHUB_POLLING: DaemonChannelTypeDescriptor = {
     ...GITHUB,
@@ -3825,6 +4010,7 @@ describe('GitHub poll interval', () => {
   it('leaves a new channel unset instead of persisting the descriptor default', () => {
     // The runtime owns the 60-second default. Writing it here would freeze
     // today's value into every channel created from the form.
+    // （訳）60 秒の既定値は実行時側が持つ。ここで書き込むと、フォームから作られた全チャネルに現在の値が固定されてしまう。
     const { draft } = pollingDraft();
 
     expect(draft.values.pollInterval).toBe('');
@@ -3833,6 +4019,7 @@ describe('GitHub poll interval', () => {
     ).not.toHaveProperty('pollInterval');
   });
 
+  // 【補足】保存済みの数値は文字列として下書きに読み込まれ、入力値は数値に変換して保存されること。
   it('reads a stored interval and saves a typed one as a number', () => {
     const { draft, instance } = pollingDraft(30000);
     expect(draft.values.pollInterval).toBe('30000');
@@ -3844,6 +4031,7 @@ describe('GitHub poll interval', () => {
     ).toBe(45000);
   });
 
+  // 【補足】入力欄を空にすると pollInterval キーが削除され、実行時の既定値に戻ること。
   it('clears the key when the input is emptied', () => {
     const { draft, instance } = pollingDraft(30000);
 
@@ -3855,6 +4043,7 @@ describe('GitHub poll interval', () => {
     ).not.toHaveProperty('pollInterval');
   });
 
+  // 【補足】exclusiveMinimum: 0 なので 0 は outOfRange、数値でない文字列は number エラーになること。
   it('rejects a non-positive interval', () => {
     const { draft } = pollingDraft();
 
@@ -3872,6 +4061,8 @@ describe('GitHub poll interval', () => {
   it('rejects an interval above the ceiling that would become a hot loop', () => {
     // Node clamps a timeout above its 32-bit range to 1ms, so "once a month"
     // would poll in a tight loop and burn the API quota.
+    // （訳）Node.js は 32 ビット範囲を超えるタイムアウトを 1ms に丸める（clamp）ため、「月 1 回」のつもりが
+    // 密なループでポーリングし、API のクォータを使い果たしてしまう。
     const { draft } = pollingDraft();
 
     draft.values.pollInterval = '2592000000';
@@ -3888,6 +4079,9 @@ describe('GitHub poll interval', () => {
     // clamps one above the ceiling, so a channel carrying 0, -5 or 300000000
     // works today. Declaring the field must not strand its operator on a
     // setting they never touched — both halves of the range, not just the floor.
+    // （訳）PollingChannelBase は 0 以下の保存値なら 60 秒にフォールバックし、上限超えなら上限に丸めるので、
+    // 0・-5・300000000 を持つチャネルも現状は動作する。フィールドを宣言したことで、運用者が触ってもいない設定のせいで
+    // 保存できなくなってはならない — 下限だけでなく範囲の両端について。
     for (const stored of [0, -5, 300_000_000]) {
       const { draft, instance } = pollingDraft(stored);
       draft.values.useLocalGh = true;
@@ -3902,6 +4096,7 @@ describe('GitHub poll interval', () => {
     }
   });
 
+  // 【補足】ただし運用者が実際に入力した範囲外の値は、既存インスタンスでも拒否すること。
   it('still rejects an out-of-range interval the operator actually typed', () => {
     const { draft, instance } = pollingDraft(30000);
 
@@ -3912,6 +4107,9 @@ describe('GitHub poll interval', () => {
   });
 });
 
+// 【補足】GitHub チャネルのリポジトリイベントフィルター（repoFilterMode: off / allowlist / blocklist と repoFilter リスト）。
+// normalizeRepositoryFilterInput は貼り付けられた URL を owner/repo に短縮・小文字化・重複排除する共有正規化関数で、
+// エディタ（検証）とデーモン（保存）で同じ結果になることが重要。リポジトリ以外の URL を誤って短縮しないことも検証する。
 describe('GitHub repository event filter', () => {
   const REPO_FILTER: DaemonChannelTypeDescriptor = {
     ...GITHUB,
@@ -3956,6 +4154,7 @@ describe('GitHub repository event filter', () => {
   }
 
   describe('normalizeRepositoryFilterInput', () => {
+    // 【補足】github.com のリポジトリ URL（PR などのサブパス付き含む）が owner/repo に短縮され、重複が除かれること。
     it('shortens pasted GitHub web URLs to owner/repo', () => {
       expect(
         normalizeRepositoryFilterInput(
@@ -3972,6 +4171,7 @@ describe('GitHub repository event filter', () => {
         ),
       ).toBe('octo/repo');
       // Without the channel's baseUrl, the same host is not shortenable.
+      // （訳）チャネルの baseUrl が無ければ、同じホストでも短縮できない。
       expect(
         normalizeRepositoryFilterInput(
           'https://ghe.example.com/octo/repo.git/',
@@ -3983,6 +4183,8 @@ describe('GitHub repository event filter', () => {
       // The structural half of the guard: the first two path segments of an
       // arbitrary host are not a repository. Each of these once shortened to
       // a plausible owner/repo that both validators accepted.
+      // （訳）ガードの構造的な半分: 任意のホストのパス先頭 2 セグメントはリポジトリではない。
+      // これらはいずれも、かつてもっともらしい owner/repo に短縮され、両方の検証関数に受け入れられていた。
       const foreign = [
         'https://api.github.com/repos/octo/repo',
         'https://api.github.com/repos/QwenLM/qwen-code/issues/42',
@@ -4001,6 +4203,7 @@ describe('GitHub repository event filter', () => {
       }
     });
 
+    // 【補足】クエリ文字列（?tab=...）やフラグメント（#readme）付きの URL も owner/repo に短縮されること。
     it('shortens URLs carrying a query or fragment', () => {
       expect(
         normalizeRepositoryFilterInput(
@@ -4013,6 +4216,8 @@ describe('GitHub repository event filter', () => {
       // The host gate must not re-admit the channel's own API host: with
       // baseUrl set, a REST URL (the shape `gh api` prints) must pass through
       // for validation to reject, not shorten to `repos/octo` or `api/v3`.
+      // （訳）ホストのゲートがチャネル自身の API ホストを再び許してはならない: baseUrl が設定されていても、
+      // REST の URL（`gh api` が出力する形）は短縮せずにそのまま通し、検証で拒否させる。`repos/octo` や `api/v3` に短縮してはいけない。
       const cases = [
         ['https://api.github.com/repos/octo/repo', 'https://api.github.com'],
         [
@@ -4032,6 +4237,7 @@ describe('GitHub repository event filter', () => {
       }
     });
 
+    // 【補足】文章からコピーした URL の末尾の句読点（. や )）を取り除いて短縮すること。
     it('strips trailing sentence punctuation from a pasted URL', () => {
       expect(
         normalizeRepositoryFilterInput(
@@ -4051,6 +4257,8 @@ describe('GitHub repository event filter', () => {
       // Dropping either baseUrl argument must fail here: the validator would
       // reject the paste while the save path still shortens it (or vice
       // versa) — the editor/daemon divergence the shared normalizer prevents.
+      // （訳）どちらかの baseUrl 引数を落とすとここで失敗しなければならない: 検証関数は貼り付けを拒否するのに保存経路は
+      // 短縮する（あるいはその逆）という、エディタとデーモンの食い違いを共有の正規化関数が防いでいる。
       const instance: DaemonChannelInstanceSnapshot = {
         name: 'my-bot',
         config: {
@@ -4084,6 +4292,9 @@ describe('GitHub repository event filter', () => {
       // once shortened to a plausible-but-nonexistent owner/repo that both
       // validators accepted — fatal under an allowlist. The capitalized
       // variant pins the guard's own lowercasing of the path root.
+      // （訳）検証ラウンドで計測された形に対する回帰防止の固定テスト: これらはいずれも、かつては実在しない
+      // もっともらしい owner/repo に短縮され、両方の検証関数に受け入れられていた — allowlist 下では致命的。
+      // 大文字の変種は、ガード自身がパスの先頭を小文字化していることを固定する。
       const hostile = [
         'https://github.com/orgs/community',
         'https://github.com/Orgs/community',
@@ -4111,6 +4322,9 @@ describe('GitHub repository event filter', () => {
       // A snapshot over every member: removing any root from the set fails
       // here, which the it.each enumeration alone cannot witness (it would
       // simply run one case fewer).
+      // （訳）全メンバーに対するスナップショット: 集合から予約パスを 1 つでも削除するとここで失敗する。
+      // これは it.each の列挙だけでは検出できない（単にケースが 1 つ減って実行されるだけ）。
+      // 【補足】GITHUB_RESERVED_URL_PATHS は github.com 上でリポジトリ所有者名として解釈してはいけない予約パス（orgs, settings など）の集合。
       expect([...GITHUB_RESERVED_URL_PATHS].sort()).toEqual(
         [
           'about',
@@ -4168,6 +4382,7 @@ describe('GitHub repository event filter', () => {
       (root) => {
         // Enumerates the whole guard set so a newly added root is covered the
         // moment it lands, instead of waiting for a hand-picked fixture.
+        // （訳）ガード集合全体を列挙するので、新しく追加された予約パスも手作業でフィクスチャを足すのを待たず、追加した瞬間から網羅される。
         const url = `https://github.com/${root}/some-page`;
         expect(normalizeRepositoryFilterInput(url)).toBe(url);
         expect(
@@ -4180,12 +4395,14 @@ describe('GitHub repository event filter', () => {
       },
     );
 
+    // 【補足】URL でない普通の owner/repo 入力も小文字化・重複排除されること。
     it('lowercases and deduplicates plain entries', () => {
       expect(
         normalizeRepositoryFilterInput('Owner/Repo, owner/repo, other/repo'),
       ).toBe('owner/repo, other/repo');
     });
 
+    // 【補足】正規化関数は不正な入力を捨てずにそのまま返し、どれが不正かは検証関数が示す（空白のみは空文字列）。
     it('passes non-URL entries through for validation to name', () => {
       expect(normalizeRepositoryFilterInput('not-a-repo, a/b')).toBe(
         'not-a-repo, a/b',
@@ -4194,6 +4411,7 @@ describe('GitHub repository event filter', () => {
     });
   });
 
+  // 【補足】フィルターが有効なのは allowlist / blocklist のときだけ（off や未設定は無効）。
   it('isRepoFilterActive only accepts the two list modes', () => {
     expect(isRepoFilterActive('allowlist')).toBe(true);
     expect(isRepoFilterActive('blocklist')).toBe(true);
@@ -4201,6 +4419,7 @@ describe('GitHub repository event filter', () => {
     expect(isRepoFilterActive(undefined)).toBe(false);
   });
 
+  // 【補足】新規作成時もキーの無い既存インスタンスも、フィルターモードの初期値は off になること。
   it('seeds Off for a new draft and for an instance without the keys', () => {
     expect(createChannelEditorDraft(REPO_FILTER).values.repoFilterMode).toBe(
       'off',
@@ -4217,6 +4436,7 @@ describe('GitHub repository event filter', () => {
     ).toBe('off');
   });
 
+  // 【補足】モードが有効なのにリストが空（空白のみ含む）なら repoFilterRequired エラーになること。
   it('requires a non-empty list while a mode is active', () => {
     expect(
       validateChannelEditorDraft(REPO_FILTER, filterDraft('allowlist', ''), []),
@@ -4230,6 +4450,7 @@ describe('GitHub repository event filter', () => {
     ).toEqual({ repoFilter: 'repoFilterRequired' });
   });
 
+  // 【補足】正規化後も owner/repo 形式でないエントリは invalidRepoId になること。
   it('rejects entries that are not owner/repo after normalization', () => {
     expect(
       validateChannelEditorDraft(
@@ -4240,6 +4461,7 @@ describe('GitHub repository event filter', () => {
     ).toEqual({ repoFilter: 'invalidRepoId' });
   });
 
+  // 【補足】PR URL の貼り付けは受け入れ、off のときはリストの内容を検証しないこと。
   it('accepts pasted URLs and ignores the list while off', () => {
     expect(
       validateChannelEditorDraft(
@@ -4257,6 +4479,7 @@ describe('GitHub repository event filter', () => {
     ).toEqual({});
   });
 
+  // 【補足】保存リクエストではリストが正規化済みの配列として送られること。
   it('normalizes the list in the save payload while a mode is active', () => {
     const request = buildChannelUpsertRequest(
       REPO_FILTER,
@@ -4270,6 +4493,8 @@ describe('GitHub repository event filter', () => {
     expect(request.config['repoFilter']).toEqual(['octo/repo', 'other/repo']);
   });
 
+  // 【補足】モードが off の間は、保存済みのリスト（一時的に「駐車」されたもの）を正規化せず保存済みのまま保持すること。
+  // 再び有効化したときに運用者のリストが復元できるようにするため。
   it('keeps a parked list exactly as stored while the mode is off', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'my-bot',

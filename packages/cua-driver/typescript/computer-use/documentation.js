@@ -1,11 +1,20 @@
+// 【補足】このファイルの役割: Node REPL の `js` ツールで LLM に見せる Computer Use ランタイムの説明文を組み立てる。
+// 固定の使い方ガイドに、interface.json（Rust の契約定義から自動生成されたツール一覧）の各ツール説明を連結する。
+// 呼び出し元: runtime.js の createCua() 内 rewriteDocumentation()。Node REPL の kernel
+// （packages/node-repl/src/runtime/kernel.mjs）が `cua` を初回プリロードした直後にも rewriteDocumentation() を呼んで表示する。
+// `with { type: 'json' }` は JSON ファイルを ESM で import するための import 属性（import attributes）構文。
 import manifest from './interface.json' with { type: 'json' };
 
+// 【補足】OS（process.platform の値）ごとの注意書き。未対応 OS ではフォールバック文言が使われる。
 const platformGuidance = {
   darwin: 'macOS: use application names, bundle IDs or absolute application paths.',
   win32: 'Windows: use an exact application name or executable path. Input delivery is managed by the driver.',
   linux: 'Linux: only X11 applications are supported. The server must inherit DISPLAY, XAUTHORITY and desktop accessibility bus variables.',
 };
 
+// 【補足】説明文を 1 つの文字列（改行区切り）として返す。platform はテストで差し替えられるよう引数化されている。
+// manifest.tools の map 部分は、getState/getApp/desktop.* は `cua.` 接頭辞、それ以外は `app.` 接頭辞で
+// メソッド名と説明を 1 行ずつ生成する（スプレッド `...` で配列に展開）。
 export function documentation(platform = process.platform) {
   return [
     'Computer Use JavaScript runtime',

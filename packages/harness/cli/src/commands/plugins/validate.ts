@@ -9,12 +9,21 @@ import chalk from 'chalk';
 import { Command } from '@commander-js/extra-typings';
 import { getErrorMessage, sessionLogger } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen plugins validate <path> [--json] [--strict]` の実装。
+// ローカルのプラグインディレクトリまたはマニフェストを検証し、レポートを表示する。
+// plugins/index.ts から登録され、検証は core の pluginManagement.ts の
+// validatePluginReportForCommand()、整形は formatPluginValidationReport() が行う。
+// 終了コードの意味: 0 = 合格、1 = 検証で不合格（--strict なら警告も不合格）、2 = 検証処理自体の失敗。
+
+// 【補足】strict が true なら警告（warning）が 1 件でもあれば不合格扱いにする。
 interface ValidateArgs {
   path: string;
   json?: boolean;
   strict?: boolean;
 }
 
+// 【補足】validate コマンドの本体。他のコマンドと違い process.exit() せず、終了コードを返す。
+// 呼び出し側（createValidateCommand の action）が exitCli(exitCode) で終了する。
 export async function handleValidate(args: ValidateArgs): Promise<number> {
   const {
     formatPluginValidationReport,
@@ -26,6 +35,8 @@ export async function handleValidate(args: ValidateArgs): Promise<number> {
     const strictRejected = !!args.strict && report.summary.warningCount > 0;
     const exitCode = report.valid && !strictRejected ? 0 : 1;
 
+    // 【補足】JSON モードでは、検証自体が実行できた場合は合否に関係なく ok: true でレポート全体を出す
+    // （合否は report.valid と終了コードで判断する）。schemaVersion は出力形式のバージョン。
     if (json) {
       process.stdout.write(
         JSON.stringify({ schemaVersion: 1, ok: true, report }) + '\n',
@@ -53,6 +64,7 @@ export async function handleValidate(args: ValidateArgs): Promise<number> {
     }
     return exitCode;
   } catch (error) {
+    // 【補足】ここに来るのは検証処理そのものが例外で失敗した場合（パスが読めない等）。終了コードは 2。
     const message = getErrorMessage(error);
     if (json) {
       process.stdout.write(

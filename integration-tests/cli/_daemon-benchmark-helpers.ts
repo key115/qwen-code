@@ -15,6 +15,22 @@
  * Also provides `measureProcessTreeRss` which walks the daemon process tree
  * via the harness's `getRssMB` / `countDescendants` to produce a breakdown
  * of daemon + ACP child + MCP grandchildren RSS.
+ *
+ * 日本語
+ * `qwen-daemon-vs-cli-benchmark.test.ts` から切り出した、ベンチマーク専用のヘルパー群。
+ *
+ * これらの関数は `/usr/bin/time` でプロセスを包み、OS レベルのリソース指標
+ * （ピーク RSS、CPU 時間、コンテキストスイッチ、ページフォルト、ハードウェアカウンタ）を、
+ * CLI のコールドスタートと daemon のライフサイクル計測の両方について取得する。POSIX 専用で、
+ * macOS では `/usr/bin/time -l`、Linux では `/usr/bin/time -v` を使う。
+ *
+ * また `measureProcessTreeRss` も提供する。これはハーネスの `getRssMB` / `countDescendants` を使って
+ * daemon のプロセスツリーをたどり、daemon 本体 + ACP 子プロセス + MCP 孫プロセスの RSS 内訳を求める。
+ *
+ * 【補足】このファイルの役割: 唯一の利用元は integration-tests/cli/qwen-daemon-vs-cli-benchmark.test.ts。
+ * 「毎回 CLI を起動する方式」と「常駐 daemon（qwen serve）方式」のコスト比較に必要な計測値を集める。
+ * daemon 起動の基本部分（トークン・ポート検出・後始末）は _daemon-harness.ts の spawnDaemon とほぼ同じで、
+ * 違いは /usr/bin/time を前置してリソース指標を得る点。
  */
 
 import { spawn, execFileSync } from 'node:child_process';
@@ -40,6 +56,9 @@ const IS_DARWIN = process.platform === 'darwin';
 // ---------------------------------------------------------------------------
 // ProcessResourceMetrics — OS-level resource counters from /usr/bin/time
 // ---------------------------------------------------------------------------
+// ProcessResourceMetrics — /usr/bin/time から得る OS レベルのリソースカウンタ
+// 【補足】各値は取得できない OS・形式では null（例: instructionsRetired / cyclesElapsed は macOS のみ）。
+// CliResult は CLI 1 回分の実行結果（経過時間・終了コード・標準出力/エラー）に上記指標を合わせたもの。
 
 export interface ProcessResourceMetrics {
   peakRssMB: number | null;
@@ -63,6 +82,7 @@ export interface CliResult extends ProcessResourceMetrics {
 // ---------------------------------------------------------------------------
 // ProcessTreeRss — RSS breakdown across daemon process tree
 // ---------------------------------------------------------------------------
+// ProcessTreeRss — daemon のプロセスツリー全体にわたる RSS（常駐メモリ）の内訳（単位 MB）
 
 export interface ProcessTreeRss {
   daemonRssMB: number;
@@ -74,6 +94,10 @@ export interface ProcessTreeRss {
 // ---------------------------------------------------------------------------
 // StartupPhasesResult — CLI startup profiler phase breakdown
 // ---------------------------------------------------------------------------
+// StartupPhasesResult — CLI 起動プロファイラによる起動フェーズの内訳
+// 【補足】moduleLoadMs: プロファイラ開始時点のプロセス稼働時間（≒モジュール読み込み時間）、
+// configInitMs: 設定初期化、mcpSettledMs: 全 MCP サーバー接続の確定、fullStartupMs: 起動全体。
+// 値はプロファイラ（packages/cli/src/utils/startupProfiler.ts）が書くレポートから取り出す。
 
 export interface StartupPhasesResult {
   moduleLoadMs: number | null;
@@ -87,6 +111,12 @@ export interface StartupPhasesResult {
 // ---------------------------------------------------------------------------
 // parseTimeOutput
 // ---------------------------------------------------------------------------
+// parseTimeOutput（/usr/bin/time の出力解析）
+// 【補足】/usr/bin/time が stderr に書く統計を正規表現で取り出す。出力形式が OS で異なるため分岐する。
+// - macOS（-l）: "1.23 real 0.45 user 0.10 sys" の行と "<数値> maximum resident set size"（バイト単位）など。
+// - Linux（-v / GNU time）: "Maximum resident set size (kbytes): <数値>"（KB 単位）など。
+// RSS は小数第 1 位まで丸めた MB に、CPU 時間はミリ秒に変換する。一致しない項目は null のまま残す。
+// Linux では Major/Minor page faults を pageFaults/pageReclaims に対応させている。
 
 export function parseTimeOutput(stderr: string): ProcessResourceMetrics {
   const metrics: ProcessResourceMetrics = {
@@ -161,6 +191,10 @@ export function parseTimeOutput(stderr: string): ProcessResourceMetrics {
 // ---------------------------------------------------------------------------
 // spawnCliWithTime
 // ---------------------------------------------------------------------------
+// spawnCliWithTime（/usr/bin/time 付きで CLI を 1 回実行）
+// 【補足】`/usr/bin/time -l|-v node <CLI バンドル> ...args` を子プロセスとして起動し、終了まで待つ。
+// 戻り値の Promise は失敗でも reject せず、終了コードと出力・指標を含む CliResult で resolve する。
+// env を渡した場合だけ process.env とマージし、undefined なら親の環境をそのまま引き継ぐ（spawn の既定動作）。
 
 export function spawnCliWithTime(
   args: string[],
@@ -201,6 +235,9 @@ export function spawnCliWithTime(
 // ---------------------------------------------------------------------------
 // measureProcessTreeRss
 // ---------------------------------------------------------------------------
+// measureProcessTreeRss（daemon プロセスツリーの RSS 計測）
+// 【補足】daemon 本体、その子の ACP エージェントプロセス群、さらにその子の MCP サーバー群の RSS を合計する。
+// ps で取得できない（終了済みなど）プロセスは getRssMB が NaN を返すので 0 として扱う。
 
 export function measureProcessTreeRss(daemonPid: number): ProcessTreeRss {
   const daemonRss = getRssMB(daemonPid);
@@ -230,6 +267,14 @@ export function measureProcessTreeRss(daemonPid: number): ProcessTreeRss {
 // ---------------------------------------------------------------------------
 // measureCliStartupWithProfiler
 // ---------------------------------------------------------------------------
+// measureCliStartupWithProfiler（起動プロファイラを有効にして CLI 起動を計測）
+// 【補足】手順:
+// 1. ~/.qwen/startup-perf/ の既存ファイル一覧を記録する。
+// 2. QWEN_CODE_PROFILE_STARTUP=1 / QWEN_CODE_PROFILE_STARTUP_OUTER=1 を付けて `qwen -p x` を実行する。
+// 3. 実行後に増えた 1 ファイルをレポートとみなして読み込み、フェーズ別の時間を取り出す。
+// 4. 計測の積み残しを防ぐためレポートを削除する（失敗しても無視）。
+// レポートが無い場合は wall-clock とピーク RSS だけを返す。
+// 【注意】同じホームディレクトリで並行して CLI が起動されると、別プロセスのレポートを拾う可能性がある【推測】。
 
 export async function measureCliStartupWithProfiler(opts?: {
   cwd?: string;
@@ -240,6 +285,7 @@ export async function measureCliStartupWithProfiler(opts?: {
     for (const f of fs.readdirSync(perfDir)) beforeFiles.add(f);
   } catch {
     /* dir might not exist yet */
+    // ディレクトリがまだ存在しないかもしれない（初回実行時）
   }
 
   const result = await spawnCliWithTime(
@@ -281,10 +327,12 @@ export async function measureCliStartupWithProfiler(opts?: {
         fs.unlinkSync(path.join(perfDir, newFile));
       } catch {
         /* best-effort */
+        // ベストエフォート（削除できなくても計測結果には影響しない）
       }
     }
   } catch {
     /* profiler output not available — fall back to wall-clock only */
+    // プロファイラの出力が得られない — wall-clock（実経過時間）だけにフォールバックする
   }
 
   return profileData;
@@ -293,6 +341,12 @@ export async function measureCliStartupWithProfiler(opts?: {
 // ---------------------------------------------------------------------------
 // spawnDaemonWithTime
 // ---------------------------------------------------------------------------
+// spawnDaemonWithTime（/usr/bin/time 付きで daemon を起動）
+// 【補足】`/usr/bin/time node <CLI> serve --port 0 ...` で daemon を起動し、stdout の待受行
+// （LISTENING_LINE_RE）から実際に割り当てられたポートを読み取る。--port 0 は OS に空きポートを選ばせる指定。
+// 戻り値は _daemon-harness.ts の SpawnedDaemon と同じ形に getResourceMetrics() を足したもの。
+// getResourceMetrics() は time が stderr に統計を書く daemon 終了後（dispose 後）に呼ぶ想定。
+// 交差型（SpawnedDaemon & {...}）は Java の継承ではなく「両方のプロパティを持つ型」を表す。
 
 export async function spawnDaemonWithTime(
   opts: SpawnDaemonOptions = {},
@@ -317,6 +371,8 @@ export async function spawnDaemonWithTime(
     opts.workspaceCwd ?? process.cwd(),
     // Benchmarks measure daemon overhead, not the host-load gate; a
     // shared runner's real load must not pause session creation.
+    // ベンチマークが測るのは daemon のオーバーヘッドであり、ホスト負荷によるゲート（受付制御）ではない。
+    // 共有ランナーの実際の負荷でセッション作成が保留されてはならない。
     '--no-load-admission',
     ...extraArgs,
   ];
@@ -340,6 +396,9 @@ export async function spawnDaemonWithTime(
     stderrBuf.value += chunk.toString();
   });
 
+  // 【補足】起動待ちの Promise。次の 3 つのうち最初に起きたもので一度だけ確定する（settled フラグで二重確定を防止）:
+  // (a) stdout に待受行が出た → ポート番号で resolve、(b) 待受前にプロセス終了 → reject、
+  // (c) bootTimeoutMs 経過 → プロセスを SIGTERM してから reject。確定時はリスナーとタイマーを必ず解除する。
   const port = await new Promise<number>((resolve, reject) => {
     let settled = false;
     const cleanup = () => {
@@ -386,6 +445,10 @@ export async function spawnDaemonWithTime(
   const base = `http://127.0.0.1:${port}`;
   const client = new DaemonClient({ baseUrl: base, token });
 
+  // 【補足】後始末。child は /usr/bin/time プロセスなので、その直下の子（= 実際の daemon の node プロセス）を
+  // pgrep -P で探して SIGTERM を送る。time 自身に送ると daemon が残ったり統計が出力されない恐れがあるため。
+  // pgrep が失敗したら time プロセスに SIGTERM。8 秒以内に終了しなければ SIGKILL で強制終了し、
+  // 最後に 200ms 待って OS 側の後片付けを待つ。
   const dispose = async () => {
     if (child.exitCode !== null) return;
     try {
@@ -403,6 +466,7 @@ export async function spawnDaemonWithTime(
           process.kill(pid, 'SIGTERM');
         } catch {
           /* already gone */
+          // すでに終了している
         }
       }
     } catch {
@@ -414,6 +478,7 @@ export async function spawnDaemonWithTime(
           child.kill('SIGKILL');
         } catch {
           /* gone */
+          // すでに終了している
         }
         resolve();
       }, 8_000);

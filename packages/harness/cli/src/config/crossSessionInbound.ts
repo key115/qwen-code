@@ -63,6 +63,15 @@
 // 値が実際にも厳しくなるとは断定できない。
 // そのため `core/messaging/inbound-policy.ts` は、
 // リポジトリ由来の保留を黙って待たせず、利用者に確認する。
+//
+// 【補足】このファイルの役割: 他セッションから届くメッセージ（クロスセッション受信）の扱いを決める
+// 設定 `security.crossSessionInbound`（accept = 受け入れ / hold = 保留 / refuse = 拒否）を、
+// flag・local・user・project の各設定層から決定する。主な呼び出し元は
+// startup/crossSessionMessaging.ts（起動時の受信方針の決定）と ui/commands/peersCommand.ts（`/peers` 表示）。
+// 解決結果の source（'user' | 'repo'）は core/messaging/inbound-policy.ts に渡り、
+// リポジトリ由来の hold かどうかで挙動が変わる。
+// 【補足】上の英語コメント中の `settings.ts:355-361` は、基準コミット時点では
+// getExplicitLoadingPhrasesMode() 付近を指しており、行番号は古くなっている可能性がある【推測】。
 
 import {
   INBOUND_SEVERITY,
@@ -72,6 +81,7 @@ import {
 import type { LoadedSettings, SettingsFile } from './settings.js';
 import type { Settings } from './settingsSchema.js';
 
+// 【補足】設定値として受け付ける文字列。これ以外（型違い・タイプミス）は「未指定」として扱う。
 const VALID_VALUES: readonly string[] = ['accept', 'hold', 'refuse'];
 
 /** Human-facing scope label, used by `/peers` to name the file to edit. */
@@ -82,6 +92,7 @@ export type CrossSessionInboundScope =
   | 'project'
   | 'local';
 
+// 【補足】解決結果。policy（方針）に加えて、どの層・どのファイルから来たかを保持する。
 export interface ResolvedCrossSessionInboundSetting {
   policy: CrossSessionInbound;
   /** Coarse trust class consumed by core for hold attribution. */
@@ -95,6 +106,8 @@ export interface ResolvedCrossSessionInboundSetting {
   path?: string;
 }
 
+// 【補足】1 つの設定層から値を取り出し、有効な値なら CrossSessionInbound 型として返す。
+// `settings?.security?.crossSessionInbound` はオプショナルチェーンで、途中が undefined でも例外にならない。
 function readScope(settings: Settings | undefined): CrossSessionInbound | undefined {
   const value = settings?.security?.crossSessionInbound;
   return typeof value === 'string' && VALID_VALUES.includes(value)
@@ -102,6 +115,9 @@ function readScope(settings: Settings | undefined): CrossSessionInbound | undefi
     : undefined;
 }
 
+// 【補足】設定ファイル 1 つ分を解決結果の形にまとめる。値が無ければ undefined。
+// `...(cond ? { path } : {})` は条件付きでプロパティを追加するスプレッド構文の慣用句
+// （path が無いときはキー自体を作らない）。
 function describe(
   file: SettingsFile | undefined,
   scope: CrossSessionInboundScope,
@@ -143,6 +159,8 @@ export function resolveCrossSessionInbound(
   // 信頼済みのスコープでは、最初に見つかった明示的な設定をそのまま採用する。
   // 他の設定処理と同じく、フラグ、プロジェクトごとの個人設定、
   // ユーザー全体の既定値の順で調べる。
+  // 【補足】local は isTrusted（フォルダーが信頼済み）の場合だけ候補にする。
+  // 第 3 引数の 'user' は「利用者自身の設定」という信頼区分（source）で、project だけが 'repo' になる。
   for (const candidate of [
     describe(loadedSettings.flag, 'flag', 'user'),
     loadedSettings.isTrusted
@@ -158,6 +176,9 @@ export function resolveCrossSessionInbound(
 
   // The repository's shared file: honoured only when strictly more restrictive.
   // リポジトリの共有ファイルは、方針を明確に厳しくする場合だけ採用する。
+  // 【補足】INBOUND_SEVERITY は accept=0 < hold=1 < refuse=2 の厳しさの数値（core/messaging/inbound-policy.ts）。
+  // 例: user が hold、project が accept → project は緩めるので無視され hold のまま。
+  //     user が未指定、project が hold → 仮の基準 accept より厳しいので project の hold を採用。
   const project = describe(loadedSettings.project, 'project', 'repo');
   if (
     project &&

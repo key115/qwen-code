@@ -14,11 +14,17 @@ import {
 } from '@qwen-code/core';
 import type { PluginCliScope } from '@qwen-code/core/plugin-management';
 
+// 【補足】このファイルの役割: `qwen plugins update <plugin> [--scope]` の実装。
+// インストール済みプラグインを、取得元マーケットプレイスの最新版に更新する。
+// plugins/index.ts から登録され、実処理は core の pluginManagement.ts の updatePluginForCommand()。
+// （マーケットプレイス自体の更新は marketplace/update.ts が担当する。）
+
 interface UpdateArgs {
   plugin: string;
   scope: PluginCliScope;
 }
 
+// 【補足】update コマンドの本体。失敗時はエラーメッセージそのものを終了コンテキストに記録する。
 export async function handleUpdate(args: UpdateArgs) {
   const { updatePluginForCommand } = await import(
     '@qwen-code/core/plugin-management'
@@ -49,6 +55,7 @@ export async function handleUpdate(args: UpdateArgs) {
   }
 }
 
+// 【補足】commander の `update` サブコマンド定義。`--scope` の既定値は 'user'。
 export function createUpdateCommand() {
   return new Command('update')
     .description('Update a plugin to the latest version from its marketplace.')

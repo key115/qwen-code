@@ -7,6 +7,10 @@
 
 // File for 'qwen mcp add-json' command
 // 'qwen mcp add-json' コマンドの実装。
+// 【補足】このファイルの役割: `qwen mcp add-json <name> '<json>'` で、JSON 文字列として渡された
+// MCP サーバー設定をそのまま保存する。処理は 3 段階（parseAddJsonConfig → applyAddJsonClientSecret →
+// save.ts の saveNewMcpServer）で、各段階の関数は plugin-commands.ts から外部製品向けにも公開される。
+// 登録元は mcp/index.ts の createMcpCommand()。
 import type { McpCommandOptions } from './options.js';
 import { Command, Option } from '@commander-js/extra-typings';
 import {
@@ -15,6 +19,10 @@ import {
 } from '@qwen-code/core';
 import { saveNewMcpServer } from './save.js';
 
+// 【補足】JSON 文字列を解析し、プレーンなオブジェクトであることだけを確認して MCPServerConfig として返す。
+// フィールドごとのスキーマ検証はここでは行わない（`as MCPServerConfig` は型の主張であり、Java のキャストと違い
+// 実行時チェックはない）。不正な JSON や配列・null の場合は stderr に出して process.exit(1) で終了する。
+// `parsed: unknown` は any と異なり、型を絞り込むまでプロパティにアクセスできない安全な型。
 export async function parseAddJsonConfig(json: string): Promise<MCPServerConfig> {
   let parsed: unknown;
   try {
@@ -66,6 +74,9 @@ export async function applyAddJsonClientSecret(
     typeof oauth?.clientId === 'string' &&
     oauth.clientId.length > 0;
 
+  // 【補足】needsSecret が false なら何もしない。readClientSecret() は動的 import で遅延読み込みする
+  // （utils/clientSecret.ts。MCP_CLIENT_SECRET 環境変数か対話プロンプトから値を得る）。
+  // 取得した値は serverConfig.oauth.clientSecret に書き込む（引数のオブジェクトを直接書き換える副作用あり）。
   if (!needsSecret) return;
 
   const { readClientSecret } = await import('../../utils/clientSecret.js');
@@ -88,6 +99,8 @@ export async function applyAddJsonClientSecret(
   }
 }
 
+// 【補足】Base はアクションを持たない「構文だけ」のコマンド定義。外部製品が `.action()` を自前で付けて
+// 再利用できるよう、createAddJsonCommand()（標準アクション付き）と分けてある。
 export function createMcpAddJsonCommandBase() {
   return new Command('add-json')
     .description('Add a server from a JSON config string')

@@ -2265,7 +2265,7 @@ describe('fetch-pr report assembly', () => {
     ' ctx2',
     '',
   ].join('\n');
-  /** `a.ts`'s section whole; `b.ts` gone. */
+  /** `a.ts`'s section whole; `b.ts` gone. （`a.ts` のセクションは丸ごと残り、`b.ts` は消える。） */
   const NARROWED = [
     'diff --git a/a.ts b/a.ts',
     '--- a/a.ts',
@@ -2286,6 +2286,11 @@ describe('fetch-pr report assembly', () => {
    * The scope the default fixture yields: `a.ts` moved since the anchor, and
    * `b.ts` is a clean source file the widening weighed and passed over — it
    * imports nothing that changed.
+   *
+   * 日本語
+   * 既定のフィクスチャが生むスコープ: `a.ts` はアンカー以降に変更されており、
+   * `b.ts` は拡張（widening）判定で検討されたが除外されたクリーンなソースファ
+   * イル（変更されたものを何も import していない）。
    */
   const SCOPE_A = {
     anchor: ANCHOR,
@@ -2293,7 +2298,7 @@ describe('fetch-pr report assembly', () => {
     interaction: [],
     contextFileCount: 1,
   };
-  /** Anchor at the merge base: the delta is the full range, so both moved. */
+  /** Anchor at the merge base: the delta is the full range, so both moved. （アンカーをマージベースに置いた場合: 差分（delta）は全範囲と同じになるので、両方とも変更扱いになる。） */
   const SCOPE_AB = {
     anchor: BASE,
     deltaFiles: ['a.ts', 'b.ts'],
@@ -2301,7 +2306,7 @@ describe('fetch-pr report assembly', () => {
     contextFileCount: 0,
   };
 
-  /** Serve the delta for `ANCHOR..head` and the full range for `BASE..head`. */
+  /** Serve the delta for `ANCHOR..head` and the full range for `BASE..head`. （`ANCHOR..head` には delta を、`BASE..head` には全範囲の差分を返すようにモックする。） */
   function servesBothRanges(full = FULL_DIFF, delta = DELTA_DIFF) {
     producerMocks.gitRaw.mockImplementation((...args: string[]) =>
       args.includes(`${ANCHOR}..f00df00df00d`)
@@ -2312,7 +2317,7 @@ describe('fetch-pr report assembly', () => {
     );
   }
 
-  /** gitOpt that vouches for ANCHOR as a commit behind the head. */
+  /** gitOpt that vouches for ANCHOR as a commit behind the head. （ANCHOR を「head より前にあるコミット」として保証する gitOpt モックを設定する。） */
   function anchorIsValid() {
     producerMocks.gitOpt.mockImplementation((...args: string[]) =>
       args[0] === 'cat-file' || args[0] === 'merge-base'
@@ -2329,6 +2334,14 @@ describe('fetch-pr report assembly', () => {
    * answers null (exit 1) — a rebased-away GitHub anchor, or an Aone head
    * orphaned by the AGit-Flow amend. One shape, so the tests that refuse
    * it on GitHub and the tests that scope it on Aone cannot drift apart.
+   *
+   * 日本語
+   * 孤立（ORPHANED）アンカーの形。`anchorIsValid` の補集合:
+   * アンカーは存在しコミットに解決されるが、祖先関係の問い合わせはすべて
+   * null（終了コード 1）を返す — GitHub で rebase により消えたアンカーや、
+   * Aone で AGit-Flow の amend により孤立した head がこれに当たる。形を 1
+   * つにまとめることで、GitHub でこれを拒否するテストと Aone
+   * でこれをスコープに使うテストが食い違わないようにしている。
    */
   function serveOrphanShape(): void {
     producerMocks.gitOpt.mockImplementation((...args: string[]) =>
@@ -2348,6 +2361,15 @@ describe('fetch-pr report assembly', () => {
     // `a.ts`'s OLD shape, and (b.ts@head × a.ts@head) is a pairing no round
     // has seen. Left out, that seam retires the moment the ledger certifies
     // this head as the next anchor.
+    //
+    // 日本語
+    // 絞り込み（narrowing）が健全なのは一方向だけ。`b.ts`
+    // はアンカー以降変わっていないので delta の取得には現れず、
+    // 絞り込んだスコープでは b.ts のセクションが落ちる。しかし前回のラウンドは
+    // `a.ts` の「古い」形に対して b.ts を問題なしとしただけで、(b.ts@head ×
+    // a.ts@head) の組み合わせはどのラウンドも見ていない。これを除外したままにす
+    // ると、台帳（ledger）がこの head を次のアンカーとして認定した瞬間に、
+    // その継ぎ目（seam）は誰にも見られないまま退役してしまう。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -2378,6 +2400,11 @@ describe('fetch-pr report assembly', () => {
     });
     // …and the widened file is PUBLISHED, carrying its own full-range hunks:
     // the plan naming it is worth nothing if no chunk holds its diff.
+    //
+    // 日本語
+    // …そして拡張されたファイルは、自身の全範囲ハンクを持ったまま「公開」
+    // （ディスクの diff に書き出し）される。計画（plan）がファイル名を挙げても、
+    // どのチャンクにもその差分が入っていなければ意味がない。
     expect(writtenDiff()).toContain('b/a.ts');
     expect(writtenDiff()).toContain('b/b.ts');
   });
@@ -2401,6 +2428,10 @@ describe('fetch-pr report assembly', () => {
       if (String(path).endsWith('qwen-review-pr-42-prev-ledger.json')) {
         // The previous posted round: round 7, so this round is 8 — past
         // the auto floor's round schedule.
+        //
+        // 日本語
+        // 前回投稿されたラウンドはラウンド 7 なので、今回はラウンド 8 —
+        // 自動フロア（auto floor）のラウンドスケジュールを過ぎている。
         return JSON.stringify({
           round: 7,
           findings: [],
@@ -2418,6 +2449,11 @@ describe('fetch-pr report assembly', () => {
     // The widening is unchanged by the posture: the interaction file
     // re-enters with its full-range section, exactly as on any other
     // incremental round.
+    //
+    // 日本語
+    // 拡張はポスチャ（posture）の影響を受けない: interaction
+    // ファイルは他の増分ラウンドとまったく同じく全範囲のセクションで再び入って
+    // くる。
     expect(report.incremental.scope.interaction).toEqual([
       { path: 'b.ts', importsChanged: ['a.ts'] },
     ]);
@@ -2425,9 +2461,16 @@ describe('fetch-pr report assembly', () => {
     // The recorded round cap prices the territory tier the posture flips
     // to, not the small tier the narrowed sizes would read — while the
     // default wall stays the one those sizes earn: a posture is not a size.
+    //
+    // 日本語
+    // 記録されるラウンド上限は、ポスチャが切り替えた先の territory
+    // 階層の値で決まり、絞り込み後のサイズが示す小さい階層の値ではない。
+    // 一方で既定の締め切り（wall）はそのサイズに応じたままである —
+    // ポスチャはサイズではない。
     expect(report.budget.reverseAuditRounds).toBe(5);
     expect(report.deadlineSeconds).toBe(DEFAULT_DEADLINE_SECONDS.small);
     // …and the capture says so, naming both halves of the narrowed wave.
+    // …そして取得結果もそれを明示し、絞り込まれたウェーブの両半分を名指しする。
     expect(
       producerMocks.writeStderrLine.mock.calls.some((c) =>
         String(c[0]).includes(
@@ -2441,6 +2484,12 @@ describe('fetch-pr report assembly', () => {
   // R1-5): the same record compose and submit read, bound to the same
   // identity axes. Each test plants the CLI's own args record beside a side
   // file that would otherwise resolve the posture.
+  //
+  // 日本語
+  // オペレーターが「記録した」フロアを取得時に復元する処理（#10136 R1-5）:
+  // compose と submit が読むのと同じ記録を、同じ識別軸（identity axes）
+  // に結び付けて読む。各テストは、CLI 自身の args 記録を、
+  // 本来ならポスチャを決めてしまうサイドファイルの隣に置く。
   function postureSideFile(path: unknown): string | null {
     if (String(path).endsWith('qwen-review-pr-42-prev-ledger.json')) {
       return JSON.stringify({
@@ -2472,6 +2521,8 @@ describe('fetch-pr report assembly', () => {
       const side = postureSideFile(path);
       if (side !== null) return side;
       // The session's own record: this PR, posture explicitly off.
+      // セッション自身の記録: この PR について、ポスチャを明示的にオフにしてい
+      // る。
       if (String(path).endsWith('qwen-skill-args-review.txt')) {
         return '42 --severity-floor suggestion';
       }
@@ -2483,6 +2534,11 @@ describe('fetch-pr report assembly', () => {
     // The side file alone would resolve `round`; the record wins, and the
     // round keeps the full shape: no posture, and the interaction file
     // republished in full.
+    //
+    // 日本語
+    // サイドファイルだけなら `round` に解決されるが、記録の方が優先され、
+    // ラウンドは完全な形を保つ: ポスチャなし、interaction
+    // ファイルは全体が再公開される。
     expect(report.incremental.posture).toBeUndefined();
     expect(report.incremental.postureCause).toBeUndefined();
     expect(report.incremental.scope.interaction).toEqual([
@@ -2507,6 +2563,7 @@ describe('fetch-pr report assembly', () => {
         return "import { added } from './a.js';\nadded();\n";
       }
       // Round 2 — years short of the schedule, no streak.
+      // ラウンド 2 — スケジュールには程遠く、連続（streak）もない。
       if (String(path).endsWith('qwen-review-pr-42-prev-ledger.json')) {
         return JSON.stringify({ round: 1, findings: [], posted: 1 });
       }
@@ -2529,6 +2586,13 @@ describe('fetch-pr report assembly', () => {
     // would not bind — the operator's posture-off would be missed and the
     // narrowed shape spent against it. The remote under review carries the
     // host, and the chain reads it.
+    //
+    // 日本語
+    // 記録は GHE ホストを指しているが、この取得には `--host` フラグも GH_HOST
+    // も届かない。`resolveGhHost` だけでは github.com と読まれ記録が結び付かな
+    // い — オペレーターのポスチャオフが見落とされ、それに反して絞り込み形が使
+    // われてしまう。レビュー対象のリモートがホストを持っており、
+    // 解決チェーンはそれを読む。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -2569,6 +2633,10 @@ describe('fetch-pr report assembly', () => {
 
     // The control: the same record with a remote on ANOTHER host does not
     // bind, and the side file resolves the posture — the axis is live.
+    //
+    // 日本語
+    // 対照実験: 同じ記録でも、リモートが「別の」ホストなら結び付かず、
+    // サイドファイルがポスチャを決める — この軸が実際に効いていることを示す。
     producerMocks.git.mockImplementation((...args: string[]) =>
       args[0] === 'rev-parse'
         ? 'f00df00df00d'
@@ -2593,6 +2661,15 @@ describe('fetch-pr report assembly', () => {
     // its own right, must republish whole and must still roster the three
     // agents that read it from the worktree. They are the only auditors of
     // hunks a backward base move smuggles into a full-range slice.
+    //
+    // 日本語
+    // fix-audit のロスター（担当エージェント一覧）は territory
+    // のファンアウトだが、ファイル全体を読む不変条件エージェントは残り、
+    // 重さ（heaviness）は公開されたスライスから分類される。
+    // したがって拡張で再び取り込まれた、それ自体が重いまだクリーンなファイルは、
+    // 全体が再公開され、ワークツリーから読む 3 エージェントを引き続きロスターに
+    // 含めなければならない。base が後ろに動いたことで全範囲スライスに紛れ込むハ
+    // ンクを監査できるのは、彼らだけだからだ。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -2613,10 +2690,12 @@ describe('fetch-pr report assembly', () => {
       '--- a/b.ts',
       '+++ b/b.ts',
       // Hunk on the seam (the import + its one use)…
+      // 継ぎ目上のハンク（import とその 1 回の使用）…
       '@@ -1,1 +1,2 @@',
       " import { added } from './a.js';",
       '+added();',
       // …and a heavy hunk far from it. Full-range changedLines = 801.
+      // …そこから離れた重いハンク。全範囲の changedLines = 801。
       '@@ -100,2 +101,802 @@',
       ' ctx',
       ...heavyBulk,
@@ -2625,6 +2704,10 @@ describe('fetch-pr report assembly', () => {
     ].join('\n');
     // fileLines 1102 — preLines = 1102 - 801 = 301 clears the heavy bar's
     // pre-image floor beside the 801 changed lines.
+    //
+    // 日本語
+    // fileLines 1102 — preLines = 1102 - 801 = 301 なので、801
+    // 変更行と並んで重い判定の変更前行数フロアを満たす。
     const B_SOURCE =
       "import { added } from './a.js';\nadded();\n" +
       Array.from({ length: 1100 }, (_, i) => `filler ${i}`).join('\n');
@@ -2632,6 +2715,11 @@ describe('fetch-pr report assembly', () => {
     // The plan report resolves post-image line counts via `git show
     // <sha>:<path>` — serve b.ts's content there too, or the plan sees a
     // zero-line file and classifies it non-heavy whatever the bound did.
+    //
+    // 日本語
+    // plan レポートは変更後の行数を `git show <sha>:<path>` で解決する —
+    // そこでも b.ts の内容を返さないと、plan は 0 行のファイルとみなし、
+    // 境界がどうであれ非重量と分類してしまう。
     producerMocks.gitRaw.mockImplementation((...args: string[]) =>
       args[0] === 'show' && args[1] === 'f00df00df00d:b.ts'
         ? Buffer.from(B_SOURCE)
@@ -2673,6 +2761,10 @@ describe('fetch-pr report assembly', () => {
     expect(diff).toContain('+heavy 799');
     // The plan classifies it heavy from the published slice, and the roster
     // requires the whole-file invariant agents for it.
+    //
+    // 日本語
+    // plan は公開スライスから b.ts を重いと分類し、ロスターはそれに対してファイ
+    // ル全体を読む不変条件エージェントを要求する。
     const b = (report.files as Array<{ path: string; heavy: boolean }>).find(
       (f) => f.path === 'b.ts',
     );
@@ -2691,6 +2783,16 @@ describe('fetch-pr report assembly', () => {
     // symlink the PR planted keeps the path lexically inside while its real
     // location is outside, and what the reader returns is content-derived and
     // lands in `scope.interaction` in the published report.
+    //
+    // 日本語
+    // これは配線（wiring）の検証であってルールそのものではない —
+    // `worktree-reader.test.ts` が、カーネルが実際にパス解決を行う実ファイルシ
+    // ステム上でルールを証明している。ここで固定するのは、`fetch-pr`
+    // が封じ込め（contained）リーダーを「経由して」ワークツリーに到達すること。
+    // `lstat` は最後の構成要素しか見ないので、PR が仕込んだ中間のシンボリックリ
+    // ンクがあると、パスは字句上は内側のまま実体は外側を指せる。
+    // リーダーが返す内容はその内容から導かれ、公開レポートの
+    // `scope.interaction` に入る。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -2703,10 +2805,16 @@ describe('fetch-pr report assembly', () => {
     });
     // `b.ts` is reached through a symlinked ancestor: lexically inside,
     // really outside.
+    //
+    // 日本語
+    // `b.ts` はシンボリックリンクされた祖先ディレクトリ経由で到達される:
+    // 字句上は内側、実体は外側。
     producerMocks.realpathSync.mockImplementation((path?: unknown) =>
       String(path).endsWith('b.ts') ? '/elsewhere/victim.ts' : String(path),
     );
     // The edge EXISTS in the content this serves — only containment stops it.
+    // 提供する内容にはエッジ（依存関係）が「存在する」— それを止めるのは封じ込
+    // めだけ。
     producerMocks.readFileSync.mockImplementation((path?: unknown) => {
       if (String(path).endsWith('b.ts')) return "import './a.js';\n";
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
@@ -2728,6 +2836,16 @@ describe('fetch-pr report assembly', () => {
     // and every later review of the PR hangs identically. The reader lstats
     // first: anything not a regular file is unreadable, contributes no edge,
     // and the round keeps the unwidened floor.
+    //
+    // 日本語
+    // 拡張処理のリーダーには PR 自身が名指ししたパスが渡されるので、
+    // 仕込まれたシンボリックリンクや FIFO がそこに届く。FIFO
+    // を開くと同期読み込みが永遠にブロックし、/dev/zero のようなデバイスは
+    // SIGKILL までバッファを膨らませる — どちらも例外を投げないので、
+    // ワークツリーのリース（lease）を解放する catch が走らず、その PR
+    // の以降のレビューもすべて同じようにハングする。リーダーは先に lstat し、
+    // 通常ファイル以外は読めないものとして扱い、エッジを生まず、
+    // ラウンドは拡張なしのフロアを維持する。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -2740,6 +2858,10 @@ describe('fetch-pr report assembly', () => {
     });
     // The edge b.ts -> a.ts EXISTS in the content this serves — a reader
     // that skipped the lstat gate would find it and publish the section.
+    //
+    // 日本語
+    // 提供する内容にはエッジ b.ts -> a.ts が「存在する」— lstat
+    // のゲートを飛ばすリーダーならそれを見つけてセクションを公開してしまう。
     producerMocks.readFileSync.mockImplementation((path?: unknown) => {
       if (String(path).endsWith('b.ts')) return "import './a.js';\n";
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
@@ -2763,6 +2885,11 @@ describe('fetch-pr report assembly', () => {
     // The gate refused b.ts BEFORE any read: no readFileSync call asked for
     // it. A gateless mutant reads the served edge and the two assertions
     // above flip.
+    //
+    // 日本語
+    // ゲートは読み込みの「前に」b.ts を拒否した: readFileSync の呼び出しで
+    // b.ts を求めたものはない。ゲートのないミュータントなら提供されたエッジを読
+    // み、上の 2 つのアサーションが反転する。
     expect(
       producerMocks.readFileSync.mock.calls.some((c) =>
         String(c[0]).endsWith('b.ts'),
@@ -2781,6 +2908,12 @@ describe('fetch-pr report assembly', () => {
     // on the tiny delta: the flag's absence below is what kills the mutant
     // that keys the collapse ratio (or emptyDiff) on the PUBLISHED delta
     // instead of on fullText.
+    //
+    // 日本語
+    // ゲートなしの折りたたみ（collapse）比率なら小さな delta
+    // で発火してしまうほど大きな公表統計値（advertised stat）を返す:
+    // 下でフラグが無いことを確認することで、折りたたみ比率（あるいは emptyDiff）
+    // を fullText ではなく「公開された」delta から計算するミュータントを殺す。
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
         headRefName: 'feat/x',
@@ -2806,12 +2939,24 @@ describe('fetch-pr report assembly', () => {
     // the report describes hands every agent a diff whose chunks and
     // diffBase advertise something else — the same mismatch class as the
     // diffPath leak this PR shipped and fixed.
+    //
+    // 日本語
+    // レポートだけでなく「ディスク上」のペイロードも確認する:
+    // レポートが記述するテキストと対応しない書き込みは、チャンクや diffBase
+    // が別のものを示す diff を全エージェントに渡すことになる — この PR
+    // で一度出荷して修正した diffPath 漏れと同じ種類の不一致。
     expect(writtenDiff()).toBe(NARROWED);
     expect(report.diffPathAbsolute).toBe(resolve(report.diffPath as string));
     // …and the recorded identity is over that payload. `fullText` is in scope
     // at the same call site and is a `string` too: recorded over it, the
     // coverage reader reports drift on every incremental round of a plan
     // nothing touched.
+    //
+    // 日本語
+    // …そして記録される識別値（ハッシュ）はそのペイロードに対するもの。
+    // `fullText` も同じ呼び出し箇所でスコープ内にあり `string` 型でもある:
+    // それに対して記録すると、カバレッジリーダーは何も変わっていない plan
+    // の増分ラウンドごとにドリフトを報告してしまう。
     const narrowedSha = createHash('sha256')
       .update(NARROWED, 'utf8')
       .digest('hex');
@@ -2821,6 +2966,10 @@ describe('fetch-pr report assembly', () => {
     ).toBe(narrowedSha);
     // …and the PLAN is the delta's, not the full range's: a re-plan over
     // fullText would pair a 200-line plan with an 8-line published diff.
+    //
+    // 日本語
+    // …そして「plan」も全範囲ではなく delta のもの: fullText で再計画すると、
+    // 200 行の plan と 8 行の公開 diff が組になってしまう。
     expect(report.diffLines).toBe(NARROWED.trimEnd().split('\n').length);
     const narrowedSrcDiffLines = buildDiffPlan(NARROWED).srcDiffLines;
     const fullSrcDiffLines = buildDiffPlan(FULL_DIFF).srcDiffLines;
@@ -2831,10 +2980,21 @@ describe('fetch-pr report assembly', () => {
     // The probe wiring, pinned by invocation shape: a transposed
     // --is-ancestor operand pair would refuse every valid anchor while every
     // content-agnostic mock stayed green (measured by the review's mutant).
+    //
+    // 日本語
+    // プローブの配線を呼び出し形で固定する: --is-ancestor
+    // のオペランドの順序が入れ替わると有効なアンカーをすべて拒否するが、
+    // 内容を見ないモックはすべて緑のままになる（レビューのミュータントで実測済
+    // み）。
     const gitOptCalls = producerMocks.gitOpt.mock.calls;
     // Bare sha, no `^{commit}` peel: with the peel real git answers an
     // unknown-but-well-formed sha with 128 rather than 1, which made the
     // definitive-absent branch unreachable.
+    //
+    // 日本語
+    // `^{commit}` の剥がし（peel）なしの素の sha: peel 付きだと、実際の git
+    // は未知だが形式上正しい sha に対して 1 ではなく 128 を返すため、
+    // 「確定的に存在しない」分岐に到達できなくなっていた。
     expect(gitOptCalls).toContainEqual(['cat-file', '-e', ANCHOR]);
     expect(gitOptCalls).toContainEqual([
       'merge-base',
@@ -2844,6 +3004,8 @@ describe('fetch-pr report assembly', () => {
     ]);
     expect(gitOptCalls).toContainEqual(['rev-parse', `${ANCHOR}^{commit}`]);
     // ...and the merge-base clamp: anchor at or after the base.
+    // ...そしてマージベースのクランプ: アンカーはベースと同じかそれより後でなけ
+    // ればならない。
     expect(gitOptCalls).toContainEqual([
       'merge-base',
       '--is-ancestor',
@@ -2862,6 +3024,18 @@ describe('fetch-pr report assembly', () => {
     // `{{model}}` interpolates the BARE `config.getModel()` while every
     // identity the CLI writes is provider-qualified, so two providers
     // exposing one model name passed each other's gate.
+    //
+    // 日本語
+    // 「この sha までクリーン」は記録された識別（identity）の判定であり、
+    // このコマンドはアンカーを「履歴」に対して検証するだけで、
+    // 誰が認定したかは見ない — そのため別モデルのアンカーは祖先関係としては完
+    // 全に正しく、それでもレビューしていないコードを越えてラウンドのスコープを
+    // 決めてしまう。
+    //
+    // ゲートがここにあるのは、プロンプト文言で実装したどの版も誤っていたからだ:
+    // `{{model}}` は素の `config.getModel()` を埋め込むが、CLI
+    // が書く識別はすべてプロバイダー修飾付きなので、同じモデル名を公開する 2
+    // つのプロバイダーが互いのゲートを通過できてしまっていた。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -2870,6 +3044,8 @@ describe('fetch-pr report assembly', () => {
     servesBothRanges();
 
     // Same model NAME, different provider — the case the digest exists for.
+    // モデル「名」は同じでプロバイダーが違う — ダイジェストが存在する理由とな
+    // るケース。
     const other = await reportFor({
       since: ANCHOR,
       sinceModel: 'fixture-model@9f8e7d6c',
@@ -2880,16 +3056,23 @@ describe('fetch-pr report assembly', () => {
       reason: 'cross-model-anchor',
     });
     // Refused before the history was consulted at all: no probe ran for it.
+    // 履歴を一切参照する前に拒否された: このアンカーに対してプローブは走ってい
+    // ない。
     expect(producerMocks.gitOpt.mock.calls).not.toContainEqual([
       'cat-file',
       '-e',
       ANCHOR,
     ]);
     // The round still reviews — the full range.
+    // それでもラウンドはレビューを行う — 全範囲で。
     expect(other.diffPath).not.toBeNull();
 
     // An anchor nobody certified (a cache written before the field) is a
     // mismatch, not a pass.
+    //
+    // 日本語
+    // 誰も認定していないアンカー（フィールド導入前に書かれたキャッシュ）
+    // は不一致であって、合格ではない。
     expect(
       (await reportFor({ since: ANCHOR, sinceModel: undefined })).incremental,
     ).toEqual({
@@ -2900,6 +3083,10 @@ describe('fetch-pr report assembly', () => {
 
     // …and the matching identity scopes, which is what makes the refusals
     // above about the gate rather than about the anchor.
+    //
+    // 日本語
+    // …そして識別が一致すればスコープが効く。これにより、
+    // 上の拒否がアンカーではなくゲートによるものだと示される。
     expect((await reportFor({ since: ANCHOR })).incremental).toEqual({
       since: ANCHOR,
       effective: true,
@@ -2915,11 +3102,19 @@ describe('fetch-pr report assembly', () => {
     // ruling must scope from what rev-parse RESOLVED, not from the string
     // that came in: the delta capture is keyed on the resolved sha, where
     // an abbreviation is ambiguous once the repo grows.
+    //
+    // 日本語
+    // 1 往復で 2 つの検証を行う。yargs は繰り返されたフラグを配列にまとめ（リカ
+    // バリーフローがそれを生む）、配列は "shaA,shaB" に文字列化されるので、16
+    // 進ゲートが git プローブ 0 回で拒否する。また判定は、
+    // 入ってきた文字列ではなく rev-parse が「解決した」値からスコープを決めなけ
+    // ればならない: delta の取得は解決済み sha をキーにしており、
+    // リポジトリが育つと短縮形は曖昧になるからだ。
     producerMocks.gitOpt.mockImplementation((...args: string[]) =>
       args[0] === 'cat-file' || args[0] === 'merge-base'
         ? ''
         : args[0] === 'rev-parse'
-          ? ANCHOR // the full sha for the abbreviation
+          ? ANCHOR // the full sha for the abbreviation （短縮形に対応する完全な sha）
           : null,
     );
     producerMocks.resolveMergeBase.mockReturnValue({
@@ -2935,6 +3130,7 @@ describe('fetch-pr report assembly', () => {
       diffBase: BASE,
     });
     // The probes ran against the LAST value, not the first or the join.
+    // プローブは最初の値や連結値ではなく「最後の」値に対して実行された。
     expect(producerMocks.gitOpt.mock.calls).toContainEqual([
       'cat-file',
       '-e',
@@ -2950,6 +3146,16 @@ describe('fetch-pr report assembly', () => {
     // published full range is empty (so the skill stops and recommends
     // close-as-superseded instead of reviewing hunks GitHub's empty PR diff
     // does not contain, where one anchored comment 422s the whole review).
+    //
+    // 日本語
+    // ラウンドの間に PR が折りたたまれた（revert、あるいは作業が別の経路でベー
+    // スに取り込まれた）: 全範囲は空だが `anchor..head` は空でない。
+    // 両方のガードが発火し、どちらも重要 — delta のハンクは PR の diff
+    // に含まれない（だからアンカーはスコープに使われず拒否される）、
+    // そして公開される全範囲は空（だからスキルは停止し、GitHub の空の PR diff
+    // に存在しないハンクをレビューする代わりに superseded
+    // としてのクローズを勧める。そうしたハンクに 1 つでもコメントを付けるとレビ
+    // ュー全体が 422 になる）。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -2965,6 +3171,11 @@ describe('fetch-pr report assembly', () => {
     });
     // A base resolved from a possibly stale local ref cannot rule it — the
     // same fail-closed conjunct the text path has always had.
+    //
+    // 日本語
+    // 古いかもしれないローカル ref から解決したベースでは判定できない —
+    // テキスト経路が以前から持っているのと同じフェイルクローズ（fail-closed）
+    // の条件。
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
       baseFetchFailed: true,
@@ -2981,6 +3192,15 @@ describe('fetch-pr report assembly', () => {
     // The scope is assembled from the PR's own diff either way, so a
     // comment anchored on any hunk of it is a comment on a line GitHub's
     // PR diff displays.
+    //
+    // 日本語
+    // 「フィードバックに従い元に戻す」コミットは、前回ラウンドの行の一部をベー
+    // スの内容に戻す: その行は `anchor..head` では変更ありで、`base..head`
+    // では変更なしになる。祖先関係からは見えない（アンカーは正当な祖先）し、
+    // revert のハンクを裏付ける全範囲ハンクも無いので、結合（join）
+    // はフェイルクローズしてセクションを丸ごと公開する。いずれにしてもスコープ
+    // は PR 自身の diff から組み立てられるので、その任意のハンクに付けたコメン
+    // トは GitHub の PR diff に表示される行へのコメントになる。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3006,15 +3226,30 @@ describe('fetch-pr report assembly', () => {
     // The round reviews the PR's own diff — and the FILE agents read must
     // be that diff, never the delta: a publish left at capture time would
     // hand them hunks GitHub's PR diff does not display.
+    //
+    // 日本語
+    // ラウンドは PR 自身の diff をレビューする — そしてエージェントが読む「フ
+    // ァイル」もその diff でなければならず、delta であってはならない:
+    // 取得時点の公開物が残っていると、GitHub の PR diff に表示されないハンクを
+    // 渡してしまう。
     expect(report.diffPath).not.toBeNull();
     expect(report.diffLines).toBeGreaterThan(0);
     expect(writtenDiff()).toBe(NARROWED);
     // `a.ts`'s section ENTIRE — the revert's own hunks are absent because the
     // PR's diff never displays them, which is exactly why they are not
     // reviewable. `b.ts`, untouched this round, is what the narrowing drops.
+    //
+    // 日本語
+    // `a.ts` のセクションは「全体」— revert 自身のハンクは PR の diff
+    // に一度も表示されないので存在せず、だからこそレビュー対象にならない。
+    // 今回触られていない `b.ts` が、絞り込みで落とされるもの。
     expect(writtenDiff()).not.toContain('b.ts');
     // `read_file` rejects a relative path, so every agent dereferences this
     // one — a relative leak fails the whole fan-out.
+    //
+    // 日本語
+    // `read_file` は相対パスを拒否するので、全エージェントはこの絶対パスを参照
+    // する — 相対パスが漏れるとファンアウト全体が失敗する。
     expect(report.diffPathAbsolute).toBe(resolve(report.diffPath as string));
   });
 
@@ -3024,6 +3259,13 @@ describe('fetch-pr report assembly', () => {
     // would scope with the oracle never run — the fail-open shape the guard
     // exists to refuse. Distinct from the base-FREE shape, where there is no
     // PR diff to be contained in.
+    //
+    // 日本語
+    // ベースは解決「できた」がその取得が例外を投げた（--since
+    // が想定している大きく長寿命の PR での 120 秒の git タイムアウト）。ここで
+    // delta を公開すると、オラクル（判定役）が一度も走らないままスコープが決ま
+    // る — ガードが拒否するために存在するフェイルオープン（fail-open）の形。
+    // PR diff がそもそも無いベース無しの形とは別物。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3037,6 +3279,12 @@ describe('fetch-pr report assembly', () => {
     // The reason names the CAUSE and keeps naming it: the capture threw.
     // Whether a plan exists is `diffPath`, reported separately — one field
     // meaning both is what used to rename this into the retryable class.
+    //
+    // 日本語
+    // 理由は「原因」を名指しし、名指しし続ける: 取得が例外を投げた。plan
+    // が存在するかどうかは別に報告される `diffPath` で表す — 1
+    // つのフィールドで両方を意味させていたことが、これを再試行可能クラスに改名
+    // してしまう原因だった。
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: false,
@@ -3047,6 +3295,12 @@ describe('fetch-pr report assembly', () => {
     // wrongful write a fail-open producer can produce here is the delta it
     // did receive — a NARROWED cannot exist, because narrowing assembles
     // from the full capture, which threw.
+    //
+    // 日本語
+    // 理由以外にここで固定するのは「何も書かれなかった」こと。
+    // フェイルオープンなプロデューサーがここで誤って書けるのは受け取った delta
+    // だけ — 絞り込みは全範囲の取得から組み立てるが、それが例外を投げたので
+    // NARROWED は存在し得ない。
     expect(writtenDiff()).toBeNull();
     expect(
       producerMocks.writeStderrLine.mock.calls
@@ -3060,6 +3314,12 @@ describe('fetch-pr report assembly', () => {
     // "containment disproved" and "containment unruleable" is gone with it: a
     // delta the parser cannot read yields no ranges, nothing overlaps, and the
     // round keeps the full range under the one reason that names that.
+    //
+    // 日本語
+    // もはや「使えなくなるオラクル」は無いので、「封じ込めが否定された」
+    // と「封じ込めを判定できない」の古い区別もなくなった: パーサーが読めない
+    // delta は範囲を生まず、何も重ならず、ラウンドはそれを示す 1
+    // つの理由のもとで全範囲を維持する。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3068,6 +3328,11 @@ describe('fetch-pr report assembly', () => {
     // Not a diff at all — the state where the oracle genuinely cannot rule
     // (a capture that returned an error stream, say). Path shapes that used
     // to land here are handled by the shared parser now.
+    //
+    // 日本語
+    // そもそも diff ではない — オラクルが本当に判定できない状態（例えばエラー
+    // ストリームを返した取得）。以前ここに来ていたパス形状は、
+    // 現在は共有パーサーで処理される。
     const UNPARSEABLE = 'fatal: bad revision\nnoise\n';
     servesBothRanges(FULL_DIFF, UNPARSEABLE);
     const report = await reportFor({ since: ANCHOR });
@@ -3077,6 +3342,7 @@ describe('fetch-pr report assembly', () => {
       reason: 'nothing-to-narrow',
     });
     // …and the round still reviews the PR's own diff.
+    // …そしてラウンドは引き続き PR 自身の diff をレビューする。
     expect(writtenDiff()).toBe(FULL_DIFF);
   });
 
@@ -3084,6 +3350,12 @@ describe('fetch-pr report assembly', () => {
     // The handler wiring of `{sha, fetchFailed}`, which the unit-level
     // describe cannot pin: a call site passing `fetchFailed: false` (or
     // dropping the argument) silences the clamp with no red test.
+    //
+    // 日本語
+    // ハンドラーが `{sha, fetchFailed}` をどう渡すかの配線。ユニットレベルの
+    // describe ではこれを固定できない: 呼び出し側が `fetchFailed: false`
+    // を渡す（あるいは引数を落とす）と、テストが赤にならないままクランプが無効
+    // 化される。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3109,6 +3381,17 @@ describe('fetch-pr report assembly', () => {
     //
     // The fetch FAILED: infrastructure, and the re-run re-runs the component
     // that failed, so the reason must be the retryable one.
+    //
+    // 日本語
+    // 以前は、delta 範囲にはベースが不要という理屈で、ベースが全く無くてもスコ
+    // ープを決めていた。取得についての理屈は正しいが、「スコープ」
+    // についての理屈は誤り — PR diff が無ければ絞り込む元が無い。ただし
+    // `mergeBaseSha === null` には 2 つの原因があり、再試行可能なのは片方だけ。
+    // これは SKILL.md のリカバリー段落が既に区別しているもので、
+    // このテストの組がコードにそれを守らせる。
+    //
+    // フェッチが「失敗した」: インフラの問題であり、再実行すれば失敗した部分が
+    // 再実行されるので、理由は再試行可能なものでなければならない。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: null,
@@ -3126,6 +3409,12 @@ describe('fetch-pr report assembly', () => {
     // unrelated-history PR. Nothing threw, and a re-run reproduces it exactly,
     // so the reason is the deterministic one and the recovery flow must not
     // spend a re-run on it.
+    //
+    // 日本語
+    // フェッチは「成功」し、`git merge-base` が共通祖先を見つけなかった —
+    // 履歴が無関係な PR。何も例外を投げておらず、再実行しても全く同じ結果になる
+    // ので、理由は確定的（deterministic）なものであり、リカバリーフローは再実行
+    // を費やしてはならない。
     vi.clearAllMocks();
     producerMocks.writeFileSync.mockImplementation(() => undefined);
     anchorIsValid();
@@ -3146,6 +3435,12 @@ describe('fetch-pr report assembly', () => {
     // command already tells agents to fall back to running `git diff`
     // themselves. The reason is what differs, and it is what the recovery
     // flow acts on.
+    //
+    // 日本語
+    // どちらの場合も何も公開されない。これはベース無しラウンドが「どのみち」
+    // 行うこと: マージベースが無ければ全範囲も無く、コマンドは既にエージェント
+    // に自分で `git diff` を実行するようフォールバックを指示している。
+    // 違うのは理由であり、リカバリーフローが基準にするのはそれ。
     expect(fetchFailed.diffPath).toBeNull();
     expect(noAncestor.diffPath).toBeNull();
   });
@@ -3156,9 +3451,20 @@ describe('fetch-pr report assembly', () => {
     // over exit-128 fatals and the 120s timeout kill. Only exit 1 is "no
     // common ancestor"; the rest are the surface, and they demote to the
     // retryable class instead.
+    //
+    // 日本語
+    // 以前のプローブは `git merge-base` の 0 以外の終了をすべて同じ null
+    // にまとめていたため、「絞り込む元が無い」分岐が終了コード 128
+    // の致命エラーや 120 秒タイムアウトによる kill にまで確定的な理由を押してい
+    // た。「共通祖先なし」は終了コード 1 だけで、それ以外は表層（surface）
+    // の失敗なので、再試行可能クラスに降格させる。
     producerMocks.refExists.mockReturnValue(true);
     // Drive the seam the way the real resolveMergeBase does, so it is the
     // REAL probe's exit split — and its throw — that runs.
+    //
+    // 日本語
+    // 本物の resolveMergeBase と同じやり方で継ぎ目を駆動し、「本物の」
+    // プローブによる終了コードの振り分け（と例外送出）が実行されるようにする。
     producerMocks.resolveMergeBase.mockImplementation((...args: unknown[]) => {
       const probe = args[3] as {
         fetch: (remote: string, ref: string) => boolean;
@@ -3191,6 +3497,14 @@ describe('fetch-pr report assembly', () => {
         // and the mock then answers from the default mapping, which can
         // only produce exit 0 and exit 1, quietly turning a surface failure
         // into "no common ancestor".
+        //
+        // 日本語
+        // argv[0] ではなく「サブコマンド」で照合する: プローブは `-c`
+        // の設定固定（`core.commitGraph=false`）を前置するので、
+        // 最初の引数で判定する述語は、そうした設定が追加された瞬間に黙って一致
+        // しなくなる — するとモックは既定のマッピングで答え、それは終了コード
+        // 0 と 1 しか返せないため、表層の失敗が静かに「共通祖先なし」
+        // に化けてしまう。
         if (args.includes('merge-base') && !args.includes('--is-ancestor')) {
           return mergeBase;
         }
@@ -3201,6 +3515,10 @@ describe('fetch-pr report assembly', () => {
     servesBothRanges();
     // Exit 128 (a fatal) and the timeout kill (a null status) are the
     // surface, not the history: the retryable reason, nothing published.
+    //
+    // 日本語
+    // 終了コード 128（致命エラー）とタイムアウト kill（status が null）
+    // は履歴ではなく表層の問題: 再試行可能な理由になり、何も公開されない。
     for (const mergeBase of [
       { out: null, status: 128 },
       { out: null, status: null },
@@ -3218,6 +3536,10 @@ describe('fetch-pr report assembly', () => {
     }
     // Exit 1 alone is the deterministic member: no throw, the deterministic
     // reason, and the probe answers null.
+    //
+    // 日本語
+    // 確定的なのは終了コード 1 だけ: 例外なし、確定的な理由、プローブは null
+    // を返す。
     drive({ out: null, status: 1 });
     expect((await reportFor({ since: ANCHOR })).incremental).toEqual({
       since: ANCHOR,
@@ -3230,12 +3552,18 @@ describe('fetch-pr report assembly', () => {
     // The `!upToDate` exemption in the partition catch: without it the
     // demote strips `upToDate` and the round stops being "no new changes"
     // for an anchor that is the head.
+    //
+    // 日本語
+    // partition の catch にある `!upToDate` の除外条件: これが無いと降格処理が
+    // `upToDate` を消し、アンカーが head そのものなのにラウンドが「新しい変更な
+    // し」でなくなる。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
       baseFetchFailed: false,
     });
     // Empty delta → upToDate; the full range is what gets partitioned.
+    // delta が空 → upToDate。partition（分割）されるのは全範囲。
     servesBothRanges(FULL_DIFF, '');
     producerMocks.buildDiffPlan.mockImplementation((text: unknown) => {
       if (typeof text === 'string' && text.trim() !== '') {
@@ -3253,6 +3581,11 @@ describe('fetch-pr report assembly', () => {
     // The catch nulls BOTH halves — a stale absolute path beside a null
     // relative one hands a degraded-flow consumer a file the report says
     // does not exist.
+    //
+    // 日本語
+    // catch は「両方」を null にする — 相対パスが null なのに古い絶対パスが残
+    // っていると、縮退フローの利用者に、レポート上は存在しないはずのファイルを
+    // 渡してしまう。
     expect(report.diffPathAbsolute).toBeNull();
   });
 
@@ -3260,11 +3593,16 @@ describe('fetch-pr report assembly', () => {
     // Every other upToDate case here reaches it through the empty-delta
     // arm; this is the shape an unchanged-head re-fetch takes, where
     // `resolved === fetchedSha` decides it before any capture runs.
+    //
+    // 日本語
+    // ここにある他の upToDate ケースはすべて空 delta の分岐から到達する。
+    // これは head が変わっていない再フェッチの形で、取得が走る前に `resolved
+    // === fetchedSha` で判定される。
     producerMocks.gitOpt.mockImplementation((...args: string[]) =>
       args[0] === 'cat-file' || args[0] === 'merge-base'
         ? ''
         : args[0] === 'rev-parse'
-          ? 'f00df00df00d' // the anchor IS the head
+          ? 'f00df00df00d' // the anchor IS the head （アンカーが head そのもの）
           : null,
     );
     producerMocks.resolveMergeBase.mockReturnValue({
@@ -3279,6 +3617,7 @@ describe('fetch-pr report assembly', () => {
       upToDate: true,
     });
     // The FULL range is what the round carries, for the flows that continue.
+    // 続行するフローのために、ラウンドが運ぶのは「全範囲」。
     expect(writtenDiff()).toBe(FULL_DIFF);
     // …and NO delta capture ran. That is the property this shape exists to
     // pin, and the assertions above cannot see it: with the at-head arm
@@ -3287,6 +3626,14 @@ describe('fetch-pr report assembly', () => {
     // sets the identical `upToDate` — both the report and the written diff
     // come out byte-identical. The redundant `git diff` is exactly what
     // deciding at-head BEFORE any capture exists to eliminate.
+    //
+    // 日本語
+    // …そして delta の取得は「一度も」走っていない。これがこの形で固定したい性
+    // 質で、上のアサーションでは見えない: head 判定の分岐を消すと、アンカーは
+    // `f00df00df00d` に解決され、ハンドラーは `f00df00d..f00df00d` を取得し、
+    // モックは空を返し、空 delta の分岐が同一の `upToDate` を設定する —
+    // レポートも書かれる diff もバイト単位で同一になる。取得より「前」に head
+    // 判定をする目的は、まさにこの冗長な `git diff` をなくすことにある。
     const ranges = producerMocks.gitRaw.mock.calls
       .flat()
       .filter((a: unknown) => typeof a === 'string' && a.includes('..'));
@@ -3296,11 +3643,15 @@ describe('fetch-pr report assembly', () => {
   it('reuses the full range when the anchor IS the merge base', async () => {
     // The dedupe shortcut: re-running the identical `git diff` would spend
     // the capture (and its timeout) twice on the same bytes.
+    //
+    // 日本語
+    // 重複排除のショートカット: 同一の `git diff` を再実行すると、
+    // 同じバイト列のために取得（とそのタイムアウト）を 2 回費やすことになる。
     producerMocks.gitOpt.mockImplementation((...args: string[]) =>
       args[0] === 'cat-file' || args[0] === 'merge-base'
         ? ''
         : args[0] === 'rev-parse'
-          ? BASE // the anchor resolves to the merge base
+          ? BASE // the anchor resolves to the merge base （アンカーがマージベースに解決される）
           : null,
     );
     producerMocks.resolveMergeBase.mockReturnValue({
@@ -3316,6 +3667,7 @@ describe('fetch-pr report assembly', () => {
       diffBase: BASE,
     });
     // Exactly one capture: the delta arm read no second range.
+    // 取得はちょうど 1 回: delta 分岐は 2 つ目の範囲を読まなかった。
     const ranges = producerMocks.gitRaw.mock.calls.filter((c) =>
       c.some((a: unknown) => String(a).includes('..f00df00df00d')),
     );
@@ -3327,6 +3679,13 @@ describe('fetch-pr report assembly', () => {
     // a timeout kill) used to read as a definitive "not an ancestor" — a
     // reason the recovery flow treats as deterministic, so the anchor was
     // never retried and the round paid a full review for a transient fault.
+    //
+    // 日本語
+    // gitOpt は 0 以外の終了をすべて null にまとめるので、エラー終了（128、
+    // タイムアウト kill）が以前は確定的な「祖先ではない」と読まれていた —
+    // リカバリーフローはこれを確定的な理由として扱うため、
+    // アンカーは再試行されず、一時的な障害のためにラウンドはフルレビューを払う
+    // ことになっていた。
     producerMocks.gitOpt.mockImplementation(() => null);
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3337,6 +3696,12 @@ describe('fetch-pr report assembly', () => {
     // answer first, and 128 there is the object's absence (deterministic),
     // not the surface failing. This is the probe whose error classification
     // the comment above describes.
+    //
+    // 日本語
+    // 障害は「祖先判定」に当てなければならない: 全体的なエラーにすると
+    // `cat-file` が先に答え、そこでの 128 はオブジェクトの不在（確定的）
+    // であって表層の失敗ではない。上のコメントが説明しているエラー分類を持つの
+    // はこのプローブ。
     const mod = await import('./lib/git.js');
     const spy = vi
       .spyOn(mod, 'gitProbe')
@@ -3365,6 +3730,13 @@ describe('fetch-pr report assembly', () => {
     // (a timeout kill) are unreachable from every non-spy fixture in this
     // file, and mutants collapsing them survived the whole suite. Each row
     // drives ONE probe to a status only real git produces.
+    //
+    // 日本語
+    // 共有シムは `out === null ? 1 : 0` で答えるので、ステータス 0 と 1
+    // しか生成できない: `128` の分岐や `status: null`（タイムアウト kill）
+    // の分岐は、このファイルのスパイ以外のどのフィクスチャからも到達できず、
+    // それらを潰すミュータントはスイート全体を生き延びた。各行は 1
+    // つのプローブを、本物の git だけが返すステータスに駆動する。
     const cases: Array<{
       what: string;
       probe: string;
@@ -3374,6 +3746,11 @@ describe('fetch-pr report assembly', () => {
       // "not a valid object name" — an over-long hex that names nothing, the
       // shape a SHA-256 marker sha has when read against SHA-1 history.
       // Deterministic absence, so it must never be retried.
+      //
+      // 日本語
+      // "not a valid object name" — 何も指さない長すぎる 16 進数。SHA-256
+      // のマーカー sha を SHA-1 の履歴に対して読んだときの形。
+      // 確定的な不在なので、決して再試行してはならない。
       {
         what: 'cat-file 128 is the object absent',
         probe: 'cat-file',
@@ -3382,6 +3759,10 @@ describe('fetch-pr report assembly', () => {
       },
       // 128 from `rev-parse <sha>^{commit}` is "this is not a commit" — a
       // blob or tree sha in a cache or marker.
+      //
+      // 日本語
+      // `rev-parse <sha>^{commit}` からの 128 は「これはコミットではない」—
+      // キャッシュやマーカーにある blob や tree の sha。
       {
         what: 'rev-parse 128 is not-a-commit',
         probe: 'rev-parse',
@@ -3391,6 +3772,11 @@ describe('fetch-pr report assembly', () => {
       // A kill leaves no exit code at all: `{status: null}`. That is the
       // surface failing, which IS retried — the opposite disposition to the
       // two rows above, from the same probe.
+      //
+      // 日本語
+      // kill されると終了コードが全く残らない: `{status: null}`。
+      // これは表層の失敗なので再試行「される」— 同じプローブで、上の 2
+      // 行とは逆の扱い。
       {
         what: 'a signalled probe is the surface',
         probe: 'cat-file',
@@ -3405,6 +3791,16 @@ describe('fetch-pr report assembly', () => {
       // folding it into `isAncestor`'s NO reports a killed `merge-base` as
       // `not-an-ancestor`. Neither is retried, so a transient kill retires a
       // valid anchor for good.
+      //
+      // 日本語
+      // 同じ kill を他の 2 つのプローブで。それぞれが独立にステータスを分類して
+      // おり、ユニットの describe からは到達できない — そちらは解釈済みの答え
+      // を注入するが、分類は `runFetchPr` のクロージャー内にあるからだ。`null`
+      // を `resolveCommit` の「コミットでない」分岐にまとめると kill された
+      // `rev-parse` が `unknown-commit` と報告され、`isAncestor` の NO
+      // にまとめると kill された `merge-base` が `not-an-ancestor` と報告される。
+      // どちらも再試行されないので、一時的な kill が有効なアンカーを永久に退役
+      // させてしまう。
       {
         what: 'a signalled rev-parse is the surface',
         probe: 'rev-parse',
@@ -3466,6 +3862,19 @@ describe('fetch-pr report assembly', () => {
     // report whose `diffBase` differs from `mergeBaseSha` and fails a
     // consumer that stops reading it. This fixture cannot distinguish them,
     // because the producer writes the two equal by design.
+    //
+    // 日本語
+    // プロデューサー→コンシューマーの継ぎ目のうちプロデューサー側を端から端ま
+    // で検証する: ハンドラーが書く「本物の」レポートは有効なラウンドで
+    // `diffBase: BASE` を持ち、「本物の」ブリーフビルダーは ANCHOR ではなく
+    // `--base BASE` を埋め込む — アンカーを埋め込むと、PR の diff
+    // に表示されないハンク（undo ラウンドで戻された行）を含む範囲をプローブが走
+    // 査し、どのコメントもアンカーできない残存問題を報告してしまう。
+    // コンシューマー側 — そもそも `diffBase` を読むことと、それに対するガード
+    // — は、2 つの情報源が区別できる場所で固定されている: agent-prompt
+    // のスイートは `diffBase` が `mergeBaseSha` と異なるレポートを手組みし、
+    // 読まなくなったコンシューマーを失敗させる。このフィクスチャでは区別できな
+    // い。プロデューサーは設計上この 2 つを等しく書くからだ。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3482,6 +3891,11 @@ describe('fetch-pr report assembly', () => {
     // The REAL brief builder, over the REAL report the handler just wrote.
     // The probe block is gated on a PR number and a plan path — the shape
     // Agent 7 is actually launched with.
+    //
+    // 日本語
+    // ハンドラーが書いたばかりの「本物の」レポートに対して、「本物の」
+    // ブリーフビルダーを使う。プローブブロックは PR 番号と plan
+    // パスがあるときだけ出る — Agent 7 が実際に起動されるときの形。
     const brief = buildRoleBrief(
       report as Parameters<typeof buildRoleBrief>[0],
       '7',
@@ -3498,6 +3912,14 @@ describe('fetch-pr report assembly', () => {
     // delta rounds (`!scopedDelta && isCollapsedFromUpstream(...)`) survives.
     // Agent 0 then never gets the rebase-lag disclosure and narrates
     // already-landed work as this PR's current change.
+    //
+    // 日本語
+    // --since の両方のフィクスチャはフラグが `undefined` であることを確認してい
+    // るが、それはフラグが「delta から」計算されないことしか固定しない —
+    // どちらでも全範囲でも発火しないので、delta ラウンドでフラグを完全に抑制す
+    // るミュータント（`!scopedDelta && isCollapsedFromUpstream(...)`）
+    // が生き残る。すると Agent 0 には rebase 遅れの開示が届かず、
+    // 既に取り込まれた作業をこの PR の現在の変更として語ってしまう。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3506,6 +3928,10 @@ describe('fetch-pr report assembly', () => {
     servesBothRanges();
     // Advertised 900 against a full range of 4 changed lines: 4 × 4 ≤ 900,
     // and ≥ 200, so the full range HAS collapsed.
+    //
+    // 日本語
+    // 公表値 900 に対し全範囲の変更行は 4: 4 × 4 ≤ 900、かつ 900 ≥ 200
+    // なので、全範囲は折りたたまれて「いる」。
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
         headRefName: 'feat/x',
@@ -3521,6 +3947,7 @@ describe('fetch-pr report assembly', () => {
     );
     const report = await reportFor({ since: ANCHOR });
     // Still delta-scoped…
+    // 引き続き delta スコープ…
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: true,
@@ -3529,6 +3956,7 @@ describe('fetch-pr report assembly', () => {
     });
     expect(writtenDiff()).toBe(NARROWED);
     // …and the full-range fact is still reported.
+    // …そして全範囲に関する事実も引き続き報告される。
     expect(report.collapsedFromUpstream).toBe(true);
   });
 
@@ -3536,6 +3964,12 @@ describe('fetch-pr report assembly', () => {
     // yargs parses a bare `--since` (and `--since ""`) to the empty string;
     // reporting `unknown-commit` would assert this history never held a sha
     // nobody supplied, and route recovery on that lie.
+    //
+    // 日本語
+    // yargs は素の `--since`（および `--since ""`）を空文字列にパースする。
+    // `unknown-commit` を報告すると、誰も渡していない sha
+    // をこの履歴が持ったことがないと主張し、その誤りに基づいてリカバリーを振り
+    // 分けることになる。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3558,6 +3992,13 @@ describe('fetch-pr report assembly', () => {
     // full-range capture deterministically times out, with nothing landed
     // since the anchor — demotes to capture-failed, which SKILL retries,
     // re-running the same timeout every round.
+    //
+    // 日本語
+    // 分岐の「順序」: 空 delta の upToDate 分岐は、オラクル喪失の分岐より上にな
+    // ければならない。入れ替えると、代表的な形 — 全範囲の取得が確定的にタイム
+    // アウトする大きな PR で、アンカー以降に何も入っていない — が
+    // capture-failed に降格し、SKILL はそれを再試行するので、
+    // 毎ラウンド同じタイムアウトを繰り返す。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3580,7 +4021,12 @@ describe('fetch-pr report assembly', () => {
     // The `effective` clause in the partition guard: without it a round
     // whose anchor was refused for a deterministic reason gets relabelled
     // `partition-failed`, which invites re-running a dead anchor.
-    serveOrphanShape(); // not an ancestor
+    //
+    // 日本語
+    // partition ガードの `effective` 条件: これが無いと、確定的な理由でアンカー
+    // が拒否されたラウンドが `partition-failed` に付け替えられ、
+    // 死んだアンカーの再実行を招く。
+    serveOrphanShape(); // not an ancestor （祖先ではない）
     producerMocks.buildDiffPlan.mockImplementation((text: unknown) => {
       if (typeof text === 'string' && text.trim() !== '') {
         throw new Error('chunks do not tile the diff');
@@ -3600,6 +4046,12 @@ describe('fetch-pr report assembly', () => {
     // round continued from with disclosed partial coverage; letting the
     // write throw killed the command after the worktree existed and before
     // any report was written.
+    //
+    // 日本語
+    // 満杯または読み取り専用の tmp ボリュームでは、以前は diff
+    // なしのレポートを作り、部分的なカバレッジを開示してラウンドを続行していた。
+    // 書き込みの例外をそのまま投げさせると、ワークツリーができた後、
+    // レポートが書かれる前にコマンドが死んでしまった。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3615,11 +4067,17 @@ describe('fetch-pr report assembly', () => {
     });
     const report = await reportFor({ since: ANCHOR });
     // The report exists — that is the whole point — and discloses the gap.
+    // レポートは存在する — それが要点 — そして欠落を開示する。
     expect(report.diffPath).toBeNull();
     expect(report.diffPathAbsolute).toBeNull();
     // …and `emptyDiff` still reads `fullText`, which was captured and is
     // NOT empty: a mutant computing it from the published round state sees
     // an empty published diff here and would recommend closing a live PR.
+    //
+    // 日本語
+    // …そして `emptyDiff` は引き続き `fullText` を読む。これは取得済みで空では
+    // 「ない」: 公開されたラウンド状態から計算するミュータントは、
+    // ここで空の公開 diff を見て、生きている PR のクローズを勧めてしまう。
     expect(report.emptyDiff).toBeUndefined();
     expect(report.incremental).toEqual({
       since: ANCHOR,
@@ -3632,6 +4090,11 @@ describe('fetch-pr report assembly', () => {
     // yargs turns `--no-since` into boolean `false` even for a string
     // option; reaching the hex test with it published `since: false` and
     // then crashed on `since.slice(…)` after the worktree existed.
+    //
+    // 日本語
+    // yargs は string オプションでも `--no-since` を真偽値 `false` にする。
+    // それが 16 進テストまで届くと `since: false` が公開され、
+    // ワークツリー作成後に `since.slice(…)` でクラッシュしていた。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3650,7 +4113,13 @@ describe('fetch-pr report assembly', () => {
     // (definitive). Peeling `^{commit}` made it 128, so every unknown
     // anchor was reported as a transient failure the recovery flow retries
     // forever — and `unknown-commit` became unreachable.
-    producerMocks.gitOpt.mockImplementation(() => null); // exit 1 in the mock
+    //
+    // 日本語
+    // 本物の git は、存在しないオブジェクトに対する `cat-file -e <sha>`
+    // に終了コード 1（確定的）で答える。`^{commit}` を付けると 128 になり、
+    // 未知のアンカーがすべて一時的失敗として報告されてリカバリーフローが永遠に
+    // 再試行し — `unknown-commit` に到達不能になっていた。
+    producerMocks.gitOpt.mockImplementation(() => null); // exit 1 in the mock （モックでは終了コード 1）
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
       baseFetchFailed: false,
@@ -3666,6 +4135,7 @@ describe('fetch-pr report assembly', () => {
 
   it('refuses a rebased-away anchor end to end, on a full-range plan', async () => {
     // Every merge-base probe fails → not an ancestor.
+    // すべての merge-base プローブが失敗 → 祖先ではない。
     serveOrphanShape();
     producerMocks.gitRaw.mockImplementation((...args: string[]) =>
       args.includes(`${BASE}..f00df00df00d`)
@@ -3687,6 +4157,12 @@ describe('fetch-pr report assembly', () => {
     // rounds move the merge base past the cached anchor; anchor..head would
     // then re-review base history, and a comment anchored there 422s the
     // whole Create Review call.
+    //
+    // 日本語
+    // 悪意が無くても到達し得る: ラウンドの間に PR のコミットがベースに取り込ま
+    // れると、マージベースはキャッシュされたアンカーを越えて進む。すると
+    // anchor..head はベースの履歴を再レビューすることになり、
+    // そこに付けたコメントは Create Review 呼び出し全体を 422 にする。
     producerMocks.gitOpt.mockImplementation(
       (...args: string[]) =>
         args[0] === 'cat-file'
@@ -3694,8 +4170,8 @@ describe('fetch-pr report assembly', () => {
           : args[0] === 'rev-parse'
             ? ANCHOR
             : args[0] === 'merge-base' && args[2] === ANCHOR
-              ? '' // anchor IS behind the head…
-              : null, // …but the base is NOT behind the anchor
+              ? '' // anchor IS behind the head… （アンカーは head より前にある…）
+              : null, // …but the base is NOT behind the anchor （…しかしベースはアンカーより前にない）
     );
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3719,6 +4195,12 @@ describe('fetch-pr report assembly', () => {
     // A delta the partitioner refuses must not end the round diff-less
     // while the PR's own range — already read — might tile fine: the delta
     // is the optimization, the full range is the review.
+    //
+    // 日本語
+    // partitioner が拒否した delta のためにラウンドを diff
+    // なしで終わらせてはならない。PR 自身の範囲（既に読み込み済み）
+    // は問題なく分割できるかもしれないからだ: delta は最適化であり、
+    // 全範囲こそがレビュー本体。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3734,11 +4216,21 @@ describe('fetch-pr report assembly', () => {
     expect(report.diffLines).toBeGreaterThan(0);
     // The rescue republished the FULL range — the file agents read must be
     // the range the report now describes.
+    //
+    // 日本語
+    // 救済処理は「全範囲」を再公開した — エージェントが読むファイルは、
+    // レポートが今記述している範囲でなければならない。
     expect(writtenDiff()).toBe(FULL_DIFF);
     // …and so must the recorded identity. This is the one branch where the
     // diff text is reassigned AFTER a plan was already built, which is where
     // a digest of the wrong text hides: recorded over the delta, the
     // coverage reader would report drift on every rescued round.
+    //
+    // 日本語
+    // …記録される識別値も同様。plan 構築「後に」diff テキストが再代入されるの
+    // はこの分岐だけで、誤ったテキストのダイジェストが潜むのはまさにここ:
+    // delta に対して記録すると、カバレッジリーダーは救済されたラウンドごとにド
+    // リフトを報告してしまう。
     const sha = (text: string): string =>
       createHash('sha256').update(text, 'utf8').digest('hex');
     const selection = report.selection as { sourceArtifactSha256: string };
@@ -3747,6 +4239,11 @@ describe('fetch-pr report assembly', () => {
     // The anchor cannot stay effective over a full-range plan — one round,
     // two scopes is what that would mean for Agent 7's welded --base — and
     // the reason names what actually happened, not a capture that worked.
+    //
+    // 日本語
+    // 全範囲の plan のもとでアンカーを有効のままにはできない — 1 ラウンドに 2
+    // つのスコープがあることになり、Agent 7 に埋め込む --base が矛盾する —
+    // そして理由は、成功した取得ではなく実際に起きたことを名指しする。
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: false,
@@ -3762,6 +4259,14 @@ describe('fetch-pr report assembly', () => {
     // fails the FIRST write, which ends the round before a rescue exists, so
     // this branch was unreachable and an always-`partition-failed` mutant
     // left the suite green.
+    //
+    // 日本語
+    // 救済は分割に成功し、書き込みだけが失敗した。`partition-failed` は「同じ
+    // sha なら確定的」と宣言されていて再試行されないので、一時的な tmp
+    // ボリューム障害をそう分類すると、再試行されずにアンカーのスコープが永久に
+    // 失われる。上の ENOSPC フィクスチャは「最初の」書き込みを失敗させ、
+    // 救済が存在する前にラウンドを終わらせるため、この分岐には到達できず、常に
+    // `partition-failed` を返すミュータントでもスイートは緑のままだった。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: BASE,
@@ -3773,6 +4278,7 @@ describe('fetch-pr report assembly', () => {
       return producerMocks.actualBuildDiffPlan(text, 400);
     });
     // Write 1 is the delta publish and succeeds; write 2 is the rescue.
+    // 書き込み 1 回目は delta の公開で成功し、2 回目が救済。
     let diffWrites = 0;
     producerMocks.writeFileSync.mockImplementation((path: unknown) => {
       if (String(path).endsWith('diff.txt') && ++diffWrites === 2) {
@@ -3790,6 +4296,7 @@ describe('fetch-pr report assembly', () => {
       reason: 'capture-failed',
     });
     // Nothing was rescued, so nothing may announce a full review.
+    // 何も救済されていないので、フルレビューを告知してはならない。
     const said = producerMocks.writeStderrLine.mock.calls.map((c) =>
       String(c[0]),
     );
@@ -3797,11 +4304,24 @@ describe('fetch-pr report assembly', () => {
     // The PLAN stayed empty. `plan = rescued` assigned before the write is
     // checked ships the full range's chunk ranges beside a null `diffPath` —
     // chunk agents handed ranges naming a file nobody wrote.
+    //
+    // 日本語
+    // plan は空のまま。書き込みの成否を確認する前に `plan = rescued`
+    // を代入すると、全範囲のチャンク範囲が null の `diffPath`
+    // と並んで出荷される — 誰も書いていないファイルを指す範囲がチャンクエージ
+    // ェントに渡される。
     expect(report.diffLines).toBe(0);
     // …and the narration names the write, not the partitioner. The delta plan
     // DID throw here, so a ternary reading `partitionFailed` alone announces
     // "could not be partitioned" for a round whose only fault was a transient
     // ENOSPC — contradicting the report's own retryable reason.
+    //
+    // 日本語
+    // …そして告知は partitioner ではなく書き込みを名指しする。ここでは delta
+    // の plan が実際に例外を投げているので、`partitionFailed`
+    // だけを見る三項演算子は、唯一の障害が一時的な ENOSPC
+    // だったラウンドに「分割できなかった」と告知してしまう —
+    // レポート自身の再試行可能な理由と矛盾する。
     const line = said.find((l) => l.includes('Incremental anchor'));
     expect(line).toContain('no diff could be captured');
     expect(line).not.toContain('could not be partitioned');
@@ -3815,6 +4335,14 @@ describe('fetch-pr report assembly', () => {
     // partition catch itself — outside the nested try — so `runFetchPr` dies
     // after the worktree exists and before any report is written, which is
     // precisely what that catch exists to prevent.
+    //
+    // 日本語
+    // 救済は `fullText` を読むが、ベースブランチが削除・改名されていると null
+    // になる — 祝福された「ベースが解決されなくても有効なアンカーはスコープを
+    // 決める」テストが作る状態で、ここでは拒否する partitioner
+    // と組み合わせている。null ガードが無いと `null.trim()` が partition の
+    // catch の中（入れ子の try の外）で例外を投げ、ワークツリー作成後・レポート
+    // 書き込み前に `runFetchPr` が死ぬ — まさにその catch が防ぐためにある事態。
     anchorIsValid();
     producerMocks.resolveMergeBase.mockReturnValue({
       sha: null,
@@ -3834,6 +4362,13 @@ describe('fetch-pr report assembly', () => {
     // capture threw. That also makes the rescue's `fullText !== null` guard
     // unreachable from here: `scopedDelta` cannot be true without a base, so
     // it now implies a non-null `fullText`.
+    //
+    // 日本語
+    // ベース無しの分岐は分割「前に」拒否するので、理由はより早い原因を名指しし
+    // — 例外を投げた取得は無いので確定的な理由になる。これにより救済の
+    // `fullText !== null` ガードはここからは到達不能になる: ベースが無ければ
+    // `scopedDelta` は true になれないので、scopedDelta は fullText が非 null
+    // であることを含意する。
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: false,
@@ -3849,6 +4384,16 @@ describe('fetch-pr report assembly', () => {
     // succeeded and the partitioner warned, sending whoever diagnoses the
     // round at git and the network instead of at the partitioner.
     // `merge-base` answers null → exit 1 → the predicate's NO.
+    //
+    // 日本語
+    // 拒否理由と plan が無い原因は別の事実。アンカーが自身の理由で拒否され、
+    // その後全範囲の分割に失敗した場合も、その理由を保つ —
+    // 理由から原因を推測するステータス行は、取得が成功して partitioner
+    // が警告した直後に「diff を取得できなかった」と告知し、
+    // ラウンドを診断する人を partitioner ではなく git やネットワークに向かわせ
+    // ていた。
+    //
+    // `merge-base` が null を返す → 終了コード 1 → 述語は NO。
     serveOrphanShape();
     producerMocks.buildDiffPlan.mockImplementation((text: unknown) => {
       if (typeof text === 'string' && text.trim() !== '') {
@@ -3858,6 +4403,7 @@ describe('fetch-pr report assembly', () => {
     });
     const report = await reportFor({ since: ANCHOR });
     // The anchor keeps its own cause…
+    // アンカーは自身の原因を保つ…
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: false,
@@ -3865,6 +4411,7 @@ describe('fetch-pr report assembly', () => {
     });
     expect(report.diffPath).toBeNull();
     // …and the narration names what actually left the round planless.
+    // …そして告知は、実際にラウンドを plan なしにしたものを名指しする。
     const line = producerMocks.writeStderrLine.mock.calls
       .map((c) => String(c[0]))
       .find((l) => l.includes('Incremental anchor'));
@@ -3882,6 +4429,11 @@ describe('fetch-pr report assembly', () => {
     // A large advertised stat, so the collapse ratio WOULD fire if the
     // demoted state resurrected the full-range flags over the delta text —
     // without it this assertion cannot discriminate.
+    //
+    // 日本語
+    // 大きな公表統計値: 降格状態が delta テキストに対して全範囲のフラグを復活さ
+    // せたら折りたたみ比率が発火する — これが無いとこのアサーションは区別でき
+    // ない。
     producerMocks.gh.mockReturnValue(
       JSON.stringify({
         headRefName: 'feat/x',
@@ -3908,6 +4460,13 @@ describe('fetch-pr report assembly', () => {
     // identically — SKILL's same-sha retry must keep excluding this reason.
     // Planless-ness is on the report as `diffPath: null`, which is what the
     // degraded flow reads.
+    //
+    // 日本語
+    // plan なしだが `full-range-unavailable` では「ない」:
+    // 両範囲とも問題なく取得できたので原因は partitioner であり、
+    // 同じバイト列なら同じく失敗する — SKILL の同一 sha 再試行はこの理由を除外
+    // し続けなければならない。plan なしであることはレポート上 `diffPath: null`
+    // として表れ、縮退フローはそれを読む。
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: false,
@@ -3932,6 +4491,10 @@ describe('fetch-pr report assembly', () => {
     const report = await reportFor({ since: ANCHOR });
     // The full-range fallback DID produce a plan, so the reason stays the
     // one that names why the delta was abandoned.
+    //
+    // 日本語
+    // 全範囲へのフォールバックは plan を生成「できた」ので、理由は delta
+    // を諦めた理由を名指ししたままになる。
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: false,
@@ -3946,6 +4509,13 @@ describe('fetch-pr report assembly', () => {
     // planless fact is `diffPath: null`, which is what the degraded flow
     // reads. Renaming causes into one planless label put deterministic
     // refusals into the class the skill retries.
+    //
+    // 日本語
+    // delta が例外を投げ、フォールバック先のマージベースも無いので、ラウンドは
+    // plan なしで終わる。理由は引き続き起きたことを名指しし、plan
+    // なしという事実は `diffPath: null` で表す（縮退フローはそれを読む）。
+    // 原因を 1 つの「plan なし」ラベルに改名していたことで、
+    // 確定的な拒否がスキルの再試行対象クラスに入ってしまっていた。
     anchorIsValid();
     producerMocks.gitRaw.mockImplementation((...args: string[]) => {
       if (args.includes('diff')) throw new Error('git timed out');
@@ -3983,6 +4553,7 @@ describe('fetch-pr report assembly', () => {
       upToDate: true,
     });
     // upToDate promises the FULL-range plan for the flows that continue.
+    // upToDate は、続行するフローに「全範囲」の plan を約束する。
     expect(report.diffPath).not.toBeNull();
     expect(report.diffLines).toBeGreaterThan(0);
     expect(report.emptyDiff).toBeUndefined();
@@ -3994,6 +4565,13 @@ describe('fetch-pr report assembly', () => {
     // isEmptyDiff({diffPath: non-null, baseFetchFailed: false, diffText: ''})
     // recommended a LIVE PR for closure. Publishing only at the accepting
     // site is what closes it.
+    //
+    // 日本語
+    // 出荷されてしまった Critical: 空 delta の取得が diffPath を設定し、
+    // マージベースへのフォールバックは走らず（sha: null）、
+    // isEmptyDiff({diffPath: 非 null, baseFetchFailed: false, diffText: ''})
+    // が「生きている」PR のクローズを勧めた。受け入れ箇所でだけ公開することで、
+    // これを塞いでいる。
     anchorIsValid();
     producerMocks.gitRaw.mockImplementation(() => Buffer.from(''));
     const report = await reportFor({ since: ANCHOR });
@@ -4001,11 +4579,20 @@ describe('fetch-pr report assembly', () => {
     expect(report.diffPath).toBeNull();
     // Both halves null, or a consumer dereferences a path for a plan that
     // does not exist.
+    //
+    // 日本語
+    // 両方とも null。さもないと存在しない plan のパスを利用者が参照してしまう。
     expect(report.diffPathAbsolute).toBeNull();
     // `upToDate` SURVIVES the missing full range: it is a fact about the
     // anchor, proven by the delta capture, and the flow it serves — "No new
     // changes since last review" → cleanup, stop — consumes no plan. The
     // continuing flows read `diffPath` like any other degraded round.
+    //
+    // 日本語
+    // `upToDate` は全範囲が無くても「残る」: それはアンカーに関する事実で
+    // delta の取得により証明されており、それが役立つフロー —
+    // 「前回のレビュー以降新しい変更なし」→ 後片付けして停止 — は plan
+    // を消費しない。続行するフローは他の縮退ラウンドと同様に `diffPath` を読む。
     expect(report.incremental).toEqual({
       since: ANCHOR,
       effective: true,
@@ -4039,6 +4626,9 @@ describe('fetch-pr report assembly', () => {
     expect(warned).toBe(true);
   });
 
+  // 【補足】自動レビュー（QWEN_REVIEW_AUTOMATIC=true）時に、
+  // ドキュメントのナビゲーション定義（`_meta.ts`）だけを変える PR
+  // がどのレビュープロファイルで扱われるかを検証する describe。
   describe('automatic navigation profile', () => {
     const navDiff = [
       'diff --git a/docs/developers/_meta.ts b/docs/developers/_meta.ts',
@@ -4100,6 +4690,12 @@ describe('fetch-pr report assembly', () => {
       // from a FILE (a repository's `.env` / `.qwen/.env`) is not the
       // operator's, and the reviewed checkout must not choose its own
       // review depth.
+      //
+      // 日本語
+      // 上の beforeEach は変数を直接設定する。読み取り側は出所を区別しなければ
+      // ならない — 環境ローダーが「ファイル」（リポジトリの `.env` /
+      // `.qwen/.env`）から読んだ値はオペレーターのものではなく、
+      // レビュー対象のチェックアウトが自分のレビュー深度を選んではならない。
       const spy = vi
         .spyOn(environment, 'isFileSourcedEnvKey')
         .mockImplementation((key) => key === 'QWEN_REVIEW_AUTOMATIC');
@@ -4132,12 +4728,22 @@ describe('fetch-pr report assembly', () => {
     });
   });
 
+  // 【補足】`--effort` オプションが PR 経路のレポートまで確実に引き渡される（
+  // planEffortField 経由）ことを検証する describe。
   describe('effort threading', () => {
     // The PR path spreads `planEffortField(args.effort)` into the report exactly
     // as capture-local and plan-diff do, but a refactor of this result assembly
     // (dropping the import, or a later property shadowing `effort`) would silently
     // lose it — safe-expanding the roster to the full set even with `--effort
     // medium` while the sibling tests still pass. These trip that wire.
+    //
+    // 日本語
+    // PR 経路は capture-local や plan-diff と全く同じく
+    // `planEffortField(args.effort)` をレポートに展開するが、
+    // この結果組み立てをリファクタリング（import の削除、後続プロパティによる
+    // `effort` の上書きなど）すると黙って失われ — `--effort medium`
+    // でもロスターが全セットに安全側拡張され、兄弟テストは通ったままになる。
+    // これらのテストがその配線を検知する。
     function seedReport(effort: unknown): void {
       producerMocks.readFileSync.mockImplementation((path?: unknown) => {
         if (path === PARSE_ARGS_REPORT) {
@@ -4157,6 +4763,7 @@ describe('fetch-pr report assembly', () => {
       const report = await reportFor({});
       expect(report.effort).toBe('medium');
       // And the resolution is disclosed on stderr, not silent.
+      // そして解決結果は黙っておらず、stderr に開示される。
       const traced = producerMocks.writeStderrLine.mock.calls
         .map((c) => String(c[0]))
         .some(
@@ -4178,6 +4785,9 @@ describe('fetch-pr report assembly', () => {
     });
   });
 
+  // 【補足】Aone（AGit-Flow を使うコードレビュープラットフォーム）
+  // での増分レビュー: amend で head が書き換わっても前回アンカーからの delta
+  // をスコープできることを、本物のハンドラー経由で検証する describe。
   describe('the Aone incremental rule (AGit-Flow, D7, #9618)', () => {
     // An AGit-Flow update AMENDS the single CR commit in place: the new
     // head has the cached head's parent, never the cached head itself, so
@@ -4188,6 +4798,17 @@ describe('fetch-pr report assembly', () => {
     // real handler with the Aone reader: an explicit Aone `--host` selects
     // it, a mocked `a1` serves auth + MR view, and the git probes answer
     // the orphan shape (existence yes, ancestry exit 1).
+    //
+    // 日本語
+    // AGit-Flow の更新は単一の CR コミットをその場で AMEND する: 新しい head
+    // はキャッシュされた head の親を持ち、キャッシュされた head 自体は持たない。
+    // そのため head 判定はキャッシュされたアンカーに対して「毎回の」
+    // 更新で「いいえ」と答え、更新が新しい master への rebase
+    // も伴えばクランプも同様。Aone のルールはどちらも問うてはならない —
+    // フェッチ後は両方の head がローカルにあり、`anchor..head` が更新の delta
+    // になる。Aone リーダーを使って本物のハンドラーで駆動する: 明示的な Aone
+    // の `--host` がそれを選び、モック化した `a1` が認証と MR 表示を返し、git
+    // プローブは孤立形（存在は yes、祖先判定は終了コード 1）で答える。
 
     function serveAone(): void {
       producerMocks.execFileSync.mockImplementation(
@@ -4204,7 +4825,7 @@ describe('fetch-pr report assembly', () => {
               },
             });
           }
-          return ''; // `auth whoami`
+          return ''; // `auth whoami` （`auth whoami` への応答）
         },
       );
       serveOrphanShape();
@@ -4226,8 +4847,14 @@ describe('fetch-pr report assembly', () => {
       // The published scope is the PR's own diff narrowed to the amend's
       // delta — the untouched file is dropped, exactly as the GitHub
       // incremental path narrows.
+      //
+      // 日本語
+      // 公開スコープは、PR 自身の diff を amend の delta に絞り込んだもの —
+      // 触られていないファイルは落とされる。GitHub の増分経路の絞り込みとまった
+      // く同じ。
       expect(writtenDiff()).toBe(NARROWED);
       // ...and the diff came from the Aone ref namespace, not GitHub's.
+      // ...そして diff は GitHub ではなく Aone の ref 名前空間から取得された。
       expect(producerMocks.git.mock.calls).toContainEqual([
         'fetch',
         'origin',
@@ -4244,6 +4871,11 @@ describe('fetch-pr report assembly', () => {
       // Neither the head test nor the clamp — a mutant re-asking either
       // would refuse this anchor (every answer is "no") but could survive
       // an outcome-only assertion, so pin the silence itself.
+      //
+      // 日本語
+      // head 判定もクランプも問わない — どちらかを再び問うミュータントはこのア
+      // ンカーを拒否する（答えはすべて「いいえ」）が、結果だけのアサーションな
+      // ら生き残り得るので、問い合わせが無いこと自体を固定する。
       expect(ancestryCalls).toEqual([]);
     });
 
@@ -4251,6 +4883,11 @@ describe('fetch-pr report assembly', () => {
       // Same orphan shape, GitHub platform (no Aone host): the refusal
       // stands, because on a push-based platform an anchor the head does
       // not descend from is rewritten history, not an amend.
+      //
+      // 日本語
+      // 同じ孤立形で GitHub プラットフォーム（Aone ホストなし）:
+      // 拒否は維持される。push ベースのプラットフォームでは、head
+      // が子孫でないアンカーは amend ではなく書き換えられた履歴だからだ。
       serveOrphanShape();
       const report = await reportFor({ since: ANCHOR });
       expect(report.incremental).toEqual({
@@ -4259,15 +4896,22 @@ describe('fetch-pr report assembly', () => {
         reason: 'not-an-ancestor',
       });
       // The full range is the fallback.
+      // 全範囲がフォールバック先。
       expect(writtenDiff()).toBe(FULL_DIFF);
     });
   });
 });
 
+// 【補足】resolveIncrementalAnchor（./fetch-pr.ts）の純粋関数テスト。`--since`
+// で渡されたアンカー sha を、プローブ（AnchorProbe: コミット存在・祖先判定など
+// の git 問い合わせを抽象化したもの）を使って検証し、増分スコープを有効にするか、
+// どの理由（reason）で拒否するかを決める。reason は SKILL
+// のリカバリーフロー（再試行するか否か）を左右するため、判定順序と理由の正確さ
+// を細かく固定している。
 describe('resolveIncrementalAnchor', () => {
   const HEAD = 'f'.repeat(40);
   const ANCHOR = 'a'.repeat(40);
-  /** A history that holds the anchor behind the head. */
+  /** A history that holds the anchor behind the head. （アンカーを head より前に保持する履歴。） */
   const probe = (over: Partial<AnchorProbe> = {}): AnchorProbe => ({
     commitExists: () => true,
     isAncestor: () => true,
@@ -4285,6 +4929,10 @@ describe('resolveIncrementalAnchor', () => {
     // The flows that continue past an up-to-date anchor (a model change,
     // --comment) run a full review, so the diff must not be scoped to the
     // empty range.
+    //
+    // 日本語
+    // 最新のアンカー以降も続行するフロー（モデル変更、--comment）
+    // はフルレビューを行うので、diff を空の範囲にスコープしてはならない。
     const r = resolveIncrementalAnchor(HEAD, HEAD, probe());
     expect(r.incremental).toEqual({
       since: HEAD,
@@ -4325,6 +4973,12 @@ describe('resolveIncrementalAnchor', () => {
     // auto-abbreviation grows with the repo). `diffBase` is contracted as a
     // FULL sha — it is welded into Agent 7's `--base` — so the ruling scopes
     // from what rev-parse resolved, never from the string that came in.
+    //
+    // 日本語
+    // キャッシュとマーカーはどちらも短縮形を持ち得る（git
+    // の自動短縮はリポジトリの成長に応じて長くなる）。`diffBase` は「完全な」
+    // sha であると契約されている — Agent 7 の `--base` に埋め込まれる — ので、
+    // 判定は入ってきた文字列ではなく rev-parse が解決した値からスコープを決める。
     const r = resolveIncrementalAnchor(
       'abc1234',
       HEAD,
@@ -4337,6 +4991,10 @@ describe('resolveIncrementalAnchor', () => {
   it('refuses an anchor when the merge base is too stale to clamp against', () => {
     // Ruling the clamp on a base resolved from a possibly stale local ref is
     // the one thing every sibling guard here refuses to do.
+    //
+    // 日本語
+    // 古いかもしれないローカル ref から解決したベースでクランプを判定することは、
+    // ここにある兄弟ガードがすべて拒否している唯一のこと。
     const r = resolveIncrementalAnchor(ANCHOR, HEAD, probe(), {
       sha: 'c'.repeat(40),
       fetchFailed: true,
@@ -4353,6 +5011,11 @@ describe('resolveIncrementalAnchor', () => {
     // Check ORDER is load-bearing: moving the fetchFailed refusal above the
     // head comparison turns "nothing new to review" into a refused anchor
     // and misdirects the SKILL's recovery, with no other test red.
+    //
+    // 日本語
+    // チェックの「順序」が重要: fetchFailed による拒否を head
+    // 比較より上に移すと、「レビューする新しいものなし」が拒否されたアンカーに
+    // 変わり、SKILL のリカバリーを誤誘導するが、他のテストは赤にならない。
     const r = resolveIncrementalAnchor(HEAD, HEAD, probe(), {
       sha: 'c'.repeat(40),
       fetchFailed: true,
@@ -4372,6 +5035,16 @@ describe('resolveIncrementalAnchor', () => {
     // Pinned on the CALL, not just the outcome: a constant-true isAncestor
     // makes a dropped `sha != null` guard invisible, so record what the
     // clamp asked and assert it never asked about a null base.
+    //
+    // 日本語
+    // `base-untrusted` は信頼できないクランプについての理由であって、
+    // クランプが無いことではない: ベースが無ければクランプする対象も無く、
+    // delta 範囲にはベースは不要 — ベースブランチの削除・改名でスコープを失っ
+    // てはならない。
+    //
+    // 結果だけでなく「呼び出し」で固定する: 常に true の isAncestor だと `sha
+    // != null` ガードを落としても見えないので、クランプが何を問うたかを記録し、
+    // null ベースについて一度も問わなかったことを確認する。
     const asked: Array<[string, string]> = [];
     const r = resolveIncrementalAnchor(
       ANCHOR,
@@ -4387,6 +5060,8 @@ describe('resolveIncrementalAnchor', () => {
     expect(r.incremental).toEqual({ since: ANCHOR, effective: true });
     expect(r.diffBase).toBe(ANCHOR);
     // Only the head-ancestry question, never a clamp against `null`.
+    // 問われるのは head への祖先関係だけで、`null` に対するクランプは決して問わ
+    // ない。
     expect(asked).toEqual([[ANCHOR, HEAD]]);
   });
 
@@ -4394,6 +5069,11 @@ describe('resolveIncrementalAnchor', () => {
     // Swapping the two checks leaves the suite green while the clamp rules
     // on a base the run has flagged unreliable, which is the state every
     // sibling guard declines to rule in.
+    //
+    // 日本語
+    // 2 つのチェックを入れ替えても、実行が信頼できないとフラグを立てたベースで
+    // クランプが判定する — 兄弟ガードがすべて判定を拒否する状態 —
+    // のにスイートは緑のままになる。
     const r = resolveIncrementalAnchor(
       ANCHOR,
       HEAD,
@@ -4406,6 +5086,10 @@ describe('resolveIncrementalAnchor', () => {
   it('compares the RESOLVED sha to the head, not the string it was given', () => {
     // An abbreviation of the head must rule upToDate: comparing the raw
     // input would scope an empty range instead of stopping the round.
+    //
+    // 日本語
+    // head の短縮形は upToDate と判定されなければならない: 生の入力で比較すると、
+    // ラウンドを止める代わりに空の範囲をスコープしてしまう。
     const r = resolveIncrementalAnchor(
       'f00df00',
       HEAD,
@@ -4424,6 +5108,11 @@ describe('resolveIncrementalAnchor', () => {
     // The anchor is behind the head, but the merge base is NOT behind the
     // anchor: scoping anchor..head would include base history the PR's own
     // diff does not contain.
+    //
+    // 日本語
+    // アンカーは head より前だが、マージベースはアンカーより前に「ない」:
+    // anchor..head をスコープすると、PR 自身の diff に含まれないベースの履歴が
+    // 入ってしまう。
     const base = { sha: MERGE_BASE, fetchFailed: false };
     const r = resolveIncrementalAnchor(
       ANCHOR,
@@ -4440,6 +5129,7 @@ describe('resolveIncrementalAnchor', () => {
     });
     expect(r.diffBase).toBeNull();
     // With the base behind the anchor the clamp passes and the scope stands.
+    // ベースがアンカーより前ならクランプは通り、スコープは成立する。
     expect(resolveIncrementalAnchor(ANCHOR, HEAD, probe(), base).diffBase).toBe(
       ANCHOR,
     );
@@ -4451,6 +5141,13 @@ describe('resolveIncrementalAnchor', () => {
     // clone validating a marker sha posted elsewhere). The order decides
     // which reason the user is told, and "a rebase retired it" is the wrong
     // story for a commit that was never here.
+    //
+    // 日本語
+    // この履歴が一度も持ったことのない sha は `cat-file -e` にも `merge-base
+    // --is-ancestor` にも失敗する。典型例はサイドファイル（新しいクローンが別の
+    // 場所で投稿されたマーカー sha を検証する場合）。順序がユーザーに伝える理由
+    // を決め、「rebase で退役した」は一度もここに無かったコミットには誤った説明
+    // になる。
     const r = resolveIncrementalAnchor(ANCHOR, HEAD, {
       commitExists: () => false,
       isAncestor: () => false,
@@ -4470,6 +5167,14 @@ describe('resolveIncrementalAnchor', () => {
     // so a mutant tightening the bound to `{7,40}` refused a real anchor —
     // before any probe, as the never-retried `unknown-commit` — while the
     // whole suite stayed green.
+    //
+    // 日本語
+    // 許可リストの `{7,64}` の上限が SHA-256 のオブジェクト ID を受け入れ、
+    // このモジュールはそれを読む: 自身のコメントが「SHA-1 履歴に対して読んだ
+    // SHA-256 マーカー sha」を挙げている。ここの他の有効なアンカーはすべて 40
+    // 文字なので、上限を `{7,40}` に縮めるミュータントは本物のアンカーを —
+    // プローブ前に、決して再試行されない `unknown-commit` として — 拒否し、
+    // スイート全体は緑のままだった。
     const sha256 = 'a'.repeat(64);
     const r = resolveIncrementalAnchor(
       sha256,
@@ -4487,6 +5192,14 @@ describe('resolveIncrementalAnchor', () => {
     // That mutant refuses a valid in-history anchor as `unknown-commit`: the
     // deterministic reason, never retried, asserting the history never held a
     // sha it holds.
+    //
+    // 日本語
+    // 正規化は現在、拒否経路でしか試されていない — 不正アンカーの入力はどちら
+    // の大文字小文字でも不正なので、どれも、小文字専用の `SHA_RE`
+    // に対して「大文字小文字そのままの」文字列を検査するミュータントを区別しな
+    // い。そのミュータントは履歴内の有効なアンカーを `unknown-commit`
+    // として拒否する: 確定的な理由で再試行されず、履歴が持っている sha
+    // を持ったことがないと主張してしまう。
     const asked: string[] = [];
     const r = resolveIncrementalAnchor(ANCHOR.toUpperCase(), HEAD, {
       commitExists: (sha) => (asked.push(sha), true),
@@ -4497,19 +5210,28 @@ describe('resolveIncrementalAnchor', () => {
     expect(r.diffBase).toBe(ANCHOR);
     // git resolves hex case-insensitively, but the value handed to it is the
     // normalised one, so the echoed `since` and the probed sha agree.
+    //
+    // 日本語
+    // git は 16 進数を大文字小文字無視で解決するが、渡される値は正規化済みのも
+    // のなので、エコーされる `since` とプローブされた sha が一致する。
     expect(asked).toEqual([ANCHOR, ANCHOR]);
   });
 
   it('never hands a flag-shaped or non-hex anchor to git', () => {
     // The anchor arrives from a cache file or a posted marker; the hex
     // allowlist runs BEFORE any probe so nothing flag-shaped reaches git.
+    //
+    // 日本語
+    // アンカーはキャッシュファイルや投稿されたマーカーから来る。16
+    // 進の許可リストはどのプローブよりも「前」に実行されるので、
+    // フラグのような形のものは git に届かない。
     for (const bad of [
       '--upload-pack=/tmp/x',
       'HEAD',
       'refs/heads/main',
       '$(rm -rf /)',
-      'abc123', // 6 chars — below the 7-char abbreviation floor
-      'f'.repeat(65), // 65 chars — one past the SHA-256 ceiling
+      'abc123', // 6 chars — below the 7-char abbreviation floor （6 文字 — 7 文字の短縮形の下限未満）
+      'f'.repeat(65), // 65 chars — one past the SHA-256 ceiling （65 文字 — SHA-256 の上限を 1 つ超える）
     ]) {
       let probed = false;
       const r = resolveIncrementalAnchor(bad, HEAD, {
@@ -4521,6 +5243,10 @@ describe('resolveIncrementalAnchor', () => {
       expect(r.incremental).toEqual({
         // Echoed normalised: a recovery flow re-deriving the anchor from
         // the report must get the value the next round will judge.
+        //
+        // 日本語
+        // 正規化してエコーする: レポートからアンカーを再導出するリカバリーフロ
+        // ーは、次のラウンドが判定するのと同じ値を得なければならない。
         since: bad.toLowerCase(),
         effective: false,
         reason: 'unknown-commit',
@@ -4540,6 +5266,19 @@ describe('resolveIncrementalAnchor', () => {
     // `isAncestor`, so a block-swap mutant is observationally identical
     // there — and it survived the entire review suite. This probe gives
     // ancestry an error channel and asserts it is never reached.
+    //
+    // 日本語
+    // この検証の本質は順序。blob や tree の sha は `cat-file -e` を通過する。
+    // それについて `merge-base --is-ancestor` を問うと 128 で終了し、
+    // このモジュールのプローブはそれを `GitUnavailable` → 再試行可能な
+    // `capture-failed` に変換する → SKILL が決して解決できない同じアンカーを毎
+    // ラウンド永遠に再実行する。先にコミットかどうかを解決すれば、
+    // 決して再試行されない確定的な `unknown-commit` で終わる。
+    //
+    // 他の `resolveCommit: () => null` のケースは常に true の `isAncestor`
+    // と組になっているので、ブロックを入れ替えるミュータントはそこでは観測上区
+    // 別できず、レビュースイート全体を生き延びた。このプローブは祖先判定にエラ
+    // ーチャネルを与え、そこに決して到達しないことを確認する。
     let ancestryAsked = false;
     const r = resolveIncrementalAnchor(
       ANCHOR,
@@ -4567,6 +5306,15 @@ describe('resolveIncrementalAnchor', () => {
     // exists — and it must win, because `base-untrusted` is re-run with the
     // SAME sha, so ordering the base check first re-refuses a dead anchor
     // every round instead of ending it in round one.
+    //
+    // 日本語
+    // 1 ラウンドで両方の拒否が成立する: force-push がキャッシュされたアンカーを
+    // 退役させ、同時にベースブランチがフェッチできない（削除・改名）。
+    // 祖先判定にはフェッチ済みの PR 履歴しか要らないので確定的な答えが存在し —
+    // それが勝たなければならない。`base-untrusted` は「同じ」sha
+    // で再実行されるので、ベースのチェックを先にすると、1
+    // ラウンド目で終わらせる代わりに死んだアンカーを毎ラウンド再拒否することに
+    // なる。
     const r = resolveIncrementalAnchor(
       ANCHOR,
       HEAD,
@@ -4582,6 +5330,8 @@ describe('resolveIncrementalAnchor', () => {
 
   it('treats an anchor rev-parse cannot name as unknown, not as a full-range effective', () => {
     // effective:true over a full-range diff would misstate the report's scope.
+    // 全範囲の diff に対して effective:true だと、レポートのスコープを誤って伝
+    // えてしまう。
     const r = resolveIncrementalAnchor(ANCHOR, HEAD, {
       ...probe(),
       resolveCommit: () => null,
@@ -4589,6 +5339,11 @@ describe('resolveIncrementalAnchor', () => {
     // The whole decision, not just `effective`: the SKILL keys its recovery
     // bullets on `reason`, so a drifted reason hands the flow a wrong
     // diagnosis with no red test.
+    //
+    // 日本語
+    // `effective` だけでなく判定全体を見る: SKILL はリカバリーの箇条を
+    // `reason` で切り替えるので、理由がずれるとテストが赤にならないままフローに
+    // 誤った診断が渡る。
     expect(r.incremental).toEqual({
       since: ANCHOR,
       effective: false,
@@ -4604,11 +5359,26 @@ describe('resolveIncrementalAnchor', () => {
   // fires only when the update also rebased). The Aone rule rules without
   // ancestry: after the fetch both heads are local, and their diff is the
   // update's delta.
+  //
+  // 日本語
+  // ---- AGit-Flow ルール（設計 D7、#9618）----
+  //
+  // AGit-Flow では更新が単一の CR コミットをその場で AMEND するので、amend
+  // 後の head はキャッシュされた head の親を持ち、キャッシュされた head
+  // 自体は持たない — アンカーが head より前かのテストは「すべての」
+  // 更新のアンカーを拒否する（クランプは更新が rebase も伴うときだけ発火）。
+  // Aone ルールは祖先関係なしで判定する: フェッチ後は両 head がローカルにあり、
+  // その diff が更新の delta になる。
 
   it('noAncestry scopes an orphaned anchor the ancestry test refuses', () => {
     // isAncestor answers "no" for everything — the exact amend shape. The
     // constant-false probe also kills the mutant that keeps asking: were
     // the test still consulted, its answer would refuse this anchor.
+    //
+    // 日本語
+    // isAncestor はすべてに「いいえ」と答える — amend の形そのもの。常に
+    // false のプローブは、問い続けるミュータントも殺す: テストがまだ参照されて
+    // いれば、その答えがこのアンカーを拒否するからだ。
     const r = resolveIncrementalAnchor(
       ANCHOR,
       HEAD,
@@ -4625,6 +5395,12 @@ describe('resolveIncrementalAnchor', () => {
     // check, so pin the ruling to silence: the merge base is present and
     // "older" than nothing an amend can reach — the clamp's exact trigger
     // after a rebase onto newer master.
+    //
+    // 日本語
+    // 常に false の isAncestor だと、どちらのチェックのガードを落としても通って
+    // しまうので、判定が何も問わないことに固定する: マージベースは存在し、
+    // amend が届く何物よりも「古い」 — rebase で新しい master
+    // に乗った後のクランプの発火条件そのもの。
     const asked: Array<[string, string]> = [];
     const r = resolveIncrementalAnchor(
       ANCHOR,
@@ -4647,6 +5423,11 @@ describe('resolveIncrementalAnchor', () => {
     // The ancestry skip is about LINEAGE, not presence: an anchor the
     // object store does not hold (the round-1 fetch happened elsewhere)
     // has no delta to capture, and says so with the deterministic reason.
+    //
+    // 日本語
+    // 祖先判定のスキップは「系統」についてであって存在についてではない:
+    // オブジェクトストアが持っていないアンカー（1 ラウンド目のフェッチが別の場
+    // 所で行われた）には取得すべき delta が無く、確定的な理由でそう伝える。
     const absent = resolveIncrementalAnchor(
       ANCHOR,
       HEAD,
@@ -4673,6 +5454,10 @@ describe('resolveIncrementalAnchor', () => {
   it('noAncestry rules upToDate when the anchor IS the head', () => {
     // A re-run with no amend in between: the identity comparison is not an
     // ancestry test, so it rules exactly as on GitHub.
+    //
+    // 日本語
+    // 間に amend が無い再実行: 同一性の比較は祖先判定ではないので、GitHub
+    // とまったく同じように判定する。
     const r = resolveIncrementalAnchor(HEAD, HEAD, probe(), null, {
       noAncestry: true,
     });
@@ -4688,6 +5473,11 @@ describe('resolveIncrementalAnchor', () => {
     // The published scope is assembled from the base-derived full capture;
     // a base the run flagged possibly-stale is a capture no sibling guard
     // rules on, ancestry skip or not.
+    //
+    // 日本語
+    // 公開スコープはベースから導いた全範囲の取得から組み立てられる。
+    // 実行が古いかもしれないとフラグを立てたベースの取得では、
+    // 祖先判定をスキップするかどうかに関わらず、どの兄弟ガードも判定しない。
     const r = resolveIncrementalAnchor(
       ANCHOR,
       HEAD,
@@ -4704,9 +5494,16 @@ describe('resolveIncrementalAnchor', () => {
   });
 });
 
+// 【補足】isEmptyDiff: 「PR の diff が空 → superseded としてクローズを推奨」
+// の判定。インフラ障害や古いベースで誤って空になったケースを空と見なさないこと
+// を検証する。
 describe('isEmptyDiff', () => {
   // The SKILL acts on this by recommending the PR be closed as superseded, so
   // each guard is tested for the live PR it would otherwise close.
+  //
+  // 日本語
+  // SKILL はこれに基づいて PR を superseded としてクローズするよう勧めるので、
+  // 各ガードについて、それが無ければクローズされてしまう生きた PR でテストする。
   const base = {
     diffPath: '/tmp/d.patch',
     baseFetchFailed: false,
@@ -4721,12 +5518,20 @@ describe('isEmptyDiff', () => {
   it('is false when the capture never succeeded', () => {
     // A capture that threw leaves diffText empty too. Reading that as "no
     // changes" closes a live PR on an infrastructure error.
+    //
+    // 日本語
+    // 例外を投げた取得も diffText を空にする。それを「変更なし」と読むと、
+    // インフラのエラーで生きた PR をクローズしてしまう。
     expect(isEmptyDiff({ ...base, diffPath: null })).toBe(false);
   });
 
   it('is false when the merge base came from a possibly stale local ref', () => {
     // A stale base that already contains the head commits diffs to empty —
     // same wrong recommendation, one cause further out.
+    //
+    // 日本語
+    // head のコミットを既に含む古いベースとの diff も空になる —
+    // 同じ誤った推奨が、原因が 1 段外側にあるだけ。
     expect(isEmptyDiff({ ...base, baseFetchFailed: true })).toBe(false);
   });
 
@@ -4735,8 +5540,12 @@ describe('isEmptyDiff', () => {
   });
 });
 
+// 【補足】isCollapsedFromUpstream: GitHub が公表する追加/削除行数と、
+// 再計算した diff の変更行数を比べ、PR の変更が上流（ベース）
+// に取り込まれて「折りたたまれた」かを判定する。比率（×4）と下限（200 行）
+// の境界を検証する。
 describe('isCollapsedFromUpstream', () => {
-  /** A diff with `n` changed lines. */
+  /** A diff with `n` changed lines. （変更行が `n` 行ある diff。） */
   const diff = (n: number) =>
     `diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n${'+x\n'.repeat(n)}`;
 
@@ -4754,6 +5563,10 @@ describe('isCollapsedFromUpstream', () => {
   it('holds the 4x boundary exactly', () => {
     // 51 * 4 = 204 > 200: one line the other side of the ratio and the
     // signature is gone. Pinned so the comparison cannot drift to `<`.
+    //
+    // 日本語
+    // 51 * 4 = 204 > 200: 比率の向こう側に 1 行出るとシグネチャは消える。
+    // 比較が `<` にずれないよう固定する。
     expect(
       isCollapsedFromUpstream({
         baseFetchFailed: false,
@@ -4767,6 +5580,10 @@ describe('isCollapsedFromUpstream', () => {
   it('holds the 200-line floor exactly', () => {
     // Below it one file IS the ratio, which is what the floor exists to keep
     // out — a rename-threshold disagreement, not an upstream collapse.
+    //
+    // 日本語
+    // フロア未満では 1 ファイルが比率そのものになり、それはフロアが除外するため
+    // にあるもの — rename 検出閾値の不一致であって、上流での折りたたみではない。
     expect(
       isCollapsedFromUpstream({
         baseFetchFailed: false,
@@ -4792,6 +5609,14 @@ describe('isCollapsedFromUpstream', () => {
     // recomputed diff past the ratio. The flag then tells Agent 0 to read the
     // body as description-of-history when the body may be perfectly current
     // and the real cause is an infrastructure failure.
+    //
+    // 日本語
+    // 兄弟ガードを、兄弟の理由で。`isEmptyDiff` は古いかもしれないローカルのベ
+    // ース ref では判定を拒否する。そうしたベースは既に head
+    // のコミットを含み得るからだ。その「部分的」な形がここに現れ、再計算した
+    // diff を比率を超えて縮める。するとフラグは Agent 0 に、
+    // 本文が完全に最新かもしれず本当の原因はインフラの失敗であるのに、
+    // 本文を履歴の説明として読むよう伝えてしまう。
     const collapsing = { diffText: diff(50), additions: 200, deletions: 0 };
     expect(
       isCollapsedFromUpstream({ ...collapsing, baseFetchFailed: false }),
@@ -4813,6 +5638,8 @@ describe('isCollapsedFromUpstream', () => {
   });
 });
 
+// 【補足】countDiffChangedLines: unified diff テキストから変更行（+/-）を数える。
+// `---`/`+++` ヘッダーと本文行の区別を検証する。
 describe('countDiffChangedLines', () => {
   it('counts +/- body lines and excludes file headers', () => {
     const d = [
@@ -4833,6 +5660,13 @@ describe('countDiffChangedLines', () => {
     // and an ADDED `++x` as `+++x`. A prefix-shape rule has to drop both, and
     // every dropped line pushes the ratio toward a false collapse disclosure
     // (the flag fires when the recomputed count comes in LOW).
+    //
+    // 日本語
+    // 「削除された」markdown の区切り線 / YAML マーカー / SQL コメントは `---
+    // …` として届き、「追加された」`++x` は `+++x` として届く。
+    // 接頭辞の形で判定するルールでは両方を落としてしまい、
+    // 落とした行ごとに比率が誤った折りたたみ開示の方へ押される（再計算した数が
+    // 「少ない」ときにフラグが立つ）。
     const d = [
       'diff --git a/x.md b/x.md',
       '--- a/x.md',
@@ -4851,6 +5685,10 @@ describe('countDiffChangedLines', () => {
   it('does not count the file headers of a SECOND file in the diff', () => {
     // `diff --git` closes the previous hunk: without that, the next file's
     // `---`/`+++` headers would be read as body lines of the hunk above.
+    //
+    // 日本語
+    // `diff --git` は直前のハンクを閉じる: そうしないと次のファイルの
+    // `---`/`+++` ヘッダーが上のハンクの本文行として読まれてしまう。
     const d = [
       'diff --git a/a b/a',
       '--- a/a',
@@ -4870,6 +5708,8 @@ describe('countDiffChangedLines', () => {
   });
 });
 
+// 【補足】computeDiffStats: diff テキストからファイル数・追加/削除行数などの統
+// 計を計算する。バイナリファイル等の特殊ケースを検証する。
 describe('computeDiffStats', () => {
   it('counts additions, deletions, and changed files off a unified diff', () => {
     const d = [
@@ -4907,6 +5747,11 @@ describe('computeDiffStats', () => {
     // A binary file contributes a `diff --git` but NO `---`/`+++` headers, so
     // #diff--git (3) differs from #--- (2) — a mutation that counted `---`
     // lines would report 2 and stay green without this fixture.
+    //
+    // 日本語
+    // バイナリファイルは `diff --git` を持つが `---`/`+++` ヘッダーを「持たない」
+    // ので、#diff--git (3) と #--- (2) が異なる — `---` 行を数える変異はこのフ
+    // ィクスチャが無ければ 2 を報告しても緑のままになる。
     const d = [
       'diff --git a/a.ts b/a.ts',
       '--- a/a.ts',
@@ -4931,6 +5776,9 @@ describe('computeDiffStats', () => {
   });
 });
 
+// 【補足】レポートに記録される diff の識別ハッシュ（diffSha256 など）が、
+// ディスクに書かれたバイト列・デコード後テキストと正しく対応するかを検証する
+// describe。resume 時の整合性チェックの前提になる。
 describe('fetch-pr diff identity (diffSha256)', () => {
   const savedEnv: { sessionId?: string; promptId?: string } = {};
 
@@ -4940,6 +5788,12 @@ describe('fetch-pr diff identity (diffSha256)', () => {
     // builds the review state with no lock against concurrent sessions), so
     // the handler this suite drives starts registered, same shape as the
     // report-assembly suite.
+    //
+    // 日本語
+    // fetch-pr はリースの識別子（lease identity）なしでは実行を拒否する（リース
+    // 無しの実行は、並行セッションに対するロック無しでレビュー状態を構築してし
+    // まう）ので、このスイートが駆動するハンドラーは登録済みの状態から始める。
+    // レポート組み立てスイートと同じ形。
     savedEnv.sessionId = process.env['QWEN_CODE_SESSION_ID'];
     savedEnv.promptId = process.env['QWEN_CODE_PROMPT_ID'];
     process.env['QWEN_CODE_SESSION_ID'] = 'session-self';
@@ -4967,6 +5821,12 @@ describe('fetch-pr diff identity (diffSha256)', () => {
     // shared buildDiffPlan delegation is otherwise installed only by a
     // preceding describe's beforeEach — a filtered run of this suite alone
     // partitioned with an implementation-less mock and crashed the report.
+    //
+    // 日本語
+    // 自己完結性: ここのテストの 1 つは `resume` フィルターに一致するが、
+    // 共有の buildDiffPlan 委譲は本来、先行する describe の beforeEach
+    // でしか設定されない — このスイートだけをフィルター実行すると実装なしのモ
+    // ックで分割してしまい、レポートがクラッシュした。
     producerMocks.buildDiffPlan.mockImplementation((...a: unknown[]) =>
       producerMocks.actualBuildDiffPlan(...a),
     );
@@ -5030,6 +5890,16 @@ describe('fetch-pr diff identity (diffSha256)', () => {
     // Not ASCII: the reader decodes the file as utf8, and a writer that
     // decoded its bytes any other way would agree with it on an ASCII diff
     // and report drift on every real one.
+    //
+    // 日本語
+    // 上の `diffSha256` とは別の問い（lib/selection.ts 参照）:
+    // こちらはカバレッジリーダーがディスク上の diff に対して再確認するので、
+    // チャンクが切り出されたデコード後のテキストをダイジェストしなければならな
+    // い。
+    //
+    // ASCII ではない理由: リーダーはファイルを utf8 でデコードするので、
+    // 別の方法でバイトをデコードするライターは ASCII の diff では一致しても、
+    // 実際の diff ではすべてドリフトを報告してしまう。
     const diff =
       'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n+const s = "变更 é";\n';
     const { resolveMergeBase } = await import('./lib/merge-base.js');
@@ -5055,6 +5925,13 @@ describe('fetch-pr diff identity (diffSha256)', () => {
     // diverge only on invalid bytes — which real diffs of binary-adjacent or
     // latin1 files do contain. A regression to string-hashing would make the
     // resume comparison refuse legitimate resumes on exactly those PRs.
+    //
+    // 日本語
+    // 純 ASCII のフィクスチャでは違いが見えない: Buffer のダイジェストと utf8
+    // デコード後の文字列のダイジェストは、有効な UTF-8 の diff ではすべて一致し、
+    // 不正なバイトがあるときだけ異なる — バイナリ隣接ファイルや latin1
+    // ファイルの実際の diff はそれを含む。文字列ハッシュに退行すると、
+    // まさにそうした PR で正当な resume を比較が拒否してしまう。
     const bytes = Buffer.concat([
       Buffer.from('diff --git a/f b/f\n+'),
       Buffer.from([0xff, 0xfe, 0x80]),
@@ -5076,6 +5953,8 @@ describe('fetch-pr diff identity (diffSha256)', () => {
       createHash('sha256').update(bytes).digest('hex'),
     );
     // The decode-then-hash digest differs; equality above rules it out.
+    // デコードしてからハッシュしたダイジェストは異なる。上の等価性がそれを排除
+    // する。
     expect(report.diffSha256).not.toBe(
       createHash('sha256').update(bytes.toString('utf8')).digest('hex'),
     );
@@ -5092,6 +5971,9 @@ describe('fetch-pr diff identity (diffSha256)', () => {
   });
 });
 
+// 【補足】plan 書き込み後に run-session 台帳（lib/run-ledger.ts の
+// appendRunSession）へセッションが記録されることと、その呼び出し順序を検証する
+// describe。
 describe('fetch-pr run-session ledger wiring', () => {
   const savedEnv: { sessionId?: string; promptId?: string } = {};
 
@@ -5101,6 +5983,12 @@ describe('fetch-pr run-session ledger wiring', () => {
     // builds the review state with no lock against concurrent sessions), so
     // the handler this suite drives starts registered, same shape as the
     // report-assembly suite.
+    //
+    // 日本語
+    // fetch-pr はリースの識別子なしでは実行を拒否する（リース無しの実行は並行セ
+    // ッションに対するロック無しでレビュー状態を構築してしまう）ので、
+    // このスイートが駆動するハンドラーは登録済みの状態から始める。
+    // レポート組み立てスイートと同じ形。
     savedEnv.sessionId = process.env['QWEN_CODE_SESSION_ID'];
     savedEnv.promptId = process.env['QWEN_CODE_PROMPT_ID'];
     process.env['QWEN_CODE_SESSION_ID'] = 'session-self';
@@ -5109,6 +5997,12 @@ describe('fetch-pr run-session ledger wiring', () => {
     // ones the preceding diff-identity describe reprogrammed, so this
     // suite's "no diff captured" shape is an assertion rather than a
     // coincidence of whatever final state leaked in.
+    //
+    // 日本語
+    // clearAllMocks は呼び出し履歴をリセットするが実装はリセット「しない」—
+    // 先行する diff-identity の describe が書き換えた実装をここで設定し直し、
+    // このスイートの「diff を取得しない」形が、漏れ込んだ最終状態の偶然ではなく
+    // アサーションになるようにする。
     const { resolveMergeBase } = await import('./lib/merge-base.js');
     const { gitRaw } = await import('./lib/git.js');
     vi.mocked(resolveMergeBase).mockReturnValue({
@@ -5169,12 +6063,20 @@ describe('fetch-pr run-session ledger wiring', () => {
     );
     // After the plan write: the entry must sit inside the run-epoch fence the
     // readers apply, which is keyed on the plan's mtime.
+    //
+    // 日本語
+    // plan 書き込みの後: エントリーはリーダーが適用する run-epoch の柵（fence）
+    // の内側になければならず、その柵は plan の mtime をキーにしている。
     const appendOrder = vi.mocked(appendRunSession).mock.invocationCallOrder[0];
     const writeIndex = producerMocks.writeFileSync.mock.calls.findIndex(
       ([path]) => path === '/tmp/fetch-report.json',
     );
     // A findIndex miss returns -1, and `.at(-1)` would silently hand back an
     // unrelated call's order — the assertion below would still pass.
+    //
+    // 日本語
+    // findIndex が見つからないと -1 を返し、`.at(-1)` は無関係な呼び出しの順序
+    // を黙って返す — 下のアサーションはそれでも通ってしまう。
     expect(writeIndex).toBeGreaterThanOrEqual(0);
     const writeOrder =
       producerMocks.writeFileSync.mock.invocationCallOrder[writeIndex];
@@ -5188,6 +6090,13 @@ describe('fetch-pr run-session ledger wiring', () => {
 // real fetch-pr wrote — built through the same functions, with the line
 // count the gitRaw mock answers every `git show` with (the diff's own five
 // lines).
+//
+// 日本語
+// resume フィクスチャの diff を本当に取得したときに記録される plan のペイロード:
+// 判定はこの起動のコンテキストで再導出したバイト列を再計画し、
+// レポートをフィールドごとに比較するので、フィクスチャは本物の fetch-pr
+// が書いた内容を持たなければならない — 同じ関数で組み立て、行数は gitRaw
+// モックがすべての `git show` に返す値（diff 自身の 5 行）とする。
 function resumePlanFields(diffBytes: string): Record<string, unknown> {
   return buildPlanReport(
     buildDiffPlan(diffBytes, 400),
@@ -5198,12 +6107,20 @@ function resumePlanFields(diffBytes: string): Record<string, unknown> {
     },
     // The same bytes the plan was built from — the fixture stands in for what
     // a real `fetch-pr` wrote, and a real one records its own diff text here.
+    //
+    // 日本語
+    // plan を構築したのと同じバイト列 — フィクスチャは本物の `fetch-pr`
+    // が書いたものの代わりで、本物はここに自分の diff テキストを記録する。
     diffBytes,
   ) as unknown as Record<string, unknown>;
 }
 
 const RESUME_MODEL = 'resume-model@1a2b3c4d';
 
+// 【補足】`--resume`（中断されたレビューの継続）の判定を検証する describe。
+// 前回レポート・diff・ワークツリーの状態を、この実行が自分で導出した事実と照合
+// し、改ざん・head の移動・ワークツリー消失・resume 上限（RESUME_MAX）
+// などの場合に正しい理由で拒否／新規レビューへフォールスルーすることを確認する。
 describe('fetch-pr --resume', () => {
   const OUT = '/tmp/fetch-report.json';
   const DIFF_BYTES = 'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n+x\n';
@@ -5239,6 +6156,10 @@ describe('fetch-pr --resume', () => {
     vi.clearAllMocks();
     // The path-switched fs: the previous report and the diff exist; every
     // other read (resume marker, session ledger) is ENOENT.
+    //
+    // 日本語
+    // パスで切り替える fs: 前回のレポートと diff は存在し、
+    // それ以外の読み込み（resume マーカー、セッション台帳）はすべて ENOENT。
     producerMocks.readFileSync.mockImplementation((path?: unknown) => {
       if (path === OUT) return prevReport();
       if (String(path).endsWith('qwen-review-pr-42-diff.txt')) {
@@ -5266,6 +6187,10 @@ describe('fetch-pr --resume', () => {
     const { gitOpt, gitRaw } = await import('./lib/git.js');
     // `status --porcelain` → clean; `ls-files -v` → ordinary tags; the
     // identity probes agree on ONE repository; rev-parse → the fetched SHA.
+    //
+    // 日本語
+    // `status --porcelain` → クリーン、`ls-files -v` → 通常のタグ、
+    // 識別プローブは「1 つの」リポジトリで一致、rev-parse → フェッチした SHA。
     vi.mocked(gitOpt).mockImplementation((...args: string[]) => {
       if (args.includes('--others')) return '';
       if (args.includes('ls-tree')) return '';
@@ -5281,6 +6206,10 @@ describe('fetch-pr --resume', () => {
     });
     // The re-derivation terms: a resolvable merge-base and a `git diff`
     // whose bytes match the recorded capture.
+    //
+    // 日本語
+    // 再導出の条件: 解決可能なマージベースと、記録された取得とバイトが一致する
+    // `git diff`。
     const { resolveMergeBase } = await import('./lib/merge-base.js');
     vi.mocked(resolveMergeBase).mockImplementation(() => ({
       sha: 'baseb45eb45e',
@@ -5294,6 +6223,11 @@ describe('fetch-pr --resume', () => {
     // clearAllMocks resets call history but NOT implementations; re-assert
     // the ledger defaults so a mockReturnValue set by one test cannot leak
     // into the next — the same discipline the fs mock above follows.
+    //
+    // 日本語
+    // clearAllMocks は呼び出し履歴をリセットするが実装はリセットしない。
+    // 台帳の既定値を設定し直し、あるテストが設定した mockReturnValue
+    // が次に漏れないようにする — 上の fs モックと同じ規律。
     const {
       priorSessionIds,
       readResumeMarker,
@@ -5313,16 +6247,33 @@ describe('fetch-pr --resume', () => {
     // buildDiffPlan delegation is installed — clearAllMocks does not
     // reinstall it. A refused resume falls through to the fresh path and
     // partitions the diff, so the suite owns the implementation it consumes.
+    //
+    // 日本語
+    // 自己完結性: このスイート「だけ」をフィルター実行すると、共有の
+    // buildDiffPlan 委譲を設定する唯一の場所である先行 describe の beforeEach
+    // が実行されない — clearAllMocks はそれを再設定しない。拒否された resume
+    // は新規経路にフォールスルーして diff を分割するので、
+    // スイートは自分が使う実装を自分で持つ。
     producerMocks.buildDiffPlan.mockImplementation((...a: unknown[]) =>
       producerMocks.actualBuildDiffPlan(...a),
     );
     // The cap's marker term excludes THIS session, so these tests need a
     // current session id for it to exclude. The lease gate (#9205) demands
     // BOTH ids before any step runs.
+    //
+    // 日本語
+    // 上限のマーカー項は「この」セッションを除外するので、
+    // これらのテストには除外対象となる現在のセッション ID が必要。
+    // リースのゲート（#9205）は、どのステップを実行する前にも「両方」の ID
+    // を要求する。
     vi.stubEnv('QWEN_CODE_SESSION_ID', 'S-test');
     vi.stubEnv('QWEN_CODE_PROMPT_ID', 'P-test');
     // The identity the interrupted attempt recorded (`prevReport`), running
     // again — the precondition every continuation below assumes.
+    //
+    // 日本語
+    // 中断された試行が記録した識別（`prevReport`）で再度実行する —
+    // 以下のすべての継続が前提とする条件。
     vi.stubEnv('QWEN_CODE_MODEL_IDENTITY', RESUME_MODEL);
   });
 
@@ -5379,6 +6330,12 @@ describe('fetch-pr --resume', () => {
     // host-side merge base, and the lease acquisition has already dropped
     // it — so the anchor is put back from the lease's own prior, or every
     // `base-tree` ask of the resumed review refuses (R5-2).
+    //
+    // 日本語
+    // 継続処理はホスト側のマージベースを記録する解決処理より前に return し、
+    // リースの取得は既にそれを落としている — そのためアンカーはリース自身の以
+    // 前の値から戻される。そうしないと再開したレビューの `base-tree`
+    // 問い合わせがすべて拒否される（R5-2）。
     expect(vi.mocked(restoreReviewWorktreeLeaseMergeBase)).toHaveBeenCalledWith(
       process.cwd(),
       'pr-42',
@@ -5405,6 +6362,10 @@ describe('fetch-pr --resume', () => {
       ).toContain('--deadline is ignored on a resumed run');
       // The grammar and the default rule still rule on a resume — and the
       // message's figure is the default rule's, the only bar applied here.
+      //
+      // 日本語
+      // resume でも文法と既定ルールは判定を行う — メッセージの数値は既定ルール
+      // のもので、ここで適用される唯一の基準。
       await expect(run({ deadline: '90' })).rejects.toThrow(
         /under the default rule need more than 90 minutes \(a longer wall keeps a larger reserve\); the shortest wall that can hold one here is 91 minutes/,
       );
@@ -5420,6 +6381,12 @@ describe('fetch-pr --resume', () => {
     // Head moved → fresh review → the flag WILL be recorded, so the bar the
     // resume check skipped is owed before cleanStale / fetch — a refusal
     // after them would leave a half-built worktree behind a crash.
+    //
+    // 日本語
+    // head が動いた → 新規レビュー → フラグが記録「される」ので、resume
+    // チェックが飛ばした基準は cleanStale / fetch より前に満たす必要がある —
+    // それらの後で拒否すると、クラッシュの後に作りかけのワークツリーが残ってし
+    // まう。
     producerMocks.gh.mockImplementation((...args: string[]) => {
       if (args.includes('headRefOid') && !args.includes('headRefName')) {
         return JSON.stringify({ headRefOid: 'aaaa1111bbbb' });
@@ -5447,6 +6414,10 @@ describe('fetch-pr --resume', () => {
       expect(reportWritten()).toBe(false);
       // The destroyer itself: `cleanStale` frees the prior attempt's tree
       // through `releaseWorktree` — the one call this test's name is about.
+      //
+      // 日本語
+      // 破壊者そのもの: `cleanStale` は前回の試行のツリーを `releaseWorktree`
+      // で解放する — このテスト名が問題にしている唯一の呼び出し。
       expect(producerMocks.releaseWorktree).not.toHaveBeenCalled();
       const gitCalls = producerMocks.git.mock.calls.map((c) => String(c[0]));
       expect(gitCalls).not.toContain('fetch');
@@ -5454,6 +6425,11 @@ describe('fetch-pr --resume', () => {
       // Refused BEFORE the fallthrough is announced: the stdout line is a
       // machine contract ("the report at --out is new"), and no fresh
       // review happened.
+      //
+      // 日本語
+      // フォールスルーが告知される「前に」拒否された: stdout
+      // の行は機械向けの契約（「--out のレポートは新しい」）であり、
+      // 新規レビューは行われていない。
       expect(await stdoutJsonLines()).toEqual([]);
     } finally {
       if (before === undefined) delete process.env[RESERVE_ENV];
@@ -5467,6 +6443,12 @@ describe('fetch-pr --resume', () => {
     // The inherited-wall notes are silent under a well-formed epoch, and
     // this repository's own review job exports one: isolate it (and the
     // reserve), or the case passes vacuously there and fails here.
+    //
+    // 日本語
+    // 継承した締め切り（wall）の注記は正しい形式のエポックがあると出ない。
+    // このリポジトリ自身のレビュージョブはそれをエクスポートするので、
+    // それ（と予備時間）を隔離する — さもないとこのケースはそこでは空疎に通り、
+    // ここでは失敗する。
     const ambientEpoch = process.env[DEADLINE_ENV];
     const ambientReserve = process.env[RESERVE_ENV];
     delete process.env[DEADLINE_ENV];
@@ -5485,6 +6467,11 @@ describe('fetch-pr --resume', () => {
     // The fixture plan records no wall (it predates the field, or was
     // captured with `--deadline none`): the note must say so, not assert a
     // wall the plan does not hold.
+    //
+    // 日本語
+    // フィクスチャの plan は締め切りを記録していない（フィールド導入前、または
+    // `--deadline none` で取得された）: 注記はそう述べなければならず、plan
+    // が持たない締め切りを主張してはならない。
     producerMocks.writeStderrLine.mockClear();
     await run({ deadline: '120' });
     expect(reportWritten()).toBe(false);
@@ -5497,9 +6484,14 @@ describe('fetch-pr --resume', () => {
     // The ledger is mocked away here, but with no wall to date there is
     // nothing for the ledger note to say — it would contradict the line
     // above.
+    //
+    // 日本語
+    // ここでは台帳はモックで消されているが、日付を付ける締め切りが無ければ台帳
+    // の注記に言うことは何も無い — 言えば上の行と矛盾する。
     expect(err).not.toContain('did not record this attempt');
 
     // A plan that DID record a wall names it, in minutes.
+    // 締め切りを記録「した」plan は、それを分単位で名指しする。
     producerMocks.readFileSync.mockImplementation((path?: unknown) => {
       if (path === OUT)
         return prevReport({
@@ -5523,6 +6515,10 @@ describe('fetch-pr --resume', () => {
 
     // A plan whose wall came from its own --deadline says so — the
     // distinction the huge tier's reduction turns on.
+    //
+    // 日本語
+    // 自身の --deadline から締め切りが来た plan はそう述べる — huge
+    // 階層の縮小が依存する区別。
     producerMocks.readFileSync.mockImplementation((path?: unknown) => {
       if (path === OUT)
         return prevReport({ deadlineSeconds: 14_400, deadlineSource: 'flag' });
@@ -5543,6 +6539,11 @@ describe('fetch-pr --resume', () => {
     // The inherited-wall note rides the same resume: the fixture plan's
     // mtime is a month old (the statSync mock), so the wall has run out and
     // the note says so — and what to do — before any fan-out is spent.
+    //
+    // 日本語
+    // 継承した締め切りの注記は同じ resume に乗る: フィクスチャ plan の mtime
+    // は 1 か月前（statSync のモック）なので締め切りは過ぎており、
+    // 注記はそう述べ — どうすべきかも述べる — ファンアウトを費やす前に。
     expect(flagNote).toContain(
       "the plan's 240-minute wall (its --deadline) ran out",
     );
@@ -5550,13 +6551,22 @@ describe('fetch-pr --resume', () => {
       'the round builder will refuse every further reverse-audit round',
     );
     // Information, not an instruction: the orchestrator reads this line.
+    // 指示ではなく情報: この行はオーケストレーターが読む。
     expect(flagNote).not.toMatch(/drop --resume|--deadline none/);
     // With a wall to date and the ledger mocked away, the resume says the
     // attempt was not recorded — the wall dates from the first attempt.
+    //
+    // 日本語
+    // 日付を付ける締め切りがあり台帳がモックで消されているとき、resume
+    // はこの試行が記録されなかったと述べる — 締め切りは最初の試行から数える。
     expect(flagNote).toContain('did not record this attempt');
 
     // "The environment's epoch takes precedence" only when the gates would
     // honour it: a finite, positive value — never a malformed one.
+    //
+    // 日本語
+    // 「環境のエポックが優先される」のは、ゲートがそれを尊重する場合だけ:
+    // 有限で正の値であり、形式不正な値では決してない。
     const beforeEpoch = process.env[DEADLINE_ENV];
     try {
       for (const bad of ['soon', '0', '-5', '  ']) {
@@ -5569,6 +6579,10 @@ describe('fetch-pr --resume', () => {
         expect(malformed).not.toContain('takes precedence');
         // A malformed epoch is no clock: the plan's wall is described, and
         // the ledger note rides with it exactly as under no epoch at all.
+        //
+        // 日本語
+        // 形式不正なエポックは時計ではない: plan の締め切りが説明され、
+        // 台帳の注記もエポックが無い場合とまったく同じく付く。
         expect(malformed).toContain('did not record this attempt');
         expect(malformed).toContain(
           "the plan's 240-minute wall (its --deadline) ran out",
@@ -5583,8 +6597,13 @@ describe('fetch-pr --resume', () => {
       expect(wallUnderEpoch).toContain('takes precedence while it stands');
       // A wall recorded but the epoch in force: the wall is not what
       // bounds this continuation, so the ledger note has nothing to date.
+      //
+      // 日本語
+      // 締め切りは記録されているがエポックが有効: この継続を縛るのは締め切りで
+      // はないので、台帳の注記には日付を付けるものが無い。
       expect(wallUnderEpoch).not.toContain('did not record this attempt');
       // No wall recorded, epoch in force: the epoch bounds the continuation.
+      // 締め切りの記録なし、エポックが有効: エポックが継続を縛る。
       producerMocks.readFileSync.mockImplementation((path?: unknown) => {
         if (path === OUT) return prevReport();
         if (String(path).endsWith('qwen-review-pr-42-diff.txt')) {
@@ -5608,6 +6627,7 @@ describe('fetch-pr --resume', () => {
     }
 
     // The default carries no such note: there is nothing being dropped.
+    // 既定ではそのような注記は無い: 捨てられるものが何も無いから。
     producerMocks.writeStderrLine.mockClear();
     await run();
     expect(
@@ -5637,12 +6657,14 @@ describe('fetch-pr --resume', () => {
     await run();
     expect(reportWritten()).toBe(true);
     // A real recapture records its own merge base; nothing is restored.
+    // 本当の再取得は自分のマージベースを記録する。何も復元されない。
     expect(
       vi.mocked(restoreReviewWorktreeLeaseMergeBase),
     ).not.toHaveBeenCalled();
     const lines = await stdoutJsonLines();
     expect(lines).toEqual([{ resumed: false, resumeRefused: 'head-moved' }]);
     // The once-per-review restart bound becomes a fact on disk here.
+    // レビューごとに 1 回という再起動の上限が、ここでディスク上の事実になる。
     const { recordRestart } = await import('./lib/run-ledger.js');
     expect(vi.mocked(recordRestart)).toHaveBeenCalledWith(
       OUT,
@@ -5653,6 +6675,12 @@ describe('fetch-pr --resume', () => {
     // restart bound unspent. The cause wording covers rewritten history
     // too (head-moved is a SHA inequality), and the delta promise is
     // conditional on the anchor surviving (review R1-3 on #15998).
+    //
+    // 日本語
+    // 拒否は次回の正しい起動方法を教える: この新規実行「こそ」
+    // が再レビューであり、素の実行が再起動の上限を使わずに済む経路。
+    // 原因の文言は書き換えられた履歴もカバーし（head-moved は SHA の不一致）、
+    // delta の約束はアンカーが生き残ることを条件とする（#15998 のレビュー R1-3）。
     const headMovedStderr = producerMocks.writeStderrLine.mock.calls
       .map((c) => String(c[0]))
       .join('\n');
@@ -5664,6 +6692,11 @@ describe('fetch-pr --resume', () => {
     // Review R1-3 on #15998: the cost is announced where recordRestart
     // actually runs (after the plan write), in the past tense — never
     // before the fact at the refusal.
+    //
+    // 日本語
+    // #15998 のレビュー R1-3: コストは recordRestart が実際に走る場所（plan
+    // 書き込みの後）で過去形で告知される — 拒否の時点で事前に告知することは決
+    // してない。
     expect(headMovedStderr).toContain(
       "This refusal spent the run's one head-movement restart.",
     );
@@ -5687,6 +6720,12 @@ describe('fetch-pr --resume', () => {
     // the re-review guidance — dropping the reason gate would tell a user
     // with a tampered diff that the PR gained commits and a restart was
     // spent. Both sentences must stay absent.
+    //
+    // 日本語
+    // #15998 のレビュー R1-4: 中断状態による拒否は再レビューの案内を含んでは「
+    // ならない」— reason のゲートを外すと、diff が改ざんされたユーザーに PR
+    // にコミットが追加され再起動が消費されたと伝えてしまう。
+    // 両方の文が出てはならない。
     const stderr = producerMocks.writeStderrLine.mock.calls
       .map((c) => String(c[0]))
       .join('\n');
@@ -5707,6 +6746,13 @@ describe('fetch-pr --resume', () => {
     // equally a first-ever --resume or an unreadable report, so the wording
     // asserts no cause. The guidance prints, with the anchor condition and
     // without the restart-cost sentence, which belongs to head-moved alone.
+    //
+    // 日本語
+    // #15998 のレビュー R1-2/R1-3: これは「完了した」ラウンドの後の再レビューが
+    // 実際に到達する拒否（後片付けでレポートが消えた）— 同様に初めての
+    // --resume や読めないレポートでもあるので、文言は原因を主張しない。
+    // 案内は表示され、アンカーの条件付きで、再起動コストの文（head-moved 専用）
+    // は含まない。
     const stderr = producerMocks.writeStderrLine.mock.calls
       .map((c) => String(c[0]))
       .join('\n');
@@ -5726,6 +6772,12 @@ describe('fetch-pr --resume', () => {
     // it is an interrupted attempt that lost its tree, not a completed
     // round's cleanup. The guidance must print its own cause-neutral
     // sentence, never the completed-round claim.
+    //
+    // 日本語
+    // #15998 のレビュー R1-3: worktree-gone は「生き残った」
+    // レポートを必要とする — 完了したラウンドの後片付けではなく、
+    // ツリーを失った中断された試行。案内は原因中立な独自の文を表示し、
+    // 完了ラウンドの主張は決して出さない。
     producerMocks.readFileSync.mockImplementation((path?: unknown) => {
       if (path === OUT) return prevReport();
       if (String(path).endsWith('qwen-review-pr-42-diff.txt')) {
@@ -5788,10 +6840,22 @@ describe('fetch-pr --resume', () => {
     // cap must read as spent.
     // Read UNGATED: the gated accessor cannot answer at ruling time, because
     // the record that satisfies its gate is written only after the ruling.
+    //
+    // 日本語
+    // マーカーは空（削除された）だが台帳は 3 セッションを挙げる: 元の実行と 2
+    // 回の resume — 元の実行を除いて 2 エントリーなので、
+    // 上限は使い切ったと読まれなければならない。
+    //
+    // ゲートなしで読む: ゲート付きのアクセサーは判定時点では答えられない。
+    // そのゲートを満たす記録は判定の後でしか書かれないからだ。
     const { ledgerResumeCount } = await import('./lib/run-ledger.js');
     // The ruling passes the CURRENT session for exclusion; a deleted-marker
     // attack arrives as a session the ledger does not name, so nothing is
     // excluded and the full count bites.
+    //
+    // 日本語
+    // 判定は除外のために「現在の」セッションを渡す。マーカー削除による攻撃は台
+    // 帳に無いセッションとして来るので何も除外されず、全カウントが効く。
     vi.mocked(ledgerResumeCount).mockImplementation(() => 2);
     await run();
     expect(reportWritten()).toBe(true);
@@ -5805,6 +6869,13 @@ describe('fetch-pr --resume', () => {
     // exclusion already removed S0's entry, so the count answers 2; the old
     // unconditional minus one read 1 and admitted a third resume through
     // the cap's own backstop.
+    //
+    // 日本語
+    // 台帳 [S0（元の実行）, S1, S2]、マーカー削除済み — 台帳の項が存在する理由
+    // となるまさにその最後の砦の状態 — で S0 自身が再び resume する。除外で
+    // S0 のエントリーは既に除かれているので数は 2。以前の無条件の「マイナス 1」
+    // では 1 と読み、上限自身の最後の砦をすり抜けて 3 回目の resume
+    // を許してしまっていた。
     const { ledgerResumeCount } = await import('./lib/run-ledger.js');
     vi.mocked(ledgerResumeCount).mockImplementation(() => 2);
     await run();
@@ -5818,6 +6889,13 @@ describe('fetch-pr --resume', () => {
     // still allows this one. Counting the first entry reads it as two and
     // refuses a legitimate continuation; the three-session case cannot see
     // the difference, because there both counts rule alike.
+    //
+    // 日本語
+    // 台帳の最初のエントリーは元の実行自身のセッションであって resume ではない
+    // — したがって [original, resume1] は resume を 1 回消費しただけで、
+    // RESUME_MAX = 2 ならこの resume はまだ許される。最初のエントリーを数えると
+    // 2 回と読み、正当な継続を拒否してしまう。3 セッションのケースではどちらの
+    // 数え方でも同じ判定になるので、違いが見えない。
     const { ledgerResumeCount } = await import('./lib/run-ledger.js');
     vi.mocked(ledgerResumeCount).mockImplementation(() => 1);
     await run();
@@ -5830,6 +6908,12 @@ describe('fetch-pr --resume', () => {
     // plan), marker [S1, S2], current session S2 retrying: the ledger term
     // must exclude S2 too — counting it pushed the retry to the cap, and
     // the fresh fall-through force-removed the worktree being resumed.
+    //
+    // 日本語
+    // セッション S0/S1/S2 はすべて柵の内側（resume は plan を書き換えない）、
+    // マーカーは [S1, S2]、現在のセッション S2 が再試行: 台帳の項は S2
+    // も除外しなければならない — 数えていたため再試行が上限に達し、
+    // 新規へのフォールスルーが再開中のワークツリーを強制削除していた。
     const { readResumeMarker, ledgerResumeCount } = await import(
       './lib/run-ledger.js'
     );
@@ -5855,6 +6939,14 @@ describe('fetch-pr --resume', () => {
     // marker entry refused the retry as `resume-cap`, and the fall-through
     // then force-removed the worktree and rewrote the plan, fencing out every
     // attempt's evidence: a review restarted from zero by a retry.
+    //
+    // 日本語
+    // 最後に許された resume を同じセッションで再試行するのは、同じ resume
+    // そのもの — `recordResume` はまさにこれで重複排除する。
+    // セッション自身のマーカーエントリーを数えると再試行を `resume-cap`
+    // として拒否し、フォールスルーがワークツリーを強制削除して plan を書き換え、
+    // すべての試行の証拠を柵の外に出していた: 再試行でレビューがゼロからやり直
+    // しになる。
     const { readResumeMarker } = await import('./lib/run-ledger.js');
     vi.mocked(readResumeMarker).mockReturnValue({
       schemaVersion: 1,
@@ -5873,6 +6965,11 @@ describe('fetch-pr --resume', () => {
     // `status.showUntrackedFiles=no` hides untracked residue from a bare
     // `--porcelain`, and untracked files are the one dirty state no other
     // probe can see.
+    //
+    // 日本語
+    // `status.showUntrackedFiles=no` は素の `--porcelain`
+    // から未追跡の残骸を隠すが、未追跡ファイルは他のどのプローブにも見えない唯
+    // 一の汚れた状態。
     await run();
     const { gitOpt } = await import('./lib/git.js');
     const statusCall = vi
@@ -5901,6 +6998,11 @@ describe('fetch-pr --resume', () => {
     // The continuation would republish the interrupted attempt's report and
     // cache candidate verbatim, both certifying RESUME_MODEL over a review
     // another model performed.
+    //
+    // 日本語
+    // 継続処理は中断された試行のレポートとキャッシュ候補をそのまま再公開するこ
+    // とになり、どちらも別のモデルが行ったレビューを RESUME_MODEL
+    // が行ったと認定してしまう。
     vi.stubEnv('QWEN_CODE_MODEL_IDENTITY', 'other-model@9f8e7d6c');
     await run();
     const lines = await stdoutJsonLines();
@@ -5937,6 +7039,11 @@ describe('fetch-pr --resume', () => {
     // Right HEAD, right diff bytes, moved content: this pipeline's own probe
     // and build/test agents mutate worktrees, and a death between an apply
     // and its revert leaves exactly this.
+    //
+    // 日本語
+    // HEAD は正しく、diff のバイト列も正しいが、内容が動いている:
+    // このパイプライン自身のプローブや build/test エージェントはワークツリーを
+    // 変更し、適用と取り消しの間に死ぬとまさにこの状態が残る。
     const { gitOpt } = await import('./lib/git.js');
     vi.mocked(gitOpt).mockImplementation((...args: string[]) => {
       if (args.includes('--others')) return '';
@@ -5961,6 +7068,12 @@ describe('fetch-pr --resume', () => {
     // fix, not a re-review — the guidance (and its restart-cost claim)
     // must stay absent, or the user is sent to the PR instead of their
     // worktree and told a restart was spent when none was.
+    //
+    // 日本語
+    // #15998 のレビュー R1-4: 汚れたワークツリーはユーザーが自分で直すものであ
+    // って再レビューではない — 案内（とその再起動コストの主張）
+    // は出てはならない。さもないとユーザーはワークツリーではなく PR
+    // に向かわされ、再起動していないのに消費したと伝えられる。
     const stderr = producerMocks.writeStderrLine.mock.calls
       .map((c) => String(c[0]))
       .join('\n');
@@ -6006,15 +7119,29 @@ describe('fetch-pr --resume', () => {
   // -- The report is attempt-1-writable: every field the resumed pipeline
   // -- consumes is compared against a fact this run derives itself. Each
   // -- test forges ONE field and expects the refusal that names it.
+  //
+  // 日本語
+  // -- レポートは試行 1 が書けるものだ: 再開されたパイプラインが使うすべてのフ
+  // ィールドは、この実行が自分で導出した事実と比較される。各テストは「1 つの」
+  // フィールドを偽造し、それを名指しする拒否を期待する。
 
   it('does NOT refuse ordinary ignored build artifacts — node_modules is expected', async () => {
     // The residue probe respects `.gitignore` (`--exclude-standard`): a
     // resume after `npm install` left node_modules must not read as tamper.
+    //
+    // 日本語
+    // 残骸プローブは `.gitignore` を尊重する（`--exclude-standard`）: `npm
+    // install` が node_modules を残した後の resume を改ざんと読んではならない。
     const { gitOpt } = await import('./lib/git.js');
     vi.mocked(gitOpt).mockImplementation((...args: string[]) => {
       // The unexcluded pathspec listing (planted .gitignore probe) and the
       // exclude-standard residue listing both come back empty; node_modules
       // is ignored, so exclude-standard omits it.
+      //
+      // 日本語
+      // 除外なしのパススペック一覧（仕込まれた .gitignore のプローブ）と
+      // exclude-standard の残骸一覧はどちらも空で返る。node_modules
+      // は無視対象なので exclude-standard はそれを省く。
       if (args.includes('--others')) return '';
       if (args.includes('ls-tree')) return '';
       if (args.includes('config')) return '';
@@ -6044,6 +7171,11 @@ describe('fetch-pr --resume', () => {
     // A round-cap stop is the trusted CLI's own record that the audit reached
     // its round cap — not a stale time-budget stop — so the continuation
     // keeps it and the stamps that price its rounds rather than clearing them.
+    //
+    // 日本語
+    // ラウンド上限による停止は、監査がラウンド上限に達したという信頼された CLI
+    // 自身の記録 — 古い時間予算による停止ではない — なので、継続処理はそれと、
+    // そのラウンドの数を決めるスタンプを消さずに保持する。
     const { readBudgetStop, clearBudgetStop, clearRoundStamps } = await import(
       './lib/deadline.js'
     );
@@ -6063,11 +7195,20 @@ describe('fetch-pr --resume', () => {
   });
 });
 
+// 【補足】resume の記録処理（recordResume、ラウンド上限の停止記録やスタンプ）
+// が「呼ばれた」だけでなく、実際に正しく数えられ・保持されることを、本物の
+// deadline ヘルパーとファイルを使って検証する describe。
 describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
   // The deadline helpers derive the record dir through resolve(OUT), so OUT
   // must be a native absolute path: a POSIX literal gains a drive letter and
   // backslashes on Windows, the disk-routing mock below stops matching, and
   // /tmp also maps to an unwritable drive root there.
+  //
+  // 日本語
+  // 締め切りヘルパーは記録ディレクトリを resolve(OUT) で導出するので、OUT
+  // はネイティブの絶対パスでなければならない: POSIX のリテラルは Windows
+  // ではドライブレターとバックスラッシュが付き、下のディスク振り分けモックが一
+  // 致しなくなり、/tmp もそこでは書き込めないドライブのルートに対応してしまう。
   const OUT = join(tmpdir(), 'fetch-report.json');
   const DIFF_BYTES = 'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n+x\n';
 
@@ -6126,6 +7267,10 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
     const { gitOpt } = await import('./lib/git.js');
     // `status --porcelain` → clean; `ls-files -v` → ordinary tags; the
     // identity probes agree on ONE repository; rev-parse → the fetched SHA.
+    //
+    // 日本語
+    // `status --porcelain` → クリーン、`ls-files -v` → 通常のタグ、
+    // 識別プローブは「1 つの」リポジトリで一致、rev-parse → フェッチした SHA。
     vi.mocked(gitOpt).mockImplementation((...args: string[]) => {
       if (args.includes('--others')) return '';
       if (args.includes('ls-tree')) return '';
@@ -6157,6 +7302,12 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
     // re-derivation probes and the partitioner are installed only by
     // preceding describes' beforeEach in a full-file run; a filtered run of
     // this suite must install them itself.
+    //
+    // 日本語
+    // 自己完結性。最初の resume スイートと同じ理由: これらの再導出プローブと
+    // partitioner は、ファイル全体の実行では先行 describe の beforeEach
+    // でしか設定されない。このスイートのフィルター実行では自分で設定しなければ
+    // ならない。
     const { resolveMergeBase } = await import('./lib/merge-base.js');
     vi.mocked(resolveMergeBase).mockImplementation(() => ({
       sha: 'baseb45eb45e',
@@ -6174,10 +7325,20 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
     // The cap's marker term excludes THIS session, so these tests need a
     // current session id for it to exclude. The lease gate (#9205) demands
     // BOTH ids before any step runs.
+    //
+    // 日本語
+    // 上限のマーカー項は「この」セッションを除外するので、
+    // これらのテストには除外対象となる現在のセッション ID が必要。
+    // リースのゲート（#9205）は、どのステップを実行する前にも「両方」の ID
+    // を要求する。
     vi.stubEnv('QWEN_CODE_SESSION_ID', 'S-test');
     vi.stubEnv('QWEN_CODE_PROMPT_ID', 'P-test');
     // The identity the interrupted attempt recorded (`prevReport`), running
     // again — the precondition every continuation below assumes.
+    //
+    // 日本語
+    // 中断された試行が記録した識別（`prevReport`）で再度実行する —
+    // 以下のすべての継続が前提とする条件。
     vi.stubEnv('QWEN_CODE_MODEL_IDENTITY', RESUME_MODEL);
   });
 
@@ -6209,6 +7370,8 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
 
   it('records nothing when the resume is refused', async () => {
     // Hoisting the bookkeeping above the ruling shipped green before this.
+    // 記録処理（bookkeeping）を判定より上に引き上げる変更は、
+    // このテストができる前は緑のまま出荷されていた。
     const { recordResume } = await import('./lib/run-ledger.js');
     const { gitOpt } = await import('./lib/git.js');
     vi.mocked(gitOpt).mockImplementation((...args: string[]) =>
@@ -6251,6 +7414,10 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
   it('numbers the attempt from the marker AFTER the write', async () => {
     // recordResume deduplicates by session, so a second --resume in the same
     // session is the same resume — not attempt 2.
+    //
+    // 日本語
+    // recordResume はセッションで重複排除するので、同じセッションでの 2 回目の
+    // --resume は同じ resume であって、試行 2 ではない。
     const { readResumeMarker } = await import('./lib/run-ledger.js');
     vi.mocked(readResumeMarker).mockReturnValue({
       schemaVersion: 1,
@@ -6290,6 +7457,11 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
     // A round-cap stop is about rounds, not time — it is the interrupted
     // attempt's genuine record that the audit reached its cap, so it survives
     // the continuation untouched.
+    //
+    // 日本語
+    // ラウンド上限による停止は時間ではなくラウンドについてのもの —
+    // 監査が上限に達したという中断試行の本物の記録なので、
+    // 継続処理を経ても手付かずで残る。
     const { clearBudgetStop, readBudgetStop } = await import(
       './lib/deadline.js'
     );
@@ -6312,6 +7484,12 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
     // must both survive every resume, or resume 2 reads an empty set and
     // silently reprices the exhausted cap — the exact population RESUME_MAX
     // exists for.
+    //
+    // 日本語
+    // 本物のスタンプファイル: ラウンド上限の停止と、そのラウンド数を決めるスタ
+    // ンプの両方がすべての resume を生き延びなければならない。さもないと
+    // resume 2 は空集合を読み、使い切った上限を黙って計算し直してしまう —
+    // RESUME_MAX が存在する理由となるまさにその状態。
     const actualDeadline =
       await vi.importActual<typeof import('./lib/deadline.js')>(
         './lib/deadline.js',
@@ -6357,6 +7535,7 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
         actualDeadline.clearRoundStamps(OUT),
       );
       // Attempt 1 exhausted the round cap: stamps 1..2 and the stop marker.
+      // 試行 1 はラウンド上限を使い切った: スタンプ 1..2 と停止マーカー。
       const now = Date.now();
       actualDeadline.stampRound(OUT, 1, now);
       actualDeadline.stampRound(OUT, 2, now + 1000);
@@ -6365,11 +7544,16 @@ describe('fetch-pr --resume bookkeeping is counted, not merely called', () => {
       await run();
       const stampsFile = join(recordDir, 'budget-rounds.json');
       // Resume 1 kept the stop — and the stamps that price its rounds.
+      // resume 1 は停止と、そのラウンド数を決めるスタンプを保持した。
       expect(actualDeadline.readBudgetStop(OUT)).not.toBeNull();
       expect(realFs.existsSync(stampsFile)).toBe(true);
 
       // The resumed run dies again — the exact population RESUME_MAX exists
       // for — and resume 2 re-reads the same state.
+      //
+      // 日本語
+      // 再開した実行が再び死ぬ — RESUME_MAX が存在する理由となるまさにその状態
+      // — そして resume 2 が同じ状態を読み直す。
       await run();
       expect(vi.mocked(clearBudgetStop)).not.toHaveBeenCalled();
       expect(actualDeadline.readBudgetStop(OUT)).not.toBeNull();

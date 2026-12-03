@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-harness-factory.ts の createManagedHarnessHandle() が返す
+// Harness ハンドルの統合テスト。一時ディレクトリに実際のマネージドセッション（openManagedSession）を
+// 開き、セッションログ（transcript の JSONL）へのチェックポイントコミットを通して次を検証する:
+// - ensureRunnable / run: エージェント実行前に before_model チェックポイントを確定させること（冪等）
+// - 不正・欠落したチェックポイントでは実行をブロックすること（fail-closed）
+// - 承認待ち（commitDurableWait）、Runtime 実行待ち（commitAwaitRuntime）、子エージェント待ち
+//   （commitAwaitAgent）、コマンド待ち（commitAwaitCommand）の永続化と、クラッシュ・再オープン・
+//   別アクティベーション（テイクオーバー）をまたいだ再開・冪等性
+// - ターン完了境界（turn-complete）と永続待ち境界（durable-wait）での切り離し（detach）
+// チェックポイントの形そのものの検証は managed-harness-checkpoint.test.ts が担当する。
+// 本番での利用元: packages/cli/src/serve/hosted-harness-session/turn.ts など。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -41,6 +52,9 @@ import {
   resetManagedRuntimeDispatchGatesForTest,
 } from './managed-runtime-dispatch-gate.js';
 
+// 【補足】テスト共通の定数。temporaryDirectories は作成した一時ディレクトリの記録用で、
+// afterEach で削除する。同時に Runtime ディスパッチゲート（プロセス内のグローバル状態）もリセットし、
+// テスト間で状態が漏れないようにしている。
 const DIGEST = '9'.repeat(64);
 const sessionId = '550e8400-e29b-41d4-a716-4466554400bb';
 const sessionKey = { tenantId: 't1', workspaceId: 'w1', sessionId };
@@ -54,6 +68,7 @@ afterEach(async () => {
   temporaryDirectories.clear();
 });
 
+// 【補足】指定 kind のダミー永続参照を作る。
 function ref(kind = 'managed-test'): ManagedSessionDurableRef {
   return {
     resourceId: 'res-1',
@@ -64,12 +79,16 @@ function ref(kind = 'managed-test'): ManagedSessionDurableRef {
   };
 }
 
+// 【補足】テスト用ワークスペースのパス一式。runtimeBaseDir はランタイムの保存先、projectRoot は
+// 作業ディレクトリ、transcriptPath はセッションログ（JSONL）の場所。
 interface Workspace {
   runtimeBaseDir: string;
   projectRoot: string;
   transcriptPath: string;
 }
 
+// 【補足】一時ディレクトリ上にプロジェクト / ランタイム用ディレクトリを作り、本番と同じ規則
+// （Storage.getProjectDir()/chats/<sessionId>.jsonl）でセッションログのパスを決める。
 async function createWorkspace(): Promise<Workspace> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-managed-hf-'));
   temporaryDirectories.add(root);
@@ -86,6 +105,9 @@ async function createWorkspace(): Promise<Workspace> {
   return { runtimeBaseDir, projectRoot, transcriptPath };
 }
 
+// 【補足】ワークスペース上でマネージドセッションを開く（無ければ新規作成）。
+// create にはダミーの定義・ルートスナップショットを publish して渡す。同じワークスペースで
+// 再度呼ぶと既存ログから復元され、「プロセス再起動後の再オープン」を再現できる。
 async function open(workspace: Workspace): Promise<ManagedSession> {
   const resources = LocalManagedSessionResourceStore.create({
     runtimeBaseDir: workspace.runtimeBaseDir,
@@ -114,6 +136,7 @@ async function open(workspace: Workspace): Promise<ManagedSession> {
   });
 }
 
+// 【補足】Authority へ渡すコマンド（操作名 + 冪等キーとなる commandId）を作るヘルパー。
 function command(operation: string, commandId: string): ManagedSessionCommand {
   return {
     operation,
@@ -123,6 +146,9 @@ function command(operation: string, commandId: string): ManagedSessionCommand {
   };
 }
 
+// 【補足】セッションログを直接読み、最後の commitCheckpoint レコードの commandId を返す。
+// ハンドルが生成するコマンド ID の形式を外部から検証するために使う。
+// findLast は配列を末尾から探す ES2023 のメソッド。
 function checkpointCommandId(
   workspace: Workspace,
 ): Promise<string | undefined> {
@@ -140,6 +166,8 @@ function checkpointCommandId(
   });
 }
 
+// 【補足】ターン結果を publish し、commitTurnComplete でターン完了境界（HARNESS_TURN_COMPLETE_BOUNDARY）と
+// 次ターン準備チェックポイントを一括コミットする。テスト内で「ターンが正常終了した状態」を作るために使う。
 async function settleTurnComplete(
   session: ManagedSession,
   turnId = 'turn-1',
@@ -193,6 +221,9 @@ async function settleTurnComplete(
 }
 
 describe('managed harness factory', () => {
+  // 【補足】チェックポイントのコミット直前にアクティベーションのリース更新（renewActivation）が割り込んでも、
+  // コマンド ID（harness:before_model:<activationId>:<sequence>）とコンテンツダイジェストが
+  // 実際に書かれた内容と一致することを検証する。Date.now をモックして時間経過を再現している。
   it('assigns checkpoint command identity and digest after an intervening activation renewal', async () => {
     let now = Date.now();
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -237,6 +268,8 @@ describe('managed harness factory', () => {
     }
   });
 
+  // 【補足】セッションを開いただけ、または入力を受け付けただけでは、チェックポイントは作られず
+  // 復元基準（restoreBasis）は initial のままであることを検証する。
   it('does not treat opening or accepted input as a runnable start', async () => {
     const session = await open(await createWorkspace());
     expect(session.authority.restoreBasis()).toBe('initial');
@@ -260,6 +293,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】handle.run() が、エージェント本体を呼ぶ前に before_model チェックポイントをコミットし、
+  // エージェント実行中は runnable と判定されることを検証する。同じハンドルで 2 回目の run は競合エラーになる。
   it('submits a before_model checkpoint before the Agent runs', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -294,6 +329,7 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】ensureRunnable() を 2 回呼んでもチェックポイントは 1 つだけ（冪等）であることを検証する。
   it('is idempotent: a second ensure does not write another checkpoint', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -306,6 +342,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】長いプロンプト ID や子実行 ID からコマンド ID を作るとき、先頭 56 文字 + ':sha256:' + 全入力の
+  // SHA-256 という形で 128 文字以内に収め、かつ入力全体で一意になることを検証する。
   it('bounds prepared adoption and wait command IDs from their full inputs', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -342,6 +380,8 @@ describe('managed harness factory', () => {
     }
   });
 
+  // 【補足】Harness 形式でない（opaque な）チェックポイントが最新の場合、エージェントを実行せず
+  // ManagedHarnessBlockedError（reason=opaque_state）で止め、復元状態も blocked になることを検証する。
   it('blocks an opaque checkpoint instead of running the Agent', async () => {
     const session = await open(await createWorkspace());
     await session.authority.commitCheckpoint(
@@ -373,6 +413,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】チェックポイントが無いのに実行イベント（model.attempt）が既にある＝途中から続きを実行しようと
+  // している状態では、missing_checkpoint としてブロックすることを検証する（安全に再開できないため）。
   it('blocks continuation without a checkpoint instead of running the Agent', async () => {
     const session = await open(await createWorkspace());
     await session.authority.appendExecution(
@@ -421,6 +463,7 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】コミット済みのアクティベーションと異なるアクティベーションのハンドルは準備できないことを検証する。
   it('lets only a matching live activation prepare the Harness', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle({
@@ -433,6 +476,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】before_model の直後はターン完了でも永続待ちでもないので、境界要求（requestBoundary）や
+  // 切り離し（detach）ができないことを検証する。
   it('does not treat opening as a turn-complete boundary', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -446,6 +491,9 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】ターン完了後にハンドルを切り離し（detach）、アクティベーションを交代（replaceActivation）した
+  // 場合の流れを検証する: 境界は turn_complete、切り離し後の旧ハンドルや旧アクティベーションの
+  // ハンドルは使えず、新しいハンドルはチェックポイントを書き直さずに既存の完了チェックポイントから再開する。
   it('replaces a drained handle after turn-complete without rewriting the checkpoint', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -488,6 +536,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】アクティベーション交代後に新しいターンで Runtime 作業を始めると、チェックポイントの識別子が
+  // 新しいアクティベーション・ターン ID に結び付けられることを検証する。
   it('binds a new Runtime turn to the activation after reload', async () => {
     const session = await open(await createWorkspace());
     const previous = createManagedHarnessHandle(session);
@@ -513,6 +563,7 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】上と同じ検証を、セッションを閉じて開き直す（プロセス再起動相当）ケースで行う。
   it('binds a new Runtime turn to the activation after reopening the Session', async () => {
     const workspace = await createWorkspace();
     let session = await open(workspace);
@@ -543,6 +594,9 @@ describe('managed harness factory', () => {
     }
   });
 
+  // 【補足】未完了のターンを別アクティベーションが引き継いだとき、元と同じバッチの再送は既存の
+  // durable_wait 境界を返すが（冪等）、ツールを追加したバッチは「前のアクティベーションの続き」として拒否し、
+  // ディスパッチゲートにも登録せず、ログも一切増やさないことを検証する。
   it('refuses new Runtime work in an unfinished turn from another activation', async () => {
     const session = await open(await createWorkspace());
     const previous = createManagedHarnessHandle(session);
@@ -596,6 +650,10 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】次のエージェントを走らせ始めると、以前のターン完了境界はもう使えず、
+  // 新たな境界（ここでは Runtime 待ちによる durable_wait）に到達するまで detach / requestBoundary が
+  // 拒否されることを検証する。Promise の resolve 関数を外に取り出し（`let x!: () => void`）、
+  // エージェント処理の進行をテスト側から段階的に制御している。
   it('requires a new boundary after starting the next Agent', async () => {
     const session = await open(await createWorkspace());
     const previous = createManagedHarnessHandle(session);
@@ -648,6 +706,8 @@ describe('managed harness factory', () => {
     }
   });
 
+  // 【補足】エージェント関数が（async でなく）同期的に例外を投げても、チェックポイントの直列化キューが
+  // 解放されて ensureRunnable が使え続けること、run() は 1 ハンドルにつき 1 回限りであることを検証する。
   it('releases the checkpoint queue when the Agent throws synchronously', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -665,6 +725,11 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】承認待ち（commitDurableWait）の一連の流れを検証する:
+  // 1. action.changed と checkpoint.committed が 1 つのコミット（eventCount=2）でアトミックに書かれる
+  // 2. await_action の間はモデル開始不可（ensureRunnable が invalid_state）、決定前の resolve も不可
+  // 3. 切り離し後、決定（decideAction）してから新ハンドルで resolve すると model_output_committed へ進む
+  // 4. 再オープンしても決定済み（decided）の状態が復元される
   it('commits an approval wait before the next model start is allowed', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -741,6 +806,8 @@ describe('managed harness factory', () => {
     await reopened.close();
   });
 
+  // 【補足】承認の決定と resolve の間でクラッシュ（セッションを閉じる）しても、再オープン後に
+  // 元の待機を resolve して再開できることを検証する。
   it('authorizes the original wait after a crash between the decision and resolve', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -775,6 +842,8 @@ describe('managed harness factory', () => {
     await reopened.close();
   });
 
+  // 【補足】待機していたハンドルが切り離されても承認要求（requested）は残り、再オープン後に
+  // 決定してから resolve できることを検証する。
   it('keeps a requested approval after the waiter handle is gone', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -812,6 +881,8 @@ describe('managed harness factory', () => {
     await reopened.close();
   });
 
+  // 【補足】同じ承認待ちの再コミットは同じチェックポイントを返し（冪等）、別の承認要求は拒否されること、
+  // resolve は決定後に 1 回だけ有効（2 回目は null）で、決定済みの承認を別内容で再解決できないことを検証する。
   it('is idempotent for the same approval wait and rejects a second request', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -852,6 +923,14 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】Runtime 実行待ち（commitAwaitRuntime）の一連の流れを検証する:
+  // 1. await_runtime チェックポイントと durable_wait 境界がコミットされ、ディスパッチゲート上は 'dispatch'
+  // 2. 同じコミットの再送は同じ境界を返す（冪等）
+  // 3. detach で実行が「引き渡し済み（handed off）」になり、旧ハンドルでは resolve できない
+  // 4. 新ハンドルは同じ境界を再取得でき、二重ディスパッチ（claim）は拒否される
+  // 5. 結果が届くと results_ready に進み、ゲートは 'settled'、同じ実行の再コミットは拒否される
+  // managedRuntimeDispatchGate はプロセス内でツール実行の二重ディスパッチを防ぐ仕組み
+  // （managed-runtime-dispatch-gate.ts）。
   it('commits admitted Runtime work as await_runtime and settles to results_ready', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -914,6 +993,9 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】2 件のツールを 1 バッチでコミットし、結果の resolve を並行（Promise.all）かつ逆順で行っても、
+  // チェックポイントの更新が直列化されて両方の結果（outcomeRef）が失われないことを検証する。
+  // 別ターン ID での同じバッチの再コミットは「未完了ターンの変更」として拒否される。
   it('commits a Runtime batch before reverse-order settlement without losing an outcome', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -989,6 +1071,9 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】ディスパッチゲートの記録には上限（1024 件程度）があり、古いエントリは追い出される（evict）。
+  // 確定済み（settled）のバインドが追い出された後に detach しても、それを誤って「引き渡し済み」に
+  // 復活させず、未確定の実行（ex-2）だけが引き渡されることを検証する。
   it('does not hand off a settled binding after its gate entry was evicted', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -1026,6 +1111,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】Runtime 待ちは元のターン（turnId / promptId / activationId）に結び付けられ、
+  // 別ターンとして同じバッチを再コミットすることはできないことを検証する。
   it('binds a Hosted Runtime wait to its original turn', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -1052,6 +1139,9 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】確定した Runtime の結果（受領記録）を consumeRuntimeResults で消費済みにし（冪等）、
+  // settleConsumedRuntimeContinuation で turn_settled に進めることを検証する。その間に再ディスパッチは起きない。
+  // 最後に parseManagedRuntimeOutcomePart が functionResponse.id を元の functionCallId に揃えることも確認する。
   it('marks settled Runtime receipts consumed without a second dispatch', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -1107,6 +1197,7 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】同じターン内で順番にツールを呼んだとき、各ツールの序数（ordinal）が 0, 1 と一意に振られることを検証する。
   it('keeps Runtime ordinals unique across sequential calls in one turn', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -1137,6 +1228,10 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】ツール実行後のフック（after-tool Hook）がターンを停止させたケースを検証する:
+  // - 結果が無い / 実行待ちの間は settleHookStopped は何もしない（null）
+  // - 結果確定後は「消費した」と主張せずに（consumed=false のまま）turn_settled にでき、元の結果データは保持される
+  // - コールドリオープン（ゲートもリセットしてプロセス再起動を再現）後も turn_settled が復元され、次のターンを開始できる
   it('settles an after-tool Hook stop without claiming consumption, survives cold reopen and allows the next turn', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -1194,6 +1289,8 @@ describe('managed harness factory', () => {
     }
   });
 
+  // 【補足】Runtime 待ちのままセッションを閉じてコールドリオープンしても await_runtime が維持され、
+  // 結果が届くまではモデルを再開できず（invalid_state）、結果の resolve 後に results_ready へ進むことを検証する。
   it('keeps await_runtime across a cold reopen until results are settled', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -1239,6 +1336,9 @@ describe('managed harness factory', () => {
     await reopened.close();
   });
 
+  // 【補足】承認待ちと Runtime 実行待ちのコミットを同時に発行したとき、チェックポイント更新が直列化され、
+  // 先に入った方だけが成功し、後の方は競合（ManagedSessionConflictError）で拒否されることを検証する。
+  // runtimeFirst でどちらを先に発行するかを切り替え、残った方の待機が正常に解決できることも確認する。
   it.each([false, true])(
     'serializes approval and Runtime admission (Runtime first: %s)',
     async (runtimeFirst) => {
@@ -1297,6 +1397,8 @@ describe('managed harness factory', () => {
     },
   );
 
+  // 【補足】Runtime 待ちのコミットと detach を同時に呼んでも、受理済みのコミットが完了してから
+  // 切り離しが行われる（実行は引き渡し済み、フェーズは await_runtime）ことを検証する。
   it('finishes an admitted checkpoint before handing off the handle', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -1316,6 +1418,7 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】承認待ちが未解決のうちは Runtime へのディスパッチを拒否することを検証する。
   it('rejects Runtime dispatch while an approval wait is still open', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -1327,6 +1430,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】新しいターンが承認待ちから始まり、承認後に同じターンの Runtime バッチへ進めることを検証する
+  // （チェックポイントの識別子は新しいアクティベーションとターンのまま）。
   it('continues a turn that starts with an approval into its Runtime batch', async () => {
     const session = await open(await createWorkspace());
     const previous = createManagedHarnessHandle(session);
@@ -1362,6 +1467,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】前のターンが Runtime 結果の消費で turn_settled になった後、次のターンを承認待ちで始めると、
+  // 新しいターン ID に結び付くことを検証する。
   it('binds an approval that starts a turn after a settled Runtime continuation', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -1395,6 +1502,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】未完了のターン（results_ready）に対して、別の turnId や promptId で承認待ちを始めようとすると
+  // 拒否され、ログも状態も変わらないこと、同じターンとしてなら受理されることを検証する。
   it('refuses an approval that would change an unfinished turn', async () => {
     const session = await open(await createWorkspace());
     const handle = createManagedHarnessHandle(session);
@@ -1435,6 +1544,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】テイクオーバーした新アクティベーションが、引き継いだバッチの結果を消費すると
+  // チェックポイントが自分のアクティベーションに切り替わり、同じターンの次のバッチをコミットできることを検証する。
   it('lets the activation that consumed a taken-over batch commit the next one', async () => {
     const session = await open(await createWorkspace());
     const previous = createManagedHarnessHandle(session);
@@ -1477,6 +1588,8 @@ describe('managed harness factory', () => {
     await session.close();
   });
 
+  // 【補足】上と対照的に、引き継いだバッチを消費していない（results_ready のまま）新アクティベーションは、
+  // 前のアクティベーションの未完了ターンを続ける形で承認待ちを始められないことを検証する。
   it('refuses an approval in an unfinished turn from another activation', async () => {
     const session = await open(await createWorkspace());
     const previous = createManagedHarnessHandle(session);
@@ -1507,6 +1620,7 @@ describe('managed harness factory', () => {
   });
 });
 
+// 【補足】承認待ちに必要なリソース（選択肢、ツール呼び出し内容、モデルのルート）を publish して参照を返す。
 async function waitRefs(session: ManagedSession): Promise<{
   optionsRef: ManagedSessionDurableRef;
   invocationRef: ManagedSessionDurableRef;
@@ -1528,6 +1642,8 @@ async function waitRefs(session: ManagedSession): Promise<{
   };
 }
 
+// 【補足】ツール呼び出し（tool_call）由来の承認待ちコミット（requestId='fc-1'）を組み立てる。
+// `Awaited<ReturnType<typeof waitRefs>>` は「waitRefs が返す Promise の中身の型」を表す型演算。
 function waitCommit(
   refs: Awaited<ReturnType<typeof waitRefs>>,
 ): ManagedDurableWaitCommit {
@@ -1543,6 +1659,7 @@ function waitCommit(
   };
 }
 
+// 【補足】ユーザーが承認（allow）を決定したことを Authority に記録する（resolveAction で state=decided）。
 async function decideAction(
   session: ManagedSession,
   requestId = 'fc-1',
@@ -1562,6 +1679,8 @@ async function decideAction(
   );
 }
 
+// 【補足】read_file ツール 1 件（fc-1 / ex-1 / bind-1）の Runtime 実行待ちコミットを組み立てる。
+// テストではこれをスプレッドで複製し、ID だけ変えて 2 件目以降を作る。
 async function runtimeCommit(
   session: ManagedSession,
 ): Promise<ManagedAwaitRuntimeCommit> {
@@ -1586,7 +1705,9 @@ async function runtimeCommit(
   };
 }
 
+// 【補足】ensureCheckpoint()（チェックポイントが無ければ before_model を作り、あればそれを返す）のテスト。
 describe('ensureCheckpoint', () => {
+  // 【補足】空のログでは before_model を作り、2 回目は同じチェックポイントを返す（冪等）ことを検証する。
   it('starts an empty log at before_model, and calls it idempotently', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -1603,6 +1724,8 @@ describe('ensureCheckpoint', () => {
     }
   });
 
+  // 【補足】解釈できないチェックポイントでは ManagedHarnessBlockedError を投げ、そのメッセージには
+  // 認可処理（パーサー）自身の診断が残る（単なる 'missing_checkpoint' に置き換えない）ことを検証する。
   it('answers blocked with the authorization\u0027s own message on a checkpoint it cannot parse', async () => {
     const workspace = await createWorkspace();
     const session = await open(workspace);
@@ -1622,6 +1745,7 @@ describe('ensureCheckpoint', () => {
       const failure = harness.ensureCheckpoint();
       await expect(failure).rejects.toBeInstanceOf(ManagedHarnessBlockedError);
       // The parser diagnostic is kept, not rewritten to a bare reason.
+      // パーサーの診断メッセージは保持され、理由コードだけに書き換えられない。
       const cause = await failure.catch((error: unknown) => error);
       expect(cause).toBeInstanceOf(ManagedHarnessBlockedError);
       expect((cause as ManagedHarnessBlockedError).message).not.toContain(
@@ -1633,6 +1757,7 @@ describe('ensureCheckpoint', () => {
   });
 });
 
+// 【補足】子エージェント待ちの run 1 件を作るヘルパー。overrides で functionCallId などを差し替えられる。
 function agentWaitRun(
   childRunId: string,
   overrides: Partial<HarnessAgentWaitRun> = {},
@@ -1647,7 +1772,9 @@ function agentWaitRun(
   };
 }
 
-/** before_model → await_action(turn) → decided → model_output_committed. */
+/** before_model → await_action(turn) → decided → model_output_committed. （承認待ちを経てモデル出力確定まで進めた状態を作るヘルパー） */
+// 【補足】子エージェント待ち・コマンド待ちのテストの前提状態（model_output_committed）を作る。
+// これらの待機は「モデル出力がコミットされた後」でないと開始できないため。
 async function modelOutputCommittedTurn(
   session: ManagedSession,
   turn = { turnId: 'turn-1', promptId: 'turn-1' },
@@ -1663,7 +1790,10 @@ async function modelOutputCommittedTurn(
   return { handle, turn };
 }
 
+// 【補足】子エージェント待ち（commitAwaitAgent / resolveAwaitAgent）のテスト群。
 describe('agent wait', () => {
+  // 【補足】受付時に await_agent と durable_wait 境界がコミットされ、待機中はモデルを開始できないこと、
+  // 同じ run 集合の再コミットは同じ境界を返すことを検証する。
   it('commits the wait at admission and replays the identical restated set', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1683,6 +1813,7 @@ describe('agent wait', () => {
       { childRunId: 'run-1', functionCallId: 'fc-1', consumed: false },
     ]);
     // The model may not start while the agent wait is unresolved.
+    // 子エージェント待ちが未解決の間はモデルを開始できない。
     await expect(handle.ensureRunnable()).rejects.toMatchObject({
       reason: 'invalid_state',
     });
@@ -1692,6 +1823,7 @@ describe('agent wait', () => {
     });
     // A re-driven batch names the same run: identical restatement answers
     // the same boundary instead of minting a second wait.
+    // 再実行されたバッチが同じ run を挙げた場合: 同一内容の再表明は、2 つ目の待機を作らず同じ境界を返す。
     const replayed = await handle.commitAwaitAgent(
       [agentWaitRun('run-1')],
       turn,
@@ -1700,6 +1832,8 @@ describe('agent wait', () => {
     await session.close();
   });
 
+  // 【補足】異なる run での再コミットや、子エージェント待ち中の Runtime ディスパッチ、
+  // 承認待ち中の子エージェント待ち開始が拒否されることを検証する（永続待ちは同時に 1 種類だけ）。
   it('refuses a conflicting restatement and an overlapping durable wait', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1713,6 +1847,7 @@ describe('agent wait', () => {
     await session.close();
 
     // The mirror: an approval wait in progress excludes the agent wait.
+    // 逆方向のケース: 進行中の承認待ちがあれば子エージェント待ちは開始できない。
     const second = await open(await createWorkspace());
     const handleTwo = createManagedHarnessHandle(second);
     await handleTwo.ensureRunnable();
@@ -1726,6 +1861,7 @@ describe('agent wait', () => {
     await second.close();
   });
 
+  // 【補足】未完了のターンと異なる turnId での子エージェント待ち開始は拒否されることを検証する。
   it('binds the wait to the current unfinished turn', async () => {
     const session = await open(await createWorkspace());
     const { handle } = await modelOutputCommittedTurn(session);
@@ -1738,6 +1874,8 @@ describe('agent wait', () => {
     await session.close();
   });
 
+  // 【補足】以下 4 件は再表明・バッチの不正パターンの検証: 重複と欠落、run の差し替え、空バッチ、
+  // ID 重複や最初から取り込み済みの run。
   it('refuses a replay that duplicates one run and drops another', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1752,6 +1890,11 @@ describe('agent wait', () => {
     // stored run-2 never restated. R1-30's boundary validation refuses the
     // duplicate batch before the replay comparison can name the conflict:
     // either refusal is correct, the batch is rejected either way.
+    //
+    // 日本語
+    // 件数は一致し、再表明された各 run にも対応相手が見つかるが、保存済みの run-2 は再表明されていない。
+    // R1-30 の境界検証が、リプレイ比較で矛盾を指摘する前に重複バッチを拒否する。
+    // どちらの拒否でも正しく、いずれにせよバッチは拒否される。
     await expect(
       handle.commitAwaitAgent(
         [agentWaitRun('run-1'), agentWaitRun('run-1')],
@@ -1773,6 +1916,8 @@ describe('agent wait', () => {
     );
     // A well-formed restatement that names run-3 instead of run-2: the
     // identical-set rule catches what the uniqueness rule cannot.
+    // 形式は正しいが run-2 の代わりに run-3 を挙げた再表明: 一意性ルールでは捕まえられないものを、
+    // 「同一集合でなければならない」ルールが捕まえる。
     await expect(
       handle.commitAwaitAgent(
         [
@@ -1799,6 +1944,8 @@ describe('agent wait', () => {
     const { handle, turn } = await modelOutputCommittedTurn(session);
     // A duplicated childRunId: the parser's uniqueIds rule would brick the
     // checkpoint at the next read — the boundary refuses first.
+    // childRunId の重複: パーサーの一意性ルールにより次回読み込み時にチェックポイントが使用不能（brick）になるので、
+    // 境界（コミット時）で先に拒否する。
     await expect(
       handle.commitAwaitAgent(
         [agentWaitRun('run-1'), agentWaitRun('run-1')],
@@ -1806,6 +1953,7 @@ describe('agent wait', () => {
       ),
     ).rejects.toThrow(/must be unique/);
     // A duplicated functionCallId across different runs: same refusal.
+    // 異なる run 間での functionCallId の重複: 同様に拒否。
     await expect(
       handle.commitAwaitAgent(
         [
@@ -1817,6 +1965,7 @@ describe('agent wait', () => {
     ).rejects.toThrow(/must be unique/);
     // A run that claims it is already consumed: the durable-wait boundary
     // nothing could ever advance.
+    // 最初から取り込み済みと主張する run: 何によっても前進させられない永続待ち境界になってしまうので拒否。
     await expect(
       handle.commitAwaitAgent(
         [agentWaitRun('run-1', { consumed: true })],
@@ -1826,6 +1975,8 @@ describe('agent wait', () => {
     await session.close();
   });
 
+  // 【補足】run を 1 件ずつ取り込み、全件そろった時点でだけ model_output_committed へ前進し、
+  // モデル開始が再び可能になることを検証する。取り込みの再送は冪等。
   it('marks runs consumed and advances only once every run is consumed', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1847,6 +1998,7 @@ describe('agent wait', () => {
     );
     // A lost reply restates the resolve: consumed answers the same
     // checkpoint instead of minting another.
+    // 応答が失われて resolve が再送された場合: 取り込み済みなので、新たに作らず同じチェックポイントを返す。
     const restated = await handle.resolveAwaitAgent('run-1');
     expect(restated?.identity.checkpointId).toBe(
       partial?.identity.checkpointId,
@@ -1856,12 +2008,15 @@ describe('agent wait', () => {
     expect(advanced?.agentWait?.runs.every((run) => run.consumed)).toBe(true);
     expect(session.authority.latestCheckpoint?.boundary).toBeNull();
     // The model start gate opens again exactly at the advancement.
+    // モデル開始のゲートは、前進したちょうどその時点で再び開く。
     await expect(handle.ensureRunnable()).resolves.toMatchObject({
       continuation: { phase: 'model_output_committed' },
     });
     await session.close();
   });
 
+  // 【補足】テイクオーバー後に最後の取り込みで前進すると、チェックポイントが新アクティベーションを採用し、
+  // 次の Runtime バッチをコミットできることを検証する。
   it('adopts the takeover activation when the wait advances past the last fold', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1874,6 +2029,8 @@ describe('agent wait', () => {
     expect(advanced?.continuation.phase).toBe('model_output_committed');
     // The advance carries the takeover's identity, or the next tool batch
     // dies as work of the dead owner's activation.
+    // 前進後のチェックポイントはテイクオーバー側の識別子を持つ。そうでなければ次のツールバッチは
+    // 「停止した旧所有者のアクティベーションの作業」として拒否されてしまう。
     expect(advanced?.identity.activationId).toBe(takeover.activationId);
     const batch = await successor.commitAwaitRuntimeBatch([
       await runtimeCommit(session),
@@ -1882,6 +2039,8 @@ describe('agent wait', () => {
     await session.close();
   });
 
+  // 【補足】待機の途中（一部だけ取り込み）では、テイクオーバー後でも待機を開始した（parking）
+  // アクティベーションの識別子が保たれることを検証する。
   it('keeps the parking activation for a partial fold inside the wait', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1900,6 +2059,8 @@ describe('agent wait', () => {
     await session.close();
   });
 
+  // 【補足】前進が旧アクティベーションで先に起きた後にテイクオーバーした場合でも、取り込みの再表明時に
+  // 新アクティベーションを採用し、次の Runtime バッチが通ることを検証する。
   it('adopts the takeover activation on the carried all-consumed replay (R2-1)', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1907,6 +2068,8 @@ describe('agent wait', () => {
     // The last fold lands first — under the dead owner's identity — and
     // only then does the takeover arrive (the mirror order of the case
     // above).
+    // 最後の取り込みが先に（停止した旧所有者の識別子で）コミットされ、その後でテイクオーバーが来る
+    // （上のケースと逆の順序）。
     const advanced = await handle.resolveAwaitAgent('run-1');
     expect(advanced?.continuation.phase).toBe('model_output_committed');
     expect(session.authority.latestCheckpoint?.boundary).toBeNull();
@@ -1915,12 +2078,17 @@ describe('agent wait', () => {
     // The consumed restatement replays silently same-activation, but a
     // fresh one owes the Turn-bound commits its identity: adopting on the
     // replay is what the model's next Runtime batch rides.
+    // 取り込み済みの再表明は、同じアクティベーションなら何もせず再生されるだけだが、新しいアクティベーションは
+    // ターンに紐づくコミットに自分の識別子を与える必要がある。リプレイ時の採用（adopt）があって初めて、
+    // モデルの次の Runtime バッチが通る。
     const restated = await successor.resolveAwaitAgent('run-1');
     expect(restated?.identity.activationId).toBe(takeover.activationId);
     expect(restated?.continuation.phase).toBe('model_output_committed');
     // The production shape: the batch carries the turn binding, exactly
     // like the live ToolTurn does — this is where an unadopted identity
     // throws "Runtime work cannot continue a prior activation."
+    // 本番と同じ形: バッチは実際の ToolTurn と同様にターンの結び付きを持つ。識別子が採用されていなければ、
+    // ここで "Runtime work cannot continue a prior activation." が投げられる。
     const batch = await successor.commitAwaitRuntimeBatch(
       [await runtimeCommit(session)],
       turn,
@@ -1929,6 +2097,8 @@ describe('agent wait', () => {
     await session.close();
   });
 
+  // 【補足】採用処理中の読み取りエラーを握りつぶさず呼び出し元へ伝え、再試行で正常に採用できることを検証する。
+  // vi.spyOn(...).mockImplementationOnce で 1 回だけ例外を投げさせている。
   it('surfaces the carried-adoption read fault instead of answering null (R2-9)', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -1938,6 +2108,8 @@ describe('agent wait', () => {
     const successor = createManagedHarnessHandle(session);
     // One hiccup, only on the adoption's own read: the swallowed shape
     // would answer null here and let the model round start anyway.
+    // 採用処理自身の読み取りでだけ 1 回失敗させる。例外を握りつぶす実装だと、ここで null を返して
+    // そのままモデルのラウンドを開始させてしまう。
     const hiccup = vi
       .spyOn(session.authority, 'harnessRunAuthorization')
       .mockImplementationOnce(async () => {
@@ -1949,6 +2121,7 @@ describe('agent wait', () => {
     expect(hiccup).toHaveBeenCalledTimes(1);
     hiccup.mockRestore();
     // The retry carries the adoption through and the next batch resolves.
+    // 再試行では採用が完了し、次のバッチも解決できる。
     const adopted = await successor.resolveAwaitAgent('run-1');
     expect(adopted?.identity.activationId).toBe(takeover.activationId);
     const batch = await successor.commitAwaitRuntimeBatch(
@@ -1959,10 +2132,13 @@ describe('agent wait', () => {
     await session.close();
   });
 
+  // 【補足】待機が無いときの resolveAwaitAgent は null（何もしない）、承認待ちなど別種の待機中は
+  // エラーになることを検証する。
   it('resolves nothing outside the agent wait', async () => {
     const session = await open(await createWorkspace());
     const { handle } = await modelOutputCommittedTurn(session);
     // No wait at all: plain no-op.
+    // 待機がまったく無い場合: 何もしない（no-op）。
     await expect(handle.resolveAwaitAgent('run-1')).resolves.toBeNull();
     await session.close();
 
@@ -1977,6 +2153,7 @@ describe('agent wait', () => {
   });
 });
 
+// 【補足】コマンド待ちの run 1 件を作るヘルパー（folded=false は結果未取り込み）。
 function commandWaitRun(
   commandId: string,
   overrides: Partial<HarnessCommandWaitRun> = {},
@@ -1991,7 +2168,11 @@ function commandWaitRun(
   };
 }
 
+// 【補足】コマンド待ち（commitAwaitCommand / resolveAwaitCommand / markCommandWaitTimeout）のテスト群。
+// 子エージェント待ちと同様の冪等性・排他性に加え、タイムアウト時のターンロック（commandLock）を検証する。
 describe('command wait', () => {
+  // 【補足】受付時に await_command と durable_wait 境界がコミットされ、待機中はモデルを開始できないこと、
+  // 同じコマンド集合の再コミットは同じ境界を返すことを検証する。
   it('commits the wait at admission and replays the identical restated set', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -2028,6 +2209,8 @@ describe('command wait', () => {
     await session.close();
   });
 
+  // 【補足】異なるコマンドでの再コミット、コマンド待ち中の Runtime ディスパッチ、承認待ち中のコマンド待ち開始、
+  // 別ターンでの開始、ID 重複、最初から取り込み済みの run がすべて拒否されることを検証する。
   it('refuses a conflicting restatement, a sibling durable wait, and malformed batches', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -2083,6 +2266,8 @@ describe('command wait', () => {
     await third.close();
   });
 
+  // 【補足】コマンドを 1 件ずつ取り込み（fold）、再送は冪等、最後の取り込みで model_output_committed へ前進し、
+  // その時点でテイクオーバー側のアクティベーションを採用することを検証する。
   it('marks calls folded, restates idempotently, and advances the activation only at the last fold', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -2117,6 +2302,8 @@ describe('command wait', () => {
     expect(session.authority.latestCheckpoint?.boundary).toBeNull();
     // The carried all-folded group replays silently under the same
     // activation; a fresh activation would owe the replay its identity.
+    // 引き継がれた全件取り込み済みグループは、同じアクティベーションなら何もせず再生される。
+    // 新しいアクティベーションであれば、リプレイ時に自分の識別子を与える必要がある。
     const replayed = await successor.resolveAwaitCommand('cmd_1');
     expect(replayed?.identity.activationId).toBe(takeover.activationId);
     expect(replayed?.identity.checkpointId).toBe(
@@ -2125,6 +2312,7 @@ describe('command wait', () => {
     await session.close();
   });
 
+  // 【補足】タイムアウト付きの取り込みで commandLock が刻まれ、テイクオーバー後もロックが残ることを検証する。
   it('stamps the timeout lock on the fold that carried it and keeps it past a takeover', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -2147,6 +2335,10 @@ describe('command wait', () => {
   // The lock is the Turn's, not the wait group's (decision 4): the Turn's
   // next command batch replaces the group and its Runtime work clears it,
   // and a takeover at either point must still find the Turn locked.
+  // ロックは待機グループではなくターンに属する（decision 4）。ターンの次のコマンドバッチはグループを置き換え、
+  // Runtime 作業はグループを消すが、どちらの時点でテイクオーバーしてもターンはロックされたままでなければならない。
+  // 【補足】ロックが、同じターンの次のコマンドバッチや Runtime 作業を経ても、またテイクオーバーをまたいでも
+  // 維持されることを検証する。harnessRunAuthorization() で現在のチェックポイントを直接読んで確認している。
   it("keeps the timeout lock across the Turn's next command batch and its Runtime work", async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -2156,6 +2348,7 @@ describe('command wait', () => {
     await handle.markCommandWaitTimeout();
     await handle.resolveAwaitCommand('cmd_1', { timedOut: true });
     // The next batch parks afresh — and dies before its refusal folds.
+    // 次のバッチは新たに待機に入り、その拒否結果が取り込まれる前にプロセスが停止する（という想定）。
     const parked = await handle.commitAwaitCommand(
       [commandWaitRun('cmd_2', { functionCallId: 'fc-2' })],
       turn,
@@ -2171,6 +2364,7 @@ describe('command wait', () => {
     expect(fresh.checkpoint.commandLock).toEqual({ turnId: turn.turnId });
     await successor.resolveAwaitCommand('cmd_2');
     // Ordinary Runtime work of the same Turn clears the wait group.
+    // 同じターンの通常の Runtime 作業はコマンド待ちグループを消す（ロックは残る）。
     await successor.commitAwaitRuntime(await runtimeCommit(session));
     const runtime = await session.authority.harnessRunAuthorization();
     if (runtime.status !== 'runnable')
@@ -2186,6 +2380,8 @@ describe('command wait', () => {
     await session.close();
   });
 
+  // 【補足】markCommandWaitTimeout はタイムアウト検知時点でロックだけを刻み、どの run も取り込まず
+  // await_command のまま維持すること、再呼び出しは冪等であることを検証する。
   it('stamps the timeout lock at detection time without folding any run', async () => {
     const session = await open(await createWorkspace());
     const { handle, turn } = await modelOutputCommittedTurn(session);
@@ -2202,6 +2398,7 @@ describe('command wait', () => {
     expect(stamped?.commandWait?.runs.every((run) => !run.folded)).toBe(true);
     expect(stamped?.continuation.phase).toBe('await_command');
     // Restating on an already-stamped group answers the same checkpoint.
+    // 既に刻印済みのグループで再度呼んでも、同じチェックポイントを返す（冪等）。
     const restated = await handle.markCommandWaitTimeout();
     expect(restated?.identity.checkpointId).toBe(
       stamped?.identity.checkpointId,
@@ -2209,6 +2406,7 @@ describe('command wait', () => {
     await session.close();
   });
 
+  // 【補足】待機が無いときの resolveAwaitCommand は null、承認待ちなど別種の待機中はエラーになることを検証する。
   it('resolves nothing outside the command wait', async () => {
     const session = await open(await createWorkspace());
     const { handle } = await modelOutputCommittedTurn(session);

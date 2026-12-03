@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/acp-bridge/src/sessionArtifacts.ts の SessionArtifactStore
+// （セッションごとの成果物（artifact）一覧ストア）を網羅的に検証するユニットテスト。
+// - 実ファイルシステム（os.tmpdir() 配下の一時ワークスペース）を使い、ワークスペースファイルの
+//   存在確認・内容変化検出・シンボリックリンク（symlink）脱出防止・ファイル差し替え（swap）検出を確かめる。
+// - 永続化フック（persistence.recordEvent / recordSnapshot）をテスト内で差し替え、イベント（差分）と
+//   スナップショット（全体）の書き込み、失敗時のロールバック・ephemeral（ライブのみ）への格下げを確かめる。
+// - restore()（セッション load/resume 時の復元）、tombstone（削除済み ID の記録）、sticky ephemeral マーカー、
+//   保存済み Web ページ（web_preview_snapshot）のスナップショットファイル所有権・回収も検証する。
+// - 後半の describe は write_file / edit ツールによるワークスペース自動記録（auto-record）のライフサイクル。
+// 本体の呼び出し元は packages/acp-bridge/src/session-control-plane.ts と bridgeClient.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs, type BigIntStats, type Stats } from 'node:fs';
@@ -29,11 +39,16 @@ import {
 } from '@qwen-code/qwen-code-core';
 import { UNVERIFIABLE_IDENTITY_CODE } from '@qwen-code/qwen-code-core/noFollowOpen';
 
+// 【補足】@xterm/headless（ヘッドレス端末エミュレーター）をダミークラスに差し替える。
+// 【推測】@qwen-code/qwen-code-core のパッケージ入口を import すると端末関連モジュールまで読み込まれるため、
+// テストに無関係なネイティブ／重い依存の初期化を避ける目的。vi.mock はファイル先頭へ巻き上げ（hoist）られる。
 vi.mock('@xterm/headless', () => ({
   Terminal: class Terminal {},
   default: { Terminal: class Terminal {} },
 }));
 
+// 【補足】SessionArtifactStore の主要テスト群。各テストは独自の一時ワークスペースを使い、
+// afterEach で偽タイマー（fake timers）を戻してディレクトリを削除する（テスト間の状態漏れ防止）。
 describe('SessionArtifactStore', () => {
   let workspace: string;
 
@@ -46,6 +61,9 @@ describe('SessionArtifactStore', () => {
     await fs.rm(workspace, { recursive: true, force: true });
   });
 
+  // 【補足】readPersistedLibrary()（ライブセッション無しで永続化済み一覧を読む API）が、
+  // ワークスペースにファイルを作らず・ストアのライブ状態も変えず、clientId（クライアント識別子）を
+  // 結果に漏らさないことを検証する。ライブラリ表示はプライバシー上 clientId を見せてはいけないため。
   it('projects persisted library metadata without snapshot/file mutations or exposing client identity', async () => {
     const sessionId = 'library-read';
     const persisted = {
@@ -82,6 +100,9 @@ describe('SessionArtifactStore', () => {
     expect((await store.list()).artifacts).toEqual([]);
   });
 
+  // 【補足】永続化済みファイルが missing（消失）/ changed（変更）なら、pinned 指定でも restorable に
+  // 格下げされ、persistenceWarning='metadata_only_restore'（メタデータのみ復元）と警告が付くことを検証する。
+  // it.each は配列の各値でテストを複数回実行する vitest の機能（JUnit の @ParameterizedTest に近い）。
   it.each(['missing', 'changed'] as const)(
     'marks a persisted %s file as metadata-only',
     async (status) => {
@@ -114,6 +135,8 @@ describe('SessionArtifactStore', () => {
     },
   );
 
+  // 【補足】クライアント登録の成果物は別クライアントからは削除できない（SessionArtifactAuthorizationError）が、
+  // workspaceOwner: true（ワークスペース所有者として明示）なら削除できることを検証する。
   it('keeps client ownership checks while accepting explicit workspace owner deletion', async () => {
     const sessionId = 'library-owner';
     const store = new SessionArtifactStore({
@@ -142,6 +165,13 @@ describe('SessionArtifactStore', () => {
     expect((await store.list()).artifacts).toEqual([]);
   });
 
+  // 【補足】以下はテスト用のヘルパー関数群。
+  // - managedIdForWorkspacePath: ワークスペース絶対パスの SHA-1 先頭 16 桁（本体の managedId 生成規則を模倣）
+  // - persistedWorkspaceFile: 永続化済みワークスペースファイル成果物のフィクスチャ（固定 ID は stableSessionArtifactId で生成）
+  // - persistedLocalPublishedPage: ローカル file:// で公開された HTML ページのフィクスチャ
+  // - writePersistedSnapshot: 保存済み Web ページのスナップショット（index.html と references/）を実際に書き、
+  //   対応する成果物レコード（SHA-256 付きメタデータ）を返す
+  // - artifactCreatedEvent: セッション記録に残る session_artifact_event（作成イベント）レコードを組み立てる
   function managedIdForWorkspacePath(workspacePath: string): string {
     return createHash('sha1')
       .update(path.resolve(workspace, workspacePath))
@@ -262,6 +292,13 @@ describe('SessionArtifactStore', () => {
   // for the identity check, and a spy that dropped it would hand back
   // numeric stats that never equal the bigint fstat — hiding a broken
   // comparison behind a type mismatch.
+  //
+  // 日本語
+  // オプション引数をそのまま転送する: ストアは同一性チェックのため { bigint: true } 付きで lstat する。
+  // オプションを落とすスパイだと数値型の stat が返り、bigint の fstat と決して一致しなくなるため、
+  // 比較ロジックの不具合が型の不一致に隠れてしまう。
+  // 【補足】fs.lstat をスパイし、実際の lstat 結果を hook に渡して（必要なら書き換えて）返すヘルパー。
+  // ファイル差し替えや inode 値の注入など、TOCTOU（確認と使用の間の競合）系テストで使う。
   function spyOnLstatForwarding(
     hook: (
       entry: Parameters<typeof fs.lstat>[0],
@@ -282,6 +319,7 @@ describe('SessionArtifactStore', () => {
     }) as typeof fs.lstat);
   }
 
+  // 【補足】listRestored()（load 応答用の一覧）が挿入順（insertSeq 順）で並ぶことを検証する。
   it('listRestored returns the current artifacts in insert order for the load response', async () => {
     const sessionId = 's-early';
     const store = new SessionArtifactStore({
@@ -309,6 +347,11 @@ describe('SessionArtifactStore', () => {
     // Map slot but receives a later insertSeq, so Map iteration order diverges
     // from insertSeq order. Only a real sort yields ['Beta', 'Alpha final'];
     // dropping the sort would return the Map order ['Alpha final', 'Beta'].
+    //
+    // 日本語
+    // 繰り返し出てくる同一 ID（idA）は復元中に再設定される: Map 上の位置は先頭のままだが、より後の insertSeq を受け取るため、
+    // Map の反復順と insertSeq 順が食い違う。正しくソートした場合のみ ['Beta', 'Alpha final'] になり、
+    // ソートを外すと Map の順の ['Alpha final', 'Beta'] が返ってしまう。
     await store.restore({
       v: 2,
       sessionId,
@@ -327,6 +370,8 @@ describe('SessionArtifactStore', () => {
     expect(restored).toEqual((await store.list()).artifacts);
   });
 
+  // 【補足】listRestored() は list() と違いワークスペースファイルの状態再確認（lstat）をしないことを検証する
+  // （load 応答を速く返すため）。偽タイマーで TTL（5 秒）を過ぎた状態を作って比較する。
   it('listRestored skips the workspace status refresh that list performs', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's-early-nostat',
@@ -336,6 +381,7 @@ describe('SessionArtifactStore', () => {
     await store.upsertMany([{ title: 'Early', workspacePath: 'early.txt' }]);
 
     // Age the recorded stat past the refresh TTL so list() must re-stat.
+    // （訳）記録済みの stat を更新 TTL より古くし、list() が再 stat せざるを得ない状態にする。
     vi.useFakeTimers();
     vi.setSystemTime(new Date(Date.now() + 6_000));
     const lstatSpy = spyOnLstatForwarding(() => {});
@@ -350,6 +396,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】count() が同期的に「現在の公開件数」（ephemeral も含む）を返し、削除で減ることを検証する。
   it('count() returns the live public count synchronously, including ephemeral artifacts', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's-live-count',
@@ -377,11 +424,17 @@ describe('SessionArtifactStore', () => {
     // A monotonically growing counter would pass the additions above; the
     // removal pins count() to the live map size, which is what the header
     // renders.
+    //
+    // 日本語
+    // 単調増加するカウンターでも上の追加だけなら通ってしまう。削除を挟むことで、count() がヘッダー表示に使う
+    // ライブ Map のサイズに一致することを固定する。
     await store.remove(created.changes[0]!.artifactId);
     expect(store.count()).toBe(1);
     expect(store.count()).toBe((await store.list()).artifacts.length);
   });
 
+  // 【補足】永続イベントに付与される artifactCount が「復元対象（restorable）の件数」であり、
+  // ephemeral を含まないことを検証する（セッション一覧の件数表示に使われる値）。
   it('stamps the restorable count on durable event payloads, excluding ephemeral artifacts', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -414,6 +467,10 @@ describe('SessionArtifactStore', () => {
 
     // Ephemeral-only changes are not durable: no new event is recorded, and
     // the restorable count stays put even though the live count grows.
+    //
+    // 日本語
+    // ephemeral のみの変更は永続対象ではない: 新しいイベントは記録されず、ライブ件数が増えても
+    // 復元対象件数は変わらない。
     await store.upsertMany([
       {
         title: 'E',
@@ -433,6 +490,8 @@ describe('SessionArtifactStore', () => {
     expect(events.at(-1)?.artifactCount).toBe(1);
   });
 
+  // 【補足】永続化失敗でライブ側だけ ephemeral に格下げされた場合、イベントに刻まれる件数が
+  // ジャーナル（イベント列）の実件数と一時的にずれる「既知の遅れ」と、その後の収束を固定するテスト。
   it('pins the stamped-count lag on the live-only downgrade path and its convergence', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     let calls = 0;
@@ -456,12 +515,18 @@ describe('SessionArtifactStore', () => {
       retention: 'restorable' as const,
     });
     // A lands in the journal (count 1).
+    // （訳）A がジャーナルに記録される（件数 1）。
     await store.upsertMany([input('a')], { strict: true });
     expect(events.at(-1)?.artifactCount).toBe(1);
     // A's update fails to persist: the live-only downgrade keeps A
     // ephemeral in the live map while the journal still holds it
     // restorable. (Metadata, not title: link merges keep the existing
     // title, so a metadata change is what makes the update durable.)
+    //
+    // 日本語
+    // A の更新は永続化に失敗する: ライブ専用への格下げにより、ライブ Map 上の A は ephemeral になるが、
+    // ジャーナル上はまだ restorable のまま。（タイトルではなくメタデータを変えるのは、リンクのマージでは
+    // 既存タイトルが保たれるため、メタデータの変更こそが更新を永続対象にするから。）
     const downgraded = await store.upsertMany([
       { ...input('a'), metadata: { revision: '2' } },
     ]);
@@ -472,6 +537,11 @@ describe('SessionArtifactStore', () => {
     // best-effort lag — the journal replays A+B while the stamp says 1 —
     // until a snapshot converges the journal or the load-time seed heals
     // the sidecar from the rebuilt snapshot.
+    //
+    // 日本語
+    // B の永続イベントには「ライブ上の」restorable 集合の件数が刻まれる。これは文書化されたベストエフォートの遅れで、
+    // ジャーナルを再生すると A+B なのに刻印は 1 となる。スナップショットがジャーナルを収束させるか、
+    // load 時のシードが再構築スナップショットからサイドカーを修復するまで続く。
     await store.upsertMany([input('b')], { strict: true });
     expect(events.at(-1)?.artifactCount).toBe(1);
     const rebuilt = rebuildSessionArtifactSnapshot(
@@ -483,12 +553,14 @@ describe('SessionArtifactStore', () => {
     )!;
     expect(rebuilt.artifacts).toHaveLength(2);
     // Re-journaling A converges the stamp with the journal again.
+    // （訳）A を再びジャーナルに記録すると、刻印件数とジャーナルが再び一致する。
     await store.upsertMany([{ ...input('a'), metadata: { revision: '3' } }], {
       strict: true,
     });
     expect(events.at(-1)?.artifactCount).toBe(2);
   });
 
+  // 【補足】一覧取得・削除と、存在しない ID の削除が例外にならず無視される（冪等性: idempotent）ことを検証する。
   it('lists, removes, and idempotently ignores missing artifact deletes', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1',
@@ -535,6 +607,8 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】削除時の tombstone（削除済み記録）の永続化が失敗したら、ライブの成果物を消さずに残すことを検証する。
+  // （ライブだけ消えて永続側に残ると、再読み込みで復活して不整合になるため）
   it('keeps live artifact when durable tombstone persistence fails', async () => {
     let failWrites = false;
     const store = new SessionArtifactStore({
@@ -575,6 +649,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】get() で 1 件取得し、TTL 切れの古いワークスペース状態（存在・サイズ等）が再確認されることを検証する。
   it('gets artifacts and refreshes stale workspace status', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-get',
@@ -626,6 +701,7 @@ describe('SessionArtifactStore', () => {
     expect(missing).not.toHaveProperty('sizeBytes');
   });
 
+  // 【補足】write_file で自動記録された成果物は、ファイル削除後に一覧から消える（forget）ことを検証する。
   it('forgets a write_file artifact after its workspace file is deleted', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-write-file-vanished',
@@ -652,6 +728,7 @@ describe('SessionArtifactStore', () => {
     await expect(store.list()).resolves.toMatchObject({ artifacts: [] });
   });
 
+  // 【補足】自動記録ファイルは TTL に関係なく毎回存在確認されるため、TTL 内でも list() から消えることを検証する。
   it('forgets a vanished write_file artifact from list before the refresh ttl', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-24T00:00:00.000Z'));
@@ -677,6 +754,7 @@ describe('SessionArtifactStore', () => {
     await expect(store.list()).resolves.toMatchObject({ artifacts: [] });
   });
 
+  // 【補足】一時的な fs エラー（ENOENT 以外）では「消えた」と判断せず、成果物を残すことを検証する。
   it('keeps a write_file artifact when list refresh hits a transient fs error', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-write-file-stat-error',
@@ -725,6 +803,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】消失ファイルの forget に伴う tombstone 永続化が失敗した場合は、成果物を残すことを検証する。
   it('keeps a vanished write_file artifact when tombstone persistence fails', async () => {
     let failWrites = false;
     const store = new SessionArtifactStore({
@@ -781,6 +860,7 @@ describe('SessionArtifactStore', () => {
     await expect(store.list()).resolves.toMatchObject({ artifacts: [] });
   });
 
+  // 【補足】get() で 1 件取得する際、別の成果物の古い missing 観測を根拠に兄弟成果物を消さないことを検証する。
   it('get() does not forget a sibling write_file artifact from a stale missing observation', async () => {
     let failWrites = false;
     const store = new SessionArtifactStore({
@@ -837,6 +917,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】内容が同じまま mtime だけ変わった場合、changed にせず指紋（サイズ・mtime・ハッシュ）を更新し直すことを検証する。
   it('restamps an available write_file fingerprint after a same-content mtime drift', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-24T00:00:00.000Z'));
@@ -893,6 +974,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】既に changed と判定済みの成果物は TTL 内で再ハッシュ（SHA-256 再計算）しないことを検証する（I/O 節約）。
   it('does not rehash a changed write_file artifact before the refresh ttl', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-24T00:00:00.000Z'));
@@ -933,6 +1015,8 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】record_artifact で明示記録したものは、ファイル削除後も消さず missing として残すことを検証する
+  // （自動記録の write_file とは扱いが違う）。
   it('keeps an explicit record_artifact entry missing after its file is deleted', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-record-artifact-missing',
@@ -961,6 +1045,7 @@ describe('SessionArtifactStore', () => {
     expect(missing?.updatedAt).not.toBe(createdAt);
   });
 
+  // 【補足】再登録せずともファイル拡大後の現在サイズ（sizeBytes）が返ることを検証する。
   it('exposes the live size after a workspace file grows without re-registering', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-get-grown',
@@ -991,6 +1076,7 @@ describe('SessionArtifactStore', () => {
     expect(grown?.updatedAt).not.toBe(createdAt);
   });
 
+  // 【補足】内容ハッシュが記録されていない場合、一度 changed になった成果物が available に戻らないことを検証する。
   it('keeps a changed workspace artifact changed when no content hash was recorded', async () => {
     const sessionId = 's1-unhashed-baseline';
     const artifactId = stableSessionArtifactId(
@@ -1048,6 +1134,7 @@ describe('SessionArtifactStore', () => {
     expect(stillChanged?.updatedAt).toBe(changed?.updatedAt);
   });
 
+  // 【補足】changed のファイルがサイズ同一のまま再編集された場合でも updatedAt が進むことを検証する。
   it('advances updatedAt when a changed workspace file is edited again at the same size', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-second-same-size-edit',
@@ -1089,6 +1176,7 @@ describe('SessionArtifactStore', () => {
     expect(restat?.updatedAt).toBe(secondEdit?.updatedAt);
   });
 
+  // 【補足】changed のファイルを再登録した後、変化が無ければ updatedAt を再度進めないことを検証する。
   it('does not bump updatedAt again after re-registering a changed workspace file', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-reregister-clears-observation',
@@ -1128,6 +1216,8 @@ describe('SessionArtifactStore', () => {
     expect(refreshed?.updatedAt).toBe(afterRegister);
   });
 
+  // 【補足】write_file 成果物が消失 forget された後でも、クライアントが同じパスを記録できる
+  // （tombstone に阻まれない）ことを検証する。
   it('lets a client record a workspace path after write_file vanish-forget', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -1189,6 +1279,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】信頼されない呼び出し元が渡した公開コンテンツハッシュ（予約メタデータ）を無視することを検証する。
   it('ignores a published content hash supplied by an untrusted caller', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-untrusted-published-hash',
@@ -1207,6 +1298,7 @@ describe('SessionArtifactStore', () => {
     expect(created.changes[0]?.artifact?.metadata).toEqual({ keep: true });
   });
 
+  // 【補足】ストアが内部で注入するワークスペースハッシュ系メタデータは、ユーザーメタデータの上限計算に含めないことを検証する。
   it('does not count injected workspace hash metadata against the user metadata limit', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-workspace-metadata-budget',
@@ -1234,6 +1326,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】ファイルが無い場合でも、ユーザーが渡した予約メタデータキー（ワークスペース内容の指紋）を除去することを検証する。
   it('strips user-supplied reserved workspace metadata when the file is missing', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-reserved-metadata',
@@ -1257,6 +1350,7 @@ describe('SessionArtifactStore', () => {
     expect(result.changes[0]?.artifact?.status).toBe('missing');
   });
 
+  // 【補足】クライアントが保持（clientRetained）した成果物を別クライアントが削除できないことを検証する（認可）。
   it('prevents one client from removing another client retained artifact', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-client-owner',
@@ -1304,6 +1398,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】別クライアントの保持成果物を上書き（upsert）できないことを検証する。
   it('prevents one client from upserting another client retained artifact', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-client-upsert-owner',
@@ -1351,6 +1446,7 @@ describe('SessionArtifactStore', () => {
     expect(listed.artifacts[0]).not.toHaveProperty('clientId');
   });
 
+  // 【補足】client 以外の作成元（tool/hook）が渡した clientRetained 指定は無視されることを検証する。
   it('ignores explicit client retention flags from non-client sources', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-client-retained-source',
@@ -1372,6 +1468,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】非 strict のバッチでは、他クライアント所有との衝突分だけスキップし、残りは登録されることを検証する。
   it('skips cross-client upsert conflicts without dropping the batch', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-client-upsert-owner-batch',
@@ -1429,6 +1526,7 @@ describe('SessionArtifactStore', () => {
     expect(listed.artifacts[0]).not.toHaveProperty('clientId');
   });
 
+  // 【補足】clientId はライブ状態では保持するが、永続レコード（イベント/スナップショット）には書かないことを検証する。
   it('keeps client ids live while omitting them from durable artifact records', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const url = 'https://example.com/client';
@@ -1500,6 +1598,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】旧形式の永続レコードに含まれる clientId（所有情報）は、復元時に捨てられることを検証する。
   it('drops legacy client ownership from restored durable artifact records', async () => {
     const owner = 'client-a';
     const sessionId = 's1-restored-client-owner';
@@ -1551,6 +1650,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】strict（失敗を例外にする）upsert で永続化が失敗したら、受け取ったシーケンス番号を巻き戻すことを検証する。
   it('rolls back received sequence when strict upsert persistence fails', async () => {
     let fail = false;
     const store = new SessionArtifactStore({
@@ -1588,6 +1688,7 @@ describe('SessionArtifactStore', () => {
     expect(sequenceState.receivedSeq).toBe(2);
   });
 
+  // 【補足】strict のイベント書き込み失敗時に永続化シーケンス番号を消費しない（欠番を作らない）ことを検証する。
   it('does not consume persistence sequence when strict event writes fail', async () => {
     let fail = false;
     const events: SessionArtifactEventRecordPayload[] = [];
@@ -1621,6 +1722,7 @@ describe('SessionArtifactStore', () => {
     expect(events[0]).toMatchObject({ sequence: 1 });
   });
 
+  // 【補足】同時に呼ばれた操作が enqueue() で直列化され、互いの状態を壊さないことを検証する（Promise の並行実行）。
   it('serializes concurrent store operations', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's1-queue',
@@ -1673,6 +1775,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】published（公開済み）ストレージは信頼された発行元のみ許可され、信頼された場合は既存成果物を公開版へ昇格できることを検証する。
   it('rejects untrusted published artifacts and allows trusted published upgrades', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2',
@@ -1722,6 +1825,7 @@ describe('SessionArtifactStore', () => {
     expect(upgraded.changes[1]?.artifact).not.toHaveProperty('workspacePath');
   });
 
+  // 【補足】公開成果物に url と managedId の両方がある場合、同一性キーには managedId を使うことを検証する。
   it('uses managedId as identity when published artifacts also include a url', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-managed-identity',
@@ -1759,6 +1863,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】同じ managedId で URL が変わって再公開された場合、新規作成ではなく更新になることを検証する。
   it('updates a republished managed artifact when its published url changes', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-published-refresh',
@@ -1799,6 +1904,7 @@ describe('SessionArtifactStore', () => {
     expect((await store.list()).artifacts).toHaveLength(1);
   });
 
+  // 【補足】URL が同じでも内容ハッシュだけ変われば更新として扱うことを検証する。
   it('updates a republished artifact when only the content hash changes', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-published-hash-refresh',
@@ -1854,6 +1960,7 @@ describe('SessionArtifactStore', () => {
     expect(republished.changes[0]?.artifact?.createdAt).toBe(createdAt);
   });
 
+  // 【補足】artifact ツールが同じパスを公開した場合、ワークスペース成果物が公開成果物へ昇格（同じ ID を引き継ぐ）ことを検証する。
   it('upgrades a workspace artifact when the artifact tool publishes the same path', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-published',
@@ -1931,6 +2038,7 @@ describe('SessionArtifactStore', () => {
     expect((await store.list()).artifacts).toHaveLength(1);
   });
 
+  // 【補足】公開済みに昇格した成果物は、元のワークスペースパスが再記録されても公開側と再結合しないことを検証する。
   it('keeps published artifacts detached when their original workspace path is recorded again', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-published-rerecord-workspace',
@@ -1992,6 +2100,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】同じパスの再記録でタイトルと説明が更新されることを検証する。
   it('updates workspace title and description when the same path is recorded again', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-title',
@@ -2045,6 +2154,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】再記録の説明がタイトルから派生（derivedFromTitle）したものなら、保存済みの説明を上書きしないことを検証する。
   it('keeps a stored description when a re-record derives one from its title', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-derived-description',
@@ -2095,6 +2205,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】write_file の再記録に含まれる derivedFromTitle マーカー（内部用）が保存されないことを検証する。
   it('strips a derivedFromTitle marker from a write_file re-record', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-strip-derived-marker',
@@ -2144,6 +2255,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】ユーザーやモデルが付けたタイトル（curated title）は、write_file の自動再記録（ファイル名タイトル）で上書きされないことを検証する。
   it('keeps a curated title when write_file re-records the same workspace path', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-preserve-title',
@@ -2186,6 +2298,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】write_file → record_artifact → write_file の順でも、record_artifact で付けたタイトルが残ることを検証する。
   it('keeps a curated title after write_file then record_artifact then write_file', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-write-then-curate',
@@ -2235,6 +2348,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】フック（hook）経由の record_artifact で同じパスを再記録しても、既存の curated title が保たれることを検証する。
   it('keeps a curated title when a record_artifact hook re-records the same path', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-record-hook',
@@ -2275,6 +2389,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】toolName 無しで付けられたタイトルも、後の write_file 自動記録で上書きされないことを検証する。
   it('keeps a title curated without toolName when write_file later auto-records', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-unattributed-title',
@@ -2320,6 +2435,7 @@ describe('SessionArtifactStore', () => {
     expect((await store.list()).artifacts[0]?.toolName).toBeUndefined();
   });
 
+  // 【補足】フックが付けたタイトルが後の write_file 自動記録で上書きされないことを検証する。
   it('keeps a hook-curated title when write_file later auto-records the same path', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-hook-title',
@@ -2360,6 +2476,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】再記録で description が省略された場合は既存の説明を維持することを検証する。
   it('keeps the existing description when a re-record omits it', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-rerecord-keep-description',
@@ -2394,6 +2511,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】同じバッチ内に同じパスが 2 回現れた場合、後のタイトルを採用することを検証する。
   it('uses the later title when the same workspace path appears twice in one batch', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-workspace-batch-duplicate',
@@ -2424,6 +2542,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】信頼された発行元の公開 file:// URL はワークスペース外でも受け付けることを検証する。
   it('accepts trusted published file urls outside the workspace', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-published-file-url',
@@ -2464,6 +2583,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ローカル file:// の公開ページは再起動後に有効とは限らないため、永続化しない（ephemeral 扱い）ことを検証する。
   it('does not persist trusted local published file urls', async () => {
     const sessionId = 's2-published-file-url-ephemeral';
     const events: SessionArtifactEventRecordPayload[] = [];
@@ -2567,6 +2687,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】信頼されない呼び出し元の file:// URL は拒否されることを検証する（ローカルファイル露出の防止）。
   it('rejects untrusted file urls', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's2-untrusted-file-url',
@@ -2586,6 +2707,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'url' });
   });
 
+  // 【補足】上限（maxArtifacts）超過時、クライアント保持の成果物より先に、保持指定のない古い成果物を追い出す（evict）ことを検証する。
   it('evicts non-retained old artifacts before client-retained artifacts', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's3',
@@ -2619,6 +2741,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】追い出し候補がクライアント保持のものしか無ければ、その中の最古を追い出すことを検証する。
   it('evicts the oldest client-retained artifact when no other overflow candidate exists', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's3-retained',
@@ -2662,6 +2785,7 @@ describe('SessionArtifactStore', () => {
     ).toEqual([second.changes[0]?.artifactId, overflow.changes[0]?.artifactId]);
   });
 
+  // 【補足】追い出しによる削除も永続化（イベント）に書かれることを検証する。
   it('writes eviction removals to durable persistence', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -2693,6 +2817,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】より古い追い出し候補が無い場合、同じバッチで作られた最新の成果物を捨てることを検証する。
   it('drops newest artifacts created in the same batch when no older eviction candidate exists', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's3-same-batch-overflow',
@@ -2728,6 +2853,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】`../` 等でワークスペース外を指すパス（パストラバーサル）を拒否することを検証する（セキュリティ）。
   it('rejects workspace path traversal', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's4',
@@ -2741,6 +2867,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】ワークスペースパスが、実パス解決済み（realpath）のワークスペース cwd 基準で正規化されることを検証する。
   it('normalizes workspace paths against the resolved workspace cwd', async () => {
     const symlinkWorkspace = `${workspace}-link`;
     await fs.symlink(workspace, symlinkWorkspace, 'dir');
@@ -2776,6 +2903,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】`..foo` のように 2 つのドットで始まる名前はトラバーサルではないので受け付けることを検証する。
   it('accepts workspace entries whose names start with two dots', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's4-dot-prefix',
@@ -2801,6 +2929,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】非 strict バッチでは不正な入力だけ捨て、正しい入力は登録することを検証する。
   it('drops invalid artifacts in non-strict batches and keeps valid ones', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's4-non-strict',
@@ -2832,6 +2961,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】既存成果物へのマージでは最初の表示用フィールドを保ち、メタデータは未設定キーだけ補うことを検証する。
   it('keeps first display fields and only enriches missing metadata keys', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5',
@@ -2906,6 +3036,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】マージでメタデータ上限を超える場合、ログを出して既存メタデータを維持することを検証する。
   it('logs and keeps existing metadata when a merge would exceed the limit', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-metadata-overflow',
@@ -2952,6 +3083,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】マージ時の上限計算でも、注入されたワークスペースハッシュ系メタデータを数えないことを検証する。
   it('does not count injected workspace hash metadata against the merge limit', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-workspace-metadata-merge-budget',
@@ -2989,6 +3121,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】ツールが公開した成果物にクライアントのメタデータをマージしないことを検証する。
   it('does not merge client metadata into a published tool artifact', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-published-metadata-source',
@@ -3027,6 +3160,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】1 回の upsert バッチ内で同一性キーが重複した入力を 1 件にまとめる（coalesce）ことを検証する。
   it('coalesces duplicate identities within one upsert batch', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-coalesce',
@@ -3073,6 +3207,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】重複をまとめる際、最も強い保持方針（retention）を採用することを検証する。
   it('keeps strongest retention when coalescing duplicate identities', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-coalesce-retention',
@@ -3106,6 +3241,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】明示的な ephemeral 指定は、暗黙（未指定）の重複入力とまとめても維持されることを検証する。
   it('keeps explicit ephemeral retention while coalescing implicit duplicates', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-coalesce-explicit-ephemeral',
@@ -3136,6 +3272,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】明示 ephemeral は、後続の暗黙の更新を挟んでも維持されることを検証する。
   it('keeps explicit ephemeral retention across implicit updates', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-update-explicit-ephemeral',
@@ -3167,6 +3304,8 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】永続（durable）から ephemeral への明示変更を sticky マーカーとして永続化することを検証する
+  // （復元時に再び永続扱いへ戻らないようにするため）。
   it('persists explicit durable to ephemeral updates as sticky markers', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -3212,6 +3351,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】kind 未指定時にストレージ種別と拡張子から種類を推定することを検証する。
   it('infers artifact kind from storage and workspace extensions', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-kind',
@@ -3237,6 +3377,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】ディレクトリを指す workspacePath がファイルごとの成果物に展開されることを検証する。
   it('expands a directory workspacePath into per-file artifacts', async () => {
     const dir = path.join(workspace, 'scheduler_timeline_daily');
     await fs.mkdir(path.join(dir, 'nested'), { recursive: true });
@@ -3300,6 +3441,7 @@ describe('SessionArtifactStore', () => {
     ).toBe(false);
   });
 
+  // 【補足】既存のディレクトリ成果物（展開前の残り）を available と誤判定しないことを検証する。
   it('does not mark a leftover directory workspacePath as available', async () => {
     await fs.writeFile(path.join(workspace, 'report.xlsx'), 'xlsx');
     const store = new SessionArtifactStore({
@@ -3322,6 +3464,7 @@ describe('SessionArtifactStore', () => {
     expect(listed.artifacts[0]?.workspacePath).toBe('report.xlsx');
   });
 
+  // 【補足】メタデータが普通のオブジェクトでなければディレクトリ展開を拒否することを検証する。
   it('rejects directory expansion when metadata is not a plain object', async () => {
     await fs.mkdir(path.join(workspace, 'reports'));
     await fs.writeFile(path.join(workspace, 'reports', 'a.xlsx'), 'xlsx');
@@ -3344,6 +3487,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'metadata' });
   });
 
+  // 【補足】展開後の各ファイルにメタデータを複製すると予算を超える場合は拒否することを検証する。
   it('rejects directory expansion when expanded metadata would exceed the budget', async () => {
     await fs.mkdir(path.join(workspace, 'reports-meta'));
     await fs.writeFile(path.join(workspace, 'reports-meta', 'a.xlsx'), 'xlsx');
@@ -3366,6 +3510,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'metadata' });
   });
 
+  // 【補足】親タイトルが 200 文字を超える場合はディレクトリ展開を拒否することを検証する。
   it('rejects directory expansion when the parent title exceeds 200 characters', async () => {
     await fs.mkdir(path.join(workspace, 'reports-long'));
     await fs.writeFile(path.join(workspace, 'reports-long', 'a.xlsx'), 'xlsx');
@@ -3387,6 +3532,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'title' });
   });
 
+  // 【補足】ワークスペース内を指すディレクトリ symlink は展開し、外へ脱出する symlink は拒否することを検証する。
   it('expands an in-workspace directory symlink and rejects an escaping one', async () => {
     await fs.mkdir(path.join(workspace, 'real-reports'));
     await fs.writeFile(path.join(workspace, 'real-reports', 'a.xlsx'), 'xlsx');
@@ -3424,6 +3570,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】node_modules などの除外ディレクトリ配下のパスは展開を拒否することを検証する。
   it('rejects expanding a path nested under a junk directory', async () => {
     await fs.mkdir(path.join(workspace, 'node_modules', 'react'), {
       recursive: true,
@@ -3444,6 +3591,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】除外ディレクトリを別名で指す symlink も拒否することを検証する（除外の迂回防止）。
   it('rejects a symlink that aliases a skipped directory', async () => {
     await fs.mkdir(path.join(workspace, 'node_modules', 'react'), {
       recursive: true,
@@ -3467,6 +3615,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】途中の構成要素が除外ディレクトリを指す symlink の場合も拒否することを検証する。
   it('rejects a path whose intermediate symlink aliases a skipped directory', async () => {
     await fs.mkdir(path.join(workspace, '.qwen', 'sub'), { recursive: true });
     await fs.writeFile(
@@ -3488,6 +3637,8 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】worktree.root にドット始まりのディレクトリを設定した場合、その配下は展開できるが、
+  // その中の除外対象（隠しディレクトリ等）は引き続き拒否されることを検証する。
   it('expands a directory under a dot-prefixed custom worktree.root while still rejecting skipped dirs inside it (R2-19)', async () => {
     await fs.mkdir(path.join(workspace, '.worktrees', 'feat', 'reports'), {
       recursive: true,
@@ -3505,6 +3656,7 @@ describe('SessionArtifactStore', () => {
     );
 
     // Without worktreeRoot, `.worktrees/feat/reports` is rejected by the dot-dir gate.
+    // （訳）worktreeRoot 未設定なら `.worktrees/feat/reports` はドットディレクトリ判定で拒否される。
     const defaultStore = new SessionArtifactStore({
       sessionId: 's-dir-custom-wt-default',
       workspaceCwd: workspace,
@@ -3518,6 +3670,10 @@ describe('SessionArtifactStore', () => {
 
     // With worktreeRoot configured, `.worktrees/feat/reports` expands cleanly
     // while `.hidden` inside the custom worktree stays rejected.
+    //
+    // 日本語
+    // worktreeRoot を設定すると `.worktrees/feat/reports` は問題なく展開されるが、
+    // カスタム worktree 内の `.hidden` は引き続き拒否される。
     const customStore = new SessionArtifactStore({
       sessionId: 's-dir-custom-wt',
       workspaceCwd: workspace,
@@ -3541,6 +3697,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】親の説明（description）が不正ならディレクトリ展開を拒否することを検証する。
   it('rejects directory expansion when the parent description is invalid', async () => {
     await fs.mkdir(path.join(workspace, 'reports-desc'));
     await fs.writeFile(path.join(workspace, 'reports-desc', 'a.xlsx'), 'xlsx');
@@ -3562,6 +3719,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'description' });
   });
 
+  // 【補足】同じバッチ内で「ディレクトリ展開 → 同じファイルの明示記録」の順でも、明示記録のタイトルが残ることを検証する。
   it('keeps a curated title when a same-batch expansion precedes the explicit record', async () => {
     await fs.mkdir(path.join(workspace, 'reports-batch'));
     await fs.writeFile(
@@ -3602,6 +3760,7 @@ describe('SessionArtifactStore', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】同じバッチ内で「明示記録 → ディレクトリ展開」の順でも、明示記録のタイトルが残ることを検証する。
   it('keeps a curated title when a same-batch explicit record precedes expansion', async () => {
     await fs.mkdir(path.join(workspace, 'reports-batch-b'));
     await fs.writeFile(
@@ -3639,6 +3798,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】後のディレクトリ展開が同じファイルを含んでも、既存の curated title を上書きしないことを検証する。
   it('keeps a curated title when a later directory expansion covers the same file', async () => {
     await fs.mkdir(path.join(workspace, 'reports'));
     await fs.writeFile(path.join(workspace, 'reports', 'q3.xlsx'), 'xlsx');
@@ -3678,6 +3838,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】空ディレクトリ（展開できるファイルが無い）の workspacePath を拒否することを検証する。
   it('rejects an empty directory workspacePath', async () => {
     await fs.mkdir(path.join(workspace, 'empty-dir'));
     const store = new SessionArtifactStore({
@@ -3692,6 +3853,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】展開ファイル数を上限（MAX_DIRECTORY_ARTIFACT_FILES）で打ち切り、警告を出すことを検証する。
   it('caps expanded directory files and warns', async () => {
     const dir = path.join(workspace, 'many-files');
     await fs.mkdir(dir);
@@ -3716,6 +3878,7 @@ describe('SessionArtifactStore', () => {
     expect(result.warnings?.[0]).toMatch(/more than 100/);
   });
 
+  // 【補足】タイトル・説明に含まれる危険な表示用マークアップ（HTML/制御文字等）を拒否することを検証する（XSS 等の防止）。
   it('rejects unsafe display markup in title and description', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-markup',
@@ -3990,6 +4153,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'mimeType' });
   });
 
+  // 【補足】`user:pass@host` のような認証情報入り外部 URL を拒否することを検証する（秘密情報の漏えい防止）。
   it('rejects external urls with credentials', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-url-credentials',
@@ -4009,6 +4173,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'url' });
   });
 
+  // 【補足】クエリやフラグメントにトークン等の秘密情報らしき値を含む URL を拒否することを検証する。
   it('rejects external urls with secret-like query or fragment', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-url-secrets',
@@ -4088,6 +4253,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'url' });
   });
 
+  // 【補足】説明には改行等の空白を許すが、タイトルには許さないことを検証する。
   it('accepts line whitespace in descriptions but not titles', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-line-whitespace',
@@ -4128,6 +4294,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'title' });
   });
 
+  // 【補足】空のメタデータオブジェクトを作らず、変化の無い「幽霊更新（ghost update）」も出さないことを検証する。
   it('does not create empty metadata or emit ghost updates', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-empty-metadata',
@@ -4153,6 +4320,7 @@ describe('SessionArtifactStore', () => {
     expect(repeated.changes).toEqual([]);
   });
 
+  // 【補足】`__proto__` 等のプロトタイプ関連キーを除外し、Object のプロトタイプを汚染しないことを検証する（prototype pollution 対策）。
   it('filters prototype metadata keys without changing object prototype', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-prototype-metadata',
@@ -4184,6 +4352,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】NaN や Infinity などの非有限数値をメタデータとして拒否することを検証する（JSON 化できないため）。
   it('rejects non-finite metadata numbers', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-finite-metadata',
@@ -4217,6 +4386,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'metadata' });
   });
 
+  // 【補足】メタデータのキー順序だけが違う場合は更新とみなさないことを検証する。
   it('ignores metadata key order when detecting updates', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's5-metadata-order',
@@ -4244,6 +4414,7 @@ describe('SessionArtifactStore', () => {
     expect((await store.list()).artifacts[0]?.updatedAt).toBe(firstUpdatedAt);
   });
 
+  // 【補足】ワークスペース外を指す既存 symlink を拒否することを検証する（サンドボックス脱出防止）。
   it('rejects existing workspace symlinks that escape the workspace', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's6',
@@ -4268,6 +4439,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ワークスペースのルート自体に解決される symlink を拒否することを検証する。
   it('rejects workspace symlinks that resolve to the workspace root', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's6-root-symlink',
@@ -4282,6 +4454,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】リンク先が存在しない（dangling）絶対パス symlink がワークスペース外を指す場合は拒否することを検証する。
   it('rejects absolute dangling symlinks that point outside the workspace', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's6-dangling-symlink',
@@ -4304,6 +4477,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ワークスペース内を指す dangling symlink は拒否せず missing として扱うことを検証する。
   it('marks dangling symlinks that point inside the workspace as missing', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's6-dangling-internal-symlink',
@@ -4336,6 +4510,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】ワークスペース成果物が missing になったら sizeBytes を消すことを検証する。
   it('clears size when a workspace artifact becomes missing', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7',
@@ -4357,6 +4532,7 @@ describe('SessionArtifactStore', () => {
     expect(missing).not.toHaveProperty('sizeBytes');
   });
 
+  // 【補足】登録済みのパスが後から外部を指す symlink に変わった場合、missing にする（中身を読まない）ことを検証する。
   it('marks a stored workspace artifact missing if it later escapes by symlink', async () => {
     const persistence = {
       recordEvent: vi.fn(),
@@ -4435,6 +4611,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】write_file 自動記録でも、symlink で外部へ脱出したものは forget せず missing として残すことを検証する。
   it('keeps a write_file artifact missing after it escapes by symlink', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-write-file-symlink-escape',
@@ -4476,6 +4653,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】脱出状態が解消（healed）された後に再記録すると workspacePath が戻ることを検証する。
   it('restores workspacePath when a healed artifact is recorded again', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-symlink-healed',
@@ -4529,6 +4707,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】状態更新が失敗したら、キャッシュしたワークスペースの実パス（realpath）を破棄することを検証する。
   it('resets cached workspace realpath after a refresh failure', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-realpath-error',
@@ -4563,6 +4742,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】明示記録の成果物は、list の状態更新で一時的な fs エラーが起きた場合 missing と表示されることを検証する。
   it('marks workspace artifact missing when list refresh hits a transient fs error', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-list-refresh-error',
@@ -4598,6 +4778,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ワークスペースルートの realpath を成果物ごとに再計算せずキャッシュすることを検証する。
   it('caches the workspace root realpath across artifact refreshes', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-realpath-cache',
@@ -4622,6 +4803,8 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】lstat による確認と open の間でファイルが差し替えられた（TOCTOU 競合）場合、missing にすることを検証する。
+  // spyOnLstatForwarding のフック内で rename により実際にファイルを差し替えている。
   it('marks workspace artifacts missing when the file is swapped before open', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-open-swap',
@@ -4657,6 +4840,8 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】inode 番号が 2^53（Number で正確に表せる上限）を超えた所でしか違わない差し替えも、
+  // bigint 比較で検出できることを検証する。Number 比較だと丸めで同じ値になり見逃す。
   it('detects a swap whose file ids differ only above 2^53', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-bigint-identity',
@@ -4671,6 +4856,10 @@ describe('SessionArtifactStore', () => {
 
     // Injected ids on both sides of 2^53: the replacement rounds to the SAME
     // Number as the original, so only the bigint comparison can see the swap.
+    //
+    // 日本語
+    // 2^53 の前後の ID を注入する: 差し替え後の ID は Number に丸めると元と「同じ」値になるため、
+    // 差し替えを検出できるのは bigint 比較だけである。
     const preOpenIno = 2n ** 53n;
     const injectIno = (stat: Stats | BigIntStats, ino: bigint): void => {
       stat.ino = typeof stat.ino === 'bigint' ? ino : Number(ino);
@@ -4716,6 +4905,8 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】オプションを転送する lstat スパイ越しでも、差し替えの無いファイルは available のままであることを検証する
+  // （スパイ自体が誤検出を起こしていないことの確認）。
   it('keeps an unswapped file available through an options-forwarding lstat spy', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-bigint-forwarding',
@@ -4740,6 +4931,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】確認後・open 前にパスが symlink に置き換えられた場合、openNoFollow（symlink を辿らない open）で拒否されることを検証する。
   it('rejects workspace paths that become symlinks before open', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-open-nofollow',
@@ -4766,6 +4958,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】inode を報告しないファイルシステムで同一性を検証できない場合、upsert が missing 扱いになることを検証する。
   it('treats an unverifiable inode identity as missing, not an escape, on upsert', async () => {
     // On volumes that never report inode numbers (ino 0: FAT/exFAT, some
     // SMB shares) openNoFollow cannot prove the opened file matches the
@@ -4773,6 +4966,12 @@ describe('SessionArtifactStore', () => {
     // upsert must then degrade to a plain missing artifact — it must not
     // reject outright, and it must not raise the symlink-escape flag for a
     // path the containment check already accepted (#8227 follow-up).
+    //
+    // 日本語
+    // inode 番号を報告しないボリューム（ino 0: FAT/exFAT、一部の SMB 共有）では、openNoFollow は開いたファイルが
+    // open 前の確認と一致することを証明できず、UNVERIFIABLE_IDENTITY_CODE で拒否する。その場合 upsert は単なる
+    // missing の成果物に格下げされなければならない。全体を拒否してはいけないし、包含チェック（containment check）を
+    // 既に通過したパスに symlink 脱出フラグを立ててもいけない（#8227 のフォローアップ）。
     const store = new SessionArtifactStore({
       sessionId: 's7-unverifiable-upsert',
       workspaceCwd: workspace,
@@ -4808,6 +5007,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】状態更新時も、同一性検証不能なものは脱出フラグ無しで missing と報告し続けることを検証する。
   it('keeps reporting unverifiable artifacts missing on refresh without an escape flag', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-unverifiable-refresh',
@@ -4844,6 +5044,10 @@ describe('SessionArtifactStore', () => {
       expect(artifact).not.toHaveProperty('sizeBytes');
       // The degradation is a graceful missing status, not a refresh error:
       // deleting the branch would re-throw the refusal and log this marker.
+      //
+      // 日本語
+      // この格下げは穏やかな missing 状態であって、更新エラーではない:
+      // 該当の分岐を削除すると拒否が再スローされ、このマーカーがログに出てしまう。
       const logged = stderr.mock.calls.map((call) => String(call[0])).join('');
       expect(logged).not.toContain('status_refresh_failed');
     } finally {
@@ -4853,6 +5057,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】相対パスの dangling symlink がワークスペース外を指す場合も拒否することを検証する。
   it('rejects relative dangling symlinks that point outside the workspace', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-dangling-symlink',
@@ -4870,6 +5075,7 @@ describe('SessionArtifactStore', () => {
     ).rejects.toMatchObject({ field: 'workspacePath' });
   });
 
+  // 【補足】TTL 内はキャッシュ済みの状態を使い、再 stat しないことを検証する。
   it('uses cached workspace status while the refresh ttl is fresh', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's7-status-cache',
@@ -4889,6 +5095,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】追い出し前に、古くなった missing 候補の状態を更新してから判断することを検証する。
   it('refreshes stale missing candidates before eviction', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's8',
@@ -4921,6 +5128,7 @@ describe('SessionArtifactStore', () => {
     ).toContain(restored.changes[0]?.artifactId);
   });
 
+  // 【補足】上限超過時、消失した write_file 成果物を健全なものより先に追い出すことを検証する。
   it('evicts a vanished write_file artifact before a healthy one during overflow', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-24T00:00:00.000Z'));
@@ -4970,6 +5178,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】missing の原因が一時的な stat エラーの場合は、消失扱いで優先的に追い出さないことを検証する。
   it('does not evict a write_file artifact whose missing status is a transient stat error', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-24T00:00:00.000Z'));
@@ -5046,6 +5255,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】追い出し時も、TTL 内の新しいキャッシュ状態はそのまま使うことを検証する。
   it('keeps fresh cached workspace status during overflow eviction', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's8-fresh-overflow-cache',
@@ -5073,6 +5283,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】作成元ごとの確保枠（SOURCE_RESERVATIONS）を超えている作成元から、他の作成元の古いものより先に追い出すことを検証する。
   it('evicts from over-reserved sources before older artifacts from other sources', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's9',
@@ -5117,6 +5328,7 @@ describe('SessionArtifactStore', () => {
     expect((await store.list()).artifacts).toHaveLength(200);
   });
 
+  // 【補足】同じ操作内で更新された成果物が追い出された場合、変更通知は正味の removed 1 件だけになることを検証する。
   it('emits one net removed change when an updated artifact is evicted', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's10',
@@ -5158,6 +5370,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】永続対象の変更が persistence.recordEvent フック経由でイベントとして記録されることを検証する。
   it('records durable artifact events through the persistence hook', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -5212,6 +5425,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】一定数（SNAPSHOT_AFTER_DURABLE_EVENTS）の永続イベントごとにスナップショットが記録されることを検証する。
   it('records periodic snapshots after durable artifact events', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -5268,6 +5482,7 @@ describe('SessionArtifactStore', () => {
     expect(events[50]).toMatchObject({ sequence: 52 });
   });
 
+  // 【補足】strict な永続削除では、削除後の状態をスナップショットに残すことを検証する。
   it('snapshots the post-delete state for strict durable removals', async () => {
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -5312,6 +5527,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】明示的な unpin（ephemeral 化）の永続化に失敗した場合、永続状態の成果物を維持することを検証する。
   it('keeps durable artifacts when explicit unpin persistence fails', async () => {
     let failWrites = false;
     const store = new SessionArtifactStore({
@@ -5369,6 +5585,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】同一性キーが変わる ephemeral への置き換えで tombstone 永続化に失敗したら、ロールバックすることを検証する。
   it('rolls back identity-changing ephemeral replacements when tombstone persistence fails', async () => {
     let failWrites = false;
     const store = new SessionArtifactStore({
@@ -5435,6 +5652,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】スナップショット書き込み失敗後は再試行間隔を延ばし（バックオフ）、成功したらリセットすることを検証する。
   it('backs off snapshot retries after a write failure and resets after success', async () => {
     let snapshotAttempts = 0;
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -5531,6 +5749,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】定期スナップショットに明示削除の tombstone が含まれることを検証する。
   it('keeps explicit tombstones in periodic snapshots', async () => {
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -5588,6 +5807,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】tombstone 数が上限（MAX_TOMBSTONED_IDS）を超え、最古（LRU）が落とされたらログを出すことを検証する。
   it('logs when tombstone LRU eviction drops the oldest id', async () => {
     const sessionId = 's11-tombstone-lru-log';
     const store = new SessionArtifactStore({
@@ -5626,6 +5846,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ツールの再実行は、復元された削除 tombstone を上書きして成果物を再作成できることを検証する。
   it('allows tool reruns to supersede restored delete tombstones', async () => {
     const sessionId = 's11-restored-tombstone';
     const input = {
@@ -5661,6 +5882,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】クライアントからの古い upsert は、復元された tombstone により抑止され続けることを検証する。
   it('keeps stale client upserts suppressed by restored tombstones', async () => {
     const sessionId = 's11-restored-client-tombstone';
     const input = {
@@ -5692,6 +5914,7 @@ describe('SessionArtifactStore', () => {
     expect(suppressed.changes).toEqual([]);
   });
 
+  // 【補足】復元時の警告が一覧（list）の結果に残り続けることを検証する。
   it('keeps restore warnings visible on the artifact list', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-restore-warnings',
@@ -5713,6 +5936,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】巻き戻し（rewind）復元でスナップショットが無い場合、ライブの成果物を消さないことを検証する。
   it('keeps live artifacts when rewind restore has no snapshot', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-restore-empty-rewind',
@@ -5754,6 +5978,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】復元後はスナップショットを取る間隔のカウントがリセットされることを検証する。
   it('resets durable event snapshot cadence after restore', async () => {
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -5802,6 +6027,7 @@ describe('SessionArtifactStore', () => {
     expect(snapshots).toHaveLength(0);
   });
 
+  // 【補足】復元された sticky マーカーのメタデータがスナップショットに引き継がれることを検証する。
   it('keeps restored sticky marker metadata in snapshots', async () => {
     const sessionId = 's11-sticky-non-restored-snapshot';
     const url = 'https://example.com/sticky-ephemeral';
@@ -5862,6 +6088,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】復元された sticky マーカーのうち、安全でないメタデータはスナップショットに残さないことを検証する。
   it('does not keep unsafe restored marker metadata in snapshots', async () => {
     const sessionId = 's11-unsafe-sticky-marker-snapshot';
     const url = 'https://example.com/unsafe-sticky-ephemeral';
@@ -5925,6 +6152,7 @@ describe('SessionArtifactStore', () => {
     expect(snapshots[0]?.markerArtifacts).toBeUndefined();
   });
 
+  // 【補足】ライブの追い出しで成果物が消えた後、対応する孤立 sticky マーカーをスナップショットから省くことを検証する。
   it('omits orphaned sticky markers after live eviction removes an artifact', async () => {
     const sourceEvents: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -5981,6 +6209,7 @@ describe('SessionArtifactStore', () => {
     expect(snapshots[0]?.markerArtifacts).toBeUndefined();
   });
 
+  // 【補足】復元時に sticky ephemeral マーカーを適用し、該当成果物を ephemeral として扱うことを検証する。
   it('applies sticky ephemeral markers while restoring durable artifacts', async () => {
     const sourceEvents: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -6040,6 +6269,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】復元された pinned 成果物が（このランタイムは pinned 非対応のため）格下げされたら警告することを検証する。
   it('warns when restored pinned artifacts are downgraded', async () => {
     const sessionId = 's11-restore-pinned';
     const url = 'https://example.com/restored-pinned';
@@ -6087,6 +6317,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】sticky マーカーの無い ephemeral 成果物を、復元時に sticky と誤って扱わないことを検証する。
   it('does not mark restored ephemeral artifacts as sticky without a sticky marker', async () => {
     const sessionId = 's11-restore-ephemeral';
     const url = 'https://example.com/restored-ephemeral';
@@ -6135,6 +6366,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】永続化手段が無い場合、非 strict の永続対象成果物を ephemeral に格下げして警告することを検証する。
   it('downgrades non-strict durable artifacts when persistence is unavailable', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-unavailable',
@@ -6177,6 +6409,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】strict の変更で永続化が失敗したら、ライブ状態をロールバックして例外にすることを検証する。
   it('rolls back strict mutations when persistence fails', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-rollback',
@@ -6198,6 +6431,7 @@ describe('SessionArtifactStore', () => {
     await expect(store.list()).resolves.toMatchObject({ artifacts: [] });
   });
 
+  // 【補足】明示削除で tombstone 永続化が失敗した場合、ライブの成果物を残すことを検証する。
   it('keeps explicit removal live when tombstone persistence fails', async () => {
     let calls = 0;
     const store = new SessionArtifactStore({
@@ -6239,6 +6473,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】永続化手段自体が無い場合も、永続対象の明示削除ではライブの成果物を残すことを検証する。
   it('keeps explicit removal live when persistence is unavailable', async () => {
     const sessionId = 's11-remove-durable-unavailable';
     const url = 'https://example.com/remove-durable-unavailable';
@@ -6292,6 +6527,8 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】格下げされた（元は永続の）成果物を削除するときも tombstone を書くことを検証する
+  // （ジャーナル側に残る旧レコードの復活を防ぐため）。
   it('writes a tombstone when deleting a downgraded durable artifact', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     let failNext = false;
@@ -6351,6 +6588,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】格下げされた永続成果物を追い出すときも tombstone を書くことを検証する。
   it('writes an eviction tombstone when evicting a downgraded durable artifact', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     let failNext = false;
@@ -6410,6 +6648,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】再構築スナップショットの永続成果物が、メタデータのみの restored 状態として復元されることを検証する。
   it('restores rebuilt durable artifacts as metadata-only restored entries', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -6461,6 +6700,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】秘密情報らしき値をメタデータに含む成果物は復元しないことを検証する。
   it('does not restore artifacts with secret-like metadata', async () => {
     const sessionId = 's11-restore-secret-metadata';
     const url = 'https://example.com/restore-secret-metadata';
@@ -6501,6 +6741,7 @@ describe('SessionArtifactStore', () => {
     await expect(store.list()).resolves.toMatchObject({ artifacts: [] });
   });
 
+  // 【補足】ワークスペース成果物の復元では内容ハッシュを計算せず stat のみで確認することを検証する（復元を速くするため）。
   it('restores workspace artifacts with stat-only content checks', async () => {
     const workspacePath = 'restore-stat-only.txt';
     const content = 'same content';
@@ -6558,6 +6799,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】ワークスペース成果物のメタデータ復元自体はファイルシステムにアクセスせず行えることを検証する。
   it('restores workspace artifact metadata without filesystem access', async () => {
     const sessionId = 's11-restore-workspace-metadata-only';
     const workspacePath = 'missing/metadata-only.txt';
@@ -6632,6 +6874,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】空でない復元スナップショットが全件失敗した場合、ライブの成果物を消さないことを検証する。
   it('keeps live artifacts when a non-empty restore snapshot fully fails', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-restore-fail-closed',
@@ -6679,6 +6922,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】空の復元スナップショットに警告がある（読み込み失敗の可能性）場合も、ライブの成果物を消さないことを検証する。
   it('keeps live artifacts when an empty restore snapshot has warnings', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-restore-empty-warning',
@@ -6729,6 +6973,7 @@ describe('SessionArtifactStore', () => {
     ]);
   });
 
+  // 【補足】1 件だけ不正な成果物があっても、他の正常な成果物は復元されることを検証する。
   it('keeps successfully restored artifacts when one snapshot artifact is invalid', async () => {
     const sourceEvents: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -6782,6 +7027,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】正規化後スナップショットに完全性（completeness）の警告がある場合、ライブの成果物を維持することを検証する。
   it('keeps live artifacts when a normalized snapshot has completeness warnings', async () => {
     const sourceEvents: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -6835,6 +7081,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】警告が古いイベントに関するものだけなら、再構築スナップショットを適用することを検証する。
   it('applies rebuilt snapshots when only stale event warnings are present', async () => {
     const sourceEvents: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -6883,6 +7130,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】空の再構築スナップショットでも、警告が古いイベント由来のみなら適用することを検証する。
   it('applies empty rebuilt snapshots when only stale event warnings are present', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-restore-empty-stale-event-warning',
@@ -6910,6 +7158,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】保存済み Web ページのレコードと削除マーカーを、スナップショットファイルを読まずに復元することを検証する。
   it('restores saved webpage records and deletion markers without reading their files', async () => {
     const sessionId = 'saved-webpages';
     const events: SessionArtifactEventRecordPayload[] = [];
@@ -7012,6 +7261,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】保存済み Web ページのレコードがストアから外れた（削除・追い出し）とき、スナップショットファイルを回収（削除）することを検証する。
   it('reclaims saved webpage snapshot files when their records leave the store', async () => {
     const runtime = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-snapshot-runtime-'),
@@ -7069,6 +7319,9 @@ describe('SessionArtifactStore', () => {
       expect(listed.artifacts).toHaveLength(1);
       // The evicted record's snapshot bytes are reclaimed; the retained
       // record's snapshot stays in place.
+      //
+      // 日本語
+      // 追い出されたレコードのスナップショットのバイト列は回収され、残ったレコードのスナップショットはそのまま残る。
       await expect(fs.stat(dirFor(firstUuid))).rejects.toThrow();
       await expect(
         fs.readFile(path.join(dirFor(secondUuid), 'index.html'), 'utf8'),
@@ -7082,6 +7335,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】復元時にライブ上限まで切り詰められた（pruned）レコードのスナップショットファイルも回収することを検証する。
   it('reclaims snapshot files for restored records pruned to the live limit', async () => {
     const runtime = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-snapshot-runtime-'),
@@ -7167,6 +7421,10 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】保存済み Web ページ（スナップショットディレクトリ）の「所有権」管理のテスト群。
+  // スナップショットは fork 先セッション等と共有されうるため、references/ に参照を記録し（retainArtifactSnapshot）、
+  // どのセッションも参照しなくなったときだけ実体を削除する。ロールバック・永続化失敗・部分復元の各経路で、
+  // まだ必要なバイト列を消さず、不要になったものは確実に回収することを確かめる。
   describe('saved webpage ownership', () => {
     const persistence = {
       recordEvent: async () => {},
@@ -7200,6 +7458,7 @@ describe('SessionArtifactStore', () => {
       });
     }
 
+    // 【補足】fork 先セッションで同じページを削除/追い出ししても、親セッションのページは読めることを検証する。
     it.each(['remove', 'evict'] as const)(
       'keeps the parent readable after a fork %s',
       async (action) => {
@@ -7227,6 +7486,7 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】復元時の切り詰め（pruning）の永続化が失敗/不可の場合、永続側で必要なバイト列を残すことを検証する。
     it.each(['reject', 'unavailable'] as const)(
       'keeps durable bytes when restore pruning persistence is %s',
       async (failure) => {
@@ -7265,6 +7525,8 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】strict 永続化失敗・永続化遷移失敗・容量超過によるロールバック時に、新たに取った所有権は解放し、
+    // 既存の所有者は維持することを検証する。
     it.each(['strict persistence', 'durable transition', 'capacity'])(
       'releases new ownership after %s rollback and preserves existing owners',
       async (failure) => {
@@ -7341,6 +7603,7 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】参照書き込みの前/後でスナップショット保持に失敗しても、非 strict バッチは完全な結果を返すことを検証する。
     it.each(['before', 'after'] as const)(
       'returns the complete non-strict batch when retaining a snapshot fails %s its reference write',
       async (failure) => {
@@ -7409,6 +7672,7 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】保持処理が EEXIST（参照が既にある）/ ENOENT（実体が無い）を許容する場合、警告を出さないことを検証する。
     it.each(['EEXIST', 'ENOENT'] as const)(
       'does not warn when snapshot retention tolerates %s',
       async (code) => {
@@ -7449,6 +7713,8 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】strict 系のオプションいずれかで参照書き込みが失敗した場合、バッチ全体の所有権を後片付けすることを検証する。
+    // %j は vitest のテスト名プレースホルダーで、引数を JSON 表記で埋め込む。
     it.each([
       { strict: true },
       { validationStrict: true },
@@ -7492,6 +7758,7 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】部分復元の有無にかかわらず、失敗した永続的な切り詰めのバイト列がロールバックを経ても保護されることを検証する。
     it.each([false, true])(
       'protects failed durable pruning through rollback after partial restore: %s',
       async (partialRestore) => {
@@ -7538,6 +7805,7 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】イベント/スナップショット/復元のいずれかが完全にコミットされた後は、古い失敗削除の保護を解除することを検証する。
     it.each(['event', 'snapshot', 'restore'])(
       'stops protecting an old failed removal after a complete %s commit',
       async (commit) => {
@@ -7587,6 +7855,7 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】永続削除が成功した後、失敗した再導入で取った所有権が解放されることを検証する。
     it('releases a failed reintroduction after successful durable removal', async () => {
       const page = await saved('owner', 'shared');
       let failWrites = false;
@@ -7620,6 +7889,7 @@ describe('SessionArtifactStore', () => {
       ).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
+    // 【補足】id/title の不正でスキップされた履歴のバイト列が、部分復元と後のロールバックを経ても保持されることを検証する。
     it.each(['id', 'title'])(
       'preserves history skipped due to %s through partial restore and later rollback',
       async (invalidField) => {
@@ -7669,6 +7939,7 @@ describe('SessionArtifactStore', () => {
       },
     );
 
+    // 【補足】後の成功バッチから落とされた保留中の永続履歴のバイト列が保持されることを検証する。
     it('preserves pending durable history dropped from a later successful batch', async () => {
       const first = await saved('owner', 'first');
       const second = await saved('owner', 'second');
@@ -7708,6 +7979,7 @@ describe('SessionArtifactStore', () => {
       );
     });
 
+    // 【補足】巻き戻しで捨てられた履歴のバイト列は、完全な復元が終わってから回収されることを検証する。
     it('reclaims discarded rewind history only after a complete restore', async () => {
       const first = await saved('owner', 'first');
       const second = await saved('owner', 'second');
@@ -7725,6 +7997,8 @@ describe('SessionArtifactStore', () => {
       );
     });
 
+    // 【補足】ストア作成時に取得したランタイムディレクトリを使い、後から環境変数 QWEN_RUNTIME_DIR が
+    // vi.stubEnv で変えられても、削除時は元のディレクトリのスナップショットを回収することを検証する。
     it('uses the runtime captured before the ambient environment changes', async () => {
       const page = await saved('owner', 'secondary');
       const live = store('owner');
@@ -7738,6 +8012,7 @@ describe('SessionArtifactStore', () => {
       }
     });
 
+    // 【補足】スナップショット保持の記録処理が失敗しても、復元レコード自体は残すことを検証する。
     it('keeps the restored record when snapshot retain bookkeeping fails', async () => {
       const page = await saved('owner', 'original');
       const references = path.join(
@@ -7767,6 +8042,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】復元時、永続化された公開 file:// URL を信頼しない（そのまま公開扱いにしない）ことを検証する。
   it('does not trust persisted published file urls during restore', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-restore-published-file',
@@ -7814,6 +8090,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】旧形式の Artifact ローカル公開ページは、復元時に警告なしで静かに捨てることを検証する。
   it('quietly drops legacy Artifact local published pages during restore', async () => {
     const sessionId = 's11-restore-legacy-local-published';
     const stderr = vi
@@ -7855,6 +8132,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】期限切れのローカル公開ページと並んでいても、ワークスペース/スナップショットのレコードは復元されることを検証する。
   it('restores workspace and snapshot records beside an expired local published page', async () => {
     const sessionId = 's11-restore-mixed-legacy-local-published';
     await fs.mkdir(path.join(workspace, 'video', 'out'), { recursive: true });
@@ -7907,6 +8185,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】実際の不具合報告（issue）のジャーナル形状を再生しても、スキップ警告が出ないことを検証する（回帰テスト）。
   it('replays the issue journal shape without a skipped restore warning', async () => {
     const sessionId = '4bd06992-56ab-4901-85b9-f6a9d9f4ec42';
     await fs.mkdir(path.join(workspace, 'video', 'out'), { recursive: true });
@@ -7964,6 +8243,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】期限切れのローカル公開マーカー成果物を静かに捨てることを検証する。
   it('quietly drops expired local published marker artifacts', async () => {
     const sessionId = 's11-restore-legacy-local-published-marker';
     const expired = persistedLocalPublishedPage(
@@ -8000,6 +8280,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ローカル公開ページが再作成されたら、対応する tombstone を消すことを検証する。
   it('clears a tombstone when a local published page is re-created', async () => {
     const sessionId = 's11-republish-clears-local-published-tombstone';
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -8053,6 +8334,7 @@ describe('SessionArtifactStore', () => {
     ).toEqual([]);
   });
 
+  // 【補足】巻き戻し復元をまたいでも、ライブのローカル公開ページを維持することを検証する。
   it('keeps a live local published page across rewind restore', async () => {
     const sessionId = 's11-rewind-keeps-live-local-published';
     const store = new SessionArtifactStore({
@@ -8139,6 +8421,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ID を偽造した Artifact 形状のローカル公開ページは、引き続きロールバック（拒否）されることを検証する。
   it('still rolls back a forged-id Artifact-shaped local published page', async () => {
     const sessionId = 's11-restore-forged-id-local-published';
     const store = new SessionArtifactStore({
@@ -8175,6 +8458,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】旧形式のローカルページと偽造 file URL が混在する場合も、ロールバックされることを検証する。
   it('still rolls back when a legacy local page is mixed with a forged file url', async () => {
     const sessionId = 's11-restore-mixed-legacy-and-forged-file';
     const store = new SessionArtifactStore({
@@ -8223,6 +8507,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】後の upsert でローカル公開ページが restorable に昇格しないことを検証する。
   it('does not let a later upsert promote a local published page back to restorable', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -8276,6 +8561,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ワークスペースの永続化に失敗した後、公開 file URL をジャーナルに書かないことを検証する。
   it('does not journal a published file url after a failed workspace persist', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     let failNext = true;
@@ -8324,6 +8610,7 @@ describe('SessionArtifactStore', () => {
     ).toEqual([]);
   });
 
+  // 【補足】write_file から昇格したローカル公開ページは、復元時に静かに捨てることを検証する。
   it('quietly drops an upgraded write_file local published page during restore', async () => {
     const sessionId = 's11-restore-upgraded-write-file-local-published';
     const stderr = vi
@@ -8384,6 +8671,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ワークスペースレコードがローカル公開ページに昇格したとき、tombstone を消すことを検証する。
   it('clears a tombstone when a workspace record is upgraded to a local published page', async () => {
     const sessionId = 's11-upgrade-clears-local-published-tombstone';
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -8447,6 +8735,7 @@ describe('SessionArtifactStore', () => {
     ).toEqual([]);
   });
 
+  // 【補足】ホスト済み（https）ページと同じパスをローカルに再公開しても、ホスト版を ephemeral 化（unpin）しないことを検証する。
   it('does not unpin a hosted page when republishing the same path locally', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -8545,6 +8834,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】後から同じ同一性で https 公開された場合は restorable のままにできることを検証する。
   it('lets a later https publish of the same identity stay restorable', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const store = new SessionArtifactStore({
@@ -8611,6 +8901,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】昇格済みページを削除する際、公開 file URL をジャーナルに書かないことを検証する。
   it('does not journal a published file url when removing an upgraded page', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -8685,6 +8976,7 @@ describe('SessionArtifactStore', () => {
     ).resolves.toEqual([]);
   });
 
+  // 【補足】復元がロールバックした場合、「破棄を確定した」というログを出さないことを検証する。
   it('does not log a committed drop when restore rolls back', async () => {
     const sessionId = 's11-rollback-does-not-log-committed-drop';
     const stderr = vi
@@ -8770,6 +9062,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ローカル再公開後に削除されたホスト済みページに tombstone を書くことを検証する。
   it('tombstones a hosted page deleted after it is republished locally', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const sessionId = 's11-tombstone-hosted-after-local';
@@ -8846,6 +9139,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】巻き戻しで置き換え済みのホストレコードが再構築されても、ライブのローカルページを維持することを検証する。
   it('keeps the live local page when rewind rebuilds a superseded hosted record', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const sessionId = 's11-rewind-keeps-local-over-hosted';
@@ -8925,6 +9219,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】ジャーナル済みページが明示 retention 付きでローカル再公開されても unpin しないことを検証する。
   it('does not unpin when a journaled page is republished locally with explicit retention', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -9021,6 +9316,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】同じバッチ内で公開 file のマージが起きた場合、ephemeral に強制し直すことを検証する。
   it('coerces a same-batch published file merge back to ephemeral', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -9123,6 +9419,7 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】後の永続公開によって sticky ephemeral の上書き指定が解除されることを検証する。
   it('clears a sticky ephemeral override after a later durable publish', async () => {
     const store = new SessionArtifactStore({
       sessionId: 's11-clear-sticky-after-durable-publish',
@@ -9191,6 +9488,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】ページが再作成・削除されても sticky な unpin 指定が維持されることを検証する。
   it('keeps a sticky unpin when the page is recreated and removed', async () => {
     const sessionId = 's11-sticky-survives-recreate';
     const snapshots: SessionArtifactSnapshotRecordPayload[] = [];
@@ -9253,6 +9551,7 @@ describe('SessionArtifactStore', () => {
     expect(again.at(-1)?.stickyEphemeralIds).toContain(pageId);
   });
 
+  // 【補足】同一性と一致する ID を持つ偽造の非 HTML 公開ファイルをロールバックすることを検証する。
   it('rolls back a forged non-html published file whose id matches its identity', async () => {
     const sessionId = 's11-restore-forged-link-matching-id';
     const store = new SessionArtifactStore({
@@ -9297,6 +9596,7 @@ describe('SessionArtifactStore', () => {
     });
   });
 
+  // 【補足】復元が完全性警告に当たった場合、「ロールバックされた破棄」としてログを出すことを検証する。
   it('logs a rolled-back drop when restore hits a completeness warning', async () => {
     const sessionId = 's11-completeness-rollback-logs-drop';
     const stderr = vi
@@ -9354,6 +9654,8 @@ describe('SessionArtifactStore', () => {
     }
   });
 
+  // 【補足】旧形式（ローカル公開ページ）のみの復元だったことをストアが記録し、
+  // consumeLegacyOnlyRestore() が 1 回目だけ true を返す（読み取りで消費される）ことを検証する。
   it('marks a legacy-only restore on the store', async () => {
     const sessionId = 's11-legacy-only-restore-replay';
     const store = new SessionArtifactStore({
@@ -9380,6 +9682,7 @@ describe('SessionArtifactStore', () => {
     expect(store.consumeLegacyOnlyRestore()).toBe(false);
   });
 
+  // 【補足】上限を超える復元成果物を切り詰め、追い出し tombstone を記録することを検証する。
   it('prunes over-limit restored artifacts and records eviction tombstones', async () => {
     const sourceEvents: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -9437,6 +9740,7 @@ describe('SessionArtifactStore', () => {
     );
   });
 
+  // 【補足】旧形式の pinned コンテンツ参照を、メタデータのみの復元へ格下げすることを検証する。
   it('downgrades legacy pinned content refs to metadata-only restore', async () => {
     const events: SessionArtifactEventRecordPayload[] = [];
     const source = new SessionArtifactStore({
@@ -9499,6 +9803,7 @@ describe('SessionArtifactStore', () => {
     expect(restoredArtifact).not.toHaveProperty('expiresAt');
   });
 
+  // 【補足】ユーザーメタデータ予算の上限近くでも復元でき、永続化済みハッシュを置き換えないことを検証する。
   it('restores workspace metadata near the user budget without replacing the persisted hash', async () => {
     const sessionId = 's11-restore-workspace-baseline';
     const workspacePath = 'baseline.txt';
@@ -9568,6 +9873,9 @@ describe('SessionArtifactStore', () => {
   });
 });
 
+// 【補足】ツール（write_file / edit / notebook_edit）のファイル書き込みによる自動記録（auto-record）のライフサイクル検証。
+// bridgeClient.ts がツール結果から SessionArtifactInput を作って upsertMany に渡す経路を、fileWrite ヘルパーで模倣する。
+// createStore は何もしない永続化フックを持つストアを作り、writeWorkspaceFile は実ファイルを書く。
 describe('SessionArtifactStore workspace auto-record lifecycle', () => {
   let workspace: string;
 
@@ -9618,6 +9926,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     };
   }
 
+  // 【補足】未知のファイルへの「更新のみ」の書き込み（edit 等）は、ファイルを調べずに捨てることを検証する。
   it('drops an update-only write for an unknown file without inspecting it', async () => {
     const store = createStore('auto-record-update-only-unknown');
     await writeWorkspaceFile('src/index.ts', 'export {};\n');
@@ -9640,6 +9949,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     await expect(store.list()).resolves.toMatchObject({ artifacts: [] });
   });
 
+  // 【補足】既に記録済みのファイルなら、更新のみの書き込みで状態が更新されることを検証する。
   it('refreshes a recorded file through an update-only write', async () => {
     const store = createStore('auto-record-update-only-known');
     await writeWorkspaceFile('src/main.py', 'print(1)\n');
@@ -9672,6 +9982,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     ]);
   });
 
+  // 【補足】write_file で作成し edit で変更しても、成果物は 1 件のままであることを検証する。
   it('keeps one artifact when write_file creates a file and edit changes it', async () => {
     const store = createStore('auto-record-write-then-edit');
     await writeWorkspaceFile('report.html', '<p>v1</p>');
@@ -9705,6 +10016,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     ).resolves.toMatchObject({ changes: [] });
   });
 
+  // 【補足】同じバッチ内で作成と編集が起きた場合、成果物は edit に帰属させることを検証する。
   it('attributes a batched create and edit of one file to the edit', async () => {
     const store = createStore('auto-record-batched-write-then-edit');
     await writeWorkspaceFile('report.html', '<p>v2</p>');
@@ -9726,6 +10038,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     ]);
   });
 
+  // 【補足】同じファイルへの同時書き込みが直列化され、1 件の成果物になることを検証する。
   it('serializes concurrent writes to one file into a single artifact', async () => {
     const store = createStore('auto-record-concurrent');
     await writeWorkspaceFile('orders.csv', 'id\n1\n');
@@ -9745,6 +10058,8 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     });
   });
 
+  // 【補足】フックや匿名クライアントが記録した成果物のファイルをエージェントが書き換えた場合、
+  // 基準（ハッシュ等の指紋）を取り直す（re-baseline）ことを検証する。
   it.each([
     ['hook', { source: 'hook', hookEventName: 'PostToolUse' }],
     ['anonymous client', { source: 'client' }],
@@ -9792,6 +10107,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     },
   );
 
+  // 【補足】クライアント所有の成果物をエージェントが編集した場合、内容の状態だけ同期し、所有情報や表示項目は変えないことを検証する。
   it('syncs only the content of a client-owned artifact the agent edits', async () => {
     const store = createStore('auto-record-client-owned');
     await writeWorkspaceFile('upload/data.csv', 'a\n1\n');
@@ -9864,6 +10180,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     });
   });
 
+  // 【補足】削除された自動記録成果物を、後の書き込みで復活させないことを検証する（tombstone による抑止）。
   it('does not resurrect a deleted auto-recorded artifact on later writes', async () => {
     const store = createStore('auto-record-no-resurrection');
     await writeWorkspaceFile('notes.md', '# v1\n');
@@ -9891,6 +10208,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     ]);
   });
 
+  // 【補足】edit / notebook_edit で作られた成果物も、ファイル削除後に forget されることを検証する。
   it.each(['edit', 'notebook_edit'])(
     'forgets an artifact created by %s after its file is deleted',
     async (toolName) => {
@@ -9907,6 +10225,7 @@ describe('SessionArtifactStore workspace auto-record lifecycle', () => {
     },
   );
 
+  // 【補足】復元済みの成果物を残しつつ、エージェントが再編集したものだけ更新することを検証する。
   it('keeps restored artifacts and updates the one the agent edits again', async () => {
     const sessionId = 'auto-record-v2-compat';
     await writeWorkspaceFile('edited.csv', 'old\n');

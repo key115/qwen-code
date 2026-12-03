@@ -9,6 +9,12 @@ import {
   SelectValue,
 } from '../ui/select';
 
+// 【補足】このファイルの役割: ワークスペースの実行方式（daemon 上で直接実行するか、
+// managed＝管理型エージェント実行にするか）を選ぶセレクトボックス部品。
+// 呼び出し元: components/dialogs/AddWorkspaceDialog.tsx、
+// components/managed/WorkspaceBindingCreator.tsx、client/App.tsx。
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列で
+// 'daemon' か 'managed' 以外は型エラーになる。
 export type WorkspaceExecutionMode = 'daemon' | 'managed';
 
 export function WorkspaceExecutionSelect({
@@ -21,7 +27,10 @@ export function WorkspaceExecutionSelect({
   disabled?: boolean;
 }) {
   const { t } = useI18n();
+  // 【補足】useId() はラベルとトリガーを aria-labelledby で結び付けるための一意 ID を生成する。
   const id = useId();
+  // 【補足】onValueChange では、未知の値と現在値と同じ値を無視してから親へ通知する
+  // （Select の値は string 型なので、ここで型を絞り込んでいる）。
   return (
     <Field>
       <FieldLabel id={id}>{t('managed.executionMode')}</FieldLabel>

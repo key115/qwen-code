@@ -30,6 +30,12 @@
 // にマージすると、利用者が `enabled` だけを指定したときにリポジトリ側の
 // `checker` が混ざり、どちらも指定していない組み合わせになってしまう。
 
+// 【補足】このファイルの役割: 入力欄のスペルチェック機能の設定（spellcheck ブロック）を、
+// セキュリティを考慮した独自の規則で解決する。通常の設定は mergeSettings() でフィールド単位に
+// マージされるが、spellcheck は外部の実行ファイル（aspell / hunspell 等）を起動するため、
+// Flag 層か User 層のどちらか 1 つのブロックだけを採用する。
+// 呼び出し元: ui/hooks/useSpellcheckHighlights.ts（useMemo 内で resolveSpellcheckSettings を呼ぶ）。
+
 import { runLogger } from '@qwen-code/core';
 import type { SettingsFile } from './settings.js';
 import type { SpellcheckCheckerSetting } from './settingsSchema.js';
@@ -55,6 +61,9 @@ export interface ResolvedSpellcheckSettings {
   color: string | undefined;
 }
 
+// 【補足】設定が無いときに返す既定値。Object.freeze で実行時にも変更不可にしている
+// （TypeScript の readonly はコンパイル時だけの制約なので、共有オブジェクトを守るために併用）。
+// `'auto' as const` はリテラル型 'auto' として扱わせる指定で、string に広がらないようにする。
 export const SPELLCHECK_DISABLED: ResolvedSpellcheckSettings = Object.freeze({
   enabled: false,
   checker: 'auto' as const,
@@ -99,6 +108,8 @@ function isEnabled(block: SpellcheckBlock | undefined): boolean {
 export function resolveSpellcheckSettings(
   settings: SpellcheckSettingsSource,
 ): ResolvedSpellcheckSettings {
+  // 【補足】`??` は左辺が null/undefined のときだけ右辺を使う（Null 合体演算子）。
+  // ブロックが存在すれば、中身が enabled: false だけでも Flag 層が User 層を丸ごと覆い隠す。
   const flagBlock = readBlock(settings.flag);
   const userBlock = readBlock(settings.user);
   const effective = flagBlock ?? userBlock;
@@ -137,6 +148,8 @@ export function resolveSpellcheckSettings(
 
   if (!effective) return SPELLCHECK_DISABLED;
 
+  // 【補足】language はチェッカーのコマンドライン引数になるので、isValidDictionaryName で
+  // 素の辞書名（例: en_US）だけを許可し、パスやオプションに見える値は無視する（引数注入対策）。
   const language = effective.language;
   let resolvedLanguage: string | undefined;
   if (typeof language === 'string' && language !== '') {

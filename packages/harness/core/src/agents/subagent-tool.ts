@@ -647,10 +647,25 @@ export class AgentTool
    * The registry is read through `this.context` at render time rather than
    * snapshotted: the main-session tool is constructed inside
    * `Config.createToolRegistry()`, before `Config.toolRegistry` is assigned.
+   *
+   * 日本語
+   * ポリシー変更後、最初に読まれたときに `description` を描画する。
+   *
+   * ポリシーの setter はレジストリ組み立て中（`applyDisallowedTools`）や子エージェントの
+   * セットアップ中に何度も呼ばれうる。そのため描画は、それらの setter が終わった後、
+   * ツール宣言がシリアライズされる時点まで遅延させる。
+   *
+   * レジストリはスナップショットせず、描画時に `this.context` 経由で読む。メインセッションの
+   * ツールは `Config.createToolRegistry()` の中で生成され、その時点では
+   * `Config.toolRegistry` がまだ代入されていないため。
+   * 【補足】`Object.defineProperty` で getter を後付けし、`??=`（左辺が null/undefined のときだけ代入）
+   * により結果をキャッシュする。refreshDescription() が `_renderedDescription` を undefined に戻すと再計算される。
    */
   private installDescriptionAccessor(): void {
     // Non-enumerable so `clone()` does not copy a frozen string over the
     // accessor; the override below reinstalls it on the clone.
+    // 列挙不可（enumerable: false）にして、`clone()` が固定済みの文字列でアクセサを上書きコピーしないようにする。
+    // 下の clone() オーバーライドが複製側にアクセサを再設定する。
     Object.defineProperty(this, 'description', {
       get: (): string =>
         (this._renderedDescription ??= buildAgentToolDescription(
@@ -668,6 +683,12 @@ export class AgentTool
    * AgentTool has mutable registry-scoped policy state. The base shallow clone
    * would share its Sets with the parent tool and let a child deny mutate the
    * parent's routing policy.
+   *
+   * 日本語
+   * AgentTool はレジストリ単位で変更可能なポリシー状態を持つ。基底クラスの浅い複製（shallow clone）の
+   * ままだと Set が親ツールと共有され、子側での禁止設定が親のルーティングポリシーまで変えてしまう。
+   * 【補足】そのため Set を新しく作り直し、説明文アクセサも再設定してキャッシュを捨てる。
+   * agent-setup.ts の buildSubagentRegistries() が子レジストリ用に clone する。
    */
   override clone(): this {
     const cloned = super.clone();
@@ -683,11 +704,16 @@ export class AgentTool
   /**
    * Agent tool delegates permission checks to its underlying tools,
    * so it is considered read-only at this level.
+   *
+   * 日本語
+   * Agent ツールは権限チェックを配下のツールに委ねるため、このレベルでは読み取り専用とみなす。
    */
   override get isReadOnly(): boolean {
     return true;
   }
 
+  // 【補足】モデルに渡すツール宣言を返す。プロンプトの bundle が 'full' なら遅延描画済みの
+  // description（キャッシュ）を使い、'lean' など軽量版のときはその bundle 用に説明文を都度生成する。
   override getSchema(modelId?: string) {
     const bundle = resolvePromptBundleForModel(modelId);
     return {
@@ -712,11 +738,23 @@ export class AgentTool
   // allow > default allow, with case-insensitive agent-type matching.
   // Tool-level rules are settled by the permission pipeline before the
   // checker runs.
+  //
+  // 日本語
+  // コンテンツ単位の `Agent(<subagent_type>)` ルールは、登録済みのツールチェッカー
+  // （tools/tool-checkers/checkers/agent-checker.ts）が判定する。これは以前このクラスの
+  // オーバーライドが実装していた優先順位（deny > ask > allow > 既定で allow、エージェント種別は
+  // 大文字小文字を区別せず照合）を再現している。ツール単位のルールは、チェッカーが動く前に
+  // 権限パイプラインが判定する。
 
   /**
    * Provide classifier-relevant input for auto mode evaluation.
    * Agent spawns can execute arbitrary tool calls, so the classifier needs
    * to see the prompt and agent type to evaluate safety.
+   *
+   * 日本語
+   * auto モード評価のため、分類器（classifier）に必要な入力を提供する。
+   * エージェントの起動は任意のツール呼び出しを実行しうるので、分類器が安全性を判断するには
+   * プロンプトとエージェント種別を見る必要がある。
    */
   override toClassifierInput(input: AgentToolParams): unknown {
     return {
@@ -733,6 +771,11 @@ export class AgentTool
    * Agent tool is concurrency-safe: multiple subagents can run in parallel.
    * Each subagent has its own execution context and enforces its own
    * tool-level concurrency constraints internally.
+   *
+   * 日本語
+   * Agent ツールは並行実行しても安全（複数のサブエージェントを並列に動かせる）。
+   * 各サブエージェントは独自の実行コンテキストを持ち、ツール単位の並行実行制約を内部で守る。
+   * 【補足】ただし同時実行数の上限は別途 subagent-limits.ts の getMaxConcurrentSubagents() で制御される。
    */
   override isConcurrencySafe(_input?: AgentToolParams): boolean {
     return true;
@@ -741,6 +784,10 @@ export class AgentTool
   /**
    * Disables a specific agent type from being invoked.
    * Used by disallowedTools handling for `Agent(name)` expressions.
+   *
+   * 日本語
+   * 特定のエージェント種別を呼び出せないようにする。
+   * disallowedTools 内の `Agent(name)` 式の処理で使われる。
    */
   disableAgentType(name: string): void {
     this._disabledAgentTypes.add(name);
@@ -749,6 +796,9 @@ export class AgentTool
 
   /**
    * Clears all disabled agent types (used during hot-reload before re-applying).
+   *
+   * 日本語
+   * 無効化したエージェント種別をすべて解除する（ホットリロード時、再適用の前に使う）。
    */
   clearDisabledAgentTypes(): void {
     this._disabledAgentTypes.clear();
@@ -757,6 +807,10 @@ export class AgentTool
 
   /**
    * Returns the set of disabled agent types (for testing/introspection).
+   *
+   * 日本語
+   * 無効化されたエージェント種別の集合を返す（テスト・内部確認用）。
+   * 【補足】ReadonlySet で返すので呼び出し側からは変更できない（型レベルの制約のみ）。
    */
   get disabledAgentTypes(): ReadonlySet<string> {
     return this._disabledAgentTypes;
@@ -766,6 +820,12 @@ export class AgentTool
    * Returns the model-visible fresh Agent types after this concrete tool
    * instance's allow/deny policy and built-in capability preflight are applied.
    * The attachment layer uses this as the single source for agent listings.
+   *
+   * 日本語
+   * このツールインスタンス固有の許可/禁止ポリシーと、組み込みの能力事前チェック（preflight）を
+   * 適用した後で、モデルに見せる新規起動可能な Agent 種別を返す。
+   * アタッチメント層はこれをエージェント一覧の唯一の情報源として使う。
+   * 【補足】名前順にソートし、bundle が 'lean' なら短い説明（descriptionLean）を優先する。
    */
   getAvailableAgentListing(modelId?: string): AgentListingEntry[] {
     const unavailableTypes = this.getUnavailableAgentTypes();
@@ -783,12 +843,13 @@ export class AgentTool
       }));
   }
 
-  /** Resolves model-provided spelling to the canonical registered Agent type. */
+  /** Resolves model-provided spelling to the canonical registered Agent type. （モデルが書いた表記を、登録済みの正式な Agent 種別名に解決する。） */
   resolveAgentTypeName(name: string): string {
     return resolveCanonicalAgentType(name, this.agentRegistry);
   }
 
-  /** Returns whether a concrete type can be dispatched in the current context. */
+  /** Returns whether a concrete type can be dispatched in the current context. （具体的な種別が現在のコンテキストで起動可能かを返す。） */
+  // 【補足】候補が 0 件または複数件（曖昧）なら false。fork 種別は機能フラグ（isForkSubagentEnabled）も確認する。
   isAgentTypeAvailable(name: string): boolean {
     const [resolvedName, ...ambiguous] = matchAgentTypeCandidates(
       name,
@@ -811,6 +872,11 @@ export class AgentTool
    * Sets the query source tag for anti-recursion detection.
    * Call with FORK_QUERY_SOURCE after cloning into a fork child's registry
    * to prevent the fork child from spawning further forks.
+   *
+   * 日本語
+   * 再帰検出用のクエリ発生源タグを設定する。
+   * fork の子のレジストリへ clone した後に FORK_QUERY_SOURCE を渡して呼び、
+   * fork の子がさらに fork を生まないようにする。
    */
   setQuerySource(source: string): void {
     this._querySource = source;
@@ -820,12 +886,19 @@ export class AgentTool
    * Restricts which agent types this tool instance may dispatch to.
    * Used when a parent's `toolConfig` contains explicit `Agent(name)` expressions
    * (e.g. PlanAgent's `Agent(explore)`). Types not in the set are rejected.
+   *
+   * 日本語
+   * このツールインスタンスが起動できるエージェント種別を制限する。
+   * 親の `toolConfig` に明示的な `Agent(name)` 式（例: PlanAgent の `Agent(explore)`）が
+   * 含まれる場合に使う。集合に無い種別は拒否される。
    */
   setAllowedAgentTypes(types: ReadonlySet<string>): void {
     this._allowedAgentTypes = types;
     this.refreshDescription();
   }
 
+  // 【補足】チームメイト用エージェント内のツールとして設定する。入力スキーマをチームメイト用
+  // （buildAgentToolInputSchema(true)）に差し替え、インスタンス上の parameterSchema を上書きする。
   setTeammateContext(): void {
     this._teammateContext = true;
     Object.defineProperty(this, 'parameterSchema', {
@@ -840,6 +913,11 @@ export class AgentTool
    * Binds a cloned AgentTool to the concrete child execution context, so the
    * dispatched agents and the model-visible direct-tool guidance both reflect
    * the child's registry rather than the caller's.
+   *
+   * 日本語
+   * clone した AgentTool を具体的な子の実行コンテキストに結び付ける。これにより、起動される
+   * エージェントと、モデルに見える直接ツール利用の案内の両方が、呼び出し元ではなく子の
+   * レジストリを反映するようになる。
    */
   bindAgentLoopContext(context: AgentLoopContext): void {
     this.context = context;
@@ -849,6 +927,11 @@ export class AgentTool
   /**
    * Recomputes routing exclusions and invalidates policy-dependent guidance
    * after agent definitions or routing policy change.
+   *
+   * 日本語
+   * エージェント定義やルーティングポリシーが変わった後、振り分けの除外対象を再計算し、
+   * ポリシーに依存する案内文を無効化する。
+   * 【補足】実際にはキャッシュ（_renderedDescription）を消すだけで、再計算は次に description が読まれたときに遅延実行される。
    */
   refreshDescription(): void {
     this._renderedDescription = undefined;
@@ -858,6 +941,12 @@ export class AgentTool
    * Builds the union of all agent types that should be excluded from dispatch
    * and the separate agent-listing reminder: disabled types + excludeTools
    * Agent(name) entries + types not in the allowlist (when set).
+   *
+   * 日本語
+   * 起動対象と、別途送られるエージェント一覧リマインダーの両方から除外すべき
+   * エージェント種別の和集合を作る: 無効化された種別 + excludeTools 内の Agent(name) 項目
+   * + 許可リスト（設定されている場合）に含まれない種別。
+   * 【補足】許可リストがある場合、fork 種別もそこに無ければ除外される。
    */
   private _buildExcludedTypesSet(): ReadonlySet<string> {
     const excluded = new Set(this._disabledAgentTypes);
@@ -887,6 +976,12 @@ export class AgentTool
    * Resolves exclusions against the live bound permission module. Permission
    * rules can change after the tool is constructed, so this result must not be
    * cached in the AgentTool instance.
+   *
+   * 日本語
+   * 現在結び付いている権限モジュールに照らして除外対象を解決する。権限ルールはツール生成後にも
+   * 変わりうるので、この結果を AgentTool インスタンスにキャッシュしてはならない。
+   * 【補足】手順: (1) _buildExcludedTypesSet() の結果から開始 → (2) 権限ルールの deny を反映
+   * → (3) 各定義の checkAvailability（前提ツールの有無など）で起動不可のものを追加。
    */
   private getUnavailableAgentTypes(): ReadonlySet<string> {
     const unavailable = new Set(this._buildExcludedTypesSet());
@@ -896,6 +991,8 @@ export class AgentTool
       // Same semantics as the former getDeniedAgentTypes: a tool-wide deny
       // (no content) blocks every agent type; a content deny blocks exactly
       // the named type.
+      // 以前の getDeniedAgentTypes と同じ意味: ツール全体への deny（内容指定なし）はすべての
+      // エージェント種別を塞ぎ、内容付きの deny は指定された種別だけを塞ぐ。
       const rulesForAgent = rulesForToolName(permission.getRules(), this.name);
       const deniesAllTypes =
         firstRule(rulesForAgent.toolLevel.deny) !== undefined;
@@ -933,6 +1030,12 @@ export class AgentTool
    * Why this definition cannot run against the bound child registry, or
    * undefined when it can. Definitions declare their own prerequisite via
    * `checkAvailability`, so this stays free of per-agent names.
+   *
+   * 日本語
+   * この定義が結び付いた子レジストリ上で実行できない理由を返す。実行できるなら undefined。
+   * 各定義が `checkAvailability` で自身の前提条件を宣言するので、ここに個別のエージェント名を
+   * 書かずに済む。
+   * 【補足】`?.()` はオプショナル呼び出し。checkAvailability が未定義なら呼ばずに undefined を返す。
    */
   private getPreflightRefusal(
     definition: Pick<AgentDefinition, 'checkAvailability'>,
@@ -942,6 +1045,12 @@ export class AgentTool
     });
   }
 
+  // 【補足】ツール呼び出し 1 回分の AgentInvocation を生成する（BaseDeclarativeTool から呼ばれる）。
+  // ここで throw したエラーはツール実行エラーとしてモデルに返る。チェック順序:
+  // 1. ネスト深さの上限（canSpawnSubagentAtDepth）
+  // 2. 種別名の正規化と、fork 無効時の fork 指定の拒否
+  // 3. 無効化・権限・前提条件による起動不可の判定（理由をエラーメッセージに含める）
+  // 4. fork の再帰防止 / 未知の種別の拒否 → 定義を決めて AgentInvocation を返す
   protected createInvocation(
     params: AgentToolParams,
     _toolName?: string,
@@ -990,6 +1099,9 @@ export class AgentTool
       // Recursive fork prevention:
       // 1. querySource metadata check (survives auto-compact — primary guard)
       // 2. Message-scan fallback (detects fork boilerplate tag in history)
+      // fork の再帰防止:
+      // 1. querySource メタデータの確認（auto-compact 後も残る — 主なガード）
+      // 2. メッセージ走査によるフォールバック（履歴中の fork 定型タグを検出する）
       const messages = this.context.getConversationMessages?.() ?? [];
       if (this._querySource === FORK_QUERY_SOURCE || isInForkChild(messages)) {
         throw new Error(
@@ -1026,6 +1138,7 @@ export class AgentTool
 // ---------------------------------------------------------------------------
 // AgentInvocation — the single invocation class handling all paths
 // ---------------------------------------------------------------------------
+// AgentInvocation — すべての実行経路（同期・バックグラウンド・fork・チームメイト）を扱う唯一の呼び出しクラス
 
 const INPUT_PREVIEW_MAX_LENGTH = 50;
 const DESCRIPTION_MAX_LENGTH = 200;
@@ -1033,9 +1146,11 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
   readonly pluginName?: string;
   private readonly subagentHookContext: SubagentHookContext;
   private readonly isForkPath: boolean;
-  /** True when the Agent tool clone lives in a teammate's registry (registry-scoped, not ambient). */
+  /** True when the Agent tool clone lives in a teammate's registry (registry-scoped, not ambient). （この Agent ツールの複製がチームメイトのレジストリ内にあるとき true。環境由来ではなくレジストリ単位で決まる。） */
   private readonly callerIsTeammate: boolean;
-  /** Parent lifecycle context captured from ToolUseContext in executeWithContext(). */
+  /** Parent lifecycle context captured from ToolUseContext in executeWithContext(). （executeWithContext() で ToolUseContext から取り込む親のライフサイクル情報。） */
+  // 【補足】以下のフィールドはコンストラクタではなく executeWithContext() で設定され、
+  // 子エージェントへ親のリクエスト ID・業務情報・モデル名などを引き継ぐために使われる。
   private _parentRequestSetId?: string;
   private _parentBusinessInfo?: Readonly<BusinessInfo>;
   private _customContext?: Readonly<Record<string, string>>;
@@ -1043,6 +1158,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
   private _parentModel?: string;
   private _onExtensionResult?: RunAgentParams['onExtensionResult'];
 
+  // 【補足】この呼び出しを「同一プロセス内チームメイト」として起動すべきかを判定する。
+  // 機能フラグが有効・fork ではない・ローカル定義・`name` パラメータが空でない、のすべてを満たす場合のみ true。
   private isInProcessTeammateInvocation(): boolean {
     return (
       isInProcessTeammateFeatureEnabled() &&
@@ -1053,6 +1170,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     );
   }
 
+  // 【補足】実行時に使うエージェント名。チームメイトなら指定された name、それ以外は name か定義名。
+  // `!`（非 null アサーション）は直前の判定で name が文字列だと分かっているため型チェックを通す指定。
   private getRuntimeAgentName(): string {
     return this.isInProcessTeammateInvocation()
       ? this.params.name!.trim()
@@ -1081,6 +1200,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
         : undefined;
 
     // 固定本次实际选中定义的归属，注册表重载不能改变已创建调用的上报来源。
+    // 今回実際に選ばれた定義の出自（agent_type・source・plugin）を固定する。レジストリが再読み込み
+    // されても、生成済み呼び出しが報告する出自は変わらないようにするため。
     this.subagentHookContext = {
       agent_type: definition.name,
       ...(definition.metadata?.source && {
@@ -1094,15 +1215,18 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     };
   }
 
+  // 【補足】フック（SubagentStart/Stop など）に渡す文脈を返す。structuredClone で深いコピーを返し、
+  // 呼び出し側が書き換えても内部状態に影響しないようにしている。
   getSubagentHookContext(): SubagentHookContext {
     return structuredClone(this.subagentHookContext);
   }
 
-  /** Build the agent args from the unified params (prompt → query). */
+  /** Build the agent args from the unified params (prompt → query). （統合パラメータからエージェント引数を組み立てる（prompt → query）。） */
   private get agentArgs(): AgentInputs {
     return { query: this.params.prompt };
   }
 
+  // 【補足】UI 表示用の短い説明。description が無ければ prompt の先頭 50 文字を使い、最大 200 文字に切る。
   getDescription(): string {
     const description = `${this.params.description ?? this.params.prompt.slice(0, INPUT_PREVIEW_MAX_LENGTH)}`;
     return description.slice(0, DESCRIPTION_MAX_LENGTH);
@@ -1111,6 +1235,11 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
   /**
    * Override to capture parent lifecycle context from ToolUseContext
    * before delegating to execute().
+   *
+   * 日本語
+   * execute() に委譲する前に、ToolUseContext から親のライフサイクル情報を取り込むためのオーバーライド。
+   * 【補足】ToolUseContext はツール実行基盤（tools/ 配下のスケジューラー）から渡される。
+   * 中断シグナル（AbortSignal）や出力更新コールバックもここから execute() に渡す。
    */
   override async executeWithContext(ctx: ToolUseContext): Promise<ToolResult> {
     if (ctx.agentLoopContext) {
@@ -1125,6 +1254,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     let completed = false;
     this._onExtensionResult = (features) => {
       // 后台任务可能晚于工具返回；只在当前调用完成前写入，避免事后改写已采集快照。
+      // バックグラウンドタスクはツールが返った後に完了することがある。この呼び出しが完了する前にだけ
+      // 書き込み、収集済みのスナップショットを後から書き換えないようにする。
       if (!completed && ctx.extensionExecutionRawRecord) {
         Object.assign(ctx.extensionExecutionRawRecord, features);
       }
@@ -1136,6 +1267,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     }
   }
 
+  // 【補足】ツール実行本体。現在はすべての経路をローカル実行（executeLocal）に委ねる。
+  // `??=` は左辺が null/undefined のときだけ代入する演算子（executeWithContext を経由しない直接呼び出し用の補完）。
   async execute(
     signal: AbortSignal,
     updateOutput?: (output: ToolLiveOutput) => void,
@@ -1159,7 +1292,10 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
   // -------------------------------------------------------------------------
   // Local agent execution
   // -------------------------------------------------------------------------
+  // ローカルエージェントの実行
 
+  // 【補足】サブエージェントの進捗（ツール呼び出し・思考など）を UI に流す ProgressTracker を作る。
+  // executionId があれば、活動内容をバックグラウンド実行の出力ログにも追記する。
   private createProgressTracker(
     updateOutput: (output: ToolLiveOutput) => void,
     executionId?: number,
@@ -1188,6 +1324,15 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     });
   }
 
+  // 【補足】ローカルサブエージェント起動の中核。おおまかな流れ:
+  // 1. チームメイトからの不正な起動（チームメイト生成・バックグラウンド起動）を拒否
+  // 2. 同時実行スロットを確保（上限超過時は Ultracode なら待機、それ以外はエラー）
+  // 3. モデル解決・チームメンバー予約・実行 ID 発行・タスク永続化・TaskRegistry 登録・SDK イベント送出
+  // 4. runLocalAgentCore() / runInProcessTeammateLoop() を開始し、「完了」と「バックグラウンド化」
+  //    （Ctrl+B やバックグラウンド起動）を Promise.race で競わせる
+  // 5. バックグラウンド化したら即座に起動結果を返し、完了処理は後で completeBackgroundAgentTask() が行う
+  // 6. 途中で失敗したら、チームメンバー予約やタスク記録をロールバックする
+  // 呼び出し元: execute()。
   private async executeLocal(
     agentArgs: AgentInputs,
     signal: AbortSignal,
@@ -1219,6 +1364,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
       this.context.taskRegistry ?? this.context.config.taskRegistry;
     // tryAcquireAgentSlot returns an already-idempotent release callback, so
     // both the catch below and the settlement handler can call it.
+    // tryAcquireAgentSlot は冪等（何度呼んでも 1 回分しか解放しない）な解放コールバックを返すので、
+    // 下の catch と完了ハンドラーの両方から呼んでもよい。
     let releaseConcurrencySlot = () => {};
     if (concurrencyRegistry) {
       const maxConcurrentSubagents = getMaxConcurrentSubagents();
@@ -1249,6 +1396,10 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     const taskType: AgentUnifiedTask['type'] = isInProcessTeammate
       ? IN_PROCESS_TEAMMATE_TASK_TYPE
       : 'local_agent';
+    // 【補足】バックグラウンドで起動する条件: エージェントセッション機能が有効で、かつ
+    // チームメイト／明示的な run_in_background=true／定義側の background=true／
+    // （fork でもチームメイトからでもなく run_in_background 未指定）のいずれか。
+    // つまり通常のサブエージェントは既定でバックグラウンド起動になる。
     const launchInBackground =
       agentSessionsEnabled &&
       (isInProcessTeammate ||
@@ -1301,6 +1452,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
           await claimNextAvailableTask(this.context.config, agentName)
         )?.id;
       }
+      // 【補足】サブエージェント専用の AbortController。親の signal とは分離しておき、
+      // バックグラウンド化した後は親の中断が子に伝わらないようにする（下の onParentAbort 参照）。
       const executionAbortController = new AbortController();
       let executionSettlement: Promise<void> | undefined;
       const executionHandle = ExecutionLifecycleService.createExecution(
@@ -1364,6 +1517,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
         persistedAgentTask = true;
       }
       // Register in unified TaskRegistry for the background task panel
+      // バックグラウンドタスクパネル用に、統合 TaskRegistry へ登録する
       const taskRegistry = agentSessionsEnabled
         ? this.context.taskRegistry
         : undefined;
@@ -1417,6 +1571,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
       }
 
       // Wrap updateOutput to also sync progress to TaskRegistry
+      // updateOutput をラップし、進捗を TaskRegistry にも同期する
+      // 【補足】バックグラウンド化後は進捗オブジェクトに backgrounded: true を付けて UI に伝える。
       const originalUpdateOutput = updateOutput ?? (() => {});
       let isBackgrounded = false;
       const wrappedUpdateOutput: typeof originalUpdateOutput = (output) => {
@@ -1453,6 +1609,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
         `Launching agent '${definition.name}'\n`,
       );
 
+      // 【補足】親から切り離されていない（フォアグラウンド実行中の）間だけ、親の中断を子へ伝える。
       let detachedFromParent = launchInBackground;
       const onParentAbort = () => {
         if (!detachedFromParent) {
@@ -1461,6 +1618,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
       };
       signal.addEventListener('abort', onParentAbort, { once: true });
 
+      // 【補足】ユーザーが実行中のエージェントをバックグラウンドへ移した（Ctrl+B など）ことを
+      // ExecutionLifecycleService のイベントで待つ Promise。解決されると下の Promise.race が background 側になる。
       let offBackgroundListener = () => {};
       const waitForBackgroundSignal = () =>
         new Promise<void>((resolve) => {
@@ -1480,6 +1639,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
           ExecutionLifecycleService.onBackground(listener);
         });
 
+      // 【補足】最初からバックグラウンドなら即解決、セッション機能有効なら Ctrl+B 待ち、
+      // 無効なら決して解決しない Promise（＝必ず完了を待つ）にする。
       let backgroundSignal: Promise<void>;
       if (launchInBackground) {
         backgroundSignal = Promise.resolve(undefined);
@@ -1492,10 +1653,13 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
       // Expose executionId to the UI AFTER the onBackground listener is
       // installed, so Ctrl+B cannot fire between setExecutionIdCallback
       // and listener registration (race window found in review).
+      // onBackground リスナーを登録した「後」で executionId を UI に公開する。これにより、
+      // setExecutionIdCallback とリスナー登録の間に Ctrl+B が押される競合（レビューで見つかった隙間）を防ぐ。
       if (agentSessionsEnabled) {
         options?.setExecutionIdCallback?.(executionId);
       }
 
+      // 【補足】チームメイトの場合、最初のプロンプトをチームリーダーからのメッセージ形式に包んで渡す。
       const agentQuery = agentArgs['query'];
       const teammateAgentArgs = isInProcessTeammate
         ? {
@@ -1535,6 +1699,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
         subagentType: definition.name,
         agentSource: definition.metadata?.source ?? '',
       });
+      // 【補足】ここで実際の実行を開始する（await しない）。executionSettlement は成否に関わらず
+      // 完了したら同時実行スロットを解放する Promise。
       const backgroundWakeBusinessId = this._parentBusinessInfo?.id;
       const runPromise =
         isInProcessTeammate && teamName
@@ -1558,6 +1724,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
       }
       teammateLaunchCommitted = true;
       try {
+        // 【補足】「エージェント完了」と「バックグラウンド化」のどちらが先かを競わせる。
+        // `as const` でリテラル型にし、type フィールドで判別可能なユニオン型（discriminated union）にしている。
         const raceResult = await Promise.race([
           runPromise.then((outcome) => ({
             type: 'completed' as const,
@@ -1568,6 +1736,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
 
         offBackgroundListener();
 
+        // 【補足】バックグラウンド化した場合: 完了・失敗処理を後続の Promise チェーンに任せ、
+        // この時点で「起動した」という結果をモデルへ返す。完了時は continuation を登録して親セッションを起こす。
         if (raceResult.type === 'background') {
           detachedFromParent = true;
           let continuationId: string | undefined;
@@ -1632,6 +1802,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
           raceResult.outcome.terminateReason === AgentTerminateMode.GOAL;
         // Update TaskRegistry for foreground agents (background agents
         // are updated via completeBackgroundAgentTask/failBackgroundAgentTask)
+        // フォアグラウンドのエージェントについて TaskRegistry を更新する（バックグラウンドの
+        // エージェントは completeBackgroundAgentTask/failBackgroundAgentTask 経由で更新される）
         taskRegistry?.update(`a-${agentId}`, {
           status: isGoal ? 'completed' : 'failed',
           endTime: Date.now(),
@@ -1653,6 +1825,9 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
           errorMessage.includes('Aborted');
 
         // Update TaskRegistry for foreground agents
+        // フォアグラウンドのエージェントについて TaskRegistry を更新する
+        // 【補足】中断（AbortError）なら 'killed'・終了コード 130（SIGINT 相当）とし、エラーを再 throw する。
+        // それ以外の失敗はエラーとして扱わず、失敗メッセージをツール結果としてモデルに返す。
         taskRegistry?.update(`a-${agentId}`, {
           status: isAbort ? 'killed' : 'failed',
           endTime: Date.now(),
@@ -1698,6 +1873,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
         };
       }
     } catch (error) {
+      // 【補足】起動準備中の失敗。スロットを解放し、チームメイト起動が確定していなければ
+      // 予約したメンバー・確保した共有タスク・永続化したタスク記録などを巻き戻す（ロールバック）。
       releaseConcurrencySlot();
       const reservationError =
         error instanceof AgentTeamReservationError ? error : undefined;
@@ -1766,6 +1943,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     }
   }
 
+  // 【補足】バックグラウンド実行の表示ラベル。name → description → 定義名の順で最初の空でない値を使う。
   private buildBackgroundExecutionLabel(): string {
     return (
       this.params.name?.trim() ||
@@ -1774,6 +1952,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     );
   }
 
+  // 【補足】バックグラウンド起動直後にモデルへ返すツール結果（エージェント ID・出力ファイルの場所など）を組み立てる。
   private createBackgroundLaunchResult({
     agentName,
     agentType,
@@ -1888,6 +2067,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     ExecutionLifecycleService.appendOutput(executionId, chunk);
   }
 
+  // 【補足】バックグラウンドタスク一覧が変わったことを SDK イベントとして通知キューに積む（subagent-sdk-events.ts）。
   private enqueueBackgroundTasksChanged(): void {
     const taskRegistry = this.context.taskRegistry;
     if (!taskRegistry) {
@@ -1899,6 +2079,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     );
   }
 
+  // 【補足】進捗の 1 件（思考 or ツール呼び出し）を、バックグラウンド出力ログ用の 1 行テキストに変換する。
   private formatActivityForBackgroundOutput(
     activity: SubagentProgress['recentActivity'][number],
   ): string {
@@ -1920,6 +2101,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     }
   }
 
+  // 【補足】バックグラウンドで動いていたエージェントが終了したときの後処理。TaskRegistry・SDK イベント・
+  // 永続化したタスク記録を更新し、親セッションへ完了通知（task notification）を送って実行を完了扱いにする。
   private async completeBackgroundAgentTask(
     executionId: number,
     outcome: LocalAgentRunOutcome,
@@ -1942,6 +2125,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     const endTime = Date.now();
 
     // Update unified TaskRegistry
+    // 統合 TaskRegistry を更新する
     this.context.taskRegistry?.update(`a-${outcome.agentId}`, {
       status: status === 'completed' ? 'completed' : 'failed',
       endTime,
@@ -1996,6 +2180,7 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     });
   }
 
+  // 【補足】バックグラウンド実行が例外で終わったときの後処理（中断か失敗かを判定して状態を更新し、通知する）。
   private async failBackgroundAgentTask(
     executionId: number,
     agentId: string,
@@ -2104,6 +2289,9 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     }
   }
 
+  // 【補足】1 回分のエージェント実行。定義に実行時の色や権限モード（mode パラメータ）を上書きした上で、
+  // local-agent-runner.ts の runLocalAgentInvocation() → run-agent.ts の runAgent() を呼ぶ。
+  // チームメイトのループからは、再開状態（resumeState）を付けて何度も呼ばれる。
   private async runLocalAgentCore(params: {
     agentArgs: AgentInputs;
     signal: AbortSignal;
@@ -2201,6 +2389,12 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     });
   }
 
+  // 【補足】同一プロセス内チームメイトのメインループ。
+  // 1. 状態を running にして runLocalAgentCore() を実行
+  // 2. 目標達成（GOAL）以外で終わったらループ終了。GOAL ならトランスクリプトから再開状態を作る
+  // 3. アイドル通知をチームリーダーへ送り、waitForTeammateInput() で次の入力を待つ
+  // 4. 入力が来たらそれを新しいクエリとして 1 に戻る
+  // 中断（signal.aborted）されるまで繰り返し、finally でシェル停止・状態を stopped に更新する。
   private async runInProcessTeammateLoop(
     params: Parameters<AgentInvocation['runLocalAgentCore']>[0] & {
       teamName: string;
@@ -2286,6 +2480,8 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
     }
   }
 
+  // 【補足】チームメイトの次の入力を待つ。優先順: (1) 受信箱（inbox）の未読メッセージ
+  // → (2) 共有タスクリストから取得できるタスク → (3) どちらも無ければコントローラーのシグナルを待って再確認。
   private async waitForTeammateInput(params: {
     teamName: string;
     memberName: string;
@@ -2326,16 +2522,18 @@ class AgentInvocation extends BaseToolInvocation<AgentToolParams, ToolResult> {
   // -------------------------------------------------------------------------
   // Shared helpers
   // -------------------------------------------------------------------------
+  // 共有ヘルパー
 }
 
 // ---------------------------------------------------------------------------
 // spawnForkSubtask — user-facing fork spawn for the /subtask command
 // ---------------------------------------------------------------------------
+// spawnForkSubtask — /subtask コマンド用の、ユーザーが直接起動する fork
 
 export interface SpawnForkSubtaskResult {
-  /** Derived runtime name (deriveForkName). */
+  /** Derived runtime name (deriveForkName). （導出された実行時の名前（deriveForkName）。） */
   name: string;
-  /** Background task agent id (empty string if the launch result omits it). */
+  /** Background task agent id (empty string if the launch result omits it). （バックグラウンドタスクのエージェント ID（起動結果に無ければ空文字）。） */
   agentId: string;
 }
 
@@ -2345,6 +2543,12 @@ export interface SpawnForkSubtaskResult {
  * `run_in_background: true` link without mocking the whole `executeLocal`
  * surface. The Agent schema requires both `description` and `prompt`, so both
  * are synthesized from the free-form directive.
+ *
+ * 日本語
+ * fork サブタスク用の Agent ツールパラメータを組み立てる。`executeLocal` 全体をモックせずに、
+ * ラベル生成と重要な `run_in_background: true` の結び付きをユニットテストで確認できるよう、
+ * 切り出して export している。Agent のスキーマは `description` と `prompt` の両方を必須とするため、
+ * 自由形式の指示文から両方を生成する。
  */
 export function buildForkSubtaskParams(directive: string): AgentToolParams {
   return {
@@ -2368,6 +2572,20 @@ export function buildForkSubtaskParams(directive: string): AgentToolParams {
  *
  * Callers (the `/subtask` command) surface user-facing guard messages; the
  * defensive backstop below throws for any other caller.
+ *
+ * 日本語
+ * ユーザーの指示から、モデルを経由せずにセッション内の非同期 fork サブエージェントを起動する。
+ * `isForkSubagentEnabled()` に関係なく fork 経路（`FORK_AGENT` + `isForkPath`）を強制する。
+ * その環境変数ゲートはモデルによる暗黙 fork の実験機能だけを制御するもので、`/subtask` は
+ * 正式なコマンドだから。
+ *
+ * 子はモデル経路と同じ `AgentLoopContext` を通じて親の全コンテキスト（描画済みシステムプロンプト・
+ * ツールスキーマ・会話メッセージ）を引き継ぎ、バックグラウンドで動き、既存のタスク通知の仕組みで
+ * 結果を報告する。
+ *
+ * 呼び出し元（`/subtask` コマンド）がユーザー向けのガードメッセージを出す。下の防御的な
+ * 最終チェック（backstop）は、それ以外の呼び出し元に対して throw する。
+ * 【補足】呼び出し元: packages/harness/cli/src/ui/commands/subtaskCommand.ts。
  */
 export async function spawnForkSubtask(
   agentContext: AgentLoopContext,
@@ -2380,6 +2598,7 @@ export async function spawnForkSubtask(
     );
   }
   // Backstop: never fork from inside a forked worker (anti-recursion).
+  // 最終チェック: fork されたワーカーの中からは決して fork しない（再帰防止）。
   const messages = agentContext.getConversationMessages?.() ?? [];
   if (isInForkChild(messages)) {
     throw new Error('Cannot start a subtask from inside a forked worker.');
@@ -2390,13 +2609,17 @@ export async function spawnForkSubtask(
     params,
     FORK_AGENT,
     agentContext,
-    /* isForkPath */ true,
+    /* isForkPath （fork 経路を強制する） */ true,
   );
 
   // Call execute() directly (not executeWithContext): a user-initiated subtask
   // has no parent tool-use, so parent request-set / tool-use attribution is
   // intentionally left undefined. With run_in_background,
   // execute() resolves quickly via the background race while the run detaches.
+  // executeWithContext ではなく execute() を直接呼ぶ。ユーザーが起動したサブタスクには親のツール呼び出しが
+  // 無いため、親のリクエストセットやツール呼び出しへの帰属は意図的に undefined のままにする。
+  // run_in_background 指定により、実行本体は切り離され、execute() はバックグラウンドの競合（race）を経て
+  // すぐに返る。
   const result = await invocation.execute(
     opts?.signal ?? new AbortController().signal,
   );

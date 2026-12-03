@@ -11,6 +11,13 @@ import { Command, Option } from '@commander-js/extra-typings';
 import { getErrorMessage, sessionLogger } from '@qwen-code/core';
 import type { PluginCliScope } from '@qwen-code/core/plugin-management';
 
+// 【補足】このファイルの役割: `qwen plugins uninstall <plugin> [--scope] [--keep-data] [--json]`
+// （別名 `remove` / `rm`）の実装。plugins/index.ts から登録される。
+// 実処理は core の pluginManagement.ts の uninstallPluginForCommand()。指定スコープからだけ外れる場合と、
+// どのスコープにも残らず完全に削除される場合（fullyRemoved）がある。
+// 他のプラグインが依存している場合は reverseDependents として警告が返る。
+
+// 【補足】keepData はプラグインのデータディレクトリを残すかどうか。
 interface UninstallArgs {
   plugin: string;
   scope: PluginCliScope;
@@ -18,6 +25,7 @@ interface UninstallArgs {
   json?: boolean;
 }
 
+// 【補足】uninstall コマンドの本体。install.ts と同様に、テキスト／JSON の 2 つの出力モードを持つ。
 export async function handleUninstall(args: UninstallArgs) {
   const { inferPluginErrorCode, uninstallPluginForCommand } = await import(
     '@qwen-code/core/plugin-management'
@@ -28,6 +36,7 @@ export async function handleUninstall(args: UninstallArgs) {
   try {
     const { plugin, scope } = args;
     const settings = await resolveCommandSettings();
+    // 【補足】JSON モードでは stdout を JSON 1 行だけにするため、進捗メッセージを出さない。
     if (!json) {
       process.stdout.write(
         `Uninstalling plugin "${plugin}" from scope "${scope}"...\n`,
@@ -52,6 +61,7 @@ export async function handleUninstall(args: UninstallArgs) {
       process.stdout.write(chalk.green(result.message) + '\n');
     }
   } catch (error) {
+    // 【補足】JSON モードではエラーも stdout に { error, code, message } で出し、呼び出し側が解析できるようにする。
     if (json) {
       process.stdout.write(
         JSON.stringify({
@@ -75,6 +85,7 @@ export async function handleUninstall(args: UninstallArgs) {
   }
 }
 
+// 【補足】commander の `uninstall` サブコマンド定義。`.alias()` を複数回呼ぶと複数の別名を登録できる。
 export function createUninstallCommand() {
   return new Command('uninstall')
     .alias('remove')

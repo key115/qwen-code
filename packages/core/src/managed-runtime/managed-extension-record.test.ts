@@ -4,10 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-extension-record.ts（拡張レコードの構成要素＝操作許可
+// OperationGrant、定義ピン DefinitionPin、実行状態 ExtensionRun、モニター実行 MonitorRun の
+// パーサーと状態遷移判定）の契約テスト。Java 側と共有する 2 つの契約ファイルを使う:
+// - contracts/managed-extension-record-v1.fixtures.json: 正常/異常ケースと期待結果
+// - contracts/managed-extension-record-v1.schema.json: 同じ形式の JSON Schema（draft 2020-12）
+// TypeScript 実装・JSON Schema・フィクスチャの 3 者が一致すること、そして JSON Schema では
+// 表現できない規則（UTF-8 バイト長、NFC 正規化など）だけが差分として残ることを確認する。
+
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Ajv exposes draft 2020-12 through this documented entry point.
+// Ajv は draft 2020-12 をこの文書化されたエントリポイントで公開している。
 // eslint-disable-next-line import/no-internal-modules
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
@@ -36,6 +45,9 @@ import {
   assertManagedSessionDomainEnabled,
 } from './managed-session-records.js';
 
+// 【補足】フィクスチャの型定義。Checked は「ケース ID + 期待される妥当性」、Pair は
+// 状態遷移ケース（previous → next が valid か）。`&` は交差型で、両方のプロパティを併せ持つ型を作る
+// （Java のインターフェース多重継承に近い）。
 interface Checked {
   readonly id: string;
   readonly valid: boolean;
@@ -87,6 +99,12 @@ interface SchemaDefinition {
  * JSON Schema cannot state UTF-8 byte limits, NFC, well-formed UTF-16, the
  * 2^63-1 bound readably, a kind derived from another field, or a bound that
  * depends on another field.
+ *
+ * 日本語
+ * スキーマは受け入れるが、契約（実装）としては拒否するフィクスチャケースの一覧。
+ * JSON Schema では、UTF-8 のバイト数上限、NFC 正規化、正しい UTF-16（孤立サロゲートの禁止）、
+ * 2^63-1 という上限の読みやすい表現、他フィールドから導かれる kind、他フィールドに依存する上限を
+ * 記述できないため、これらのケースだけは「スキーマと実装が食い違う」ことが想定どおりとなる。
  */
 const BEYOND_SCHEMA = {
   grant: [
@@ -150,6 +168,8 @@ const BEYOND_SCHEMA = {
   ],
 };
 
+// 【補足】契約ファイルを読み込み、Ajv（JSON Schema バリデーター）でスキーマをコンパイルする。
+// strict: true はスキーマ自体の曖昧な記述もエラーにするモード。validateSuite はフィクスチャ全体の検証関数。
 const contractDirectory = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   'contracts',
@@ -169,6 +189,7 @@ const schema = JSON.parse(
 const ajv = new Ajv2020({ strict: true });
 const validateSuite = ajv.compile(schema);
 
+// 【補足】スキーマ内の個別定義（$defs/<definition>）で値を検証するヘルパー。
 function schemaAccepts(definition: string, value: unknown): boolean {
   const validate = ajv.getSchema(`${schema.$id}#/$defs/${definition}`);
   if (!validate) {
@@ -177,6 +198,8 @@ function schemaAccepts(definition: string, value: unknown): boolean {
   return validate(value) as boolean;
 }
 
+// 【補足】パースが「契約違反エラー（ManagedSessionRecordError）」で失敗したかを判定する。
+// それ以外の例外（TypeError などの実装バグ）は握りつぶさず再送出して、テストを失敗させる。
 function throwsContractError(parse: () => unknown): boolean {
   try {
     parse();
@@ -187,6 +210,7 @@ function throwsContractError(parse: () => unknown): boolean {
   }
 }
 
+// 【補足】オブジェクトが入れ子の末端まで再帰的に凍結（Object.freeze）されているかを判定する。
 function isDeepFrozen(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return true;
   return (
@@ -195,6 +219,9 @@ function isDeepFrozen(value: unknown): boolean {
   );
 }
 
+// 【補足】フィクスチャの valid に応じた共通アサーション。
+// valid=true: パース結果が入力と厳密に等しく、深く凍結されていること。
+// valid=false: 契約違反エラーで拒否されること。
 function expectParsed(
   parse: (value: unknown) => unknown,
   fixture: Checked,
@@ -211,11 +238,14 @@ function expectParsed(
 }
 
 describe('Managed extension record contract', () => {
+  // 【補足】共有フィクスチャ全体が共有スキーマに適合することを検証する（契約ファイル同士の整合性）。
   it('validates the shared fixtures against the shared schema', () => {
     expect(validateSuite(fixtures)).toBe(true);
     expect(validateSuite.errors).toBeNull();
   });
 
+  // 【補足】スキーマ内のすべてのレコード定義が「閉じている」こと、つまり
+  // additionalProperties: false で未知のキーを禁止し、かつ全プロパティが required であることを検証する。
   it('closes every record definition of the schema', () => {
     const open = Object.entries(schema.$defs)
       .filter(
@@ -231,6 +261,9 @@ describe('Managed extension record contract', () => {
     expect(open).toEqual([]);
   });
 
+  // 【補足】実装側の定数（ドメイン一覧、上限値、kind、状態ライン、配信ターゲット、理由コード）が
+  // フィクスチャと完全一致することを検証する。JSON.parse(JSON.stringify(...)) は
+  // 凍結オブジェクトなどを素の JSON 値へ変換して比較するための手法。
   it('pins the domains, limits, kinds, state lines and reasons', () => {
     expect(fixtures.contractVersion).toBe(1);
     expect(fixtures.domains).toStrictEqual([...MANAGED_SESSION_DOMAINS]);
@@ -252,8 +285,10 @@ describe('Managed extension record contract', () => {
     );
   });
 
+  // 【補足】monitor_run ドメインが登録済みかつ有効化されており、送信時のドメイン有効チェックを通ることを検証する。
   it('registers monitor_run and enables it for submission', () => {
     // H3's enablement (#13856) lifted the gate after the physical pass.
+    // H3 の有効化（#13856）により、物理パスの後でゲートが解除された。
     expect(MANAGED_SESSION_DOMAINS).toContain('monitor_run');
     expect(MANAGED_SESSION_ENABLED_DOMAINS).toContain('monitor_run');
     expect(() =>
@@ -261,6 +296,10 @@ describe('Managed extension record contract', () => {
     ).not.toThrow();
   });
 
+  // 【補足】各状態ラインの全状態ペア（from × to）について、遷移可否がフィクスチャの遷移表と
+  // 完全一致することを総当たりで検証する。さらに 'constructor' や 'toString' のような
+  // Object.prototype 上の名前を状態名・ライン名として渡しても遷移が許可されない
+  // （プロトタイプ汚染的な誤判定がない）ことも確認する。
   it('allows exactly the listed step between every pair of states', () => {
     const wrong: string[] = [];
     for (const [stateLine, { states, transitions }] of Object.entries(
@@ -297,6 +336,7 @@ describe('Managed extension record contract', () => {
     ).toBe(false);
   });
 
+  // 【補足】各ケース一覧の中でケース ID が重複しないことを検証する（フィクスチャの健全性）。
   it('uses each case id once in each list', () => {
     for (const list of [
       fixtures.grantCases,
@@ -314,6 +354,10 @@ describe('Managed extension record contract', () => {
     }
   });
 
+  // 【補足】以下の it.each は、フィクスチャの各ケースを 1 テストずつ実行する。
+  // *Cases はパース（valid なら厳密一致＋凍結、invalid なら契約エラー）、
+  // *SuccessorCases は previous → next の遷移可否、pinConsistencyCases は 2 つのピンの整合性
+  // （引数の順序を入れ替えても同じ結果になる対称性も確認）を検証する。
   it.each(fixtures.grantCases)('parses the $id grant', (fixture) => {
     expectParsed(parseOperationGrant, fixture, fixture.grant);
   });
@@ -359,6 +403,9 @@ describe('Managed extension record contract', () => {
     },
   );
 
+  // 【補足】各パースケースについて JSON Schema の判定と実装の判定を比較し、
+  // (1) 実装が受け入れるのにスキーマが拒否するケースは 0 件（あればスキーマ側の誤り）、
+  // (2) 食い違うケースがちょうど BEYOND_SCHEMA の一覧と一致する、ことを検証する。
   it('agrees with the schema except where the schema cannot state a rule', () => {
     const lists = {
       grant: fixtures.grantCases.map((each) => ({
@@ -384,6 +431,7 @@ describe('Managed extension record contract', () => {
     };
     // A case the module accepts and the schema refuses would put the
     // schema in the wrong.
+    // モジュール（実装）が受け入れてスキーマが拒否するケースがあれば、スキーマの方が誤っていることになる。
     const acceptedButSchemaInvalid: string[] = [];
     const disagreements = Object.fromEntries(
       Object.entries(lists).map(([name, cases]) => [
@@ -408,6 +456,9 @@ describe('Managed extension record contract', () => {
     expect(disagreements).toEqual(BEYOND_SCHEMA);
   });
 
+  // 【補足】getter で「1 回目と 2 回目で違う値を返す」フィールドを仕込み、parseMonitorRun が
+  // 各フィールドを 1 回だけ読み、検証した値そのものを結果に使うことを検証する。
+  // 検証時と使用時で値が変わる TOCTOU（time-of-check to time-of-use）型の抜け穴を防ぐため。
   it('reads each monitor field once, so the checked value is kept', () => {
     for (const field of Object.keys(fixtures.monitorRun)) {
       let reads = 0;
@@ -425,6 +476,8 @@ describe('Managed extension record contract', () => {
     }
   });
 
+  // 【補足】穴あき配列（sparse array。new Array(1) や [a, , b]）は JSON では表現できないので、
+  // phases に含まれていたら拒否することを検証する。
   it('refuses a sparse phase list, which JSON cannot carry', () => {
     const withPhases = (phases: unknown[]) => ({
       ...fixtures.grant,
@@ -445,6 +498,8 @@ describe('Managed extension record contract', () => {
     ).toBe(true);
   });
 
+  // 【補足】プロトタイプに継承プロパティを持つオブジェクトや、プロパティを付けた関数のように
+  // 「素の JSON オブジェクト（plain object）」でない値を拒否することを検証する。
   it('refuses objects that are not plain JSON objects', () => {
     const inherited = Object.assign(
       Object.create({ inherited: true }) as object,

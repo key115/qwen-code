@@ -289,6 +289,16 @@ export async function sendText(params: {
  *   2. Request upload URL via getuploadurl
  *   3. AES-128-ECB encrypt + POST upload to CDN; extract x-encrypted-param
  *   4. Send message with image_item referencing the CDN media
+ *
+ * 日本語
+ * 4 段階の CDN アップロード手順で画像メッセージを送信する:
+ *   1. パスを検証してファイルを読み、元サイズ（rawsize）と MD5 を計算。AES 鍵と filekey を生成
+ *   2. getuploadurl でアップロード URL を取得
+ *   3. AES-128-ECB で暗号化して CDN へ POST。応答から x-encrypted-param を取り出す
+ *   4. CDN 上のメディアを参照する image_item 付きでメッセージを送信
+ *
+ * 【補足】WeChat の画像は「暗号化済みファイルを CDN に置き、その参照情報と復号鍵をメッセージで送る」方式。
+ * 受信側（WeChat クライアント）は media.encrypt_query_param で CDN から取得し、aes_key で復号する。
  */
 export async function sendImage(params: {
   to: string;
@@ -296,30 +306,38 @@ export async function sendImage(params: {
   baseUrl: string;
   token: string;
   contextToken: string;
-  /** Workspace directories to allow for image paths. */
+  /** Workspace directories to allow for image paths. （画像パスとして許可するワークスペースディレクトリ） */
   workspaceDirs?: string[];
 }): Promise<void> {
   const { to, imagePath, baseUrl, token, contextToken, workspaceDirs } = params;
 
   // Step 1 (security): validate and resolve the image path
+  // 手順 1（セキュリティ）: 画像パスを検証して解決する
   const resolvedPath = validateImagePath(imagePath, workspaceDirs);
 
   // Step 1 (continued): read file, compute metadata + generate random identifiers
+  // 手順 1（続き）: ファイルを読み、メタデータを計算し、ランダムな識別子を生成する
   const fileBuffer = readFileSync(resolvedPath);
   const rawsize = fileBuffer.length;
   const rawfilemd5 = computeMd5(fileBuffer);
 
   // Generate random 16-byte AES key as hex string
+  // ランダムな 16 バイトの AES 鍵を生成し、16 進文字列にする
   const aesKeyBytes = randomBytes(16);
   const aesKeyHex = aesKeyBytes.toString('hex');
 
   // Generate random 32-char hex filekey
+  // ランダムな 32 文字の 16 進 filekey を生成する
   const filekey = randomBytes(16).toString('hex');
 
   // AES-128-ECB PKCS#7 padding: encrypted size = ceil((rawsize + 1) / 16) * 16
+  // AES-128-ECB の PKCS#7 パディング: 暗号化後サイズ = ceil((rawsize + 1) / 16) * 16
+  // 【補足】PKCS#7 は必ず 1〜16 バイトのパディングを付けるので、元サイズが 16 の倍数でも 1 ブロック増える。
+  // 例: rawsize=32 → 48、rawsize=30 → 32。getUploadUrl に事前申告する必要があるため暗号化前に計算する。
   const encryptedSize = Math.ceil((rawsize + 1) / 16) * 16;
 
   // Step 2: get upload URL and CDN credentials
+  // 手順 2: アップロード URL と CDN の認証情報を取得する
   const uploadParam = await getUploadUrl(
     baseUrl,
     token,
@@ -332,12 +350,20 @@ export async function sendImage(params: {
   );
 
   // Step 3: encrypt and upload to CDN
+  // 手順 3: 暗号化して CDN にアップロードする
   const encrypted = encryptAesEcb(fileBuffer, aesKeyBytes);
   const cdnEncryptParam = await uploadToCdn(uploadParam, filekey, encrypted);
 
   // Step 4: send message with image_item using CDN's x-encrypted-param.
   // WeChat image messages expect the AES key as a hex string, with media.aes_key
   // carrying base64(hex string), not base64(raw bytes).
+  //
+  // 日本語
+  // 手順 4: CDN の x-encrypted-param を使い、image_item 付きでメッセージを送信する。
+  // WeChat の画像メッセージは AES 鍵を 16 進文字列として期待し、media.aes_key には
+  // base64(生バイト) ではなく base64(16 進文字列) を入れる。
+  // 【補足】つまり aeskey には '0a1b...'（32 文字）、aes_key にはその 32 文字を ASCII として base64 化した値を入れる。
+  // 受信側 media.ts の鍵解析もこの二重表現に対応している。
   const aesKeyBase64 = Buffer.from(aesKeyHex, 'ascii').toString('base64');
 
   await sendMessage(baseUrl, token, {

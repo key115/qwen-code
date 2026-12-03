@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: AI エージェントがツール（packages/harness/core/src/tools/edit.ts、
+// write-file.ts）で settings.json を書き換えようとしたとき、書き込み前に内容を検証する関数を作る。
+// config/config.ts が createSettingsContentValidator() の結果を Config.setSettingsContentValidator()
+// に登録し、core 側の Config.validateSettingsContent() 経由で呼ばれる。
+// LLM が壊れた設定を書き込んで次回起動できなくなる事態を防ぐのが目的。
+// core パッケージは CLI の Zod スキーマを知らないので、関数（コールバック）として注入している。
+
 import { isSettingsPath } from '@qwen-code/core';
 import { formatValidationError } from './settings-validation.js';
 import { normalizeLegacySettingsShape } from './settingsCompatibility.js';
@@ -53,6 +60,8 @@ export function createSettingsContentValidator(
     ) {
       return 'Settings file must contain a JSON object.';
     }
+    // 【補足】読み込み時と同じく旧形式（"model": "名前" の文字列）を現行形式へ補正してから
+    // 検証する。補正しないと、起動時には受け付ける旧形式を書き込み時だけ拒否してしまう。
     normalizeLegacySettingsShape(parsed as Record<string, unknown>);
 
     // Validate against schema

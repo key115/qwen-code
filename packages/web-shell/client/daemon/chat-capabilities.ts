@@ -1,10 +1,27 @@
 import type { ServeFeature } from '@qwen-code/sdk/daemon';
 import type { ChatRegion } from '../chat-core/capabilities.js';
 
+// 【補足】このファイルの役割: daemon（qwen serve）が /capabilities で広告する機能タグ
+// （ServeFeature）を、Web Shell のチャット UI のどの「領域（ChatRegion）」を有効化するかへ
+// 対応付ける静的な対応表を定義する。
+// - 利用元: ./useDaemonChatController.ts の capabilitiesFromFeatures() が、daemon から受け取った
+//   features 配列をこの表で引き、../chat-core/capabilities.ts の regionsToCapabilities() で
+//   ChatCapabilities（各領域の true/false）に変換する。
+// - managed モード側の同等の表は ../components/managed/chat-capabilities.ts にある。
+// - 値が空配列 [] のタグは「チャット UI の領域には影響しない」という明示的な判断を表す。
+
 // Exhaustive by construction: ServeFeature is derived from the canonical
 // SERVE_CAPABILITY_REGISTRY, so a new registry tag is a compile error here
 // until it receives an explicit decision. Decisions are conservative; the
 // adapter slices refine them against real backend behavior.
+//
+// 日本語
+// 構造上、網羅的（exhaustive）になっている: ServeFeature は正規の SERVE_CAPABILITY_REGISTRY
+// から導出された型なので、レジストリに新しいタグが追加されると、明示的な判断（どの領域に
+// 対応させるか）が書かれるまでここでコンパイルエラーになる。判断は保守的にしてあり、
+// 各アダプター部分が実際のバックエンドの挙動に合わせて精緻化する。
+// 【補足】Record<K, V> は Java の Map<K, V> に近いが、K がユニオン型（全タグ名の列挙）なので
+// 「全キーを必ず持つオブジェクト」として型検査される。キー漏れも余分なキーもエラーになる。
 export const DAEMON_CHAT_CAPABILITY_MAP: Record<
   ServeFeature,
   readonly ChatRegion[]
@@ -37,6 +54,8 @@ export const DAEMON_CHAT_CAPABILITY_MAP: Record<
   session_turn_status: [],
   // The marks gate on the capability directly in the app wiring; they are
   // not a chat region, so no region flips with this tag.
+  // （訳）評価マーク（フィードバック）はアプリの配線部分でこの capability を直接見て
+  // 表示を切り替える。チャット領域ではないので、このタグで切り替わる領域はない。
   session_turn_feedback: [],
   session_attachments: [],
   session_attachment_chunk_upload: [],

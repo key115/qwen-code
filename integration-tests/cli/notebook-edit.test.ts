@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Jupyter ノートブック（.ipynb）編集ツール `notebook_edit`
+// （実装は packages/core/src/tools/notebook-edit.ts）の E2E 統合テスト。
+// TestRig（integration-tests/test-helper.ts）で実際の CLI を実モデル付きで起動し、
+// 1. モデルがまず read_file でノートブックを読み、その後 notebook_edit を呼ぶこと
+// 2. ノートブックの JSON を edit / write_file で直接書き換えていないこと
+// 3. 編集後のファイル内容（セルの source、outputs、execution_count、セル順）が期待どおりであること
+// をテレメトリのツールログと実ファイルの両方から検証する。
+// LLM の振る舞いに依存するため、プロンプトでツールの使い方を明示的に指示している。
+
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -13,6 +22,9 @@ import {
   validateModelOutput,
 } from '../test-helper.js';
 
+// 【補足】nbformat 4 のセル構造をテストに必要な範囲だけ型にしたもの。
+// `source` は「文字列」または「行ごとの文字列配列」のどちらでもよい（nbformat の仕様）。
+// `?:` はオプショナルプロパティ（Java でいう null 許容フィールドに近いが、キー自体が無くてもよい）。
 type NotebookCell = {
   id?: string;
   cell_type: 'code' | 'markdown' | 'raw';
@@ -29,14 +41,21 @@ type NotebookContent = {
   nbformat_minor: number;
 };
 
+// 【補足】セルの source を 1 つの文字列に正規化する。ツールが配列形式・文字列形式の
+// どちらで書き戻しても比較できるようにするため。
 const sourceText = (source: string | string[]) =>
   Array.isArray(source) ? source.join('') : source;
 
+// 【補足】プロンプトに埋め込むパスの区切り文字を `/` に統一する（Windows の `\` 対策）。
 const promptPath = (filePath: string) => filePath.split(path.sep).join('/');
 
+// 【補足】テスト用一時ディレクトリ内のノートブックを読み、JSON としてパースする。
+// `as NotebookContent` は型アサーション（実行時チェックは行わない。Java のキャストと違い例外も出ない）。
 const readNotebook = (rig: TestRig, fileName: string): NotebookContent =>
   JSON.parse(rig.readFile(fileName)) as NotebookContent;
 
+// 【補足】Python 3 カーネル用の最小限のノートブック（nbformat 4.5）を組み立てるファクトリ。
+// nbformat_minor 5 以上ではセル id が使えるため、テストは id でセルを指定できる。
 const baseNotebook = (cells: NotebookCell[]): NotebookContent => ({
   cells,
   metadata: {
@@ -53,6 +72,10 @@ const baseNotebook = (cells: NotebookCell[]): NotebookContent => ({
   nbformat_minor: 5,
 });
 
+// 【補足】ツール呼び出し順序の検証: read_file が少なくとも 1 回呼ばれ、
+// 最初の notebook_edit がそれより後に呼ばれていること。notebook_edit はセル id を
+// read_file の出力から得る設計のため、「読んでから編集」の順序が重要になる。
+// どちらかが見つからない場合は、失敗原因を調べやすいようデバッグ情報を出力する。
 const expectReadThenNotebookEdit = (rig: TestRig, result: string) => {
   const logs = rig.readToolLogs();
   const foundTools = logs.map((t) => t.toolRequest.name);
@@ -75,6 +98,10 @@ const expectReadThenNotebookEdit = (rig: TestRig, result: string) => {
   ).toBeGreaterThan(readIndex);
 };
 
+// 【補足】ノートブックを汎用の edit / write_file ツールで「生の JSON として」書き換えて
+// 成功した呼び出しが無いことを検証する。これらで JSON を直接いじるとノートブック構造が
+// 壊れる恐れがあるため、専用ツール notebook_edit を使わせることがこのテストの主眼。
+// args は JSON 文字列なので、ファイル名を含むかどうかで対象を判定している。
 const expectNoSuccessfulRawNotebookWrites = (
   rig: TestRig,
   notebookFileName: string,
@@ -94,10 +121,16 @@ const expectNoSuccessfulRawNotebookWrites = (
 describe('notebook_edit integration', () => {
   let rig: TestRig;
 
+  // 【補足】各テスト後に TestRig の一時ディレクトリ等を片付ける。
+  // `rig?.` はオプショナルチェーン（setup 前に失敗して rig が未代入でも例外にしない）。
   afterEach(async () => {
     await rig?.cleanup();
   });
 
+  // 【補足】replace モードの検証: コードセルの source を置き換えると、
+  // 古い実行結果（outputs）と execution_count がクリアされること、
+  // および他のセル（先頭の markdown）が変更されないことを確認する。
+  // 実行結果を残すと「新しいコードと古い出力」が食い違うため、クリアが期待仕様になっている。
   it('replaces a code cell after reading the notebook and clears stale outputs', async () => {
     rig = new TestRig();
     await rig.setup('notebook edit replace code cell clears outputs');
@@ -161,6 +194,11 @@ Do not change any other cell.`;
     expect(sourceText(notebook.cells[0]!.source)).toBe('# Analysis\n');
   });
 
+  // 【補足】insert / delete モードの検証: 1 回のプロンプトで
+  // 「intro の後に markdown セルを挿入」と「remove-me セルの削除」を行わせ、
+  // 成功した notebook_edit が 2 回以上あること、最終的なセル数・順序
+  // （intro → 挿入セル → calculate）・内容が期待どおりであることを確認する。
+  // 挿入セルには id が自動採番される可能性があるため、内容（'Inserted Note'）で探している。
   it('inserts a markdown cell and deletes a target cell using notebook_edit', async () => {
     rig = new TestRig();
     await rig.setup('notebook edit insert and delete cells');

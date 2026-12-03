@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: session-list.ts の「worktree 復元プレビュー」部分のテスト。
+// セッション一覧の各行に付く worktree 情報のうち、worktreeRemoved（チェックアウトは削除済みだが
+// スナップショット tar.gz が退避されている状態）と canRestore（UI に「復元」ボタンを出してよいか）が、
+// どの条件で付与・拒否されるかを、実際の Git リポジトリ（一時ディレクトリ）を使って検証する。
+// 対象関数: enrichWorktreeSidecars() / listWorkspaceSessionsForResponse() /
+// searchWorkspaceSessionsForResponse() / isBridgeSessionRetirementFenced()。
+// フィクスチャは packages/cli/src/test-utils/worktree-session-retention-fixtures.ts、
+// 削除＋スナップショット取得は worktree-orphan-cleanup.ts の preclassify/executeWorktreeCleanup() を使う。
+// 基本方針は「疑わしければ canRestore=false（fail closed）」で、プレビューはディスクを書き換えない（読み取り専用）こと。
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -37,6 +46,10 @@ import {
   searchWorkspaceSessionsForResponse,
 } from './session-list.js';
 
+// 【補足】core の readWorktreeSession だけを差し替え可能なスパイ（vi.fn）にするためのモック。
+// vi.hoisted() は vi.mock() のファクトリより先に評価されるので、ファクトリ内から coreMocks を参照できる。
+// 既定では本物の実装に委譲し、特定のテストだけ mockImplementationOnce で「読み取り不確定」エラーを注入する。
+// 【補足】`typeof import('...')` は Java にない構文で、動的 import の戻り値（モジュール）の型を取り出す。
 const coreMocks = vi.hoisted(() => ({
   realRead: undefined as
     | typeof import('@qwen-code/qwen-code-core').readWorktreeSession
@@ -52,8 +65,10 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   return { ...actual, readWorktreeSession: coreMocks.read };
 });
 
+// 【補足】各テストごとに作る一時ディレクトリ。リポジトリ・ホーム・ストレージをすべてこの下に置き、afterEach で丸ごと消す。
 let root: string;
 
+// 【補足】毎テストでモックの呼び出し履歴と差し替えを初期化し、本物の readWorktreeSession に戻す。
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-restore-preview-'));
   coreMocks.read.mockReset();
@@ -65,6 +80,8 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+// 【補足】enrichWorktreeSidecars() に渡す最小の「永続セッション要約」マップ（sessionId → 要約）を作るヘルパー。
+// worktree 情報はまだ持たない状態から始め、enrich 後に付与された worktree を検証する。
 function summaries(target: RetentionTestRuntime, sessionId: string) {
   return new Map<string, BridgeSessionSummary>([
     [
@@ -77,6 +94,13 @@ function summaries(target: RetentionTestRuntime, sessionId: string) {
   ]);
 }
 
+// 【補足】「worktree が削除済みで、スナップショットが退避されている」セッションを実際に作るヘルパー。
+// 1. makeRetainedSession() で dirty（未コミット変更あり）な worktree 付きセッションを作る。
+// 2. preclassifyWorktreeCleanup() で削除計画を立て、executeWorktreeCleanup({ requireSnapshot: true }) で
+//    スナップショット（tar.gz + メタ JSON）を取得してからチェックアウトを削除する。
+// 3. writeBinding が false でなければ、サイドカーに worktreeRemoved.archiveKey（スナップショットのファイル名）を書く。
+//    false の場合は「過去の削除処理が結び付けを書き損ねた」状態を再現する。
+// 戻り値はセッション情報に archiveKey を加えたもの。
 async function removedRecord(
   target: RetentionTestRuntime,
   options: { sessionId?: string; slug?: string; writeBinding?: boolean } = {},
@@ -108,7 +132,11 @@ async function removedRecord(
   return { ...session, archiveKey };
 }
 
+// 【補足】一覧行の worktree 復元プレビュー（worktreeRemoved / canRestore）の付与条件をまとめて検証する。
 describe('worktree restoration preview metadata', () => {
+  // 【補足】削除済み worktree はチェックアウト内のマーカー（.qwen-session）も消えているが、
+  // サイドカーに結び付けがあれば「削除済み・復元可能」として表示されることを確認する。
+  // branch が '' なのは detached HEAD のフィクスチャだから。
   it('surfaces an owned removed record even though its marker is absent', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target);
@@ -126,6 +154,8 @@ describe('worktree restoration preview metadata', () => {
     expect(worktree?.canRestore).toBe(true);
   });
 
+  // 【補足】同じ会話記録がアーカイブ側（archive/）にもある「双子（twin）」状態では、復元ルートが active 以外を
+  // 拒否するため、削除済み情報は出しても canRestore は false でなければならないことを確認する。
   it('does not advertise restoration while the session has an archived twin', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target);

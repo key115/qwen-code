@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: チャット履歴の HTML エクスポート（ExportTranscriptDocument）を実ブラウザ
+// （Playwright の headless Chromium）で開き、「ブラウザゲート」として検証する統合テスト。
+// HTML は文書データ（JSON）を <script id="transcript-document"> に埋め込み、描画は npm 公開版の
+// レンダラー JS/CSS（unpkg CDN から取得、SRI で整合性固定）が行う。テストではネットワークを横取り（page.route）し、
+// ローカルビルド済みのアセット（packages/web-templates/src/export-html/dist/）を返す。
+// 検証観点: スキーマ上限と実行時上限の一致、最大サイズ文書の表示・検索・コピー・印刷と性能予算、
+// 不正な文書や CDN 障害時の「安全側に倒れる（fail closed）」エラー表示、CSP による外部通信遮断、
+// 秘密情報（CANARY）や追跡画像が出力に漏れないこと。
+// 主な対象: packages/cli/src/ui/utils/export/export-transcript-document.ts と formatters/html.ts。
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
@@ -24,6 +33,9 @@ import { escapeJsonForHtmlScriptData } from '../packages/cli/src/ui/utils/export
 import { documentExportBudgetMs } from './document-export-budget.js';
 import { loadPublishedRendererAssets } from './published-renderer-assets.js';
 
+// 【補足】レンダラーのバージョンは "x.y.z+ビルドハッシュ" 形式のため、'+' より前（npm の公開バージョン）で CDN URL を組み立てる。
+// CANARY は「エクスポートされてはならない秘密」の目印。出力に含まれたら漏洩とみなす。
+// MAX_DOCUMENT_DURATION_MS は環境変数で調整可能な性能予算（integration-tests/document-export-budget.ts）。
 const RENDERER_VERSION = EXPORT_TRANSCRIPT_RENDERER_VERSION;
 const RENDERER_URL = `https://unpkg.com/@qwen-code/qwen-code@${RENDERER_VERSION.split('+')[0]}/export-transcript-document.js`;
 const RENDERER_CSS_URL = `https://unpkg.com/@qwen-code/qwen-code@${RENDERER_VERSION.split('+')[0]}/export-transcript-document.css`;
@@ -43,6 +55,7 @@ interface ExpectedNetwork {
   readonly allowedImageSources: readonly string[];
 }
 
+// 【補足】CDN の代わりにブラウザへ返すローカルビルド済みレンダラー（JS/CSS）。事前に npm run build が必要。
 const rendererAssetPath = resolve(
   repoRoot,
   'packages/web-templates/src/export-html/dist/export-transcript-document.js',
@@ -61,6 +74,9 @@ const expectedNetwork = JSON.parse(
   ),
 ) as ExpectedNetwork;
 
+// 【補足】生成済み HTML 内の <script id="transcript-document"> の中身（文書 JSON の封筒 = envelope）を
+// 任意の値に差し替える。正規の生成関数では作れない不正な文書をレンダラーに読ませるために使う。
+// escapeJsonForHtmlScriptData で "</script>" 等をエスケープし、HTML 構造が壊れないようにしている。
 function replaceDocumentEnvelope(html: string, value: unknown): string {
   const idIndex = html.indexOf('id="transcript-document"');
   const openTagEnd = html.indexOf('>', idIndex);
@@ -73,6 +89,8 @@ function replaceDocumentEnvelope(html: string, value: unknown): string {
   )}${html.slice(closeTagStart)}`;
 }
 
+// 【補足】chat-records（セッション記録 JSONL の 1 行）を模した最小限のレコードを作るテスト用ファクトリ。
+// parentUuid で前のレコードへ連結し、会話の木構造を表す。assistant 側の role は Gemini 形式の 'model'。
 function record(
   uuid: string,
   parentUuid: string | null,
@@ -94,6 +112,11 @@ function record(
   };
 }
 
+// 【補足】上限ぎりぎりの「最大文書」を作る。
+// 1. maxBlocks 件のレコード（各約 8KB）を生成し、先頭と末尾に検索用の目印（NEEDLE）を入れる。
+// 2. メタデータに CANARY を仕込み、エクスポート時に除去されることを後で確認できるようにする。
+// 3. 一部のブロック（10〜19 番）を思考・ツール・Mermaid/ECharts/数式入り本文・サブエージェント・
+//    入れ子ツール・ユーザーシェル・差分などの多様な種類に差し替え、全描画経路を一度に通す。
 function createMaximumDocument(): ExportTranscriptDocumentV1 {
   const records: Record<string, unknown>[] = [];
   for (
@@ -289,6 +312,10 @@ function createMaximumDocument(): ExportTranscriptDocumentV1 {
   return { ...document, blocks };
 }
 
+// 【補足】ページの全リクエストを横取りする監視プローブ。
+// レンダラー JS/CSS の CDN URL だけローカルアセットで応答し、それ以外はすべて遮断して「想定外リクエスト」として記録する。
+// コンソールに出た CSP（Content Security Policy）違反メッセージも収集する。
+// 戻り値の配列はテスト中に追記されていく（参照を返すため、後から中身を検査できる）。
 async function installNetworkAndCspProbe(page: Page): Promise<{
   allowedScriptRequests: string[];
   allowedStyleRequests: string[];
@@ -334,6 +361,9 @@ async function installNetworkAndCspProbe(page: Page): Promise<{
   };
 }
 
+// 【補足】ページ内で外部への fetch を試み、securitypolicyviolation イベントの違反ディレクティブが
+// 'connect-src' であることを確認する。つまり CSP が実際にブラウザで強制され、文書から外部通信できないことの証明。
+// 2 秒以内に違反が観測されなければ失敗（Promise を reject）する。
 async function expectConnectSrcCspEnforced(page: Page): Promise<void> {
   const directive = await page.evaluate(
     () =>
@@ -359,11 +389,15 @@ async function expectConnectSrcCspEnforced(page: Page): Promise<void> {
 describe('ExportTranscriptDocument browser gate', () => {
   let browser: Browser | undefined;
 
+  // 【補足】テストが途中で失敗してもブラウザプロセスが残らないよう、各テスト後に必ず閉じる。
   afterEach(async () => {
     await browser?.close();
     browser = undefined;
   });
 
+  // 【補足】JSON Schema（機械可読な上限）と実行時の上限定数（EXPORT_TRANSCRIPT_LIMITS_V1 / レンダラー側の上限）が
+  // 一致していることを検証する。ラスター画像の base64 長（バイト数 / 3 * 4）や data: URL 接頭辞分、
+  // 許可画像 MIME、さらにスキーマ全体で配列・整数・文字列すべてに上限があること（無制限入力の禁止）を確認する。
   it('keeps machine-readable schema limits aligned with runtime limits', () => {
     const schema = JSON.parse(
       readFileSync(
@@ -441,6 +475,11 @@ describe('ExportTranscriptDocument browser gate', () => {
     visit(schema);
   });
 
+  // 【補足】最大文書を実ブラウザで開き、描画完了（body[data-render-complete="true"]）を待ってから、
+  // 全展開/全折りたたみ/テーマ切替の操作、Mermaid がソース表示に退化し数式（KaTeX）は描画されること、
+  // スタイルシート適用、全テキストの検索・選択コピー、max-height による切り詰めが無いこと、PDF 印刷、
+  // 想定外通信・CSP 違反の件数、時間予算とヒープ増加量の上限を一括で検証する。
+  // 第 3 引数はこのテスト専用のタイムアウト（性能予算 + 30 秒）。
   it(
     'opens, searches, copies, and prints the maximum document with its pinned npm runtime',
     async () => {
@@ -499,6 +538,10 @@ describe('ExportTranscriptDocument browser gate', () => {
       await themeToggle.click();
       // `document-main.tsx` toggles `dark` and `light` on <html> mutually
       // exclusively, so the attribute is exactly one of them.
+      //
+      // 日本語
+      // `document-main.tsx` は <html> の `dark` と `light` を排他的に切り替えるため、
+      // class 属性はちょうどどちらか一方になる。
       await expect
         .poll(() => page.locator('html').getAttribute('class'))
         .toBe('light');
@@ -506,6 +549,11 @@ describe('ExportTranscriptDocument browser gate', () => {
       // of this bundle, and the fence degrades to its own source in a plain <pre>
       // so it stays readable, selectable and findable. Math is deliberately kept,
       // which is why `.katex` below still has to be there.
+      //
+      // 日本語
+      // #11091 以降、文書は図を描画しない。mermaid はこのバンドルからスタブ化されて外されており、
+      // コードフェンスは単純な <pre> 内のソース表示に退化するので、読む・選択する・検索することはできる。
+      // 数式は意図的に残しているため、下の `.katex` は引き続き存在しなければならない。
       expect(await page.locator('div[class*="mermaidInline"]').count()).toBe(0);
       expect(
         await page.evaluate(() => globalThis.document.body.innerText),
@@ -513,6 +561,10 @@ describe('ExportTranscriptDocument browser gate', () => {
       expect(await page.locator('.katex').count()).toBeGreaterThan(0);
       // Keep a smoke-check for the stylesheet link, while the KaTeX font-family
       // is the cascade oracle: that rule comes only from the split stylesheet.
+      //
+      // 日本語
+      // スタイルシートの <link> については簡易確認（smoke check）にとどめ、本当に CSS が適用されたかの判定基準
+      // （oracle）には KaTeX の font-family を使う。このルールは分離されたスタイルシートからしか来ないため。
       const styled = await page.evaluate(() => {
         const link = document.getElementById(
           'transcript-stylesheet',
@@ -532,6 +584,9 @@ describe('ExportTranscriptDocument browser gate', () => {
         .locator('[data-message-row-key]')
         .count();
       expect(renderedItemCount).toBeGreaterThan(0);
+      // 【補足】page.evaluate のコールバックはブラウザ内で実行される（Node 側の変数は参照できない）。
+      // 本文全体を選択してコピー可能な文字数を測り、各目印テキストの有無と、
+      // max-height で内容が切り詰められている要素（スクロールしないと見えない部分）を列挙して返す。
       const interaction = await page.evaluate(() => {
         const bodyText = globalThis.document.body.innerText;
         const range = globalThis.document.createRange();
@@ -616,6 +671,7 @@ describe('ExportTranscriptDocument browser gate', () => {
       expect(probe.cspErrors, probe.cspErrors.join('\n')).toHaveLength(
         expectedNetwork.cspViolations,
       );
+      // 【補足】タイムスタンプ 0 が UNIX エポック日付（1970-01-01 等）として表示されていないことを確認する。
       expect(await page.locator('body').innerText()).not.toMatch(
         /(?:1969-12-31|1970-01-01)/,
       );
@@ -630,6 +686,8 @@ describe('ExportTranscriptDocument browser gate', () => {
     MAX_DOCUMENT_DURATION_MS + 30_000,
   );
 
+  // 【補足】互換性の無い文書（未知の rendererVersion、型の不正なメタデータ）を埋め込んだ場合に、
+  // レンダラーが壊れた表示をせず、固定のエラーページ（role="alert"、data-render-complete="error"）を出すことを検証する。
   it('renders a stable error page for incompatible document envelopes', async () => {
     const document = createExportTranscriptDocumentV1(
       [record('error-probe', null, 'user', 'Error probe')],
@@ -680,6 +738,8 @@ describe('ExportTranscriptDocument browser gate', () => {
     }
   });
 
+  // 【補足】スキーマ V2 では cron（/loop 等の自動トリガー）由来のユーザーメッセージに meta が付く。
+  // 正しい V2 文書が自動トリガー用のカードとして 1 件描画され、要約と指示文が表示されることを検証する。
   it('renders valid Cron metadata in a V2 document', async () => {
     const prompt = '/loop 60 seconds: continue with verified metadata';
     const document = createExportTranscriptDocumentV2(
@@ -738,6 +798,10 @@ describe('ExportTranscriptDocument browser gate', () => {
     browser = undefined;
   });
 
+  // 【補足】後方互換性の検証。V2 導入前に公開された旧レンダラー（0.28.3）を npm から取得し、
+  // バイト数と SHA-384（SRI 形式）で固定された中身であることを確認したうえで、
+  // V1 文書は通常どおり開け、V2 文書は（未知のスキーマとして）エラーページで拒否されることを確かめる。
+  // 古い HTML を新しい文書で誤って開かせない「前方非互換を安全側に倒す」設計の確認。
   it('opens V1 and rejects V2 with the pinned pre-V2 public renderer', async () => {
     const legacyVersion = '0.28.3';
     const legacyIdentity = legacyVersion + '+88485ce86a090982';
@@ -762,6 +826,7 @@ describe('ExportTranscriptDocument browser gate', () => {
       assets: legacyAssets,
     });
     // Every source must match the same pinned bytes before Chromium uses them.
+    // どの取得元から得たアセットも、Chromium に使わせる前に固定されたバイト列と一致しなければならない。
     legacyAssets.forEach(({ url, integrity, bytes }, index) => {
       const asset = publishedAssets[index]!;
       expect(asset.byteLength, url).toBe(bytes);
@@ -821,6 +886,8 @@ describe('ExportTranscriptDocument browser gate', () => {
           headers: { 'access-control-allow-origin': '*' },
         });
       });
+      // 【補足】現行版で生成した HTML の rendererVersion・CDN URL・SRI ハッシュを旧版のものに書き換え、
+      // 「旧レンダラーを参照する HTML」を擬似的に作る。
       let html = renderExportTranscriptDocumentToHtml(document);
       html = replaceDocumentEnvelope(html, {
         ...document,
@@ -856,6 +923,9 @@ describe('ExportTranscriptDocument browser gate', () => {
     browser = undefined;
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest に相当）。各ケースで不正な meta や
+  // 未対応の schemaVersion を文書に注入し、静的な文書リーダーがエラーページで拒否することを検証する。
+  // テスト名の $caseName はケースオブジェクトの値で置換される。
   it.each([
     {
       caseName: 'V1 with injected cron metadata',
@@ -949,6 +1019,8 @@ describe('ExportTranscriptDocument browser gate', () => {
     },
   );
 
+  // 【補足】レンダラー JS が取得できない（null → 遮断）場合と、中身が改ざんされている場合
+  // （SRI の integrity 不一致でブラウザが実行を拒否）の両方で、文書がエラー表示に倒れることを検証する。
   it('fails closed when the CDN renderer is unavailable or fails integrity', async () => {
     const document = createExportTranscriptDocumentV1(
       [record('cdn-error', null, 'user', 'CDN error probe')],
@@ -1021,6 +1093,8 @@ describe('ExportTranscriptDocument browser gate', () => {
     const page = await browser.newPage();
     // The renderer loads, but the stylesheet request is refused — the document
     // must fail closed exactly as it does when the renderer is missing.
+    // レンダラーは読み込めるがスタイルシートのリクエストは拒否される。この場合も、
+    // レンダラーが無いときとまったく同じように文書は安全側に倒れて（fail closed）エラーにならなければならない。
     await page.route('**/*', async (route) => {
       if (route.request().url() === RENDERER_URL) {
         await route.fulfill({
@@ -1044,6 +1118,11 @@ describe('ExportTranscriptDocument browser gate', () => {
     await page.close();
   });
 
+  // 【補足】実際の HTML エクスポート入口 toHtml() を通した end-to-end の安全性検証。
+  // 外部画像（追跡ピクセル）は "[image omitted: …]" に置換され URL 自体が HTML に残らないこと、
+  // data: URL の画像だけは表示されること、本文中の "</script>" が HTML を壊さないこと、
+  // CANARY（rawInput やセッション ID に仕込んだ秘密）が出力されないこと、
+  // CSP で connect/object/frame/media が 'none' に制限されていることを確認する。
   it('runs the real HTML export entry point with its pinned npm runtime', async () => {
     const records = [
       {

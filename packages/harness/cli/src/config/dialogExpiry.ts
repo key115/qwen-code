@@ -24,6 +24,14 @@
 // `60s` は利用者が気付く前に終了し得る一方、`never` では
 // 不審な要求もいつまでも残り、不注意な承認につながる。
 // そのためリポジトリ側の値は使わない。
+//
+// 【補足】このファイルの役割: ダイアログ（確認プロンプト）の自動失効までの時間を設定
+// `general.dialogExpiry`（'60s' | '5m' | '10m' | 'never'）と環境変数から決める。
+// 現状の主な利用箇所は ui/hooks/usePeerInboundApproval.ts（他セッションからの保留メッセージの承認プロンプト）で、
+// resolvePeerApprovalTimeoutMs() が呼ばれる。resolveDialogTimeoutMs() は直接の呼び出し元が
+// このファイル内のみ（基準コミット時点）。
+// 優先順位: 環境変数 <接頭辞>USER_DIALOG_TIMEOUT_MS ＞ flag 層 ＞ user 層 ＞ 既定値（5 分）。
+// 実装上は local 層も（信頼済みであっても）読まない点に注意。
 
 import { ENV_USER_DIALOG_TIMEOUT_MS } from '@qwen-code/core';
 import type { LoadedSettings, SettingsFile } from './settings.js';
@@ -37,6 +45,9 @@ export const NO_TIMEOUT = 0;
 // 何も設定されていない場合に適用する。
 export const DEFAULT_DIALOG_TIMEOUT_MS = 300_000;
 
+// 【補足】設定値 → ミリ秒の対応表。`Exclude<T, 'never'>` は T のユニオンから 'never' を除いた型、
+// `Record<K, V>` はキー K・値 V のオブジェクト型（Java の Map<K,V> に近いが、全キーが必須になる）。
+// `60_000` の `_` は数値リテラルの桁区切りで、値は 60000。
 const EXPIRY_MS: Record<Exclude<DialogExpirySetting, 'never'>, number> = {
   '60s': 60_000,
   '5m': 300_000,
@@ -45,6 +56,7 @@ const EXPIRY_MS: Record<Exclude<DialogExpirySetting, 'never'>, number> = {
 
 const VALID_VALUES: readonly string[] = ['60s', '5m', '10m', 'never'];
 
+// 【補足】1 つの設定ファイルから有効な dialogExpiry 値を取り出す。不正値は未指定扱い。
 function readScope(file: SettingsFile | undefined): DialogExpirySetting | undefined {
   const value = file?.settings?.general?.dialogExpiry;
   return typeof value === 'string' && VALID_VALUES.includes(value)
@@ -52,6 +64,8 @@ function readScope(file: SettingsFile | undefined): DialogExpirySetting | undefi
     : undefined;
 }
 
+// 【補足】環境変数によるミリ秒単位の上書き値を読む。空・数値でない・負の値は無視する。
+// 0 を指定すると NO_TIMEOUT（期限なし）になる。
 function readEnvOverride(): number | undefined {
   const raw = process.env[ENV_USER_DIALOG_TIMEOUT_MS];
   if (raw === undefined || raw.trim() === '') return undefined;

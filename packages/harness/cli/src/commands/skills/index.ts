@@ -13,6 +13,13 @@ import { createInstallCommand } from './install.js';
 import { createLinkCommand } from './link.js';
 import { createUninstallCommand } from './uninstall.js';
 
+// 【補足】このファイルの役割: `qwen skills`（別名 `qwen skill`）コマンドグループの組み立て。
+// list / enable / disable / install / link / uninstall を登録する。
+// commands/index.ts で `createSkillsCommand()`（提供者なし）として登録されるほか、
+// cli/plugin-commands.ts から外部（別製品など）向けにも export され、そちらでは
+// getManagedResourcesProvider（管理リソース提供者の取得関数）を渡して使われる【推測】。
+// 提供者は enable / disable にだけ渡される。
+
 export function createSkillsCommand(
   getManagedResourcesProvider?: () => Promise<
     import('@qwen-code/core').ManagedResourcesProvider | undefined
@@ -22,6 +29,8 @@ export function createSkillsCommand(
     .alias('skill')
     .description('Manage agent skills.');
 
+  // 【補足】サブコマンド実行直前に、coreEvents の出力イベントを stdout/stderr に流すリスナーを登録し、
+  // バッファ済みの出力を書き出す。emitFeedback() による結果表示はこれが無いと端末に出ない。
   cmd.hook('preAction', async () => {
     const { initializeOutputListenersAndFlush } = await import(
       '../../utils/outputListeners.js'
@@ -36,6 +45,7 @@ export function createSkillsCommand(
   cmd.addCommand(createLinkCommand());
   cmd.addCommand(createUninstallCommand());
 
+  // 【補足】サブコマンド無しで実行された場合はヘルプを表示して正常終了する。
   cmd.action(async () => {
     const { exitCli } = await import('../../utils/exitCli.js');
     cmd.outputHelp();

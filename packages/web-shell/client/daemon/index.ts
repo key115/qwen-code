@@ -4,7 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell クライアントの daemon 連携層（React フック・
+// Provider・型）を 1 か所から再エクスポートするバレル（barrel）ファイル。
+// - セッション軸（会話ごと）: ./session/index.ts
+// - ワークスペース軸（ワークスペースごと、セッションより長く生きる）: ./workspace/index.ts
+// - 補助チャネル（フォローアップ提案、ターン途中の注入、保留中プロンプト）の購読フック
+// - @qwen-code/sdk/daemon の型/定数の再エクスポート
+// 主な利用元: ../daemon-react-sdk.ts（公開 SDK 入口）がここから個別に名前を付け替えて再エクスポートする。
+// 【補足】`export { ... } from '...'` は実体を持たずに他モジュールの値を中継する ESM 構文。
+// `export type { ... }` は型だけを中継し、JS 出力からは消える（verbatimModuleSyntax 対応）。
+
 // ── Session axis (per-conversation) ────────────────────────────────
+// ── セッション軸（会話ごと） ──
 export {
   DaemonSessionProvider,
   useDaemonActions,
@@ -87,6 +98,7 @@ export type {
 } from './session/index.js';
 
 // ── Workspace axis (per-workspace, outlives sessions) ──────────────
+// ── ワークスペース軸（ワークスペースごと。セッションより長く存続する） ──
 export {
   DaemonWorkspaceProvider,
   useDaemonWorkspace,
@@ -159,6 +171,11 @@ export {
 // ── Re-exported SDK types/constants for UI consumers ──────────────
 // These allow web-shell and other UI packages to depend only on
 // @qwen-code/web-shell without importing @qwen-code/sdk/daemon directly.
+//
+// 日本語
+// ── UI 利用側向けに SDK の型/定数を再エクスポート ──
+// これにより web-shell や他の UI パッケージは @qwen-code/sdk/daemon を直接 import せず、
+// @qwen-code/web-shell だけに依存できる。
 export { DAEMON_APPROVAL_MODES } from '@qwen-code/sdk/daemon';
 export type {
   DaemonApprovalMode,

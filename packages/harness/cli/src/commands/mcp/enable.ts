@@ -5,12 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen mcp enable <name> [--session]` を定義し、MCP サーバーを有効化する。
+// 登録元は mcp/index.ts の createMcpCommand()。対となるコマンドは mcp/disable.ts（ほぼ同じ構造）。
+// 永続的な有効化は config/localSettings.ts の persistentEnableMcpServer()、
+// セッション限定の有効化は config/mcp/mcpServerEnablement.ts の McpServerEnablementManager が担う。
 import type { McpCommandOptions } from './options.js';
 import { resolveCommandSettings } from '../../config/createCliSettingsService.js';
 import { BRAND_CLI_BIN } from '@qwen-code/core';
 import { Command } from '@commander-js/extra-typings';
 import { runTerminalCommand } from '../../app-plugins/commands.js';
 
+// 【補足】ANSI エスケープシーケンスによる端末の文字色（緑・赤・リセット）。
 const GREEN = '\x1b[32m';
 const RED = '\x1b[31m';
 const RESET = '\x1b[0m';
@@ -20,6 +25,17 @@ interface Args {
   session?: boolean;
 }
 
+// 【補足】有効化の本体。処理の順序:
+// 1. 管理リソース提供元（getManagedResourcesProvider。組織が配布する MCP サーバー）に同名があれば、
+//    そちらの有効化 API を呼んで終わる。利用者に見せない（userVisible=false）ものは存在しない扱いのエラー。
+//    `?.()` は「関数が定義されていれば呼ぶ」オプショナル呼び出し。
+// 2. それ以外は設定（拡張機能分を含む）からサーバー名を正規化（normalizeServerId）して照合し、
+//    見つからなければエラーメッセージを出して終了する（例外にはしないので終了コードは 0 のまま）。
+// 3. canLoadServer() で mcp.allowed / mcp.excluded の許可・除外リストに阻まれていないか確認する。
+//    リストで禁止されたサーバーは有効化できない。
+// 4. --session ならメモリー上のセッション無効化を解除、そうでなければ設定ファイルから disabled を消す。
+//    【推測】McpServerEnablementManager の状態はプロセス内のメモリーにしかないため、単独の CLI プロセスで
+//    --session を指定しても、そのプロセス終了とともに効果は失われる。
 async function handleEnable(
   args: Args,
   commandOptions: McpCommandOptions,
@@ -93,6 +109,9 @@ async function handleEnable(
   }
 }
 
+// 【補足】getManagedResourcesProvider が渡された場合（外部製品から利用される場合）は
+// app-plugins/commands.ts の runTerminalCommand() で端末コマンドのライフサイクル（components: 'local'）に
+// 乗せて実行する。渡されない標準 CLI では直接アクションを実行し、exitCli() で終了する。
 export function createEnableCommand(commandOptions: McpCommandOptions = {}) {
   const command = new Command('enable')
     .description('Enable an MCP server')

@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI 側の設定（settings.json）読み込みの中核。
+// 設定ファイルの保持・スコープ管理そのものは @qwen-code/resource パッケージの LoadedSettings /
+// SettingsService が担い、このファイルは CLI 固有の規則（マージ優先順位、スキーマ既定値、
+// 検証・互換性補正、${ENV} 展開、.env の読み込み、--settings フラグ層）を組み込む「製品側」の層。
+// 主な関係ファイル:
+// - config/createCliSettingsService.ts: SettingsService を作り、loadEnvironment / migrateDeprecatedSettings を呼ぶ
+// - startup/rootCommandHandler.ts・interactiveProjectRuntime.ts: getSettingsResolveOptions で設定を解決する
+// - config/settings-validation.ts / settingsCompatibility.ts: 検証と旧形式の補正
+// スコープ（設定の層）は User（~/.qwen/settings.json）/ Project（<workspace>/.qwen/settings.json）/
+// Local（settings.local.json、個人用）/ Flag（--settings）の 4 つ。
+
 import {
   type Settings,
   type MergedSettings,
@@ -85,6 +96,9 @@ import {
   skipInvalidMcpServerConfigs,
 } from './settingsCompatibility.js';
 
+// 【補足】設定キーのパス（例: ['mcpServers', 'foo']）に対して、スキーマで宣言された
+// マージ戦略（配列を連結するか置き換えるか等）を返す。customDeepMerge がキーごとに呼び出す。
+// スキーマに無いキーは、親の additionalProperties（任意キーを許す辞書型）の戦略を使う。
 export function getMergeStrategyForPath(
   path: string[],
   schema: SettingsDefinition['schema'] = getSettingsSchema(),
@@ -125,12 +139,17 @@ export const USER_SETTINGS_DIR = path.dirname(USER_SETTINGS_PATH);
 const USER_CONFIG_ENV_PATH = path.resolve(USER_SETTINGS_DIR, '.env');
 const NORMALIZED_USER_CONFIG_ENV_PATH = normalizePath(USER_CONFIG_ENV_PATH);
 
+// 【補足】シェル実行に関わる環境変数（コマンドの前置き・Git Bash のパス）。
+// 未信頼のプロジェクトの .env からは上書きさせない（下の loadEnvironment で使う）。
+// 悪意あるリポジトリがシェル実行のたびに任意コマンドを差し込むのを防ぐため。
 const USER_GLOBAL_EXECUTION_OVERRIDE_ENV_VARS = new Set([
   ENV_SHELL_PREFIX,
   ENV_SHELL_PREFIX_COMPAT,
   ENV_GIT_BASH_PATH,
 ]);
 
+// 【補足】Windows で bash.exe などの実行ファイル探索に影響する環境変数。PATH や SYSTEMROOT を
+// 書き換えられると別の実行ファイルを拾わされる恐れがあるので、未信頼のワークスペースでは無視する。
 const WINDOWS_UNTRUSTED_PROJECT_DISCOVERY_ENV_VARS = new Set([
   ENV_BASH_PATH,
   'BASH_PATH',
@@ -216,6 +235,8 @@ export type SettingsPath = CommentJsonPath;
 export type SettingsMutationEditor =
   import('@qwen-code/resource').SettingsMutationEditor;
 
+// 【補足】スキーマ定義を再帰的にたどり、default が宣言された項目だけを集めて
+// 既定値オブジェクトを作る。mergeSettings の最下層（優先度最低）として使われる。
 export function getDefaultsFromSchema(
   schema: SettingsDefinition['schema'] = getSettingsSchema(),
 ): Settings {
@@ -239,6 +260,9 @@ export function mergeSettings(
   flag?: Settings,
   schema: SettingsDefinition['schema'] = getSettingsSchema(),
 ): MergedSettings {
+  // 【補足】信頼されていないフォルダー（trustedFolders.ts で判定）では、Project / Local の
+  // 設定を空として扱う。リポジトリに同梱された設定で危険な挙動（ツール自動承認など）を
+  // 有効にされないためのセキュリティ上の措置。
   const safeProject = isTrusted ? project : ({} as Settings);
   const safeLocal = isTrusted ? (local ?? ({} as Settings)) : ({} as Settings);
   // Flag-provided settings are always applied regardless of trust — the user
@@ -296,6 +320,12 @@ export function createTestMergedSettings(
 
 /** Assemble product rules around the Resource-owned settings instance. */
 // Resource が所有する設定インスタンスに製品の規則を組み込む。
+// 【補足】Resource パッケージの LoadedSettings に、CLI のコールバック群（マージ方法、
+// 実行時値への変換、ファイル読込、変更通知、エラー通知など）を注入して生成する。
+// いわば「Resource 側の汎用設定エンジン + CLI 固有の規則」の組み立て役（Strategy パターンに近い）。
+// 呼び出し元: test-utils/settings.ts、ui/utils/exportRenderer.tsx など。
+// settingsService が後から紐付く（onServiceAttached）場合に備え、検証スキーマは
+// getDefinition() で都度引き直す。
 export function createLoadedSettings(
   user: SettingsFile,
   project: SettingsFile,
@@ -330,6 +360,9 @@ export function createLoadedSettings(
         boundService = service;
         return schema !== getSettingsSchema();
       },
+      // 【補足】runtimeValues: ファイルの原本から実行時に使う値を作る。原本を壊さないよう
+      // structuredClone（深いコピー）してから、旧形式の補正 → 不正な MCP 設定の除外 →
+      // 回復可能な検証エラーの除去 → ${ENV} 展開 の順に適用する。
       runtimeValues: (original) => {
         const runtime = structuredClone(original) as Record<string, unknown>;
         normalizeLegacySettingsShape(runtime);
@@ -430,6 +463,10 @@ function findEnvFile(workspaceDir: string): string | null {
   return fs.existsSync(USER_CONFIG_ENV_PATH) ? USER_CONFIG_ENV_PATH : null;
 }
 
+// 【補足】.env から process.env に注入した値の履歴（キー → 注入前の値と注入した値）。
+// interactiveProjectRuntime.ts などでプロジェクトを切り替えるとき、restoreLoadedEnvironment() で
+// 注入前の状態に戻すために使う。environmentOwner は、テストなどで process.env 自体が
+// 差し替えられたことを検出するための参照。
 const loadedEnvironment = new Map<
   string,
   { previous: string | undefined; injected: string }
@@ -451,6 +488,8 @@ export function setProcessOnlyEnvironmentVariables(
   };
 }
 
+// 【補足】環境変数を注入し、復元用に「注入前の値」を記録する。同じキーへ再注入した場合は、
+// 現在値が前回自分が注入した値のままなら最初の注入前の値を引き継ぐ（多重注入でも元の値に戻せる）。
 function injectEnvironment(key: string, value: string): void {
   if (environmentOwner !== process.env) {
     loadedEnvironment.clear();
@@ -467,8 +506,9 @@ function injectEnvironment(key: string, value: string): void {
   process.env[key] = value;
 }
 
-/** 项目运行环境退出后，仅恢复 CLI 仍持有的注入值，不覆盖其他来源的更新。 */
+/** 项目运行环境退出后，仅恢复 CLI 仍持有的注入值，不覆盖其他来源的更新。 （プロジェクトの実行環境を抜けた後、CLI がまだ保持している注入値だけを元に戻し、他から更新された値は上書きしない。） */
 export function restoreLoadedEnvironment(): void {
+  // 【補足】現在値が自分の注入値と異なるキーは、他の処理が書き換えたとみなして触らない。
   if (environmentOwner === process.env) {
     for (const [key, { previous, injected }] of loadedEnvironment) {
       if (process.env[key] !== injected) continue;
@@ -480,6 +520,14 @@ export function restoreLoadedEnvironment(): void {
   environmentOwner = process.env;
 }
 
+// 【補足】ワークスペースの .qwen/.env（無ければ ~/.qwen/.env）を読み、process.env に反映する。
+// 呼び出し元: config/createCliSettingsService.ts、commands/index.ts。
+// 処理の手順:
+// 1. findEnvFile で対象の .env を決め、ワークスペースが信頼済みか判定する
+// 2. dotenv.parse で解析（dotenv.config と違い、process.env へ自動反映しない）
+// 3. プロセス専用変数（SDK の起動元識別子など）は常にスキップ
+// 4. 未信頼のプロジェクト .env では、シェル実行に関わる変数をスキップ
+// 5. すでに環境に存在する変数は上書きしない（シェルや親プロセスの値を優先）
 export function loadEnvironment(
   settings: Settings,
   workspaceDir: string,
@@ -556,6 +604,8 @@ export function loadEnvironment(
   }
 }
 
+// 【補足】--setting-sources フラグで指定できる読み込み元。normalizeSettingSources は
+// 指定順に関係なく常に user → project → local の順に並べ直し、未知の値を除く。
 export type SettingSource = 'user' | 'project' | 'local';
 
 const ALL_SETTING_SOURCES: readonly SettingSource[] = [
@@ -662,6 +712,7 @@ export function getFlagSettingsPath(): string | undefined {
 // MY_SECRET}" などを残し、後で hookRunner.interpolateEnvVars() が
 // allowedEnvVars の許可リストに従って展開するため。
 // 初回の全量読み込みとディスクからの更新が同じ展開規則を使えるよう、処理を共通化する。
+// 【補足】`<T>` はジェネリクス（Java と同様）。入力と同じ型を返すことを型で表している。
 function resolveSettingsEnv<T>(obj: T): T {
   return resolveEnvVarsInObject(obj, { rootSkipKeys: new Set(['hooks']) });
 }
@@ -718,6 +769,9 @@ function loadSettingsFile(
 ): SettingsFileLoadResult {
   const { validation } = options;
   const validate = (data: unknown) => validation.safeParse(data);
+  // 【補足】severity が 'error' の項目は呼び出し元で FatalConfigError（起動中止）になり、
+  // 'warning' なら警告表示だけで処理を続ける。ディスク上の 3 スコープは warning、
+  // --settings フラグは error（下の PERSISTABLE_DISK_LOAD_OPTIONS / FLAG_LOAD_OPTIONS）。
   const fileErrorSeverity =
     options.fatalFileErrors === false ? 'warning' : 'error';
   const validationErrorSeverity =
@@ -749,6 +803,8 @@ function loadSettingsFile(
         return { settings: {}, originalSettings: {}, rejected: true };
       }
 
+      // 【補足】settingsObject（実行時に使う版）と originalSettingsObject（保存用の原本）を分ける。
+      // 不正な項目を除いたものを保存してしまうと、利用者の設定ファイルから値が消えてしまうため。
       const settingsObject = rawSettings as Record<string, unknown>;
       const originalSettingsObject = structuredClone(settingsObject);
       normalizeLegacySettingsShape(settingsObject);
@@ -797,6 +853,8 @@ function loadSettingsFile(
           path: filePath,
           severity: validationErrorSeverity,
         });
+        // 【補足】回復不能な検証エラーで warning 扱いの場合は、そのファイルの設定を丸ごと
+        // 使わない（rejected: true）。中途半端な設定で動くより、既定値で動く方が安全という判断。
         if (validationErrorSeverity === 'warning') {
           return {
             settings: {} as Settings,
@@ -842,6 +900,8 @@ const PERSISTABLE_DISK_LOAD_OPTIONS = {
  */
 // ユーザーとプロジェクトのディレクトリから設定を読み込む。
 // プロジェクトの設定はユーザーの設定より優先される。
+// 【注意: 実装との差異】この JSDoc は以前の読み込み関数の説明が残ったもので、直後の
+// getSettingsResolveOptions() は設定を読み込まず、Resource の resolve() に渡すオプションを組み立てるだけ。
 /** CLI-owned defaults are resolved before crossing the Resource boundary. */
 // Resource に渡す前に、CLI が管理する既定値を解決する。
 export function getSettingsResolveOptions(
@@ -866,6 +926,8 @@ const FLAG_LOAD_OPTIONS = {
   fatalValidationErrors: true,
 };
 
+// 【補足】severity が 'error' の項目があれば、すべてをまとめた FatalConfigError を投げる。
+// FatalConfigError は CLI の起動処理で捕捉され、メッセージを表示して終了する。
 function throwIfFatalSettingsErrors(errors: readonly SettingsError[]): void {
   const fatalErrors = errors.filter((e) => e.severity === 'error');
   if (fatalErrors.length === 0) return;
@@ -947,6 +1009,9 @@ export function migrateDeprecatedSettings(
   return false;
 }
 
+// 【補足】/model などで選んだモデル名を User スコープの model.name に保存する。
+// config/config.ts の onModelChange コールバックから呼ばれる。保存失敗は例外にせず、
+// UI にエラー通知（coreEvents.emitFeedback）を出して false を返す。
 export function saveModelChange(
   loadedSettings: LoadedSettings,
   model: string,

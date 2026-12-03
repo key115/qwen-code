@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Config 初期化後に 1 度だけ走らせる「起動後の準備処理」をまとめる。
+// 現状はシェル（bash）のスナップショット事前作成と、システムプロンプトに入れる git 状態の
+// 事前取得（prewarm）の 2 つ。どちらも結果を待たない「撃ちっぱなし（fire-and-forget）」で、
+// 起動の待ち時間と重ねて実行することで最初の応答を速くする。
+// 呼び出し元: startup/startupCoordinator.ts の runAfterConfigInitializedStartup() /
+// runAfterAuthAttemptStartup()。
+
 import {
   getSystemContext,
   prewarmShellProvider,
@@ -14,10 +21,13 @@ import {
 } from '@qwen-code/core';
 import { registerCleanup } from '../utils/cleanup.js';
 
+// 【補足】起動タスクの識別子。startupRuntime.runOnce() はこの ID ごとに Promise を記録するので、
+// 何度呼ばれても実処理は 1 回だけになる（2 回目以降は同じ Promise を返す）。
 const POST_CONFIG_STARTUP_TASK = startupTaskId<boolean>(
   'lifecycle:post-config',
 );
 
+// 【補足】認証試行後のフック。オープンソース版では何もしない（製品版で処理を差し込むための口【推測】）。
 export function runAfterAuthAttemptStartup(_config: Config): Promise<void> {
   return Promise.resolve();
 }
@@ -32,9 +42,12 @@ export function runAfterConfigInitializedStartup(
     return Promise.resolve(false);
   }
 
+  // 【補足】組み込みプラグインの登録が済んでいれば、ホスト（CLI）側の準備完了を通知する。
   if (config.getBuiltinPluginContributions()?.isReady())
     config.getBuiltinPluginContributions()!.markHostReady();
 
+  // 【補足】runOnceWhenReady('base', ...) は起動ゲート 'base' が開くのを待ってから、
+  // taskId 単位で 1 回だけ処理を実行する（packages/harness/core/src/startup/startupRuntime.ts）。
   return config
     .getStartupRuntime()
     .runOnceWhenReady(
@@ -83,6 +96,8 @@ function startGitSystemContextPrewarm(config: Config): void {
     const startedAt = Date.now();
     const sessionId = config.getSessionId();
     const cwd = config.getWorkingDir();
+    // 【補足】CLI 終了時（cleanup）に実行中の git コマンドを中断できるよう AbortController を作る。
+    // AbortController は中断要求を出す側、signal は受け取る側（Java の Future.cancel に近い仕組み）。
     const abortController = new AbortController();
     registerCleanup(() =>
       abortController.abort(
@@ -104,6 +119,8 @@ function startGitSystemContextPrewarm(config: Config): void {
     // ように実際に移動する経路はプロンプトのキャッシュを明示的に消す。
     // スナップショットもディレクトリ単位なので、事前取得が古くなっても別の
     // リポジトリの情報を使うことはない。
+    // 【補足】`void` は Promise を待たずに捨てることを明示する書き方（lint の floating promise 警告対策）。
+    // 結果は getSystemContext 側でキャッシュされ、初回ターンのプロンプト生成時に再利用される【推測】。
     void getSystemContext(sessionId, cwd, {
       signal: abortController.signal,
     }).then(
@@ -133,6 +150,8 @@ function startGitSystemContextPrewarm(config: Config): void {
   }
 }
 
+// 【補足】Bash ツールが登録されていれば、シェル環境のスナップショット（初期化済みの環境変数や
+// エイリアスなど）を事前に作っておき、最初のシェルコマンド実行を速くする。失敗しても debug ログのみ。
 function startShellSnapshotPrewarm(config: Config): void {
   try {
     if (!config.getToolRegistry().getTool('Bash')) {

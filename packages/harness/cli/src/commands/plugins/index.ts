@@ -16,6 +16,13 @@ import { createDisableCommand } from './disable.js';
 import { createMarketplaceCommand } from './marketplace/index.js';
 import type { PluginManagerFactory } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen plugins`（別名 `qwen plugin`）コマンドグループの組み立て。
+// list / validate / install / uninstall / enable / disable / update / marketplace の
+// 各サブコマンドを登録する。commands/index.ts で `program.addCommand(createPluginsCommand())`
+// として登録される（明示的なヘッドレス実行でない場合のみ）。
+
+// 【補足】options.pluginManagerFactory はマーケットプレイス系コマンドに渡すプラグイン管理の生成関数。
+// 主にテストや別製品からの差し替え用と思われる【推測】。
 export function createPluginsCommand(options?: {
   pluginManagerFactory?: PluginManagerFactory;
 }): Command {
@@ -23,6 +30,9 @@ export function createPluginsCommand(options?: {
     .alias('plugin')
     .description('Manage plugins');
 
+  // 【補足】preAction フックはサブコマンドの action が実行される直前に呼ばれる。
+  // core が coreEvents 経由で出す出力（Output イベント）を stdout/stderr に流すリスナーを登録し、
+  // それまでにバッファされていた出力をまとめて書き出す（utils/outputListeners.ts）。
   cmd.hook('preAction', async () => {
     const { initializeOutputListenersAndFlush } = await import(
       '../../utils/outputListeners.js'
@@ -40,6 +50,7 @@ export function createPluginsCommand(options?: {
   cmd.addCommand(createUpdateCommand());
   cmd.addCommand(createMarketplaceCommand(options));
 
+  // 【補足】サブコマンドなしで `qwen plugins` だけを実行した場合はヘルプを表示して正常終了する。
   cmd.action(async () => {
     const { exitCli } = await import('../../utils/exitCli.js');
     cmd.outputHelp();

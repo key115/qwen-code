@@ -17,6 +17,30 @@
  * NOTE: Most tests require a full prompt run (config.initialize() must run to
  * write installation_id). Only scenario 2b can use --help because settings
  * migration runs before arg parsing.
+ *
+ * 日本語
+ * 環境変数 QWEN_HOME の E2E 統合テスト。
+ *
+ * QWEN_HOME が設定されているとき、すべてのグローバル設定ファイル
+ * （installation_id、settings.json、memory.md など）が ~/.qwen/ ではなく
+ * 指定したディレクトリに配置されることを検証する。
+ *
+ * テスト計画の元資料:
+ *   .claude/docs/PLAN-qwen-config-dir-e2e-tests.md
+ *
+ * 注意: ほとんどのテストはプロンプトを 1 回フル実行する必要がある
+ * （installation_id を書き出すには config.initialize() が走る必要があるため）。
+ * シナリオ 2b だけは設定マイグレーションが引数解析より前に走るので --help を使える。
+ *
+ * 【注意: 実装との差異】上の NOTE はシナリオ 2b が --help を使えると書いているが、
+ * 実際の 2b は `extensions list` を使っており、2b の JSDoc 自身も
+ * 「--help は yargs が loadSettings() より前にプロセスを終了させるので使えない」と述べている。
+ *
+ * 【補足】このファイルの役割: QWEN_HOME の解決は packages/core/src/config/storage.ts の
+ * Storage.getGlobalQwenDir() が担う（QWEN_HOME があれば絶対パス化して使い、無ければ ~/.qwen）。
+ * 本テストは TestRig（integration-tests/test-helper.ts）で CLI を子プロセスとして起動し、
+ * 子プロセスが親の process.env を引き継ぐことを利用して QWEN_HOME 等を渡している。
+ * 検証は「どのディレクトリにどのファイルができたか」をファイルシステムで直接確認する方式。
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -37,15 +61,24 @@ import {
 import { join, resolve } from 'node:path';
 
 // Keep in sync with SETTINGS_VERSION in packages/cli/src/config/settings.ts.
+// packages/cli/src/config/settings.ts の SETTINGS_VERSION と同期させること。
+// 【補足】マイグレーション後の settings.json の $version がこの値になることを検証に使う。
 const CURRENT_SETTINGS_VERSION = 4;
 
 // The fake server is reached over loopback, so a runner-level proxy must not
 // be allowed to intercept it.
+//
+// 日本語
+// フェイクサーバーへはループバック経由で接続するため、ランナー側のプロキシに
+// 横取りさせてはならない。
+// 【補足】コンテナサンドボックス内ではホスト名が異なるため、専用の NO_PROXY 値を使う。
 const NO_PROXY = IS_CONTAINER_SANDBOX
   ? CONTAINER_SANDBOX_NO_PROXY
   : '127.0.0.1,localhost';
 
 // Helper: list files under a directory recursively, returning relative paths
+// ヘルパー: ディレクトリ配下のファイルを再帰的に列挙し、相対パスで返す。
+// 【補足】存在しないディレクトリなら空配列。4a でデバッグログの出力有無を確認するのに使う。
 function listFilesRecursive(dir: string, base = dir): string[] {
   if (!existsSync(dir)) return [];
   const results: string[] = [];
@@ -70,6 +103,10 @@ describe('QWEN_HOME environment variable', () => {
 
   afterEach(async () => {
     // Always clean up env vars regardless of test outcome
+    // テスト結果にかかわらず、環境変数を必ず元に戻す。
+    // 【補足】vi.stubEnv で差し替えた値は unstubAllEnvs で戻るが、process.env へ直接
+    // 代入した QWEN_HOME 等は自動では戻らないため個別に delete している。
+    // 戻さないと後続テストの子プロセスにも漏れてしまう。
     vi.unstubAllEnvs();
     delete process.env['QWEN_HOME'];
     delete process.env['QWEN_RUNTIME_DIR'];
@@ -80,6 +117,7 @@ describe('QWEN_HOME environment variable', () => {
   // -------------------------------------------------------------------------
   // Group 1: Basic environment variable behaviour
   // -------------------------------------------------------------------------
+  // グループ 1: 環境変数の基本的な挙動
 
   describe('Group 1: Basic env var behaviour', () => {
     /**
@@ -88,6 +126,13 @@ describe('QWEN_HOME environment variable', () => {
      * A full prompt run is required because installation_id is only written
      * during config.initialize() → logStartSession() → getInstallationId().
      * --help exits before that point.
+     *
+     * 日本語
+     * 1a. CLI が設定と初期化にカスタム設定ディレクトリを使うこと。
+     *
+     * installation_id は config.initialize() → logStartSession() → getInstallationId()
+     * の流れでのみ書き出されるため、プロンプトのフル実行が必要。
+     * --help はその手前で終了してしまう。
      */
     it('1a: installation_id is written inside QWEN_HOME, not ~/.qwen', async () => {
       await rig.setup('qwen-home-1a-installation-id');
@@ -97,11 +142,14 @@ describe('QWEN_HOME environment variable', () => {
       process.env['QWEN_HOME'] = customConfigDir;
 
       // A full prompt run is needed to trigger config.initialize()
+      // config.initialize() を走らせるにはプロンプトのフル実行が必要。
       try {
         await rig.run('say hello');
       } catch {
         // May fail without a valid API key; that is acceptable — we only
         // need config.initialize() to run far enough to create installation_id
+        // 有効な API キーが無いと失敗し得るが問題ない。installation_id が作られる
+        // ところまで config.initialize() が進めばよい。
       }
 
       const installationIdPath = join(customConfigDir, 'installation_id');
@@ -113,11 +161,15 @@ describe('QWEN_HOME environment variable', () => {
 
     /**
      * 1b. CLI creates the config dir structure when the path does not yet exist.
+     *
+     * 日本語
+     * 1b. 指定パスがまだ存在しない場合、CLI が設定ディレクトリ構造を作成すること。
      */
     it('1b: config dir is created when it does not exist', async () => {
       await rig.setup('qwen-home-1b-dir-creation');
 
       // Point to a path that does NOT exist yet
+      // まだ存在しないパスを指定する。
       customConfigDir = join(rig.testDir!, 'nonexistent-config');
       expect(existsSync(customConfigDir)).toBe(false);
 
@@ -127,15 +179,18 @@ describe('QWEN_HOME environment variable', () => {
         await rig.run('say hello');
       } catch {
         // May fail without a valid API key — tolerate the error
+        // 有効な API キーが無いと失敗し得るので、エラーは許容する。
       }
 
       // The directory must have been created
+      // ディレクトリが作成されていなければならない。
       expect(
         existsSync(customConfigDir),
         `Expected ${customConfigDir} to be created`,
       ).toBe(true);
 
       // installation_id signals that config.initialize() ran inside it
+      // installation_id があれば、config.initialize() がそのディレクトリ内で実行された証拠になる。
       const installationIdPath = join(customConfigDir, 'installation_id');
       expect(
         existsSync(installationIdPath),
@@ -149,6 +204,12 @@ describe('QWEN_HOME environment variable', () => {
      * TestRig sets cwd to testDir when spawning the child process, so a
      * relative path like "./custom-qwen" resolves to
      * <testDir>/custom-qwen inside the subprocess.
+     *
+     * 日本語
+     * 1c. 相対パスが正しく解決されること。
+     *
+     * TestRig は子プロセス起動時に cwd を testDir に設定するので、
+     * "./custom-qwen" のような相対パスは子プロセス内で <testDir>/custom-qwen に解決される。
      */
     it('1c: relative QWEN_HOME path is resolved against subprocess cwd', async () => {
       await rig.setup('qwen-home-1c-relative-path');
@@ -160,9 +221,11 @@ describe('QWEN_HOME environment variable', () => {
         await rig.run('say hello');
       } catch {
         // May fail without a valid API key — tolerate the error
+        // 有効な API キーが無いと失敗し得るので、エラーは許容する。
       }
 
       // Resolve the expected absolute path the same way the subprocess does
+      // 子プロセスと同じ方法で、期待される絶対パスを解決する。
       const expectedAbsPath = resolve(rig.testDir!, 'custom-qwen');
       const installationIdPath = join(expectedAbsPath, 'installation_id');
       expect(
@@ -189,15 +252,41 @@ describe('QWEN_HOME environment variable', () => {
      * config.initialize(). This is the only case that runs the unset path; in a
      * container sandbox that coverage stops at the host-side launcher, because
      * the launcher re-pins QWEN_HOME for the containerized CLI.
+     *
+     * 日本語
+     * 1d. QWEN_HOME が未設定のときは従来の既定動作が保たれること。
+     *
+     * QWEN_HOME 未設定時の既定値（os.homedir() から解決される ~/.qwen）が外部に影響しない
+     * （hermetic な）場所に作られるよう、HOME を書き込み可能な一時ディレクトリへ差し替える。
+     * このファイルの中でこのケースだけは、そうしなければ globalSetup による隔離を打ち消し、
+     * 実際の $HOME が書き込み可能であることを必要としてしまう。これは #10085 と #10325 で
+     * QWEN_HOME を隔離して防いだ問題そのもの。しかもルーティング以前に致命的で、
+     * $HOME が書き込み不可だと CLI は起動中に
+     * `EACCES: permission denied, mkdir '<home>/.qwen'` で落ちる。
+     *
+     * 差し替えたホームには認証情報が無いので、この実行は明示的な CLI フラグで
+     * フェイク OpenAI サーバーを使う。また兄弟テストのように失敗を許容せず、
+     * 往復（リクエスト→応答）を最後まで完了させなければならない。失敗を許容すると、
+     * config.initialize() の後で実行が落ちるリグレッションでも緑（成功）と報告してしまうからだ。
+     * 未設定時の経路を実行するのはこのケースだけ。コンテナサンドボックスでは、
+     * ランチャーがコンテナ内 CLI 用に QWEN_HOME を固定し直すため、カバー範囲はホスト側の
+     * ランチャーまでとなる。
      */
     it('1d: CLI functions normally when QWEN_HOME is not set', async () => {
       await rig.setup('qwen-home-1d-default-behaviour');
 
       // Explicitly ensure QWEN_HOME is absent for this test
+      // このテストでは QWEN_HOME が存在しないことを明示的に保証する。
       delete process.env['QWEN_HOME'];
 
       // Resolve the default ~/.qwen into a writable dir so the run never
       // depends on the real $HOME being writable (see the note above).
+      //
+      // 日本語
+      // 既定の ~/.qwen を書き込み可能なディレクトリに解決させ、実際の $HOME が
+      // 書き込み可能かどうかに実行が左右されないようにする（上の説明を参照）。
+      // 【補足】USERPROFILE は Windows で os.homedir() が参照する変数。
+      // vi.stubEnv で設定した値は afterEach の vi.unstubAllEnvs() で元に戻る。
       const homeDir = join(rig.testDir!, 'home');
       mkdirSync(homeDir, { recursive: true });
       vi.stubEnv('HOME', homeDir);
@@ -205,6 +294,8 @@ describe('QWEN_HOME environment variable', () => {
       vi.stubEnv('NO_PROXY', NO_PROXY);
       vi.stubEnv('no_proxy', NO_PROXY);
 
+      // 【補足】常に 'Hello!' を返す OpenAI 互換のフェイクサーバーをローカルに起動する
+      // （integration-tests/fake-openai-server.ts）。実モデルへ通信せずに往復を完了させるため。
       const fakeServer = await startFakeOpenAIServer(
         () => ({ content: 'Hello!' }),
         fakeServerHostOptions(),
@@ -213,6 +304,8 @@ describe('QWEN_HOME environment variable', () => {
       try {
         // Explicit CLI flags outrank ambient auth and any settings.json, so
         // the run cannot be routed to a real model endpoint.
+        // 明示的な CLI フラグは環境由来の認証や settings.json より優先されるため、
+        // 実際のモデルエンドポイントへ送られることはない。
         const result = await rig.run(
           'say hello',
           '--auth-type',
@@ -231,6 +324,8 @@ describe('QWEN_HOME environment variable', () => {
 
       // The default global dir must have materialized under the redirected
       // HOME rather than the real one.
+      // 既定のグローバルディレクトリは、実際の HOME ではなく差し替えた HOME の下に
+      // 作られていなければならない。
       const installationIdPath = join(homeDir, '.qwen', 'installation_id');
       expect(
         existsSync(installationIdPath),
@@ -242,6 +337,7 @@ describe('QWEN_HOME environment variable', () => {
   // -------------------------------------------------------------------------
   // Group 2: Feature-specific config dir routing
   // -------------------------------------------------------------------------
+  // グループ 2: 機能ごとの設定ディレクトリへの振り分け
 
   describe('Group 2: Feature-specific routing', () => {
     /**
@@ -252,6 +348,15 @@ describe('QWEN_HOME environment variable', () => {
      * migration), without needing an API key or interactive session.
      * (Note: `--help` cannot be used — yargs intercepts it and exits the
      * process before `loadSettings()` runs.)
+     *
+     * 日本語
+     * 2b. 設定マイグレーションがカスタム設定ディレクトリに対して実行されること。
+     *
+     * ここでは `extensions list` で十分。これは `main()` を経由して `loadSettings()`
+     * （マイグレーションを起動する）に到達する yargs サブコマンドで、API キーも
+     * 対話セッションも不要なため。
+     * （注: `--help` は使えない。yargs がそれを横取りし、`loadSettings()` の実行前に
+     * プロセスを終了してしまう。）
      */
     it('2b: settings migration runs in QWEN_HOME dir', async () => {
       await rig.setup('qwen-home-2b-settings-migration');
@@ -261,6 +366,8 @@ describe('QWEN_HOME environment variable', () => {
       process.env['QWEN_HOME'] = customConfigDir;
 
       // Write a V1-format settings file into the custom config dir
+      // カスタム設定ディレクトリに V1 形式の settings.json を書き込む。
+      // 【補足】古い形式を置いておけば、マイグレーションが走ったかを $version で観測できる。
       const v1Settings = {
         $version: 1,
         theme: 'dark',
@@ -273,13 +380,16 @@ describe('QWEN_HOME environment variable', () => {
 
       // `extensions list` triggers loadSettings() (migration) without needing
       // an API key.
+      // `extensions list` は API キー無しで loadSettings()（マイグレーション）を起動する。
       try {
         await rig.runCommand(['extensions', 'list']);
       } catch {
         // Tolerate non-zero exit; migration runs regardless.
+        // 非ゼロ終了は許容する。マイグレーションはそれとは関係なく実行される。
       }
 
       // Read migrated settings
+      // マイグレーション後の設定を読み込む。
       const migratedRaw = readFileSync(
         join(customConfigDir, 'settings.json'),
         'utf-8',
@@ -293,6 +403,7 @@ describe('QWEN_HOME environment variable', () => {
   // -------------------------------------------------------------------------
   // Group 3: Isolation — project-level .qwen/ is NOT affected
   // -------------------------------------------------------------------------
+  // グループ 3: 隔離 — プロジェクト単位の .qwen/ は影響を受けない
 
   describe('Group 3: Project-level isolation', () => {
     /**
@@ -307,6 +418,18 @@ describe('QWEN_HOME environment variable', () => {
      *
      * `extensions list` runs through `main()` and reaches `loadSettings()`
      * (which triggers migration) without needing an API key.
+     *
+     * 日本語
+     * 3a. プロジェクト単位のワークスペース設定は QWEN_HOME とは独立して機能すること。
+     *
+     * QWEN_HOME には最新バージョンの設定を、ワークスペースの .qwen/settings.json には
+     * V1 形式の設定を置く。`extensions list` を実行すると loadSettings()（マイグレーション）
+     * が走る。CLI がワークスペース設定を <testDir>/.qwen/ から正しく読んでいれば、
+     * ワークスペースの settings.json がマイグレーションされる。誤って QWEN_HOME から
+     * 読んでいたら、ワークスペースのファイルは変更されないままになる。
+     *
+     * `extensions list` は `main()` を経由し、API キー無しで `loadSettings()`
+     * （マイグレーションを起動する）に到達する。
      */
     it('3a: workspace settings are read from project .qwen/, not from QWEN_HOME', async () => {
       await rig.setup('qwen-home-3a-isolation');
@@ -316,6 +439,7 @@ describe('QWEN_HOME environment variable', () => {
       process.env['QWEN_HOME'] = customConfigDir;
 
       // Seed QWEN_HOME with the current schema version so it shouldn't migrate.
+      // QWEN_HOME には最新スキーマバージョンの設定を置き、マイグレーションされないようにする。
       writeFileSync(
         join(customConfigDir, 'settings.json'),
         JSON.stringify(

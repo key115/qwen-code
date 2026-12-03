@@ -10,6 +10,17 @@
  * `[LOOP] headless <path>` entry marker for legacy, shared, and kernel. The
  * wording is deliberately distinct from the parity suites' counted markers so
  * it cannot inflate their arm-identity counts.
+ *
+ * 日本語
+ * Block B スライス 3（#17045）: すべての画面（surface）で解決されたループ経路を、デバッグログから証明できなければならない。
+ * ヘッドレス画面は legacy・shared・kernel のいずれでも、統一された `[LOOP] headless <path>` という
+ * 入口マーカーをログに出す。この文言は、パリティ検証スイートが数えるマーカーと意図的に異なるものにしてあり、
+ * アームの識別カウントを水増ししないようにしている。
+ *
+ * 【補足】このファイルの役割:
+ * 設定 experimental.unifiedAgentLoop / eventBusAgentLoop の組み合わせごとに、ヘッドレス実行（--prompt）が
+ * どのエージェントループ（legacy: 旧来ループ、shared: 統合ループ、kernel: イベントバス上のループ）で動いたかを
+ * デバッグログの入口マーカーで確認する。マーカーの抽出は integration-tests/test-helper.ts の headlessLoopPaths()。
  */
 
 import { spawn } from 'node:child_process';
@@ -33,6 +44,8 @@ describe('agent loop visibility (headless entry marker)', () => {
   let rig: TestRig;
   let server: FakeOpenAIServer | undefined;
 
+  // 【補足】各テスト前に、プロキシ回避の NO_PROXY を設定し、ループ選択を上書きする環境変数を未設定にして、
+  // settings.json の値だけでループが決まるようにする。
   beforeEach(() => {
     const noProxy = IS_CONTAINER_SANDBOX
       ? CONTAINER_SANDBOX_NO_PROXY
@@ -50,6 +63,10 @@ describe('agent loop visibility (headless entry marker)', () => {
     await rig?.cleanup();
   });
 
+  // 【補足】runHeadless: 指定した experimental 設定で rig を作り、偽サーバー相手にヘッドレス実行して、
+  // 終了コード 0 を確認したうえでデバッグログ全文を返す。
+  // HOME / QWEN_HOME をテスト専用の runtimeDir（rig が用意した .qwen-home の複製）に向け、
+  // QWEN_DEBUG_LOG_FILE=1 でデバッグログをファイルに書かせる。
   async function runHeadless(experimental?: {
     unifiedAgentLoop: boolean;
     eventBusAgentLoop: boolean;
@@ -113,12 +130,14 @@ describe('agent loop visibility (headless entry marker)', () => {
     return readDebugLogs(runtimeDir);
   }
 
+  // 【補足】両スイッチ未設定なら既定で kernel 経路になり、バス上のループ開始ログも出ることを検証する。
   it('runs headless on the kernel when both switches are unset', async () => {
     const log = await runHeadless();
     expect(headlessLoopPaths(log)).toEqual(['kernel']);
     expect(log).toContain('runAgentLoopOnBus started');
   });
 
+  // 【補足】両スイッチが off なら legacy 経路になることを検証する。
   it('logs the legacy path when both switches are off', async () => {
     const log = await runHeadless({
       unifiedAgentLoop: false,
@@ -127,6 +146,7 @@ describe('agent loop visibility (headless entry marker)', () => {
     expect(headlessLoopPaths(log)).toEqual(['legacy']);
   });
 
+  // 【補足】unified だけ on なら shared 経路になることを検証する。
   it('logs the shared path when only the unified switch is on', async () => {
     const log = await runHeadless({
       unifiedAgentLoop: true,
@@ -135,6 +155,7 @@ describe('agent loop visibility (headless entry marker)', () => {
     expect(headlessLoopPaths(log)).toEqual(['shared']);
   });
 
+  // 【補足】両スイッチが on なら kernel 経路になることを検証する。
   it('logs the kernel path when both switches are on', async () => {
     const log = await runHeadless({
       unifiedAgentLoop: true,
@@ -143,6 +164,7 @@ describe('agent loop visibility (headless entry marker)', () => {
     expect(headlessLoopPaths(log)).toEqual(['kernel']);
   });
 
+  // 【補足】入口マーカーの行が、パリティスイートが数える文言を含まないことを検証する（カウントの水増し防止）。
   it('does not reuse the parity suites counted marker wording', async () => {
     const log = await runHeadless({
       unifiedAgentLoop: true,
@@ -150,6 +172,8 @@ describe('agent loop visibility (headless entry marker)', () => {
     });
     // The entry marker must not contain the substrings the parity suites
     // count for arm identity, or it would inflate those counts.
+    // 日本語
+    // 入口マーカーは、パリティスイートがアーム識別のために数える部分文字列を含んではならない。含むとそのカウントが水増しされる。
     const entryLines = log
       .split('\n')
       .filter((line) => line.includes('[LOOP]') && line.includes('headless'));

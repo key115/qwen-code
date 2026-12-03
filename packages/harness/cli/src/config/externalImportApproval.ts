@@ -24,6 +24,17 @@
 // - すべてのプロジェクトで一括して許可するフラグ
 // - 承認状態の確認
 
+// 【補足】このファイルの役割: AGENTS.md（プロジェクト用のエージェント指示ファイル）の `@import` が
+// プロジェクト外のファイルを参照する場合の承認状態を、ユーザー設定（User スコープ）に読み書きする。
+// - 判定: config/config.ts の loadCliConfig() 内で isExternalImportApprovedForProject() を呼び、
+//   メモリ（AGENTS.md）読み込み時に外部インポートを許すかを決める。
+// - 永続化: ui/hooks/useLocalTuiSessionOrchestrator.ts が、TUI で利用者が「常に許可」を選んだ際に
+//   approveExternalImportsForProject() を呼ぶ。
+// プロジェクト外のファイル読み込みは情報漏えいやプロンプトインジェクションの経路になり得るため、
+// 既定で拒否し、利用者の明示的な承認を記録する設計になっている。
+// 承認情報をリポジトリ共有の project 設定ではなく User 設定に保存するのは、
+// リポジトリ側が自分で承認を書き込めないようにするためと思われる【推測】。
+
 import { coreEvents } from '@qwen-code/core';
 import type { MergedSettings } from './settingsSchema.js';
 import { SettingScope, type LoadedSettings } from './settings.js';
@@ -52,6 +63,8 @@ export function isExternalImportApprovedForProject(
   return approvedProjects.some((approved) => approved === projectDir);
 }
 
+// 【補足】User 設定ファイルに書き込めるか（読み取り専用でなくパスがあるか）を確認する。
+// 書き込めない場合はエラーを通知し、「このセッションだけ許可」を選ぶよう案内して false を返す。
 function canPersistUserApproval(loaded: LoadedSettings): boolean {
   if (!loaded.user.readOnly && loaded.user.path) return true;
   coreEvents.emitFeedback(
@@ -75,6 +88,8 @@ export function approveExternalImportsForProject(
   return loaded.updateValue(
     SettingScope.User,
     'security.approvedExternalImportProjects',
+    // 【補足】updateValue は現在値を受け取って新しい値を返す更新関数を渡す形式。
+    // 現在値が配列でなければ空配列とみなし、文字列以外の要素は捨て、重複しないように追加する。
     (current) => {
       const approved = Array.isArray(current)
         ? current.filter((entry): entry is string => typeof entry === 'string')

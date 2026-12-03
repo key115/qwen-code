@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// cron 系ツール（cron_create / cron_list / cron_delete）の E2E テスト。実モデルに自然文で指示し、
+// TestRig（integration-tests/test-helper.ts）のツールログで実際にツールが呼ばれたかを確認する。
+// 既定で登録されていること、環境変数 QWEN_CODE_DISABLE_CRON や settings の experimental.cron=false で
+// 無効化できること、作成・一覧・削除の一連と単発（非繰り返し）ジョブ、cron 無しの -p 実行が普通に終了することを検証する。
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   TestRig,
@@ -11,6 +16,7 @@ import {
   validateModelOutput,
 } from '../test-helper.js';
 
+// 【補足】サンドボックス（docker 等）実行中かの判定。環境変数がコンテナへ渡らないテストを skip するのに使う。
 const IS_SANDBOX =
   process.env['QWEN_SANDBOX'] &&
   process.env['QWEN_SANDBOX']!.toLowerCase() !== 'false';
@@ -18,6 +24,7 @@ const IS_SANDBOX =
 describe('cron-tools', () => {
   let rig: TestRig;
 
+  // 【補足】各テスト後に rig を片付け、テスト内で設定した QWEN_CODE_DISABLE_CRON を必ず消す（後続テストへの影響防止）。
   afterEach(async () => {
     if (rig) {
       await rig.cleanup();
@@ -25,6 +32,7 @@ describe('cron-tools', () => {
     delete process.env['QWEN_CODE_DISABLE_CRON'];
   });
 
+  // 【補足】既定設定で cron ツールが使えるかをモデル自身に答えさせて確認する。
   it('should have cron tools registered by default', async () => {
     rig = new TestRig();
     await rig.setup('cron-tools-registered');
@@ -39,6 +47,9 @@ describe('cron-tools', () => {
 
   // Env vars set in the test process are not forwarded into Docker containers,
   // so this test cannot pass in sandbox mode.
+  // 日本語
+  // テストプロセスで設定した環境変数は Docker コンテナへ転送されないため、このテストはサンドボックスモードでは成功できない。
+  // 【補足】process.env を直接書き換えて子 CLI に QWEN_CODE_DISABLE_CRON=1 を引き継がせ、cron_create が呼ばれないことを確認する。
   (IS_SANDBOX ? it.skip : it)(
     'should NOT have cron tools when disabled via env var',
     async () => {
@@ -60,6 +71,7 @@ describe('cron-tools', () => {
     },
   );
 
+  // 【補足】settings の experimental.cron=false でも cron_create が呼べないことを検証する。
   it('should NOT have cron tools when disabled via settings', async () => {
     rig = new TestRig();
     await rig.setup('cron-tools-disabled-via-settings', {
@@ -78,6 +90,8 @@ describe('cron-tools', () => {
     ).toBe(false);
   });
 
+  // 【補足】1 ターン内で作成→一覧→削除→再一覧を行わせ、3 種のツール呼び出しと最終的な残数 0 を検証する。
+  // ツールが見つからなかった場合は printDebugInfo で調査用の情報を出力する。
   it('should create, list, and delete a cron job in a single turn', async () => {
     rig = new TestRig();
     await rig.setup('cron-create-list-delete');
@@ -105,6 +119,7 @@ describe('cron-tools', () => {
     validateModelOutput(result, '0', 'cron create-list-delete');
   });
 
+  // 【補足】recurring false で作ったジョブが cron_list で one-shot として表示されることを検証する。
   it('should create a one-shot (non-recurring) job', async () => {
     rig = new TestRig();
     await rig.setup('cron-one-shot');
@@ -129,11 +144,12 @@ describe('cron-tools', () => {
     validateModelOutput(result, 'one-shot', 'cron one-shot');
   });
 
+  // 【補足】cron ジョブを作らない -p（ヘッドレス）実行が、スケジューラに引き止められず通常どおり終了することを検証する。
   it('should exit normally in -p mode when no cron jobs are created', async () => {
     rig = new TestRig();
     await rig.setup('cron-no-jobs-exit');
 
-    // A normal -p call without cron should still exit quickly
+    // A normal -p call without cron should still exit quickly （cron を使わない通常の -p 呼び出しは、すぐに終了するはず）
     const result = await rig.run('What is 2+2? Reply with just the number.');
 
     validateModelOutput(result, '4', 'no cron exit');

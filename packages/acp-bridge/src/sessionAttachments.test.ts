@@ -17,10 +17,26 @@ import {
   withAttachmentDegradationMarker,
 } from './sessionAttachments.js';
 
+// 【補足】このファイルの役割: packages/acp-bridge/src/sessionAttachments.ts の SessionAttachmentStore
+// （セッションごとの添付ファイル保管庫）の単体テスト。実際の一時ディレクトリ（os.tmpdir() 配下）に
+// 読み書きし、fs の各関数を vi.spyOn で部分的に差し替えて、障害・競合・中断を再現する。主な観点:
+// - 保存（putAttachment / チャンクアップロード）と、送信時の展開（resolveContent）の形式
+// - 名前の検証・重複時の連番名・255 バイト上限
+// - 読み書きの直列化（publication チェーン）と、書き込み途中のファイルを外部に見せないこと
+// - copyFrom（セッションのブランチ作成）・remove・close・delete（トゥームストーン経由の耐障害削除）
+// - 旧既定ルート（フォールバックルート）との互換
+// 本番の利用元: packages/acp-bridge/src/session-control-plane.ts（セッション作成・プロンプト送信・削除）。
+// 【補足】多くのテストが使う「gate」パターン: `let finish!: () => void; const gate = new Promise(r => finish = r)`
+// で外から解決できる Promise を作り、モックした fs 関数の中で await gate して処理を途中で止め、
+// その間の状態を検査してから finish() で再開する。finally でも finish() を呼び、失敗時に処理が残らないようにする。
+
 // `node:fs` is a sealed ESM namespace: vi.spyOn cannot redefine `statSync`
 // (which the store imports by name). Mock the module and delegate to the real
 // implementation by default; only the stat-fault tests override it. Everything
 // else (`promises`, the remaining sync exports) stays real via importOriginal.
+// `node:fs` は封印された（sealed）ESM 名前空間なので、vi.spyOn では（ストアが名前指定で import している）
+// `statSync` を再定義できない。そこでモジュールごとモックし、既定では本物の実装へ委譲する。stat 障害の
+// テストだけがそれを上書きする。それ以外（`promises` や残りの同期 export）は importOriginal により本物のまま。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -29,12 +45,18 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// 【補足】resolveContent が各ブロックの `_meta` に付ける添付コンテキスト（エージェントに実ファイルの絶対パス等を
+// 伝える文字列）の期待値。中身までは問わず、"absolutePath": を含むことだけを確認する非対称マッチャー。
 const attachmentMeta = {
   [DAEMON_ATTACHMENT_CONTEXT_META_KEY]:
     expect.stringContaining('"absolutePath":'),
 };
 
 describe('SessionAttachmentStore', () => {
+  // 【補足】テキスト・バイナリ・画像それぞれについて、同じ内容を 2 回保存すると別 id になること、ストアを閉じて
+  // 同じルート・sessionId で作り直した（復元した）ストアから解決すると、添付コンテキストの 2 行目の JSON に
+  // 名前・attachment:/// URI・MIME・実際に保存された絶対パスが入り、そのパスから同じバイト列が読めることを確認する。
+  // 別セッションのストアからは同じ参照を解決できない（'Unknown or unavailable'）ことも確認する。
   it.each([
     ['notes 空格.txt', 'text/plain', Buffer.from('attachment text')],
     ['table.xlsx', 'application/octet-stream', Buffer.from([0, 255, 1])],
@@ -84,6 +106,9 @@ describe('SessionAttachmentStore', () => {
     },
   );
 
+  // 【補足】主ルートに無い（missing）または読めない（unreadable = readFile が EACCES）場合、フォールバック
+  // ルート（旧既定ルート）から読み、添付コンテキストの absolutePath もフォールバック側の実パスを指すことを確認する。
+  // エージェントがそのパスでファイルを開けるように、実際に読んだ場所を報告する必要がある。
   it.each(['missing', 'unreadable'] as const)(
     'reports the fallback path when the primary is %s',
     async (primaryState) => {
@@ -125,6 +150,8 @@ describe('SessionAttachmentStore', () => {
     },
   );
 
+  // 【補足】close() / delete() 後は、途中のチャンクアップロードが無効になり、続きの appendUpload が 404 相当の
+  // エラーになることを確認する。`store[operation]()` はブラケット記法でメソッド名を動的に選んで呼んでいる。
   it.each(['close', 'delete'] as const)(
     'invalidates staged uploads on %s',
     async (operation) => {
@@ -141,6 +168,8 @@ describe('SessionAttachmentStore', () => {
     },
   );
 
+  // 【補足】上限（8 MiB）超のサイズを宣言したアップロードは、データを受け取る前に createUpload で RangeError に
+  // なる。その拒否が枠を消費しない（直後に小さなアップロードを 8 件作成できる）ことも確認する。
   it('rejects an oversized chunked upload before staging it', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -165,6 +194,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】同名ファイルの新しい書き込みが順番待ちの間も、既存の参照は有効なまま読める。新しい書き込みは
+  // 別の id（重複回避の連番名）になり、既存ファイルを上書きしない。
   it('keeps existing same-name references available while a new write queues', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -187,6 +218,10 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】チャンクアップロード完了時、ファイルがディスクに書かれても、コミット前の検証コールバック
+  // （第 3 引数。セッションが取り消されていないか等を確認）が通るまでは list / assertReference / read から
+  // 見えないことを確認する。検証が例外（revoked）を投げたら書いたファイルは削除され、待っていた read は
+  // undefined で終わる。writeFile を gate（手動で解決する Promise）で止めて途中状態を観察している。
   it('hides an on-disk final write until commit validation and removes it on revocation', async () => {
     const store = new SessionAttachmentStore();
     const originalWrite = fs.writeFile.bind(fs);
@@ -244,6 +279,9 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】読み取りと書き込みは publication チェーンで順序付けされる。先に始まった read('next.txt')（その時点では
+  // 存在しない）が終わるまで、後から来た同名の書き込みは writeFile を呼ばない。先の読み取りは undefined、
+  // 書き込み完了後の読み取りは新しい内容になる（読み取り結果が後発の書き込みに追い越されない）。
   it('finishes an earlier read before any later write can create that filename', async () => {
     const store = new SessionAttachmentStore();
     await store.putAttachment(Buffer.from('seed'), 'text/plain', 'seed.txt');
@@ -281,6 +319,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】読み取り同士は排他にならず並行に実行される（readerBatch でまとめられる）ことを、2 件の readFile が
+  // 両方とも gate で待機中になる（呼び出し回数 2）ことで確認する。
   it('reads different published attachments concurrently', async () => {
     const store = new SessionAttachmentStore();
     const first = await store.putAttachment(
@@ -322,6 +362,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】読み取り中に同名ファイルの書き込みが順番待ちに入ると、その間 remove() は false（削除拒否）になり、
+  // 新しい書き込みは 'data (1).csv' という連番名で保存され、元の 'data.csv' は残る。
   it('keeps a stored name while a same-name write waits behind a read', async () => {
     const store = new SessionAttachmentStore();
     const first = await store.putAttachment(
@@ -362,6 +404,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】コミット検証で拒否された書き込みの後始末（fs.rm）まで失敗した場合でも、ディスクに残ったファイルが
+  // read / list / assertReference から見えないこと（未公開のまま扱われること）を確認する。
   it('keeps a rejected final write hidden when failed-write cleanup also fails', async () => {
     const store = new SessionAttachmentStore();
     const originalWrite = fs.writeFile.bind(fs);
@@ -405,6 +449,9 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】2 点を確認する: (1) 受信途中のアップロードはセッションのコピー（copyFrom、ブランチ作成時に使用）に
+  // 含まれない。(2) 保存時の I/O エラーは内部パスを含む元エラーをそのまま返さず、status 500 /
+  // attachment_upload_storage_failed / 汎用メッセージに包む（元エラーは cause に保持）。パス情報の漏洩防止。
   it('keeps receiving uploads out of session copies and wraps storage faults', async () => {
     const source = new SessionAttachmentStore();
     const target = new SessionAttachmentStore();
@@ -439,6 +486,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】copyFrom と同時にアップロード完了処理が走ると、完了側は 503 attachment_upload_store_busy で失敗するが、
+  // アップロード自体は破棄されず、コピー終了後に同じ uploadId で再度完了できることを確認する。
   it('retries completion after a concurrent session copy', async () => {
     const source = new SessionAttachmentStore();
     const target = new SessionAttachmentStore();
@@ -474,6 +523,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】添付を解決できなかったときにプロンプト本文へ付ける「添付が利用できない」旨の文言
+  // （SESSION_ATTACHMENT_UNAVAILABLE_TEXT）は、2 回適用しても 1 回だけ付く（冪等）。
   it('does not append the attachment degradation marker twice', () => {
     const once = withAttachmentDegradationMarker([
       { type: 'text', text: 'look at this' },
@@ -487,6 +538,8 @@ describe('SessionAttachmentStore', () => {
     ]);
   });
 
+  // 【補足】保存時は軽量な参照（type / mimeType / size / attachmentId）だけを返し、送信時（dispatch）に
+  // resolveContent で base64 化した本体入りの image ブロックへ展開する。'AQID' は [1,2,3] の base64。
   it('stores bytes by reference and resolves them only at dispatch', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -517,6 +570,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】ルート指定時はその配下に保存され、テキストは resource.text として展開される。名前の '../' は除去され
+  // （パストラバーサル防止）、'notes.txt' になる。sessionId 無しなので一時ディレクトリ扱いで、close() で削除される。
   it('stores text attachments under the configured runtime root', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachments-test-'),
@@ -553,6 +608,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】PDF などのバイナリは文字列に復号せず、resource.blob（base64）として展開する。
   it('resolves arbitrary binary files without decoding their bytes', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -582,6 +638,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】MIME が octet-stream 等でも、拡張子がソースコードで中身が UTF-8 なら resource.text として展開する
+  // （LLM がテキストとして読めるように）。
   it.each([
     ['app.py', 'application/octet-stream'],
     ['deploy.sh', 'application/octet-stream'],
@@ -611,6 +669,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】拡張子も MIME も不明なバイナリは blob のまま。
   it('keeps unknown binary files as blobs', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -636,6 +695,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】許可リスト外の画像形式（SVG）は image ではなく通常の resource（テキストなら text）として扱う。
   it('stores unsupported image formats as ordinary file resources', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -666,10 +726,13 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】同じ参照を 3 つ並べても readFile は 1 回だけ（下の英語コメント参照）。
   it('resolves duplicate references with a single read', async () => {
     // Duplicate references to one stored item must not multiply the disk
     // reads and base64 encodes at dispatch — that amplification let one
     // small request pin gigabytes of heap.
+    // 保存済みの 1 件を指す重複参照で、送信時のディスク読み取りと base64 エンコードが倍増してはならない
+    // — その増幅により、小さなリクエスト 1 つで数 GB のヒープを占有できてしまっていた。
     const store = new SessionAttachmentStore();
     const readFile = vi.spyOn(fs, 'readFile');
     try {
@@ -712,6 +775,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】呼び出し側が memo（attachmentId → 解決済み ContentBlock の Promise）を渡せば、複数回の resolveContent で
+  // 読み取りを共有できる。省略時は呼び出しごとに新しい Map なので再読み込みになる。
   it('shares reads across resolveContent calls via a caller-supplied memo', async () => {
     const store = new SessionAttachmentStore();
     const readFile = vi.spyOn(fs, 'readFile');
@@ -735,6 +800,7 @@ describe('SessionAttachmentStore', () => {
 
       // Omitting the memo keeps the per-call default: a fresh map, so the
       // blob is read again.
+      // memo を省略すると呼び出しごとの既定（新しい Map）になるので、blob は再度読み込まれる。
       expect(await store.resolveContent([reference])).toEqual([block]);
       expect(readFile).toHaveBeenCalledTimes(2);
     } finally {
@@ -742,6 +808,7 @@ describe('SessionAttachmentStore', () => {
       await store.close();
     }
   });
+  // 【補足】添付に有効期限はない。偽タイマーで時刻を 2100 年に進めても読めることで、時間による自動削除が無いことを確認する。
   it('keeps attachments for the lifetime of the store', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -759,6 +826,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】画像は名前省略時に 'image.png' 等の既定名が付くが、それ以外は名前必須。
   it('requires a file name for non-image uploads', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -770,6 +838,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】NUL 文字を含む名前など、ファイル名として危険なものは拒否する。
   it('rejects unsafe attachment names', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -781,6 +850,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】拡張子と Content-Type の不一致は拒否する（画像拡張子なのに text/plain、image/png なのに .txt、
+  // jpeg なのに .png）。偽装したファイルを画像としてモデルへ送らないため。
   it('rejects image names whose extension disagrees with Content-Type', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -802,6 +873,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】空のテキストファイルは可、空の画像は不可、8 MiB 超は不可。
   it('allows empty files but rejects empty images and oversized uploads', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -826,6 +898,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】copyFrom（セッションのブランチ作成時）は attachmentId を変えずにコピーする。
+  // これにより、コピー先セッションの履歴中の参照がそのまま有効になる。
   it('copies stored files without changing their attachment ids', async () => {
     const source = new SessionAttachmentStore();
     const target = new SessionAttachmentStore();
@@ -846,6 +920,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】長い名前の重複時に付ける ' (1)' の連番を加えても 255 バイト以内に収め、読めることを確認する。
   it('keeps deduplicated long names readable', async () => {
     const store = new SessionAttachmentStore();
     const name = `a.${'x'.repeat(248)} y`;
@@ -872,6 +947,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】マルチバイト文字を含む長い名前で、重複回避名が作れない（不正になる）場合は新規書き込みを拒否するが、
+  // 元のファイルは消さない。
   it('does not delete the original when a long duplicate name is invalid', async () => {
     const store = new SessionAttachmentStore();
     const name = `中.${'a'.repeat(251)}`;
@@ -893,6 +970,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】一時ディレクトリ作成（mkdtemp）が一度 ENOSPC で失敗しても、失敗結果をキャッシュせず次回は再試行する。
   it('retries directory creation after a transient failure', async () => {
     const mkdir = vi
       .spyOn(fs, 'mkdtemp')
@@ -914,6 +992,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】書き込み失敗時は中途半端なファイルを fs.rm(..., { force: true }) で削除する。
   it('removes a partial file after writing fails', async () => {
     const write = vi
       .spyOn(fs, 'writeFile')
@@ -934,6 +1013,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】ディレクトリ作成に失敗した状態でも close() は例外を投げずに完了する。
   it('closes cleanly after directory creation fails', async () => {
     const mkdir = vi
       .spyOn(fs, 'mkdtemp')
@@ -952,6 +1032,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】remove() は存在すれば true を返し、以後 read は undefined。
   it('removes stored attachments', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -966,6 +1047,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】書き込み開始直後（ディレクトリ作成前）でも、その名前は保護され remove() は false になる。
   it('protects an upload name before directory creation settles', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -985,6 +1067,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】別名のアップロードが書き込み中でも、既存の別ファイルの削除はブロックされない（不要な直列化をしない）。
   it('allows removal while another attachment is uploading', async () => {
     const root = await fs.mkdtemp(path.join(tmpdir(), 'qwen-attachment-race-'));
     const originalWriteFile = fs.writeFile.bind(fs);
@@ -1025,6 +1108,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】同名アップロードが 2 つ重なり、1 つ目の書き込み中に 2 つ目が待っている状態でも、1 つ目の名前は削除から
+  // 保護される。2 つ目は 'notes (1).txt' になる。
   it('keeps a same-name upload protected while its duplicate waits', async () => {
     const originalWriteFile = fs.writeFile.bind(fs);
     let firstCreated: (() => void) | undefined;
@@ -1076,6 +1161,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】copyFrom は、コピー先ストアで進行中のアップロードが終わるのを待ってからコピーする。
   it('waits for target uploads before copying files', async () => {
     const source = new SessionAttachmentStore();
     const target = new SessionAttachmentStore();
@@ -1119,6 +1205,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】copyFrom は、コピー元ストアで進行中のアップロードが終わるのを待ってからコピーし、それも含める。
   it('waits for source uploads before copying files', async () => {
     const source = new SessionAttachmentStore();
     const target = new SessionAttachmentStore();
@@ -1159,6 +1246,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】コピー中にコピー元ファイルが消えても（ENOENT）、copyFrom 全体は失敗せずそのファイルを飛ばす。
   it('skips source files removed while copying', async () => {
     const source = new SessionAttachmentStore();
     const target = new SessionAttachmentStore();
@@ -1183,6 +1271,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】コピー中にコピー元・コピー先どちらの delete() が呼ばれても、コピーの完了を待ってから削除する
+  // （コピー途中のファイルを消したり、削除後に書き込んだりしない）。
   it.each(['source', 'target'] as const)(
     'waits for copying before deleting the %s store',
     async (storeToDelete) => {
@@ -1231,6 +1321,7 @@ describe('SessionAttachmentStore', () => {
     },
   );
 
+  // 【補足】削除が始まったストアからの新しいコピーは 'store is closed' で拒否する。
   it('blocks a new copy once deletion starts', async () => {
     const source = new SessionAttachmentStore();
     const target = new SessionAttachmentStore();
@@ -1246,6 +1337,9 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】delete({ assertCanCommit }) は、削除を確定する前にランタイム世代（runtime generation）がまだ有効か
+  // 確認するフェンス（fence）。世代が閉じていれば例外を投げ、永続ファイルは消さない（古い世代の処理が
+  // 新しい世代のデータを消すのを防ぐ）。
   it('checks the runtime generation before deleting persisted attachments', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-fence-'),
@@ -1271,6 +1365,8 @@ describe('SessionAttachmentStore', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】削除はセッションディレクトリを固定名のトゥームストーン（.session-xxx.deleting）へ rename してから消す。
+  // rm の直前に元のパスへ新しいディレクトリ（後継）を作っても、rm の対象はトゥームストーンだけで後継は残ることを確認する。
   it('deletes a claimed tombstone without touching a successor directory', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-successor-'),
@@ -1304,6 +1400,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】削除後の親ディレクトリの fsync（永続化）が EIO で失敗したら delete() は reject するが、
+  // ディレクトリ自体は既に消えており、再度 delete() すれば成功する（リトライ可能）。
   it('retries durable deletion after the attachment parent sync fails', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-durability-'),
@@ -1346,6 +1444,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】親ディレクトリを開いた後、パスでの stat が ENOENT（親が消えた・差し替えられた）なら削除を中止し、
+  // ファイルを消さない。
   it('rejects attachment parent disappearance after opening it', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-parent-vanished-'),
@@ -1378,6 +1478,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】rename 後の rm が失敗するとトゥームストーンが残る。新しいストア（再起動を模擬）で delete() すると
+  // 残ったトゥームストーンを片付けるが、その間に元のパスへ作られた後継ディレクトリは消さない。
   it('retries a claimed attachment tombstone without deleting a successor', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-tombstone-retry-'),
@@ -1422,6 +1524,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】親ディレクトリを開いている最中に世代が閉じた場合も、開いた後の再確認で検出し、rename せずに中止する
+  // （確認と操作の間の競合 = TOCTOU を狭める）。
   it('rechecks the runtime generation after opening the attachment parent', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-parent-fence-'),
@@ -1475,6 +1579,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】inode 番号が 0（一部のファイルシステムや Windows で取得できない）の場合は、ino 比較を省いて削除できる。
   it('deletes attachments when the filesystem does not expose inodes', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-zero-inode-'),
@@ -1519,6 +1624,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】開いたハンドルでは ino=1、パスの stat では ino=0 というように検証可能性が食い違う場合は、
+  // 親ディレクトリが差し替えられた可能性があるとして削除を拒否する。
   it('rejects deletion when parent inode verifiability changes', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-inode-transition-'),
@@ -1568,6 +1675,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】ディスク上のファイルが外部から消された場合、read は undefined、assertReferences は
+  // 「Unknown or unavailable」で拒否する。
   it('forgets attachments whose backing file disappeared', async () => {
     const root = await fs.mkdtemp(path.join(tmpdir(), 'qwen-attachment-gone-'));
     const store = new SessionAttachmentStore(root, 'session-a');
@@ -1588,6 +1697,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】重複時は 'notes (1).json' / 'image (1).png' のような連番名にし、close 後に同じルート・sessionId で
+  // 作り直したストア（デーモン再起動を模擬）からも同じ名前で読めることを確認する。最後に delete() でルートが空になる。
   it('uses deduplicated file names and restores them after close', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachment-restart-'),
@@ -1660,6 +1771,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】ほぼ 255 バイトの名前でも、本体を切り詰めて ' (1).txt' を付け、255 バイト以内に収める。
   it('keeps deduplicated names within the filesystem byte limit', async () => {
     const store = new SessionAttachmentStore();
     const name = `${'a'.repeat(250)}.txt`;
@@ -1683,6 +1795,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】Windows の予約名（CON, NUL）やコロンを含む名前など、OS 間で移植できない名前は拒否する。
   it.each(['CON', 'nul.txt', 'bad:name.txt'])(
     'rejects non-portable attachment name %s',
     async (name) => {
@@ -1702,6 +1815,9 @@ describe('SessionAttachmentStore', () => {
     // attachmentId repeated N times passes admission and expands per occurrence at
     // dispatch, so one small upload can serialize into gigabytes. Reject the
     // duplicate occurrences at admission.
+    // ブロック数の上限だけでは展開後のペイロードを抑えられない: 同じ attachmentId を N 回繰り返すと受付を通過し、
+    // 送信時に出現ごとに展開されるため、小さなアップロード 1 つが数 GB にシリアライズされ得る。
+    // そこで受付時点で重複した出現を拒否する。
     const store = new SessionAttachmentStore();
     try {
       const reference = await store.putAttachment(
@@ -1712,12 +1828,14 @@ describe('SessionAttachmentStore', () => {
         store.assertReferences([reference, { ...reference }]),
       ).toThrow(/more than once/);
       // A single occurrence is still valid.
+      // 1 回だけの出現は引き続き有効。
       expect(() => store.assertReferences([reference])).not.toThrow();
     } finally {
       await store.close();
     }
   });
 
+  // 【補足】他セッションのストアで作った参照は、このストアでは不明として拒否する（セッション間の分離）。
   it('rejects references from another session store', async () => {
     const first = new SessionAttachmentStore();
     const second = new SessionAttachmentStore();
@@ -1734,6 +1852,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】1 セッションあたりの添付件数に上限は無い（257 件を並行保存できる）。
   it('does not cap the number of stored objects per session', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -1752,6 +1871,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】1 セッションあたりの合計サイズにも上限は無い（8 MiB × 13 件。writeFile はモックして実際には書かない）。
   it('does not cap the total bytes stored by one session', async () => {
     const write = vi.spyOn(fs, 'writeFile').mockResolvedValue(undefined);
     const store = new SessionAttachmentStore();
@@ -1770,6 +1890,8 @@ describe('SessionAttachmentStore', () => {
     // A transient non-ENOENT read failure must not be cached in a shared
     // memo: every message referencing the same attachmentId would otherwise await
     // the cached rejection although the store still holds the bytes.
+    // ENOENT 以外の一時的な読み取り失敗を共有 memo にキャッシュしてはならない: さもないと、同じ attachmentId を
+    // 参照するすべてのメッセージが、ストアにはバイト列が残っているのにキャッシュされた reject を待つことになる。
     const store = new SessionAttachmentStore();
     const readFile = vi
       .spyOn(fs, 'readFile')
@@ -1788,6 +1910,7 @@ describe('SessionAttachmentStore', () => {
       );
       // The failed entry must not stay cached: the next resolution re-reads
       // from disk and succeeds.
+      // 失敗したエントリはキャッシュに残ってはならない: 次の解決ではディスクから再読み込みして成功する。
       await expect(store.resolveContent([reference], memo)).resolves.toEqual([
         {
           type: 'image',
@@ -1803,6 +1926,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】resolveContentDegrading は、解決できない参照（削除済み）だけを落とし、degraded に落とした件数を返す。
+  // retainedBlocks は履歴に残す参照形式、resolvedBlocks はモデルへ送る展開済み形式。テキストブロックはそのまま通す。
   it('resolveContentDegrading drops only the unresolvable reference', async () => {
     const store = new SessionAttachmentStore();
     try {
@@ -1829,6 +1954,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】書き込み中に close() されたら、書き込みが後で完了してもアップロードは 'store is closed' で失敗させる。
   it('rejects an upload when close races its write', async () => {
     let finishWrite: (() => void) | undefined;
     const write = vi.spyOn(fs, 'writeFile').mockImplementationOnce(
@@ -1852,6 +1978,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】list() は保存済み添付の参照（メタデータ付き）を返す。arrayContaining は順不同で含まれることを確認する。
   it('lists persisted attachments with their metadata', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachments-list-'),
@@ -1883,6 +2010,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】ディレクトリがまだ無い場合も例外ではなく空配列。
   it('returns an empty list when nothing is stored', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachments-empty-'),
@@ -1896,6 +2024,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】list() はファイルの更新時刻（utimes で設定）の古い順に並べる。
   it('orders attachments by upload time', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachments-order-'),
@@ -1925,6 +2054,8 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】ディレクトリ内の不正な名前（'?' を含む。Windows ではそもそも作れないので POSIX のみ）や
+  // サブディレクトリは list() に出さない。
   it('skips invalid names and non-file entries when listing', async () => {
     const root = await fs.mkdtemp(
       path.join(tmpdir(), 'qwen-attachments-filter-'),
@@ -1952,6 +2083,7 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】書き込み途中（'wx' で 0 バイトのファイルが作られた段階）のファイルは list() に出さない。
   it('does not list an attachment whose write is still in flight', async () => {
     let finishWrite: (() => void) | undefined;
     const root = await fs.mkdtemp(
@@ -1993,10 +2125,14 @@ describe('SessionAttachmentStore', () => {
     }
   });
 
+  // 【補足】フォールバックルートのテスト群。保存先ルートの設定を変えた後も、旧既定ルートに残った添付を
+  // 読めるようにするための互換機能。原則: 新規書き込みは主ルートのみ、読み取りは主ルート優先でフォールバックも参照、
+  // 削除は両方から消す。
   describe('fallback root', () => {
     const sessionId = 's-1';
     const sessionDir = `session-${encodeURIComponent(sessionId)}`;
 
+    // 【補足】主ルートとフォールバックルート用の一時ディレクトリを作るヘルパー。
     async function createRoots(): Promise<{
       main: string;
       fallback: string;
@@ -2010,6 +2146,7 @@ describe('SessionAttachmentStore', () => {
       return { main, fallback };
     }
 
+    // 【補足】ストアを介さず、指定ルートのセッションディレクトリへ直接ファイルを置くヘルパー（既存データの模擬）。
     async function writeIn(
       root: string,
       name: string,
@@ -2020,6 +2157,7 @@ describe('SessionAttachmentStore', () => {
       await fs.writeFile(path.join(directory, name), data);
     }
 
+    // 【補足】list() は両ルートを合わせて返し、同名なら主ルート側（サイズも主ルートのもの）を採用する。
     it('lists primary and fallback attachments with primary precedence', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2046,6 +2184,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】主ルートに無ければフォールバックから読み、参照検証も通る。
     it('reads from the fallback root when the primary misses', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2079,6 +2218,8 @@ describe('SessionAttachmentStore', () => {
         // A degraded configured volume must not fail a read that the healthy
         // fallback can serve; the read path must not force-create the
         // primary directory.
+        // 設定されたボリュームが劣化していても、健全なフォールバックで応えられる読み取りを失敗させてはならない。
+        // 読み取り経路で主ルートのディレクトリを強制作成してはならない。
         const mkdir = vi.spyOn(fs, 'mkdir').mockRejectedValueOnce(
           Object.assign(new Error('permission denied'), {
             code: 'EACCES',
@@ -2112,6 +2253,8 @@ describe('SessionAttachmentStore', () => {
         await writeIn(fallback, 'notes.txt', 'legacy bytes');
         // A non-ENOENT primary read failure (the volume degraded after boot)
         // must degrade to the fallback instead of rejecting.
+        // 主ルートでの ENOENT 以外の読み取り失敗（起動後にボリュームが劣化した場合）は、reject せず
+        // フォールバックへ切り替えなければならない。
         const readFile = vi
           .spyOn(fs, 'readFile')
           .mockRejectedValueOnce(
@@ -2153,6 +2296,8 @@ describe('SessionAttachmentStore', () => {
 
         // With both roots holding the name, the authoritative primary
         // reference must validate while the stale fallback size must not.
+        // 両ルートが同名を持つ場合、正となる主ルートの参照（サイズ 7）は検証を通り、古いフォールバックの
+        // サイズ（14）では通ってはならない。
         expect(() =>
           store.assertReference({
             type: 'resource',
@@ -2178,6 +2323,8 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】フォールバックに同名ファイルがあれば、新規アップロードは別の名前にし、古いファイルを覆い隠さない
+    // （shadow しない）。古いファイルも元の id で読める。
     it('does not shadow a fallback name with a new upload', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2196,6 +2343,7 @@ describe('SessionAttachmentStore', () => {
           mimeType: 'text/plain',
         });
         // The pre-switch attachment is still reachable under its own ID.
+        // ルート切り替え前の添付も、元の ID で引き続き参照できる。
         expect(await store.read('notes.txt')).toEqual({
           data: Buffer.from('stale fallback'),
           mimeType: 'text/plain',
@@ -2207,6 +2355,8 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】vi.mocked(statSync) はファイル冒頭の vi.mock で差し替えた statSync を型付きで取り出す。
+    // フォールバックの存在確認が EACCES で失敗したら、名前が空いているとはみなさずアップロード自体を失敗させる。
     it('surfaces a fallback stat error instead of shadowing the name', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2218,6 +2368,8 @@ describe('SessionAttachmentStore', () => {
 
         // A temporarily-unreadable fallback must not be treated as "name
         // free": failing the upload is safer than shadowing the old file.
+        // 一時的に読めないフォールバックを「名前が空いている」とみなしてはならない: 古いファイルを
+        // 覆い隠すより、アップロードを失敗させる方が安全。
         await expect(
           store.putAttachment(
             new TextEncoder().encode('fresh upload'),
@@ -2238,6 +2390,7 @@ describe('SessionAttachmentStore', () => {
       const store = new SessionAttachmentStore(main, sessionId, fallback);
       // Arm the faults per call order: ENOENT for the primary stat, EACCES
       // for the fallback stat the test name targets.
+      // 呼び出し順に障害を仕込む: 主ルートの stat には ENOENT、テスト名が対象とするフォールバックの stat には EACCES。
       const stat = vi
         .mocked(statSync)
         .mockImplementationOnce(() => {
@@ -2255,6 +2408,9 @@ describe('SessionAttachmentStore', () => {
         // surface the raw stat error and abort the prompt. The reference size
         // matches the fallback file, so the throw can only come from the
         // degradation path.
+        // 参照検証は session_attachment_gone へ劣化しなければならず、生の stat エラーを表面化させてプロンプトを
+        // 中断してはならない。参照のサイズはフォールバックのファイルと一致しているので、例外はこの劣化経路からしか
+        // 出ない。
         expect(() =>
           store.assertReference({
             type: 'resource',
@@ -2279,6 +2435,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】どちらのルートにも無ければ read は undefined、remove は false。
     it('returns undefined when neither root holds the attachment', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2292,6 +2449,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】主ルートに無くフォールバックにだけある添付も remove() で削除できる。
     it('removes a fallback attachment when the primary misses', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2315,6 +2473,8 @@ describe('SessionAttachmentStore', () => {
         // The removal must not force-create the primary directory: a
         // degraded configured volume must not fail a deletion whose only
         // copy lives in the healthy fallback.
+        // 削除で主ルートのディレクトリを強制作成してはならない: 唯一のコピーが健全なフォールバックにある削除を、
+        // 設定ボリュームの劣化で失敗させてはならない。
         const mkdir = vi.spyOn(fs, 'mkdir').mockRejectedValueOnce(
           Object.assign(new Error('permission denied'), {
             code: 'EACCES',
@@ -2335,6 +2495,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】両ルートに同名があれば両方とも削除する（片方だけ消すと古い方が再び見えてしまうため）。
     it('removes both copies when both roots hold the same name', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2376,6 +2537,10 @@ describe('SessionAttachmentStore', () => {
         // and resurrecting stale fallback bytes on the next read. Rejecting
         // only fallback-targeted unlinks also pins the fallback-first order:
         // a primary-first remove() would really delete the primary copy.
+        // フォールバックのコピーを削除できない場合、remove() はきれいに失敗し、正となる主ルートのコピーを
+        // 読める状態のまま残さなければならない。主ルートを消すと次の読み取りで古いフォールバックのバイト列が
+        // 復活してしまう。フォールバック対象の unlink だけを拒否することで「フォールバックが先」という順序も
+        // 固定している: 主ルートを先に消す remove() なら、本当に主ルートのコピーが消えてしまう。
         await expect(store.remove('notes.txt')).rejects.toThrow(
           'read-only volume',
         );
@@ -2391,6 +2556,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】delete() は主ルートとフォールバックの両方のセッションディレクトリを削除する。
     it('delete clears both the primary and fallback directories', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2411,6 +2577,7 @@ describe('SessionAttachmentStore', () => {
       ).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
+    // 【補足】フォールバックにだけデータがある場合も削除する。
     it('delete clears the fallback directory when only it holds data', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2446,6 +2613,8 @@ describe('SessionAttachmentStore', () => {
         // Session deletion removes the persisted row first, so a legacy
         // fault must not skip the configured root's cleanup: the primary
         // directory is removed and the fallback failure still rejects.
+        // セッション削除は先に永続化された行を消すので、旧ルート側の障害で設定済みルートの後始末を飛ばしては
+        // ならない: 主ルートのディレクトリは削除され、フォールバックの失敗はそれでも reject する。
         await expect(store.delete()).rejects.toMatchObject({ code: 'EROFS' });
         await expect(
           fs.readdir(path.join(main, sessionDir)),
@@ -2469,6 +2638,8 @@ describe('SessionAttachmentStore', () => {
       // For every tombstone rename (primary and fallback), a successor
       // re-creates the session directory at its original path — the tombstone
       // removal must not sweep that fresh directory up.
+      // トゥームストーンへの rename のたびに（主ルートでもフォールバックでも）、後継が元のパスにセッション
+      // ディレクトリを作り直す — トゥームストーンの削除がその新しいディレクトリを巻き込んではならない。
       const realRename = fs.rename.bind(fs);
       const rename = vi
         .spyOn(fs, 'rename')
@@ -2502,6 +2673,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】copyFrom は、コピー元の主ルートとフォールバックの添付をまとめてコピーし、同名は主ルート側を採用する。
     it('copyFrom merges fallback-held attachments with primary winning on conflicts', async () => {
       const { main, fallback } = await createRoots();
       const source = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2546,6 +2718,8 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】片方のルートにしか無い添付を削除するとき、無い側のルートには unlink を発行しない。無い側が
+    // アクセス不能（EACCES）でも削除が成功することで確認する。
     it('does not unlink an absent root when the other root holds the attachment', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2582,6 +2756,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】片方のルートの存在確認（stat）が拒否されたら、どちらのコピーも変更せずに失敗する（中途半端な削除を避ける）。
     it('does not mutate either copy when a root lookup is denied', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2616,6 +2791,8 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】フォールバックの添付を削除中に同名のアップロードが来ても、新しいアップロードは別名になり、
+    // 削除に巻き込まれずに読めることを確認する（主ルートの stat を途中で止めて競合を再現）。
     it('keeps a concurrent same-name upload while removing a fallback attachment', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2662,6 +2839,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】削除処理中の添付は list() に出ず、その間に行われた copyFrom にも含まれない。
     it('does not copy an attachment being removed', async () => {
       const { main, fallback } = await createRoots();
       const source = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2713,6 +2891,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】主ルートの読み出し（readdir）が EIO で失敗しても、copyFrom はフォールバック側の添付をコピーする。
     it('copies fallback attachments when the primary directory is degraded', async () => {
       const { main, fallback } = await createRoots();
       const source = new SessionAttachmentStore(main, sessionId, fallback);
@@ -2743,6 +2922,7 @@ describe('SessionAttachmentStore', () => {
       }
     });
 
+    // 【補足】フォールバック側に前回中断したトゥームストーンが残っていれば、delete() がそれを片付ける。
     it('retries a claimed fallback tombstone', async () => {
       const { main, fallback } = await createRoots();
       const store = new SessionAttachmentStore(main, sessionId, fallback);

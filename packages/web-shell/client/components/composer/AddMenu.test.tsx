@@ -6,6 +6,15 @@ import { getTranslator, I18nProvider, type WebShellLanguage } from '../../i18n';
 import { WebShellPortalRootContext } from '../../portalRoot';
 import { AddMenu, type AddMenuProps } from './AddMenu';
 
+// 【補足】このファイルの役割: AddMenu（チャット入力欄（コンポーザー）左の「+」ボタンから開く
+// 追加メニュー）のテスト。ファイル添付/アップロード、ワークスペースのファイル参照（@path）、
+// 拡張機能（@ext:）、MCP サーバー（@mcp:）、スキル（/skill を先頭に挿入）、Workflow モード、
+// Plan モード、BTW などの各項目について、表示・多言語化（en / zh-CN）・aria 属性・
+// フォーカス復帰・サブメニュー操作を検証する。後半はモバイル用の下部ドロワー版
+// （mobileActions 指定時）と BTW 項目のテスト。
+// メニューは Radix の Portal で描画されるため、項目は container ではなく portalRoot 側から探す。
+// 呼び出し元: AddMenu は ChatEditor.tsx などのコンポーザーから使われる【推測】。
+// 【補足】React の act() 環境フラグ。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 let root: Root | null = null;
@@ -21,6 +30,8 @@ afterEach(() => {
   portalRoot = null;
 });
 
+// 【補足】AddMenu に渡す既定プロップ。コールバックはすべて vi.fn()（呼び出し記録用のモック）。
+// Partial<AddMenuProps> は「全プロパティを省略可能にした型」で、必要な部分だけ上書きできる。
 function baseProps(overrides: Partial<AddMenuProps> = {}): AddMenuProps {
   return {
     availabilityKey: 'default',
@@ -36,6 +47,8 @@ function baseProps(overrides: Partial<AddMenuProps> = {}): AddMenuProps {
   };
 }
 
+// 【補足】render: 任意の JSX（ui）か既定の AddMenu を描画する。Portal の描画先 portalRoot を
+// 用意し、WebShellPortalRootContext で渡す（AGENTS.md の portal 規約どおり）。
 function render(ui?: ReactNode): AddMenuProps {
   const props = baseProps();
   container = document.createElement('div');
@@ -56,6 +69,8 @@ function render(ui?: ReactNode): AddMenuProps {
   return props;
 }
 
+// 【補足】renderWith: 指定プロップと言語で AddMenu を描画する。rerenderWith: 同じ root で
+// プロップだけ変えて再描画し、開いたまま状態が変わる状況を再現する。
 function renderWith(
   props: AddMenuProps,
   language: WebShellLanguage = 'en',
@@ -89,6 +104,7 @@ function rerenderWith(props: AddMenuProps): void {
   );
 }
 
+// 【補足】「+」トリガーを開く。Radix は pointerdown で開閉を判定するため、click と合わせて両方送る。
 async function openMenu(): Promise<void> {
   const trigger = container!.querySelector(
     '[data-testid="composer-add-menu-trigger"]',
@@ -104,10 +120,12 @@ async function openMenu(): Promise<void> {
   });
 }
 
+// 【補足】Portal 内から data-testid で項目を探す。
 function menuItem(testId: string): HTMLElement | null {
   return portalRoot!.querySelector(`[data-testid="${testId}"]`);
 }
 
+// 【補足】サブメニューのトリガーをクリックして開く。
 async function openSubmenu(triggerTestId: string): Promise<void> {
   const subTrigger = menuItem(triggerTestId);
   expect(subTrigger).not.toBeNull();
@@ -118,6 +136,8 @@ async function openSubmenu(triggerTestId: string): Promise<void> {
   });
 }
 
+// 【補足】検索欄に入力する。React 管理下の input には prototype の value setter を直接呼び、
+// input イベントを発火する必要がある（el.value = x では React が変更を検知しない）。
 async function typeIntoSearch(testId: string, value: string): Promise<void> {
   const input = menuItem(testId) as HTMLInputElement;
   expect(input).not.toBeNull();
@@ -130,6 +150,8 @@ async function typeIntoSearch(testId: string, value: string): Promise<void> {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
   // Let the search debounce and the provider promise settle.
+  // 日本語
+  // 検索のデバウンス（debounce: 入力が止むまで待つ遅延）とプロバイダーの Promise が落ち着くのを待つ。
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 250));
   });
@@ -137,6 +159,9 @@ async function typeIntoSearch(testId: string, value: string): Promise<void> {
 
 // Wait out an immediate (zero-debounce) provider search, or the menu's
 // post-unmount focus-restore timeout.
+// 日本語
+// 即時（デバウンス 0）のプロバイダー検索、またはメニューがアンマウント後に
+// フォーカスを戻すためのタイムアウトが終わるまで待つ。
 async function settle(): Promise<void> {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -144,6 +169,9 @@ async function settle(): Promise<void> {
 }
 
 describe('AddMenu', () => {
+  // 【補足】it.each は表（パラメータ）駆動テスト。言語 × モバイル有無の 4 通りで、各項目の
+  // 表示ラベル・説明文と aria-label / aria-describedby の対応が正しいことを確認する。
+  // モバイルでは "file" 項目が別 UI になるため検証から除外している。
   it.each([
     ['en', false],
     ['zh-CN', false],
@@ -197,6 +225,7 @@ describe('AddMenu', () => {
     },
   );
 
+  // 【補足】「+」トリガーの aria-label が "Add to message" で、ツールチップ属性を持たないことを確認。
   it('renders a "+" trigger with an add-to-message label', () => {
     render();
     const trigger = container!.querySelector(
@@ -207,6 +236,7 @@ describe('AddMenu', () => {
     expect(trigger!.hasAttribute('data-tooltip')).toBe(false);
   });
 
+  // 【補足】コンポーザーが disabled ならトリガーも無効になることを確認。
   it('is disabled when the composer is disabled', () => {
     renderWith(baseProps({ disabled: true }));
     const trigger = container!.querySelector(
@@ -215,6 +245,7 @@ describe('AddMenu', () => {
     expect(trigger.disabled).toBe(true);
   });
 
+  // 【補足】Escape で閉じたらキーボードフォーカスがトリガーに戻ることを確認（アクセシビリティ）。
   it('returns keyboard focus to the trigger after Escape', async () => {
     render();
     await openMenu();
@@ -225,12 +256,17 @@ describe('AddMenu', () => {
     });
     // The menu restores focus from a timeout after it unmounts, which a
     // zero-delay wait of our own only sometimes loses to.
+    // 日本語
+    // メニューはアンマウント後にタイムアウト経由でフォーカスを戻す。こちらが待ち時間 0 で待つだけだと、
+    // 競争に負けたり負けなかったりする（だから settle() で十分に待つ）。
     await settle();
     expect(document.activeElement).toBe(
       container!.querySelector('[data-testid="composer-add-menu-trigger"]'),
     );
   });
 
+  // 【補足】メニュー外のエディタをクリックして閉じた場合は、トリガーにフォーカスを戻さず
+  // エディタにフォーカスが残ることを確認（ユーザーの入力先を奪わない）。
   it('lets an outside editor click close the menu without restoring trigger focus', async () => {
     render(
       <>
@@ -250,11 +286,15 @@ describe('AddMenu', () => {
     });
     // Long enough to catch a focus restore that arrives from the menu's
     // post-unmount timeout, which is what this asserts does not happen.
+    // 日本語
+    // メニューのアンマウント後のタイムアウトから来るフォーカス復帰を捕まえるのに十分な時間待つ。
+    // このテストは、それが「起きない」ことを検証している。
     await settle();
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(editor);
   });
 
+  // 【補足】利用可能な機能が 1 つも無いときは、空状態の行を表示することを確認。
   it('opens to an empty-state row when no inner capability is available', async () => {
     renderWith(
       baseProps({
@@ -269,6 +309,7 @@ describe('AddMenu', () => {
     expect(empty!.textContent).toBe('No add actions are available here');
   });
 
+  // 【補足】Plan モード行のプロップを作るヘルパー。NonNullable<T> は T から null/undefined を除いた型。
   const planControl = (
     overrides: Partial<NonNullable<AddMenuProps['plan']>> = {},
   ): NonNullable<AddMenuProps['plan']> => ({
@@ -277,6 +318,8 @@ describe('AddMenu', () => {
     ...overrides,
   });
 
+  // 【補足】Workflow モードの切り替えを要求しても、確定値（daemon からの応答）が変わるまでは
+  // チェック状態を楽観的に変えない（optimistic update しない）ことを確認。
   it('requests a change without optimistically changing the confirmed value', async () => {
     const onWorkflowModeChange = vi.fn();
     renderWith(
@@ -303,6 +346,8 @@ describe('AddMenu', () => {
     ).toBe('false');
   });
 
+  // 【補足】通常/シンプルモードの両方で、Workflow 行がチェックボックス型メニュー項目として
+  // 動き、利用不可の理由を表示し、クリックで反転した値を通知して閉じることを確認。
   it.each([false, true])(
     'toggles Workflow from the menu (simple: %s)',
     async (simpleMode) => {
@@ -334,6 +379,7 @@ describe('AddMenu', () => {
     },
   );
 
+  // 【補足】unbound / syncing / unknown / ready（利用不可）の各状態で、Workflow 行が表示されたまま無効であることを確認。
   it.each(['unbound', 'syncing', 'unknown', 'ready'] as const)(
     'keeps %s Workflow state visible and disabled',
     async (workflowModeStatus) => {
@@ -359,6 +405,7 @@ describe('AddMenu', () => {
     },
   );
 
+  // 【補足】unsupported のときは Workflow 行を出さず、書き込み中（pending）は aria-busy で無効化することを確認。
   it('omits unsupported Workflow and keeps pending writes disabled', async () => {
     const props = baseProps({
       workflow: { workflowModeStatus: 'unsupported' },
@@ -381,14 +428,19 @@ describe('AddMenu', () => {
     expect(row.textContent).toContain('Updating Workflow mode');
   });
 
+  // 【補足】ホストが plan を渡さない限り Plan 項目を出さないことを確認。
   it('omits the Plan entry unless the host supplies one', async () => {
     renderWith(baseProps());
     await openMenu();
     // The menu is open, so the missing entry is not an unopened menu.
+    // 日本語
+    // メニューは開いているので、項目が無いのは「メニューが開いていないから」ではない。
     expect(menuItem('composer-add-menu-file')).not.toBeNull();
     expect(menuItem('composer-add-menu-plan')).toBeNull();
   });
 
+  // 【補足】追加アクションが何も無くても Plan 項目は残り、チェック状態・説明文を持ち、
+  // 内部に別のスイッチやボタンを持たない（行全体が 1 つの menuitemcheckbox）ことを確認。
   it('keeps the Plan entry when no add action is available', async () => {
     renderWith(
       baseProps({
@@ -414,6 +466,8 @@ describe('AddMenu', () => {
     expect(plan.querySelector('button, [role="switch"]')).toBeNull();
   });
 
+  // 【補足】Plan 項目が最後に区切り線付きで並び、無効時は理由（Switching mode）を示し、
+  // クリックしても onToggle を呼ばず、メニューも閉じないことを確認。
   it('puts the Plan entry last and states why it is disabled', async () => {
     const onToggle = vi.fn();
     renderWith(
@@ -427,6 +481,8 @@ describe('AddMenu', () => {
     const plan = menuItem('composer-add-menu-plan')!;
     expect(rows[rows.length - 1]).toBe(plan);
     // A separator keeps the mode row apart from the add actions.
+    // 日本語
+    // 区切り線（separator）がモード行を追加アクション群から離している。
     expect(plan.previousElementSibling?.getAttribute('role')).toBe('separator');
     expect(plan.querySelector('span[style*="mode-icon-url"]')).not.toBeNull();
     expect(plan.hasAttribute('data-disabled')).toBe(true);
@@ -440,16 +496,24 @@ describe('AddMenu', () => {
     await settle();
     expect(onToggle).not.toHaveBeenCalled();
     // A disabled row does not close the menu either.
+    // 日本語
+    // 無効な行はメニューも閉じない。
     expect(menuItem('composer-add-menu-plan')).not.toBeNull();
   });
 
+  // 【補足】zh-CN で Plan 行（無効理由を含む）が翻訳カタログの文言で表示されることを確認。
   it('localizes the Plan row, including the reason it is disabled', async () => {
     renderWith(baseProps({ plan: planControl({ disabled: true }) }), 'zh-CN');
     await openMenu();
     // Read from the catalog, so a literal in place of t() goes red.
+    // 日本語
+    // カタログから読む。こうしておけば t() の代わりに文字列リテラルを埋め込んだ場合にテストが失敗する。
     const zh = getTranslator('zh-CN');
     // The catalog oracle cannot see a key dropped from zh-CN: the translator
     // falls back to English on both sides. Pin that the keys are translated.
+    // 日本語
+    // カタログを基準にした検証では、zh-CN からキーが抜けたことを検出できない: 翻訳関数は
+    // 両側とも英語にフォールバックするからだ。そこでキーが実際に翻訳されていることを固定する。
     const en = getTranslator('en');
     for (const key of [
       'composerAdd.plan.label',
@@ -465,6 +529,7 @@ describe('AddMenu', () => {
     );
   });
 
+  // 【補足】Plan を選ぶとメニューが閉じ、onToggle が 1 回だけ呼ばれ、トリガーへフォーカスを戻さないことを確認。
   it('closes on a Plan choice and toggles once without refocusing the trigger', async () => {
     const onToggle = vi.fn();
     renderWith(baseProps({ plan: planControl({ onToggle }) }));
@@ -485,6 +550,7 @@ describe('AddMenu', () => {
     );
   });
 
+  // 【補足】機能がすべて利用可能なら 5 項目（ファイル・参照・拡張・MCP・スキル）が並び、空状態は出ないことを確認。
   it('lists all five items when capabilities are available', async () => {
     renderWith(
       baseProps({
@@ -505,6 +571,8 @@ describe('AddMenu', () => {
     expect(menuItem('composer-add-menu-empty')).toBeNull();
   });
 
+  // 【補足】「添付」を選ぶと隠し <input type="file"> 経由でファイルを選び、onAddFiles(files, 'attach') が呼ばれることを確認。
+  // jsdom では実際のファイル選択ダイアログは開けないので、files プロパティを defineProperty で差し込み change を発火する。
   it('picks files through the hidden input and reports them', async () => {
     const props = baseProps();
     renderWith(props);
@@ -529,6 +597,7 @@ describe('AddMenu', () => {
     expect(props.onAddFiles).toHaveBeenCalledWith([file], 'attach');
   });
 
+  // 【補足】「アップロード」（ワークスペースへ保存）は 'upload' として別ルートで通知されることを確認。
   it('routes the upload submenu choice separately', async () => {
     const props = baseProps({ uploadAvailable: true });
     renderWith(props);
@@ -552,6 +621,7 @@ describe('AddMenu', () => {
     expect(props.onAddFiles).toHaveBeenCalledWith([file], 'upload');
   });
 
+  // 【補足】ファイル選択中に機能が使えなくなったら、後から届いた選択結果を捨てることを確認。
   it('drops a pending attachment when its capability becomes unavailable', async () => {
     const props = baseProps();
     renderWith(props);
@@ -578,6 +648,8 @@ describe('AddMenu', () => {
     expect(props.onAddFiles).not.toHaveBeenCalled();
   });
 
+  // 【補足】availabilityKey が変わると保留中のピッカーを破棄して onFilePickerCancel を呼び、
+  // 新しいピッカーでもキャンセル処理が引き続き働くことを確認。
   it('replaces a pending picker and keeps cancel handling after availability changes', async () => {
     const props = baseProps({ availabilityKey: 'available' });
     renderWith(props);
@@ -614,6 +686,7 @@ describe('AddMenu', () => {
   });
 
   describe('reference-file submenu', () => {
+    // 【補足】参照ファイル（@path）サブメニュー。renderWithGlob は globWorkspace（ワークスペース内のファイル検索 API）を差し込む。
     function renderWithGlob(matches: string[]) {
       const globWorkspace = vi.fn(async () => ({ matches }));
       renderWith(
@@ -624,6 +697,8 @@ describe('AddMenu', () => {
       return globWorkspace;
     }
 
+    // 【補足】ルート一覧の読み込み中も検索欄がマウントされたままで、フォーカスを持ち、
+    // 親要素の onClick（エディタへのフォーカス移動）にクリックが漏れないことを確認。
     it('keeps the search input mounted while loading the root listing', async () => {
       const focusEditor = vi.fn(() => {
         container!.querySelector<HTMLElement>('[data-editor]')?.focus();
@@ -658,6 +733,7 @@ describe('AddMenu', () => {
       await settle();
     });
 
+    // 【補足】ホバーでサブメニューが開いた場合は検索欄にフォーカスを移さないことを確認（ポインター操作を邪魔しない）。
     it('does not focus the search input when the submenu opens on hover', async () => {
       renderWithGlob([]);
       await openMenu();
@@ -680,6 +756,8 @@ describe('AddMenu', () => {
       expect(document.activeElement).not.toBe(search);
     });
 
+    // 【補足】ルート一覧を表示し、フォルダを選ぶとメニューを閉じずにその中へ移動し、
+    // listDirectory が中断シグナル（AbortSignal）付きで呼ばれることを確認。
     it('shows the root listing and browses into folders without closing', async () => {
       const listDirectory = vi.fn(async (path: string) => ({
         kind: 'list' as const,
@@ -741,6 +819,8 @@ describe('AddMenu', () => {
       );
     });
 
+    // 【補足】検索語 "foo" が大文字小文字を区別しない glob（[fF][oO][oO]）に変換されて最大 50 件で検索され、
+    // 選んだファイルが "@src/foo.ts" の参照タグとして挿入され、フォーカスがエディタに戻ることを確認。
     it('searches the workspace and inserts a file reference on select', async () => {
       const globWorkspace = vi.fn(async () => ({ matches: ['src/foo.ts'] }));
       const props = baseProps({
@@ -783,6 +863,7 @@ describe('AddMenu', () => {
       );
     });
 
+    // 【補足】一致なしのときは「結果なし」の行を出すことを確認。
     it('shows a no-results row when nothing matches', async () => {
       renderWithGlob([]);
       await openMenu();
@@ -792,6 +873,7 @@ describe('AddMenu', () => {
       expect(menuItem('composer-add-menu-reference-file-item')).toBeNull();
     });
 
+    // 【補足】検索 API が失敗したら、空結果ではなく読み込みエラーを表示することを確認（console.warn は抑止）。
     it('shows a load error instead of an empty result', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       renderWith(
@@ -811,6 +893,7 @@ describe('AddMenu', () => {
   });
 
   describe('extensions submenu', () => {
+    // 【補足】有効な拡張機能だけを即時に一覧（検索欄なし）し、選ぶと "@ext:<name>" を挿入することを確認。
     it('lists enabled extensions immediately and inserts @ext: on select', async () => {
       const props = baseProps({
         getWorkspaceActions: () => ({
@@ -850,6 +933,7 @@ describe('AddMenu', () => {
       expect(tag.kind).toBe('extension');
     });
 
+    // 【補足】有効な拡張機能が無いときの空メッセージを確認。
     it('shows the empty message when no extension is enabled', async () => {
       renderWith(
         baseProps({
@@ -866,6 +950,7 @@ describe('AddMenu', () => {
       expect(empty!.textContent).toBe('No extensions are enabled');
     });
 
+    // 【補足】件数が多くても（51 件）絞り込まずに全件を表示することを確認。
     it('lists every enabled extension without a filter', async () => {
       renderWith(
         baseProps({
@@ -892,6 +977,7 @@ describe('AddMenu', () => {
   });
 
   describe('MCP submenu', () => {
+    // 【補足】リソースを持つサーバーでもリソース単位ではなくサーバー単位の参照（@mcp:<name>）を挿入することを確認。
     it('inserts a server-level reference even for servers with resources', async () => {
       const props = baseProps({
         getWorkspaceActions: () => ({
@@ -954,6 +1040,7 @@ describe('AddMenu', () => {
       expect(secondTag.kind).toBe('mcp');
     });
 
+    // 【補足】MCP サーバーも件数が多くても全件を表示することを確認。
     it('lists every MCP server without a filter', async () => {
       renderWith(
         baseProps({
@@ -982,6 +1069,8 @@ describe('AddMenu', () => {
   });
 
   describe('skills submenu', () => {
+    // 【補足】スキル一覧は遅延読み込み。メニューを開いただけでは要求せず、サブメニューを開いた時に
+    // onSkillsOpenChange(true) で読み込みを要求し、データ到着後もサブメニューが開いたままであることを確認。
     it('opens unloaded Skills and keeps the submenu open when data arrives', async () => {
       const onSkillsOpenChange = vi.fn();
       const props = baseProps({ onSkillsOpenChange, skillsLoading: true });
@@ -1005,6 +1094,7 @@ describe('AddMenu', () => {
       expect(onSkillsOpenChange).toHaveBeenLastCalledWith(true);
     });
 
+    // 【補足】カタログを要求する前（skillsLoaded: false）は「結果なし」を表示しないことを確認（誤った空表示の防止）。
     it('shows no empty-state text before the catalog is requested', async () => {
       const props = baseProps({
         onSkillsOpenChange: vi.fn(),
@@ -1021,6 +1111,7 @@ describe('AddMenu', () => {
       expect(portalRoot?.textContent).toContain('No results');
     });
 
+    // 【補足】スキルを選ぶと "/review" を入力欄の先頭に挿入する onPrependSkill が呼ばれ、フォーカスがエディタへ戻ることを確認。
     it('lists skills and prepends the invocation on select', async () => {
       const props = baseProps({
         skills: [
@@ -1057,6 +1148,7 @@ describe('AddMenu', () => {
       );
     });
 
+    // 【補足】スキルが 0 件ならスキル項目を無効化することを確認。
     it('disables the skills entry when there are no skills', async () => {
       renderWith(baseProps({ skills: [] }));
       await openMenu();
@@ -1068,6 +1160,7 @@ describe('AddMenu', () => {
 });
 
 describe('mobile AddMenu', () => {
+  // 【補足】モバイル版（下部ドロワー）用の既定プロップと、ラベルまたは aria-label でボタンを押すヘルパー。
   function mobileProps(overrides: Partial<AddMenuProps> = {}) {
     return baseProps({
       mobileActions: {
@@ -1090,6 +1183,7 @@ describe('mobile AddMenu', () => {
     });
     await settle();
   }
+  // 【補足】シンプルモードで機能が無いときは理由（空状態）を表示し、次に開いたときには新たに使えるようになった機能を見つけることを確認。
   it.each(['en', 'zh-CN'] as const)(
     'explains unavailable simple actions in %s and discovers them on the next open',
     async (language) => {
@@ -1117,6 +1211,7 @@ describe('mobile AddMenu', () => {
       expect(menuItem('composer-add-menu-reference-file')).not.toBeNull();
     },
   );
+  // 【補足】モバイルではスコープされた下部ドロワーを使い、参照検索と「戻る」「閉じる」が動くことを確認。
   it('uses the scoped bottom drawer and supports reference search and back', async () => {
     const props = mobileProps({
       getWorkspaceActions: () => ({
@@ -1141,6 +1236,9 @@ describe('mobile AddMenu', () => {
     ).toBeNull();
     expect(props.onInsertReference).not.toHaveBeenCalled();
   });
+  // 【補足】写真・撮影・ファイル添付・アップロードの各ボタンが、<input type="file"> の accept / capture /
+  // multiple を正しく設定してピッカーを開き、選択結果を正しい宛先（attach / upload）へ渡すことを確認。
+  // 事前に accept 等へ別の値を入れておき、毎回上書きされることを確かめている。
   it.each([
     ['Photos', 'image/*', null, 'attach'],
     ['Take photo', 'image/*', 'environment', 'attach'],
@@ -1176,6 +1274,7 @@ describe('mobile AddMenu', () => {
       expect(props.onAddFiles).toHaveBeenCalledWith([file], destination);
     },
   );
+  // 【補足】モバイルでもスキルカタログの読み込み前は空表示せず、読み込み中→結果なしと遷移することを確認。
   it('waits for the mobile skills catalog before announcing an empty result', async () => {
     const props = mobileProps({
       skills: [],
@@ -1196,6 +1295,7 @@ describe('mobile AddMenu', () => {
     );
   });
 
+  // 【補足】シェルモード中はスラッシュコマンドを挿入する導線を出さないことを確認（シェルに / コマンドは送れないため）。
   it.each([false, true])(
     'does not insert slash commands in shell mode (commandsOnly=%s)',
     async (commandsOnly) => {
@@ -1217,6 +1317,8 @@ describe('mobile AddMenu', () => {
     },
   );
 
+  // 【補足】コマンドのメタ情報（表示名・セクション・優先度・引数ヒント）と並び順を保ち、
+  // 検索語の前後空白と先頭の / を正規化し、説明文でも検索できることを確認。
   it('preserves command metadata, ordering, slash normalization and description search', async () => {
     const props = mobileProps();
     props.mobileActions!.commands = [
@@ -1264,6 +1366,8 @@ describe('mobile AddMenu', () => {
     expect(props.onPrependSkill).toHaveBeenCalledExactlyOnceWith('/goal');
   });
 
+  // 【補足】参照の挿入はドロワーがフォーカスを手放した（閉じた）後に行うことを確認。
+  // コールバック内でドロワーが既に消えていることを assert している。
   it('inserts a mobile reference only after the drawer releases focus', async () => {
     const props = mobileProps({
       getWorkspaceActions: () => ({
@@ -1289,6 +1393,7 @@ describe('mobile AddMenu', () => {
     );
   });
 
+  // 【補足】シェルモードの切り替えも、ドロワーを閉じてから行うことを確認。
   it.each([false, true])(
     'closes before toggling shell from shellMode=%s',
     async (shellMode) => {
@@ -1307,6 +1412,7 @@ describe('mobile AddMenu', () => {
     },
   );
 
+  // 【補足】選んだコマンドを挿入用の経路（onPrependSkill）で先頭に付け、ドロワーを閉じることを確認。
   it('prefixes a selected command through the insertion lane and closes', async () => {
     const props = mobileProps();
     renderWith(props);
@@ -1322,6 +1428,7 @@ describe('mobile AddMenu', () => {
       portalRoot!.querySelector('[data-web-shell-mobile-add-menu]'),
     ).toBeNull();
   });
+  // 【補足】ライブ音声（Live Voice）の行がアイコン付きのタイル行で、ドロワーを閉じてから開くことを確認。
   it('opens live voice from a tiled row after closing the drawer', async () => {
     const props = mobileProps();
     const onLiveVoice = vi.fn(() => {
@@ -1342,6 +1449,7 @@ describe('mobile AddMenu', () => {
     expect(onLiveVoice).toHaveBeenCalledOnce();
   });
 
+  // 【補足】モバイルの Plan 行も無効理由を含めて各言語で表示され、無効時は押せないことを確認。
   it.each(['en', 'zh-CN'] as const)(
     'localizes the busy mobile Plan row in %s',
     async (language) => {
@@ -1366,6 +1474,7 @@ describe('mobile AddMenu', () => {
     },
   );
 
+  // 【補足】Plan の切り替えは 1 回だけ行われ、入力履歴（history）の通知もドロワーを閉じた後であることを確認。
   it('toggles Plan once and notifies history only after closing', async () => {
     const onToggle = vi.fn();
     const props = mobileProps({
@@ -1389,7 +1498,9 @@ describe('mobile AddMenu', () => {
   });
 });
 
+// 【補足】BTW（by the way: 実行中のタスクを中断せずに一時的な質問をする /btw コマンド）の項目のテスト。
 describe('AddMenu BTW entry', () => {
+  // 【補足】各言語で BTW の名前・説明・/btw が表示されることを確認。
   it.each(['en', 'zh-CN'] as const)('explains BTW in %s', async (language) => {
     const t = getTranslator(language);
     const props = baseProps({ btw: { onSelect: vi.fn() } });
@@ -1401,6 +1512,7 @@ describe('AddMenu BTW entry', () => {
     expect(item.textContent).toContain('/btw');
   });
 
+  // 【補足】モバイルでも BTW の操作はドロワーがフォーカスを手放した後に実行されることを確認。
   it('runs the mobile action after the drawer releases focus', async () => {
     const onSelect = vi.fn(() => {
       expect(

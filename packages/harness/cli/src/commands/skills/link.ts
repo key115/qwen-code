@@ -14,12 +14,18 @@ import {
   type SkillScope,
 } from './scope.js';
 
+// 【補足】このファイルの役割: `qwen skills link <path> [--scope] [--consent]` の実装。
+// ローカルのスキルをコピーせずリンク（参照）として登録するため、元ファイルの変更が即座に反映される。
+// スキル開発中の利用を想定したコマンド。skills/index.ts の createSkillsCommand() から登録される。
+// 実処理は utils/skillUtils.ts の linkSkill()、同意確認は utils/skillConsent.ts。
+
 interface LinkArgs {
   path: string;
   scope?: SkillScope;
   consent?: boolean;
 }
 
+// 【補足】link コマンドの本体。install.ts の handleInstall() と同じく、同意コールバックを渡して実行する。
 export async function handleLink(args: LinkArgs) {
   const {
     requestConsentNonInteractive,
@@ -28,12 +34,15 @@ export async function handleLink(args: LinkArgs) {
   const { linkSkill } = await import('../../utils/skillUtils.js');
 
   try {
+    // 【補足】分割代入（destructuring）の `scope = 'user'` は、値が undefined のときだけ使われる既定値。
     const { scope = 'user', consent } = args;
 
     await linkSkill(
       args.path,
       scope,
       (msg) => coreEvents.emitFeedback('info', msg),
+      // 【補足】同意コールバック。skillsConsentString() の第 4 引数 true はリンク用の文面にする指定と思われる【推測】。
+      // `--consent` 指定時は内容を表示して自動承認、未指定時は [Y/n] で確認する。
       async (skills, targetDir) => {
         const consentString = await skillsConsentString(
           skills,

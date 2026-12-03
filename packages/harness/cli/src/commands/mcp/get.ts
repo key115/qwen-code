@@ -8,6 +8,10 @@
 import chalk from 'chalk';
 // File for 'qwen mcp get' command
 // 'qwen mcp get' コマンドの実装。
+// 【補足】このファイルの役割: `qwen mcp get <name> [-s scope] [--json]` を定義し、1 つの MCP サーバーの
+// 設定場所・接続状態・設定内容を表示する。サーバーの検索部分 resolveMcpServerForCommand() は
+// plugin-commands.ts から外部製品にも公開される。接続状態の確認は mcp/list.ts の getServerStatus() を使う。
+// 登録元は mcp/index.ts の createMcpCommand()。
 import type { McpCommandOptions } from './options.js';
 import { Command, Option } from '@commander-js/extra-typings';
 import {
@@ -27,6 +31,9 @@ type Scope = 'user' | 'local' | 'project';
 // まずローカルの個別指定を探し、次にプロジェクト（.mcp.json）、最後にユーザー設定を探す。
 const SEARCH_ORDER: readonly Scope[] = ['local', 'project', 'user'] as const;
 
+// 【補足】`readonly Scope[]` は変更不可の配列型。`as const` はリテラルを読み取り専用として固定する指定
+// （ここでは型注釈があるので実質的な効果は小さい）。
+// 以下 scopeLabel() / statusToText() は表示用の文字列変換だけを行う。
 function scopeLabel(scope: Scope): string {
   switch (scope) {
     case 'local':
@@ -55,6 +62,8 @@ async function statusToText(
       return `${chalk.gray('○')} Disabled`;
     case MCPServerStatus.DISCONNECTED:
     default:
+      // 【補足】mcpServerRequiresOAuth は core 側が「OAuth 認証が必要と判明したサーバー名」を記録する Map（キーがサーバー名）。
+      // 接続確認（getServerStatus）の途中で認証要求を検出すると登録されるため、切断の理由を区別して表示できる。
       if (mcpServerRequiresOAuth.has(serverName)) {
         return `${chalk.yellow('🔑')} Needs authentication`;
       }
@@ -62,6 +71,11 @@ async function statusToText(
   }
 }
 
+// 【補足】人が読む形式の概要を stdout に出力する。表示前に getServerStatus() で実際に接続を試すため、
+// stdio サーバーでは（信頼済みワークスペースなら）コマンドが起動される点に注意。
+// type が未設定の場合は command の有無で stdio / http を推定する。
+// URL とヘッダー値は expandMcpEnvVars() で ${VAR} 形式の環境変数を展開してから表示する
+// （そのため環境変数に入れたトークンなどの値も画面に出る）。
 async function printSummary(
   name: string,
   scope: Scope,
@@ -127,6 +141,7 @@ async function printSummary(
   process.stdout.write(`${lines.join('\n')}\n`);
 }
 
+// 【補足】--json 指定時は、保存されている生の設定（環境変数未展開・接続確認なし）を JSON で出力する。
 function printJson(name: string, server: MCPServerConfig): void {
   process.stdout.write(`${JSON.stringify({ [name]: server }, null, 2)}\n`);
 }
@@ -140,6 +155,13 @@ export interface ResolvedMcpServer {
   readonly isTrusted: boolean;
 }
 
+// 【補足】サーバー名から、どのスコープのどのファイルに定義されているかを解決する。
+// 1. restoreLoadedEnvironment() で .env 由来の環境変数を読み込み元の選択に合わせて戻す。
+// 2. CliSettingsService で user / project / local の各設定と、マージ結果・信頼状態を読み込む。
+//    読み込みエラーは警告ログに出すだけで続行する。
+// 3. -s 指定があればそのスコープだけ、なければ SEARCH_ORDER の順に探し、最初に見つかったものを返す。
+//    project スコープはプロジェクト設定の mcpServers に .mcp.json の内容を重ねて（同名は .mcp.json 優先）探す。
+// 見つからなければ undefined（例外ではない）。
 export async function resolveMcpServerForCommand(
   name: string,
   options: {
@@ -227,6 +249,13 @@ async function getMcpServer(
   );
 }
 
+// 【補足】`--setting-sources` は親コマンド側のグローバルオプションなので optsWithGlobals() で取得する。
+// カンマ区切りや複数指定を展開し、user/project/local 以外の値は捨てる。
+// `.filter((value): value is SettingSource => ...)` は型ガード付きの filter で、結果の配列型を
+// string[] から SettingSource[] に絞り込む（Java にはない、TypeScript の型推論のための書き方）。
+// 【注意: 実装との差異】description は「最終的に有効な設定（final effective configuration）の概要」と
+// 説明しているが、実装はマージ結果ではなく最初に見つかったスコープの定義を表示する
+// （resolveMcpServerForCommand 内の英語コメントのとおり）。
 export function createGetCommand(commandOptions: McpCommandOptions = {}) {
   return new Command('get')
     .description(

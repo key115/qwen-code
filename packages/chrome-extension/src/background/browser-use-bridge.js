@@ -4,39 +4,70 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Browser Use（AI エージェントによるブラウザ操作）の拡張機能側中継（relay）。
+// ネイティブメッセージング（Native Messaging）でローカルのネイティブホスト `com.qwen.browser_use`
+// （packages/browser-use/src/bridge/native-host/）と接続し、バックエンドから届く要求
+// （session.open/close, tabs.create/attach/detach/release/close, tabs.query*, history.query, cdp.send 等）を
+// chrome.tabs / chrome.debugger / chrome.history / chrome.tabGroups API で実行して応答を返す。
+// 逆方向には、アタッチ中タブの CDP イベントや拡張側のライフサイクル通知を postEvent() で送る。
+// 主な状態: どのタブをどの Browser Use セッションが所有しているか（tabOwners）、デバッガのアタッチ状況、
+// エージェントが開いたタブ（agentOwnedTabs）、タブグループ化、派生タブ（クリック等で開いたポップアップ）の追跡。
+// MV3 のサービスワーカーは再起動されうるため、所有関係は chrome.storage.session に保存し起動時に restoreState() で回収する。
+// 読み込み元: ./service-worker.ts の副作用 import（`import './browser-use-bridge.js'`）。トップレベルでリスナー登録と接続を行う。
+// テスト: ./browser-use-bridge.integration.test.ts, ./browser-use-bridge.lifecycle.test.ts。
+// JS ファイルだが `// @ts-check` と JSDoc の `@type`/`@param` により tsc（tsconfig.browser-use-bridge.json）で型検査される。
+// 次の 2 行: `@ts-check` は JS ファイルの型検査を有効にする指示、`global` は ESLint 向けのグローバル変数宣言。
 // @ts-check
 /* global atob, chrome, clearTimeout, crypto, setTimeout, TextDecoder, TextEncoder */
 
 // Must match CHROME_NATIVE_HOST_NAME in packages/browser-use (protocol 3).
+// packages/browser-use の CHROME_NATIVE_HOST_NAME（プロトコル 3）と一致させること。
+// 【補足】MAX_BRIDGE_FRAME_BYTES は 1 フレームの上限 16 MiB。超えるとネイティブホストが終了するため送信前に検査する。
 const NATIVE_HOST = 'com.qwen.browser_use';
 const PROTOCOL_VERSION = 3;
 const MAX_BRIDGE_FRAME_BYTES = 16 * 1024 * 1024;
+// 【補足】以下はモジュール全体で共有する状態（多くはタブ ID をキーにする）。`@type` は JSDoc による型注釈で、@ts-check 下で TS の型として扱われる。
+// chrome.debugger をアタッチ済みのタブ
 /** @type {Set<number>} */
 const attachedTabs = new Set();
+// タブごとのアタッチ/デタッチ操作の直列化キュー（runTabOperation 参照）
 /** @type {Map<number, Promise<void>>} */
 const tabOperations = new Map();
+// 派生タブ → それを開いた元タブ
 /** @type {Map<number, number>} */
 const derivedTabParents = new Map();
+// エージェントが作成した（または派生した）タブ。正常終了時に閉じてよいタブ
 /** @type {Set<number>} */
 const agentOwnedTabs = new Set();
+// セッション用タブグループに入れて管理しているタブ
 /** @type {Set<number>} */
 const managedTabs = new Set();
+// Browser Use セッション ID → セッション
 /** @type {Map<string, ReturnType<typeof newSession>>} */
 const sessions = new Map();
+// タブ → 所有セッション
 /** @type {Map<number, ReturnType<typeof newSession>>} */
 const tabOwners = new Map();
+// タブごとの実行中操作（後始末時に完了を待つ）
 /** @type {Map<number, Set<Promise<unknown>>>} */
 const tabWork = new Map();
+// 所有権の解放処理中のタブ
 /** @type {Set<number>} */
 const releasingTabs = new Set();
+// エージェントカーソル表示用の新規ドキュメントスクリプト ID
 /** @type {Map<number, string>} */
 const overlayScriptIds = new Map();
+// 派生タブとして認める時間窓（開始・終了時刻）
 /** @type {Map<number, { start: number, end: number }>} */
 const derivedTabDeadlines = new Map();
+// 全セッションの実行中要求
 /** @type {Set<Promise<unknown>>} */
 const inFlightDispatches = new Set();
+// 分割受信中のネイティブメッセージ（チャンク ID → 断片と受信数）
 /** @type {Map<string, { chunks: (Uint8Array | undefined)[], received: number }>} */
 const nativeMessageChunks = new Map();
+// 【補足】時間・名前の定数: 派生タブ判定の窓 2.5 秒、切断時の後始末待ち上限 250ms、後始末の再試行間隔 1 秒、
+// タブを閉じる待ち上限 5 秒、再接続用アラーム名、チャンクメッセージの type、最大チャンク数、既定のグループ名。
 const DERIVED_TAB_WINDOW_MS = 2_500;
 const DISCONNECT_DRAIN_MS = 250;
 const CLEANUP_RETRY_MS = 1_000;
@@ -48,7 +79,15 @@ const DEFAULT_SESSION_NAME = 'Qwen Browser';
 // The SDK's userTabInfo schema (packages/browser-use/src/core/schemas.ts)
 // caps title and url at 20 000 characters, and claimTab compares the listed
 // object back by equality, so the relay must never emit a longer value.
+//
+// 日本語
+// SDK の userTabInfo スキーマ（packages/browser-use/src/core/schemas.ts）はタイトルと URL を
+// 20,000 文字に制限しており、claimTab は一覧で得たオブジェクトを等価比較で照合するので、
+// 中継側は決してそれより長い値を出してはならない。
 const MAX_TAB_TEXT_LENGTH = 20_000;
+// 【補足】AGENT_OVERLAY_BOOTSTRAP はページ内で実行する JS ソース文字列。Shadow DOM で「Qwen」ラベル付きの
+// 青いカーソルを最前面に描き、globalThis.__qwenBrowserOverlay に move()/destroy() を持つコントローラーを置く。
+// エージェントのマウス操作位置をユーザーに見せるための演出で、2.5 秒操作がなければ自動で消える。
 const AGENT_OVERLAY_GLOBAL = '__qwenBrowserOverlay';
 const AGENT_OVERLAY_BOOTSTRAP = `(() => {
   const globalName = "${AGENT_OVERLAY_GLOBAL}";
@@ -106,12 +145,18 @@ const AGENT_OVERLAY_BOOTSTRAP = `(() => {
   Object.defineProperty(globalThis, globalName, { value: controller, configurable: true });
 })();`;
 
+// 【補足】nativePort: ネイティブホストとの接続ポート、connecting: 接続処理中フラグ、
+// persistence: storage 保存の直列化チェーン、connectionGeneration: 接続世代（切断のたびに増え、古い世代の要求を無効化する）。
 /** @type {chrome.runtime.Port | undefined} */
 let nativePort;
 let connecting = false;
 let persistence = Promise.resolve();
 let connectionGeneration = 0;
 
+// 【補足】Browser Use セッションの状態オブジェクトを作る。戻り値の型は `ReturnType<typeof newSession>` として各所の JSDoc で参照される。
+// generation に現在の接続世代を記録し、isActiveGeneration() で「まだ有効か」を判定する。
+// groups: ウィンドウ ID → タブグループ ID、inFlight: 実行中の操作、reason: 終了理由、
+// cleanup: タブごとの後始末 Promise、retries: 後始末再試行タイマー。
 /** @param {string} id */
 function newSession(id) {
   return {
@@ -130,8 +175,12 @@ function newSession(id) {
   };
 }
 
+// 【補足】サービスワーカー起動時に chrome.storage.session から前回の所有タブを読み戻す。
+// 前回のセッションはもう存在しないので、まだ開いているタブを非アクティブな「回収用セッション」に割り当て、
+// cleanupSessionTabs() でデバッガのデタッチやグループ解除を行う（ワーカー再起動でタブが取り残されるのを防ぐ）。
 async function restoreState() {
   const stored =
+    // storage の値は型が不明なので、JSDoc のキャスト（`/** @type {T} */ (式)`、Java のキャストに相当）で形を指定する。
     /** @type {{agentOwnedTabs?: number[], managedTabs?: number[], tabOwners?: [number, string][]}} */ (
       await chrome.storage.session.get([
         'agentOwnedTabs',
@@ -160,6 +209,8 @@ async function restoreState() {
   await settleWithin([cleanupSessionTabs(recovery)], DISCONNECT_DRAIN_MS);
 }
 
+// 【補足】所有関係を chrome.storage.session に保存する。persistence に Promise をつないで書き込みを直列化し、
+// 古い内容が新しい内容を上書きする順序逆転を防ぐ（前回の失敗は catch で無視して次を実行）。
 function persistState() {
   const operation = persistence
     .catch(() => undefined)
@@ -175,6 +226,9 @@ function persistState() {
   return operation;
 }
 
+// 【補足】実行中の操作をセッション・タブ・全体の集合に登録し、完了（成功/失敗問わず）時に外す。
+// タブの最後の操作が終わったとき、そのタブがアタッチも管理もされていなければ所有権を自動で手放す。
+// セッションが既に閉じていれば、残りのタブの後始末を再度試みる。
 /** @param {ReturnType<typeof newSession>} session
  * @param {Promise<unknown>} operation
  * @param {number} [tabId] */
@@ -210,6 +264,8 @@ function trackOperation(session, operation, tabId) {
   return operation;
 }
 
+// 【補足】タブの所有権をセッションに予約する。他セッションが所有していれば TAB_OWNERSHIP_CONFLICT。
+// 戻り値は「新たに所有したか」（true なら呼び出し側で persistState() する）。
 /** @param {number} tabId
  * @param {ReturnType<typeof newSession>} session */
 function reserveTab(tabId, session) {
@@ -224,6 +280,7 @@ function reserveTab(tabId, session) {
   return owner === undefined;
 }
 
+// 【補足】タブがこのセッションの所有であることを確認する（未所有なら TAB_NOT_OWNED、他人なら TAB_OWNERSHIP_CONFLICT）。
 /** @param {number} tabId
  * @param {ReturnType<typeof newSession>} session */
 function assertOwner(tabId, session) {
@@ -236,6 +293,7 @@ function assertOwner(tabId, session) {
     );
 }
 
+// 【補足】所有確認に加え、所有権の解放処理中でないことも確認する（操作直前に呼ぶ）。
 /** @param {number} tabId
  * @param {ReturnType<typeof newSession>} session */
 function assertUsableTab(tabId, session) {
@@ -247,6 +305,9 @@ function assertUsableTab(tabId, session) {
     );
 }
 
+// 【補足】セッションを閉じる。reason が 'graceful'（正常終了）ならエージェントが開いたタブを閉じ、
+// 'disconnected'（切断）ならタブは閉じずにデバッガを外して解放するだけ（cleanupTab の mode='session' 参照）。
+// 後始末は最大 DISCONNECT_DRAIN_MS だけ待ち、残りはバックグラウンドで続行させる。
 /** @param {ReturnType<typeof newSession>} session
  * @param {'graceful'|'disconnected'} reason */
 async function closeSession(session, reason) {
@@ -256,11 +317,14 @@ async function closeSession(session, reason) {
   }
   // A pending retry would otherwise outlive the session and repeat its
   // original mode, closing a page this reason no longer permits.
+  // 保留中の再試行が残っていると、セッションより長生きして元のモードで再実行され、
+  // この終了理由ではもう許されないページを閉じてしまう。
   for (const timer of session.retries.values()) clearTimeout(timer);
   session.retries.clear();
   await settleWithin([cleanupSessionTabs(session)], DISCONNECT_DRAIN_MS);
 }
 
+// 【補足】セッションが所有する全タブを後始末し、可能ならセッション自体を sessions から削除する。
 /** @param {ReturnType<typeof newSession>} session */
 async function cleanupSessionTabs(session) {
   await Promise.allSettled(
@@ -271,6 +335,7 @@ async function cleanupSessionTabs(session) {
   reclaimSession(session);
 }
 
+// 【補足】非アクティブで、実行中の操作も所有タブも無いセッションを sessions マップから削除する（メモリ回収）。
 /** @param {ReturnType<typeof newSession>} session */
 function reclaimSession(session) {
   if (
@@ -282,6 +347,13 @@ function reclaimSession(session) {
     sessions.delete(session.id);
 }
 
+// 【補足】1 つのタブの所有権を手放す後始末。mode: 'release'=解放のみ、'close'=タブを閉じる、
+// 'session'=セッション終了に伴う処理（正常終了かつエージェントが開いたタブなら閉じる）。手順:
+//   1. 同じタブの後始末が進行中ならその Promise を返す（多重実行防止）。releasingTabs に登録。
+//   2. 閉じる場合は removeTab()。閉じられたら所有情報を忘れる。
+//   3. 閉じない（閉じられなかった）場合はデバッガをデタッチし、実行中の操作を待ち、管理タブならグループ解除。
+//   4. 状態を保存。閉じるはずが閉じられなかった（「サイトを離れますか?」ダイアログ等）なら detached イベントを送りエラー。
+//   5. 失敗時は CLEANUP_RETRY_MS 後に再試行タイマーをセットする。
 /** @param {ReturnType<typeof newSession>} session
  * @param {number} tabId
  * @param {'release'|'close'|'session'} mode */
@@ -304,12 +376,16 @@ function cleanupTab(session, tabId, mode) {
     } else {
       // Detach terminates renderer work blocked by a modal dialog. Only the
       // attachment queue must finish before it, not those renderer commands.
+      // デタッチすると、モーダルダイアログで止まっているレンダラーの処理も終了する。デタッチ前に
+      // 完了を待つ必要があるのはアタッチ操作のキューだけで、それらのレンダラーコマンドではない。
       await runTabOperation(tabId, () => detachDebugger(tabId));
       await Promise.allSettled([...prior, ...(tabWork.get(tabId) || [])]);
       if (tabOwners.get(tabId) !== session) return;
       if (managedTabs.has(tabId)) {
         // Chrome versions that cannot group a popup window's tabs reject every
         // ungroup there, which would retry forever; ungroup only grouped tabs.
+        // ポップアップウィンドウのタブをグループ化できない Chrome では、そこでのグループ解除がすべて
+        // 拒否され永久に再試行してしまう。グループに入っているタブだけを解除する。
         const tab = await chrome.tabs.get(tabId);
         if (tab.groupId >= 0) await chrome.tabs.ungroup(tabId);
       }
@@ -318,6 +394,7 @@ function cleanupTab(session, tabId, mode) {
     await persistState();
     if (close && !closed) {
       // The owner's runtime drops a detached tab, as after user cancellation.
+      // 所有側のランタイムは、ユーザーがキャンセルした後と同様にデタッチされたタブを破棄する。
       postEvent(
         tabId,
         'qwenBrowser.detached',
@@ -357,6 +434,12 @@ function cleanupTab(session, tabId, mode) {
  * chrome.tabs.remove settles only once the page is destroyed, which a
  * "Leave site?" prompt postpones until the user answers and "Stay" prevents
  * forever. Resolves false when Chrome still keeps the tab after the wait.
+ *
+ * 日本語
+ * chrome.tabs.remove はページが破棄されて初めて完了するが、「サイトを離れますか?」ダイアログは
+ * ユーザーが答えるまでそれを遅らせ、「このページに留まる」を選ぶと永久に完了しない。
+ * 待機後も Chrome がタブを残していれば false で解決する。
+ * 【補足】Promise.race でタブ削除と TAB_REMOVE_WAIT_MS のタイマーを競争させる。既に無いタブは削除済み（true）扱い。
  * @param {number} tabId
  */
 async function removeTab(tabId) {
@@ -377,6 +460,12 @@ async function removeTab(tabId) {
   return removed;
 }
 
+// 【補足】ネイティブホストに接続する（既に接続中/接続処理中なら何もしない）。手順:
+//   1. 拡張インスタンス ID（browserUseInstanceId）を storage.local から読み、無効なら UUID を生成して保存。
+//   2. chrome.runtime.connectNative() でポートを開き、接続世代を進める。
+//   3. onMessage で handleNativeMessage へ、onDisconnect で disconnected() へつなぐ。
+//   4. hello メッセージ（プロトコルバージョン・拡張 ID・インスタンス ID）を送る。
+// 切断時はセッション状態を後始末してから再接続アラームを設定する（失敗時も同様）。
 async function connectNative() {
   if (nativePort || connecting) return;
   connecting = true;
@@ -394,6 +483,8 @@ async function connectNative() {
   };
   // Unlike the /cdp path, a live Native Messaging port keeps the MV3 worker
   // alive on every supported Chrome version.
+  // /cdp 経路と違い、生きている Native Messaging ポートは、サポート対象のどの Chrome バージョンでも
+  // MV3 ワーカーを生かし続ける（そのためここでは独自のキープアライブは不要）。
   try {
     const stored = await chrome.storage.local.get('browserUseInstanceId');
     const extensionInstanceId =
@@ -436,10 +527,12 @@ async function connectNative() {
   }
 }
 
+// 【補足】30 秒（0.5 分）後に再接続アラームを発火させる。chrome.alarms はワーカーが眠っていても起こしてくれる。
 function scheduleReconnect() {
   void chrome.alarms.create(RECONNECT_ALARM, { delayInMinutes: 0.5 });
 }
 
+// 【補足】バックエンド切断時に分割受信中のメッセージを捨て、全セッションを 'disconnected' として閉じる。
 async function cleanupBackendState() {
   nativeMessageChunks.clear();
   await Promise.allSettled(
@@ -449,6 +542,7 @@ async function cleanupBackendState() {
   );
 }
 
+// 【補足】operations の完了を待つが、timeoutMs を過ぎたら待つのをやめる（操作自体は中断しない）。
 /**
  * @param {Promise<unknown>[]} operations
  * @param {number} timeoutMs
@@ -465,6 +559,12 @@ async function settleWithin(operations, timeoutMs) {
   if (timer !== undefined) clearTimeout(timer);
 }
 
+// 【補足】ネイティブホストからの受信メッセージを処理する。Native Messaging はホスト → 拡張方向に
+// 1 メッセージ 1 MB の上限があるため、大きな JSON はネイティブ側で base64 の断片（type=qwen.browser.chunk）に
+// 分割されて届く（packages/browser-use/src/bridge/native-host/native-messaging-output.ts）。
+// 手順: チャンク以外はそのまま handleBridgeMessage へ。チャンクなら形式を厳密に検証し（不正なら黙って捨てる）、
+// base64 → バイト列に復号して蓄積、全断片が揃ったら連結して UTF-8 → JSON にパースし handleBridgeMessage へ渡す。
+// 断片の数が食い違う・同じ index が重複する場合はそのメッセージ全体を破棄する。
 /**
  * @param {chrome.runtime.Port} port
  * @param {unknown} message
@@ -547,6 +647,9 @@ async function handleNativeMessage(port, message, generation) {
 // Browser → backend push channel: CDP events for attached tabs and extension
 // lifecycle notices. The backend keeps bounded per-tab buffers; nothing is
 // stored here.
+// ブラウザ → バックエンドへのプッシュ経路: アタッチ中タブの CDP イベントと拡張機能の
+// ライフサイクル通知。バックエンド側がタブごとに上限付きのバッファを持ち、ここでは何も保存しない。
+// 【補足】owner（所有セッション）が無いタブのイベントは送らない。sessionId は子ターゲット（別プロセス iframe 等）用。
 /**
  * @param {number} tabId
  * @param {string} method
@@ -574,24 +677,35 @@ function postEvent(
     };
     // The Host shuts down on an oversized frame, which disconnects every
     // session of the profile, so page content must not be able to send one.
+    // 大きすぎるフレームを受けるとホストが終了し、そのプロファイルの全セッションが切断されるので、
+    // ページの内容（巨大な CDP イベント等）でそれを送れてしまってはならない。
     if (exceedsBridgeFrame(event)) return;
     nativePort.postMessage(event);
   } catch {
     // The port may be closing. The backend invalidates the current session,
     // and a new Browser Use runtime establishes fresh event subscriptions.
+    // ポートが閉じかけている可能性がある。バックエンドは現在のセッションを無効化し、
+    // 新しい Browser Use ランタイムがイベント購読を張り直す。
   }
 }
 
+// 【補足】メッセージを JSON 化したときに 16 MiB を超えるかを判定する。
 /** @param {unknown} message */
 function exceedsBridgeFrame(message) {
   const text = JSON.stringify(message);
   // UTF-8 takes at most three bytes per UTF-16 code unit.
+  // UTF-8 は UTF-16 のコード単位 1 つにつき最大 3 バイト。
+  // 【補足】そのため「文字数×3 が上限以下」なら確実に収まり、高コストな TextEncoder での実測を省略できる。
   return (
     text.length * 3 > MAX_BRIDGE_FRAME_BYTES &&
     new TextEncoder().encode(text).byteLength > MAX_BRIDGE_FRAME_BYTES
   );
 }
 
+// 【補足】1 つの要求（type='request'）を処理して応答（type='response'）を返す。
+// 古いポートや古い接続世代のメッセージは無視する。形式不正のメッセージも黙って捨てる。
+// dispatch() の結果を ok:true で、例外は normalizeError() で {code, message} に変換し ok:false で返す。
+// 応答が 16 MiB を超える場合は送らずにエラー応答に切り替える。
 /**
  * @param {chrome.runtime.Port} port
  * @param {unknown} message
@@ -653,6 +767,12 @@ async function handleBridgeMessage(port, message, generation) {
   }
 }
 
+// 【補足】要求メソッドの振り分け（第 1 段）。セッション単位の処理をここで行う:
+//   - session.open: セッションを新規登録、session.close: 指定理由でセッションを閉じる。
+//   - 未登録セッションは STALE_BROWSER_SESSION、接続世代が古ければ切断エラー。
+//   - 解放処理中のタブへの要求は拒否（ただし所有者自身による release/close は許可）。
+//   - tabs.release / tabs.close は cleanupTab() で処理。それ以外は dispatchSession() へ。
+// 結果は trackOperation() で実行中操作として登録してから待つ。
 /**
  * @param {string} method
  * @param {Record<string, unknown>} params
@@ -707,6 +827,8 @@ async function dispatch(method, params = {}, browserSessionId) {
     if (!tabOwners.has(tabId)) {
       // Ownership of an idle, detached claim lapses on its own, and a
       // background cleanup retry can win; the postcondition already holds.
+      // アイドルでデタッチ済みの所有権は自然に失効し、バックグラウンドの後始末の再試行が
+      // 先に完了することもある。その場合「解放済み」という事後条件は既に満たされている。
       if (method === 'tabs.release') return null;
       await chrome.tabs.get(tabId).catch(() => {
         throw bridgeError('STALE_TAB', 'The Chrome tab no longer exists');
@@ -729,6 +851,11 @@ async function dispatch(method, params = {}, browserSessionId) {
   return await trackOperation(session, operation, tabId);
 }
 
+// 【補足】セッションが有効な状態での個別メソッド処理（第 2 段）。引数名 generation はセッションオブジェクトを指す。
+//   ping: 疎通確認、session.name: タブグループ名の変更、tabs.queryOpen/queryDerived: タブ一覧、
+//   history.query: 閲覧履歴検索、tabs.create: 新規タブ作成＋グループ化＋アタッチ、tabs.get: タブ情報、
+//   tabs.attach: 既存タブの所有権取得＋アタッチ、tabs.detach: デバッガのデタッチ、
+//   cdp.send: 所有タブへの CDP コマンド転送（エージェントのブラウザ操作の本体）。
 /** @param {string} method
  * @param {Record<string, unknown>} params
  * @param {ReturnType<typeof newSession>} generation */
@@ -776,6 +903,10 @@ async function dispatchSession(method, params, generation) {
             // Grouping is cosmetic: Chrome refuses it while the user drags a tab
             // ("Tabs cannot be edited right now"), and that must not close a tab
             // that was just created. The next grouped tab re-applies the title.
+            // グループ化は見た目だけの処理: ユーザーがタブをドラッグ中は Chrome が拒否する
+            // （"Tabs cannot be edited right now"）が、それで作ったばかりのタブを閉じてはならない。
+            // 次にグループ化されるタブがタイトルを再適用する。
+            // 【補足】アタッチ等が失敗した場合は、セッションがまだ有効で解放中でもなければ作成したタブを閉じて例外を再送出する。
             await groupAgentOwnedTab(tab, generation).catch(() => undefined);
             await trackOperation(
               generation,
@@ -834,6 +965,9 @@ async function dispatchSession(method, params, generation) {
       const tabId = numberParam(params, 'tabId');
       // Only tabs.attach and tabs.create take ownership. A command racing the
       // user's Cancel must not re-attach the debugger they just dismissed.
+      // 所有権を取得するのは tabs.attach と tabs.create だけ。ユーザーの「キャンセル」と競合した
+      // コマンドが、ユーザーが外したばかりのデバッガを再アタッチしてはならない。
+      // 【補足】この後、クリック/Enter なら派生タブ検出の時間窓を開き、マウス操作ならオーバーレイのカーソルを動かす。
       assertOwner(tabId, generation);
       await requireControllableTab(tabId);
       await trackOperation(
@@ -859,6 +993,8 @@ async function dispatchSession(method, params, generation) {
       assertUsableTab(tabId, generation);
       // A sessionId addresses a child target (for example an out-of-process
       // iframe) auto-attached under this tab's root debugger session.
+      // sessionId は、このタブのルートデバッガセッション配下に自動アタッチされた子ターゲット
+      // （例: 別プロセスで動く iframe）を指す。
       const target =
         typeof params.sessionId === 'string' && params.sessionId !== ''
           ? { tabId, sessionId: params.sessionId }
@@ -874,6 +1010,7 @@ async function dispatchSession(method, params, generation) {
   }
 }
 
+// 【補足】タブが存在し、操作対象として許可された URL（http(s) か about:blank）であることを確認して返す。
 /** @param {number} tabId */
 async function requireControllableTab(tabId) {
   let tab;
@@ -884,6 +1021,8 @@ async function requireControllableTab(tabId) {
   }
   // A tab the relay just claimed from `onCreated` may only carry its
   // pending URL until the navigation commits; judge it the way the claim did.
+  // `onCreated` から中継が取得したばかりのタブは、ナビゲーションが確定するまで pending URL しか
+  // 持たないことがある。取得時と同じ基準（pendingUrl 優先）で判定する。
   if (!supportedUrl(tab.pendingUrl || tab.url)) {
     throw bridgeError(
       'UNSUPPORTED_TAB',
@@ -893,10 +1032,12 @@ async function requireControllableTab(tabId) {
   return tab;
 }
 
+// 【補足】http(s) のタブ一覧を返す（エージェントが既存タブを選ぶための一覧）。
 async function listOpenTabs() {
   return await listTabs((tab) => discoverableUrl(tab.url));
 }
 
+// 【補足】このセッションが所有する派生タブ（操作によって開かれたタブ）の一覧を返す。
 /** @param {ReturnType<typeof newSession>} session */
 async function listDerivedTabs(session) {
   return await listTabs(
@@ -908,6 +1049,7 @@ async function listDerivedTabs(session) {
   );
 }
 
+// 【補足】条件に合うタブを最終アクセス時刻の新しい順に並べ、所属タブグループ名を付けて tabInfo 形式で返す。
 /** @param {(tab: chrome.tabs.Tab) => boolean} include */
 async function listTabs(include) {
   const tabs = (await chrome.tabs.query({}))
@@ -915,8 +1057,10 @@ async function listTabs(include) {
     .sort(
       (left, right) => (right.lastAccessed || 0) - (left.lastAccessed || 0),
     );
+  // グループ ID → グループ名
   /** @type {Map<number, string>} */
   const groupTitles = new Map();
+  // 一覧に登場するグループ ID の集合
   /** @type {Set<number>} */
   const groupIds = new Set();
   for (const tab of tabs) {
@@ -930,11 +1074,15 @@ async function listTabs(include) {
         groupTitles.set(groupId, group.title);
     } catch {
       // The group may have been closed between the query and this lookup.
+      // 一覧取得とこの参照の間にグループが閉じられた可能性がある。
     }
   }
   return tabs.map((tab) => tabInfo(tab, groupTitles.get(tab.groupId)));
 }
 
+// 【補足】閲覧履歴を検索する。limit（1〜500、既定 100）、queries（検索語 1〜20 個）、from/to（日時文字列）を検証し、
+// 検索語ごとに chrome.history.search を呼んで http(s) の結果を URL 単位で統合（最新の訪問時刻を採用）、
+// 新しい順に limit 件を返す。
 /** @param {Record<string, unknown>} params */
 async function queryHistory(params) {
   const limit = params.limit === undefined ? 100 : params.limit;
@@ -952,6 +1100,7 @@ async function queryHistory(params) {
   const queries = historyQueriesParam(params.queries);
   const startTime = timestampParam(params.from, 'from');
   const endTime = timestampParam(params.to, 'to');
+  // URL → 統合した履歴項目（同じ URL は最新の訪問だけ残す）
   /** @type {Map<string, { url: string, title: string | null, visitedAt: number }>} */
   const merged = new Map();
   for (const text of queries.length > 0 ? queries : ['']) {
@@ -991,6 +1140,7 @@ async function queryHistory(params) {
     }));
 }
 
+// 【補足】履歴検索語の配列を検証し、前後の空白を除いて返す。未指定なら空配列（全件検索）。
 /**
  * @param {unknown} value
  * @returns {string[]}
@@ -1018,6 +1168,7 @@ function historyQueriesParam(value) {
   });
 }
 
+// 【補足】日時文字列をエポックミリ秒に変換する。未指定なら undefined、解釈できなければ INVALID_ARGUMENT。
 /**
  * @param {unknown} value
  * @param {string} name
@@ -1032,6 +1183,9 @@ function timestampParam(value, name) {
   throw bridgeError('INVALID_ARGUMENT', `History ${name} must be a valid date`);
 }
 
+// 【補足】タブに chrome.debugger をアタッチする（済みなら何もしない）。タブ単位の直列化キュー内で実行する。
+// アタッチ中に接続世代が変わったら直ちにデタッチしてエラー。別のデバッガ（DevTools 等）が付いていれば
+// TAB_DEBUGGER_CONFLICT。新規アタッチ時はエージェントカーソルのオーバーレイを短時間待ちで導入する。
 /**
  * @param {number} tabId
  * @param {ReturnType<typeof newSession>} generation
@@ -1073,6 +1227,8 @@ async function ensureAttached(tabId, generation) {
   assertUsableTab(tabId, generation);
 }
 
+// 【補足】同じタブへの操作を 1 つずつ順番に実行するためのキュー。前の操作の Promise に then でつなぎ
+// （前の失敗は無視）、完了時に自分が最後尾ならマップから削除する。アタッチとデタッチの交錯を防ぐ。
 /**
  * @param {number} tabId
  * @param {() => Promise<void>} operation
@@ -1086,6 +1242,7 @@ function runTabOperation(tabId, operation) {
   });
 }
 
+// 【補足】オーバーレイを除去してからデバッガをデタッチする。タブ消失や「既にデタッチ済み」エラーは無視する。
 /** @param {number} tabId */
 async function detachDebugger(tabId) {
   derivedTabDeadlines.delete(tabId);
@@ -1101,6 +1258,9 @@ async function detachDebugger(tabId) {
   attachedTabs.delete(tabId);
 }
 
+// 【補足】エージェントカーソルのオーバーレイをタブに導入する。
+// Page.addScriptToEvaluateOnNewDocument で今後のページ遷移でも自動注入されるよう登録し、
+// Runtime.evaluate で現在のページにも即時注入する。各 await の後に「まだ所有・アタッチ中か」を再確認する。
 /**
  * @param {number} tabId
  * @param {ReturnType<typeof newSession>} generation
@@ -1132,6 +1292,7 @@ async function installAgentOverlay(tabId, generation) {
         overlayScriptIds.set(tabId, result.identifier);
     } catch {
       // Overlay setup is advisory and must not block browser control.
+      // オーバーレイの設定は補助的なもので、ブラウザ操作を妨げてはならない。
     }
   }
   if (
@@ -1147,9 +1308,11 @@ async function installAgentOverlay(tabId, generation) {
     });
   } catch {
     // The current document may be navigating; the new-document script handles it.
+    // 現在のドキュメントは遷移中かもしれない。その場合は新規ドキュメント用スクリプトが処理する。
   }
 }
 
+// 【補足】Input.dispatchMouseEvent の座標にオーバーレイのカーソルを移動する（押下中は赤表示）。
 /**
  * @param {number} tabId
  * @param {Record<string, unknown>} params
@@ -1165,6 +1328,7 @@ async function showAgentCursor(tabId, params) {
   });
 }
 
+// 【補足】新規ドキュメント用スクリプトの登録を解除し、現在のページのオーバーレイも destroy() で消す。
 /** @param {number} tabId */
 async function removeAgentOverlay(tabId) {
   const identifier = overlayScriptIds.get(tabId);
@@ -1192,6 +1356,8 @@ async function removeAgentOverlay(tabId) {
   await settleWithin(operations, DISCONNECT_DRAIN_MS);
 }
 
+// 【補足】chrome.tabs.Tab を SDK 向けのタブ情報（providerTabId, title, url, lastOpened, tabGroup, 派生元タブ ID 等）に変換する。
+// 条件付きのスプレッド `...(cond ? {key} : {})` は、条件を満たすときだけプロパティを追加する JS の定番の書き方。
 /**
  * @param {chrome.tabs.Tab} tab
  * @param {string | undefined} [tabGroup]
@@ -1217,6 +1383,9 @@ function tabInfo(tab, tabGroup) {
   };
 }
 
+// 【補足】派生タブ検出の時間窓を開く。右ボタン以外のマウス押下・解放、または Enter キー押下のときだけ、
+// 今から DERIVED_TAB_WINDOW_MS の間に元タブから開かれたタブを「エージェントの操作で開いたタブ」とみなす。
+// 窓が有効なうちに再度操作されたら開始時刻は保ったまま終了時刻を延長する。
 /**
  * @param {number} tabId
  * @param {string} method
@@ -1246,6 +1415,13 @@ function armDerivedTabWindow(tabId, method, params) {
 /**
  * Chrome's UI opener can point to the foreground tab when a background page
  * opens a popup. Navigation's source identifies the page that actually acted.
+ *
+ * 日本語
+ * バックグラウンドのページがポップアップを開いたとき、Chrome の UI 上の opener は前面のタブを指すことがある。
+ * ナビゲーションの source（sourceTabId）こそが実際に操作したページを示す。
+ * 【補足】chrome.webNavigation.onCreatedNavigationTarget のリスナー。アタッチ中の元タブから時間窓内に
+ * 開かれた http(s)/about:blank のタブを、元タブと同じセッションの所有にしてグループ化し、
+ * qwenBrowser.derivedTabTracked イベントで通知する。
  */
 /** @param {chrome.webNavigation.WebNavigationSourceCallbackDetails} details */
 function trackDerivedTab(details) {
@@ -1283,6 +1459,7 @@ function trackDerivedTab(details) {
   void trackOperation(generation, operation, tabId).catch(() => undefined);
 }
 
+// 【補足】タブのグループ化をセッションごとに直列化する（同時に複数グループが作られるのを防ぐ）。
 /**
  * @param {chrome.tabs.Tab} tab
  * @param {ReturnType<typeof newSession>} generation
@@ -1295,6 +1472,9 @@ function groupAgentOwnedTab(tab, generation) {
   return trackOperation(generation, operation, tab.id);
 }
 
+// 【補足】エージェント所有タブを、ウィンドウごとに 1 つあるセッション用タブグループ（青、名前はセッション名）に入れる。
+// 既存グループへの追加に失敗したら（グループが閉じられた等）新規作成する。各 await 後にセッションが無効になっていれば
+// グループ解除して終了する。
 /**
  * @param {chrome.tabs.Tab} tab
  * @param {ReturnType<typeof newSession>} generation
@@ -1345,6 +1525,7 @@ async function ensureAgentOwnedTabGrouped(tab, generation) {
   await persistState();
 }
 
+// 【補足】セッション名の変更をすべてのタブグループのタイトルに反映する。更新できないグループは記録から外す。
 /** @param {ReturnType<typeof newSession>} generation */
 async function updateManagedGroupTitles(generation) {
   for (const [windowId, groupId] of [...generation.groups]) {
@@ -1365,11 +1546,13 @@ async function updateManagedGroupTitles(generation) {
   }
 }
 
+// 【補足】セッションが閉じられておらず、かつ作成時と同じ接続世代（ネイティブ接続が切れていない）なら true。
 /** @param {ReturnType<typeof newSession>} generation */
 function isActiveGeneration(generation) {
   return generation.active && generation.generation === connectionGeneration;
 }
 
+// 【補足】isActiveGeneration が偽なら「バックエンド切断」エラーを投げる。
 /** @param {ReturnType<typeof newSession>} generation */
 function assertActiveGeneration(generation) {
   if (!isActiveGeneration(generation)) {
@@ -1377,16 +1560,19 @@ function assertActiveGeneration(generation) {
   }
 }
 
+// 【補足】操作可能な URL か（http(s) または about:blank）。chrome:// 等の特権ページは対象外。
 /** @param {string | undefined} url */
 function supportedUrl(url) {
   return discoverableUrl(url) || url === 'about:blank';
 }
 
+// 【補足】一覧・履歴に出してよい URL か（http(s) のみ）。
 /** @param {string | undefined} url */
 function discoverableUrl(url) {
   return typeof url === 'string' && /^https?:\/\//.test(url);
 }
 
+// 【補足】params[name] が 0 以上の整数であることを検証して返す（タブ ID 等）。
 /**
  * @param {Record<string, unknown>} params
  * @param {string} name
@@ -1398,6 +1584,7 @@ function numberParam(params, name) {
   return value;
 }
 
+// 【補足】タイトル/URL を MAX_TAB_TEXT_LENGTH 文字に切り詰める。空なら null。
 /** @param {string | undefined} text */
 function clampTabText(text) {
   if (!text) return null;
@@ -1406,6 +1593,7 @@ function clampTabText(text) {
     : text;
 }
 
+// 【補足】任意の例外値からメッセージ文字列を取り出す。
 /** @param {unknown} error */
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
@@ -1414,12 +1602,17 @@ function errorMessage(error) {
 /**
  * Chrome's tabs and debugger APIs both reject with "No tab with id: N." once
  * a tab is gone; the same wording the SDK classifies as STALE_TAB.
+ *
+ * 日本語
+ * タブが無くなると、Chrome の tabs API も debugger API も "No tab with id: N." で reject する。
+ * これは SDK が STALE_TAB に分類するのと同じ文言。
  * @param {unknown} error
  */
 function isMissingTabError(error) {
   return /no tab with id/i.test(errorMessage(error));
 }
 
+// 【補足】code プロパティ付きの Error を作る。code は SDK 側でエラー種別の判定に使われる（例: STALE_TAB）。
 /**
  * @param {string} code
  * @param {string} message
@@ -1430,11 +1623,13 @@ function bridgeError(code, message) {
   return error;
 }
 
+// 【補足】例外を応答用の {code, message} に正規化する。code が無ければ OPERATION_FAILED。
+// 下の `/** @type {...} キャスト */ (error)` は JSDoc の型キャスト（@type の後ろの文字列は説明文として無視される）。
 /** @param {unknown} error */
 function normalizeError(error) {
   const value =
     error instanceof Error
-      ? /** @type {Error & { code?: unknown }} */ (error)
+      ? /** @type {Error & { code?: unknown }} キャスト */ (error)
       : undefined;
   return {
     code: typeof value?.code === 'string' ? value.code : 'OPERATION_FAILED',
@@ -1445,6 +1640,7 @@ function normalizeError(error) {
   };
 }
 
+// 【補足】タブに関する状態をすべての集合・マップから削除する。戻り値は「デバッガがアタッチされていたか」。
 /** @param {number} tabId */
 function forgetTab(tabId) {
   releasingTabs.delete(tabId);
@@ -1458,6 +1654,8 @@ function forgetTab(tabId) {
   return wasAttached;
 }
 
+// 【補足】ここから下はトップレベルでのイベントリスナー登録（MV3 ではワーカー起動時に同期的に登録する必要がある）。
+// タブが閉じられたら状態を消し、アタッチ中だったなら所有セッションに qwenBrowser.tabRemoved を通知する。
 chrome.tabs.onRemoved.addListener((tabId) => {
   const owner = tabOwners.get(tabId);
   if (forgetTab(tabId))
@@ -1472,6 +1670,10 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   // onDetach only ever reports the tab's root session; a child target
   // (out-of-process iframe) going away arrives as Target.detachedFromTarget
   // through onEvent instead.
+  // onDetach が報告するのはタブのルートセッションだけ。子ターゲット（別プロセスの iframe）が
+  // 消えた場合は、代わりに onEvent 経由で Target.detachedFromTarget として届く。
+  // 【補足】reason が 'canceled_by_user'（ユーザーがデバッグバナーでキャンセル）なら、エージェントの所有を外し、
+  // タブを閉じずに解放する（ユーザーの意思を尊重）。どの理由でも qwenBrowser.detached を通知する。
   if (source.tabId == null) return;
   const owner = tabOwners.get(source.tabId);
   derivedTabDeadlines.delete(source.tabId);
@@ -1485,6 +1687,8 @@ chrome.debugger.onDetach.addListener((source, reason) => {
     if (owner) {
       // A pending retry may still be in close mode; cancellation removes
       // permission to close the page.
+      // 保留中の再試行がまだ close モードのままかもしれない。キャンセルされたことで、
+      // ページを閉じる許可は失われる。
       clearTimeout(owner.retries.get(tabId));
       owner.retries.delete(tabId);
       void cleanupTab(owner, tabId, 'release').catch(() => undefined);
@@ -1501,11 +1705,16 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   );
 });
 
+// 【補足】アタッチ中タブの CDP イベントをすべてバックエンドへ転送する。
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId == null || !attachedTabs.has(source.tabId)) return;
   postEvent(source.tabId, method, params, source.sessionId);
 });
 
+// 【補足】状態復元（restoreState）を 1 回だけ実行し、その後ネイティブホストへ接続する。
+// 復元に失敗したら記録を消して再接続アラームを設定し、次のアラームで再試行する。
+// initial=true（ワーカー起動直後）では、再接続アラームが既に予約されていれば即時接続せずアラームに任せる
+// （ワーカー再起動のたびに即再接続してしまうのを防ぐ【推測】）。`||=` は左辺が偽のときだけ代入する演算子。
 /** @type {Promise<void> | undefined} */
 let stateRestored;
 function restoreAndConnect(initial = false) {

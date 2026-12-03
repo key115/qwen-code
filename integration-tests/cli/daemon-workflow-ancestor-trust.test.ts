@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// デーモン（常駐サーバー）上で、保存済みワークフロー（.qwen/workflows/*.js）の探索元が「祖先ディレクトリの信頼
+// （ancestor trust）」に従って正しく決まることを検証する E2E テスト。
+// 3 つの git リポジトリ A/B/C を作り、それぞれのサブディレクトリ packages/app をワークスペース（target）にする。
+// ワークフローはリポジトリ直下（祖先）、target 直下、ユーザー HOME の 3 か所に置き、trustedFolders.json で
+// 祖先（リポジトリルート）を信頼したり外したりして、どこのワークフローが見えるか・実行されるかを確認する。
+// デーモンの起動とクライアントは integration-tests/cli/_daemon-harness.ts の spawnDaemon()（@qwen-code/sdk のクライアントを含む）。
 import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,6 +32,7 @@ const sandboxed = Boolean(
     process.env['QWEN_SANDBOX']!.toLowerCase() !== 'false',
 );
 
+// 【補足】describe.skipIf(条件) は条件が真ならスイートごと skip する。Windows とサンドボックスでは動かさない。
 describe.skipIf(process.platform === 'win32' || sandboxed)(
   'daemon workflow ancestor trust',
   () => {
@@ -41,6 +49,8 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       session?: DaemonSession;
     }> = [];
 
+    // 【補足】JSON を一時ファイルに書いてから rename で置き換える（アトミックな書き込み）。デーモンが設定ファイルを
+    // 監視しているため、書きかけの内容を読まれないようにする意図【推測】。
     const writeJson = async (file: string, value: unknown) => {
       await fs.mkdir(path.dirname(file), { recursive: true });
       const temporary = file + '.tmp';
@@ -48,6 +58,8 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       await fs.rename(temporary, file);
     };
 
+    // 【補足】ワークフロースクリプトを生成する。meta の description に marker を入れ、実行結果として marker を返す。
+    // agent=true なら子エージェントを 1 回呼び（偽モデルが DW02_AGENT_DONE を返す）、その結果も返す。
     const writeWorkflow = async (
       directory: string,
       name: string,
@@ -71,9 +83,17 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       );
     };
 
+    // 【補足】全リポジトリのルートを TRUST_FOLDER として信頼する規則（trustedFolders.json の内容）を作る。
     const rules = () =>
       Object.fromEntries(workspaces.map(({ repo }) => [repo, 'TRUST_FOLDER']));
 
+    // 【補足】全テスト共通の準備:
+    // 1. 一時ディレクトリに A/B/C のリポジトリを作り、祖先用（audit, ancestor-only）と target 用（own）のワークフローを置く。
+    //    audit は A だけ子エージェントを呼ぶ版にする。
+    // 2. HOME にもユーザー用ワークフロー（audit, user-only）を置く。同名の audit は祖先のものが優先されるはず。
+    // 3. フォルダー信頼を有効にした settings.json と信頼規則を書き、偽モデルサーバーを起動する。
+    // 4. A を主ワークスペース、B を起動時の追加ワークスペース、C を起動後に動的追加するワークスペースとしてデーモンを起動し、
+    //    それぞれでセッションを作る。
     beforeAll(async () => {
       root = await fs.realpath(
         await fs.mkdtemp(path.join(tmpdir(), 'daemon-workflow-trust-')),
@@ -132,6 +152,9 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
         workspaceCwd: workspaces[0]!.target,
         // Ancestor trust, not host-load admission, is under test here. Keep
         // a shared runner's real load out of this fixture's creation path.
+        // 日本語
+        // ここで検証するのは祖先の信頼であり、ホスト負荷による受け入れ制御（load admission）ではない。
+        // 共有ランナーの実際の負荷が、このフィクスチャのセッション作成経路に影響しないようにする。
         extraArgs: [
           '--no-load-admission',
           '--workspace',
@@ -160,6 +183,7 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
           https_proxy: '',
         },
       });
+      // 【補足】信頼状態の API が 200 を返すようになる（ワークスペースの準備完了）までポーリングで待つ。
       await vi.waitFor(
         async () => {
           const response = await fetch(
@@ -186,6 +210,7 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       if (root) await fs.rm(root, { recursive: true, force: true });
     });
 
+    // 【補足】ワークフロー実行の結果スナップショット（runtime 配下の <runId>.json）を探して読む。無ければ undefined。
     async function snapshot(runId: string) {
       const entries = await fs.readdir(runtime, { recursive: true });
       const file = entries.find(
@@ -200,6 +225,9 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       };
     }
 
+    // 【補足】主・起動時追加・動的追加の 3 種のランタイムすべてで、ワークフローが正しい場所から読まれることを検証する:
+    // 一覧に 4 種が揃う、同名 audit は（HOME ではなく）祖先リポジトリのものが選ばれる、実行すると completed になり
+    // 正しい marker（A では子エージェントの結果も）を返す。
     it('uses the correct source in primary, startup secondary, and dynamic runtimes', async () => {
       for (const workspace of workspaces) {
         const { sessionId, clientId } = workspace.session!;
@@ -250,6 +278,9 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       );
     }, 120_000);
 
+    // 【補足】/clear で記録 ID（recording id）が切り替わった後も、祖先由来のワークフロー探索元が維持されること、
+    // また信頼状態が変化しないことを検証する。/clear は非ブロッキングのプロンプトとして送り、
+    // イベントストリーム（SSE）を購読して該当 promptId の turn_complete まで待つ。
     it('preserves ancestor sources after clear rotates the recording id', async () => {
       const workspace = workspaces[1]!;
       const { sessionId, clientId } =
@@ -333,6 +364,12 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       );
     }, 60_000);
 
+    // 【補足】主ワークスペース A の祖先（リポジトリルート）の信頼だけを外し、代わりに target 自体を信頼すると:
+    // - ancestor-only は見えなくなり実行もできない（changed: false）
+    // - target 直下の own は残り、audit は HOME のものに切り替わる
+    // - ランタイムは再構築されない（runtimeEpoch が変わらない）
+    // - 他のワークスペース B/C には影響しない
+    // その後、信頼を戻すと ancestor-only が再び見えるようになることを検証する。
     it('revokes an ancestor without rebuilding its still-trusted target, then regrants', async () => {
       const primary = workspaces[0]!;
       const { sessionId, clientId } = primary.session!;

@@ -14,6 +14,10 @@ import {
   type SkillScope,
 } from './scope.js';
 
+// 【補足】このファイルの役割: `qwen skills uninstall <name> [--scope]` の実装。
+// 指定スコープにインストールされたスキルを名前で削除する。skills/index.ts の createSkillsCommand() から登録され、
+// 実処理は utils/skillUtils.ts の uninstallSkill()。
+
 interface UninstallArgs {
   name: string;
   scope?: SkillScope;
@@ -26,6 +30,8 @@ export async function handleUninstall(args: UninstallArgs) {
     const { name } = args;
     const scope = args.scope ?? 'user';
 
+    // 【補足】result は削除できた場合に配置先（location）を持つオブジェクト、該当なしなら偽値。
+    // 該当なしはエラー表示するだけで例外にはしないため、終了コードは 0 のままになる点に注意。
     const result = await uninstallSkill(name, scope);
 
     if (result) {

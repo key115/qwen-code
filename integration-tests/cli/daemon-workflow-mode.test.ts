@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: daemon（`qwen serve`）上のセッションごとの設定オプション
+// `workflow_mode`（ワークフローモード）を、どのセッション（所有者＝live owner）に保存・反映するかを検証する統合テスト（DW04）。
+// - プライマリワークスペース a と追加ワークスペース b にセッションを作り、b 側だけ on にしても a に波及しないことを確認する。
+// - ワークスペース限定の ACP HTTP トランスポート（`/workspaces/<id>` 配下）経由でも同じ設定を変更・永続化できることを確認する。
+// - `describe.each([false, true])` により、従来ループ（legacy）と共有エージェントループ
+//   （experimental.unifiedAgentLoop）の 2 系統（arm）で同じテストを実行する。
+// 関連: ./_daemon-harness.ts（daemon 起動）、../fake-openai-server.ts（偽モデル）、
+// ../test-helper.ts の sharedLoopRoundCount()（デバッグログから共有ループのラウンド数を数える）。
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -21,6 +29,8 @@ import {
 } from './_daemon-harness.js';
 import { sharedLoopRoundCount } from '../test-helper.js';
 
+// 【補足】marker を含む最後の user メッセージ以降の user メッセージだけを連結して返す
+// （今回ターンにモデルへ渡された user 入力の抽出）。daemon-workflow-intent.test.ts と同じヘルパー。
 function currentTurnText(
   body: Record<string, unknown>,
   marker: string,
@@ -43,6 +53,8 @@ function currentTurnText(
         .join('\n');
 }
 
+// 【補足】`describe.skipIf(...).each([...])` で、shared=false / true の 2 通りのパラメータ化スイートを作る。
+// '%s' はテスト名にパラメータ値を埋め込む書式指定子（JUnit 5 の @ParameterizedTest の name に近い）。
 describe.skipIf(process.platform === 'win32').each([false, true])(
   'DW04: daemon owner Workflow mode (shared=%s)',
   (shared) => {
@@ -51,6 +63,8 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
     let daemon: SpawnedDaemon;
     let sessions: DaemonSession[];
 
+    // 【補足】準備: 一時 HOME と a / b を作り、settings.json の experimental.unifiedAgentLoop に shared を設定、
+    // 偽モデルは常に DW04_DAEMON_DONE を返すだけにして daemon を起動し、a / b にセッションを 1 つずつ作る。
     beforeAll(async () => {
       root = await fs.realpath(
         await fs.mkdtemp(path.join(tmpdir(), 'dw04-daemon-')),
@@ -102,6 +116,10 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
           // The docker E2E leg exports QWEN_SANDBOX=docker; inherited by the
           // daemon's `qwen --acp` children, it puts them in a container with
           // no host-loopback route to the fake model server.
+          //
+          // 日本語
+          // Docker を使う E2E ジョブでは QWEN_SANDBOX=docker がエクスポートされている。これが daemon の子プロセス
+          // `qwen --acp` に継承されるとコンテナ内で動き、ホストのループバック上の偽モデルサーバーに到達できない。
           QWEN_SANDBOX: 'false',
           QWEN_CODE_SYSTEM_SETTINGS_PATH: path.join(root, 'system.json'),
           QWEN_CODE_SYSTEM_DEFAULTS_PATH: path.join(root, 'system.json'),
@@ -112,6 +130,9 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
           QWEN_CODE_DISABLE_WORKFLOWS: '0',
           // Arm-dependent: an unconditional '0' would force the shared arm
           // onto the legacy loop now that the env override beats the setting.
+          // 日本語: arm（系統）に応じて値を変える。常に '0' にすると、環境変数による上書きが設定より優先されるようになった今では
+          // shared の系統まで従来ループに強制されてしまう。
+          // 【補足】QWEN_DEBUG_LOG_FILE=1 はデバッグログをファイルに出させ、後で sharedLoopRoundCount() が読めるようにするため。
           QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP: shared ? '1' : '0',
           QWEN_DEBUG_LOG_FILE: '1',
           QWEN_CODE_DISABLE_CRON: '1',
@@ -154,6 +175,16 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
       if (root) await fs.rm(root, { recursive: true, force: true });
     });
 
+    // 【補足】検証の流れ:
+    // 1. b のセッション（secondary）で workflow_mode を 'on' にする（daemon のデフォルト WebSocket/ACP クライアント経由）。
+    // 2. a（primary）は 'off' のまま、b は 'on' であることを sessionContext で確認し、
+    //    それぞれプロンプトを送って「Workflow mode is enabled for this session.」の案内が b にだけ入ることを確認する。
+    //    キーワード誘導の案内（"The user's message includes the"）はどちらにも入らない（キーワードを含まないため）。
+    // 3. b のワークスペース専用 URL に向けた AcpHttpTransport を持つ別クライアントで同じセッションを resume し、
+    //    workflow_mode を 'off' に変更 → persisted=true（永続化された）と `_meta` の実効状態を確認する。
+    // 4. このトランスポートでは reasoning_effort の変更はサポート外としてエラーになることを確認する。
+    // 5. off 後のプロンプトに「Workflow mode is off for this session.」が入ることを確認する。
+    // 6. 共有ループのラウンド数で、実際にその arm のループが動いたことを確認する。
     it('persists changes on the selected secondary owner and isolates the primary', async () => {
       const [primary, secondary] = sessions;
       const changed = await daemon.client.setSessionConfigOption(
@@ -169,6 +200,8 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
         [primary, 'off'],
         [secondary, 'on'],
       ] as const) {
+        // 【補足】`as const` を付けると配列がタプル型（readonly [session, 'off' | 'on']）として推論され、
+        // 分割代入した expected が文字列リテラル型になる（Java にはない型の絞り込み）。
         const context = await daemon.client.sessionContext(
           session.sessionId,
           session.clientId,
@@ -206,6 +239,7 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
       );
       expect(secondaryWorkspace).toBeDefined();
       const transport = new AcpHttpTransport(
+        // 【補足】`secondaryWorkspace!` の `!` は非 null アサーション（直前の toBeDefined() で存在を確認済み）。
         `${daemon.base}/workspaces/${encodeURIComponent(secondaryWorkspace!.id)}`,
         daemon.token,
         fetch,
@@ -217,6 +251,7 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
       });
       try {
         // The ACP connection obtains its own live-owner attachment.
+        // 日本語: この ACP 接続は自分自身の live-owner（セッション所有者）としての接続を取得する。
         await httpClient.resumeSession(secondary.sessionId, {
           workspaceCwd: path.join(root, 'b'),
         });
@@ -272,6 +307,8 @@ describe.skipIf(process.platform === 'win32').each([false, true])(
         );
         // The arm label must be real: the shared arm runs the shared loop,
         // the legacy arm never calls runModelRound.
+        // 日本語: arm のラベルが本物であることを確認する。shared の arm は共有ループを実行し、
+        // legacy の arm は runModelRound を一度も呼ばない（＝ラウンド数 0）。
         expect(sharedLoopRoundCount(path.join(root, 'runtime')) > 0).toBe(
           shared,
         );

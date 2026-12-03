@@ -8,6 +8,11 @@
 import chalk from 'chalk';
 // File for 'qwen mcp list' command
 // 'qwen mcp list' コマンドの実装。
+// 【補足】このファイルの役割: `qwen mcp list` を定義し、設定済みの全 MCP サーバーについて実際に接続を試み、
+// 状態（Connected / Disconnected / Needs authentication / Blocked / Disabled）を 1 行ずつ表示する。
+// 接続確認 getServerStatus() と設定読み込み loadMcpCommandContext() / getMcpServersFromConfig() は
+// mcp/get.ts・mcp/enable.ts・mcp/disable.ts からも使われ、plugin-commands.ts から外部製品にも公開される。
+// 登録元は mcp/index.ts の createMcpCommand()。
 import type { McpCommandOptions } from './options.js';
 import { Command } from '@commander-js/extra-typings';
 import { createCliSettingsService } from '../../config/createCliSettingsService.js';
@@ -25,6 +30,8 @@ import { ProtocolErrorCode, ProtocolError } from '@modelcontextprotocol/client';
 import type { MCPServerConfig } from '@qwen-code/core';
 import type { MergedSettings, SettingSource } from '../../config/settings.js';
 
+// 【補足】エラーが「認証が必要」を意味するかどうか。HTTP 401 などの認証エラーと、
+// OAuth 認可が必要なことを示す McpAuthorizationRequiredError の両方を対象にする。
 function needsAuthentication(error: unknown): boolean {
   return (
     isAuthenticationError(error) ||
@@ -32,6 +39,9 @@ function needsAuthentication(error: unknown): boolean {
   );
 }
 
+// 【補足】マージ済み設定の mcpServers に、プロジェクトの .mcp.json の内容を重ねたものを返す。
+// スプレッド構文 `{ ...a, ...b }` は後勝ちなので、同名サーバーは .mcp.json の定義が優先される。
+// settings を省略すると resolveCommandSettings() で読み込み直す。
 export async function getMcpServersFromConfig(
   settings?: MergedSettings,
   validator?: McpCommandOptions['projectConfigValidator'],
@@ -54,6 +64,16 @@ export async function getMcpServersFromConfig(
 
 const MCP_LIST_DEFAULT_TIMEOUT_MSEC = 5000;
 
+// 【補足】実際に MCP サーバーへ接続して状態を判定する。処理の流れ:
+// 1. 未信頼ワークスペースの stdio サーバーは起動せずに DISCONNECTED を返す（セキュリティ上の制約）。
+// 2. negotiate: stdio と（sse/ws/sdk 以外の）HTTP 系では、プロトコル版（era）の自動交渉を有効にする。
+//    stdio では交渉のための probe に 5 秒のタイムアウトを付ける。
+// 3. core と同じ createTransport() でトランスポートを作る。失敗時は認証要否を記録して DISCONNECTED。
+// 4. client.connect() を 5 秒のタイムアウトで実行。probe 段階の HTTP 500 なら 1 回だけ作り直して
+//    従来方式（legacy）で再接続する。
+// 5. 旧世代のプロトコルなら ping で疎通を確認し、成功したら CONNECTED。
+//    いずれかで例外が出たら認証要否を mcpServerRequiresOAuth に記録して DISCONNECTED。
+// MCP SDK（@modelcontextprotocol/client）は動的 import で、list 実行時にだけ読み込む。
 async function testMCPConnection(
   serverName: string,
   config: MCPServerConfig,
@@ -102,6 +122,9 @@ async function testMCPConnection(
     error instanceof SdkHttpError &&
     error.status === 500;
 
+  // 【補足】McpClientContext はトランスポート作成時の環境を表す。sanitizationConfig により、
+  // stdio サーバーへ渡す環境変数から機密値を伏せ、advanced.excludedEnvVars の変数は渡さない。
+  // emitDiagnostic は接続中の診断メッセージの出力先（コールバック）。
   const mcpContext = new McpClientContext({
     sanitizationConfig: {
       enableEnvironmentVariableRedaction: true,
@@ -211,6 +234,11 @@ async function testMCPConnection(
   }
 }
 
+// 【補足】接続を試す前に、そもそも読み込み可能なサーバーかを canLoadServer() で判定する。
+// - mcp.allowed / mcp.excluded（許可・除外リスト）で弾かれた → BLOCKED
+// - セッション限定の無効化、設定ファイルの disabled: true など → DISABLED
+// - 読み込み可能 → testMCPConnection() で実際に接続して判定
+// 呼び出し元: 本ファイルの listMcpServers()、mcp/get.ts の printSummary()。
 export async function getServerStatus(
   serverName: string,
   server: MCPServerConfig,
@@ -256,6 +284,9 @@ export interface McpCommandContext {
   readonly mcpServers: Record<string, MCPServerConfig>;
 }
 
+// 【補足】mcp コマンド共通の前処理。--setting-sources で選ばれた読み込み元から設定をマージし、
+// ワークスペースの信頼状態と、.mcp.json を含めたサーバー一覧をまとめて返す。
+// 設定の読み込みエラーは警告ログに出すだけで処理は続ける。
 export async function loadMcpCommandContext(
   settingSources?: readonly SettingSource[],
   validator?: McpCommandOptions['projectConfigValidator'],
@@ -288,6 +319,9 @@ export async function loadMcpCommandContext(
   };
 }
 
+// 【補足】サーバーを 1 つずつ順番に（for...of 内の await で直列に）接続確認して表示する。
+// 1 サーバーあたり最大で数秒のタイムアウトがあるため、サーバー数が多いと一覧に時間がかかる。
+// プラグイン由来のサーバーには「(from プラグイン名)」を付け、URL は環境変数を展開して表示する。
 export async function listMcpServers(
   settingSources?: readonly SettingSource[],
   validator?: McpCommandOptions['projectConfigValidator'],
@@ -367,6 +401,8 @@ export async function listMcpServers(
   }
 }
 
+// 【補足】親コマンドのグローバルオプション --setting-sources を optsWithGlobals() で取得し、
+// user/project/local だけに絞り込んで listMcpServers() に渡す（mcp/get.ts と同じ処理）。
 export function createListCommand(commandOptions: McpCommandOptions = {}) {
   return new Command('list')
     .description('List all configured MCP servers')

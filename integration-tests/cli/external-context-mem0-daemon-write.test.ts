@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 外部記憶（mem0 互換 API）への「明示的な記憶書き込み」MCP サーバー
+// （integrations/external-context-mem0/src/write-main.ts → write-mcp.ts）を daemon（`qwen serve`）経由で動かし、
+// ツール `context_remember` について次を E2E で検証する統合テスト:
+//   - 書き込みはユーザー承認（permission）後にのみプロバイダーへ送信される
+//   - 承認要求と書き込みは、そのセッションを所有するワークスペース（スコープ user_id・認証トークン）に結び付く
+//   - MCP サーバーの再起動で、そのワークスペースの書き込み設定だけが再読み込みされる
+// 構成は external-context-mem0-daemon-delete.test.ts とほぼ同じ（偽プロバイダー + 偽モデル + daemon）。
+// 前提: integrations/external-context-mem0 をビルド済み（dist/write-main.js が存在すること）。
 import { createServer } from 'node:http';
 import {
   mkdirSync,
@@ -26,6 +34,9 @@ import {
   type SpawnedDaemon,
 } from './_daemon-harness.js';
 
+// 【補足】toolName は MCP ツールの完全修飾名 `mcp__<サーバー名>__<ツール名>`。
+// Session 型は `Awaited<ReturnType<...>>` で createOrAttachSession の戻り値（Promise の中身）の型を導出したもの。
+// Attempt は 1 回のプロンプト実行の状態（SSE イベント購読・中断用 AbortController・各 Promise）。
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const serverName = 'external-context-mem0-write';
 const toolName = `mcp__${serverName}__context_remember`;
@@ -43,6 +54,7 @@ type Attempt = {
   task: Promise<unknown>;
 };
 
+// 【補足】Windows とコンテナ型サンドボックス有効時はスキップ（ホスト上の偽サーバーや MCP サーバーへ届かないため）。
 const skip =
   process.platform === 'win32' ||
   Boolean(
@@ -59,6 +71,8 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
     mkdirSync(qwenHome, { recursive: true });
     const workspaces = ['A', 'B'].map((name) => join(root, name));
     workspaces.forEach((cwd) => mkdirSync(cwd));
+    // 【補足】偽の記憶プロバイダー: 受け取った JSON 本文と Authorization ヘッダーを requests に記録し、
+    // 常に「ADD された」という mem0 風の応答を返す。requests の件数で、実際に書き込みが送信されたかを判定する。
     const requests: Array<{
       body: unknown;
       authorization: string | undefined;
@@ -86,6 +100,8 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
       throw new Error('No provider port');
     const writeJson = (path: string, value: unknown) =>
       writeFileSync(path, JSON.stringify(value));
+    // 【補足】書き込み API の「方言（dialect）」定義（POST /memories、user_id を JSON 本文に入れる、
+    // 応答の results 配列から id を読む等）と、ワークスペースごとの接続設定（スコープ scope-0 / scope-1）を書き出す。
     const dialectPath = join(root, 'write-dialect.json');
     writeJson(dialectPath, {
       writeDialectVersion: 1,
@@ -117,6 +133,8 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
       writeJson(path, config);
       return path;
     });
+    // 【補足】各ワークスペースの設定に MCP サーバー（write-main.js）を登録し、permissions.ask で毎回承認を要求させる。
+    // プロジェクト設定の MCP サーバーは事前承認が必要なため、承認ファイルを作って 1 つにまとめ、信頼済みフォルダーも設定する。
     const approvals: Record<string, unknown> = {};
     workspaces.forEach((cwd, index) => {
       const servers = {
@@ -159,6 +177,8 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
     writeJson(join(qwenHome, 'settings.json'), {
       security: { folderTrust: { enabled: true } },
     });
+    // 【補足】偽モデル: 最後の user メッセージの `WRITE_E2E={...}` から引数を取り出し、
+    // まだツール結果が無ければ context_remember の呼び出しを返す。ツール結果の後は WRITE_E2E_DONE で終える。
     const fakeModel = await startFakeOpenAIServer(({ body }) => {
       const messages = body['messages'] as Array<Record<string, unknown>>;
       const index = messages.findLastIndex(
@@ -184,6 +204,7 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
     let daemon: SpawnedDaemon | undefined;
     const attempts: Attempt[] = [];
 
+    // 【補足】セッション作成。ワークスペースのランタイムが起動中（daemon_runtime_starting）の間は最大 30 秒リトライする。
     async function session(workspaceCwd: string): Promise<Session> {
       const deadline = Date.now() + 30000;
       while (Date.now() < deadline) {
@@ -206,6 +227,8 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
       throw new Error('Workspace runtime did not finish starting');
     }
 
+    // 【補足】1 回分の書き込み試行を開始する。先に SSE のイベント購読を始め、受付完了を待ってからプロンプトを送る
+    // （permission_request の取りこぼし防止）。prompt() は承認待ちで止まるため await せず run.task に保持する。
     async function start(session: Session, content: string): Promise<Attempt> {
       const run: Attempt = {
         session,
@@ -253,6 +276,7 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
       return run;
     }
 
+    // 【補足】permission_request（承認要求）イベントが届くまで待ち、その内容を返す。
     async function permission(run: Attempt): Promise<Permission> {
       await vi.waitFor(
         () =>
@@ -265,6 +289,7 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
         .data as Permission;
     }
 
+    // 【補足】承認要求に指定種別（既定 allow_once）で回答する。戻り値は daemon が回答を受理したか。
     async function vote(
       run: Attempt,
       permission: Permission,
@@ -281,6 +306,7 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
     }
 
     try {
+      // 【補足】QWEN_CODE_LEGACY_MCP_BLOCKING=1 で MCP ツール検出を従来の同期方式にする（packages/core/src/config/config.ts 参照）。
       daemon = await spawnDaemon({
         workspaceCwd: workspaces[0],
         bootTimeoutMs: 30000,
@@ -301,6 +327,16 @@ describe.skipIf(skip)('daemon explicit external memory writes', () => {
           no_proxy: '127.0.0.1,localhost',
         },
       });
+      // 【補足】シナリオ:
+      // 1. A / B で同じ内容の書き込みを要求し、両方の承認要求が届く。承認前の送信は 0 件。
+      //    content には空白・改行・タブ・中国語・絵文字・引用符を含め、内容がそのまま送られるかを確かめる。
+      // 2. A のセッションから B の承認要求へ回答 → 拒否（false）、送信 0 件のまま。
+      // 3. A を reject_once で却下 → 送信 0 件。B を許可 → B のスコープ（scope-1）とトークンで 1 件だけ送信。
+      //    同じ要求へ再回答すると false（解決済み）。
+      // 4. A で同じ内容を 2 回書き込む → 毎回承認後に A のスコープ（scope-0）・A のトークンで送信される。
+      //    承認要求が届いた時点ではまだ送信されていない（件数が増えていない）ことも確認する。
+      // 5. B の設定のスコープを書き換えて B の MCP サーバーだけ再起動 → 次の書き込みは新しいスコープで送られる。
+      // 6. 承認待ち中にキャンセル → 古い承認要求への回答は false、送信は発生しない（合計 4 件のまま）。
       const a = await session(workspaces[0]!);
       const workspaceB = await daemon.client.addWorkspace(workspaces[1]!);
       expect(workspaceB.trusted).toBe(true);

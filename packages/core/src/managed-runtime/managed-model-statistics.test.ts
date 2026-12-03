@@ -16,6 +16,16 @@ import {
 } from './managed-model-statistics.js';
 import type { ModelInvocationObservation } from '../telemetry/model-observation.js';
 
+// 【補足】このファイルの役割: managed-model-statistics.ts（Managed セッションのモデル呼び出し統計）の単体テスト。
+// 統計はリクエスト数・成功/失敗数・トークン数・タイミングなどを集計し、永続リソースとして保存されるため
+// サイズ上限（統計本体 40 KiB、モデル別バケット 16 個、直近サンプル 20 件、モデル名 128 バイト）がある。
+// recordManagedModelObservation() は managed-session-diagnostics.ts から呼ばれ、
+// parseManagedStatisticsEnvelope() は http-managed-session-store.ts などで保存データの検証に使われる。
+// ここでは共有フィクスチャによるスキーマ検証、集計ロジック、推論（reasoning）トークンの扱い、
+// 上限超過時の縮退（overflow バケットへの集約・ギャップ記録）を検証する。
+
+// 【補足】共有フィクスチャ（Java 側と共通の契約データ）。valid は受理、invalid は拒否されるべき封筒（envelope）。
+
 const fixtures = JSON.parse(
   readFileSync(
     new URL(
@@ -29,6 +39,8 @@ const fixtures = JSON.parse(
   invalid: Array<{ name: string; kind: string; body: unknown }>;
 };
 
+// 【補足】テスト用のモデル呼び出し観測値（ModelInvocationObservation）を作るヘルパー。
+// `Partial<T>` は全プロパティを省略可能にした型で、スプレッド構文 `...fields` で既定値を上書きする。
 const observation = (
   fields: Partial<ModelInvocationObservation> = {},
 ): ModelInvocationObservation => ({
@@ -45,6 +57,7 @@ const observation = (
 });
 
 describe('bounded Managed model statistics', () => {
+  // 【補足】共有フィクスチャの妥当な封筒はそのまま（toEqual で同値に）パースでき、不正な封筒は例外になること。
   it.each(fixtures.valid)('accepts shared $name', ({ kind, body }) => {
     expect(parseManagedStatisticsEnvelope(kind, body)).toEqual(body);
   });
@@ -52,6 +65,9 @@ describe('bounded Managed model statistics', () => {
     expect(() => parseManagedStatisticsEnvelope(kind, body)).toThrow();
   });
 
+  // 【補足】生の予算カウンター（rawOutputTokensTotal と budget.outputTokensAtTurnStart）に
+  // 負数・NaN・Infinity・安全な整数範囲外の値が入っていたら、該当フィールド名入りのエラーで拒否すること。
+  // これらはトークン予算（budget）判定に使われるため、壊れた値で予算超過判定が狂うのを防ぐ。
   it.each([-1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
     'rejects invalid raw budget values %s',
     (value) => {
@@ -76,6 +92,8 @@ describe('bounded Managed model statistics', () => {
     },
   );
 
+  // 【補足】生の使用量（rawOutputTokensTotal）は小数を許すが、正規化済みカウンター（tokens.candidates）や
+  // リビジョン番号（snapshotRevision）は整数でなければ拒否されることを検証する。
   it('keeps normalized counters and revisions integral with fractional raw usage', () => {
     const statistics = createManagedModelStatistics();
     statistics.snapshotRevision = 1;
@@ -92,6 +110,10 @@ describe('bounded Managed model statistics', () => {
     ).toThrow('snapshotRevision');
   });
 
+  // 【補足】呼び出し回数は応答内容のパース結果と無関係に数えられること、使用量が無い呼び出しでは
+  // トークンを 0 とみなさず「不明」として usageKnown に数えず、ギャップ 'missing_usage' を記録することを検証する。
+  // - hook 由来の成功 1 件（使用量あり）と compression 由来の 429 エラー 1 件（使用量なし）を記録
+  // - backoffRetryOrdinal > 0 の呼び出しはバックオフ再試行（backoff retry）として 1 回数えられる
   it('counts invocations independently of business parsing, and preserves unknown token fields', () => {
     const statistics = createManagedModelStatistics();
     recordManagedModelObservation(
@@ -134,6 +156,9 @@ describe('bounded Managed model statistics', () => {
     expect(statistics.coverage.gaps).toContain('missing_usage');
   });
 
+  // 【補足】1000 種類のモデル名で記録しても、モデル別バケットは 16 個に制限され、残り 984 件は
+  // overflow バケットに集約されること。直近サンプルは 20 件に切り詰められ（samplesTruncated=true）、
+  // 長いモデル名は 128 バイト以内に切り詰められ、合計件数は失われず、JSON 全体が 40 KiB 以内に収まることを確認する。
   it('keeps 16 model buckets, one overflow and 20 samples over a long session', () => {
     const statistics = createManagedModelStatistics();
     for (let i = 0; i < 1000; i++)
@@ -155,6 +180,10 @@ describe('bounded Managed model statistics', () => {
     );
   });
 
+  // 【補足】推論（reasoning / thoughts）トークンを二重計上しないことを検証する。
+  // Gemini は candidates に推論を含まない（10 + 20 = 30）、OpenAI 互換は candidates に推論を含む（30 のまま）。
+  // telemetry/gen-ai-usage.ts の outputTokenCount() が authType と total - prompt から出力トークン数を決める。
+  // また予算用の生カウンター rawOutputTokensTotal はこの関数では変更されない（managed-session-diagnostics.ts 側で更新）。
   it.each([
     { authType: 'gemini-api-key', candidates: 10, expected: 30 },
     { authType: 'openai', candidates: 30, expected: 30 },
@@ -184,6 +213,7 @@ describe('bounded Managed model statistics', () => {
     },
   );
 
+  // 【補足】出力トークン数（candidates）が報告されない場合は、total や thoughts から推測せず「不明」（null）のままにすること。
   it('keeps missing output unknown when only total and reasoning are reported', () => {
     const statistics = createManagedModelStatistics();
     recordManagedModelObservation(
@@ -200,6 +230,8 @@ describe('bounded Managed model statistics', () => {
     expect(statistics.recent[0].outputTokens).toBeNull();
   });
 
+  // 【補足】キャッシュ済み入力トークン（cachedContentTokenCount）だけでは、プロンプト全体のトークン数が分かったことにしないこと。
+  // キャッシュ分は cached に数えるが、prompt / total の usageKnown は 0 のまま。
   it('does not turn cached input into a known complete prompt count', () => {
     const statistics = createManagedModelStatistics();
     recordManagedModelObservation(
@@ -218,6 +250,9 @@ describe('bounded Managed model statistics', () => {
     expect(statistics.totals.tokens.cached).toBe(100);
   });
 
+  // 【補足】カウンターが Number.MAX_SAFE_INTEGER を超えそうな場合は飽和（その値で止める）させ、
+  // ギャップ 'counter_overflow' を記録すること。既存ギャップ（'unclosed_turn'）や 'missing_usage' も保持され、
+  // 長いモデル名で縮退してもリクエスト合計（17 件）は失われず、サイズは 40 KiB 以内に収まることを確認する。
   it('retains gaps and aggregate counters under overflow and bounded degradation', () => {
     const statistics = createManagedModelStatistics();
     addModelStatisticsGap(statistics, 'unclosed_turn');

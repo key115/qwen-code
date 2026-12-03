@@ -16,6 +16,14 @@ import {
   type SettingSource,
 } from './settings.js';
 
+// 【補足】このファイルの役割: 設定に関わる CLI フラグ `--settings`（追加の設定ファイル／インライン JSON）と
+// `--setting-sources`（読み込む設定層の絞り込み）を、commander による本解析より前に
+// process.argv から読み取る。TUI の入口 qwen.tsx の起動処理で使われるほか、
+// eagerParseSettingSourcesFlag() は createCliSettingsService.ts の resolveCommandSettings() や
+// commands/skills/list.ts からも呼ばれる。`--settings` の値は settings.ts の setFlagSettingsInput() で
+// 「flag 層」として登録され、最も優先度の高い設定層になる。
+
+// 【補足】エラーメッセージの先頭に赤字太字の "Error:" を付けて整形する。
 function formatFlagError(message: string): string {
   return `${chalk.red(chalk.bold('Error:'))} ${message}\n`;
 }
@@ -37,12 +45,16 @@ function formatFlagError(message: string): string {
 // 不正な JSON や存在しないファイルなどの入力エラーでは、標準エラー出力に
 // 理由を書き、終了コード 1 で終了する。起動時の不正な設定フラグからは回復できない。
 export function loadSettingsFromFlag(flagValue: string): void {
+  // 【補足】`{` で始まり `}` で終わればインライン JSON、それ以外はファイルパスとして扱う。
+  // stripJsonComments により JSON 内の // や /* */ コメントも許容する（JSONC 形式）。
   const trimmed = flagValue.trim();
   const looksLikeJson = trimmed.startsWith('{') && trimmed.endsWith('}');
 
   if (looksLikeJson) {
     try {
       const parsed = JSON.parse(stripJsonComments(trimmed));
+      // 【補足】JSON として正しくても、配列・null・プリミティブ値は設定オブジェクトとして不正なので拒否する
+      // （typeof null は 'object' になる JavaScript の仕様のため、null は別途確認している）。
       if (
         typeof parsed !== 'object' ||
         parsed === null ||
@@ -132,6 +144,7 @@ export function loadSettingsFromFlag(flagValue: string): void {
 export function eagerParseSettingsFlag(
   argv: string[] = process.argv,
 ): string | undefined {
+  // 【補足】最初に見つかった `--settings` の値だけを返す。`--` の扱いや値の欠落は検査しない。
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--settings') {
@@ -153,6 +166,10 @@ export function eagerParseSettingsFlag(
 export function eagerParseSettingSourcesFlag(
   argv: string[] = process.argv,
 ): SettingSource[] | undefined {
+  // 【補足】戻り値の意味の違いに注意:
+  // - フラグが無い → undefined（全層を読む）
+  // - フラグはあるが有効な値が無い → 空配列（どの層も読まない）
+  // 複数回の指定・カンマ区切り（例: `--setting-sources user,local`）を合算し、`--` 以降は見ない。
   const values: string[] = [];
   let found = false;
 

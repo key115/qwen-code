@@ -14,6 +14,13 @@ import {
   type PluginManagerFactory,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen skills list [--all]` の実装。発見されたエージェントスキルを一覧表示する。
+// skills/index.ts の createSkillsCommand() から登録される。他の skills サブコマンドと異なり、
+// 実際のスキル探索結果を得るために loadCliConfig()（config/config.ts）で Config を組み立て、
+// config.initialize() まで実行してから SkillManager に問い合わせる（＝実質的に軽量なセッション起動）。
+
+// 【補足】一覧の本体。args.all が true なら組み込み（built-in）スキルも表示する。
+// pluginManagerFactory はプラグイン由来のスキルを読み込む際のプラグイン管理の差し替え用。
 export async function handleList(
   args: { all?: boolean },
   pluginManagerFactory?: PluginManagerFactory,
@@ -27,6 +34,8 @@ export async function handleList(
   const { eagerParseSettingSourcesFlag } = await import(
     '../../config/flagSettings.js'
   );
+  // 【補足】sessionProjection: true でセッションと同じ方式（信頼判定・マージ・旧設定の移行を含む）で
+  // 設定を解決する。`--setting-sources` は argv から先読みして反映する。
   restoreLoadedEnvironment();
   const service = await createCliSettingsService({ sessionProjection: true });
   const settings = service.resolve({
@@ -35,6 +44,9 @@ export async function handleList(
     flagSettings: getFlagSettingsInput(),
   });
 
+  // 【補足】一覧表示のためだけの Config を作る。CliArgs は必須項目が多いが debug だけを指定し、
+  // `as Partial<CliArgs> as CliArgs` の二段キャストで型検査を通している（実行時の変換は無い）。
+  // permissionManager は即時実行関数式（IIFE）で生成・初期化して渡す。
   const config = await loadCliConfig(
     settings,
     'skills-list-session',

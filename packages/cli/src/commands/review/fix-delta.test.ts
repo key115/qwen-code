@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: fix-delta.ts（`qwen review fix-delta` サブコマンド）のテスト。
+// /review スキルの --fix 実行時、修正前に `--snapshot` で作業ツリーをツリーオブジェクトとして記録し、
+// 修正後に `--since` でその記録との差分（修正担当が加えたハンク）を出力する。その出力は Step 6B の修正監査に渡される。
+// 主な検証項目:
+//   1. 2 時点間の編集だけが差分に入り、利用者のインデックス（.git/index）と stash が一切変わらないこと
+//   2. レビュー自身の補助ファイル（.qwen/tmp/qwen-review-* 等）や --out/--since のファイルが差分に混入しないこと
+//   3. サブディレクトリ・リンクされたワークツリー・スパースチェックアウト・未生成の HEAD など特殊な環境でも動くこと
+//   4. 2 時点の間に HEAD が動いた（コミットされた）ことを stderr で開示すること、不正なスナップショットを拒否すること
+// モックは最小限にし、一時ディレクトリに本物の Git リポジトリを作って実行する。
+
 // Against a REAL git repo, like `scratch-tree`'s suite: what this command
 // promises is a property of git state — the user's index untouched, the stash
 // untouched, the hunks exactly the edits between two moments — and none of it
@@ -17,12 +27,15 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
   writeStdoutLine: vi.fn(),
   writeStderrLine: vi.fn(),
 }));
+// 【補足】stdioHelpers をモックし、stderr への出力行を writeStderrLine の呼び出し履歴として検査できるようにする。
 // The scratch-index witness needs os.tmpdir() to answer inside the fixture
 // repository, the way a sandbox that points TMPDIR at the workspace does.
 // 一時インデックスの検証では、TMPDIR がワークスペースを指すサンドボックスと同じように、os.tmpdir() がテスト用リポジトリ内を返すようにする。
 const tmpdirOverride = vi.hoisted(() => ({
   value: undefined as string | undefined,
 }));
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される値を作る。vi.mock はファイル先頭に巻き上げ（hoist）られるため、
+// 通常の const はファクトリ実行時にまだ初期化されていない。テストごとに value を書き換えて tmpdir の戻り値を切り替える。
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>();
   const tmpdir = () => tmpdirOverride.value ?? actual.tmpdir();
@@ -36,6 +49,8 @@ vi.mock('node:os', async (importOriginal) => {
 const execRecord = vi.hoisted(() => ({
   calls: [] as Array<readonly string[]>,
 }));
+// 【補足】node:child_process の execFileSync を「記録してから本物を呼ぶ」ラッパーに差し替える（スパイに近い）。
+// default エクスポートと名前付きエクスポートの両方を差し替えるのは、どちらの import 形式でも記録されるようにするため。
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   const execFileSync = ((...call: Parameters<typeof actual.execFileSync>) => {
@@ -71,6 +86,8 @@ import {
 import { gitWithEnv } from './lib/git.js';
 import { isolateHostGitConfig } from './lib/test-utils.js';
 
+// 【補足】vi.mock はファイル先頭へ巻き上げられるので、上の import 群は既にモック済みのモジュールを受け取る。
+
 describe('fix-delta', () => {
   let repo: string;
   // The command's own outputs live OUTSIDE the fixture repo, so the
@@ -96,7 +113,11 @@ describe('fix-delta', () => {
   const record = (file = snapshotFile()) =>
     JSON.parse(readFileSync(file, 'utf8')) as FixSnapshot;
 
+  // 【補足】ヘルパー群: git/gitAt はテスト用リポジトリで git を実行、runSnapshot/runSince はコマンド本体（runFixDelta）を
+  // 2 つのモードで直接呼ぶ。record() はスナップショット JSON（root・tree・head を持つ FixSnapshot）を読み戻す。
   beforeEach(() => {
+    // 【補足】毎回まっさらなリポジトリを作る。isolateHostGitConfig は開発者の ~/.gitconfig の影響を遮断する。
+    // コマンドは process.cwd() を基準に動くので、リポジトリへ chdir し、afterEach で元に戻す。
     gitIsolation = isolateHostGitConfig();
     repo = realpathSync(mkdtempSync(join(tmpdir(), 'qwen-fix-delta-')));
     out = mkdtempSync(join(tmpdir(), 'qwen-fix-delta-out-'));
@@ -141,6 +162,7 @@ describe('fix-delta', () => {
     return written.join('');
   };
 
+  // 【補足】基本ケース: スナップショット時点ですでにあった変更（レビュー対象の差分）は含めず、その後の変更・追加・削除だけを出力する。
   it('diffs exactly the edits made between the snapshot and now — on top of the reviewed change', () => {
     // The local review's own uncommitted change: present at snapshot time, so
     // it must NOT be in the hunks — the audit is about the fix, not the diff.
@@ -170,6 +192,7 @@ describe('fix-delta', () => {
   });
 
   it("never writes the user's index or the stash", () => {
+    // 【補足】ステージ済みの変更と未追跡ファイルがある状態で実行し、.git/index のバイト列・ステージ内容・stash が変わらないことを確認する。
     writeFileSync(join(repo, 'a.ts'), 'export const x = 2;\n');
     git('add', 'a.ts');
     writeFileSync(join(repo, 'unstaged.ts'), 'u\n');
@@ -195,6 +218,8 @@ describe('fix-delta', () => {
   });
 
   it("leaves the review's own side files out at any depth — directory contents included — and keeps every other .qwen path", () => {
+    // 【補足】qwen-review-*・file-review-*・review-pr-*-wt などレビュー処理の補助ファイル群（どの階層の .qwen/tmp でも）は除外し、
+    // 名前が似ているだけの利用者ファイル（user-notes.md, qwen-reviewer.md）は差分に含めることを確認する。
     mkdirSync(join(repo, 'pkg', '.qwen', 'tmp'), { recursive: true });
     writeFileSync(join(repo, '.qwen', 'tmp', 'user-notes.md'), 'v1\n');
     runSnapshot();
@@ -244,6 +269,7 @@ describe('fix-delta', () => {
   });
 
   it('leaves its own --out and --since files out when they sit in the repository', () => {
+    // 【補足】--out や --since にリポジトリ内のパスを指定しても、そのファイル自身が差分に現れないことを確認する。
     const inRepoSnapshot = join(repo, 'snap.json');
     const inRepoHunks = join(repo, 'hunks.diff');
     runSnapshot(inRepoSnapshot);
@@ -255,6 +281,7 @@ describe('fix-delta', () => {
     expect(diff).not.toContain('hunks.diff');
   });
 
+  // 【補足】.gitignore の書き方（4 パターン）ごとに、補助ファイルを除外する指定が add に拒否されず取得できることを確認する。
   it.each([
     ['`.qwen/`, the rule /setup-github writes', '.qwen/\n'],
     [
@@ -299,6 +326,7 @@ describe('fix-delta', () => {
   );
 
   it("runs from a subdirectory with the skill's relative paths, which land under that subdirectory", () => {
+    // 【補足】サブディレクトリから相対パスで実行しても、一時インデックスは Git の管理ディレクトリの絶対パスで扱われることを確認する。
     // The skill's paths are relative to wherever the review started, and
     // the scratch index must not be: a relative git dir resolved against
     // the cwd names a directory that does not exist there.
@@ -321,6 +349,7 @@ describe('fix-delta', () => {
   });
 
   it('runs in a linked worktree, whose .git is a file', () => {
+    // 【補足】`git worktree add` で作ったワークツリーでは .git がディレクトリではなくファイルになる。その場合でも動くことを確認する。
     const linked = join(out, 'linked');
     git('worktree', 'add', '-q', '--detach', linked);
     process.chdir(linked);
@@ -353,6 +382,7 @@ describe('fix-delta', () => {
   });
 
   it('keeps the throwaway index out of the capture when TMPDIR is inside the working tree, and leaves nothing behind', () => {
+    // 【補足】一時インデックスは .git 配下に作るので、TMPDIR が作業ツリー内でも取得対象に入らず、後片付け後に何も残らないことを確認する。
     const inside = join(repo, '.tmp');
     mkdirSync(inside);
     tmpdirOverride.value = inside;
@@ -580,6 +610,7 @@ describe('fix-delta', () => {
   });
 
   it('records HEAD once and seeds the capture from that same commit', () => {
+    // 【補足】HEAD の読み取りは 1 回だけで、read-tree の起点（seed）にはその SHA を渡すことを、execFileSync の記録から確認する。
     runSnapshot();
     const snap = record();
     expect(snap.head).toBe(git('rev-parse', 'HEAD'));
@@ -598,6 +629,7 @@ describe('fix-delta', () => {
   });
 
   it('seeds the second capture from the snapshot tree, so a force-added ignored file the fix edits stays in the hunks', () => {
+    // 【補足】node_modules は無視対象だが、強制追加（add -f）で追跡されたファイルは、修正による編集が差分に含まれることを確認する。
     mkdirSync(join(repo, 'node_modules'));
     writeFileSync(join(repo, 'node_modules', 'patched.js'), 'v1\n');
     git('add', '-f', 'node_modules/patched.js');
@@ -627,6 +659,7 @@ describe('fix-delta', () => {
   });
 
   it('discloses a commit made between the two moments, and keeps diffing against the snapshot tree', () => {
+    // 【補足】修正担当が途中でコミットしても、比較の基準はスナップショットのツリーのままで、HEAD の移動は stderr で開示される。
     runSnapshot();
     const before = record().head as string;
     writeFileSync(join(repo, 'a.ts'), 'export const x = 3;\n');
@@ -661,6 +694,7 @@ describe('fix-delta', () => {
   });
 
   it('works under an unborn HEAD, recording null and disclosing the first commit', () => {
+    // 【補足】最初のコミット前（unborn HEAD）では head を null として記録し、その後最初のコミットが作られたら開示することを確認する。
     rmSync(join(repo, '.git'), { recursive: true, force: true });
     git('init', '-q', '-b', 'main');
     git('config', 'user.email', 't@t.t');
@@ -690,6 +724,8 @@ describe('fix-delta', () => {
     expect(hunks()).toContain('diff --git a/café.ts b/café.ts');
   });
 
+  // 【補足】it.skipIf は条件付きスキップ。Windows ではファイル名に改行を含められないため除外する。
+  // ファイル名に含まれる制御文字（改行）がエスケープされ、stderr の 1 行を偽造できないことを確認する。
   it.skipIf(process.platform === 'win32')(
     'escapes a control character in a changed name before it reaches a stderr line',
     () => {
@@ -703,6 +739,7 @@ describe('fix-delta', () => {
   );
 
   describe('refusals', () => {
+    // 【補足】不正な引数（モード指定の誤り）や不正なスナップショット（存在しない・JSON でない・別リポジトリ・未知のツリー）を拒否する。
     it('refuses neither or both modes, and an empty --since', () => {
       expect(() => runFixDelta({ snapshot: false, out: hunksFile() })).toThrow(
         /exactly one of --snapshot/,

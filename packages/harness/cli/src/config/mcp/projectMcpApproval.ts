@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: リポジトリ側に置かれた MCP サーバー設定を、利用者の承認なしに
+// 起動しないためのセキュリティ上の関門。信頼できないリポジトリを開いただけで任意コマンド
+// （stdio 型 MCP サーバーはローカルプロセスとして起動される）が走るのを防ぐ。
+// 主な呼び出し元:
+// - config/config.ts（getProjectMcpServerNames / filterMcpServersByApproval で起動時に絞り込む）
+// - ui/AppContainer.tsx（承認ダイアログの結果を approve/reject/approveAll で保存する）
+// - commands/mcp/resetProjectChoices.ts（`qwen mcp reset-project-choices` 相当で選択をリセット）
+// 承認結果は常に User スコープ（~/.qwen/settings.json）に保存される。プロジェクト側の
+// 設定ファイルに保存すると、リポジトリ作成者が「承認済み」を仕込めてしまうため【推測】。
+
 /**
  * Project-level MCP server approval system.
  *
@@ -30,6 +40,9 @@ import type { MergedSettings } from '../settingsSchema.js';
 import type { CommandSettings } from '../createCliSettingsService.js';
 import { SettingScope } from '../settings.js';
 import { normalizeServerId } from './mcpServerEnablement.js';
+
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実行時は単なる文字列で、
+// 3 つ以外の値を代入するとコンパイルエラーになる。
 
 export type ProjectMcpServerStatus = 'approved' | 'rejected' | 'pending';
 
@@ -57,6 +70,10 @@ export function getProjectMcpServerNames(
   const userServerNamesNormalized = new Set(
     Object.keys(userServers).map(normalizeServerId),
   );
+
+  // 【補足】User スコープに同名のサーバーがあれば、利用者自身が設定したものとみなして
+  // 承認対象から外す。名前は normalizeServerId() で正規化してから比較し、
+  // 大文字小文字などの表記揺れで承認をすり抜けたり、二重登録したりしないようにする。
 
   // Project scope servers not in User scope
   // Project スコープにはあり、User スコープにはないサーバー。
@@ -94,6 +111,9 @@ export function getProjectMcpServerStatus(
   mcpSettings: MergedSettings['mcp'],
 ): ProjectMcpServerStatus {
   const normalizedName = normalizeServerId(serverName);
+
+  // 【補足】判定の優先順位は「拒否 > 承認（個別 or 一括）> 保留」。拒否を先に見ることで、
+  // enableAllProjectMcpServers が true でも個別に拒否したサーバーは起動しない。
 
   // Check rejected list first
   // まず拒否リストを確認する。
@@ -140,6 +160,10 @@ export function filterMcpServersByApproval(
   const approved: Record<string, MCPServerConfig> = {};
   const pending: Record<string, MCPServerConfig> = {};
 
+  // 【補足】戻り値の approved は実際に接続してよいサーバー、pending は起動時に承認ダイアログで
+  // 利用者に確認すべきサーバー（config/config.ts がこれを UI に渡す）。
+  // 非対話モード（-p などのヘッドレス実行）ではダイアログを出せないため保留分も承認扱いにする。
+
   for (const [name, config] of Object.entries(mcpServers)) {
     if (!projectServerNames.has(normalizeServerId(name))) {
       // Not a project server — always approved (user-level)
@@ -181,6 +205,10 @@ export function approveProjectMcpServer(
   serverName: string,
   loaded: CommandSettings,
 ): boolean {
+  // 【補足】mutateScope() は User スコープの設定ファイルを読み込み→editor で変更→保存する
+  // 一連の処理を 1 トランザクションとして行い、保存に成功したかを boolean で返す。
+  // 反対側のリストから先に除去するので、承認と拒否の両方に同じ名前が残ることはない。
+  // 保存する名前は正規化前の serverName（表示用の元の表記を残すため【推測】）。
   const normalizedName = normalizeServerId(serverName);
   return loaded.mutateScope(
     SettingScope.User,
@@ -246,6 +274,9 @@ export function rejectProjectMcpServer(
   );
 }
 
+// 【補足】設定ファイルの値は利用者が手で編集できるので型を信用せず、string 以外を捨てる。
+// `(entry): entry is string => ...` は型ガード（type guard）で、filter 後の配列を
+// string[] として扱えるようにする TypeScript 固有の書き方。
 function stringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((entry): entry is string => typeof entry === 'string')

@@ -1,7 +1,24 @@
+// 【補足】このファイルの役割: Tauri デスクトップアプリの起動画面（bootstrap/index.html から読み込まれる）の
+// ロジック。同梱ランタイム（デーモン + Web Shell）が起動するまでの状態表示と、失敗時の操作
+// （ワークスペース選択・再試行・ログを開く・アプリ更新）を担う。ランタイムの準備ができると
+// Rust 側（src-tauri/src/main.rs）がウィンドウをローカルの Web Shell へ遷移させるので、この画面は消える。
+// Rust 側との通信:
+//   - invoke('コマンド名'): main.rs の #[tauri::command] 関数（bootstrap_state / choose_workspace /
+//     restart_runtime / open_logs / install_update）を呼ぶ IPC。Promise を返す
+//   - listen('イベント名', handler): main.rs が app.emit() で送る runtime-starting / runtime-failed /
+//     update-available イベントを受け取る
+// テスト: scripts/test-release.js の createBootstrapHarness() が vm でこのファイルを実行し、状態遷移を検証する。
+// 【補足】.agents/skills/desktop-brand-builder/scripts/brand-create.mjs がこのファイル内の製品名文字列を
+// 一括置換するため、製品名は文字列リテラルにのみ直接書かれている。
+// 【補足】window.__TAURI__ は Tauri が注入するグローバル API（withGlobalTauri 有効時）。
+// 通常のブラウザで開いた場合などは存在しないので、`?.`（オプショナルチェーン）で undefined を許容し、
+// 各関数の冒頭で `if (!invoke) return;` としてガードする。
 const tauri = window.__TAURI__;
 const invoke = tauri?.core?.invoke;
 const listen = tauri?.event?.listen;
 
+// 【補足】index.html 側の要素参照。#title/#detail は見出しと説明文、#pulse は状態アニメーション、
+// #workspace は対象フォルダーのパス表示、#error は失敗詳細、その他はボタン、#version はバージョン表示。
 const title = document.querySelector('#title');
 const detail = document.querySelector('#detail');
 const pulse = document.querySelector('#pulse');
@@ -14,17 +31,31 @@ const update = document.querySelector('#update');
 const version = document.querySelector('#version');
 const macosTitlebar = document.querySelector('#macos-titlebar-drag-region');
 
+// 【補足】macOS ではタイトルバーをコンテンツに重ねる設定のため、main.rs の初期化スクリプトが
+// このフラグを true にする。そのときだけウィンドウをドラッグするための領域を表示する。
 macosTitlebar.hidden = window.__QWEN_CODE_MACOS_TITLEBAR__ !== true;
 
+// 【補足】画面の状態:
+//   - currentWorkspace: 最後に起動を試みた（または選択された）ワークスペースのパス
+//   - snapshotOverrideStatus: イベントやユーザー操作で状態が決まったことを示す印（'starting' | 'failed'）。
+//     initialize() で非同期に取得する bootstrap_state のスナップショットは古い可能性があるため、
+//     これが設定済みなら スナップショットで画面を上書きしない（古い情報で新しい操作結果を消さないため）
+//   - updateVersion: update-available イベントで通知された新バージョン番号
 let currentWorkspace = '';
 let snapshotOverrideStatus;
 let updateVersion;
 
+// 【補足】ワークスペースのパス表示を更新する。空文字なら要素ごと非表示にする。
 function setWorkspace(path) {
   workspace.hidden = !path;
   workspace.textContent = path || '';
 }
 
+// 【補足】画面全体の表示状態を一括で切り替える関数。
+// kind は 'starting'（起動中）/ 'idle'（待機・ワークスペース未起動）/ 'error'（失敗）のいずれか。
+// body の data-state 属性に kind を入れ、CSS（index.html）側で見た目を切り替える。
+// failure（エラー詳細）があるときだけエラー欄を表示し、再試行ボタンは error 時のみ表示する。
+// 起動中はワークスペース選択ボタンを隠して無効化し、パス表示も隠す（二重起動の防止）。
 function setStatus(kind, heading, message, failure = '') {
   document.body.dataset.state = kind;
   title.textContent = heading;
@@ -38,6 +69,10 @@ function setStatus(kind, heading, message, failure = '') {
   setWorkspace(kind === 'starting' ? '' : currentWorkspace);
 }
 
+// 【補足】「ワークスペースを選択」ボタンの処理。先に起動中表示にしてから、Rust 側の choose_workspace で
+// フォルダー選択ダイアログを開く。選択されたら Rust 側がそのフォルダーでランタイムを起動し直し、
+// パスが返る（以後の表示は runtime-starting / runtime-failed イベントで更新される）。
+// キャンセル（null が返る）なら idle 表示に戻す。例外（ダイアログ表示失敗など）は error 表示にする。
 async function chooseWorkspace() {
   if (!invoke) return;
   snapshotOverrideStatus = 'starting';
@@ -61,6 +96,8 @@ async function chooseWorkspace() {
   }
 }
 
+// 【補足】「再試行」ボタンの処理。Rust 側の restart_runtime は最後のワークスペース（無ければ初期ワークスペース）で
+// ランタイムを非同期に起動し直す。起動の成否は後からイベントで届くので、ここで捕捉するのはコマンド自体の失敗だけ。
 async function retryRuntime() {
   if (!invoke) return;
   snapshotOverrideStatus = 'starting';
@@ -81,6 +118,9 @@ async function retryRuntime() {
   }
 }
 
+// 【補足】「更新をインストール」ボタンの処理。Rust 側 install_update が確認ダイアログを出し、承認されれば
+// ダウンロード・インストール後にアプリを再起動する。処理中はボタンを無効化して連打を防ぎ、
+// 成功・失敗・キャンセルにかかわらず finally でボタンを元に戻す。
 async function installUpdate() {
   if (!invoke) return;
   update.disabled = true;

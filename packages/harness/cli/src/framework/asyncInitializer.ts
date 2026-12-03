@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「生成 → 初期化 → 利用 → 破棄」を非同期に管理する汎用の入れ物。
+// 各 Framework（sdkAppFramework.ts など）が設定サービス・MCP マネージャー・認証などの
+// リソースを `this.x ??= new AsyncInitializer({ create, init, dispose })` の形で保持する。
+// コンストラクタの時点で生成と初期化を即座に開始し（eager）、利用側は whenReady() で完了を待つ。
+// 初期化途中で dispose されても、生成済みの値は必ず dispose に渡されるのが重要な性質。
+
 /** Owns creation, initialization and disposal of one eagerly started resource.
  * Creation must clean up partial results if it rejects. Once creation succeeds,
  * dispose owns the result even if initialization fails. Initialization must honor
@@ -18,6 +24,8 @@ export class AsyncInitializer<T> {
   private readonly createPromise: Promise<T>;
   private readonly initPromise: Promise<T>;
   private readonly initController = new AbortController();
+  // 【補足】`!:`（definite assignment assertion）は「コンストラクタ内で代入しないが、使う前には必ず
+  // 代入される」とコンパイラに伝える指定。initialized が true になるまで get() で読ませない。
   private value!: T;
   private initialized = false;
   private disposed = false;
@@ -30,6 +38,9 @@ export class AsyncInitializer<T> {
       dispose: (value: T) => void | Promise<void>;
     },
   ) {
+    // 【補足】async の即時実行関数で包むことで、create() が同期的に例外を投げても
+    // コンストラクタからは例外にならず、拒否された Promise に変換される。
+    // init は create の完了後に実行され、その前に dispose されていれば throwIfAborted で中断する。
     this.createPromise = (async () => options.create())();
     this.initPromise = this.createPromise.then(async (value) => {
       if (options.init) {
@@ -47,6 +58,7 @@ export class AsyncInitializer<T> {
     void this.initPromise.catch(() => {});
   }
 
+  // 【補足】初期化完了後に同期的に値を取り出す。未初期化・破棄後の呼び出しはプログラムの誤りとして例外。
   get(): T {
     if (this.disposed) throw new Error('Resource is disposed');
     if (!this.initialized) throw new Error('Resource not yet initialized');
@@ -95,6 +107,8 @@ export class AsyncInitializer<T> {
         ),
       );
     void this.disposePromise.catch(() => {});
+    // 【補足】進行中の init に中断シグナルを送る。disposePromise は initPromise の終了（成功・失敗とも）を
+    // 待ってから、生成に成功していれば options.dispose を呼ぶ。生成自体が失敗していれば何もしない。
     this.initController.abort();
     return this.disposePromise;
   }
