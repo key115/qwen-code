@@ -12,7 +12,27 @@
  * end each prompt the same way, and the third must run each of the session's
  * rounds on the event-bus kernel. Differences the shared loop makes on
  * purpose are asserted separately below.
+ *
+ * 日本語
+ * ACP セッションで、台本化した各シナリオを 3 回実行する。
+ * `QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP` 未設定（既存ループ）、設定あり（共有ループ）、
+ * さらに `QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP` も設定（イベントバス・カーネル上の共有ループ）の 3 通り。
+ * 3 回とも、モデルへ送るリクエスト、クライアントへ送る `session/update` 通知、
+ * 各プロンプトの終わり方（stop reason）が同一でなければならず、3 回目はセッションの各ラウンドを
+ * イベントバス・カーネル上で実行していなければならない。共有ループが意図的に変えている差分は、
+ * 下の個別テストで別途検証する。
  */
+
+// 【補足】このファイルの役割:
+// ACP（Agent Client Protocol）モードの CLI（`node <bundle> --acp`）を子プロセスとして起動し、
+// stdin/stdout 上の JSON-RPC で initialize → authenticate → session/new → session/prompt を送る
+// 結合テスト。モデルは fake-openai-server.ts の偽 OpenAI 互換サーバーで台本どおり応答させる。
+// 「既存ループ / 共有ループ（runAgentLoop）/ イベントバス・カーネル」の 3 アームで結果が一致する
+// こと（パリティ）を確認し、エージェントループ移行時の回帰を検出するのが目的。
+// 被テスト側の主な実装: packages/cli/src/acp-integration/session/Session.ts（ラウンドごとに
+// 「round in its own runAgentLoop call」をデバッグログに出す）と
+// packages/core/src/event-bus/adapter.ts（「runAgentLoopOnBus started」を出す）。
+// 同種の非 ACP（ヘッドレス）版は integration-tests/cli/agent-loop-parity.test.ts。
 
 import { spawn } from 'node:child_process';
 import {
@@ -43,49 +63,76 @@ import { ACP_HOME_PREFIX, removeScratchDir } from '../scratch-dir.js';
 import { approveProjectHooks } from '../project-hook-approval.js';
 
 // The agent trusts a client that presents the capability it was started with.
+// エージェントは、起動時に渡されたケーパビリティ（capability）と同じ値を提示したクライアントを信頼する。
+// 【補足】親プロセス（チャネルブリッジ等）だけが知る秘密値を環境変数で子に渡し、initialize の
+// `_meta` で同じ値を示したクライアントだけを「信頼された親」として扱う仕組み。trustedParent シナリオで使う。
 const PRIVATE_ACP_CAPABILITY_ENV = 'QWEN_CODE_PRIVATE_ACP_CAPABILITY';
 const PARENT_CAPABILITY = 'acp-agent-loop-parity-parent';
 
 type JsonObject = Record<string, unknown>;
+// 【補足】Record<string, unknown> は Java の Map<String, Object> に近い「任意キーのオブジェクト」型。
+// JSON-RPC メッセージを型を決めずに扱うための別名。
 
+// 【補足】Scenario は 1 つのテストケースの台本。prompts を順に送り、reply が偽モデルの返答を決める。
+// `?:` 付きのプロパティは省略可能（Java の Optional に近いが、未指定なら undefined になる）。
 interface Scenario {
   name: string;
   prompts: string[];
   prepare?: (rig: TestRig) => void;
   settings?: JsonObject;
-  /** Answers each `session/request_permission`; allows once by default. */
+  /** Answers each `session/request_permission`; allows once by default. （各 `session/request_permission` への応答を返す。既定では「今回だけ許可」。） */
   permission?: (request: JsonObject) => JsonObject;
-  /** The `_meta` each prompt is sent with, by index. */
+  /** The `_meta` each prompt is sent with, by index. （各プロンプトに添える `_meta`。インデックス＝プロンプトの順番。） */
   promptMeta?: Array<JsonObject | undefined>;
   /**
    * The client holds the private parent capability, as the channel bridges
    * do, so the agent keeps trusted prompt metadata such as a channel mark.
+   *
+   * 日本語
+   * クライアントがチャネルブリッジと同様に非公開の親ケーパビリティを持つ。そのためエージェントは
+   * チャネル印（channel mark）などの信頼済みプロンプトメタデータを捨てずに保持する。
    */
   trustedParent?: boolean;
   /**
    * Records the session, which a Goal needs, and waits after the prompts for
    * this many Goal turns to end.
+   *
+   * 日本語
+   * Goal（目標）機能が必要とするためセッションを記録（chat recording）し、プロンプト送信後に
+   * この回数の Goal ターンが終わるまで待つ。
    */
   goalTurns?: number;
-  /** Waits after the prompts for this many background-notification turns to end. */
+  /** Waits after the prompts for this many background-notification turns to end. （プロンプト送信後、この回数のバックグラウンド通知ターンが終わるまで待つ。） */
   backgroundTurns?: number;
-  /** The model's reply to a request that does not stream, such as a verifier's. */
+  /** The model's reply to a request that does not stream, such as a verifier's. （ストリーミングでないリクエスト（検証役 verifier の呼び出しなど）へのモデル応答。） */
   sideReply?: (body: JsonObject) => FakeOpenAIResponse;
-  /** Sends `session/cancel` once this file exists in the test directory. */
+  /** Sends `session/cancel` once this file exists in the test directory. （テストディレクトリにこのファイルが現れたら `session/cancel` を送る。） */
   cancelOnFile?: string;
   /**
    * The calls run concurrently on the shared loop, so their updates are
    * compared per call.
+   *
+   * 日本語
+   * 共有ループでは複数のツール呼び出しが並行実行されるので、更新通知は呼び出しごとに分けて比較する
+   * （全体の到着順は一致しないため）。
    */
   concurrent?: boolean;
   /**
    * The client's loop guard stops the last response as it streams, so on
    * the shared loop that request ends interrupted and reports no usage.
+   *
+   * 日本語
+   * クライアントのループガード（1 ターンのツール呼び出し上限）が最後の応答をストリーミング中に止める。
+   * そのため共有ループではそのリクエストが「中断（interrupted）」で終わり、使用量（usage）を報告しない。
    */
   cutByLoopGuard?: boolean;
   /**
    * The model's reply to a streaming request, from its message history;
    * `index` counts this run's streaming requests, retries included.
+   *
+   * 日本語
+   * ストリーミングリクエストに対するモデルの返答を、メッセージ履歴から決める関数。
+   * `index` はこの実行内のストリーミングリクエストの通し番号で、リトライも数に含む。
    */
   reply: (
     messages: JsonObject[],
@@ -95,28 +142,29 @@ interface Scenario {
 }
 
 interface Run {
+  // 【補足】Run は 1 アーム（1 回の CLI 実行）で観測した結果。アーム間でこれらを比較する。
   requests: unknown[];
-  /** Streaming requests that carry the client's date reminder. */
+  /** Streaming requests that carry the client's date reminder. （クライアントの日付リマインダーを含むストリーミングリクエストの数。） */
   dateReminders: number;
   updates: unknown[];
-  /** Each prompt's stop reason, or the error it failed with. */
+  /** Each prompt's stop reason, or the error it failed with. （各プロンプトの stop reason、または失敗時のエラー。） */
   stopReasons: unknown[];
   permissions: unknown[];
-  /** How many updates had arrived when each permission request did. */
+  /** How many updates had arrived when each permission request did. （各権限リクエストが届いた時点で到着済みだった更新通知の数。） */
   permissionsAt: number[];
-  /** The stop reason of each Goal turn, in order. */
+  /** The stop reason of each Goal turn, in order. （各 Goal ターンの stop reason（順番どおり）。） */
   goalTurnEnds: unknown[];
-  /** The stop reason of each background-notification turn, in order. */
+  /** The stop reason of each background-notification turn, in order. （各バックグラウンド通知ターンの stop reason（順番どおり）。） */
   backgroundTurnEnds: unknown[];
-  /** The session's rounds that ran in a `runAgentLoop` call of their own. */
+  /** The session's rounds that ran in a `runAgentLoop` call of their own. （セッションのラウンドのうち、独立した `runAgentLoop` 呼び出しで実行されたものの数。） */
   sharedRounds: number;
-  /** Those of them the event-bus kernel ran. */
+  /** Those of them the event-bus kernel ran. （そのうちイベントバス・カーネルが実行したものの数。） */
   kernelRounds: number;
 }
 
 const PROMPT_TIMEOUT_MS = 60_000;
 
-/** What the session logs for each round it runs in a `runAgentLoop` call. */
+/** What the session logs for each round it runs in a `runAgentLoop` call. （セッションが `runAgentLoop` 呼び出しで各ラウンドを実行するたびに出すログ。） */
 const SHARED_ROUND_LOG =
   /round in its own runAgentLoop call \(prompt ([^)]+)\)/g;
 
@@ -124,6 +172,13 @@ const SHARED_ROUND_LOG =
  * The session's rounds the event-bus adapter ran, matched to the session's
  * own by prompt ID. A subagent's rounds, which run on the kernel too, have
  * prompt IDs of their own.
+ *
+ * 日本語
+ * イベントバス・アダプターが実行したラウンドのうち、プロンプト ID でセッション自身のラウンドと
+ * 対応づけられるものを数える。サブエージェントのラウンドもカーネル上で動くが、
+ * サブエージェントは独自のプロンプト ID を持つので数に入らない。
+ * 【補足】手順: (1) SHARED_ROUND_LOG に一致した行からセッションのプロンプト ID 集合を作る。
+ * (2) `[EVENT_BUS] ... runAgentLoopOnBus started ... (prompt X)` 行のうち X が集合に含まれるものを数える。
  */
 function countKernelRounds(debugLog: string): number {
   const promptIds = new Set(
@@ -136,12 +191,12 @@ function countKernelRounds(debugLog: string): number {
   ).filter(([, promptId]) => promptIds.has(promptId)).length;
 }
 
-/** The debug logs a run wrote under its runtime directory. */
+/** The debug logs a run wrote under its runtime directory. （ある実行がランタイムディレクトリ配下に書いたデバッグログ。） */
 function readDebugLog(runtimeDir: string): string {
   return readDebugLogs(runtimeDir);
 }
 
-/** How long the debug log must stop growing before its writes have landed. */
+/** How long the debug log must stop growing before its writes have landed. （デバッグログの書き込みが出揃ったとみなすまでに、ログの伸びが止まっている必要がある時間。） */
 const DEBUG_LOG_QUIET_MS = 250;
 
 /**
@@ -150,6 +205,14 @@ const DEBUG_LOG_QUIET_MS = 250;
  * spends its shutdown writing the debug log. Its lines are appended
  * fire-and-forget, and a round's marker can still be in flight when the
  * supervisor exits. Read the log once it has stopped growing.
+ *
+ * 日本語
+ * CLI は ACP を再起動スーパーバイザー（relaunch supervisor）の配下で動かすため、このテストが
+ * シグナルを送るプロセスはエージェント本体ではない。監視下の子プロセスは入力が閉じたことを検知し、
+ * 終了処理の間にデバッグログを書く。ログ行は書きっぱなし（fire-and-forget）で追記されるので、
+ * スーパーバイザーが終了した時点でもラウンドの印（marker）がまだ書き込み途中のことがある。
+ * そのため、ログの伸びが止まってから読む。
+ * 【補足】50ms ごとにポーリングし、DEBUG_LOG_QUIET_MS 変化が無ければ確定。最大 5 秒で打ち切る。
  */
 async function readSettledDebugLog(runtimeDir: string): Promise<string> {
   const deadline = Date.now() + 5_000;
@@ -169,15 +232,19 @@ async function readSettledDebugLog(runtimeDir: string): Promise<string> {
 }
 
 // A Goal's id and the record ids it cites are random in each run.
+// Goal の ID と、それが引用するレコード ID は実行ごとにランダム。
+// 【補足】比較前に UUID 形式の文字列を <ID> に置き換えるための正規表現（/g は全件置換）。
 const RANDOM_ID =
   /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 
 // A background task's id, its process and the run's own home directory.
+// バックグラウンドタスクの ID、そのプロセス ID、実行ごとのホームディレクトリ。
 const BACKGROUND_TASK_ID = /bg_[0-9a-f]{8}/g;
 const PROCESS_ID = /(pid>|pid: |pid )\d+/g;
 const RUN_HOME = new RegExp(`${ACP_HOME_PREFIX}[A-Za-z0-9]+`, 'g');
 
 // Fields that differ between two runs of the same scenario.
+// 同じシナリオでも実行ごとに値が変わるフィールド（比較前に取り除く）。
 const VOLATILE_KEYS = new Set([
   'sessionId',
   'timestamp',
@@ -193,20 +260,29 @@ const VOLATILE_KEYS = new Set([
   'activeTimeMs',
   'setAt',
   // Holds only the plan's random id.
+  // プランのランダム ID しか持たないフィールド。
   'qwenTodoPlan',
 ]);
 
 // The current loop runs a Stop-hook or Todo Stop Guard continuation under a
 // prompt id of its own; the shared loop's client keeps the turn's.
+// 既存ループは Stop フックや Todo Stop Guard による継続ターンを独自のプロンプト ID で実行するが、
+// 共有ループのクライアントはそのターン本来の ID を保つ。
+// 【補足】そのため `_stop_hook_N` 等の接尾辞を削って両者を同じ形に正規化する。
 const CONTINUATION_PROMPT_ID =
   /(########\d+)_(?:stop_hook|todo_stop_guard)_\d+/g;
 
+// 【補足】クライアント（CLI 側）がユーザーメッセージに差し込む日付リマインダーの先頭部分。
+// 比較対象からは除外し、件数だけ dateReminders で別に確認する。
 const DATE_REMINDER =
   /^<system-reminder>\n(?:Today's date is |The date has changed since earlier in this conversation\. )/;
 
+// 【補足】履歴中の tool ロールのメッセージ数＝これまでに返したツール結果の数。
+// 偽モデルは「何回目のツール結果か」で次の返答を切り替えるのに使う。
 const toolResults = (messages: JsonObject[]) =>
   messages.filter((message) => message['role'] === 'tool').length;
 
+// 【補足】system-reminder を含まない user メッセージの数＝実際のユーザーターン数。
 const userTurns = (messages: JsonObject[]) =>
   messages.filter(
     (message) =>
@@ -218,13 +294,16 @@ const isDateReminder = (part: unknown) =>
   typeof (part as JsonObject)?.['text'] === 'string' &&
   DATE_REMINDER.test((part as JsonObject)['text'] as string);
 
-/** Removes the date reminder the client adds when the date changed. */
+/** Removes the date reminder the client adds when the date changed. （日付が変わったときにクライアントが加える日付リマインダーを取り除く。） */
 function withoutDateReminder(content: unknown): unknown {
   return Array.isArray(content)
     ? content.filter((part) => !isDateReminder(part))
     : content;
 }
 
+// 【補足】実行ごとに異なる値（テストディレクトリのパス、セッション ID、UUID、PID など）を
+// プレースホルダーに置き換え、VOLATILE_KEYS のキーを再帰的に削除して、アーム間で
+// toEqual 比較できる形にする。JSON 文字列化して置換し、再パースする手法を取っている。
 function normalize(value: unknown, dir: string, sessionId = ''): unknown {
   let text = JSON.stringify(value ?? null)
     .split(dir)
@@ -252,11 +331,15 @@ function normalize(value: unknown, dir: string, sessionId = ''): unknown {
   return strip(replaced);
 }
 
+// 【補足】偽サーバーが受けたリクエストのうちストリーミング（本来のモデル呼び出し）だけの messages。
+// 非ストリーミング（記憶選択・検証役など）の副次リクエストは除外する。
 const streamingMessages = (server: FakeOpenAIServer) =>
   server.requests
     .filter((request) => request.body['stream'] === true)
     .map((request) => (request.body['messages'] ?? []) as JsonObject[]);
 
+// 【補足】モデルへ送られた各リクエストを比較用に整形する。system メッセージ（環境依存の情報を含む）と
+// 日付リマインダーを除き、role/content/tool_calls/tool_call_id だけを残して正規化する。
 function modelRequests(server: FakeOpenAIServer, dir: string): unknown[] {
   return streamingMessages(server).map((messages) =>
     messages
@@ -285,7 +368,7 @@ function modelRequests(server: FakeOpenAIServer, dir: string): unknown[] {
   );
 }
 
-/** Leaves out scheduled command updates and loop-specific Hook diagnostics. */
+/** Leaves out scheduled command updates and loop-specific Hook diagnostics. （定期的なコマンド一覧の更新と、ループ固有のフック診断情報は除外する。） */
 const isPromptUpdate = (update: unknown) => {
   const frame = update as JsonObject | undefined;
   const meta = frame?.['_meta'] as JsonObject | undefined;
@@ -295,7 +378,7 @@ const isPromptUpdate = (update: unknown) => {
   );
 };
 
-/** The usage and the request end a finished response reports. */
+/** The usage and the request end a finished response reports. （応答の完了時に報告される使用量（usage）とリクエスト終了通知かどうか。） */
 const isResponseEnd = (update: unknown) => {
   const meta = (update as JsonObject)?.['_meta'] as JsonObject | undefined;
   return (
@@ -305,7 +388,7 @@ const isResponseEnd = (update: unknown) => {
   );
 };
 
-/** Each call's updates in order, and the updates of no call in order. */
+/** Each call's updates in order, and the updates of no call in order. （ツール呼び出しごとの更新（順序どおり）と、どの呼び出しにも属さない更新（順序どおり）。） */
 function byToolCall(updates: unknown[]) {
   const calls: Record<string, unknown[]> = {};
   const others: unknown[] = [];
@@ -317,10 +400,13 @@ function byToolCall(updates: unknown[]) {
   return { calls, others };
 }
 
+// 【補足】既定の権限応答: ACP の request_permission に「今回だけ許可（proceed_once）」で答える。
 const allowOnce = () => ({
   outcome: { outcome: 'selected', optionId: 'proceed_once' },
 });
 
+// 【補足】コンテナサンドボックス（docker/podman）では子 CLI をホスト側から直接起動する
+// この方式が使えないため、describe.skip で丸ごとスキップする。
 (IS_CONTAINER_SANDBOX ? describe.skip : describe)(
   'ACP agent loop parity (experimental.unifiedAgentLoop)',
   () => {
@@ -334,6 +420,11 @@ const allowOnce = () => ({
       rig = undefined;
     });
 
+    // 【補足】run(): 1 シナリオを 1 アームで実行し、観測結果（Run）を返す。
+    // shared=true で共有ループ、kernel=true でイベントバス・カーネルを有効化する。
+    // 手順: (1) TestRig で作業ディレクトリを準備 (2) 偽 OpenAI サーバー起動
+    // (3) 環境変数を組み立てて `--acp` の子プロセスを spawn (4) JSON-RPC で各プロンプトを送信
+    // (5) Goal/バックグラウンドのターン終了を待ち、デバッグログを読む (6) 子を kill して後始末。
     async function run(
       scenario: Scenario,
       shared: boolean,
@@ -345,6 +436,8 @@ const allowOnce = () => ({
       await rig.setup(`acp-agent-loop-parity ${scenario.name}`, {
         // The follow-up suggestion request runs after the prompt returns and
         // may or may not land before the agent stops, so leave it out.
+        // 追加提案（follow-up suggestion）のリクエストはプロンプトが返った後に走り、エージェント停止前に
+        // 届くかどうかが不定なので、無効化して比較対象から外す。
         settings: {
           ...scenario.settings,
           ui: { enableFollowupSuggestions: false },
@@ -353,7 +446,11 @@ const allowOnce = () => ({
       const dir = rig.testDir!;
       scenario.prepare?.(rig);
       // Snapshot the fixture's home writes before the child can touch it.
+      // 子プロセスが触る前に、フィクスチャのホームディレクトリの中身をスナップショットしておく。
+      // 【補足】最後に同じ一覧と比較し、ランタイムの一時ファイルがワークスペースへ漏れていないか確認する。
       const homeBefore = readdirSync(join(dir, '.qwen-home')).sort();
+      // 【補足】偽サーバーのハンドラー: stream=true（本来のモデル呼び出し）はシナリオの reply に、
+      // それ以外（副次リクエスト）は sideReply か、既定の「選択された記憶なし」JSON に振り分ける。
       let streamingIndex = 0;
       server = await startFakeOpenAIServer(
         ({ body }) =>
@@ -377,6 +474,10 @@ const allowOnce = () => ({
       // trust-store file here because the request snapshot encodes this
       // directory's tree) and record the approval an interactive user
       // would give for scenarios that declare hooks.
+      // プロジェクトフックを使うには 2 つの許可が必要: 信頼（trust）機能を有効にする（ワークスペースは
+      // 継承した TestRig の信頼ストアが許可済み。リクエストのスナップショットがこのディレクトリの
+      // ツリーを含むため、ここには信頼ストアのファイルを置かない）ことと、フックを宣言するシナリオでは
+      // 対話ユーザーが与えるはずの承認を記録しておくこと（approveProjectHooks）。
       writeFileSync(
         join(qwenHome, 'settings.json'),
         JSON.stringify({ security: { folderTrust: { enabled: true } } }),
@@ -395,19 +496,28 @@ const allowOnce = () => ({
         // there lets the session runtime write `tmp/<hash>` into the directory
         // each run's request snapshot encodes, so give each run its own
         // scratch runtime outside the workspace.
+        // TestRig は QWEN_RUNTIME_DIR をワークスペース内に置く。そのままだとセッションランタイムが
+        // 各実行のリクエストスナップショットに含まれるディレクトリへ `tmp/<hash>` を書いてしまうので、
+        // 実行ごとにワークスペース外の専用ランタイムを与える。
         QWEN_RUNTIME_DIR: qwenHome,
         // The debug log records the rounds each loop ran.
+        // デバッグログに各ループが実行したラウンドが記録される。
         QWEN_DEBUG_LOG_FILE: '1',
       };
       // Force both directions explicitly so an off arm stays off even after a
       // future surface-default flip, and each arm forces every surface together
       // (whole-value env) so the process-wide round count is a valid identity.
+      // オン/オフの両方向を明示的に強制する。将来、画面（surface）ごとの既定値が変わってもオフのアームが
+      // オフのままになるように。また各アームは全 surface を一括で強制する（値全体を指定する環境変数）ので、
+      // プロセス全体のラウンド数がアームの識別として有効になる。
       env['QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP'] = shared ? '1' : '0';
       env['QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP'] = kernel ? '1' : '0';
       delete env[PRIVATE_ACP_CAPABILITY_ENV];
       if (scenario.trustedParent) {
         env[PRIVATE_ACP_CAPABILITY_ENV] = PARENT_CAPABILITY;
       }
+      // 【補足】`--acp` で ACP サーバーとして起動。Goal は記録済みセッションが必要なので、
+      // goalTurns がある場合だけ `--no-chat-recording` を付けない。
       const agent = spawn(
         'node',
         [
@@ -429,6 +539,8 @@ const allowOnce = () => ({
       const backgroundTurnEnds: unknown[] = [];
       const permissions: unknown[] = [];
       const permissionsAt: number[] = [];
+      // 【補足】pending: 送信した JSON-RPC リクエストの id → 応答待ちの Promise の resolve/reject。
+      // Java の CompletableFuture をマップで管理するのに近い。応答行が来たら id で取り出して完了させる。
       const pending = new Map<
         number,
         { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -438,6 +550,8 @@ const allowOnce = () => ({
         agent.stdin.write(
           `${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`,
         );
+      // 【補足】request(): JSON-RPC リクエストを送り、応答を Promise で返す。PROMPT_TIMEOUT_MS で
+      // タイムアウトさせ、エラーには stderr の末尾を添えて原因を追いやすくしている。
       const request = (method: string, params: unknown) =>
         new Promise<unknown>((resolve, reject) => {
           const id = nextId++;
@@ -459,6 +573,7 @@ const allowOnce = () => ({
           });
           send({ id, method, params });
         });
+      // 【補足】子プロセスが終了したら、応答待ちのリクエストをすべて reject する（テストが永久に待たないように）。
       agent.once('close', (code) => {
         for (const waiter of pending.values()) {
           waiter.reject(
@@ -469,6 +584,12 @@ const allowOnce = () => ({
         }
         pending.clear();
       });
+      // 【補足】stdout を 1 行ずつ JSON-RPC メッセージとして読む。分岐は次のとおり:
+      // - id があり method が無い → こちらが送ったリクエストへの応答
+      // - session/update → 更新通知を記録
+      // - _qwencode/end_turn（goal / background_notification）→ 自発ターンの終了を記録
+      // - id と method がある → エージェントからクライアントへのリクエスト（権限確認、ファイル読み書き、
+      //   Todo Stop Guard の継続確認、途中キューの取得）に応答する。未対応は -32601（Method not found）。
       createInterface({ input: agent.stdout }).on('line', (line) => {
         if (!line.trim().startsWith('{')) return;
         const message = JSON.parse(line) as JsonObject;
@@ -538,6 +659,9 @@ const allowOnce = () => ({
       const stopReasons: unknown[] = [];
       let sessionId = '';
       let debugLog = '';
+      // 【補足】ACP のハンドシェイク: initialize（ファイル読み書き能力を申告、必要なら親ケーパビリティを
+      // `_meta` で提示）→ authenticate（openai 方式）→ session/new でセッション ID を得る。
+      // `...(cond && {...})` は条件が真のときだけプロパティを展開するスプレッド構文の慣用句。
       try {
         await request('initialize', {
           protocolVersion: 1,
@@ -558,6 +682,8 @@ const allowOnce = () => ({
         for (const [promptIndex, text] of scenario.prompts.entries()) {
           let settled = false;
           const cancelFile = scenario.cancelOnFile;
+          // 【補足】cancelOnFile が指定されたシナリオでは、ファイル出現を監視する非同期ループを
+          // 投げっぱなし（void）で起動し、プロンプト処理中に session/cancel を送る。
           if (cancelFile) {
             void (async () => {
               while (!settled && !existsSync(join(dir, cancelFile))) {
@@ -582,6 +708,7 @@ const allowOnce = () => ({
             settled = true;
           }
         }
+        // 【補足】自発的に始まる Goal ターン／バックグラウンド通知ターンが規定数終わるまでポーリングで待つ。
         const goalDeadline = Date.now() + PROMPT_TIMEOUT_MS;
         while (
           (goalTurnEnds.length < (scenario.goalTurns ?? 0) ||
@@ -591,6 +718,7 @@ const allowOnce = () => ({
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
         // Every round has logged its marker; let those writes land first.
+        // すべてのラウンドが印をログに出した後なので、その書き込みが出揃うのを待ってから読む。
         debugLog = await readSettledDebugLog(qwenHome);
       } finally {
         agent.kill();
@@ -600,6 +728,8 @@ const allowOnce = () => ({
         });
         // Keep the runtime state for post-mortem whenever TestRig.cleanup()
         // keeps the test directory, which it decides by truthiness.
+        // TestRig.cleanup() がテストディレクトリを残す場合（KEEP_OUTPUT の真偽で判断）には、事後調査用に
+        // ランタイム状態も残す。
         if (!process.env['KEEP_OUTPUT']) {
           await removeScratchDir(qwenHome);
         }
@@ -608,6 +738,9 @@ const allowOnce = () => ({
       // `usage/` out of the workspace. Comparing against the pre-run listing
       // avoids copying TestRig's seeded names, and a leak fails here directly
       // rather than only when the request equality loses a race.
+      // 専用ランタイムにより、セッションランタイムの `tmp/<hash>` と `usage/` はワークスペースの外に出る。
+      // 実行前の一覧と比較すれば TestRig が事前に作る名前を書き写さずに済み、漏れがあればリクエスト比較が
+      // 競合で偶然失敗するのを待たずに、ここで直接失敗する。
       expect(readdirSync(join(dir, '.qwen-home')).sort()).toEqual(homeBefore);
       return {
         requests: modelRequests(server, dir),
@@ -633,7 +766,10 @@ const allowOnce = () => ({
       };
     }
 
-    /** The current loop, the shared loop, and the shared loop on the kernel. */
+    /** The current loop, the shared loop, and the shared loop on the kernel. （既存ループ、共有ループ、カーネル上の共有ループの 3 アームを実行する。） */
+    // 【補足】ACP_PARITY_DUMP にディレクトリを指定すると各アームの結果を JSON で書き出す（差分調査用）。
+    // 後半の expect はアームの識別を検証する: 既存ループでは共有/カーネルのラウンドが 0、
+    // 共有ループではカーネルが 0、カーネル版では全ラウンドがカーネル上で実行されたこと。
     async function arms(scenario: Scenario) {
       const current = await run(scenario, false);
       const shared = await run(scenario, true);
@@ -656,12 +792,16 @@ const allowOnce = () => ({
       expect(shared.kernelRounds).toBe(0);
       // Each of the session's rounds runs in its own `runAgentLoop` call,
       // which the kernel runs when it is on.
+      // セッションの各ラウンドは独立した `runAgentLoop` 呼び出しで実行され、カーネルが有効なら
+      // カーネルがそれを実行する。
       expect(shared.sharedRounds).toBeGreaterThan(0);
       expect(kernel.sharedRounds).toBe(shared.sharedRounds);
       expect(kernel.kernelRounds).toBe(kernel.sharedRounds);
       return { current, shared, kernel };
     }
 
+    // 【補足】偽モデルの返答で使うツール呼び出し・フック設定を作る小さなヘルパー。
+    // hooks() は settings.json の hooks 設定（全ツールにマッチし、node でスクリプトを実行）を作る。
     const read = (file: string, id: string) =>
       fakeToolCall('read_file', { file_path: file }, id);
     const write = (file: string, content: string, id: string) =>
@@ -675,6 +815,10 @@ const allowOnce = () => ({
       ],
     });
 
+    // 【補足】パリティ検証用のシナリオ一覧。テキストのみ、思考（reasoning）付きストリーミング、
+    // 単一/並行ツール、ツール呼び出し上限、権限の許可/拒否、出力上限で切れた編集、ストリーム切断の
+    // リトライ、複数プロンプト、モデルエラー後のリトライ、チャネル経由、Goal、バックグラウンドシェル、
+    // UserPromptSubmit/Stop フック、Todo Stop Guard など、ループの分岐を網羅するように並べている。
     const scenarios: Scenario[] = [
       {
         name: 'plain text',
@@ -804,6 +948,7 @@ const allowOnce = () => ({
         name: 'a retry after a model error',
         prompts: ['Answer, please.', 'Answer, please.'],
         // The client retries the prompt the error ended.
+        // クライアントは、エラーで終わったプロンプトを再試行する。
         promptMeta: [undefined, { 'qwen.daemon.retry': true }],
         reply: (_messages, _dir, index) =>
           index === 0
@@ -814,6 +959,7 @@ const allowOnce = () => ({
         name: 'a retry that fails again',
         prompts: ['Answer, please.', 'Answer, please.', 'Answer, please.'],
         // The second error comes after the retry's request reached history.
+        // 2 回目のエラーは、再試行のリクエストが履歴に入った後に起きる。
         promptMeta: [
           undefined,
           { 'qwen.daemon.retry': true },
@@ -841,6 +987,8 @@ const allowOnce = () => ({
         goalTurns: 2,
         // The first continuation stops on its own; the second proposes that
         // the Goal is complete, which ends its turn for the verifier.
+        // 1 回目の継続ターンは自然に止まり、2 回目は Goal 完了を提案する。これにより検証役（verifier）の
+        // 判定のためにそのターンが終わる。
         reply: (_messages, _dir, index) =>
           index === 0
             ? { content: 'Checking the forecast.' }
@@ -863,6 +1011,7 @@ const allowOnce = () => ({
         backgroundTurns: 1,
         // The job outlasts the prompt, so its result starts a turn of its
         // own on both loops.
+        // ジョブはプロンプトより長く続くので、その結果はどちらのループでも独立したターンを開始する。
         reply: (_messages, _dir, index) =>
           index === 0
             ? {
@@ -962,6 +1111,10 @@ const allowOnce = () => ({
       },
     ];
 
+    // 【補足】it.each: シナリオごとに 3 アームを実行し、stop reason、モデルへのリクエスト、Goal/
+    // バックグラウンドのターン終了、更新通知、権限リクエストが既存ループと一致することを検証する。
+    // concurrent なシナリオは呼び出しごとに比較し、cutByLoopGuard のシナリオは応答終了通知を除いて比較した上で、
+    // 共有ループ側の最後の応答が interrupted で終わることを別途確認する。
     it.each(scenarios.map((scenario) => [scenario.name, scenario] as const))(
       '%s: same requests, updates and stop reasons',
       async (_name, scenario) => {
@@ -1005,6 +1158,9 @@ const allowOnce = () => ({
       120_000,
     );
 
+    // 【補足】意図的な差分の検証: 共有ループはバッチ内の全承認を先に求めてから実行する（他の画面と同じ）。
+    // 既存ループは 1 件目の読み込み開始後に書き込みの承認を求める。permissionsAt と in_progress 更新の
+    // 位置関係で順序を確認する。
     it('asks for every approval of a batch before running any of its calls, as other surfaces do', async () => {
       const { current, shared, kernel } = await arms(
         scenarios.find(
@@ -1019,6 +1175,7 @@ const allowOnce = () => ({
         );
 
       // The current loop asks when it reaches the write, after the first read.
+      // 既存ループは、1 件目の読み込みの後、書き込みに到達した時点で承認を求める。
       expect(current.permissionsAt[0]).toBeGreaterThan(
         started(current, 'call_in'),
       );
@@ -1029,6 +1186,9 @@ const allowOnce = () => ({
       }
     }, 120_000);
 
+    // 【補足】UserPromptSubmit フックは新しいユーザーメッセージごとに 1 回だけ動き、ツール結果を返すだけの
+    // 追加リクエストでは動かないことを検証する。フックスクリプトがログファイルに 1 文字追記し、
+    // 偽モデルが各リクエスト時点の文字数を記録する（3 アーム × 3 リクエスト＋2 プロンプト目で 12 件）。
     it('runs UserPromptSubmit once per new message across tool-result requests', async () => {
       const submitCalls: number[] = [];
       const postCalls: number[] = [];
@@ -1083,6 +1243,8 @@ const allowOnce = () => ({
       expect(results).toEqual(postCalls);
     }, 120_000);
 
+    // 【補足】UserPromptSubmit フックの実行中（45 秒待つ）に session/cancel を送ると、モデルに
+    // リクエストを送らずに cancelled で即座に終わることを、3 アームそれぞれで検証する。
     it('cancels a fresh request whose UserPromptSubmit hook is still running', async () => {
       const scenario: Scenario = {
         name: 'cancel during user prompt admission',
@@ -1118,6 +1280,9 @@ const allowOnce = () => ({
       }
     }, 120_000);
 
+    // 【補足】意図的な差分の検証: plan モードでの書き込みは、両ループとも実行前にブロックされ
+    // 承認も求めないが、モデルとクライアントに見える通知文だけが異なる（共有ループはスケジューラーの文言）。
+    // 通知文をプレースホルダーに置き換えればリクエストと更新が一致することを確かめる。
     it("blocks a write in plan mode with the scheduler's notice, as other surfaces do", async () => {
       const written: boolean[] = [];
       const { current, shared, kernel } = await arms({
@@ -1130,11 +1295,13 @@ const allowOnce = () => ({
               toolCalls: [write(join(dir, 'out.txt'), 'no\n', 'call_no')],
             };
           // The batch has settled by the time its results are sent back.
+          // 結果をモデルに返す時点では、バッチは確定している。
           written.push(existsSync(join(dir, 'out.txt')));
           return { content: 'Understood.' };
         },
       });
       // The notice is the text of the blocked call's failed update.
+      // 通知文は、ブロックされた呼び出しの failed 更新に含まれるテキスト。
       const notice = (run: Run) => {
         const failed = run.updates.filter(
           (update) =>
@@ -1146,7 +1313,7 @@ const allowOnce = () => ({
         expect(content).toHaveLength(1);
         return (content[0]['content'] as JsonObject)['text'] as string;
       };
-      /** Puts a placeholder wherever a string value is the notice. */
+      /** Puts a placeholder wherever a string value is the notice. （文字列値が通知文と一致する箇所をプレースホルダーに置き換える。） */
       const withoutNotice = (value: unknown, text: string): unknown =>
         JSON.parse(JSON.stringify(value), (_key, child: unknown) =>
           child === text ? '<PLAN MODE NOTICE>' : child,
@@ -1163,6 +1330,8 @@ const allowOnce = () => ({
       expect(shared.stopReasons).toEqual(current.stopReasons);
       // Both loops block the write before it runs and ask nothing; only the
       // notice the model and the client see differs.
+      // どちらのループも書き込みを実行前にブロックし、何も尋ねない。違うのはモデルとクライアントに
+      // 見える通知文だけ。
       expect(current.permissions).toEqual([]);
       expect(shared.permissions).toEqual([]);
       expect(current.requests).toHaveLength(2);
@@ -1173,6 +1342,7 @@ const allowOnce = () => ({
         withoutNotice(current.updates, currentNotice),
       );
       // The model gets the notice as the call's result on each loop.
+      // どちらのループでも、モデルは通知文をその呼び出しの結果として受け取る。
       expect(JSON.stringify(current.requests[1])).toContain(
         JSON.stringify(currentNotice),
       );
@@ -1180,17 +1350,22 @@ const allowOnce = () => ({
         JSON.stringify(sharedNotice),
       );
       // The kernel runs as the shared loop does.
+      // カーネルは共有ループと同じように動く。
       expect(kernel.stopReasons).toEqual(shared.stopReasons);
       expect(kernel.permissions).toEqual([]);
       expect(kernel.requests).toEqual(shared.requests);
       expect(kernel.updates).toEqual(shared.updates);
       // One reading per run, current first, and none wrote the file.
+      // 実行ごとに 1 回ずつ（既存ループが先）記録され、どの実行もファイルを書いていない。
       expect(written).toEqual([false, false, false]);
     }, 120_000);
 
+    // 【補足】最初のプロンプトには日付リマインダーを付けないこと（他の画面と同じ）を 3 アームで検証する。
     it('adds no date reminder to a first prompt, as other surfaces do', async () => {
       // The startup context already carries today's date; the client adds a
       // reminder only once the date changes.
+      // 起動時のコンテキストに既に今日の日付が含まれているので、クライアントは日付が変わったときだけ
+      // リマインダーを追加する。
       const { current, shared, kernel } = await arms({
         name: 'date reminder',
         prompts: ['Say hello.'],
