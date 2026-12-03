@@ -26,11 +26,19 @@ import javax.sql.DataSource;
 
 import java.util.Arrays;
 
+// 【補足】このファイルの役割: Managed Agent Server（Spring Boot 製のコントロールプレーン）の起動クラス。
+// - main(): `--check` 引数があれば起動前診断（ManagedAgentPreflight）だけを実行して終了コードで結果を返す。
+//   それ以外は Spring アプリケーションとして起動する。
+// - @Import で主要な設定クラス（ManagedAgentConfiguration など）を読み込む。
+// - Spring Boot 標準の DataSource 自動構成は除外し、独自に Druid の接続プール（managedAgentDataSource）を定義する。
+//   ただし managed-local プロファイル（ローカル用の組み込み構成）では別のデータソースを使う。
 @SpringBootConfiguration
 @EnableConfigurationProperties(DataSourceProperties.class)
 @EnableAutoConfiguration(exclude = DataSourceAutoConfiguration.class)
 @Import({ManagedAgentConfiguration.class, ManagedAgentWebConfiguration.class, ManagedLocalConfiguration.class})
 public class ManagedAgentServerApplication {
+    // 【補足】Flyway（DB スキーママイグレーションツール）の実行方法を差し替える Bean。
+    // 新規 DB 向けのスキーマ初期化手順は ManagedSchemaConfiguration に委ねる。
     @Bean
     FlywayMigrationStrategy freshManagedSchema(
             @Qualifier("managedAgentDataSource") DataSource source) {
@@ -39,6 +47,8 @@ public class ManagedAgentServerApplication {
 
     @Bean(name = "managedAgentDataSource", destroyMethod = "close")
     @Profile("!managed-local")
+    // 【補足】MySQL 用の接続プールを作る。既定値（最大 20 接続、30 秒待機、検証クエリ）を設定した後、
+    // spring.datasource.* と spring.datasource.druid.* の設定値で上書きし、最後に MySQL 向け既定値を補う。
     DruidDataSource standaloneDataSource(Environment environment) {
         var source = new DruidDataSource();
         source.setMaxActive(20);

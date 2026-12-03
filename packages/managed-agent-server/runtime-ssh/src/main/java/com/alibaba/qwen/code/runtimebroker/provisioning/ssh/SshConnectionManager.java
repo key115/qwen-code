@@ -41,6 +41,18 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
+// 【補足】このファイルの役割: SSH ランタイム方式で、Broker（このサーバー）とリモートノードの間の
+// SSH 接続を管理する。OpenSSH の「ControlMaster（多重化接続）」機能を使い、ノードごとに 1 本の
+// マスター接続（制御ソケット）を張り、その上で次の操作を行う。
+//   1. bootstrap()/upload(): リモートで `node <qwen エントリー> managed-runtime-bootstrap` を実行し、
+//      JSON を stdin で渡して JSON 応答を受け取る（ワーカーの起動・観測・ファイルアップロードなど）。
+//   2. resolveEndpoint(): リモートワーカーの 127.0.0.1:<port> へ届くローカルポート転送（ssh -O forward -L）を張り、
+//      Broker から接続できるローカル URL を返す。
+//   3. マスター接続確立時に逆方向転送（-R）を張り、リモートのワーカーが Broker のツール公開（publication）
+//      エンドポイントへ 127.0.0.1:<publicationPort> 経由で届くようにする。
+// 生成元: SshRuntimeProviderFactory.java。主な利用者: SshRuntimeProvisioner.java（bootstrap 等を呼ぶ）。
+// 状態（制御ソケット、ノード登録 JSON、転送一覧 JSON）は所有者専用（rwx------）ディレクトリに置き、
+// controller.lock のファイルロックで同じディレクトリを複数の Broker が同時に使わないようにする。
 /** Owns SSH control sockets and ephemeral forwarding addresses, never remote workers. （SSH の制御ソケットと一時的なポート転送先を所有する。リモートワーカーは所有しない。） */
 public final class SshConnectionManager implements SshConnections {
     private static final System.Logger LOG = System.getLogger(SshConnectionManager.class.getName());
@@ -51,11 +63,17 @@ public final class SshConnectionManager implements SshConnections {
     private final CommandRunner runner;
     private final FileChannel ownershipChannel;
     private final FileLock ownershipLock;
+    // 【補足】ノード ID → マスター接続。
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
+    // 【補足】リース（leaseKey）→ 経路（どのノードのどのリモートエンドポイントか）。
+    // direct は SSH を経由せず直接つなぐリースの集合。同じリースが両方に入らないよう検査する。
     private final Map<List<Object>, Route> routes = new ConcurrentHashMap<>();
     private final Set<List<Object>> direct = ConcurrentHashMap.newKeySet();
     private final Map<String, Object> nodeLocks = new ConcurrentHashMap<>();
+    // 【補足】bootstrap 実行中は読み取りロック、close() 時に書き込みロックを取り、
+    // 実行中の bootstrap がすべて終わるまで close() を待たせるために使う。
     private final ReentrantReadWriteLock bootstraps = new ReentrantReadWriteLock();
+    // 【補足】JVM 終了時に close() を呼ぶシャットダウンフック（SSH マスター接続を残さないため）。
     private final Thread exitHook;
     private volatile boolean closed;
 
@@ -71,6 +89,10 @@ public final class SshConnectionManager implements SshConnections {
         this(publicationEndpoint, defaultDirectory(publicationEndpoint), runner);
     }
 
+    // 【補足】本体のコンストラクター。runner はテストで差し替えられるよう注入可能にしている。
+    // 1. publicationEndpoint が認証情報等を含まない http URL か検証
+    // 2. 制御ディレクトリを所有者専用で作成し、controller.lock を tryLock()（取れなければ別の Broker が使用中）
+    // 3. シャットダウンフックを登録
     SshConnectionManager(URI publicationEndpoint, Path controlDirectory, CommandRunner runner) {
         if (publicationEndpoint == null || !"http".equals(publicationEndpoint.getScheme())
                 || publicationEndpoint.getHost() == null || publicationEndpoint.getUserInfo() != null
@@ -116,6 +138,14 @@ public final class SshConnectionManager implements SshConnections {
         return bootstrap(node, fields, true);
     }
 
+    // 【補足】bootstrap/upload の共通実装。
+    // 1. 要求を JSON 化し、サイズ上限を確認
+    // 2. マスター接続を取得（無ければ確立）し、ControlMaster=no で既存接続を相乗りしてコマンドを実行
+    //    ファイル操作（files）を含む場合は先に `--help` でリモート CLI が必要な機能に対応しているか確認する
+    // 3. 応答 {protocolVersion:1, ok:true, result:{...}} なら result を返す。
+    //    {ok:false, error:{code, retryable}} ならリモートのエラーを 503（再試行可）/409 に変換する。
+    //    それ以外の形は 502（プロトコル違反）。
+    // リモートのパスは quote() でシングルクォートし、シェルのインジェクションを防ぐ。
     private Map<String, Object> bootstrap(SshRuntimeNode node, Map<String, Object> fields, boolean upload) {
         byte[] input = JsonCodec.encode(fields);
         if (input.length > (upload ? WorkspaceFileProcess.MAX_UPLOAD_REQUEST_BYTES : RECORD_LIMIT)) {
@@ -169,6 +199,8 @@ public final class SshConnectionManager implements SshConnections {
         throw protocol();
     }
 
+    // 【補足】リース（ワーカーへの接続権）を、SSH 経由で到達するノードに結び付けて登録する。
+    // 同じリースが別ノードや direct に既に登録されていれば衝突（409）として拒否する。
     public void register(RuntimeLease lease, SshRuntimeNode node) {
         requireRemoteEndpoint(lease.getEndpoint());
         synchronized (nodeLock(node)) {
@@ -194,6 +226,12 @@ public final class SshConnectionManager implements SshConnections {
     }
 
     /** Returns only a transport address; the lease retains its original remote origin. （転送用のアドレスだけを返す。リースには元のリモートオリジンを維持する。） */
+    // 【補足】手順:
+    //   1. direct 登録ならリースのエンドポイントをそのまま返す
+    //   2. 準備済み（ready）の転送があれば再利用
+    //   3. 無ければ空きローカルポートを選び、「準備中」として転送一覧ファイルに記録してから
+    //      ssh -O forward で転送を追加。成功したら ready に更新して返す（最大 3 回試行）
+    // 先に記録するのは、ssh の応答が失われても後で転送を取り消せるようにするため。
     public URI resolveEndpoint(RuntimeLease lease) {
         requireOpen();
         Route route = routes.get(leaseKey(lease));
@@ -241,11 +279,13 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】リモートノード側から見たツール公開エンドポイントの URL（逆方向転送されたポート）。
     public URI publicationEndpoint(SshRuntimeNode node) {
         return URI.create("http://127.0.0.1:" + node.publicationPort()
                 + (publicationEndpoint.getRawPath() == null ? "" : publicationEndpoint.getRawPath()));
     }
 
+    // 【補足】リースの登録を解除する。同じ経路を使う最後のリースであれば、ポート転送も取り消す。
     public void forget(RuntimeLease lease) {
         List<Object> key = leaseKey(lease);
         Route route;
@@ -272,6 +312,8 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】ノードのマスター接続を返す。既存の接続が生きていればそれを使い、
+    // 死んでいればノード単位のロックを取って connect() で張り直す。
     private Connection connection(SshRuntimeNode node) {
         requireOpen();
         Connection previous = connections.get(node.nodeId());
@@ -290,6 +332,9 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】マスター接続を確立する。前回の Broker が残した制御ソケットが生きていれば
+    // 転送一覧ファイルを読み込んで再利用し、到達不能なら削除してから
+    // `ssh -f -N -o ControlMaster=yes -R ...` でバックグラウンドのマスター接続を新たに張る。
     private Connection connect(SshRuntimeNode node, Connection failed) {
         requireOpen();
         Connection old = connections.get(node.nodeId());
@@ -326,6 +371,8 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】転送の状態を、まずファイルに永続化してからメモリ上のマップに反映する（forward が null なら削除）。
+    // 順番を逆にすると、クラッシュ時にファイルに残らない転送が生まれ、後で取り消せなくなる。
     private void recordForward(Connection connection, URI remote, Forward forward) {
         Map<URI, Forward> updated = new LinkedHashMap<>(connection.forwards());
         if (forward == null) {
@@ -345,6 +392,8 @@ public final class SshConnectionManager implements SshConnections {
         return socket.resolveSibling(socket.getFileName() + ".forwards.json");
     }
 
+    // 【補足】転送一覧ファイル（<socket>.forwards.json）を読み込んで厳密に検証する。
+    // 形式・ノード ID の不一致や重複があれば、別の Broker の状態と混ざったとみなして衝突（409）にする。
     private Map<URI, Forward> readForwards(SshRuntimeNode node, Path socket) {
         Path record = forwardingRecord(socket);
         try {
@@ -381,6 +430,9 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】転送一覧をアトミックに書き込む定石:
+    //   一時ファイルに書く → fsync（force）→ ATOMIC_MOVE で置き換え → ディレクトリも fsync。
+    // こうすると途中でクラッシュしても「古い内容」か「新しい内容」のどちらかが必ず残る。
     private void writeForwards(Connection connection, Map<URI, Forward> forwards) {
         var entries = forwards.entrySet().stream().map(entry -> Map.of("remote", entry.getKey().toString(),
                 "local", entry.getValue().endpoint().toString(), "ready", entry.getValue().ready())).toList();
@@ -439,6 +491,8 @@ public final class SshConnectionManager implements SshConnections {
         throw unavailable(null);
     }
 
+    // 【補足】制御ソケットごとにノード設定（ホスト、実行ファイル、許可ルートなど）を登録ファイルに保存し、
+    // 以後は現在の設定と一致することを確認する。設定が変わったのに古いソケットを使い回すのを防ぐ。
     private void verifyConfiguration(SshRuntimeNode node, Path socket) {
         Path registration = socket.resolveSibling(socket.getFileName() + ".json");
         Map<String, Object> expected = Map.of("version", 1, "nodeId", node.nodeId(), "sshHost", node.sshHost(),
@@ -470,6 +524,8 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】既定の制御ディレクトリ: /tmp/qwen-ssh-<ユーザー名のハッシュ>/c<エンドポイントのハッシュ>。
+    // UNIX ドメインソケットのパス長には上限（約 104〜108 バイト）があるため、短いハッシュ名を使っている【推測】。
     private static Path defaultDirectory(URI publicationEndpoint) {
         Path directory = Path.of("/tmp", "qwen-ssh-" + identity(System.getProperty("user.name")));
         try {
@@ -493,6 +549,8 @@ public final class SshConnectionManager implements SshConnections {
         requirePrivateFile(directory);
     }
 
+    // 【補足】シンボリックリンクでなく、所有者が自分で、グループ・その他に権限が無いことを要求する。
+    // 他ユーザーが制御ソケットを乗っ取ったり、状態ファイルを書き換えたりするのを防ぐ。
     private static void requirePrivateFile(Path path) throws IOException {
         if (Files.isSymbolicLink(path) || !Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).equals(path.getFileSystem()
                 .getUserPrincipalLookupService().lookupPrincipalByName(System.getProperty("user.name")))
@@ -512,6 +570,8 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】残っている制御ソケットに接続を試み、接続を拒否された（誰も待ち受けていない）ときだけ削除する。
+    // 接続できてしまった場合は、まだ生きているので削除せず unavailable にする。
     private static void removeUnreachableSocket(Path socket) {
         try {
             if (Files.notExists(socket, LinkOption.NOFOLLOW_LINKS)) {
@@ -537,6 +597,8 @@ public final class SshConnectionManager implements SshConnections {
         return publicationEndpoint.getPort() < 0 ? 80 : publicationEndpoint.getPort();
     }
 
+    // 【補足】全 ssh コマンド共通のオプション。BatchMode（対話プロンプト無効）、StrictHostKeyChecking=yes
+    // （未知のホスト鍵を拒否）、エージェント転送・ローカルコマンド無効など、安全側の設定にしている。
     private static List<String> base(SshRuntimeNode node, Path socket) {
         return new ArrayList<>(List.of("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
@@ -550,6 +612,7 @@ public final class SshConnectionManager implements SshConnections {
         return command;
     }
 
+    // 【補足】リースを識別するキー。List.of(...) は要素ごとの equals/hashCode を持つので、複合キーとして使える。
     private static List<Object> leaseKey(RuntimeLease lease) {
         return List.of(lease.getRuntimeInstanceId(), lease.getEndpoint(), lease.getToken(),
                 lease.getLeaseId(), lease.getEpoch());
@@ -563,6 +626,8 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】ポート 0 で一時的にバインドして OS に空きポートを選ばせる。閉じた後に他に取られる可能性があるので、
+    // 呼び出し側（resolveEndpoint）は失敗時に再試行する。
     private static int availablePort() {
         try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             return socket.getLocalPort();
@@ -579,6 +644,7 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】POSIX シェル用のシングルクォート。値の中の ' は '\'' に置き換える。
     private static String quote(String value) {
         return "'" + value.replace("'", "'\\''") + "'";
     }
@@ -600,6 +666,9 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
+    // 【補足】終了処理。closed を立てた後、書き込みロックを一瞬取って実行中の bootstrap を待ち、
+    // 各ノードのロックを一度ずつ取得して進行中の接続処理を待ってから、全マスター接続を閉じ、
+    // 最後に controller.lock を解放する。2 回目以降の呼び出しは何もしない。
     @Override
     public void close() {
         List<Connection> snapshot;
@@ -676,6 +745,7 @@ public final class SshConnectionManager implements SshConnections {
         return new RuntimeBrokerException(503, "ssh_runtime_controller_busy", "SSH control state is owned by another Broker.", true);
     }
 
+    // 【補足】コマンド実行の抽象。本番では HostCommandRunner::run、テストではモックを使う。
     @FunctionalInterface
     interface CommandRunner {
         Result run(List<String> command, byte[] input, Duration timeout);

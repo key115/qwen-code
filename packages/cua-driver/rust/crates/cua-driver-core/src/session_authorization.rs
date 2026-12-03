@@ -14,6 +14,21 @@
 //! 該当する通信経路がなく、実際の呼び出しにはプロセス所有の
 //! 従来のコンテキストを使う。委譲セッションの作成は無効である。
 
+// 【補足】このファイルの役割: ツール呼び出しを「どの権限モード（standard / bounded / unrestricted）で
+// 実行してよいか」を決める認可コンテキスト（EffectiveAuthorizationContext）を作り、管理する。
+// 主な登場人物:
+// - SessionModeCeiling: このデーモン（ランタイム）が許す権限モードと TTL の上限
+// - SessionAuthorizationRegistry: 接続ごとの認可コンテキストを保持するレジストリ
+// - TrustedHostLease / AuthenticatedActionConnection: 外部から偽造できない「信頼済みの証明」オブジェクト
+// - EffectiveAuthorizationContext: 1 つの接続（またはプロセス全体）の確定した権限。有効期限・取り消しを持つ
+// 主な利用箇所: authorization.rs（legacy_context で既定コンテキストを取得、status_json の統合）、
+// tool.rs（commit_authorized_dispatch でディスパッチを確定、lifecycle_idle_ttl_override を session.rs へ渡す）、
+// computer_use.rs（SDK ホスト向けに for_trusted_sessions / with_ceiling でレジストリを作成）。
+// 【注意: 実装との差異】上のモジュール説明は「委譲セッションの作成は無効」としているが、
+// for_trusted_sessions で作った上限では delegation_enabled=true となり、直接接続 SDK ホストは
+// trusted_in_process_binding + bind_delegated_session で委譲セッションを作れる。無効なのは
+// プロセス既定（SessionAuthorizationRegistry::process）の場合。
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,9 +39,13 @@ use uuid::Uuid;
 use crate::authorization::PermissionMode;
 use crate::session_manifest::SessionManifest;
 
+// 【補足】委譲セッションの TTL 上限の既定値（全体 24 時間、無操作 1 時間）。
+// 「無期限（両 TTL=0）」を許す上限でも、内部的な上限値としてはこれらを記録する。
 const DEFAULT_MAX_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_MAX_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
 
+// 【補足】認可コンテキストの出どころ。Process=プロセス設定（環境変数など）由来の互換コンテキスト、
+// TrustedHost=信頼済みホスト（SDK）が bind_delegated_session で作った委譲コンテキスト。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationContextSource {
     Process,
@@ -65,7 +84,12 @@ pub struct SessionModeCeiling {
     managed_policy_sha256: Option<String>,
 }
 
+// 【補足】フィールドの意味: allowed_modes=許可モードの集合、unrestricted_acknowledged=起動時に
+// unrestricted の危険性が承認済みか、delegation_enabled=接続ごとの委譲を許すか、
+// owner_lifetime_allowed=TTL 無期限（所有者の存続期間中ずっと有効）を許すか、
+// max_*_ttl=委譲時に指定できる TTL の上限、*_policy_sha256=起動時に固定したポリシーファイルのハッシュ。
 impl SessionModeCeiling {
+    // 【補足】プロセス既定の上限。設定された 1 モードだけを許し、委譲は無効。
     fn process(mode: PermissionMode) -> Result<Self, String> {
         Ok(Self {
             allowed_modes: HashSet::from([mode]),
@@ -111,6 +135,11 @@ impl SessionModeCeiling {
         max_session_ttl: Duration,
         max_idle_ttl: Duration,
     ) -> Result<Self, String> {
+        // 【補足】検証ルール:
+        // 1. 許可モードが空ならエラー。
+        // 2. TTL は「両方 0（無期限 = persistent）」か「両方非 0 かつ idle ≦ session」のどちらかでなければならない。
+        // 3. unrestricted を含めるなら起動時の承認（unrestricted_acknowledged）が必須。
+        // persistent の場合は owner_lifetime_allowed=true とし、上限値には既定値を入れる。
         let allowed_modes = allowed_modes.into_iter().collect::<HashSet<_>>();
         if allowed_modes.is_empty() {
             return Err("runtime authorization ceiling must allow at least one mode".to_owned());
@@ -150,6 +179,8 @@ impl SessionModeCeiling {
         })
     }
 
+    // 【補足】モードが許可集合に含まれ、unrestricted なら承認済みでもある場合に true。
+    // allowed_mode_names は状態表示用に、許可モード名を並べ替えて返す。
     pub fn allows(&self, mode: PermissionMode) -> bool {
         self.allowed_modes.contains(&mode)
             && (mode != PermissionMode::Unrestricted || self.unrestricted_acknowledged)
@@ -174,6 +205,9 @@ impl SessionModeCeiling {
     }
 }
 
+// 【補足】UUID を包んだだけの「ニュータイプ（newtype）」。型を分けることで、デーモン世代 ID・接続 ID・
+// ホストリース ID を取り違えるとコンパイルエラーになる。フィールドが非公開なので外部モジュールからは作れない。
+// DaemonGeneration はレジストリ生成ごとに新しく採番され、古いランタイムの証明を新しいランタイムで使い回すのを防ぐ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DaemonGeneration(Uuid);
 
@@ -216,6 +250,12 @@ pub struct TrustedHostLease {
     daemon_generation: DaemonGeneration,
 }
 
+// 【補足】1 接続（委譲）またはプロセス全体（互換）について確定した、変更不能な認可情報。
+// - mode / capability_manifest: 実行可能な権限モードと、許可するツール等を列挙したマニフェスト
+// - public_session / transport_session: 利用者向けセッション名と通信路側のセッション名（委譲時のみ）
+// - expires_at / idle_ttl / last_authorized_dispatch / idle_expired: 絶対期限と無操作期限の管理
+// - revoked: 取り消しフラグ。Arc<AtomicBool> なので、既に配られたコンテキストの複製にも即座に反映される
+// Arc<...> で共有され、tool.rs のディスパッチ処理から参照される。
 #[derive(Clone)]
 pub struct EffectiveAuthorizationContext {
     daemon_generation: DaemonGeneration,
@@ -252,6 +292,10 @@ impl EffectiveAuthorizationContext {
         self.daemon_generation.0.simple().to_string()
     }
 
+    // 【補足】公開セッション名をランタイム専用の内部キーに変換する。
+    // 例: 世代が "0123...cdef" で公開名が "task" なら "__cua_runtime_0123...cdef:task"。
+    // 別ランタイムの同名セッションと衝突しないための名前空間付け。逆変換は session.rs の public_session_label。
+    // browser/tools.rs や consent.rs から呼ばれる。
     #[doc(hidden)]
     pub fn runtime_session_key(&self, public_session: &str) -> String {
         format!(
@@ -268,6 +312,8 @@ impl EffectiveAuthorizationContext {
         self.source
     }
 
+    // 【補足】bounded_manifest と capability_manifest（*_sha256 も同様）は同じ値を返す。
+    // 以前は bounded モード専用だったマニフェストが全モードで使えるようになった名残の別名。
     pub fn bounded_manifest(&self) -> Option<&SessionManifest> {
         self.capability_manifest.as_deref()
     }
@@ -304,6 +350,9 @@ impl EffectiveAuthorizationContext {
     ///
     /// 信頼済みの委譲セッションのホストが選んだ、ライフサイクルの
     /// アイドル TTL。通常の互換コンテキストは製品の既定値を使う。
+    // 【補足】tool.rs がこの値を session.rs の begin_session_dispatch_with_ttl に渡す。
+    // 委譲コンテキストで idle_ttl が無い（無期限）場合は Duration::MAX となり、アイドル回収されない。
+    // 互換コンテキストでは None で、session.rs 側の既定 TTL が使われる。
     #[doc(hidden)]
     pub fn lifecycle_idle_ttl_override(&self) -> Option<Duration> {
         (self.source == AuthorizationContextSource::TrustedHost)
@@ -320,6 +369,9 @@ impl EffectiveAuthorizationContext {
         self.managed_policy_sha256.as_deref()
     }
 
+    // 【補足】期限切れ判定。取り消し済み → 絶対期限超過 → 無操作期限超過 の順に確認する。
+    // 無操作期限は一度超えると idle_expired を true にして「以後ずっと期限切れ」に固定する（後から復活しない）。
+    // Ordering::Acquire / Release はアトミック変数のメモリ順序指定で、Java の volatile の読み書きに近い。
     pub fn is_expired(&self) -> bool {
         if self.revoked.load(Ordering::Acquire) {
             return true;
@@ -347,6 +399,9 @@ impl EffectiveAuthorizationContext {
         false
     }
 
+    // 【補足】無操作期限付きのコンテキストで、前回ディスパッチからの経過が idle_ttl 以内なら
+    // 最終ディスパッチ時刻を「今」に更新する（＝無操作期限を延長する）。超えていれば期限切れに固定してエラー。
+    // 期限の無いコンテキスト（互換・無期限委譲）では何もしない。
     fn commit_context_dispatch(&self) -> Result<(), String> {
         if self.revoked.load(Ordering::Acquire) {
             return Err("authorization context has been revoked".to_owned());
@@ -379,6 +434,10 @@ impl EffectiveAuthorizationContext {
     /// てから、ディスパッチ 1 件を確定する。リソースが拒否された
     /// 場合は、どちらの有効期間のリースも更新してはならない。
     pub fn commit_authorized_dispatch(&self) -> Result<(), String> {
+        // 【補足】tool.rs のディスパッチ処理から呼ばれる。順序:
+        // 1. 期限切れ・取り消しを確認 2. マニフェスト自体の有効期限を確認
+        // 3. コンテキストの無操作期限を更新 4. マニフェスト側の利用記録を確定。
+        // どれかが失敗すればエラーを返し、ツールは実行されない。
         if self.is_expired() {
             return Err("authorization context expired".to_owned());
         }
@@ -400,6 +459,8 @@ impl EffectiveAuthorizationContext {
     }
 }
 
+// 【補足】信頼済みホストが bind_delegated_session に渡す委譲要求。ttl / idle_ttl を両方 0 にすると
+// 無期限（上限が owner_lifetime_allowed の場合のみ可）。bounded モードではマニフェストが必須。
 pub struct DelegatedSessionRequest {
     pub public_session: String,
     pub transport_session: String,
@@ -409,6 +470,8 @@ pub struct DelegatedSessionRequest {
     pub capability_manifest: Option<Arc<SessionManifest>>,
 }
 
+// 【補足】以下の Debug 実装（Java の toString() に相当）は、ログに出ても権限 ID やセッション名が
+// 漏れないよう "[redacted]" に置き換え、有無やハッシュなどの非機密情報だけを表示する。
 impl std::fmt::Debug for AuthenticatedActionConnection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -468,6 +531,8 @@ impl std::fmt::Debug for DelegatedSessionRequest {
     }
 }
 
+// 【補足】委譲セッションの作成・解決に失敗した理由。thiserror の #[error("...")] で
+// Display（エラーメッセージ）を自動実装している（Java で例外クラスごとにメッセージを持たせるのに近い）。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionAuthorizationError {
     #[error("the owning runtime is not accepting new sessions")]
@@ -503,6 +568,7 @@ pub enum SessionAuthorizationError {
     InvalidManifest,
 }
 
+// 【補足】接続 ID → 委譲コンテキストの対応表。1 接続につき 1 コンテキストまで。
 #[derive(Debug, Default)]
 struct RegistryState {
     by_connection: HashMap<ConnectionAuthorityId, Arc<EffectiveAuthorizationContext>>,
@@ -551,6 +617,8 @@ impl SessionAuthorizationRegistry {
         })
     }
 
+    // 【補足】信頼済みホストが作った上限（for_trusted_sessions の結果）でレジストリを作る。
+    // 新しいデーモン世代 ID が採番される。
     pub fn with_ceiling(ceiling: SessionModeCeiling) -> Self {
         Self {
             daemon_generation: DaemonGeneration(Uuid::new_v4()),
@@ -596,6 +664,9 @@ impl SessionAuthorizationRegistry {
         &self.ceiling
     }
 
+    // 【補足】プロセスの設定（authorization.rs の configured_permission_mode と
+    // session_manifest.rs の configured_capability_manifest）から互換コンテキストを作る。
+    // 委譲を使わない通常の呼び出しは、すべてこのコンテキストで認可される（authorization.rs から呼ばれる）。
     pub fn legacy_context(&self) -> Result<Arc<EffectiveAuthorizationContext>, String> {
         let mode = crate::authorization::configured_permission_mode()?;
         let capability_manifest = crate::session_manifest::configured_capability_manifest()?
@@ -642,6 +713,14 @@ impl SessionAuthorizationRegistry {
         }))
     }
 
+    // 【補足】信頼済みホストが、認証済み接続に委譲セッションの権限を結び付ける。検証の順序:
+    // 1. 委譲が有効か 2. ホスト・接続が同じデーモン世代か 3. 接続がこのホストのリースに属するか
+    // 4. モードが上限内か（unrestricted は承認済みか） 5. TTL の組み合わせが上限内か
+    // 6. bounded ならマニフェストがあり、マニフェストがモードに対して妥当か
+    // 7. 期限切れのコンテキストを掃除（取り消し扱い）した後、接続の二重登録と
+    //    公開名／通信路名の重複（生存中の他コンテキストとの衝突）を拒否する
+    // 8. 期限情報を計算してコンテキストを作り、接続 ID をキーに登録する。
+    // 拒否は fail-closed（迷ったら許可しない）で、どれか 1 つでも満たさなければ作成しない。
     pub fn bind_delegated_session(
         &self,
         host: &TrustedHostLease,
@@ -741,6 +820,8 @@ impl SessionAuthorizationRegistry {
         Ok(())
     }
 
+    // 【補足】ツール呼び出し時に、接続から委譲コンテキストを引き当てる。期限切れなら表から削除して Expired、
+    // 呼び出しが名乗る公開名・通信路名が登録時と一致しなければ SessionMismatch（他セッションへのなりすまし防止）。
     pub fn resolve_delegated(
         &self,
         connection: &AuthenticatedActionConnection,
@@ -771,6 +852,9 @@ impl SessionAuthorizationRegistry {
         Ok(context)
     }
 
+    // 【補足】取り消し系。表から外すだけでなく revoked フラグを立てるので、既に resolve 済みで
+    // 呼び出し元が保持している Arc<EffectiveAuthorizationContext> も以後は期限切れ扱いになる。
+    // revoke_connection は 1 接続、revoke_host はそのホストリース配下の全接続が対象。
     pub fn revoke_connection(&self, connection: &AuthenticatedActionConnection) -> bool {
         if connection.daemon_generation != self.daemon_generation {
             return false;
@@ -823,6 +907,9 @@ impl SessionAuthorizationRegistry {
         count
     }
 
+    // 【補足】状態表示用の JSON。上限の設定内容と、モード別の有効な委譲セッション数だけを返し、
+    // セッション名などの内容は含めない。session_mode_delegation_ready は常に false
+    // （認証済みアクション接続がまだ公開経路に無いため）。
     pub fn status_json(&self) -> serde_json::Value {
         let state = self.state.lock().unwrap();
         let mut standard = 0_u64;
@@ -886,6 +973,8 @@ impl SessionAuthorizationRegistry {
     }
 }
 
+// 【補足】プロセス全体で 1 つの互換レジストリ。初回アクセス時に process() で作られ、
+// 作成に失敗した場合もそのエラーを保持し続ける（以後の呼び出しは毎回同じエラーを返す）。
 static CONFIGURED_REGISTRY: OnceLock<Result<SessionAuthorizationRegistry, String>> =
     OnceLock::new();
 
@@ -896,6 +985,8 @@ pub fn configured_registry() -> Result<&'static SessionAuthorizationRegistry, St
     }
 }
 
+// 【補足】authorization.rs の状態出力にマージされる。レジストリの初期化に失敗していれば、
+// その理由を session_authorization_error として返す。
 pub fn status_json() -> serde_json::Value {
     match configured_registry() {
         Ok(registry) => registry.status_json(),
@@ -923,6 +1014,11 @@ mod tests {
 
     use super::*;
 
+    // 【補足】テスト用ヘルパー。request は公開名 "public-a"・通信路名 "transport-a"・TTL 60 秒／無操作 30 秒の
+    // 標準的な委譲要求を作る。manifest_with_allowed_tool は指定ツールだけを許可する bounded マニフェストを
+    // 一時ファイルに書いて読み込む（マニフェストごとに異なるハッシュになる）。
+    // delegated_for_test / trusted_pair_for_test はテスト専用（#[cfg(test)]）の生成関数で、
+    // 本番コードでは作れない証明オブジェクトをテストから作るために使う。
     fn request(mode: PermissionMode) -> DelegatedSessionRequest {
         DelegatedSessionRequest {
             public_session: "public-a".to_owned(),
@@ -944,6 +1040,7 @@ mod tests {
         Arc::new(crate::session_manifest::load_manifest(file.path()).unwrap())
     }
 
+    // 【補足】プロセス既定の上限では委譲が無効で、DelegationDisabled になることを検証する。
     #[test]
     fn process_ceiling_disables_delegation() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -958,6 +1055,7 @@ mod tests {
         );
     }
 
+    // 【補足】上限が standard のみなら unrestricted は拒否される（モードに包含関係が無い）ことを検証する。
     #[test]
     fn mode_outside_explicit_ceiling_is_denied() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -972,6 +1070,8 @@ mod tests {
         );
     }
 
+    // 【補足】別レジストリ（別デーモン世代）の証明や、別ホストのリースに属する接続では
+    // 委譲できない（GenerationMismatch / HostLeaseMismatch）ことを検証する。
     #[test]
     fn daemon_generation_and_host_lease_must_match() {
         let ceiling = SessionModeCeiling::delegated([PermissionMode::Standard], false);
@@ -1012,6 +1112,7 @@ mod tests {
             .unwrap();
     }
 
+    // 【補足】unrestricted が許可集合に含まれていても、起動時の承認が無ければ拒否されることを検証する。
     #[test]
     fn unrestricted_requires_separate_launch_acknowledgement() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1026,6 +1127,8 @@ mod tests {
         );
     }
 
+    // 【補足】正しい接続でも、公開名や通信路名を別の値にすり替えて解決しようとすると
+    // SessionMismatch になる（なりすまし防止）ことを検証する。
     #[test]
     fn public_and_transport_session_substitution_is_denied() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1056,6 +1159,7 @@ mod tests {
         );
     }
 
+    // 【補足】1 つの接続に委譲コンテキストを 2 回結び付けることはできない（ConnectionAlreadyBound）ことを検証する。
     #[test]
     fn connection_binding_is_single_use() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1073,6 +1177,8 @@ mod tests {
         );
     }
 
+    // 【補足】生存中のコンテキストが使っている公開名・通信路名は、別の接続から重複登録できない
+    // （SessionAlreadyBound）ことを検証する。
     #[test]
     fn live_public_and_transport_session_labels_are_unique() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1104,6 +1210,8 @@ mod tests {
         );
     }
 
+    // 【補足】期限切れになったコンテキストの名前は、新しい接続で再登録できる
+    // （bind 時の期限切れ掃除が効いている）ことを検証する。
     #[test]
     fn expired_session_labels_can_be_rebound_on_a_new_connection() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1135,6 +1243,8 @@ mod tests {
         );
     }
 
+    // 【補足】TTL の不正な組み合わせ（片方だけ 0、上限超過、idle > session など）がすべて
+    // InvalidTtl で拒否されることを検証する。
     #[test]
     fn ttl_constraints_fail_closed() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1168,6 +1278,9 @@ mod tests {
         }
     }
 
+    // 【補足】両 TTL=0 の上限では無期限の委譲セッションが作れて期限切れにならず、
+    // ライフサイクルのアイドル TTL が Duration::MAX になること、一方で有限 TTL の要求は
+    // 既定上限（24 時間）を超えると拒否されることを検証する。
     #[test]
     fn owner_lifetime_session_does_not_expire() {
         let ceiling = SessionModeCeiling::for_trusted_sessions(
@@ -1213,6 +1326,8 @@ mod tests {
         );
     }
 
+    // 【補足】絶対期限を過ぎると resolve が Expired になり、無操作期限を過ぎたコンテキストは
+    // 以後ディスパッチできず、状態表示の件数からも除外されることを検証する。
     #[test]
     fn absolute_and_idle_expiry_are_terminal() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1254,6 +1369,8 @@ mod tests {
         );
     }
 
+    // 【補足】ある接続に結び付けた権限を、同じホストの別の接続から名前だけ合わせて使い回せない
+    // （UnknownConnection）ことを検証する。
     #[test]
     fn connection_authority_cannot_be_replayed_on_another_connection() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1272,6 +1389,8 @@ mod tests {
         );
     }
 
+    // 【補足】マニフェストは接続ごとのコンテキストに保持され、別々のマニフェストが混ざらない
+    // （ハッシュで確認）ことを検証する。
     #[test]
     fn capability_manifests_are_stored_per_connection_context() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1315,6 +1434,8 @@ mod tests {
         );
     }
 
+    // 【補足】bounded ではマニフェスト必須（無ければ MissingBoundedManifest）、
+    // standard / unrestricted では任意だが指定すれば保持されることを検証する。
     #[test]
     fn capability_manifest_is_optional_except_in_bounded_mode() {
         let registry =
@@ -1369,6 +1490,7 @@ mod tests {
             .is_some());
     }
 
+    // 【補足】revoke_host はそのホストの接続だけを取り消し、他ホストの接続には影響しないことを検証する。
     #[test]
     fn host_revocation_is_scoped_to_that_host() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1398,6 +1520,8 @@ mod tests {
             .is_ok());
     }
 
+    // 【補足】取り消し前に resolve 済みで呼び出し元が保持しているコンテキストも、
+    // 取り消し後は期限切れ扱いになる（共有の revoked フラグが効く）ことを検証する。
     #[test]
     fn revocation_invalidates_already_resolved_contexts() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1416,6 +1540,7 @@ mod tests {
         assert!(context.is_expired());
     }
 
+    // 【補足】ランタイム停止時の revoke_all で、全ホスト・全接続のコンテキストが無効化されることを検証する。
     #[test]
     fn runtime_revocation_invalidates_every_live_context() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(
@@ -1445,6 +1570,8 @@ mod tests {
         assert_eq!(registry.revoke_all(), 0);
     }
 
+    // 【補足】状態 JSON にセッション名などの内容が含まれず、委譲がまだ使えない（ready=false と理由）ことを
+    // 正直に報告することを検証する。
     #[test]
     fn status_is_content_free_and_truthful_about_unavailable_binding() {
         let registry =
@@ -1464,6 +1591,7 @@ mod tests {
         assert!(!serialized.contains("transport-a"));
     }
 
+    // 【補足】Debug 出力（ログ）に権限 ID やセッション名が出ず、"[redacted]" に置き換わることを検証する。
     #[test]
     fn debug_output_redacts_authority_and_session_labels() {
         let registry = SessionAuthorizationRegistry::delegated_for_test(

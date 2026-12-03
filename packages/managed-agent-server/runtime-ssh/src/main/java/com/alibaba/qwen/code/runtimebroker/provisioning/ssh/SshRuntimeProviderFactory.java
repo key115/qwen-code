@@ -17,12 +17,21 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+// 【補足】このファイルの役割: 「ssh-process」プロバイダーのファクトリー。
+// リモートホストに SSH でログインし、そこで Qwen Code ワーカーを起動する方式（SshRuntimeProvisioner）を組み立てる。
+// - ServiceLoader（META-INF/services）で検出され、server 側 RuntimeProviderRegistry から使われる。
+// - SshRuntimeSupport も実装しており、ManagedAgentConfiguration.java が createConnections() で
+//   SSH 接続管理（SshConnectionManager）を生成する。local-process を主方式にしつつ SSH ノードを併用する構成もある。
 public final class SshRuntimeProviderFactory implements RuntimeProviderFactory, SshRuntimeSupport {
     @Override
     public Set<String> kinds() {
         return Set.of(RuntimeProviderKinds.SSH_PROCESS);
     }
 
+    // 【補足】設定の検証。primary は「ssh-process が主方式」かどうか。
+    // - 主方式は ssh-process か local-process（併用）でなければならない
+    // - ワークスペースのファイル機能と SSH ノード設定が必須、ノード ID は一意、qwenVersion の固定が必須
+    // - ssh-process 主方式ではローカルワークスペース前提の機能（マウント、復旧、子ワークスペース等）を禁止
     @Override
     public void validate(ManagedAgentSettings settings) {
         var broker = settings.getRuntimeBroker();
@@ -41,6 +50,7 @@ public final class SshRuntimeProviderFactory implements RuntimeProviderFactory, 
             if (!nodeIds.add(node.nodeId())) {
                 throw new IllegalStateException("SSH node IDs must be unique");
             }
+            // 【補足】戻り値は使わず、ノード設定を SshRuntimeNode に変換できる（＝形式が正しい）かだけを確かめている。
             node.runtimeNode();
             if (StringUtils.isBlank(node.qwenVersion())) {
                 throw new IllegalStateException("SSH node requires a pinned qwenVersion");
@@ -62,6 +72,8 @@ public final class SshRuntimeProviderFactory implements RuntimeProviderFactory, 
         }
     }
 
+    // 【補足】dependencies.ssh() から、ノード設定の参照・ランタイム用ストレージ・SSH 接続管理を受け取り、
+    // SshRuntimeProvisioner を生成する。`access::node` はメソッド参照（Java 8 以降、関数型インターフェースとして渡せる）。
     @Override
     public RuntimeProvisioner create(ManagedAgentSettings settings, RuntimeTransport transport,
             RuntimeProviderDependencies dependencies) {

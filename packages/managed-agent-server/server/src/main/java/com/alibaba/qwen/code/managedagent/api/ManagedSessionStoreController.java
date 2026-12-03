@@ -56,6 +56,19 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.Base64;
 import java.util.Map;
 
+// 【補足】このファイルの役割: 「マネージドセッションストア」の内部 API。セッションを実行する Harness（ワーカー上の
+// Qwen Code）が、会話履歴・イベント・ツール結果・リソースなどをコントロールプレーン（このサーバーの DB）へ
+// 保存・復元するために呼ぶ。利用者向けではない（経路 /internal/managed-session-store/v1/sessions/{sessionId}）。
+// 中心となる考え方は「単一の書き手（writer）」:
+//   1. writers:acquire で書き込み権（WriterGrant: writerId + 世代 writerGeneration）を取得し、writers:renew で延長する
+//   2. 以後の要求はヘッダーの writer token と writerId/writerGeneration で、現在の正当な書き手であることを
+//      JdbcManagedSessionStore が検証する（古い世代の書き手からの書き込みを弾くフェンシング）
+//   3. transactions:commit で会話の変更をまとめて保存、events:ingest でイベントを取り込む
+//   4. restore / transactions / journal-snapshots でセッションを別のワーカー上で復元する
+//   5. writers:seal で書き込みを締め切る（セッション終了時など）
+// ライフサイクル操作（停止・移動など）中の要求は X-Qwen-Lifecycle-* ヘッダー（RuntimeLifecycleAuthority）を伴い、
+// 通常の要求（authorizeOrdinary）とは別の権限検査（authorizeLifecycle）を受ける。
+// qwen.managed-agent.session-store.enabled=true のときだけ Bean として登録される（@ConditionalOnProperty）。
 @Qualifier("managedAgentTransactionManager")
 @RestController
 @ConditionalOnProperty(prefix = "qwen.managed-agent.session-store",
@@ -66,6 +79,8 @@ public class ManagedSessionStoreController {
     private final JdbcManagedUserMessageStore userMessages;
     private final ManagedNativeJournalSnapshots snapshots;
     private final JdbcSessionResourceObjects resourceObjects;
+    // 【補足】以下はフィールド注入（@Autowired / @Value）。@Value の "${キー:false}" は設定値が無ければ false を使う意味。
+    // wakeDispatch / actionParking / runtimeObservation は、書き手に通知する追加機能の有効化フラグ（advertise() 参照）。
     @Autowired
     private ManagedSessionModelConfigs modelConfigs;
     @Autowired
@@ -88,6 +103,8 @@ public class ManagedSessionStoreController {
         this.resourceObjects = resourceObjects;
     }
 
+    // 【補足】ユーザーメッセージキューからの取り込み要求。promptId は取り込み先のターン、
+    // initialOnly はそのターンで取り込み済みのものだけを読み直すかどうか（ManagedUserMessageStore.claim 参照）。
     public record QueueClaim(String workspaceId, String writerId, long writerGeneration, String promptId, boolean initialOnly) { }
 
     public record ModelConfigQuery(
@@ -96,6 +113,9 @@ public class ManagedSessionStoreController {
             @Min(1) @Max(ManagedSessionStoreModels.MAX_SAFE_COUNTER) long writerGeneration,
             String expectedDigest, String kind) { }
 
+    // 【補足】セッションに設定されたモデル構成（どの LLM をどの設定で使うか）を Harness が取得する。
+    // 先に書き手の権限を検査してから読み取る。expectedDigest で、Harness が想定している構成と一致するかを確認できる。
+    // kind は "legacy-close"（旧方式のセッション終了処理）だけを許す。
     @PostMapping("/model-config:query")
     @Transactional
     public ResponseEntity<Object> modelConfig(TenantContext tenant, @PathVariable String sessionId,
@@ -117,6 +137,7 @@ public class ManagedSessionStoreController {
                 .body(Map.of("digest", config.digest(), "config", config.wireValue()));
     }
 
+    // 【補足】実行中のターンに、ユーザーメッセージキューで待機中のメッセージを取り込む（Harness から呼ばれる）。
     @PostMapping("/user-messages:claim")
     @Transactional
     public Object claimUserMessages(TenantContext tenant, @PathVariable String sessionId,
@@ -127,6 +148,8 @@ public class ManagedSessionStoreController {
         return userMessages.claim(tenant.tenantId(), sessionId, request.promptId(), request.initialOnly());
     }
 
+    // 【補足】セッションで選択されている承認モード（ツール実行時に利用者の許可を求めるかどうか）を返す【推測】。
+    // 未選択なら JSON の null を返す。
     @PostMapping("/approval:query")
     public Object approvalSelection(TenantContext tenant, @PathVariable String sessionId,
             @RequestHeader(ManagedSessionStoreModels.WRITER_TOKEN_HEADER) String writerToken,
@@ -135,6 +158,8 @@ public class ManagedSessionStoreController {
         return selected == null ? NullNode.getInstance() : selected;
     }
 
+    // 【補足】ライフサイクル権限ヘッダーを解釈する。どちらのヘッダーも無ければ通常の要求として null を返す。
+    // 片方だけ・数値でない・形式不正などは 400。
     static RuntimeLifecycleAuthority lifecycleAuthority(HttpHeaders headers) {
         String operation = headers.getFirst(RuntimeLifecycleAuthority.OPERATION_HEADER);
         String generation = headers.getFirst(RuntimeLifecycleAuthority.GENERATION_HEADER);
@@ -187,6 +212,8 @@ public class ManagedSessionStoreController {
                 writerToken, request, lifecycleAuthority(headers)));
     }
 
+    // 【補足】発行した書き込み権に、このサーバーで有効な追加機能（wake dispatch、ランタイム観測、
+    // アクションの一時退避 action parking）を付けて返す。Harness はこれを見て対応する動作を有効にする。
     private WriterGrant advertise(WriterGrant grant) {
         if (grant == null) {
             return null;
@@ -263,10 +290,14 @@ public class ManagedSessionStoreController {
                 writerToken, request, lifecycleAuthority(headers));
     }
 
+    // 【補足】復元応答。@JsonUnwrapped で RestoreHead のフィールドを入れ子にせず同じ階層に展開し、
+    // nativeSnapshot は null なら出力しない（NON_NULL）。
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record RestoreResponse(@JsonUnwrapped RestoreHead head,
             ManagedNativeJournalSnapshots.Descriptor nativeSnapshot) { }
 
+    // 【補足】セッションを再開するための先頭情報（最新の版など）を返す。includeNativeSnapshot=true なら、
+    // Qwen Code ネイティブの会話ジャーナルのスナップショット（再構築を速くするための要約）も選んで添える。
     @GetMapping("/restore")
     public RestoreResponse restore(TenantContext tenant,
             @PathVariable String sessionId,
@@ -347,6 +378,7 @@ public class ManagedSessionStoreController {
         return snapshots.pages(tenant.tenantId(), workspaceId, sessionId, writerToken, snapshotId, afterRevision, limit);
     }
 
+    // 【補足】保存済みリソースのバイト列を返す。種類・スキーマ版・ダイジェスト（改ざん検知用ハッシュ）は X-Qwen-Resource-* ヘッダーで渡す。
     @GetMapping(value = "/resources/{resourceId}",
             produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     public ResponseEntity<byte[]> resource(TenantContext tenant,
@@ -367,6 +399,8 @@ public class ManagedSessionStoreController {
                 .body(resource.bytes());
     }
 
+    // 【補足】大きなリソースの保存は 3 段階: allocate（領域の確保）→ upload（バイト列の送信。バイナリ版と
+    // Base64 の JSON 版がある）→ finalize（PUBLISHED にして参照可能にする）。各段階で書き手の権限を検査する。
     @PostMapping("/resources:allocate")
     @Transactional
     public ResponseEntity<Object> allocateResource(TenantContext tenant,

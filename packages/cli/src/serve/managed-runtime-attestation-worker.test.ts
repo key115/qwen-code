@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-runtime-attestation-worker.ts（Managed Runtime ワーカープロセスの
+// エントリーポイント）のテスト。ワーカーは boot ペイロード（身元・トークン等の JSON）を stdin から読み、
+// 127.0.0.1 上に HTTP サーバーを立て、ready JSON を stdout に 1 行出してホストに URL を知らせる。
+// テストは 3 つの describe に分かれる:
+// 1. 'Managed Runtime attestation worker': boot の読み取り（形式・サイズ・期限）、待ち受けアドレスの制限、
+//    ルート登録、台帳（ledger）、さらに実際に `qwen managed-runtime-worker` を子プロセスとして
+//    起動しての ready/シグナル終了/親切断時の終了などのエンドツーエンド検証
+// 2. 'CSI root descriptor ownership in worker startup': CSI ディスクをマウントする boot v3 で、
+//    起動失敗や終了時にマウント所有物（ManagedCsiMount）を必ず閉じ、複数の失敗を握りつぶさないこと
+// 3. 'boot-v3 original-worker ACK ownership': CSI の ACK ルートが boot v3 でだけ登録されること
+// 子プロセスを起動するテストは時間がかかるため個別に 30 秒のタイムアウトを指定している。
+
 import { spawn } from 'node:child_process';
 import { Server } from 'node:http';
 import { connect, createServer, type AddressInfo } from 'node:net';
@@ -51,6 +63,11 @@ import { WORKSPACE_CAPABILITY_DIGEST } from './managed-workspace-activation.js';
 import { EXTERNAL_PUBLICATION_ROUTES } from './managed-external-publication.js';
 import { MANAGED_TOOL_RESULT_PROTOCOL } from '@qwen-code/qwen-code-core/managed-runtime/managed-tool-result.js';
 
+// 【補足】boot v1 の正準ペイロード。ホストがワーカー起動時に stdin へ渡す内容で、
+// token は HTTP 認証用の秘密、leaseId/epoch はワーカーの貸与（リース）世代、
+// capabilityDigest はワーカーが提供する機能セットのハッシュ。
+// `satisfies ManagedRuntimeWorkerBoot` は「型に適合するか検査するが、推論される型はリテラルのまま保つ」
+// TS 4.9 以降の構文（`as` と違い、型チェックを緩めない）。
 const boot = Object.freeze({
   type: 'boot',
   version: 1,
@@ -68,6 +85,8 @@ const boot = Object.freeze({
   isolationClass: 'workspace',
 } satisfies ManagedRuntimeWorkerBoot);
 
+// 【補足】boot v2（managed-context/1。コンテキストワーカー）用の共有フィクスチャ。
+// boot 本体と、v3 attest ルートに送るリクエスト本文のケース集を含む。
 const contextFixtures = JSON.parse(
   readFileSync(
     new URL('./contracts/managed-context-v1.fixtures.json', import.meta.url),
@@ -78,6 +97,7 @@ const contextFixtures = JSON.parse(
   attestationCases: Array<{ id: string; body: unknown }>;
 };
 
+// 【補足】プロセス内で起動したワーカーを記録し、各テスト後にすべて close する（ポート解放・後片付け）。
 const openWorkers = new Set<ManagedRuntimeAttestationWorkerHandle>();
 
 afterEach(async () => {
@@ -85,6 +105,8 @@ afterEach(async () => {
   openWorkers.clear();
 });
 
+// 【補足】boot v1 の身元で v2 attest ルートに送る正しいリクエスト（ホストが「本当に自分が起動した
+// ワーカーか」を確かめるために送るもの）。Bearer トークンとリース ID/エポックをヘッダーに載せる。
 function attestationRequest(origin: string): Promise<Response> {
   return fetch(`${origin}/internal/managed-runtime/v2/attest`, {
     method: 'POST',
@@ -108,6 +130,8 @@ function attestationRequest(origin: string): Promise<Response> {
   });
 }
 
+// 【補足】指定ホスト:ポートに TCP 接続できるかを調べる（1 秒でタイムアウト）。
+// 接続成功 → true、タイムアウト/エラー → false。待ち受けアドレスの制限確認に使う。
 function connects(host: string, port: number): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const socket = connect({ host, port, timeout: 1_000 });
@@ -123,6 +147,10 @@ function connects(host: string, port: number): Promise<boolean> {
   });
 }
 
+// 【補足】子プロセスとして起動したワーカーの stdout から、最初の 1 行（ready JSON）を待って解析する。
+// - 改行が来るまで stdout を貯め、1 行目を JSON.parse して resolve
+// - 15 秒以内に ready が来なければ失敗
+// - 0 以外の終了コードで先に終了したら、stderr の内容を付けて失敗（原因調査をしやすくする）
 async function waitForReady(
   child: ReturnType<typeof spawn>,
 ): Promise<ManagedRuntimeWorkerReady> {
@@ -165,6 +193,10 @@ async function waitForReady(
 }
 
 describe('Managed Runtime attestation worker', () => {
+  // 【補足】CSI ファイルワーカー用の boot（v4〜v6）に SSH ランタイムを組み合わせて起動しようとした場合、
+  // CSI ファイルワーカー（startManagedCsiFileWorker）へ処理を委譲する前に拒否することを検証する。
+  // vi.spyOn で委譲先を「呼ばれたら失敗する」モックに差し替え、一度も呼ばれないことを確認している。
+  // SSH ノードと Kubernetes CSI ストレージは別の実行形態なので、混在を許さないため。
   it('refuses an SSH runtime for every CSI boot before worker delegation', async () => {
     const fixtures = JSON.parse(
       readFileSync(
@@ -199,6 +231,8 @@ describe('Managed Runtime attestation worker', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  // 【補足】stdin から複数チャンクに分かれて届いた boot JSON を連結して正しく解析できることを検証する。
+  // Readable.from([...]) で配列の各要素を 1 チャンクとして流すストリームを作り、stdin の代わりにしている。
   it('reads one bounded closed boot payload from stdin', async () => {
     const serialized = JSON.stringify(boot);
     const parsed = await readManagedRuntimeWorkerBoot(
@@ -208,6 +242,9 @@ describe('Managed Runtime attestation worker', () => {
     expect(parsed).toEqual(boot);
   });
 
+  // 【補足】不正な boot（壊れた JSON、未知のフィールド、32 KiB 超過、バージョンや type の誤り、
+  // キーの欠落・改名、null）はすべて同じ汎用メッセージで拒否されることを検証する。
+  // 詳細な理由を返さないのは、攻撃者にヒントを与えないため【推測】。
   it.each([
     ['malformed JSON', '{'],
     ['unknown field', JSON.stringify({ ...boot, unexpected: true })],
@@ -241,6 +278,8 @@ describe('Managed Runtime attestation worker', () => {
     ).rejects.toThrow('Managed Runtime worker boot payload is invalid.');
   });
 
+  // 【補足】boot v1 に UTF-8 として不正なバイト（0xff）が混ざっていても拒否せず、
+  // 置換文字（U+FFFD）に変換して読み込むこと（従来互換の挙動）を検証する。
   it('still reads a boot v1 document whose bytes are not all UTF-8', async () => {
     const [before, after] = JSON.stringify({
       ...boot,
@@ -257,6 +296,10 @@ describe('Managed Runtime attestation worker', () => {
     ).resolves.toMatchObject({ workspaceCwd: '/workspace/\ufffd' });
   });
 
+  // 【補足】stdin が 30 秒の起動期限内に閉じられない場合、boot を拒否し入力ストリームを破棄（destroy）することを検証する。
+  // vi.useFakeTimers() で時計を偽物にし、advanceTimersByTimeAsync で時間を進めて、
+  // 29,999ms 時点ではまだ破棄されず、30,000ms ちょうどで破棄されることを確かめる。
+  // ホストが stdin を閉じ忘れても、ワーカーが永久に待ち続けないための期限。
   it('rejects boot input that is not closed within the startup deadline', async () => {
     vi.useFakeTimers();
     onTestFinished(() => {
@@ -264,6 +307,7 @@ describe('Managed Runtime attestation worker', () => {
     });
     // A plain Readable never ends on its own; the deadline has to destroy it
     // rather than end it.
+    // 素の Readable は自分からは終了しない。そのため期限処理は end ではなく destroy で止める必要がある。
     const input = new Readable({ read() {} });
     const result = readManagedRuntimeWorkerBoot(input).catch(
       (error: unknown) => error,
@@ -279,6 +323,7 @@ describe('Managed Runtime attestation worker', () => {
     expect(input.readableEnded).toBe(false);
   }, 5_000);
 
+  // 【補足】境界値テスト: 空白で水増ししてちょうど 32 KiB にした boot は受理される（上限は「以下」まで OK）。
   it('accepts a boot payload of exactly 32 KiB', async () => {
     const serialized = JSON.stringify(boot);
     const payload = serialized.padEnd(32 * 1024, ' ');
@@ -289,9 +334,12 @@ describe('Managed Runtime attestation worker', () => {
     ).resolves.toEqual(boot);
   });
 
+  // 【補足】境界値テスト: 32 KiB + 1 バイトが 2 チャンクに分かれて届いた場合、ストリームの終了を待たずに
+  // 累積サイズの時点で拒否することを検証する（巨大入力を全部読み込んでから判定しない）。
   it('rejects a boot payload one byte over 32 KiB split across chunks', async () => {
     // Fake timers keep the startup deadline from firing, and the input never
     // ends, so only the running size count can reject it.
+    // 偽タイマーにより起動期限は発火せず、入力も終わらないので、拒否できるのは逐次のサイズ集計だけになる。
     vi.useFakeTimers();
     onTestFinished(() => {
       vi.useRealTimers();
@@ -302,6 +350,8 @@ describe('Managed Runtime attestation worker', () => {
     const result = readManagedRuntimeWorkerBoot(input);
     // The reader has already taken the first chunk, so the second arrives as
     // a separate byte chunk, as stdin delivers them.
+    // 読み手はすでに 1 つ目のチャンクを受け取っているので、2 つ目は stdin と同じように別個のバイトチャンクとして届く。
+    // 【補足】readableLength が 0（バッファに残っていない）ことで、その前提が成り立っていることを確認している。
     expect(
       input.readableLength,
       'precondition: the reader took the first chunk, so the second arrives on its own',
@@ -314,6 +364,13 @@ describe('Managed Runtime attestation worker', () => {
     expect(input.destroyed).toBe(true);
   }, 5_000);
 
+  // 【補足】ワーカーが 127.0.0.1 だけで待ち受け、同じマシンの他のアドレス（127.0.0.2 や LAN 側 IP）からは
+  // 接続できないことを検証する。手順:
+  // 1. ワーカーに 127.0.0.1 で接続できることを確認
+  // 2. 比較用に 0.0.0.0（全アドレス）で待ち受けるサーバーを立て、どの候補アドレスなら届くかを調べる
+  // 3. 届くアドレスが 1 つ以上あることを確認（でないとテストが無意味になる）
+  // 4. それらのアドレスからワーカーのポートには 1 つも届かないことを確認
+  // 外部ネットワークから内部 API に到達されないための安全性の確認。
   it('does not accept connections on other local addresses', async () => {
     const worker = await startManagedRuntimeAttestationWorker(boot);
     openWorkers.add(worker);
@@ -322,6 +379,8 @@ describe('Managed Runtime attestation worker', () => {
 
     // Which extra loopback and interface addresses reach a wildcard
     // listener differs by platform, so probe only those that do here.
+    // ワイルドカード（0.0.0.0）で待ち受けるサーバーに、どの追加のループバック/インターフェースアドレスから
+    // 届くかはプラットフォームによって異なる。そのため、この環境で実際に届くアドレスだけを調べる。
     const wildcard = createServer((socket) => socket.destroy());
     await new Promise<void>((resolve, reject) => {
       wildcard.once('error', reject);
@@ -350,6 +409,9 @@ describe('Managed Runtime attestation worker', () => {
     expect(await answering(probes, port)).toEqual([]);
   });
 
+  // 【補足】ready の内容（URL が 127.0.0.1、秘密のトークンは含めない）と、attest ルートが 200 で
+  // 身元を返すこと、Cache-Control: no-store が付き express の X-Powered-By ヘッダーが出ないこと、
+  // 未宣言のルート（/health）は 404 になることを検証する。
   it('serves attestation on a loopback listener and rejects unknown routes', async () => {
     const worker = await startManagedRuntimeAttestationWorker(boot);
     openWorkers.add(worker);
@@ -381,6 +443,8 @@ describe('Managed Runtime attestation worker', () => {
     expect(unknown.headers.get('cache-control')).toBe('no-store');
   });
 
+  // 【補足】外部公開（external publication）の設定が無い boot v2 ワーカーでは、外部公開用ルートが
+  // 登録されず（ready.publication も無い）、正しい認証情報で叩いても 404 になることを検証する。
   it('keeps publication routes unowned without an external publication', async () => {
     const worker = await startManagedRuntimeAttestationWorker({
       ...contextFixtures.boot,
@@ -403,6 +467,12 @@ describe('Managed Runtime attestation worker', () => {
     }
   });
 
+  // 【補足】台帳（ledger。ワーカーが起動したプロセス等を記録するファイル）の扱いを boot v1/v2 で検証する:
+  // 1. 環境変数 MANAGED_RUNTIME_LEDGER_ENV で指定されたパスに台帳を作り、watch() を 1 回開始する
+  // 2. v1 ではツール実行器（ManagedToolExecutor.forWorkspace）に台帳が渡され、v2 では使わない
+  // 3. 起動後はその環境変数を消す（ワーカーが実行する Shell コマンドに台帳のパスを継承させない）
+  // 4. 台帳にはワーカーの incarnation（起動世代）が書かれ、close 後は台帳が消える
+  // onTestFinished でスパイの復元・環境変数の復元・一時ディレクトリ削除を必ず行う。
   it.each([boot, contextFixtures.boot])(
     'creates a boot v$version ledger from the launch environment and never leaks its path',
     async (document) => {
@@ -436,6 +506,7 @@ describe('Managed Runtime attestation worker', () => {
       expect(watch).toHaveBeenCalledTimes(1);
       // The path is for the worker alone: no Shell command inherits the name
       // of the file that accounts for it.
+      // このパスはワーカー専用: どの Shell コマンドも、自分を記録している台帳ファイルの名前を継承しない。
       expect(process.env[MANAGED_RUNTIME_LEDGER_ENV]).toBeUndefined();
       expect(
         testInternals.readLedgerDocument(ledgerFile)?.worker.incarnation,
@@ -445,6 +516,9 @@ describe('Managed Runtime attestation worker', () => {
     },
   );
 
+  // 【補足】身元が不正（空トークン）な boot では、TCP の待ち受けを開く前に失敗することを検証する。
+  // process.getActiveResourcesInfo() で開いている TCP サーバー（TCPServerWrap）の数を前後比較し、
+  // 失敗時にリスナーが漏れていないことを確かめている。
   it('rejects an invalid identity before opening a listener', async () => {
     const listeners = () =>
       process
@@ -458,6 +532,9 @@ describe('Managed Runtime attestation worker', () => {
     expect(listeners()).toBe(before);
   });
 
+  // 【補足】本物の CLI（../cli.ts）を tsx 経由で子プロセスとして起動し、隠しコマンド
+  // `managed-runtime-worker` を実行する（ビルド不要で TS ソースを直接動かす）。
+  // テスト終了時にまだ生きていれば SIGKILL で確実に殺し、プロセスを残さない。
   function spawnWorker(): ReturnType<typeof spawn> {
     const cliEntry = fileURLToPath(new URL('../cli.ts', import.meta.url));
     const packageRoot = fileURLToPath(new URL('../..', import.meta.url));
@@ -478,6 +555,9 @@ describe('Managed Runtime attestation worker', () => {
     return child;
   }
 
+  // 【補足】エンドツーエンド: 実プロセスに boot v2 を stdin で渡し、ready が boot と整合すること、
+  // v3 attest ルートが 200 を返すこと、SIGTERM で正常終了（終了コード 0）することを検証する。
+  // Windows ではシグナルを受け取れず強制終了されるため終了コードは null になる。
   it('starts with boot v2 through the hidden CLI command', async () => {
     const contextBoot = contextFixtures.boot;
     const child = spawnWorker();
@@ -512,6 +592,11 @@ describe('Managed Runtime attestation worker', () => {
     expect(await exited).toBe(process.platform === 'win32' ? null : 0);
   }, 30_000);
 
+  // 【補足】ワーカーのプロファイル（workspace、および Linux/macOS では extensions＝拡張機能付き）ごとに、
+  // Shell 出力の公開先（publisher）登録ルートが存在し、かつインストールされていないセッション ID を
+  // 指定すると 409（managed_runtime_identity_conflict）で拒否されることを検証する。
+  // 「ルートはある（404 ではない）が、有効なセッションが必須」という点がポイント。
+  // extensions は Linux では cgroup、macOS ではプロセスグループで子プロセスを管理するモード。
   it.each([
     'workspace',
     ...(process.platform === 'darwin' || process.platform === 'linux'
@@ -588,6 +673,9 @@ describe('Managed Runtime attestation worker', () => {
     30_000,
   );
 
+  // 【補足】不正な boot（余分なキー、相対パスのマウントルート、v1 なのに version 2）を受け取った実プロセスは、
+  // ready 行を一切出力せずに 0 以外のコードで終了することを検証する。
+  // ホストは ready 行の有無で起動成否を判断するので、拒否時に ready を出さないことが重要。
   it.each([
     ['boot v2 with an extra key', { ...contextFixtures.boot, extra: true }],
     [
@@ -617,6 +705,12 @@ describe('Managed Runtime attestation worker', () => {
   // ChildProcess.kill() on Windows terminates the process outright: the
   // worker never sees the signal, and Node reports it as killed by that
   // signal with a null exit code.
+  //
+  // 日本語
+  // Windows の ChildProcess.kill() はプロセスを即座に強制終了する: ワーカーはシグナルを受け取れず、
+  // Node は「そのシグナルで殺された」として終了コード null を報告する。
+  // 【補足】このテストは boot v1 で実プロセスを起動し、ready と attest を確認した後、
+  // SIGTERM / SIGINT のそれぞれで正常終了（コード 0）することを検証する。
   it.each(['SIGTERM', 'SIGINT'] as const)(
     'starts through the hidden CLI command and stops on %s',
     async (signal) => {
@@ -633,6 +727,7 @@ describe('Managed Runtime attestation worker', () => {
       );
       // Runs even when the test times out, so a worker that ignores the
       // signal is not left behind.
+      // テストがタイムアウトした場合にも実行されるので、シグナルを無視するワーカーが残り続けることはない。
       onTestFinished(() => {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');
@@ -659,6 +754,9 @@ describe('Managed Runtime attestation worker', () => {
     30_000,
   );
 
+  // 【補足】IPC チャネル無しで起動されたワーカー（＝ホストのランチャー経由ではない起動）では、
+  // NODE_OPTIONS などローダー系の環境変数を除去（scrub）しないことを検証する。
+  // stderr に除去のログが出ていないことで判定している。次のテストと対になる。
   it('leaves the environment of a worker started without a channel to its launcher', async () => {
     const cliEntry = fileURLToPath(new URL('../cli.ts', import.meta.url));
     const packageRoot = fileURLToPath(new URL('../..', import.meta.url));
@@ -692,6 +790,11 @@ describe('Managed Runtime attestation worker', () => {
     expect(stderr).not.toContain('scrubbed inherited loader env vars');
   }, 30_000);
 
+  // 【補足】stdio に 'ipc' を含めて（親子間 IPC チャネル付きで）起動したワーカーについて、
+  // 1. 親側がチャネルを切断（child.disconnect()）すると、ワーカーが自ら正常終了（コード 0）すること
+  //    → 親プロセスが落ちても孤児ワーカーが残らない
+  // 2. 起動に使った NODE_OPTIONS 等のローダー系環境変数を、ワーカーが実行するコマンドからは除去していること
+  // を検証する。
   it('stops when the parent that started it with a channel goes away', async () => {
     const cliEntry = fileURLToPath(new URL('../cli.ts', import.meta.url));
     const packageRoot = fileURLToPath(new URL('../..', import.meta.url));
@@ -725,15 +828,19 @@ describe('Managed Runtime attestation worker', () => {
       child.once('exit', (code, signal) => resolve([code, signal])),
     );
     // What the channel's peer sees when the parent ends, however it ends.
+    // 親がどのような形で終わっても、チャネルの相手側（ワーカー）から見えるのはこの切断である。
     child.disconnect();
     expect(await exited).toEqual([0, null]);
     // The loader vars only booted it; the commands it runs do not see them.
+    // ローダー系の環境変数はワーカーの起動にだけ使われ、ワーカーが実行するコマンドには見えない。
     expect(stderr).toMatch(
       /scrubbed inherited loader env vars from the Managed Runtime worker process;.*NODE_OPTIONS/u,
     );
   }, 30_000);
 });
 
+// 【補足】CSI（Kubernetes の Container Storage Interface）ディスク付き boot v3 と、
+// その ACK（確認応答）リクエスト、期待する Pod の身元を含む共有フィクスチャ。
 const csiAckFixture = JSON.parse(
   readFileSync(
     new URL(
@@ -748,7 +855,11 @@ const csiAckFixture = JSON.parse(
   request: ManagedCsiAckRequest;
 };
 
+// 【補足】boot v3 のワーカーは CSI ディスクのルートを開いて保持（所有）する。起動途中や終了時のどこで
+// 失敗しても、そのマウント（ManagedCsiMount）を必ず close し、複数の失敗が重なってもすべて報告することを検証する。
 describe('CSI root descriptor ownership in worker startup', () => {
+  // 【補足】共通準備: Pod の身元を環境変数（QWEN_POD_UID 等）に vi.stubEnv で設定し、
+  // マウント観測（observe）を固定値を返すモックに、close をスパイにする。実ディスクは不要になる。
   function setup() {
     const boot = parseManagedCsiBoot(csiAckFixture.boot);
     vi.stubEnv('QWEN_POD_UID', csiAckFixture.expectedPod.uid);
@@ -772,6 +883,8 @@ describe('CSI root descriptor ownership in worker startup', () => {
     return { boot, observe, close };
   }
 
+  // 【補足】ノード名が不正で Pod ルートの登録に失敗した場合、マウントは観測済みなので close され、
+  // HTTP の listen までは進まないことを検証する。
   it('closes the mount owner when Pod route registration refuses startup', async () => {
     const { boot, observe, close } = setup();
     vi.stubEnv('QWEN_NODE_NAME', 'not/a/node');
@@ -784,6 +897,10 @@ describe('CSI root descriptor ownership in worker startup', () => {
     expect(listen).not.toHaveBeenCalled();
   });
 
+  // 【補足】Server.prototype.listen を差し替えて待ち受け時に 'error' を発火させ、
+  // その失敗でもマウントが close されることを検証する。
+  // queueMicrotask は「現在の処理が終わった直後」に実行を予約する（同期的に emit すると
+  // まだエラーリスナーが登録されていないため）。
   it('closes the mount owner on listener failure', async () => {
     const { boot, close } = setup();
     vi.spyOn(Server.prototype, 'listen').mockImplementation(function (
@@ -798,6 +915,11 @@ describe('CSI root descriptor ownership in worker startup', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】起動の 3 段階（ルート登録 / listen / アドレス取得）のどこで失敗しても、同時にマウントの close も
+  // 失敗した場合に、両方の失敗が保持されることを検証する。
+  // 期待する例外の形: message と cause は主たる失敗、errors には [主たる失敗, 後始末の失敗] の両方
+  // （AggregateError 風）。後始末の失敗で本来の原因が隠れてしまうのを防ぐため。
+  // 'address' 段階は 'listening' だけ発火させ、実際には待ち受けていない（アドレスが取れない）状況を作る。
   it.each(['registration', 'listen', 'address'])(
     'retains the %s error and a simultaneous mount cleanup failure',
     async (stage) => {
@@ -836,6 +958,10 @@ describe('CSI root descriptor ownership in worker startup', () => {
     },
   );
 
+  // 【補足】終了時にツール実行器（ManagedToolExecutor）の close が失敗しても、その後のリスナーと
+  // マウントの close は省略されずに実行されることを検証する（接続不可になっていることで確認）。
+  // listen を 127.0.0.1 の空きポートに差し替えているのは、コンテナ用の固定ポート 0.0.0.0:43190 を避けるため。
+  // Reflect.apply(関数, this, 引数配列) は元の listen を指定の this と引数で呼び出す書き方。
   it('closes the listener and mount even when executor shutdown fails', async () => {
     const { boot, close } = setup();
     const nativeListen = Server.prototype.listen;
@@ -859,6 +985,9 @@ describe('CSI root descriptor ownership in worker startup', () => {
     expect(await connects(url.hostname, Number(url.port))).toBe(false);
   });
 
+  // 【補足】終了時に実行器・リスナー・マウントの 3 つすべてが失敗した場合でも、3 つとも試行した上で
+  // すべての失敗を errors に保持する（最初の失敗が message/cause）ことを検証する。
+  // また close() を 2 回呼ぶと同じ Promise が返る（終了処理が二重に走らない）ことも確認している。
   it('retains executor, listener and mount failures after attempting every shutdown', async () => {
     const { boot, close } = setup();
     const nativeListen = Server.prototype.listen;
@@ -900,7 +1029,13 @@ describe('CSI root descriptor ownership in worker startup', () => {
   });
 });
 
+// 【補足】CSI の ACK ルート（MANAGED_CSI_ACK_PATH）を「どのワーカーが所有するか」の検証。
 describe('boot-v3 original-worker ACK ownership', () => {
+  // 【補足】boot v3 の実際の起動経路で ACK ルートが登録されることを、キャプチャ用 publisher の有無の両方で検証する。
+  // - listen は 0.0.0.0:43190（コンテナモードの固定ポート）で呼ばれることを確認しつつ、実際はポート 0 に差し替える
+  // - フィクスチャの ACK 要求はこのワーカーの状態と食い違うため 409（managed_csi_ack_conflict）になる
+  //   → 404 ではないので「ルートは登録されている」ことが分かる
+  // - publisher.prepare は ACK 処理で呼ばれてはならない
   it.each([false, true])(
     'registers the owned ACK route in the actual boot-v3 startup (capture profile: %s)',
     async (captureProfile) => {
@@ -965,6 +1100,7 @@ describe('boot-v3 original-worker ACK ownership', () => {
       }
     },
   );
+  // 【補足】boot v2 のワーカーには ACK ルートが登録されず 404 になること（既存ワーカーの挙動を変えない）を検証する。
   it('keeps the ACK path unowned for unchanged boot-v2 workers', async () => {
     const worker = await startManagedRuntimeAttestationWorker(
       contextFixtures.boot,

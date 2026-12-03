@@ -108,11 +108,11 @@ it('accounts for output emitted before an already-closed child is handed off', a
     signal: new AbortController().signal,
     capture,
   });
+  // The pre-handoff bytes must survive even though the streams closed before
+  // the live listeners were installed; empty output here is silent data loss.
   // 日本語
   // 引き渡し前のバイト列は、ライブのリスナーが付く前にストリームが閉じていても失われてはならない。
   // ここで出力が空になるのは、エラーにもならない「静かなデータ消失」である。
-  // The pre-handoff bytes must survive even though the streams closed before
-  // the live listeners were installed; empty output here is silent data loss.
   expect(result.llmContent).toContain('stdout-sentinel');
   expect(result.llmContent).toContain('stderr-sentinel');
   expect(detachPreread).toHaveBeenCalledTimes(1);
@@ -166,11 +166,11 @@ it('reports preread overflow as a truncated result, not a complete success', asy
     signal: new AbortController().signal,
     capture,
   });
+  // The overflow flag must fold into the result: bytes dropped past the budget
+  // are reported as truncated, not as a complete success.
   // 日本語
   // overflow フラグは結果に反映させる必要がある。予算（上限）を超えて捨てたバイトは
   // 「完全な成功」ではなく「切り詰めあり」として報告する。
-  // The overflow flag must fold into the result: bytes dropped past the budget
-  // are reported as truncated, not as a complete success.
   expect(result.llmContent).toContain('[Output truncated]');
   expect(capture.setProcessResult).toHaveBeenCalledWith(
     expect.objectContaining({ outputCaptureLimitExceeded: true }),

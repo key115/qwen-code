@@ -20,7 +20,18 @@ import java.util.concurrent.ConcurrentHashMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 拡張アーカイブの保存層 ManagedExtensionArchiveStore（adapters モジュール）と、
+// その保存先 ExtensionArchiveStorage の自動構成（ExtensionArchiveStorageAutoConfiguration）を検証するテスト。
+// ManagedExtensionArchiveStore は put（保存）/ verify（読み出して一時ファイルに展開し digest を検証）を提供し、
+// 同時に展開できる一時ファイル数をセマフォ（Semaphore、許可数 4）で制限している。
+// ここでは主に「許可（permit）の取りこぼし・二重解放がないこと」「一時ファイルが適切に消えること」
+// 「破損データやテナント違いを 503 で拒否すること」を確認する。保存先はメモリ上の MemoryStorage で代用する。
 class ExtensionArchiveStorageTest {
+    // 【補足】保存先への書き込み自体は成功したが応答が失われた（書けたか分からない）ケースの検証。
+    //   1. 1 回目の put は 503 extension_package_unavailable（結果不明）で失敗する
+    //   2. 同じ内容で put を再送（replay）すると成功する（保存は putIfAbsent なので冪等）
+    //   3. その後 verify を上限の 4 回同時に取得できる＝1 回目の失敗でセマフォの許可が漏れていない
+    // 許可が漏れると、失敗のたびに同時展開数の上限が減り、最終的に常に 503 busy になってしまう。
     @Test
     void unknownWriteCanBeReplayedWithoutLeakingAStagingPermit() throws Exception {
         var storage = new MemoryStorage();
@@ -46,6 +57,10 @@ class ExtensionArchiveStorageTest {
         }
     }
 
+    // 【補足】利用者が独自の ExtensionArchiveStorage Bean を登録した場合、自動構成はデフォルトの
+    // ディレクトリ保存実装を作らずに引き下がる（back off、Spring Boot の @ConditionalOnMissingBean 相当）こと、
+    // かつローカルの永続ディレクトリ設定がなくても「構成済み（configured）」と判定されることを確認する。
+    // ApplicationContextRunner は Spring の小さなコンテキストをテスト内で起動するためのユーティリティ。
     @Test
     void customBeanBacksOffDirectoryAndNeedsNoPersistentLocalPath() {
         var storage = new MemoryStorage();
@@ -59,6 +74,12 @@ class ExtensionArchiveStorageTest {
                 });
     }
 
+    // 【補足】verify が返すリース（Archive）と一時ファイルの寿命を検証する。手順:
+    //   1. 同時に 4 件まで取得でき、5 件目は ManagedAgentException（503 busy）になる＝一時ファイル数に上限がある
+    //   2. close するまでファイルは読める。close を 2 回呼んでも安全（冪等。許可を二重解放しない）で、ファイルは消える
+    //   3. 1 件閉じると許可が空き、新たに verify できる
+    //   4. 保存データを書き換える（破損させる）と digest 不一致で 503、元に戻すと再び読める
+    //   5. 別テナント（"other"）からは同じ digest でも読めない＝テナント分離
     @Test
     void leasesBoundTemporaryFilesAndDeleteOnlyAfterTheConsumerCloses() throws Exception {
         var storage = new MemoryStorage();
@@ -97,6 +118,7 @@ class ExtensionArchiveStorageTest {
                 });
     }
 
+    // 【補足】テスト用のメモリ内保存先。failAfterPut=true のときは「保存はしたが応答で I/O エラー」を再現する。
     private static final class MemoryStorage implements ExtensionArchiveStorage {
         private final Map<Key, byte[]> objects = new ConcurrentHashMap<>();
         private boolean failAfterPut;

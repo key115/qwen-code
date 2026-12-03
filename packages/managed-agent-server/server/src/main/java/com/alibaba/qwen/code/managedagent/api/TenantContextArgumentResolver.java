@@ -9,6 +9,11 @@ import org.springframework.web.context.request.NativeWebRequest;
 import org.springframework.web.method.support.HandlerMethodArgumentResolver;
 import org.springframework.web.method.support.ModelAndViewContainer;
 
+// 【補足】このファイルの役割: コントローラーのメソッド引数に TenantContext 型があれば、
+// TenantContextFilter.java がリクエスト属性に保存した値を自動で渡す Spring MVC の引数リゾルバー。
+// config/WebConfiguration.java（および内部サーバー用の ManagedAgentInternalConfiguration.java）で登録される。
+// これにより各コントローラーは `TenantContext tenant` と書くだけで tenantId/actorId を受け取れる。
+// 属性が無い（＝フィルターが適用されていない経路で使った）場合は、設定ミスとして IllegalStateException にする。
 @Component
 public class TenantContextArgumentResolver
         implements HandlerMethodArgumentResolver {

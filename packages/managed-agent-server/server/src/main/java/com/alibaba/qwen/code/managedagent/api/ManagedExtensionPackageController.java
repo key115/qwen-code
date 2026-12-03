@@ -28,6 +28,17 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.util.Map;
 
+// 【補足】このファイルの役割: ワークスペース単位の「拡張機能パッケージ」の登録・取得 API。
+// （セッション単位でのインストール操作は ManagedExtensionManagementController.java 側）
+// 主な機能:
+//   - list / get / archive: カタログ一覧、パッケージのメタデータ、パッケージ本体（アーカイブ）のダウンロード
+//   - create / publish: パッケージ本体（application/octet-stream）を digest（ハッシュ）とマニフェスト付きで登録
+//   - imports / imports/preview: 外部形式のパッケージを取り込む（preview は取り込まずに中身を確認）
+//   - source-imports: ソース（リポジトリ等）から取り込む【推測】
+//   - inspection: 登録済みパッケージの検査結果、settings: 拡張機能ごとの設定値
+//   - operations: 非同期操作の状態確認と、冪等キーからの検索（lookup）
+// 公開 API（/v1/agents/workspaces/{workspaceId}/extensions）と Web Shell 用（/api/agent/web-shell/v1/workspace-extensions）
+// の両方があり、Web Shell 用の多くは公開 API 側のメソッドをそのまま呼ぶ。実処理は ManagedExtensionPackageService。
 @RestController
 public class ManagedExtensionPackageController {
     private static final String BASE = "/v1/agents/workspaces/{workspaceId}/extensions";
@@ -53,6 +64,9 @@ public class ManagedExtensionPackageController {
                 key, service.decodeManifest(manifest), request.getInputStream()));
     }
 
+    // 【補足】取り込みは本文を読む前に、ワークスペースの実行権限があるか（requireExecutionAccess）と
+    // 圧縮エンコーディングでないか（requireIdentityEncoding）を確認する。
+    // 圧縮されていると Content-Length と実際のサイズが一致せず、サイズ制限を正しく掛けられないため【推測】。
     @PostMapping(value = BASE + "/imports", consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     public ResponseEntity<ManagedExtensionPackages.Operation> importPackage(TenantContext tenant,
             @PathVariable String workspaceId, @RequestParam String metadata,
@@ -129,6 +143,9 @@ public class ManagedExtensionPackageController {
             @PathVariable long packageRevision, @RequestParam String packageDigest) throws IOException {
         String actor = tenant.requireActorId();
         var saved = service.get(tenant.tenantId(), actor, workspaceId, extensionId, packageRevision, packageDigest);
+        // 【補足】StreamingResponseBody は、コントローラーが戻った後に Spring が別スレッドで呼び出し、
+        // 応答ストリーム（output）へ書き込ませる仕組み。大きなファイルをメモリに載せずに転送できる。
+        // メタデータは先に取得して Content-Length を確定させ、存在しない場合はストリーム開始前にエラーにする。
         StreamingResponseBody body = output -> {
             try (var archive = service.archive(tenant.tenantId(), actor, workspaceId, extensionId, packageRevision, packageDigest);
                     var input = Files.newInputStream(archive.path(), LinkOption.NOFOLLOW_LINKS)) {
@@ -222,6 +239,7 @@ public class ManagedExtensionPackageController {
         return get(tenant, request.workspaceId(), request.pin().extensionId(), request.pin().packageRevision(), request.pin().packageDigest());
     }
 
+    // 【補足】以下は Web Shell 用 API の要求本文（record）。@Size で長さ上限を付け、巨大な値を早期に拒否する。
     public record WorkspaceQuery(@NotBlank @Size(max = 512) String workspaceId) { }
     public record ExtensionQuery(@NotBlank @Size(max = 512) String workspaceId, @NotBlank @Size(max = 128) String extensionId) { }
     public record OperationQuery(@NotBlank @Size(max = 512) String workspaceId, @NotBlank @Size(max = 128) String operationId) { }
@@ -232,6 +250,7 @@ public class ManagedExtensionPackageController {
     public record SettingsSubmit(@NotBlank @Size(max = 512) String workspaceId,
             @NotBlank @Size(max = 128) String extensionId, @NotBlank @Size(max = 512) String idempotencyKey,
             long expectedRevision, Map<String, String> values) {
+        // 【補足】設定値には秘密情報（API キー等）が含まれ得るので、ログ出力などで中身が漏れないよう toString() を上書きしている。
         @Override public String toString() { return "ExtensionSettingsSubmit[values=redacted]"; }
     }
 

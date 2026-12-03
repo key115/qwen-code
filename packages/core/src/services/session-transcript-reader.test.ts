@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// session-transcript-reader.ts の SessionTranscriptReader（セッション履歴 JSONL の読み取り器）の単体テスト。
+// 会話履歴ファイル（~/.qwen/.../chats/<sessionId>.jsonl）を「ページ単位」「ターン単位」で読み出す処理、
+// 署名付きカーソル（cursor）によるページング、インデックスキャッシュ（LRU + バイト予算）、
+// セッション復元用プロジェクション（readRestoreProjection）、最終ユーザー発話時刻（getLastUserPromptAt）と
+// その永続サイドカー（.prompt-time.json）、Managed セッション（ジャーナル形式）対応などを網羅的に検証する。
+// 本番では packages/cli/src/serve/routes/session.ts（デーモンの HTTP ルート）や
+// packages/core/src/services/sessionService.ts から呼ばれ、Web UI 等の履歴表示・セッション再開に影響する。
+// テストは一時ディレクトリに実際の JSONL ファイルを書き、本物のファイル I/O で読み取る（一部の fs 関数のみモック）。
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -17,6 +26,14 @@ import {
   getPermissionContextSnapshot,
 } from '../core/permission-context.js';
 
+// 【補足】vi.hoisted() はモック定義（vi.mock のファクトリー）より先に評価される変数を作るための仕組み。
+// vi.mock() はファイル先頭へ巻き上げ（hoist）られるため、通常の const をファクトリー内で参照できない。
+// - mockDebugLogger: デバッグログ出力を捕捉し、「スキップ理由」ログの検証（expectSkipLogged）に使う。
+// - mockAddDaemonRequestAttribute: デーモンのトレース属性（telemetry）の記録を検証するためのスパイ。
+// - statFault: fs.stat に故障を注入するための設定（inode を 0 にする / 次回だけ失敗 / 一時停止 /
+//   特定パスの N 回目で失敗 / N 回目の直前に任意処理を割り込ませる）。競合状態の再現に使う。
+// - projectionReads: Managed セッションのメッセージ投影読み取り回数・一時停止・タイトル差し替え・
+//   maxBodyBytes（本文読み取り上限）の受け渡しを観測するための状態。
 const {
   mockDebugLogger,
   mockAddDaemonRequestAttribute,
@@ -50,6 +67,9 @@ const {
   },
 }));
 
+// 【補足】Managed セッションのメッセージ投影モジュールを部分モックする。
+// 実装（actual）はそのまま使いつつ readManagedSessionRecordsAndTitle だけを包み、
+// 呼び出し回数・maxBodyBytes の記録、任意の一時停止（並行処理の再現）、titleInfo の差し替えを可能にする。
 vi.mock(
   '../managed-runtime/managed-session-message-projection.js',
   async (importOriginal) => {
@@ -78,14 +98,19 @@ vi.mock(
   },
 );
 
+// 【補足】デバッグロガーをモックに差し替え、出力内容をテストから参照できるようにする。
 vi.mock('../utils/debugLogger.js', () => ({
   createDebugLogger: () => mockDebugLogger,
 }));
 
+// 【補足】デーモンのトレース属性記録をスパイに差し替える（復元時の属性値を expectRestoreAttribute で検証）。
 vi.mock('../telemetry/daemon-tracing.js', () => ({
   addDaemonRequestAttribute: mockAddDaemonRequestAttribute,
 }));
 
+// 【補足】node:fs/promises を部分モックする。open はスパイ化のみ、stat は statFault の設定に従って
+// 一時停止・失敗・inode 0 化などの故障を注入する。パスごとの呼び出し回数も記録し、
+// 「このパスの 3 回目の stat で失敗させる」といった精密な競合シナリオを作れるようにしている。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
@@ -140,6 +165,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
+// 【補足】ここからの import は vi.mock の後に書かれているが、ESM の import は巻き上げられるため実行順は同じ。
+// vi.mock も巻き上げられるので、これらのモジュールはモック済みの fs/promises 等を使う。
 import {
   appendAutoMemorySnapshot,
   getAutoMemorySnapshot,
@@ -244,11 +271,15 @@ import {
   userText,
 } from '../test-utils/model-fixtures.js';
 
+// 【補足】よく使うエラークラスと固定時刻の短縮名。
+// BadCursor = 不正カーソル、Unavailable = スナップショット（凍結した読み取り時点のファイル状態）が利用不可。
 const BadCursor = InvalidSessionTranscriptCursorError;
 const Unavailable = SessionTranscriptSnapshotUnavailableError;
 const T0 = '2026-01-01T00:00:00.000Z';
 const T1 = '2026-01-01T00:00:01.000Z';
 
+// 【補足】Promise が指定クラスのインスタンスで reject されることを検証するヘルパー。
+// `abstract new (...args: never[]) => unknown` は「任意のコンストラクタ型（抽象クラス含む）」を表す TypeScript の型。
 function rejectsWith(
   promise: Promise<unknown>,
   error: abstract new (...args: never[]) => unknown,
@@ -256,7 +287,7 @@ function rejectsWith(
   return expect(promise).rejects.toBeInstanceOf(error);
 }
 
-/** A v2 goal_state payload with the given objective, as the runtime journals it. */
+/** A v2 goal_state payload with the given objective, as the runtime journals it. （ランタイムがジャーナルに書くのと同じ形の、指定 objective を持つ v2 goal_state ペイロード） */
 function goalStatePayload(
   objective: string,
   recordId: string | null = 'cursor',
@@ -285,21 +316,22 @@ function goalStatePayload(
   };
 }
 
+// 【補足】レコード配列から uuid の配列を取り出す。`?.` により undefined のときは undefined を返す。
 const uuids = (records?: ReadonlyArray<{ uuid: string }>) =>
   records?.map((item) => item.uuid);
 
-/** Total JSON byte length of the given records, as the reader counts them. */
+/** Total JSON byte length of the given records, as the reader counts them. （指定レコード群の JSON バイト長の合計。リーダーが数えるのと同じ数え方） */
 const jsonBytes = (...items: unknown[]) =>
   items.reduce<number>(
     (total, item) => total + Buffer.byteLength(JSON.stringify(item)),
     0,
   );
 
-/** One JSONL line holding the given records glued together. */
+/** One JSONL line holding the given records glued together. （指定レコード群を連結して 1 行にした JSONL 行。複数レコードが改行なしで「くっついた」破損行の再現に使う） */
 const jsonLine = (...items: unknown[]) =>
   items.map((item) => JSON.stringify(item)).join('') + '\n';
 
-/** Rewrites a base64url JSON token's fields without re-signing it. */
+/** Rewrites a base64url JSON token's fields without re-signing it. （base64url の JSON トークンのフィールドを書き換える。再署名しないので改ざん検出テストに使う） */
 const forgeToken = (
   token: string,
   patch: (decoded: Record<string, unknown>) => Record<string, unknown>,
@@ -311,6 +343,8 @@ const forgeToken = (
     'utf8',
   ).toString('base64url');
 
+// 【補足】UserPromptSubmit フックが付与する制御用コンテキストのタグで包む。
+// 制御用テキストがナビゲーション表示に漏れないことの検証に使う。
 const controlContext = (text: string) =>
   `<qwen:user-prompt-submit-context>\n${text}\n</qwen:user-prompt-submit-context>`;
 
@@ -321,6 +355,9 @@ const TWO_TURNS = [
   'second answer',
 ];
 
+// 【補足】メインのテストスイート。各テストは一時ディレクトリをランタイムのベースディレクトリにし、
+// 実ファイルとして JSONL を書いてからリーダーで読み取る。
+// NONE / all / recent は readRestoreProjection の replay オプション（復元時に UI へ再生するレコードの範囲）。
 describe('SessionTranscriptReader', () => {
   let runtimeDir: string;
   let workspaceDir: string;
@@ -335,6 +372,7 @@ describe('SessionTranscriptReader', () => {
     replay: { kind: 'recent' as const, limit, hideInheritedHistory },
   });
 
+  // 【補足】各テスト前: モックをクリアし、一時ディレクトリを作って Storage のベースディレクトリに設定する。
   beforeEach(async () => {
     vi.clearAllMocks();
     runtimeDir = await fs.mkdtemp(
@@ -345,6 +383,8 @@ describe('SessionTranscriptReader', () => {
     Storage.setRuntimeBaseDir(runtimeDir, workspaceDir);
   });
 
+  // 【補足】各テスト後: 故障注入の状態とモジュール内のグローバルキャッシュ（インデックスキャッシュ）を
+  // リセットし、一時ディレクトリを削除する。キャッシュはモジュールスコープなので戻さないとテスト間で汚染される。
   afterEach(async () => {
     statFault.zeroInode = false;
     statFault.failNextWith = null;
@@ -360,6 +400,7 @@ describe('SessionTranscriptReader', () => {
     await fs.rm(runtimeDir, { recursive: true, force: true });
   });
 
+  // 【補足】生のテキストをセッションのトランスクリプトファイル（chats/<sessionId>.jsonl）として書き込み、パスを返す。
   async function writeRawTranscript(
     text: string,
     targetSessionId = sessionId,
@@ -386,8 +427,14 @@ describe('SessionTranscriptReader', () => {
   // Monotonic, always-valid ISO 8601 timestamps in call order. Deriving the
   // seconds from `text.length` produced invalid values (`00:00:013`) once a
   // text reached 10+ chars; base + per-record offset stays valid at any count.
+  //
+  // 日本語
+  // 呼び出し順に単調増加する、常に有効な ISO 8601 タイムスタンプ。以前は `text.length` から秒を
+  // 作っていたため、テキストが 10 文字以上になると無効な値（`00:00:013`）になった。
+  // 基準時刻 + レコードごとのオフセットなら、何件でも有効なまま。
   const RECORD_BASE_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
   let recordSeq = 0;
+  // 【補足】テスト用 ChatRecord を作る基本ヘルパー。uuid が 'a' で始まれば assistant、それ以外は user として作る。
   function record(
     uuid: string,
     parentUuid: string | null,
@@ -410,13 +457,13 @@ describe('SessionTranscriptReader', () => {
     };
   }
 
-  /** u1, a1, u2, a2, ... each the child of the one before, with these texts. */
+  /** u1, a1, u2, a2, ... each the child of the one before, with these texts. （u1, a1, u2, a2, ... と、それぞれ直前のレコードの子として指定テキストで連鎖させる） */
   function chain(...texts: string[]): ChatRecord[] {
     const id = (i: number) => `${i % 2 ? 'a' : 'u'}${Math.floor(i / 2) + 1}`;
     return texts.map((text, i) => record(id(i), i ? id(i - 1) : null, text));
   }
 
-  /** `${prefix}${from..to}`, each the child of the one before; the first's parent is `parentUuid`. */
+  /** `${prefix}${from..to}`, each the child of the one before; the first's parent is `parentUuid`. （`${prefix}${from..to}` を直前のレコードの子として連鎖させる。先頭の親は `parentUuid`） */
   function linear(
     prefix: string,
     from: number,
@@ -433,12 +480,13 @@ describe('SessionTranscriptReader', () => {
     return records;
   }
 
-  /** One prompt followed by a single long turn of `count` assistant records. */
+  /** One prompt followed by a single long turn of `count` assistant records. （1 つのプロンプトの後に `count` 件の assistant レコードからなる長い 1 ターンが続く） */
   const longTurn = (count: number, text: (i: number) => string) => [
     record('u1', null, 'prompt'),
     ...linear('a', 1, count, 'u1', text),
   ];
 
+  // 【補足】96 KiB のレコードを連鎖させ、指定バイト数以上の大きなトランスクリプトを書く（サイズ上限テスト用）。
   async function writeLargeTranscript(sizeBytes: number): Promise<{
     filePath: string;
     recordCount: number;
@@ -459,7 +507,7 @@ describe('SessionTranscriptReader', () => {
     };
   }
 
-  /** A system record: `record()` with type `system` and no message. */
+  /** A system record: `record()` with type `system` and no message. （system レコード: type を `system` にし message を持たない `record()`） */
   function sys(
     uuid: string,
     parentUuid: string | null,
@@ -477,7 +525,7 @@ describe('SessionTranscriptReader', () => {
     } as ChatRecord;
   }
 
-  /** `record()` (message kept) tagged with a subtype and optional payload. */
+  /** `record()` (message kept) tagged with a subtype and optional payload. （message を残した `record()` に subtype と任意のペイロードを付けたもの） */
   const sub = (
     uuid: string,
     parentUuid: string | null,
@@ -491,7 +539,7 @@ describe('SessionTranscriptReader', () => {
       ...(systemPayload !== undefined ? { systemPayload } : {}),
     }) as ChatRecord;
 
-  /** A `session_source` record that, unlike `sys()`, keeps its message. */
+  /** A `session_source` record that, unlike `sys()`, keeps its message. （`sys()` と違い message を保持する `session_source` レコード） */
   const sourceRecord = (
     uuid: string,
     parentUuid: string | null,
@@ -503,7 +551,7 @@ describe('SessionTranscriptReader', () => {
       type: 'system',
     }) as ChatRecord;
 
-  /** Marks a record as inherited from a parent session under the same uuid. */
+  /** Marks a record as inherited from a parent session under the same uuid. （同じ uuid のまま親セッションから継承されたレコードとして印を付ける。フォークしたセッションの再現用） */
   const inherited = (
     item: ChatRecord,
     parentSessionId = 'parent-session',
@@ -512,6 +560,7 @@ describe('SessionTranscriptReader', () => {
     forkedFrom: { sessionId: parentSessionId, messageUuid: item.uuid },
   });
 
+  // 【補足】ブランチポイント（巻き戻し可能地点）を示す branch_checkpoint システムレコード。
   const branchCheckpoint = (uuid: string) =>
     sys(uuid, 'a1', 'branch_checkpoint', {
       v: 1,
@@ -519,6 +568,7 @@ describe('SessionTranscriptReader', () => {
       assistantRecordUuid: 'a1',
     });
 
+  // 【補足】チャット圧縮（chat_compression）レコードの systemPayload に入れる圧縮済み履歴。
   const compressedTurn = () => ({
     compressedHistory: [
       userText('compressed prompt'),
@@ -530,7 +580,7 @@ describe('SessionTranscriptReader', () => {
   const artifactId = (url: string) =>
     stableSessionArtifactId(sessionId, `url:${url}`);
 
-  /** A one-change `session_artifact_event` payload creating a link artifact. */
+  /** A one-change `session_artifact_event` payload creating a link artifact. （リンク成果物（artifact）を 1 件作成する変更だけを持つ `session_artifact_event` ペイロード） */
   function artifactEvent(
     url: string,
     title: string,
@@ -567,6 +617,8 @@ describe('SessionTranscriptReader', () => {
     };
   }
 
+  // 【補足】ツール呼び出し（functionCall）を持つ assistant レコードと、その結果（functionResponse）の
+  // tool_result レコードを作るヘルパー。呼び出しと結果は callId で対応付けられる。
   function toolCallRecord(
     uuid: string,
     parentUuid: string,
@@ -608,20 +660,20 @@ describe('SessionTranscriptReader', () => {
     };
   }
 
-  /** ar0..ar{count-1}: a contiguous tool_result run for call-1 under `parent`. */
+  /** ar0..ar{count-1}: a contiguous tool_result run for call-1 under `parent`. （ar0..ar{count-1}: `parent` 配下にある call-1 の連続した tool_result の並び） */
   const resultRun = (count: number, parent: string, output?: string) =>
     Array.from({ length: count }, (_, i) =>
       toolResultRecord(`ar${i}`, i ? `ar${i - 1}` : parent, 'call-1', output),
     );
 
-  /** A prompt and one call (ac1) owning a run of `count` results. */
+  /** A prompt and one call (ac1) owning a run of `count` results. （プロンプトと、`count` 件の結果を持つ 1 つの呼び出し（ac1）） */
   const callWithResults = (count: number) => [
     record('u1', null, 'prompt'),
     toolCallRecord('ac1', 'u1', 'call-1'),
     ...resultRun(count, 'ac1'),
   ];
 
-  /** A prompt, a tool call (a-tool), its result (t1), and a final answer. */
+  /** A prompt, a tool call (a-tool), its result (t1), and a final answer. （プロンプト、ツール呼び出し（a-tool）、その結果（t1）、最終回答） */
   const toolTurn = (prompt: string, answerUuid: string, answer: string) => [
     record('u1', null, prompt),
     record('a-tool', 'u1', 'call tool'),
@@ -633,6 +685,13 @@ describe('SessionTranscriptReader', () => {
     return encodeSessionTranscriptCursor(state, workspaceDir);
   }
 
+  // 【補足】よく使う操作の短縮ヘルパー群。
+  // - svc(): SessionService（リーダーを内部で使う上位サービス）を作る
+  // - newReader()/readPage(): 新しいリーダーでページを読む（キャッシュはモジュール共有なので別インスタンスでも共有される）
+  // - readAfter(): 指定カーソル状態から続きを読む
+  // - coldProjection(): 復元用プロジェクションを読む（cold = キャッシュに頼らずファイルから組み立てる）
+  // - turnIndex(): ターン一覧（ナビゲーション用インデックス）のページを読む
+  // - loadAndRestore(): 従来のフルローダー（loadSession）と新しい復元プロジェクションを並べて取得し比較に使う
   const svc = () =>
     new SessionService(workspaceDir, { runtimeBaseDir: runtimeDir });
   const newReader = () => new SessionTranscriptReader(workspaceDir);
@@ -653,13 +712,14 @@ describe('SessionTranscriptReader', () => {
       service.readRestoreProjection(sessionId, NONE),
     ]);
 
-  /** The cold runtime state and the live projection, read in that order. */
+  /** The cold runtime state and the live projection, read in that order. （cold なランタイム状態とライブのプロジェクションを、この順で読む） */
   async function restoredAndLive(service: SessionService) {
     const restored = await service.readRestoreProjection(sessionId, NONE);
     const live = await service.readLiveRestoreProjection(sessionId, NONE);
     return [restored?.runtime, live] as const;
   }
 
+  // 【補足】ソース一覧（sourcesSnapshot）が「利用不可」と判定されていることを検証する。
   function expectSourcesUnavailable(
     ...states: Array<
       { sourcesUnavailable?: boolean; sourcesSnapshot?: unknown } | undefined
@@ -671,6 +731,7 @@ describe('SessionTranscriptReader', () => {
     }
   }
 
+  // 【補足】persist コールバックでスナップショットを捕捉できる SessionSourceService を作る。
   const sourceService = (persist: (snapshot: SessionSourcesSnapshot) => void) =>
     new SessionSourceService({
       sessionId,
@@ -681,6 +742,7 @@ describe('SessionTranscriptReader', () => {
       },
     });
 
+  // 【補足】ページのレコード uuid 列と hasMore（さらに古い/新しいページがあるか）をまとめて検証する。
   function expectPage(
     page: SessionTranscriptRecordPage,
     ids: string[],
@@ -690,7 +752,7 @@ describe('SessionTranscriptReader', () => {
     expect(page.hasMore).toBe(hasMore);
   }
 
-  /** Writes a chain of these texts and reads its first one-record page. */
+  /** Writes a chain of these texts and reads its first one-record page. （指定テキストの連鎖を書き込み、1 レコードだけの最初のページを読む） */
   async function firstPage(...texts: string[]) {
     const filePath = await writeRecords(chain(...texts));
     const reader = newReader();
@@ -702,6 +764,12 @@ describe('SessionTranscriptReader', () => {
    * Follows `beforeRecordId` anchors (the client's pagination shape) from
    * `page` until no older page remains, asserting the page count stays under
    * `maxPages`. Returns every uuid seen, `page` included.
+   *
+   * 日本語
+   * `page` から `beforeRecordId` アンカー（クライアントのページングと同じ形）をたどり、
+   * それより古いページがなくなるまで読み進める。ページ数が `maxPages` 未満であることを検証し、
+   * `page` を含め見たすべての uuid を返す。
+   * 【補足】後方ページングが無限ループせず、全レコードを漏れなく辿れることの確認に使う。
    */
   async function chainBackward(
     reader: SessionTranscriptReader,
@@ -725,6 +793,7 @@ describe('SessionTranscriptReader', () => {
     return seen;
   }
 
+  // 【補足】デバッグログに「backward <step> skipped ... reason=<reason>」が出たことを検証する。
   const expectSkipLogged = (step: string, reason: string) =>
     expect(
       mockDebugLogger.debug.mock.calls.some(
@@ -734,18 +803,22 @@ describe('SessionTranscriptReader', () => {
       ),
     ).toBe(true);
 
+  // 【補足】インデックスキャッシュが空（エントリ 0・バイト 0）であることを検証する。
   const expectEmptyCache = () =>
     expect(getSessionTranscriptIndexCacheStatsForTest()).toEqual({
       entries: 0,
       byteSize: 0,
     });
 
+  // 【補足】復元時にデーモンのトレース属性 `qwen-code.daemon.session_restore.<name>` が記録されたことを検証する。
   const expectRestoreAttribute = (name: string, value: unknown) =>
     expect(mockAddDaemonRequestAttribute).toHaveBeenCalledWith(
       `qwen-code.daemon.session_restore.${name}`,
       value,
     );
 
+  // 【補足】指定ファイルのインデックス構築完了回数を数えるフックを設定する。
+  // キャッシュが効いて再構築（フルスキャン）が起きていないことの検証に多用する。
   function countBuilds(filePath: string) {
     const builds = { count: 0 };
     setSessionTranscriptIndexBuildCompleteHookForTest((builtPath) => {
@@ -754,12 +827,16 @@ describe('SessionTranscriptReader', () => {
     return builds;
   }
 
+  // 【補足】mtime（最終更新時刻）を固定値にする。同サイズ書き換えを mtime では検出できない状況を作るため。
   const pinMtime = (filePath: string) => {
     const fixed = new Date('2026-02-02T02:02:02.000Z');
     return fs.utimes(filePath, fixed, fixed);
   };
 
-  /** A Managed log with these records committed; the caller closes the authority. */
+  // 【補足】Managed セッションはジャーナル形式（イベント + コミット）で記録され、本文は別リソースに置かれる。
+  // ここでは書き込みリース（writer lease）を取得 → authority を開く → 投影（projection）経由で
+  // commitMessage を発行、という本番と同じ経路でフィクスチャを作る。
+  /** A Managed log with these records committed; the caller closes the authority. （指定レコードをコミットした Managed ログ。authority のクローズは呼び出し側が行う） */
   async function openManagedFixture(
     texts: Array<{ uuid: string; parent: string | null; text: string }>,
   ) {
@@ -812,7 +889,7 @@ describe('SessionTranscriptReader', () => {
     return { file, authority, commit, store, sessionKey };
   }
 
-  /** Same inode, byte length and (pinned) mtime, but u1 renamed to x1. */
+  /** Same inode, byte length and (pinned) mtime, but u1 renamed to x1. （inode・バイト長・（固定した）mtime は同じだが、u1 を x1 にリネームしたもの） */
   async function renameU1InPlace(filePath: string, initial: string) {
     await fs.writeFile(
       filePath,
@@ -822,12 +899,17 @@ describe('SessionTranscriptReader', () => {
     await pinMtime(filePath);
   }
 
+  // 【補足】カーソル署名鍵ファイルのパス。カーソルはこの鍵で HMAC 署名され、改ざん検出に使われる。
   const cursorKeyPath = () =>
     path.join(
       new Storage(workspaceDir).getProjectDir(),
       'session-transcript-cursor-key',
     );
 
+  // 【補足】完了済みスラッシュコマンド（/docs など）の復元が、従来ローダー（loadSession）と
+  // 復元プロジェクションで一致することを、直前にチャット圧縮がある場合/ない場合の両方で検証する。
+  // 結果フェーズだけのコマンドはモデル履歴に入らず、invocation（sentToModel: true）があると
+  // ユーザー発話が履歴に入り「中断されたプロンプト」と判定されることも確認している。
   it.each([false, true])(
     'restores completed slash commands consistently with compression=%s',
     async (compressed) => {
@@ -908,7 +990,11 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】getLastUserPromptAt（セッション一覧などで表示する「最後に人間が質問した時刻」）の検証群。
+  // どのレコードを「人間の質問」と見なすか、キャッシュ・サイドカーとの整合性、競合時の振る舞いを確認する。
   describe('last user prompt timestamp', () => {
+    // 【補足】有効なメインブランチ上の最後のユーザー発話（u2）を返し、捨てられた枝や、
+    // 後続の通知・cron・ゴールランタイム由来の user ロールレコードは無視することを検証する。
     it('uses the effective main branch and ignores later non-user activity', async () => {
       const [u1, a1, u2, a2] = chain(...TWO_TURNS);
       const inactive = record('u-inactive', a1.uuid, 'discarded branch');
@@ -933,6 +1019,8 @@ describe('SessionTranscriptReader', () => {
       ).toBe(u2.timestamp);
     });
 
+    // 【補足】添付ファイルのみの発話、音声（realtime_message）、ターン途中の人間の追加入力も
+    // 「人間の質問」として数えることを検証する。キャッシュをリセットして毎回読み直している。
     it('includes attachment-only, realtime and persisted human mid-turn input', async () => {
       const u1 = record('u1', null, '');
       u1.message = {
@@ -962,6 +1050,7 @@ describe('SessionTranscriptReader', () => {
       );
     });
 
+    // 【補足】人間からのエージェントメンションは数えるが、外部エージェント由来（provenance: external_agent）は除外する。
     it('includes human agent mentions but excludes messages from external agents', async () => {
       const humanMention = {
         ...record('u-human-mention', null, 'question for the agent'),
@@ -980,6 +1069,8 @@ describe('SessionTranscriptReader', () => {
       ).toBe(humanMention.timestamp);
     });
 
+    // 【補足】継承履歴・サイドチェーン・エージェント帰属・不正タイムスタンプのレコードはすべて除外され、
+    // 代わりに古いものへフォールバックもせず undefined になることを検証する。
     it('omits inherited, sidechain, attributed-agent and invalid questions without a fallback', async () => {
       const inheritedQuestion = inherited(
         record('u1', null, 'parent question'),
@@ -1004,6 +1095,7 @@ describe('SessionTranscriptReader', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】provenance がない旧形式のレコードも受け入れ、未来の時刻もそのまま返す（補正しない）ことを検証する。
     it('accepts legacy questions and preserves valid future source timestamps', async () => {
       const legacy = {
         ...record('u1', null, 'legacy'),
@@ -1018,6 +1110,8 @@ describe('SessionTranscriptReader', () => {
       ).toBe(legacy.timestamp);
     });
 
+    // 【補足】600 セッション分（512 行超）の時刻を setLastUserPromptAt で通知しても保持され、
+    // preferCache: true の温まった読み取りでは fs.stat すら呼ばない（ファイルアクセスなし）ことを検証する。
     it('retains a full question index beyond 512 rows and reads warm scalars without filesystem work', async () => {
       const first = record('u1', null, 'first');
       const file = await writeRecords([first]);
@@ -1058,6 +1152,8 @@ describe('SessionTranscriptReader', () => {
       ).toBe(next.timestamp);
     });
 
+    // 【補足】cold 初期化（インデックス構築）中に他の 64 ワークスペースの読み取りでキャッシュ追い出しが起き、
+    // 同時に新しい質問が通知されても、通知された新しい時刻が失われないことを検証する。
     it('keeps a notified question when scope eviction overlaps cold initialization', async () => {
       const first = record('u1', null, 'first');
       const next = record('u2', first.uuid, 'new question');
@@ -1081,6 +1177,8 @@ describe('SessionTranscriptReader', () => {
       expect(await reader.getLastUserPromptAt(sessionId)).toBe(next.timestamp);
     });
 
+    // 【補足】アーカイブ → 解除 → 質問追加 → 再アーカイブ → 削除 の流れで、アーカイブ側のメタデータが
+    // 古いまま残らず更新されることを検証する。
     it('refreshes archived metadata after unarchive, another question and rearchive', async () => {
       const first = record('u1', null, 'first');
       const next = record('u2', first.uuid, 'new question');
@@ -1111,6 +1209,8 @@ describe('SessionTranscriptReader', () => {
       ).toBe(first.timestamp);
     });
 
+    // 【補足】assistant の追記では再スキャンせずホットな値を保ち、人間の質問は通知（setLastUserPromptAt）で
+    // スキャンなしに更新されること、undefined を通知した場合だけ再構築されることを検証する。
     it('keeps hot metadata across assistant appends and updates persisted human input without scanning', async () => {
       const first = record('u1', null, 'first');
       const file = await writeRecords([first]);
@@ -1135,6 +1235,7 @@ describe('SessionTranscriptReader', () => {
       expect(builds.count).toBe(2);
     });
 
+    // 【補足】cold 初期化の完了より前に新しい質問が通知された場合、後から完了した古い結果で上書きしない。
     it('keeps a newer notified question when cold initialization completes later', async () => {
       const first = record('u1', null, 'first');
       const next = record('u2', first.uuid, 'new persisted question');
@@ -1149,6 +1250,7 @@ describe('SessionTranscriptReader', () => {
       expect(await reader.getLastUserPromptAt(sessionId)).toBe(next.timestamp);
     });
 
+    // 【補足】通知処理が失敗（EMFILE を注入）したら古い時刻を保持し続けず、次回読み取りで再構築して回復する。
     it('recovers instead of retaining an old time after a notified update fails', async () => {
       const first = record('u1', null, 'first');
       const next = record('u2', first.uuid, 'persisted next question');
@@ -1170,6 +1272,8 @@ describe('SessionTranscriptReader', () => {
       expect(builds.count).toBe(2);
     });
 
+    // 【補足】100 セッション分の温まった値を保持でき（キャッシュ容量より大きくても）、
+    // 同一セッションへの同時読み取りは 1 回の構築を共有することを検証する。
     it('holds a warm page larger than the dense index cache and shares concurrent reads', async () => {
       const reader = new SessionTranscriptReader(workspaceDir);
       const ids = Array.from(
@@ -1194,6 +1298,8 @@ describe('SessionTranscriptReader', () => {
       expect(builds).toBe(100);
     });
 
+    // 【補足】inode が 0（同一性を検証できないファイルシステム）でファイルが差し替えられた場合、
+    // 再スキャンせず値を出さない（undefined）。通知されればその値を返す。
     it('omits changed snapshots with unverifiable identity without rescanning', async () => {
       statFault.zeroInode = true;
       const first = record('u1', null, 'first');
@@ -1213,6 +1319,7 @@ describe('SessionTranscriptReader', () => {
       expect(builds.count).toBe(1);
     });
 
+    // 【補足】アクティブとアーカイブの履歴を別々に扱い、取り違えないことを検証する。
     it('keeps active and archived histories separate', async () => {
       const active = record('u1', null, 'active');
       const file = await writeRecords([active]);
@@ -1232,6 +1339,7 @@ describe('SessionTranscriptReader', () => {
       );
     });
 
+    // 【補足】存在しない日付（2/30）や数値のタイムスタンプを正規化せず拒否することを検証する。
     it('rejects numeric and invalid-calendar timestamps instead of normalizing them', async () => {
       const file = await writeRecords([
         {
@@ -1248,6 +1356,10 @@ describe('SessionTranscriptReader', () => {
       expect(await reader.getLastUserPromptAt(sessionId)).toBeUndefined();
       // The previous read warmed the cache; without a reset the longer payload
       // would be served from that cached undefined without parsing.
+      //
+      // 日本語
+      // 直前の読み取りでキャッシュが温まっている。リセットしないと、長くなったペイロードも
+      // パースされずにキャッシュ済みの undefined が返されてしまう。
       resetSessionTranscriptIndexCacheForTest();
       await writeRawTranscript(
         jsonLine({ ...record('u3', null, 'numeric value'), timestamp: 123 }),
@@ -1257,6 +1369,8 @@ describe('SessionTranscriptReader', () => {
       expect(builds.count).toBe(1);
     });
 
+    // 【補足】読み取り中の追記では凍結済みの先頭部分（prefix）を返し、読み取り中のファイル差し替えは
+    // スナップショット利用不可（Unavailable）として拒否することを検証する。
     it('serves a frozen prefix while appending and rejects replacement during the read', async () => {
       const first = record('u1', null, 'first');
       const file = await writeRecords([first]);
@@ -1280,6 +1394,7 @@ describe('SessionTranscriptReader', () => {
       ).rejects.toBeInstanceOf(Unavailable);
     });
 
+    // 【補足】SessionService 経由では、別プロジェクト（cwd が異なる）のセッションの時刻を公開しない。
     it('applies service project ownership before exposing a timestamp', async () => {
       await writeRecords([
         {
@@ -1292,6 +1407,8 @@ describe('SessionTranscriptReader', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】キャッシュ済みの他プロジェクトのスナップショットを、温まったサービス読み取りで
+    // スキャンせず（stat も呼ばず）拒否することを検証する。
     it('rejects a cached foreign snapshot on the warm service read without scanning', async () => {
       const foreign = {
         ...record('u1', null, 'foreign'),
@@ -1318,6 +1435,10 @@ describe('SessionTranscriptReader', () => {
       expect(builds.count).toBe(1);
     });
 
+    // 【補足】タイムスタンプ取得の途中でファイルパスが差し替えられても、所有権（プロジェクト）判定は
+    // 時刻を読んだのと同じスナップショットに結び付けて行うことを検証する（キャッシュが温まっている/いない両方）。
+    // mockImplementationOnce で読み取り直前に「自分のファイル」と「他プロジェクトのファイル」を入れ替え、
+    // 確認時点と使用時点の食い違い（TOCTOU）で他プロジェクトの時刻が漏れないことを確かめている。
     it.each([false, true])(
       'binds ownership to the timestamp snapshot after a path replacement (warm cache: %s)',
       async (warmCache) => {
@@ -1361,6 +1482,8 @@ describe('SessionTranscriptReader', () => {
       },
     );
 
+    // 【補足】インデックス上限（SESSION_TRANSCRIPT_MAX_INDEX_BYTES）を超えるファイルはスキャンせず（構築 0 回）
+    // 値なし（undefined）とすることを検証する。fs.truncate でファイルを疎に拡大して巨大ファイルを模擬している。
     it('omits unavailable metadata above the canonical index limit without scanning', async () => {
       const file = await writeRecords([record('u1', null, 'large history')]);
       await fs.truncate(file, SESSION_TRANSCRIPT_MAX_INDEX_BYTES + 1);
@@ -1373,6 +1496,9 @@ describe('SessionTranscriptReader', () => {
       expect(builds.count).toBe(0);
     });
 
+    // 【補足】Managed セッションでは、コミットレコード（managed_session_commit_v1）まで書かれた発話だけを
+    // 質問として扱うことを検証する。最後のコミット行を削って「未コミット」の状態を作っている。
+    // readTurnHooksPage は Managed ログ非対応（coverage: 'unsupported'）を返すことも確認する。
     it('projects only committed Managed questions', async () => {
       const file = await writeRawTranscript('');
       const sessionKey = localManagedSessionKey(workspaceDir, sessionId);
@@ -1449,6 +1575,9 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】ディレクトリ変更通知などの「ディレクトリコンテキスト」は、チェックポイント（圧縮）を保存・再読込しても
+  // 中断扱い（interrupted_prompt）にならないことを検証する。一方で本物の未回答ユーザー入力（通常/ターン途中）を
+  // 追加すると中断として検出されることも確認する。
   it.each(['user', 'mid-turn'] as const)(
     'keeps directory context non-interrupting after saving and reloading a checkpoint (%s)',
     async (inputKind) => {
@@ -1524,6 +1653,8 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】メモリカタログ / 権限コンテキストのスナップショット（モデルに渡す補助情報）の位置とマーカーが、
+  // 記録 → 再読込 → 圧縮 を経ても往復（round-trip）で保たれることを、従来ローダーと復元プロジェクションの両方で検証する。
   it.each(['memory', 'permissions', 'combined'] as const)(
     'round-trips %s snapshot positions and markers through recording and compression',
     async (kind) => {
@@ -1567,6 +1698,7 @@ describe('SessionTranscriptReader', () => {
         recorder.recordMemoryCatalogSnapshot(memory);
       }
       // Retry records the snapshot again without another user record.
+      // リトライ時は、ユーザーレコードを追加せずにスナップショットだけを再度記録する。
       recordSnapshot(snapshot);
       recorder.recordAssistantTurn({
         model: 'test',
@@ -1630,6 +1762,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】記録されたゴール（Goal）ターン終了が、選択的復元・フォーク・巻き戻しを経ても正しく往復することを検証する。
   it('round-trips a recorded Goal turn end through selective restore, fork, and rewind', async () => {
     const config = {
       storage: new Storage(workspaceDir),
@@ -1700,6 +1833,8 @@ describe('SessionTranscriptReader', () => {
     expect(rewound?.runtime.apiHistory).toEqual([]);
   });
 
+  // 【補足】巻き戻しや圧縮をまたいでも最新のセッションソース（session_source）一覧を復元し、
+  // モデル履歴は変えないことを検証する。
   it('restores the latest session sources across rewind and compression without changing model history', async () => {
     const persisted: SessionSourcesSnapshot[] = [];
     const sources = sourceService((snapshot) => persisted.push(snapshot));
@@ -1739,6 +1874,7 @@ describe('SessionTranscriptReader', () => {
     expect(loaded?.lastCompletedUuid).toBe('compression');
   });
 
+  // 【補足】最初の会話ターンより前にあるソースメタデータも読み取り、読み取り失敗を「空のリスト」と取り違えないこと。
   it('reads source metadata before the first conversation turn and never treats read failures as an empty list', async () => {
     const metadata = sys('sources-only', null, 'session_sources_snapshot', {
       version: 1,
@@ -1761,6 +1897,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】同一性が不正な物理レコードの後では、ソースの投影を「利用不可」とマークすることを検証する。
   it('marks source projections unavailable after an identity-invalid physical record', async () => {
     const filePath = await writeRecords([
       record('u1', null, 'prompt'),
@@ -1787,6 +1924,7 @@ describe('SessionTranscriptReader', () => {
     ).toEqual(['u1']);
   });
 
+  // 【補足】最後のソーススナップショットが途中で切れていても、それより前のソース一覧を復活させないこと。
   it('never resurrects an earlier source list after a truncated last snapshot', async () => {
     let snapshot: SessionSourcesSnapshot = {
       version: 1,
@@ -1816,6 +1954,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(loaded?.conversation.messages)).toEqual(['u1', 'a1']);
   });
 
+  // 【補足】最後のソーススナップショットが未対応形式でも、会話の読み込み自体は利用可能なままであること。
   it('keeps conversation loading available when the last source snapshot is unsupported', async () => {
     await writeRecords([
       ...chain('prompt', 'answer'),
@@ -1831,11 +1970,13 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(loaded?.conversation.messages)).toEqual(['u1', 'a1']);
   });
 
+  // 【補足】空のトランスクリプトスナップショットは拒否されることを検証する。
   it('rejects an empty transcript snapshot', async () => {
     await writeRawTranscript('');
     await rejectsWith(readPage(), Unavailable);
   });
 
+  // 【補足】レコード 1 件だけのトランスクリプトでは続きのカーソル（nextCursor）を返さないことを検証する。
   it('returns a single-record transcript without a continuation cursor', async () => {
     const filePath = await writeRecords([record('u1', null, 'only record')]);
     const page = await readPage();
@@ -1843,6 +1984,10 @@ describe('SessionTranscriptReader', () => {
     expect(page.nextCursorState).toBeUndefined();
     // Required page fields; the strict-ISO checks also guard against invalid
     // timestamps from the record() helper.
+    //
+    // 日本語
+    // 必須のページフィールド。厳密な ISO 形式チェックは、record() ヘルパーが無効な
+    // タイムスタンプを作っていないかの確認も兼ねる。
     expect(page.sessionId).toBe(sessionId);
     expect(page.filePath).toBe(filePath);
     const ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -1850,6 +1995,7 @@ describe('SessionTranscriptReader', () => {
     expect(page.lastUpdated).toMatch(ISO_8601);
   });
 
+  // 【補足】レコードのタイムスタンプが不正でも、本文（content）は捨てずに保持することを検証する。
   it('retains content with an invalid record timestamp', async () => {
     const invalidTimestamp = record('u1', null, 'kept content');
     invalidTimestamp.timestamp = 'not-a-date';
@@ -1861,6 +2007,7 @@ describe('SessionTranscriptReader', () => {
     expect(Number.isFinite(new Date(page.startTime).getTime())).toBe(true);
   });
 
+  // 【補足】末尾の成果物（artifact）レコードをアクティブな葉（leaf: 最新の会話位置）として選ばないこと。
   it('does not select a trailing artifact record as the active leaf', async () => {
     await writeRecords([
       record('u1', null, 'conversation'),
@@ -1869,6 +2016,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids((await readPage()).records)).toEqual(['u1']);
   });
 
+  // 【補足】limit に不正値（0・負数・NaN・Infinity・上限超過・小数）を渡すと拒否されることを検証する。
   it.each([0, -1, NaN, Infinity, SESSION_TRANSCRIPT_MAX_LIMIT + 1, 1.5])(
     'rejects invalid page limit %s',
     async (limit) => {
@@ -1876,6 +2024,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】maxBytes（ページのバイト予算）に不正値を渡すと拒否されることを検証する。
   it.each([0, -1, 1.5])(
     'rejects invalid page byte limit %s',
     async (maxBytes) => {
@@ -1883,6 +2032,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】ページのバイト予算に達したら、レコードの境界で止めることを検証する（レコードを途中で切らない）。
   it('stops at a record boundary when the page byte budget is reached', async () => {
     const records = chain('first', 'second', 'third');
     await writeRecords(records);
@@ -1895,6 +2045,7 @@ describe('SessionTranscriptReader', () => {
     expectPage(second, ['u2'], false);
   });
 
+  // 【補足】1 件で予算を超える集約レコードでも、ページを空にせず 1 件は返すことを検証する。
   it('returns a single aggregate record that exceeds the page byte budget', async () => {
     const first = record('u1', null, 'first');
     const second = record('u1', null, 'second fragment');
@@ -1904,9 +2055,11 @@ describe('SessionTranscriptReader', () => {
       maxBytes: jsonBytes(first, second) - 1,
     });
     // An indivisible record rides over budget rather than dead-ending the page.
+    // 分割できないレコードは予算を超えても載せる。そうしないとページが行き止まりになってしまう。
     expectPage(page, ['u1'], true);
   });
 
+  // 【補足】parentUuid でたどれるアクティブな鎖だけをページングし、捨てられた枝（巻き戻し前の分岐）は飛ばすこと。
   it('pages only the active parentUuid chain and skips abandoned branches', async () => {
     await writeRecords([
       ...chain('root', 'old assistant'),
@@ -1926,6 +2079,7 @@ describe('SessionTranscriptReader', () => {
     expect(second.nextCursorState).toBeUndefined();
   });
 
+  // 【補足】beforeRecordId（このレコードより前、自身は含まない）を境界とした後方ページングを検証する。
   it('pages backward before an exclusive active record boundary', async () => {
     await writeRecords(chain(...TWO_TURNS, 'third prompt', 'third answer'));
     const reader = newReader();
@@ -1947,6 +2101,7 @@ describe('SessionTranscriptReader', () => {
     expectPage(second, ['u1', 'a1'], false);
   });
 
+  // 【補足】後方ページングは永続化された末尾（最新レコード）から始まることを検証する。
   it('starts backward paging at the persisted tail', async () => {
     await writeRecords(chain(...TWO_TURNS));
     const page = await readPage({ ...BACK, limit: 2 });
@@ -1959,6 +2114,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】後方の再生（replay）は、最新の有効な Goal 状態を起点（seed）にすることを検証する。
   it('seeds backward replay from the latest authoritative Goal state', async () => {
     await writeRecords([
       sys(
@@ -1990,6 +2146,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】最新の Goal 状態が不正な形式なら、古い Goal 状態を復活させないことを検証する。
   it('does not revive older Goal state when the latest state is malformed', async () => {
     const valid = goalStatePayload('do not revive me', null, 'goal-1');
     await writeRecords([
@@ -2001,6 +2158,10 @@ describe('SessionTranscriptReader', () => {
         cause: 'clear',
         // Truthy but invalid: the parser accepts only `activity === 'idle'`.
         // A falsy `null` would pass even with the validation deleted.
+        //
+        // 日本語
+        // 真値（truthy）だが不正な値: パーサーは `activity === 'idle'` しか受け付けない。
+        // 偽値（falsy）の `null` だと、検証処理を削除してもテストが通ってしまうため、あえて真値を使う。
         snapshot: { ...valid.snapshot, activity: 'running' },
       }),
       record('u2', 'goal-invalid', 'second prompt'),
@@ -2012,6 +2173,7 @@ describe('SessionTranscriptReader', () => {
     expect(page.replay).toBeUndefined();
   });
 
+  // 【補足】最初の後方ページには、先頭にあるセッションメタデータも含めることを検証する。
   it('includes leading session metadata with the first backward page', async () => {
     await writeRecords([
       sourceRecord('source', null, 'session source'),
@@ -2023,6 +2185,7 @@ describe('SessionTranscriptReader', () => {
     expect(page.nextCursorState).toBeUndefined();
   });
 
+  // 【補足】フォーク元から継承されたサイドタスクの文脈（inherited）にはページングで入り込まないこと。
   it('does not page into inherited side-task context', async () => {
     await writeRecords([
       sourceRecord('source', null, 'session source', {
@@ -2038,6 +2201,7 @@ describe('SessionTranscriptReader', () => {
     expectPage(page, ['source', 'side-u1', 'side-a1'], false);
   });
 
+  // 【補足】サイドタスクの境界はアクティブな鎖から導出されることを検証する。
   it('derives the side-task boundary from the active chain', async () => {
     await writeRecords([
       sourceRecord('source', null, 'session source', {
@@ -2056,6 +2220,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(page.records)).toEqual(['source', 'side-u1', 'side-a1']);
   });
 
+  // 【補足】断片化された（同じ uuid が複数の物理レコードに分かれた）セッションソースは最初の断片から導出する。
   it('derives a fragmented session source from the first fragment', async () => {
     const source = sys('source', null, 'session_source', {
       sourceType: 'daemon',
@@ -2073,6 +2238,8 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(page.records)).toEqual(['source', 'parent-u1', 'u1']);
   });
 
+  // 【補足】cold なランタイムプロジェクションが、従来のフルローダー（loadSession + 履歴構築）と同じ結果
+  // （パリティ）になることを、多様なレコード種別を含むフィクスチャで検証する。復元処理の正しさの中核テスト。
   it('builds a cold runtime projection with full-loader parity', async () => {
     const uiEvent = { prompt_id: `${sessionId}########7`, duration_ms: 12 };
     const attributionSnapshot = { v: 1, commits: [] };
@@ -2218,6 +2385,7 @@ describe('SessionTranscriptReader', () => {
     expectRestoreAttribute('compression_selected', expect.any(Boolean));
   });
 
+  // 【補足】選択レコード読み取り時に、ライフサイクル系の ui_telemetry レコードを読み飛ばすことを検証する。
   it('skips lifecycle ui_telemetry records during selected-record reads', async () => {
     expect(SESSION_TRANSCRIPT_MAX_INDEX_BYTES).toBe(1024 * 1024 * 1024);
 
@@ -2314,6 +2482,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】以前の 256 MiB 上限を超える実ファイルでも開けることを検証する（上限は現在 1 GiB）。
   it('opens a real transcript above the former 256 MiB limit', async () => {
     const { filePath } = await writeLargeTranscript(
       256 * 1024 * 1024 + 256 * 1024,
@@ -2331,9 +2500,14 @@ describe('SessionTranscriptReader', () => {
     // Restore records are replay updates, not a one-to-one projection of
     // the twenty records in the page above. The last page converts tool
     // results and metadata into additional update records.
+    //
+    // 日本語
+    // 復元レコードは再生用の更新（replay update）であり、上のページの 20 件と 1 対 1 で対応する投影ではない。
+    // 最後のページではツール結果やメタデータが追加の更新レコードに変換される。
     expect(restore?.replay?.records.length).toBeGreaterThan(0);
   });
 
+  // 【補足】呼び出し側が上限なし（既定）を指定した場合、128 MiB 超でも全再生できることを検証する。
   it('replays more than 128 MiB when the caller asks for the unbounded default', async () => {
     const { filePath, recordCount } = await writeLargeTranscript(
       136 * 1024 * 1024,
@@ -2352,6 +2526,7 @@ describe('SessionTranscriptReader', () => {
     ).rejects.toThrow(SessionTranscriptTooLargeError);
   });
 
+  // 【補足】チャンクをまたぐ改行なしの巨大行は、行全体を読み込むガードに到達する前に拒否することを検証する（メモリ保護）。
   it('rejects an oversized unterminated cross-chunk line before reaching the full-line guard', async () => {
     const filePath = await writeRecords([
       record('u1', null, 'hello'),
@@ -2372,6 +2547,7 @@ describe('SessionTranscriptReader', () => {
     expect(err.pageBytes).toBeLessThan(128 * 1024);
   });
 
+  // 【補足】ストリーミングでインデックスを構築している途中で、推定サイズが構築予算を超えたら拒否することを検証する。
   it('rejects a dense transcript during streaming index build when the index estimate exceeds the build budget', async () => {
     expect(SESSION_TRANSCRIPT_MAX_INDEX_ESTIMATE_BYTES).toBe(512 * 1024 * 1024);
 
@@ -2388,6 +2564,10 @@ describe('SessionTranscriptReader', () => {
 
     // Reject inside the streaming pass, before all 40 records have been
     // scanned, rather than merely rejecting the completed index afterwards.
+    //
+    // 日本語
+    // 構築完了後のインデックスを拒否するのではなく、40 件すべてを走査し終える前、
+    // ストリーミング処理の途中で拒否すること。
     setSessionTranscriptMaxIndexEstimateBytesForTest(12 * 1024);
     let scannedLines = 0;
     setSessionTranscriptCooperativeReadBudgetForTest(1, 0, () => {
@@ -2416,6 +2596,8 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(0);
   });
 
+  // 【補足】ヒープ（Node.js のメモリ領域）が制限されたプロセスでも、密なトランスクリプトを読んでヒープを
+  // 使い果たさずに拒否することを検証する。spawnSync で --max-old-space-size を絞った子プロセスを起動して確認する。
   it('rejects a dense transcript without exhausting a constrained process heap', async () => {
     const readerUrl = pathToFileURL(
       path.resolve('dist/src/services/session-transcript-reader.js'),
@@ -2511,6 +2693,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】ヒープ予算に再び余裕ができたら、プロンプト時刻を再問い合わせ（再計算）することを検証する。
   it('re-queries prompt time when the effective heap budget is available again', async () => {
     const records = longTurn(400, () => 'answer');
     await writeRecords(records);
@@ -2533,6 +2716,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】ヒープ予算の上限が有効でも、構造的な推定サイズ超過は「恒久的（再試行しても無駄）」として扱うこと。
   it('keeps structural estimate overflows terminal even when a heap budget cap is active', async () => {
     const oversizedUuid = 'u-' + 'a'.repeat(8 * 1024);
     await writeRecords([record(oversizedUuid, null, 'hello')]);
@@ -2556,6 +2740,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】最終段階の構造的推定超過も、ヒープ上限が有効なときに恒久的エラーとして扱うことを検証する。
   it('keeps final structural estimate overflows terminal even when a heap budget cap is active', async () => {
     const records: ChatRecord[] = [];
     let parent: string | null = null;
@@ -2568,6 +2753,11 @@ describe('SessionTranscriptReader', () => {
     // Freeze heapUsed so cold-heap noise cannot trip maxHeapGrowthBytes first;
     // loop structural estimate stays under 140 KiB, while final estimate adds
     // runtimeUuids/replayUuids/navigationTurns (~199 KiB) and crosses 150 KiB.
+    //
+    // 日本語
+    // heapUsed を固定し、cold 状態のヒープの揺らぎで maxHeapGrowthBytes が先に作動しないようにする。
+    // ループ中の構造的推定は 140 KiB 未満に収まるが、最終推定では runtimeUuids/replayUuids/navigationTurns
+    // （約 199 KiB）が加わり 150 KiB を超える。
     const fixedUsage = process.memoryUsage();
     const memSpy = vi.spyOn(process, 'memoryUsage').mockReturnValue(fixedUsage);
     setSessionTranscriptMaxIndexEstimateBytesForTest(150 * 1024);
@@ -2591,6 +2781,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】ヒープ制限による構造的拒否は、ヒープ使用量が一時的に高い状態なら「再試行可能（retryable）」とする。
   it('marks heap-limited structural rejections retryable when live heap occupancy is elevated', async () => {
     const records = longTurn(400, () => 'answer');
     await writeRecords(records);
@@ -2613,6 +2804,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】縮小ヒープでもアイドル状態（使用量が低い）のプロセスでは、ヒープ制限による拒否は恒久的とする。
   it('keeps heap-limited structural rejections terminal on an idle reduced-heap process', async () => {
     const readerUrl = pathToFileURL(
       path.resolve('dist/src/services/session-transcript-reader.js'),
@@ -2699,6 +2891,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】走査途中のヒープ急増は再試行可能とし、プロンプト時刻のキャッシュを汚染しない（失敗値を記憶しない）こと。
   it('marks a mid-scan heap spike retryable and does not poison the prompt cache', async () => {
     const records = longTurn(4, () => 'answer');
     await writeRecords(records);
@@ -2711,6 +2904,10 @@ describe('SessionTranscriptReader', () => {
       // Call 1 is buildHeapUsedStart; call 2 is the first in-loop sample at
       // sequence 1 and must trip the mid-scan guard; call 3 (final check)
       // returns to baseline so only the loop guard can reject this fixture.
+      //
+      // 日本語
+      // 1 回目の呼び出しは buildHeapUsedStart、2 回目は sequence 1 のループ内サンプルで、走査途中ガードを
+      // 作動させる必要がある。3 回目（最終チェック）は基準値に戻すので、このフィクスチャを拒否できるのはループのガードだけになる。
       return calls === 2
         ? { ...baseline, heapUsed: baseline.heapUsed + 128 * 1024 }
         : baseline;
@@ -2734,6 +2931,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】走査後の最終ヒープ増加の急増も再試行可能とし、プロンプト時刻キャッシュを汚染しないこと。
   it('marks a final heap-growth spike retryable and does not poison the prompt cache', async () => {
     const records = longTurn(4, () => 'answer');
     await writeRecords(records);
@@ -2745,6 +2943,10 @@ describe('SessionTranscriptReader', () => {
       calls += 1;
       // Calls 1 (buildHeapUsedStart) and 2 (sequence 1 loop sample) stay at
       // baseline; call 3 (finalHeapGrowth after the scan loop) spikes above 64 KiB.
+      //
+      // 日本語
+      // 1 回目（buildHeapUsedStart）と 2 回目（sequence 1 のループサンプル）は基準値のまま、
+      // 3 回目（走査ループ後の finalHeapGrowth）で 64 KiB 超に跳ね上げる。
       return calls <= 2
         ? baseline
         : { ...baseline, heapUsed: baseline.heapUsed + 128 * 1024 };
@@ -2768,6 +2970,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】1 行が上限を超える場合、その行全体をバッファに溜める前に拒否することを検証する。
   it('rejects a single oversized transcript line before buffering it whole', async () => {
     expect(SESSION_TRANSCRIPT_MAX_LINE_BYTES).toBe(32 * 1024 * 1024);
 
@@ -2790,6 +2993,8 @@ describe('SessionTranscriptReader', () => {
     expect(err.pageBytes).toBeGreaterThan(4 * 1024);
   });
 
+  // 【補足】readRestoreProjection で replay.kind=all の総再生バイト数が予算を超える場合、
+  // レコード本文を 1 件も読む前に拒否することを検証する。
   it('rejects replay.kind=all in readRestoreProjection before reading any record body when total replay bytes exceed the budget', async () => {
     expect(SESSION_TRANSCRIPT_MAX_ALL_REPLAY_BYTES).toBe(256 * 1024 * 1024);
 
@@ -2826,6 +3031,7 @@ describe('SessionTranscriptReader', () => {
     expect(selectedReads).toBe(0);
   });
 
+  // 【補足】キャッシュ区分の予算は超えるが構築上限内のインデックスは、キャッシュせずに返す（uncached）ことを検証する。
   it('serves a terse transcript uncached when its index exceeds the cache-class budget but stays within the build ceiling', async () => {
     const lines: ChatRecord[] = [];
     let parent: string | null = null;
@@ -2838,6 +3044,10 @@ describe('SessionTranscriptReader', () => {
 
     // Cache-class budget refuses admission (~12 KiB < ~55 KiB), while the
     // decoupled hard build budget stays at its 512 MiB default.
+    //
+    // 日本語
+    // キャッシュ区分の予算は受け入れを拒否する（約 12 KiB < 約 55 KiB）が、
+    // それとは切り離された構築のハード予算は既定の 512 MiB のまま。
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(12 * 1024);
     setSessionTranscriptIndexCacheMaxBytesForTest(4 * 1024);
 
@@ -2846,6 +3056,8 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(0);
   });
 
+  // 【補足】予算超過で getLastUserPromptAt が失敗した結果をメモ化（記憶）し、セッション一覧を繰り返し読んでも
+  // 毎回インデックスを再構築しないことを検証する（index 予算 / page 予算の両方）。
   it.each(['index', 'page'])(
     'memoizes over-budget getLastUserPromptAt outcomes so repeated list reads do not rebuild (%s)',
     async (budgetKind) => {
@@ -2879,6 +3091,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】永続化タイトルの選択に、アクティブ鎖全体ではなく範囲を限定した選択処理を使うことを検証する。
   it('uses the bounded persisted-title picker instead of the full active chain', async () => {
     const largeText = 'x'.repeat(70 * 1024);
     await writeRecords([
@@ -2906,6 +3119,7 @@ describe('SessionTranscriptReader', () => {
     ).toEqual([artifactId(url)]);
   }
 
+  // 【補足】捨てられた枝をまたいでも、成果物（artifact）の選択がフルローダーと一致することを検証する。
   it('matches full-loader artifact selection across an abandoned branch', async () => {
     const artifactAt = (
       uuid: string,
@@ -2941,6 +3155,7 @@ describe('SessionTranscriptReader', () => {
     await expectArtifactParity('https://example.com/active');
   });
 
+  // 【補足】先頭の成果物レコードを復元の開始時刻として使うことを検証する。
   it('uses a leading artifact record as the restore start time', async () => {
     const leadingTimestamp = '2025-12-31T23:59:59.000Z';
     await writeRecords([
@@ -2962,6 +3177,7 @@ describe('SessionTranscriptReader', () => {
     expect(projection?.startTime).toBe(leadingTimestamp);
   });
 
+  // 【補足】成果物の選択で、物理的なアクティブ断片マーカーを保持することを検証する。
   it('preserves physical active-fragment markers for artifact selection', async () => {
     const url = 'https://example.com/fragmented';
     await writeRecords([
@@ -2979,6 +3195,7 @@ describe('SessionTranscriptReader', () => {
     await expectArtifactParity(url);
   });
 
+  // 【補足】直近の復元再生（recent）を、より古い Goal ブートストラップ（初期状態）と組み合わせて選ぶことを検証する。
   it('selects recent restore replay with an older Goal bootstrap', async () => {
     const goalPayload = goalStatePayload('continue', 'goal', 'goal-1', 1);
     await writeRecords([
@@ -3004,6 +3221,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】継承履歴を隠すフィルター（hideInheritedHistory）は再生（replay）にだけ適用し、モデル履歴には適用しないこと。
   it('applies inherited-history filtering only to replay', async () => {
     await writeRecords([
       inherited(record('u1', null, 'inherited prompt'), 'parent'),
@@ -3044,6 +3262,7 @@ describe('SessionTranscriptReader', () => {
     expect(hiddenLive?.goalRecords).toBeUndefined();
   });
 
+  // 【補足】Goal ブートストラップの優先順位は、フィルター後に見える履歴から選ぶことを検証する。
   it('selects Goal bootstrap precedence from filtered visible history', async () => {
     await writeRecords([
       record('u0', null, 'older prompt'),
@@ -3080,6 +3299,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(live?.goalRecords)).toEqual(['visible-goal']);
   });
 
+  // 【補足】再開時のトークン数の選択に、集約された最終 usage メタデータ（トークン使用量）を使うことを検証する。
   it('uses the aggregated final usage metadata when selecting resume tokens', async () => {
     await writeRecords([
       record('u1', null, 'first'),
@@ -3110,6 +3330,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】後続のスナップショットでない帰属（attribution）レコードは、フルローダーと同様に無視する。
   it('ignores a later non-snapshot attribution record like the full loader', async () => {
     const snapshot = {
       type: 'attribution-snapshot' as const,
@@ -3131,6 +3352,7 @@ describe('SessionTranscriptReader', () => {
     expect(projection?.runtime.attributionSnapshot).toEqual(snapshot);
   });
 
+  // 【補足】凍結したトランスクリプトが変更されたら、cold プロジェクションを拒否することを検証する。
   it('rejects a cold projection when the frozen transcript changes', async () => {
     const filePath = await writeRecords([record('u1', null, 'one')]);
     let appended = false;
@@ -3143,6 +3365,7 @@ describe('SessionTranscriptReader', () => {
     expectEmptyCache();
   });
 
+  // 【補足】凍結したトランスクリプトが削除された場合はスナップショット利用不可（Unavailable）として報告する。
   it('reports a removed frozen transcript as snapshot-unavailable', async () => {
     const filePath = await writeRecords([record('u1', null, 'one')]);
     setSessionTranscriptIndexBuildCompleteHookForTest(async (builtPath) => {
@@ -3152,12 +3375,14 @@ describe('SessionTranscriptReader', () => {
     expectEmptyCache();
   });
 
+  // 【補足】不正な recent 指定（limit など）は走査前に拒否することを検証する。
   it('rejects an invalid recent projection before scanning', async () => {
     const builds = countBuilds(await writeRecords([record('u1', null, 'one')]));
     await rejectsWith(coldProjection(recent(0)), RangeError);
     expect(builds.count).toBe(0);
   });
 
+  // 【補足】空のセッションでは cold プロジェクションを返さず（undefined）、他セッションのものは拒否する。
   it('returns no cold projection for empty sessions and rejects foreign ones', async () => {
     await writeRawTranscript('');
     const reader = newReader();
@@ -3182,10 +3407,12 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】cold 復元でトランスクリプトがない場合は安全側に失敗（fail closed）すること。
   it('fails closed when a cold restore transcript is missing', async () => {
     await rejectsWith(coldProjection(), Unavailable);
   });
 
+  // 【補足】メタデータのみのセッションでも本当の葉（leaf）を保持することを検証する。
   it('preserves the real leaf for a metadata-only session', async () => {
     await writeRecords([
       sys('source', null, 'session_source', {
@@ -3202,6 +3429,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】最後の session_model ペイロード（使用モデルの記録）を復元することを検証する。
   it('restores the last session_model payload', async () => {
     await writeRecords([
       sys('model-1', null, 'session_model', {
@@ -3225,6 +3453,7 @@ describe('SessionTranscriptReader', () => {
     expect(recording?.lastAssistantModel).toBe('other-turn-model');
   });
 
+  // 【補足】アクティブなブランチ上の最後の有効なワークフローモードを、再生とは独立に選ぶことを検証する。
   it('selects the last valid workflow mode on the active branch independently of replay', async () => {
     await writeRecords([
       sys('mode-off', null, 'session_workflow_mode', { enabled: false }),
@@ -3253,6 +3482,7 @@ describe('SessionTranscriptReader', () => {
     ).not.toContain('mode-abandoned');
   });
 
+  // 【補足】過去のフォーク地点を選んだ場合、モードのメタデータは元の先端（tip）ではなくその地点のものを使う。
   it('retains mode metadata on a selected historical fork, not the source tip', async () => {
     await writeRecords([
       sys('mode-off', null, 'session_workflow_mode', { enabled: false }),
@@ -3283,6 +3513,7 @@ describe('SessionTranscriptReader', () => {
     ).toEqual({ enabled: true });
   });
 
+  // 【補足】最後の有効な承認モード（approval mode）の状態を、再生とは独立に復元することを検証する。
   it('restores the last valid session approval state independently of replay', async () => {
     const yolo: ChatRecord = {
       ...record('approval-1', null, ''),
@@ -3326,6 +3557,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】旧形式の Plan 承認レコードの直前状態（predecessor）が不明なら default とみなすことを検証する。
   it('defaults a legacy Plan approval record predecessor to default', async () => {
     await writeRecords([
       {
@@ -3347,6 +3579,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】末尾が不正でも、最後の有効な Plan 実行モードを保持することを検証する。
   it('keeps the last valid Plan execution mode when the tail is invalid', async () => {
     await writeRecords([
       {
@@ -3384,6 +3617,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】巻き戻し後は、アクティブなブランチから承認状態を選ぶことを検証する。
   it('selects approval state from the active branch after rewind', async () => {
     const approval = (
       uuid: string,
@@ -3424,6 +3658,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】プロンプトのスナップショットを読み込み・フォークを通して保持し、復元状態やモデル入力を変えないこと。
   it('preserves prompt snapshots through load and fork without changing restored state or model input', async () => {
     const messages = chain(...TWO_TURNS);
     const executionContext = {
@@ -3454,6 +3689,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】session_model レコードがない場合、最後の assistant レコードのモデル（lastAssistantModel）を捕捉する。
   it('captures lastAssistantModel when no session_model record exists', async () => {
     await writeRecords([
       record('u1', null, 'prompt'),
@@ -3464,6 +3700,7 @@ describe('SessionTranscriptReader', () => {
     expect(recording?.lastAssistantModel).toBe('session-a-model');
   });
 
+  // 【補足】末尾の圧縮が最後の assistant レコードを除外していても、再開時に lastAssistantModel を捕捉する。
   it('captures lastAssistantModel on resume when a trailing compression excludes the last assistant record', async () => {
     await writeRecords([
       record('u1', null, 'prompt'),
@@ -3475,6 +3712,7 @@ describe('SessionTranscriptReader', () => {
     expect(recording?.lastAssistantModel).toBe('session-a-model');
   });
 
+  // 【補足】末尾の session_model ペイロードが使えない場合、最後の有効なものを保持する。
   it('keeps the last valid session_model when a trailing payload is unusable', async () => {
     await writeRecords([
       sys('model-1', null, 'session_model', {
@@ -3492,6 +3730,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】使える文字列ペアでない session_model ペイロードは捨てることを検証する。
   it('drops a session_model payload that is not a usable string pair', async () => {
     await writeRecords([
       sys('model-1', null, 'session_model', {
@@ -3504,6 +3743,7 @@ describe('SessionTranscriptReader', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】不正な圧縮レコードに対する失敗時の振る舞いを（従来どおりに）保つことを検証する。
   it('preserves malformed compression failure behavior', async () => {
     await writeRecords([
       record('u1', null, 'prompt'),
@@ -3519,6 +3759,7 @@ describe('SessionTranscriptReader', () => {
     await rejectsWith(coldProjection(), TypeError);
   });
 
+  // 【補足】Goal 候補の正規化を行っても、回復時の優先順位は変えないことを検証する。
   it('normalizes Goal candidates without changing recovery precedence', async () => {
     const validGoal = goalStatePayload(
       'keep the valid v2 state',
@@ -3529,6 +3770,10 @@ describe('SessionTranscriptReader', () => {
       record('u1', null, 'prompt'),
       // A goal_status card from a build before #7895 is history, not a
       // recovery candidate: it is neither normalized nor carried.
+      //
+      // 日本語
+      // #7895 より前のビルドが書いた goal_status カードは単なる履歴であり、回復候補ではない。
+      // 正規化も引き継ぎもされない。
       sys('legacy', 'u1', 'slash_command', {
         phase: 'result',
         rawCommand: '/goal legacy',
@@ -3557,6 +3802,7 @@ describe('SessionTranscriptReader', () => {
     ]);
   });
 
+  // 【補足】事前読み取りで見つかった不正な Goal レコードを、他の利用者へは 1 回だけ渡す（重複させない）こと。
   it('dispatches a pre-read malformed Goal record to other consumers once', async () => {
     await writeRecords([
       record('u1', null, 'prompt'),
@@ -3573,6 +3819,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】cold ランタイム状態なしで、範囲の狭いライブプロジェクションを読めることを検証する。
   it('reads a narrow live projection without cold runtime state', async () => {
     await writeRecords([
       record('u1', null, 'one'),
@@ -3602,6 +3849,7 @@ describe('SessionTranscriptReader', () => {
     expectRestoreAttribute('index_cache_state', 'hit');
   });
 
+  // 【補足】後方ページは通常のユーザーターンの境界に揃えることを検証する（ターンの途中から始めない）。
   it('keeps backward pages within a normal user turn boundary', async () => {
     await writeRecords([
       ...toolTurn('first prompt', 'a1', 'first answer'),
@@ -3612,6 +3860,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(page.records)).toEqual(['u1', 'a-tool', 't1', 'a1']);
   });
 
+  // 【補足】ページ内の assistant レコードに対して、検証済みのブランチポイント（巻き戻し可能地点）を投影する。
   it('projects validated branch points for Assistant records in the page', async () => {
     await writeRecords([
       ...chain('prompt', 'answer'),
@@ -3623,6 +3872,7 @@ describe('SessionTranscriptReader', () => {
     expect(vi.mocked(fs.open)).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】より前の重複レコードに隠されたチェックポイントは、ブランチポイントとして提示しない。
   it('does not advertise a checkpoint shadowed by an earlier duplicate record', async () => {
     await writeRecords([
       ...chain('prompt', 'answer'),
@@ -3632,6 +3882,7 @@ describe('SessionTranscriptReader', () => {
     expect((await readPage()).branchPointsByAssistantUuid).toBeUndefined();
   });
 
+  // 【補足】subtype を持たない最初の重複レコードにマージされたチェックポイントも提示しない。
   it('does not advertise a checkpoint merged into a subtype-less first duplicate', async () => {
     await writeRecords([
       ...chain('prompt', 'answer'),
@@ -3641,6 +3892,7 @@ describe('SessionTranscriptReader', () => {
     expect((await readPage()).branchPointsByAssistantUuid).toBeUndefined();
   });
 
+  // 【補足】チェックポイントが後のページにあるブランチポイントも報告することを検証する。
   it('reports a branch point whose checkpoint falls on a later page', async () => {
     await writeRecords([
       ...chain('prompt', 'answer'),
@@ -3653,6 +3905,7 @@ describe('SessionTranscriptReader', () => {
     expect(page.branchPointsByAssistantUuid).toEqual({ a1: 'checkpoint-1' });
   });
 
+  // 【補足】復元時の再生ページでもブランチポイントを提示することを検証する。
   it('advertises branch points on the restore replay pages', async () => {
     await writeRecords([
       ...chain('prompt', 'answer'),
@@ -3671,6 +3924,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】レコード件数の上限を超えても、長いユーザーターンは途中で切らず丸ごと返すことを検証する。
   it('keeps a long user turn complete when it exceeds the record limit', async () => {
     await writeRecords([
       ...toolTurn('prompt', 'a-final', 'final answer'),
@@ -3680,6 +3934,7 @@ describe('SessionTranscriptReader', () => {
     expectPage(page, ['u1', 'a-tool', 't1', 'a-final'], false);
   });
 
+  // 【補足】境界揃え（alignment）の後に maxBytes を超える後方ターンでも返すことを検証する。
   it('returns a backward turn that exceeds maxBytes after alignment', async () => {
     const turnRecords = toolTurn('prompt', 'a-final', 'final answer');
     await writeRecords([
@@ -3691,16 +3946,22 @@ describe('SessionTranscriptReader', () => {
       limit: 2,
       // The turn exceeds the soft budget, but it still fits one extra
       // budget (2 * maxBytes), so alignment admits it whole.
+      //
+      // 日本語
+      // このターンはソフト予算を超えるが、追加予算 1 つ分（2 * maxBytes）にはまだ収まるので、
+      // 境界揃えによって丸ごと採用される。
       maxBytes: Math.ceil(jsonBytes(...turnRecords) / 2),
     });
     expectPage(page, ['u1', 'a-tool', 't1', 'a-final'], false);
   });
 
+  // 【補足】アクティブな鎖の外にある後方境界は拒否することを検証する。
   it('rejects a backward boundary outside the active chain', async () => {
     await writeRecords(chain('root', 'answer'));
     await rejectsWith(readPage({ beforeRecordId: 'missing' }), BadCursor);
   });
 
+  // 【補足】新しいレコードが追記された後も、凍結スナップショットの続きを読めることを検証する（追記分は混ざらない）。
   it('continues a frozen snapshot after new records are appended', async () => {
     const filePath = await writeRecords(chain('root', 'assistant', 'second'));
     const reader = newReader();
@@ -3712,6 +3973,7 @@ describe('SessionTranscriptReader', () => {
     expectPage(second, ['u2'], false);
   });
 
+  // 【補足】他セッションのカーソルは、トランスクリプトファイルに触れる前に拒否することを検証する。
   it('rejects cursors from another session before touching transcript files', async () => {
     const { reader, state } = await firstPage('root', 'assistant');
     await rejectsWith(
@@ -3720,12 +3982,14 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】不正な形式・未対応バージョンのカーソルを拒否することを検証する。
   it('rejects malformed and unsupported-version cursors', async () => {
     await rejectsWith(readPage({ cursor: 'not-a-cursor' }), BadCursor);
     const { reader, state } = await firstPage('root', 'assistant');
     await rejectsWith(readAfter(reader, { ...state, v: 99 as 1 }), BadCursor);
   });
 
+  // 【補足】凍結したスナップショットが切り詰められた（truncate）後のカーソルは拒否する。
   it('rejects a cursor after the frozen snapshot is truncated', async () => {
     const { filePath, reader, state } = await firstPage(
       'root',
@@ -3736,6 +4000,7 @@ describe('SessionTranscriptReader', () => {
     await rejectsWith(readAfter(reader, state), Unavailable);
   });
 
+  // 【補足】凍結時のファイル同一性（dev/ino）が一致しなくなったカーソルは拒否する。
   it('rejects a cursor when the frozen file identity no longer matches', async () => {
     const { reader, state } = await firstPage('root', 'assistant', 'second');
     const fileIdentity = { dev: 999_999, ino: 999_999 };
@@ -3745,6 +4010,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】ファイルシステムが inode 0 を返す（同一性を inode で確認できない）環境でもページングできること。
   it('paginates when the filesystem reports inode zero', async () => {
     statFault.zeroInode = true;
     const { reader, first, state } = await firstPage(
@@ -3758,6 +4024,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(second.records)).toEqual(['a1', 'u2']);
   });
 
+  // 【補足】凍結時の inode がファイルと一致しないカーソルは拒否する。
   it('rejects a cursor whose frozen inode no longer matches the file', async () => {
     const { reader, state } = await firstPage('root', 'assistant', 'second');
     const fileIdentity = { ...state.fileIdentity, ino: 0 };
@@ -3767,11 +4034,17 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】inode が 2^53 を超えるファイル同一性（Windows のファイルインデックス）を受け入れることを検証する。
   it('accepts a file identity whose inode exceeds 2^53 (Windows file index)', async () => {
     const { reader, state } = await firstPage('root', 'assistant');
     // Windows derives Stats.ino from a 64-bit file index above 2^53, so a
     // safe-integer gate would reject every cursor there. The large inode must
     // pass shape validation and reach (and fail) the real identity match.
+    //
+    // 日本語
+    // Windows は Stats.ino を 2^53 を超える 64 ビットのファイルインデックスから導出するため、
+    // 安全な整数（safe integer）かどうかで弾くと、そこではすべてのカーソルが拒否されてしまう。
+    // 大きな inode は形式検証を通過し、実際の同一性照合まで到達（してそこで失敗）しなければならない。
     const bigIno = 2 ** 53 + 2;
     expect(Number.isSafeInteger(bigIno)).toBe(false);
     const fileIdentity = { dev: 1, ino: bigIno };
@@ -3781,10 +4054,14 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】カーソル内のバイトオフセットが安全な整数でなければ、引き続き拒否することを検証する。
   it('still rejects a non-safe-integer byte offset in a cursor', async () => {
     const { reader, state } = await firstPage('root', 'assistant');
     // snapshotSize/position are arithmetic operands and stay safe-integer even
     // though dev/ino were relaxed for Windows.
+    //
+    // 日本語
+    // snapshotSize/position は算術演算に使うので、dev/ino を Windows 向けに緩めた後も安全な整数のまま検証する。
     const unsafeOffset = 2 ** 53 + 2;
     expect(Number.isSafeInteger(unsafeOffset)).toBe(false);
     await rejectsWith(
@@ -3793,6 +4070,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】位置がアクティブな鎖を越えているカーソルは拒否する。
   it('rejects cursors whose position is past the active chain', async () => {
     const { reader, state } = await firstPage('root', 'assistant', 'second');
     await rejectsWith(
@@ -3801,6 +4079,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】parentUuid が循環していても無限ループせずに終了することを検証する。
   it('terminates cyclic parentUuid chains without looping', async () => {
     await writeRecords([
       record('u1', 'a1', 'root'),
@@ -3810,6 +4089,7 @@ describe('SessionTranscriptReader', () => {
     expectPage(page, ['u1', 'a1'], false);
   });
 
+  // 【補足】同じアクティブ uuid の複数の物理レコードを 1 件に集約することを検証する。
   it('aggregates multiple physical records for the same active uuid', async () => {
     await writeRecords([
       record('u1', null, 'hello'),
@@ -3826,6 +4106,7 @@ describe('SessionTranscriptReader', () => {
     expect(page.hasMore).toBe(true);
   });
 
+  // 【補足】parentUuid の欠落（親が見つからない）箇所を印付けし、存在しない uuid をページングしないこと。
   it('marks missing parentUuid gaps without paging phantom uuids', async () => {
     await writeRecords([
       record('u2', 'missing-a1', 'tail'),
@@ -3846,6 +4127,7 @@ describe('SessionTranscriptReader', () => {
     expect(second.hasMore).toBe(false);
   });
 
+  // 【補足】メモリ上の鍵キャッシュをリセットしても、カーソルは有効なまま（鍵はファイルに永続化されている）。
   it('keeps cursors valid after the in-memory key cache is reset', async () => {
     const { state } = await firstPage('hello', 'reply', 'next');
     const cursor = encodeCursor(state);
@@ -3854,6 +4136,7 @@ describe('SessionTranscriptReader', () => {
     expectPage(second, ['a1'], true);
   });
 
+  // 【補足】メモリ上のコーデック（SessionTranscriptCursorCodec）を注入した場合、カーソル鍵ファイルを作らないこと。
   it('uses an injected in-memory codec without creating a cursor key file', async () => {
     await writeRecords(chain('hello', 'reply'));
     const key = Buffer.alloc(32, 7);
@@ -3874,6 +4157,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】別の鍵で署名された、または改ざんされたメモリ上のカーソルは拒否する。
   it('rejects in-memory cursors signed with another key or tampered', () => {
     const first = new SessionTranscriptCursorCodec(Buffer.alloc(32, 1));
     const second = new SessionTranscriptCursorCodec(Buffer.alloc(32, 2));
@@ -3891,12 +4175,14 @@ describe('SessionTranscriptReader', () => {
     expect(() => first.decode(`${cursor.slice(0, -1)}A`)).toThrow(BadCursor);
   });
 
+  // 【補足】不正な長さのメモリ上カーソル鍵は拒否する。
   it('rejects an invalid in-memory cursor key length', () => {
     expect(() => new SessionTranscriptCursorCodec(Buffer.alloc(31))).toThrow(
       /must be 32 bytes/,
     );
   });
 
+  // 【補足】永続化されたカーソル署名鍵が壊れていたら、警告して置き換えることを検証する。
   it('warns and replaces a corrupt persisted cursor signing key', async () => {
     const keyPath = cursorKeyPath();
     await fs.mkdir(path.dirname(keyPath), { recursive: true });
@@ -3913,6 +4199,7 @@ describe('SessionTranscriptReader', () => {
     expect(replacement).toHaveLength(32);
   });
 
+  // 【補足】別のワークスペース向けに署名されたカーソルは拒否する。
   it('rejects cursors signed for another workspace', async () => {
     const cursor = encodeCursor(
       (await firstPage('hello', 'reply', 'next')).state,
@@ -3927,6 +4214,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】1 つの JSONL 行にくっついた同じ uuid の断片を重複させないことを検証する。
   it('does not duplicate same-uuid fragments parsed from one glued JSONL line', async () => {
     await writeRawTranscript(
       jsonLine(record('u1', null, 'hello'), record('u1', null, ' world')) +
@@ -3940,6 +4228,7 @@ describe('SessionTranscriptReader', () => {
     ]);
   });
 
+  // 【補足】くっついた行の断片は、バイト予算に対して保守的に（多めに）数えることを検証する。
   it('counts glued-line fragments conservatively against the byte budget', async () => {
     const first = record('u1', null, 'hello');
     const second = record('u1', null, ' world');
@@ -3952,9 +4241,14 @@ describe('SessionTranscriptReader', () => {
     });
     // Conservative per-fragment counting spends the whole budget on the glued
     // aggregate, so the next record must wait for the following page.
+    //
+    // 日本語
+    // 断片ごとに保守的に数えるため、くっついた集約レコードで予算を使い切り、
+    // 次のレコードは次のページに回る。
     expectPage(page, ['u1'], true);
   });
 
+  // 【補足】ChatRecord でない JSON 行はインデックス作成時に読み飛ばすことを検証する。
   it('skips non-ChatRecord JSON lines while indexing', async () => {
     await writeRawTranscript(
       jsonLine({ event: 'metadata' }) + jsonLine(record('u1', null, 'hello')),
@@ -3962,6 +4256,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids((await readPage()).records)).toEqual(['u1']);
   });
 
+  // 【補足】同サイズの書き換えでキャッシュ済みセグメントが再利用される場合、スナップショット利用不可を発生させる。
   it('raises snapshot-unavailable when a same-size in-place rewrite reuses a cached segment', async () => {
     const initial = jsonLine(record('u1', null, 'hello'));
     const filePath = await writeRawTranscript(initial);
@@ -3973,10 +4268,15 @@ describe('SessionTranscriptReader', () => {
 
     // Byte length and (pinned) mtime keep the cached index, but the recorded
     // offset now parses to a different uuid: surface 409, never drop it.
+    //
+    // 日本語
+    // バイト長と（固定した）mtime が同じなのでキャッシュ済みインデックスは維持されるが、記録済みオフセットを
+    // パースすると別の uuid になる。この場合は 409（競合）として表に出し、決して黙って捨てない。
     await renameU1InPlace(filePath, initial);
     await rejectsWith(reader.readPage(sessionId), Unavailable);
   });
 
+  // 【補足】1 件の大きなレコードについて、保留中のバイト列を何度もコピーしない（O(n^2) にしない）ことを検証する。
   it('does not repeatedly copy pending bytes for one large record', async () => {
     const largeRecord = record('u1', null, 'x'.repeat(512 * 1024));
     const filePath = await writeRawTranscript(jsonLine(largeRecord));
@@ -3999,6 +4299,8 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】走査行と選択レコードの読み取り後に協調的に処理を譲る（yield）ことを検証する。
+  // イベントループを長時間占有せず、他のリクエストを処理できるようにするため。
   it('yields cooperatively after complete scan lines and selected records', async () => {
     const yielded: number[] = [];
     let readSettled = false;
@@ -4027,6 +4329,7 @@ describe('SessionTranscriptReader', () => {
     expect(siblingRanBeforeSettlement).toBe(true);
   });
 
+  // 【補足】くっついた 1 つの物理行を、プロジェクションの事前読み取りと配送（dispatch）で再利用すること。
   it('reuses one glued physical line across projection pre-read and dispatch', async () => {
     const first = record('u1', null, 'first');
     const second = record('a1', 'u1', 'second');
@@ -4053,6 +4356,7 @@ describe('SessionTranscriptReader', () => {
     ]);
   });
 
+  // 【補足】大きすぎるスナップショットは、インデックス作成前に拒否することを検証する。
   it('rejects oversized snapshots before indexing', async () => {
     const filePath = await writeRecords([record('u1', null, 'hello')]);
     await fs.truncate(filePath, SESSION_TRANSCRIPT_MAX_INDEX_BYTES + 1);
@@ -4064,6 +4368,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】大きすぎる進行中のインデックス構築は共有するが、完了結果を保持しないことを検証する。
   it('shares an oversized in-flight index without retaining its completion', async () => {
     const filePath = await writeRecords(chain('hello', 'reply'));
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
@@ -4079,6 +4384,7 @@ describe('SessionTranscriptReader', () => {
     expectEmptyCache();
   });
 
+  // 【補足】新しいインデックス単体でバイト予算を超えても、既存のキャッシュ済みインデックスを追い出さない。
   it('does not evict cached indexes when a new index exceeds the byte budget alone', async () => {
     const { filePath, reader, state } = await firstPage('hello', 'reply');
     const warmCache = getSessionTranscriptIndexCacheStatsForTest();
@@ -4093,6 +4399,10 @@ describe('SessionTranscriptReader', () => {
     await reader.readPage(otherSessionId, { limit: 1 });
     // The oversized index is retained in its own budget class; the warm
     // shared entry keeps its place and its bytes.
+    //
+    // 日本語
+    // 大きすぎるインデックスは専用の予算区分（oversized クラス）に保持され、
+    // 温まっている共有（shared）区分のエントリはその位置とバイト数を維持する。
     const afterOversizedRead = getSessionTranscriptIndexCacheStatsForTest();
     expect(afterOversizedRead.entries).toBe(2);
     expect(afterOversizedRead.byteSize).toBeGreaterThan(warmCache.byteSize);
@@ -4103,6 +4413,7 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(0);
   });
 
+  // 【補足】共有バイト予算を超えるインデックスも保持し、繰り返しの読み取りで再構築しない（#17889）。
   it('retains an index above the shared byte budget and serves repeats without rebuilding (#17889)', async () => {
     const filePath = await writeRecords(chain('hello', 'reply'));
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
@@ -4123,6 +4434,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(continuation.records)).toEqual(['a1']);
   });
 
+  // 【補足】oversized 予算に収まらない 2 つ目の大きなインデックスは受け入れを拒否する。
   it('refuses a second oversized index that does not fit the oversized budget', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4143,6 +4455,10 @@ describe('SessionTranscriptReader', () => {
     );
     // Learn the second index's estimate under the default oversized budget,
     // then cap the class so each index fits alone but not together.
+    //
+    // 日本語
+    // 既定の oversized 予算で 2 つ目のインデックスの推定サイズを測り、その後、各インデックスは単独なら
+    // 収まるが 2 つ同時には収まらないように区分の上限を設定する。
     await reader.readPage(otherSessionId, { limit: 1 });
     const secondBytes =
       getSessionTranscriptIndexCacheStatsForTest().byteSize - firstBytes;
@@ -4161,6 +4477,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】oversized インデックスは自身の予算で刈り込み（prune）、shared 側には触れないことを検証する。
   it('prunes oversized indexes by their own budget without touching shared ones', async () => {
     const reader = newReader();
     await writeRecords(chain('hello', 'reply'));
@@ -4192,6 +4509,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】保持された oversized インデックスは、トランスクリプトへの追記で無効化されることを検証する。
   it('invalidates a retained oversized index when the transcript is appended', async () => {
     const filePath = await writeRecords(chain('hello', 'reply'));
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
@@ -4204,6 +4522,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(page.records)).toEqual(['u1', 'a1', 'u2']);
   });
 
+  // 【補足】両区分が温まっていても、受け入れの判定は合計バイトではなくエントリの属する区分で行うこと。
   it('accounts admission against the entry class, not total bytes, with both classes warm', async () => {
     const reader = newReader();
     const thirdSessionId = '730e8400-e29b-41d4-a716-446655440000';
@@ -4226,6 +4545,10 @@ describe('SessionTranscriptReader', () => {
 
     // Each class fits its own entries exactly; the total exceeds the
     // oversized budget, so total-byte accounting would refuse the re-read.
+    //
+    // 日本語
+    // 各区分はそれぞれ自身のエントリがちょうど収まる。合計は oversized 予算を超えるので、
+    // 合計バイトで判定すると再読み取りが拒否されてしまう。
     clearSessionTranscriptIndexCacheEntriesForTest();
     setSessionTranscriptIndexCacheMaxBytesForTest(sharedBytes);
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(
@@ -4240,6 +4563,7 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest()).toEqual(warm);
   });
 
+  // 【補足】復元時に構築された oversized インデックスを、後続ページのためにキャッシュへ提供する（#17889）。
   it('offers a restore-built oversized index to the cache for later pages (#17889)', async () => {
     const filePath = await writeRecords(chain('hello', 'reply'));
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
@@ -4255,6 +4579,8 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(0);
   });
 
+  // 【補足】同サイズのインプレース書き換え（同じ inode・同じバイト長）の後、凍結カーソルを拒否することを
+  // oversized / shared 両方のキャッシュ区分で検証する。サイズだけでは変更を検出できないケースの安全性確認。
   it.each([
     ['oversized', true],
     ['shared', false],
@@ -4284,6 +4610,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】同サイズのインプレース書き換え後、凍結スナップショットのアンカー（ターン一覧用）を拒否することを検証する。
   it.each([
     ['oversized', true],
     ['shared', false],
@@ -4298,6 +4625,9 @@ describe('SessionTranscriptReader', () => {
       const raw = await fs.readFile(filePath, 'utf8');
       // Text-only equal-length edit: uuids and the leaf stay intact, so only
       // the mtime guard can fail this closed.
+      //
+      // 日本語
+      // テキストだけを同じ長さで書き換える。uuid と葉は変わらないので、安全側に失敗させられるのは mtime ガードだけ。
       const rewritten = raw.replace('"text":"reply"', '"text":"REPLY"');
       expect(Buffer.byteLength(rewritten, 'utf8')).toBe(
         Buffer.byteLength(raw, 'utf8'),
@@ -4313,6 +4643,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】区分の予算が満杯でも、同じファイルの新しいスナップショットを受け入れるために古いものの場所を空けること。
   it('makes room for a newer snapshot of the same file when the class budget is full', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4325,6 +4656,9 @@ describe('SessionTranscriptReader', () => {
     await appendRecords(filePath, record('u21', 'large-19', 'appended'));
     // Calibrate the new snapshot's estimate under the default budget, then
     // tighten the class so one snapshot fits but two do not.
+    //
+    // 日本語
+    // 既定の予算で新スナップショットの推定サイズを測り、その後、1 つは収まるが 2 つは収まらないよう区分を絞る。
     await reader.readPage(sessionId, { limit: 1 });
     const newBytes =
       getSessionTranscriptIndexCacheStatsForTest().byteSize - oldBytes;
@@ -4347,10 +4681,14 @@ describe('SessionTranscriptReader', () => {
     );
     // The superseded frozen cursor still reads its original prefix; its
     // index may rebuild, but the page contract holds.
+    //
+    // 日本語
+    // 置き換えられた凍結カーソルは元の先頭部分を引き続き読める。インデックスは再構築されうるが、ページの契約は守られる。
     const oldPage = await readAfter(reader, oldState, { limit: 1 });
     expect(uuids(oldPage.records)).toEqual(['large-1']);
   });
 
+  // 【補足】保持された Managed プロジェクション（デコード済み本文）も、インデックスの予算区分に計上することを検証する。
   it('accounts a retained Managed projection against the index budget class', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { authority } = await openManagedFixture([
@@ -4364,11 +4702,16 @@ describe('SessionTranscriptReader', () => {
     // readTurnHooksPage caches the physical index without projecting the
     // Managed log (it reports unsupported), so the calibration below measures
     // the physical hints alone.
+    //
+    // 日本語
+    // readTurnHooksPage は Managed ログを投影せずに物理インデックスだけをキャッシュする（非対応と報告する）ため、
+    // 下の較正では物理ヒント分のサイズだけを測れる。
     await reader.readTurnHooksPage(sessionId, 'legacy-record:u1');
     const physicalBytes = getSessionTranscriptIndexCacheStatsForTest().byteSize;
     expect(physicalBytes).toBeGreaterThan(0);
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     // Room for the physical index but not for the decoded message bodies.
+    // 物理インデックス分の余地はあるが、デコード済みメッセージ本文の余地はない。
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(
       physicalBytes + 1024,
     );
@@ -4382,6 +4725,9 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(tightPage.records)).toEqual(['u1', 'a1', 'u2']);
     // The bodies do not fit the class budget, so the projection is not
     // retained and the next page projects the log again.
+    //
+    // 日本語
+    // 本文は区分の予算に収まらないのでプロジェクションは保持されず、次のページで再度ログを投影する。
     expect(projectionReads.count).toBe(2);
 
     clearSessionTranscriptIndexCacheEntriesForTest();
@@ -4396,6 +4742,7 @@ describe('SessionTranscriptReader', () => {
     expect(projectionReads.count).toBe(1);
   });
 
+  // 【補足】区分が満杯のとき、同サイズ書き換えで取り残された古いエントリ（orphan）を追い出して最新を受け入れる。
   it('evicts an equal-size rewrite orphan to admit the live snapshot when the class is full', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4425,6 +4772,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】古い同サイズ版の構築（stale build）が、最新のエントリを追い出さないことを検証する。
   it('does not let a stale equal-size build evict the live newer entry', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4461,6 +4809,9 @@ describe('SessionTranscriptReader', () => {
     releaseBuild!();
     // The stale build fails closed instead of serving its torn snapshot,
     // and it must not evict the live newer entry on its way out.
+    //
+    // 日本語
+    // 古い構築は破損した（torn）スナップショットを返さず安全側に失敗し、その際に最新のエントリを追い出してもならない。
     await expect(staleRead).rejects.toMatchObject({
       name: 'SessionTranscriptSnapshotUnavailableError',
     });
@@ -4472,6 +4823,8 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(0);
   });
 
+  // 【補足】再構築を共有する全員（sharer）に対し、構築中に凍結スナップショットが書き換えられたら全員を失敗させる。
+  // キャッシュに残っている / エントリが消された / 上限超過 の 3 条件で検証する。
   it.each(['resident', 'entry-cleared', 'over-cap'] as const)(
     'fails every sharer of a rebuild closed when the frozen snapshot is rewritten under it (%s)',
     async (condition) => {
@@ -4498,14 +4851,23 @@ describe('SessionTranscriptReader', () => {
       const initiator = readAfter(reader, state, { limit: 1 });
       await vi.waitFor(() => expect(firstBuild).toBe(false));
       // A second request with the same frozen cursor shares the pending build.
+      // 同じ凍結カーソルでの 2 つ目のリクエストは、保留中の構築を共有する。
       const waiter = readAfter(reader, state, { limit: 1 });
       // Mark both promises handled before releasing the build so no
       // rejection window is left unhandled; the assertions follow below.
+      //
+      // 日本語
+      // 構築を解放する前に両方の Promise を「処理済み」にしておき、未処理の reject（unhandled rejection）が
+      // 発生する隙間を作らない。検証（assert）はこの後で行う。
       void initiator.catch(() => {});
       void waiter.catch(() => {});
       // Wait until the waiter has actually taken the pending-hit path; on a
       // loaded runner its stat can lag, and clearing before it shares would
       // let it start a second build against the not-yet-rewritten file.
+      //
+      // 日本語
+      // 待機側が実際に「保留中ヒット」の経路に入るまで待つ。負荷の高い CI ランナーでは stat が遅れることがあり、
+      // 共有前にクリアしてしまうと、まだ書き換えていないファイルに対して 2 つ目の構築を始めてしまう。
       await vi.waitFor(() =>
         expect(
           mockDebugLogger.debug.mock.calls.some((call) =>
@@ -4518,6 +4880,11 @@ describe('SessionTranscriptReader', () => {
         // seam; count-cap eviction of in-flight placeholders is prevented by
         // design). The completion must still verify for every sharer instead
         // of serving the torn build uncached.
+        //
+        // 日本語
+        // 構築中にプレースホルダーがキャッシュの枠を失う（テスト用のクリア口を使う。件数上限による進行中
+        // プレースホルダーの追い出しは設計上起きない）。それでも完了時には共有者全員について検証を行い、
+        // 破損した構築結果をキャッシュせずに返すようなことをしてはならない。
         clearSessionTranscriptIndexCacheEntriesForTest();
       }
       const raw = await fs.readFile(filePath, 'utf8');
@@ -4538,6 +4905,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】件数上限（count cap）の圧力下でも、進行中の構築プレースホルダーを保持し、完了後に受け入れること。
   it('retains an in-flight build placeholder under count pressure and admits its completion', async () => {
     const filePath = await writeRecords(chain('hello', 'reply', 'third'));
     const reader = newReader();
@@ -4557,6 +4925,10 @@ describe('SessionTranscriptReader', () => {
     // Admit more distinct sessions than the count cap while the build is
     // awaited: the placeholder must survive the LRU prune (it holds no
     // bytes and its build is still in flight).
+    //
+    // 日本語
+    // 構築を待っている間に、件数上限より多くのセッションを受け入れる。プレースホルダーは LRU の刈り込みを
+    // 生き残る必要がある（バイトを持たず、構築も進行中なので）。
     for (let i = 0; i < 33; i++) {
       const sid = `770e8400-e29b-41d4-a716-${String(i).padStart(12, '0')}`;
       await writeRecords(
@@ -4571,9 +4943,12 @@ describe('SessionTranscriptReader', () => {
     const builds = countBuilds(filePath);
     await reader.readPage(sessionId, { limit: 1 });
     // The completion admitted the index instead of returning it uncached.
+    // 完了時、キャッシュせずに返すのではなく、インデックスを受け入れた。
     expect(builds.count).toBe(0);
   });
 
+  // 【補足】完了したプレースホルダーを自分自身で追い出さず、MRU（最近使った側）の末尾に移すことを検証する。
+  // JavaScript の Map は挿入順を保つため、delete してから set しないと古い挿入位置のままになる点がポイント。
   it('moves a completing placeholder to the MRU tail instead of self-evicting it', async () => {
     const filePath = await writeRecords(chain('hello', 'reply', 'third'));
     const secondSessionId = '880e8400-e29b-41d4-a716-446655440000';
@@ -4616,6 +4991,11 @@ describe('SessionTranscriptReader', () => {
     // the completion's prune must evict a value entry — and the completing
     // key, still at its placeholder insertion position without a delete
     // before set, would be the first value the prune sees.
+    //
+    // 日本語
+    // 2 つ目の進行中プレースホルダーで Map が件数上限を超えるため、完了時の刈り込みは値を持つエントリを追い出す
+    // 必要がある。完了したキーが（set の前に delete されず）プレースホルダー時の挿入位置のままだと、
+    // 刈り込みが最初に見る値はそのキーになってしまう。
     const pendingSecond = reader.readPage(secondSessionId, { limit: 1 });
     await vi.waitFor(() => expect(started.has(secondPath)).toBe(true));
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(33);
@@ -4625,9 +5005,13 @@ describe('SessionTranscriptReader', () => {
     const builds = countBuilds(filePath);
     await reader.readPage(sessionId, { limit: 1 });
     // The completion survived its own prune.
+    // 完了したエントリは自身の刈り込みを生き残った。
     expect(builds.count).toBe(0);
     // The next unrelated admission evicts the true LRU value, not the
     // freshly completed entry.
+    //
+    // 日本語
+    // 次の無関係な受け入れでは、完了したばかりのエントリではなく、本当の LRU の値が追い出される。
     const lateSid = '990e8400-e29b-41d4-a716-446655440000';
     await writeRecords(
       linear('late-', 0, 1, null, () => 'late', lateSid),
@@ -4640,6 +5024,7 @@ describe('SessionTranscriptReader', () => {
     await pendingSecond;
   });
 
+  // 【補足】区分が満杯のとき、同じ mtime でより小さい先頭部分（追記前の版）を追い出して最新を受け入れる。
   it('evicts a same-mtime smaller prefix to admit the live snapshot when the class is full', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4649,6 +5034,10 @@ describe('SessionTranscriptReader', () => {
     // Pin a whole-millisecond mtime and restore it after the append, so the
     // equal-mtime/smaller-size arm (a same-millisecond append) is the only
     // one that can reclaim the old prefix.
+    //
+    // 日本語
+    // ミリ秒単位の mtime に固定し、追記後に元へ戻す。これにより、古い先頭部分を回収できるのは
+    // 「mtime が同じでサイズが小さい」分岐（同一ミリ秒内の追記）だけになる。
     await pinMtime(filePath);
     const first = await reader.readPage(sessionId, { limit: 1 });
     const oldState = first.nextCursorState!;
@@ -4657,6 +5046,7 @@ describe('SessionTranscriptReader', () => {
     await appendRecords(filePath, record('u21', 'large-19', 'appended'));
     await fs.utimes(filePath, frozen.atime, frozen.mtime);
     // Fits the grown snapshot alone, but not it plus the old prefix.
+    // 大きくなったスナップショット単体なら収まるが、古い先頭部分と合わせると収まらない。
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(oldBytes + 2048);
     const builds = countBuilds(filePath);
     await reader.readPage(sessionId, { limit: 1 });
@@ -4664,10 +5054,12 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(1);
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(1);
     // The superseded frozen prefix still reads its original content.
+    // 置き換えられた凍結先頭部分は、元の内容を引き続き読める。
     const oldPage = await readAfter(reader, oldState, { limit: 1 });
     expect(uuids(oldPage.records)).toEqual(['large-1']);
   });
 
+  // 【補足】追記で mtime が古い値に戻された場合も、長さで判断して短い先頭部分を追い出すことを検証する。
   it('evicts a shorter prefix by length when an append restored an older mtime', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4681,19 +5073,30 @@ describe('SessionTranscriptReader', () => {
     await appendRecords(filePath, record('u21', 'large-19', 'appended'));
     // An in-place sync that appends and then restores an older source
     // timestamp: the live snapshot's mtime is older than the prefix's.
+    //
+    // 日本語
+    // 追記した後に古い元タイムスタンプを復元するインプレース同期: 最新スナップショットの mtime が先頭部分より古くなる。
     await fs.utimes(filePath, frozen.atime, new Date(frozen.mtimeMs - 60000));
     // Fits the grown snapshot alone, but not it plus the old prefix.
+    // 大きくなったスナップショット単体なら収まるが、古い先頭部分と合わせると収まらない。
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(oldBytes + 2048);
     const builds = countBuilds(filePath);
     await reader.readPage(sessionId, { limit: 1 });
     await reader.readPage(sessionId, { limit: 1 });
     // Length decides supersession, not mtime order: the live snapshot
     // reclaims the shorter prefix and repeats hit.
+    //
+    // 日本語
+    // 置き換えの判断は mtime の順序ではなく長さで行う。最新スナップショットが短い先頭部分を回収し、繰り返しの読み取りはヒットする。
     expect(builds.count).toBe(1);
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(1);
     // The superseded frozen prefix rebuilds on demand (the second build),
     // and its admission must not evict the live index even though the
     // live mtime is older: the following live read still hits.
+    //
+    // 日本語
+    // 置き換えられた凍結先頭部分は必要に応じて再構築される（2 回目の構築）。その受け入れでは、最新の mtime の方が
+    // 古くても最新インデックスを追い出してはならない。続く最新の読み取りはヒットし続ける。
     const oldPage = await readAfter(reader, oldState, { limit: 1 });
     expect(uuids(oldPage.records)).toEqual(['large-1']);
     await reader.readPage(sessionId, { limit: 1 });
@@ -4701,6 +5104,7 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(1);
   });
 
+  // 【補足】凍結先頭部分の受け入れが、より新しい最新インデックスを回収（追い出し）しないことを検証する。
   it('does not let a frozen-prefix admission reclaim the live newer index', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4724,12 +5128,19 @@ describe('SessionTranscriptReader', () => {
       liveBytes;
     // Tighten so the class holds live + filler exactly; the LRU prune drops
     // the frozen prefix, whose rebuild must not reclaim the live index.
+    //
+    // 日本語
+    // 区分を「最新 + 埋め草（filler）」がちょうど収まるよう絞る。LRU の刈り込みで凍結先頭部分が落ち、
+    // その再構築で最新インデックスを回収してはならない。
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(
       liveBytes + fillerBytes,
     );
     const builds = countBuilds(filePath);
     // The frozen prefix rebuilds, but its admission must not reclaim the
     // live newer index (which is newer in time, though larger in size).
+    //
+    // 日本語
+    // 凍結先頭部分は再構築されるが、その受け入れで最新インデックス（時間的には新しく、サイズは大きい）を回収してはならない。
     const oldPage = await readAfter(reader, oldState, { limit: 1 });
     expect(uuids(oldPage.records)).toEqual(['large-1']);
     expect(builds.count).toBe(1);
@@ -4740,6 +5151,7 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(1);
   });
 
+  // 【補足】構築中に追記だけが行われた共有構築は、受け入れることを検証する。
   it('admits a shared build whose snapshot was only appended under it', async () => {
     const filePath = await writeRecords(chain('hello', 'reply', 'third'));
     const reader = newReader();
@@ -4762,6 +5174,9 @@ describe('SessionTranscriptReader', () => {
     const waiter = readAfter(reader, state, { limit: 1 });
     // A pure append under the build: allowAppend keeps the frozen prefix
     // valid, so both sharers resolve and the index is admitted.
+    //
+    // 日本語
+    // 構築中の純粋な追記: allowAppend により凍結先頭部分は有効なままなので、両方の共有者が解決し、インデックスも受け入れられる。
     await appendRecords(filePath, record('u3', 'u2', 'appended'));
     releaseBuild!();
     const [initPage, waitPage] = await Promise.all([initiator, waiter]);
@@ -4773,6 +5188,7 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(0);
   });
 
+  // 【補足】受け入れ時の stat が一時的に失敗した場合、構築済みページをキャッシュせずに返すことを検証する。
   it('serves a built page uncached when the admission stat fails transiently', async () => {
     const filePath = await writeRecords(chain('hello', 'reply'));
     const reader = newReader();
@@ -4784,6 +5200,7 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(0);
   });
 
+  // 【補足】回収（reclaim）分岐で、未捕捉の失敗を起こしうる 2 回目の stat を発行しないことを検証する。
   it('runs the reclaim branch without a second stat that can fail uncaught', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4811,6 +5228,11 @@ describe('SessionTranscriptReader', () => {
     // entry). The third stat on this path would be a second admission
     // stat after readPage's and the re-verification's; the synchronous
     // tail never issues it, so the injected fault must not fire.
+    //
+    // 日本語
+    // 区分には filler は収まるが filler + 対象は収まらないので、受け入れは回収分岐に入り、拒否する
+    // （置き換え対象となる同一ファイルのエントリがない）。この経路での 3 回目の stat は、readPage と再検証の後の
+    // 2 回目の受け入れ用 stat にあたる。同期的な後半処理はそれを発行しないので、注入した故障は発火してはならない。
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(
       fillerBytes + targetBytes - 1,
     );
@@ -4826,6 +5248,7 @@ describe('SessionTranscriptReader', () => {
     ).toBe(true);
   });
 
+  // 【補足】再検証の後に書き換えが起きても、凍結スナップショットの共有者には凍結時点の内容を返すことを検証する。
   it('serves frozen sharers the frozen snapshot when a rewrite lands after the re-verification', async () => {
     const reader = newReader();
     const filePath = await writeRecords(
@@ -4853,6 +5276,10 @@ describe('SessionTranscriptReader', () => {
     // The filler occupies the class so the stale completion enters the
     // reclaim branch; a second admission stat there would suspend after
     // the re-verification already passed.
+    //
+    // 日本語
+    // filler が区分を占めているので、古い完了処理は回収分岐に入る。そこで 2 回目の受け入れ用 stat を発行すると、
+    // 再検証を通過した後で処理が中断（await）してしまう。
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     setSessionTranscriptIndexCacheOversizedMaxBytesForTest(
       fillerBytes + oldBytes - 1,
@@ -4891,6 +5318,13 @@ describe('SessionTranscriptReader', () => {
     // synchronous tail never issues that stat, so the rewrite can only
     // land before the re-verification (which fails every sharer closed)
     // or after the admission (the documented live-body residual).
+    //
+    // 日本語
+    // リセット後のこの経路での 2 回目の stat は、再検証を通過した後に発行される回収用 stat にあたる。
+    // それが走る前に、ファイルを同サイズ・進んだ mtime で書き換え、新しいスナップショットを読む
+    // （レビュアーが指摘した割り込み順序そのもの）。同期的な後半処理はその stat を発行しないので、
+    // 書き換えが起こりうるのは再検証の前（共有者全員が安全側に失敗する）か、受け入れの後
+    // （文書化された「最新本文」の残余ケース）のどちらかだけになる。
     statFault.pathCalls.delete(filePath);
     statFault.beforeCall = {
       path: filePath,
@@ -4915,6 +5349,9 @@ describe('SessionTranscriptReader', () => {
     statFault.beforeCall = null;
     // The frozen pages serve the frozen snapshot, and the newer snapshot
     // was never built under the stale completion.
+    //
+    // 日本語
+    // 凍結ページは凍結スナップショットを返し、新しいスナップショットは古い完了処理の下では構築されていない。
     expect(uuids(initPage.records)).toEqual([
       'large-1',
       'large-2',
@@ -4929,12 +5366,14 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(waitPage.records)).toEqual(uuids(initPage.records));
     expect(newerBuilds).toBe(0);
     // The refusal keeps the filler; the frozen build returns uncached.
+    // 拒否により filler は残り、凍結時点の構築結果はキャッシュせずに返される。
     expect(getSessionTranscriptIndexCacheStatsForTest()).toEqual({
       entries: 1,
       byteSize: fillerBytes,
     });
   });
 
+  // 【補足】新しい inode で同サイズに置き換えられた取り残しエントリを追い出し、最新を受け入れることを検証する。
   it('evicts an equal-size replacement orphan at a new inode to admit the live snapshot', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4943,12 +5382,19 @@ describe('SessionTranscriptReader', () => {
     );
     // Whole-millisecond mtime: utimes rounds sub-ms precision, which would
     // let the mtime arm see the replacement and mask the identity arm.
+    //
+    // 日本語
+    // ミリ秒単位の mtime にする: utimes はミリ秒未満を丸めるため、そうしないと mtime の分岐が置き換えを検出し、
+    // 同一性（identity）の分岐の検証を覆い隠してしまう。
     await pinMtime(filePath);
     await reader.readPage(sessionId, { limit: 1 });
     const oldBytes = getSessionTranscriptIndexCacheStatsForTest().byteSize;
     const frozen = await fs.stat(filePath);
     // Same-size replacement at a new inode with the mtime pinned to the
     // frozen value: only the identity arm of the orphan predicate sees it.
+    //
+    // 日本語
+    // 新しい inode で同サイズに置き換え、mtime を凍結時の値に固定する: 取り残し判定のうち同一性の分岐だけが検出できる。
     const raw = await fs.readFile(filePath, 'utf8');
     const replaced = raw.replace(
       '"text":"large transcript 5"',
@@ -4972,6 +5418,7 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】区分が満杯のとき、切り詰め前の（より長い）先頭部分を追い出して最新を受け入れることを検証する。
   it('evicts a truncated longer prefix to admit the live snapshot when the class is full', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -4981,6 +5428,10 @@ describe('SessionTranscriptReader', () => {
     // Pin the mtime and restore it after the truncation: a same-millisecond
     // truncation keeps the mtime on fast filesystems, so the reclaim must
     // come from the current-file-length clause, not temporal order.
+    //
+    // 日本語
+    // mtime を固定し、切り詰め後に元へ戻す: 高速なファイルシステムでは同一ミリ秒内の切り詰めで mtime が変わらないため、
+    // 回収は時間順ではなく「現在のファイル長」の条件から行われなければならない。
     await pinMtime(filePath);
     await reader.readPage(sessionId, { limit: 1 });
     const oldBytes = getSessionTranscriptIndexCacheStatsForTest().byteSize;
@@ -4999,6 +5450,7 @@ describe('SessionTranscriptReader', () => {
     expect(after.byteSize).toBeLessThan(oldBytes);
   });
 
+  // 【補足】mtime が進んだ状態での切り詰め前の長い先頭部分も追い出せることを検証する。
   it('evicts a truncated longer prefix at advanced mtime to admit the live snapshot', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -5021,6 +5473,7 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(1);
   });
 
+  // 【補足】バックアップから復元して mtime が古くなった置き換えも追い出せることを検証する。
   it('evicts a backup replacement that restored an older mtime', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -5035,6 +5488,10 @@ describe('SessionTranscriptReader', () => {
     // the original: neither temporal order nor the size/mtime clauses can
     // see it (the entry is smaller than the current file and older-mtime
     // comparisons point the wrong way); only the identity clause can.
+    //
+    // 日本語
+    // 新しい inode で大きくなった置き換えで、バックアップの mtime が元より古い: 時間順でもサイズ/mtime の条件でも
+    // 検出できない（エントリは現在のファイルより小さく、mtime の比較は逆方向を指す）。検出できるのは同一性の条件だけ。
     const raw = await fs.readFile(filePath, 'utf8');
     const grown =
       raw +
@@ -5052,6 +5509,7 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(1);
   });
 
+  // 【補足】mtime が過去に戻った同サイズ書き換えも追い出せることを検証する。
   it('evicts an equal-size rewrite whose mtime moved backwards', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -5077,6 +5535,7 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(1);
   });
 
+  // 【補足】同じファイルの置き換え済み shared 区分の先頭部分を追い出すことを検証する。
   it('evicts a superseded shared-class prefix of the same file', async () => {
     const reader = newReader();
     const filePath = await writeRecords(
@@ -5092,6 +5551,7 @@ describe('SessionTranscriptReader', () => {
     expect(v2Bytes).toBeGreaterThan(v1Bytes);
     clearSessionTranscriptIndexCacheEntriesForTest();
     // Both snapshots stay shared-class; together they exceed the budget.
+    // 両スナップショットとも shared 区分のまま。合わせると予算を超える。
     setSessionTranscriptIndexCacheMaxBytesForTest(v2Bytes + 1);
     await readAfter(reader, oldState, { limit: 1 });
     const builds = countBuilds(filePath);
@@ -5101,6 +5561,7 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(v2Bytes);
   });
 
+  // 【補足】oversized スナップショットを受け入れる際、同じファイルの shared 区分の先頭部分は追い出さないこと。
   it('does not evict a shared prefix of the same file when admitting an oversized snapshot', async () => {
     const reader = newReader();
     const filePath = await writeRecords(chain('hello', 'reply'));
@@ -5128,6 +5589,10 @@ describe('SessionTranscriptReader', () => {
     // Calibrate under the default budget: the grown small-file index must fit
     // the oversized cap alone (so admission reaches the class-total eviction
     // branch, not the single-entry cap) while the other file's index fills it.
+    //
+    // 日本語
+    // 既定の予算で較正する: 大きくなった小ファイルのインデックスは単体で oversized 上限に収まり
+    // （受け入れが単一エントリ上限ではなく区分合計の追い出し分岐に到達するように）、もう一方のファイルのインデックスで満杯にする。
     await reader.readPage(sessionId, { limit: 1 });
     const newBytes =
       getSessionTranscriptIndexCacheStatsForTest().byteSize -
@@ -5153,6 +5618,7 @@ describe('SessionTranscriptReader', () => {
     expect(uuids(oldPage.records)).toEqual(['a1']);
   });
 
+  // 【補足】区分予算が満杯のとき、復元時に構築したインデックスの提供で置き換え済み先頭部分を追い出すことを検証する。
   it('evicts a superseded prefix when a restore-built index is offered under a full class budget', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -5180,6 +5646,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】新しいスナップショットが古いものを回収しても収まらない場合は、古い先頭部分をキャッシュに残すこと。
   it.each([
     ['oversized', true],
     ['shared', false],
@@ -5203,6 +5670,10 @@ describe('SessionTranscriptReader', () => {
       // Calibrate the grown estimate under the default budget: it exceeds
       // the old prefix, so the class budget that fits old+other exactly
       // cannot admit the new snapshot even after reclaiming the old one.
+      //
+      // 日本語
+      // 大きくなった推定サイズを既定予算で較正する: 古い先頭部分より大きいので、古い版 + 別ファイルがちょうど収まる
+      // 区分予算では、古い版を回収しても新しいスナップショットを受け入れられない。
       await reader.readPage(sessionId, { limit: 1 });
       const newBytes =
         getSessionTranscriptIndexCacheStatsForTest().byteSize -
@@ -5228,6 +5699,9 @@ describe('SessionTranscriptReader', () => {
       expect(builds.count).toBe(1);
       // The refusal must not evict the superseded prefix: its frozen cursor
       // still reads the original prefix without a rebuild.
+      //
+      // 日本語
+      // 拒否しても置き換え済み先頭部分を追い出してはならない: その凍結カーソルは再構築なしで元の先頭部分を読める。
       expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
         oldBytes + otherBytes,
       );
@@ -5237,6 +5711,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】shared 予算が満杯のとき、復元時の提供で置き換え済み shared 区分の先頭部分を追い出すことを検証する。
   it('evicts a superseded shared-class prefix when a restore-built index is offered under a full shared budget', async () => {
     const reader = newReader();
     const filePath = await writeRecords(
@@ -5252,6 +5727,7 @@ describe('SessionTranscriptReader', () => {
     expect(newBytes).toBeGreaterThan(oldBytes);
     clearSessionTranscriptIndexCacheEntriesForTest();
     // Both snapshots stay shared-class; together they exceed the budget.
+    // 両スナップショットとも shared 区分のまま。合わせると予算を超える。
     setSessionTranscriptIndexCacheMaxBytesForTest(newBytes + 1);
     await readAfter(reader, oldState, { limit: 1 });
     const builds = countBuilds(filePath);
@@ -5265,6 +5741,7 @@ describe('SessionTranscriptReader', () => {
     );
   });
 
+  // 【補足】回収しても復元時の提供が収まらない場合は、置き換え済み先頭部分をキャッシュに残すこと。
   it('keeps a superseded prefix cached when a restore offer cannot fit even after reclaiming it', async () => {
     setSessionTranscriptIndexCacheMaxBytesForTest(1);
     const reader = newReader();
@@ -5299,6 +5776,9 @@ describe('SessionTranscriptReader', () => {
     ).resolves.toBeDefined();
     // The offer builds the new index once but must not evict the old prefix
     // it cannot replace.
+    //
+    // 日本語
+    // 提供では新しいインデックスを 1 回構築するが、置き換えられない古い先頭部分は追い出してはならない。
     expect(builds.count).toBe(1);
     expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
       oldBytes + otherBytes,
@@ -5307,6 +5787,7 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(1);
   });
 
+  // 【補足】件数上限が満杯でも、置き換え済みエントリの枠を回収して新しいスナップショットを提供できることを検証する。
   it.each(['shared', 'oversized'] as const)(
     'offers a newer snapshot into a full count cap by reclaiming the superseded entry (%s class)',
     async (klass) => {
@@ -5317,6 +5798,7 @@ describe('SessionTranscriptReader', () => {
       const filePath = await writeRecords(chain('hello', 'reply'));
       await reader.readPage(sessionId, { limit: 1 });
       // Fill the global 32-entry count cap (the byte budget stays roomy).
+      // グローバルな 32 件の件数上限を埋める（バイト予算には余裕を残す）。
       for (let i = 0; i < 31; i++) {
         const sid = `770e8400-e29b-41d4-a716-${String(i).padStart(12, '0')}`;
         await writeRecords(
@@ -5333,13 +5815,18 @@ describe('SessionTranscriptReader', () => {
       ).resolves.toBeDefined();
       // The offer reclaimed the superseded slot instead of overflowing the
       // cap (the offer door does not run the count prune itself).
+      //
+      // 日本語
+      // 提供は上限を超えるのではなく、置き換え済みの枠を回収した（提供の入口自体は件数の刈り込みを行わない）。
       expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(32);
       // The next page hits the offered index.
+      // 次のページは提供されたインデックスにヒットする。
       await reader.readPage(sessionId, { limit: 1 });
       expect(builds.count).toBe(1);
     },
   );
 
+  // 【補足】件数上限が満杯のとき、もう一方の区分にある置き換え済みエントリを回収して提供できることを検証する。
   it('offers into a full count cap by reclaiming a superseded entry in the other class', async () => {
     const reader = newReader();
     const large = (i: number) => `large transcript ${i}`;
@@ -5349,6 +5836,9 @@ describe('SessionTranscriptReader', () => {
     const oldBytes = getSessionTranscriptIndexCacheStatsForTest().byteSize;
     // Truncate to half the records: the new estimate is shared-class once
     // the shared budget is tightened below the old oversized estimate.
+    //
+    // 日本語
+    // レコードを半分に切り詰める: shared 予算を古い oversized の推定値より下に絞ると、新しい推定値は shared 区分になる。
     const lines = oldRaw.trimEnd().split('\n');
     const newRaw = lines.slice(0, 1000).join('\n') + '\n';
     await fs.writeFile(filePath, newRaw);
@@ -5358,6 +5848,10 @@ describe('SessionTranscriptReader', () => {
     // 31 one-record fillers, all shared-class. Calibrate the filler
     // estimate from a single read: reading all 31 here would push the map
     // past the count cap and LRU-evict the old/new entries being measured.
+    //
+    // 日本語
+    // 1 レコードの filler を 31 個、すべて shared 区分。filler の推定サイズは 1 回の読み取りで較正する:
+    // ここで 31 個すべてを読むと Map が件数上限を超え、測定中の古い/新しいエントリが LRU で追い出されてしまう。
     const fillerSids: string[] = [];
     for (let i = 0; i < 31; i++) {
       fillerSids.push(`770e8400-e29b-41d4-a716-${String(i).padStart(12, '0')}`);
@@ -5374,9 +5868,13 @@ describe('SessionTranscriptReader', () => {
     clearSessionTranscriptIndexCacheEntriesForTest();
     // Shared budget fits the new index plus the fillers exactly, and stays
     // below the old estimate so the old prefix is oversized-class.
+    //
+    // 日本語
+    // shared 予算は新インデックス + filler がちょうど収まり、かつ古い推定値より小さいので古い先頭部分は oversized 区分になる。
     setSessionTranscriptIndexCacheMaxBytesForTest(newBytes + fillersTotal);
     expect(oldBytes).toBeGreaterThan(newBytes + fillersTotal);
     // Re-cache the old (oversized) prefix, then fill the count cap.
+    // 古い（oversized の）先頭部分を再キャッシュし、その後件数上限を埋める。
     await fs.writeFile(filePath, oldRaw);
     await reader.readPage(sessionId, { limit: 1 });
     for (const sid of fillerSids) {
@@ -5389,6 +5887,10 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(32);
     // Truncate again and offer the new shared-class snapshot: the count
     // slot must come from the superseded oversized entry (other class).
+    //
+    // 日本語
+    // 再び切り詰めて新しい shared 区分のスナップショットを提供する: 件数の枠は、置き換え済みの oversized エントリ
+    // （もう一方の区分）から確保されなければならない。
     await fs.writeFile(filePath, newRaw);
     const builds = countBuilds(filePath);
     await expect(
@@ -5399,6 +5901,7 @@ describe('SessionTranscriptReader', () => {
     expect(builds.count).toBe(1);
   });
 
+  // 【補足】復元時に提供された Managed プロジェクションも、インデックスの予算区分に計上することを検証する。
   it('accounts a restore-offered Managed projection against the index budget class', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { authority } = await openManagedFixture([
@@ -5417,6 +5920,7 @@ describe('SessionTranscriptReader', () => {
       physicalBytes + 1024,
     );
     // Clear so the restore offer does not early-return on an existing key.
+    // 既存キーがあると復元時の提供が早期 return してしまうので、クリアしておく。
     clearSessionTranscriptIndexCacheEntriesForTest();
     projectionReads.count = 0;
     await expect(
@@ -5443,6 +5947,7 @@ describe('SessionTranscriptReader', () => {
     expect(projectionReads.count).toBe(1);
   });
 
+  // 【補足】Managed の replay.kind=all で、投影した本文の合計が再生予算を超えたら拒否することを検証する。
   it('rejects Managed replay.kind=all when projected bodies exceed the replay budget', async () => {
     const { authority } = await openManagedFixture([
       { uuid: 'u1', parent: null, text: 'prompt' },
@@ -5463,6 +5968,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】Managed の全再生（all-replay）で、バイト予算を超える本文を読む前に停止することを検証する。
   it('stops Managed all-replay before reading a body past the byte budget', async () => {
     const first = record('u1', null, 'a'.repeat(2048));
     const second = record('a1', 'u1', 'b'.repeat(2048));
@@ -5494,6 +6000,10 @@ describe('SessionTranscriptReader', () => {
     try {
       // If maxBodyBytes is not wired for replay.kind=all, projection reaches
       // the now-missing third body and surfaces snapshot-unavailable instead.
+      //
+      // 日本語
+      // replay.kind=all に maxBodyBytes が渡されていないと、投影は削除済みの 3 つ目の本文に到達し、
+      // 代わりにスナップショット利用不可を返してしまう。
       await expect(
         newReader().readRestoreProjection(sessionId, all(false)),
       ).rejects.toMatchObject({ dimension: 'replay' });
@@ -5502,6 +6012,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】エントリを shared から oversized 区分へ移すプロジェクションも保持されることを検証する。
   it('retains a projection that moves its entry from the shared into the oversized class', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { authority } = await openManagedFixture([
@@ -5518,6 +6029,10 @@ describe('SessionTranscriptReader', () => {
     // The physical index fits the shared budget; the decoded bodies push
     // the combined entry past it while the oversized class has room. The
     // class must follow the post-add total, or every page re-projects.
+    //
+    // 日本語
+    // 物理インデックスは shared 予算に収まるが、デコードした本文を足すと合算エントリが shared を超え、
+    // oversized 区分には余裕がある。区分は追加後の合計に従わなければならず、そうしないと毎ページ再投影になる。
     setSessionTranscriptIndexCacheMaxBytesForTest(physicalBytes + 1024);
     clearSessionTranscriptIndexCacheEntriesForTest();
     projectionReads.count = 0;
@@ -5530,6 +6045,7 @@ describe('SessionTranscriptReader', () => {
     expect(projectionReads.count).toBe(1);
 
     // The restore-offer door accounts the same crossing.
+    // 復元時の提供の入口でも、同じ区分の移動を計上する。
     clearSessionTranscriptIndexCacheEntriesForTest();
     projectionReads.count = 0;
     await expect(
@@ -5543,6 +6059,7 @@ describe('SessionTranscriptReader', () => {
     expect(projectionReads.count).toBe(1);
   });
 
+  // 【補足】並行するページ読み取りでデコードされたプロジェクションも、区分予算に計上することを検証する。
   it('accounts projections decoded by concurrent pages against the class budget', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { file, authority } = await openManagedFixture([
@@ -5563,6 +6080,10 @@ describe('SessionTranscriptReader', () => {
       clearSessionTranscriptIndexCacheEntriesForTest();
       // Pause the admission stat so a second page shares the pending build
       // and can attach its projection before the index is admitted.
+      //
+      // 日本語
+      // 受け入れ時の stat を一時停止し、2 つ目のページが保留中の構築を共有して、インデックスの受け入れ前に
+      // プロジェクションを付け加えられるようにする。
       let releaseVerify: (() => void) | undefined;
       const verifyBlocked = new Promise<void>((resolve) => {
         releaseVerify = resolve;
@@ -5582,6 +6103,9 @@ describe('SessionTranscriptReader', () => {
       await Promise.all([first, second]);
       // The bodies do not fit the class budget: the entry stays at the
       // physical estimate and the next page must re-decode them.
+      //
+      // 日本語
+      // 本文は区分予算に収まらない: エントリは物理推定サイズのままで、次のページは本文を再デコードする必要がある。
       expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
         physicalBytes,
       );
@@ -5596,6 +6120,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】新しいスナップショットが oversized 区分へ移るとき、置き換え済みプロジェクションを回収することを検証する。
   it('reclaims a superseded projection when a newer snapshot crosses into the oversized class', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { authority, commit } = await openManagedFixture([
@@ -5622,6 +6147,10 @@ describe('SessionTranscriptReader', () => {
       // Append a short message: the new physical index fits the shared
       // class, but its projection crosses into the oversized class the old
       // snapshot holds; the crossing must reclaim the superseded entry.
+      //
+      // 日本語
+      // 短いメッセージを追記する: 新しい物理インデックスは shared 区分に収まるが、そのプロジェクションは古い
+      // スナップショットがいる oversized 区分へ移る。この移動では置き換え済みエントリを回収しなければならない。
       await commit('a2', 'u2', 'short appended reply');
       await reader.readPage(sessionId, { limit: 4 });
       const newTotal = getSessionTranscriptIndexCacheStatsForTest().byteSize;
@@ -5638,6 +6167,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】凍結時点のプロジェクション保持が、より新しい最新インデックスを追い出さないことを検証する。
   it('does not let a frozen projection retention evict the live newer index', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { file, authority, commit } = await openManagedFixture([
@@ -5652,6 +6182,9 @@ describe('SessionTranscriptReader', () => {
         getSessionTranscriptIndexCacheStatsForTest().byteSize;
       // Cache the old physical index without its projection: the bodies
       // do not fit the tightened class, so retention is refused.
+      //
+      // 日本語
+      // 古い物理インデックスをプロジェクションなしでキャッシュする: 本文は絞った区分に収まらないので保持は拒否される。
       setSessionTranscriptIndexCacheMaxBytesForTest(1);
       setSessionTranscriptIndexCacheOversizedMaxBytesForTest(
         physicalBytes + 1024,
@@ -5665,6 +6198,7 @@ describe('SessionTranscriptReader', () => {
       setSessionTranscriptIndexCacheMaxBytesForTest(64 * 1024 * 1024);
       setSessionTranscriptIndexCacheOversizedMaxBytesForTest(256 * 1024 * 1024);
       // Append and cache the live snapshot with its projection retained.
+      // 追記し、プロジェクションを保持したまま最新スナップショットをキャッシュする。
       await commit('a2', 'u2', 'short appended reply');
       await reader.readPage(sessionId, { limit: 1 });
       const liveTotal =
@@ -5672,12 +6206,16 @@ describe('SessionTranscriptReader', () => {
       expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(2);
       // Room for the old physical index plus the live entry exactly; the
       // frozen projection on top does not fit.
+      //
+      // 日本語
+      // 古い物理インデックス + 最新エントリがちょうど収まる余地。その上に凍結プロジェクションは収まらない。
       setSessionTranscriptIndexCacheMaxBytesForTest(physicalBytes + liveTotal);
       setSessionTranscriptIndexCacheOversizedMaxBytesForTest(1);
       const builds = countBuilds(file);
       projectionReads.count = 0;
       await readAfter(reader, oldState, { limit: 1 });
       // Retention is refused without evicting the live newer index.
+      // 最新の新しいインデックスを追い出すことなく、保持が拒否される。
       expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(2);
       expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
         physicalBytes + liveTotal,
@@ -5685,6 +6223,7 @@ describe('SessionTranscriptReader', () => {
       await reader.readPage(sessionId, { limit: 1 });
       expect(builds.count).toBe(0);
       // The projection was not retained: the next frozen read re-decodes.
+      // プロジェクションは保持されなかった: 次の凍結読み取りで再デコードする。
       expect(projectionReads.count).toBe(1);
       await readAfter(reader, oldState, { limit: 1 });
       expect(projectionReads.count).toBe(2);
@@ -5693,6 +6232,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】mtime が戻る追記の後でも、凍結プロジェクションの保持が最新インデックスを追い出さないことを検証する。
   it('does not let frozen projection retention evict the live index after an mtime-regressing append', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { file, authority, commit } = await openManagedFixture([
@@ -5717,10 +6257,16 @@ describe('SessionTranscriptReader', () => {
       setSessionTranscriptIndexCacheOversizedMaxBytesForTest(256 * 1024 * 1024);
       // Append, then restore an older source timestamp (in-place sync):
       // the live snapshot's mtime is older than the frozen prefix's.
+      //
+      // 日本語
+      // 追記した後、古い元タイムスタンプを復元する（インプレース同期）: 最新スナップショットの mtime が凍結先頭部分より古くなる。
       const frozen = await fs.stat(file);
       await commit('a2', 'u2', 'short appended reply');
       // Close the writer before restoring the timestamp: the lease seals
       // against the transcript state its own commits produced.
+      //
+      // 日本語
+      // タイムスタンプを戻す前に writer を閉じる: リース（lease）は自身のコミットで生じたトランスクリプト状態に対して封印する。
       await authority.close();
       closed = true;
       await fs.utimes(file, frozen.atime, new Date(frozen.mtimeMs - 60000));
@@ -5735,6 +6281,9 @@ describe('SessionTranscriptReader', () => {
       await readAfter(reader, oldState, { limit: 1 });
       // Length, not mtime order: the longer live index is protected even
       // though its mtime is older than the frozen snapshot's.
+      //
+      // 日本語
+      // mtime の順序ではなく長さで判断: 長い最新インデックスは、mtime が凍結スナップショットより古くても保護される。
       expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(2);
       expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
         physicalBytes + liveTotal,
@@ -5747,6 +6296,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】新しい inode に置き換えられた最新インデックスを、凍結プロジェクションの保持が追い出さないことを検証する。
   it('does not let a frozen projection retention evict a replaced live index at a new inode', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { file, authority, commit } = await openManagedFixture([
@@ -5773,6 +6323,10 @@ describe('SessionTranscriptReader', () => {
       // the transcript and replace it at a new inode, then cache the live
       // snapshot. The decode's accounting must not treat the frozen
       // identity as the current file state.
+      //
+      // 日本語
+      // 凍結プロジェクションのデコードを一時停止し、その間にトランスクリプトを伸ばして新しい inode に置き換え、
+      // 最新スナップショットをキャッシュする。デコード側の計上は、凍結時の同一性を現在のファイル状態とみなしてはならない。
       let releaseDecode: (() => void) | undefined;
       const decodeBlocked = new Promise<void>((resolve) => {
         releaseDecode = resolve;
@@ -5784,6 +6338,9 @@ describe('SessionTranscriptReader', () => {
       await commit('a2', 'u2', 'short appended reply');
       // Close the writer before the replacement: the lease seals against
       // the transcript state its own commits produced.
+      //
+      // 日本語
+      // 置き換えの前に writer を閉じる: リースは自身のコミットで生じたトランスクリプト状態に対して封印する。
       await authority.close();
       closed = true;
       const raw = await fs.readFile(file, 'utf8');
@@ -5800,6 +6357,7 @@ describe('SessionTranscriptReader', () => {
       releaseDecode!();
       await frozenRead;
       // The live index at the new inode survives the refused retention.
+      // 新しい inode の最新インデックスは、拒否された保持処理の後も生き残る。
       expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(2);
       expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
         physicalBytes + liveTotal,
@@ -5811,6 +6369,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】より短い置き換え版の最新インデックスも、凍結プロジェクションの保持で追い出されないことを検証する。
   it('does not let frozen projection retention evict a shorter replacement live index', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     // The big body sits in the SECOND record: dropping the last record's
@@ -5818,6 +6377,11 @@ describe('SessionTranscriptReader', () => {
     // projection bytes are dwarfed by the replacement's physical index,
     // so the frozen growth stays in the shared class and the reclaim
     // branch examines the live entry.
+    //
+    // 日本語
+    // 大きな本文は 2 番目のレコードにある: 最後のレコードのラッパー対を削っても置き換え版に残り、
+    // 削られたレコードのプロジェクション分のバイトは置き換え版の物理インデックスに比べてごく小さい。
+    // そのため凍結側の増分は shared 区分に留まり、回収分岐は最新エントリを調べることになる。
     const { file, authority } = await openManagedFixture([
       { uuid: 'u1', parent: null, text: 'short prompt' },
       { uuid: 'a1', parent: 'u1', text: bigText },
@@ -5849,6 +6413,11 @@ describe('SessionTranscriptReader', () => {
       // live snapshot. The foreign-identity entry is shorter than the
       // frozen snapshot, but it may be the live index: retention must
       // protect it, not reclaim it by length.
+      //
+      // 日本語
+      // 凍結プロジェクションのデコードを一時停止し、その間にトランスクリプトを新しい inode の「より短い」先頭部分に
+      // 置き換えて最新スナップショットをキャッシュする。同一性が異なるエントリは凍結スナップショットより短いが、
+      // 最新インデックスかもしれない: 保持処理はそれを長さで回収せず、保護しなければならない。
       let releaseDecode: (() => void) | undefined;
       const decodeBlocked = new Promise<void>((resolve) => {
         releaseDecode = resolve;
@@ -5861,6 +6430,9 @@ describe('SessionTranscriptReader', () => {
       const lines = raw.trimEnd().split('\n');
       // Drop the last record's event+commit wrapper pair: a shorter,
       // still-valid managed log at a new inode.
+      //
+      // 日本語
+      // 最後のレコードの event + commit のラッパー対を削る: 新しい inode の、より短いがまだ有効な Managed ログになる。
       const short = lines.slice(0, lines.length - 2).join('\n') + '\n';
       const temp = `${file}.replacement`;
       await fs.writeFile(temp, short, 'utf8');
@@ -5875,8 +6447,12 @@ describe('SessionTranscriptReader', () => {
       releaseDecode!();
       // The frozen page still serves from the cached old index; the
       // retention accounting ran against the replacement's live entry.
+      //
+      // 日本語
+      // 凍結ページはキャッシュ済みの古いインデックスから引き続き返される。保持の計上は置き換え版の最新エントリに対して行われた。
       await frozenRead;
       // The shorter live index at the new inode survives the refusal.
+      // 新しい inode の短い最新インデックスは、拒否の後も生き残る。
       expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(2);
       expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
         physicalBytes + liveTotal,
@@ -5888,6 +6464,8 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】インプレースの切り詰め後、凍結プロジェクションの保持が現在のインデックスを追い出さないことを検証する
+  // （stat の一時的失敗を注入する場合/しない場合）。
   it.each([false, true])(
     'does not let frozen projection retention evict the current index after an in-place truncation (statFault=%s)',
     async (statFaultArm) => {
@@ -5931,6 +6509,10 @@ describe('SessionTranscriptReader', () => {
         // Truncate the last record's wrapper pair IN PLACE (same inode):
         // the current full index is shorter than the frozen snapshot at
         // the same identity — the live index, not a historical prefix.
+        //
+        // 日本語
+        // 最後のレコードのラッパー対をインプレース（同じ inode）で切り詰める: 現在の完全なインデックスは同じ同一性の
+        // 凍結スナップショットより短い。これは過去の先頭部分ではなく最新インデックスである。
         const raw = await fs.readFile(file, 'utf8');
         const lines = raw.trimEnd().split('\n');
         const kept = lines.slice(0, lines.length - 2).join('\n') + '\n';
@@ -5947,11 +6529,15 @@ describe('SessionTranscriptReader', () => {
         if (statFaultArm) {
           // The next stat is the frozen reclaim context's: a transient
           // failure must refuse retention, not reclaim blind.
+          //
+          // 日本語
+          // 次の stat は凍結側の回収コンテキストのもの: 一時的な失敗では保持を拒否すべきで、確認なしに回収してはならない。
           statFault.failNextWith = 'EIO';
         }
         releaseDecode!();
         await frozenRead;
         // The current index survives the refused retention.
+        // 現在のインデックスは、拒否された保持処理の後も生き残る。
         expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(2);
         expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
           physicalBytes + liveTotal,
@@ -5961,6 +6547,10 @@ describe('SessionTranscriptReader', () => {
         // The frozen cursor now lies beyond the truncated file: the door
         // guard rejects it (the first frozen read passed its guard before
         // the truncation, which is why its retention accounting ran).
+        //
+        // 日本語
+        // 凍結カーソルは切り詰め後のファイル末尾を越えているので、入口のガードがそれを拒否する
+        // （最初の凍結読み取りは切り詰め前にガードを通過したので、その保持の計上が実行された）。
         await expect(
           readAfter(reader, oldState, { limit: 1 }),
         ).rejects.toMatchObject({
@@ -5972,6 +6562,7 @@ describe('SessionTranscriptReader', () => {
     },
   );
 
+  // 【補足】本文の保持が拒否されても、復元時に customTitle と titleSource（タイトルとその出所）を保つこと（R12-1）。
   it('preserves customTitle and titleSource on restore when projection body retention is refused (R12-1)', async () => {
     const bigText = 'x'.repeat(256 * 1024);
     const { authority } = await openManagedFixture([
@@ -5987,6 +6578,10 @@ describe('SessionTranscriptReader', () => {
       // Room for the physical index only: the decoded bodies do not fit
       // either class, so accountManagedProjection refuses body retention and
       // deletes the bodies from managedProjections.
+      //
+      // 日本語
+      // 物理インデックス分の余地のみ: デコードした本文はどちらの区分にも収まらないので、accountManagedProjection は
+      // 本文の保持を拒否し、managedProjections から本文を削除する。
       setSessionTranscriptIndexCacheMaxBytesForTest(physicalBytes + 1024);
       setSessionTranscriptIndexCacheOversizedMaxBytesForTest(1);
       projectionReads.titleInfo = {
@@ -6013,6 +6608,9 @@ describe('SessionTranscriptReader', () => {
       });
       // offerFreshIndexToCache admitted the physical index and refused the
       // oversized bodies.
+      //
+      // 日本語
+      // offerFreshIndexToCache は物理インデックスを受け入れ、大きすぎる本文は拒否した。
       expect(getSessionTranscriptIndexCacheStatsForTest().byteSize).toBe(
         physicalBytes,
       );
@@ -6023,6 +6621,11 @@ describe('SessionTranscriptReader', () => {
       // Re-run against the cache-resident index instance (the exact R12-1
       // trace: readManagedRecords -> accountManagedProjection deletes from
       // managedProjections before readManagedRestoreProjection reads titleInfo).
+      //
+      // 日本語
+      // キャッシュに常駐するインデックスのインスタンスに対して再実行する（R12-1 の再現手順そのもの:
+      // readManagedRecords -> accountManagedProjection が、readManagedRestoreProjection が titleInfo を読む前に
+      // managedProjections から削除してしまう）。
       const second = await (
         reader as unknown as {
           readManagedRestoreProjection: (
@@ -6049,6 +6652,7 @@ describe('SessionTranscriptReader', () => {
     }
   });
 
+  // 【補足】保持しているプロジェクションのヒント情報も、キャッシュのバイト推定に含めることを検証する。
   it('accounts for retained projection hints in the cache byte estimate', async () => {
     const reader = newReader();
     const estimateFor = async (targetSessionId: string, suffix: string) => {
@@ -6099,11 +6703,17 @@ describe('SessionTranscriptReader', () => {
     // Background task ids are retained per record and counted; the Goal
     // context is not (its evidence hint only pre-built the removed checkpoint
     // windows), so an 8 KB goal id and turn id must not grow the cache.
+    //
+    // 日本語
+    // バックグラウンドタスク ID はレコードごとに保持され計上される。Goal のコンテキストは計上されない
+    // （その evidence ヒントは削除済みのチェックポイント窓を事前構築するためだけのものだった）ので、
+    // 8 KB の goal id と turn id でキャッシュが増えてはならない。
     const growth = longEstimate - shortEstimate;
     expect(growth).toBeGreaterThan(8 * 1024);
     expect(growth).toBeLessThan(40 * 1024);
   });
 
+  // 【補足】追い出された保留中の構築が、より新しいキャッシュエントリを上書きしないことを検証する。
   it('does not let an evicted pending build overwrite a newer cache entry', async () => {
     const initial = jsonLine(record('u1', null, 'hello'));
     const filePath = await writeRawTranscript(initial);
@@ -6136,6 +6746,7 @@ describe('SessionTranscriptReader', () => {
     await readsX1();
   });
 
+  // 【補足】新しい cold プロジェクションが、キャッシュ済みの保留中構築を置き換えないことを検証する。
   it('does not let a fresh cold projection replace a cached pending build', async () => {
     const filePath = await writeRecords(chain('hello', 'reply'));
     let buildCount = 0;
@@ -6174,6 +6785,7 @@ describe('SessionTranscriptReader', () => {
     ).toBeGreaterThan(0);
   });
 
+  // 【補足】32 セッション分キャッシュした後は、最も長く使われていない（LRU）インデックスを追い出すことを検証する。
   it('evicts the least-recently-used index after 32 cached sessions', async () => {
     const reader = newReader();
     for (let index = 0; index < 33; index++) {
@@ -6189,16 +6801,19 @@ describe('SessionTranscriptReader', () => {
     expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(32);
   });
 
+  // 【補足】パスのようなセッション ID（../ など）は、トランスクリプトパスを組み立てる前に拒否する（パストラバーサル対策）。
   it('rejects path-like session ids before building a transcript path', async () => {
     await expect(newReader().readPage('../escape')).rejects.toMatchObject({
       code: 'ENOENT',
     });
   });
 
+  // 【補足】有効なセッション ID でもトランスクリプトファイルがなければ ENOENT を返すことを検証する。
   it('returns ENOENT for a valid session id without a transcript file', async () => {
     await expect(readPage()).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】別のセッションのレコードが選ばれた場合は拒否することを検証する。
   it('rejects selected records from a different session', async () => {
     await writeRecords([
       record('u1', null, 'local'),
@@ -6207,6 +6822,7 @@ describe('SessionTranscriptReader', () => {
     await rejectsWith(readPage(), Unavailable);
   });
 
+  // 【補足】どの利用者も選ばない場合でも、死んだ枝にある他セッションのメタデータは拒否することを検証する。
   it('rejects foreign dead-branch metadata even when no consumer selects it', async () => {
     await writeRecords([
       ...chain('local', 'local reply'),
@@ -6223,6 +6839,7 @@ describe('SessionTranscriptReader', () => {
     await rejectsWith(coldProjection(), Unavailable);
   });
 
+  // 【補足】改ざんされたカーソルのスナップショットは、キャッシュを引く前に拒否することを検証する。
   it('rejects tampered cursor snapshots before cache lookup', async () => {
     const { reader, state } = await firstPage('hello', 'reply', 'next');
     const tampered = forgeToken(encodeCursor(state), (decoded) => ({
@@ -6237,6 +6854,10 @@ describe('SessionTranscriptReader', () => {
 
   // Regression: an in-place rewrite that keeps the inode AND byte length must
   // not be masked by the index cache (cache key includes the file mtime).
+  //
+  // 日本語
+  // 回帰テスト: inode とバイト長の両方を保つインプレース書き換えが、インデックスキャッシュに
+  // 隠されてはならない（キャッシュキーにはファイルの mtime が含まれる）。
   it('reflects an in-place same-size rewrite once the mtime advances', async () => {
     const mk = (uuid: string, parentUuid: string | null): ChatRecord => ({
       uuid,
@@ -6258,6 +6879,7 @@ describe('SessionTranscriptReader', () => {
     expect(await readAll()).toEqual(['11111111', '22222222']);
 
     // Same inode, identical byte length (8-char uuids), new content + mtime.
+    // 同じ inode、同じバイト長（8 文字の uuid）で、内容と mtime だけが新しい。
     await fs.writeFile(
       filePath,
       [mk('33333333', null), mk('44444444', '33333333')]
@@ -6270,7 +6892,11 @@ describe('SessionTranscriptReader', () => {
     expect(await readAll()).toEqual(['33333333', '44444444']);
   });
 
+  // 【補足】ページ境界とターン開始の端のケース群。後方ページングでは、ページの先頭をユーザーターンの開始に揃える
+  // （alignment）・ツール呼び出しと結果のペアを分断しない（pair extension）という 2 つの調整を行う。
+  // どちらもページを際限なく膨らませないよう、件数・バイト数の上限付きで行われることを検証する。
   describe('boundary and turn-start edge cases', () => {
+    // 【補足】limit がターン境界にぴったり一致する場合、ちょうどそこで切ることを検証する。
     it('makes exact turn-boundary cuts when limit aligns perfectly', async () => {
       await writeRecords(chain(...TWO_TURNS));
       const first = await readPage({ beforeRecordId: 'u2', limit: 2 });
@@ -6278,6 +6904,7 @@ describe('SessionTranscriptReader', () => {
       expect(first.nextCursorState).toBeUndefined();
     });
 
+    // 【補足】beforeRecordId が assistant レコードでも、後方の境界を見つけられることを検証する。
     it('discovers backward boundary when beforeRecordId is an assistant record', async () => {
       await writeRecords(chain(...TWO_TURNS));
       const page = await readPage({ beforeRecordId: 'a2', limit: 2 });
@@ -6286,6 +6913,7 @@ describe('SessionTranscriptReader', () => {
       expect(page.hasMore).toBe(true);
     });
 
+    // 【補足】通常のユーザーターン開始がないレコード列でも後方へページングできることを検証する。
     it('pages backward through records without a normal user turn start', async () => {
       await writeRecords([
         record('a1', null, 'orphan assistant reply'),
@@ -6296,16 +6924,24 @@ describe('SessionTranscriptReader', () => {
       expectPage(page, ['a1'], false);
     });
 
+    // 【補足】1 つの長いターンの中では後方ページの大きさを制限しつつ、連続ページングで先頭まで到達できること。
     it('bounds backward pages inside a single long turn and still chains to the start', async () => {
       // One prompt then one long in-flight turn (the concurrent /review
       // shape): the only turn start is the file head, so alignment must NOT
       // expand every backward page to the whole transcript.
+      //
+      // 日本語
+      // 1 つのプロンプトの後に、進行中の長い 1 ターンが続く（並行 /review の形）。ターン開始はファイル先頭にしかないので、
+      // 境界揃えで後方ページを毎回トランスクリプト全体まで広げてはならない。
       await writeRecords(longTurn(300, (i) => `step ${i}`));
       const reader = newReader();
       const first = await reader.readPage(sessionId, { ...BACK, limit: 50 });
 
       // No turn boundary is reachable, so the page stays the requested
       // window (`limit` records, not `2 * limit`).
+      //
+      // 日本語
+      // 到達できるターン境界がないので、ページは要求した範囲のまま（`2 * limit` ではなく `limit` 件）。
       expect(first.records.length).toBe(50);
       expect(first.records.at(-1)?.uuid).toBe('a300');
       expect(first.records.at(0)?.uuid).toBe('a251');
@@ -6322,19 +6958,29 @@ describe('SessionTranscriptReader', () => {
       expect(seen.has('u1')).toBe(true);
     });
 
+    // 【補足】1 つの長いターンで、ターン方向への拡張をバイト予算で制限することを検証する。
     it('bounds backward turn expansion under a byte budget in a single long turn', async () => {
       await writeRecords(longTurn(150, () => `x`.repeat(2000)));
       const page = await readPage({ ...BACK, limit: 50, maxBytes: 5000 });
       // Budget stops selection two records from the tail; alignment must
       // not drag the page headward once unreachable in the expansion budget.
+      //
+      // 日本語
+      // 予算により末尾から 2 件の所で選択が止まる。拡張予算内で到達できない場合、境界揃えでページを先頭側へ引きずってはならない。
       expectPage(page, ['a149', 'a150'], true);
     });
 
+    // 【補足】ターン境界揃えの拡張を、ハードなバイト上限で頭打ちにすることを検証する。
     it('caps turn-alignment expansion at the hard byte ceiling', async () => {
       // maxBytes exceeds half the (test-only) ceiling, so the expansion
       // budget is the ceiling, not 2 * maxBytes: the ~56 KB turn fits 64 KB
       // but not 48 KB, so alignment keeps the bounded selection. Dropping the
       // clamp (or ignoring the override) would admit the whole turn (fails u1).
+      //
+      // 日本語
+      // maxBytes が（テスト用の）上限の半分を超えるので、拡張予算は 2 * maxBytes ではなく上限値になる:
+      // 約 56 KB のターンは 64 KB には収まるが 48 KB には収まらないので、境界揃えは制限された選択を維持する。
+      // 頭打ちを外す（または上書き値を無視する）と、ターン全体が採用されてしまう（u1 の検証が失敗する）。
       setSessionTranscriptExpandedPageBytesForTest(48 * 1024);
       const records = longTurn(20, () => 'x'.repeat(2560));
       await writeRecords(records);
@@ -6354,6 +7000,9 @@ describe('SessionTranscriptReader', () => {
 
       // Chaining still reaches the turn start: once the remaining turn fits
       // the expansion budget, alignment admits it whole.
+      //
+      // 日本語
+      // 連続ページングでもターン開始には到達する: 残りのターンが拡張予算に収まれば、境界揃えでまとめて採用する。
       const seen = await chainBackward(
         reader,
         page,
@@ -6364,10 +7013,15 @@ describe('SessionTranscriptReader', () => {
       expect(seen.has('u1')).toBe(true);
     });
 
+    // 【補足】連続した後方ページが、バイト予算の一定倍数内に収まることを検証する。
     it('keeps chained backward pages within a bounded multiple of the byte budget', async () => {
       // Expansion is capped at a bounded multiple of maxBytes, not at the
       // hard ceiling: with the nominal route budget a chained page must not
       // balloon straight to the ceiling (the clamp is tested above).
+      //
+      // 日本語
+      // 拡張はハード上限ではなく、maxBytes の一定倍数で頭打ちになる: 通常のルート予算では、連続ページが
+      // 一気に上限まで膨らんではならない（頭打ち自体は上のテストで検証済み）。
       await writeRecords(longTurn(60, () => 'x'.repeat(3 * 1024)));
       const maxBytes = 16 * 1024;
       const reader = newReader();
@@ -6384,6 +7038,7 @@ describe('SessionTranscriptReader', () => {
         pages += 1;
         expect(page.records.length).toBeGreaterThan(0);
         // Selection respects maxBytes; alignment adds at most one budget.
+        // 選択は maxBytes を守り、境界揃えで加わるのは最大でも予算 1 つ分。
         const pageBytes = jsonBytes(...page.records);
         expect(pageBytes).toBeLessThanOrEqual(2 * maxBytes + 4 * 1024);
         boundary = page.hasMore ? page.records.at(0)?.uuid : undefined;
@@ -6391,7 +7046,7 @@ describe('SessionTranscriptReader', () => {
       } while (boundary !== undefined);
     });
 
-    /** A call whose results straddle one interjecting record. */
+    /** A call whose results straddle one interjecting record. （1 つの割り込みレコードをはさんで結果が分かれている呼び出し） */
     const splitPair = (uuid: string, text: string, subtype: string) => [
       record('u1', null, 'prompt'),
       record('af0', 'u1', 'filler'),
@@ -6402,17 +7057,27 @@ describe('SessionTranscriptReader', () => {
       record('af1', 'ar1', 'filler'),
     ];
 
+    // 【補足】ターン途中の user レコード（通知・cron・ゴール）を通り過ぎて、結果を所有する呼び出しまで遡ることを検証する。
     it('walks past mid-turn user records to the owning call', async () => {
       // notification, cron and goal_runtime records persist mid-turn as
       // user-role records that start no turn and own no results, so pair
       // extension must pass through them like realtime records instead of
       // starting the page on an orphan result.
+      //
+      // 日本語
+      // notification・cron・goal_runtime のレコードは、ターンを始めず結果も所有しない user ロールのレコードとして
+      // ターン途中に永続化される。そのためペア拡張は realtime レコードと同様にそれらを通過しなければならず、
+      // 孤立した結果（orphan result）からページを始めてはならない。
       const subtypes = ['notification', 'cron', 'goal_runtime'] as const;
       for (const [variant, subtype] of subtypes.entries()) {
         const targetSessionId = `550e8400-e29b-41d4-a716-44665544000${variant}`;
         const records = splitPair('usyn', 'interjection', subtype);
         // A distinct session per variant: rewriting one file in place can
         // keep the inode and byte length, which the index cache keys on.
+        //
+        // 日本語
+        // バリエーションごとに別セッションを使う: 1 つのファイルをインプレースで書き換えると、インデックスキャッシュの
+        // キーである inode とバイト長が変わらないことがあるため。
         await writeRecords(
           records.map((item) => ({ ...item, sessionId: targetSessionId })),
           targetSessionId,
@@ -6434,11 +7099,17 @@ describe('SessionTranscriptReader', () => {
       }
     });
 
+    // 【補足】1 件の tool_result がバイト予算を超えても、それを所有する呼び出しまでページを広げることを検証する。
     it('extends to the owning call when one tool_result exceeds the byte budget', async () => {
       // A tool_result over 2 * maxBytes is force-taken (always-take-one
       // rule). Pair extension must budget only the records it adds, or that
       // result fails the check by construction and the page starts on an
       // orphan (replaying the successful call as failed "result missing").
+      //
+      // 日本語
+      // 2 * maxBytes を超える tool_result は強制的に採用される（必ず 1 件は採るルール）。ペア拡張では自身が追加する
+      // レコードだけを予算計上しなければならない。そうしないと、その結果は構造上チェックに失敗し、ページが孤立した結果から
+      // 始まってしまう（成功した呼び出しが「結果なし」の失敗として再生される）。
       await writeRecords([
         record('u1', null, 'prompt'),
         toolCallRecord('ac1', 'u1', 'call-1'),
@@ -6454,11 +7125,17 @@ describe('SessionTranscriptReader', () => {
       expect(page.hasMore).toBe(true);
     });
 
+    // 【補足】所有する呼び出し自体が拡張予算を超えても、呼び出しと結果のペアを一緒に保つことを検証する。
     it('keeps the pair together when the owning call exceeds the expansion budget', async () => {
       // The owner can itself exceed the expansion budget (one write_file call
       // with a large body). Pair extension exempts the force-joined owner as
       // the selection loop exempts its forced first record, instead of
       // splitting the pair and replaying the call as failed ("result missing").
+      //
+      // 日本語
+      // 所有する呼び出し自体が拡張予算を超えることがある（大きな本文を持つ write_file 呼び出しなど）。ペア拡張は、
+      // 選択ループが強制採用した最初のレコードを免除するのと同様に、強制的に加えた所有者も免除する。
+      // ペアを分断して呼び出しを失敗（"result missing"）として再生するよりよい。
       await writeRecords([
         record('u1', null, 'prompt'),
         toolCallRecord('ac1', 'u1', 'call-1', 'write_file', {
@@ -6472,10 +7149,15 @@ describe('SessionTranscriptReader', () => {
       expect(page.hasMore).toBe(true);
     });
 
+    // 【補足】ツールのペアが分断されていなければ、後方ページを拡張しないことを検証する。
     it('does not expand a backward page when no tool pair is split', async () => {
       // With no orphaned tool_result in the selection, walking further down to
       // keep a call/result pair gains nothing (even though system records are
       // not page starts) and only inflates the page past `limit`.
+      //
+      // 日本語
+      // 選択内に孤立した tool_result がなければ、呼び出しと結果のペアを保つためにさらに遡っても得るものはなく
+      // （system レコードはページ開始にならないとしても）、ページを `limit` 以上に膨らませるだけである。
       await writeRecords([
         record('u0', null, 'prompt'),
         ...linear('a', 0, 9, 'u0', (i) => `step ${i}`),
@@ -6487,10 +7169,15 @@ describe('SessionTranscriptReader', () => {
       expectPage(page, ['sys1', 'a10', 'a11'], true);
     });
 
+    // 【補足】ペアがない場合、アンカーとなった realtime レコードを越えて遡らないことを検証する。
     it('does not walk past an anchored realtime record without a pair', async () => {
       // Alignment may legitimately anchor a page on a realtime user record.
       // With no orphaned tool_result the pair walk must not refuse it and
       // drag the page back to an earlier assistant, burning the window.
+      //
+      // 日本語
+      // 境界揃えによって realtime のユーザーレコードにページが固定されるのは正当である。孤立した tool_result がなければ、
+      // ペアの探索がそれを拒否してより前の assistant までページを引き戻し、範囲を無駄にしてはならない。
       const records = linear('af', 0, 9, null, (i) => `filler ${i}`);
       for (let i = 0; i < 3; i++) {
         const parent = i ? `art${i - 1}` : 'af9';
@@ -6509,10 +7196,15 @@ describe('SessionTranscriptReader', () => {
       expectPage(page, ['urt1', 'art1', 'urt2', 'art2'], true);
     });
 
+    // 【補足】最初のターンより前の先頭部分（システムレコードの並び）を取り込む量を制限することを検証する。
     it('bounds the leading prefix absorbed before the first turn', async () => {
       // Sessions can persist a long run of system records ahead of the first
       // turn. Aligning to the first turn must not absorb an arbitrarily long
       // leading prefix: worst case a page holds 3 * limit records.
+      //
+      // 日本語
+      // セッションは最初のターンより前に長いシステムレコードの並びを持つことがある。最初のターンへの境界揃えで、
+      // 任意の長さの先頭部分を取り込んではならない: 最悪でも 1 ページは 3 * limit 件。
       const records = [
         ...Array.from({ length: 200 }, (_, i) =>
           sys(`sys${i}`, i === 0 ? null : `sys${i - 1}`, 'ui_telemetry'),
@@ -6536,15 +7228,22 @@ describe('SessionTranscriptReader', () => {
       expectSkipLogged('turn expansion', 'record-budget');
 
       // Chaining still covers the whole leading prefix.
+      // 連続ページングでは先頭部分全体も網羅される。
       const seen = await chainBackward(reader, first, { limit: 10 }, 40);
       expect(seen.size).toBe(records.length);
     });
 
+    // 【補足】ツール呼び出しとその結果を同じ後方ページに保つことを、長いターン全体を連続ページングして検証する。
     it('keeps tool call/result pairs on the same backward page', async () => {
       // One long turn of tool calls and results; call 30 has two (parallel
       // batch), so page boundaries land mid-run on tool_result records.
       // Pages finalize independently, so a split pair would render the call
       // as failed on the older page and the result as an orphan on the newer.
+      //
+      // 日本語
+      // ツール呼び出しと結果からなる 1 つの長いターン。呼び出し 30 は結果を 2 つ持つ（並列バッチ）ので、ページ境界は
+      // tool_result の並びの途中に来る。ページは個別に確定するので、ペアが分断されると古いページでは呼び出しが失敗として、
+      // 新しいページでは結果が孤立として表示されてしまう。
       const records: ChatRecord[] = [record('u1', null, 'prompt')];
       const resultsByCall = new Map<string, string[]>();
       let parent = 'u1';
@@ -6584,6 +7283,7 @@ describe('SessionTranscriptReader', () => {
       let sawMidTurnCallStart = false;
       for (const pageRecords of pages) {
         // A page starting at a tool_result would replay it without its call.
+        // tool_result から始まるページは、呼び出しなしでその結果を再生してしまう。
         expect(pageRecords.at(0)?.type).not.toBe('tool_result');
         const pageUuids = new Set(uuids(pageRecords));
         for (const item of pageRecords) {
@@ -6604,6 +7304,10 @@ describe('SessionTranscriptReader', () => {
         // Symmetric end invariant: no page ends on a call whose results live
         // on the newer page (without a byte budget pair extension always
         // succeeds, so no accepted mid-pair edge exists).
+        //
+        // 日本語
+        // 対になる末尾の不変条件: 結果が新しいページにある呼び出しでページが終わることはない
+        // （バイト予算がなければペア拡張は常に成功するので、許容されるペア途中の境界は存在しない）。
         const lastResults = resultsByCall.get(pageRecords.at(-1)?.uuid ?? '');
         if (lastResults) {
           for (const resultUuid of lastResults) {
@@ -6613,6 +7317,9 @@ describe('SessionTranscriptReader', () => {
       }
       // The chain really exercised mid-turn page starts, not only
       // turn-aligned pages.
+      //
+      // 日本語
+      // この連続ページングでは、ターン境界に揃ったページだけでなく、ターン途中から始まるページも実際に発生した。
       expect(sawMidTurnCallStart).toBe(true);
 
       const flat = pages.flat();
@@ -6621,6 +7328,7 @@ describe('SessionTranscriptReader', () => {
       expect(flat.some((item) => item.uuid === 'u1')).toBe(true);
     });
 
+    // 【補足】バイト制限された後方ページを、結果を所有するツール呼び出しまで拡張することを検証する。
     it('extends a byte-limited backward page to the owning tool call', async () => {
       const records: ChatRecord[] = [record('u1', null, 'prompt')];
       for (let i = 1; i <= 3; i++) {
@@ -6632,6 +7340,9 @@ describe('SessionTranscriptReader', () => {
       await writeRecords(records);
       // Budget admits only the trailing tool_result; the page must still
       // extend to the owning call rather than split the pair.
+      //
+      // 日本語
+      // 予算は末尾の tool_result しか採れないが、ページはペアを分断せずに所有する呼び出しまで拡張しなければならない。
       const page = await readPage({
         ...BACK,
         limit: 2,
@@ -6640,11 +7351,16 @@ describe('SessionTranscriptReader', () => {
       expectPage(page, ['ac3', 'ar3'], true);
     });
 
+    // 【補足】選択範囲より数レコード下にある所有呼び出しまでページを拡張することを検証する。
     it('extends the page to an owning call several records below the selection', async () => {
       // A result run long enough that the natural selection starts mid-run: the
       // page must extend through the run to the owning call. limit 3 lands the
       // natural start on ar2; the owner sits exactly three records below, at
       // the edge of the one-window pair-extension budget.
+      //
+      // 日本語
+      // 結果の並びが長く、自然な選択が並びの途中から始まる: ページは並びを通って所有する呼び出しまで拡張する必要がある。
+      // limit 3 では自然な開始位置が ar2 になり、所有者はちょうど 3 件下、つまりペア拡張予算 1 窓分の端にある。
       await writeRecords(callWithResults(5));
       const page = await readPage({ ...BACK, limit: 3 });
       expect(uuids(page.records)).toEqual([
@@ -6659,11 +7375,17 @@ describe('SessionTranscriptReader', () => {
       expect(page.hasMore).toBe(true);
     });
 
+    // 【補足】間に挟まった realtime レコードを通過して、所有する呼び出しまで遡ることを検証する。
     it('walks past interleaved realtime records to the owning call', async () => {
       // Realtime records persist at wall-clock time and can land between a
       // call and its results; owning none, pair extension must pass through.
       // limit 3 lands the natural start on the realtime record; the owner
       // sits three records below, at the one-window pair-extension edge.
+      //
+      // 日本語
+      // realtime レコードは実時間で永続化されるので、呼び出しと結果の間に入ることがある。結果を所有しないので
+      // ペア拡張は通過しなければならない。limit 3 では自然な開始位置が realtime レコードになり、
+      // 所有者は 3 件下、ペア拡張 1 窓分の端にある。
       await writeRecords(
         splitPair('a-live', 'live interjection', 'realtime_message'),
       );
@@ -6679,11 +7401,17 @@ describe('SessionTranscriptReader', () => {
       expect(page.hasMore).toBe(true);
     });
 
+    // 【補足】大きな結果の並列バッチでは、ペア拡張をバイト予算で頭打ちにすることを検証する。
     it('caps pair extension at the byte budget for a large result batch', async () => {
       // A long turn ending in a parallel batch of large results owned by one
       // call. The budget stops selection mid-batch; extending to the owner
       // would balloon the page toward the route's hard response cap, so the
       // bounded selection stands and chaining continues mid-batch.
+      //
+      // 日本語
+      // 1 つの呼び出しが所有する大きな結果の並列バッチで終わる長いターン。予算によりバッチの途中で選択が止まる。
+      // 所有者まで拡張するとページがルートのハードな応答上限近くまで膨らむので、制限された選択を維持し、
+      // 連続ページングはバッチの途中から続ける。
       const records = [
         record('u1', null, 'prompt'),
         ...linear('af', 1, 150, 'u1', (i) => `step ${i}`),
@@ -6698,11 +7426,18 @@ describe('SessionTranscriptReader', () => {
       // The budget admits two large results; the 49-record extension to the
       // owning call does not fit one extra budget, so the page stays at the
       // bounded (mid-batch) selection instead of 51 records.
+      //
+      // 日本語
+      // 予算は大きな結果を 2 件採れる。所有する呼び出しまでの 49 件の拡張は追加予算 1 つ分に収まらないので、
+      // ページは 51 件ではなく制限された（バッチ途中の）選択のままになる。
       expectPage(page, ['ar48', 'ar49'], true);
       expectSkipLogged('pair extension', 'byte-budget');
 
       // Under the same budget every chained page stays bounded, chaining
       // terminates, and the full record set is covered exactly once.
+      //
+      // 日本語
+      // 同じ予算で、連続ページはすべて制限内に収まり、連続ページングは終了し、全レコードがちょうど 1 回ずつ網羅される。
       const seen = await chainBackward(reader, page, options, 40, (next) => {
         expect(next.records.length).toBeGreaterThan(0);
         expect(next.records.length).toBeLessThanOrEqual(200);
@@ -6711,10 +7446,15 @@ describe('SessionTranscriptReader', () => {
       expect(seen.has('u1')).toBe(true);
     });
 
+    // 【補足】長い tool_result の並びに対して、ペア拡張を頭打ちにすることを検証する。
     it('caps pair extension for a long tool_result run', async () => {
       // One call owning a long result run (a persisted parallel batch): the
       // walk toward the owner must stay bounded instead of absorbing the
       // run, and chaining must still reach the owner and the turn start.
+      //
+      // 日本語
+      // 長い結果の並び（永続化された並列バッチ）を所有する 1 つの呼び出し: 所有者へ向かう探索は並びを取り込まず
+      // 制限内に留まり、それでも連続ページングで所有者とターン開始に到達しなければならない。
       const records = callWithResults(400);
       await writeRecords(records);
       const reader = newReader();
@@ -6723,6 +7463,9 @@ describe('SessionTranscriptReader', () => {
       expect(first.records.length).toBeLessThanOrEqual(100);
       // The owner lies below the expansion budget, so the bounded selection
       // stands and the page starts mid-run on a tool_result record.
+      //
+      // 日本語
+      // 所有者は拡張予算より下にあるので、制限された選択を維持し、ページは並びの途中の tool_result から始まる。
       expect(first.records.at(0)?.type).toBe('tool_result');
       expect(first.records.at(-1)?.uuid).toBe('ar399');
       expect(first.hasMore).toBe(true);
@@ -6730,6 +7473,9 @@ describe('SessionTranscriptReader', () => {
 
       // Contract bound per page: requested window + one alignment window +
       // one pair-extension window (the page absorbing the owning call).
+      //
+      // 日本語
+      // ページごとの契約上の上限: 要求された範囲 + 境界揃え 1 窓分 + ペア拡張 1 窓分（所有する呼び出しを取り込むページ）。
       const seen = await chainBackward(
         reader,
         first,
@@ -6742,11 +7488,15 @@ describe('SessionTranscriptReader', () => {
       expect(seen.has('u1')).toBe(true);
     });
 
+    // 【補足】長い tool_result の並びに対して、バイト制限されたページが制限内に留まることを検証する。
     it('keeps a byte-limited page bounded against a long tool_result run', async () => {
       await writeRecords(callWithResults(400));
       const page = await readPage({ ...BACK, limit: 50, maxBytes: 5000 });
       // The budget admits only a few records; pair extension must not drag
       // the page back through the 400-record run toward the owning call.
+      //
+      // 日本語
+      // 予算は数件しか採れない。ペア拡張は 400 件の並びを通って所有する呼び出しまでページを引きずってはならない。
       expect(page.records.length).toBeGreaterThan(0);
       expect(page.records.length).toBeLessThanOrEqual(100);
       expect(page.records.at(0)?.type).toBe('tool_result');
@@ -6755,7 +7505,11 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】ターンナビゲーション（readTurnIndexPage）の検証群。UI のターン一覧（各ターンへのジャンプ）用インデックスで、
+  // スナップショット（snapshot トークン）を使うと追記後も安定したページを返す。
+  // atRecordId + snapshot で特定ターンにアンカーしたページ読み取り（anchorPage）も検証する。
   describe('turn navigation', () => {
+    // 【補足】ターン結果（turn_result）システムレコード。どのプロンプト（promptId）のターンが完了したかを表す。
     const turnResult = (uuid: string, parentUuid: string, promptId: string) =>
       sys(uuid, parentUuid, 'turn_result', {
         promptId,
@@ -6763,7 +7517,7 @@ describe('SessionTranscriptReader', () => {
         endedAt: RECORD_BASE_MS,
       });
 
-    /** A tool call (a1), a scheduled turn (uc1) inside it, and the result. */
+    /** A tool call (a1), a scheduled turn (uc1) inside it, and the result. （ツール呼び出し（a1）、その中のスケジュール実行ターン（uc1）、そして結果） */
     const scheduledInsideCall = (callParent: string) => [
       toolCallRecord('a1', callParent, 'call-1'),
       sub('uc1', 'a1', 'model schedule payload', 'cron', {
@@ -6772,7 +7526,7 @@ describe('SessionTranscriptReader', () => {
       toolResultRecord('r1', 'uc1', 'call-1'),
     ];
 
-    /** Writes `records` and reads the page anchored at `atRecordId`. */
+    /** Writes `records` and reads the page anchored at `atRecordId`. （`records` を書き込み、`atRecordId` にアンカーしたページを読む） */
     async function anchorPage(
       records: ChatRecord[],
       atRecordId: string,
@@ -6789,6 +7543,7 @@ describe('SessionTranscriptReader', () => {
       return { reader, page };
     }
 
+    // 【補足】ターン結果が記録される前でも、受け付け済みプロンプトの識別子（daemonPromptId）を公開することを検証する。
     it('exposes the admitted prompt identity before a turn result is recorded', async () => {
       await writeRecords([
         {
@@ -6804,6 +7559,7 @@ describe('SessionTranscriptReader', () => {
       });
     });
 
+    // 【補足】疎な（一部だけの）安定ページを構築し、公開用プレビューだけを投影する（制御用テキストや内部情報を出さない）こと。
     it('builds stable sparse pages and projects only public previews', async () => {
       const attachmentToken = '@attachment:///file-1';
       await writeRecords([
@@ -6899,6 +7655,7 @@ describe('SessionTranscriptReader', () => {
       expect(head.turns[1]).not.toHaveProperty('promptId');
     });
 
+    // 【補足】追記やキャッシュなしの再構築の後も、スナップショットが安定していることを検証する。
     it('keeps snapshots stable after append and a cold-cache rebuild', async () => {
       const filePath = await writeRecords(
         chain('first', 'answer one', 'second', 'answer two'),
@@ -6937,6 +7694,7 @@ describe('SessionTranscriptReader', () => {
       );
     });
 
+    // 【補足】凍結スナップショット内で、アンカーしたページから前方へ続けて読めることを検証する。
     it('continues forward from an anchored page inside the frozen snapshot', async () => {
       const { reader, page: anchored } = await anchorPage(
         chain(
@@ -6959,6 +7717,7 @@ describe('SessionTranscriptReader', () => {
       expectPage(continued, ['u3', 'a3'], false);
     });
 
+    // 【補足】矛盾するスナップショット付きトランスクリプトアンカーを拒否することを検証する。
     it('rejects conflicting snapshot-bound transcript anchors', async () => {
       await writeRecords(chain('first', 'answer one', 'second'));
       const reader = newReader();
@@ -6973,6 +7732,7 @@ describe('SessionTranscriptReader', () => {
       await read({ snapshot });
     });
 
+    // 【補足】別セッション向けに発行されたスナップショットは拒否する。
     it('rejects snapshots minted for another session', async () => {
       await writeRecords(chain('first', 'answer one'));
       const reader = newReader();
@@ -6996,6 +7756,7 @@ describe('SessionTranscriptReader', () => {
       );
     });
 
+    // 【補足】アンカーしたスケジュール実行ターンを、安全な再生境界まで拡張することを検証する。
     it('expands an anchored scheduled turn to a safe replay boundary', async () => {
       const { page: anchored } = await anchorPage(
         [record('u1', null, 'first prompt'), ...scheduledInsideCall('u1')],
@@ -7007,6 +7768,7 @@ describe('SessionTranscriptReader', () => {
       expect(anchored.hasOlder).toBe(true);
     });
 
+    // 【補足】安全な拡張が予算を超える場合、アンカーしたページを制限内に収めることを検証する。
     it('keeps an anchored page bounded when safe expansion exceeds its budget', async () => {
       setSessionTranscriptExpandedPageBytesForTest(1);
       const { page: anchored } = await anchorPage(
@@ -7019,6 +7781,7 @@ describe('SessionTranscriptReader', () => {
       expect(anchored.hasOlder).toBe(true);
     });
 
+    // 【補足】境界の拡張がファイル先頭に達したら、より古いレコードはない（hasMore: false）と報告する。
     it('reports no older records when boundary expansion reaches file head', async () => {
       const { page: anchored } = await anchorPage(
         scheduledInsideCall('u0'),
@@ -7029,6 +7792,7 @@ describe('SessionTranscriptReader', () => {
       expect(anchored.hasOlder).toBe(false);
     });
 
+    // 【補足】空の凍結スナップショットをサポートし、改ざんは拒否することを検証する。
     it('supports an empty frozen snapshot and rejects tampering', async () => {
       await writeRawTranscript('');
       const reader = newReader();
@@ -7048,6 +7812,7 @@ describe('SessionTranscriptReader', () => {
       await readIndex({ snapshot: page.snapshot, start: 1 });
     });
 
+    // 【補足】葉（leaf）が置き換えられた後は、凍結されたターンインデックスのスナップショットを拒否する。
     it('rejects a frozen turn-index snapshot after its leaf is replaced', async () => {
       const filePath = await writeRecords(chain('first', 'answer one'));
       const reader = newReader();
@@ -7065,6 +7830,7 @@ describe('SessionTranscriptReader', () => {
       );
     });
 
+    // 【補足】ナビゲーションのラベルと詳細は、Unicode コードポイント単位で切り詰める（サロゲートペアを壊さない）。
     it('caps navigation labels and details by Unicode code points', async () => {
       await writeRecords(chain('🧭'.repeat(200), '🧩'.repeat(300)));
       const turn = (await turnIndex()).turns[0]!;
@@ -7074,6 +7840,7 @@ describe('SessionTranscriptReader', () => {
       expect(turn.detail?.endsWith('…')).toBe(true);
     });
 
+    // 【補足】断片化された制御専用の user レコードをナビゲーション項目にしないことを検証する。
     it('does not turn a fragmented control-only user record into navigation', async () => {
       await writeRecords([
         { ...record('u1', null, ''), message: content('user') },
@@ -7090,6 +7857,7 @@ describe('SessionTranscriptReader', () => {
       ]);
     });
 
+    // 【補足】混在した表示ラベルから、制御コンテキストの部分を除くことを検証する。
     it('omits control-context parts from a mixed visible label', async () => {
       await writeRecords([
         {
@@ -7108,6 +7876,7 @@ describe('SessionTranscriptReader', () => {
       expect(JSON.stringify(page.turns)).not.toContain('private context');
     });
 
+    // 【補足】制御専用の表示テキストをナビゲーションに使わないことを検証する。
     it('does not use control-only display text as navigation', async () => {
       const context = controlContext('private context');
       await writeRecords([
@@ -7120,6 +7889,7 @@ describe('SessionTranscriptReader', () => {
       expect((await turnIndex()).turns).toEqual([]);
     });
 
+    // 【補足】表示メタデータを持たない生成済み添付トークン（@attachment:///...）を省くことを検証する。
     it('omits generated attachment tokens without display metadata', async () => {
       const token = '@attachment:///file-1';
       await writeRecords([
@@ -7145,7 +7915,17 @@ describe('SessionTranscriptReader', () => {
     });
   });
 
+  // 【補足】#17889 で導入された性能改善の検証群:
+  // - プロンプト時刻サイドカー（<sessionId>.prompt-time.json）: 最後のユーザー発話時刻をディスクに保存し、
+  //   再起動後もフルスキャンなしで返す（sidecar_exact）。追記分だけ読む（sidecar_tail）。
+  // - 軽量スキャン（lightweight_scan）: 完全なインデックスを作らずに時刻だけを求める走査。
+  // - 並行数ゲート（セマフォ）: プロセス全体で同時に走る cold 構築の数を制限する。
+  // - 中断（AbortSignal）: 待機者がいなくなった走査を早期に止める。
+  // - 増分インデックス: 追記時にインデックスを先頭から作り直さず、続きだけ拡張する。
+  // サイドカーの再利用条件（サイズ・prefixSha256・prefixUuidBloom など）が崩れたら必ず安全なスキャンへ戻ることが要点。
   describe('prompt-time sidecar, lightweight scan, concurrency gate, abort, and incremental index (#17889)', () => {
+    // 【補足】cold なプロンプト時刻読み取りでは完全なインデックス構築を 0 回に抑え（軽量スキャン）、
+    // 再起動（メモリキャッシュ消去）後はサイドカーで即答（sidecar_exact）することを検証する。
     it('uses lightweight scan (zero full index builds) on cold prompt read and hits sidecar_exact after restart', async () => {
       const u1 = record('u1', null, 'hello');
       const a1 = record('a1', u1.uuid, 'reply');
@@ -7176,6 +7956,7 @@ describe('SessionTranscriptReader', () => {
       await expect(fs.stat(sidecarPath)).resolves.toBeDefined();
 
       // Simulate daemon restart by clearing all in-memory caches while keeping disk sidecar.
+      // デーモンの再起動を模擬するため、ディスク上のサイドカーは残したままメモリ上のキャッシュをすべて消す。
       resetSessionTranscriptIndexCacheForTest();
       const postRestartBuilds: TranscriptIndexBuildModeEvent[] = [];
       const postRestartScans: PromptTimeScanModeEvent[] = [];
@@ -7203,6 +7984,8 @@ describe('SessionTranscriptReader', () => {
       ]);
     });
 
+    // 【補足】線形な追記では永続サイドカーのオフセットから末尾だけを読み（tail-extend）、巻き戻しや壊れたサイドカーでは
+    // 安全に軽量スキャンへ戻ることを、様々な改ざん・重複 UUID のケースで検証する。
     it('tail-extends from the persisted sidecar offset on linear appends and falls back cleanly on rewind or corrupt sidecar', async () => {
       const u1 = record('u1', null, 'first question');
       const a1 = record('a1', u1.uuid, 'first answer');
@@ -7214,6 +7997,7 @@ describe('SessionTranscriptReader', () => {
       );
 
       // Append an assistant turn and clear memory caches -> must scan ONLY from prefixSize1.
+      // assistant ターンを追記してメモリキャッシュを消す -> prefixSize1 から先だけを走査しなければならない。
       const a2 = record('a2', a1.uuid, 'follow-up assistant note');
       await appendRecords(file, a2);
       const prefixSize2 = (await fs.stat(file)).size;
@@ -7234,6 +8018,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // Append a new user prompt and clear memory caches -> must tail-extend from prefixSize2 and return u2.
+      // 新しいユーザープロンプトを追記してメモリキャッシュを消す -> prefixSize2 から末尾拡張し、u2 を返さなければならない。
       const u2 = record('u2', a2.uuid, 'second question');
       await appendRecords(file, u2);
       const prefixSize3 = (await fs.stat(file)).size;
@@ -7254,6 +8039,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // Append a non-linear rewind jumping back to a1 (dropping u2 from active chain) -> must fall back to lightweight_scan and return u1.
+      // a1 へ戻る非線形な巻き戻し（u2 がアクティブな鎖から外れる）を追記 -> 軽量スキャンに戻り u1 を返さなければならない。
       const r1: ChatRecord = {
         ...record('r1', a1.uuid, 'rewound'),
         type: 'system',
@@ -7276,6 +8062,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // Corrupt sidecar must fail closed to lightweight_scan.
+      // 壊れたサイドカーは安全側に失敗し、軽量スキャンに戻らなければならない。
       const sidecarPath = sessionPromptTimeSidecarPath(
         path.dirname(file),
         sessionId,
@@ -7297,6 +8084,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // In-place rewrite with different prefix + extra newline on the same inode must fail prefixSha256 check and fall back to lightweight_scan.
+      // 同じ inode で先頭部分を変え改行を 1 つ足すインプレース書き換えは、prefixSha256 の検査に失敗して軽量スキャンへ戻らなければならない。
       const prevSize = (await fs.stat(file)).size;
       const rewritten = {
         ...record('u-rewritten', null, 'rewritten prompt'),
@@ -7304,6 +8092,7 @@ describe('SessionTranscriptReader', () => {
       };
       const rewrittenLine = `${JSON.stringify(rewritten)}\n`;
       // Pad with spaces before the newline at prevSize - 1 so byte prevSize - 1 is STILL '\n', then append another blank line.
+      // prevSize - 1 の改行の前に空白を詰めて、prevSize - 1 バイト目が依然 '\n' であるようにし、さらに空行を 1 つ追記する。
       const paddedPrefix =
         rewrittenLine.length < prevSize
           ? `${rewrittenLine}${' '.repeat(prevSize - rewrittenLine.length - 1)}\n`
@@ -7327,6 +8116,11 @@ describe('SessionTranscriptReader', () => {
       // Duplicate UUID aliasing an earlier non-leaf prefix record (dupdemo / adv-c5)
       // must be caught by prefixUuidBloom and fall back to lightweight_scan,
       // returning the first-wins original timestamp rather than the duplicate's.
+      //
+      // 日本語
+      // より前の（葉でない）先頭部分レコードと同じ UUID を持つ重複（dupdemo / adv-c5）は prefixUuidBloom
+      // （Bloom フィルター: 「含まれるかもしれない」を高速判定する確率的データ構造）で検出され、軽量スキャンへ戻り、
+      // 重複側ではなく「先勝ち」の元のタイムスタンプを返さなければならない。
       const p1 = {
         ...record('dup-u1', null, 'original prompt'),
         timestamp: '2026-01-01T00:00:00.000Z',
@@ -7373,12 +8167,14 @@ describe('SessionTranscriptReader', () => {
         }),
       ]);
       // Explicitly verify parity against a cold read with the sidecar deleted.
+      // サイドカーを削除した cold 読み取りと結果が一致することも明示的に確認する。
       await fs.rm(sidecarPath, { force: true });
       resetSessionTranscriptIndexCacheForTest();
       const withoutSidecar = await newReader().getLastUserPromptAt(sessionId);
       expect(withSidecar).toBe(withoutSidecar);
 
       // Duplicate UUID aliasing an earlier non-conversation prefix record must also fall back.
+      // より前の会話以外の先頭部分レコードと同じ UUID を持つ重複も、軽量スキャンに戻らなければならない。
       await writeRecords([p1, p2, pNonConv]);
       resetSessionTranscriptIndexCacheForTest();
       expect(await newReader().getLastUserPromptAt(sessionId)).toBe(
@@ -7405,6 +8201,9 @@ describe('SessionTranscriptReader', () => {
 
       // Within-tail duplicate UUID (two records in the appended tail sharing a uuid)
       // must also be rejected by the Bloom guard and fall back to lightweight_scan.
+      //
+      // 日本語
+      // 末尾の中での重複 UUID（追記された末尾にある 2 つのレコードが同じ uuid）も Bloom ガードで拒否され、軽量スキャンへ戻らなければならない。
       await writeRecords([p1, p2]);
       resetSessionTranscriptIndexCacheForTest();
       expect(await newReader().getLastUserPromptAt(sessionId)).toBe(
@@ -7437,6 +8236,10 @@ describe('SessionTranscriptReader', () => {
 
       // A sidecar without prefixUuidBloom (e.g. from an older writer or saturated filter)
       // must fall back to lightweight_scan on append and heal prefixUuidBloom.
+      //
+      // 日本語
+      // prefixUuidBloom を持たないサイドカー（古い書き込み側や飽和したフィルターによるもの）は、追記時に軽量スキャンへ戻り、
+      // prefixUuidBloom を修復しなければならない。
       await writeRecords([p1, p2]);
       resetSessionTranscriptIndexCacheForTest();
       expect(await newReader().getLastUserPromptAt(sessionId)).toBe(
@@ -7473,6 +8276,7 @@ describe('SessionTranscriptReader', () => {
       expect(healedSidecar.prefixUuidBloom).toBeDefined();
     });
 
+    // 【補足】allowSidecarWrite が false のとき、または他ワークスペースのトランスクリプトでは、サイドカーを決して書かないこと。
     it('never writes a prompt-time sidecar when allowSidecarWrite is false or transcript belongs to a foreign workspace', async () => {
       const u1 = record('u1', null, 'hello');
       const file = await writeRecords([u1]);
@@ -7501,11 +8305,14 @@ describe('SessionTranscriptReader', () => {
       });
     });
 
+    // 【補足】唯一の待機者が中断（abort）したら進行中の cold スキャンを早期に止め、複数の共有者がいる場合は
+    // 1 人の中断が他の共有者に影響しないことを検証する。
     it('aborts an in-flight cold prompt scan early when the sole waiter aborts, and isolates concurrent sharers', async () => {
       const records = longTurn(20, () => 'payload '.repeat(64));
       await writeRecords(records);
 
       // Case 1: sole waiter aborts on the first cooperative yield.
+      // ケース 1: 唯一の待機者が、最初の協調的な yield の時点で中断する。
       const soleAbort = new AbortController();
       let soleYields = 0;
       setSessionTranscriptCooperativeReadBudgetForTest(1, 0, () => {
@@ -7523,12 +8330,14 @@ describe('SessionTranscriptReader', () => {
       expect(soleYields).toBe(1);
 
       // A subsequent read recovers cleanly after the aborted slot is cleaned up.
+      // 中断されたスロットの後始末が済んだ後、続く読み取りは正常に回復する。
       setSessionTranscriptCooperativeReadBudgetForTest(2 * 1024 * 1024, 10_000);
       expect(await newReader().getLastUserPromptAt(sessionId)).toBe(
         records[0]!.timestamp,
       );
 
       // Case 2: two concurrent waiters share one cold scan; aborting waiter A keeps the scan alive for waiter B.
+      // ケース 2: 2 つの並行待機者が 1 つの cold スキャンを共有する。待機者 A が中断しても、B のためにスキャンは続く。
       resetSessionTranscriptIndexCacheForTest();
       const sidecarPath = sessionPromptTimeSidecarPath(
         path.dirname(newReader().getSessionFilePath(sessionId)),
@@ -7562,6 +8371,8 @@ describe('SessionTranscriptReader', () => {
       });
     });
 
+    // 【補足】ワークスペースをまたいだプロセス全体の同時 cold 構築数を制限し（セマフォ）、
+    // 中断されたキュー待ちの待機者はすぐに取り除くことを検証する。
     it('bounds process-wide concurrent cold builds across workspaces and drops aborted queued waiters immediately', async () => {
       setSessionTranscriptMaxConcurrentBuildsForTest(2);
 
@@ -7646,6 +8457,11 @@ describe('SessionTranscriptReader', () => {
       // Aborting queued waiter #5 must synchronously remove it from the
       // semaphore queue (dropping queued by 1 while active stays at 2),
       // killing any mutation that omits TranscriptBuildSemaphore's abort handler.
+      //
+      // 日本語
+      // キューで待っている 5 番目の待機者を中断したら、セマフォのキューから同期的に取り除かれなければならない
+      // （active は 2 のまま queued が 1 減る）。これにより TranscriptBuildSemaphore の abort ハンドラーを
+      // 省いた変異（mutation）を確実に検出できる。
       expect(activeImmediatelyAfterAbort).toBe(2);
       expect(queuedImmediatelyAfterAbort).toBe(queuedBeforeAbort - 1);
       expect(activeAtQueuedReject).toBe(2);
@@ -7670,6 +8486,8 @@ describe('SessionTranscriptReader', () => {
       ).toBe(false);
     });
 
+    // 【補足】追記時にキャッシュ済み TranscriptIndex を増分拡張し、その結果がフル再構築と一致すること、
+    // 凍結した基底カーソルを壊さないこと、巻き戻しや断片も正しく扱うことを検証する。
     it('extends cached TranscriptIndex incrementally on append with full-rebuild parity, preserving frozen base cursors and handling rewinds + fragments', async () => {
       const u1 = record('u1', null, 'turn one');
       const a1 = record('a1', u1.uuid, 'answer one');
@@ -7706,6 +8524,7 @@ describe('SessionTranscriptReader', () => {
       expect(frozenTurnIndex1.turns.map((t) => t.turnId)).toEqual(['u1', 'u2']);
 
       // 1. Linear append with a new turn + branch checkpoint -> must extend incrementally from size1.
+      // 1. 新しいターン + ブランチチェックポイントの線形な追記 -> size1 から増分拡張しなければならない。
       const u3 = record('u3', cp1.uuid, 'turn three');
       const a3 = record('a3', u3.uuid, 'answer three');
       await appendRecords(file, u3, a3);
@@ -7720,6 +8539,7 @@ describe('SessionTranscriptReader', () => {
       });
 
       // Frozen cursor from S1 must still page S1 cleanly without bleeding into S2 (baseIndex was never mutated).
+      // S1 の凍結カーソルは、S2 の内容を混ぜずに S1 をきれいにページングできなければならない（baseIndex は変更されていない）。
       const frozenNext = await readAfter(reader, page1.nextCursorState!, {
         limit: 10,
       });
@@ -7730,6 +8550,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // 2. Append a rewind branching back to a1 (dropping u2/u3) + a new turn u4 + a fragment of u1.
+      // 2. a1 へ分岐し直す巻き戻し（u2/u3 が外れる）+ 新しいターン u4 + u1 の断片を追記する。
       const u1Frag = {
         ...record('u1', null, ' extra fragment'),
         timestamp: '2026-01-01T00:05:00.000Z',
@@ -7754,6 +8575,7 @@ describe('SessionTranscriptReader', () => {
         snapshotSize: size3,
       });
       // Stale navigationOrdinal for rewound turn u2 must be cleared in the incremental index.
+      // 巻き戻された u2 の古い navigationOrdinal は、増分インデックスで消されなければならない。
       await expect(
         reader.readPage(sessionId, {
           snapshot: incTurns3.snapshot,
@@ -7762,6 +8584,7 @@ describe('SessionTranscriptReader', () => {
         }),
       ).rejects.toBeInstanceOf(InvalidSessionTranscriptTurnAnchorError);
       // Frozen S1 snapshot must still recognize u2 (proving S1 baseIndex was untouched).
+      // 凍結した S1 スナップショットは依然 u2 を認識できなければならない（S1 の baseIndex が無変更である証明）。
       const frozenStillHasU2 = await reader.readPage(sessionId, {
         snapshot: frozenTurnIndex1.snapshot,
         atRecordId: 'u2',
@@ -7770,6 +8593,7 @@ describe('SessionTranscriptReader', () => {
       expect(frozenStillHasU2.records.map((r) => r.uuid)).toContain('u2');
 
       // Compare incremental result against a fresh cold full rebuild field-for-field.
+      // 増分の結果を、新たな cold フル再構築とフィールド単位で比較する。
       clearSessionTranscriptIndexCacheEntriesForTest();
       const fullPage3 = await reader.readPage(sessionId, { limit: 10 });
       const fullTurns3 = await reader.readTurnIndexPage(sessionId);
@@ -7795,6 +8619,7 @@ describe('SessionTranscriptReader', () => {
       ]);
     });
 
+    // 【補足】同じ inode で先頭部分がより長く書き換えられた場合、増分拡張をやめてフル構築に戻ることを検証する。
     it('falls back from incremental extension to full build when prefix bytes are rewritten in place longer on the same inode', async () => {
       const u1 = record('u1', null, 'original turn');
       const file = await writeRecords([u1]);
@@ -7806,6 +8631,7 @@ describe('SessionTranscriptReader', () => {
       expect(buildEvents.at(-1)?.mode).toBe('full');
 
       // Overwrite the SAME file in place (same inode) with different content that is strictly longer.
+      // 同じファイルを（同じ inode のまま）インプレースで、厳密により長い別内容に上書きする。
       const uNew1 = record('u-new-1', null, 'rewritten turn one');
       const uNew2 = record('u-new-2', uNew1.uuid, 'rewritten turn two');
       await fs.writeFile(
@@ -7820,6 +8646,8 @@ describe('SessionTranscriptReader', () => {
       expect(page.records.map((r) => r.uuid)).toEqual(['u-new-1', 'u-new-2']);
     });
 
+    // 【補足】ChatRecordingService による書き込み・巻き戻し・アーカイブ・アーカイブ解除・削除を通して、
+    // プロンプト時刻サイドカーが正しく維持・移動・削除されることを検証する。
     it('maintains prompt-time sidecar through ChatRecordingService write, rewind, archive, unarchive, and removal', async () => {
       const config = {
         storage: new Storage(workspaceDir),
@@ -7844,6 +8672,7 @@ describe('SessionTranscriptReader', () => {
       await expect(fs.stat(activeSidecar)).resolves.toBeDefined();
 
       // Cold reader immediately hits sidecar_exact without scanning JSONL.
+      // cold なリーダーは JSONL を走査せず、すぐに sidecar_exact でヒットする。
       resetSessionTranscriptIndexCacheForTest();
       const scans: PromptTimeScanModeEvent[] = [];
       setSessionTranscriptPromptTimeScanModeHookForTest((e) => scans.push(e));
@@ -7857,6 +8686,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // Rewind removes the sidecar so readers recompute from the active branch.
+      // 巻き戻しでサイドカーが削除されるので、リーダーはアクティブなブランチから再計算する。
       recorder.recordAssistantTurn({
         model: 'test',
         message: [{ text: 'answer' }],
@@ -7869,6 +8699,7 @@ describe('SessionTranscriptReader', () => {
       });
 
       // Recording another prompt writes a fresh sidecar.
+      // 別のプロンプトを記録すると、新しいサイドカーが書かれる。
       recorder.recordUserMessage([{ text: 'after rewind prompt' }]);
       await recorder.flush();
       await expect(fs.stat(activeSidecar)).resolves.toBeDefined();
@@ -7877,6 +8708,7 @@ describe('SessionTranscriptReader', () => {
       expect(postRewindTs).toBeDefined();
 
       // Archive moves the sidecar into archive/ so archived reads also hit sidecar_exact.
+      // アーカイブするとサイドカーも archive/ へ移動するので、アーカイブ側の読み取りも sidecar_exact でヒットする。
       const service = svc();
       expect((await service.archiveSessions([sessionId])).errors).toEqual([]);
       const archivedFile = newReader().getSessionFilePath(
@@ -7908,6 +8740,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // Unarchive moves the sidecar back to active/, and removeSessions cleans it up.
+      // アーカイブ解除でサイドカーは active/ に戻り、removeSessions で片付けられる。
       expect((await service.unarchiveSessions([sessionId])).errors).toEqual([]);
       await expect(fs.stat(activeSidecar)).resolves.toBeDefined();
       await expect(fs.stat(archivedSidecar)).rejects.toMatchObject({
@@ -7919,6 +8752,8 @@ describe('SessionTranscriptReader', () => {
       });
     });
 
+    // 【補足】キュー待ちの readPage / readTurnIndexPage の待機者を、実行中の構築が終わる前に即座にキャンセルでき、
+    // 共有されたページ構築ではキャンセルが他の共有者に波及しないことを検証する。
     it('cancels queued readPage and readTurnIndexPage waiters immediately before the active build completes and isolates shared page builds', async () => {
       setSessionTranscriptMaxConcurrentBuildsForTest(1);
 
@@ -7999,6 +8834,10 @@ describe('SessionTranscriptReader', () => {
       expect(queuedTurnRejectedWhileFirstRunning).toBe(true);
       // Both queued waiters must reject while slot #1 is STILL held (active === 1),
       // not merely inside drain() after slot #1 releases (active === 0).
+      //
+      // 日本語
+      // キュー待ちの 2 つの待機者は、スロット 1 がまだ保持されている間（active === 1）に reject されなければならない。
+      // スロット 1 が解放された後の drain() の中（active === 0）で初めて reject されるのでは不十分。
       expect(activeAtQueuedPageReject).toBe(1);
       expect(activeAtQueuedTurnReject).toBe(1);
       expect(builtFiles).toEqual([s1.filePath]);
@@ -8008,6 +8847,7 @@ describe('SessionTranscriptReader', () => {
       });
 
       // In-flight sole abort stops readPage early and cleans cache; two sharers isolate cancellation.
+      // 実行中の唯一の待機者が中断すると readPage は早期に止まりキャッシュも片付く。2 つの共有者ではキャンセルが互いに隔離される。
       resetSessionTranscriptIndexCacheForTest();
       const soleAbort = new AbortController();
       let soleYields = 0;
@@ -8043,11 +8883,18 @@ describe('SessionTranscriptReader', () => {
       }
     });
 
+    // 【補足】末尾 64 バイトを保ったままの同じ長さの先頭部分書き換えを、増分の密インデックス経路と
+    // プロンプト時刻の末尾経路の両方で検出することを検証する（末尾だけの比較では見逃すケース）。
     it('detects equal-length in-place prefix rewrites that preserve the last 64 bytes on both incremental dense-index and prompt-time tail paths', async () => {
       // 1. Dense-index path: rewrite u1 -> u9 equal-length while keeping the
       // last 64 bytes of a1 identical, then append a2. Latest readPage &
       // readTurnIndexPage (no cursor/snapshot) must fall back to full build
       // and return [u9, a1, a2] / [u9] rather than throwing Unavailable.
+      //
+      // 日本語
+      // 1. 密インデックスの経路: a1 の末尾 64 バイトを同一に保ったまま u1 -> u9 に同じ長さで書き換え、a2 を追記する。
+      // 最新の readPage と readTurnIndexPage（カーソル/スナップショットなし）はフル構築に戻り、
+      // Unavailable を投げるのではなく [u9, a1, a2] / [u9] を返さなければならない。
       const u1 = {
         ...record('u1', null, 'first prompt'),
         timestamp: '2026-01-01T00:00:01.000Z',
@@ -8077,6 +8924,7 @@ describe('SessionTranscriptReader', () => {
       };
       const rewrittenPrefix = `${JSON.stringify(u9)}\n${JSON.stringify(a1Rewritten)}\n`;
       // Confirm the equal-length rewrite preserved the exact last 64 bytes of the old prefix.
+      // 同じ長さの書き換えで、古い先頭部分の末尾 64 バイトが正確に保たれていることを確認する。
       expect(rewrittenPrefix.length).toBe(originalRaw.length);
       expect(rewrittenPrefix.slice(-64)).toBe(originalRaw.slice(-64));
       await fs.writeFile(
@@ -8095,6 +8943,10 @@ describe('SessionTranscriptReader', () => {
       // 2. Prompt-time sidecar path: edit early user timestamp equal-length
       // (00:00:01Z -> 00:00:09Z) preserving the last 64 bytes of a1, then
       // append a2. Must fall back to lightweight_scan and return 00:00:09Z.
+      //
+      // 日本語
+      // 2. プロンプト時刻サイドカーの経路: 先頭付近のユーザータイムスタンプを同じ長さで編集し（00:00:01Z -> 00:00:09Z）、
+      // a1 の末尾 64 バイトを保ったまま a2 を追記する。軽量スキャンに戻り 00:00:09Z を返さなければならない。
       resetSessionTranscriptIndexCacheForTest();
       const sidecarPath = sessionPromptTimeSidecarPath(
         path.dirname(file),
@@ -8135,6 +8987,8 @@ describe('SessionTranscriptReader', () => {
       expect(withSidecar).toBe(coldWithoutSidecar);
     });
 
+    // 【補足】追記された最初のレコードで線形拡張が無効になったら、末尾読み取りの ReadStream を即座に閉じること
+    // （残りの数 MiB を無駄に読まない）を検証する。
     it('closes the tail ReadStream immediately when the first appended record invalidates linear extension', async () => {
       const u1 = {
         ...record('u1', null, 'initial prompt'),
@@ -8149,12 +9003,16 @@ describe('SessionTranscriptReader', () => {
       const prefixSize = (await fs.stat(file)).size;
 
       // Warm sidecar at the small prefix.
+      // 小さな先頭部分の時点でサイドカーを温めておく。
       expect(await newReader().getLastUserPromptAt(sessionId)).toBe(
         u1.timestamp,
       );
 
       // Append a rewind as the VERY FIRST record after the prefix, followed by
       // ~3 MiB of assistant records.
+      //
+      // 日本語
+      // 先頭部分の直後の「最初の」レコードとして巻き戻しを追記し、その後に約 3 MiB の assistant レコードを続ける。
       const rewindRec: ChatRecord = {
         ...record('r1', u1.uuid, ''),
         type: 'system',
@@ -8206,10 +9064,13 @@ describe('SessionTranscriptReader', () => {
       expect(tailStream).toBeDefined();
       expect(fullStream).toBeDefined();
       // Tail stream must stop within at most 2 chunks (~128 KiB), NOT read the ~3 MiB tail to EOF.
+      // 末尾ストリームは最大 2 チャンク（約 128 KiB）以内で止まらなければならず、約 3 MiB の末尾を EOF まで読んではならない。
       expect(tailStream!.bytesRead).toBeLessThanOrEqual(128 * 1024);
       expect(fullStream!.bytesRead).toBe(totalSize);
     });
 
+    // 【補足】プロジェクトが所有する worktree（git worktree）のセッションではサイドカーを永続化・再利用し、
+    // 他リポジトリの worktree は拒否し、allowSidecarWrite=false を守ることを検証する。
     it('persists and reuses prompt-time sidecar for project-owned worktree sessions while rejecting foreign worktrees and honoring allowSidecarWrite=false', async () => {
       const worktreeCwd = path.join(
         workspaceDir,
@@ -8230,6 +9091,7 @@ describe('SessionTranscriptReader', () => {
       );
 
       // 1. allowSidecarWrite=false must never write a sidecar even for an owned worktree.
+      // 1. allowSidecarWrite=false なら、所有する worktree であってもサイドカーを書いてはならない。
       expect(
         await svc().getLastUserPromptAt(sessionId, 'active', {
           allowSidecarWrite: false,
@@ -8240,6 +9102,7 @@ describe('SessionTranscriptReader', () => {
       });
 
       // 2. Direct reader without validateFirstRecord keeps strict cwd === workspaceCwd.
+      // 2. validateFirstRecord なしの直接リーダーは、cwd === workspaceCwd の厳密な一致を維持する。
       resetSessionTranscriptIndexCacheForTest();
       expect(await newReader().getLastUserPromptAt(sessionId)).toBe(
         wtPrompt.timestamp,
@@ -8250,6 +9113,10 @@ describe('SessionTranscriptReader', () => {
 
       // 3. Trusted SessionService cold read validates project ownership via validateFirstRecord,
       // writes sidecar, and hits sidecar_exact after restart.
+      //
+      // 日本語
+      // 3. 信頼された SessionService の cold 読み取りは validateFirstRecord でプロジェクト所有を検証し、
+      // サイドカーを書き、再起動後は sidecar_exact でヒットする。
       resetSessionTranscriptIndexCacheForTest();
       const scans1: PromptTimeScanModeEvent[] = [];
       setSessionTranscriptPromptTimeScanModeHookForTest((e) => scans1.push(e));
@@ -8279,6 +9146,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // 4. Foreign-repo worktree must be rejected and never persist a sidecar.
+      // 4. 他リポジトリの worktree は拒否され、サイドカーを決して永続化してはならない。
       await fs.rm(sidecarPath, { force: true });
       resetSessionTranscriptIndexCacheForTest();
       const foreignWorktreeCwd = path.join(
@@ -8296,6 +9164,7 @@ describe('SessionTranscriptReader', () => {
       });
     });
 
+    // 【補足】サイドカーの永続化に失敗しても、ChatRecordingService（会話の記録）は正常に動き続けることを検証する。
     it('keeps ChatRecordingService healthy when prompt-time sidecar persistence fails', async () => {
       const activeFile = newReader().getSessionFilePath(sessionId, 'active');
       const activeSidecar = sessionPromptTimeSidecarPath(
@@ -8303,6 +9172,7 @@ describe('SessionTranscriptReader', () => {
         sessionId,
       );
       // Place a non-empty directory at the sidecar path so atomic rename fails.
+      // アトミックな rename が失敗するよう、サイドカーのパスに空でないディレクトリを置く。
       await fs.mkdir(activeSidecar, { recursive: true });
       await fs.writeFile(path.join(activeSidecar, 'blocker'), 'x', 'utf8');
 
@@ -8334,8 +9204,11 @@ describe('SessionTranscriptReader', () => {
       expect(lines.filter((r) => r.type === 'user')).toHaveLength(2);
     });
 
+    // 【補足】2048 件超のセッションを再開しても検証済みサイドカーの Bloom と prefixSha256 を引き継ぎ、
+    // Bloom が飽和したら拡張し、巻き戻しでも Bloom を保つことを検証する（R1-1 と R1-6 はレビュー指摘の番号）。
     it('carries forward verified sidecar bloom + prefixSha256 across resumed >2048-record sessions, resizes on saturation, and preserves bloom across rewind (R1-1 & R1-6)', async () => {
       // Build a >2048-record persisted transcript and self-heal its sidecar.
+      // 2048 件超の永続化トランスクリプトを作り、そのサイドカーを自己修復させる。
       const initialRecords: ChatRecord[] = [];
       let prev: string | null = null;
       for (let i = 0; i < 2100; i += 1) {
@@ -8364,6 +9237,7 @@ describe('SessionTranscriptReader', () => {
       expect(healed.prefixSha256).toHaveLength(64);
 
       // Resume the >2048-record session through ChatRecordingService and write a new prompt.
+      // 2048 件超のセッションを ChatRecordingService で再開し、新しいプロンプトを書く。
       const resumedConfig = {
         storage: new Storage(workspaceDir),
         getTargetDir: () => workspaceDir,
@@ -8417,6 +9291,7 @@ describe('SessionTranscriptReader', () => {
       const sizeAfterPrompt = (await fs.stat(file)).size;
 
       // Append an assistant record and clear memory -> MUST hit sidecar_tail at sizeAfterPrompt (not lightweight_scan@0).
+      // assistant レコードを追記してメモリを消す -> sizeAfterPrompt で sidecar_tail にヒットしなければならない（lightweight_scan@0 ではなく）。
       resumedRecorder.recordAssistantTurn({
         model: 'test',
         message: [{ text: 'resumed answer' }],
@@ -8439,6 +9314,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // R1-6: Rewind followed by a new prompt keeps the bloom + hash alive so the next append still uses sidecar_tail.
+      // R1-6: 巻き戻しの後に新しいプロンプトを書いても Bloom とハッシュが維持されるので、次の追記も sidecar_tail を使う。
       resumedRecorder.rewindRecording(1, { truncatedCount: 1 });
       await resumedRecorder.flush();
       await expect(fs.stat(sidecarPath)).rejects.toMatchObject({
@@ -8478,6 +9354,10 @@ describe('SessionTranscriptReader', () => {
 
       // N1 / M8: Saturated 256 B Bloom (count >= buffer.length) on a 300-record
       // resumed session must resize (256 B -> 1024 B, count 301) and keep sidecar_tail.
+      //
+      // 日本語
+      // N1 / M8: 300 件の再開セッションで飽和した 256 B の Bloom（count >= buffer.length）は拡張され
+      // （256 B -> 1024 B、count 301）、sidecar_tail を維持しなければならない。
       const satSid = '770e8400-e29b-41d4-a716-446655440001';
       const satFile = newReader().getSessionFilePath(satSid);
       await fs.mkdir(path.dirname(satFile), { recursive: true });
@@ -8509,6 +9389,7 @@ describe('SessionTranscriptReader', () => {
         satRecords[0]!.timestamp,
       );
       // Craft an exact-identity sidecar whose 256 B Bloom is already saturated (count = 300 >= 256).
+      // 256 B の Bloom がすでに飽和している（count = 300 >= 256）、同一性が完全一致するサイドカーを作る。
       const satSidecarRaw = JSON.parse(
         await fs.readFile(satSidecarPath, 'utf8'),
       );
@@ -8581,6 +9462,10 @@ describe('SessionTranscriptReader', () => {
 
       // N3 / M11: Writer-side adoption must refuse a same-identity/size/mtime
       // sidecar whose prefixSha256 does not match the actual file bytes.
+      //
+      // 日本語
+      // N3 / M11: 書き込み側の取り込み（adoption）は、同一性・サイズ・mtime が同じでも、prefixSha256 が
+      // 実際のファイル内容と一致しないサイドカーを拒否しなければならない。
       const badHashSid = '770e8400-e29b-41d4-a716-446655440002';
       const badHashFile = newReader().getSessionFilePath(badHashSid);
       const bhU1 = {
@@ -8643,10 +9528,13 @@ describe('SessionTranscriptReader', () => {
         await fs.readFile(bhSidecarPath, 'utf8'),
       );
       // Adoption was refused, so neither stale Bloom nor mismatched prefixSha256 was carried forward.
+      // 取り込みは拒否されたので、古い Bloom も一致しない prefixSha256 も引き継がれていない。
       expect(bhAfterSidecar.prefixUuidBloom).toBeUndefined();
       expect(bhAfterSidecar.prefixSha256).toBeUndefined();
     });
 
+    // 【補足】custom_title / session_source のメタデータによる再アンカー、会話以外の末尾レコード、末尾件数の上限、
+    // prefixSha256 の欠落、他セッションの末尾レコードを、それぞれ正しく扱うことを検証する（R1-2, R1-11, R1-15）。
     it('handles custom_title and session_source metadata re-anchors, non-conversation tail records, tail cap, missing prefixSha256, and foreign tail records cleanly (R1-2, R1-11, R1-15)', async () => {
       const u1 = {
         ...record('u-meta-1', null, 'first question'),
@@ -8669,6 +9557,10 @@ describe('SessionTranscriptReader', () => {
 
       // R1-15 + R1-11: custom_title re-anchor, session_source re-anchor, and non-conversation
       // generated_ui_state chained in tail before next prompt must take sidecar_tail.
+      //
+      // 日本語
+      // R1-15 + R1-11: 次のプロンプトの前に末尾へ連なる custom_title の再アンカー、session_source の再アンカー、
+      // 会話以外の generated_ui_state は sidecar_tail を通らなければならない。
       const titleAnchor: ChatRecord = {
         ...record('sys-title-1', a1.uuid, ''),
         type: 'system',
@@ -8710,6 +9602,11 @@ describe('SessionTranscriptReader', () => {
       // re-anchor must walk sidecar.leafUuid back to the active conversation tail (a1)
       // so the next prompt anchored on a1 takes sidecar_tail (and does not point at
       // an abandoned branch leaf when a metadata re-anchor jumps back).
+      //
+      // 日本語
+      // N2 / M9: 末尾レコードが custom_title の再アンカーであるトランスクリプトの cold スキャンでは、sidecar.leafUuid を
+      // アクティブな会話の末尾（a1）まで戻さなければならない。そうすれば a1 にアンカーした次のプロンプトが sidecar_tail を
+      // 通る（メタデータの再アンカーが戻り飛びしたとき、捨てられた枝の葉を指さない）。
       const wbSid = '770e8400-e29b-41d4-a716-446655440003';
       const wbFile = newReader().getSessionFilePath(wbSid);
       const wbU1 = {
@@ -8763,6 +9660,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // R1-2: sidecar missing prefixSha256 (even with valid prefixUuidBloom) must fail closed to lightweight_scan.
+      // R1-2: prefixSha256 がないサイドカーは（prefixUuidBloom が有効でも）安全側に失敗して軽量スキャンに戻らなければならない。
       const rawSidecar = JSON.parse(await fs.readFile(sidecarPath, 'utf8'));
       delete rawSidecar.prefixSha256;
       await fs.writeFile(sidecarPath, JSON.stringify(rawSidecar), 'utf8');
@@ -8788,6 +9686,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // R1-11: exceeding MAX_PROMPT_TAIL_EXTENSION_RECORDS falls back to lightweight_scan@0.
+      // R1-11: MAX_PROMPT_TAIL_EXTENSION_RECORDS を超えると lightweight_scan@0 に戻る。
       setSessionTranscriptMaxPromptTailRecordsForTest(1);
       const a3 = {
         ...record('a-meta-3', a2.uuid, 'reply 3'),
@@ -8816,6 +9715,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // R1-11: foreign sessionId record appended in tail must throw Unavailable and never emit sidecar_tail.
+      // R1-11: 末尾に追記された他セッションの sessionId を持つレコードは Unavailable を投げ、決して sidecar_tail を出さない。
       const foreignTail = {
         ...record('a-foreign', u3.uuid, 'foreign'),
         type: 'assistant' as const,
@@ -8833,9 +9733,15 @@ describe('SessionTranscriptReader', () => {
       expect(scansForeign).toEqual([]);
     });
 
+    // 【補足】index_cache ヒット、managed_scan と AbortSignal、setLastUserPromptAt(undefined) でのサイドカー保持、
+    // 数値の functionCall.id、増分構築での実行エンジン（executionEngine）の一致など、レビュー指摘の個別ケースをまとめて検証する。
     it('covers index_cache hit, managed_scan + AbortSignal, setLastUserPromptAt(undefined) sidecar preservation, numeric functionCall.id, and incremental execution-engine parity (R1-5, R1-14, R1-16, R1-19, R1-21)', async () => {
       // R1-5 + R1-21: numeric functionCall.id in assistant message must not produce NaN in
       // estimateBranchPointRecordBytes, and incremental build preserves executionEngine.
+      //
+      // 日本語
+      // R1-5 + R1-21: assistant メッセージ内の数値の functionCall.id で estimateBranchPointRecordBytes が NaN を
+      // 生じてはならず、増分構築は executionEngine を保持する。
       const ownerRec: ChatRecord = {
         ...record('eng-1', null, ''),
         type: 'system',
@@ -8871,6 +9777,7 @@ describe('SessionTranscriptReader', () => {
       });
 
       // R1-16: warm dense index hit -> getLastUserPromptAt reports mode='index_cache'.
+      // R1-16: 温まった密インデックスにヒット -> getLastUserPromptAt は mode='index_cache' を報告する。
       const scansCache: PromptTimeScanModeEvent[] = [];
       setSessionTranscriptPromptTimeScanModeHookForTest((e) =>
         scansCache.push(e),
@@ -8884,6 +9791,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // R1-19: setLastUserPromptAt(id, undefined) clears memory only and keeps healthy sidecar on disk -> sidecar_exact.
+      // R1-19: setLastUserPromptAt(id, undefined) はメモリだけを消し、ディスク上の健全なサイドカーは残す -> sidecar_exact。
       const sidecarPath = sessionPromptTimeSidecarPath(
         path.dirname(file),
         sessionId,
@@ -8905,6 +9813,7 @@ describe('SessionTranscriptReader', () => {
       ]);
 
       // R1-5 + R1-21: append to numeric-id + managed-engine file -> MUST extend incrementally and preserve engine='managed'.
+      // R1-5 + R1-21: 数値 ID + managed エンジンのファイルに追記 -> 増分拡張し、engine='managed' を保持しなければならない。
       await reader.readPage(sessionId, { limit: 10 });
       const a2 = {
         ...record('a-num-2', aWithNumId.uuid, 'done'),
@@ -8920,6 +9829,7 @@ describe('SessionTranscriptReader', () => {
       });
 
       // R1-14 + R1-16: Managed session hits mode='managed_scan', persists sidecar.managed=true, and respects AbortSignal.
+      // R1-14 + R1-16: Managed セッションは mode='managed_scan' でヒットし、sidecar.managed=true を永続化し、AbortSignal を守る。
       const managedSid = '660e8400-e29b-41d4-a716-446655440099';
       const managedFile = newReader().getSessionFilePath(managedSid);
       await fs.mkdir(path.dirname(managedFile), { recursive: true });
@@ -9000,6 +9910,7 @@ describe('SessionTranscriptReader', () => {
       expect(managedSidecar.managed).toBe(true);
 
       // R1-14: pre-aborted AbortSignal rejects Managed readPage & readTurnHooksPage cleanly.
+      // R1-14: 事前に中断済みの AbortSignal で、Managed の readPage と readTurnHooksPage をきれいに reject する。
       const aborted = new AbortController();
       aborted.abort(new DOMException('client gone', 'AbortError'));
       await expect(
@@ -9013,6 +9924,10 @@ describe('SessionTranscriptReader', () => {
 
       // R2-10: readManagedPromptTime forwards maxBodyBytes = getMaxAllReplayBytes()
       // and rejects when a Managed body exceeds the lowered all-replay budget.
+      //
+      // 日本語
+      // R2-10: readManagedPromptTime は maxBodyBytes = getMaxAllReplayBytes() を渡し、Managed の本文が
+      // 引き下げた全再生予算を超えると reject する。
       expect(projectionReads.lastMaxBodyBytes).toBe(
         SESSION_TRANSCRIPT_MAX_ALL_REPLAY_BYTES,
       );
@@ -9029,9 +9944,15 @@ describe('SessionTranscriptReader', () => {
       expect(projectionReads.lastMaxBodyBytes).toBe(64);
     });
 
+    // 【補足】連鎖（chained）型と兄弟（sibling）型の custom_title / session_source 再アンカーを、
+    // 走査・index_cache・sidecar_tail のどの経路でも同じように扱うことを検証する（R1-15）。
     it('unifies chained and sibling custom_title/session_source re-anchors across scan, index_cache, and sidecar_tail (R1-15)', async () => {
       // Case A: Chained trailing custom_title (ChatRecordingService.recordCustomTitle
       // writes parentUuid = a1, updateActiveTail = true; subsequent u2 chains onto title).
+      //
+      // 日本語
+      // ケース A: 連鎖した末尾の custom_title（ChatRecordingService.recordCustomTitle は parentUuid = a1、
+      // updateActiveTail = true で書く。続く u2 はタイトルに連なる）。
       const sidA = '880e8400-e29b-41d4-a716-446655440001';
       const u1 = {
         ...record('u-chain-1', null, 'first chained question'),
@@ -9068,6 +9989,10 @@ describe('SessionTranscriptReader', () => {
 
       // Next user prompt chained onto chainedTitle.uuid MUST extend via sidecar_tail
       // and clear anchorLeafUuid once a regular conversation record lands.
+      //
+      // 日本語
+      // chainedTitle.uuid に連なる次のユーザープロンプトは sidecar_tail で拡張し、通常の会話レコードが来た時点で
+      // anchorLeafUuid を消さなければならない。
       const u2 = {
         ...record('u-chain-2', chainedTitle.uuid, 'second chained question'),
         sessionId: sidA,
@@ -9091,6 +10016,10 @@ describe('SessionTranscriptReader', () => {
 
       // Case A2: Sibling trailing custom_title (32 KiB re-anchor: updateActiveTail=false,
       // subsequent conversation record parents directly on a1.uuid, NOT title.uuid).
+      //
+      // 日本語
+      // ケース A2: 兄弟型の末尾 custom_title（32 KiB の再アンカー: updateActiveTail=false。続く会話レコードは
+      // title.uuid ではなく a1.uuid を直接の親にする）。
       const sidA2 = '880e8400-e29b-41d4-a716-446655440002';
       const sU1 = { ...u1, sessionId: sidA2, uuid: 'u-sib-1' };
       const sA1 = {
@@ -9130,6 +10059,10 @@ describe('SessionTranscriptReader', () => {
 
       // Case B: index_cache warm path produces identical leafUuid + anchorLeafUuid
       // and supports subsequent chained AND sibling tail extensions.
+      //
+      // 日本語
+      // ケース B: index_cache の温まった経路でも同一の leafUuid + anchorLeafUuid を生成し、続く連鎖型・兄弟型の
+      // 末尾拡張の両方をサポートする。
       const sidB = '880e8400-e29b-41d4-a716-446655440003';
       const bU1 = { ...u1, sessionId: sidB, uuid: 'u-ic-1' };
       const bA1 = {
@@ -9163,6 +10096,7 @@ describe('SessionTranscriptReader', () => {
       expect(savedB.anchorLeafUuid).toBe(bTitle.uuid);
 
       // Append chained session_source on bTitle, then conversation record on that source -> single sidecar_tail!
+      // bTitle に連なる session_source を追記し、さらにその source に会話レコードを追記 -> sidecar_tail 1 回で済む。
       const bSource: ChatRecord = {
         ...record('meta-ic-source', bTitle.uuid, ''),
         sessionId: sidB,
@@ -9193,6 +10127,8 @@ describe('SessionTranscriptReader', () => {
       ]);
     });
 
+    // 【補足】信頼されない読み取りの後、温まった/キャッシュ済みの信頼された読み取りで、再走査なしに
+    // .prompt-time.json を修復（書き出し）することを検証する（R2-11）。
     it('heals .prompt-time.json on warm/cached trusted hit after an untrusted read without rescanning (R2-11)', async () => {
       const sid = '880e8400-e29b-41d4-a716-446655440011';
       const u1 = {
@@ -9204,6 +10140,7 @@ describe('SessionTranscriptReader', () => {
       const sidecarPath = sessionPromptTimeSidecarPath(path.dirname(file), sid);
 
       // 1. Untrusted cold read scans once and writes NO sidecar.
+      // 1. 信頼されない cold 読み取りは 1 回走査し、サイドカーは書かない。
       resetSessionTranscriptIndexCacheForTest();
       const scans: PromptTimeScanModeEvent[] = [];
       setSessionTranscriptPromptTimeScanModeHookForTest((e) => scans.push(e));
@@ -9218,6 +10155,7 @@ describe('SessionTranscriptReader', () => {
       });
 
       // 2. Trusted warm hit (preferCache: true) heals sidecar with 0 new scans.
+      // 2. 信頼された温まったヒット（preferCache: true）は、新たな走査 0 回でサイドカーを修復する。
       expect(
         await newReader().getLastUserPromptAt(sid, 'active', {
           preferCache: true,
@@ -9228,6 +10166,7 @@ describe('SessionTranscriptReader', () => {
       await expect(fs.stat(sidecarPath)).resolves.toBeDefined();
 
       // 3. Repeat for cached (preferCache: false) path.
+      // 3. キャッシュ済み（preferCache: false）の経路でも同様に繰り返す。
       await fs.rm(sidecarPath, { force: true });
       resetSessionTranscriptIndexCacheForTest();
       scans.length = 0;
@@ -9251,9 +10190,13 @@ describe('SessionTranscriptReader', () => {
       await expect(fs.stat(sidecarPath)).resolves.toBeDefined();
     });
 
+    // 【補足】oversized 区分の TranscriptIndex も、追記時に増分拡張されることを検証する（R2-8）。
     it('extends oversized-class TranscriptIndex incrementally on append (R2-8)', async () => {
       // Force the primary shared cache budget to 1 byte so the transcript index
       // is admitted into the oversized cache class instead of the shared class.
+      //
+      // 日本語
+      // 主要な shared キャッシュ予算を 1 バイトにし、トランスクリプトのインデックスが shared ではなく oversized 区分に入るようにする。
       setSessionTranscriptIndexCacheMaxBytesForTest(1);
       const u1 = record('u-ov-1', null, 'oversized turn one');
       const a1 = {
@@ -9304,13 +10247,22 @@ describe('SessionTranscriptReader', () => {
       const statsAfter = getSessionTranscriptIndexCacheStatsForTest();
       // Both the frozen S1 snapshot and the incrementally extended S2 snapshot
       // stay retained inside the oversized cache class budget.
+      //
+      // 日本語
+      // 凍結した S1 スナップショットと、増分拡張された S2 スナップショットの両方が oversized 区分の予算内に保持される。
       expect(statsAfter.entries).toBe(2);
       expect(statsAfter.byteSize).toBeGreaterThan(statsBefore.byteSize);
     });
 
+    // 【補足】書き込みリース必須モード（writerLeaseRequired=true）でもサイドカーを書き、大きなターンは非同期にハッシュし、
+    // リーダーが修復した検証済みサイドカーを保持することを検証する（R2-4, R2-5, R2-6）。
     it('writes prompt-time sidecar in lease mode (writerLeaseRequired=true), hashes large turns asynchronously, and preserves verified reader-healed sidecars (R2-4, R2-5, R2-6)', async () => {
       // R2-4 + R2-5: Real SessionWriterLease + writerLeaseRequired=true with
       // config.storage undefined, writing a >512 KiB user prompt hashed asynchronously.
+      //
+      // 日本語
+      // R2-4 + R2-5: 本物の SessionWriterLease + writerLeaseRequired=true、config.storage は undefined で、
+      // 512 KiB 超のユーザープロンプトを非同期ハッシュしつつ書き込む。
       const leaseSid = '880e8400-e29b-41d4-a716-446655440024';
       const service = new SessionService(workspaceDir, {
         runtimeBaseDir: runtimeDir,
@@ -9382,6 +10334,10 @@ describe('SessionTranscriptReader', () => {
 
       // R2-6 (ARM B): Preserve a verified reader-healed sidecar at S0 when
       // the writer has no prefix state and later appends a prompt at S2 > S0.
+      //
+      // 日本語
+      // R2-6（ARM B）: 書き込み側がプレフィックス状態を持たず、後で S2 > S0 にプロンプトを追記する場合でも、
+      // リーダーが S0 で修復した検証済みサイドカーを保持する。
       const r26Sid = '880e8400-e29b-41d4-a716-446655440026';
       const r26U1 = {
         ...record('u-r26-1', null, 'initial prompt'),
@@ -9401,6 +10357,7 @@ describe('SessionTranscriptReader', () => {
         r26Sid,
       );
       // Reader heals verified sidecar at S0.
+      // リーダーが S0 で検証済みサイドカーを修復する。
       resetSessionTranscriptIndexCacheForTest();
       expect(await newReader().getLastUserPromptAt(r26Sid)).toBe(
         r26U1.timestamp,
@@ -9413,6 +10370,10 @@ describe('SessionTranscriptReader', () => {
       // Assistant output grows file to S1 > S0 without updating sidecar, so
       // when a resumed writer writes u2, adoptSidecarPrefixStateAsync sees
       // stats.size (S1) !== sidecar.snapshotSize (S0) and leaves prefix state empty.
+      //
+      // 日本語
+      // assistant の出力でサイドカーを更新せずにファイルが S1 > S0 に伸びる。そのため再開した書き込み側が u2 を書くとき、
+      // adoptSidecarPrefixStateAsync は stats.size（S1）!== sidecar.snapshotSize（S0）を見て、プレフィックス状態を空のままにする。
       const r26A2 = {
         ...record('a-r26-2', r26A1.uuid, 'mid-turn reply'),
         sessionId: r26Sid,
@@ -9451,6 +10412,10 @@ describe('SessionTranscriptReader', () => {
       // Writer catches up from verified S0 sidecar to S2 (with full prefixSha256
       // + prefixUuidBloom) so immediate restart hits O(1) sidecar_exact and the
       // next assistant append hits sidecar_tail@S2 (never degrading to byte 0).
+      //
+      // 日本語
+      // 書き込み側は検証済みの S0 サイドカーから S2 まで追いつく（完全な prefixSha256 + prefixUuidBloom 付き）。
+      // そのため直後の再起動は O(1) の sidecar_exact でヒットし、次の assistant 追記は sidecar_tail@S2 になる（バイト 0 に退化しない）。
       const r26RawS2 = await fs.readFile(r26File);
       const r26Size2 = r26RawS2.length;
       const r26ExpectedShaS2 = createHash('sha256')
@@ -9505,6 +10470,10 @@ describe('SessionTranscriptReader', () => {
 
       // Forged sidecar with mismatched prefixSha256 at S0 < stats.size must NOT
       // be adopted or preserved when a fresh writer without prefix state writes.
+      //
+      // 日本語
+      // prefixSha256 が一致しない S0 < stats.size の偽造サイドカーは、プレフィックス状態を持たない新しい書き込み側が
+      // 書くとき、取り込みも保持もされてはならない。
       const forged = { ...healedAtS0, prefixSha256: 'f'.repeat(64) };
       await fs.writeFile(r26SidecarPath, JSON.stringify(forged), 'utf8');
       const r26LinesBeforeForged = (await fs.readFile(r26File, 'utf8'))
@@ -9550,10 +10519,16 @@ describe('SessionTranscriptReader', () => {
       );
     });
 
+    // 【補足】旧来の記録器（recorder）が交互に書き込んだことを検出し、prefixUuidBloom が外部から書かれた UUID を
+    // 取りこぼさないことを検証する。複数プロセスが同じセッションに書く状況の再現。
     it('detects interleaved legacy recorder writes so prefixUuidBloom never omits out-of-band UUIDs', async () => {
       // Exact reproduction: recorder A writes u1, recorder B resumes from u1
       // and writes assistant bx, recorder A writes u2, then a tail fragment
       // reuses bx's UUID under u2. A must not emit a Bloom missing bx.
+      //
+      // 日本語
+      // 厳密な再現手順: 記録器 A が u1 を書き、記録器 B が u1 から再開して assistant bx を書き、A が u2 を書き、
+      // その後 u2 の下で bx の UUID を再利用する末尾の断片が来る。A は bx が欠けた Bloom を出してはならない。
       const interleaveSid = '880e8400-e29b-41d4-a716-446655440031';
       const interleaveFile = newReader().getSessionFilePath(interleaveSid);
       const interleaveSidecarPath = sessionPromptTimeSidecarPath(
@@ -9577,6 +10552,7 @@ describe('SessionTranscriptReader', () => {
         }) as unknown as Config;
 
       // 1. Recorder A writes u1.
+      // 1. 記録器 A が u1 を書く。
       const recorderA = new ChatRecordingService(
         makeLegacyConfig(),
         undefined,
@@ -9593,6 +10569,7 @@ describe('SessionTranscriptReader', () => {
       const u1Rec = afterU1Records[0]!;
 
       // 2. Recorder B resumes from u1 and writes assistant bx.
+      // 2. 記録器 B が u1 から再開し、assistant bx を書く。
       const recorderB = new ChatRecordingService(
         makeLegacyConfig({
           conversation: {
@@ -9623,6 +10600,10 @@ describe('SessionTranscriptReader', () => {
 
       // 3. Recorder A writes u2. Its sidecar MUST include bx in prefixUuidBloom
       // (caught up from verified S1 sidecar) AND match full prefix SHA-256.
+      //
+      // 日本語
+      // 3. 記録器 A が u2 を書く。そのサイドカーは prefixUuidBloom に bx を含み（検証済み S1 サイドカーから追いつく）、
+      // かつ完全なプレフィックスの SHA-256 と一致しなければならない。
       recorderA.recordUserMessage([{ text: 'interleaved prompt u2' }]);
       await recorderA.flush();
 
@@ -9655,6 +10636,11 @@ describe('SessionTranscriptReader', () => {
       // With sidecar AND without sidecar must both return u1's timestamp
       // (because bx already existed earlier as an assistant record on the
       // active chain, so the duplicate UUID forces lightweight_scan fallback).
+      //
+      // 日本語
+      // 4. u2 を親とし bx の UUID を再利用する末尾のユーザー断片を追記する。サイドカーあり/なしのどちらでも
+      // u1 のタイムスタンプを返さなければならない（bx はアクティブな鎖上に assistant レコードとしてすでに存在したので、
+      // 重複 UUID により軽量スキャンへのフォールバックが強制される）。
       const dupBxFragment: ChatRecord = {
         ...record(bxRec.uuid, u2Rec.uuid, 'reused bx uuid fragment'),
         sessionId: interleaveSid,
@@ -9688,6 +10674,10 @@ describe('SessionTranscriptReader', () => {
       // 5. No-prior-sidecar interleaved case: A writes assistant a0 (no sidecar),
       // B writes bx, A writes u2 -> A detects size mismatch and drops its
       // incomplete Bloom rather than emitting a Bloom missing bx.
+      //
+      // 日本語
+      // 5. 事前のサイドカーがない交互書き込みのケース: A が assistant a0 を書き（サイドカーなし）、B が bx を書き、A が u2 を書く
+      // -> A はサイズの不一致を検出し、bx が欠けた Bloom を出すのではなく、不完全な Bloom を捨てる。
       const noSidecarSid = '880e8400-e29b-41d4-a716-446655440032';
       const noSidecarFile = newReader().getSessionFilePath(noSidecarSid);
       const noSidecarPath = sessionPromptTimeSidecarPath(
@@ -9757,6 +10747,8 @@ describe('SessionTranscriptReader', () => {
       expect(noPriorSidecar.prefixSha256).toBeUndefined();
     });
 
+    // 【補足】Managed の全再生の本文予算（maxBodyBytes）が、cold 走査・物理インデックスのみのキャッシュヒット・
+    // プロジェクション済みキャッシュヒットのすべての経路で一貫して適用されることを検証する。
     it('enforces Managed all-replay body budget uniformly across cold scan, physical-index-only cache hit, and cached-projection hit', async () => {
       const managedBudgetSid = '880e8400-e29b-41d4-a716-446655440033';
       const managedFile = newReader().getSessionFilePath(managedBudgetSid);
@@ -9839,6 +10831,9 @@ describe('SessionTranscriptReader', () => {
       try {
         // Case 1: Cold path under 64 B budget -> stops after body #1, returns
         // undefined, writes NO sidecar.
+        //
+        // 日本語
+        // ケース 1: 64 B 予算での cold 経路 -> 本文 1 件目の後で停止し、undefined を返し、サイドカーは書かない。
         resetSessionTranscriptIndexCacheForTest();
         setSessionTranscriptMaxAllReplayBytesForTest(64);
         projectionReads.count = 0;
@@ -9856,6 +10851,11 @@ describe('SessionTranscriptReader', () => {
         // Case 2: Physical index ONLY warmed via readTurnHooksPage (0 body reads),
         // then getLastUserPromptAt hits index_cache -> MUST pass maxBodyBytes=64,
         // stop after body #1 (NOT read all 3), return undefined, and write NO sidecar.
+        //
+        // 日本語
+        // ケース 2: readTurnHooksPage で物理インデックス「だけ」を温めた（本文読み取り 0 回）後、getLastUserPromptAt が
+        // index_cache にヒット -> maxBodyBytes=64 を渡し、本文 1 件目の後で停止し（3 件すべては読まない）、
+        // undefined を返し、サイドカーは書かない。
         resetSessionTranscriptIndexCacheForTest();
         setSessionTranscriptMaxAllReplayBytesForTest(64);
         projectionReads.count = 0;
@@ -9885,6 +10885,12 @@ describe('SessionTranscriptReader', () => {
         // then getLastUserPromptAt runs under 64 B budget -> MUST still enforce
         // the 64 B budget against the cached projection with 0 extra reads,
         // return undefined, write NO sidecar, and leave readPage healthy.
+        //
+        // 日本語
+        // ケース 3: readPage で物理インデックスとプロジェクション本文の「両方」を温めた（readPage は maxBodyBytes なしで
+        // 3 件すべての本文を managedProjections にデコードする）後、getLastUserPromptAt を 64 B 予算で実行 ->
+        // キャッシュ済みプロジェクションに対しても追加読み取り 0 回で 64 B 予算を適用し、undefined を返し、
+        // サイドカーは書かず、readPage は健全なままでなければならない。
         resetSessionTranscriptIndexCacheForTest();
         setSessionTranscriptMaxAllReplayBytesForTest(64);
         projectionReads.count = 0;
@@ -9926,6 +10932,10 @@ describe('SessionTranscriptReader', () => {
 
         // Case 4: In-budget (default 100 MiB) -> index_cache + cached projection
         // returns m3.timestamp and writes managed sidecar cleanly.
+        //
+        // 日本語
+        // ケース 4: 予算内（既定 100 MiB）-> index_cache + キャッシュ済みプロジェクションで m3.timestamp を返し、
+        // managed サイドカーを問題なく書く。
         resetSessionTranscriptIndexCacheForTest();
         const inBudgetPage = await newReader().readPage(managedBudgetSid, {
           limit: 10,
@@ -9946,7 +10956,9 @@ describe('SessionTranscriptReader', () => {
   });
 });
 
+// 【補足】isReplayTurnStartType の単体テスト。再生時に「ターンの開始」とみなすレコード種別の判定関数。
 describe('isReplayTurnStartType', () => {
+  // 【補足】ターン途中（mid-turn）でない user レコードだけをターン開始として扱うことを検証する。
   it('treats only non-mid-turn user records as turn starts', () => {
     expect(isReplayTurnStartType('user', undefined)).toBe(true);
     expect(isReplayTurnStartType('user', 'slash_command')).toBe(true);

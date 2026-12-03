@@ -55,6 +55,14 @@
 //! サニタイズを行った場合は `tracing::warn` を出力し、この問題がエージェントに
 //! どの程度の頻度で生じるか、デーモンの運用者が確認できるようにする。
 
+// 【補足】このファイルの役割:
+// type_text（文字入力）ツールに渡された文字列の末尾から、LLM が誤って混入させた
+// ツール呼び出し用の閉じタグを取り除く関数 strip_trailing_agent_protocol_tags() を提供する。
+// 呼び出し元は各プラットフォームの type_text / type_text_chars 実装
+// （platform-macos/src/tools/type_text.rs、platform-linux・platform-windows の tools/impl_.rs）。
+// 上の説明ではタグを角括弧 [/text] で表記しているが、実際に検出するのは山括弧の閉じタグ（`</NAME>` 形式）。
+// これが無いと、エージェントが入力した文書の末尾に余計なタグ文字列が残り、後から消すのも難しい。
+
 use std::borrow::Cow;
 
 /// Known agent-protocol tag names. These appear in Anthropic's tool-use
@@ -95,6 +103,14 @@ const PROTOCOL_TAG_NAMES: &[&str] = &[
 ///
 /// 誤検出を防ぐ条件はモジュールのドキュメントを参照。この
 /// 関数は純粋で、一致しなければメモリの割り当ても発生しない。
+///
+/// 【補足】`Cow`（Clone-on-Write）は「借用（元の文字列をそのまま参照）」か「所有（新しく作った文字列）」
+/// のどちらかを持つ型。ほとんどの入力は変更不要なので、コピーせずに元を返せるようにしている。
+/// 処理の流れ:
+/// 1. 末尾の空白を除いた位置 `cursor` から、右から左へ 1 つずつ閉じタグを調べる。
+/// 2. 既知のタグ名で、かつ前方に対応する開始タグが無い場合だけ取り除き、`cursor` を左へ進める。
+/// 3. 条件に合わないものに出会ったら終了し、`cursor` より左側（末尾空白は除去）を返す。
+/// 例: "End.\n[/text]\n[/invoke]"（実際は山括弧）→ "End."
 pub fn strip_trailing_agent_protocol_tags(text: &str) -> Cow<'_, str> {
     let trimmed = text.trim_end();
     if trimmed.is_empty() {
@@ -173,6 +189,8 @@ pub fn strip_trailing_agent_protocol_tags(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
 
+    // 【補足】取り除いた部分より左を残し、タグの前にあった改行などの末尾空白も一緒に除く。
+    // 警告ログには文字列の中身を出さず、長さだけを記録する（入力内容の漏えいを避けるため）。
     let kept = &trimmed[..cursor];
     let kept_trimmed = kept.trim_end();
     tracing::warn!(
@@ -222,6 +240,8 @@ fn has_matching_opener(prelude: &str, name: &str) -> bool {
     false
 }
 
+// 【補足】単体テスト。末尾のプロトコルタグだけが除去され、正当な内容（対になったタグ、
+// 一般の HTML、普通の文章、空文字列）は Cow::Borrowed のまま変更されないことを確認する。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +265,7 @@ mod tests {
             .replace("{Op}", "\x3cparameter name=\"foo\"\x3e")
     }
 
+    // 【補足】最も典型的な混入例（text と invoke の閉じタグが改行区切りで続く）が除去されることを確認する。
     #[test]
     fn strips_trailing_text_invoke_tail() {
         let bad = substitute("End of document.\n{C}\n{I}");
@@ -253,6 +274,7 @@ mod tests {
         assert_eq!(out, "End of document.");
     }
 
+    // 【補足】名前空間付き（antml:）のタグ名も 3 つ連続で除去されることを確認する。
     #[test]
     fn strips_with_antml_namespace() {
         let bad = substitute("Some body.\n{aP}\n{aI}\n{aF}");
@@ -273,6 +295,7 @@ mod tests {
         assert_eq!(out, ok);
     }
 
+    // 【補足】属性付きの開始タグ（parameter name="foo"）があれば、対応する閉じタグも残すことを確認する。
     #[test]
     fn leaves_balanced_parameter_alone() {
         let ok = substitute("{Op}body{P}");
@@ -291,6 +314,7 @@ mod tests {
         assert_eq!(out, ok);
     }
 
+    // 【補足】タグを含まない普通の文章は、コピーせず借用のまま返すことを確認する。
     #[test]
     fn leaves_plain_text_alone() {
         let ok = "Lorem ipsum dolor sit amet.";
@@ -309,6 +333,7 @@ mod tests {
         assert_eq!(out, "Hello <b>world</b>");
     }
 
+    // 【補足】空文字列でも panic せず借用のまま返すことを確認する（早期リターンの経路）。
     #[test]
     fn empty_input_is_borrowed() {
         let out = strip_trailing_agent_protocol_tags("");

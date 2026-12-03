@@ -2,6 +2,15 @@
 //!
 //! プロセス ID だけで指定された操作について、対象を特定できないときは実行せずに拒否する。
 
+// 【補足】このファイルの役割: エージェントが `pid` だけを指定して click などの入力操作を
+// 呼んだとき、そのプロセスのどのウィンドウに送るべきかを事前に決める「ガード」。
+// - ウィンドウが 1 つ → `window_id` を引数に補って本来のツールを実行する。
+// - 0 個または複数 → 入力を送らずにエラーを返す（fail-closed: 迷ったら実行しない）。
+//   複数のときは候補一覧を返すので、エージェントは window_id を付けて再試行できる。
+// 利用箇所: platform-macos/src/tools/mod.rs、platform-linux/src/tools/impl_.rs、
+// platform-windows/src/tools/impl_.rs が各操作ツールをこのガードで包む（デコレーターパターン）。
+// これがないと、意図しない別ウィンドウにクリックやキー入力が届く危険がある。
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -24,6 +33,8 @@ pub struct WindowTargetCandidate {
     pub is_on_screen: bool,
 }
 
+// 【補足】解決結果を表す列挙型。Rust の enum は Java と違い各バリアントが値を持てる
+// （Resolved は候補 1 件、Ambiguous は候補の配列を保持する。代数的データ型）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PidWindowTargetResolution {
     NotFound,
@@ -48,6 +59,7 @@ pub fn resolve_pid_window_target(
         .into_iter()
         .filter(|candidate| seen.insert(candidate.window_id))
         .collect();
+    // 【補足】スライスパターンで件数を判定する: [] は 0 件、[candidate] は 1 件、_ はそれ以外。
     match candidates.as_slice() {
         [] => PidWindowTargetResolution::NotFound,
         [candidate] => PidWindowTargetResolution::Resolved(candidate.clone()),
@@ -55,6 +67,9 @@ pub fn resolve_pid_window_target(
     }
 }
 
+// 【補足】pid を受け取りウィンドウ候補一覧を返す関数の型エイリアス。OS ごとの列挙処理を
+// 注入するためのもの。`Arc` はスレッド間で共有できる参照カウント付きポインター、
+// `Send + Sync` は複数スレッドから安全に使えることを表す。
 pub type WindowTargetCandidates =
     Arc<dyn Fn(i64) -> Vec<WindowTargetCandidate> + Send + Sync + 'static>;
 
@@ -76,6 +91,8 @@ impl PidOnlyWindowTargetGuard {
 
 #[async_trait]
 impl Tool for PidOnlyWindowTargetGuard {
+    // 【補足】def（ツール名・スキーマ）や保護リソース関連のメソッドは、包んでいる inner に
+    // そのまま委譲する。ガードは invoke() の前処理だけを追加する。
     fn def(&self) -> &ToolDef {
         self.inner.def()
     }
@@ -109,6 +126,13 @@ impl Tool for PidOnlyWindowTargetGuard {
             .await
     }
 
+    // 【補足】処理の流れ:
+    //   1. scope が "desktop"、または window_id / element_token が明示済みなら、解決不要なので素通し。
+    //   2. pid も無ければ（引数検証は inner に任せて）素通し。
+    //   3. ウィンドウ列挙は OS の同期 API で時間がかかり得るため、spawn_blocking で
+    //      非同期ランタイム（tokio）のワーカースレッドを塞がない別スレッドで実行する。
+    //   4. 件数に応じて拒否するか、window_id を補って inner を呼ぶ。
+    // エラー時の structured には code / effect:"refused" を入れ、エージェントが機械的に判断できるようにする。
     async fn invoke(&self, mut args: Value) -> ToolResult {
         if args.get("scope").and_then(Value::as_str) == Some("desktop")
             || args.get("window_id").is_some_and(|value| !value.is_null())
@@ -170,6 +194,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // 【補足】テスト用の偽ツール。呼ばれた回数を数え、受け取った引数をそのまま structured で返す。
+    // これにより「inner が呼ばれたか」「window_id が補われたか」を外から検証できる。
     struct EchoTool {
         calls: Arc<AtomicUsize>,
     }
@@ -205,6 +231,7 @@ mod tests {
         }
     }
 
+    // 【補足】候補 0 / 1 / 複数件がそれぞれ NotFound / Resolved / Ambiguous になること。
     #[test]
     fn resolver_reports_zero_one_and_many() {
         assert_eq!(
@@ -221,6 +248,8 @@ mod tests {
         );
     }
 
+    // 【補足】候補が 2 件のとき inner を一度も呼ばず（入力を送らず）、候補一覧付きで拒否すること。
+    // `#[tokio::test]` は非同期テストを tokio ランタイム上で実行する属性。
     #[tokio::test]
     async fn ambiguity_refuses_before_invoking_action_with_recovery_metadata() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -240,6 +269,7 @@ mod tests {
         assert_eq!(structured["candidates"][1]["window_id"], 8);
     }
 
+    // 【補足】候補が 1 件なら window_id: 7 が引数に追加されて inner が 1 回呼ばれること。
     #[tokio::test]
     async fn unique_pid_target_is_promoted_to_explicit_window_id() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -255,6 +285,8 @@ mod tests {
         assert_eq!(result.structured_content.unwrap()["window_id"], 7);
     }
 
+    // 【補足】window_id や element_token が明示されていればウィンドウ列挙自体を行わない
+    // （列挙関数が呼ばれたら panic するモックで確認）こと、引数が改変されないことを検証する。
     #[tokio::test]
     async fn explicit_window_and_element_token_targets_pass_through() {
         for args in [

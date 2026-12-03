@@ -20,6 +20,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+// 【補足】このファイルの役割: セッション用の Git worktree（同じリポジトリから別ブランチの作業ディレクトリを
+// 追加で作る Git の機能）を扱う API。セッションごとに専用の worktree を使うと、複数セッションが同じ
+// ワークスペースで作業しても互いのファイル変更がぶつからない。
+//   - options: worktree を作れるか（Git リポジトリか、ブランチ一覧、基準コミット）を調べる
+//   - query / inspect: 既存 worktree の一覧・詳細（後片付けできるかどうか）
+//   - cleanup: worktree を後片付けする（Idempotency-Key 付き、非同期なので 202）
+// Web Shell 用（POST /api/agent/web-shell/v1/workspaces/worktrees/...）は内部モデルをそのまま返し、
+// 公開 API（/v1/agents/workspaces/{workspaceId}/worktrees...）は publicDescriptor() で snake_case の公開形式に変換する。
+// 実処理は workspace/SessionWorktreeService。
 @RestController
 public class SessionWorktreeController {
     private final SessionWorktreeService service;
@@ -94,6 +103,8 @@ public class SessionWorktreeController {
                 tenant.tenantId(), tenant.requireActorId(), workspaceId, worktreeId, key)));
     }
 
+    // 【補足】内部の Descriptor を公開 API 用のキー名（snake_case）の Map に詰め替える。
+    // LinkedHashMap を使うのは、JSON に出力したときのキーの順番を固定するため。
     private static Map<String, Object> publicDescriptor(Descriptor descriptor) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("id", descriptor.id());

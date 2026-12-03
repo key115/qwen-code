@@ -19,6 +19,14 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: セッションの診断情報を参照する読み取り専用 API。
+// - context-usage: コンテキストウィンドウ（LLM に渡せるトークン量）の使用状況
+// - stats: トークン数などの統計、resources: セッションが使うリソース
+// - agent-trace: エージェントの実行トレース（ページング）
+// - activity-stats / activity: ツール実行などの活動の集計と一覧（kind で種類を指定）
+// 各機能に公開 API（GET /v1/agents/sessions/{sessionId}/...）と Web Shell 用（POST .../query）の 2 つの入口があり、
+// Web Shell 用は本文から sessionId 等を取り出して公開 API 側のメソッドを呼ぶだけ。
+// tenant.requireActorId() は認証済み利用者がいなければ 401 にする（利用者単位でアクセスを絞るため）。
 @RestController
 public class ManagedDiagnosticsController {
     private final ManagedSessionDiagnosticsService diagnostics;
@@ -102,6 +110,7 @@ public class ManagedDiagnosticsController {
         return activity(tenant, request.sessionId(), request.kind(), request.cursor(), request.limit() == null ? 50 : request.limit());
     }
 
+    // 【補足】診断情報は時々刻々変わり、利用者固有なので private かつ no-store で返す。
     private static ResponseEntity<JsonNode> noStore(JsonNode body) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate()).body(body);
     }

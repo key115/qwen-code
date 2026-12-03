@@ -15,9 +15,25 @@ import { getLazyMcpReminderAttachments } from './generators/mcp-lazy-generator.j
 import type { Message } from '../protocol/transcript/message.js';
 import { sha1 } from '../utils/paths.js';
 
+// 【補足】このファイルの役割: セッション再開（resume）・フォーク・巻き戻し（rewind）時に、
+// トランスクリプト（保存済みの会話履歴）から添付コンテキスト（AttachmentToolUseContext）の
+// 状態を復元する処理のテスト。対象は
+//   - 各添付クラスの restoreAttachmentContext()（添付 1 件分の状態を ctx に反映）
+//   - transcript-state.ts の restoreAttachmentTranscriptState()（履歴全体を先頭から再生）
+// 復元される状態の例: ファイル既読状態（readFileState）、告知済みスキル名・MCP ツール名・
+// エージェント種別、最後に見た日付など。これらが正しく戻らないと、再開後に
+// 「同じ情報を二重に告知する」「変更の通知が漏れる」といった問題が起きる。
+// 多くのテストを「プレーンな JSON データ（plain data）」と「クラスのインスタンス（instances）」の
+// 両方の形で実行しているのは、ディスクから読んだ履歴とメモリ上の履歴の両方に対応するため。
 describe('attachment context restoration', () => {
   const cwd = path.resolve('workspace');
 
+  // 【補足】ファイル系の添付 5 種それぞれについて、restoreAttachmentContext() が readFileState に
+  // 「タイムスタンプ 0・部分表示（isPartialView: true）」として登録すること。
+  // タイムスタンプ 0 と部分表示扱いにするのは、履歴から復元した内容が現在のファイルと
+  // 一致する保証がないため、Edit ツールなどが「読み込み済み」と誤信しないようにする【推測】。
+  // image_file は内容（バイト列）を保持しない（want: ''）。fileReadState（ツール側の状態）は
+  // 触らないことも確認する（そちらはツール呼び出し履歴から別途再構築される）。
   it.each([
     { type: 'file', content: 'text', want: 'text' },
     { type: 'already_read_file', content: 'excerpt', want: 'excerpt' },
@@ -47,6 +63,8 @@ describe('attachment context restoration', () => {
     },
   );
 
+  // 【補足】既に新しい状態（timestamp 20）がある場合、古い already_read_file 通知（mtime 1）で
+  // 上書きしないこと。古い情報で新しい基準（baseline）を壊さないため。
   it('keeps an existing file baseline when restoring an already-read notice', () => {
     const ctx = createAttachmentContext(cwd);
     ctx.readFileState.set(path.join(cwd, 'a'), {
@@ -69,6 +87,9 @@ describe('attachment context restoration', () => {
     });
   });
 
+  // 【補足】スキル一覧の告知はエージェント（スコープ）ごとに記録される。'worker' の
+  // 初回一覧 + 差分が積み上がり、その後「空の初回一覧」が来たら worker の記録が消え、
+  // 他スコープ（'other'）の記録はそのまま残ること。
   it('restores scoped skill deltas and removes an empty initial listing', () => {
     const ctx = createAttachmentContext(cwd, 'worker');
     ctx.sentSkillNames.set('other', new Set(['keep']));
@@ -91,6 +112,8 @@ describe('attachment context restoration', () => {
     expect([...ctx.sentSkillNames.get('other')!]).toEqual(['keep']);
   });
 
+  // 【補足】スコープ指定が無ければ 'main' 扱いになり、names を持たない古い形式のデータでも
+  // 例外にならず無視されること（後方互換）。
   it('defaults the skill scope to main and tolerates legacy missing names', () => {
     const ctx = createAttachmentContext(cwd);
     restoreAttachment({
@@ -105,6 +128,12 @@ describe('attachment context restoration', () => {
   });
 
   it.each(['plain data', 'instances'] as const)(
+    // 【補足】遅延ロード MCP ツールの告知状態の復元。
+    // 手順:
+    //   1. 古いカタログ → 新しいカタログ（isInitial: true で基準をリセット）→ 差分（追加/削除）を再生
+    //      → 告知済みは read と search になる（write は削除済み、old は新カタログでリセット）
+    //   2. 現在のツール一覧と告知済みが一致するので、新たなリマインダーは出ない（カタログの重複告知なし）
+    //   3. 古いリマインダーだけの履歴に巻き戻すと、告知済みが空になり、カタログ全体を 1 回送り直す
     'restores lazy MCP full/delta baselines from %s without repeating the catalog',
     (form) => {
       const ctx = createAttachmentContext(cwd, 'worker');
@@ -131,6 +160,8 @@ describe('attachment context restoration', () => {
           removedNames: ['mcp__repo__write'],
         },
         // Old server-only reminders cannot overwrite a newer tool baseline.
+        // 日本語
+        // サーバー名だけを持つ古いリマインダーは、より新しいツールの基準（baseline）を上書きできない。
         { type: 'critical_system_reminder', serverNames: ['old'] },
       ];
       const messages = payloads.map((payload) => ({
@@ -159,6 +190,8 @@ describe('attachment context restoration', () => {
       expect(getLazyMcpReminderAttachments(ctx, external)).toEqual([]);
 
       // Rewind to history containing only an old reminder: send one full catalog.
+      // 日本語
+      // 古いリマインダーだけを含む履歴まで巻き戻す: カタログ全体を 1 回だけ送る。
       restoreAttachmentTranscriptState(ctx, messages.slice(-1));
       expect(getLazyMcpReminderAttachments(ctx, external)[0].isInitial).toBe(
         true,
@@ -167,6 +200,9 @@ describe('attachment context restoration', () => {
     },
   );
 
+  // 【補足】添付インスタンスの restoreAttachmentContext() を直接呼んでも同じく復元されること。
+  // isInitial: true で既存の告知済み（stale）が捨てられ、配列内の null や 42 といった
+  // 不正な要素は読み飛ばされ、removedNames: null も許容されること（壊れた履歴への耐性）。
   it('restores lazy MCP deltas through the attachment instance itself', () => {
     const ctx = createAttachmentContext(cwd);
     ctx.announcedLazyMcpTools.add('mcp__stale__read');
@@ -184,6 +220,8 @@ describe('attachment context restoration', () => {
     expect([...ctx.announcedLazyMcpTools]).toEqual(['mcp__repo__search']);
   });
 
+  // 【補足】復元すべき状態を持たない添付（current_session_memory）は、基底クラスの
+  // 何もしない実装を継承しており、ctx に何も変化を起こさないこと。
   it('inherits a no-op for attachments without restorable context', () => {
     const ctx = createAttachmentContext(cwd);
     restoreAttachment({
@@ -195,6 +233,11 @@ describe('attachment context restoration', () => {
   });
 
   it.each(['plain data', 'instances'] as const)(
+    // 【補足】履歴再生時の作業ディレクトリ（cwd）と順序の扱い。
+    //   - 添付メッセージに記録された当時の cwd（historicalCwd）で相対パス 'a' を解決すること
+    //     （現在の cwd で解決すると別ファイルになってしまう）
+    //   - 添付（readFileState）とツール結果（Write ツールで書いた内容 → fileReadState）を
+    //     それぞれ正しい状態キャッシュへ反映すること
     'replays %s with historical cwd and preserves tool-result ordering',
     (form) => {
       const ctx = createAttachmentContext(cwd);
@@ -242,6 +285,14 @@ describe('attachment context restoration', () => {
     },
   );
 
+  // 【補足】古い形式・壊れた要素・未知の種別を含むプレーンなデータを再生しても例外にならず、
+  // 正しい値だけが時系列順に反映されることをまとめて確認する。例:
+  //   - mcp_instructions_delta: 42 や null は無視、'docs' は後の差分で削除 → ['repo']
+  //   - agent_listing_delta: isInitial: true で古い 'old' がリセット → ['current']
+  //   - relevant_memories: filePath が文字列の要素だけ採用 → ['AGENTS.md']
+  //   - date_change: 数値の newDate は無視
+  //   - hook_success（旧形式のフック出力）: SessionStart 系で空白でないものだけ指紋（sha1）を記録
+  //   - unknown_plugin_attachment や null は無視
   it('keeps legacy validation and ordered deltas when replaying plain data', () => {
     const ctx = createAttachmentContext(cwd);
     const payloads = [
@@ -291,6 +342,12 @@ describe('attachment context restoration', () => {
     expect([...ctx.seenSessionStartHookOutputs]).toEqual([sha1('ready')]);
   });
 
+  // 【補足】空の履歴で再生すると、履歴から再構築される状態はすべてリセットされる一方、
+  // 次のものは保持されること:
+  //   - readFileState（添付側のファイルキャッシュ。現在のファイル内容に基づくので有効なまま）
+  //   - sentSkillListingFingerprints（スキル一覧の指紋キャッシュ）
+  //   - pendingHookOutputs（まだ送っていないフック出力のキュー。同一インスタンスのまま）
+  // 何をリセットし何を残すかを固定し、再開時に古い状態が混ざることも、必要な状態が消えることも防ぐ。
   it('resets replayed state while preserving the existing attachment cache and pending hook queue', () => {
     const ctx = createAttachmentContext(cwd);
     const file = path.join(cwd, 'cached');
@@ -333,6 +390,10 @@ describe('attachment context restoration', () => {
     expect(ctx.pendingHookOutputs).toBe(pending);
   });
 
+  // 【補足】履歴に添付クラスのインスタンスがそのまま入っている場合は、そのインスタンス自身の
+  // restoreAttachmentContext()（ここではサブクラスでオーバーライドしたもの）が使われること。
+  // `override` は TS で「親クラスのメソッドを上書きしている」ことを明示するキーワード
+  // （Java の @Override に相当）。
   it('replays the behavior of an existing attachment instance', () => {
     class CustomDateAttachment extends DateChangeAttachment {
       override restoreAttachmentContext(
@@ -352,6 +413,10 @@ describe('attachment context restoration', () => {
     expect(ctx.lastDateSeen).toBe('restored:2026-10-16');
   });
 
+  // 【補足】セキュリティ寄りの確認: 保存データに 'restoreAttachmentContext' という同名フィールドが
+  // 紛れ込んでいても、復元時にメソッドが文字列で上書きされず、正規の処理が動くこと。
+  // また toTranscript() や JSON 化の結果に余計なフィールド（メソッドや不正フィールド）が
+  // 含まれないこと。信頼できない永続データでオブジェクトの振る舞いを書き換えられないようにする。
   it('does not persist behavior or let historical data replace it', () => {
     const attachment = restoreAttachment({
       type: 'date_change',

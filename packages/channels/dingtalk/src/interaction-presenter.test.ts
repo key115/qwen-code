@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: interaction-presenter.ts の DingtalkInteractionPresenter のテスト。
+// プレゼンターは「1 回の実行（run）でエージェントが出す出力・質問・権限確認を、DingTalk 上で
+// どう見せるか」を調停する。主な表示手段は次の 2 つ:
+//   - ステータスカード（StatusCardController）: 実行中はストリーミングで本文を更新し、終了時に完了表示へ切り替える
+//   - フォールバック（sendFallback）: カードが使えない・失敗したときの通常テキストメッセージ送信
+// 出力モード（outputMode）で「何をいつ確定送信するか」が変わる:
+//   - per_response: 応答（response）ごとに確定（応答ごとにカードを分ける）
+//   - per_turn / per_task: 最後の返信だけを確定（途中の応答は仮表示＝preview として保留）
+// テストでは DingTalk API クライアントをモックにし、本物の Status/Question/PermissionCardController を
+// 組み合わせて（createHarness）、どの API がどの順で・どんな本文で呼ばれたかを検証する。
+// 重要な観点: 出力の取りこぼし・二重送信をしない、カードとフォールバックの切り替え、カード操作の順序、
+// 送信者名のエスケープ（Markdown 注入・制御文字対策）、実行・セッションの取り違え防止。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ChannelOutputSegmentContext,
@@ -16,15 +28,20 @@ import { PermissionCardController } from './permission-card-controller.js';
 import { QuestionCardController } from './question-card-controller.js';
 import { StatusCardController } from './status-card-controller.js';
 
+// 【補足】カードのボタン押下コールバックの処理結果の型（interactive-card-types.ts の DingtalkCardCallbackResult 相当）。
+// 'accepted' なら execute() で実際の処理を走らせる、'forbidden' は操作者が本人でない、'ignored' は無視。
 type ExpectedCallbackResult =
   | { kind: 'accepted'; execute: () => Promise<void> }
   | { kind: 'forbidden'; actorId: string }
   | { kind: 'ignored'; actorId?: string };
 
+// 【補足】未知の値をテスト用の型として扱うだけのキャスト関数。
 function callbackResult(value: unknown): ExpectedCallbackResult {
   return value as ExpectedCallbackResult;
 }
 
+// 【補足】結果が 'accepted' であることを検証し、その execute 関数を取り出すヘルパー。
+// `if (result.kind !== 'accepted')` は型ガードで、以降 TypeScript は result を accepted 型として扱える。
 function acceptedExecution(value: unknown): () => Promise<void> {
   const result = callbackResult(value);
   expect(result.kind).toBe('accepted');
@@ -36,6 +53,9 @@ function acceptedExecution(value: unknown): () => Promise<void> {
 
 const target = { chatId: 'cid-1', isGroup: true };
 
+// 【補足】外から resolve できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// 「API 呼び出しがまだ終わっていない状態」を人為的に作り、処理順序や待ち合わせを検証するのに使う。
+// `let resolve!:` の `!` は「Promise のコンストラクタ内で必ず代入される」とコンパイラに伝える表明。
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   const promise = new Promise<T>((res) => {
@@ -44,6 +64,9 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+// 【補足】出力セグメント（エージェントの 1 応答分の出力のまとまり）の文脈を作るヘルパー。
+// 既定は run-1 / session-1 / グループ cid-1 の owner-1。overrides で一部だけ差し替えられる
+// （`Partial<T>` は全プロパティを省略可能にした型）。
 function segment(
   segmentId: string,
   overrides: Partial<ChannelOutputSegmentContext> = {},
@@ -64,6 +87,9 @@ function segment(
   };
 }
 
+// 【補足】エージェントからユーザーへの質問（ask_user_question 相当）の要求文脈を作るヘルパー。
+// precedingSegmentId は「この質問の直前に出力していたセグメント」で、プレゼンターはそれを先に確定させる。
+// onSettled は質問が決着（回答・タイムアウト・取り消し等）したときのリスナー登録、respond は回答送信のモック。
 function questionContext(
   precedingSegmentId?: string,
   requestId = 'request-1',
@@ -102,6 +128,7 @@ function questionContext(
   };
 }
 
+// 【補足】ツール実行の権限確認（Allow once / Deny）の要求文脈を作るヘルパー。
 function permissionContext(): ChannelPermissionRequestContext {
   return {
     requestId: 'permission-1',
@@ -124,6 +151,14 @@ function permissionContext(): ChannelPermissionRequestContext {
   };
 }
 
+// 【補足】テストの組み立て役（ハーネス）。
+// 1. DingTalk API クライアントをモックにし、呼ばれた順番を projectionOrder に記録する
+//    （'create:status' / 'create:question' / 'finalize:segment-1' / 'update:question:submitted'）。
+// 2. 本物の StatusCardController / QuestionCardController / PermissionCardController をモッククライアントで作る。
+//    質問・権限カードは reserveRunProjection でプレゼンターのキューに順番を予約するので、
+//    presenterRef 経由で後から生成されるプレゼンターを参照している（循環参照の解消）。
+// 3. プレゼンターを作り、run-1 を owner-1 / グループ cid-1 で登録する。
+// cardsEnabled: false ならステータスカード無し（常にフォールバック）の構成になる。
 function createHarness(
   options: {
     language?: string;
@@ -197,11 +232,15 @@ function createHarness(
   };
 }
 
+// 【補足】フェイクタイマー（vi.useFakeTimers）を使ったテストの後始末として、本物のタイマーに戻す。
 afterEach(() => {
   vi.useRealTimers();
 });
 
 describe('DingtalkInteractionPresenter', () => {
+  // 【補足】registerRun に実行専用のフォールバック関数を渡した場合、既定のフォールバックより優先され、
+  // 発信元ラベル（sourceLabel、ここでは 'Review session'）も第 4 引数として渡されることを確認する。
+  // statusCards を渡していないので、出力は必ずフォールバックで届く。
   it('prefers the run fallback over the default and preserves its source label', async () => {
     const defaultFallback = vi.fn();
     const runFallback = vi.fn();
@@ -228,6 +267,11 @@ describe('DingtalkInteractionPresenter', () => {
     expect(defaultFallback).not.toHaveBeenCalled();
   });
 
+  // 【補足】カード表示の長さ制限と全文フォールバックのテスト。
+  // - 空白だけの出力ではカードを更新しない。一度可視文字が出た後は空白の追加でも更新する。
+  // - カード本文は 20,000 文字以下に切り詰める（DingTalk カードの容量制限）。
+  // - 完了表示（complete）が失敗した場合は、切り詰めずに全文を 1 回だけフォールバック送信する。
+  // setImmediate を待つのは、内部キューに積まれた非同期のカード更新を進めるため。
   it('bounds the card preview while preserving accumulated visibility and the full fallback', async () => {
     const { presenter, statusCards, sendFallback } = createHarness();
     const replace = vi.spyOn(statusCards, 'replace');
@@ -253,6 +297,8 @@ describe('DingtalkInteractionPresenter', () => {
     statusCards.dispose();
   });
 
+  // 【補足】カード無し構成で、25,000 文字の長い返信が切り詰められずに通常メッセージとして全文届くことを、
+  // 全出力モードで確認する（START-/-END で先頭と末尾の欠落を検出する）。
   it.each(['per_task', 'per_turn', 'per_response'] as const)(
     'preserves long replies for ordinary-message delivery in %s',
     async (outputMode) => {
@@ -276,6 +322,8 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】per_turn（最後の返信だけ確定）で、後続の応答が空白だけだった場合、空白で上書きせず
+  // 最後の「中身のある」返信をカードの完了表示（flowStatus: 3）に使うことを確認する。カードは 1 枚だけ。
   it('retains the last non-empty reply through whitespace-only final-only output', async () => {
     const { client, presenter } = createHarness({ outputMode: 'per_turn' });
     presenter.appendOutput(segment('segment-1'), 'Last non-empty reply');
@@ -295,6 +343,10 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】画像マーカー（[IMAGE: パス]）を含む保留中の返信が、完了の仕方（空白の後続・終了・入力要求）や
+  // カード有無にかかわらず、prepareOutput（画像アップロードして @media 参照に置換する処理）を
+  // ちょうど 1 回だけ通ってから表示されることを確認する。2 回通ると二重アップロードになる。
+  // 【補足】flatMap で 3 種類 × カード有無 2 通り = 6 ケースを生成し、'$completion' でテスト名に埋め込む。
   it.each(
     ['whitespace', 'terminal', 'input'].flatMap((completion) => [
       { completion, cardsEnabled: true },
@@ -353,6 +405,7 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】per_response で、最後の応答が空白だけならそのための新しいカードを作らないことを確認する。
   it('does not create a process card for whitespace-only trailing output', async () => {
     const { client, presenter } = createHarness({
       outputMode: 'per_response',
@@ -367,6 +420,9 @@ describe('DingtalkInteractionPresenter', () => {
     expect(client.updateInstance).toHaveBeenCalledOnce();
   });
 
+  // 【補足】per_turn でカード作成が恒久的に失敗し、そのまま実行が失敗/キャンセルで終わった場合、
+  // 保留していた途中経過（最終回答ではない）をフォールバックで送らないことを確認する。
+  // 途中経過を「最終回答」と誤解させないため。
   it.each(['failed', 'cancelled'] as const)(
     'does not send withheld final-only progress after %s when cards never become live',
     async (terminal) => {
@@ -385,6 +441,8 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】per_turn でカードが使えない場合、途中の応答はフォールバックで送らず保留し、
+  // 最終出力だけを 1 回フォールバック送信することを確認する。
   it('withholds intermediate fallback in final-only mode when cards fail', async () => {
     const { client, presenter, sendFallback } = createHarness({
       outputMode: 'per_turn',
@@ -406,6 +464,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】per_turn で最後に空の完了が来た場合は、保留していた最後の完成した返信をフォールバック送信する。
   it('falls back to the last completed output on an empty final-only completion', async () => {
     const { client, presenter, sendFallback } = createHarness({
       outputMode: 'per_turn',
@@ -425,6 +484,10 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】per_response での順序保証: 1 つ目の応答カードの完了更新（updateInstance）が終わるまで、
+  // 2 つ目のカードを作らないこと、2 つのカードが別の outTrackId を持つこと、
+  // 1 つ目のカードに 2 つ目の本文が流れ込まないことを確認する。
+  // deferred で 1 つ目の完了更新を「保留中」にして、その間に 2 つ目が始まらないかを見ている。
   it('completes each process output before displaying the next segment', async () => {
     const { client, presenter } = createHarness({
       outputMode: 'per_response',
@@ -472,6 +535,8 @@ describe('DingtalkInteractionPresenter', () => {
     presenter.terminalizeRun('run-1', 'completed');
   });
 
+  // 【補足】per_response で 1 つ目の応答の prepareOutput（画像アップロード等）が終わるまで、
+  // 次の応答の表示を始めないことを確認する。本文の表示順と画像置換結果が正しいこと、フォールバックが無いことも見る。
   it('finishes preparing a process response before displaying the next segment', async () => {
     const prepared = deferred<string>();
     const prepareOutput = vi
@@ -511,6 +576,8 @@ describe('DingtalkInteractionPresenter', () => {
     presenter.terminalizeRun('run-1', 'completed');
   });
 
+  // 【補足】per_turn で入力要求（input_requested）の区切りを越えた後は、それより前の保留中プレビュー
+  // （'Older progress'）を再送しないことを確認する。送るのは入力要求時点の本文だけ。
   it('does not replay an older final-only preview after an input boundary', async () => {
     const { client, presenter, sendFallback } = createHarness({
       outputMode: 'per_turn',
@@ -533,6 +600,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】per_response で最後の応答を確定した後に実行が完了しても、空のカードを追加で作らないことを確認する。
   it('does not create an empty card after the last process output', async () => {
     const { client, presenter } = createHarness({
       outputMode: 'per_response',
@@ -545,6 +613,8 @@ describe('DingtalkInteractionPresenter', () => {
     expect(client.updateInstance).toHaveBeenCalledOnce();
   });
 
+  // 【補足】startStatusCard で、出力が来る前から「🤔 Thinking」の実行中カード（flowStatus: 2）を作ることを確認する。
+  // ユーザーに処理が始まったことをすぐ見せるため。
   it('creates the running card as soon as the run starts', async () => {
     const { client, presenter } = createHarness();
 
@@ -563,6 +633,7 @@ describe('DingtalkInteractionPresenter', () => {
     });
   });
 
+  // 【補足】実行フェーズ（例: searching → '🔎 Searching'）の変更がカード作成の後に順番どおりストリーム更新されることを確認する。
   it('serializes lifecycle phases into the status card before output', async () => {
     const { client, presenter } = createHarness();
 
@@ -580,6 +651,9 @@ describe('DingtalkInteractionPresenter', () => {
     expect(client.openOrUpdateStream).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】発信元ラベル（sourceLabel）は Markdown エスケープされた上で、実行中・ストリーミング中・完了の
+  // すべてのカードに 1 回だけ表示されることを確認する。ラベルに '[IMAGE: ...]' のような文字列が入っていても
+  // 画像マーカーとして解釈されないよう '\[' などにエスケープされる。
   it('renders one escaped source label through running, streaming, and terminal cards', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun(
@@ -619,6 +693,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】モデルの出力がたまたまラベルと同じ文字列で始まっていても、それをラベルの重複とみなして削らないことを確認する。
   it('preserves model text that starts with the source label', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun(
@@ -643,6 +718,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】グループでは最終回答の先頭にだけ「@送信者名」を付け、実行中・ストリーミング中のカードには付けない。
+  // モデルが自分で書いた @名前（生・エスケープ済みの両方）は重複として取り除き、1 つにまとめることも確認する。
   it('adds the group sender only to the final model output', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-1', 'owner-1', target, 'session-1', {
@@ -683,6 +760,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】モデルが「@名前 本文」と同じ行に送信者名を書いた場合も重複除去し、'@名前\n\n本文' の形に整える。
   it('deduplicates an inline sender echo before the final answer', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-1', 'owner-1', target, 'session-1', {
@@ -701,6 +779,9 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】セキュリティ: 送信者名に改行系文字（U+2028）・エスケープ文字（\u001b）・角括弧などを含めて
+  // プロンプトやカード表示を乱そうとする悪意ある名前を、無害化してからカードに埋め込むことを確認する。
+  // content（表示用）と copy_content（コピー用）の両方を検査する。
   it('neutralizes hostile sender names before embedding them in cards', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-1', 'owner-1', target, 'session-1', {
@@ -725,6 +806,7 @@ describe('DingtalkInteractionPresenter', () => {
     }
   });
 
+  // 【補足】送信者名に含まれる Markdown 記号（_ # ( ) など）をエスケープし、表示が崩れないことを確認する。
   it('escapes markdown-sensitive sender names in card attribution', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-1', 'owner-1', target, 'session-1', {
@@ -744,6 +826,10 @@ describe('DingtalkInteractionPresenter', () => {
     });
   });
 
+  // 【補足】出力前に実行が失敗した場合、先に作っておいた実行中カードを失敗表示にする。
+  // 表示文は定型文（'本次处理失败，请稍后重试。'＝「処理に失敗しました。後でもう一度お試しください」）で、
+  // 失敗詳細に含まれるローカルパス（/Users/ben/private）などの内部情報はカードに出さないことを確認する（情報漏えい防止）。
+  // statusLine は 'Failed · <経過秒>s' 形式。
   it('fails an eagerly created running card before any output is emitted', async () => {
     const { client, presenter } = createHarness();
     presenter.startStatusCard('run-1');
@@ -769,6 +855,8 @@ describe('DingtalkInteractionPresenter', () => {
     ).not.toContain('/Users/ben/private');
   });
 
+  // 【補足】出力なしで完了した場合もカードを完了表示（flowStatus: 3）にし、その後 1.5 秒待っても
+  // 追加の更新が走らない（タイマー等による余計な後追い更新がない）ことを確認する。
   it('finalizes an eagerly created card when a run completes without output', async () => {
     const { client, presenter } = createHarness();
     presenter.startStatusCard('run-1');
@@ -797,6 +885,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】出力前にキャンセルされた場合、カードを「任务已停止」（タスクを停止しました）と 'Stopped · ...' で終了表示にする。
   it('finalizes an eagerly created running card cancelled before any output', async () => {
     const { client, presenter } = createHarness();
     presenter.startStatusCard('run-1');
@@ -819,6 +908,7 @@ describe('DingtalkInteractionPresenter', () => {
     });
   });
 
+  // 【補足】出力が無い状態で質問が来た場合、質問カードだけを作り、不要なステータスカードは作らないことを確認する。
   it('presents a direct question without creating a status card', async () => {
     const { client, presenter } = createHarness();
 
@@ -833,6 +923,8 @@ describe('DingtalkInteractionPresenter', () => {
     ).toEqual([QUESTION_CARD_TEMPLATE_ID]);
   });
 
+  // 【補足】権限確認は、対応する実行（run-1、同じ送信先）があればカードで提示される。
+  // 権限カードは質問カードと同じテンプレートを使い、outTrackId が 'qwen-permission-' で始まる。
   it('presents a permission card through the matching attended run', async () => {
     const { client, presenter } = createHarness();
 
@@ -848,6 +940,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】要求の送信先（chatId）が実行の送信先と違う場合は 'unsupported' を返し、カードを出さない。
+  // 別の会話に権限確認ボタンを出して、無関係な人に許可されるのを防ぐため。
   it('rejects permission presentation outside the owning run target', async () => {
     const { client, presenter } = createHarness();
     const context = permissionContext();
@@ -859,6 +953,7 @@ describe('DingtalkInteractionPresenter', () => {
     expect(client.createAndDeliver).not.toHaveBeenCalled();
   });
 
+  // 【補足】実行が終了したら、その実行に紐づく未回答の権限カードも取り消されることを確認する。
   it('cancels permission cards when their run terminalizes', () => {
     const { presenter, permissionCards } = createHarness();
     const cancelRun = vi.spyOn(permissionCards, 'cancelRun');
@@ -868,6 +963,8 @@ describe('DingtalkInteractionPresenter', () => {
     expect(cancelRun).toHaveBeenCalledWith('run-1');
   });
 
+  // 【補足】個人チャットでは実行の chatId は会話 ID（conversation-1）だが、カードの配信先は
+  // ユーザー ID（owner-1）である必要がある。会話 ID で実行を対応付けつつ、配信はユーザー宛てにすることを確認する。
   it('correlates direct runs by conversation and delivers cards to the user', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-1', 'owner-1', {
@@ -893,6 +990,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】上と同じ対応付けが、出力用のステータスカードでも行われることを確認する。
   it('delivers direct output cards to the user after conversation correlation', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-1', 'owner-1', {
@@ -920,6 +1018,7 @@ describe('DingtalkInteractionPresenter', () => {
     });
   });
 
+  // 【補足】startStatusCard で先行作成するカードも、個人チャットではユーザー ID 宛てに配信される。
   it('delivers an eagerly created status card to the direct message owner', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-1', 'owner-1', {
@@ -939,6 +1038,8 @@ describe('DingtalkInteractionPresenter', () => {
     });
   });
 
+  // 【補足】質問カードの配信に失敗した場合、ステータスカードを代わりに作ったりせず、
+  // 質問を 'cancelled' として 1 回だけ応答し（エージェントを待たせ続けない）、結果は 'handled' を返す。
   it('does not create a status card when direct question delivery fails', async () => {
     const { client, presenter } = createHarness();
     vi.mocked(client.createAndDeliver).mockRejectedValueOnce(
@@ -961,6 +1062,8 @@ describe('DingtalkInteractionPresenter', () => {
     });
   });
 
+  // 【補足】順序保証: 質問の直前の出力（segment-1）のカードを作成 → 完了表示にしてから、質問カードを作る。
+  // ユーザーから見て「説明 → 質問」の順に並ぶようにするため。projectionOrder で呼び出し順を確認する。
   it('finishes preceding output before creating the question card', async () => {
     const { presenter, projectionOrder } = createHarness();
     presenter.appendOutput(segment('segment-1'), 'Explanation');
@@ -975,6 +1078,8 @@ describe('DingtalkInteractionPresenter', () => {
     ]);
   });
 
+  // 【補足】出力が入力要求・完了で閉じたとき、画像マーカー内のローカルパスは '[Image pending]' に置き換え、
+  // カードのどのフィールド（blockList / content / copy_content）にもパスを残さないことを確認する。
   it.each(['input_requested', 'completed'] as const)(
     'hides local image paths when output ends with %s',
     async (reason) => {
@@ -1003,6 +1108,7 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】実行が失敗したら、それまでのモデル出力（ローカルパスを含みうる）を表示せず、定型の失敗文に置き換える。
   it('does not expose buffered model text when a run fails', async () => {
     const { client, presenter } = createHarness();
     presenter.appendOutput(
@@ -1025,6 +1131,9 @@ describe('DingtalkInteractionPresenter', () => {
     ).not.toContain('/Users/ben/private');
   });
 
+  // 【補足】既定（per_turn）では応答の区切りでフォールバック送信せず、同じ 1 枚のカードに途中経過を流し続ける
+  // （画像パスは '[Image pending]' に置換）。最終回答が来たら、そのカードの本文を最終回答に置き換えて完了表示にする。
+  // 旧実装の「### 处理进度（処理の進捗）」見出しを付けないことも確認している。
   it('streams original model text across response boundaries and replaces it with the final answer', async () => {
     const { client, presenter, sendFallback } = createHarness();
     presenter.appendOutput(
@@ -1065,6 +1174,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】応答の区切りで、まだ送っていない最新のカード本文（スナップショット）を確実にストリーム送信してから先へ進むことを確認する。
   it('drains the pending card snapshot at response boundaries', async () => {
     const { client, presenter, sendFallback } = createHarness();
     presenter.startStatusCard('run-1');
@@ -1092,6 +1202,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】ストリーム更新が一時的に失敗（通常の Error＝再試行可能）しても、応答の区切りで最新本文を再送して回復し、
+  // フォールバックには切り替えないことを確認する。
   it('recovers at response boundaries after a transient card stream failure', async () => {
     const { client, presenter, sendFallback } = createHarness();
     presenter.appendOutput(segment('segment-1'), 'intermediate result');
@@ -1124,6 +1236,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】ストリーム更新も完了更新も恒久的に失敗（retryable: false）した場合は、応答の区切りで
+  // 全文をフォールバック送信し、カードのストリームは finalize: true で閉じることを確認する。
   it('falls back at response boundaries after a permanent card stream failure', async () => {
     const { client, presenter, sendFallback } = createHarness({
       outputMode: 'per_response',
@@ -1157,6 +1271,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】出力が失敗・入力要求で閉じたときも、グループでは終了カードの先頭に @送信者名（エスケープ済み）を付ける。
   it.each(['failed', 'input_requested'] as const)(
     'attributes the terminal card to the group sender on %s output close',
     async (reason) => {
@@ -1185,6 +1300,7 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】実行自体が失敗・キャンセルで終わったときも、終了カードに @送信者名 を付けて定型文を表示する。
   it.each([
     ['failed', 'boom', '本次处理失败，请稍后重试。'],
     ['cancelled', 'cancel_command', '任务已停止'],
@@ -1212,6 +1328,9 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】表示言語が中国語以外（language: 'en'）なら、終了カードの定型文を英語にすることを確認する。
+  // キャンセル理由で文言が変わる: cancel_command（停止コマンド）は 'Task stopped'、
+  // steer（新しいメッセージによる割り込み）は 'Task cancelled'。
   it.each([
     ['failed', 'boom', 'Processing failed, please try again later.'],
     ['cancelled', 'cancel_command', 'Task stopped'],
@@ -1237,6 +1356,8 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】最終応答なしで完了した場合、カードに保持していた途中の本文を最終表示として使い、
+  // @送信者名 と発信元ラベルを付けて完了表示にする（フォールバックは不要）。
   it('attributes retained card content when a run completes without a final response', async () => {
     const { client, presenter, sendFallback } = createHarness();
     presenter.registerRun(
@@ -1265,6 +1386,8 @@ describe('DingtalkInteractionPresenter', () => {
     expect(sendFallback).not.toHaveBeenCalled();
   });
 
+  // 【補足】per_turn で途中経過をカードに表示した後に実行が失敗すると、カードは定型の失敗文で上書きされる。
+  // せっかくの途中経過が消えてしまうので、それをテキスト（フォールバック）で改めて送ることを確認する。
   it('re-delivers boundary content when the run later fails', async () => {
     const { client, presenter, sendFallback } = createHarness({
       outputMode: 'per_turn',
@@ -1292,6 +1415,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】上と同じことを per_task + キャンセルで確認する（カードは「任务已停止」で上書き → 途中経過をテキストで再送）。
   it('re-delivers boundary content when the run is later cancelled', async () => {
     const { client, presenter, sendFallback } = createHarness({
       outputMode: 'per_task',
@@ -1319,6 +1443,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】ストリームの途中で切れた不完全な画像マーカー（'[IMAGE: /Users/ben/priv'）は、
+  // フォールバックテキストでは '[Image pending]' に置き換え、ローカルパスの断片を送らないことを確認する。
   it('neutralizes partial image markers in text fallbacks', async () => {
     const sendFallback = vi.fn().mockResolvedValue(undefined);
     const presenter = new DingtalkInteractionPresenter({
@@ -1342,6 +1468,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】ただの '[' で終わる文字列（例: 'arr['）は画像マーカーと誤判定せず、そのまま送ることを確認する。
   it('keeps a bare trailing bracket out of text fallbacks', async () => {
     const sendFallback = vi.fn().mockResolvedValue(undefined);
     const presenter = new DingtalkInteractionPresenter({
@@ -1362,6 +1489,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】完全な画像マーカーは置換せずに残す。後段のフォールバック送信処理が画像としてアップロードできるようにするため。
   it('keeps complete image markers uploadable in text fallbacks', async () => {
     const sendFallback = vi.fn().mockResolvedValue(undefined);
     const presenter = new DingtalkInteractionPresenter({
@@ -1383,6 +1511,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】ステータスカード無し構成の per_response では、応答の区切りごとに本文をフォールバック送信する。
   it('delivers pre-boundary content through the fallback without status cards', async () => {
     const sendFallback = vi.fn().mockResolvedValue(undefined);
     const presenter = new DingtalkInteractionPresenter({
@@ -1403,6 +1532,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】ステータスカードの作成に失敗していた場合、応答の区切りでその本文をフォールバック送信する。
   it('falls back at response boundaries when card creation failed', async () => {
     const { client, presenter, sendFallback } = createHarness({
       outputMode: 'per_response',
@@ -1426,6 +1556,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】カード作成 API がまだ処理中（deferred で保留）の間は、応答の区切りでも早まってフォールバックしない。
+  // 作成が成功したら、フォールバックせずにカードへ本文を流すことを確認する（二重表示の防止）。
   it('holds a response boundary until in-flight card creation settles', async () => {
     const { client, presenter, sendFallback } = createHarness();
     const creation = deferred<void>();
@@ -1451,6 +1583,7 @@ describe('DingtalkInteractionPresenter', () => {
     ).toContain('🤔 Thinking\n\nsegment one');
   });
 
+  // 【補足】上の逆パターン: 処理中だったカード作成が最終的に失敗したら、そこで初めてフォールバック送信する。
   it('falls back at a boundary when the in-flight card creation fails', async () => {
     const { client, presenter, sendFallback, statusCards } = createHarness({
       outputMode: 'per_response',
@@ -1479,6 +1612,8 @@ describe('DingtalkInteractionPresenter', () => {
     statusCards.dispose();
   });
 
+  // 【補足】フェイクタイマー（vi.useFakeTimers）で時間を進めるテスト。カード作成失敗 → 区切りでフォールバック済みなら、
+  // その後 60 秒経ってもカード作成の再試行やストリーム送信を行わないことを確認する（フォールバックとカードの二重表示防止）。
   it('abandons a creation retry after a response-boundary fallback', async () => {
     vi.useFakeTimers();
     const { client, presenter, sendFallback } = createHarness({
@@ -1503,6 +1638,8 @@ describe('DingtalkInteractionPresenter', () => {
     expect(client.openOrUpdateStream).not.toHaveBeenCalled();
   });
 
+  // 【補足】ストリーム更新の一時失敗 → 完了更新の恒久失敗 → 区切りでフォールバック、という流れの後は、
+  // ストリームの回復（再送）処理を打ち切り、60 秒経っても追加の書き込みが無いことを確認する。
   it('abandons stream recovery after a response-boundary fallback', async () => {
     vi.useFakeTimers();
     const { client, presenter, sendFallback } = createHarness({
@@ -1537,6 +1674,8 @@ describe('DingtalkInteractionPresenter', () => {
     expect(client.updateInstance).toHaveBeenCalledOnce();
   });
 
+  // 【補足】完了カードが恒久的に拒否され、さらにフォールバック送信も失敗した場合、そのエラーを
+  // closeOutput の reject として呼び出し元へ伝える（握りつぶすと返信が届かなかったことに誰も気付けない）。
   it('surfaces fallback failure after a permanent terminal-card rejection', async () => {
     const { client, presenter, sendFallback } = createHarness();
     vi.mocked(client.updateInstance).mockRejectedValueOnce(
@@ -1554,6 +1693,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】キャンセル理由ごとの終了表示を確認する: cancel_command は「任务已停止（停止しました）」/ 'Stopped'、
+  // steer は「任务已取消（取り消しました）」/ 'Cancelled'。どちらでもローカル画像パスはカードに残さない。
   it.each([
     ['cancel_command', 'Stopped'],
     ['steer', 'Cancelled'],
@@ -1589,6 +1730,7 @@ describe('DingtalkInteractionPresenter', () => {
     },
   );
 
+  // 【補足】ステータスカードが使えない状態で質問が来た場合、直前の説明文をテキストで送ってから質問カードを出す。
   it('falls back to text before presenting a question when output finalization fails', async () => {
     const { client, presenter, sendFallback } = createHarness();
     vi.mocked(client.createAndDeliver).mockImplementation(async (request) => {
@@ -1613,6 +1755,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】完了カードの更新が一時的に失敗（通常の Error）した場合は、カード側の再試行（回復処理）に配信を任せ、
+  // フォールバックを送らないことを確認する。1.5 秒以内に 2 回目の完了更新が行われる。
   it('does not fall back while terminal card recovery owns delivery', async () => {
     const { client, presenter, sendFallback } = createHarness();
     let terminalAttempts = 0;
@@ -1637,6 +1781,9 @@ describe('DingtalkInteractionPresenter', () => {
     expect(sendFallback).not.toHaveBeenCalled();
   });
 
+  // 【補足】「@送信者名」の前置きはカード表示専用。テキストのフォールバックには付けないことを確認する
+  // （通常メッセージは送信側で別途メンション等を扱うため、二重になったり Markdown エスケープが混ざったりしないように）【推測】。
+  // 以下 3 テストで、完了・応答の区切り・入力要求のそれぞれの経路を確認している。
   it('keeps the card sender prefix out of a non-card fallback', async () => {
     const { client, presenter, sendFallback } = createHarness();
     presenter.registerRun('run-1', 'owner-1', target, 'session-1', {
@@ -1705,6 +1852,7 @@ describe('DingtalkInteractionPresenter', () => {
     expect(JSON.stringify(sendFallback.mock.calls)).not.toContain('Alice');
   });
 
+  // 【補足】入力要求時のフォールバック送信が失敗したら、closeOutput を reject させ、共通の配信処理（呼び出し元）に失敗を伝える。
   it('surfaces a failed text fallback to the shared delivery boundary', async () => {
     const { client, presenter, sendFallback } = createHarness();
     vi.mocked(client.createAndDeliver).mockImplementation(async (request) => {
@@ -1720,6 +1868,8 @@ describe('DingtalkInteractionPresenter', () => {
     ).rejects.toThrow('fallback unavailable');
   });
 
+  // 【補足】別の実行（run-2）がたまたま同じ segmentId を使っても、run-1 のカードに 'foreign' の本文が混ざらないことを確認する。
+  // セグメントは runId とセットで識別する必要がある。
   it('does not merge a colliding segment id from another run', async () => {
     const { client, presenter } = createHarness();
     presenter.registerRun('run-2', 'owner-2', target);
@@ -1743,6 +1893,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】ステータスカードの「停止」ボタン（claimStop）を本人が押したとき、正しいセッション ID と実行 ID で
+  // cancelRun が呼ばれることを確認する。acceptedExecution で 'accepted' を確かめてから execute() を実行している。
   it('propagates the run session into the card stop action', async () => {
     const { client, presenter, statusCards, cancelRun } = createHarness();
     presenter.registerRun('run-1', 'owner-1', target, 'session-1');
@@ -1761,6 +1913,8 @@ describe('DingtalkInteractionPresenter', () => {
     expect(cancelRun).toHaveBeenCalledWith('session-1', 'run-1');
   });
 
+  // 【補足】出力が先に 'cancelled' で閉じても、その後の terminalizeRun で渡された理由（cancel_command）が優先され、
+  // 'Stopped' と表示されること（汎用の 'Cancelled' に上書きされないこと）を確認する。
   it('preserves the lifecycle cancellation reason for the status card', async () => {
     const { client, presenter } = createHarness();
     presenter.appendOutput(segment('segment-1'), 'Explanation');
@@ -1786,6 +1940,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】新しいメッセージで実行が置き換えられた（steer でキャンセル）とき、未回答の質問カードを
+  // 'expired'（期限切れ）表示にして、古い質問に回答できないようにすることを確認する。
   it('expires a pending question when a new message supersedes the run', async () => {
     const { client, presenter } = createHarness();
     await presenter.presentInput(questionContext());
@@ -1809,6 +1965,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】古い実行（run-1）の終了イベントが、新しい実行（run-2）の質問カードを期限切れにしてしまわないことを確認する。
+  // run-2 の質問には引き続き回答でき、respond が 1 回呼ばれる。
   it('does not let an old run terminal event expire a newer question', async () => {
     const { client, presenter, questionCards } = createHarness();
     await presenter.presentInput(questionContext());
@@ -1842,6 +2000,8 @@ describe('DingtalkInteractionPresenter', () => {
     expect(second.respond).toHaveBeenCalledOnce();
   });
 
+  // 【補足】質問に回答した後の続きの出力は、新しいステータスカードに表示する（質問カードより下に並ぶように）。
+  // 質問カードの「送信済み」更新が、新しいステータスカード作成より先に行われる順序も確認する。
   it('creates a new status card after the question is submitted', async () => {
     const { client, presenter, projectionOrder, questionCards } =
       createHarness();
@@ -1878,6 +2038,7 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】回答後に再開した実行が出力前に失敗した場合も、ステータスカードを定型の失敗文で終了表示にする。
   it('fails the status card when a resumed run dies before producing output', async () => {
     const { client, presenter, questionCards } = createHarness();
     presenter.startStatusCard('run-1');
@@ -1918,6 +2079,9 @@ describe('DingtalkInteractionPresenter', () => {
     });
   });
 
+  // 【補足】順序保証: 質問カードの「送信済み」更新（deferred で保留）が終わるまで、続きの出力用カードを作らない。
+  // 保留中はステータスカードが 1 枚のまま、更新完了後に 2 枚目が作られることを確認する。
+  // reserveProjection（キュー上の予約枠）による直列化が効いていることの確認。
   it('does not create continuation output before the question terminal update finishes', async () => {
     const { client, presenter, projectionOrder, questionCards } =
       createHarness();
@@ -1972,6 +2136,8 @@ describe('DingtalkInteractionPresenter', () => {
     );
   });
 
+  // 【補足】一方で、次の質問カードの作成は前の質問カードの終了更新を待たない（待つと質問の表示が不必要に遅れる）。
+  // 終了更新が保留中の時点で、質問カードが既に 2 枚作られていることを確認する。
   it('does not block a subsequent question on the previous terminal card update', async () => {
     const { client, presenter, questionCards } = createHarness();
     await presenter.presentInput(questionContext());

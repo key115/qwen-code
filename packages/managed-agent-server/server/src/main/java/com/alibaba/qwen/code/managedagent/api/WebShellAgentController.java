@@ -61,6 +61,17 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+// 【補足】このファイルの役割: ブラウザ上の Web Shell（packages/web-shell）向けの
+// REST API 窓口（Spring MVC の @RestController）。URL は /api/agent/web-shell/v1/... 配下。
+// - すべて POST + JSON ボディで受ける「RPC 風」API。ID 等をパスに入れず、ボディに入れる設計。
+// - 実処理は session パッケージの各サービス（ManagedAgentService, SessionLifecycleService,
+//   ManagedTaskService など）に委譲し、このクラスは「リクエストの検証・既定値の補完・
+//   HTTP ステータスの決定（200 / 202 Accepted）」だけを担う薄い層。
+// - TenantContext 引数は Spring の引数リゾルバー（TenantContextArgumentResolver、
+//   config/WebConfiguration.java で登録）が認証情報から組み立てて注入する。
+//   tenantId（テナント）と actorId（操作ユーザー）で、他人のセッションを触れないよう絞り込む。
+// - idempotencyKey（冪等キー）を受ける API は、同じキーで再送されても二重実行しない。
+//   再送だった場合は replayed=true が返り、一部は X-Qwen-Idempotent-Replay ヘッダーにも出す。
 @RestController
 @RequestMapping("/api/agent/web-shell/v1")
 public class WebShellAgentController {
@@ -72,6 +83,9 @@ public class WebShellAgentController {
     private final SessionRecoveryService recovery;
     private ContextCompressionService compressions;
 
+    // 【補足】ContextCompressionService だけはコンストラクタではなくセッター注入（@Autowired）。
+    // 【推測】既存テストがコンストラクタ引数を変えずに済むよう、後から追加された依存を
+    // セッターで受けている。compress() 以外では使わない。
     @Autowired
     void setCompressions(ContextCompressionService compressions) {
         this.compressions = compressions;
@@ -89,6 +103,8 @@ public class WebShellAgentController {
         this.recovery = recovery;
     }
 
+    // 【補足】セッション内のタスク（バックグラウンド実行単位）の一覧をページングで返す。
+    // limit 未指定時は 20 件。cursor は前ページの続きを示す不透明なトークン。
     @PostMapping("/tasks/query")
     public WebShellTaskPage tasks(TenantContext tenant,
             @Valid @RequestBody WebShellTaskQueryRequest request) {
@@ -113,11 +129,16 @@ public class WebShellAgentController {
                 request.limit() == null ? 20 : request.limit());
     }
 
+    // 【補足】タスクの取り消し。取り消しは非同期に進むため 202 Accepted と
+    // 「操作（operation）」オブジェクトを返し、完了は /operations/query で確認する。
     @PostMapping("/tasks/cancel")
     public ResponseEntity<WebShellCommandOperation> cancelTask(
             TenantContext tenant,
             @Valid @RequestBody WebShellTaskCancelRequest request,
             HttpServletRequest httpRequest, HttpServletResponse httpResponse) {
+        // 【補足】クライアントが送った requestId が安全な形式なら、それをこのリクエストの
+        // ID として採用する（レスポンスヘッダーとログの MDC に載る）。クライアント側ログと
+        // サーバーログを突き合わせるため。以下の各ハンドラーでも同じ。
         RequestIdFilter.useClientId(httpRequest, httpResponse,
                 request.requestId());
         return ResponseEntity.accepted().body(taskCancels.cancelWebShell(
@@ -148,6 +169,8 @@ public class WebShellAgentController {
                 request.sessionId());
     }
 
+    // 【補足】セッション復旧（実行ランタイムが落ちた等で中断したターンの扱い）の状態を返す。
+    // 状態は刻々と変わるのでブラウザ等にキャッシュさせないよう Cache-Control: no-store を付ける。
     @PostMapping("/session-recovery/query")
     public ResponseEntity<SessionRecovery> recovery(TenantContext tenant,
             @Valid @RequestBody WebShellSessionRequest request) {
@@ -167,6 +190,8 @@ public class WebShellAgentController {
             @Valid @RequestBody WebShellRenameRequest request,
             HttpServletRequest httpRequest, HttpServletResponse httpResponse) {
         RequestIdFilter.useClientId(httpRequest, httpResponse, request.requestId());
+        // 【補足】タイトルはセッションの metadata の "title" に保存されているので、
+        // そこから取り出してレスポンス用の WebShellRenameResult に詰め替える。
         var result = service.renameSession(tenant.tenantId(), tenant.actorId(),
                 request.idempotencyKey(), request.sessionId(), request.title());
         return ResponseEntity.ok().header("X-Qwen-Idempotent-Replay", Boolean.toString(result.replayed()))
@@ -190,6 +215,11 @@ public class WebShellAgentController {
                 request.cursor(), request.limit() == null ? 100 : request.limit());
     }
 
+    // 【補足】セッションのイベントを SSE（Server-Sent Events、text/event-stream）で
+    // 流し続けるエンドポイント。SseEmitter を返すとレスポンスが開いたままになり、
+    // ManagedEventStreamService が後からイベントを書き込む。
+    // afterSequence は「この通番より後のイベントから送って」という再接続用の位置で、
+    // 未指定なら 0（最初から）。
     @PostMapping(value = "/events/stream",
             produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter stream(TenantContext tenant,
@@ -206,6 +236,8 @@ public class WebShellAgentController {
             @Valid @RequestBody ApiModels.WebShellContextCompressionRequest request,
             HttpServletRequest httpRequest, HttpServletResponse httpResponse) {
         RequestIdFilter.useClientId(httpRequest, httpResponse, request.requestId());
+        // 【補足】会話コンテキストの圧縮（LLM のコンテキストウィンドウ節約のための要約）を受け付ける。
+        // expectedCompactionRevision は楽観ロック用で、他所で既に圧縮が進んでいたら衝突として弾く。
         return ResponseEntity.accepted().body(compressions.admitWebShell(tenant.tenantId(),
                 tenant.actorId(), request.sessionId(), request.idempotencyKey(), request.expectedCompactionRevision()));
     }
@@ -216,6 +248,14 @@ public class WebShellAgentController {
             HttpServletRequest httpRequest, HttpServletResponse httpResponse) {
         RequestIdFilter.useClientId(httpRequest, httpResponse,
                 request.requestId());
+        // 【補足】セッション作成の流れ:
+        // 1. workspace（作業ディレクトリ／リポジトリの指定）があれば解析して selection にする。
+        //    JSON の明示的な null は「未指定」と区別してエラーにする。
+        // 2. 承認モード・モデル選択・Skills・拡張・worktree・ツールプロファイルは
+        //    Workspace に紐づく機能なので、Workspace なしで指定されたら 400 で拒否する。
+        // 3. Workspace の有無で createSession / createWorkspaceSession を呼び分け、
+        //    結果を Web Shell 向けの WebShellAdmission に変換して 202 で返す
+        //    （実行は非同期で、以降の進捗は /events/stream で受け取る）。
         WorkspaceSelection selection = null;
         if (request.workspace() != null) {
             if (request.workspace().isNull()) {
@@ -280,6 +320,8 @@ public class WebShellAgentController {
                         tenant.requireActorId(), request.agentId()));
     }
 
+    // 【補足】既存セッションに新しいユーザー入力（ターン）を投入する。エージェント実行は
+    // 非同期なので 202 を返し、応答本文はイベントストリーム側で届く。
     @PostMapping("/turns/submit")
     public ResponseEntity<WebShellAdmission> submit(TenantContext tenant,
             @Valid @RequestBody WebShellSubmitRequest request,
@@ -306,6 +348,8 @@ public class WebShellAgentController {
         return ResponseEntity.accepted().body(admission);
     }
 
+    // 【補足】close / archive / delete はいずれも共通の operation() に委譲し、
+    // 種別（OperationKind）だけを変えて非同期のライフサイクル操作として受け付ける。
     @PostMapping("/sessions/close")
     public ResponseEntity<WebShellCommandOperation> close(
             TenantContext tenant,
@@ -351,6 +395,8 @@ public class WebShellAgentController {
                 tenant.actorId(), request.sessionId(), request.operationId());
     }
 
+    // 【補足】ツール実行の承認モード（どこまで自動実行を許すか）・プランモード・
+    // 権限ルールの参照と変更。変更は expectedRevision による楽観ロック付き。
     @PostMapping("/session-approval/query")
     public ApiModels.WebShellSessionApproval querySessionApproval(TenantContext tenant,
             @Valid @RequestBody ApiModels.WebShellSessionApprovalRequest request) {
@@ -389,6 +435,8 @@ public class WebShellAgentController {
                 request.idempotencyKey(), request.sessionId(), kind));
     }
 
+    // 【補足】サービス層の汎用的な受付結果（CommandAdmission）を、Web Shell API の
+    // レスポンス型（WebShellAdmission）へ項目をそのまま詰め替える変換関数。
     private static WebShellAdmission webShell(CommandAdmission admission) {
         return new WebShellAdmission(admission.sessionId(),
                 admission.turnId(), admission.status(),

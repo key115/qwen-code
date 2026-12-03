@@ -14,6 +14,12 @@ import java.io.IOException;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: すべてのリクエストにリクエスト ID を割り当てるフィルター。
+// - クライアントが X-Request-Id ヘッダーで安全な ID を送ればそれを使い、無ければ UUID を採番する。
+// - ID は (1) リクエスト属性、(2) 応答ヘッダー X-Request-Id、(3) SLF4J の MDC（ログ出力に自動で
+//   付く文脈情報。スレッドローカル）に設定され、ApiExceptionHandler.java のエラー応答 request_id にも入る。
+// - HIGHEST_PRECEDENCE（最優先）で、認証などほかのフィルターより先に動く。
+// - 本文に requestId を持つ Web Shell 系 API では、コントローラーが useClientId() で ID を差し替える。
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class RequestIdFilter extends OncePerRequestFilter {
@@ -34,6 +40,7 @@ public class RequestIdFilter extends OncePerRequestFilter {
         use(request, response, supplied != null
                 && SAFE.matcher(supplied).matches() ? supplied
                 : UUID.randomUUID().toString());
+        // 【補足】MDC はスレッドに紐づくため、処理後に必ず消す（スレッドプールで別リクエストに ID が漏れないように）。
         try {
             chain.doFilter(request, response);
         } finally {

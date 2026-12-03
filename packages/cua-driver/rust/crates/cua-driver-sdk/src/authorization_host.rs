@@ -8,6 +8,16 @@
 //! コールバックはコンストラクターで固定する。ツールとして
 //! 公開せず、同意を求める UI の設計や描画も Cua では行わない。
 
+// 【補足】このファイルの役割: 危険度の高い操作（例: 既存のブラウザープロファイルへの接続）を
+// 実行してよいか、最終判断を埋め込みアプリ（ホスト）側に問い合わせる仕組み。
+// - コア側のインターフェース `cua_driver_core::consent::ProtectedConsentProvider` を、
+//   SDK 利用者が実装する `DriverAuthorizationHost`（他言語でも実装可能）へ橋渡しするアダプター。
+// - 生成元: crates/cua-driver-sdk/src/lib.rs が SdkDriverAuthorizationHost::new()/adapt() を呼ぶ。
+// 流れ: コアの ApprovalBroker が ConsentRequest を作る → request_consent() →
+// export_request() で SDK 公開用の DriverAuthorizationRequest に変換 → ホストの authorize() →
+// Allow/Deny/Cancel をコアの ConsentAction に変換して返す。
+// ホストはツールとして公開されないため、LLM 自身が「許可」を出すことはできない（安全上の要点）。
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,6 +26,7 @@ use cua_driver_core::consent::{
 };
 use thiserror::Error;
 
+// 【補足】ホストの回答。Allow=許可、Deny=拒否、Cancel=判断せず中止（例: ユーザーがダイアログを閉じた）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DriverAuthorizationAction {
     Allow,
@@ -23,6 +34,8 @@ pub enum DriverAuthorizationAction {
     Cancel,
 }
 
+// 【補足】request_digest は要求内容のハッシュ値。ホストは受け取った要求の digest をそのまま
+// 返す必要があり、コア側はこれで「どの要求への回答か」を照合し、別の要求への回答の流用を防ぐ。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DriverAuthorizationDecision {
     pub action: DriverAuthorizationAction,
@@ -39,6 +52,10 @@ pub struct DriverAuthorizationDecision {
 /// `resource_json` に含まれるのは検証済みのリソース識別情報である。
 /// ホストはこの値をログに記録したりモデルに渡したりしてはならない。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+// 【補足】主なフィールド: nonce/generation/daemon_instance は再利用（リプレイ）防止用の識別子、
+// permission_mode は現在の権限モード、*_policy_sha256 は適用中ポリシーのハッシュ、
+// human_summary は人に見せる要約文（例: "Attach to Chromium window 7"）、
+// expires_unix_ms はこの要求の有効期限。
 pub struct DriverAuthorizationRequest {
     pub schema: String,
     pub nonce: String,
@@ -83,6 +100,7 @@ pub trait DriverAuthorizationHost: Send + Sync {
     ) -> Result<DriverAuthorizationDecision, DriverAuthorizationHostError>;
 }
 
+// 【補足】ホスト実装を包んでコアの ProtectedConsentProvider として振る舞わせるアダプター（crate 内部用）。
 pub(crate) struct SdkDriverAuthorizationHost {
     host: Arc<dyn DriverAuthorizationHost>,
 }
@@ -92,6 +110,8 @@ impl SdkDriverAuthorizationHost {
         Arc::new(Self { host })
     }
 
+    // 【補足】ホストが未指定（None）なら None のまま返す。`as Arc<dyn ...>` は具象型から
+    // トレイトオブジェクト（インターフェース型）への変換（アップキャスト）。
     pub(crate) fn adapt(
         host: Option<Arc<dyn DriverAuthorizationHost>>,
     ) -> Option<Arc<dyn ProtectedConsentProvider>> {
@@ -122,6 +142,8 @@ impl ProtectedConsentProvider for SdkDriverAuthorizationHost {
     }
 }
 
+// 【補足】コア内部の ConsentRequest を SDK 公開用の構造体へ変換する。resource（JSON 値）は
+// 他言語へ渡しやすいよう文字列化し、期限は負値などで u64 に変換できなければ u64::MAX にする。
 fn export_request(request: &ConsentRequest) -> Result<DriverAuthorizationRequest, String> {
     Ok(DriverAuthorizationRequest {
         schema: "cua-driver-authorization-request-v1".to_owned(),
@@ -149,6 +171,7 @@ mod tests {
     use cua_driver_core::authorization::{PermissionMode, RiskClass};
     use cua_driver_core::consent::ApprovalBroker;
 
+    // 【補足】決まった回答（Allow / Deny）を返す偽ホスト。digest は受け取ったものをそのまま返す。
     struct FakeHost {
         action: DriverAuthorizationAction,
     }
@@ -178,6 +201,8 @@ mod tests {
         )
     }
 
+    // 【補足】ホストの Allow がコアで有効な grant（許可）になり revoke で失効すること、
+    // Deny がコアの ConsentError::Declined に正確に対応付けられることを検証する。
     #[tokio::test]
     async fn host_allow_and_deny_map_to_exact_core_decisions() {
         let allowing = SdkDriverAuthorizationHost::new(Arc::new(FakeHost {

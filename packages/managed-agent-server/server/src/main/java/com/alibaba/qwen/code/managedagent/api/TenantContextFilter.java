@@ -18,6 +18,13 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.security.Principal;
 
+// 【補足】このファイルの役割: リクエストごとに「どのテナント（tenantId）の、どの利用者（actorId）か」を決め、
+// TenantContext としてリクエスト属性に保存するサーブレットフィルター（OncePerRequestFilter = 1 リクエストに 1 回だけ動く）。
+// - tenantId は X-Qwen-Tenant-Id ヘッダーから取る（不正なら 400 invalid_tenant）。
+// - actorId は前段の認証フィルター（SignatureAuthFilter.java / TrustedActorHeaderFilter.java）が
+//   UserPrincipal として設定した AuthenticatedTenantActor から取る。テナントが一致しなければ 403。
+// - 保存した TenantContext は TenantContextArgumentResolver.java がコントローラーの引数に注入する。
+// これにより、各コントローラーは tenantId/actorId で他テナント・他人のデータを触れないよう絞り込める。
 @Component
 public class TenantContextFilter extends OncePerRequestFilter {
     public static final String HEADER = "X-Qwen-Tenant-Id";
@@ -38,6 +45,8 @@ public class TenantContextFilter extends OncePerRequestFilter {
         this.objectMapper = objectMapper;
     }
 
+    // 【補足】このフィルターを適用しないリクエストを判定する（true = 素通し）。
+    // 公開 API（PublicSurface.covers）と、テナント付きの内部 API（各 *_PREFIX）だけが対象。
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = PublicSurface.pathWithinApplication(request);
@@ -66,6 +75,11 @@ public class TenantContextFilter extends OncePerRequestFilter {
                 && !path.startsWith(MANAGED_WORKSPACES_PREFIX);
     }
 
+    // 【補足】処理の流れ:
+    //   1. ワークスペースやセッションストアなど機密性の高い経路には Cache-Control: no-store を付ける
+    //   2. テナントヘッダーを検証（不正なら 400 を書いて終了。chain.doFilter を呼ばないので後続は動かない）
+    //   3. 認証済みの利用者がいればテナント一致と actorId の形式を検証（不正なら 403）
+    //   4. TenantContext をリクエスト属性に保存して後続へ渡す（未認証なら actorId は null）
     @Override
     protected void doFilterInternal(HttpServletRequest request,
             HttpServletResponse response, FilterChain chain)
@@ -109,6 +123,7 @@ public class TenantContextFilter extends OncePerRequestFilter {
         chain.doFilter(request, response);
     }
 
+    // 【補足】WorkspaceActor のコンストラクターが形式検証を行うので、生成に成功するかで妥当性を判定している。
     private static boolean validActorId(String tenantId, String actorId) {
         try {
             new WorkspaceActor(tenantId, actorId);

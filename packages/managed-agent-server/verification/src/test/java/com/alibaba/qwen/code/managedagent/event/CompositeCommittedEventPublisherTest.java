@@ -20,7 +20,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: CompositeCommittedEventPublisher（event パッケージ）のテスト。
+// DB にコミット済みのセッションイベントを配信する CommittedEventPublisher の実装で、配信先は 2 種類:
+//   1. SessionEventHub: 同じプロセス内で SSE 等を待っている購読者へ届けるインメモリのハブ（必須・最初に実行）
+//   2. EventTransport: MQ など外部への転送（0 個以上・Spring に登録された Bean を注入順に実行）
+// 方針は「ハブの失敗は呼び出し元へ伝える（ローカル配信は落とせない）」
+// 「外部転送の RuntimeException はログに残して握りつぶし、他の転送やハブ配信を妨げない（ベストエフォート）」。
 class CompositeCommittedEventPublisherTest {
+    // 【補足】転送先が無い既定構成では、イベントがそのままハブの購読者に届くことを検証する。
+    // subscription.await(0, 10ms) はシーケンス 0 より後のイベントを最大 10ms 待って受け取る。
     @Test
     void defaultCompositionDeliversToTheHubVerbatim() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -39,6 +47,8 @@ class CompositeCommittedEventPublisherTest {
         }
     }
 
+    // 【補足】ハブへの配信が外部転送より先に行われることを、呼び出し順を記録して検証する。
+    // ハブを匿名サブクラスで上書きして呼び出しを記録している（Mockito の spy の代わり）。
     @Test
     void hubRunsBeforeTransports() {
         List<String> calls = new CopyOnWriteArrayList<>();
@@ -59,6 +69,7 @@ class CompositeCommittedEventPublisherTest {
         assertThat(calls).containsExactly("hub", "transport");
     }
 
+    // 【補足】ある転送が例外（ブローカー停止など）を投げても、publish は例外を投げず、後続の転送にも届くことを検証する。
     @Test
     void aThrowingTransportNeitherPropagatesNorBlocksOthers() {
         SessionEventHub hub = new SessionEventHub();
@@ -77,6 +88,7 @@ class CompositeCommittedEventPublisherTest {
         assertThat(received).containsExactly(1L);
     }
 
+    // 【補足】転送が失敗しても、ハブの購読者へのイベント配信は欠けずに完了していることを検証する。
     @Test
     void aThrowingTransportStillLeavesHubDeliveryIntact() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -98,6 +110,7 @@ class CompositeCommittedEventPublisherTest {
         }
     }
 
+    // 【補足】ハブが失敗した場合は例外がそのまま呼び出し元に伝わり、外部転送は実行されないことを検証する。
     @Test
     void hubFailurePropagatesAndSkipsTransports() {
         SessionEventHub hub = new SessionEventHub() {
@@ -118,6 +131,8 @@ class CompositeCommittedEventPublisherTest {
         assertThat(transportCalled).isFalse();
     }
 
+    // 【補足】握りつぶすのは RuntimeException だけで、Error（ここでは AssertionError）は伝播することを検証する。
+    // Error は OutOfMemoryError のような深刻な問題を表すので、隠してはいけないため。
     @Test
     void transportErrorIsNotIsolated() {
         SessionEventHub hub = new SessionEventHub();
@@ -131,6 +146,7 @@ class CompositeCommittedEventPublisherTest {
                 .isInstanceOf(AssertionError.class);
     }
 
+    // 【補足】空のイベントリストでは何もしない（転送も呼ばない）ことを検証する。
     @Test
     void emptyListIsANoOp() {
         SessionEventHub hub = new SessionEventHub();
@@ -145,6 +161,7 @@ class CompositeCommittedEventPublisherTest {
         assertThat(transportCalled).isFalse();
     }
 
+    // 【補足】複数の転送は注入されたリストの順に呼ばれることを検証する。
     @Test
     void transportsRunInInjectionOrder() {
         SessionEventHub hub = new SessionEventHub();
@@ -160,6 +177,7 @@ class CompositeCommittedEventPublisherTest {
         assertThat(calls).containsExactly("first", "second");
     }
 
+    // 【補足】転送にはバッチ（複数イベント）が分割・並べ替えされずにそのまま 1 回で渡されることを検証する。
     @Test
     void transportsReceiveTheWholeBatchUnchanged() {
         SessionEventHub hub = new SessionEventHub();
@@ -175,6 +193,9 @@ class CompositeCommittedEventPublisherTest {
                 .containsExactly(1L, 2L);
     }
 
+    // 【補足】転送失敗でバッチを落としたとき、ログが 1 行だけ出て、テナント・セッション・先頭/末尾のシーケンス番号を
+    // 含むことを検証する（運用者が欠落したイベント範囲を特定できるように）。
+    // Logback の ListAppender をロガーに一時的に付けて、出力されたログをメモリ上で捕まえている。
     @Test
     void droppedBatchLogCarriesSessionIdentity() {
         SessionEventHub hub = new SessionEventHub();
@@ -201,6 +222,8 @@ class CompositeCommittedEventPublisherTest {
                 .contains("firstSequence=11").contains("lastSequence=13");
     }
 
+    // 【補足】Spring コンテナ上で、登録された EventTransport Bean が自動的にコンポジットへ注入され、
+    // CommittedEventPublisher 型の Bean がこのコンポジット 1 つだけになることを検証する。
     @Test
     void containerCollectsTransportBeansIntoTheComposite() {
         List<EventRecord> received = new CopyOnWriteArrayList<>();
@@ -223,6 +246,7 @@ class CompositeCommittedEventPublisherTest {
                 });
     }
 
+    // 【補足】テナント "tenant"・セッション "session" の、指定シーケンス番号を持つダミーイベントを作るヘルパー。
     private static EventRecord event(long sequence) {
         return new EventRecord("tenant", "session", sequence,
                 "event-" + sequence, "turn", "type", Map.of(), false,

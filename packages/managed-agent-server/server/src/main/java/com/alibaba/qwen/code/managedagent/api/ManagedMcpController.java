@@ -21,6 +21,12 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: セッションの MCP（Model Context Protocol: 外部ツールをエージェントに接続する標準プロトコル）
+// サーバーに関する API。
+// - mcp-catalog / session-mcp/query: セッションで使える MCP サーバーとツールの一覧（ManagedMcpCatalogService）
+// - mcp-management: MCP サーバーの追加・変更・削除を「コマンド」として投入し、operationId で進捗を確認する
+//   （ManagedMcpManagementService）。Idempotency-Key で再送時の二重実行を防ぐ。
+// Web Shell 用（/api/agent/web-shell/v1/session-mcp/...）は本文の requestId をリクエスト ID に採用する。
 @RestController
 public class ManagedMcpController {
     private final ManagedMcpCatalogService service;

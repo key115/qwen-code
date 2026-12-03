@@ -28,6 +28,14 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: EventTransportConsumer（MQ 経由で届くセッションイベント通知を処理するコンシューマ）の
+// 単体テスト。RocketMQ から届いたメッセージ（ManagedEventEnvelope の JSON）を、ストリーム種別で 2 つの役割に振り分ける:
+//   - authoritative_journal の wake.requested: 停止中セッションの起床要求 → TransportWakeActivator.onWake()
+//   - public_event: 公開イベントの通知 → まだ取り込んでいないシーケンスなら、MessageMaterializer で
+//     メッセージ投影（会話メッセージ一覧）への反映（materialize）をバックグラウンドのバッチとしてキューに積む
+// 依存（起床処理・DB ストア・マテリアライザ）はすべてモック。Executor は queued::add にして、
+// キューに積まれたタスクをテスト側で任意のタイミングで run() できるようにしている。
+// SQL を含む実 DB での動作は EventTransportConsumerSqlTest / EventTransportConsumerMySqlIT が担当する。
 class EventTransportConsumerTest {
     private static final String DIGEST = "b".repeat(64);
 
@@ -37,6 +45,8 @@ class EventTransportConsumerTest {
     private List<Runnable> queued;
     private EventTransportConsumer consumer;
 
+    // 【補足】セッション s1・テナント t1・ワークスペース w1 の、指定ストリーム/種別/シーケンス番号のエンベロープを作るヘルパー。
+    // 本文そのものは持たず、ペイロードのダイジェスト参照（PayloadRef）だけを持つ（MQ には中身を載せない設計）。
     private static ManagedEventEnvelope envelope(String stream, String kind,
             long sequence) {
         return new ManagedEventEnvelope(1, "s1", "t1", "w1", stream, sequence,
@@ -44,6 +54,7 @@ class EventTransportConsumerTest {
                 new ManagedEventEnvelope.PayloadRef(DIGEST));
     }
 
+    // 【補足】任意の本文を持つ RocketMQ の MessageView モックを作るヘルパー（実際のブローカーは使わない）。
     private static MessageView message(String body) {
         MessageView view = mock(MessageView.class);
         MessageId messageId = mock(MessageId.class);
@@ -70,6 +81,8 @@ class EventTransportConsumerTest {
                 queued::add);
     }
 
+    // 【補足】起床要求のメッセージが TransportWakeActivator に渡され、マテリアライズ側（DB の取り込み済み位置の参照）には
+    // 行かないこと、RocketMqMessages.consume() が SUCCESS（確認応答）を返すことを検証する。
     @Test
     void aWakeGoesToTheActivator() {
         ManagedEventEnvelope wake = envelope("authoritative_journal",
@@ -82,6 +95,8 @@ class EventTransportConsumerTest {
         verify(store, never()).materializedThrough(anyString(), anyString());
     }
 
+    // 【補足】MQ は同じメッセージを再配信することがある（at-least-once）。投影の取り込み済み位置（ウォーターマーク）が 9 のとき、
+    // シーケンス 9 以下の通知は DUPLICATE として何もキューに積まないことを検証する。
     @Test
     void aRedeliveredPublicEventIsANoOpAgainstTheProjectionWatermark() {
         when(store.materializedThrough("t1", "s1"))
@@ -95,6 +110,8 @@ class EventTransportConsumerTest {
         assertEquals(List.of(), queued);
     }
 
+    // 【補足】未取り込みの新しい公開イベント（10）はバッチを 1 つキューに積むだけで、MQ のリスナースレッド上では
+    // マテリアライズを実行しないことを検証する。キューのタスクを run() して初めて materializeNotified() が呼ばれる。
     @Test
     void aNewPublicEventQueuesOneBatchThroughTheMaterializerPath() {
         when(store.materializedThrough("t1", "s1"))
@@ -138,6 +155,10 @@ class EventTransportConsumerTest {
         verify(materializer, times(1)).materializeNotified("t1", "s1");
     }
 
+    // 【補足】実行キューが満杯（Executor が RejectedExecutionException）のときの振る舞いを検証する:
+    //   1. 通知は DROPPED になる（取りこぼしは別途の定期処理 scheduled pass が拾う前提）
+    //   2. 破棄後に「キュー済み」の印が残らないので、次の通知も COALESCED ではなく再びキュー投入を試みる
+    //   3. 取り込み位置が無い（未知のセッション）場合は UNKNOWN_SESSION
     @Test
     void aFullQueueLeavesTheSessionToTheScheduledPassAndRequeuesLater() {
         when(store.materializedThrough("t1", "s1"))
@@ -161,6 +182,8 @@ class EventTransportConsumerTest {
                 envelope("public_event", "turn.started", 2)));
     }
 
+    // 【補足】不正なメッセージや処理中の例外があっても、常に SUCCESS（確認応答）を返すことを検証する。
+    // 不正メッセージ（JSON でない / エンベロープでない / 禁止フィールド pid を含む）はどの役割にも渡されない。
     @Test
     void everyMessageIsAcknowledgedWhateverItComesTo() {
         // Not JSON, not an envelope, a forbidden field: dropped, never

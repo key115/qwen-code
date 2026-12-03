@@ -23,6 +23,12 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: セッション中の「アクション」（エージェントが利用者に求める許可・質問など。
+// 例: ツール実行の承認待ち）を一覧・取得し、利用者の回答を受け付ける REST API。
+// - /v1/agents/sessions/... は公開 API（REST 形式、ID はパスに入れる）。
+// - /api/agent/web-shell/v1/actions/... はブラウザの Web Shell 向け（POST + JSON 本文の RPC 形式）。
+// 実処理は session/ManagedActionService.java に委ねる。TenantContext は TenantContextArgumentResolver が注入し、
+// tenantId/actorId で他人のセッションを操作できないようにする。
 @RestController
 public class ManagedActionController {
     private final ManagedActionService actions;
@@ -47,6 +53,9 @@ public class ManagedActionController {
         return actions.get(tenant.tenantId(), tenant.actorId(), sessionId, actionId, false);
     }
 
+    // 【補足】アクションへの回答（承認・拒否・選択肢・自由回答など）を受け付ける。処理は非同期なので 202 Accepted を返す。
+    // Idempotency-Key ヘッダーで同じ回答の再送を検出し、再送なら X-Qwen-Idempotent-Replay: true を返す。
+    // inputRevision/policyRevision は、利用者が見ていた時点の版で、古い画面からの回答を弾くために使う【推測】。
     @PostMapping("/v1/agents/sessions/{sessionId}/actions/{actionId}/responses")
     public ResponseEntity<PublicCommandOperation> respond(
             TenantContext tenant,
@@ -88,6 +97,8 @@ public class ManagedActionController {
                 tenant.tenantId(), tenant.actorId(), request.sessionId(), request.actionId(), true);
     }
 
+    // 【補足】Web Shell 版の回答受付。本文の requestId を RequestIdFilter.useClientId() でリクエスト ID に採用する。
+    // 最後の引数 false/true（公開 API では true）は、公開 API 由来かどうかを ManagedActionService に伝えるフラグ。
     @PostMapping("/api/agent/web-shell/v1/actions/respond")
     public ResponseEntity<WebShellCommandOperation> respondWebShell(
             TenantContext tenant,

@@ -10,6 +10,11 @@ import { restoreAttachment } from './transcript-conversion.js';
 import { normalizeAttachmentsForAPI } from './normalize.js';
 import type { AttachmentMessage } from './types.js';
 
+// 【補足】このファイルの役割: transcript-conversion.ts の restoreAttachment() が、
+// 過去のバージョンで保存された「廃止済み（retired）」の添付種別をどう扱うかのテスト。
+// 古いトランスクリプトからセッションを再開したとき、廃止済みの種別で例外になったり
+// 意味不明なテキストが LLM に送られたりしないよう、黙って無視（undefined）する必要がある。
+// 一方で、現役の種別は引き続き復元されることも確認する。
 describe('retired transcript attachments', () => {
   it.each([
     'plan_mode_event',
@@ -32,10 +37,16 @@ describe('retired transcript attachments', () => {
     'bagel_console',
     'pen_mode_enter',
     'pen_mode_exit',
+  // 【補足】↑ 列挙された廃止済み種別はいずれも復元結果が undefined（無視）になること。
   ])('ignores historical %s payloads during restoration', (type) => {
     expect(restoreAttachment({ type })).toBeUndefined();
   });
 
+  // 【補足】廃止済みの添付（output_style）と現役の添付（critical_system_reminder）が混在した
+  // 履歴を normalizeAttachmentsForAPI() に通すと、廃止済みは捨てられ、現役の分だけが
+  // <system-reminder> として出力されること（廃止済みが後続の処理を巻き込んで壊さないこと）。
+  // `as unknown as AttachmentMessage[]` は型チェックを意図的にすり抜ける二段キャストで、
+  // 現在の型定義には存在しない古い形のデータを渡すために使っている。
   it('projects surviving context after a retired historical attachment', () => {
     const messages = [
       {
@@ -74,6 +85,9 @@ describe('retired transcript attachments', () => {
       displayPath: 'large.txt',
     },
     { type: 'current_session_memory', snapshot: 'session summary' },
+  // 【補足】↑ 名前が似ていたり古くからあったりするが現役の種別（トークン使用量・圧縮関連・
+  // セッションメモリ）は復元され、プロバイダー向けメッセージを 1 件生成すること。
+  // 誤って廃止扱いにすると、再開後に必要な文脈が LLM から消えてしまう。
   ])('retains provider context for $type', (payload) => {
     const attachment = restoreAttachment(payload);
     expect(attachment?.type).toBe(payload.type);

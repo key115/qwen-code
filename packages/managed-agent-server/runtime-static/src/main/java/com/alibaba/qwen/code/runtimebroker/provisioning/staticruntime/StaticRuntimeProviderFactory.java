@@ -14,6 +14,11 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 
+// 【補足】このファイルの役割: 「static」プロバイダーのファクトリー。
+// ワーカーを起動せず、設定で指定された 1 つの既存ランタイム（エンドポイント URL とトークン）を
+// 固定のリース（RuntimeLease）として使い回す、最も単純な方式。開発・検証用途を想定している【推測】。
+// ServiceLoader で検出され、server 側 RuntimeProviderRegistry から validate() → create() の順で呼ばれる。
+// 1 つのランタイムを共有するため、分離クラスは workspace（ワークスペース単位）でなければならない。
 public final class StaticRuntimeProviderFactory implements RuntimeProviderFactory {
     @Override
     public Set<String> kinds() {
@@ -62,6 +67,7 @@ public final class StaticRuntimeProviderFactory implements RuntimeProviderFactor
         return List.of(new Check("broker-state", Status.PASS, configured, null));
     }
 
+    // 【補足】設定値から固定のリースを組み立てる。エンドポイントとトークンが空なら起動を失敗させる。
     private static RuntimeLease lease(ManagedAgentSettings.RuntimeBroker broker) {
         if (StringUtils.isBlank(broker.getStaticEndpoint())) {
             throw new IllegalStateException("Static Runtime endpoint is required");

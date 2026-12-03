@@ -38,6 +38,14 @@
 //! `session.json` に書き込む形式。従来の具象実装 `VideoRecorder::stop` の
 //! 戻り値と同じ形を保ち、ディスク上のスキーマを維持する。
 
+// 【補足】このファイルの役割: 操作記録（recording）機能で「画面を動画として録画する」部分の
+// 抽象化。OS ごとに録画手段が違うため、Java のインターフェース＋ファクトリーに相当する
+// トレイト（trait）を定義し、実装の差し替えをプロセス起動時に行う。
+// - 登録側: crates/cua-driver-sdk/src/runtime.rs が set_video_backend_factory() を呼ぶ
+//   （macOS は platform-macos/src/video_sckit.rs、他 OS は video_ffmpeg.rs の実装）。
+// - 利用側: crates/cua-driver-core/src/recording.rs が start_video() で録画を開始し、
+//   セッション終了時に VideoBackend::stop() でファイルを確定する。
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -66,6 +74,9 @@ pub struct VideoMetadata {
 ///
 /// 実行中のキャプチャセッション 1 件。`RecordingSession` がセッションの
 /// 存続中保持し、`stop()` が所有権を引き取ってファイルを確定する。
+// 【補足】`Send` は「別スレッドへ所有権を移してよい型」を表す Rust のマーカートレイト。
+// `stop(self: Box<Self>)` は self を値で受け取る（消費する）ため、stop 後に同じ録画を
+// 再度操作することがコンパイル時に禁止される（二重 stop の防止）。
 pub trait VideoBackend: Send {
     fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata>;
 }
@@ -79,6 +90,9 @@ pub trait VideoBackendFactory: Send + Sync {
     fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>>;
 }
 
+// 【補足】`OnceLock` は一度だけ値を設定できるスレッド安全なグローバル変数
+// （Java の遅延初期化シングルトンに近い）。`Box<dyn ...>` はトレイトオブジェクト、
+// つまりインターフェース型の参照で、実体の型は実行時に決まる。
 static VIDEO_BACKEND_FACTORY: OnceLock<Box<dyn VideoBackendFactory>> = OnceLock::new();
 
 /// Register the platform's video backend. Idempotent — subsequent calls

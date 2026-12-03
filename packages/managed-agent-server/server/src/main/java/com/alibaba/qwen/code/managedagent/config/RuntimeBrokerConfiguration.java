@@ -36,8 +36,21 @@ import javax.sql.DataSource;
 
 import java.util.concurrent.CompletableFuture;
 
+// 【補足】このファイルの役割: Runtime Broker（エージェントの実行環境＝ランタイムの割り当て・
+// 起動・紐付けを管理する部品）を、この Managed Agent サーバーのプロセス内に「埋め込み」で
+// 立ち上げるための Bean 群を定義する。qwen.managed-agent.runtime-broker.enabled=true のときだけ有効。
+// 組み立ての流れ:
+// 1. runtimeCredentialProtector: ランタイム用の資格情報を AES-GCM で暗号化して DB に保存するための鍵管理。
+// 2. 各リポジトリ（RuntimeBinding / RuntimeSession / ToolExecution）: Broker の状態を DB に保存する。
+// 3. embeddedRuntimeBroker: 上記をまとめて Broker 本体（EmbeddedRuntimeBroker）を作る。
+// 4. runtimeBrokerService / workspaceRuntimeResolver: Broker 内部の部品を他の Bean からも
+//    注入できるよう公開する。
+// 5. runtimeWarmer: ランタイムの事前起動（warm-up）を行う実装が無いときの何もしない既定実装。
+// ParkedMcpReclamationConfiguration / RuntimeRetentionConfiguration もここで作った Bean を使う。
 @Configuration
 public class RuntimeBrokerConfiguration {
+    // 【補足】資格情報の暗号鍵。鍵 ID と Base64 の鍵は必須。previousCredentialKeys は
+    // 鍵のローテーション（入れ替え）時に、古い鍵で暗号化済みのデータを復号するために使う。
     @Bean
     @ConditionalOnProperty(prefix = "qwen.managed-agent.runtime-broker",
             name = "enabled", havingValue = "true")
@@ -68,6 +81,8 @@ public class RuntimeBrokerConfiguration {
         // 日本語
         // JdbcManagedSessionStore と同じ方法でバンドルを作成する。Session リソースの
         // 設定がなければ null のままとし、CSI の受け入れは従来どおり安全を確認できない場合に拒否する。
+        // 【補足】ObjectProvider は「その Bean があれば取得し、無ければ null」を許す遅延取得の仕組み。
+        // getIfAvailable() は Bean が存在しない場合に例外ではなく null を返す。
         var sessionResourceSettings = settings.getIfAvailable();
         return new JdbcRuntimeBindingRepository(dataSource, secretProtector,
                 sessionResourceSettings == null ? null
@@ -88,6 +103,8 @@ public class RuntimeBrokerConfiguration {
             name = "enabled", havingValue = "true")
     public ToolExecutionRepository toolExecutionRepository(
             @Qualifier("managedAgentDataSource") DataSource dataSource, RuntimeBindingRepository bindings) {
+        // 【補足】bindings が JDBC 実装のときだけ渡す（パターンマッチング instanceof）。
+        // テスト等で別実装に差し替えられている場合は null を渡し、連携機能を使わない。
         return new JdbcToolExecutionRepository(dataSource,
                 bindings instanceof JdbcRuntimeBindingRepository original ? original : null);
     }
@@ -108,6 +125,8 @@ public class RuntimeBrokerConfiguration {
             SshWorkspaceService ssh,
             ManagedExtensionPackageService extensions,
             ManagedExtensionCommandVerifier extensionCommands) {
+        // 【補足】Broker 本体を作り、拡張機能パッケージの管理と拡張コマンドの検証器を後から設定する。
+        // destroyMethod = "close" により、アプリ終了時に Broker（とその内部サービス）を閉じる。
         var broker = new EmbeddedRuntimeBroker(store, properties,
                 bindingRepository, sessionRepository, executionRepository,
                 workspaceExecutionStore, publications.getIfAvailable(),
@@ -155,6 +174,8 @@ public class RuntimeBrokerConfiguration {
         return broker.workspaceRuntimeResolver();
     }
 
+    // 【補足】RuntimeWarmer の既定実装（無名クラス）。isEnabled() が false で、warm / drain は
+    // 何もせず即完了した CompletableFuture を返す。別の実装 Bean があればそちらが使われる。
     @Bean
     @ConditionalOnMissingBean(RuntimeWarmer.class)
     public RuntimeWarmer runtimeWarmer() {

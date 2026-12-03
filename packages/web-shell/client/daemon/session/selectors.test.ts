@@ -21,7 +21,17 @@ import {
   selectDaemonTranscriptStreamingState,
 } from './selectors.js';
 
+// 【補足】このファイルの役割: selectors.ts（トランスクリプトブロック配列＝会話履歴を UI 表示用に
+// 変換したものから、派生情報を計算する純粋関数群）のユニットテスト。
+// 検証対象:
+//   - 権限確認（permission）待ちブロックの抽出
+//   - TodoWrite ツール / プラン更新（updated_plan）からの Todo リスト抽出と「現在アクティブなリスト」の判定
+//   - サブエージェント（Agent/Task ツールで起動される子エージェント）関連ブロックの判定
+//   - UI のストリーミング状態（idle / waiting / responding / thinking）の推定
+// これらは DaemonSessionProvider.tsx のフック経由で、権限ダイアログ・Todo パネル・入力欄の
+// 「応答中」表示などに使われる。ブロックはファイル末尾のヘルパー block() で最小限の形を作る。
 describe('daemon selectors', () => {
+  // 【補足】resolved が付いた（ユーザーが既に選択済みの）権限確認は除外し、未回答のものだけ返す。
   it('selects only unresolved permission blocks', () => {
     const pending = block({ kind: 'permission', requestId: 'pending' });
     const resolved = block({
@@ -35,6 +45,12 @@ describe('daemon selectors', () => {
     ]);
   });
 
+  // 【補足】Todo の 2 つの入力形式を両方扱えることを確認する:
+  //   - completed: ACP のプラン形式（rawOutput.entries。項目 ID や依存関係 blockedBy は _meta.qwenTodo に入る。
+  //     plan.id / sourceCallId はプランの識別情報）
+  //   - active: TodoWrite ツールの呼び出し引数形式（rawInput.todos）
+  // さらに一覧（selectDaemonTodoLists）・最新（Latest）・アクティブ（Active: 未完了項目を含む最新リスト）の
+  // 各セレクターの結果を確認する。
   it('extracts todo lists from plan and TodoWrite tool blocks', () => {
     const completed = block({
       kind: 'tool',
@@ -100,6 +116,8 @@ describe('daemon selectors', () => {
     });
   });
 
+  // 【補足】最新のプラン更新が「項目 0 件」でも、プラン ID があれば空のリストとして残す。
+  // これを捨てると 1 つ前の未完了リストが最新扱いになり、消したはずの Todo が UI に残り続けてしまう。
   it('keeps an empty latest plan so it clears the active list', () => {
     const active = block({
       kind: 'tool',
@@ -132,6 +150,8 @@ describe('daemon selectors', () => {
     expect(selectDaemonActiveTodoList([active, cleared])).toBeUndefined();
   });
 
+  // 【補足】MCP ツール（mcp__example__list）がたまたま entries/plan という形の空出力を返しても、
+  // Todo ツールとは誤認しない（toolKind が 'other' で項目 0 件・プラン ID 無しなら対象外）。
   it('ignores an empty output from a non-todo tool', () => {
     const other = block({
       kind: 'tool',
@@ -148,6 +168,8 @@ describe('daemon selectors', () => {
     expect(selectDaemonTodoLists([other])).toEqual([]);
   });
 
+  // 【補足】同じ todo-1 が後のリストで completed になったら、アクティブなリストは無し。
+  // 古いリストの in_progress を「生き返らせて」表示しないこと。
   it('does not resurrect stale active todos after the latest list completes', () => {
     const active = block({
       kind: 'tool',
@@ -187,6 +209,7 @@ describe('daemon selectors', () => {
     expect(selectDaemonActiveTodoList([active, completed])).toBeUndefined();
   });
 
+  // 【補足】項目 ID が異なっても同様。最新リストだけが判定対象で、それが全完了ならアクティブなリストは無し。
   it('ignores earlier active todo lists when the latest list is complete', () => {
     const earlierActive = block({
       kind: 'tool',
@@ -228,6 +251,10 @@ describe('daemon selectors', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】サブエージェント判定の手がかり 3 種:
+  //   - parent: ツール名が 'agent'（サブエージェントを起動する親ツール）
+  //   - child: parentToolCallId を持つ（サブエージェント内部で実行されたツール）
+  //   - rawTask: ツール名は 'other' だが rawOutput.type が 'task_execution'（旧形式の daemon 向け）
   it('identifies sub-agent tool blocks from daemon metadata and raw output', () => {
     const parent = block({
       kind: 'tool',
@@ -262,6 +289,8 @@ describe('daemon selectors', () => {
     ]);
   });
 
+  // 【補足】トランスクリプトだけからの推定: 思考ブロックのストリーミング中 → thinking、
+  // アシスタント応答のストリーミング中・ツール実行中 → responding、ツールが失敗/完了 → idle。
   it('derives transcript streaming state from active text and tool blocks', () => {
     expect(
       selectDaemonTranscriptStreamingState([
@@ -290,6 +319,12 @@ describe('daemon selectors', () => {
     ).toBe('idle');
   });
 
+  // 【補足】第 2 引数の promptStatus（daemon 側のプロンプト実行状態）との組み合わせ:
+  //   - トランスクリプトが idle なら promptStatus を使う（waiting → waiting、streaming → responding）
+  //   - promptStatus 省略時はトランスクリプトの推定のみ
+  //   - promptStatus が 'idle' なら、replay で古い「実行中」ツールが残っていても idle を優先する
+  //     （再開後に永遠に「応答中」表示になるのを防ぐ）
+  //   - トランスクリプトが thinking なら waiting より優先する
   it('falls back to prompt status when transcript is idle', () => {
     expect(selectDaemonStreamingState([], 'waiting')).toBe('waiting');
     expect(selectDaemonStreamingState([], 'streaming')).toBe('responding');
@@ -311,6 +346,8 @@ describe('daemon selectors', () => {
   });
 });
 
+// 【補足】テスト用ブロックのファクトリ。kind だけ必須（Pick）で、他は任意（Partial）。
+// 共通フィールドに既定値を入れ、input で上書きする。種類ごとの必須項目を省くため as で型を合わせている。
 function block(
   input: Partial<DaemonTranscriptBlock> & Pick<DaemonTranscriptBlock, 'kind'>,
 ): DaemonTranscriptBlock {
@@ -324,6 +361,7 @@ function block(
   } as DaemonTranscriptBlock;
 }
 
+// 【補足】ツールブロック専用の関数に渡すための型キャスト（実行時には何もしない）。
 function asToolBlock(block: DaemonTranscriptBlock): DaemonToolTranscriptBlock {
   return block as DaemonToolTranscriptBlock;
 }

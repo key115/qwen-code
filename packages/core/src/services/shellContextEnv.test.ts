@@ -24,6 +24,22 @@ import {
   formatTraceparent,
 } from '../telemetry/trace-context.js';
 
+// 【補足】このファイルの役割: shellContextEnv.ts の getShellContextEnvVars() のテスト。
+// この関数は、シェルコマンド・フック・サンドボックス内シェルなど子プロセスを起動するとき
+// （shellExecutionService.ts / hooks/hookRunner.ts / sandbox/runtime-shell.ts）に、
+// 子の環境変数へ QWEN_CODE_SESSION_ID / QWEN_CODE_CLI / QWEN_CODE_PROJECT_DIR /
+// QWEN_CODE_MODEL / QWEN_CODE_MODEL_IDENTITY / QWEN_CODE_AGENT_ID / QWEN_CODE_PROMPT_ID /
+// TRACEPARENT を載せるために使われる。
+// テスト全体を貫く重要な前提: 呼び出し側は子の環境を `{...process.env, ...getShellContextEnvVars()}`
+// とスプレッド構文で合成する。後ろの値が前の値を上書きするので、「戻り値からキーを省く」と
+// 親プロセスの古い値がそのまま子に漏れる。そのため「空文字で上書きする」か「省く」かの区別を
+// 多くのテストで確かめている。
+// また daemon モードでは 1 プロセスに複数セッションが同居するため、セッションごとの値は
+// AsyncLocalStorage（sessionIdContext.run(...)。Java の ThreadLocal の非同期版）から取る点も検証する。
+
+// 【補足】トレース伝播（W3C TRACEPARENT）部分をモック化する。既定では「伝播無効・コンテキスト無し」
+// にしておき、他のテストの期待値（toEqual の完全一致）に TRACEPARENT が混ざらないようにする。
+// TRACEPARENT を検証するテストだけが vi.mocked(...).mockReturnValue で挙動を差し替える。
 vi.mock('../telemetry/trace-context.js', () => ({
   isShellTracePropagationEnabled: vi.fn().mockReturnValue(false),
   getTraceContext: vi.fn().mockReturnValue(null),
@@ -40,6 +56,16 @@ describe('getShellContextEnvVars', () => {
   // QWEN_CODE_PROJECT_DIR: exactly the two exact-match tests fail. Restoring
   // also cleans up after the per-session tests, which assign
   // QWEN_CODE_PROJECT_DIR and used to leak it into every later test.
+  //
+  // 日本語
+  // 各テストの前に消去し、後に元へ戻す。qwen のセッション内から起動したテスト実行は
+  // これらの変数を継承してしまう。CLI は起動するすべてのシェルに QWEN_CODE_CLI と
+  // QWEN_CODE_PROJECT_DIR を export し、Config は QWEN_CODE_MODEL（とプロバイダー修飾付きの
+  // 双子 QWEN_CODE_MODEL_IDENTITY）を process.env に確保するためである。すると下の
+  // 完全一致の `.toEqual()` が、テストが設定していない変数のせいで失敗する
+  // ——QWEN_CODE_PROJECT_DIR で再現済みで、ちょうど 2 つの完全一致テストが落ちた。
+  // 元に戻す処理は、QWEN_CODE_PROJECT_DIR を代入するセッション別テストの後始末も兼ねる
+  // （以前はその値が後続の全テストに漏れていた）。
   const isolatedKeys = [
     'QWEN_CODE_SESSION_ID',
     'QWEN_CODE_CLI',
@@ -66,12 +92,21 @@ describe('getShellContextEnvVars', () => {
     }
   });
 
+  // 【補足】QWEN_CODE_CLI 判定用のファイル内容。SHEBANG_JS は先頭が `#!` の実行可能スクリプト、
+  // BUNDLE_JS は shebang の無い JS バンドル（デスクトップアプリ同梱の dist/cli.js に相当し、
+  // シェルから直接 exec すると終了コード 126 になる形）。
   const SHEBANG_JS = '#!/usr/bin/env node\nconsole.log("hi");\n';
   const BUNDLE_JS = '"use strict";\nconsole.log("bundle");\n';
 
   /**
    * Points QWEN_CODE_CLI at a fresh temp dir itself (no `file`) or at `file`
    * written inside it, runs `check` with that path, then removes the dir.
+   *
+   * 日本語
+   * 新しい一時ディレクトリそのもの（`file` 未指定時）か、その中に書き込んだ `file` を
+   * QWEN_CODE_CLI に設定し、そのパスで `check` を実行してから、ディレクトリを削除する。
+   * 【補足】`mode` を指定すると 0o755（実行可）/0o644（実行不可）などのパーミッションで作れる。
+   * try/finally で必ず一時ディレクトリを消すので、アサーション失敗時もゴミが残らない。
    */
   function withCliEntry(
     prefix: string,
@@ -97,10 +132,13 @@ describe('getShellContextEnvVars', () => {
     }
   }
 
-  /** QWEN_CODE_CLI as a child sees it, composed the way spawn sites do. */
+  /** QWEN_CODE_CLI as a child sees it, composed the way spawn sites do. （子プロセスから見える QWEN_CODE_CLI。spawn 箇所と同じ方法で環境を合成して求める） */
   const childCli = () =>
     ({ ...process.env, ...getShellContextEnvVars() })['QWEN_CODE_CLI'];
 
+  // 【補足】sessionIdContext（AsyncLocalStorage）に指定セッション ID を入れた状態で
+  // getShellContextEnvVars() を呼ぶヘルパー。daemon モードで「あるセッションの処理中に
+  // 子プロセスを起動した」状況を再現する。
   const inSession = (sessionId: string) =>
     sessionIdContext.run(sessionId, () => getShellContextEnvVars());
 
@@ -109,6 +147,15 @@ describe('getShellContextEnvVars', () => {
     // has installed. Dogfooded: a dev-daemon session ran `qwen review agent-prompt
     // --role 0`, PATH found a v0.19.10 whose agent-prompt predates --role, and the
     // review died on "Missing required argument: chunk".
+    //
+    // 日本語
+    // これが無いと、`qwen …` を呼び出すスキルは、マシンにたまたまインストールされている qwen に
+    // 到達してしまう。実体験（dogfooding）: 開発版 daemon のセッションが
+    // `qwen review agent-prompt --role 0` を実行したところ、PATH 上で見つかったのが
+    // agent-prompt が --role に対応する前の v0.19.10 で、レビューが
+    // "Missing required argument: chunk" で落ちた。
+    // 【補足】つまり QWEN_CODE_CLI に「今動いている CLI 本体のパス」を渡すことで、子プロセスが
+    // 同じバージョンの qwen を再呼び出しできるようにする（スキル側は `"${QWEN_CODE_CLI:-qwen}"` で参照）。
     withCliEntry(
       'cli-entry-',
       { name: 'cli-entry.js', body: SHEBANG_JS, mode: 0o755 },
@@ -127,10 +174,20 @@ describe('getShellContextEnvVars', () => {
     // so a key merely omitted from the returned record arrives anyway, inherited
     // through the spread — reproduced: exit 126 on exactly the hosts the filter
     // was written for. The `:-` expansion falls back to `qwen` on empty.
+    //
+    // 日本語
+    // この変数はこの仕組みより前から別の意味で使われていた。デスクトップアプリのスクリプトが、
+    // 同梱の `dist/cli.js`（`node <path>` で使うためのモジュールパスで shebang 無し）を設定する。
+    // `"${QWEN_CODE_CLI:-qwen}"` でそれを実行すると、JS バンドルをシェルスクリプトとして
+    // 走らせてしまう（終了コード 126）。フィルタは `''` を「書き込む」必要がある。すべての
+    // spawn 箇所は子の環境を `{...process.env, ...vars}` で合成するので、戻り値から単に省いた
+    // キーはスプレッド経由で継承されて結局届いてしまう——実際、フィルタの対象だったまさにその
+    // ホストで exit 126 が再現した。`:-` 展開は値が空なら `qwen` にフォールバックする。
     withCliEntry('cli-nosb-', { name: 'cli.js', body: BUNDLE_JS }, () => {
       const vars = getShellContextEnvVars();
       expect(vars['QWEN_CODE_CLI']).toBe('');
       // The contract, one spread up — the channel the omission bug lived in:
+      // 契約をスプレッド合成後の値でも確認する——省略バグが潜んでいた経路そのもの:
       expect({ ...process.env, ...vars }['QWEN_CODE_CLI']).toBe('');
     });
   });
@@ -139,6 +196,10 @@ describe('getShellContextEnvVars', () => {
     // The catch branch (`shebangless = true` on read failure) must not leak the
     // inherited value either — a deleted or permission-blocked path is exactly
     // as unusable as a shebang-less one.
+    //
+    // 日本語
+    // catch 分岐（読み取り失敗時に「使えない」とする分岐）でも、継承した値を漏らしてはならない。
+    // 削除済み・権限で読めないパスは、shebang 無しのものと同じく使えないからである。
     process.env['QWEN_CODE_CLI'] = '/no/such/dir/cli.js';
     expect(childCli()).toBe('');
   });
@@ -150,6 +211,12 @@ describe('getShellContextEnvVars', () => {
     // dist/cli.js that IS executable and still has no shebang. A regression in
     // the header read (wrong byte count, offset, or comparison) would have
     // passed every test.
+    //
+    // 日本語
+    // もう 1 つの shebang 無しテストは 0644 のファイルを書くため、ヘッダーを読む前に X_OK
+    // （実行権限）チェックで弾かれてしまう。すると、shebang を読む分岐が本来の主目的である
+    // 「実行可能だが shebang の無い、デスクトップ同梱の dist/cli.js」に対して未検証のままになる。
+    // ヘッダー読み取りの退行（読むバイト数・オフセット・比較の誤り）があっても全テストが通ってしまっていた。
     withCliEntry(
       'cli-exec-nosb-',
       { name: 'cli.js', body: BUNDLE_JS, mode: 0o755 },
@@ -163,6 +230,11 @@ describe('getShellContextEnvVars', () => {
       // The header check alone passes a 0644 script, and the shell then dies on
       // EACCES instead of falling back. Execute permission is part of "the shell
       // can exec this".
+      //
+      // 日本語
+      // ヘッダー検査だけだと 0644 のスクリプトを通してしまい、シェルはフォールバックせずに
+      // EACCES（権限エラー）で落ちる。実行権限も「シェルがこれを exec できる」ことの一部である。
+      // 【補足】Windows には POSIX の実行ビットが無いので it.skipIf で除外している。
       withCliEntry(
         'cli-noexec-',
         { name: 'entry.js', body: SHEBANG_JS, mode: 0o644 },
@@ -171,6 +243,7 @@ describe('getShellContextEnvVars', () => {
     },
   );
 
+  // 【補足】正常系: shebang 付き・実行可能なエントリは、フィルタされずにそのままのパスが子に届く。
   it('a shebang-bearing entry still passes through the spread intact', () => {
     withCliEntry(
       'cli-sb-',
@@ -184,6 +257,12 @@ describe('getShellContextEnvVars', () => {
     // passes an X_OK probe. An extension allowlist answered "usable" for it
     // and every `"${QWEN_CODE_CLI:-qwen}"` died on exit 126; only the
     // regular-file check can refuse this shape.
+    //
+    // 日本語
+    // `node <pkg-dir>` で起動すると argv[1] はディレクトリそのものになり、ディレクトリは X_OK の
+    // 検査を通ってしまう（ディレクトリの x ビットは「検索権限」の意味）。拡張子の許可リスト方式は
+    // これを「使える」と判定し、`"${QWEN_CODE_CLI:-qwen}"` がすべて exit 126 で落ちた。
+    // この形を拒否できるのは「通常ファイルか」のチェックだけである。
     withCliEntry('cli-dir-', undefined, () => expect(childCli()).toBe(''));
   });
 
@@ -192,6 +271,11 @@ describe('getShellContextEnvVars', () => {
     // a shebang-less script is exec'd by the kernel as a SHELL script — the
     // same reason the vendored `.js` bundle is filtered. The gate reads the
     // header for every known script extension, not an enumerated subset.
+    //
+    // 日本語
+    // tsx による開発起動では argv[1] がソースの `.ts` になる。実行可能であっても、shebang の無い
+    // スクリプトはカーネルにシェルスクリプトとして exec される——同梱の `.js` バンドルを除外するのと
+    // 同じ理由である。判定は既知のスクリプト拡張子すべてでヘッダーを読み、一部だけを列挙しない。
     withCliEntry(
       'cli-ts-',
       { name: 'index.ts', body: 'export {};\n', mode: 0o755 },
@@ -203,6 +287,11 @@ describe('getShellContextEnvVars', () => {
     // The gate demands positive evidence, not a shebang universally: a native
     // binary has none and must not be filtered. Extensionless-and-executable
     // is that shape's stand-in here.
+    //
+    // 日本語
+    // 判定が求めるのは「実行可能という積極的な証拠」であり、どんな場合も shebang を要求するわけではない。
+    // ネイティブバイナリには shebang が無く、除外してはならない。ここでは「拡張子無し・実行可能」を
+    // その形の代役として使う（中身は本物の ELF ではない）。
     withCliEntry(
       'cli-bin-',
       { name: 'qwen', body: '\x7fELF-not-really\n', mode: 0o755 },
@@ -216,14 +305,25 @@ describe('getShellContextEnvVars', () => {
     // because an empty string would shadow the fallback — the consumer is the
     // colon form `${QWEN_CODE_CLI:-qwen}`, which falls back on unset AND empty.
     // That mistaken comment is what produced the filter-by-omission bug below.)
+    //
+    // 日本語
+    // 上書きすべきものが無い: process.env に値が無ければ、spawn 箇所のスプレッドにも漏れる値が無いので、
+    // ここではキーが無いことが正しい。（空文字だとフォールバックを隠してしまうから、という理由ではない
+    // ——利用側はコロン付きの `${QWEN_CODE_CLI:-qwen}` で、未設定でも空でもフォールバックする。
+    // その誤ったコメントこそが、上記の「省略によるフィルタ」バグを生んだ。）
+    // 【注意: 実装との差異】英語原文は「below（下の）」と書いているが、該当する省略バグのテストは
+    // このファイルでは上（'overwrites a shebang-less .js with an EMPTY string' など）にある。
     expect('QWEN_CODE_CLI' in getShellContextEnvVars()).toBe(false);
   });
 
+  // 【補足】どのコンテキストにも入っていない素の状態では、エージェント ID・プロンプト ID・モデル識別子は
+  // 「空文字」で返り、セッション ID / モデル / CLI は「キー自体が無い」ことを toEqual の完全一致で確認する。
   it('returns empty strings for agent/prompt when no context is available', () => {
     expect(getShellContextEnvVars()).toEqual({
       QWEN_CODE_AGENT_ID: '',
       QWEN_CODE_PROMPT_ID: '',
       // Blanked, not omitted — see the identity describe block below.
+      // 省略ではなく空にしている——下の identity の describe ブロックを参照。
       QWEN_CODE_MODEL_IDENTITY: '',
     });
   });
@@ -235,6 +335,8 @@ describe('getShellContextEnvVars', () => {
     );
   });
 
+  // 【補足】以下 3 つは、各 ID の取得元を確認する。セッション ID は process.env、エージェント ID は
+  // runWithAgentContext（サブエージェント実行中の ALS）、プロンプト ID は promptIdContext（ALS）から読む。
   it('returns QWEN_CODE_AGENT_ID when called within agent context', async () => {
     const env = await runWithAgentContext('my-agent-42', async () =>
       getShellContextEnvVars(),

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// 1 ラウンド分のツール実行が完了（tool.settled）した後の処理 handleToolResults() を定義する。
+// conversation-handler.ts の continueAfterTools()（kind: 'tool_results'）から呼ばれる。
+// ツール結果を会話履歴に書き込み、「次のモデル要求に進む（ctx.request('tool_results')）」か
+// 「ここでクエリを終える（ctx.finish()）」かを判断する。
+// あわせて、スキル（Skill）がツール経由で指定したモデル／推論 effort の上書きを適用する（applySkillOverrides）。
+
 import { createAttachmentMessage } from '../../attachments/factory.js';
 import { parseReasoningEffortLevel } from '../../config/model-values.js';
 import type { Message } from '../../protocol/transcript/message.js';
@@ -32,7 +39,16 @@ import type { ConversationContext } from './context.js';
 import { waitBeforeContinuation } from './model-settled.js';
 import { createUserInterruptionMessage } from './presentation.js';
 
-/** Writes tool results and decides between continuing and finishing. */
+/** Writes tool results and decides between continuing and finishing. （ツール結果を書き込み、続行するか終了するかを決める） */
+// 【補足】判断の順序（上から先に当てはまったもので終了／続行が決まる）:
+// 1. ツール結果の contextModifier を適用（スキル有効化などでコンテキストを更新）
+// 2. PostToolUse フックが continue:false を返していたら end_turn（hook_stopped）で終了
+// 3. スキルのモデル／effort 上書きを適用し、権限拒否・ツール結果メッセージを出力して履歴に追加
+// 4. ストリーム中断があり、続行不能（致命的中断・ツール中断・結果不明）ならエラー／中断で終了
+// 5. ツール実行がユーザー中断されていたら abort（aborted_tools）で終了
+// 6. 同じツール呼び出しの繰り返しを検出していたら専用の理由で終了
+// 7. ツールが要求した補足メッセージを追加し、ツールが停止を要求していれば end_turn で終了
+// 8. それ以外は、ツール結果を載せて次のモデル要求（'tool_results'）を出す
 export async function handleToolResults(
   ctx: ConversationContext,
 ): Promise<void> {
@@ -54,6 +70,7 @@ export async function handleToolResults(
     permissionDenials,
     hookStopAttachment,
   } = summary;
+  // 【補足】`as` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
   const terminalReason = summary.terminalReason as
     | Terminal['reason']
     | undefined;
@@ -86,10 +103,14 @@ export async function handleToolResults(
     },
   });
 
+  // 【補足】ストリーム中断などで「実行されたか分からない」ツールがあるかどうか。
+  // 結果不明のまま続行すると、副作用の重複などが起こりうるので終了側に倒す。
   const hasUnknownToolOutcomes = summary.hasUnknownOutcomes;
 
   // Tool results carry contextModifier entries (e.g. Skill activation); apply
   // them in model order so overrides and overlays persist across requests.
+  // ツール結果は contextModifier（例: Skill の有効化）を持つことがある。モデルが呼んだ順に適用し、
+  // 上書き設定やオーバーレイが以降のリクエストにも引き継がれるようにする。
   for (const result of executeResults) {
     const modifyContext = result.control.contextModifier;
     if (!modifyContext) continue;
@@ -98,6 +119,8 @@ export async function handleToolResults(
     } catch (error) {
       if (!interrupted) throw error;
       // Preserve settled results before terminating on a post-tool failure.
+      // ツール後処理の失敗で終了する前に、確定済みの結果は保持しておく
+      // （ストリーム中断中なら例外を投げず、致命的中断として扱い直す）。
       settled.terminalInterruption = true;
       interrupted.failure.error = error;
       interrupted.failure.kind = 'terminal';
@@ -111,6 +134,9 @@ export async function handleToolResults(
   // PostToolUse hooks with continue:false request a stop through an
   // attachment. A failed modifier may have partially changed the context;
   // preserve the failure and settled results without a normal stop.
+  // continue:false を返した PostToolUse フックは、添付（attachment）を通して停止を要求する。
+  // ただし modifier の失敗でコンテキストが中途半端に変わっている可能性がある場合は、
+  // 通常の停止にはせず、失敗と確定済みの結果を保持する（後段のエラー終了に回す）。
   const stopAfterInterruptedTools =
     !!interrupted &&
     (settled.terminalInterruption ||
@@ -141,9 +167,11 @@ export async function handleToolResults(
     : await applySkillOverrides(ctx);
 
   // Reset response text: only the final turn's text matters for after-hook
+  // 応答テキストをリセットする: 後処理フック（after-hook）に渡すのは最終ターンのテキストだけでよい。
   state.cumulativeResponseText = '';
 
   // Permission denial system events for SDK consumers.
+  // SDK 利用者向けに、権限拒否（permission denial）のシステムイベントを出力する。
   for (const denial of permissionDenials) {
     ctx.emit(createPermissionDeniedSystemMessage(denial, sid));
   }
@@ -160,6 +188,8 @@ export async function handleToolResults(
     ...stateAfterAssistant.messages,
     ...toolResultMessages,
   ];
+  // 【補足】ここで履歴に「アシスタント応答の後のツール結果」を書き込む。
+  // nextMessages は後続の push でさらに追記される（同じ配列参照なので state.runtime にも反映される）。
   state.runtime = { ...stateAfterAssistant, messages: nextMessages };
 
   if (interrupted) {
@@ -196,6 +226,7 @@ export async function handleToolResults(
     }
   }
 
+  // 【補足】ツール実行中にユーザーが中断した場合。中断メッセージを出してから abort で終了する。
   if (toolSignal.aborted) {
     ctx.emit(createUserInterruptionMessage({ toolUse: true }));
     await ctx.finish({
@@ -215,6 +246,7 @@ export async function handleToolResults(
   }
 
   // Supplementary messages requested by tools.
+  // ツールが要求した補足メッセージを出力し、次のリクエスト用の履歴にも加える。
   for (const result of executeResults) {
     for (const supplementaryMessage of result.supplementaryMessages) {
       ctx.emit(supplementaryMessage);
@@ -231,12 +263,17 @@ export async function handleToolResults(
     return;
   }
 
+  // 【補足】回復可能なストリーム中断の場合、続行前に待機（バックオフ）する。
+  // 待機中に中断などで終了した場合は true が返るので、ここで抜ける。
   if (interrupted) {
     if (await waitBeforeContinuation(ctx, interrupted.failure.error)) return;
   }
 
   // The next request carries the tool results; inter-turn input is drained
   // while it is prepared.
+  // 次のリクエストはツール結果を運ぶ。ターン間に入力されたユーザー入力は、
+  // そのリクエストを準備する間に取り込まれる（drain される）。
+  // 【補足】出力トークン上限の一時的な上書きやリカバリー回数はここでリセットする。
   state.runtime = createContinuationState(
     stateAfterAssistant,
     {
@@ -251,7 +288,13 @@ export async function handleToolResults(
   await ctx.request('tool_results');
 }
 
-/** Honors Skill model and effort overrides for the following requests. */
+/** Honors Skill model and effort overrides for the following requests. （以降のリクエストで、Skill が指定したモデルと effort の上書きを反映する） */
+// 【補足】Skill ツールが有効化されると、toolUseContext.skillOverrides に
+// 「このスキルではこのモデル／この推論強度（effort）を使う」という指定が入る。
+// - model: モデルポリシー経由で選択し直し、システムプロンプト・思考予算・コンテキストウィンドウも再計算する。
+//   失敗した場合は Error を返す（呼び出し側が throw するか、中断扱いにするかを決める）。
+// - effort: 思考予算（thinking budget）だけを再計算する。
+// 戻り値: モデル上書きに失敗したときのエラー、成功時は undefined。
 async function applySkillOverrides(
   ctx: ConversationContext,
 ): Promise<Error | undefined> {
@@ -275,6 +318,8 @@ async function applySkillOverrides(
   ) {
     const nextModel = overrides.model;
     try {
+      // 【補足】末尾の `satisfies` は「この型に適合しているか」をコンパイル時に検査しつつ、
+      // 変数の型自体はリテラルの具体的な型のまま残す TypeScript の構文。
       const skillInput = {
         purpose: selectInput.purpose,
         overrideSelection: selectInput.overrideSelection,
@@ -307,6 +352,8 @@ async function applySkillOverrides(
       if (skillResolution.model.key !== model.key) {
         if (state.lifecycle) {
           // Provider-owned queue leases are released by the request scope.
+          // プロバイダー側のキューのリース（同時実行枠）は、リクエストスコープの終了で解放される。
+          // 【補足】モデルが変わるので、旧モデル用に確保した枠をここで返す。
           void endModelRequestScope(input.sessionId, state.lifecycle.requestSetId);
         }
         model.key = skillResolution.model.key;
@@ -327,6 +374,8 @@ async function applySkillOverrides(
       model.contextWindow = resolveEffectiveContextWindow(state, model);
       model.selectedSkillModel = nextModel;
     } catch (error) {
+      // 【補足】モデルポリシー未設定の環境で「モデルが見つからない」系のエラーなら、
+      // ユーザー向けに分かりやすいメッセージの ModelNotFoundError に置き換える。
       skillModelOverrideError =
         !input.config.getModelPolicy &&
         (error instanceof ModelNotFoundError ||
@@ -341,6 +390,7 @@ async function applySkillOverrides(
   if (!skillModelOverrideError && overrides?.effort) {
     const skillEffort = parseReasoningEffortLevel(overrides.effort);
     if (skillEffort !== undefined) {
+      // 【補足】raceWithAbortSignal: 選択処理と中断シグナルを競争させ、中断されたら待たずに抜ける。
       model.resolution = await raceWithAbortSignal(
         manager.select({
           purpose: selectInput.purpose,

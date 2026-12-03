@@ -12,6 +12,25 @@
 //! 呼び出し元に明示される所有権、ステータスコードを使う。将来 Rust 以外の
 //! ネイティブコアでも、UniFFI の内部を実装せずに同じ契約を提供できる。
 
+// 【補足】このファイルの役割: Rust で書かれたドライバー本体（DriverRuntime）を、C 言語の関数
+// 呼び出し規約（C ABI）で外部に公開する層。Python（ctypes 等）、TypeScript（Node のネイティブ
+// アドオン等）、C から同じ関数群 `cua_driver_*_v1` を呼べる。C ヘッダーは
+// packages/cua-driver/rust/include/cua_driver_abi.h（自動生成、下のテストで内容を確認）。
+// ファイルの構成:
+//   1. 前半: C に公開する型（バージョン、ステータスコード、バッファー、ハンドル）と
+//      `#[no_mangle] extern "C"` 関数（作成・破棄・ツール呼び出し・セッション・キャンセル）。
+//   2. 後半: Rust SDK 自身もその C 関数を経由して使うための安全なラッパー
+//      NativeAbiDriver / NativeAbiSession（lib.rs の DriverBackend::Embedded から使われる）。
+// 【補足】C ABI で守っている共通ルール:
+//   - 戻り値は CuaDriverStatus（整数）。詳細メッセージは out_error バッファーに書く。
+//   - Rust のパニック（例外に相当）は catch_unwind で捕まえ、C 側へは絶対に伝播させない
+//     （言語境界をまたいだ巻き戻しは未定義動作になるため）。
+//   - Rust が確保したメモリは必ず対応する *_free / *_destroy / *_release 関数で解放してもらう
+//     （C 側の free() で解放すると別アロケーターのため壊れる）。
+//   - 非同期処理は「完了コールバック＋操作トークン」方式。Java の CompletableFuture を
+//     C の関数ポインターで表現したものと考えるとよい。
+// `unsafe` は「コンパイラが安全性を検証できない操作（生ポインターの参照外し等）を行う」印。
+
 use crate::runtime::{DriverRuntime, RuntimeCreateError, RuntimeOptions, RuntimeSession};
 use crate::{DriverError, DriverMetadata};
 use cua_driver_core::{
@@ -37,10 +56,14 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
 
+// 【補足】ABI のセマンティックバージョン。MAJOR が変わると互換性なし、MINOR は後方互換の追加。
+// cua_driver_abi_is_compatible_v1() が呼び出し側のコンパイル時バージョンと照合する。
 pub const CUA_DRIVER_ABI_MAJOR: u16 = 1;
 pub const CUA_DRIVER_ABI_MINOR: u16 = 1;
 pub const CUA_DRIVER_ABI_PATCH: u16 = 0;
 
+// 【補足】`#[repr(C)]` は構造体のメモリ配置を C と同じにする指定（Rust は通常、フィールド順を
+// 最適化のため並べ替えることがある）。struct_size は将来フィールドが増えたときの判別用。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Version of the implementation-neutral Cua Driver ABI.
@@ -71,6 +94,8 @@ pub enum CuaDriverStatus {
     RuntimeConflict = 8,
 }
 
+// 【補足】Rust の Vec<u8>（data, len, capacity の 3 要素）をそのまま C に渡すための構造体。
+// 解放時に Vec::from_raw_parts で元の Vec に戻して drop するため、capacity も保持する。
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 /// Caller-owned byte buffer returned by the ABI.
@@ -103,6 +128,7 @@ impl CuaDriverBuffer {
             len: bytes.len(),
             capacity: bytes.capacity(),
         };
+        // 【補足】forget で Rust 側の自動解放を止め、メモリの所有権を C 側へ渡す。
         std::mem::forget(bytes);
         buffer
     }
@@ -124,6 +150,8 @@ pub struct CuaDriverSessionHandle {
     session: Arc<RuntimeSession>,
 }
 
+// 【補足】非同期操作 1 件のキャンセル状態。cancelled フラグ（アトミック変数）と、
+// キャンセルを待っているタスクを起こすための Notify（Java の Condition に近い）を持つ。
 struct OperationState {
     cancelled: AtomicBool,
     changed: Notify,
@@ -148,6 +176,8 @@ impl OperationState {
         self.changed.notify_one();
     }
 
+    // 【補足】キャンセルされるまで待つ。先に notified() を作ってからフラグを確認する順序にすることで、
+    // 「確認した直後にキャンセルされて通知を取りこぼす」競合を防ぐ。
     async fn cancelled(&self) {
         loop {
             let changed = self.changed.notified();
@@ -178,6 +208,8 @@ pub type CuaDriverCompletionV1 = extern "C" fn(
     error: CuaDriverBuffer,
 );
 
+// 【補足】C ABI 内部で使うエラー型。ステータスコードとメッセージの組で、最終的に
+// with_ffi_guard() や完了コールバックで C 側へ変換して返す。
 #[derive(Debug)]
 struct AbiFailure {
     status: CuaDriverStatus,
@@ -193,6 +225,9 @@ impl AbiFailure {
     }
 }
 
+// 【補足】cua_driver_create_v1 の options_json を受け取る構造体。`deny_unknown_fields` により、
+// 綴り間違いや未対応のフィールドが来たら無視せずエラーにする（fail closed: 安全側に倒す）。
+// authorization は「このランタイムで許す権限モードの上限（ceiling）」などの設定。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AbiDriverOptions {
@@ -233,6 +268,14 @@ impl AbiRuntimeAuthorizationOptions {
     }
 }
 
+// 【補足】ホストが JSON で明示した認可設定と、環境変数・管理ポリシーによる設定が矛盾していないか検査する。
+// 確認内容:
+//   1. 管理者ポリシー（configured policy）自体が正しいか。
+//   2. 権限モードの環境変数が設定されていれば、その値が compatibility_mode と一致するか。
+//   3. 管理設定で無制限モード（Unrestricted）が禁止されているのに、許可リストに含めていないか。
+//   4. 能力マニフェスト（capability manifest）のパスが環境変数と明示指定で同じファイルを指すか
+//      （canonicalize でシンボリックリンク等を解決してから比較）。
+// 矛盾があれば InvalidArgument で作成自体を拒否し、権限の「すり抜け」を防ぐ。
 fn validate_explicit_authorization_sources(
     authorization: &AbiRuntimeAuthorizationOptions,
 ) -> Result<(), AbiFailure> {
@@ -338,6 +381,9 @@ fn validate_explicit_authorization_sources(
     Ok(())
 }
 
+// 【補足】ABI 用の JSON オプションを内部の RuntimeOptions に変換する。authorization 指定があれば
+// 検査後に SessionModeCeiling（権限上限・セッション有効期限）とマニフェストを組み込み、
+// なければ既定の埋め込み用設定を使う。
 fn runtime_options_from_abi(options: AbiDriverOptions) -> Result<RuntimeOptions, AbiFailure> {
     match options.authorization {
         Some(authorization) => {
@@ -376,6 +422,8 @@ fn environment_flag(name: &str) -> bool {
     })
 }
 
+// 【補足】cua_driver_session_create_v1 の options_json。public_session は公開ラベル、mode は
+// このセッションの権限モード、ttl_seconds / idle_ttl_seconds は有効期限と無操作タイムアウト。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AbiTrustedSessionOptions {
@@ -416,6 +464,9 @@ impl AbiTrustedSessionOptions {
     }
 }
 
+// 【補足】全 C 関数で使う共通ガード。out_error を空で初期化し、処理を catch_unwind で包んで
+//   成功 → Ok、AbiFailure → そのステータス＋メッセージ、パニック → Panic ステータス
+// に変換する。C 側から見ると「必ずステータスコードが返る」ことが保証される。
 fn with_ffi_guard(
     out_error: *mut CuaDriverBuffer,
     operation: impl FnOnce() -> Result<(), AbiFailure>,
@@ -449,6 +500,8 @@ unsafe fn write_error(out_error: *mut CuaDriverBuffer, message: String) {
     }
 }
 
+// 【補足】C から渡された (ポインター, 長さ) を Rust のバイトスライスに変換する。長さ 0 なら
+// ポインターが null でも空として扱い、長さがあるのに null ならエラーにする。
 unsafe fn input_bytes<'a>(data: *const u8, len: usize) -> Result<&'a [u8], AbiFailure> {
     if len == 0 {
         return Ok(&[]);
@@ -498,6 +551,8 @@ fn metadata_json() -> Result<String, AbiFailure> {
     .map_err(|error| AbiFailure::new(CuaDriverStatus::Internal, error.to_string()))
 }
 
+// 【補足】C ABI 経由の非同期処理を実行する tokio ランタイム（ワーカー 2 スレッド）。
+// C の呼び出し元は非同期ランタイムを持たないため、プロセス内で 1 つだけ遅延生成して共有する。
 fn abi_executor() -> Result<&'static tokio::runtime::Runtime, AbiFailure> {
     static EXECUTOR: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match EXECUTOR.get_or_init(|| {
@@ -516,6 +571,12 @@ fn abi_executor() -> Result<&'static tokio::runtime::Runtime, AbiFailure> {
     }
 }
 
+// 【補足】非同期処理を起動し、終了時に C のコールバックを 1 回だけ呼ぶ共通処理。
+//   1. 操作トークン（CuaDriverOperation）を作って呼び出し元へ返す（キャンセル・解放用）。
+//   2. future を別タスクで実行し、tokio::select! で「完了」と「キャンセル」の早い方を採用する。
+//   3. 結果を CuaDriverBuffer に詰めて callback(context, status, result, error) を呼ぶ。
+// context は C 側が任意に渡すポインターで、そのまま返す（usize に変換しているのは、生ポインターが
+// Send でなくスレッド間で持ち運べないため）。
 fn spawn_completion<F>(
     executor: tokio::runtime::Handle,
     future: F,
@@ -607,6 +668,7 @@ pub extern "C" fn cua_driver_abi_is_compatible_v1(major: u16, minor: u16) -> boo
         )
 }
 
+// 【補足】buffer を null 化までするので、同じバッファーで 2 回呼んでも二重解放にならない。
 #[no_mangle]
 /// Free and clear a buffer returned by this ABI. Repeated calls are harmless.
 ///
@@ -627,6 +689,8 @@ pub unsafe extern "C" fn cua_driver_buffer_free_v1(buffer: *mut CuaDriverBuffer)
     }));
 }
 
+// 【補足】C ABI の入口。成功すると *out_handle に Box で確保したハンドルの生ポインターを書く。
+// 使い終わったら cua_driver_destroy_v1 で解放する必要がある（Java と違い GC はない）。
 #[no_mangle]
 /// Create an in-process driver. `options_json` is empty or a UTF-8 JSON object.
 /// It accepts `claude_code_compatibility` and an optional immutable
@@ -755,6 +819,9 @@ pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
     })
 }
 
+// 【補足】ツール呼び出しの手順: 引数を検証（名前は UTF-8 で空でない、引数は JSON オブジェクト）→
+// spawn_completion で runtime.invoke() を非同期実行 → 完了時に結果 JSON を callback に渡す。
+// この関数自体はすぐ戻り、*out_operation にキャンセル用トークンを書く。
 #[no_mangle]
 /// Invoke a named tool asynchronously. Cancellation is requested with
 /// `cua_driver_operation_cancel_v1`; release the token after completion.
@@ -835,6 +902,8 @@ pub unsafe extern "C" fn cua_driver_invoke_v1(
     })
 }
 
+// 【補足】transport_session が未指定なら "direct-<UUID>" を自動生成する。権限はハンドルの
+// メモリ上にだけ存在するので、LLM が公開セッション名を名乗っても権限を奪えない。
 #[no_mangle]
 /// Create a trusted, immutable session binding below this runtime's ceiling.
 ///
@@ -1079,6 +1148,9 @@ pub unsafe extern "C" fn cua_driver_operation_release_v1(operation: *mut *mut Cu
     }));
 }
 
+// 【補足】ここから下は Rust SDK 側の利用コード。C コールバックの結果を Rust の async に戻すため、
+// oneshot チャネル（1 回だけ値を送れるチャネル、Java の CompletableFuture に相当）を使う。
+// CallbackContext を Box で確保して context ポインターとして渡し、rust_completion で取り戻す。
 struct CallbackResult {
     status: CuaDriverStatus,
     result: String,
@@ -1210,6 +1282,7 @@ mod ffi {
     }
 }
 
+// 【補足】C ABI が返したバッファーを Rust の String にコピーし、すぐに ABI の解放関数で解放する。
 unsafe fn copy_and_free_buffer(buffer: &mut CuaDriverBuffer) -> String {
     let value = if buffer.data.is_null() || buffer.len == 0 {
         String::new()
@@ -1220,6 +1293,9 @@ unsafe fn copy_and_free_buffer(buffer: &mut CuaDriverBuffer) -> String {
     value
 }
 
+// 【補足】操作トークンの後始末をするガード（RAII: スコープを抜けると Drop が自動で走る）。
+// 完了前に Future が破棄された（呼び出し側が await をやめた）場合は、Drop でキャンセルを
+// 要求してからトークンを解放する。Java の try-with-resources の close() に近い。
 struct OperationGuard {
     operation: *mut ffi::Operation,
     completed: bool,
@@ -1260,6 +1336,8 @@ pub(crate) struct NativeAbiDriver {
     runtime_scope_key: String,
 }
 
+// 【補足】信頼済みセッションのハンドルを所有する安全なラッパー。Mutex で包むのは、close() と
+// invoke() が別スレッドから同時に呼ばれても、解放済みポインターを使わないようにするため。
 pub(crate) struct NativeAbiSession {
     handle: Mutex<*mut ffi::Session>,
 }
@@ -1278,6 +1356,8 @@ impl NativeAbiDriver {
         }))
     }
 
+    // 【補足】JSON オプションを文字列化し、C ABI の cua_driver_create_v1 を経由してランタイムを作る。
+    // runtime_scope_key は同一ランタイムかどうかを識別するキー（lib.rs 側で利用）。
     pub(crate) fn create_configured(options: Value) -> Result<Self, DriverError> {
         let options = options.to_string();
         let mut handle = ptr::null_mut();
@@ -1333,6 +1413,9 @@ impl NativeAbiDriver {
         Self::create_for_host(runtime_options)
     }
 
+    // 【補足】ホストアプリ専用の生成経路。認可ホストやカーソル設定など JSON で表現できない
+    // オブジェクトを渡す必要があるため、ここだけは C ABI の create を通らず直接ランタイムを作り、
+    // 以降の操作（invoke 等）は C ABI 経由で行う。
     pub(crate) fn create_for_host(options: RuntimeOptions) -> Result<Self, DriverError> {
         let runtime = DriverRuntime::create(options).map_err(map_runtime_create_error)?;
         let runtime_scope_key = runtime.runtime_scope_key();
@@ -1443,6 +1526,11 @@ impl NativeAbiDriver {
         Ok(unsafe { copy_and_free_buffer(&mut result) })
     }
 
+    // 【補足】C ABI 経由でツールを呼ぶ流れ:
+    //   1. 引数を JSON バイト列にし、oneshot チャネルの送信側を context として渡す。
+    //   2. ffi::invoke が失敗ステータスを返したら、コールバックは呼ばれないので context を自分で解放する。
+    //   3. 成功なら receiver.await でコールバックを待ち、OperationGuard を完了扱いにする。
+    //   4. ステータスを DriverError に変換するか、結果 JSON をパースして返す。
     pub(crate) async fn invoke(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
         if self.raw_handle().is_null() {
             return Err(DriverError::Shutdown);
@@ -1495,6 +1583,8 @@ impl NativeAbiDriver {
         })
     }
 
+    // 【補足】信頼済みアダプター（ホスト内部のコード）からの呼び出し専用。C ABI を通らず
+    // ランタイムを直接呼ぶ。エージェントからは到達できない経路。
     pub(crate) async fn invoke_from_trusted_adapter(
         &self,
         name: &str,
@@ -1669,6 +1759,7 @@ fn status_result(
     }
 }
 
+// 【補足】C ABI のステータスコードを SDK 利用者向けの DriverError に変換する。
 fn map_status(status: CuaDriverStatus, message: String, operation: &str) -> DriverError {
     match status {
         CuaDriverStatus::Shutdown => DriverError::Shutdown,
@@ -1705,11 +1796,15 @@ fn map_runtime_create_error(error: RuntimeCreateError) -> DriverError {
     }
 }
 
+// 【補足】C ABI の契約（数値・レイアウト・ヘッダー・パニック封じ込め・解放の冪等性・キャンセル）
+// が変わっていないことを検証するテスト。ABI は外部の言語バインディングが依存するため、
+// 値が 1 つ変わるだけで他言語側が壊れる。
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
+    // 【補足】構造体サイズ（12 バイト）・ステータス値・バージョン互換判定（1.0 と 1.1 は可、1.2 と 2.0 は不可）。
     #[test]
     fn abi_layout_and_status_values_are_stable() {
         assert_eq!(std::mem::size_of::<CuaDriverAbiVersion>(), 12);
@@ -1722,6 +1817,7 @@ mod tests {
         assert!(!cua_driver_abi_is_compatible_v1(2, 0));
     }
 
+    // 【補足】自動生成された C ヘッダーに全定数・全関数の宣言が含まれていること（生成し忘れの検出）。
     #[test]
     fn generated_header_exposes_the_exported_v1_contract() {
         let header = include_str!("../../../include/cua_driver_abi.h");
@@ -1759,6 +1855,7 @@ mod tests {
         }
     }
 
+    // 【補足】処理中のパニックが Panic ステータスとエラーメッセージに変換され、外へ漏れないこと。
     #[test]
     fn panic_is_contained_as_status() {
         let mut error = CuaDriverBuffer::empty();
@@ -1770,6 +1867,8 @@ mod tests {
         assert!(message.contains("no panic crossed"));
     }
 
+    // 【補足】バッファーとハンドルを 2 回解放しても安全で、解放後は null になること。
+    // TEST_RUNTIME_LOCK はランタイムを作るテスト同士が並列実行で干渉しないための排他ロック。
     #[test]
     fn owned_buffers_and_handles_are_idempotently_released() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -1791,6 +1890,7 @@ mod tests {
         assert!(handle.is_null());
     }
 
+    // 【補足】C ABI からは 2 つのランタイムハンドルを同時に作れ、別々のポインターになること。
     #[test]
     fn abi_can_own_two_runtime_handles_concurrently() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -1817,6 +1917,8 @@ mod tests {
         assert!(second.is_null());
     }
 
+    // 【補足】30 秒待つ処理をキャンセルすると 1 秒以内に Cancelled でコールバックが届き、
+    // トークンの解放を 2 回呼んでも安全であること。
     #[tokio::test]
     async fn cancellation_completes_once_and_release_is_idempotent() {
         let (sender, receiver) = oneshot::channel();

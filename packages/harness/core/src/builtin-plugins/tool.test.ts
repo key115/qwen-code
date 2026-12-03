@@ -19,6 +19,16 @@ import {
 } from '../test-utils/builtinPluginLifecycle.js';
 import { syncBuiltinPluginTools } from './tool.js';
 
+// 【補足】このファイルの役割: tool.ts の syncBuiltinPluginTools()（組み込みプラグインが提供するツールを
+// ホストの ToolRegistry へ差分同期する関数。config/config.ts から呼ばれる）の単体テスト。
+// 検証観点: 新規登録 / 同名ホストツールの置き換え / 提供取り下げ時の削除（ホスト版は復活しない）/
+// 変更なしなら再登録しない / 不正名・重複名は警告してスキップ。
+//
+// 【補足】変数の役割:
+// - registry: 本物の ToolRegistry。Config は除外ツール一覧だけ使うので、その部分だけのダミーを `as unknown as Config` で渡す
+// - owned: 「プラグイン層が登録したツール名」の集合。呼び出しをまたいで保持し、次回同期で削除対象を判定する
+// - tools: プラグインの getTools() が返す一覧。テスト中に差し替えると「提供内容の変化」を再現できる
+// MockTool（test-utils/mock-tool.ts）は実行すると固定メッセージを返すだけのテスト用ツール。
 let registry: ToolRegistry;
 let owned: Set<string>;
 let tools: AnyDeclarativeTool[];
@@ -27,6 +37,8 @@ function tool(name: string, description = 'Plugin tool'): MockTool {
   return new MockTool({ name, description });
 }
 
+// 【補足】各テストの前に、ExampleTool を 1 つ提供するプラグインを登録・初期化しておく
+// （syncBuiltinPluginTools は Registry が ready のときだけツールを取得するため）。
 beforeEach(async () => {
   registry = new ToolRegistry({
     getExcludeTools: () => new Set<string>(),
@@ -55,6 +67,7 @@ afterEach(async () => {
   registerBuiltinPlugins([]);
 });
 
+// 【補足】ホストに無いツールは追加され、LLM に渡す関数宣言（function declarations）にも現れ、実行もできることを確認する。
 it('registers a tool the host does not already have', async () => {
   syncBuiltinPluginTools(registry, owned, getBuiltinPluginRegistry());
   const registered = registry.getTool('ExampleTool');
@@ -70,6 +83,8 @@ it('registers a tool the host does not already have', async () => {
   });
 });
 
+// 【補足】同名のホストツールがある場合、プラグイン版が優先して置き換える（2 つ並ばず 1 つだけ残る）。
+// 製品ビルドがオープン版のツール実装を差し替えるための仕組み。
 it('replaces a host tool of the same name', () => {
   const host = tool('ExampleTool', 'Host tool');
   registry.registerTool(host);
@@ -92,11 +107,14 @@ it('removes the tool when the contribution is withdrawn, without restoring the h
   syncBuiltinPluginTools(registry, owned, getBuiltinPluginRegistry());
   // The product build replaces the open implementation outright, so there is
   // no host implementation left to fall back to.
+  // 製品ビルドはオープン版の実装を丸ごと置き換えるので、フォールバック先のホスト実装は残っていない。
+  // 【補足】そのため取り下げ後はツール自体が消え、owned も空になる。
   expect(registry.getTool('ExampleTool')).toBeUndefined();
   expect(registry.getAllToolNames()).toEqual([]);
   expect(owned.size).toBe(0);
 });
 
+// 【補足】既に削除済みのツールをもう一度同期しても例外にならない（同期処理の冪等性）。
 it('tolerates repeated withdrawal', () => {
   syncBuiltinPluginTools(registry, owned, getBuiltinPluginRegistry());
   tools = [];
@@ -105,6 +123,8 @@ it('tolerates repeated withdrawal', () => {
   expect(registry.getAllToolNames()).toEqual([]);
 });
 
+// 【補足】同じインスタンスなら再登録しない。再登録すると ToolRegistry が上書きの警告を出すため、
+// runLogger.warn をスパイして警告が一度も出ないことで確認している（mockImplementation で出力は抑止）。
 it('leaves an unchanged contribution alone instead of re-registering it', () => {
   const warn = vi.spyOn(runLogger, 'warn').mockImplementation(() => {});
   syncBuiltinPluginTools(registry, owned, getBuiltinPluginRegistry());
@@ -118,6 +138,7 @@ it('leaves an unchanged contribution alone instead of re-registering it', () => 
   expect([...owned]).toEqual(['ExampleTool']);
 });
 
+// 【補足】同名でも別インスタンスに変わったら新しいものに差し替える（owned は 1 件のまま）。
 it('refreshes an existing contribution in place', () => {
   syncBuiltinPluginTools(registry, owned, getBuiltinPluginRegistry());
   const updated = tool('ExampleTool', 'Updated plugin tool');
@@ -127,6 +148,8 @@ it('refreshes an existing contribution in place', () => {
   expect(owned.size).toBe(1);
 });
 
+// 【補足】MCP ツール名は `mcp__<サーバー名>__<ツール名>` 形式でハイフンを含みうる。
+// それも有効な名前として受け入れ、同名の既存ツールを置き換えられることを確認する。
 it('accepts hyphenated names so host and MCP tools can be replaced', () => {
   const name = 'mcp__qw-builtin__present_files';
   registry.registerTool(tool(name, 'Host tool'));
@@ -136,6 +159,7 @@ it('accepts hyphenated names so host and MCP tools can be replaced', () => {
   expect(registry.getAllToolNames()).toEqual([name]);
 });
 
+// 【補足】空白を含むなど不正な名前のツールは、例外で全体を止めずに警告してスキップし、正常なツールは登録する。
 it('skips an invalid name, warns, and still registers the usable ones', () => {
   const warn = vi.spyOn(runLogger, 'warn').mockImplementation(() => {});
   const usable = tool('ExampleTool');
@@ -149,6 +173,7 @@ it('skips an invalid name, warns, and still registers the usable ones', () => {
   expect([...owned]).toEqual(['ExampleTool']);
 });
 
+// 【補足】プラグインが同名ツールを 2 つ提供した場合は先勝ちで、2 つ目は警告してスキップする。
 it('keeps the first of two duplicate names and warns', () => {
   const warn = vi.spyOn(runLogger, 'warn').mockImplementation(() => {});
   const first = tool('ExampleTool', 'First');

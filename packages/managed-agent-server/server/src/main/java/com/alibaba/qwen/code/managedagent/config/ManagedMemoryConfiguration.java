@@ -8,6 +8,12 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+// 【補足】このファイルの役割: エージェントの「個人メモリ（personal memory）」機能の提供元
+// MemoryProvider を Bean として登録する。メモリは会話をまたいで覚えておく情報で、
+// 外部サービス Mem0 に保存・検索を委ねる（Mem0MemoryProvider）。
+// - memory.enabled が false → 常に status "unavailable" を返すラムダ実装（機能オフ）。
+//   MemoryProvider は関数型インターフェースなので (namespace, query) -> ... で実装できる。
+// - 有効なのに Session Store が無効、または Mem0 のエンドポイント未設定 → 起動時エラー。
 @Configuration(proxyBeanMethods = false)
 public class ManagedMemoryConfiguration {
     @Bean

@@ -21,6 +21,15 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
 
+// 【補足】このファイルの役割: サイドクエリを実行する Harness（ワーカー）向けの内部 API。
+// 経路は /internal/managed-session-store/v1/sessions/{sessionId}/side-queries/{queryId}/...。
+// すべての要求に Claim（処理権: どの Harness インスタンスが実行中か）を含め、ManagedSideQueries が毎回照合する。
+// 処理権を失った古い実行者は読み書きできない。おおまかな実行の流れ:
+//   1. input / transactions / resources/read / model-config: 受付時に凍結した入力、会話履歴、リソース、モデル設定を読む
+//   2. resources/stage → input-ready: 実行に使う入力を確定して公開する
+//   3. running: 実行開始を記録、heartbeat: 実行中であることを定期的に知らせる（途絶えると処理権を失う【推測】）
+//   4. result: 結果（途中経過を含む）を書き戻す。利用者側は ManagedSideQueryController の SSE でそれを受け取る
+// qwen.managed-agent.session-store.enabled=true のときだけ有効。
 @RestController
 @ConditionalOnProperty(prefix = "qwen.managed-agent.session-store", name = "enabled", havingValue = "true")
 @RequestMapping("/internal/managed-session-store/v1/sessions/{sessionId}/side-queries/{queryId}")
@@ -29,6 +38,7 @@ public class ManagedSideQueryStoreController {
 
     public ManagedSideQueryStoreController(ManagedSideQueries queries) { this.queries = queries; }
 
+    // 【補足】各エンドポイントの要求本文。どれも Claim を必須（@NotNull）にしている。
     public record Claimed(@NotNull Claim claim) { }
     public record Transactions(@NotNull Claim claim, long afterRevision, int limit) { }
     public record ResourceRead(@NotNull Claim claim, String resourceId) { }

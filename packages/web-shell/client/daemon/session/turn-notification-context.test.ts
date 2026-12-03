@@ -9,6 +9,16 @@ import {
   getTurnNotificationContent,
 } from './turn-notification-context';
 
+// 【補足】このファイルの役割: turn-notification-context.ts の単体テスト。
+//   1. 前半 describe: createTurnNotificationObserver（ターン完了・承認待ちのブラウザ通知を「いつ・何回」出すか）
+//      - scope（セッションを表す文字列）ごとの参照カウント retain、自分が送ったプロンプトの登録 admit、
+//        daemon イベントの受け取り observe の組み合わせで、通知の重複排除・再生（replay）時の抑止を検証する。
+//      - notify は vi.fn()（Mockito の mock に相当するスパイ関数）で、呼ばれた回数と引数を確認する。
+//   2. 後半 describe: getTurnNotificationContent（トランスクリプトのブロック列から通知本文を作る）
+//      - どの応答文・プロンプト文を選ぶか、秘密になり得る情報（コマンド・エラー文・添付パス）を漏らさないかを検証する。
+// observe の第 4 引数 replay=true は「再接続時などに再生された過去イベント」を意味し、原則として通知しない。
+
+// 【補足】ターン終了イベント（turn_complete）を作るヘルパー。stopReason で完了/キャンセル等を切り替える。
 function terminal(promptId = 'p', stopReason = 'end_turn'): DaemonEvent {
   return {
     type: 'turn_complete',
@@ -16,6 +26,7 @@ function terminal(promptId = 'p', stopReason = 'end_turn'): DaemonEvent {
   };
 }
 
+// 【補足】ツール実行の権限承認要求（permission_request）イベントを作るヘルパー。
 function permission(requestId = 'p'): DaemonEvent {
   return {
     v: 1,
@@ -25,6 +36,10 @@ function permission(requestId = 'p'): DaemonEvent {
 }
 
 describe('turn notification observer', () => {
+  // 【補足】承認（approval）／質問（question）待ちの通知は requestId ごとに 1 回だけ出し、content（本文生成関数）も
+  // 1 回しか呼ばないことを検証する。また承認待ち通知を出しても、そのターン自体は「通知済み」にならず、
+  // 後の turn_complete で完了通知（admit 時のプロンプト文付き）が別途出る（計 3 回）ことも確かめる。
+  // `as const` は配列要素をリテラル型（'approval' | 'question'）として扱わせる TypeScript の指定。
   it.each(['approval', 'question'] as const)(
     'notifies once per %s request without consuming its turn',
     (attention) => {
@@ -54,6 +69,10 @@ describe('turn notification observer', () => {
     },
   );
 
+  // 【補足】承認待ち通知を出さないケースを列挙して検証する:
+  //   再生イベント / セッション ID 不一致（引数・データ・エンベロープ）/ 空白だけの requestId /
+  //   retain されていない scope / content が undefined（UI 上に未解決の承認ブロックが無い）。
+  // どれでも通知せず、しかも「処理済み」として消費しないので、後の正しいイベントでは 1 回通知される。
   it('ignores replay, invalid identities, and requests without an unresolved projection', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -79,6 +98,8 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledOnce();
   });
 
+  // 【補足】notify が例外を投げても observe 自体は例外を外へ出さない（セッションのイベント処理を止めない）。
+  // また重複排除のキーは scope ごとなので、同じ requestId でも別 scope（'other'）では改めて通知される。
   it('isolates failing action notifications and scopes the request cache', () => {
     const notify = vi.fn(() => {
       throw new Error('unavailable');
@@ -94,6 +115,8 @@ describe('turn notification observer', () => {
     observer.observe('other', 's', permission(), false, content);
     expect(notify).toHaveBeenCalledTimes(2);
   });
+  // 【補足】stopReason → 通知の outcome の対応を検証する。end_turn は completed、cancelled は cancelled、
+  // それ以外（max_tokens 等）は ended とし、「タスク全体が成功した」と誤解させる completed にはしない。
   it.each([
     ['end_turn', 'completed'],
     ['cancelled', 'cancelled'],
@@ -109,6 +132,8 @@ describe('turn notification observer', () => {
     });
   });
 
+  // 【補足】キャンセル要求（prompt_cancelled）や通信エラー（stream_error）、再同期要求は「ターンの終了」ではないので通知しない。
+  // 本当の終了である turn_error では failed を通知し、エラーメッセージ（'secret'）は通知に含めない。
   it('requires a real terminal and ignores cancellation requests and transport errors', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -134,6 +159,8 @@ describe('turn notification observer', () => {
     });
   });
 
+  // 【補足】本文生成（content 関数。トランスクリプト走査でコストがかかる）は、通知すると決まったときに 1 回だけ呼ぶ
+  // （遅延評価）。無視される再生イベントや別セッションのイベント、2 回目の同じ終了イベントでは呼ばない。
   it('only computes content for an accepted terminal once', () => {
     const observer = createTurnNotificationObserver(vi.fn());
     observer.retain('scope');
@@ -146,6 +173,9 @@ describe('turn notification observer', () => {
     expect(content).toHaveBeenCalledOnce();
   });
 
+  // 【補足】admit で登録したプロンプト文は、後から届くキュー開始イベント（pending_prompt_started）のテキスト
+  // （'Daemon copy'）で上書きされない。またセッションタイトルが無いとき、プロンプト文から通知タイトルを作るが、
+  // コードブロックの場合はフェンス行（```ts）ではなく中身の最初の行を使う。
   it('preserves admitted text over queued copies and derives a code title', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -164,6 +194,10 @@ describe('turn notification observer', () => {
     );
   });
 
+  // 【補足】前半: キューに入ったプロンプト文は通知用に 4096 文字で切り詰める（巨大な文字列を通知に載せない）。
+  // 後半: ターン途中に注入されたメッセージ（mid_turn_message_injected。ステアリング入力）は独立したターンに
+  // ならないので pending から消す。別セッションの注入イベントは無視され、正しいセッションの注入で消える結果、
+  // その ID の終了イベントは通知されない（通知は前半の 1 回のみ）。
   it('bounds pending prompt text and forgets mid-turn injections', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -189,6 +223,8 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledOnce();
   });
 
+  // 【補足】pending の上限（MAX_RECENT_TURNS=1024）を超えて admit すると最古の '0' が捨てられるので、
+  // 再生された '0' の終了は通知されず、残っている '1024' は通知される（メモリ上限の検証）。
   it('evicts oldest pending labels at the scope limit', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -201,6 +237,9 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledOnce();
   });
 
+  // 【補足】接続直後に再生される過去履歴（自分が admit していないターン）は通知しない（大量通知の防止）。
+  // 一方 admit 済みのターンは再生イベントでも 1 回だけ通知し（接続断中に終わったターンの取りこぼし防止）、
+  // その後のライブ・再生の重複イベントでは通知しない。
   it('keeps initial history silent but catches up admitted prompts once', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -213,6 +252,8 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】同じセッションを複数ペインで開いて（retain 2 回）も通知は 1 回。終了イベントが admit より先に届いた場合も、
+  // 既に通知済みなので後から admit＋再生しても重複しない。別ワークスペースの scope は独立に通知される。
   it('deduplicates multiple panes and a terminal that precedes admission', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -227,6 +268,8 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】キュー開始イベントが再生（replay）で届いた場合は pending に登録しない（過去のキューは自分の待ち対象ではない）。
+  // ライブで届いた場合だけ登録し、その後の再生された終了イベントでも通知できるようにする。
   it('tracks live queued prompts but never registers historical queue records', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -243,6 +286,7 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】キューから取り消された（state=removed）プロンプトは消費済みとし、後で終了イベントが届いても通知しない。
   it('forgets removed prompts even if a later terminal is replayed', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -257,6 +301,8 @@ describe('turn notification observer', () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  // 【補足】不正な終了イベント（別セッション / 空の promptId / エンベロープとデータで promptId が食い違う /
+  // stopReason 欠落）は無視し、しかも「処理済み」にしないので、正しい終了イベントは後で通知される。
   it('rejects missing and conflicting identities without consuming the valid terminal', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -273,6 +319,9 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】retain の解放は queueMicrotask で遅延される。React の再マウント（解放→即再 retain）では pending の
+  // 'p' が残って通知される。一方、最後のペインが解放されマイクロタスクが走った後（`await Promise.resolve()` で
+  // マイクロタスクを消化させている）は scope の状態が破棄され、'later' は再生でも通知されない。
   it('preserves tracking on immediate remount but clears it after the last pane leaves', async () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -290,6 +339,8 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】通知済みキャッシュ（handled）が上限を超えて古い '0' が忘れられても、再生された '0' は
+  // pending に無いので通知されない（キャッシュ溢れで古い履歴が再通知される事故が起きない）。
   it('does not replay old history after the recent cache reaches its bound', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -300,6 +351,7 @@ describe('turn notification observer', () => {
     expect(notify).toHaveBeenCalledTimes(1100);
   });
 
+  // 【補足】ターン完了通知でも、notify の例外（通知 API が使えない等）が daemon のイベント処理へ漏れないことを検証する。
   it('isolates a failing notification callback from the daemon stream', () => {
     const observer = createTurnNotificationObserver(() => {
       throw new Error('display unavailable');
@@ -310,6 +362,8 @@ describe('turn notification observer', () => {
 });
 
 describe('turn notification content', () => {
+  // 【補足】承認要求のトランスクリプトブロックを作るヘルパー。toolCall の形で承認か質問かが決まり、
+  // resolved に値（'allowed' 等）があれば既に応答済みを表す。
   const approvalBlock = (
     toolCall: unknown,
     resolved?: string,
@@ -343,6 +397,8 @@ describe('turn notification content', () => {
       'approval',
     ],
   ] as const)(
+    // 【補足】UI と同じ判定（AskUserQuestion ツールや questions 入力なら question、それ以外は approval）で分類し、
+    // 通知内容にはコマンドや質問文などの詳細を含めない（ロック画面等に機密情報を出さないため）ことを検証する。
     'classifies the same pending request as the UI without copying its details (%s)',
     (toolCall, attention) => {
       const content = getTurnNotificationContent(
@@ -354,6 +410,7 @@ describe('turn notification content', () => {
     },
   );
 
+  // 【補足】requestId が一致し、かつ未応答の承認ブロックが無ければ undefined（＝通知しない）を返すことを検証する。
   it('requires the matching unresolved permission block', () => {
     expect(
       getTurnNotificationContent(
@@ -374,6 +431,8 @@ describe('turn notification content', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】promptId='p' の assistant テキストブロックを作るヘルパー。extra で kind や meta などを上書きする。
+  // Partial<T> は T の全プロパティを省略可能にした型。
   const block = (
     text: string,
     extra: Partial<DaemonTextTranscriptBlock> = {},
@@ -388,6 +447,9 @@ describe('turn notification content', () => {
     ...extra,
   });
 
+  // 【補足】応答文には「そのターンの、メイン（子ツール由来でない）assistant ブロックの最後のもの」を選ぶ。
+  // 思考（thought）、サブエージェントの子出力、バックグラウンド通知、ビジョン通知、別ターン、promptId 不明のブロックは除外。
+  // 作った content をそのまま observe に渡すと通知に反映されることも確認する。
   it('selects the last main assistant response for the exact turn', () => {
     const content = getTurnNotificationContent(
       terminal(),
@@ -417,6 +479,8 @@ describe('turn notification content', () => {
   it('skips a compression row when selecting the turn response', () => {
     // The row renders as `role: 'system'` but its `meta.source` is
     // `slash_command`, so only the adapter's own decision excludes it (#12141).
+    // コンテキスト圧縮の行は `role: 'system'` として描画されるが、`meta.source` は `slash_command` なので、
+    // アダプター自身の判定（assistantBlockRendersAsSystemNotice）でしか除外できない（#12141）。
     const content = getTurnNotificationContent(
       terminal(),
       [
@@ -440,6 +504,8 @@ describe('turn notification content', () => {
     });
   });
 
+  // 【補足】タイトル未設定の新規セッションでは、このターンのユーザー入力の 1 行目（前後空白除去）をタイトルにする。
+  // 別ターン・子ツール・promptId 不明のユーザーブロックは使わない。明示タイトルがあればそれを優先する。
   it('uses this turn request when a new session has no title yet', () => {
     const blocks = [
       block('old request', { kind: 'user', promptId: 'old' }),
@@ -462,6 +528,8 @@ describe('turn notification content', () => {
     });
   });
 
+  // 【補足】ローカルで送ったユーザーブロックに promptId がまだ付いていない（content にプロンプト文が無い）場合、
+  // admit 時に登録したラベルをプロンプト文・タイトルの代わりに使う。明示タイトルがあればタイトルだけそちらを使う。
   it('uses admitted labels when the local user block has no prompt id', () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -496,6 +564,9 @@ describe('turn notification content', () => {
     );
   });
 
+  // 【補足】キューに入った複数行プロンプトは、再生された終了イベントでもプロンプト文として通知に使える。
+  // remove したプロンプトは通知されない。scope を解放（release → マイクロタスク消化）すると pending のラベルも
+  // 破棄されるため、再 retain 後の 'later' の通知にはプロンプト文が含まれない。
   it('keeps multiline queued prompts across replay and clears them on release', async () => {
     const notify = vi.fn();
     const observer = createTurnNotificationObserver(notify);
@@ -531,6 +602,7 @@ describe('turn notification content', () => {
     });
   });
 
+  // 【補足】失敗（turn_error）時は、このターンのプロンプト文は含めるが、途中までの応答文やエラー詳細は含めない。
   it('includes the exact user prompt on failure without a partial reply', () => {
     expect(
       getTurnNotificationContent(
@@ -548,6 +620,8 @@ describe('turn notification content', () => {
     ).toEqual({ sessionTitle: 'Title', promptText: 'Current question' });
   });
 
+  // 【補足】プロンプト末尾に付く添付参照行（@attachment:///...。ファイルパスが漏れ得る）は通知から除く。
+  // ただし文中に同じ文字列が出てくるだけなら本文の一部なので変更しない。
   it('omits transport attachment tails without changing prompt prose', () => {
     expect(
       getTurnNotificationContent(
@@ -572,6 +646,9 @@ describe('turn notification content', () => {
     ).toBe('Discuss @attachment:/// tokens');
   });
 
+  // 【補足】応答に埋め込まれた insight セグメント（{"insight_ready":...} 等の内部 JSON）は通知から除き、表示される文だけ残す。
+  // 普通の文章中に "insight_ready" という語が出るだけならそのまま。末尾に壊れた（閉じていない）insight JSON が
+  // あるなど安全に切り分けられない場合は、応答文自体を通知に含めない（内部パスの漏洩防止）。
   it('keeps visible insight prose while omitting internal segments', () => {
     for (const text of [
       'Report ready\n{"insight_ready":{"path":"/tmp/r.md"}}',
@@ -602,6 +679,9 @@ describe('turn notification content', () => {
     ).toEqual({ sessionTitle: 'Title' });
   });
 
+  // 【補足】まとめて「漏らさない・取り違えない」ことを検証する:
+  //   別ターン（promptId 不一致）の質問・回答を借用しない / 失敗時の途中応答を出さない /
+  //   最後の応答が insight の JSON だけなら（前の commentary に戻らず）応答文なし / promptId が空なら応答文なし。
   it('does not borrow old replies or expose partial failure replies and insight payloads', () => {
     expect(
       getTurnNotificationContent(

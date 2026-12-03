@@ -13,7 +13,19 @@ import { CustomProviderConfig } from '../../../../provider/impl/customProviderCo
 import { GOOGLE_GEMINI } from '../../../../provider/transport/modelProtocol.js';
 import { INFERENCE } from '../../../endpoint/endpoint.js';
 
+// 【補足】このファイルの役割: Gemini プロトコル（Google の REST API）向けのカスタムプロバイダー実装のテスト。
+// 1. gemini.ts の CustomInferenceGeminiApiImpl: SDK 形式の引数を REST の URL / JSON ボディへ変換し、SSE 応答を読むか
+// 2. provider/impl/customProviderConfig.ts: baseUrl へのバージョン段（/v1beta）の補完と、API キー用ヘッダー名
+// 本番では provider/transport/impl/geminiTransport.ts から client/impl/inference/inference.ts 経由で使われる。
+
 describe('CustomInferenceGeminiApiImpl', () => {
+  // 【補足】HTTP 送信層（Pipeline）は execute() だけを持つモックに差し替え、渡されたリクエストを captured に保存する。
+  // 応答は SSE（Server-Sent Events: `data: <JSON>\n\n` 形式のストリーム）1 フレームを返す。
+  // 検証内容:
+  // 1. 応答フレームが JSON として 1 つずつ取り出される
+  // 2. URL は `/models/<モデル名>:streamGenerateContent?alt=sse`（入力の 'models/' 接頭辞は二重にならない）
+  // 3. ボディでは systemInstruction / tools は最上位、temperature・thinkingConfig は generationConfig の下へ移る
+  // 4. httpOptions（SDK ローカルの設定）は送信されない
   it('streams generateContent with alt=sse and strips the models/ prefix', async () => {
     let captured: CustomRequest | undefined;
     const execute = vi.fn(async (request: CustomRequest) => {
@@ -62,6 +74,9 @@ describe('CustomInferenceGeminiApiImpl', () => {
   });
 });
 
+// 【補足】ユーザーが設定した baseUrl の正規化。バージョン段（v1 / v1beta 等）が無ければ `/v1beta` を補い、
+// 既にあればそのまま使う。末尾スラッシュの有無や、プロキシ経由のパス付き URL でも正しく付くことを確認する。
+// [入力, 期待値] の組を it.each で回し、resolve(INFERENCE) で得た接続先 origin を比較する。
 describe('Gemini base URL normalization', () => {
   it.each([
     [
@@ -98,6 +113,8 @@ describe('Gemini base URL normalization', () => {
   });
 });
 
+// 【補足】Gemini の API キーは Anthropic 系の x-api-key ではなく x-goog-api-key ヘッダーで送る。
+// Bearer トークン（Authorization ヘッダー）は使わないので getBearer() は undefined になる。
 describe('Gemini API key auth', () => {
   it('uses x-goog-api-key for google-api-key providers', () => {
     const provider = new CustomProviderConfig({

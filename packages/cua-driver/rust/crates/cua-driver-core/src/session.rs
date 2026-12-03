@@ -1949,6 +1949,10 @@ fn finish_session_end(session_id: &str, reason: SessionEndReason) {
 /// は連動しないため、`end_session` を呼ばず正常終了または
 /// 異常終了した場合も、ここでカーソルや記録を回収する。
 /// TTL 内に利用されたセッションはそのまま保つ。
+// 【補足】実際の判定では、セッション固有の idle_ttl があればそれを優先し、
+// 実行中のディスパッチ（in_flight > 0）があるセッションは対象外にする。
+// ttl に Duration::ZERO を渡すと「実行中でない全セッションを即終了」になり、
+// 接続切断時の一括回収（tool.rs、sdk_adapter.rs の evict_idle_with_prefix(Duration::ZERO, ..)）で使われる。
 pub fn evict_idle(ttl: Duration) -> Vec<String> {
     let now = Instant::now();
     let lifecycle = lifecycle_records()
@@ -2017,6 +2021,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
+    // 【補足】このテストモジュールの前提: 状態はすべてプロセス全体の static に置かれ、
+    // テストは並列に実行されるため、各テストは固有のセッション ID（プロセス ID や乱数風の接尾辞付き）を使い、
+    // フックも「自分の ID のときだけ数える」ようにして他テストとの干渉を避けている。
+
+    // 【補足】アイドル回収後の「自動再作成」が許されるのは、所有者本人・暗黙セッション（公開ラベルなし）・
+    // 後始末完了済み、の 3 条件がそろったときだけであることを検証する。
+    // フックはわざと 2 回失敗するように作り、後始末未完了の間は再作成が拒否され、3 回目で成功することを確かめる。
+    // 最後に明示終了すると再作成可能の印が消えることも確認する。
     #[test]
     fn idle_recreation_requires_owner_implicit_episode_and_complete_cleanup() {
         let base = format!("g08-owner-cleanup-{}", std::process::id());
@@ -2081,6 +2093,9 @@ mod tests {
         assert!(revive_session(&named));
     }
 
+    // 【補足】アイドル終了で「再作成可能」になった墓標が、接続切断（end_sessions_for_owner）や
+    // 取り消し（revoke_sessions_with_prefix）の後は再作成不可（終端）になることを、両方の経路で検証する。
+    // これがないと、取り消したはずのセッションが次の呼び出しで勝手に復活してしまう。
     #[test]
     fn transport_close_and_revoke_make_idle_tombstones_terminal() {
         for (index, revoke) in [false, true].into_iter().enumerate() {
@@ -2120,6 +2135,9 @@ mod tests {
         }
     }
 
+    // 【補足】競合状態のテスト。アイドル回収の後始末フックをチャネル（mpsc::channel）で途中停止させ、
+    // その間に (1) 新しい呼び出しが「後始末未完了」で拒否されること、(2) 明示終了が割り込むと
+    // 後始末完了後も再作成できないことを確認する。別スレッドで回収を走らせ、フック内で待たせている。
     #[test]
     fn explicit_end_during_idle_cleanup_cannot_be_revived_by_a_waiting_call() {
         let id = format!("g08-cleanup-race-{}", std::process::id());
@@ -2175,6 +2193,8 @@ mod tests {
         assert!(revive_session(&id));
     }
 
+    // 【補足】テスト用のテレメトリ観測者（モック）。通知された開始・終了イベントを記録するだけ。
+    // SESSION_OBSERVER は一度しか設定できないため、probe_observer() で全テスト共通の 1 個を使い回す。
     #[derive(Default)]
     struct ProbeObserver {
         starts: Mutex<Vec<(String, SessionStartObservation)>>,
@@ -2222,6 +2242,9 @@ mod tests {
             .clone()
     }
 
+    // 【補足】テレメトリの computer_action 区分の検証。ブラウザーを変更する操作（遷移・クリック・入力・
+    // ダイアログの accept/dismiss など）は「コンピューター操作」、状態の読み取りや準備（prepare / inspect）は
+    // そうでないことを確認する（判定本体は crate::server 側）。
     #[test]
     fn browser_mutations_are_computer_actions_but_reads_and_prepare_are_not() {
         let args = serde_json::json!({"session": "test-session"});
@@ -2262,6 +2285,8 @@ mod tests {
         ));
     }
 
+    // 【補足】同じ ID で fire_session_end を 3 回呼んでも、（成功する）終了フックは 1 回しか実行されないこと
+    // （冪等性）を検証する。カーソル削除や録画停止が二重に走らないことの保証。
     #[test]
     fn fire_session_end_is_idempotent_per_id() {
         // Distinct, test-local ids so we don't collide with other tests that
@@ -2292,6 +2317,7 @@ mod tests {
         );
     }
 
+    // 【補足】TTL 内（1 時間）なら回収されず、TTL=0 なら回収されて終了済みになることを検証する。
     #[test]
     fn touch_then_evict_by_ttl() {
         let sid = "test-ttl-session-DDEEFF";
@@ -2311,6 +2337,7 @@ mod tests {
         assert!(is_session_ended(sid), "evicted session is ended");
     }
 
+    // 【補足】匿名 ID（"default" と空文字列）は touch しても追跡されず、回収対象にもならないことを検証する。
     #[test]
     fn anonymous_ids_are_never_tracked() {
         touch_session("default");
@@ -2321,6 +2348,8 @@ mod tests {
         assert!(!evicted.iter().any(|s| s == "default" || s.is_empty()));
     }
 
+    // 【補足】プライバシー保護の検証。独自テーマ名を渡しても結果は Custom という区分だけになり、
+    // Debug 出力にも生のテーマ名が残らないこと、未観測時は全フラグが false になることを確認する。
     #[test]
     fn cursor_outcomes_are_fixed_categories_without_raw_values() {
         let custom =
@@ -2342,6 +2371,8 @@ mod tests {
         assert!(!unknown.motion_customized);
     }
 
+    // 【補足】end_session で即座に終了済みになり、その後のアイドル回収の対象に含まれない
+    // （＝二重終了しない）ことを検証する。
     #[test]
     fn end_session_is_explicit_teardown() {
         let sid = "test-end-session-112233";
@@ -2355,6 +2386,8 @@ mod tests {
             .any(|s| s == sid));
     }
 
+    // 【補足】セッションは所有者（接続）に紐づくことの検証。同じ公開ラベルを知っていても、
+    // 別の接続 B からは参照・有効化・ディスパッチ・終了・復活のいずれもできず、所有者 A だけが操作できる。
     #[test]
     fn lifecycle_identity_is_scoped_to_its_transport_owner() {
         let sid = "test-owner-scope-session-A1B2C3";
@@ -2400,6 +2433,8 @@ mod tests {
         assert_eq!(revive_session_for_owner(sid, owner_a), Ok(true));
     }
 
+    // 【補足】終了済みのラベルを別接続 B が start_session（activate_or_revive_session_for_owner）で
+    // 横取りできず、元の所有者 A だけが復活できることを検証する。
     #[test]
     fn atomic_start_cannot_transfer_an_ended_label_to_another_transport() {
         let sid = "test-atomic-owner-revival-B1C2D3";
@@ -2445,6 +2480,8 @@ mod tests {
         assert!(end_session_for_owner(sid, owner_a));
     }
 
+    // 【補足】初回の後始末が失敗して残っている状態で、他の接続が復活を試みても後始末フックは実行されず
+    // （所有者確認が先）、所有者の復活時にだけ再試行されることを検証する。
     #[test]
     fn foreign_revival_does_not_run_an_owners_pending_cleanup() {
         let sid = "test-owner-cleanup-scope-B2C3D4";
@@ -2488,6 +2525,8 @@ mod tests {
         assert_eq!(cleanup_calls.load(Ordering::SeqCst), 2);
     }
 
+    // 【補足】8 スレッドが Barrier（全員そろうまで待つ同期装置。Java の CyclicBarrier 相当）で同時に
+    // 最初のディスパッチを行っても、LifecycleRecord が 1 件しか作られないこと（競合での重複作成なし）を検証する。
     #[test]
     fn concurrent_first_dispatches_share_one_lifecycle_record() {
         let sid = "test-concurrent-first-session-D4E5F6";
@@ -2526,6 +2565,8 @@ mod tests {
         assert!(end_session_for_owner(sid, owner));
     }
 
+    // 【補足】ディスパッチ実行中に終了要求が来た場合、終了は保留（ending=true）され、アイドル回収もされず、
+    // ガードを drop した時点で終了と後始末（1 回だけ）が実行されることを検証する。
     #[test]
     fn end_waits_for_in_flight_dispatch_and_cleanup_runs_once() {
         let sid = "test-in-flight-end-session-F7A8B9";
@@ -2572,6 +2613,8 @@ mod tests {
         assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
     }
 
+    // 【補足】信頼済みホストが指定したセッション固有 TTL（1ms）が、呼び出し側の既定 TTL（1 時間）より
+    // 優先され、スナップショットの残り時間とアイドル回収の両方に反映されることを検証する。
     #[test]
     fn trusted_idle_ttl_override_controls_snapshot_and_eviction() {
         let sid = "test-trusted-lifecycle-ttl-A9B0C1";
@@ -2605,6 +2648,8 @@ mod tests {
         );
     }
 
+    // 【補足】フックが 2 つあり片方だけ初回失敗する場合、retry_session_cleanup は失敗した方だけを
+    // 再実行し、成功済みのフックは再実行しないこと、完了後は復活できることを検証する。
     #[test]
     fn partial_cleanup_retries_only_failed_hooks_then_allows_revival() {
         let sid = "test-partial-cleanup-retry-C8D9E0";
@@ -2648,6 +2693,8 @@ mod tests {
         assert!(revive_session(sid));
     }
 
+    // 【補足】mark_session_ended で墓標が見えるようになった時点で、後始末の進捗も既に登録済みであり、
+    // フック実行前に「後始末完了」と誤って見えないことを検証する（復活判定がこの進捗を見るため）。
     #[test]
     fn tombstone_publishes_cleanup_progress_before_it_becomes_visible() {
         let sid = "test-atomic-cleanup-progress-D9E0F1";
@@ -2676,6 +2723,7 @@ mod tests {
         forget_ended_sessions_with_prefix(sid);
     }
 
+    // 【補足】revive_session が墓標を消して true を返すこと、生存中や未終了の ID では false（何もしない）ことを検証する。
     #[test]
     fn revive_clears_the_tombstone_for_an_ended_id() {
         let sid = "test-revive-session-445566";
@@ -2694,6 +2742,8 @@ mod tests {
         assert!(!revive_session("test-never-ended-778899"));
     }
 
+    // 【補足】ランタイム単位の取り消し後は、通常の操作（touch_session）では復活せず、
+    // 明示的な復活か、ランタイム破棄時の forget_ended_sessions_with_prefix でのみ墓標が消えることを検証する。
     #[test]
     fn runtime_revoke_retains_tombstones_until_revival_or_runtime_teardown() {
         let prefix = "__cua_runtime_00112233445566778899aabbccddeeff:";
@@ -2716,6 +2766,7 @@ mod tests {
         assert!(!is_session_ended(&sid));
     }
 
+    // 【補足】匿名 ID は復活の対象外であることを検証する。
     #[test]
     fn revive_is_noop_for_anonymous_ids() {
         // The anonymous fallback is never tracked, so there is nothing to revive.
@@ -2724,6 +2775,11 @@ mod tests {
         assert!(!revive_session(""));
     }
 
+    // 【補足】begin_tool_call の検証:
+    // - "_session_id"（信頼済みの内部 ID）でも記録されるが、"default" は記録されない
+    // - click や page の書き込み系は computer_action=true、読み取り系は false
+    // - 入力テキストやセレクタ、escalate の自由記述 detail は保持されず、reason は固定の列挙値に変換される
+    // - target.kind から画面取得の範囲（Window / Desktop）が判定される
     #[test]
     fn tool_context_accepts_trusted_implicit_session_and_uses_fixed_action_classes() {
         let _ = probe_observer();
@@ -2830,6 +2886,10 @@ mod tests {
         );
     }
 
+    // 【補足】テレメトリ観測者が受け取る開始・終了イベントの区別を検証する:
+    // 明示開始（StartSession）／暗黙開始（ImplicitFirstAction）／復活（revived=true）／
+    // 呼び出し元から渡された状態（begin_tool_call_with_state）の反映、終了理由（Explicit / IdleTimeout）と
+    // カーソル状態の付与。fire_session_end（制御接続の切断による後始末）は on_session_ended を通知しないことも確認する。
     #[test]
     fn observer_distinguishes_explicit_idle_revival_and_control_cleanup() {
         let probe = probe_observer();

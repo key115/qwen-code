@@ -32,6 +32,17 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+// 【補足】このファイルの役割: api パッケージの全 REST コントローラーに共通する例外ハンドラー。
+// Spring の @RestControllerAdvice は、コントローラーから投げられた例外を型ごとに @ExceptionHandler メソッドへ振り分け、
+// HTTP 応答に変換する仕組み（Java EE の ExceptionMapper に相当）。
+// すべてのエラーは次の共通形式（エンベロープ）で返す:
+//   {"error": {"code": "...", "message": "...", "request_id": "...", ...details}}
+// request_id は RequestIdFilter.java が採番した値で、ログと突き合わせるために使う。
+// 例外の型ごとの対応:
+//   - ManagedAgentException（業務エラー）: 例外が持つステータス・コードをそのまま返す
+//   - RuntimeBrokerException（ランタイム層のエラー）: ステータスと retryable（再試行可否）を返す
+//   - 入力不正（本文・パラメーター・IllegalArgumentException）: 400 invalid_request
+//   - その他の想定外の例外: 500 internal_error（詳細はログだけに出し、応答には含めない）
 @RestControllerAdvice(basePackageClasses = ManagedSessionStoreController.class)
 public class ApiExceptionHandler {
     private static final Logger LOG = LoggerFactory.getLogger(
@@ -57,10 +68,13 @@ public class ApiExceptionHandler {
                 error.getCode(), error.getMessage(), details);
     }
 
+    // 【補足】クライアントが切断済み（SSE 配信中にブラウザを閉じた等）で応答を書けない場合は何もしない。
     @ExceptionHandler(AsyncRequestNotUsableException.class)
     public void disconnectedClient() {
     }
 
+    // 【補足】ツール公開（tool publication）用オブジェクトストレージのエラー。
+    // アクセス拒否だけは 403 として原因を伝え、それ以外は内部エラーとして詳細を隠す。
     @ExceptionHandler(ToolPublicationStorageException.class)
     public ResponseEntity<Map<String, Object>> objectStore(ToolPublicationStorageException error,
             HttpServletRequest request, HttpServletResponse response) {
@@ -274,6 +288,8 @@ public class ApiExceptionHandler {
         return null;
     }
 
+    // 【補足】スタックトレースから自社コード（com.alibaba.qwen.code.）のフレームだけを最大 6 件、
+    // "Class.method:line < ..." の形でつなげる。どの検証で拒否されたかを特定するため。
     private static String applicationFrames(Throwable error) {
         return Arrays.stream(error.getStackTrace())
                 .filter(frame -> frame.getClassName()
@@ -287,6 +303,7 @@ public class ApiExceptionHandler {
                         frames -> frames.isEmpty() ? "no application frame" : frames));
     }
 
+    // 【補足】ログに出す URI を最大 256 文字に切り詰める（巨大な URI でログが肥大化しないように）。
     private static String bounded(String uri) {
         if (uri == null || uri.length() <= LOGGED_URI_CHARS) {
             return uri;
@@ -294,6 +311,7 @@ public class ApiExceptionHandler {
         return uri.substring(0, LOGGED_URI_CHARS) + "… (" + uri.length() + " chars)";
     }
 
+    // 【補足】ほかのどのハンドラーにも当てはまらない例外の最終受け皿。スタックトレースはログにだけ残す。
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> unexpected(Exception error,
             HttpServletRequest request, HttpServletResponse response) {
@@ -303,6 +321,7 @@ public class ApiExceptionHandler {
                 "The Managed Agent request failed.");
     }
 
+    // 【補足】エラー応答の本文を組み立てる。public なので、フィルターなどコントローラー外からも同じ形式で返すために使われる。
     public static Map<String, Object> envelope(HttpServletRequest request,
             String code, String message) {
         return envelope(request, code, message, Map.of());

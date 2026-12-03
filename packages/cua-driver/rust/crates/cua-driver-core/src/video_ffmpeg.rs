@@ -28,6 +28,15 @@
 //! 起動し、呼び出し元が存続する間は録画を続ける。終了時は標準入力に `q\n` を送り、
 //! moov アトムを書き終えてから正常終了させる。停止したままなら強制終了する。
 
+// 【補足】このファイルの役割: video.rs の VideoBackend トレイトを ffmpeg 子プロセスで実装する。
+// - 登録: crates/cua-driver-sdk/src/runtime.rs が Windows/Linux で
+//   FfmpegVideoBackendFactory を set_video_backend_factory() に渡す。
+// - find_ffmpeg()/find_ffprobe() は録画以外からも使われる（recording_tools.rs の
+//   ffmpeg 有無チェック、recording_render.rs / recording_loader.rs の mp4 解析）。
+// 【補足】moov アトムは mp4 の目次にあたるデータで、ffmpeg が正常終了時に書く。
+// 強制終了（kill）するとこれが欠けて再生できないファイルになるため、まず `q` を送って
+// ffmpeg 自身に終了処理をさせ、応答がないときだけ kill する。
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use crate::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
 
+// 【補足】フィールドを持たないファクトリー（ユニット構造体）。start() のたびに ffmpeg を新規起動する。
 pub struct FfmpegVideoBackendFactory;
 
 impl VideoBackendFactory for FfmpegVideoBackendFactory {
@@ -43,6 +53,8 @@ impl VideoBackendFactory for FfmpegVideoBackendFactory {
     }
 }
 
+// 【補足】録画中の ffmpeg 1 プロセス分の状態。child は子プロセスのハンドル、
+// started_at は録画時間（duration_ms）を計算するための開始時刻。
 pub struct FfmpegVideoBackend {
     child: Child,
     output_path: PathBuf,
@@ -79,6 +91,12 @@ impl FfmpegVideoBackend {
             })?;
         }
 
+        // 【補足】組み立てるコマンドは概ね次の形になる（Linux の例）:
+        //   ffmpeg -y -loglevel error -f x11grab -framerate 30 -draw_mouse 1 -i :0.0
+        //     -vf pad=... -c:v libx264 -preset ultrafast -pix_fmt yuv420p
+        //     -movflags +faststart -g 30 <output.mp4>
+        // -y は上書き許可、+faststart は moov を先頭に移して再生開始を速くする、
+        // -g 30 は 30 フレームごとにキーフレームを入れる（シークしやすくする）指定。
         let mut cmd = Command::new(&ffmpeg);
         cmd.arg("-y").arg("-loglevel").arg("error");
 
@@ -110,6 +128,9 @@ impl FfmpegVideoBackend {
             .spawn()
             .map_err(|e| anyhow::anyhow!("Failed to spawn ffmpeg ({}): {e}", ffmpeg.display()))?;
 
+        // 【補足】stderr を読む専用スレッドを起動する。読み切った後は末尾 4096 バイトだけ残し、
+        // エラー時の診断メッセージ（stop() や下の即時終了チェック）に使う。
+        // `move` クロージャは stderr の所有権をスレッドへ移す Rust の書き方。
         let stderr_thread = child.stderr.take().map(|mut stderr| {
             std::thread::spawn(move || -> Vec<u8> {
                 use std::io::Read;
@@ -129,6 +150,8 @@ impl FfmpegVideoBackend {
         // 入力デバイスの誤りやコーデック不足で ffmpeg が
         // 起動直後に終了したら、ただちに検出して標準エラーを
         // 示す。空の mp4 を記録したままにしないためである。
+        // 【補足】try_wait() は終了を待たずに「終了済みなら Some(status)、実行中なら None」を返す。
+        // 1.5 秒間 100ms 間隔で確認し、その間生きていれば起動成功とみなす。
         let probe_deadline = Instant::now() + Duration::from_millis(1500);
         loop {
             match child.try_wait() {
@@ -160,6 +183,12 @@ impl FfmpegVideoBackend {
 }
 
 impl VideoBackend for FfmpegVideoBackend {
+    // 【補足】録画停止の手順:
+    //   1. 標準入力に "q\n" を送り、ffmpeg に正常終了を依頼する。
+    //   2. 最大 3 秒、80ms 間隔で終了を確認する。終了コード 0 なら成功、それ以外はエラー。
+    //   3. 期限切れなら kill して wait（ゾンビプロセスを残さないため回収）し、タイムアウトエラー。
+    //   4. stderr スレッドを join し、失敗時は stderr の末尾をログに出す。
+    // `?` 演算子はエラーなら即座に呼び出し元へ返す（Java の throws に近い）。
     fn stop(mut self: Box<Self>) -> anyhow::Result<VideoMetadata> {
         let elapsed = self.started_at.elapsed();
         if let Some(mut stdin) = self.child.stdin.take() {
@@ -236,6 +265,12 @@ pub fn find_ffprobe() -> Option<PathBuf> {
     }
 }
 
+// 【補足】ffmpeg 実行ファイルを探す。探索順:
+//   1. PATH 上の `ffmpeg -version` が成功すればそれを使う。
+//   2. Windows: winget（Gyan.FFmpeg パッケージ）や chocolatey の典型的なインストール先。
+//   3. Linux / macOS: /usr/bin や Homebrew などの典型的なパス。
+// `#[cfg(target_os = ...)]` はコンパイル対象 OS でだけ有効になるブロック（条件付きコンパイル）。
+// `pub(crate)` は同じクレート内だけに公開する可視性（Java のパッケージプライベートに近い）。
 pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
     if Command::new("ffmpeg")
         .arg("-version")
@@ -316,6 +351,7 @@ pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
     None
 }
 
+// 【補足】OS ごとの画面キャプチャ入力（-f gdigrab / x11grab と入力元）をコマンドに追加する。
 fn platform_input_args(cmd: &mut Command) {
     let framerate = "30";
 
@@ -367,10 +403,16 @@ fn platform_input_args(cmd: &mut Command) {
     }
 }
 
+// 【補足】stop() の終了処理のテスト。実際の ffmpeg を使わず、テストバイナリ自身を
+// 「偽の ffmpeg」として子プロセス起動する（テストランナーに --exact で encoder_child だけを
+// 実行させる自己再帰の手法）。環境変数 CUA_P7_ENCODER_CHILD_MODE で終了の仕方を切り替える。
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
 
+    // 【補足】偽エンコーダー本体。環境変数が無い通常のテスト実行では何もせず成功する。
+    // 子プロセスとして起動された場合は "q\n" を受け取るまで待ち、モードに応じて
+    // 正常終了（ok）／終了コード 23（exit23）／応答なしで固まる（timeout）のいずれかを演じる。
     #[test]
     fn encoder_child() {
         let Ok(mode) = std::env::var("CUA_P7_ENCODER_CHILD_MODE") else {
@@ -389,6 +431,9 @@ mod shutdown_tests {
         }
     }
 
+    // 【補足】3 つのモードそれぞれで stop() が期待どおりの結果（成功／終了コードのエラー／
+    // タイムアウトのエラー）を返すこと、そしてタイムアウト時も子プロセスを kill・回収して
+    // 戻ってくること（テストがハングしないこと）を検証する。
     #[test]
     fn stop_reports_encoder_exit_and_timeout_after_reaping_child() {
         for (mode, expected) in [

@@ -1,3 +1,16 @@
+// 【補足】このファイルの役割: ./actions.ts の createDaemonSessionActions()（Web Shell から daemon 上の
+// セッションを操作するアクション群）と、その周辺の純粋関数（getConnectionAfterSessionClear、
+// resolveSessionRestoreTimeouts、resolveCreateWatchdogTimeoutMs など）の単体テスト（vitest）。
+// テストの基本形: 末尾の createActionsHarness() で「React の state/ref の代わりになる素朴なオブジェクト」と
+// createMockSession() の偽セッション（DaemonSessionClient のモック）を組み、actions.xxx() を呼んで
+// connection（UI 状態）・store（トランスクリプト）・モック呼び出し回数を検証する。
+// 重要な用語:
+//   - admission（受理）: daemon が POST /prompt を受け付けて promptId を返すこと。ターンの完了（settle）とは別物。
+//   - detached: UI の現在表示には結び付けずに作ったセッションクライアント。navigation で表示が変わっても安全に扱う。
+//   - workspace / standalone / Live: セッションのコンテキスト種別（ワークスペース配下 / ワークスペース無し / 閲覧専用のライブ）。
+//   - stale（古い）応答: 非同期応答が返るまでにセッション切り替え等が起きた場合、その応答で新しい状態を上書きしないこと。
+// 多くのテストは「非同期の競合（race）で古い応答が新しい状態を壊さないか」を確認している。
+// 実 HTTP を模す場合は vi.fn() の fetch を DaemonClient に渡し、SDK（@qwen-code/sdk/daemon）の実装ごと通している。
 import { describe, expect, it, vi } from 'vitest';
 import {
   DaemonClient,
@@ -38,7 +51,11 @@ import type {
 } from './types';
 import type { WebShellSessionAdapter } from './session-adapter';
 
+// 【補足】MCP App が生成した UI（Generated UI）は、元のセッションが消えたり巻き戻されたりすると操作できなくなる。
+// onGeneratedUiInvalidated コールバックが正しいタイミング・正しい理由（cleared/deleted/rewound）で呼ばれるかを検証する。
 describe('Generated UI action invalidation', () => {
+  // 【補足】clearSession() は detach（daemon 側の切り離し）完了を待つ前に、同期的に Generated UI を無効化する必要がある。
+  // 待っている間に古い UI が操作されるのを防ぐため。
   it('revokes the cleared session before waiting for detach', async () => {
     const session = createMockSession('original');
     const detach = createDeferred<void>();
@@ -51,6 +68,8 @@ describe('Generated UI action invalidation', () => {
     await clearing;
   });
 
+  // 【補足】releaseSession（セッション解放）/rewindSession（巻き戻し）が成功したら、途中で別セッションへ移動していても
+  // 「元の」セッションを対象に無効化を通知することを確認する（sessionRef を差し替えてから完了させている）。
   it.each(['release', 'rewind'] as const)(
     'invalidates the original owner after successful %s, even after navigation',
     async (operation) => {
@@ -84,6 +103,7 @@ describe('Generated UI action invalidation', () => {
     },
   );
 
+  // 【補足】daemon が拒否した（失敗した）解放・巻き戻しは無効化扱いにしない。誤って UI を壊さないための確認。
   it.each(['release', 'rewind'] as const)(
     'does not report an unsuccessful %s as a deletion',
     async (operation) => {
@@ -101,6 +121,7 @@ describe('Generated UI action invalidation', () => {
     },
   );
 
+  // 【補足】接続中のセッションが無い場合は、ワークスペース単位の DaemonClient.closeSession で解放する経路を確認する。
   it('releases through the workspace client when no session is connected', async () => {
     const closeSession = vi.fn().mockResolvedValue(undefined);
     const onGeneratedUiInvalidated = vi.fn();
@@ -116,7 +137,10 @@ describe('Generated UI action invalidation', () => {
   });
 });
 
+// 【補足】getContextUsage() がコンテキスト使用量（トークン数）を取得し、UI の tokenCount と突き合わせる処理のテスト。
+// 応答待ちの間に状態が変わった場合は、古い値で上書きしないことが主眼。
 describe('context usage counter reconciliation', () => {
+  // 【補足】daemon が返すコンテキスト使用量スナップショットの雛形（totalTokens=40, contextWindowSize=100）。
   function snapshot() {
     return {
       v: 1,
@@ -146,6 +170,7 @@ describe('context usage counter reconciliation', () => {
     };
   }
 
+  // 【補足】syncCounters=true のときだけ tokenCount を応答値（40）に更新し、contextWindow や tokenUsage は触らないことを確認する。
   it.each([
     [false, undefined],
     [true, undefined],
@@ -181,6 +206,9 @@ describe('context usage counter reconciliation', () => {
     },
   );
 
+  // 【補足】応答を保留（resolve を後で呼ぶ）している間に、モデル変更・クライアント差し替え・切断・別セッションなど
+  // 様々な「状態の変化」を起こす。どのケースでも古い応答で tokenCount/contextWindow を上書きしないことを検証する。
+  // （'usage' ケースだけは新しい値 70 がそのまま残ることを確認）
   it.each([
     'usage',
     'equal-count-usage',
@@ -267,7 +295,11 @@ describe('context usage counter reconciliation', () => {
   );
 });
 
+// 【補足】サーバーからの正式なエコー（ユーザーメッセージの反映）が届く前に、UI はローカルの時計（localPrompt）で
+// 経過時間を表示する。その時計が正しく始まり、正しく片付けられるかのテスト。
 describe('local prompt timing before the authoritative echo', () => {
+  // 【補足】受理されたターンが完了またはキャンセルされたら localPrompt が消えることを確認する。
+  // optimisticUserMessage: false なので仮のユーザー吹き出しは追加されない。
   it.each(['completed', 'cancelled'] as const)(
     'clears its local clock after an admitted turn is %s',
     async (outcome) => {
@@ -291,6 +323,8 @@ describe('local prompt timing before the authoritative echo', () => {
     },
   );
 
+  // 【補足】受理が拒否（413）された場合、自分が作った localPrompt だけを消す。より新しい別の送信が localPrompt を
+  // 上書きしていたら（newerOwner=true）、それは残さなければならない。
   it.each([false, true])(
     'clears only its own clock after rejection (newer owner: %s)',
     async (newerOwner) => {
@@ -325,7 +359,11 @@ describe('local prompt timing before the authoritative echo', () => {
   );
 });
 
+// 【補足】sendPrompt が受理（admission）に失敗した際のエラー通知（notice）の出し方をテストする。
+// MCP App 由来の送信は呼び出し側がエラーを扱うので notice を出さない、といった送信元ごとの違いを確認する。
 describe('sendPrompt admission notices', () => {
+  // 【補足】$name は it.each のオブジェクト版で、各ケースの name プロパティがテスト名に埋め込まれる。
+  // どのケースでも元のエラーオブジェクトがそのまま reject されること、notice の件数が期待どおりであることを検証する。
   it.each([
     {
       name: 'MCP App response loss',
@@ -379,6 +417,8 @@ describe('sendPrompt admission notices', () => {
     },
   );
 
+  // 【補足】beforeDispatch（送信直前に呼ばれるガード関数）が通るまで、楽観的（optimistic）なユーザー吹き出しを
+  // 画面に追加しないことを確認する。ガードが AbortError で拒否したら吹き出しも onAdmitted も出ない。
   it.each([true, false])(
     'defers optimistic user bubble until beforeDispatch passes (reject=%s)',
     async (shouldReject) => {
@@ -425,6 +465,7 @@ describe('sendPrompt admission notices', () => {
     },
   );
 
+  // 【補足】ガードが AbortError 以外のエラーを投げた場合も、吹き出しを追加せず、notice が二重に出ないことを確認する。
   it('does not append an optimistic user bubble or emit a duplicate notice when beforeDispatch throws a non-AbortError', async () => {
     const session = createMockSession('session-a');
     const guardError = new Error('GET /scheduled-tasks failed: 503');
@@ -454,6 +495,7 @@ describe('sendPrompt admission notices', () => {
     expect(onAdmitted).not.toHaveBeenCalled();
   });
 
+  // 【補足】受理待ちの間にユーザーが別セッションへ切り替えたら、後から元セッションの吹き出しを追加してはならない。
   it('does not append a deferred optimistic user bubble after switching to another session before admission resolves', async () => {
     const sessionA = createMockSession('session-a');
     const sessionB = createMockSession('session-b');
@@ -479,6 +521,7 @@ describe('sendPrompt admission notices', () => {
     );
 
     // User switches to session B before session A's POST /prompt returns 202.
+    // （訳）session A の POST /prompt が 202 を返す前に、ユーザーが session B へ切り替える。
     h.sessionRef.current = sessionB as unknown as DaemonSessionClient;
     admission.resolve({ promptId: 'p-a', lastEventId: 1 });
     await vi.waitFor(() =>
@@ -491,6 +534,7 @@ describe('sendPrompt admission notices', () => {
     await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
   });
 
+  // 【補足】MCP App 由来でも、受理が始まる前のエラー（送信前の検証失敗など）は notice として表示する。
   it('keeps notices for MCP App errors before admission starts', async () => {
     const session = createMockSession('session-a');
     const error = new Error('Admission preparation failed');
@@ -515,6 +559,7 @@ describe('sendPrompt admission notices', () => {
     );
   });
 
+  // 【補足】受理の受領（receipt）が届いた後のエラーについても、MCP App 由来の notice が維持されることを確認する。
   it('keeps notices for MCP App errors after a receipt arrives', async () => {
     const session = createMockSession('session-a');
     const error = new Error('Turn connection lost');
@@ -549,7 +594,12 @@ describe('sendPrompt admission notices', () => {
   });
 });
 
+// 【補足】detached 送信で daemon が invalid_client_id（クライアント登録が失効）を返した場合の自動回復のテスト。
+// SDK は /resume で新しい clientId を得てから POST /prompt を再試行する。fetch をモックして実 SDK を通している。
 describe('sendDetachedPrompt client registration recovery', () => {
+  // 【補足】再接続（reattach）中にタスクが削除された場合（deleteDuringReattach=true）、2 回目の HTTP 送信の前に
+  // beforeDetachedDispatch ガードで中断（AbortError）すること。削除されていなければ新 clientId で受理されることを確認する。
+  // どちらの場合も detached クライアントは最後に detach される。
   it.each([true, false])(
     'checks deletion during reattach before a second HTTP attempt ($deleted)',
     async (deleteDuringReattach) => {
@@ -642,7 +692,9 @@ describe('sendDetachedPrompt client registration recovery', () => {
   );
 });
 
+// 【補足】通常の sendPrompt における、クライアント登録失効（invalid_client_id）からの自動回復のテスト。
 describe('sendPrompt client registration recovery', () => {
+  // 【補足】回復中にキャンセルされた送信は拒否のまま残り、その後の新しい送信はガードを通って正常に受理されることを確認する。
   it('keeps a cancelled recovery request rejected and admits a fresh guarded request', async () => {
     const resume = createDeferred<Response>();
     const promptClientIds: Array<string | null> = [];
@@ -747,6 +799,8 @@ describe('sendPrompt client registration recovery', () => {
     expect(await fresh).toEqual({ stopReason: 'end_turn' });
   });
 
+  // 【補足】回復中にセッション（SDK インスタンス）が差し替わった場合、回復したクライアントを新しいインスタンスへ
+  // 誤って公開（publish）しないことを、別 ID・同 ID の両方で確認する。
   it.each(['session-b', 'session-a'])(
     'does not publish a recovered client to a replacement SDK instance for %s',
     async (replacementSessionId) => {
@@ -839,6 +893,7 @@ describe('sendPrompt client registration recovery', () => {
     },
   );
 
+  // 【補足】dispatch ガードを渡さない呼び出しでも、従来どおり自動回復と受理が行われることを確認する（後方互換）。
   it('preserves automatic recovery and admission without a dispatch guard', async () => {
     const promptClientIds: Array<string | null> = [];
     const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
@@ -909,7 +964,10 @@ describe('sendPrompt client registration recovery', () => {
   });
 });
 
+// 【補足】describe 名は getConnectionAfterSessionClear だが、前半には sendPrompt/submitPrompt の送信内容に関する
+// テストも含まれている。getConnectionAfterSessionClear 本体のテストは 'clears session fields...' 以降。
 describe('getConnectionAfterSessionClear', () => {
+  // 【補足】MCP App 由来の送信で SDK の回復リトライが走る前に、送信元が依然として有効かを再確認することを検証する。
   it('rechecks the MCP App source before an SDK recovery retry', async () => {
     const resume = createDeferred<Response>();
     let promptCount = 0;
@@ -994,6 +1052,7 @@ describe('getConnectionAfterSessionClear', () => {
     expect(h.setPromptStatus).toHaveBeenLastCalledWith('idle');
   });
 
+  // 【補足】mid-turn メッセージ（ターン実行中に追加で送るメッセージ）が、呼び出し時点の eventDetailMode を使うことを確認する。
   it('uses the current provider mode for mid-turn admission', async () => {
     const session = {
       ...createMockSession('session-a'),
@@ -1013,6 +1072,8 @@ describe('getConnectionAfterSessionClear', () => {
     ]);
   });
 
+  // 【補足】ホスト側やアタッチメント展開で書き換えられる前の、ユーザーが実際に入力した文章（submittedPrompt）が
+  // _meta['qwen.submittedPrompt'] として daemon に渡ることを確認する。%s には sendPrompt/submitPrompt が入る。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'preserves declared text before host and attachment expansion through %s',
     async (method) => {
@@ -1034,6 +1095,7 @@ describe('getConnectionAfterSessionClear', () => {
     },
   );
 
+  // 【補足】入力履歴に残さない指定（suppressInputHistory）が daemon まで届くことを確認する。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'forwards the input-history opt-out through %s',
     async (method) => {
@@ -1055,6 +1117,8 @@ describe('getConnectionAfterSessionClear', () => {
     },
   );
 
+  // 【補足】MCP App（Generated UI）から送られたデータを、人間が入力したテキスト（humanInput/_meta）として扱わないことを確認する。
+  // AI が生成した内容を「ユーザー発言」に昇格させないためのセキュリティ上の確認。
   it('does not promote reviewed Generated UI data to declared human input', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({ session });
@@ -1070,6 +1134,7 @@ describe('getConnectionAfterSessionClear', () => {
     await pending;
   });
 
+  // 【補足】送信ごとに、その時点のイベント詳細モード（full/summary）を使うことを確認する。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'uses the current provider detail mode through %s',
     async (method) => {
@@ -1094,6 +1159,8 @@ describe('getConnectionAfterSessionClear', () => {
     },
   );
 
+  // 【補足】ここから getConnectionAfterSessionClear()（セッションクリア後の接続状態を計算する純粋関数）のテスト。
+  // 切り離すセッションに紐づくフィールドだけが消えることを確認する。
   it('clears session fields for the session being detached', () => {
     const next = getConnectionAfterSessionClear(
       {
@@ -1169,14 +1236,23 @@ describe('getConnectionAfterSessionClear', () => {
     // Workspace-scoped slash commands and skills survive a clear so skill-backed
     // commands (e.g. /review) keep autocompleting in the fresh deferred session
     // before its first prompt creates a session (mirrors #6153 / #6066).
+    //
+    // 日本語
+    // ワークスペース単位のスラッシュコマンドとスキルはクリア後も残す。これにより、スキルに基づくコマンド（例: /review）が、
+    // 最初のプロンプトでセッションが作られる前の新しい遅延（deferred）セッションでも補完され続ける（#6153 / #6066 と同様）。
     expect(next.commands).toEqual([commandInfo('old-command')]);
     expect(next.skills).toEqual(['old-skill']);
   });
 
+  // 【補足】commands/skills がまだ届いていない状態でクリアしても壊れないことを確認する。
   it('handles commands and skills being undefined before clear', () => {
     // Optional fields: clearing before the first available_commands_update
     // (open the app, immediately start a new chat) leaves them absent. The
     // delete calls are harmless no-ops and nothing is fabricated.
+    //
+    // 日本語
+    // これらは optional なフィールド。最初の available_commands_update が届く前にクリアした場合
+    // （アプリを開いてすぐ新しいチャットを始めた場合）は存在しないままになる。delete 呼び出しは無害な no-op で、何も捏造しない。
     const next = getConnectionAfterSessionClear(
       {
         status: 'disconnected',
@@ -1200,6 +1276,7 @@ describe('getConnectionAfterSessionClear', () => {
     expect(next).not.toHaveProperty('context');
   });
 
+  // 【補足】セッションのモデル一覧をクリアした後、ワークスペース側のモデルプレビューに戻すことを確認する。
   it('restores workspace model previews after clearing session context models', () => {
     const next = getConnectionAfterSessionClear(
       {
@@ -1260,9 +1337,14 @@ describe('getConnectionAfterSessionClear', () => {
     });
   });
 
+  // 【補足】ワークスペースのプロバイダー情報が無い場合は、クリア前のモデル一覧を維持することを確認する。
   it('keeps the prior model list when no workspace providers are loaded', () => {
     // Older daemons without workspaceProviders support (or a rejected fetch)
     // leave `providers` undefined; the pre-clear list must survive the clear.
+    //
+    // 日本語
+    // workspaceProviders に対応していない古い daemon（または取得が拒否された場合）では providers が undefined のままになる。
+    // クリア前のモデル一覧はクリア後も残らなければならない。
     const models = [
       {
         id: 'qwen3.8-max',
@@ -1284,6 +1366,7 @@ describe('getConnectionAfterSessionClear', () => {
     expect(next.models).toEqual(models);
   });
 
+  // 【補足】クリア処理中に別のセッションが読み込まれていた場合、そちらの状態を消さないことを確認する。
   it('preserves a concurrently loaded session', () => {
     const next = getConnectionAfterSessionClear(
       {
@@ -1321,6 +1404,7 @@ describe('getConnectionAfterSessionClear', () => {
     });
   });
 
+  // 【補足】standalone セッションをクリアする場合はワークスペース用・セッション用のプレビューを両方捨てることを確認する。
   it('drops workspace and session previews when clearing a standalone session', () => {
     const current: DaemonConnectionState = {
       status: 'connected',
@@ -1357,11 +1441,17 @@ describe('getConnectionAfterSessionClear', () => {
     expect(getWorkspaceModelsAfterSessionClear(current)).toBeUndefined();
   });
 
+  // 【補足】4 番目の引数で明示的に指示したときだけ、接続の sessionContext（Live など）を落とすことを確認する。
   it('drops the connection session context only when the clear asks for it', () => {
     // Leaving Live has to be a real state change: `undefined` is the downstream
     // sentinel for "inherit from the connection", so a cleared connection that
     // still advertises { kind: 'live' } sends the next prompt straight back
     // into Live, where createSession rejects a live context (#12620).
+    //
+    // 日本語
+    // Live から抜けることは実際の状態変化でなければならない。下流では undefined が「接続から継承する」を表す番兵値（sentinel）なので、
+    // クリアした接続がまだ { kind: 'live' } を示していると、次のプロンプトがそのまま Live に送り返され、
+    // createSession が Live コンテキストを拒否してしまう（#12620）。
     const current: DaemonConnectionState = {
       status: 'connected',
       sessionId: 'live-a',
@@ -1383,6 +1473,10 @@ describe('getConnectionAfterSessionClear', () => {
     // The drop stays opt-in: every other call site keeps the 3-arg shape, so a
     // context nobody chose to leave must survive the clear, and the incoming
     // state is never mutated in place.
+    //
+    // 日本語
+    // この削除は明示指定（opt-in）のときだけ行う。他の呼び出し箇所はすべて 3 引数の形のままなので、誰も抜けると選んでいない
+    // コンテキストはクリア後も残らなければならず、受け取った state をその場で書き換える（mutate）こともしない。
     const kept = getConnectionAfterSessionClear(current, 'live-a');
     expect(kept.sessionContext).toEqual({ kind: 'live' });
     expect(current.sessionContext).toEqual({ kind: 'live' });
@@ -1393,6 +1487,11 @@ describe('getConnectionAfterSessionClear', () => {
  * A capabilities payload advertising a restore budget. Typed rather than cast
  * so renaming or moving `limits.sessionRestoreTimeoutMs` fails typecheck here
  * instead of silently falling back to the client defaults.
+ *
+ * 日本語
+ * 復元予算を広告する capabilities ペイロード。キャストではなく型付けしているので、
+ * `limits.sessionRestoreTimeoutMs` の名前変更や移動があれば、クライアント既定値へ黙ってフォールバックするのではなく
+ * ここで型チェックエラーになる。
  */
 function advertisingRestoreBudget(
   sessionRestoreTimeoutMs: number,
@@ -1406,7 +1505,9 @@ function advertisingRestoreBudget(
   };
 }
 
+// 【補足】復元（restore）のタイムアウト算出のテスト。daemon が capabilities で予算を広告していなければ既定値を使う。
 describe('resolveSessionRestoreTimeouts', () => {
+  // 【補足】古い daemon（予算を広告しない）向けの既定値: リクエスト 70 秒、watchdog 75 秒。
   it('uses 70s request and 75s watchdog defaults for old daemons', () => {
     expect(resolveSessionRestoreTimeouts(undefined)).toEqual({
       requestTimeoutMs: 70_000,
@@ -1414,6 +1515,7 @@ describe('resolveSessionRestoreTimeouts', () => {
     });
   });
 
+  // 【補足】広告値からリクエスト（+10 秒）と watchdog（+15 秒）の両方を導出することを確認する。
   it('derives both client budgets from the advertised server timeout', () => {
     expect(
       resolveSessionRestoreTimeouts(advertisingRestoreBudget(90_000)),
@@ -1423,6 +1525,7 @@ describe('resolveSessionRestoreTimeouts', () => {
     });
   });
 
+  // 【補足】setTimeout の上限（約 24.8 日）を超える値はタイマーを無効化する（即時発火を防ぐ）。
   it('disables derived timers that exceed the JavaScript timer ceiling', () => {
     expect(
       resolveSessionRestoreTimeouts(advertisingRestoreBudget(2_147_483_647)),
@@ -1430,25 +1533,32 @@ describe('resolveSessionRestoreTimeouts', () => {
   });
 });
 
+// 【補足】ワークスペース作成の watchdog（UI 側の最大待ち時間）算出のテスト。
 describe('resolveCreateWatchdogTimeoutMs', () => {
+  // 【補足】古い daemon 向け: プリフライト + 既定の作成予算 + 余裕をカバーすること。
   it('covers a preflight plus the default create budget for old daemons', () => {
     expect(resolveCreateWatchdogTimeoutMs(undefined)).toBe(115_000);
   });
 
+  // 【補足】広告されたセッション予算に応じて watchdog も伸びること。
   it('grows with the advertised session budget', () => {
     expect(
       resolveCreateWatchdogTimeoutMs(advertisingRestoreBudget(90_000)),
     ).toBe(145_000);
   });
 
+  // 【補足】短い復元予算が広告されても、作成部分は SDK の汎用リクエスト予算（30 秒）未満に縮まないこと。
   it('does not let a short restore budget shrink the create half', () => {
     // The SDK floors a spawn deadline at its generic request budget, so a 5s
     // restore pin still yields a 30s create: 30s preflight + 30s + 15s.
+    // SDK は spawn の期限を汎用リクエスト予算で下限処理するので、復元予算を 5 秒に固定しても作成は 30 秒になる:
+    // プリフライト 30 秒 + 30 秒 + 15 秒。
     expect(
       resolveCreateWatchdogTimeoutMs(advertisingRestoreBudget(5_000)),
     ).toBe(75_000);
   });
 
+  // 【補足】上限を超えたら即時発火させずに上限値へ丸める（clamp）こと。
   it('clamps to the JavaScript timer ceiling instead of firing at once', () => {
     expect(
       resolveCreateWatchdogTimeoutMs(advertisingRestoreBudget(2_147_483_647)),
@@ -1456,7 +1566,10 @@ describe('resolveCreateWatchdogTimeoutMs', () => {
   });
 });
 
+// 【補足】createDaemonSessionActions() が返す各アクションのテスト本体。ファイルの大部分を占める。
 describe('createDaemonSessionActions', () => {
+  // 【補足】バックグラウンドのターン（ユーザー以外が起動したターン）の実行状態を、ライブ状態（live-state）ポーリング応答と
+  // SSE イベントの両方から受け取る。古い順序で届いた応答で新しいターン B の状態を壊さないことを検証する。
   describe('background live-state request ordering', () => {
     const owner = { workspaceCwd: '/workspace', sessionId: 'session-1' };
     const oldTurn = {
@@ -1472,6 +1585,8 @@ describe('createDaemonSessionActions', () => {
       startedAt: 10,
     };
 
+    // 【補足】SSE でターン B の開始イベントを適用し、「B が実行中」の状態を作るヘルパー。
+    // previousActive はそれ以前の daemonActivePromptRef の値（undefined なら未観測）。
     function startBackgroundTurn(previousActive?: boolean) {
       const daemonActivePromptRef: {
         current: DaemonActivePromptState | undefined;
@@ -1526,6 +1641,7 @@ describe('createDaemonSessionActions', () => {
       };
     }
 
+    // 【補足】B の開始より前に送った古いポーリング応答（active=true/false どちらでも）は無視することを確認する。
     it.each([true, false])(
       'ignores an older active=%s response after SSE starts B',
       (active) => {
@@ -1543,6 +1659,7 @@ describe('createDaemonSessionActions', () => {
       },
     );
 
+    // 【補足】B 開始より後の新しい idle 応答なら、B を完了（settle）させてよいことを確認する。
     it.each([undefined, true])(
       'allows a newer idle response to settle B (previous authority: %s)',
       (previousActive) => {
@@ -1561,6 +1678,7 @@ describe('createDaemonSessionActions', () => {
       },
     );
 
+    // 【補足】B が終了した後に届いた、より古い active 応答で B を復活させないことを確認する。
     it('ignores an older active response after B has terminated', () => {
       const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
       try {
@@ -1588,6 +1706,7 @@ describe('createDaemonSessionActions', () => {
       }
     });
 
+    // 【補足】standalone セッションでも同じ順序判定が働くことを確認する。
     it.each([true, false])(
       'ignores an older active=%s response after SSE starts B in a standalone session',
       (active) => {
@@ -1622,6 +1741,8 @@ describe('createDaemonSessionActions', () => {
       },
     );
 
+    // 【補足】所有者（ワークスペース/セッション）が一致しない応答では standalone のバックグラウンドターンを完了させない。
+    // %j は値を JSON 形式でテスト名に埋め込む書式指定子。
     it.each([
       { ...owner, sessionId: 'another-session' },
       { ...owner, workspaceCwd: '/another-workspace' },
@@ -1645,6 +1766,7 @@ describe('createDaemonSessionActions', () => {
       },
     );
 
+    // 【補足】不正な形式の実行メタデータは無視する（例外を投げたり状態を壊したりしない）。
     it('ignores malformed live-state execution metadata', () => {
       const harness = createActionsHarness({
         session: createMockSession(owner.sessionId),
@@ -1657,6 +1779,7 @@ describe('createDaemonSessionActions', () => {
       expect(harness.getConnection().backgroundTurn).toBeUndefined();
     });
 
+    // 【補足】リクエスト時刻情報を渡さない古い呼び出し元でも、従来どおり settle できることを確認する。
     it('preserves settlement for legacy callers without request timing', () => {
       const harness = startBackgroundTurn(true);
       harness.actions.setDaemonActivePrompt(false, owner);
@@ -1664,7 +1787,9 @@ describe('createDaemonSessionActions', () => {
       expect(harness.setPromptStatus).toHaveBeenCalledWith('idle');
     });
   });
+  // 【補足】setDaemonActivePrompt（daemon が報告する「実行中プロンプト有無」を反映する処理）のテスト。#9487 は関連 Issue 番号。
   describe('setDaemonActivePrompt (#9487)', () => {
+    // 【補足】daemon がターン終了を報告したら、プロンプト状態を settle させることを確認する。
     it('settles the prompt state when the daemon reports the turn finished', () => {
       const daemonActivePromptRef: {
         current: DaemonActivePromptState | undefined;
@@ -1688,6 +1813,7 @@ describe('createDaemonSessionActions', () => {
       expect(setPromptStatus).toHaveBeenCalledWith('idle');
     });
 
+    // 【補足】実行状態の回復処理が、既存の読み込み watchdog で時間制限されることを確認する。
     it('bounds activity recovery with the existing load watchdog', async () => {
       vi.useFakeTimers();
       try {
@@ -1717,6 +1843,7 @@ describe('createDaemonSessionActions', () => {
       }
     });
 
+    // 【補足】セッション切り替え後に、古い回復処理の失敗を新しいセッションへ適用しないことを確認する。
     it('does not apply an old recovery failure after switching sessions', async () => {
       vi.useFakeTimers();
       try {
@@ -1747,6 +1874,7 @@ describe('createDaemonSessionActions', () => {
       }
     });
 
+    // 【補足】回復失敗中にローカルで送信したプロンプトを、誤って settle させないことを確認する。
     it('does not settle a local prompt submitted during failed recovery', async () => {
       const harness = createActionsHarness({
         session: createMockSession('session-1'),
@@ -1774,11 +1902,16 @@ describe('createDaemonSessionActions', () => {
       );
     });
 
+    // 【補足】一度 settle したターンを復活させないことを確認する。
     it('never revives a settled turn', () => {
       // The live-state poll trails the event stream, so a stale `true`
       // arriving after turn_complete must not flash the indicator back on.
       // Gaining `true` is not a signal, and `false` with no restored prompt is
       // also inert.
+      //
+      // 日本語
+      // ライブ状態のポーリングはイベントストリームより遅れて届くため、turn_complete の後に届いた古い true で
+      // インジケーターを再点灯させてはならない。true を得ることは合図ではなく、復元プロンプトが無いときの false も何もしない。
       const { actions, setPromptStatus } = createActionsHarness({
         session: createMockSession('session-1'),
       });
@@ -1793,6 +1926,7 @@ describe('createDaemonSessionActions', () => {
       expect(setPromptStatus).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】true→false の変化をセッションをまたいで引き継がないことを確認する。
     it('does not carry a true-to-false edge across sessions', () => {
       const sessionA = createMockSession('session-a');
       const sessionB = createMockSession('session-b');
@@ -1810,6 +1944,7 @@ describe('createDaemonSessionActions', () => {
       expect(setPromptStatus).toHaveBeenCalledWith('idle');
     });
 
+    // 【補足】このブラウザ自身が送信したプロンプト（各種 active-prompt キー）は、ライブ状態の遅延サンプルで終わらせないことを確認する。
     it.each([
       ['a conversation turn', (sessionId: string) => sessionId],
       ['a shell command', (sessionId: string) => `${sessionId}:shell`],
@@ -1817,6 +1952,10 @@ describe('createDaemonSessionActions', () => {
       // This browser owns the prompt, so its own terminal handling settles it;
       // a lagging live-state sample must not cut the turn short. Each prompt
       // kind has its own active-prompt key, and every one of them counts.
+      //
+      // 日本語
+      // このブラウザがプロンプトの所有者なので、自身の終端処理がそれを settle させる。遅れたライブ状態のサンプルで
+      // ターンを途中で打ち切ってはならない。プロンプトの種類ごとに active-prompt キーがあり、そのどれもが対象になる。
       const session = createMockSession('session-local');
       const { actions, setPromptStatus } = createActionsHarness({
         session,
@@ -1831,11 +1970,17 @@ describe('createDaemonSessionActions', () => {
       expect(setPromptStatus).not.toHaveBeenCalled();
     });
 
+    // 【補足】ページ再読み込み後に復元したプロンプトは、daemon の終了報告をもとに settle させる（終端イベントが来ないため）。
     it('settles a restored prompt the event stream can no longer settle', () => {
       // A refreshed page re-attached to a running prompt has no local terminal
       // handling for it — the event stream is its only settle path. When the
       // daemon reports the turn finished, the backstop must settle the prompt
       // instead of deferring to a terminal event that never arrived (#9487).
+      //
+      // 日本語
+      // 再読み込みしたページが実行中のプロンプトに再接続した場合、そのプロンプトに対するローカルの終端処理は無く、
+      // イベントストリームが唯一の settle 経路になる。daemon がターン終了を報告したら、届かない終端イベントを待つのではなく
+      // バックストップ（最後の安全策）がプロンプトを settle させなければならない（#9487）。
       const session = createMockSession('session-restored');
       const settleRestoredActivePrompt = vi.fn(() => true);
       const { actions, setPromptStatus } = createActionsHarness({
@@ -1850,10 +1995,15 @@ describe('createDaemonSessionActions', () => {
       expect(setPromptStatus).toHaveBeenCalledWith('idle');
     });
 
+    // 【補足】アクティブなアシスタントブロックが無いときは、既に仕掛けたパッシブタイマーを解除しないことを確認する。
     it('keeps the armed passive timer when no assistant block is active', () => {
       // The transcript batch can still flush a block after this settle; the
       // armed passive timer is then the only closer left, so the backstop
       // must not cancel it (#9487).
+      //
+      // 日本語
+      // この settle の後にもトランスクリプトのバッチがブロックを flush することがある。その場合に閉じられるのは仕掛け済みのパッシブタイマーだけなので、
+      // バックストップはそれをキャンセルしてはならない（#9487）。
       const passiveAssistantDoneTimerRef = {
         current: 123 as ReturnType<typeof setTimeout>,
       };
@@ -1869,6 +2019,7 @@ describe('createDaemonSessionActions', () => {
       expect(passiveAssistantDoneTimerRef.current).toBe(123);
     });
 
+    // 【補足】settle 時に、開いているアシスタントブロックを閉じることを確認する。
     it('closes the active assistant block when settling', () => {
       const passiveAssistantDoneTimerRef = {
         current: 123 as ReturnType<typeof setTimeout>,
@@ -1890,6 +2041,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】プロンプト受理（onPromptAdmitted）と削除成功（onPromptRemoved）の通知で、正確な識別子が渡ることを確認する。
   it('reports exact prompt admission and successful removal identities', async () => {
     const session = createMockSession('session-a');
     session.submitPrompt.mockResolvedValueOnce({ promptId: 'prompt-1' });
@@ -1916,6 +2068,7 @@ describe('createDaemonSessionActions', () => {
     expect(onPromptRemoved).toHaveBeenCalledWith(session, 'prompt-1');
   });
 
+  // 【補足】楽観的メッセージを追加しない場合でも、呼び出し元が指定したブロックに受理を紐づけることを確認する。
   it('binds admission to a caller-supplied block when no optimistic message is appended', async () => {
     const session = createMockSession('session-a');
     const onPromptAdmitted = vi.fn();
@@ -1940,6 +2093,7 @@ describe('createDaemonSessionActions', () => {
     await expect(prompt).resolves.toEqual({ stopReason: 'cancelled' });
   });
 
+  // 【補足】削除対象が別（古い）セッションのプロンプトだった場合、そのセッション ID で削除通知することを確認する。
   it('notifies prompt removal on the stale-session branch with the foreign session id', async () => {
     const session = createMockSession('session-current');
     const clientRemovePendingPrompt = vi.fn(async () => ({ removed: true }));
@@ -1966,11 +2120,16 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】別セッション側で削除が拒否された（removed: false）ら、プロンプトを終了扱いにしないことを確認する。
   it('does not retire a prompt whose stale-session removal was refused', async () => {
     // A refused removal (`removed: false`) means the prompt is still running
     // in the foreign session; the `removed` guard must keep `onPromptRemoved`
     // from firing, or the settlement admission key is retired while the turn
     // keeps running.
+    //
+    // 日本語
+    // 削除が拒否された（removed: false）ということは、そのプロンプトは別セッションでまだ実行中ということ。
+    // removed のガードで onPromptRemoved の発火を防がないと、ターンが続いているのに settle 用の受理キーが廃棄されてしまう。
     const session = createMockSession('session-current');
     const clientRemovePendingPrompt = vi.fn(async () => ({ removed: false }));
     (
@@ -1992,6 +2151,9 @@ describe('createDaemonSessionActions', () => {
     expect(onPromptRemoved).not.toHaveBeenCalled();
   });
 
+  // 【補足】ここから stats/contextUsage/rewind などの取得失敗時の notice の出し方のテスト。
+  // 切断中や一時的なネットワーク失敗では notice を出さず、本当の失敗だけを通知する方針を確認する。
+  // セッション切断中は stats 取得エラーを通知しない。
   it('does not report a stats error while the session is disconnected', async () => {
     const addNotice = vi.fn();
     const { actions } = createActionsHarness({ addNotice });
@@ -2002,6 +2164,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】取得途中に切断した場合も通知しない。
   it('does not report a stats error when the session disconnects in flight', async () => {
     const addNotice = vi.fn();
     const session = createMockSession('session-a');
@@ -2014,6 +2177,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】fetch 途中の切断（各種エラー形式）を通知しないことを確認する。
   it.each([
     'fetch failed',
     'Failed to fetch',
@@ -2032,6 +2196,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】切断以外の stats エラーは通知する。
   it('reports non-disconnect stats errors', async () => {
     const addNotice = vi.fn((notice) => notice);
     const session = createMockSession('session-a');
@@ -2044,6 +2209,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】rewind スナップショット取得失敗の通知が silent オプションに従うことを確認する。
   it.each([
     ['reports', undefined, 2],
     ['does not report', true, 0],
@@ -2066,6 +2232,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】コンテキスト用セッションが無いことの通知は、silent でない呼び出し元にだけ出す。
   it('only reports a missing context session for non-silent callers', async () => {
     const addNotice = vi.fn();
     const { actions } = createActionsHarness({ addNotice });
@@ -2085,6 +2252,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】取得途中の切断の通知も、silent でない呼び出し元だけに出す。
   it('only reports an in-flight context disconnect for non-silent callers', async () => {
     const addNotice = vi.fn();
     const session = createMockSession('session-a');
@@ -2113,6 +2281,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】切断中はコンテキスト使用量エラーを通知しない。
   it('does not report a context usage error while the session is disconnected', async () => {
     const addNotice = vi.fn();
     const { actions } = createActionsHarness({ addNotice });
@@ -2123,6 +2292,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】取得途中に切断した場合も通知しない。
   it('does not report a context usage error when the session disconnects in flight', async () => {
     const addNotice = vi.fn();
     const session = createMockSession('session-a');
@@ -2137,6 +2307,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】silent でない呼び出しなら一時的なエラーも通知する。
   it('reports a transient context usage error for non-silent callers', async () => {
     const addNotice = vi.fn((notice) => notice);
     const session = createMockSession('session-a');
@@ -2153,6 +2324,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】silent 呼び出しでは、単純なネットワークの瞬断は通知しない。
   it.each([
     'fetch failed',
     'Failed to fetch',
@@ -2164,6 +2336,7 @@ describe('createDaemonSessionActions', () => {
       const addNotice = vi.fn();
       const session = createMockSession('session-a');
       // Plain Error, not TypeError: only the widened predicate matches these.
+      // TypeError ではなく素の Error。拡張した判定条件（predicate）だけがこれらに一致する。
       session.contextUsage.mockRejectedValueOnce(new Error(message));
       const { actions } = createActionsHarness({ addNotice, session });
 
@@ -2174,6 +2347,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】silent 呼び出しでも、一時的でない（hard な）エラーは notice を記録する。
   it('records a notice for a silent non-transient context usage error', async () => {
     const addNotice = vi.fn((notice) => notice);
     const session = createMockSession('session-a');
@@ -2188,6 +2362,8 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】silent の hard エラーが繰り返されても notice は 1 件に重複排除（dedupe）されることを確認する。
+  // 定期ポーリングで同じエラーが何度も表示されるのを防ぐため。
   it('dedupes repeated silent hard context usage failures to one notice', async () => {
     const addNotice = vi.fn((notice) => notice);
     const session = createMockSession('session-a');
@@ -2205,6 +2381,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】セッション終了時に重複排除の記録をリセットすることを確認する（次のセッションで再び通知できるように）。
   it('clears the silent context usage dedupe registry on session teardown', async () => {
     const sessionA = createMockSession('session-a');
     const sessionB = createMockSession('session-b');
@@ -2231,6 +2408,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】silent でない呼び出しでは hard エラーのたびに notice を出す。
   it('records a notice per non-silent context usage hard failure', async () => {
     const addNotice = vi.fn((notice) => notice);
     const session = createMockSession('session-a');
@@ -2248,6 +2426,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】name だけが一致する transport エラーは、silent 判定の対象にしない（誤判定防止）。
   it('does not report a silent context usage error for a name-only transport error', async () => {
     const addNotice = vi.fn();
     const session = createMockSession('session-a');
@@ -2264,6 +2443,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】一時的でないコンテキスト使用量エラーは通知する。
   it('reports non-transient context usage errors', async () => {
     const addNotice = vi.fn((notice) => notice);
     const session = createMockSession('session-a');
@@ -2278,6 +2458,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】ここからセッション作成・branch・fork 関連のテスト。新しいセッション開始前に以前の Goal をクリアすることを確認する。
   it('clears the previous Goal before starting a fresh session', async () => {
     const { actions, getConnection } = createActionsHarness({
       connection: {
@@ -2292,6 +2473,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState).toBeUndefined();
   });
 
+  // 【補足】元セッションに紐づく branch リクエストが並行して来たら拒否する（二重 branch を防ぐ）。
   it('rejects a concurrent source-bound branch request', async () => {
     const source = createMockSession('session-a', 'client-a');
     const first = createDeferred<{
@@ -2331,6 +2513,7 @@ describe('createDaemonSessionActions', () => {
     await expect(firstResult.switchCompleted).resolves.toBe(true);
   });
 
+  // 【補足】元セッションがクリアされた後に解決した branch は開かない。
   it('does not open a branch that resolves after its source is cleared', async () => {
     const source = createMockSession('session-a', 'client-a');
     const branched = createDeferred<{
@@ -2367,6 +2550,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】遅れて返ってきた過去の worktree branch 応答は detach して捨てる。
   it('detaches a late historical worktree branch response', async () => {
     const source = createMockSession('session-a', 'client-a');
     const branched = createDeferred<{
@@ -2396,6 +2580,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】接続が一致すれば、アクティブなセッションクライアント経由で作成する。
   it('creates from the active session client when the connection matches', async () => {
     const existingSession = createMockSession('session-a');
     const nextSession = createMockSession('session-b');
@@ -2413,6 +2598,7 @@ describe('createDaemonSessionActions', () => {
     expect(createDetachedSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】アクティブなセッションが無ければ detached セッションとして作成する。
   it('creates a detached session when no active session exists', async () => {
     const nextSession = createMockSession('session-b');
     const createDetachedSession = vi.fn(async () => nextSession);
@@ -2432,6 +2618,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】detached 作成後、daemon が報告したワークスペースを接続状態へ公開（反映）することを確認する。
   it('publishes the daemon-reported workspace after detached create', async () => {
     const nextSession = createMockSession('session-b');
     nextSession.workspaceCwd = '/private/canonical-workspace';
@@ -2451,6 +2638,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】ワークスペースで detached 作成した後は standalone 用の状態をクリアする。
   it('clears standalone state after detached workspace create', async () => {
     const nextSession = createMockSession('workspace-b');
     const { actions, getConnection } = createActionsHarness({
@@ -2474,6 +2662,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().standaloneSession).toBeUndefined();
   });
 
+  // 【補足】standalone の作成経路では、ワークスペースへのフォールバックを行わないことを確認する。
   it('uses the standalone create path without a workspace fallback', async () => {
     const nextSession = createMockSession('standalone-b');
     Object.assign(nextSession, {
@@ -2518,6 +2707,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】コンテキスト未指定の作成では、既定の standalone コンテキストを使う。
   it('uses the default standalone context for a contextless create', async () => {
     const nextSession = createMockSession('standalone-default');
     Object.assign(nextSession, {
@@ -2543,6 +2733,7 @@ describe('createDaemonSessionActions', () => {
     expect(createDetachedSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】detached な standalone 作成結果は、現在アクティブなセッションを置き換えずに返す。
   it('returns a detached standalone result without replacing an active session', async () => {
     const activeSession = createMockSession('workspace-a');
     const nextSession = createMockSession('standalone-b');
@@ -2586,6 +2777,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection()).toEqual(connection);
   });
 
+  // 【補足】新しい standalone セッションを公開する前に、ワークスペースのメタデータを消す。
   it('clears workspace metadata before publishing a fresh standalone session', async () => {
     const nextSession = createMockSession('standalone-b');
     Object.assign(nextSession, {
@@ -2630,6 +2822,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().gitStatus).toBeUndefined();
   });
 
+  // 【補足】standalone 作成の結果が不明（タイムアウト等）な場合は回復情報を出し、作成を再試行しない（二重作成防止）。
   it('surfaces standalone create recovery without retrying create', async () => {
     const originalError = new DaemonHttpError(
       503,
@@ -2674,6 +2867,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】ワークスペースのセッション数上限による作成失敗に、daemon のエラーコードを付けて通知する。
   it('marks a workspace session-limit create failure with its daemon code', async () => {
     const addNotice = vi.fn();
     const createDetachedSession = vi.fn(async () => {
@@ -2711,6 +2905,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】読み込み受付（load admission）の制限による作成失敗にも daemon のコードを付ける。
   it('marks a load-admission create failure with its daemon code', async () => {
     const addNotice = vi.fn();
     const createDetachedSession = vi.fn(async () => {
@@ -2748,6 +2943,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】branch の過負荷（overload）通知で、エラーコードと操作名（operation）を保つ。
   it('preserves a branch overload notice code and operation', async () => {
     const addNotice = vi.fn();
     const session = createMockSession('source-session');
@@ -2777,6 +2973,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】fork の過負荷通知でも同様にコードと操作名を保つ。
   it('preserves a fork overload notice code and operation', async () => {
     const addNotice = vi.fn();
     const session = Object.assign(createMockSession('source-session'), {
@@ -2807,6 +3004,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】ワークスペースの前任セッションがクリアされた後なら、standalone の回復情報を公開してよい。
   it('publishes standalone recovery after a workspace predecessor is cleared', async () => {
     const originalError = new DaemonHttpError(
       503,
@@ -2869,6 +3067,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().gitStatus).toBeUndefined();
   });
 
+  // 【補足】アクティブなワークスペースセッションを、detached な standalone の回復情報で置き換えない。
   it('does not replace an active workspace with detached standalone recovery', async () => {
     const activeSession = createMockSession('workspace-a');
     const originalError = new DaemonHttpError(
@@ -2910,6 +3109,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】Live コンテキスト（閲覧専用）ではセッション作成を拒否する。
   it('rejects create in the Live session context', async () => {
     const createDetachedSession = vi.fn();
     const createDetachedStandaloneSession = vi.fn();
@@ -2929,6 +3129,7 @@ describe('createDaemonSessionActions', () => {
     expect(createDetachedStandaloneSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】Live コンテキストでは newSession も拒否し、状態を一切変えない。
   it('rejects newSession in the Live context without changing state', async () => {
     const connection: DaemonConnectionState = {
       status: 'connected',
@@ -2944,6 +3145,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection()).toEqual(connection);
   });
 
+  // 【補足】ワークスペース専用の作成オプション（sourceType/worktree/branch）を standalone 作成に渡したら拒否する。
   it.each([
     { sourceType: 'default' },
     { worktree: { slug: 'feature' } },
@@ -2970,6 +3172,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】ワークスペース作成では呼び出しごとのモデル指定を受け付けない。
   it('rejects a per-call model for workspace creation', async () => {
     const createDetachedSession = vi.fn();
     const createDetachedStandaloneSession = vi.fn();
@@ -2991,6 +3194,7 @@ describe('createDaemonSessionActions', () => {
     expect(createDetachedStandaloneSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペース作成用の watchdog を standalone 作成には適用しない（フェイクタイマーで時間を進めて確認）。
   it('does not apply the workspace create watchdog to standalone create', async () => {
     vi.useFakeTimers();
     try {
@@ -3024,6 +3228,7 @@ describe('createDaemonSessionActions', () => {
         },
       );
       // Past the workspace create watchdog, which this path must not apply.
+      // ここはワークスペース作成の watchdog を過ぎた時点。この経路はその watchdog を適用してはならない。
       await vi.advanceTimersByTimeAsync(
         resolveCreateWatchdogTimeoutMs(undefined) + 1,
       );
@@ -3036,9 +3241,13 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】active（既存セッション経由）/detached の 2 経路それぞれで、作成時の時間制限を検証する。
+  // vi.useFakeTimers() で時間を仮想的に進め、createTimedCreateClient() の遅延付き fetch と組み合わせている。
   describe.each(['active', 'detached'] as const)(
     '%s workspace create deadlines',
     (path) => {
+      // 【補足】watchdog が「SDK のリクエスト予算 2 回分（プリフライト + 作成）+ 余裕」より長いことを確認する。
+      // 短いと daemon がまだ作成中なのに UI がタイムアウト扱いしてしまう。
       it('keeps the create watchdog above two SDK request budgets plus headroom', async () => {
         vi.useFakeTimers();
         const deferred = createDeferred<DaemonSessionClient>();
@@ -3083,6 +3292,8 @@ describe('createDaemonSessionActions', () => {
           // A create is sized from the daemon's advertised session budget while
           // a capability preflight stays on the generic request deadline, so the
           // two budgets differ; the watchdog assertion below covers their sum.
+          // 作成リクエストは daemon が広告したセッション予算で期限が決まり、capability のプリフライトは汎用リクエスト期限のまま。
+          // つまり 2 つの予算は異なり、下の watchdog の検証はその合計をカバーしている。
           expect(singleRequestBudgetMs).toBeGreaterThan(
             preflightResult.elapsedMs,
           );
@@ -3124,6 +3335,7 @@ describe('createDaemonSessionActions', () => {
         }
       });
 
+      // 【補足】ACP 初期化が固まった（hung）場合も、作成 watchdog で上限が切られることを確認する。
       it('bounds a hung ACP initialization with the create watchdog', async () => {
         vi.useFakeTimers();
         const initialization = createDeferred<Response>();
@@ -3168,9 +3380,12 @@ describe('createDaemonSessionActions', () => {
         }
       });
 
+      // 【補足】watchdog はフォールバック値ではなく、広告された予算から算出されることを確認する。
       it('sizes the watchdog from the advertised budget, not the fallback', async () => {
         // The call sites pass `getConnection().capabilities`; a harness with no
         // advertised budget cannot tell that argument from `undefined`.
+        // 呼び出し側は getConnection().capabilities を渡す。予算を広告しないテスト環境では、その引数と undefined を区別できない。
+        // 【補足】だからこのテストでは広告ありの capabilities をわざわざ用意している。
         vi.useFakeTimers();
         const initialization = createDeferred<Response>();
         const transport = new AcpHttpTransport(
@@ -3212,6 +3427,7 @@ describe('createDaemonSessionActions', () => {
         }
       });
 
+      // 【補足】watchdog 発火後に遅れて成功した作成結果は、使わずに detach する（daemon 側にセッションを残さない）。
       it('detaches a successful result arriving after the create watchdog', async () => {
         vi.useFakeTimers();
         try {
@@ -3258,6 +3474,7 @@ describe('createDaemonSessionActions', () => {
         }
       });
 
+      // 【補足】capability キャッシュの有無と各リクエストの遅延の組み合わせで、SDK リクエストの完了を待てることを確認する。
       it.each([
         { cache: 'cold', capabilitiesDelayMs: 20_000, sessionDelayMs: 15_000 },
         {
@@ -3323,6 +3540,7 @@ describe('createDaemonSessionActions', () => {
         },
       );
 
+      // 【補足】capability 不足・リクエストタイムアウトといった SDK の失敗が、そのまま呼び出し元へ伝わることを確認する。
       it.each(['missing capability', 'request timeout'] as const)(
         'preserves SDK failure for %s',
         async (failure) => {
@@ -3332,6 +3550,7 @@ describe('createDaemonSessionActions', () => {
               features: failure === 'missing capability' ? [] : undefined,
               // Past the SDK create deadline, so the request times out instead
               // of succeeding.
+              // SDK の作成期限を過ぎた時点なので、リクエストは成功せずタイムアウトになる。
               sessionDelayMs:
                 failure === 'request timeout' ? 120_000 : undefined,
             });
@@ -3344,6 +3563,7 @@ describe('createDaemonSessionActions', () => {
             if (failure === 'request timeout') {
               // One tick short of the SDK create deadline: the advertised
               // session budget plus request headroom.
+              // SDK の作成期限の 1 tick 手前（= 広告されたセッション予算 + リクエスト余裕）。
               const createBudgetMs =
                 resolveSessionRestoreTimeouts(undefined).requestTimeoutMs;
               await vi.advanceTimersByTimeAsync(createBudgetMs - 1);
@@ -3373,6 +3593,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】ワークスペース作成が遅くても、最初のプロンプトの準備処理は 1 回だけ継続されることを確認する。
   it('continues first-prompt preparation once after a slow workspace create', async () => {
     vi.useFakeTimers();
     try {
@@ -3415,6 +3636,8 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】ここから作成オプション（workspaceCwd/approvalMode/sourceType）が detached/active 各経路へ正しく渡るかのテスト。
+  // options.workspaceCwd が detached 作成へ渡ること。
   it('forwards options.workspaceCwd to the detached create branch', async () => {
     const nextSession = createMockSession('session-b');
     const createDetachedSession = vi.fn(async () => nextSession);
@@ -3428,6 +3651,7 @@ describe('createDaemonSessionActions', () => {
     expect(createDetachedSession).toHaveBeenCalledWith('/ws/secondary', {});
   });
 
+  // 【補足】既定では detached 経路に workspaceCwd の上書きを付けないこと。
   it('omits the workspaceCwd override on the detached branch by default', async () => {
     const nextSession = createMockSession('session-b');
     const createDetachedSession = vi.fn(async () => nextSession);
@@ -3441,6 +3665,7 @@ describe('createDaemonSessionActions', () => {
     expect(createDetachedSession).toHaveBeenCalledWith(undefined, {});
   });
 
+  // 【補足】options.approvalMode（承認モード）が detached 作成へ渡ること。
   it('forwards options.approvalMode to the detached create branch', async () => {
     const nextSession = createMockSession('session-b');
     const createDetachedSession = vi.fn(async () => nextSession);
@@ -3456,6 +3681,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】options.sourceType（セッションの起点種別）が detached 作成へ渡ること。
   it('forwards options.sourceType to the detached create branch', async () => {
     const nextSession = createMockSession('session-b');
     const createDetachedSession = vi.fn(async () => nextSession);
@@ -3471,6 +3697,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】active 経路では workspaceCwd をセッション作成リクエストへマージすること。
   it('merges options.workspaceCwd into the active session request', async () => {
     const existingSession = createMockSession('session-a');
     const nextSession = createMockSession('session-b');
@@ -3487,6 +3714,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】active 経路で approvalMode をリクエストに含めること。
   it('folds options.approvalMode into the active session request', async () => {
     const existingSession = createMockSession('session-a');
     const nextSession = createMockSession('session-b');
@@ -3503,6 +3731,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】active 経路で sourceType をリクエストに含めること。
   it('folds options.sourceType into the active session request', async () => {
     const existingSession = createMockSession('session-a');
     const nextSession = createMockSession('session-b');
@@ -3519,6 +3748,8 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】ここから「作成待ちの間にユーザーが画面遷移（navigation）した」ケース。遅い detached 作成が完了しても
+  // 遷移後の表示を置き換えないことを確認する。
   it('does not replace navigation after a slow detached create', async () => {
     vi.useFakeTimers();
     try {
@@ -3556,6 +3787,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】セッション無しのワークスペースへ遷移した後に、遅い detached 作成の結果を公開しないこと。
   it('does not publish a slow detached create after session-less workspace navigation', async () => {
     vi.useFakeTimers();
     try {
@@ -3595,6 +3827,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】各種オプションの組み合わせで detached 作成が受け付けられることを確認する。
   it.each([
     {
       name: 'equivalent paths',
@@ -3650,6 +3883,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】ワークスペース遷移後も、最初のプロンプトの準備は detached のまま継続されること。
   it('continues first-prompt preparation detached after workspace navigation', async () => {
     const nextSession = createMockSession('session-b');
     const deferred = createDeferred<DaemonSessionClient>();
@@ -3682,6 +3916,8 @@ describe('createDaemonSessionActions', () => {
     // The submitted prompt keeps its session: preparation resolves with the
     // unbound client for admission-only dispatch instead of aborting, and
     // the navigation target is never replaced.
+    // 送信済みのプロンプトは自分のセッションを保持し続ける。準備処理は中断せず、受理のみ（admission-only）の送信用に
+    // 未バインドのクライアントを返す。遷移先の表示は置き換えない。
     await expect(pending).resolves.toMatchObject({
       detachedSession: nextSession,
     });
@@ -3698,6 +3934,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection()).toBe(navigatedConnection);
   });
 
+  // 【補足】プロンプト付き作成が遷移を跨いだ場合、作成したクライアントを画面にバインドせずに返す。
   it('returns the created client unbound when a prompt create survives navigation', async () => {
     const nextSession = createMockSession('session-b');
     const deferred = createDeferred<DaemonSessionClient>();
@@ -3726,6 +3963,8 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection()).toBe(navigatedConnection);
   });
 
+  // 【補足】同時に 2 つの下書き（draft）から作成した場合、それぞれが自分の下書きにバインドされることを確認する。
+  // 世代（generation）チェックが無いと、先に終わった作成が別の下書きを乗っ取ってしまう。
   it.each([
     'superseded create resolves last',
     'superseded create resolves first',
@@ -3761,6 +4000,8 @@ describe('createDaemonSessionActions', () => {
       // The user opens a new draft in the same workspace and submits: the
       // view is session-less again, and the second create resets the shared
       // navigation marker.
+      // ユーザーが同じワークスペースで新しい下書きを開いて送信する。表示は再びセッション無しになり、
+      // 2 回目の作成で共有のナビゲーションマーカーがリセットされる。
       currentVersion = 2;
       manualSessionClearRef.current = true;
       const outcomeB = { bound: true };
@@ -3776,6 +4017,7 @@ describe('createDaemonSessionActions', () => {
 
       if (order === 'superseded create resolves last') {
         // B binds the current draft first; A must not hijack it afterwards.
+        // B が先に現在の下書きにバインドする。その後に A が乗っ取ってはならない。
         deferredB.resolve(sessionB as unknown as DaemonSessionClient);
         await pendingB;
         expect(outcomeB.bound).toBe(true);
@@ -3785,6 +4027,7 @@ describe('createDaemonSessionActions', () => {
       } else {
         // A resolves while B is still pending: without the generation
         // check, A sees the same session-less view and binds over draft B.
+        // B がまだ保留中に A が解決する。世代チェックが無ければ、A は同じ「セッション無し」の表示を見て下書き B に上書きバインドしてしまう。
         deferredA.resolve(sessionA as unknown as DaemonSessionClient);
         await pendingA;
         expect(getConnection().sessionId).toBeUndefined();
@@ -3798,6 +4041,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】detached プロンプトは受理のみを行い、その後クライアントを detach することを確認する。
   it('dispatches a detached prompt admission-only and detaches the client', async () => {
     const session = createMockSession('session-b');
     const { actions, store, setPromptStatus, getConnection } =
@@ -3837,6 +4081,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().sessionId).toBe('session-c');
   });
 
+  // 【補足】detached の受理に失敗した場合もクライアントを detach する（daemon 側の接続を残さない）。
   it('detaches the client when detached admission fails', async () => {
     const session = createMockSession('session-b');
     session.submitPrompt.mockRejectedValue(new Error('admission failed'));
@@ -3853,9 +4098,12 @@ describe('createDaemonSessionActions', () => {
     expect(store.appendLocalUserMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】1 つのクライアントを共有する detached 送信が同時に来ても、両方受理されることを確認する。
   it('admits concurrent detached dispatches sharing one client', async () => {
     // Two draft submissions dedupe onto one creation; both prompts own the
     // same detached client. The daemon FIFO-queues the second admission.
+    // 2 つの下書き送信は 1 つの作成に重複排除され、両方のプロンプトが同じ detached クライアントを所有する。
+    // daemon は 2 つ目の受理を FIFO でキューイングする。
     const session = createMockSession('session-b');
     const { actions, store } = createActionsHarness();
 
@@ -3877,6 +4125,7 @@ describe('createDaemonSessionActions', () => {
     expect(store.appendLocalUserMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】コマンド一覧が未読込でも、detached クライアント経由でスラッシュコマンドのアタッチメント扱いを判定すること。
   it('classifies slash attachments through the detached client when commands are unloaded', async () => {
     const session = createMockSession('session-b');
     session.supportedCommands.mockResolvedValue(
@@ -3904,10 +4153,12 @@ describe('createDaemonSessionActions', () => {
     expect(session.submitPrompt).toHaveBeenCalledOnce();
     // The detached client's command snapshot never publishes to the
     // connection the user navigated to.
+    // detached クライアントが持つコマンド一覧のスナップショットは、ユーザーが遷移した先の接続へは公開されない。
     expect(getConnection().commands).toBeUndefined();
     expect(store.appendLocalUserMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】判定には、現在の接続ではなく作成されたセッション自身のコマンドカタログを使うこと。
   it('classifies detached slash attachments against the created session catalog, not the current connection', async () => {
     const session = createMockSession('session-b');
     session.supportedCommands.mockResolvedValue(
@@ -3921,6 +4172,7 @@ describe('createDaemonSessionActions', () => {
         // The session the user navigated to has a built-in namesake; the
         // created session's own 'deploy' is a custom command that keeps
         // attachments.
+        // 遷移先のセッションには同名の組み込みコマンドがあるが、作成されたセッションの 'deploy' はアタッチメントを保持するカスタムコマンドである。
         commands: [commandInfo('deploy', 'builtin-command')],
         capabilities: {
           features: ['session_attachments'],
@@ -3942,6 +4194,7 @@ describe('createDaemonSessionActions', () => {
     ]);
   });
 
+  // 【補足】セッションがクリアされた後に、detached セッションを復元しないこと。
   it('does not restore a detached session after the session was cleared', async () => {
     const nextSession = createMockSession('session-b');
     const deferred = createDeferred<DaemonSessionClient>();
@@ -3966,6 +4219,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection()).not.toHaveProperty('sessionId');
   });
 
+  // 【補足】ここからセッション切り替え（loadSession）関連。読み込み中はアクティブなセッションをクリアすること。
   it('clears the active session while a session switch is loading', async () => {
     const existingSession = createMockSession('session-a');
     const { actions, getConnection, pendingSessionLoadRef, sessionRef } =
@@ -3997,6 +4251,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState).toBeUndefined();
   });
 
+  // 【補足】クリック時に分かっているアーティファクト件数のヒントを、切り替え先セッションに紐づけて反映すること。
   it('commits the click-time artifact count hint keyed to the target session', () => {
     const existingSession = createMockSession('session-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4021,6 +4276,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】切り替え先にヒントが無ければ、古いヒントを消すこと。
   it('clears a stale artifact count hint when the target has none', () => {
     const existingSession = createMockSession('session-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4039,6 +4295,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().artifactCountHintSessionId).toBeUndefined();
   });
 
+  // 【補足】読み込みに失敗したら、クリック時のヒントを破棄すること。
   it('retires the click-time artifact count hint when the load fails', async () => {
     const existingSession = createMockSession('session-a');
     const { actions, getConnection, pendingSessionLoadRef } =
@@ -4067,6 +4324,8 @@ describe('createDaemonSessionActions', () => {
     // The failed target stays visible for the error state, but its count
     // must not outlive the load: no snapshot or cache entry will ever
     // retire the hint on the failure path.
+    // 失敗した切り替え先はエラー表示のため画面に残るが、その件数ヒントは読み込みより長生きしてはならない。
+    // 失敗経路ではスナップショットもキャッシュもヒントを片付けてくれないため。
     expect(getConnection()).toMatchObject({
       sessionId: 'session-b',
       error: 'load failed',
@@ -4075,6 +4334,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().artifactCountHintSessionId).toBeUndefined();
   });
 
+  // 【補足】ここから、コンテキスト種別をまたぐ切り替え時に、前のプレビュー（モデル一覧等）が残らないことを確認する一連のテスト。
   it('drops workspace previews when switching to a standalone target', () => {
     const existingSession = createMockSession('session-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4117,6 +4377,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().gitBranch).toBeUndefined();
   });
 
+  // 【補足】standalone 同士の切り替えでも、古いプレビューを捨てること。
   it('drops stale previews when switching between standalone sessions', () => {
     const existingSession = createMockSession('standalone-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4153,6 +4414,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().contextWindow).toBeUndefined();
   });
 
+  // 【補足】Live 同士の切り替えでも、古いプレビューを捨てること。
   it('drops stale previews when switching between Live sessions', () => {
     const existingSession = createMockSession('live-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4183,6 +4445,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().currentModel).toBeUndefined();
   });
 
+  // 【補足】standalone → ワークスペースへの切り替えで、standalone のプレビューを捨てること。
   it('drops standalone previews when switching to a workspace target', () => {
     const existingSession = createMockSession('standalone-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4221,6 +4484,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().contextWindow).toBeUndefined();
   });
 
+  // 【補足】ワークスペース → Live への切り替えで、ワークスペースのプレビューを捨てること。
   it('drops workspace previews when switching to a Live target', () => {
     const existingSession = createMockSession('workspace-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4264,6 +4528,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().gitBranch).toBeUndefined();
   });
 
+  // 【補足】Live → ワークスペースへの切り替えで、Live のプレビューを捨てること。
   it('drops Live previews when switching to a workspace target', () => {
     const existingSession = createMockSession('live-a');
     const { actions, getConnection } = createActionsHarness({
@@ -4299,6 +4564,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().contextWindow).toBeUndefined();
   });
 
+  // 【補足】ハイドレート（中身を読み込み済み）された worktree 復元を、既存の保留中読み込みへ渡すこと。
   it('passes a hydrated worktree restore into the existing pending load', async () => {
     const restored = createMockSession('session-b', 'restore-client');
     const restoreDetachedWorktreeSession = vi.fn(async () => restored);
@@ -4339,6 +4605,7 @@ describe('createDaemonSessionActions', () => {
     await load;
   });
 
+  // 【補足】restoreWorktreeSession が 503 過負荷で失敗したら system_overloaded の notice を出す。
   it('dispatches a system_overloaded notice when restoreWorktreeSession fails with 503 overload', async () => {
     const addNotice = vi.fn((notice) => notice);
     const error = new DaemonHttpError(
@@ -4376,6 +4643,7 @@ describe('createDaemonSessionActions', () => {
     expect(error).toMatchObject({ _alreadyDispatched: true });
   });
 
+  // 【補足】過負荷以外のエラーではこの notice を出さない。
   it('does not dispatch a notice when restoreWorktreeSession fails with a non-overload error', async () => {
     const addNotice = vi.fn((notice) => notice);
     const error = new DaemonHttpError(
@@ -4397,6 +4665,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】遷移で不要になった、未使用の復元済みクライアントだけを detach すること。
   it('detaches only an unconsumed restored client when navigation supersedes it', async () => {
     const first = createMockSession('session-a', 'restore-a');
     const second = createMockSession('session-b', 'restore-b');
@@ -4421,12 +4690,16 @@ describe('createDaemonSessionActions', () => {
     await secondLoad;
   });
 
+  // 【補足】daemon が広告した復元予算が読み込みリクエストまで届くこと。
   it('carries the daemon-advertised restore budget into the load request', async () => {
     // Live path for the whole chain: advertised capability -> connection ->
     // resolveSessionRestoreTimeouts -> pending load. Dropping the capabilities
     // argument at the real call site leaves every default-budget assertion
     // green, so this is the only test that fails when the advertised budget
     // stops reaching the SDK.
+    // このテストはチェーン全体（広告された capability → connection → resolveSessionRestoreTimeouts → 保留中読み込み）の実経路を通す。
+    // 実際の呼び出し箇所で capabilities 引数が落ちても、既定予算を前提にした他のテストはすべて通ってしまうため、
+    // 広告予算が SDK に届かなくなったときに失敗するのはこのテストだけである。
     const existingSession = createMockSession('session-a');
     const { actions, pendingSessionLoadRef } = createActionsHarness({
       connection: {
@@ -4445,6 +4718,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】同じセッションを再接続した場合、置き換え側の読み込み完了後に古い接続を detach すること。
   it('detaches the old same-session attachment after its replacement loads', async () => {
     const existingSession = createMockSession('session-a');
     const { actions, getConnection, pendingSessionLoadRef, sessionRef, store } =
@@ -4471,6 +4745,7 @@ describe('createDaemonSessionActions', () => {
     expect(existingSession.detach).toHaveBeenCalledOnce();
   });
 
+  // 【補足】同じセッション ID でもワークスペースが変わったらトランスクリプトをクリアすること。
   it('clears the transcript when the same session id changes workspace', async () => {
     const existingSession = createMockSession('session-a');
     existingSession.workspaceCwd = '/work/a';
@@ -4505,6 +4780,7 @@ describe('createDaemonSessionActions', () => {
     await loadPromise;
   });
 
+  // 【補足】置き換え側が失敗したら、古い同一セッションの接続を残すこと。
   it('keeps the old same-session attachment when its replacement fails', async () => {
     const existingSession = createMockSession('session-a');
     const { actions, pendingSessionLoadRef, sessionRef } = createActionsHarness(
@@ -4525,6 +4801,7 @@ describe('createDaemonSessionActions', () => {
     expect(sessionRef.current).toBe(existingSession);
   });
 
+  // 【補足】既に中断済みの AbortSignal で再読み込みを開始しないこと。
   it('does not start a session reload with an aborted signal', async () => {
     const existingSession = createMockSession('session-a');
     const { actions, pendingSessionLoadRef, sessionRef, store } =
@@ -4545,6 +4822,7 @@ describe('createDaemonSessionActions', () => {
     expect(store.reset).not.toHaveBeenCalled();
   });
 
+  // 【補足】再読み込みの中断シグナルを、保留中読み込みに保持すること。
   it('keeps the reload abort signal with the pending load', () => {
     const controller = new AbortController();
     const clearLiveJournalRepair = vi.fn();
@@ -4568,6 +4846,7 @@ describe('createDaemonSessionActions', () => {
     pendingSessionLoadRef.current = undefined;
   });
 
+  // 【補足】設定付きの再読み込みでは、ライブジャーナル修復状態をクリアすること。
   it('clears live journal repair state for a configured reload', () => {
     const controller = new AbortController();
     const clearLiveJournalRepair = vi.fn();
@@ -4587,6 +4866,7 @@ describe('createDaemonSessionActions', () => {
     pendingSessionLoadRef.current = undefined;
   });
 
+  // 【補足】読み込み結果にワークスペースが無い場合は、アクティブなワークスペースを維持すること。
   it('keeps the active workspace when a session load omits one', () => {
     const setRestoreSessionContext = vi.fn();
     const { actions } = createActionsHarness({
@@ -4605,6 +4885,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】接続のコンテキストが無い場合、standalone セッションは standalone コンテキストで再読み込みすること。
   it('reloads a standalone session with the standalone context when the connection context is missing', () => {
     const standalone = createMockSession('standalone-a');
     Object.assign(standalone, {
@@ -4639,6 +4920,7 @@ describe('createDaemonSessionActions', () => {
     pendingSessionLoadRef.current = undefined;
   });
 
+  // 【補足】ワークスペースセッションはワークスペースの再読み込みコンテキストを維持すること。
   it('keeps the workspace reload context for a workspace session', () => {
     const workspace = createMockSession('session-a');
     workspace.workspaceCwd = '/work/a';
@@ -4668,6 +4950,7 @@ describe('createDaemonSessionActions', () => {
     pendingSessionLoadRef.current = undefined;
   });
 
+  // 【補足】現在の standalone セッションをコンテキスト無しで読み込む場合は standalone コンテキストにフォールバックすること。
   it('falls back to the standalone context for a contextless load of the current standalone session', () => {
     const standalone = createMockSession('standalone-a');
     Object.assign(standalone, {
@@ -4697,6 +4980,7 @@ describe('createDaemonSessionActions', () => {
     pendingSessionLoadRef.current = undefined;
   });
 
+  // 【補足】接続失敗後は既定の standalone コンテキストを使うこと。
   it('uses the default standalone context after a failed connection', () => {
     const setRestoreSessionContext = vi.fn();
     const { actions, getConnection } = createActionsHarness({
@@ -4723,6 +5007,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】失敗した読み込み先のワークスペースを、次の切り替えで引き継がないこと。
   it('does not inherit a failed load target workspace on the next switch', async () => {
     const existingSession = createMockSession('session-a');
     existingSession.workspaceCwd = '/work/a';
@@ -4755,6 +5040,7 @@ describe('createDaemonSessionActions', () => {
 
     await expect(first).rejects.toThrow('load failed');
     // The failed target stays visible for the error state...
+    // 失敗した切り替え先はエラー表示のために画面に残る…
     expect(getConnection()).toMatchObject({
       sessionId: 'session-b',
       workspaceCwd: '/work/b',
@@ -4762,10 +5048,12 @@ describe('createDaemonSessionActions', () => {
     });
 
     // ...but the next workspace-less switch must not inherit it.
+    // …しかし、次のワークスペース無しの切り替えがそれを引き継いではならない。
     void actions.loadSession('session-c');
     expect(setRestoreSessionContext).toHaveBeenLastCalledWith(undefined);
   });
 
+  // 【補足】置き換えられた（superseded）読み込みの失敗で、ワークスペースを巻き戻さないこと。
   it('does not roll back the workspace for a superseded load', async () => {
     const existingSession = createMockSession('session-a');
     existingSession.workspaceCwd = '/work/a';
@@ -4786,6 +5074,7 @@ describe('createDaemonSessionActions', () => {
 
     // The first load was superseded; its rejection must not roll the
     // workspace back over the second load's connecting state.
+    // 最初の読み込みは置き換えられた。その拒否（失敗）で、2 回目の読み込みの接続中状態の上にワークスペースを巻き戻してはならない。
     await expect(first).rejects.toMatchObject({ name: 'AbortError' });
     expect(getConnection()).toMatchObject({
       status: 'connecting',
@@ -4800,6 +5089,7 @@ describe('createDaemonSessionActions', () => {
     await second;
   });
 
+  // 【補足】セッション再開（resume）時にワークスペースを引き継ぐこと。
   it('forwards the workspace when resuming a session', () => {
     const setRestoreSessionContext = vi.fn();
     const { actions } = createActionsHarness({
@@ -4817,6 +5107,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】切り替えに失敗したら、トランスクリプト読み込み中の表示を解除すること。
   it('clears transcript loading when a session switch fails', async () => {
     vi.useFakeTimers();
     try {
@@ -4838,6 +5129,7 @@ describe('createDaemonSessionActions', () => {
       });
 
       // Split the boundary so a shorter watchdog cannot pass this test.
+      // 境界をまたいで確認し、より短い watchdog ではこのテストが通らないようにしている。
       let settledEarly = false;
       void loadPromise.catch(() => {
         settledEarly = true;
@@ -4860,6 +5152,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】ここから attachSession（既存セッションへの接続）関連。参照と接続が一致しなければ detached セッションを作る。
   it('creates a detached session when the ref and connection do not match', async () => {
     const existingSession = createMockSession('session-a');
     const nextSession = createMockSession('session-b');
@@ -4876,6 +5169,7 @@ describe('createDaemonSessionActions', () => {
     expect(createDetachedSession).toHaveBeenCalledOnce();
   });
 
+  // 【補足】attach 用の読み込みを開始し、attach nonce（再接続トリガー用の連番）を増やすこと。
   it('starts an attach session load and bumps the attach nonce', async () => {
     const session = createMockSession('session-a');
     const setAttachSessionNonce = vi.fn();
@@ -4902,6 +5196,7 @@ describe('createDaemonSessionActions', () => {
     await expect(attachPromise).resolves.toBeUndefined();
   });
 
+  // 【補足】attach のタイムアウトは attach 失敗として通知すること。
   it('reports attach timeouts as attach session failures', async () => {
     vi.useFakeTimers();
     try {
@@ -4927,6 +5222,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】セッションが無いときの attachSession は拒否する。
   it('rejects attachSession when no session exists', async () => {
     const { actions } = createActionsHarness();
 
@@ -4935,6 +5231,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】ここからワークフロータスク（getTasks 等）関連。ワークフロータスクの読み込みは明示的な adapter アクション経由でのみ行う。
   it('keeps workflow task loading behind an explicit adapter action', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({ session });
@@ -4952,6 +5249,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.workflowTasks).toHaveBeenCalledOnce();
   });
 
+  // 【補足】getTasks の失敗は既定で通知する。
   it('reports getTasks failures by default', async () => {
     const session = createMockSession('session-a');
     const addNotice = vi.fn((notice) => notice);
@@ -4969,6 +5267,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】silent 指定かつ一時的な失敗なら通知を抑止する。
   it('suppresses notices for silent transient getTasks failures', async () => {
     const session = createMockSession('session-a');
     const addNotice = vi.fn((notice) => notice);
@@ -4982,6 +5281,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】タイムアウト・ネットワークエラーなどの各種メッセージで、一時的失敗として抑止されることを確認する。
   it.each(['Request timed out', 'Network error', 'NetworkError'])(
     'suppresses notices for silent %s getTasks failures',
     async (message) => {
@@ -4996,6 +5296,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】再試行可能な HTTP ステータス（500/408/429）も一時的失敗として抑止する。
   it.each([500, 408, 429])(
     'suppresses notices for silent retryable HTTP %i getTasks failures',
     async (status) => {
@@ -5014,6 +5315,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】中断（abort）による失敗も通知しない。
   it('suppresses notices for silent abort getTasks failures', async () => {
     const session = createMockSession('session-a');
     const addNotice = vi.fn((notice) => notice);
@@ -5029,6 +5331,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】silent でも hard な HTTP 失敗は 1 回だけ通知する。
   it('reports silent hard HTTP getTasks failures once', async () => {
     const session = createMockSession('session-a');
     const addNotice = vi.fn((notice) => notice);
@@ -5051,6 +5354,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】silent の hard 失敗（HTTP 以外）も 1 回だけ通知する。
   it('reports silent hard getTasks failures once', async () => {
     const session = createMockSession('session-a');
     const addNotice = vi.fn((notice) => notice);
@@ -5074,6 +5378,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】セッションクリアで、hard 失敗の重複排除記録をリセットする。
   it('resets silent hard getTasks failure dedupe when clearing the session', async () => {
     const sessionA = createMockSession('session-a');
     const sessionB = createMockSession('session-b');
@@ -5100,6 +5405,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】セッションが無いときの getTasks は notice 無しで reject する。
   it('rejects getTasks silently when no session exists', async () => {
     const addNotice = vi.fn();
     const { actions } = createActionsHarness({ addNotice });
@@ -5110,6 +5416,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】保存済みワークフローを、セッションのワークフローアクション経由で開始する。
   it('starts a saved workflow through the session workflow action', async () => {
     const session = createMockSession('session-a');
     session.client.sessionWorkflowTaskAction.mockResolvedValueOnce({
@@ -5132,6 +5439,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】保存済みワークフロー定義を読み込み、エンベロープ（{ v, ... } の包み）を外して返す。
   it('reads a saved workflow definition and unwraps the envelope', async () => {
     const session = createMockSession('session-a');
     const workflow = {
@@ -5157,6 +5465,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.savedWorkflow).toHaveBeenCalledWith('deep-review');
   });
 
+  // 【補足】セッション切り替え後に届いた古いワークフロー制御の失敗は通知しない。
   it('suppresses a stale workflow-control failure after switching sessions', async () => {
     const sessionA = createMockSession('session-a');
     const sessionB = createMockSession('session-b');
@@ -5176,6 +5485,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】同様に、古い保存済みワークフロー操作の失敗も通知しない。
   it('suppresses a stale saved-workflow failure after switching sessions', async () => {
     const sessionA = createMockSession('session-a');
     const sessionB = createMockSession('session-b');
@@ -5197,6 +5507,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッションクリア時は、実行中のプロンプトを中断し、保留中の読み込みを reject すること。
   it('aborts active prompts and rejects pending session loads when clearing', async () => {
     const controller = new AbortController();
     const session = createMockSession('session-a');
@@ -5229,6 +5540,7 @@ describe('createDaemonSessionActions', () => {
     expect(pendingSessionLoadRef.current).toBeUndefined();
   });
 
+  // 【補足】セッションに Pull Request を紐づける bindSessionPr アクションのテスト。
   describe('bindSessionPr', () => {
     const pr = {
       number: 16865,
@@ -5236,6 +5548,7 @@ describe('createDaemonSessionActions', () => {
       state: 'open' as const,
     };
 
+    // 【補足】セッションのメタデータ更新経由で紐づけ、その結果を返すこと。
     it('binds through the session metadata update and returns the result', async () => {
       const result = { prs: [pr] };
       const session = {
@@ -5247,6 +5560,7 @@ describe('createDaemonSessionActions', () => {
       expect(session.updateMetadata).toHaveBeenCalledWith({ pr });
     });
 
+    // 【補足】失敗時は bind_session_pr の notice を出してから例外を再送出（rethrow）すること。
     it('dispatches a bind_session_pr notice and rethrows on failure', async () => {
       const addNotice = vi.fn();
       const session = {
@@ -5266,6 +5580,7 @@ describe('createDaemonSessionActions', () => {
       );
     });
 
+    // 【補足】接続中のセッションが無ければ notice 付きで失敗すること。
     it('fails with a notice when no session is connected', async () => {
       const addNotice = vi.fn();
       const { actions } = createActionsHarness({ addNotice });
@@ -5278,6 +5593,8 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】continueSession（中断されたプロンプトの続きを実行する）アクションのテスト。
+  // connection() は「中断されたプロンプトがあり continue 可能」という回復情報を持つ接続状態を作る。
   describe('continueSession', () => {
     function connection(): DaemonConnectionState {
       return {
@@ -5291,6 +5608,7 @@ describe('createDaemonSessionActions', () => {
       };
     }
 
+    // 【補足】続行ターンは新しいユーザーメッセージを追加せずに、受理されたターンとして追跡されること。
     it('tracks the admitted turn without appending a user message', async () => {
       const session = createMockSession('session-a');
       const restartEventStream = vi.fn();
@@ -5339,6 +5657,7 @@ describe('createDaemonSessionActions', () => {
       expect(setPromptStatus).toHaveBeenLastCalledWith('idle');
     });
 
+    // 【補足】受理応答より先に終端イベントが届いた場合も、そのイベントを消費して正しく完了すること。
     it('consumes a terminal event that arrives before admission returns', async () => {
       const session = createMockSession('session-a');
       const { actions, activePromptsRef, settledPromptsRef } =
@@ -5369,6 +5688,7 @@ describe('createDaemonSessionActions', () => {
       expect(activePromptsRef.current.size).toBe(0);
     });
 
+    // 【補足】受理待ちの間のダブルクリック（二重実行）を拒否すること。
     it('rejects a double click while admission is pending', async () => {
       const session = createMockSession('session-a');
       const admission = createDeferred<DaemonContinueSessionResult>();
@@ -5387,6 +5707,7 @@ describe('createDaemonSessionActions', () => {
       await first;
     });
 
+    // 【補足】回復状態が続行不可（各種状態）のときは送信しないこと。
     it.each([
       'active',
       'unsupported',
@@ -5414,6 +5735,7 @@ describe('createDaemonSessionActions', () => {
       expect(session.continueSession).not.toHaveBeenCalled();
     });
 
+    // 【補足】キャンセルは通常の cancel アクションを通して settle すること。
     it('settles cancellation through the normal cancel action', async () => {
       const session = createMockSession('session-a');
       const { actions, activePromptsRef, store } = createActionsHarness({
@@ -5437,6 +5759,7 @@ describe('createDaemonSessionActions', () => {
       });
     });
 
+    // 【補足】確定的な拒否を受けたら、再送信せずに回復情報を再取得すること。
     it('refreshes a definite rejection without resubmitting', async () => {
       const session = createMockSession('session-a');
       session.continueSession.mockRejectedValueOnce(
@@ -5457,6 +5780,7 @@ describe('createDaemonSessionActions', () => {
       expect(getConnection().context?.recovery?.canContinue).toBe(false);
     });
 
+    // 【補足】終端イベント無しでキャンセルを繰り返しても、回復状態が元に戻ること。
     it('restores recovery after repeated cancellations without terminal events', async () => {
       const session = createMockSession('session-a');
       session.continueSession.mockImplementation(
@@ -5487,6 +5811,7 @@ describe('createDaemonSessionActions', () => {
       expect(store.appendLocalUserMessage).not.toHaveBeenCalled();
     });
 
+    // 【補足】キャンセルの結果が failed/owner-replaced などの場合は回復情報を再取得しないこと。
     it.each(['failed', 'owner-replaced', 'new-active', 'idle'] as const)(
       'does not refresh recovery for a %s cancellation',
       async (mode) => {
@@ -5523,6 +5848,7 @@ describe('createDaemonSessionActions', () => {
       },
     );
 
+    // 【補足】回復情報の読み込み中に、キャンセル処理を開いたまま待たせないこと。
     it('does not hold cancellation open while recovery is loading', async () => {
       const session = createMockSession('session-a');
       const refreshed = createDeferred<DaemonSessionContextStatus>();
@@ -5548,6 +5874,7 @@ describe('createDaemonSessionActions', () => {
       );
     });
 
+    // 【補足】承認モードの変更が保留中でも、拒否後の回復情報を再取得すること。
     it('refreshes rejection recovery while an approval change is pending', async () => {
       const session = createMockSession('session-a');
       const refreshed = createDeferred<DaemonSessionContextStatus>();
@@ -5584,6 +5911,7 @@ describe('createDaemonSessionActions', () => {
       expect(getConnection().context?.recovery?.canContinue).toBe(true);
     });
 
+    // 【補足】受理結果が不明なときは、サーバーイベントか再読み込みが来るまで続行を無効のままにすること（二重実行防止）。
     it('keeps unknown admission disabled until server events or reload', async () => {
       const session = createMockSession('session-a');
       session.continueSession.mockRejectedValueOnce(
@@ -5606,6 +5934,7 @@ describe('createDaemonSessionActions', () => {
       expect(getConnection().context?.recovery?.canContinue).toBe(false);
     });
 
+    // 【補足】受理が遅れて完了しても、明示的に読み込んだセッションを変更しないこと。
     it.each(['session-a', 'session-b'])(
       'does not change explicitly loaded %s when admission finishes late',
       async (nextSessionId) => {
@@ -5653,6 +5982,7 @@ describe('createDaemonSessionActions', () => {
       },
     );
 
+    // 【補足】同一セッションへの自動再接続の後に受理された場合も、そのターンを追跡すること。
     it('tracks an admission accepted after automatic same-session reattach', async () => {
       const session = createMockSession('session-a');
       const admission = createDeferred<DaemonContinueSessionResult>();
@@ -5692,6 +6022,7 @@ describe('createDaemonSessionActions', () => {
       expect(setPromptStatus).toHaveBeenLastCalledWith('idle');
     });
 
+    // 【補足】確定的な拒否後の回復情報の再取得を、再接続後のセッション経由で行うこと。
     it('refreshes definite rejection through the reattached session', async () => {
       const session = createMockSession('session-a');
       const admission = createDeferred<DaemonContinueSessionResult>();
@@ -5716,6 +6047,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】プロンプト受理後にイベントストリーム（SSE）を張り直すこと。新しいターンのイベントを確実に受け取るため。
   it('restarts the event stream after prompt admission', async () => {
     const restartEventStream = vi.fn();
     const onAdmissionStarted = vi.fn();
@@ -5735,6 +6067,7 @@ describe('createDaemonSessionActions', () => {
     await expect(prompt).resolves.toEqual({ stopReason: 'cancelled' });
   });
 
+  // 【補足】ローカルのガード（事前チェック）が通ってから受理を開始すること。
   it('starts admission only after local prompt guards pass', async () => {
     const onAdmissionStarted = vi.fn();
     const session = createMockSession('session-a');
@@ -5753,6 +6086,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】ここから Goal（セッションの目標）関連。正となる（authoritative）Goal をセッションクライアント経由で読み書きすること。
   it('reads and controls the authoritative Goal through the session client', async () => {
     const session = createMockSession('session-a');
     const snapshot = {
@@ -5776,6 +6110,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState).toBe(snapshot);
   });
 
+  // 【補足】遅れて返った Goal 応答で、現在のリビジョン（revision）を巻き戻さないこと。
   it('does not let delayed Goal responses regress the current revision', async () => {
     const session = createMockSession('session-a');
     const current = {
@@ -5819,6 +6154,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState).toBe(current);
   });
 
+  // 【補足】帯域外（SSE 以外の経路）で届いた Goal スナップショットは、接続中のセッションにだけ適用すること。
   it('installs an out-of-band Goal snapshot for the attached session only', () => {
     const session = createMockSession('session-a');
     const active: GoalSnapshotV2 = {
@@ -5848,6 +6184,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState).toBe(active);
 
     // Reconciled like any other snapshot, so a stale one cannot regress it.
+    // 他のスナップショットと同じく照合（reconcile）されるので、古いものが状態を巻き戻すことはない。
     actions.applyGoalSnapshot('session-a', {
       ...active,
       goal: { ...active.goal!, revision: 2 },
@@ -5855,10 +6192,13 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState).toBe(active);
   });
 
+  // 【補足】古い「Goal 無し（null）」の読み取り結果で、その間に作られた Goal を消さないこと。
   it('does not let a stale bare-null Goal read wipe a Goal created meanwhile', async () => {
     // The daemon answered the read while the session was goal-less, so the
     // response carries no `clearedGoal` tombstone. Reconciling it against the
     // goal created while it was in flight would clear that goal outright.
+    // daemon は Goal が無い状態で読み取りに応答したため、応答に clearedGoal の墓標（tombstone: 削除済みを示す印）が無い。
+    // これを読み取り中に作られた Goal と照合すると、その Goal をそのまま消してしまう。
     const session = createMockSession('session-a');
     let resolveRead:
       | ((value: { snapshot: GoalSnapshotV2 }) => void)
@@ -5900,9 +6240,11 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState).toBe(created);
   });
 
+  // 【補足】読み取り中に何も変化していなければ、null の結果を観測した Goal に適用する（消してよい）。
   it('applies a bare-null Goal read to the Goal it observed', async () => {
     // Same shape, but nothing changed while the read was in flight: an older
     // daemon that clears without a tombstone must still clear the UI.
+    // 同じ形だが、読み取り中に何も変わっていないケース。墓標無しで消去する古い daemon でも、UI は消去されなければならない。
     const session = createMockSession('session-a');
     const active: GoalSnapshotV2 = {
       v: 2,
@@ -5936,6 +6278,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().goalState?.goal).toBeNull();
   });
 
+  // 【補足】ここからアタッチメント（画像・ファイル）のアップロード関連。画像は base64 で埋め込まずにアップロードし、参照（attachmentId）で送ること。
   it('uploads prompt images and submits attachment references instead of base64', async () => {
     const onAdmissionStarted = vi.fn();
     const session = createMockSession('session-a');
@@ -5982,6 +6325,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】スラッシュコマンドが捨てるアタッチメントはアップロードしない（無駄な転送を防ぐ）。
   it('does not upload attachments discarded by slash commands', async () => {
     const session = createMockSession('session-a');
     const { actions, store } = createActionsHarness({
@@ -6017,6 +6361,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】組み込みコマンドの別名（alias）でも同様にアップロードしない。
   it('does not upload attachments for built-in command aliases', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6045,6 +6390,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】大文字小文字が違って解決できないコマンドでは、アタッチメントを保持する（アップロードする）。
   it.each(['/Compress', '/SUMMARIZE'])(
     'keeps attachments for unresolved wrong-case command %s',
     async (text) => {
@@ -6072,6 +6418,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】あるコマンドの別名より、別コマンドの正式名（primary name）を優先して判定すること。
   it('prefers a primary command name over another command alias', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6099,6 +6446,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.uploadAttachment).toHaveBeenCalledOnce();
   });
 
+  // 【補足】スラッシュの後に空白がある組み込みコマンドも認識すること。
   it('recognizes built-in commands with whitespace after the slash', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6123,6 +6471,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.uploadAttachment).not.toHaveBeenCalled();
   });
 
+  // 【補足】コマンド情報の読み込み前は、不明なスラッシュコマンドのアタッチメントをアップロードしない（判定できないため保留）。
   it('does not upload an unknown slash command before command metadata loads', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6147,6 +6496,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.uploadAttachment).not.toHaveBeenCalled();
   });
 
+  // 【補足】コマンド情報の読み込み前は、スラッシュコマンド付き送信のアップロードを行わない。
   it('does not upload a slash command before command metadata loads', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6170,6 +6520,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.uploadAttachment).not.toHaveBeenCalled();
   });
 
+  // 【補足】コマンドではないスラッシュ始まりの入力（パスなど）では通常どおりアップロードすること。
   it.each([
     '// stack trace from prod',
     '/* crash note */',
@@ -6210,6 +6561,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】コマンド情報の読み込み後なら、不明なコマンドのアタッチメントはアップロードすること。
   it('uploads attachments for unknown commands after metadata loads', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6234,6 +6586,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.uploadAttachment).toHaveBeenCalledOnce();
   });
 
+  // 【補足】スキルのアタッチメントは、カタログが既知/空/不明のいずれでも維持されること。
   it.each(['known', 'empty', 'unknown'] as const)(
     'skill attachments survive %s catalog',
     async (catalog) => {
@@ -6282,6 +6635,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】通常のテキストは、sendPrompt/submitPrompt が非同期処理に入る（yield する）前に同期的に追加されること。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'appends ordinary text synchronously before %s yields',
     async (method) => {
@@ -6300,6 +6654,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】コマンド判定が終わった後でセッションが変わっていたら送信を拒否すること。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'rejects %s if the session changes after command classification resolves',
     async (method) => {
@@ -6332,6 +6687,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】アタッチメントを判定できない場合は、アップロードも送信もしないこと。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'does not upload or submit when %s cannot classify attachments',
     async (method) => {
@@ -6351,6 +6707,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】キャンセルすると、保留中のコマンド判定をすぐに settle させること（待ち続けない）。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'cancelling %s settles a pending command classification immediately',
     async (method) => {
@@ -6374,6 +6731,7 @@ describe('createDaemonSessionActions', () => {
         },
       );
       // Let the submission reach the pending classification read.
+      // 送信処理が、保留中のコマンド判定の読み取りまで進むのを待つ。
       for (let tick = 0; tick < 5; tick++) await Promise.resolve();
       if (method === 'sendPrompt') {
         await actions.cancel();
@@ -6382,6 +6740,7 @@ describe('createDaemonSessionActions', () => {
       }
       for (let tick = 0; tick < 20; tick++) await Promise.resolve();
       // The read never settles, so only the abort race can end the wait.
+      // 読み取りは決して完了しないので、待ちを終わらせられるのは中断（abort）との競合だけである。
       expect(settled).toBe(true);
       const outcome = await submission.catch((error: unknown) => error);
       if (method === 'sendPrompt') {
@@ -6392,6 +6751,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】アタッチメント判定が置き換え前の古いセッションに属する場合は拒否すること。
   it.each(['sendPrompt', 'submitPrompt'] as const)(
     'rejects %s when attachment classification belongs to a replaced session',
     async (method) => {
@@ -6429,6 +6789,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】スキルのスラッシュコマンドが使うアタッチメントはアップロードすること。
   it('uploads attachments used by skill slash commands', async () => {
     const session = createMockSession('session-a');
     const { actions, store } = createActionsHarness({
@@ -6476,6 +6837,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】各種コマンドのアタッチメントを sendPrompt 経路で判定することを確認する。
   it.each([
     ['skill-dir-command', true],
     ['builtin-command', false],
@@ -6529,6 +6891,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】テキストファイルもアップロードし、参照として送信すること。
   it('uploads text attachments and submits attachment references', async () => {
     const session = createMockSession('session-a');
     const { actions, store } = createActionsHarness({
@@ -6588,6 +6951,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】任意のファイルは文字列にデコードせずバイト列のままアップロードすること（バイナリ破損防止）。
   it('uploads arbitrary file bytes without text decoding', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6634,6 +6998,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】画像タイプのファイルには、対応するアップロード済み参照を使うこと。
   it('uses the matching uploaded reference for image-typed files', async () => {
     const session = createMockSession('session-a');
     session.uploadAttachment
@@ -6687,6 +7052,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】daemon が重複排除して付け直したアタッチメント名を、プロンプト中のトークンに使うこと。
   it('uses the daemon-deduplicated attachment name in the prompt token', async () => {
     const session = createMockSession('session-a');
     session.uploadAttachment.mockResolvedValueOnce({
@@ -6730,6 +7096,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】具体的な MIME タイプが無い画像はアップロードせずインラインのまま送ること。
   it('keeps images without a concrete mime type inline instead of uploading', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6753,6 +7120,8 @@ describe('createDaemonSessionActions', () => {
     // The attachment route matches concrete image types only; uploading a literal
     // image/* Content-Type 400s, so such images must stay inline (untyped,
     // matching the legacy shape).
+    // アタッチメントのルートは具体的な画像タイプのみを受け付ける。image/* という Content-Type そのものをアップロードすると 400 になるため、
+    // そうした画像はインラインのまま（型無し、従来の形式と同じ）にする必要がある。
     expect(session.uploadAttachment).not.toHaveBeenCalled();
     expect(session.submitPrompt).toHaveBeenCalledWith({
       eventDetailMode: 'full',
@@ -6763,6 +7132,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】アップロードに失敗したら、受理開始（onAdmissionStarted）を通知しないこと。
   it('does not mark admission started when attachment upload fails', async () => {
     const onAdmissionStarted = vi.fn();
     const session = createMockSession('session-a');
@@ -6792,6 +7162,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】チャンクアップロードが 404 を返した後は、画像をインライン化して送信したりもしないこと。
   it('does not inline or admit an image after a negotiated chunk upload returns 404', async () => {
     const session = createMockSession('session-a');
     const failure = new DaemonAttachmentUploadError(
@@ -6824,6 +7195,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.uploadAttachment).toHaveBeenCalledOnce();
   });
 
+  // 【補足】アタッチメント用ルートが無い（古い daemon）場合はインラインの画像データにフォールバックすること。
   it('falls back to inline image data when the attachment route is unavailable', async () => {
     const session = createMockSession('session-a');
     session.uploadAttachment.mockRejectedValueOnce(
@@ -6856,6 +7228,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】アップロード非対応なら空ファイルを送信しないこと。
   it('does not submit empty files when attachment upload is unsupported', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({
@@ -6887,6 +7260,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】アタッチメント用ルートが無い場合も空ファイルを送信しないこと。
   it('does not submit empty files when the attachment route is unavailable', async () => {
     const session = createMockSession('session-a');
     session.uploadAttachment.mockRejectedValueOnce(
@@ -6921,6 +7295,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】あるアップロードが失敗したら、成功済みのアップロードを削除すること（孤立データを残さない）。
   it('removes successful attachment uploads when another upload fails', async () => {
     const session = createMockSession('session-a');
     session.uploadAttachment
@@ -6977,6 +7352,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】受理が拒否されたら、アップロード済みアタッチメントを削除すること。
   it('removes uploaded attachments when prompt admission is rejected', async () => {
     const session = createMockSession('session-a');
     session.submitPrompt.mockRejectedValueOnce(
@@ -7011,6 +7387,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】standalone の作業ディレクトリに関する受理失敗を、standalone 状態として公開すること。
   it('publishes standalone working-directory admission failures', async () => {
     const session = createMockSession('standalone-a');
     session.submitPrompt.mockRejectedValueOnce(
@@ -7040,6 +7417,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】standalone の作業ディレクトリのシェル失敗も同様に公開すること。
   it('publishes standalone working-directory shell failures', async () => {
     const session = createMockSession('standalone-shell');
     session.shellCommand.mockRejectedValueOnce(
@@ -7069,6 +7447,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】ワークスペースの受理失敗は standalone 状態として公開しないこと。
   it('does not publish workspace prompt admission failures as standalone state', async () => {
     const session = createMockSession('workspace-a');
     session.submitPrompt.mockRejectedValueOnce(
@@ -7095,6 +7474,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().standaloneSession).toBeUndefined();
   });
 
+  // 【補足】受理結果が不明な（届いたか分からない）場合は、アップロード済みを消さずに残すこと。
   it('keeps uploaded attachments when prompt admission is uncertain', async () => {
     const session = createMockSession('session-a');
     session.submitPrompt.mockRejectedValueOnce(new TypeError('fetch failed'));
@@ -7121,6 +7501,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.removeAttachment).not.toHaveBeenCalled();
   });
 
+  // 【補足】受理前にキャンセルされたら、アップロード済みを削除すること。
   it('removes uploaded attachments when cancelled before prompt admission', async () => {
     const upload = createDeferred<{
       type: 'image';
@@ -7162,6 +7543,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】受理後に保留中のプロンプトが削除されたら、そのアップロードも削除すること。
   it('removes uploaded attachments when an admitted pending prompt is removed', async () => {
     const controller = new AbortController();
     const session = createMockSession('session-a');
@@ -7203,6 +7585,7 @@ describe('createDaemonSessionActions', () => {
     expect(onPromptRemoved).toHaveBeenCalledWith(session, 'prompt-1');
   });
 
+  // 【補足】アップロード応答待ちの間にキャンセルされたキュー内プロンプトは受理させないこと。
   it('does not admit a queued prompt cancelled while its upload response was in flight', async () => {
     const upload = createDeferred<{
       type: 'image';
@@ -7248,6 +7631,7 @@ describe('createDaemonSessionActions', () => {
     expect(store.appendLocalUserMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】受理済みのプロンプトが既に実行開始していれば、アップロードを残すこと。
   it('keeps uploaded attachments when the admitted prompt already started', async () => {
     const controller = new AbortController();
     const session = createMockSession('session-a');
@@ -7280,6 +7664,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.removeAttachment).not.toHaveBeenCalled();
   });
 
+  // 【補足】古い daemon ではプロンプト画像をインラインのまま送ること。
   it('keeps prompt images inline for an older daemon', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({ session });
@@ -7302,6 +7687,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】セッション切り替え後に孤立したアップロードを、元のセッションから削除すること。
   it('removes an orphaned upload from its original session after a switch', async () => {
     const session = createMockSession('session-current', 'client-current');
     const { actions } = createActionsHarness({ session });
@@ -7317,6 +7703,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】アクティブなセッションがクリアされた後も、孤立したアップロードを削除すること。
   it('removes an orphaned upload after the active session is cleared', async () => {
     const session = createMockSession('session-old', 'client-old');
     const { actions, sessionRef } = createActionsHarness({ session });
@@ -7334,6 +7721,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】古いアタッチメントの削除には、対象セッションの clientId を使うこと。
   it('uses the target session client id when removing an old attachment', async () => {
     vi.stubGlobal('window', {
       sessionStorage: {
@@ -7358,9 +7746,12 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】clientId が失効していたら、clientId 無しでセッション間の削除を再試行すること。
   it('retries cross-session attachment removal without the client id when it is stale', async () => {
     // Detach unregisters the persisted client id on the daemon; the cleanup
     // must degrade to a no-clientId removal instead of orphaning the media.
+    // detach すると daemon 上で永続化された clientId の登録が解除される。後片付けはメディアを孤立させずに、
+    // clientId 無しの削除へ切り替えて（劣化させて）行わなければならない。
     vi.stubGlobal('window', {
       sessionStorage: {
         getItem: vi.fn(() => 'client-old'),
@@ -7401,6 +7792,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】関係のないエラーでは、セッション間の削除を再試行しないこと。
   it('does not retry unrelated cross-session attachment removal errors', async () => {
     vi.stubGlobal('window', {
       sessionStorage: {
@@ -7428,6 +7820,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】アクティブなセッションクライアント経由でアタッチメント一覧を取得すること。
   it('lists attachments through the active session client', async () => {
     const session = createMockSession('session-current', 'client-current');
     session.listAttachments = vi.fn(async () => [
@@ -7451,6 +7844,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.listAttachments).toHaveBeenCalledOnce();
   });
 
+  // 【補足】セッションが無いときの一覧取得は notice 無しで reject すること。
   it('rejects listing attachments without a notice when no session exists', async () => {
     const addNotice = vi.fn();
     const { actions } = createActionsHarness({ addNotice });
@@ -7461,6 +7855,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】アップロード時のファイル名を決める際、画像の MIME パラメータ（; charset= 等）を正規化すること。
   it('normalizes image MIME parameters when naming an uploaded attachment', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({ session });
@@ -7478,6 +7873,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】ファイルは元の名前と MIME タイプのままアップロードすること。
   it('uploads a file attachment with its original name and MIME type', async () => {
     const session = createMockSession('session-a');
     const { actions } = createActionsHarness({ session });
@@ -7497,6 +7893,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】アクティブなセッションが変わった後はアップロードしないこと。
   it('does not upload an attachment after the active session changes', async () => {
     const session = createMockSession('session-b');
     const { actions } = createActionsHarness({ session });
@@ -7514,6 +7911,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.uploadAttachment).not.toHaveBeenCalled();
   });
 
+  // 【補足】受理されたプロンプトが古い（stale）ものなら、イベントストリームを張り直さないこと。
   it('does not restart the event stream when the admitted prompt is stale', async () => {
     const restartEventStream = vi.fn();
     const session = createMockSession('session-a');
@@ -7532,6 +7930,7 @@ describe('createDaemonSessionActions', () => {
     expect(restartEventStream).not.toHaveBeenCalled();
   });
 
+  // 【補足】ここから branch/チェックポイント関連。分岐点が無効（409）の場合は汎用 notice を出さずに再送出すること。
   it('rethrows a stale branch point error without a generic notice', async () => {
     const session = createMockSession('session-a');
     const addNotice = vi.fn((notice) => notice);
@@ -7546,6 +7945,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】worktree 関連のエラーコードごとに、汎用 notice の件数が期待どおりであることを確認する。
   it.each([
     ['branch_worktree_activation_failed', 0],
     ['branch_worktree_outcome_unknown', 1],
@@ -7569,6 +7969,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】遅延したチェックポイント読み込みが公開後に拒否されても、過負荷のコードを保つこと。
   it('preserves overload coding when deferred checkpoint load is refused after publication', async () => {
     const addNotice = vi.fn();
     const session = createMockSession('source-session');
@@ -7622,6 +8023,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】中断された遅延チェックポイント切り替えは「未完了」として報告すること。
   it('reports an aborted deferred checkpoint switch as incomplete', async () => {
     const addNotice = vi.fn();
     const session = createMockSession('source-session');
@@ -7652,7 +8054,9 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】新規セッションの読み込み（load/resume 等）が過負荷で失敗したときの notice のテスト。
   describe('fresh-session load overload notices', () => {
+    // 【補足】各操作（$operation）について、過負荷のコードが保たれることを確認する。
     it.each([
       {
         method: 'loadSession',
@@ -7704,6 +8108,7 @@ describe('createDaemonSessionActions', () => {
     );
   });
 
+  // 【補足】branch の期限は SDK に任せ、アクション側で 30 秒の追加タイムアウトを付けないこと。
   it('lets the SDK own the branch deadline instead of adding a 30s action timeout', async () => {
     vi.useFakeTimers();
     try {
@@ -7752,6 +8157,7 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】遅れて返った branch 結果で、より新しい遷移を上書きしないこと。
   it('does not let a late branch result supersede newer navigation', async () => {
     const session = createMockSession('session-a');
     const branchResult = createDeferred<{
@@ -7786,6 +8192,7 @@ describe('createDaemonSessionActions', () => {
     await expect(newerLoad).resolves.toBeUndefined();
   });
 
+  // 【補足】ここから mid-turn メッセージ関連。安定 ID（stable id）付きの受理が曖昧な失敗をした場合、照合（reconciliation）のために情報を保つこと。
   it('preserves ambiguous stable-id admission failures for reconciliation', async () => {
     const onAdmissionStarted = vi.fn();
     const session = {
@@ -7806,12 +8213,15 @@ describe('createDaemonSessionActions', () => {
     // The stable id must reach the session client verbatim: the daemon's
     // messageId-keyed idempotency and the reconciliation rings never match
     // if this hop drops the option.
+    // 安定 ID はそのままの形でセッションクライアントに届かなければならない。この中継でオプションが落ちると、
+    // daemon の messageId をキーにした冪等性（idempotency）処理も照合用リングも一致しなくなる。
     expect(session.enqueueMidTurnMessage).toHaveBeenCalledWith('follow up', {
       eventDetailMode: 'full',
       messageId: 'stable-id',
     });
   });
 
+  // 【補足】daemon が返したアイドル拒否の理由（reason）を、アクション層を越えてそのまま伝えること。
   it('forwards the daemon idle rejection reason across the actions hop', async () => {
     const session = {
       ...createMockSession('session-a'),
@@ -7824,11 +8234,14 @@ describe('createDaemonSessionActions', () => {
     // The hook decides whether to resubmit on this field alone, and a
     // narrowing at this hop type-checks because the field is optional — it
     // would silently restore the race the reason exists to end.
+    // フック側はこのフィールドだけを見て再送するかを決める。このフィールドは optional なので、この中継で値を落としても
+    // 型チェックは通ってしまい、reason が防ぐはずだった競合を黙って復活させてしまう。
     await expect(
       actions.enqueueMidTurnMessage('follow up', { messageId: 'stable-id' }),
     ).resolves.toEqual({ accepted: false, reason: 'session_idle' });
   });
 
+  // 【補足】セッションが無いときは、安定 ID 付きの受理を開始済みとしないこと。
   it('does not mark a stable-id admission started without a session', async () => {
     const onAdmissionStarted = vi.fn();
     const { actions } = createActionsHarness();
@@ -7842,6 +8255,7 @@ describe('createDaemonSessionActions', () => {
     expect(onAdmissionStarted).not.toHaveBeenCalled();
   });
 
+  // 【補足】旧来の mid-turn 受理の失敗はベストエフォート（失敗しても例外を投げない）のままにすること。
   it('keeps legacy mid-turn admission failures best-effort', async () => {
     const session = {
       ...createMockSession('session-a'),
@@ -7856,9 +8270,11 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】getMidTurnMessages が失敗したら、例外を投げずに undefined を返すこと。
   it('resolves undefined when getMidTurnMessages fails instead of throwing', async () => {
     // Snapshot failure is unknown state. The caller must not infer that it is
     // safe to resend.
+    // スナップショットの失敗は「状態が不明」を意味する。呼び出し側はそれを「再送しても安全」と推測してはならない。
     const session = {
       ...createMockSession('session-a'),
       getMidTurnMessages: vi.fn().mockRejectedValue(new Error('daemon 500')),
@@ -7870,6 +8286,7 @@ describe('createDaemonSessionActions', () => {
     expect(addNotice).not.toHaveBeenCalled();
   });
 
+  // 【補足】現在のセッションに、キュー済みの mid-turn メッセージを今すぐ送るよう依頼すること。
   it('asks the current session to send its queued mid-turn messages now', async () => {
     const session = {
       ...createMockSession('session-a'),
@@ -7883,6 +8300,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.sendMidTurnMessagesNow).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】復元した行（メッセージ）を、その行自身のセッションに対して今すぐ送ること。
   it('sends a restored row now against its own session', async () => {
     const base = createMockSession('session-a', 'client-a');
     const sendMidTurnMessagesNow = vi.fn(async () => ({ requested: false }));
@@ -7902,6 +8320,7 @@ describe('createDaemonSessionActions', () => {
     expect(session.sendMidTurnMessagesNow).not.toHaveBeenCalled();
   });
 
+  // 【補足】その際、復元したセッションの永続化された clientId を使うこと。
   it('uses the restored session persisted client id to send its row now', async () => {
     vi.stubGlobal('window', {
       sessionStorage: { getItem: vi.fn(() => 'client-b') },
@@ -7925,12 +8344,14 @@ describe('createDaemonSessionActions', () => {
     }
   });
 
+  // 【補足】セッションが無ければ getMidTurnMessages は undefined を返すこと。
   it('resolves undefined from getMidTurnMessages when no session exists', async () => {
     const { actions } = createActionsHarness();
 
     await expect(actions.getMidTurnMessages()).resolves.toBeUndefined();
   });
 
+  // 【補足】ここからモデル/推論レベル/承認モード等の設定変更関連。遅れたモデル更新を、置き換え後の接続に適用しないこと。
   it('does not apply a late model update to a replacement attachment', async () => {
     const source = createMockSession('session-a', 'client-a');
     const target = createMockSession('session-a', 'client-b');
@@ -7965,6 +8386,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】daemon が確定した推論レベル（reasoning effort）を、プロバイダーのプレビュー有無にかかわらず適用すること。
   it.each([false, true])(
     'applies confirmed reasoning with a provider preview=%s',
     async (withProviders) => {
@@ -8009,6 +8431,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】自分自身の設定照合より前に、確定した推論レベルを適用すること（照合が遅延するか否かの両方）。
   it.each([
     ['ready', false],
     ['ready', true],
@@ -8059,6 +8482,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】実際の clearSession アクションを通して、接続の sessionContext を落とすこと。
   it('drops the connection session context through the real clearSession action', async () => {
     const session = createMockSession('session-a');
     const { actions, getConnection } = createActionsHarness({
@@ -8076,6 +8500,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().sessionId).toBeUndefined();
   });
 
+  // 【補足】clearSession がセッションだけを落とす指定なら、接続の sessionContext は残すこと。
   it('keeps the connection session context when clearSession drops only the session', async () => {
     const session = createMockSession('session-a');
     const { actions, getConnection } = createActionsHarness({
@@ -8093,6 +8518,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().sessionContext).toEqual({ kind: 'live' });
   });
 
+  // 【補足】推論設定の永続化待ちに入る前に、クリアを捕捉して印を付けること（待っている間のクリアを取りこぼさない）。
   it('captures and marks a clear before waiting for persisted reasoning', async () => {
     const session = createMockSession('session-a');
     const replacement = createMockSession('session-b');
@@ -8152,6 +8578,7 @@ describe('createDaemonSessionActions', () => {
     expect(activePromptsRef.current.size).toBe(1);
   });
 
+  // 【補足】既定値へのリセットが確定した場合、存在しない「Default」選択肢を作り出さずに受け入れること。
   it.each(['xhigh', 'none'])(
     'accepts a confirmed default reset to %s without inventing a Default option',
     async (defaultValue) => {
@@ -8190,6 +8617,7 @@ describe('createDaemonSessionActions', () => {
     },
   );
 
+  // 【補足】ライブ設定オプションで確認できない推論レベルは拒否すること。
   it('rejects a reasoning effort when live config options do not confirm it', async () => {
     const session = createMockSession('session-a');
     session.setConfigOption.mockResolvedValueOnce({
@@ -8212,6 +8640,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().reasoning).toBeUndefined();
   });
 
+  // 【補足】永続化が確認できなければ推論レベルを更新しないこと。
   it('does not update reasoning when persistence is not confirmed', async () => {
     const session = createMockSession('session-a');
     const rejectedPersistence = createDeferred<{
@@ -8245,6 +8674,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().models?.[0]?.reasoningPreview?.effort).toBe('low');
   });
 
+  // 【補足】コンテキストにモードが無くても Plan の 2 つのフィールドを保持し、Plan 終了確定時にポリシーをクリアすること。
   it('preserves both Plan fields when context omits modes and clears policy on a confirmed exit', async () => {
     const session = createMockSession('session-a');
     const { actions, getConnection } = createActionsHarness({
@@ -8274,6 +8704,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().planExecutionMode).toBeUndefined();
   });
 
+  // 【補足】古いコンテキスト読み取りが後から完了しても、選択済みの Plan 権限を保つこと。
   it('keeps the selected Plan permission when an older context read finishes later', async () => {
     const session = createMockSession('session-a');
     const staleContext = createDeferred<ReturnType<typeof contextStatus>>();
@@ -8313,6 +8744,7 @@ describe('createDaemonSessionActions', () => {
     expect(getConnection().planExecutionMode).toBeUndefined();
   });
 
+  // 【補足】遅れた承認モードの応答を、置き換え後の接続に適用しないこと。
   it('does not apply a late approval mode to a replacement attachment', async () => {
     const source = createMockSession('session-a', 'client-a');
     const target = createMockSession('session-a', 'client-b');
@@ -8352,6 +8784,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】遅れたコマンド一覧を、置き換え後の接続に適用しないこと。
   it('does not apply late commands to a replacement attachment', async () => {
     const source = createMockSession('session-a', 'client-a');
     const target = createMockSession('session-a', 'client-b');
@@ -8383,6 +8816,7 @@ describe('createDaemonSessionActions', () => {
     });
   });
 
+  // 【補足】遅れたコンテキストを、置き換え後の接続に適用しないこと。
   it('does not apply late context to a replacement attachment', async () => {
     const source = createMockSession('session-a', 'client-a');
     const target = createMockSession('session-a', 'client-b');
@@ -8421,7 +8855,9 @@ describe('createDaemonSessionActions', () => {
   });
 });
 
+// 【補足】rateAssistantTurn（アシスタントの回答への評価: 良い/悪い）のテスト。評価は daemon へのテレメトリ送信。
 describe('rateAssistantTurn', () => {
+  // 【補足】評価をセッションクライアントへ転送すること。
   it('forwards the mark to the session client', async () => {
     const session = createMockSession('session-a');
     const h = createActionsHarness({ session });
@@ -8431,6 +8867,7 @@ describe('rateAssistantTurn', () => {
     expect(session.rateSessionTurn).toHaveBeenCalledWith('prompt-1', 'up');
   });
 
+  // 【補足】ライブのセッションが無ければ何もしないこと。
   it('is a no-op without a live session', async () => {
     const h = createActionsHarness();
 
@@ -8439,6 +8876,7 @@ describe('rateAssistantTurn', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】送信失敗は握りつぶす（console.warn のみ）。ローカルの評価表示がテレメトリの成否に依存しないようにするため。
   it('swallows failures so the local mark never depends on telemetry', async () => {
     const session = createMockSession('session-a');
     session.rateSessionTurn.mockRejectedValue(new Error('daemon down'));
@@ -8454,6 +8892,14 @@ describe('rateAssistantTurn', () => {
   });
 });
 
+// 【補足】テスト用ハーネス。createDaemonSessionActions() に渡す多数の依存（React の state/ref の代わり）を
+// 素朴なオブジェクトと vi.fn() で用意し、actions と検査用のハンドルをまとめて返す。
+//   - connection: UI の接続状態。setConnection は関数型更新（prev => next）にも対応する（React の setState と同じ）。
+//   - deferConnectionUpdates=true なら setConnection を即時適用せず溜め、flushConnectionUpdates() で後から適用する
+//     （React の非同期な状態反映を模して競合を再現するため）。
+//   - sessionRef/activePromptsRef 等は React の useRef 相当（{ current } を持つ可変参照）。
+//   - store はトランスクリプトストアの最小モック。
+// opts で必要な依存だけ上書きできる。
 function createActionsHarness(
   opts: {
     activePrompts?: Map<string, ActivePrompt>;
@@ -8619,6 +9065,8 @@ function createActionsHarness(
   };
 }
 
+// 【補足】ワークスペース作成の時間制限テスト用ハーネス。path='active' なら既存セッション（session-a）経由で、
+// 'detached' なら createDetachedSession 経由で、渡した実 DaemonClient に作成リクエストを流す。
 function createWorkspaceCreateHarness(
   path: 'active' | 'detached',
   client: DaemonClient,
@@ -8647,6 +9095,9 @@ function createWorkspaceCreateHarness(
   };
 }
 
+// 【補足】DaemonSessionClient の偽物を作る。テストで使うメソッドを vi.fn() で揃え、既定では成功する値を返す。
+// テストごとに mockResolvedValue/mockRejectedValue 等で振る舞いを差し替える。
+// 実型とは互換が無いため、使う側で `as unknown as DaemonSessionClient` とキャストしている（Java の強制キャストに近い）。
 function createMockSession(
   sessionId: string,
   clientId = `client-${sessionId}`,
@@ -8744,6 +9195,7 @@ function createMockSession(
   };
 }
 
+// 【補足】推論レベル（reasoning_effort）の設定オプション一覧を作る。currentValue が現在の選択値。
 function reasoningConfigOptions(currentValue: string) {
   return [
     {
@@ -8759,6 +9211,7 @@ function reasoningConfigOptions(currentValue: string) {
   ];
 }
 
+// 【補足】ワークスペースのモデルプロバイダー状態（qwen3.8-max が 1 つだけある）を作る。
 function workspaceProvidersStatus(
   currentValue: string,
 ): NonNullable<DaemonConnectionState['providers']> {
@@ -8788,6 +9241,8 @@ function workspaceProvidersStatus(
   };
 }
 
+// 【補足】外から resolve/reject できる Promise を作る（Java の CompletableFuture に近い）。
+// 非同期処理の完了タイミングをテストから制御し、競合状態を再現するために使う。
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -8798,6 +9253,7 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
+// 【補足】コマンド情報（UI 側の形式）を作る。source や altNames（別名）は指定時のみ付ける。
 function commandInfo(name: string, source?: string, altNames?: string[]) {
   const raw = commandRaw(name);
   return {
@@ -8809,6 +9265,7 @@ function commandInfo(name: string, source?: string, altNames?: string[]) {
   };
 }
 
+// 【補足】daemon が返す生のコマンド情報を作る。
 function commandRaw(name: string) {
   return {
     name,
@@ -8817,6 +9274,7 @@ function commandRaw(name: string) {
   };
 }
 
+// 【補足】supportedCommands() の応答（指定名のコマンドがある、スキルは無し）を作る。
 function supportedCommandsStatus(sessionId: string, ...names: string[]) {
   return {
     v: 1 as const,
@@ -8826,6 +9284,7 @@ function supportedCommandsStatus(sessionId: string, ...names: string[]) {
   };
 }
 
+// 【補足】context() の応答の最小形を作る。
 function contextStatus(sessionId: string): DaemonSessionContextStatus {
   return {
     v: 1 as const,
@@ -8835,6 +9294,7 @@ function contextStatus(sessionId: string): DaemonSessionContextStatus {
   };
 }
 
+// 【補足】受理されたプロンプトのアタッチメントを「ソース」（参照資料のメタデータ）として daemon に登録する処理のテスト。
 describe('accepted attachment sources', () => {
   const file = {
     name: 'original.txt',
@@ -8848,6 +9308,7 @@ describe('accepted attachment sources', () => {
       features: ['session_attachments', 'session_sources'],
     } as DaemonCapabilities,
   };
+  // 【補足】メタデータ登録は受理後に開始し、受理をブロックせず、プロンプトの中身も変えないこと。
   it('starts metadata registration only after admission without blocking admission or changing the prompt', async () => {
     const session = createMockSession('session-a');
     let resolve!: () => void;
@@ -8874,6 +9335,7 @@ describe('accepted attachment sources', () => {
     );
     resolve();
   });
+  // 【補足】失敗したメタデータ登録の再試行では、再アップロードもプロンプト再送もしないこと。
   it('retries failed metadata without uploading or submitting the prompt again', async () => {
     const session = createMockSession('session-a');
     session.client.upsertSessionSource.mockRejectedValueOnce(
@@ -8896,6 +9358,7 @@ describe('accepted attachment sources', () => {
     expect(session.submitPrompt).toHaveBeenCalledOnce();
     expect(session.uploadAttachment).toHaveBeenCalledOnce();
   });
+  // 【補足】受理が拒否されたら何も登録しないこと。
   it('registers nothing when prompt admission is rejected', async () => {
     const session = createMockSession('session-a');
     session.submitPrompt.mockRejectedValueOnce(
@@ -8908,6 +9371,7 @@ describe('accepted attachment sources', () => {
     expect(session.client.upsertSessionSource).not.toHaveBeenCalled();
     expect(session.removeAttachment).toHaveBeenCalledOnce();
   });
+  // 【補足】キュー内で受理がキャンセルされた後に削除されたアタッチメントは登録しないこと。
   it('does not register attachments removed after queued admission is cancelled', async () => {
     const session = createMockSession('session-a');
     const controller = new AbortController();
@@ -8925,6 +9389,7 @@ describe('accepted attachment sources', () => {
     expect(session.removeAttachment).toHaveBeenCalledWith('original.txt');
     expect(session.client.upsertSessionSource).not.toHaveBeenCalled();
   });
+  // 【補足】キャンセルが already running（既に実行中）/cleanup failed のときは、受理済みの登録を残すこと。
   it.each(['already running', 'cleanup failed'])(
     'keeps accepted attachment registration when cancelled admission is %s',
     async (outcome) => {
@@ -8950,6 +9415,7 @@ describe('accepted attachment sources', () => {
       expect(session.client.upsertSessionSource).toHaveBeenCalledOnce();
     },
   );
+  // 【補足】終端的な（再試行しても無駄な）メタデータエラーでは再試行を提示しないこと。
   it.each([
     'source_limit_reached',
     'invalid_source',
@@ -8974,6 +9440,7 @@ describe('accepted attachment sources', () => {
     );
     expect(session.removeAttachment).not.toHaveBeenCalled();
   });
+  // 【補足】アップロード済み画像の識別子と合わせて、元のファイル名をタイトルとして使うこと。
   it('uses original file titles alongside the uploaded image identity', async () => {
     const session = createMockSession('session-a');
     session.uploadAttachment.mockImplementation(
@@ -9002,6 +9469,7 @@ describe('accepted attachment sources', () => {
       'beta.txt',
     ]);
   });
+  // 【補足】所有者（セッション）が切り替わった後は、登録失敗の notice を出さないこと。
   it('suppresses the failed registration notice after switching owners', async () => {
     const session = createMockSession('session-a');
     let reject!: (error: Error) => void;
@@ -9025,6 +9493,7 @@ describe('accepted attachment sources', () => {
   });
 });
 
+// 【補足】停止中のセッションをクリアしたら、古い停止フラグ・回復情報（capacityRecovery）も消えることを確認する。
 it('clearing selected stopped session removes stale stop and recovery flags', () => {
   const next = getConnectionAfterSessionClear(
     {
@@ -9047,6 +9516,9 @@ it('clearing selected stopped session removes stale stop and recovery flags', ()
   expect(next.capacityRecovery).toBeUndefined();
 });
 
+// 【補足】遅延付きの fetch を持つ実 DaemonClient を作る。/capabilities は capabilitiesDelayMs、セッション作成は
+// sessionDelayMs 経過後に応答する。AbortSignal で中断されたら reject する。フェイクタイマーと組み合わせ、
+// SDK の期限（タイムアウト）と watchdog の大小関係を検証するために使う。signals には各リクエストのシグナルを記録する。
 function createTimedCreateClient({
   features = ['session_source_metadata'],
   capabilitiesDelayMs = 20_000,
@@ -9094,7 +9566,10 @@ function createTimedCreateClient({
   };
 }
 
+// 【補足】モデルカタログ（選択可能なモデル一覧）の再取得（refresh）のテスト。ログイン/ログアウトやプロバイダー変更後に、
+// 選択中のモデルを不当に失わず、古い応答で新しい状態を上書きしないことを確認する。
 describe('model catalog refresh', () => {
+  // 【補足】ログアウト後も、一覧に無いサブスクリプションのモデル選択を保持すること。
   it.each([false, true])(
     'preserves an unlisted subscription selection after logout (live: %s)',
     async (live) => {
@@ -9135,6 +9610,7 @@ describe('model catalog refresh', () => {
     },
   );
 
+  // 【補足】回復したライブモデルを、プロバイダーの再読み込み無しで読み取ること。
   it('reads a recovered live model without reloading providers', async () => {
     const h = setup();
     h.replaceConnection({
@@ -9158,6 +9634,7 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().context?.state._meta?.['authType']).toBe('openai');
   });
 
+  // 【補足】読み取り中に受信したモデル変更通知を、読み取り結果で上書きしないこと。
   it('does not overwrite a model notification received during readback', async () => {
     const h = setup();
     const gate = createDeferred<DaemonSessionContextStatus>();
@@ -9178,6 +9655,7 @@ describe('model catalog refresh', () => {
     expect(h.workspace.reloadModelProviders).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペースがサインアウトしても、サブスクリプション以外のライブモデルは保持すること。
   it('preserves a non-subscription live model when the workspace signs out', async () => {
     const session = createMockSession('other-provider');
     const workspace = session.client.workspaceByCwd();
@@ -9220,6 +9698,8 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().currentModel).toBe('manual-bailian');
   });
 
+  // 【補足】以下のテスト用セットアップ。現在 old-model を選択中の接続と、daemon 側の既定が new-default の
+  // コンテキスト応答を用意し、refreshModels() 後の選択モデルの扱いを検証できるようにする。
   function setup() {
     const session = createMockSession('session-a');
     const workspace = session.client.workspaceByCwd();
@@ -9246,6 +9726,7 @@ describe('model catalog refresh', () => {
     return { ...h, session, workspace, context };
   }
 
+  // 【補足】他にプロバイダーが無い状態でサブスクリプションからサインアウトしたら、その選択をクリアすること。
   it.each([false, true])(
     'clears a signed-out subscription selection without another provider (live session: %s)',
     async (live) => {
@@ -9289,6 +9770,7 @@ describe('model catalog refresh', () => {
     },
   );
 
+  // 【補足】削除されたサブスクリプション選択は保持しつつ、再選択できるよう新しいカタログを公開すること。
   it.each(['openai', 'qwen-subscription'] as const)(
     'keeps a removed subscription selection and publishes the new catalog for reselection (workspace: %s)',
     async (authType) => {
@@ -9316,6 +9798,7 @@ describe('model catalog refresh', () => {
     },
   );
 
+  // 【補足】コールバックが無い/void を返す場合でも refresh が動くこと。
   it.each([false, true])(
     'refreshes with an absent or void callback (callback=%s)',
     async (withCallback) => {
@@ -9349,6 +9832,7 @@ describe('model catalog refresh', () => {
     },
   );
 
+  // 【補足】同一セッションで同等のコンテキストに置き換わっても refresh を適用すること。
   it('applies refresh across an equivalent same-session context replacement', async () => {
     const h = setup();
     h.replaceConnection({
@@ -9376,6 +9860,7 @@ describe('model catalog refresh', () => {
     ]);
   });
 
+  // 【補足】セッションをクリアしても、再取得したプロバイダーカタログは保持すること。
   it('retains the refreshed provider catalog when the session is cleared', async () => {
     const h = setup();
     const providers = workspaceProvidersStatus('high');
@@ -9405,6 +9890,7 @@ describe('model catalog refresh', () => {
     ).toEqual(['old-model', 'new-model']);
   });
 
+  // 【補足】daemon の既定モデルではなく、保持しているモデルのコンテキストウィンドウ（最大トークン数）を更新すること。
   it('updates the context window for the retained model rather than the daemon default', async () => {
     const h = setup();
     h.replaceConnection({ ...h.getConnection(), contextWindow: 1000 });
@@ -9420,6 +9906,7 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().contextWindow).toBe(2000);
   });
 
+  // 【補足】プロバイダーの読み取りが失敗を報告したら、ウェルカム画面のカタログを保持すること。
   it('preserves the welcome catalog when provider readback reports a failure', async () => {
     const session = createMockSession('unused');
     const workspace = session.client.workspaceByCwd();
@@ -9457,6 +9944,7 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().providers).toBe(providers);
   });
 
+  // 【補足】ホスト処理を await し、ホストが失敗したらモデル一覧を失わずに止まること。
   it('awaits the host and stops on host failure without losing models', async () => {
     const h = setup();
     const host = createDeferred<void>();
@@ -9468,6 +9956,7 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().models).toEqual([{ id: 'old-model' }]);
   });
 
+  // 【補足】ライブ再読み込みが failed/deferred のときは、古いモデル一覧を保持すること。
   it.each(['failed', 'deferred'])(
     'preserves old models after a %s live reload',
     async (status) => {
@@ -9481,6 +9970,7 @@ describe('model catalog refresh', () => {
     },
   );
 
+  // 【補足】host/reload/read のいずれの段階で遷移が起きても、その refresh の結果を捨てること。
   it.each(['host', 'reload', 'read'])(
     'discards refresh after navigation during %s',
     async (stage) => {
@@ -9522,6 +10012,7 @@ describe('model catalog refresh', () => {
     },
   );
 
+  // 【補足】セッション参照より先に接続の所有者が変わったら、読み取り結果を捨てること。
   it('discards readback when connection ownership changes before session refs', async () => {
     const h = setup();
     const read = createDeferred<DaemonSessionContextStatus>();
@@ -9538,6 +10029,7 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().models).toEqual([{ id: 'other-model' }]);
   });
 
+  // 【補足】読み取り中にユーザーが選んだモデルを保持すること。
   it('retains a model selected while the read is in flight', async () => {
     const h = setup();
     const read = createDeferred<DaemonSessionContextStatus>();
@@ -9553,6 +10045,7 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().currentModel).toBe('concurrent-model');
   });
 
+  // 【補足】読み取りが失敗したら古い一覧を保持すること。
   it('retains the old list if readback fails', async () => {
     const h = setup();
     h.session.context.mockRejectedValue(new Error('read failed'));
@@ -9560,6 +10053,7 @@ describe('model catalog refresh', () => {
     expect(h.getConnection().models).toEqual([{ id: 'old-model' }]);
   });
 
+  // 【補足】コンテキストが worktree のサブディレクトリを報告しても、受理時のワークスペースで再読み込みすること。
   it('reloads the admission workspace even when context reports a worktree subdirectory', async () => {
     const h = setup();
     const context = h.context;
@@ -9571,6 +10065,7 @@ describe('model catalog refresh', () => {
     );
   });
 
+  // 【補足】遅延中のウェルカム画面のワークスペースを、セッションを作らずに refresh すること。
   it('refreshes a deferred welcome workspace without creating a session', async () => {
     const session = createMockSession('unused');
     const workspace = session.client.workspaceByCwd();
@@ -9597,6 +10092,7 @@ describe('model catalog refresh', () => {
     expect(session.client.createOrAttachSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】standalone/Live ではワークスペースへのフォールバックで再読み込みしないこと。
   it.each(['standalone', 'live'] as const)(
     'does not reload %s through a workspace fallback',
     async (kind) => {
@@ -9613,6 +10109,8 @@ describe('model catalog refresh', () => {
   );
 });
 
+// 【補足】サイドクエスチョン（/btw: 実行中の作業とは別に AI へ質問する機能）のストリーミング対応のテスト。
+// daemon が session_btw_stream を広告していればストリーミング（btwStream）、そうでなければ従来の JSON（btw）を使う。
 describe('streaming side questions', () => {
   const connection: DaemonConnectionState = {
     status: 'connected',
@@ -9620,6 +10118,7 @@ describe('streaming side questions', () => {
     capabilities: { features: ['session_btw_stream'] } as DaemonCapabilities,
   };
 
+  // 【補足】ストリーミングが広告されていなければ従来の JSON 経路を使うこと。
   it.each([undefined, [], ['session_btw']])(
     'uses legacy JSON when streaming is not advertised: %j',
     async (features) => {
@@ -9647,6 +10146,7 @@ describe('streaming side questions', () => {
     },
   );
 
+  // 【補足】広告されたストリームが失敗した場合、JSON で再試行しないこと（二重に質問しないため）。
   it('does not retry JSON after an advertised stream fails', async () => {
     const session = createMockSession('session-a');
     session.btwStream.mockImplementationOnce(async function* () {
@@ -9666,6 +10166,7 @@ describe('streaming side questions', () => {
     expect(addNotice).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ストリーミングは、通常アクションの 30 秒期限を超えても継続できること。
   it('keeps streaming beyond the ordinary 30-second action deadline', async () => {
     vi.useFakeTimers();
     try {
@@ -9701,6 +10202,7 @@ describe('streaming side questions', () => {
     }
   });
 
+  // 【補足】終端エラーコード（タイムアウト/キャンセル/失敗）を notice にそのまま残すこと。
   it.each(['btw_timeout', 'btw_cancelled', 'btw_failed'])(
     'preserves terminal error code %s in the notice',
     async (code) => {
@@ -9732,6 +10234,7 @@ describe('streaming side questions', () => {
       );
     },
   );
+  // 【補足】HTTP ステータスとエラーコードを notice にそのまま残すこと。
   it.each([
     [410, 'btw_expired'],
     [409, 'btw_request_conflict'],
@@ -9765,6 +10268,7 @@ describe('streaming side questions', () => {
     },
   );
 
+  // 【補足】従来の JSON 経路やストリームからのフォールバックでは、30 秒期限を維持すること。
   it.each(['legacy action', 'stream fallback'] as const)(
     'keeps the 30-second deadline for %s',
     async (path) => {
@@ -9801,6 +10305,7 @@ describe('streaming side questions', () => {
     },
   );
 
+  // 【補足】終端スナップショット無しでストリームが終わったら、エラーとして報告すること。
   it('reports a stream that ends without a terminal snapshot', async () => {
     const session = createMockSession('session-a');
     session.btwStream.mockImplementationOnce(async function* () {
@@ -9828,7 +10333,11 @@ describe('streaming side questions', () => {
   });
 });
 
+// 【補足】Workflow モード（workflow_mode 設定の on/off）の切り替えアクションのテスト。
+// 書き込み（setConfigOption）の ACK と、SSE で届く設定プッシュや GET による読み取りが前後した場合でも、
+// 最新の値が勝ち、古い応答で巻き戻らないことを確認する。
 describe('Workflow mode actions', () => {
+  // 【補足】daemon が返す workflow_mode の設定オプション（requested=true なら on）を作る。
   function configOptions(requested: boolean): unknown[] {
     return [
       {
@@ -9843,6 +10352,8 @@ describe('Workflow mode actions', () => {
     ];
   }
 
+  // 【補足】Workflow モードのテスト用セットアップ。push(requested) は SSE で設定が届いたことを模し、
+  // observeSessionConfig で世代を進めてから接続状態に反映する。
   function fixture() {
     const session = createMockSession('workflow-session');
     const snapshot = (requested: boolean) => ({
@@ -9875,6 +10386,7 @@ describe('Workflow mode actions', () => {
     return { ...harness, session, snapshot, push, addNotice };
   }
 
+  // 【補足】成功した ACK の内容が「配列無し」や「より新しい反対の値」でも、書き込みを再送せずに照合すること。
   it.each(['missing array', 'newer opposite value'] as const)(
     'reconciles a successful ACK with %s without resending the write',
     async (shape) => {
@@ -9911,6 +10423,7 @@ describe('Workflow mode actions', () => {
     },
   );
 
+  // 【補足】モードの ACK が後から resolve/reject しても、より新しいプッシュの値を保つこと。
   it.each(['resolve', 'reject'] as const)(
     'keeps a newer push when a mode ACK later %s',
     async (outcome) => {
@@ -9940,6 +10453,7 @@ describe('Workflow mode actions', () => {
     },
   );
 
+  // 【補足】プッシュ前のコンテキストと、より新しい GET の後に完了した古い GET を拒否すること。
   it('rejects a pre-push context and a GET completed after a newer GET', async () => {
     const h = fixture();
     const old = createDeferred<DaemonSessionContextStatus>();
@@ -9963,6 +10477,7 @@ describe('Workflow mode actions', () => {
     expect(h.getConnection().workflowMode?.requested).toBe(false);
   });
 
+  // 【補足】未完了の書き込みが重なっている間は「アイドル」と読み取らず、完了後に 1 回だけ読み取ること。
   it('does not read overlapping unfinished writes as idle and reads once after settlement', async () => {
     const h = fixture();
     const mode =
@@ -9994,6 +10509,7 @@ describe('Workflow mode actions', () => {
     expect(h.session.context).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】推論設定の応答が古い設定配列全体を返しても、より新しいモードを保つこと。
   it('keeps a newer mode while reasoning returns an obsolete whole config array', async () => {
     const h = fixture();
     const ack =
@@ -10024,6 +10540,7 @@ describe('Workflow mode actions', () => {
     expect(h.getConnection().context?.state.configOptions).toEqual(options);
   });
 
+  // 【補足】タイムアウトした書き込みを解放し、1 回だけ照合して、遅れて届いた ACK は無視すること。
   it('releases a timed-out write, reconciles once, and ignores its late ACK', async () => {
     vi.useFakeTimers();
     try {
@@ -10060,6 +10577,7 @@ describe('Workflow mode actions', () => {
     }
   });
 
+  // 【補足】応答の無い照合には時間制限を設け、最後に確定したモードを保つこと。
   it('bounds an unanswered reconciliation and keeps the last confirmed mode', async () => {
     vi.useFakeTimers();
     try {
@@ -10088,6 +10606,7 @@ describe('Workflow mode actions', () => {
     }
   });
 
+  // 【補足】キャンセルが回復情報の再取得も行う場合でも、モードの照合を完了すること。
   it('finishes mode reconciliation when cancellation also refreshes recovery', async () => {
     const h = fixture();
     const recovery = { kind: 'clean' as const, canContinue: false };
@@ -10120,6 +10639,7 @@ describe('Workflow mode actions', () => {
     );
   });
 
+  // 【補足】より新しいモデル書き込み/読み取り/明示的読み取りが失敗しても、モード同期を settle させること。
   it.each(['model write', 'model read', 'explicit read'] as const)(
     'settles mode synchronization when a newer %s fails',
     async (failure) => {
@@ -10157,6 +10677,7 @@ describe('Workflow mode actions', () => {
     },
   );
 
+  // 【補足】新しいクライアントや新しいストリームの後でも、同じ ID の置き換え状態と notice を保つこと。
   it.each(['new client', 'new stream'] as const)(
     'keeps same-id replacement state and notices after %s',
     async (replacement) => {
@@ -10191,7 +10712,11 @@ describe('Workflow mode actions', () => {
   );
 });
 
+// 【補足】sendPrompt の受理（admission）における冪等（idempotent）な自動リトライのテスト。
+// 一時的なエラー（ネットワーク切断、503 等）では同じ idempotencyKey で再送し、daemon 側で重複排除させる。
+// 確定的な拒否（4xx）では再試行しない。フェイクタイマーでバックオフ（待ち時間）を進めて検証する。
 describe('sendPrompt idempotent admission auto-retry', () => {
+  // 【補足】一時的エラーを静かに（notice 無しで）再試行し、同じ idempotencyKey とアタッチメントを使うこと。
   it('retries transient admission errors silently with the same idempotencyKey and attachments', async () => {
     vi.useFakeTimers();
     try {
@@ -10258,6 +10783,7 @@ describe('sendPrompt idempotent admission auto-retry', () => {
     }
   });
 
+  // 【補足】確定的な HTTP 拒否（400/403/413/429）は再試行せず、アップロード済みアタッチメントを削除すること。
   it.each([400, 403, 413, 429])(
     'does not retry definite HTTP %s rejection and removes uploaded attachments',
     async (status) => {
@@ -10296,6 +10822,7 @@ describe('sendPrompt idempotent admission auto-retry', () => {
     },
   );
 
+  // 【補足】actions.cancel() が呼ばれたら、リトライの待機を即座にやめること。
   it('cancels retry backoff immediately when actions.cancel() is called', async () => {
     vi.useFakeTimers();
     try {
@@ -10321,6 +10848,7 @@ describe('sendPrompt idempotent admission auto-retry', () => {
     }
   });
 
+  // 【補足】すべてのリトライが失敗したら、アップロード済みアタッチメントを残し、ローカルのブロックを追加すること。
   it('keeps uploaded attachments and appends local block when all retries fail', async () => {
     vi.useFakeTimers();
     try {
@@ -10364,6 +10892,7 @@ describe('sendPrompt idempotent admission auto-retry', () => {
     }
   });
 
+  // 【補足】adapter の送信が失敗したら、再送せずに保持し、受理とターン完了（settlement）を分けて扱うこと。
   it('retains a failed adapter submission without replaying it and separates admission from turn settlement', async () => {
     const session = Object.assign(createMockSession('sa-prompt'), {
       restoreStrategy: { kind: 'standalone' as const },
@@ -10493,6 +11022,7 @@ describe('sendPrompt idempotent admission auto-retry', () => {
     });
   });
 
+  // 【補足】ターンがまだ保留中でも、受理の時点で adapter のセッションを detach すること。
   it('detaches an adapter session at admission while its turn is still pending', async () => {
     const session = Object.assign(createMockSession('sa-detached'), {
       restoreStrategy: { kind: 'standalone' as const },

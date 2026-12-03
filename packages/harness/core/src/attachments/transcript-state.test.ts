@@ -39,7 +39,20 @@ import {
 } from './transcript-state.js';
 import { isFullFileRead } from '../utils/fileStateCache.js';
 
+// 【補足】このファイルの役割: transcript-state.ts の各関数のテスト。
+//   - restoreInvokedSkillsFromTranscript(): 圧縮時に保存された「呼び出し済みスキル本文」を復元
+//   - readFileStateFromResult(): Read ツールの結果 1 件からファイル既読状態（FileState）を作る
+//   - restoreAttachmentTranscriptState(): 履歴全体を再生して添付コンテキストの状態を復元
+//   - snapshotAttachmentDeltaState(): 添付生成前の状態を保存し、破棄時にロールバックする
+//   - sessionStartHookOutputFingerprint(): SessionStart フック出力の重複判定用の指紋
+// ファイル既読状態は、Edit/Write ツールが「事前に全文 Read 済みか」「外部で変更されていないか」を
+// 判定する基準（baseline）になる。再開後にこれが過大（読んでいないのに全文読んだ扱い）だと
+// 古い内容に基づく危険な編集を許してしまい、過小だと無駄な再読み込みや変更通知漏れが起きる。
+// そのため「確信できないときは部分読み（partial）扱いにする」という保守的な方針が多くのテストで確認されている。
 describe('Invoked Skill restoration', () => {
+  // 【補足】invoked_skills 添付に保存された 2 つのスキル本文が、まず main エージェントの
+  // 既存状態をクリアした上で、順番どおり activateSkill() で登録し直されること。
+  // skill_listing 添付（一覧の告知）は対象外で無視される。skillManager は呼び出しを記録するだけのモック。
   it('replaces active state with Skill bodies persisted by compaction', () => {
     const skillManager = {
       activateSkill: vi.fn(),
@@ -98,6 +111,9 @@ describe('Invoked Skill restoration', () => {
   });
 });
 
+// 【補足】Read ツールの結果から「どの範囲を読んだか」を復元する処理のテスト群。
+// フック（hook）が Read の出力を差し替えた場合のメタデータ（readOutputReplacement）や、
+// 行範囲情報（startLine / numLines / totalLines）が壊れている場合の扱いを確認する。
 describe('Read result range restoration', () => {
   it.each([
     { replacement: '/unrelated.txt' },
@@ -105,6 +121,10 @@ describe('Read result range restoration', () => {
     { replacement: ['/unrelated.txt', null, null] },
     { replacement: 42 },
   ])(
+    // 【補足】2 つの Read 結果を持つメッセージに、形式が不正な差し替えメタデータ（配列の長さ不一致・
+    // 文字列・数値など）が付いている場合、無関係なパス（/unrelated.txt）を登録せず、
+    // a.txt と b.txt をそれぞれ「部分読み・内容はモデルのコンテキストに無い
+    // （contentNotInModelContext）」として登録すること。信頼できない情報で全文読み扱いにしない。
     'keeps separate partial baselines for malformed replacement metadata: $replacement',
     ({ replacement }) => {
       const ctx = createAttachmentContext('/cwd');
@@ -143,6 +163,11 @@ describe('Read result range restoration', () => {
     },
   );
 
+  // 【補足】差し替えメタデータ [null, '/actual.txt'] は結果の位置と対応する:
+  //   - 1 件目（a.txt）は差し替えなし → 全文読み扱い
+  //   - 2 件目は b.txt ではなく /actual.txt の内容に差し替えられた → b.txt は登録せず、
+  //     /actual.txt を部分読み扱いで登録（モデルが見た内容と一致する保証がないため）
+  // その後、/actual.txt を普通に全文 Read した履歴を足して再生すると、全文読み扱いに更新されること。
   it('pairs replacement metadata with the corresponding result and lets a later full Read replace it', () => {
     const ctx = createAttachmentContext('/cwd');
     const timestamp = '2026-01-01T00:00:00.000Z';
@@ -214,6 +239,8 @@ describe('Read result range restoration', () => {
     {
       cells: [{ cell_id: 'a', cellType: 'code', source: 'x', outputs: [null] }],
     },
+  // 【補足】↑ Jupyter ノートブックの Read 結果が壊れている（cells が無い・null・要素不正など）場合、
+  // 状態を作らず undefined を返すこと（推測で状態を作らない）。
   ])('ignores malformed Notebook Read payloads: %j', (file) => {
     expect(
       readFileStateFromResult({}, { type: 'notebook', file }, 'text', 1),
@@ -291,6 +318,14 @@ describe('Read result range restoration', () => {
       limit: undefined,
       full: true,
     },
+  // 【補足】↑ 表形式のケースで、Read の入力（offset/limit）と実際に返った範囲から
+  // offset・limit・全文読みかどうか（isFullFileRead）が正しく決まることを確認する。
+  // ポイント:
+  //   - フックが範囲を狭めたり移動したりしたら、入力ではなく実際の結果の範囲を記録する
+  //   - フックが全文に広げたら、入力に limit があっても全文読み扱い
+  //   - limit がちょうど総行数（3）だと「続きがあるかもしれない」ので全文扱いにしない。
+  //     総行数を超える limit（4）なら EOF まで読めているので全文扱い
+  //   - 0 始まりの offset（0）も先頭行として扱う
   ])('$name', ({ input, start, count, total, offset, limit, full }) => {
     const lines = Array.from({ length: count }, (_, i) => `line ${i}`);
     const state = readFileStateFromResult(
@@ -315,6 +350,8 @@ describe('Read result range restoration', () => {
     { startLine: 1, numLines: 1, totalLines: '2' },
     { startLine: 1, numLines: 3, totalLines: 2 },
     { startLine: -1, numLines: 1, totalLines: 2 },
+  // 【補足】↑ 行範囲のメタデータが欠けている・型が違う・矛盾している（numLines > totalLines、
+  // 負の startLine）場合でも状態自体は作るが、全文読みとはみなさないこと。
   ])('retains a partial baseline for malformed metadata %j', (range) => {
     const state = readFileStateFromResult(
       {},
@@ -327,7 +364,10 @@ describe('Read result range restoration', () => {
   });
 });
 
+// 【補足】履歴全体の再生による状態復元のテスト群。
 describe('restoreAttachmentTranscriptState', () => {
+  // 【補足】行範囲（offset/limit）付きのファイル添付は、readFileState（添付側）と
+  // fileReadState（ツール側）の両方に部分読みとして登録されること。
   it('restores a ranged file attachment as a partial read in both caches', () => {
     const ctx = createAttachmentContext('/cwd');
     restoreAttachmentTranscriptState(ctx, [
@@ -355,6 +395,14 @@ describe('restoreAttachmentTranscriptState', () => {
     }
   });
 
+  // 【補足】様々な差分（delta）添付を時系列に並べて再生し、各ジェネレーターの
+  // 「告知済み」状態が最終的に正しくなることをまとめて確認する（フォークしたセッション
+  // 'fork-session' のスコープで復元）。例:
+  //   - スキル: 初回一覧 [inspect, review] + 差分 [ship] → 3 つ
+  //   - MCP サーバーの指示: repo, docs を追加 → docs を削除 → [repo]
+  //   - 遅延 MCP ツール: 古いカタログ → 新カタログでリセット → 差分で search 追加・write 削除
+  //   - 関連メモリのパス、最後の日付、チーム状態のハッシュ（sha1）、SessionStart フック出力の指紋
+  // これらが復元されないと、再開直後のターンで同じ告知がもう一度 LLM に送られてしまう。
   it('rebuilds delta generators from ordered persisted attachments', () => {
     const messages = [
       createAttachmentMessage(
@@ -511,6 +559,7 @@ describe('restoreAttachmentTranscriptState', () => {
     );
   });
 
+  // 【補足】後から来た初回一覧（isInitial: true）は差分ではなく全置換として扱われること。
   it('replaces restored skill state at a later full listing', () => {
     const messages = [
       createAttachmentMessage(
@@ -539,6 +588,10 @@ describe('restoreAttachmentTranscriptState', () => {
     expect([...ctx.sentSkillNames.get('session')!]).toEqual(['current']);
   });
 
+  // 【補足】実ファイルを使用。トランスクリプトには古い内容と古い mtime（1）が記録されているが、
+  // 実ファイルは再開前に変更済み。復元後に getChangedFiles() を呼ぶと
+  // edited_text_file として変更が検出され、readFileState も最新内容に更新されること。
+  // 「セッションを閉じている間に編集されたファイル」を LLM に知らせるための仕組み。
   it('rebuilds file state so edits after resume are detected', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'attachment-resume-'));
     const filename = path.join(dir, 'example.txt');
@@ -575,6 +628,10 @@ describe('restoreAttachmentTranscriptState', () => {
   });
 
   it.each(['full', 'partial', 'orphan'] as const)(
+    // 【補足】already_read_file（既読通知、古い抜粋のみ）は、既存の基準を格上げ・上書きしないこと:
+    //   - full: 全文読みの基準（mtime 10）はそのまま
+    //   - partial: 切り詰め（truncated）で部分読みの基準は部分読みのまま（全文に格上げしない）
+    //   - orphan: 元の読み込みが履歴に無い場合だけ、通知の内容を部分読みとして登録する
     'does not upgrade or overwrite a %s baseline from an already-read notice',
     (kind) => {
       const original = createAttachmentMessage(
@@ -613,6 +670,7 @@ describe('restoreAttachmentTranscriptState', () => {
     },
   );
 
+  // 【補足】attachment が null の壊れたメッセージがあっても例外を投げず、何も登録しないこと。
   it('ignores malformed attachment payloads from an existing transcript', () => {
     const malformed = {
       type: 'attachment',
@@ -628,6 +686,9 @@ describe('restoreAttachmentTranscriptState', () => {
     expect(ctx.readFileState.size).toBe(0);
   });
 
+  // 【補足】フック出力が長すぎて一時ファイルに退避（spill）されると、出力末尾にランダムな
+  // 保存先パスが付く。指紋（重複判定用ハッシュ）を取る前にそのパスを正規化し、
+  // 内容が同じなら同じ指紋になること。でないと同じ SessionStart 出力が毎回「新規」とみなされる。
   it('normalizes random hook spill paths before fingerprinting', () => {
     const first = sessionStartHookOutputFingerprint(
       'same output\nFull output saved to: /tmp/test-hook-output/first.txt]',
@@ -640,7 +701,14 @@ describe('restoreAttachmentTranscriptState', () => {
   });
 });
 
+// 【補足】添付を生成した後、それを履歴に入れずに捨てる経路（入力のキャンセル等）では、
+// ジェネレーターが進めた「告知済み」状態も元に戻す必要がある。
+// snapshotAttachmentDeltaState() はその時点の状態を保存し、ロールバック関数を返す。
 describe('snapshotAttachmentDeltaState', () => {
+  // 【補足】スナップショット後に、Set への追加・clear、Map の値変更、入れ子の Set への追加
+  // （in-place な変更 = 同じオブジェクトの中身を書き換える）、新しいキーの追加、保留キューの null 化
+  // を行っても、restore() ですべて元どおりになること。Set/Map を参照ではなくコピーで保存して
+  // いないと、in-place な変更までスナップショットに反映されてしまい戻せない。
   it('restores every delta baseline, including in-place mutations', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     ctx.announcedLazyMcpTools.add('mcp__files__read');
@@ -677,6 +745,7 @@ describe('snapshotAttachmentDeltaState', () => {
     expect([...ctx.sentSkillListingFingerprints]).toEqual([['main', 'fp-a']]);
   });
 
+  // 【補足】保留キューが null（空）の状態を保存した場合、後で [] にされても null に戻ること。
   it('keeps an empty deferred queue empty', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     ctx.pendingPostCompactDeltaAttachments = null;
@@ -687,7 +756,10 @@ describe('snapshotAttachmentDeltaState', () => {
   });
 });
 
+// 【補足】ツール呼び出し履歴（assistant の tool_use と user の tool_result の組）から
+// ファイル既読状態（fileReadState）を再構築する処理のテスト群。
 describe('tool file baseline history', () => {
+  // 【補足】assistant の tool_use メッセージ（既定は file.txt を Read）を作るヘルパー。
   const call = (
     id: string,
     name = 'Read',
@@ -697,6 +769,8 @@ describe('tool file baseline history', () => {
       type: 'assistant',
       message: { content: [{ type: 'tool_use', id, name, input }] },
     }) as unknown as Message;
+  // 【補足】tool_result を含む user メッセージを作るヘルパー。content はモデルに見えた出力
+  // （行番号付き "1\t..."）、body は toolUseResult に記録された実際のファイル内容。
   const result = (
     id: string,
     content: string,
@@ -709,6 +783,8 @@ describe('tool file baseline history', () => {
       message: { content: [{ type: 'tool_result', tool_use_id: id, content }] },
       toolUseResult: { file: { content: body } },
     }) as unknown as Message;
+  // 【補足】ツール結果と添付が混在する場合、タイムスタンプではなく履歴に並んだ順で適用され、
+  // 後に来たファイル添付の内容（'later'）が最終状態になること。
   it('restores successful tools and attachments in transcript order, not mixed timestamps', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     restoreAttachmentTranscriptState(ctx, [
@@ -726,6 +802,9 @@ describe('tool file baseline history', () => {
     ]);
     expect(ctx.fileReadState.get('/workspace/file.txt')?.content).toBe('later');
   });
+  // 【補足】モデルに見えた出力が実際の内容と一致しない（フックで差し替えられた）場合は
+  // 部分読み・コンテキスト外として登録し、一致する場合は全文読み扱いにすること。
+  // 内容の前後の空白も削らずに保持する（空白の違いで Edit の一致判定が狂わないように）。
   it('preserves spaces and refuses to claim replaced/truncated Read output as complete', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     restoreAttachmentTranscriptState(ctx, [
@@ -746,6 +825,9 @@ describe('tool file baseline history', () => {
       isPartialView: false,
     });
   });
+  // 【補足】エラーになった Read（is_error: true）や、タイムスタンプが不正な結果からは
+  // 既読状態を作らないこと（読めていないのに読んだことにしない）。
+  // `Extract<Message, { type: 'user' }>` はユニオン型 Message から type が 'user' の型だけを取り出す TS の型操作。
   it('skips failures and illegal timestamps instead of fabricating a read', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     const failure = result('r', 'error', 'not read');
@@ -762,6 +844,8 @@ describe('tool file baseline history', () => {
     ]);
     expect(ctx.fileReadState.size).toBe(0);
   });
+  // 【補足】toolUseResult が無い古い形式の履歴では、行番号付き出力から行番号を取り除いて
+  // 内容を復元すること。その際、各行の前後の空白は削らない。
   it('restores legacy numbered results without trimming file whitespace', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     const legacy = result('r', '1\t  a\n2\tb  ', 'unused');
@@ -771,6 +855,8 @@ describe('tool file baseline history', () => {
       '  a\nb  ',
     );
   });
+  // 【補足】1 つの user メッセージに複数の Read 結果がある場合、toolUseResult の配列の位置で
+  // 対応付けること（a → 'a'、b → 'b'）。
   it('pairs multiple structured Read results by position', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     const first = result('a', '1\ta', 'a');
@@ -791,6 +877,9 @@ describe('tool file baseline history', () => {
     expect(ctx.fileReadState.get('/workspace/a')?.content).toBe('a');
     expect(ctx.fileReadState.get('/workspace/b')?.content).toBe('b');
   });
+  // 【補足】当時の cwd（'/old'）でパスを解決すること。フックが読む対象を
+  // 'actual.txt'（相対パス）に差し替えた場合も、現在の cwd（'/new'）ではなく当時の cwd で解決し、
+  // 元々要求されたパス（requested.txt）は登録しないこと。
   it('resolves relative Read results using historical cwd, including hook targets', () => {
     const ctx = createAttachmentContext('/new', 'session');
     const request = call('r', 'Read', { file_path: '/old/requested.txt' });
@@ -808,6 +897,9 @@ describe('tool file baseline history', () => {
     expect(ctx.fileReadState.has('/new/actual.txt')).toBe(false);
     expect(ctx.fileReadState.has('/old/requested.txt')).toBe(false);
   });
+  // 【補足】入力フックが Write の書き込み先と本文を書き換えた場合、モデルが指定した
+  // 'original' ではなく実際の書き込み先 '/workspace/actual' と実際の本文 'hook text' を記録する。
+  // モデルはその本文を見ていないので contentNotInModelContext: true になる。
   it('restores the actual Write target and body after an input hook rewrites them', () => {
     const ctx = createAttachmentContext('/workspace', 'session');
     const writeCall = call('w', 'Write', {

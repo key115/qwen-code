@@ -48,6 +48,17 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: 外部クライアント向けの公開 REST API のうち、セッション本体を扱う窓口。
+// URL は /v1/agents/sessions 配下で、REST 形式（ID はパス、操作は HTTP メソッド）。
+// Web Shell 向けの同等機能は WebShellAgentController.java（POST + JSON 本文の RPC 形式）。
+// 主な機能:
+//   - セッションの作成（POST）・一覧・取得・名前変更（PATCH）・クローズ・アーカイブ・削除
+//   - 会話の操作: POST /{id}/events でメッセージ送信（新しいターン開始）とターンの取り消し
+//   - 会話の参照: events（イベント。SSE ストリーミングにも対応）、items、turns、tasks
+//   - 復旧（recovery）の状態確認・再確認、コンテキスト圧縮（compress）
+// 実処理は session パッケージの各サービスに委譲し、このクラスは入力検証と HTTP ステータスの決定だけを行う。
+// 時間のかかる操作は 202 Accepted で受付だけを返し、operations/{operationId} で結果を確認する方式。
+// Idempotency-Key（冪等キー）で再送時の二重実行を防ぎ、再送だった場合は X-Qwen-Idempotent-Replay: true を返す。
 @RestController
 @RequestMapping("/v1/agents/sessions")
 public class PublicAgentController {
@@ -59,6 +70,8 @@ public class PublicAgentController {
     private final SessionRecoveryService recovery;
     private ContextCompressionService compressions;
 
+    // 【補足】ContextCompressionService だけはセッター注入。【推測】後から追加された依存で、
+    // 既存テストのコンストラクター呼び出しを変えずに済むようにしている（WebShellAgentController と同じ形）。
     @Autowired
     void setCompressions(ContextCompressionService compressions) {
         this.compressions = compressions;
@@ -76,6 +89,12 @@ public class PublicAgentController {
         this.recovery = recovery;
     }
 
+    // 【補足】セッション作成。手順:
+    //   1. workspace 指定があれば解析し、ワークスペース付きセッション（利用者の特定が必須）として扱う
+    //   2. stream=true は未対応（イベントは /events で取得する設計）なので 400
+    //   3. スキル・拡張機能・worktree・ツールプロファイルはワークスペース前提の機能なので、ワークスペース無しなら 400
+    //   4. ワークスペースの有無で createSession / createWorkspaceSession を呼び分ける
+    //   5. 作成されたセッションを取得し、202 Accepted で返す（ワーカーの起動などは非同期で進む）
     @PostMapping
     public ResponseEntity<PublicSession> create(TenantContext tenant,
             @RequestHeader("Idempotency-Key") String idempotencyKey,
@@ -218,6 +237,10 @@ public class PublicAgentController {
                 tenant.actorId(), sessionId, idempotencyKey, request.expectedCompactionRevision()));
     }
 
+    // 【補足】セッションへのイベント送信。type で処理を分ける:
+    //   - agent.session.input.message: 利用者の入力で新しいターンを開始する（submitTurn）
+    //   - agent.session.cancel: 実行中のターン（turn_id 必須）を取り消す（cancelTurn）
+    // それ以外の種類は現時点では未対応で 400。
     @PostMapping("/{sessionId}/events")
     public ResponseEntity<CommandAdmission> postEvent(TenantContext tenant,
             @PathVariable String sessionId,
@@ -243,6 +266,9 @@ public class PublicAgentController {
         return ResponseEntity.accepted().body(admission);
     }
 
+    // 【補足】セッションのイベント取得。stream=true か Accept: text/event-stream なら SSE で逐次配信し、
+    // それ以外は JSON でページ取得する。再接続時はブラウザが自動で送る Last-Event-ID ヘッダー
+    // （最後に受け取ったイベント番号）を優先し、そこから続きを返す。戻り値が Object なのは両方の型を返すため。
     @GetMapping(value = "/{sessionId}/events",
             produces = {MediaType.APPLICATION_JSON_VALUE,
                     MediaType.TEXT_EVENT_STREAM_VALUE})
@@ -266,6 +292,8 @@ public class PublicAgentController {
                 sessionId, cursor, limit);
     }
 
+    // 【補足】会話の項目（メッセージやツール呼び出し）一覧。after が数値なら連番（sequence）として、
+    // そうでなければ不透明なカーソル文字列として扱う（古いクライアントとの互換のため【推測】）。
     @GetMapping("/{sessionId}/items")
     public PublicItemList items(TenantContext tenant,
             @PathVariable String sessionId,
@@ -339,6 +367,7 @@ public class PublicAgentController {
                 sessionId, taskId));
     }
 
+    // 【補足】Last-Event-ID ヘッダーを 0 以上の整数として解釈する。無ければ after パラメーターの値を使う。
     private static long parseSequence(String header, long fallback) {
         if (StringUtils.isBlank(header)) {
             return fallback;
@@ -355,6 +384,7 @@ public class PublicAgentController {
         }
     }
 
+    // 【補足】クローズ・アーカイブ・削除のライフサイクル操作を受け付け、202 で操作情報を返す共通処理。
     private ResponseEntity<PublicCommandOperation> operation(
             TenantContext tenant, String idempotencyKey, String sessionId,
             OperationKind kind) {

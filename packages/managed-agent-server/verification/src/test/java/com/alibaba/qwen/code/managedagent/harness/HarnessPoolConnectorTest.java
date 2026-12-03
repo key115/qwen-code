@@ -60,9 +60,27 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: HarnessPoolConnector（adapters モジュール）の単体テスト。
+// HarnessPoolConnector は、複数の Hosted Harness ワーカープロセス（エージェントを実際に動かすプロセス群＝プール）の前に立ち、
+// セッションごとの呼び出しを「そのセッションを担当するワーカー」へ振り分ける（スティッキールーティング）コネクター。
+// 主な用語:
+//   - Placement（配置）: セッションの担当ワーカー（instanceId + bootId）・世代番号（epoch）・状態
+//     （ACTIVE / QUIESCING＝退避中 / RELEASED＝解放済み）を表す DB 上のレコード。HarnessPlacementStore が管理
+//   - assign: 新規セッションに配置を作る / takeover: 期待値比較（CAS）で別ワーカーへ配置を移し epoch を上げる
+//   - フェンス（fence）: epoch と writer token で、古い担当者からの書き込みを拒否する仕組み
+//   - ドレイン（drain）: ワーカーを停止前に退避状態（QUIESCING → DRAINED）にし、新規受付を止めること
+//   - refresh(): ディスカバリー（HarnessDiscovery）からメンバー一覧を取り直し、機能（feature）をネゴシエーションし、
+//     期限切れの退避配置を回収する「リーパー（reaper）」を走らせる定期処理
+//   - work pull: ワーカー側が作業をポーリングで取りに来る方式。そのワーカー（holder / poller）にはアドレスで直接繋がず、
+//     ポーリングのリクエストチャネル（HarnessRequestChannel）経由で呼び出す
+// テストでは、各メンバー用のコネクター（leaf = QwenHostedHarnessConnector）と SDK クライアント（HostedHarnessClient）を
+// モックにし、「どのメンバーに・どの配置（epoch）で呼び出しが届いたか」を ArgumentCaptor で検証する。
 class HarnessPoolConnectorTest {
     private static final String DIGEST = "sha256:" + "a".repeat(64);
 
+    // 【補足】担当ワーカー a への呼び出し中に「接続（attachment）が失われた」場合、配置を読み直して新しい担当 b（epoch 2）へ
+    // 再送し、その呼び出しに「受付の回復中（recoveringAdmission=true）」の印を付けることを検証する。
+    // a の呼び出し内で current を fresh に差し替え、別のコントロールプレーンが配置を移した状況を再現している。
     @Test
     void vanishedAdmissionReselectsPlacementAndPassesAFreshRecoveryCall() {
         var placements = placementStore();
@@ -98,6 +116,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】公開子エージェント（public child agents）機能の可否は、refresh() でネゴシエーションした機能トークン
+    // （public-child-agents/1）に従う。refresh 前はネゴシエーション結果がないので常に false。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void publicChildAgentsUseTheNegotiatedPoolCapability(boolean supported) {
@@ -122,6 +142,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】public-child-agents/1 を公開していても、前提となる approval-selection/1 と
+    // Shell のライフサイクル v2 プロファイル（hosted-workspace-shell/1）の両方が揃わなければ無効と判定されることを検証する。
     @Test
     void publicChildAgentsRequireApprovalSelectionAndShellLifecycleV2() {
         var a = endpoint("a", 4101);
@@ -152,6 +174,9 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】files ツールプロファイルのライフサイクル対応可否の判定表（filesLifecycleV2Cases）:
+    //   - files と shell の v2 プロファイルあり + workspace files 有効 → 対応
+    //   - v2 プロファイルなし → 非対応 / workspace files 設定が無効 → 非対応
     @ParameterizedTest
     @MethodSource("filesLifecycleV2Cases")
     void filesLifecycleRidesTheNegotiatedV2ProfilesAndTheAvailabilityGate(
@@ -185,6 +210,7 @@ class HarnessPoolConnectorTest {
                 Arguments.of(List.of("hosted-workspace-files/1"), false, false));
     }
 
+    // 【補足】個人メモリ（session-memory/1）機能も、refresh 後のネゴシエーション結果に従うことを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void personalMemoryUsesTheNegotiatedPoolCapability(boolean supported) {
@@ -207,6 +233,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】セッション指定の client files 対応判定は、プール全体の機能判定ではなく到達可能なメンバーの
+    // セッション別判定（leafA.supportsClientFiles(session)）をそのまま返すことを検証する。
     @Test
     void sessionAwareClientFilesDelegatesToAReachableMember() {
         var a = endpoint("a", 4101);
@@ -237,6 +265,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】拡張適用（applyExtensions）と継続（continueExtensionOperation）は、保存済み配置の担当 b にだけ送られ、
+    // 新規割り当て（assign）や引き継ぎ（takeover）を起こさないことを検証する。拡張の適用状態は担当ワーカーに紐づくため。
     @Test
     void extensionCommandsKeepTheSavedOwnerAndNegotiatedCapability() {
         var placements = placementStore();
@@ -272,6 +302,10 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】2 つの観点を検証する:
+    //   1. 観測系の呼び出し（inspectRecovery / cachedRecoveryAttachment）は配置が無くても新規作成しない（読むだけで副作用なし）
+    //   2. createOrLoad で一度 a に割り当てたら、submit・cancel・各種 operation など全ての動詞が同じ a に届き、
+    //      b への振り替えや takeover は起きない（スティッキールーティング）
     @Test
     void everyVerbKeepsItsPlacementAndObservationNeverCreatesOne() {
         var settings = settings();
@@ -318,6 +352,9 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】未接続セッションの回復状態の調査は、現在の担当（b、epoch 1）だけに問い合わせる。
+    // 調査中に配置が a（epoch 2）へ変わった場合は、古い結果を返さず「No compatible Harness owner」で失敗させる。
+    // 配置がなければ null を返し、新規割り当ても takeover もしない。
     @Test
     void unattachedRecoveryReadsOnlyTheActiveOwnerAndRejectsAChangedPlacement() {
         var placements = placementStore();
@@ -356,6 +393,9 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】ディスカバリー結果が不確か（Snapshot の第 2 引数 false）になったら、新規セッションの配置は止めるが、
+    // 既に配置済みのセッション（held）はキャッシュ済みの担当 a へ引き続き呼び出せることを検証する。
+    // 不確かな情報で新規配置すると、実は存在しないワーカーに割り当ててしまう恐れがあるため。
     @Test
     void discoveryUncertaintyPausesPlacementWhileOriginalCachedOwnerRemainsUsable() {
         var placements = placementStore();
@@ -378,6 +418,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】refresh 時のリーパーが、いなくなったワーカー a の期限切れ退避配置（QUIESCING）を b へ takeover で回収すること、
+    // ただし回収時にはワーカーとの接続（createOrLoad）は開かず、実際の利用時に初めて開くことを検証する。
     @Test
     void refreshReapsDepartedPlacementWithoutOpeningAnAttachment() {
         var placements = placementStore();
@@ -401,6 +443,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】a が一時的に応答しない（readInstance が失敗）場合、a はリーパーの検索対象（生存中として除外する集合）に入らず、
+    // DB 側の期限切れの証拠（findExpiredSuspensions の結果）があるときだけ b へ引き継がれることを確認する。
     @Test
     void knownUnreachableOwnerIsOfferedOnlyWithTheStoreProof() {
         var placements = placementStore();
@@ -425,6 +469,7 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】健全なメンバー（a, b）は findExpiredSuspensions に渡され、期限切れ候補がなければ takeover は起きない。
     @Test
     void healthyConfiguredOwnerStaysExcludedFromTheReaper() {
         var placements = placementStore();
@@ -444,6 +489,7 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】ディスカバリーが不確かな間はリーパーを動かさない（生きているワーカーの配置を誤って奪わないため）。
     @Test
     void uncertainDiscoveryDoesNotInvokeTheReaper() {
         var placements = placementStore();
@@ -456,6 +502,7 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】受付可能な（ACCEPTING の）引き継ぎ先がいなければ、リーパーは何もしない。
     @Test
     void noAcceptingSuccessorSkipsTheReaper() {
         var placements = placementStore();
@@ -471,6 +518,10 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】a が「退避中（hosted_harness_quiescing）」で createOrLoad を拒否し、その後 refresh で a の QUIESCING / DRAINED を観測したら、
+    // 配置を DB の takeover で b（epoch 2）へ移すことを検証する。
+    // 以降の 6 回の呼び出しはすべて b に届き、その writer token が WriterCredentialPolicy の配置検証を通る（正しいフェンス情報）。
+    // assign（新規割り当て）ではなく takeover を使う＝既存の配置の世代を引き継ぐ点が重要。
     @ParameterizedTest
     @ValueSource(strings = {"QUIESCING", "DRAINED"})
     void observedDrainMovesANeverAcquiredPlacementThroughTheStore(String state) {
@@ -523,6 +574,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】drainInstance で明示的に a をドレインしたら、次の refresh を待たずに a は配置対象外となり、
+    // 直後の createOrLoad は b への takeover で処理される。
     @Test
     void explicitDrainChangesPlacementEligibilityBeforeTheNextRefresh() {
         var placements = placementStore();
@@ -554,6 +607,10 @@ class HarnessPoolConnectorTest {
     @ParameterizedTest
     @CsvSource({"ACTIVE,true,harness_owner_still_live,true", "ACTIVE,true,harness_placement_changed,false",
             "QUIESCING,true,harness_owner_still_live,false", "ACTIVE,false,harness_owner_still_live,false"})
+    // 【補足】ドレイン中でも、到達可能・配置 ACTIVE・かつ takeover が「担当はまだ生存中（harness_owner_still_live）」で
+    // 拒否された場合だけ、元の担当 a が完了系の呼び出し（stream / resolveAction / cancel）を引き続き受け持つ。
+    // それ以外（配置変更・QUIESCING・到達不能）は takeover の拒否エラーをそのまま返し、b にも a にも送らない。
+    // 実行中のターンを途中で別ワーカーに移すと、イベントストリームや承認待ちが壊れるための保護。
     void onlyAReachableActiveLiveOwnerKeepsItsCompletionCallsDuringDrain(
             String state, boolean reachable, String code, boolean keepsOwner) {
         var placements = placementStore();
@@ -605,6 +662,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】引き継ぎ先のいないドレイン中ワーカー a は、まだ保持している配置（ACTIVE / QUIESCING）だけを処理する。
+    // 既に RELEASED の配置は 503 harness_pool_unavailable とし、b がプールに加わったら takeover で b に移す。
     @ParameterizedTest
     @CsvSource({"RELEASED,false", "QUIESCING,true", "ACTIVE,true"})
     void aDrainingOwnerWithNoSuccessorServesOnlyThePlacementsItStillHolds(String state, boolean keepsOwner) {
@@ -663,6 +722,9 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】担当 a が到達不能と分かった後（refresh 時の失敗、または呼び出し時の転送エラー）は、
+    // 引き継ぎ先ができるまで a に RPC を送らず、即座に 503 harness_pool_unavailable を返す（無駄なタイムアウト待ちを避ける）。
+    // b が加わると takeover で b へ移り、呼び出しが成功する。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void aKnownUnreachableOwnerWaitsForCapacityWithoutFurtherRpcs(boolean refreshFailure) {
@@ -716,6 +778,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】所有権の解放（releaseOwnership）は指定 epoch 2 の配置に対してのみ行う。
+    // 配置が epoch 3 に進んでいたら失敗し、新しい世代の担当を誤って解放しない。DB に解放の受領記録があればそれを返す（冪等）。
     @Test
     void ownershipReleaseNeverReassignsOrTargetsASuccessorEpoch() {
         var placements = placementStore();
@@ -744,6 +808,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】RELEASED の配置を同じワーカー（同じ bootId）で再利用する場合でも、DB の takeover（CAS）で epoch を進めてから使う。
+    // 解放済みの古い世代のまま書き込ませないため。
     @Test
     void releasedPlacementRequiresStoreCasBeforeSameBootReuse() {
         var placements = placementStore();
@@ -766,6 +832,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】ライフサイクル操作（close など）の確定では、通常の takeover ではなく、操作レコードに紐づけた
+    // takeoverForLifecycle を使うことを検証する（操作単位で一意な引き継ぎにするため）。
     @Test
     void lifecycleHandoffUsesCanonicalOperationInsteadOfOrdinaryPlacementAdmission() {
         var placements = placementStore();
@@ -791,6 +859,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】競合状態の検証: refresh がメンバー登録の途中（「閉じていない」確認の後）にいる間に close() が呼ばれても、
+    // 後から登録されたクライアントが close され、リソースリークしないこと。CountDownLatch で 2 スレッドの順序を制御する。
     @Test
     void shutdownClosesAClientRegisteredAfterItsInitialClosedCheck() throws Exception {
         var placements = placementStore();
@@ -829,6 +899,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】安全でない構成を起動時に拒否する: バインディングキー未設定、Session Store 無効、
+    // ループバック以外のリモートエンドポイントへの mTLS なし接続（http・https とも）。
     @Test
     void rejectsUnboundPoolAndRemotePlaintextEvenWhenLegacyOverrideIsAllowed() {
         var settings = settings();
@@ -843,12 +915,18 @@ class HarnessPoolConnectorTest {
                 .hasMessageContaining("enabled Session Store");
         assertThatThrownBy(() -> HarnessPoolConnector.validateEndpoint(
                 new HarnessDiscovery.Endpoint("remote", URI.create("http://10.0.0.2:4170"), true), null))
+                // 【補足】リモート（ループバック以外）への平文 http は拒否
                 .hasMessageContaining("mTLS");
         assertThatThrownBy(() -> HarnessPoolConnector.validateEndpoint(
                 new HarnessDiscovery.Endpoint("remote", URI.create("https://10.0.0.2:4170"), true), null))
+                // 【補足】https でもクライアント証明書（mTLS）設定がなければ拒否
                 .hasMessageContaining("mTLS");
     }
 
+    // 【補足】RELEASED 配置の再開（recoverForWake）で「work pull の取得（claim）を待つ」のは、
+    // work pull が有効かつプールが work-pull/1 を公開している場合だけ（判定表 CsvSource: enabled, advertised, gated）。
+    // 待つ場合: 需要（demand）を記録し、経過 1 秒（< 30 秒の待機上限）なら harness_placement_released（待機コード）で返す。
+    // 経過 30 秒以上になったら待つのをやめ、通常どおり takeover で再開する。新規セッション（fresh）は需要を記録しない。
     @ParameterizedTest
     @CsvSource({"true,true,true", "false,true,false", "true,false,false"})
     void releasedPlacementWaitsForAClaimOnlyWithPullOnAndAWorkPullPool(boolean enabled, boolean advertised,
@@ -897,6 +975,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】プッシュ型で受け付けるメンバーがいなくても需要は記録される。待機上限を超えても受け付け先がなければ
+    // 503 harness_pool_unavailable。退避中の a は新規 claim は不可だが、自分の配置の再提示（reoffer）は受け付ける。
     @Test
     void claimDemandIsRecordedEvenWithoutAnAcceptingPushMember() {
         var placements = placementStore();
@@ -928,6 +1008,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】work pull の claim を受け付けるのは、work pull 有効時に、work-pull/1 をネゴシエーションした
+    // メンバー本人（instanceId と bootId が一致）だけ。claimLoad は取得された配置（epoch 3）と writer token 付きで担当へ届く。
     @Test
     void workPullClaimsComeFromNegotiatedMembersAndCarryTheClaimedPlacement() {
         var a = endpoint("a", 4101);
@@ -960,6 +1042,7 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】ポーリングが途絶えた（失効した）pull holder には呼び出しを送らず、そのセッションは新たな claim を待つ（待機コード）。
     @Test
     void aLapsedPullHolderIsUnreachableAndItsSessionWaitsForAClaim() {
         var placements = placementStore();
@@ -990,6 +1073,12 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】新規セッションが claim を待つのは、first-placement が有効で、かつポーラーが直近のポーリングで空き枠あり
+    // （placesNew=true）と通知した場合だけ。手順:
+    //   1. first-placement 無効（flag-off）や空き枠なし（poller-full）なら待たずに a へ assign
+    //   2. 条件が揃うと、仮想スレッド上の呼び出し元は最大約 2 秒待ってから待機コードを返す
+    //   3. プラットフォームスレッド（定期走査）は待たずに即座に待機コードを返す
+    //   4. 需要の経過が 30 秒以上になれば待つのをやめて assign する
     @Test
     void aNewSessionWaitsForAClaimOnlyWhileAFirstPlacementPollerLastPolledWithASlot() throws Exception {
         var placements = placementStore();
@@ -1036,6 +1125,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】待機中にポーラーが claim をコミットしたら、呼び出し元はそのポーラーのチャネル経由で処理を続ける
+    // （channelLeaf に届き、プールのメンバー a や assign は使わない）。
     @Test
     void aCallerThatSeesTheClaimWithinItsWaitProceedsThroughTheClaimersChannel() throws Throwable {
         var placements = placementStore();
@@ -1083,6 +1174,10 @@ class HarnessPoolConnectorTest {
         });
     }
 
+    // 【補足】生存中の pull holder へは、リクエストチャネル（useHolderChannel 設定後）経由でのみ到達し、
+    // プロセスごとに SDK クライアントを 1 つだけ作って使い回すこと（builder.build() は 1 回）を検証する。
+    // チャネル未設定なら 503。client files の中継は非対応。イベントはストリームでなく pushEvents で送る。
+    // 何も保持しなくなった後の refresh でチャネルクライアントを close する。
     @Test
     void aLivePullHolderIsReachedOnlyThroughOneChannelClientPerProcess() {
         var placements = placementStore();
@@ -1138,6 +1233,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】プールのメンバーでないポーラー b でも、recordHolderPoller で記録されれば claim でき、
+    // claimLoad は b 自身のチャネル経由で作られる。記録前は 503。チャネル無効（enableWorkPull(false)）に戻すとメンバー条件のみになる。
     @Test
     void aRecordedHolderPollerClaimsOutsideThePoolAndItsOwnChannelBuildsTheLoad() {
         var placements = placementStore();
@@ -1188,6 +1285,7 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】例外を投げられる Runnable 相当の関数型インターフェース（virtually() に渡す処理）。
     private interface Call {
         void run() throws Exception;
     }
@@ -1206,6 +1304,8 @@ class HarnessPoolConnectorTest {
         }
     }
 
+    // 【補足】メンバー用コネクターのモック。withPlacement(PoolCall, Supplier) は渡された Supplier をそのまま実行するようにし、
+    // 呼び出し本体（createOrLoad など）がこのモック上で記録されるようにする。
     private static QwenHostedHarnessConnector leaf() {
         var leaf = mock(QwenHostedHarnessConnector.class);
         doAnswer(call -> ((Supplier<?>) call.getArgument(1)).get()).when(leaf).withPlacement(any(), any());
@@ -1215,8 +1315,11 @@ class HarnessPoolConnectorTest {
 
     private static HarnessDiscovery.Endpoint endpoint(String id, int port) {
         return new HarnessDiscovery.Endpoint(id, URI.create("http://127.0.0.1:" + port), true);
+        // 【補足】上はループバック宛てのエンドポイントなので、平文 http でも mTLS 検証に引っかからない。
     }
 
+    // 【補足】SDK クライアントのモック。毎回ランダムな bootId（プロセスの起動ごとの ID）を持ち、
+    // 最小限の機能（harness-pool-owner/1, harness-instance-lifecycle/1）を公開し、状態は ACCEPTING（受付中）。
     private static HostedHarnessClient client(String id) {
         var client = mock(HostedHarnessClient.class);
         var capabilities = mock(HostedHarnessCapabilities.class);
@@ -1229,6 +1332,7 @@ class HarnessPoolConnectorTest {
         return client;
     }
 
+    // 【補足】プールのディスカバリー方式は static（設定で列挙）のみ対応。kubernetes などは起動時に拒否する。
     @Test
     void refusesNonStaticPoolDiscovery() {
         var properties = settings();
@@ -1239,6 +1343,7 @@ class HarnessPoolConnectorTest {
                 .hasMessage("Harness pool discovery must be static");
     }
 
+    // 【補足】テスト共通の設定: ハーネストークン・機能ダイジェスト・Session Store（有効、バインディングキー付き）。
     private static ManagedAgentProperties settings() {
         var properties = new ManagedAgentProperties();
         properties.getHarness().setToken("test-token");

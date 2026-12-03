@@ -10,6 +10,13 @@
 //! できるようにした。`cua-driver` バイナリが使うプラットフォームクレート
 //! や Swift／Metal の相互運用部分をリンクする必要はない。
 
+// 【補足】このファイルの役割:
+// CLI などのクライアントがデーモンへ要求を送るとき、Unix ドメインソケットへ 1 行分の JSON を
+// 確実に書き切るための関数 write_all_with_retry() を提供する。
+// 呼び出し元は daemon.rs の send_request()（Unix 版）。
+// 【注意: 実装との差異】上の英語コメントは `serve.rs::send_request` から分離したと書いているが、
+// 現在の send_request は cua-driver-core の daemon.rs にある（分離元の場所の記述が古い）。
+
 use std::io::Write;
 use std::time::Instant;
 
@@ -36,6 +43,14 @@ use std::time::Instant;
 /// `daemon transport error forwarding '<tool>': Resource temporarily unavailable (os error 35)` が
 /// 報告された。今も `deadline` を上限とするので、デーモンが
 /// 本当に応答しなくなれば無期限に待たずエラーになる。
+///
+/// 【補足】標準の `Write::write_all` は WouldBlock を即エラーにするため、それを使わず自前でループする。
+/// 1 回の `write` は一部しか書けない場合があるので、書けたバイト数 `written` を進めながら続ける。
+/// - Ok(0): 相手が接続を閉じた → WriteZero エラー
+/// - Interrupted（シグナル割り込み）: そのまま再試行
+/// - WouldBlock / TimedOut: 期限前なら再試行、期限を過ぎたら TimedOut エラー
+/// - その他のエラー: そのまま返す
+/// `<W: Write>` はジェネリクスで、テストでは実ソケットの代わりに偽の Writer を渡せる。
 pub fn write_all_with_retry<W: Write>(
     w: &mut W,
     bytes: &[u8],
@@ -82,6 +97,8 @@ pub fn write_all_with_retry<W: Write>(
     w.flush()
 }
 
+// 【補足】単体テスト。実ソケットの代わりに Write トレイトを実装した偽の Writer を使い、
+// 一時的な EAGAIN の再試行、期限切れ時のエラー種別、部分書き込みの継続を検証する。
 #[cfg(test)]
 mod tests {
     use super::write_all_with_retry;
@@ -113,6 +130,7 @@ mod tests {
         }
     }
 
+    // 【補足】3 回 EAGAIN を返した後に受け付ける Writer で、エラーにならず全データが届くことを確認する。
     #[test]
     fn retries_through_transient_eagain() {
         let mut w = FlakyWriter {
@@ -125,6 +143,7 @@ mod tests {
         assert_eq!(w.written, b"hello\n");
     }
 
+    // 【補足】永遠に EAGAIN を返す Writer で、30ms の期限後に無限ループせず TimedOut で終わることを確認する。
     #[test]
     fn times_out_when_daemon_never_drains() {
         let mut w = FlakyWriter {

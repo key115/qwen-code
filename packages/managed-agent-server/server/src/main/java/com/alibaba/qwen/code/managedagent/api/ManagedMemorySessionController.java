@@ -11,6 +11,10 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: ワーカー（セッションを実行する Qwen Code プロセス）が長期記憶を検索するための内部 API。
+// 経路は /internal/managed-session-store/v1/...（利用者向けではない）。
+// 呼び出し元はセッションの書き込み権限を示す writer token をヘッダーで渡し、
+// ManagedMemoryService がそのトークンとセッションの対応を検証してから検索する。
 @RestController
 public class ManagedMemorySessionController {
     private final ManagedMemoryService service;

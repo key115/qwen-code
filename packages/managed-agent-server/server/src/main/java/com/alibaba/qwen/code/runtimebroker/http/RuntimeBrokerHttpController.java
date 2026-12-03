@@ -19,6 +19,16 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+// 【補足】このファイルの役割: Runtime Broker の内部 HTTP API（/internal/runtime-broker/v1 配下の全パス）を
+// 受け付ける Spring コントローラー。リクエスト内容の解釈は RuntimeBrokerHttpProtocol に任せ、
+// このクラスは Servlet のリクエスト/レスポンスを BrokerHttpExchange に包んで渡すだけの橋渡し役。
+// - Servlet の非同期処理（request.startAsync）を使い、リクエスト処理スレッドを即座に解放する。
+//   実際の応答は Protocol 側が別スレッドで書き、ServletExchange.close() で完了させる。
+// - 認証は手前の RuntimeBrokerAuthenticationFilter が済ませている。
+// - @DependsOn("embeddedRuntimeBroker") で、Broker 本体（RuntimeBrokerConfiguration で定義）より後に
+//   生成させる（＝終了時は先に閉じられる）。
+// - close()（AutoCloseable、Spring がアプリ終了時に呼ぶ）では、新規受付を止め、処理中のやり取りに
+//   「利用不可（unavailable）」を返して打ち切る。
 @RestController
 @DependsOn("embeddedRuntimeBroker")
 @ConditionalOnProperty(prefix = "qwen.managed-agent.runtime-broker", name = "enabled", havingValue = "true")
@@ -44,6 +54,8 @@ public final class RuntimeBrokerHttpController implements AutoCloseable {
         // 完了期限は既存のクライアントと操作の期限に従う。
         // コンテナが既定で持つ、より短い非同期タイムアウトは適用しない。
         async.setTimeout(0);
+        // 【補足】処理中のやり取りを exchanges（スレッドセーフな Set）に登録しておき、
+        // 終了処理 close() で一括して打ち切れるようにする。終了処理中に来たリクエストは即座に unavailable。
         ServletExchange exchange = new ServletExchange(request, response, async);
         exchanges.add(exchange);
         if (closing.get()) {
@@ -66,6 +78,9 @@ public final class RuntimeBrokerHttpController implements AutoCloseable {
         return RuntimeBrokerHttpProtocol.wireState(state);
     }
 
+    // 【補足】BrokerHttpExchange の Servlet 実装。closed フラグ（AtomicBoolean）で、完了後に
+    // ヘッダー設定や本文の読み書きをしないよう防ぐ（完了済みのレスポンスに触ると例外や不正応答になるため）。
+    // close() は compareAndSet で「最初の 1 回だけ」実行され、複数スレッドから同時に呼ばれても安全。
     private final class ServletExchange implements BrokerHttpExchange {
         private final HttpServletRequest request;
         private final HttpServletResponse response;

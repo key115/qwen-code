@@ -33,6 +33,19 @@ import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
+// 【補足】このファイルの役割: 「ツール公開（tool publication）」の内部 API。ランタイム（ワーカー）で実行した
+// Shell / Monitor ツールの出力（標準出力・標準エラーなど）を、このサーバー側のストレージへ分割アップロードして
+// 保存し、後で会話の結果として確定（commit）させる。経路は /internal/managed-tool-publications/v1/sessions/{sessionId}。
+// おおまかな流れ（呼び出し元はワーカー側の Qwen Code。メッセージ形式は contracts の ToolPublicationContract）:
+//   1. grants: セッションの書き手（writer token）が公開用トークン（publication token）を得る
+//   2. segments / resources: 出力を最大 16 MiB ずつのセグメントやリソースとしてアップロードする
+//   3. streams/.../seal: ストリームを締め切る（セグメント数・総バイト数・ダイジェストで欠落や改ざんを検出）
+//   4. finish: 公開を完了する。operations/... で状態確認・復旧（recover）ができる
+//   5. admissions/prepare → receipts/verify → receipts/commit: 会話のトランザクションへ結果を確定させる
+//   6. range: 保存済み出力の一部（offset/length）を読み出す
+// 応答の state が PENDING（処理中）なら 202、完了なら 200 を返す（producerResponse）。
+// 同時処理数はセマフォで制限し、上限を超えたら 429 を返す（limited）。
+// qwen.managed-agent.tool-publication.enabled=true のときだけ有効。
 @RestController
 @ConditionalOnProperty(prefix = "qwen.managed-agent.tool-publication",
         name = "enabled", havingValue = "true")
@@ -44,6 +57,8 @@ public class ToolPublicationController {
     private final ToolPublicationStore grants;
     private final ToolPublicationDataStore data;
     private final ToolPublicationAdmissionStore admissions;
+    // 【補足】同時に処理できる要求数の上限（設定 entryConcurrency）。大きな本文を読む要求が殺到して
+    // メモリやスレッドを使い切るのを防ぐ。
     private final Semaphore entries;
 
     public ToolPublicationController(ToolPublicationStore grants,
@@ -61,6 +76,7 @@ public class ToolPublicationController {
                 .header(HttpHeaders.CACHE_CONTROL, "no-store").body(result);
     }
 
+    // 【補足】公開用トークンの発行・更新。本文の sessionKey がパスのテナント・セッションと一致するか先に確認する（requireScope）。
     @PostMapping("/grants")
     public JsonNode grant(TenantContext tenant, @PathVariable String sessionId,
             @RequestHeader(ManagedSessionStoreModels.WRITER_TOKEN_HEADER) String writerToken,
@@ -191,6 +207,8 @@ public class ToolPublicationController {
                 writerToken, ToolPublicationContract.readJson(read(request, 64 * 1024))));
     }
 
+    // 【補足】公開結果を会話のトランザクションとして確定する。ライフサイクル操作中であれば
+    // X-Qwen-Lifecycle-* ヘッダーを引き継ぎ、ManagedSessionStoreController と同じ規則で権限を解釈する。
     @PostMapping("/publications/{publicationId}/receipts/commit")
     public JsonNode commitReceipt(TenantContext tenant, @PathVariable String sessionId,
             @PathVariable String publicationId, @RequestParam String workspaceId,
@@ -237,6 +255,8 @@ public class ToolPublicationController {
                 .contentType(MediaType.APPLICATION_OCTET_STREAM).body(bytes);
     }
 
+    // 【補足】セマフォの許可を待たずに取得（tryAcquire）できなければ即 429。取得できたら処理し、finally で必ず返却する。
+    // Supplier<T> は「引数なしで T を返す関数」を表す関数型インターフェース（ラムダ式で渡している）。
     private <T> T limited(Supplier<T> operation) {
         if (!entries.tryAcquire()) {
             throw new ManagedAgentException(429,
@@ -249,6 +269,8 @@ public class ToolPublicationController {
         }
     }
 
+    // 【補足】本文を上限 + 1 バイトまで読み、上限を超えていれば 413。
+    // ラムダ内ではチェック例外（IOException）を投げられないので UncheckedIOException に包む。
     private static byte[] read(HttpServletRequest request, int maximum) {
         try {
             byte[] body = request.getInputStream().readNBytes(maximum + 1);
@@ -262,11 +284,13 @@ public class ToolPublicationController {
         }
     }
 
+    // 【補足】ストアへ渡す「どのテナント・ワークスペース・セッションの公開か」を表す JSON キー。
     private static JsonNode scope(TenantContext tenant, String workspaceId, String sessionId) {
         return JSON.createObjectNode().put("tenantId", tenant.tenantId())
                 .put("workspaceId", workspaceId).put("sessionId", sessionId);
     }
 
+    // 【補足】範囲の不一致は、存在を推測させないよう 403 ではなく 404 にしている【推測】。
     private static void requireScope(TenantContext tenant, String sessionId, JsonNode key) {
         if (!tenant.tenantId().equals(key.path("tenantId").asText())
                 || !sessionId.equals(key.path("sessionId").asText())) {

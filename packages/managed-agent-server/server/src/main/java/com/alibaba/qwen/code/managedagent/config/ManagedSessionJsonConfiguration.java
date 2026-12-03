@@ -22,6 +22,16 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import java.lang.reflect.Type;
 import java.util.List;
 
+// 【補足】このファイルの役割: Spring MVC の HTTP ボディ ⇔ Java オブジェクト変換
+// （HttpMessageConverter、Jackson による JSON 変換）を、エンドポイントや型ごとに細かく調整する。
+// ManagedAgentWebConfiguration / ManagedAgentInternalConfiguration から @Import される。
+// 調整内容:
+// 1. /internal/managed-session-store/v1/ 配下（内部 Session Store プロトコル）のリクエストだけは、
+//    プロトコル専用 ObjectMapper（managedAgentObjectMapper のコピー）を使う変換器を最優先で使う。
+//    Jackson は既定で巨大な文字列を拒否するので、Base64 のインラインリソースを受けられるよう
+//    文字列長の上限を MAX_INLINE_RESOURCE_BASE64_CHARS まで引き上げている。
+// 2. 一般の Jackson 変換器にも、特定の型（コミット要求・イベント取り込み・pr-watch）専用の
+//    ObjectMapper を登録し、その型だけ別の読み取り規則を適用する。
 @Configuration
 public class ManagedSessionJsonConfiguration implements WebMvcConfigurer {
     private final ObjectMapper protocol;
@@ -39,6 +49,8 @@ public class ManagedSessionJsonConfiguration implements WebMvcConfigurer {
         converters.addFirst(new InternalProtocolConverter(internal));
         for (HttpMessageConverter<?> converter : converters) {
             if (converter instanceof MappingJackson2HttpMessageConverter jackson) {
+                // 【補足】CommitTransactionRequest（Session Store へのコミット）は大きな Base64 を含みうるので、
+                // 内部用と同じく文字列長上限を引き上げた ObjectMapper を、対応する全メディアタイプに登録する。
                 ObjectMapper commits = protocol.copy();
                 commits.getFactory().setStreamReadConstraints(commits.getFactory().streamReadConstraints()
                         .rebuild().maxStringLength(ManagedSessionStoreModels.MAX_INLINE_RESOURCE_BASE64_CHARS).build());
@@ -78,6 +90,10 @@ public class ManagedSessionJsonConfiguration implements WebMvcConfigurer {
         }
     }
 
+    // 【補足】内部プロトコル専用の変換器。canRead / canWrite を上書きし、現在処理中の
+    // HTTP リクエストのパスが /internal/managed-session-store/v1/ で始まるときだけ「変換できる」と
+    // 答える。それ以外のリクエストでは false を返すので、Spring は次の（通常の）変換器を使う。
+    // 現在のリクエストは RequestContextHolder（スレッドに紐づいたリクエスト情報）から取得する。
     private static class InternalProtocolConverter extends MappingJackson2HttpMessageConverter {
         InternalProtocolConverter(ObjectMapper mapper) {
             super(mapper);

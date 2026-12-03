@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// モデル要求 1 回分の結果（llm.settled）を受けて、Conversation が次に何をするかを決める中核ロジック。
+// conversation-handler.ts の dispatch() から handleLlmSettled() が呼ばれ、大きく 2 系統に分かれる:
+// - handleFailedRequest(): 要求自体が失敗（中断・コンテキスト上限・プロンプト長超過 PTL・通信エラー等）
+//   → 回復リクエスト（'ptl' / 'reactive_compact'）を出すか、エラー／中断で終了する。
+// - handleResponse(): 応答を受け取れた（完了または途中中断）
+//   → 出力上限での打ち切り・ツール引数の破損（malformed）・拒否（refusal）・ストリーム中断などの回復判断、
+//     ツール呼び出しがあればツール完了待ち、無ければ Stop フックを経てターン終了。
+// ツール完了を待つ必要があるときは ctx.afterTools() で「続き」を予約し、
+// conversation-handler.ts の continueAfterTools() がツール完了後にそれを実行する。
+
 import { isPromptTooLongError } from '../../compression-v2/ptl-retry.js';
 import { createAttachmentMessage } from '../../attachments/factory.js';
 import { addAnthropicUsage } from '../../protocol/provider/usage-converter.js';
@@ -63,7 +74,10 @@ import {
   modelErrorForTranscript,
 } from './presentation.js';
 
-/** Writes what request preparation changed; called for every settled round. */
+/** Writes what request preparation changed; called for every settled round. （リクエスト準備で変わった内容を書き戻す。確定したすべてのラウンドで呼ばれる） */
+// 【補足】Llm ハンドラーは QueryState に直接書かず、結果（prepared）を round.modelResult に入れて返す。
+// 書き込み担当の Conversation がここで state に反映する（「書き手は 1 人」という設計を守るため）。
+// requestSent が true（実際に API に送った）場合だけ、requestIndex 等を進める。
 export function writePrepared(state: QueryState, round: QueryRound): void {
   const result = round.modelResult!;
   const { prepared } = result;
@@ -80,6 +94,8 @@ export function writePrepared(state: QueryState, round: QueryRound): void {
   }
 }
 
+// 【補足】ツール完了（tool.settled）を待つ必要があるか。ツール実行器（toolExecutor）があり、
+// かつ応答にツール呼び出しが含まれる（または既に実行器へ投入済み）場合に true。
 export function needsToolSettlement(
   state: QueryState,
   result: ModelResult,
@@ -91,6 +107,8 @@ export function needsToolSettlement(
   );
 }
 
+// 【補足】llm.settled の入口。'max_tokens_escalatable'（出力上限超過だが上限を引き上げて再試行できる）は
+// 失敗ではなく応答として handleResponse() 側で扱う。
 export async function handleLlmSettled(
   ctx: ConversationContext,
   round: QueryRound,
@@ -106,6 +124,8 @@ export async function handleLlmSettled(
   await handleResponse(ctx, round, result);
 }
 
+// 【補足】ツール完了後の続き（tools-settled.ts など）が必要とする情報を 1 つにまとめた SettledRound を作る。
+// state.flow.settled に保存され、ラウンドをまたがずに参照される。
 function settledRound(
   state: QueryState,
   round: QueryRound,
@@ -130,6 +150,12 @@ function settledRound(
   };
 }
 
+// 【補足】モデル要求が失敗したときの分岐:
+// - aborted_before_request: 送信前にユーザーが中断 → 中断メッセージを出して abort 終了
+// - context_limit: コンテキストウィンドウ上限 → API エラーメッセージを記録し、StopFailure フックを発火して error 終了
+// - reactive_compact_failed: 失敗時の緊急圧縮も失敗 → 通常のエラー処理へ
+// - aborted: ストリーム中の中断 → 受信済みのアシスタント出力を出してから終了（ツールがあれば片付け後）
+// - それ以外: プロンプト長超過（PTL）なら回復を試み、ダメなら handleRequestError() へ
 async function handleFailedRequest(
   ctx: ConversationContext,
   round: QueryRound,
@@ -194,6 +220,10 @@ async function handleFailedRequest(
   const err = result.error;
   if (isPromptTooLongError(err)) {
     // 0. Try PTL truncation — drop oldest API-round groups to shed tokens.
+    // 0. PTL（Prompt Too Long）の切り詰めを試す — 古い API ラウンドのまとまりから削ってトークンを減らす。
+    // 【補足】切り詰めできなければ、圧縮パイプラインがあり未試行なら「事後的な圧縮（reactive compact）」を試す。
+    // どちらも無理なら recovery は undefined になり、通常のエラー処理に落ちる。
+    // ツール実行中なら、まずツールを止めて（release）から回復リクエストを出す。
     const promptTooLongRecoveryState = buildPromptTooLongRecoveryState({
       state: state.runtime,
       error: err,
@@ -238,6 +268,10 @@ async function finishAbortStreaming(
   });
 }
 
+// 【補足】回復不能なモデル要求エラーの処理。まず UI 向けにエラー通知を出す。
+// HTTP 406 はモデル（プロバイダー側）による応答拒否とみなす。
+// ツールが動いていればキャンセルして完了を待ち（afterTools: request_error）、
+// 無ければすぐ finishRequestError() で終了する。
 async function handleRequestError(
   ctx: ConversationContext,
   err: unknown,
@@ -264,7 +298,7 @@ async function handleRequestError(
   await finishRequestError(ctx, err, isModelRefusal);
 }
 
-/** Persists the API error and terminates; called once tools are settled. */
+/** Persists the API error and terminates; called once tools are settled. （API エラーを記録して終了する。ツールが確定した後に呼ばれる） */
 export async function finishRequestError(
   ctx: ConversationContext,
   err: unknown,
@@ -273,6 +307,7 @@ export async function finishRequestError(
   const { state } = ctx;
   const settled = ctx.state.flow.settled!;
   // Shared error metadata for transcript persistence and hook notification
+  // トランスクリプトへの保存とフック通知で共有するエラーのメタデータ
   const errorDetails =
     err instanceof Error ? (err.stack ?? err.message) : String(err);
   const errorCode = getResultErrorCode(err);
@@ -283,6 +318,7 @@ export async function finishRequestError(
     : classifyStopFailureError(err);
 
   // Persist API error to transcript as a synthetic AssistantMessage
+  // API エラーを、合成した AssistantMessage としてトランスクリプトに保存する
   ctx.emit(
     createAssistantAPIErrorMessage({
       content: errorMessage,
@@ -302,6 +338,8 @@ export async function finishRequestError(
     }),
   );
 
+  // 【補足】`(m): m is ...` はユーザー定義の型ガード。true を返した要素は assistant 型として扱われる
+  // （Java の instanceof + キャストを 1 つの関数にまとめたイメージ）。
   const lastAssistantMsg = state.runtime.messages.findLast(
     (m): m is Extract<typeof m, { type: 'assistant' }> =>
       m.type === 'assistant',
@@ -316,6 +354,7 @@ export async function finishRequestError(
   );
 
   // Keep the original Provider failure; hosts own presentation.
+  // プロバイダーの元の失敗をそのまま保持する。表示方法はホスト側が決める。
   await ctx.finish({
     reason: 'error',
     ...(isModelRefusal ? { modelStopReason: 'refusal' as const } : {}),
@@ -325,6 +364,15 @@ export async function finishRequestError(
   });
 }
 
+// 【補足】応答（完了または途中中断）を受け取ったときの判断の流れ:
+// 1. 使用量（usage）を累計し、malformed リトライ状態を整理
+// 2. 出力上限を引き上げて再試行できる（max_tokens_escalatable）なら 'escalation' で再要求
+// 3. 受信済みのアシスタントメッセージを出力。ストリーム中断なら中断通知を出し、
+//    ツール無し＋致命的中断ならここで終了
+// 4. stop_reason=refusal（拒否）なら終了（ツールがあれば片付け後）
+// 5. ツール呼び出しの引数が壊れていれば（malformed）1 回だけ修正依頼付きで再要求、ダメなら終了
+// 6. 履歴にアシスタント応答を追加し、ツール無しで max_tokens 打ち切りなら「続きを書いて」と再要求
+// 7. 中断からの回復メッセージを用意し、ユーザー中断・回復リクエスト・Stop フック・ツール完了待ちに振り分け
 async function handleResponse(
   ctx: ConversationContext,
   round: QueryRound,
@@ -355,6 +403,7 @@ async function handleResponse(
   lifecycle.changeBusinessState();
   state.usage = addAnthropicUsage(state.usage, usage);
   // The budget bounds consecutive interruptions, not a turn's total.
+  // 回復の予算は「連続した中断」の回数を制限するもので、ターン全体の合計ではない（中断が無ければ 0 に戻す）。
   if (!interrupted) state.toolStreamRecoveryCount = 0;
 
   const malformedToolUse = result.malformedToolUse;
@@ -362,6 +411,7 @@ async function handleResponse(
     state.runtime.malformedToolUseRetryCount === 1;
   if (wasMalformedToolUseRetry) {
     // Clear retry state after the retried response recovers.
+    // リトライ後の応答が正常に戻ったら、リトライ状態をクリアする。
     if (!malformedToolUse) {
       state.runtime = { ...state.runtime, malformedToolUseRetryCount: 0 };
     }
@@ -388,12 +438,16 @@ async function handleResponse(
       (cancelled.aborted || interrupted.failure.kind === 'abort')
     ) {
       // 清理连接期间的用户取消优先于输出截断，原始原因仅保留在 cause 中。
+      // 接続の後片付け中に起きたユーザーのキャンセルは、出力の打ち切り（max tokens）より優先する。元の原因は cause にだけ残す。
       interrupted.failure.kind = 'abort';
       interrupted.failure.error = Object.assign(
         new Error('Operation aborted', { cause: interrupted.failure.error }),
         { name: 'AbortError' },
       );
     }
+    // 【補足】ここから下は中断の種類に応じて、ユーザーに見せるエラーメッセージの内容を決める:
+    // 致命的中断＋プロバイダーエラー → プロバイダーのメッセージ、出力上限 → その説明、
+    // 拒否 → 拒否の説明、それ以外 → 「中断されたが続行する」旨の通知文。
     const isRefusal = interrupted.failure.kind === 'refusal';
     const providerFailure = findModelInferenceError(interrupted.failure.error);
     const outputLimitPresentation =
@@ -406,6 +460,7 @@ async function handleResponse(
         : undefined;
     if (isRefusal && !providerFailure) {
       // Normalize once for both empty snapshots and delivered-tool cleanup.
+      // 空のスナップショットと、投入済みツールの後片付けの両方で使えるよう、ここで 1 回だけ拒否エラーに正規化する。
       interrupted.failure.error = createModelRefusalError(
         interrupted.failure.error,
       );
@@ -482,6 +537,9 @@ async function handleResponse(
   // A model refusal is a successful transport-level completion but a failed
   // agent turn. Preserve the partial assistant response and final usage, then
   // terminate before tools, recovery, memory refresh, or continuation hooks.
+  // モデルの拒否（refusal）は、通信レベルでは正常完了だがエージェントのターンとしては失敗である。
+  // 途中までのアシスタント応答と最終的な使用量は残したうえで、ツール実行・回復処理・
+  // メモリ更新・続行フックの前に終了する。
   if (!interrupted && modelMessage.stopReason === 'refusal') {
     if (needsTools) {
       ctx.cancelTools('refusal');
@@ -492,6 +550,9 @@ async function handleResponse(
     return;
   }
 
+  // 【補足】malformed tool use: モデルが出したツール呼び出しの引数 JSON などが壊れている状態。
+  // リトライ条件（すべて満たす場合のみ 1 回だけ再試行）: まだリトライしていない／リトライが無効化されていない／
+  // maxTurns に達していない／ツールが使える状態である。
   if (malformedToolUse) {
     const retryDisabled = isMalformedToolUseRetryDisabled();
     const maxTurnsBlocked = maxTurns != null && nextTurnCount >= maxTurns;
@@ -504,6 +565,7 @@ async function handleResponse(
       !toolCapabilityBlocked;
 
     if (willRetry) {
+      // 【補足】UI / SDK に「ここまでの結果テキストは捨てる」ことを伝えてから、修正依頼メッセージを付けて再要求する。
       ctx.emit({
         type: 'result_text_reset',
         reason: 'malformed_tool_use_retry',
@@ -573,6 +635,8 @@ async function handleResponse(
     transition: undefined,
     // PTL retries are bounded between successful main requests, not across
     // the whole query. A partial, interrupted response keeps its budget.
+    // PTL のリトライ回数は「成功したメイン要求の間」で制限するもので、クエリ全体での制限ではない。
+    // 途中で中断された部分的な応答では、予算をリセットせずそのまま引き継ぐ。
     compressionState: interrupted
       ? state.runtime.compressionState
       : { promptTooLongRetryCount: 0 },
@@ -583,6 +647,8 @@ async function handleResponse(
   if (toolUseBlocks.length === 0) {
     // Recovery path: if truncated by max_tokens, inject a continuation prompt
     // so the model can resume; the current recovery count bounds it.
+    // 回復経路: max_tokens で打ち切られた場合、続きを書かせるプロンプトを注入してモデルに再開させる。
+    // 何回まで回復するかは現在の回復回数で制限される。
     if (
       !cancelled.aborted &&
       !interrupted &&
@@ -607,6 +673,7 @@ async function handleResponse(
       }
 
       // 恢复预算耗尽后必须失败结算，不能落入无工具调用的成功出口。
+      // 回復の予算を使い切ったら必ず失敗として決着させる。「ツール呼び出し無し＝成功」の出口に落としてはいけない。
       const error = new MaxOutputTokensError();
       const errorType = classifyStopFailureError(error);
       ctx.emit(
@@ -649,6 +716,7 @@ async function handleResponse(
   }
 
   // Reset max-output-tokens state after the recovery escape hatch.
+  // 回復用の抜け道を通過した後なので、max-output-tokens 関連の状態をリセットする。
   const stateAfterAssistant: QueryRuntimeState = {
     ...stateAfterAssistantBase,
     maxOutputTokensOverride: undefined,
@@ -660,6 +728,9 @@ async function handleResponse(
   // An interrupted response continues in a new request that carries the
   // retained output, paired results for calls that never reached the
   // executor, and one request-level reminder.
+  // 中断された応答は新しいリクエストで続行する。そのリクエストには、保持された出力、
+  // 実行器に届かなかった呼び出しに対する対の結果、そしてリクエスト単位の通知 1 件が含まれる。
+  // 【補足】詳細は presentation.ts の buildStreamRecoveryMessages() を参照。
   if (interrupted && state.model) {
     const model = state.model;
     const projectionOptions = result.prepared.projectionOptions ?? {};
@@ -678,6 +749,7 @@ async function handleResponse(
   }
   const streamRecoveryMessages = settled.streamRecoveryMessages;
 
+  // 【補足】応答は完了したが、その間にユーザーがクエリを中断していた場合。
   if (cancelled.aborted && !interrupted) {
     if (needsTools) {
       ctx.afterTools({ kind: 'aborted_after_assistant' });
@@ -689,6 +761,8 @@ async function handleResponse(
 
   if (interrupted && toolUseBlocks.length === 0) {
     // Terminal interruptions without tools already finished above.
+    // ツール無しの致命的中断は、既に上で終了済み。ここに来るのは回復可能な中断のみ。
+    // 【補足】回復メッセージを履歴に足し、必要なら待機してから 'stream_recovery' で再要求する。
     for (const message of streamRecoveryMessages) ctx.emit(message);
     ctx.checkpointTurn(streamRecoveryMessages);
     logLoopFinished({
@@ -714,12 +788,14 @@ async function handleResponse(
     return;
   }
 
+  // 【補足】ツール呼び出しが無い = モデルが回答を終えた。Stop フックを経てターン終了（または続行）。
   if (toolUseBlocks.length === 0) {
     await runStopHook(ctx, stateAfterAssistant);
     return;
   }
 
   // If there is no tool executor, tool_use is unexpected
+  // ツール実行器が無いのに tool_use が来たのは想定外なので、エラーで終了する
   if (!options.toolExecutor) {
     await ctx.finish({
       reason: 'error',
@@ -734,10 +810,13 @@ async function handleResponse(
   if (interrupted && settled.terminalInterruption) {
     ctx.cancelTools('terminal_interruption');
   }
+  // 【補足】通常ケース: ツール完了（tool.settled）後に tools-settled.ts の handleToolResults() を呼ぶよう予約する。
   ctx.afterTools({ kind: 'tool_results' });
 }
 
-/** Refusal after tools (if any) are settled. */
+/** Refusal after tools (if any) are settled. （（あれば）ツールが確定した後に、拒否として終了する） */
+// 【補足】ターンを中断し、ツール結果の履歴 → 拒否のエラーメッセージ（406 / コンテンツフィルター）を出力し、
+// StopFailure フックを発火してから error（modelStopReason: refusal）で終了する。
 export async function finishRefusal(ctx: ConversationContext): Promise<void> {
   const { state } = ctx;
   const options = state.input.params;
@@ -785,6 +864,7 @@ export async function finishRefusal(ctx: ConversationContext): Promise<void> {
   });
 }
 
+// 【補足】アシスタント応答の後にユーザー中断されたときの終了処理（ツールがあれば確定後に呼ばれる）。
 export async function finishAbortedAfterAssistant(
   ctx: ConversationContext,
 ): Promise<void> {
@@ -811,6 +891,7 @@ export async function finishAbortedAfterAssistant(
   });
 }
 
+// 【補足】ストリーミング中の中断で、ツールの確定を待ってから終了する場合の処理。
 export async function finishAbortStreamingAfterTools(
   ctx: ConversationContext,
 ): Promise<void> {
@@ -822,6 +903,18 @@ export async function finishAbortStreamingAfterTools(
 /**
  * Continuation budget: continue only within consecutive interruptions.
  * Returns true when the query was finished instead.
+ *
+ * 日本語
+ * 続行の予算: 連続した中断の範囲内でのみ続行を許す。
+ * 続行せずにクエリを終了させた場合は true を返す。
+ *
+ * 【補足】処理の流れ:
+ * 1. 残りターンが無ければ待たずに false（次のリクエスト入口で max_turns として正常に終わる）
+ * 2. サーバーエラー／レート制限ならバックオフ（待機時間）を計算する
+ * 3. 連続回復回数が上限（TOOL_STREAM_RECOVERY_LIMIT）に達した、またはリトライ不可ならエラー終了 → true
+ * 4. バックオフが必要なら api_retry のシステムメッセージを出し、最大 30 秒ずつに区切って待つ
+ *    （中断シグナルで待機を打ち切れる）
+ * 5. 待機中に中断されていたら中断として終了 → true、そうでなければ回数を +1 して false
  */
 export async function waitBeforeContinuation(
   ctx: ConversationContext,
@@ -831,6 +924,7 @@ export async function waitBeforeContinuation(
   const settled = ctx.state.flow.settled!;
   const maxTurns = state.input.params.maxTurns;
   // 没有剩余轮次就不退避：下一轮入口会按 max_turns 正常收尾。
+  // 残りのターンが無ければバックオフしない: 次のターンの入口で max_turns として正常に終了処理される。
   if (maxTurns != null && settled.nextTurnCount >= maxTurns) return false;
   const failure = findModelInferenceError(error);
   const needsBackoff =
@@ -890,6 +984,11 @@ export async function waitBeforeContinuation(
   return false;
 }
 
+// 【補足】ツール呼び出しの無い（＝モデルが回答を終えた）応答の後に、Stop フック（after フック）を実行する。
+// フックの結果により:
+// - 'stopped' → end_turn（hook_stopped）で終了
+// - 続行メッセージあり → そのメッセージを履歴に足して 'stop_hook' で再要求（エージェントがもう一度動く）
+// - それ以外 → 通常の end_turn で終了
 async function runStopHook(
   ctx: ConversationContext,
   stateAfterAssistant: QueryRuntimeState,
@@ -910,6 +1009,7 @@ async function runStopHook(
       data: { stop_reason: settled.modelMessage?.stopReason },
     });
   // No tool calls → done. Fire after-hook before returning.
+  // ツール呼び出しが無い → 完了。戻る前に after フックを発火する。
   if (hookCoordinator) {
     const afterResult = await businessInfoContext.run(
       lifecycle.businessInfo,

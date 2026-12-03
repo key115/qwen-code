@@ -19,6 +19,12 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
 
+// 【補足】このファイルの役割: セッション実行中にワーカー上で作られた「スキル（skill: エージェントが使う手順書・
+// ツール群のまとまり）」を、再利用できる拡張機能パッケージとして取り込む API。流れ:
+//   1. candidates: 取り込み候補のスキルを一覧する
+//   2. snapshot: 選んだスキル（owner/path/digest）の内容を固定したスナップショットを作る
+//   3. imports: スナップショットを拡張機能パッケージとして登録する（Idempotency-Key 付きの非同期操作）
+// 実処理は extensions/ManagedRuntimeSkillImportService。公開 API と Web Shell 用の両方がある。
 @RestController
 public class ManagedRuntimeSkillController {
     private static final String BASE = "/v1/agents/sessions/{sessionId}/extensions/skills";
@@ -44,6 +50,8 @@ public class ManagedRuntimeSkillController {
         return noStore(service.importSnapshot(tenant.tenantId(), tenant.requireActorId(), sessionId, key, request));
     }
 
+    // 【補足】Web Shell 用の要求本文。@JsonAnySetter は「定義に無い JSON プロパティ」を受け取るたびに呼ばれるので、
+    // そこで例外を投げて未知のフィールドを拒否している（綴り間違いなどを黙って無視しないため。400 になる）。
     public record WebQuery(@NotBlank String sessionId) {
         @JsonAnySetter public void rejectUnknown(String name, JsonNode value) { throw new IllegalArgumentException("Unknown Runtime Skill query field"); }
     }

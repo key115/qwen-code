@@ -26,6 +26,14 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: サーバーと同じ手順で設定を解決し、その結果を 1 行の JSON
+// （先頭に PREFIX を付ける）として標準出力に書く小さな独立プログラム。
+// 呼び出し元はアップグレード用スクリプト distribution/bin/qwen-managed-agent-upgrade.mjs で、
+// 「サーバーが実際に使う状態ディレクトリ・認証モード・Harness URL・自身の URL・ヘルスチェック URL」
+// を知るために子プロセスとして実行し、出力を解析する。
+// 出力例: qwen-managed-agent-configuration {"runtimeStateDirectory":"/var/lib/...","authMode":"signed",...}
+// Spring コンテキストは起動しないので、DB 接続や副作用なしに安全に実行できる。
+
 /**
  * Prints the settings the upgrade command must agree with the server on, as
  * the server resolves them.
@@ -89,6 +97,10 @@ public final class ResolvedConfiguration {
         return 0;
     }
 
+    // 【補足】解決手順:
+    // 1. ServerEnvironment.prepare で、サーバー起動時と同じ設定ソース（引数・環境変数・設定ファイル）を環境に積む。
+    // 2. Binder で qwen.managed-agent.* を ManagedAgentProperties に詰める（未設定なら既定値のインスタンス）。
+    // 3. 必要な値を取り出して、出力用の Map に挿入順を保ったまま（LinkedHashMap）入れていく。
     static Map<String, String> resolve(String[] args,
             ConfigurableEnvironment environment) {
         ServerEnvironment.prepare(args, environment);
@@ -175,7 +187,7 @@ public final class ResolvedConfiguration {
             host = address == null || address.isAnyLocalAddress()
                     ? "127.0.0.1" : address.getHostAddress();
         }
-        return (ssl ? "https" : "http") + "://" + host + ":" + port;
+        return (ssl ? "https" : "http") + "://" + host + ":" + port; // 例: http://127.0.0.1:8080 （ワイルドカード時はループバックに読み替えた URL）
     }
 
     /**
@@ -226,6 +238,9 @@ public final class ResolvedConfiguration {
 
     /** Where the state directory came from, in the words of an operator. （状態ディレクトリをどこから決定したかを、運用者向けの表現で示す。） */
     private static String origin(ConfigurableEnvironment environment) {
+        // 【補足】設定ソースを優先順に調べ、state-directory を最初に定義しているソースを探す。
+        // 値が "${ENV_NAME:}" 形式のプレースホルダーで、その環境変数が実際に存在すれば変数名を返す。
+        // それ以外は、Spring が記録した出所（ファイル名と行番号など）か、ソース名を返す。
         for (ConfigurationPropertySource source
                 : ConfigurationPropertySources.get(environment)) {
             ConfigurationProperty property =

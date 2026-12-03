@@ -20,12 +20,22 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 
+// 【補足】このファイルの役割: 外部ワークスペース（external-workspace ランタイム）用の運用者向け内部 API。
+//   - POST /internal/managed-workspaces/v1/storage:register-external
+//       外部ストレージ（の識別情報と別名 alias）をテナントに登録する
+//   - POST /internal/managed-workspaces/v1/workspace:materialize-external
+//       登録済みの別名から外部ワークスペースを実体化（作成）する
+// どちらも requireOperator() で「ループバック（127.0.0.1/::1）からの接続で、Runtime Broker のトークンを持つ運用者」
+// だけに制限する。実処理は persistence パッケージの ExternalStorageRegistrationStore /
+// ExternalWorkspaceMaterializationStore に委ね、idempotencyKey（冪等キー）で再送時の二重登録を防ぐ。
 @RestController
 public final class ExternalStorageRegistrationController {
     private final ExternalStorageRegistrationStore store;
     private final ExternalWorkspaceMaterializationStore workspaces;
     private final ManagedAgentProperties properties;
     private final ServerProperties server;
+    // 【補足】本文は Spring の自動変換を使わず、厳格な設定の ObjectMapper で自前に解析する:
+    // 重複キー・未知のプロパティ・末尾の余分なトークン・小数の整数扱いをすべて拒否する。
     private final ObjectMapper json = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -50,6 +60,7 @@ public final class ExternalStorageRegistrationController {
         response.setHeader("Cache-Control", "no-store");
         requireOperator(request);
         String tenant = request.getHeader(TenantContextFilter.HEADER);
+        // 【補足】上限 16 KiB + 1 バイトまで読み、超えていれば 413。巨大な本文でメモリを使い切られるのを防ぐ。
         byte[] bytes = request.getInputStream().readNBytes(16385);
         if (bytes.length > 16384) {
             throw new RuntimeBrokerException(413, "payload_too_large", "Registration payload exceeds the limit.", false);
@@ -100,6 +111,11 @@ public final class ExternalStorageRegistrationController {
                 input.ownerActorId(), input.idempotencyKey()));
     }
 
+    // 【補足】運用者認可。次の条件をすべて満たさなければ 403:
+    //   - 内部サーバー用ポート（設定時）またはループバックにバインドしたサーバーで受けたリクエスト
+    //   - ローカル側・リモート側のアドレスがともにループバック
+    //   - Authorization: Bearer <Runtime Broker トークン> が一致
+    // トークン比較は MessageDigest.isEqual（一定時間比較）で、タイミング攻撃による推測を防ぐ。
     private void requireOperator(HttpServletRequest request) {
         var internal = properties.getInternalServer();
         boolean loopbackListener = internal.getPort() > 0

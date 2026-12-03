@@ -11,7 +11,21 @@ import { CoreToolCallStatus } from '../tool-executor/types.js';
 import type { ScriptCallSummary } from './types.js';
 import type { CodeModeChildDisplay } from '../tools/tools.js';
 
+// 【補足】このファイルの役割: cells.ts の CodeModeCell.callReceipt() のテスト。
+// CodeMode ではスクリプト実行中に CodeModeWait ツールで繰り返しポーリングし、そのたびに
+// 「前回以降に変化した子ツール呼び出し」だけを返す。callReceipt() は差分を計算し、commit() を呼んだ時点で
+// 「表示済み」として記録する 2 段階方式（呼び出し元は result.ts）。
+// このテストは 1 本のシナリオで、差分が「出る／出ない」の切り替わりを順に確認する。
+
 describe('CodeMode poll receipts', () => {
+  // 【補足】シナリオの流れ:
+  //   1. 初回: 未表示の呼び出しが 1 件返る → commit() 後に同じ入力で呼ぶと空（重複表示しない）
+  //   2. 引数を編集（file_path: before → after）: 変化として再び返る
+  //   3. 完了状態に更新し hostResult（ツールのネイティブ結果）が付く: displayStatus / hostResult 付きで返る
+  //   4. 初回の受領情報 first の args は 'before' のまま（後の変更に引きずられないスナップショット）
+  //   5. hostResult だけを差し替えた新しい子オブジェクト: 同一性（参照）の違いで変化を検知して返る
+  // CodeModeCell の第 1 引数はセルが使う中断シグナル・後始末関数・アドミッションガードの集合で、
+  // このテストでは使わないので空の値を渡している。第 2 引数の () => {} も何もしないダミーのコールバック。
   it('shares child deltas with persistence, including edited args and terminal updates', () => {
     const cell = new CodeModeCell(
       {

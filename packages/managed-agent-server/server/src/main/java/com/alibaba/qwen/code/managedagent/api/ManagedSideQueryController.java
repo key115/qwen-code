@@ -24,6 +24,12 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+// 【補足】このファイルの役割: 「サイドクエリ」（本来の会話の流れを止めずに、横で行う質問（btw）や要約（recap））の
+// 利用者向け API。作成・状態取得・一覧・取り消し・結果のストリーミング（SSE）を提供する。
+// - 公開 API: /v1/agents/sessions/{sessionId}/side-queries...（公開用の形 PublicQuery 等に変換して返す）
+// - Web Shell 用: /api/agent/web-shell/v1/session-side-queries/...（内部モデルをそのまま返す）
+// 実処理は control-plane の session/ManagedSideQueryService.java。実際の LLM 呼び出しは Harness 側で行われ、
+// その結果は ManagedSideQueryStoreController.java 経由で書き戻される。
 @RestController
 public class ManagedSideQueryController {
     private final ManagedSideQueryService service;
@@ -99,6 +105,13 @@ public class ManagedSideQueryController {
         return noStore(stream(tenant, request.sessionId(), request.queryId(), false));
     }
 
+    // 【補足】サイドクエリの結果を SSE（Server-Sent Events: サーバーからブラウザへ一方向に逐次送る仕組み）で配信する。
+    // 実装は単純なポーリング:
+    //   1. 先に 1 回 get() して、存在しない・権限が無い場合はストリーム開始前にエラーにする
+    //   2. 仮想スレッドで 1 秒ごとに状態を読み、resultRevision（結果の版）が進んでいれば "snapshot" イベントを送る
+    //   3. 終了状態（terminal）になったら complete() して終える
+    // クライアント切断・タイムアウト（300 秒）・エラー時は open フラグが false になり、ループが止まる。
+    // AtomicBoolean を使うのは、コールバックのスレッドとループのスレッドの間で値を安全に共有するため。
     private SseEmitter stream(TenantContext tenant, String session, String query, boolean publicWire) {
         String actor = tenant.requireActorId();
         service.get(tenant.tenantId(), actor, session, query);

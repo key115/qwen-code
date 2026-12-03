@@ -24,7 +24,18 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ManagedSchemaConfiguration.freshManagedSchema()（server の config パッケージ）の単体テスト。
+// このメソッドは Spring Boot の Flyway（DB マイグレーションツール）に渡す「移行戦略」を作る。Flyway を実行する前に
+// DB の状態を確認し、次のように振る舞う:
+//   - 空の DB → Flyway でスキーマ（バージョン 1）を作成
+//   - ランタイムブローカーが先に（Flyway を使わず ManagedSchema.initialize() で）作った完全なスキーマ →
+//     バージョン 1 として baseline（「ここまでは適用済み」と記録）するだけ
+//   - 一部が欠けた不完全なスキーマや、システム用カタログ（mysql 等）→ Flyway を呼ぶ前に拒否
+// テストには H2 のインメモリ DB（MySQL 互換モード）と、Mockito でモックした JDBC オブジェクトを使う。
 class ManagedSchemaConfigurationTest {
+    // 【補足】空の DB にスキーマを作り、行を 1 件入れてから「再起動」（migrate と initialize を再実行）しても、
+    // Flyway の履歴表・既存の行・インデックス構成（idx_ma_session_list）が変わらないこと（冪等性）を確認する。
+    // 追加列の既定値（model_revision=0、harness_placement_state=UNASSIGNED など）も検証する。
     @Test
     void initializesFreshCatalogAndRestartsWithoutChangingHistoryOrRows() throws Exception {
         var source = source();
@@ -59,6 +70,8 @@ class ManagedSchemaConfigurationTest {
                 + " WHERE \"version\" IS NOT NULL", String.class)).containsExactly("1");
     }
 
+    // 【補足】ランタイムブローカーが先に作ったスキーマ（データ 1 件入り）に対して移行戦略を 2 回実行すると、
+    // 履歴にはバージョン 1 の BASELINE が 1 件だけ記録され、データも構成も変わらない。
     @Test
     void baselinesTheBrokerInitializedCatalogAtVersionOne() throws Exception {
         var source = source();
@@ -78,6 +91,8 @@ class ManagedSchemaConfigurationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】スキーマから列と制約を 1 つ削って「不完全な」状態にすると、検証失敗で拒否し、Flyway（モック）には
+    // 一切触れない。欠けた列を勝手に補うこともしない（不明な状態の DB を自動修復で悪化させないため）。
     @Test
     void refusesAPartialCatalogBeforeInvokingFlyway() {
         var source = source();
@@ -93,6 +108,7 @@ class ManagedSchemaConfigurationTest {
                 .isInstanceOf(org.springframework.dao.DataAccessException.class);
     }
 
+    // 【補足】JDBC のメタデータ（getIndexInfo）から ma_session のインデックス idx_ma_session_list を構成する列を順に取り出す。
     private static List<String> sessionListColumns(DataSource source) throws SQLException {
         try (var connection = source.getConnection();
                 var rows =
@@ -118,6 +134,10 @@ class ManagedSchemaConfigurationTest {
         return source;
     }
 
+    // 【補足】MySQL / MariaDB で接続先のカタログ（データベース）がシステム用（mysql, sys, information_schema,
+    // performance_schema。大文字小文字は無視）か未指定（null・空）なら、DDL を実行する前に拒否する。
+    // DataSource・Connection・DatabaseMetaData をすべてモックし、verifyNoMoreInteractions で
+    // 「製品名とカタログ名を読んで接続を閉じた以外は何もしていない」（テーブルも読まない）ことまで確認する。
     @Test
     void rejectsSystemAndMissingCatalogsBeforeReadingTablesOrInvokingFlyway() throws Exception {
         for (String product : new String[] {"MySQL", "MariaDB"}) {

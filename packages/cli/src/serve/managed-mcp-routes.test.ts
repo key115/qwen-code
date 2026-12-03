@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マネージドワーカーの MCP（Model Context Protocol、外部ツールサーバーとの接続規約）関連
+// HTTP ルート（managed-mcp-routes.ts）のテスト。
+// 1 つ目のテストは実際に認証ワーカーを起動し、偽の MCP サーバー（JSON-RPC over HTTP）に接続して
+// 「定義一覧 → 構成（configure）→ ツール呼び出し → 回収（reclaim）→ 解放（release）」の一連の流れを通しで確認する。
+// 2 つ目のテストは reclaim ルートだけを素の Express に登録し、認証・入力検証・エラー時のステータスを確認する。
+// 重要な性質: ツール呼び出しは通常の実行台帳（ledger）を通るので同じ呼び出しを再送しても副作用は 1 回だけ、
+// MCP 接続が残っている間はワークスペースを解放できない、の 2 点。
 import { createServer, type Server } from 'node:http';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -42,6 +49,7 @@ import {
   type ManagedMcpRuntime,
 } from './managed-mcp-runtime.js';
 
+// 【補足】afterEach でワーカー・偽 MCP サーバーを閉じ、一時ディレクトリと差し替えた環境変数を元に戻す。
 let worker: ManagedRuntimeAttestationWorkerHandle | undefined;
 let server: Server | undefined;
 let directory: string | undefined;
@@ -56,6 +64,17 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+// 【補足】検証内容（長い 1 本のシナリオテスト）:
+// 1. 偽 MCP サーバーを起動。initialize / tools/list 等に応答し、それ以外（tools/call）が呼ばれるたびに effects を +1 する
+//    （副作用の回数を数えるカウンター）。id の無い JSON-RPC 通知には 202 を返す。
+// 2. QWEN_MANAGED_MCP_CONFIG で MCP サーバー定義を渡してワーカーを起動
+// 3. 定義一覧（/definitions）は認証必須・他テナントは 409、取得しても MCP には接続しない（effects は 0）
+// 4. コンテキスト束縛と有効化 → mcp-configure で接続し、mcp-status でカタログ（ツール一覧）が得られるまで待つ
+// 5. MCP 接続中はワークスペースの release が 409
+// 6. mcp-invoke を MCP ルートへ直接送ると 409。ツール呼び出しは必ず /v2/execute（通常の実行台帳）経由で行う
+// 7. 同じ execute を 2 回送っても effects は 1（冪等）。実行中はプロバイダーの acquire/release も 409
+// 8. reclaim でセッションの接続を回収すると、別の呼び出しは 'managed_mcp_binding_conflict' になり副作用は起きない
+// 9. mcp-release で解放 → プロバイダー release とワークスペース release が 200 になり、古い execute は 409
 it('authenticates MCP controls, executes tools through the ordinary ledger and holds release until connections drain', async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), 'qwen-mcp-worker-'));
   let effects = 0;
@@ -94,12 +113,15 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
   });
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
+  // 【補足】key はテナント・ワークスペース・セッションの 3 つ組で、MCP 操作の権限範囲を表す。
   const key = {
     tenantId: 'tenant-a',
     workspaceId: 'workspace-a',
     sessionId: 'session-a',
   };
   const runtimeSessionId = 'mcp-session-a';
+  // 【補足】ワーカーが読む MCP サーバー定義ファイル（manifest）。definitionDigest は定義内容のハッシュで、
+  // 構成要求のダイジェストと一致しなければ接続を拒否するための照合キー。
   const manifest = path.join(directory, 'manifest.json');
   await writeFile(
     manifest,
@@ -161,6 +183,7 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
     contextRevision: '1',
   };
   const contextDigest = computeManagedContextDigest(binding);
+  // 【補足】ワークスペースで利用できる MCP サーバー定義のサマリーを取得する（URL など接続先の詳細は返さない）。
   const inventoryPath = `${MANAGED_MCP_ROUTE}/definitions`;
   const inventory = await post(inventoryPath, {
     protocolVersion: 1,
@@ -222,6 +245,7 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
   expect(
     (await post('/internal/managed-runtime/v3/activation', activation)).status,
   ).toBe(200);
+  // 【補足】grant は管理側が発行した操作許可。configure / invoke / release の各段階（phases）だけ許され、期限付き。
   const grant: OperationGrant = {
     sessionKey: key,
     operationId: 'config-a',
@@ -257,6 +281,8 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
     runtimeSessionId,
     operation,
   });
+  // 【補足】プロバイダー（ランタイム資源の貸し出し管理）への acquire/release 要求を送るヘルパー。
+  // MCP 呼び出しや接続が残っている間は 409 で拒否されることを確認するのに使う。
   const provider = (kind: 'acquire' | 'release') =>
     post(MANAGED_RUNTIME_PROVIDER_ROUTE.path, {
       protocolVersion: 1,
@@ -301,6 +327,8 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
       })
     ).status,
   ).toBe(409);
+  // 【補足】ツール呼び出し要求。connectionGeneration / catalogRevision は「どの接続世代・どのツール一覧の版を前提にしているか」で、
+  // 再接続やツール一覧の変化後に古い前提で呼ばれるのを防ぐ。
   const invoke: ManagedMcpControl = {
     kind: 'mcp-invoke',
     sessionKey: key,
@@ -314,6 +342,7 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
     request: { kind: 'tool_call', name: 'count', arguments: {} },
   };
   expect((await post(MANAGED_MCP_ROUTE, request(invoke))).status).toBe(409);
+  // 【補足】実行台帳上の呼び出し識別子。同じ reference での再送は同じ結果を返し、ツールを再実行しない。
   const reference = {
     sessionId: runtimeSessionId,
     promptId: 'prompt-a',
@@ -346,6 +375,8 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
     state: 'settled',
     result: { executionStatus: 'success' },
   });
+  // 【補足】ブローカーがアイドルなセッションの MCP 接続を回収（reclaim）する。回収後は同じセッションでも新しい呼び出しは
+  // 接続の束縛が食い違うため 'managed_mcp_binding_conflict' になる。
   const reclaimed = await post(MANAGED_MCP_RECLAIM_WORKER_ROUTE.path, {
     protocolVersion: 1,
     runtimeSessionId,
@@ -403,6 +434,11 @@ it('authenticates MCP controls, executes tools through the ordinary ledger and h
   ).toBe(200);
 });
 
+// 【補足】検証内容: reclaim ルートの入力処理。
+// - トークン誤りは 401、未知の項目（extra）を含む本文は 400（厳格な形式チェック）で、どちらも drainSession を呼ばない
+// - 正しい要求なら drainSession(runtimeSessionId) を呼び、reclaimed: true を返す
+// - drainSession が ManagedMcpError を投げたら 409 で、そのエラーコードを名前として返す（拒否理由が分かるように）
+// ManagedMcpRuntime は drainSession だけを持つオブジェクトにキャストしたモックで代用している。
 it('reclaims only for an authenticated, well-formed request and names a refusal', async () => {
   const drainSession = vi.fn<(id: string) => Promise<void>>();
   const app = express();

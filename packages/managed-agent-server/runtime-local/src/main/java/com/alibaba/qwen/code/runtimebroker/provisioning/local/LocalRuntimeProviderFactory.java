@@ -20,12 +20,22 @@ import java.nio.file.attribute.UserPrincipalNotFoundException;
 import java.util.List;
 import java.util.Set;
 
+// 【補足】このファイルの役割: 「local-process」プロバイダーのファクトリー。
+// セッションごとの Qwen Code ワーカー（`node <CLI エントリー> managed-runtime-worker`）を
+// このサーバーと同じホスト上の子プロセスとして起動する方式（LocalProcessRuntimeProvisioner）を組み立てる。
+// - META-INF/services 経由で ServiceLoader に検出され、server 側の RuntimeProviderRegistry から
+//   validate() → create() の順で呼ばれる。preflight() は起動前診断（ManagedAgentPreflight）で使われる。
+// - createForMaintenance() はサーバー停止中の保守コマンド（WorkspaceRecoveryCommand、
+//   WorkspaceMigrationMain など）から呼ばれ、ワーカーを起動しないまま永続状態だけを操作する。
+// - 「durable」モードではワーカーの状態をディスクに残し、サーバー再起動後に復旧できる。
 public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory {
     @Override
     public Set<String> kinds() {
         return Set.of(LocalProcessRuntimeProvisioner.KIND);
     }
 
+    // 【補足】必須設定（状態ディレクトリ、node 実行ファイル、ワーカーのエントリーファイル）の有無と、
+    // このプロバイダーで使えない設定（追加の環境変数）を検査する。
     @Override
     public void validate(ManagedAgentSettings settings) {
         var broker = settings.getRuntimeBroker();
@@ -43,6 +53,10 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
         }
     }
 
+    // 【補足】ワーカー起動コマンドと状態ディレクトリを決め、プロビジョナーを生成する。
+    // durable モードなら状態ディレクトリがワークスペースの中に無いことを確認する
+    // （ワーカーがファイルを編集できる場所に復旧用の状態を置くと、改ざんされ得るため）。
+    // 生成後の追加設定で失敗した場合は、作りかけのプロビジョナーを close() してから例外を投げ直す。
     @Override
     public RuntimeProvisioner create(ManagedAgentSettings settings, RuntimeTransport transport,
             RuntimeProviderDependencies dependencies) {
@@ -81,6 +95,8 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
         }
     }
 
+    // 【補足】オフライン保守用。"maintenance-never-starts-worker" というダミーのコマンドを渡し、
+    // 実際のワーカーを起動しないことを明示している。既存の状態ディレクトリが正しいことも先に検証する。
     @Override
     public OperatorRuntimeRecovery createForMaintenance(ManagedAgentSettings.RuntimeBroker settings,
             RuntimeTransport transport) {
@@ -98,11 +114,14 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
                 settings.isTrustedLocalRebootRecovery());
     }
 
+    // 【補足】ワーカーがこのホストのファイルシステム上のワークスペースを直接使うことを示す。
+    // ManagedAgentPreflight がワークスペース関連の検査を行うかどうかの判断に使う。
     @Override
     public boolean usesLocalWorkspace() {
         return true;
     }
 
+    // 【補足】起動前診断: 状態ディレクトリ・node 実行ファイル・ワーカーのエントリーファイルを検査する。
     @Override
     public List<Check> preflight(ManagedAgentSettings settings) {
         var broker = settings.getRuntimeBroker();
@@ -112,6 +131,8 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
                 readableCheck("worker-entry", broker.getWorkerEntry()));
     }
 
+    // 【補足】ローカルワーカーとの通信には共有の HTTP トランスポートが必要。
+    // `transport instanceof HttpRuntimeTransport http` は Java 16 以降のパターンマッチング（型チェックとキャストを同時に行う）。
     private static HttpRuntimeTransport http(RuntimeTransport transport) {
         if (transport instanceof HttpRuntimeTransport http) {
             return http;
@@ -125,6 +146,7 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
         }
     }
 
+    // 【補足】directory がまだ無くても作成可能かを、存在する最も近い祖先ディレクトリの権限で判定する。
     private static boolean canCreateDirectory(Path directory) {
         Path existing = directory.toAbsolutePath().normalize();
         // NOFOLLOW_LINKS: a dangling symlink is not an absent path —
@@ -142,6 +164,8 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
                 && Files.isWritable(existing) && Files.isExecutable(existing);
     }
 
+    // 【補足】復旧用の状態ディレクトリが、作業ディレクトリ（workspace-cwd）、ワークスペース作成ルート、
+    // 各マウントのルートのいずれの配下にも無いことを、実パス（toRealPath でシンボリックリンク解決済み）で確認する。
     private static void requireRecoveryDirectoryOutsideWorkspaces(ManagedAgentSettings.RuntimeBroker broker,
             Path directory) {
         try {
@@ -182,6 +206,7 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
                 + " and QWEN_MANAGED_AGENT_RUNTIME_TRUSTED_LOCAL_REBOOT_RECOVERY=false";
     }
 
+    // 【補足】状態ディレクトリの所有者として期待するユーザー。サービスユーザー未設定なら自プロセスの実行ユーザー。
     private static UserPrincipal expectedOwner(String serviceUser) throws IOException {
         if (StringUtils.isBlank(serviceUser)) {
             return RuntimeStateFiles.processOwner();
@@ -190,6 +215,10 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
                 .lookupPrincipalByName(serviceUser);
     }
 
+    // 【補足】状態ディレクトリの preflight 検査。結果は PASS / WARN / FAIL の Check で返す。
+    // - durable かつ既存: ワークスペース外・正規パス・所有者・権限（rwx------）を検証
+    // - durable かつ未作成: シンボリックリンクを含まず、親が作成可能な状態かを検証（作成は起動時）
+    // - 非 durable: 作成可能か、既存ならディレクトリで書き込み・検索可能か
     private static Check directoryCheck(String name, String path, boolean durable,
             ManagedAgentSettings.RuntimeBroker broker, String serviceUser) {
         if (StringUtils.isBlank(path)) {

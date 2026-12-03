@@ -21,10 +21,23 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: MessageMaterializer（event パッケージ）のテスト。
+// マテリアライズ（materialize）とは、ジャーナルに溜まったイベントを読み、API で返す会話メッセージ一覧
+// （メッセージ投影 projection）へ 1 バッチ（200 件）ずつ反映する処理。
+//   - materialize(): スケジューラから定期的に呼ばれる「走査（pass）」。findMaterializationTargets(33) で
+//     対象セッションを最大 32 件（TARGET_LIMIT）+ 満杯判定用の 1 件読み、それぞれ materializeNextBatch() する
+//   - materializeNotified(): MQ の通知（EventTransportConsumer 経由）で特定セッションだけを即時処理する
+// 失敗し続けるセッション（テストでは "poison"。ジャーナルに欠番 gap がある等）が他の正常なセッションを
+// 妨げないよう、次の仕組みがある:
+//   1. 連続失敗回数（streak）に応じた指数バックオフ: streak が 0,1,2,4,8,... のときだけ再試行（上限 64 以降は 64 回ごと）
+//   2. 失敗した対象は deferMaterializationTarget() でキューの末尾へ回す（rotation）
+//   3. ログは指数段階ではスタック付き WARN、上限到達時に 1 回だけ目立つ報告、以後は 1 行の WARN
+// AgentStateStore はモックで、materializeNextBatch が常に例外を投げるよう設定して失敗を再現する。
 class MessageMaterializerTest {
     private static final MaterializationTarget POISON =
             new MaterializationTarget("tenant", "poison");
 
+    // 【補足】失敗し続ける対象が指数バックオフで試行間隔を広げ、失敗のたびに末尾へ回されることを検証する。
     @Test
     void backsOffAndRotatesAFailingTarget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -56,6 +69,8 @@ class MessageMaterializerTest {
                 "poison");
     }
 
+    // 【補足】スタックトレース付きのログは指数バックオフの段階（7 回）だけで、上限到達後の定常的な再試行は
+    // スタック無しの 1 行 WARN になることを検証する（ログが大量のスタックで埋まらないように）。
     @Test
     void warnsWithTheStackOnlyDuringTheExponentialPhase() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -99,6 +114,8 @@ class MessageMaterializerTest {
         assertThat(steady).isEqualTo(2);
     }
 
+    // 【補足】連続失敗回数が上限（64）に達した後は、倍々に間隔を広げ続けるのではなく
+    // 64 回の走査ごとに 1 回再試行する（剰余による規則）ことを検証する。
     @Test
     void atTheCapRetriesOnceEveryMaxStreakPasses() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -140,6 +157,9 @@ class MessageMaterializerTest {
                 200);
     }
 
+    // 【補足】末尾へ回す処理（deferMaterializationTarget）自体が DB 障害（ロック待ち）で失敗しても、
+    // 走査全体は中断せず、他の対象（healthy-*）は通常どおり処理されること、満杯判定用の 33 行目には一切触れないこと、
+    // 失敗ログは 1 行（スタック無し）であることを検証する。
     @Test
     void aFailingDeferralDegradesOnlyItsOwnTarget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -239,6 +259,8 @@ class MessageMaterializerTest {
                         .isNull());
     }
 
+    // 【補足】候補がちょうど 32 件（後ろに待っている行が無い）場合は、試行を飛ばした走査で末尾へ回す書き込みをしないことを検証する。
+    // 無駄な DB 書き込み（ロック）を避けるため。
     @Test
     void anExactlyFullWindowDoesNotRotateOnTheSkipPath() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -270,6 +292,7 @@ class MessageMaterializerTest {
                 "healthy-31");
     }
 
+    // 【補足】一度成功したら連続失敗回数がリセットされ、次の失敗は最初からバックオフし直すことを検証する。
     @Test
     void clearsTheStreakAfterASuccess() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -306,6 +329,8 @@ class MessageMaterializerTest {
                 "poison");
     }
 
+    // 【補足】MQ 通知による即時処理（materializeNotified）は、定期走査と同じ materializeNextBatch を 1 回だけ呼び、
+    // 成功時は末尾へ回す処理をしないことを検証する。
     @Test
     void aNotifiedSessionRunsOneBatchThroughTheSameStoreCall() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -357,6 +382,8 @@ class MessageMaterializerTest {
                 200);
     }
 
+    // 【補足】投影の反映が詰まり続けている場合、上限到達時の 1 回だけログレベルを上げて報告し、
+    // その後の再試行では同じ報告を繰り返さないことを検証する。
     @Test
     void aStuckProjectionSurfacesOnceAtTheCap() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -476,6 +503,8 @@ class MessageMaterializerTest {
         });
     }
 
+    // 【補足】範囲が満杯でないのに対象一覧から消えたセッション（処理が不要になった等）はバックオフ状態を破棄し、
+    // 再び現れたときは直ちに試行することを検証する（前のテストの「押し出されただけ」とは逆のケース）。
     @Test
     void aSessionThatLeavesTheTargetListLosesItsBackoff() {
         AgentStateStore store = mock(AgentStateStore.class);

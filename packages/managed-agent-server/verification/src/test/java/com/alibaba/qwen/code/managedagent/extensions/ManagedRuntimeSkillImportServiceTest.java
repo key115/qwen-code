@@ -42,7 +42,23 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ManagedRuntimeSkillImportService（実行中セッションのワークスペースにある Skill を
+// 拡張パッケージとして取り込む機能）の単体テスト。サービスはハーネス（HarnessConnector、エージェント実行側）に
+// 次の 3 つのルートで問い合わせる:
+//   - candidates: 取り込み候補の Skill 一覧
+//   - snapshot:   指定 Skill のスナップショット作成（ソースの digest とバイト数を確定）
+//   - archive:    スナップショットのアーカイブ本体を base64 で分割ダウンロード
+// 検証の主眼:
+//   1. ハーネス側のエラーを API 利用者向けに安全な形へ変換する（内部情報を漏らさない・不正なコードを通さない）
+//   2. 失敗時に「ハーネスの再生成（createOrLoad）」や「拡張の適用（applyExtensions）」といった副作用を起こさない
+//   3. ダウンロード用の一時ファイルとセマフォ（同時ダウンロード上限 4）の後始末が確実に行われる
 class ManagedRuntimeSkillImportServiceTest {
+    // 【補足】ハーネスが HTTP エラーで拒否した場合のマッピング規則を検証する（@CsvSource の各行が 1 ケース: ルート, ステータス, コード）。
+    //   - 409 かつ既知のコード（skill_source_busy / source_changed / skill_snapshot_unavailable）→ そのまま 409 + 同じコードを返す
+    //     （利用者が「再試行すべきか」「ソースが変わったか」を判断できるように）
+    //   - それ以外（503・500、または 409 でも想定外のコード INVALID_CODE）→ 503 runtime_skill_import_unavailable にまとめる
+    // どの場合もメッセージに "private"（ハーネスの転送詳細や応答本文）を含めない＝内部情報の漏えい防止。
+    // また失敗した要求を自動で再実行（replay）しない＝ハーネスの作り直しや拡張適用を呼ばないことも確認する。
     @ParameterizedTest
     @CsvSource({
         "candidates,409,skill_source_busy", "snapshot,409,source_changed", "archive,409,skill_snapshot_unavailable",
@@ -63,6 +79,8 @@ class ManagedRuntimeSkillImportServiceTest {
         verify(fixture.harness(), never()).applyExtensions(anyString(), anyString(), anyMap());
     }
 
+    // 【補足】ハーネスに到達できない（HTTP 応答なしの HarnessFailure）場合は、どのルートでも 503 にまとめ、
+    // 内部の詳細を漏らさず、ハーネスの作り直し（createOrLoad）で回復を試みたりしないことを検証する。
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"candidates", "snapshot", "archive"})
     void mapsUnreachableHarnessWithoutLeakingOrReplaying(String route) {
@@ -77,6 +95,13 @@ class ManagedRuntimeSkillImportServiceTest {
         verify(fixture.harness(), never()).createOrLoad(anyString(), anyString(), anyBoolean());
     }
 
+    // 【補足】ダウンロード先の一時ファイルの close() が失敗しても、一時ファイルが削除され、セマフォの許可がすべて返却されることを検証する。
+    // 手順:
+    //   1. mockStatic で Files.newOutputStream を差し替え、作られた一時ファイルのパスを記録しつつ、
+    //      最初の 4 回だけ close() で IOException を投げるストリームを返す（CALLS_REAL_METHODS で他の Files メソッドは本物のまま）
+    //   2. snapshot を 4 回呼び、毎回 IOException になるが一時ファイルは残っていないことを確認
+    //   3. 5 回目は成功する＝同時ダウンロード上限（4）の許可が 1 件も漏れていない
+    // 許可が漏れると、close 失敗が 4 回起きた時点でこの機能が恒久的に使えなくなるため重要。
     @Test
     void closeFailuresDeleteDownloadsAndReturnEveryPermit() throws Exception {
         var fixture = fixture();
@@ -110,9 +135,14 @@ class ManagedRuntimeSkillImportServiceTest {
         }
     }
 
+    // 【補足】テスト用の組み立て結果（サービス本体・ハーネスのモック・snapshot 要求）をまとめた record（Java 16+ の不変データクラス）。
     private record Fixture(ManagedRuntimeSkillImportService service, HarnessConnector harness,
             ManagedRuntimeSkills.SnapshotRequest request) { }
 
+    // 【補足】正常系の前提をそろえたフィクスチャを作る:
+    //   - セッションは対応ツールプロファイル（hosted-workspace-shell/1）でワークスペースあり、拡張管理の権限あり
+    //   - ハーネスの snapshot / archive は、要求の operationId をそのまま返し、内容 "immutable Skill source" を 1 チャンクで返す
+    //   - packages.preview（パッケージ内容の検査）は fileCount=1 を返す
     private static Fixture fixture() {
         var packages = mock(ManagedExtensionPackageService.class);
         var policy = mock(SessionPolicyStore.class);
@@ -148,11 +178,13 @@ class ManagedRuntimeSkillImportServiceTest {
                         new ManagedExtensionPackages.Target("linux", "any")));
     }
 
+    // 【補足】route に応じて candidates か snapshot を呼ぶ。"archive" はサービス上 snapshot の内部で呼ばれるため snapshot 経由で到達する。
     private static com.fasterxml.jackson.databind.JsonNode read(Fixture fixture, String route) throws IOException {
         return "candidates".equals(route) ? fixture.service().candidates("tenant", "actor", "session")
                 : fixture.service().snapshot("tenant", "actor", "session", fixture.request());
     }
 
+    // 【補足】指定ルートのハーネス呼び出しが failure を投げるようにモックを設定する。
     private static void refuse(Fixture fixture, String route, HarnessFailure failure) {
         switch (route) {
             case "candidates" -> doThrow(failure).when(fixture.harness()).runtimeSkillCandidates("tenant", "session");
@@ -162,6 +194,9 @@ class ManagedRuntimeSkillImportServiceTest {
         }
     }
 
+    // 【補足】snapshot の正常系: ハーネスから正しい owner（バインディング ID と世代）・offset 0 でアーカイブを取得し、
+    // 取得したバイト列をそのまま preview（検査）に渡すこと、結果に検査結果とソース digest が含まれることを検証する。
+    // snapshot はあくまで「プレビュー」なので、パッケージの公開や拡張の適用（applyExtensions）、ハーネスの再生成は行わない。
     @Test
     void snapshotDownloadsExactOwnerBytesAndPreviewsWithoutPublishingOrApplying() throws Exception {
         var packages = mock(ManagedExtensionPackageService.class);
@@ -210,6 +245,8 @@ class ManagedRuntimeSkillImportServiceTest {
         verify(harness, never()).createOrLoad(anyString(), anyString(), anyBoolean());
     }
 
+    // 【補足】ワークスペースや対応ツールプロファイルを持たないセッションは、ランタイムに問い合わせる前に
+    // 409 unsupported_feature で拒否する（不要なハーネス通信を発生させない）。
     @Test
     void rejectsUnsupportedSessionBeforeQueryingAnyRuntime() {
         var policy = mock(SessionPolicyStore.class);

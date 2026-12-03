@@ -14,8 +14,19 @@
 //! 単一ウィンドウのバックエンドでは、操作を妨げるブラウザー UI が存在しないと
 //! 常に証明できるわけではない。この OS ごとの制約を機械で読み取れる形で示す。
 
+// 【補足】このファイルの役割: get_window_state ツールの結果（structuredContent の JSON）に
+// `capture_coverage` フィールドを付け、「このスナップショットにはブラウザーの許可ダイアログ等が
+// 写っていない可能性がある。操作が効かなければ get_desktop_state で画面全体を確認せよ」と
+// エージェント（LLM）に伝える。
+// - 呼び出し元: platform-macos/src/tools/get_window_state.rs（MayBeIncomplete）、
+//   platform-windows/src/tools/impl_.rs（NotObservable）。
+// これがないと、エージェントはウィンドウ画像に変化がないことを「クリックが無視された」と誤解し、
+// 同じ操作を無限に繰り返す恐れがある。
+
 use serde_json::{json, Value};
 
+// 【補足】JSON に書き込む status 文字列。NotObservable は「ウィンドウ単位では原理的に見えない」、
+// MayBeIncomplete は「見える場合もあるが完全とは限らない」を意味する。
 pub const BROWSER_CHROME_COVERAGE_STATUS: &str = "not_observable_in_window_scope";
 pub const BROWSER_CHROME_MAY_BE_INCOMPLETE_STATUS: &str = "may_be_incomplete_in_window_scope";
 
@@ -53,6 +64,8 @@ pub fn mark_browser_chrome_capture_coverage(
     structured: &mut Value,
     coverage: Option<BrowserChromeCaptureCoverage>,
 ) {
+    // 【補足】`let ... else` は「パターンに一致しなければ else 節で抜ける」Rust の構文。
+    // None（ブラウザー以外のウィンドウ）なら JSON を一切変更しない。
     let Some(coverage) = coverage else { return };
 
     structured["capture_coverage"] = json!({
@@ -75,6 +88,9 @@ pub fn mark_browser_chrome_capture_coverage(
 mod tests {
     use super::*;
 
+    // 【補足】ブラウザーのウィンドウでは、ページ内容が同じでも capture_coverage と復旧手順
+    // （get_desktop_state で確認しデスクトップを対象に操作）が付き、「許可プロンプトがある」とは
+    // 断定しない（browser_chrome_prompt フィールドを付けない）ことを検証する。
     #[test]
     fn browser_window_declares_capture_coverage_without_claiming_presence() {
         let mut before = json!({
@@ -124,6 +140,8 @@ mod tests {
         assert!(before.get("browser_chrome_prompt").is_none());
     }
 
+    // 【補足】None ならスナップショットを変更しないこと、および付与する情報にプロンプトの
+    // 文言や選択肢（text / allow / deny など）が含まれずプライバシー上最小限であることを検証する。
     #[test]
     fn signal_is_privacy_minimal_and_does_not_change_non_browser_snapshots() {
         let mut ordinary = json!({"window_id": 9, "pid": 3});

@@ -23,6 +23,12 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
 
+// 【補足】このファイルの役割: セッションで生成された「成果物（artifact）」とツール実行結果（tool result）を
+// 参照する REST API。実処理は ManagedArtifactService に委ねる。
+// - PUBLIC（/v1/agents/sessions/{sessionId}/...）: 公開 API。GET + パス変数。
+// - WEB（/api/agent/web-shell/v1/...）: ブラウザの Web Shell 向け。POST + JSON 本文。
+// 成果物の中身は利用者固有のデータなので、応答はすべて Cache-Control: private, no-store
+// （プロキシやブラウザにキャッシュさせない）にしている。
 @RestController
 public class ManagedArtifactController {
     private static final String PUBLIC = "/v1/agents/sessions/{sessionId}";
@@ -53,6 +59,10 @@ public class ManagedArtifactController {
         return metadata(service.artifact(tenant, sessionId, artifactId));
     }
 
+    // 【補足】成果物本体をダウンロードする。HTTP の部分取得（Range / If-Range）と条件付き取得（If-Match）に対応し、
+    // 大きなファイルの途中再開や、取得中に内容が変わっていないかの確認ができる。
+    // 本文はサービスが HttpServletResponse に直接ストリーミングで書き込むため、戻り値は void。
+    // no-transform はプロキシによる圧縮などの変換を禁止し、Range のバイト位置がずれないようにする。
     @GetMapping(PUBLIC + "/artifacts/{artifactId}/content")
     public void content(TenantContext tenant, @PathVariable String sessionId,
             @PathVariable String artifactId, @RequestParam(required = false) String revision,
@@ -103,6 +113,7 @@ public class ManagedArtifactController {
                         request.limit() == null ? 20 : request.limit()));
     }
 
+    // 【補足】メタデータ応答の共通化。<T> はジェネリックメソッドの型パラメーター（Java と同じ書き方）。
     private static <T> ResponseEntity<T> metadata(T body) {
         return ResponseEntity.ok().header("Cache-Control", "private, no-store").body(body);
     }

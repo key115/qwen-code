@@ -43,6 +43,9 @@ internal class NativeFilePicker(
             callback.onReceiveValue(null)
             return true
         }
+        // 【補足】ACTION_OPEN_DOCUMENT の Intent を組み立てる。MIME タイプが 1 種類ならそれを type に、
+        // 複数なら type を "*/*" にして EXTRA_MIME_TYPES で候補を渡す（Android の決まった指定方法）。
+        // 起動に失敗（選択アプリがない／権限エラー）したら launchFailed で callback に null を返し、トーストを出す。
         val multiple = params.mode == FileChooserParams.MODE_OPEN_MULTIPLE
         val types = mimeTypes(params.acceptTypes.orEmpty())
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -121,7 +124,7 @@ internal class NativeFilePicker(
         // 変換できない・形式が不正なものが 1 つでもあれば制限なし（"*/*"）にする。
         internal fun mimeTypes(accept: Array<out String>): List<String> {
             val hints = accept.flatMap { it.split(',') }.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }
-            if (hints.isEmpty()) return listOf("*/*")
+            if (hints.isEmpty()) return listOf("*/*") // accept 指定なし → 全種類のファイルを許可
             val result = hints.map { hint ->
                 val type = if (hint.startsWith('.')) MimeTypeMap.getSingleton().getMimeTypeFromExtension(hint.substringAfterLast('.')) else hint
                 if (type == null || type == "*/*" || !type.matches(Regex("[a-z0-9!#\u0024&^_.+-]+/([a-z0-9!#\u0024&^_.+-]+|\\*)"))) return listOf("*/*")

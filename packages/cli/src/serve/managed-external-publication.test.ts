@@ -99,9 +99,9 @@ afterEach(async () => {
   await publication?.close();
   publication = undefined;
   vi.restoreAllMocks();
+  // root is the canonical mkdtemp path allocated by this test.
   // 日本語
   // root はこのテストが mkdtemp で確保した正規化済み（canonical）パスなので、丸ごと削除してよい。
-  // root is the canonical mkdtemp path allocated by this test.
   await fs.rm(root, { recursive: true, force: true });
 });
 
@@ -192,9 +192,9 @@ describe.skipIf(process.platform === 'win32')('external boot admission', () => {
       parsed as ManagedExternalContextBoot,
     );
     await mounted.verify();
+    // Identity substitution against the trusted boot envelope is refused.
     // 日本語
     // 信頼された boot 封筒（envelope）に対する身元（identity）のすり替えは拒否される。
-    // Identity substitution against the trusted boot envelope is refused.
     for (const drift of [
       { workspaceId: 'workspace-b' },
       { provisionRequestId: 'provision-b' },
@@ -501,36 +501,36 @@ describe.skipIf(process.platform === 'win32')(
     it("revives a lapsed channel on the owning dispatch's re-begin and renewal", async () => {
       const expiresAt = Date.now() + 1_000;
       const id = await publication!.begin(request, expiresAt, captureId);
-      // 日本語
-      // 期限切れの状態は、Broker が停止した後に残る状態そのもの。この時点ではチャネル自身の排出（drain）経路は拒否する。
       // A lapsed horizon is the state a Broker outage leaves behind: the
       // channel's own drain paths now refuse.
+      // 日本語
+      // 期限切れの状態は、Broker が停止した後に残る状態そのもの。この時点ではチャネル自身の排出（drain）経路は拒否する。
       vi.spyOn(Date, 'now').mockReturnValue(expiresAt + 1);
       await expect(publication!.read(id, 'stdout', 0, -1)).rejects.toThrow(
         'publication is closed',
       );
-      // 日本語
-      // 復旧した dispatch（実行の割り当て）は、同じ実行に対して同一の記録入力と新しい期限で begin をやり直す。
-      // これは拒否されず、チャネルを復活させる。
       // The recovered dispatch re-runs begin on the same execution with the
       // identical captured input and its own fresh horizon, which revives the
       // channel instead of refusing it.
+      // 日本語
+      // 復旧した dispatch（実行の割り当て）は、同じ実行に対して同一の記録入力と新しい期限で begin をやり直す。
+      // これは拒否されず、チャネルを復活させる。
       const fresh = expiresAt + 2;
       expect(await publication!.begin(request, fresh + 60_000, captureId)).toBe(
         id,
       );
+      // Renewal revives a lapsed channel the same way.
       // 日本語
       // renew（期限更新）も同じように期限切れチャネルを復活させる。
-      // Renewal revives a lapsed channel the same way.
       vi.spyOn(Date, 'now').mockReturnValue(fresh + 60_001);
       await expect(publication!.read(id, 'stdout', 0, -1)).rejects.toThrow(
         'publication is closed',
       );
       await publication!.renew(id, fresh + 120_000);
-      // 日本語
-      // 同じ実行でも記録入力が異なる場合は、従来どおり「閉じたレーン」として拒否される。
       // A different captured input on the same execution is still the
       // closed-lane refusal.
+      // 日本語
+      // 同じ実行でも記録入力が異なる場合は、従来どおり「閉じたレーン」として拒否される。
       await expect(
         publication!.begin(
           {
@@ -617,9 +617,9 @@ describe.skipIf(process.platform === 'win32')(
         }
         expect(Buffer.concat(chunks)).toEqual(expected);
       }
+      // Empty buffers alone cannot prove physical drain without the executor ledger.
       // 日本語
       // バッファが空というだけでは、実行器の台帳（ledger）が無い限り物理的な排出完了は証明できない。
-      // Empty buffers alone cannot prove physical drain without the executor ledger.
       expect(await publication!.stopDrained(executor)).toEqual({
         state: 'unknown',
       });
@@ -710,14 +710,14 @@ it.skipIf(process.platform === 'win32')(
         sequence++;
       }
     }
-    // 日本語
-    // このレーンは drained の停止そのもので退役する。ワーカーはコントロールプレーンの資格情報を持たないので、
-    // ACK（受領確認）がジャーナルに届くことは決してなく、それを待つとすべての close が拒否されてしまう。
-    // 上で行った EOF シーケンスの受領確認だけで、必要な証明としては十分である。
     // This lane retires on the drained stop itself. Its worker holds no
     // control-plane credential, so no ACK ever reaches its journal and waiting
     // for one would refuse every close; the acknowledged EOF sequences above
     // are the whole proof it needs.
+    // 日本語
+    // このレーンは drained の停止そのもので退役する。ワーカーはコントロールプレーンの資格情報を持たないので、
+    // ACK（受領確認）がジャーナルに届くことは決してなく、それを待つとすべての close が拒否されてしまう。
+    // 上で行った EOF シーケンスの受領確認だけで、必要な証明としては十分である。
     const drained = await publication.stopDrained(executor);
     expect(drained).toMatchObject({
       state: 'drained',

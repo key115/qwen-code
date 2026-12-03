@@ -15,6 +15,10 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
 
+// 【補足】このファイルの役割: エージェントの長期記憶（memory store）の作成・一覧 API。
+// 記憶ストアはテナントと利用者（actorId）単位で作られ、セッションから検索に使われる
+// （検索は ManagedMemorySessionController.java）。永続化は contracts の MemoryRepository。
+// クエリパラメーターや本文に余計な値があれば invalid として拒否する（将来の拡張と区別するための厳格な入力検査）。
 @RestController
 public class ManagedMemoryController {
     private final MemoryRepository repository;

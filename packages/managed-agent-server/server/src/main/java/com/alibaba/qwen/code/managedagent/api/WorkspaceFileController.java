@@ -20,6 +20,13 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
 
+// 【補足】このファイルの役割: Web Shell のファイルブラウザ用 REST API。
+// Workspace 内のファイル一覧・検索（query）、内容の読み取り（read）、アップロード（upload）、
+// アップロード状況の確認（uploads/query）を提供する。実処理は persistence パッケージの
+// WorkspaceFileStore / WorkspaceFileUploadStore に委譲する。
+// 対象 Workspace は Locator（sessionId または workspaceId + cwdRelative）で指定する。
+// expectedScopeRevision は「画面が見ている Workspace の範囲（scope）の版」で、
+// サーバー側の範囲が変わっていたら古い前提での読み書きを拒否するための楽観ロック値。
 @RestController
 public class WorkspaceFileController {
     private final WorkspaceFileStore files;
@@ -30,6 +37,8 @@ public class WorkspaceFileController {
         this.uploads = uploads;
     }
 
+    // 【補足】リクエスト record では Bean Validation（@NotBlank, @Size）で長さ上限を課し、
+    // @JsonAnySetter で未知の JSON フィールドを例外にして拒否する（入力の厳格化）。
     public record QueryRequest(String sessionId, String workspaceId, String cwdRelative,
             @NotBlank @Size(max = 1024) String directory, @Size(max = 256) String query,
             @Size(max = 64) String expectedScopeRevision) {
@@ -75,6 +84,12 @@ public class WorkspaceFileController {
             @RequestParam(required = false) String sessionId, @RequestParam(required = false) String workspaceId,
             @RequestParam(required = false) String cwdRelative, @RequestParam String path,
             @RequestParam String expectedScopeRevision, @RequestParam String uploadId, HttpServletRequest request) throws IOException {
+        // 【補足】アップロードは JSON ではなく生のバイト列（application/octet-stream）を
+        // リクエストボディで受け、メタ情報はクエリパラメータで受ける。
+        // gzip 等で圧縮（Content-Encoding）されたボディは 415 で拒否する
+        // （【推測】展開後サイズや Content-Length による検証がずれるのを避けるため）。
+        // ストリームのままストアへ渡すので、
+        // 大きなファイルでもメモリに全部載せない。
         String actor = tenant.requireActorId();
         String encoding = request.getHeader("Content-Encoding");
         if (encoding != null && !"identity".equalsIgnoreCase(encoding)) {

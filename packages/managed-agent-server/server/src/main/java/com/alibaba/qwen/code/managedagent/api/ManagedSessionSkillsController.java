@@ -13,6 +13,9 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: セッションで使えるスキル（skill）の一覧を返す読み取り専用 API。
+// 公開 API（GET /v1/agents/sessions/{sessionId}/skills）と Web Shell 用（POST .../session-skills/query）があり、
+// 実処理は catalog/ManagedSkillCatalogService。応答はキャッシュさせない（no-store）。
 @RestController
 public class ManagedSessionSkillsController {
     private final ManagedSkillCatalogService skills;

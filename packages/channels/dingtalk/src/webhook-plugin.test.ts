@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 送信専用の DingTalk Webhook チャネルプラグイン（./webhook-plugin.ts の
+// webhookPlugin）と、双方向の Stream モードプラグイン（./index.ts の plugin）の定義内容を検証するテスト。
+// - プラグインのメタ情報（channelType・必須設定項目・管理画面用フィールド定義）が期待どおりか
+// - management.validateConfig が環境変数参照（`$VAR`）を許容しつつ、リテラル URL は正しく検証するか
+// - createChannel() で作ったアダプタが実際に Webhook へ POST できるか（fetch をモックして確認）
+// プラグイン定義は packages/cli/src/commands/channel/channel-registry.ts から読み込まれ、CLI の
+// `channel` 設定画面やチャネル起動処理に影響するため、定義の取り違えをここで早期に検出する。
 import { EventEmitter } from 'node:events';
 import type {
   ChannelAgentBridge,
@@ -14,6 +21,10 @@ import { plugin, webhookPlugin } from './index.js';
 import { DingtalkWebhookChannel } from './DingtalkWebhookChannel.js';
 
 describe('DingTalk webhook plugin', () => {
+  // 【補足】Webhook プラグインは「送信専用（outboundOnly）」で、既定の送信先は設定済みのグループ 1 つ。
+  // 管理画面用フィールドの kind: 'secret' は UI でマスク表示・秘匿保存するための指定。
+  // 最後の 2 行は、同じ index.ts から export される Stream モード用 plugin（clientId/clientSecret 必須）と
+  // 混同していないことを確認している。
   it('declares an independent sending mode with secret configuration', () => {
     expect(webhookPlugin.channelType).toBe('dingtalk-webhook');
     expect(webhookPlugin.outboundOnly).toBe(true);
@@ -43,6 +54,11 @@ describe('DingTalk webhook plugin', () => {
     expect(plugin.channelType).toBe('dingtalk');
   });
 
+  // 【補足】validateConfig の戻り値は「undefined = OK / 文字列 = エラーメッセージ」。
+  // - `$DINGTALK_WEBHOOK` のような環境変数参照は保存時点で実値が分からないので検証をスキップ（OK）
+  // - 正規の DingTalk ドメイン（oapi.dingtalk.com/robot/send）の URL は OK
+  // - 空文字や他ドメインの URL はエラー（トークン付き URL を別ホストへ送ってしまう事故を防ぐ）
+  // - 署名シークレットが空文字ならエラー
   it('allows environment-backed values while validating literal endpoint configuration', () => {
     const validate = webhookPlugin.management!.validateConfig!;
     expect(
@@ -67,9 +83,15 @@ describe('DingTalk webhook plugin', () => {
     );
   });
 
+  // 【補足】it.each は同じテストを引数を変えて複数回実行する（JUnit の @ParameterizedTest に相当）。
+  // registerBridgeEvents が true のときだけブリッジの 'backgroundResponse' イベントを購読することと、
+  // どちらの場合も deliverProactive()（エージェント側からの能動的な送信）で Webhook へ
+  // Markdown メッセージが POST されることを確認する。
   it.each([true, false])(
     'creates a working webhook adapter with registerBridgeEvents=%s',
     async (registerBridgeEvents) => {
+      // 【補足】ChannelAgentBridge の代用品。EventEmitter に必要なメソッドだけを vi.fn() で足した最小モック。
+      // 送信専用チャネルなので newSession/prompt が呼ばれないこと（エージェントを起動しないこと）も後で検証する。
       const bridge = Object.assign(new EventEmitter(), {
         newSession: vi.fn(),
         prompt: vi.fn(),
@@ -88,6 +110,8 @@ describe('DingTalk webhook plugin', () => {
         cwd: process.cwd(),
         webhookUrl,
       };
+      // 【補足】グローバル fetch を差し替え、DingTalk API の成功応答（errcode: 0）を返すようにする。
+      // 実ネットワークへ出ずに、送信 URL とリクエストボディを検査できる。
       const fetchMock = vi
         .fn<typeof fetch>()
         .mockImplementation(async () => Response.json({ errcode: 0 }));
@@ -120,6 +144,8 @@ describe('DingTalk webhook plugin', () => {
         expect(bridge.newSession).not.toHaveBeenCalled();
         expect(bridge.prompt).not.toHaveBeenCalled();
       } finally {
+        // 【補足】テストが途中で失敗しても、接続・イベントリスナー・グローバルのスタブを確実に後片付けし、
+        // 他のテストへ影響が漏れないようにする。
         await channel?.disconnect();
         await channel?.waitForDisconnect();
         bridge.removeAllListeners();

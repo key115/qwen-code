@@ -5,6 +5,16 @@
 //!
 //! 埋め込みホストが任意で指定できる、操作内容を含まないアクティビティ通知。
 
+// 【補足】このファイルの役割: CUA ドライバーを自分のアプリに組み込む側（Python/TypeScript SDK
+// などの「埋め込みホスト」）が、「どのツールが認可されたか・拒否されたか・セッション開始/終了」
+// といった出来事だけを受け取るための通知インターフェース（オブザーバーパターン）を定義する。
+// - 通知の発行元: crates/cua-driver-sdk/src/runtime.rs（observer.on_activity(...) を呼ぶ）。
+// - 登録口: lib.rs / abi.rs の activity_observer 引数。
+// 【補足】`uniffi::Enum` / `uniffi::Record` / `#[uniffi::export(with_foreign)]` は、Rust の型を
+// Python・Kotlin・Swift などの他言語から使えるようにバインディングを自動生成する UniFFI の指定。
+// with_foreign は「このトレイトを他言語側で実装してよい」（コールバック）という意味。
+
+// 【補足】通知の種類: 認可済み操作／認可拒否／操作失敗／許可（grant）発行・取り消し／セッション開始・終了。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DriverActivityKind {
     AuthorizedAction,
@@ -24,6 +34,9 @@ pub enum DriverActivityKind {
 /// 含まないライフサイクルイベント。引数、ページのテキスト、パス、
 /// 入力した文字、画像、加工していないリソース識別情報はいずれも含めない。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+// 【補足】unix_ms はイベント時刻（UNIX エポックからのミリ秒）、adapter_ids は操作の種類を
+// 表す識別子、risk_class は危険度の区分、refusal_code は拒否時の理由コード。
+// 具体的な引数値は意図的に含めないため、ホストがログに保存しても機微情報が漏れない。
 pub struct DriverActivityEvent {
     pub kind: DriverActivityKind,
     pub unix_ms: u64,

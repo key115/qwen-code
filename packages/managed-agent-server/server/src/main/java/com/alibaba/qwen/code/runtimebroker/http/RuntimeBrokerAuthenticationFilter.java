@@ -19,6 +19,14 @@ import java.security.MessageDigest;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+// 【補足】このファイルの役割: Runtime Broker の内部 HTTP API（/internal/runtime-broker/v1 配下）への
+// リクエストを、共有トークンによる Bearer 認証で守る Servlet フィルター。
+// - OncePerRequestFilter: 1 リクエストにつき 1 回だけ実行されることを Spring が保証する基底クラス。
+// - shouldNotFilter で対象パス以外は素通しにする。
+// - Authorization ヘッダーが "Bearer <設定のトークン>" と完全一致すれば後続（RuntimeBrokerHttpController）へ進め、
+//   不一致なら 401 と JSON のエラー本文を返して打ち切る。
+// - getOrder() で HIGHEST_PRECEDENCE + 1（ほぼ最優先）にし、他のフィルターより先に認証する。
+// runtime-broker.enabled=true のときだけ有効。
 @ConditionalOnProperty(prefix = "qwen.managed-agent.runtime-broker", name = "enabled", havingValue = "true")
 public final class RuntimeBrokerAuthenticationFilter extends OncePerRequestFilter
         implements Ordered {
@@ -74,6 +82,9 @@ public final class RuntimeBrokerAuthenticationFilter extends OncePerRequestFilte
         response.getOutputStream().write(bytes);
     }
 
+    // 【補足】MessageDigest.isEqual は定数時間（constant-time）比較。String.equals のように
+    // 最初の不一致で即 return すると、応答時間の差からトークンを 1 文字ずつ推測される
+    // タイミング攻撃の恐れがあるため、こちらを使う。
     static boolean authorized(byte[] authorization, String provided) {
         return provided != null && MessageDigest.isEqual(authorization,
                 provided.getBytes(StandardCharsets.UTF_8));

@@ -224,6 +224,8 @@ describe('BundledSkillLoader', () => {
     });
   });
 
+  // 【補足】スキルの priority は /skills 一覧の並び順専用で、補完メニュー用の completionPriority には
+  // 写さないことを検証する（下の英語コメント参照）。
   it('does not propagate skill.priority to completionPriority', async () => {
     // Priority is intentionally scoped to the `/skills` listing (sorted in
     // SkillManager.listSkills) and must NOT leak into the slash-completion
@@ -243,6 +245,8 @@ describe('BundledSkillLoader', () => {
     expect(commands[0].completionPriority).toBeUndefined();
   });
 
+  // 【補足】引数なしで /review を実行すると、戻り値は submit_prompt（＝この内容をユーザー発言として
+  // LLM へ送れ、という UI 側への指示）で、本文はスキル本文を buildSkillLlmContent で包んだものになる。
   it('should submit skill body as prompt without args', async () => {
     const skill = makeSkill();
     mockSkillManager.listSkills.mockResolvedValue([skill]);
@@ -260,6 +264,14 @@ describe('BundledSkillLoader', () => {
     });
   });
 
+  // 【補足】/review 実行時は config.enableReviewWorkflow()（レビュー用ワークフローの登録、非同期）が
+  // 完了するまで submit_prompt を返さないことを検証する。登録前にプロンプトを送ると、モデルが
+  // 必要なツール等を使えない状態で動き出してしまうため。
+  // 手順: 1) 手動で resolve できる Promise を enableReviewWorkflow の戻り値にする
+  //       2) action を開始し、enableReviewWorkflow が呼ばれるまで待つ（vi.waitFor でポーリング）
+  //       3) まだ submitted が false であること＝登録待ちで止まっていることを確認
+  //       4) release() で登録完了させ、submit_prompt が返ることを確認
+  // `let release!:` の `!` は「代入前に使わない」と TypeScript に伝える確定代入アサーション。
   it('waits for review workflow registration before submitting the slash prompt', async () => {
     let release!: () => void;
     const registration = new Promise<void>((resolve) => {
@@ -288,6 +300,9 @@ describe('BundledSkillLoader', () => {
     expect(await pending).toMatchObject({ type: 'submit_prompt' });
   });
 
+  // 【補足】/review 123 のように引数付きで呼んだときの扱いを検証するグループ。
+  // 引数は (1) 生の呼び出し文字列としてプロンプト末尾に付き、(2) skill-args-file.ts の
+  // writeSkillArgs() で .qwen/tmp 配下のファイルにも逐語的に書き出される。
   describe('invocation arguments', () => {
     let dir: string;
     let cwd: string;
@@ -295,6 +310,10 @@ describe('BundledSkillLoader', () => {
     beforeEach(() => {
       // The args file is written relative to the process's directory. Without a
       // temp cwd the suite would write into the real repository.
+      //
+      // 日本語
+      // 引数ファイルはプロセスのカレントディレクトリ（cwd）基準で書かれる。一時ディレクトリへ
+      // cwd を移さないと、テストが実リポジトリにファイルを書き込んでしまう。
       dir = mkdtempSync(join(tmpdir(), 'bundled-skill-args-'));
       cwd = process.cwd();
       process.chdir(dir);
@@ -304,6 +323,7 @@ describe('BundledSkillLoader', () => {
       rmSync(dir, { recursive: true, force: true });
     });
 
+    // 【補足】同梱スキル /review を読み込んで action を実行し、submit_prompt の本文テキストだけを返すヘルパー。
     async function invoke(raw: string, args?: string) {
       mockSkillManager.listSkills.mockResolvedValue([makeSkill()]);
       const loader = new BundledSkillLoader(mockConfig);
@@ -330,13 +350,22 @@ describe('BundledSkillLoader', () => {
       // found the tree clean, and reported "no changes to review". The arguments
       // are a fact of the invocation; they are now written down before the model
       // has any say in them.
+      //
+      // 日本語
+      // 以前はスキル自身に「自分の引数をファイルへコピーせよ」と指示していたが、社内試用（dogfood）で
+      // `/review 6771` を実行したところ、モデルはスキルのドキュメント内の例である `--effort high` を
+      // コピーしてしまった。その結果パーサーは「ローカルのレビュー」と解釈し、作業ツリーがクリーンなので
+      // 「レビューする変更がない」と報告した。引数は呼び出し時点で確定した事実なので、現在はモデルが
+      // 関与する前に CLI がファイルへ書き出している。
       const text = await invoke('/review 6771', '6771');
 
       const path = skillArgsPath('review');
       expect(existsSync(path)).toBe(true);
       // Verbatim: no newline, no quoting, no trimming.
+      // 逐語的に保存する: 改行も引用符も付けず、前後の空白も削らない。
       expect(readFileSync(path, 'utf8')).toBe('6771');
       // And the skill is told where to find it.
+      // さらに、そのファイルの場所がスキル（プロンプト本文）に伝えられていること。
       expect(text).toContain(path);
       expect(text).toContain('<skill-args>6771</skill-args>');
     });
@@ -351,6 +380,7 @@ describe('BundledSkillLoader', () => {
       );
     });
 
+    // 【補足】引数なし（bare）の呼び出しではファイルを作らず、<skill-args> タグもプロンプトに入れない。
     it('writes no args file for a bare invocation', async () => {
       const text = await invoke('/review');
       expect(existsSync(skillArgsPath('review'))).toBe(false);
@@ -358,6 +388,10 @@ describe('BundledSkillLoader', () => {
     });
   });
 
+  // 【補足】スキルの frontmatter で宣言された allowedTools（例: 'Bash(git *)'）を、コマンド実行時に
+  // PermissionManager.addSessionAllowRule() でセッション限定の許可ルールとして登録することを検証する。
+  // これにより、スキル実行中にツール使用のたびに確認ダイアログが出るのを避けられる。
+  // trustGated: false は「同梱スキルは CLI 自体の一部なのでフォルダ信頼（trusted folder）判定に縛られない」意味。【推測】
   describe('allowedTools grant', () => {
     it('grants allowedTools as session allow rules when the command runs', async () => {
       const skill = makeSkill({ allowedTools: ['Bash(git *)', 'Edit'] });
@@ -384,7 +418,7 @@ describe('BundledSkillLoader', () => {
     });
 
     it('does not grant when the bundled skill declares no allowedTools', async () => {
-      const skill = makeSkill(); // no allowedTools
+      const skill = makeSkill(); // no allowedTools （allowedTools 未指定）
       mockSkillManager.listSkills.mockResolvedValue([skill]);
 
       const loader = new BundledSkillLoader(mockConfig);
@@ -398,6 +432,7 @@ describe('BundledSkillLoader', () => {
     });
   });
 
+  // 【補足】スキル一覧の取得に失敗しても例外を投げず空配列を返す（CLI 起動全体を止めないため）。
   it('should return empty array when listSkills throws', async () => {
     mockSkillManager.listSkills.mockRejectedValue(new Error('load failed'));
 
@@ -441,6 +476,11 @@ describe('BundledSkillLoader', () => {
     expect(commands[0].kind).toBe(CommandKind.SKILL);
   });
 
+  // 【補足】以下のテスト群: スキル本文中のテンプレート変数の置換を検証する。
+  // - {{model}} は config.getModel() の値に置換され、さらに本文先頭へ YOUR_MODEL_ID="..." 行が付く
+  //   （レビュー結果の署名などにモデル名を使うため【推測】）
+  // - {{cliVersion}} は config.getCliVersion() の値に置換される
+  // - モデルが未設定（undefined / 空文字）なら空文字に置換し、YOUR_MODEL_ID 行も付けない
   it('should resolve {{model}} template variable in skill body', async () => {
     const skill = makeSkill({
       body: 'Review by {{model}} via Qwen Code',
@@ -494,6 +534,7 @@ describe('BundledSkillLoader', () => {
     });
     mockSkillManager.listSkills.mockResolvedValue([skill]);
     // getModel returns undefined (default mock behavior)
+    // getModel は undefined を返す（beforeEach で設定したモックの既定動作）
 
     const loader = new BundledSkillLoader(mockConfig);
     const commands = await loader.loadCommands(signal);
@@ -520,6 +561,10 @@ describe('BundledSkillLoader', () => {
     // An argument-bearing invoke writes the args file; keep it in a throwaway
     // cwd so the suite does not leave `.qwen/tmp/qwen-skill-args-review.txt` in
     // the real repository.
+    //
+    // 日本語
+    // 引数付きで呼ぶと引数ファイルが書き出されるので、使い捨ての cwd で実行し、
+    // 実リポジトリに `.qwen/tmp/qwen-skill-args-review.txt` が残らないようにする。
     const argDir = mkdtempSync(join(tmpdir(), 'bundled-model-args-'));
     const argCwd = process.cwd();
     process.chdir(argDir);
@@ -581,6 +626,8 @@ describe('BundledSkillLoader', () => {
     });
   });
 
+  // 【補足】cron（定期実行）機能が無効なとき、allowedTools に 'cron_' で始まるツールを要求するスキル
+  // （例: /loop）は使っても動かないので一覧から隠すことを検証する。
   it('should hide skills with cron allowedTools when cron is disabled', async () => {
     const skills = [
       makeSkill({ name: 'review', description: 'Review code' }),
@@ -602,6 +649,9 @@ describe('BundledSkillLoader', () => {
     expect(commands[0].name).toBe('review');
   });
 
+  // 【補足】設定 skills.disabled（無効化するスキル名の一覧）による絞り込みを検証するグループ。
+  // 名前は小文字で比較される（大文字小文字を区別しない）。また loadCommands() のたびに
+  // getDisabledSkillNames() を読み直すため、設定変更が次回ロードに即反映される（キャッシュしない）。
   describe('skills.disabled filter', () => {
     it('omits disabled bundled skills (case-insensitive)', async () => {
       mockSkillManager.listSkills.mockResolvedValue([
@@ -642,6 +692,9 @@ describe('BundledSkillLoader', () => {
       ]);
     });
   });
+  // 【補足】スキルの frontmatter に書かれた hooks（例: PreToolUse で Shell ツール実行前に ./gate.sh を走らせる）を、
+  // /<スキル名> で起動したときにセッションフックとして登録することを検証する（Issue #11067）。
+  // 登録は HookSystem の SessionHooksManager.addSessionHook(sessionId, event, matcher, hook, options) 経由。
   describe('frontmatter hooks registration (#11067)', () => {
     it("registers a bundled skill's hooks when invoked via /<skill-name>", async () => {
       const skill = makeSkill({
@@ -689,6 +742,10 @@ describe('BundledSkillLoader', () => {
       const commands = await loader.loadCommands(signal);
       // The load-time filter cannot help here: the command already exists and
       // the user disables the skill before invoking it.
+      //
+      // 日本語
+      // ロード時の絞り込みではこのケースを防げない。コマンドは既に作られており、ユーザーが
+      // 実行前にスキルを無効化したため。action 側の isSkillEnabled() 再確認でエラーを返し、フックも登録しない。
       (mockConfig.isSkillEnabled as ReturnType<typeof vi.fn>).mockReturnValue(
         false,
       );

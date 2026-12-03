@@ -4,9 +4,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qwen Live（音声・画面共有で対話するデスクトップ向け機能）の
+// UI・CLI・Host（Electron アプリ）・エラー表示で使う固定文言を、英語と簡体字中国語の 2 言語で
+// 一元管理する辞書と、その表示用ヘルパー関数群。
+// - LIVE_MESSAGES: 「キー → { en, 'zh-CN' }」の辞書。文中の {name} はプレースホルダー。
+// - liveText(): 言語とキーを指定して文言を取り出し、プレースホルダーを埋める。
+// - liveMessage() / displayLiveMessage(): プロセス間（Electron の IPC やステータス欄）を
+//   文字列のまま渡せるよう「キー＋引数」をエンコードし、表示側で現在の言語に翻訳し直す仕組み。
+// 主な利用元: src/daemon.ts, src/index.ts, src/orchestrator/live-session.ts など。
+
+// 【補足】ユニオン型（union type）。この 2 つの文字列のどちらかしか代入できない型で、
+// Java の enum に近い役割を文字列リテラルで実現している。
 export type LiveLanguage = 'en' | 'zh-CN';
 
 // Edit all fixed Live display text here. Keep {placeholders} in both languages.
+// Live の固定表示テキストはすべてここで編集する。{プレースホルダー} は両言語で必ず残すこと。
+//
+// 【補足】辞書の末尾にある `as const satisfies Record<...>` の意味:
+// - as const: 値をリテラル型のまま固定し（読み取り専用）、キー名を型として取り出せるようにする。
+//   これで下の LiveMessageKey が「定義済みキーのユニオン型」になり、存在しないキーはコンパイルエラーになる。
+// - satisfies: 「各エントリが en と zh-CN の両方を持つ」ことを型チェックしつつ、推論された
+//   詳細な型は失わない（Java には無い、型注釈と型推論の中間のような構文）。
+//   つまりどちらかの言語の訳を書き忘れるとコンパイルエラーになる。
+// 辞書内の `// THEME_MESSAGES` などの大文字コメントは、文言のグループ（画面・用途）の区切り目印。
+// キーの接頭辞は用途を表す（ui.* 画面表示、host.* Electron 側、cli.* コマンドライン、
+// code.* エラーコードに対応する文言、tray.* タスクトレイ など）。
 export const LIVE_MESSAGES = {
   'language.choose': {
     en: 'Language / 语言 (← 简体中文 · English →, Enter / 回车)',
@@ -16,6 +38,7 @@ export const LIVE_MESSAGES = {
   'language.chinese': { en: '简体中文', 'zh-CN': '简体中文' },
   'language.label': { en: 'Language', 'zh-CN': '语言' },
   // THEME_MESSAGES
+  // 区切り: テーマ（配色）関連の文言グループ（THEME_MESSAGES）
   'theme.label': { en: 'Theme', 'zh-CN': '主题' },
   'theme.system': { en: 'System', 'zh-CN': '跟随系统' },
   'theme.light': { en: 'Light mode', 'zh-CN': '白天模式' },
@@ -228,6 +251,7 @@ export const LIVE_MESSAGES = {
   },
   'ui.saving': { en: 'Saving…', 'zh-CN': '正在保存…' },
   // HOST_UI_MESSAGES
+  // 区切り: Host の UI 向け文言グループ（HOST_UI_MESSAGES）。【補足】直後は init.*（初期設定）のキーが続く
   'init.title': { en: 'qwen-live setup', 'zh-CN': 'qwen-live 初始化' },
   'init.overwrite': {
     en: 'A config.json already exists. Overwrite?',
@@ -374,6 +398,7 @@ export const LIVE_MESSAGES = {
     'zh-CN': '- 此选项不可用',
   },
   // INIT_MESSAGES
+  // 区切り: 初期化・CLI 関連の文言グループ（INIT_MESSAGES）
   'cli.debugNotice': {
     en: 'Debug enabled. Foreground diagnostics omit media and credentials, but visual Monitor archives contain real screen/camera frames, audio and prompt/response text. The archive directory is logged when ready; review recordings before sharing.',
     'zh-CN':
@@ -716,6 +741,9 @@ export const LIVE_MESSAGES = {
   },
   // RUNTIME_MESSAGES
   // HOST_ERROR_MESSAGES
+  // 区切り: 実行時メッセージ（RUNTIME_MESSAGES）と Host のエラー文言グループ（HOST_ERROR_MESSAGES）。
+  // 【補足】code.* キーは、エラーコード文字列（例: camera_transport_rejected）をそのまま
+  // displayLiveMessage() に渡したときに "code." を付けて引き当てる翻訳文。
   'host.error.visualFailed': {
     en: 'Visual capture failed.',
     'zh-CN': '画面采集失败。',
@@ -1102,6 +1130,7 @@ export const LIVE_MESSAGES = {
     'zh-CN': '无法保存本地语言偏好。',
   },
   // SUBAGENTS_MESSAGES
+  // 区切り: サブエージェント（subagent、親エージェントから委任されて動く子エージェント）画面の文言グループの開始
   'subagents.back': { en: 'Back', 'zh-CN': '返回' },
   'subagents.title': { en: 'Subagents', 'zh-CN': '子智能体' },
   'subagents.details': { en: 'Task details', 'zh-CN': '任务详情' },
@@ -1332,6 +1361,7 @@ export const LIVE_MESSAGES = {
     'zh-CN': '语音通话已结束',
   },
   // SUBAGENTS_MESSAGES_END
+  // 区切り: サブエージェント文言グループの終わり（以降はタスクトレイ tray.* の文言）
   'tray.show': { en: 'Show Qwen Live', 'zh-CN': '显示 Qwen Live' },
   'tray.start': { en: 'Start call', 'zh-CN': '开始对话' },
   'tray.new': { en: 'New conversation', 'zh-CN': '新对话' },
@@ -1343,13 +1373,23 @@ export const LIVE_MESSAGES = {
   },
 } as const satisfies Record<string, Record<LiveLanguage, string>>;
 
+// 【補足】keyof typeof LIVE_MESSAGES は「辞書に定義されたキー名すべてのユニオン型」
+// （例: 'language.choose' | 'theme.label' | ...）。キーの打ち間違いをコンパイル時に検出できる。
 export type LiveMessageKey = keyof typeof LIVE_MESSAGES;
+// 【補足】プレースホルダーに埋める値の型。キーが文字列、値が文字列か数値の読み取り専用マップ
+// （Java の Map<String, Object> を不変にしたものに相当）。
 export type LiveMessageParams = Readonly<Record<string, string | number>>;
 
+// 【補足】型ガード（type guard）。戻り値の型 `value is LiveLanguage` により、if 文で true と
+// 判定されたブロック内では value が LiveLanguage 型として扱われる（Java の instanceof による
+// 絞り込みに近い）。設定ファイル等から読んだ未知の値を安全に言語として使うために使う。
 export function isLiveLanguage(value: unknown): value is LiveLanguage {
   return value === 'en' || value === 'zh-CN';
 }
 
+// 【補足】指定言語の文言を取り出し、{name} を params[name] で置き換えて返す。
+// params に無いプレースホルダーは {name} のまま残す（欠落に気づけるように）。
+// 例: liveText('en', 'subagents.stopTask', { title: 'Build' }) → 'Stop task: Build'
 export function liveText(
   language: LiveLanguage,
   key: LiveMessageKey,
@@ -1364,7 +1404,11 @@ export function liveText(
 
 const MESSAGE_PREFIX = 'qwen-live-ui:';
 
-/** Carry a stable message through status fields and Electron's error bridge. */
+/** Carry a stable message through status fields and Electron's error bridge. （ステータス欄や Electron のエラー受け渡しを通しても壊れない形で、メッセージを運ぶ。） */
+// 【補足】翻訳済みの文章ではなく「キーと引数」を文字列にエンコードして返す。
+// 形式: 'qwen-live-ui:' + JSON（例: qwen-live-ui:{"key":"tray.tooltip","params":{"state":"idle"}}）
+// こうしておくと、デーモン側は言語を知らなくてもメッセージを作れ、受け取った画面側が
+// displayLiveMessage() でその時点の表示言語に翻訳できる。
 export function liveMessage(
   key: LiveMessageKey,
   params: LiveMessageParams = {},
@@ -1374,6 +1418,12 @@ export function liveMessage(
     `${MESSAGE_PREFIX}${JSON.stringify({ key, params: bounded })}`;
   let encoded = encode();
   // Status fields cap messages at 512+ characters. Clip detail, never JSON.
+  // ステータス欄はメッセージを 512 文字程度で打ち切る。削るのは詳細（引数の値）であり、JSON 自体は決して切らない。
+  //
+  // 【補足】JSON を途中で切ると解析できなくなるため、512 文字に収まるまで次を繰り返す:
+  // 1. 文字列の引数のうち最も長いものを探す。
+  // 2. それを約半分に縮めて末尾に「…」を付ける。
+  // 3. 縮められる引数がもう無ければ、引数を空にしたキーだけのメッセージを返す。
   while (encoded.length > 512) {
     const longest = Object.entries(bounded)
       .filter(
@@ -1390,6 +1440,18 @@ export function liveMessage(
   return encoded;
 }
 
+// 【補足】受け取った文字列を、指定言語の表示用文章に変換する（liveMessage() の逆変換）。
+// 判定の順序:
+// 1. 文字列がエラーコード（例: 'camera_transport_rejected'）で、'code.' + 値 のキーが
+//    辞書にあれば、その翻訳を返す。
+// 2. 'qwen-live-ui:' 接頭辞を含まなければ、普通の文字列としてそのまま返す。
+// 3. 接頭辞の前に何か付いている場合は、Electron が付ける既知の前置き
+//    （'Error: ' や "Error invoking remote method 'live:...': Error: "）のときだけ許可する。
+// 4. JSON を解析し、キーが辞書に存在し、引数が文字列/数値だけであることを検証する。
+//    少しでもおかしければ（解析失敗も含め）元の文字列をそのまま返す（表示が壊れないよう安全側）。
+// 5. 文字列の引数自体がエンコード済みメッセージの場合もあるので、深さ 3 まで再帰的に翻訳してから埋め込む。
+// Object.hasOwn は「プロトタイプ由来ではなく自身のプロパティか」を調べる関数で、
+// '__proto__' 等の特殊なキーで誤判定しないために使っている。
 export function displayLiveMessage(
   language: LiveLanguage,
   value: string,

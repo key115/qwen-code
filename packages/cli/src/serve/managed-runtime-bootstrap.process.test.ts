@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-runtime-bootstrap.ts（SSH 接続先ノード上で Managed Runtime ワーカーを
+// 起動・観測・退役させるブートストラッププロトコル）を、本物の子プロセスを起動して検証する統合テスト。
+// 制御プレーンが SSH 越しに行う「`qwen managed-runtime-bootstrap` を実行し、stdin に JSON 要求を 1 つ渡し、
+// stdout から JSON 応答を 1 行受け取る」動作を、ローカルの node プロセスで再現する（bootstrap() ヘルパー）。
+// 主な検証観点:
+// - 同時に ensure（起動要求）が来てもワーカーは 1 回しか起動しない（launch.claim による排他）
+// - 起動したプロセス（ランチャー）が終わってもワーカーは生き続け、observe で同じワーカーを再発見できる
+// - stop（退役）は未確認のツール結果があると保留し、全 ACK 後にクリーンな終了証明（cleanProof）を残す
+// - 強制終了されたワーカーを勝手に再起動したり「正常停止」と誤認したりしない
+// - マーカー変更・バージョン不一致・不完全なファイルなど異常時は再試行不可のエラーで止める
+// Linux/macOS 専用（describe.skipIf で Windows ではスキップ）。各テストは最大 60 秒。
+
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -53,6 +65,11 @@ import {
   pinHostMachineId,
 } from './managed-runtime-bootstrap.test-helper.js';
 
+// 【補足】子プロセスのエントリースクリプト（entry.mjs）を生成するための材料:
+// - api: tsx の ESM ローダー API の URL（子プロセスで TS ソースを直接 import できるようにする）
+// - source / workerSource: ブートストラップ本体とワーカー側実装の TS ファイル URL
+// - tsconfig: tsx に渡す tsconfig のパス
+// createRequire は ESM から CommonJS 風の require.resolve を使うための Node API。
 const api = pathToFileURL(
   createRequire(import.meta.url).resolve('tsx/esm/api'),
 ).href;
@@ -62,6 +79,10 @@ const workerSource = new URL('./managed-runtime-ssh-worker.ts', import.meta.url)
 const tsconfig = fileURLToPath(new URL('../../tsconfig.json', import.meta.url));
 // The runtime refuses without a stable host identity; pin the host file so the
 // real-process suite runs on hosts that do not provide one.
+// ランタイムは安定したホスト識別子が無いと動作を拒否する。ホスト側のファイルを固定値にして、
+// それを持たないホストでも実プロセスのテストスイートを実行できるようにする。
+// 【補足】子プロセスでは vi.spyOn が使えないので、entry.mjs の先頭に埋め込む JS コード文字列として
+// fs.promises.readFile を書き換え、/etc/machine-id のときだけ固定値を返すようにしている。
 const pinMachineId =
   `import {promises as testFs} from 'node:fs';\n` +
   `const testReadFile=testFs.readFile;\n` +
@@ -77,12 +98,20 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
     let identity: SshStorageIdentity;
     let marker: SshStorageMarker;
     let expectedQwenVersion: string;
+    // 【補足】テスト中に起動されたワーカーの PID。afterEach で SIGKILL して取り残しを防ぐ。
     const pids = new Set<number>();
 
+    // 【補足】各テストの前準備:
+    // 1. このプロセス内の machine-id 読み取りを固定（pinHostMachineId）
+    // 2. 一時ディレクトリにワークスペース（workspace）と所有者専用の状態ディレクトリ（private, 0o700）を作る
+    // 3. 子プロセス用の entry.mjs を書き出す。引数で「ワーカーとして起動」か「ブートストラップ本体」かを切り替える
+    // 4. probe でストレージの身元（identity）と qwen のバージョンを取得し、register-storage でマーカーを登録する
+    //    → 以降のテストは「ストレージ登録済みのノード」から始められる
     beforeEach(async () => {
       pinHostMachineId();
       root = await mkdtemp(path.join(tmpdir(), 'qwen-ssh-bootstrap-'));
       // macOS's temporary directory may itself be a symlink.
+      // macOS の一時ディレクトリ自体がシンボリックリンクの場合があるので、実体パスに解決しておく。
       root = await (await import('node:fs/promises')).realpath(root);
       workspace = path.join(root, 'workspace');
       stateDirectory = path.join(root, 'private');
@@ -128,13 +157,15 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
         try {
           process.kill(pid, 'SIGKILL');
         } catch {
-          /* Already stopped. */
+          /* Already stopped. （既に停止済み） */
         }
       }
       pids.clear();
       await rm(root, { recursive: true, force: true });
     });
 
+    // 【補足】ensure（ワーカーの起動意図を記録し、launch: true なら起動する）要求を毎回新しい ID で作る。
+    // resourceId がワーカー 1 つ分の識別子、boot はワーカーに渡す boot v2（managed-context/1）ペイロード。
     function ensureRequest() {
       return {
         protocolVersion: 1,
@@ -170,6 +201,10 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       };
     }
 
+    // 【補足】ブートストラップを 1 回、別プロセスで実行する（SSH 越しの 1 回の呼び出しに相当）。
+    // - 環境変数 QWEN_MANAGED_SECRET_TEST をわざと渡し、それがワーカーの Shell に漏れないかを後で確認する
+    // - 正常終了（コード 0）で stdout がちょうど 1 行であることを確認し、JSON として返す
+    // - 応答に pid があれば後片付け用に記録する
     async function bootstrap(
       request: Record<string, unknown>,
     ): Promise<Record<string, unknown>> {
@@ -205,6 +240,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       return response;
     }
 
+    // 【補足】ensure を送り、状態が STARTING の間は 100ms 間隔で最大 40 回 observe して READY を待つ。
+    // READY にならなければ、ワーカーの stderr.log を添えて失敗させる（原因を追いやすくするため）。
     async function ready(request: ReturnType<typeof ensureRequest>) {
       let response = await bootstrap(request);
       for (
@@ -240,6 +277,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       return response['result'] as Record<string, unknown>;
     }
 
+    // 【補足】起動済みワーカーの URL に、正しい認証ヘッダー（Bearer トークン、リース ID/エポック）付きで
+    // POST する関数を返す（カリー化: workerRequest(req, observed)(route, body) の形で使う）。
     function workerRequest(
       request: ReturnType<typeof ensureRequest>,
       observed: Record<string, unknown>,
@@ -259,6 +298,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
         });
     }
 
+    // 【補足】ワーカーにセッションのコンテキスト（どのテナント/ワークスペース/ストレージに結び付くか）を
+    // 設定する v3 context 要求を作る。contextDigest は binding のハッシュで、改ざん検出に使われる。
     function contextRequest(request: ReturnType<typeof ensureRequest>) {
       const binding = {
         tenantId: request.boot.tenantId,
@@ -279,6 +320,17 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       };
     }
 
+    // 【補足】一連のライフサイクルを通しで検証する中心的なテスト:
+    // 1. 同じ ensure を 2 つ同時に送っても、起動されるワーカー（PID）は高々 1 つ
+    // 2. 起動したプロセスが終わった後でも、observe で同じワーカーを再取得（adopt）できる
+    // 3. context 設定 → activation（workspace 実行プロファイルを有効化）が成功する
+    // 4. このプロファイルでは MCP/Hook/Shell/Monitor 系ルートは 501（未対応）、provider の acquire も 501、
+    //    workspace-context は 200
+    // 5. read_file と run_shell_command（env）を実行できる。Shell の環境変数に PATH はあるが、
+    //    ブートストラップに渡した秘密の環境変数やワーカーのトークンは含まれない（情報漏えい防止）
+    // 6. 未 ACK の実行結果が残っている間は stop が ssh_runtime_retirement_pending で保留される
+    // 7. 全結果を ACK すると stop が成功し RETIRED + cleanProof（終了証明）が返り、プロセスも消えている
+    // 8. 退役後の ensure は再起動せず RETIRED を返す（退役は最終状態）
     it('launches once under concurrent requests, survives its launcher, and cleanly retires', async () => {
       const request = ensureRequest();
       const responses = await Promise.all([
@@ -438,6 +490,10 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       });
     }, 60_000);
 
+    // 【補足】ワーカーを外部から SIGKILL した場合:
+    // - ensure しても新しいワーカーを起動し直さず BLOCKED（同じ PID）を返す（世代の勝手な置き換えをしない）
+    // - stop しても、正常に止めたことを証明できないので ssh_runtime_stop_unverified（再試行不可）で拒否する
+    // 異常終了を「正常停止」と記録すると、未完了の作業が完了扱いになってしまうため。
     it('never replaces a killed generation or mistakes it for a clean stop', async () => {
       const request = ensureRequest();
       const original = await ready(request);
@@ -462,6 +518,13 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       });
     }, 60_000);
 
+    // 【補足】v3 プロトコルで「実行されなかった（not_started）」ツール呼び出しも ACK が必要なことを検証する:
+    // 1. 公開（publication）設定をインストールし、ワークスペース外のディレクトリを指定した Shell 実行を要求する
+    //    → 実行は開始されず settled / not_started になる（status をポーリングして確定を待つ）
+    // 2. その結果が未 ACK の間は stop が保留される
+    // 3. 正しい ACK は 200、引数ダイジェストを変えた ACK は 409（別の呼び出しの ACK として拒否）、
+    //    同じ ACK の再送は 200（冪等）
+    // 4. 正しい ACK の後なら stop が成功して RETIRED になる
     it('requires the exact original no-start v3 ACK before clean retirement', async () => {
       const request = ensureRequest();
       const observed = await ready(request);
@@ -613,6 +676,10 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       });
     }, 60_000);
 
+    // 【補足】同じストレージ上で独立した 2 つのワーカー（別 PID）を起動できること、そして
+    // ストレージのマーカーファイル（.qwen-managed-storage.json）の registrationId が書き換えられたら
+    // ワーカーへの context 要求は 409、ensure は identity_conflict、stop も失敗することを検証する。
+    // 別の登録に差し替えられたストレージを、元の登録のつもりで使い続けないための防御。
     it('rejects changed markers and permits multiple independent workers', async () => {
       const first = ensureRequest();
       const second = ensureRequest();
@@ -648,6 +715,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       ).toMatchObject({ ok: false });
     }, 60_000);
 
+    // 【補足】launch: false で起動意図（INTENT）だけを記録した状態を stop すると、即座に RETIRED になり、
+    // その後に遅れて届いた ensure（launch: true）も起動せず RETIRED を返す（フェンス＝以後の起動を遮断）ことを検証する。
     it('retires an unlaunched intent atomically and fences every late ensure', async () => {
       const request = ensureRequest();
       expect(await bootstrap({ ...request, launch: false })).toMatchObject({
@@ -677,6 +746,10 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       });
     });
 
+    // 【補足】ワーカーの stdout.log / stderr.log を開く段階で失敗（EMFILE＝ファイルディスクリプタ上限）した場合、
+    // 起動前の失敗だと証明できるので FAILED とし、以後の ensure でも起動を再試行しないこと、
+    // そして stop で RETIRED にできることを検証する。fs.open だけを一時的にモックし、
+    // executeSshBootstrap をこのプロセス内で直接呼んで失敗を注入している。
     it.each(['stdout.log', 'stderr.log'])(
       'retires a proven failed %s open without retrying the launch',
       async (log) => {

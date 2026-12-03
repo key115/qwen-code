@@ -28,12 +28,6 @@ describe.skipIf(process.platform === 'win32')(
   'Managed local persistent state',
   () => {
     let temporary: string;
-    // 【補足】検証内容:
-    // 1. ディレクトリは 0o700、state.json は 0o600 で作られる（他ユーザーから秘密を読まれない）
-    // 2. 旧項目 brokerPort は持たず、javaPort と harnessPort は別々の値
-    // 3. 6 種類のトークン/鍵がすべて異なる値で生成される
-    // 4. 開いている間に同じディレクトリを開こうとすると 'already in use'（二重起動の防止）
-    // 5. release 後に開き直すと、同じ状態（資格情報・ポート）が復元される
     beforeEach(async () => {
       temporary = await mkdtemp(path.join(os.tmpdir(), 'managed-local-state-'));
     });
@@ -41,6 +35,12 @@ describe.skipIf(process.platform === 'win32')(
       await rm(temporary, { recursive: true, force: true });
     });
 
+    // 【補足】検証内容:
+    // 1. ディレクトリは 0o700、state.json は 0o600 で作られる（他ユーザーから秘密を読まれない）
+    // 2. 旧項目 brokerPort は持たず、javaPort と harnessPort は別々の値
+    // 3. 6 種類のトークン/鍵がすべて異なる値で生成される
+    // 4. 開いている間に同じディレクトリを開こうとすると 'already in use'（二重起動の防止）
+    // 5. release 後に開き直すと、同じ状態（資格情報・ポート）が復元される
     it('retains credentials, identity and ports on restart and excludes concurrent launchers', async () => {
       const directory = path.join(temporary, 'data');
       const first = await openManagedLocalState(directory);
@@ -75,8 +75,6 @@ describe.skipIf(process.platform === 'win32')(
         await first.release();
       }
       const second = await openManagedLocalState(directory);
-      // 【補足】検証内容: スキーマ 1 の古い state.json に残る brokerPort（旧項目）は受け入れるが、使わず（読み込み結果に含めず）、
-      // ファイルも書き換えない（後方互換のため、ディスク上の内容はそのまま保つ）。
       try {
         expect(second.state).toEqual(first.state);
       } finally {
@@ -84,6 +82,8 @@ describe.skipIf(process.platform === 'win32')(
       }
     });
 
+    // 【補足】検証内容: スキーマ 1 の古い state.json に残る brokerPort（旧項目）は受け入れるが、使わず（読み込み結果に含めず）、
+    // ファイルも書き換えない（後方互換のため、ディスク上の内容はそのまま保つ）。
     it('accepts schema 1 state with a legacy broker port without using or rewriting it', async () => {
       const directory = path.join(temporary, 'data');
       const first = await openManagedLocalState(directory);
@@ -101,8 +101,6 @@ describe.skipIf(process.platform === 'win32')(
       const reopened = await openManagedLocalState(directory);
       try {
         expect(reopened.state).toEqual(current);
-        // 【補足】検証内容: state.json が壊れている場合は 'Invalid local state' で失敗し内容を変えない。
-        // state.json が消えている（ディレクトリは既存）場合は 'restore the original'（元のファイルを復元せよ）で失敗し、新規作成もしない。
         expect(reopened.state).not.toHaveProperty('brokerPort');
       } finally {
         await reopened.release();
@@ -110,6 +108,8 @@ describe.skipIf(process.platform === 'win32')(
       expect(JSON.parse(await readFile(statePath, 'utf8'))).toEqual(legacy);
     });
 
+    // 【補足】検証内容: state.json が壊れている場合は 'Invalid local state' で失敗し内容を変えない。
+    // state.json が消えている（ディレクトリは既存）場合は 'restore the original'（元のファイルを復元せよ）で失敗し、新規作成もしない。
     it('does not replace corrupted or missing state alongside persisted data', async () => {
       const directory = path.join(temporary, 'data');
       const first = await openManagedLocalState(directory);
@@ -122,8 +122,6 @@ describe.skipIf(process.platform === 'win32')(
       );
       expect(await readFile(statePath, 'utf8')).toBe('{"schemaVersion":1}');
       await writeFile(statePath, original, { mode: 0o600 });
-      // 【補足】検証内容: state.json が他ユーザーにも読める権限（0o644）なら 'mode 0600' を要求して拒否し、
-      // データディレクトリがシンボリックリンクなら拒否する（リンク先の差し替えによる攻撃を防ぐ）。
       await rm(statePath);
       await expect(openManagedLocalState(directory)).rejects.toThrow(
         'restore the original',
@@ -131,6 +129,8 @@ describe.skipIf(process.platform === 'win32')(
       await expect(stat(statePath)).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
+    // 【補足】検証内容: state.json が他ユーザーにも読める権限（0o644）なら 'mode 0600' を要求して拒否し、
+    // データディレクトリがシンボリックリンクなら拒否する（リンク先の差し替えによる攻撃を防ぐ）。
     it('rejects public credential files and symbolic-link data directories', async () => {
       const directory = path.join(temporary, 'data');
       const first = await openManagedLocalState(directory);

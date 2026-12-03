@@ -16,8 +16,21 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
 import javax.sql.DataSource;
 
+// 【補足】このファイルの役割: Managed Agent サーバー専用のデータベース接続（MySQL 想定）一式を
+// Spring Bean として定義する。
+// - managedAgentDataSource: Druid の接続プール。qwen.managed-agent.datasource.* から設定を読む。
+// - managedJdbcTemplate: 生成時にスキーマ（テーブル定義）を初期化・移行してから使う JdbcTemplate。
+// - managedAgentTransactionManager: トランザクション管理。
+// - managedAgentObjectMapper: JSON 変換用 ObjectMapper（永続化する JSON のバイト列を安定させるため専用）。
+// いずれも defaultCandidate = false なので型だけでは注入されず、@Qualifier で名前指定して使う。
+// アプリ本体（Spring Boot の既定 DataSource 等）と混ざらないよう分離するための設計。
+// proxyBeanMethods = false は @Bean メソッド同士の呼び出しを CGLIB プロキシで横取りしない軽量モード
+// （Bean 同士はメソッド引数で受け取るのでプロキシは不要）。
 @Configuration(proxyBeanMethods = false)
 public class ManagedAgentPersistenceConfiguration {
+    // 【補足】同名の Bean が既に定義されていればそちらを使う（テストや埋め込み利用で差し替え可能）。
+    // URL 未設定なら起動時に失敗させる。最大接続数は max-active（既定 20）、取得待ちは最大 30 秒、
+    // 接続の生存確認は "SELECT 1"。MySQL 向けの追加既定値は ManagedDataSourceDefaults で設定する。
     @Bean(defaultCandidate = false, destroyMethod = "close")
     @ConditionalOnMissingBean(name = "managedAgentDataSource")
     DruidDataSource managedAgentDataSource(Environment environment) {
@@ -43,6 +56,8 @@ public class ManagedAgentPersistenceConfiguration {
         return new ManagedSchemaJdbcTemplate(source);
     }
 
+    // 【補足】引数 initialized は中身を使わないが、受け取ることで「スキーマ初期化済みの
+    // managedJdbcTemplate が先に作られる」という生成順序の依存を Spring に伝えている。
     @Bean(defaultCandidate = false)
     DataSourceTransactionManager managedAgentTransactionManager(
             @Qualifier("managedAgentDataSource") DataSource source,

@@ -244,6 +244,9 @@ class ManagedLocalConfigurationTest {
                 .containsExactly(session);
     }
 
+    // 【補足】ProfileConfiguration: 1 つ目のテストで起動するコンテキストの最小構成。
+    // DatabaseProcess: 別 JVM として起動される main クラス。DB を開いて書き込み、準備完了を出力したあと
+    // join() で自スレッドの終了を待ち続ける（= 永久に待機し、DB のロックを握り続ける）。
     @TestConfiguration(proxyBeanMethods = false)
     @EnableConfigurationProperties({ServerProperties.class, ManagedAgentProperties.class})
     @Import({ManagedLocalConfiguration.class, ManagedSchemaConfiguration.class})

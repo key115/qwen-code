@@ -52,6 +52,16 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: 拡張パッケージ（Extension package）のカタログ・公開・取り込み・設定を扱う
+// ManagedExtensionPackageService と、その永続化層 JdbcExtensionPackageRepository の結合寄りの単体テスト。
+// 用語:
+//   - ピン（Pin）: extensionId + packageRevision + packageDigest（+ 設定リビジョン）で特定の版を固定する値
+//   - publish: 利用者がアーカイブを直接アップロードして公開 / importSource: 外部ソース（ManagedExtensionSource）から取り込み
+//   - 冪等キー（idempotency key）: 同じキーでの再送は同じ結果を返し、内容が違えば idempotency_conflict
+//   - 受領記録（receipt）: 取り込み操作の結果を DB に永続化したもの。再起動後も lookup できる
+// DB は既定でインメモリ H2（MySQL 互換モード）を使い、ManagedExtensionSourcesMySqlIT が dataSource() を
+// オーバーライドして同じテストを本物の MySQL で再実行する。アーカイブはテストごとの一時ディレクトリ（@TempDir）に保存する。
+// 権限は workspaces モックで「operator＝操作可 / reader＝閲覧のみ / その他＝アクセスなし」と設定している。
 class ManagedExtensionPackageServiceTest {
     @TempDir Path directory;
     private JdbcTemplate jdbc;
@@ -66,6 +76,9 @@ class ManagedExtensionPackageServiceTest {
             new Target("linux", "any"), List.of("skills", "settings"));
     private final byte[] bytes = "immutable archive bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
+    // 【補足】各テストの前に: スキーマ初期化 → ワークスペース 1 件を挿入 → 拡張機能とセルフサービスを有効化し、
+    // デプロイ許可アクターを operator のみに設定 → 設定値暗号化用の AesGcmSecretProtector を Bean として登録 → サービス生成。
+    // 「secrets」Bean を後で破棄すると「暗号鍵が使えない」状態を再現できる（distinguishesUnavailableEncryption... で使用）。
     @BeforeEach
     void setup() {
         var source = dataSource();
@@ -89,11 +102,15 @@ class ManagedExtensionPackageServiceTest {
         service = service();
     }
 
+    // 【補足】テスト用 DB を返す。サブクラス（ManagedExtensionSourcesMySqlIT）が MySQL 版に差し替えるため protected。
     protected javax.sql.DataSource dataSource() {
         return new DriverManagerDataSource("jdbc:h2:mem:extensions-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】カタログ検索は「同じテナント・ワークスペース内」で「公開済み（PUBLISHED）かつカタログ掲載（listed）」の
+    // 最新リビジョンを選ぶことを検証する。準備中（PREPARING）の rev3 や非掲載の rev4 はより新しくても選ばれず、rev2 が選ばれる。
+    // 他テナント・他ワークスペースの行は互いに混ざらない（スコープ分離）。
     @Test
     void findsLatestPublishedListedPackageWithinScope() throws Exception {
         String id = "ext_" + UUID.randomUUID();
@@ -114,6 +131,8 @@ class ManagedExtensionPackageServiceTest {
         assertThat(repository.findLatestCatalogPackage("tenant", "other-workspace", id).orElseThrow().pin()).isEqualTo(otherWorkspace);
     }
 
+    // 【補足】該当パッケージがない・準備中のみ・非掲載のみの場合は見つからない（404 extension_package_not_found）こと、
+    // 閲覧権限があっても別テナント・別ワークスペースからは見えないことを検証する。
     @Test
     void missingCatalogPackageKeepsNotFoundAndScopeIsolation() throws Exception {
         String id = "ext_" + UUID.randomUUID();
@@ -138,6 +157,12 @@ class ManagedExtensionPackageServiceTest {
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("extension_package_not_found"));
     }
 
+    // 【補足】カタログの上限（256 件）が単一パッケージの検索にも適用されることを検証する。手順:
+    //   1. 公開・掲載のパッケージをちょうど 256 件にする（準備中・非掲載・他スコープは数えない）→ 一覧・単一検索とも成功
+    //   2. 257 件目を追加すると一覧は 409 extension_catalog_too_large
+    //   3. 単一検索（既存 ID・存在しない ID とも）や settings も同じく too_large になる
+    // 単一検索だけ上限を無視すると、一覧では見えないパッケージが個別指定では使えてしまい挙動が食い違うため。
+    // 超過分の manifest_json を壊しておくのは、上限判定のために他パッケージ本体を読んで（パースして）いないことの確認。
     @Test
     void singlePackageLookupRetainsCatalogLimit() throws Exception {
         String id = "ext_" + UUID.randomUUID();
@@ -172,6 +197,9 @@ class ManagedExtensionPackageServiceTest {
         }
     }
 
+    // 【補足】無関係なパッケージの manifest_json / source_json が壊れていても、publish・settings・saveSettings・importPackage・
+    // importSource といった「単一パッケージ」の操作は成功することを検証する（他の行の本体を読まない＝1 件の破損が全体を巻き込まない）。
+    // 最後の list（全件一覧）だけは壊れた行を読むので IllegalStateException になる。
     @Test
     void singlePackageOperationsDoNotReadOtherCatalogBodies() throws Exception {
         var unrelated = insertPackage("tenant", "workspace", "ext_" + UUID.randomUUID(), 1, "PUBLISHED", true);
@@ -198,6 +226,8 @@ class ManagedExtensionPackageServiceTest {
         assertThatThrownBy(() -> service.list("tenant", "reader", "workspace")).isInstanceOf(IllegalStateException.class);
     }
 
+    // 【補足】同じ ID の取り込み元プロバイダー（ManagedExtensionSource）が 2 つ登録されたら起動時に拒否する。
+    // どちらを使うか曖昧なまま動くと、別の配布元から取り込んでしまう恐れがあるため。
     @Test
     void duplicateProviderIdsRefuseStartup() {
         var first = mock(ManagedExtensionSource.class);
@@ -207,6 +237,12 @@ class ManagedExtensionPackageServiceTest {
         assertThatThrownBy(() -> service.configureSources(List.of(first, second))).isInstanceOf(IllegalStateException.class);
     }
 
+    // 【補足】公開途中（pending）の取り込みが名前空間（拡張 ID・名前）を確保したままであること、
+    // および保存結果が不明な状態から同じ冪等キーの再送で回復できることを検証する。手順:
+    //   1. 一度取り込んだ後、DB を直接書き換えて「パッケージ PREPARING・操作 pending」の途中状態にする
+    //   2. lookupSourceImport は pending を返し、pin はまだ無いがソース情報は保持している
+    //   3. 同じソースの別リビジョンを別名の manifest で取り込もうとすると extension_namespace_conflict
+    //   4. 元の冪等キー "source" で再送すると元の結果が返り、パッケージ行は 1 件のまま（重複作成しない）
     @Test
     void pendingPublicationKeepsItsNamespaceAndRecoversUnknownStorageOutcome() throws Exception {
         sourceProvider();
@@ -232,6 +268,14 @@ class ManagedExtensionPackageServiceTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_extension_package", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】取り込み元でリソースが取り消された（NOT_FOUND）後の振る舞いを検証する。
+    //   - 新規の利用（list / get / archive / settings / saveSettings / authorizeSelection）はすべて拒否される
+    //   - ただし取り消し前に承認済みの選択（frozen）を渡した requireSelection は通る（受理済みセッションを壊さない）
+    //     承認済み情報なしの requireSelection は extension_selection_changed で拒否
+    //   - サービスを作り直しても（コントロールプレーン再起動相当）、同じ冪等キーの再送・受領記録の参照・ピンの解決は
+    //     保存済みの内容で成功する（取り込み済みコンテンツはソースに依存せず保持される）
+    //   - ソース由来のパッケージをバイナリ publish で上書きしようとすると extension_source_conflict
+    //   - reader は他人の取り込み受領記録を参照できない
     @Test
     void keepsAdmittedContentAndReceiptsAfterSourceRevocationAndProviderRestart() throws Exception {
         var provider = sourceProvider();
@@ -267,6 +311,9 @@ class ManagedExtensionPackageServiceTest {
         assertThatThrownBy(() -> service.lookupSourceImport("tenant", "reader", "workspace", "source")).isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】単体 Skill（StandaloneSkill）の説明文は UTF-8 で 4096 バイトまで。
+    // 「界」は UTF-8 で 3 バイトなので 1365 文字 + 'x' = 4096 バイトは OK、1366 文字 = 4098 バイトは超過で例外。
+    // Java の String.length() は UTF-16 単位なので、文字数ではなくバイト数で制限していることの確認。
     @Test
     void compiledSkillMetadataUsesHostedUtf8Limits() {
         assertThat(new StandaloneSkill("review:review", "界".repeat(1365) + "x", true, 4300).description()).hasSize(1366);
@@ -274,6 +321,14 @@ class ManagedExtensionPackageServiceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    // 【補足】Skill のメタデータ（StandaloneSkill）がピン（リビジョン + digest）単位で正確に保存・参照されることと、
+    // 既定 Skill ピン（defaultSkillPins）の選び方を検証する。手順:
+    //   1. 同じ Skill の rev1 / rev2 を取り込む → 同じ拡張 ID でリビジョンが増え、各ピンの説明文はそれぞれ source-1 / source-2
+    //   2. カタログが ref rev"1" を既定として示すと、defaultSkillPins はそのソースリビジョンに対応する first を返す
+    //   3. カタログが未取り込みの rev"0" を示し、かつ別キーで pending の公開予約がある状態でも、既定ピン解決は
+    //      pending とは別の新しいリビジョンを作って返し、別アクターの解決も同じピンになる（結果が安定）
+    //   4. 既定ピン用に作られたパッケージはカタログ一覧に出ない。明示的に取り込むと一覧に出る
+    //   5. 別テナントや digest 違いのピンでは Skill メタデータを返さない
     @Test
     void compiledSkillMetadataFollowsTheExactPublishedPinAfterRestart() throws Exception {
         var provider = sourceProvider();
@@ -329,6 +384,12 @@ class ManagedExtensionPackageServiceTest {
                 first.extensionId(), first.packageRevision(), second.packageDigest(), null))).isNull();
     }
 
+    // 【補足】取り込み元が一時的に使えない場合でも「取り込みの意図」を先に記録しておくこと、および不整合の検出を検証する。
+    //   1. provider.open が失敗 → 503 extension_source_unavailable。ただし受領記録は pending で残り、参照（reference）を保持
+    //   2. 同じキーで target を変えると idempotency_conflict
+    //   3. ソースが回復したら同じキーで完了でき、別リビジョンは同じ拡張 ID の rev2 になる
+    //   4. 同じソースリビジョンなのに中身が変わった（drift）→ extension_source_conflict（ソースの改ざん・差し替え検出）
+    //   5. 保存済みの source_json が壊れていればピン解決も失敗する
     @Test
     void retainsIntentBeforeSourceFailureAndRejectsChangedKeysAndRevisionBytes() throws Exception {
         var provider = sourceProvider();
@@ -360,6 +421,10 @@ class ManagedExtensionPackageServiceTest {
         assertThatThrownBy(() -> service.resolvePin("tenant", "workspace", first.pin())).isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】同じキーの取り込みを 2 スレッドから同時に実行しても、受領記録・パッケージはそれぞれ 1 件だけ作られ、
+    // 両方が同じ結果を受け取ることを検証する（DB レベルでの予約により重複公開を防ぐ）。
+    // また sourceProvider() 内のアサーションで、外部ソース呼び出しが SQL トランザクション外で行われることも確認している
+    // （遅い外部呼び出し中に DB ロックやコネクションを握り続けないため）。
     @Test
     void concurrentImportsReserveOnePublicationAndNeverCallBusinessInSqlTransaction() throws Exception {
         sourceProvider();
@@ -373,6 +438,8 @@ class ManagedExtensionPackageServiceTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_extension_package", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】プロバイダーが解決結果として「要求と異なるリソース」（hijacked-resource）を返した場合は、
+    // 公開前に 409 extension_source_invalid で拒否し、パッケージ行を作らないことを検証する。
     @Test
     void rejectsProviderReferenceDriftBeforePublishingTheImport() throws Exception {
         var provider = sourceProvider();
@@ -388,6 +455,10 @@ class ManagedExtensionPackageServiceTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_extension_package", Integer.class)).isZero();
     }
 
+    // 【補足】テスト用の取り込み元プロバイダー "business" を登録して返すヘルパー。
+    //   - resolve / open は「SQL トランザクション外で呼ばれていること」をその場でアサートする
+    //   - open はリビジョンに応じて "source-<rev>" という内容を返す（内容の digest でソースの同一性を判定するため）
+    //   - パッケージ準備（preparePackage）用のハーネスモックも登録し、常に固定の manifest とアーカイブ bytes を返す
     private ManagedExtensionSource sourceProvider() throws Exception {
         var provider = mock(ManagedExtensionSource.class);
         when(provider.id()).thenReturn("business");
@@ -412,6 +483,9 @@ class ManagedExtensionPackageServiceTest {
         return provider;
     }
 
+    // 【補足】セッションなしで Skill アーカイブを importPackage でき、その受領記録を lookup で参照できることを検証する。
+    // 同じキーの再送は同じ結果でパッケージは 1 件のまま、ma_session には行が作られない（セッション不要）。
+    // operator は公開可（canPublish=true）、reader は不可で、reader からの受領記録 lookup は 404。
     @Test
     void importsWithoutSessionAndLooksUpTheSameDurableReceipt() throws Exception {
         var harness = mock(HarnessConnector.class);
@@ -439,6 +513,9 @@ class ManagedExtensionPackageServiceTest {
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getStatus()).isEqualTo(404));
     }
 
+    // 【補足】取り込みメタデータの検証: sourceKind が null、または利用者が指定してはいけない actorKey を偽装して含めた
+    // メタデータは拒否する。権限のない reader の importPackage は 403 で、入力ストリームを 1 バイトも読まない
+    // （拒否する要求の本体を無駄に受信・保存しない）ことを available() で確認する。
     @Test
     void rejectsUntrustedImportMetadataAndDoesNotConsumeDeniedInput() {
         assertThatThrownBy(() -> service.decodeImportMetadata("{\"sourceKind\":null}"))
@@ -453,6 +530,9 @@ class ManagedExtensionPackageServiceTest {
         assertThat(input.available()).isEqualTo(bytes.length);
     }
 
+    // 【補足】設定保存（saveSettings）は、存在する ID・存在しない ID のどちらでも、まず書き込み権限を確認して 403 を返すこと。
+    // 権限確認より先に設定の検索や取り込み元への問い合わせを行わない（verifyNoInteractions）ことで、
+    // 権限のない利用者に「その拡張が存在するか」を推測させない（情報漏えい防止）。
     @Test
     void requiresWritePermissionBeforeLookingUpSettingsOrConsultingSource() throws Exception {
         var provider = sourceProvider();
@@ -471,6 +551,11 @@ class ManagedExtensionPackageServiceTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_extension_settings", Integer.class)).isZero();
     }
 
+    // 【補足】アーカイブと設定値がコントロールプレーン再起動後も保持されること、設定値が暗号化されていることを検証する。
+    //   - 同じキー・同じ内容の saveSettings は同じ結果、値を変えると idempotency_conflict
+    //   - DB の encrypted_values に平文（private-value）が含まれない
+    //   - 再起動後の resolvePin でアーカイブと復号済み設定値が得られるが、toString() には秘密値を出さない（ログ漏えい防止）
+    //   - settings（閲覧 API）はキー名のみ返し値は返さない
     @Test
     void keepsFullArchiveAndEncryptedSettingsAcrossControlPlaneRestart() throws Exception {
         String digest = DigestUtils.sha256Hex(bytes);
@@ -499,6 +584,11 @@ class ManagedExtensionPackageServiceTest {
         assertThat(service.list("tenant", "reader", "workspace").extensions()).hasSize(1);
     }
 
+    // 【補足】再起動後に暗号鍵（secrets Bean）が使えない場合を、「設定が存在しない」場合と区別することを検証する。
+    //   - 鍵がない状態で設定付きピン（設定リビジョン 1）を解決・保存すると 409 extension_settings_unavailable
+    //     （黙って空の設定で動かすと、API キー無しで拡張が誤動作するため）
+    //   - 存在しない設定リビジョン 2 のピンは 404 extension_package_not_found
+    //   - 設定リビジョン指定なし（null）のピンは、設定なしとして解決できる
     @Test
     void distinguishesUnavailableEncryptionFromMissingSettingsAfterRestart() throws Exception {
         String digest = DigestUtils.sha256Hex(bytes);
@@ -531,6 +621,11 @@ class ManagedExtensionPackageServiceTest {
         }
     }
 
+    // 【補足】アップロード中断からの再開を検証する。
+    //   1. 読み込みで IOException を投げるストリームで publish → 503。操作は pending で残り、一覧には出ない
+    //   2. 同じキーで正しいデータを再送すると、予約済みの同じ拡張 ID・リビジョン 1 で完了する
+    //   3. 完了後の再送は本体が空でも同じ結果を返す（もう本体を読まない）
+    //   4. 同じキーで digest を変えると idempotency_conflict
     @Test
     void reservesOneStableIdentityAndRevisionAndResumesInterruptedUpload() throws Exception {
         String digest = DigestUtils.sha256Hex(bytes);
@@ -555,6 +650,9 @@ class ManagedExtensionPackageServiceTest {
                         error -> assertThat(error.getCode()).isEqualTo("idempotency_conflict"));
     }
 
+    // 【補足】publish には「ワークスペースの operator 権限」に加えて「デプロイ許可アクター（allowedActors）に含まれること」が必要。
+    // reader は拒否され、ストリームは読まれない。allowedActors を空にすると operator でも拒否され、操作記録も作られない。
+    // アクセス権のない他テナントの一覧も拒否される。
     @Test
     void requiresDeploymentPermissionInAdditionToOperatorAndDoesNotConsumeDeniedUpload() {
         var stream = new ByteArrayInputStream(bytes);
@@ -569,6 +667,10 @@ class ManagedExtensionPackageServiceTest {
         assertThatThrownBy(() -> service.list("other-tenant", "operator", "workspace")).isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】3 種類の不整合検出を検証する:
+    //   1. 古い期待リビジョン（0）で別キーの設定保存 → extension_settings_revision_conflict（楽観的排他制御）
+    //   2. 他テナントからのピン解決は失敗（スコープ分離）
+    //   3. 保存ディレクトリ上のアーカイブを書き換える（改ざん）と、digest 検証で extension_package_unavailable
     @Test
     void rejectsSettingsRevisionConflictsCrossScopePinsAndArchiveDrift() throws Exception {
         String digest = DigestUtils.sha256Hex(bytes);
@@ -590,6 +692,9 @@ class ManagedExtensionPackageServiceTest {
                 error -> assertThat(error.getCode()).isEqualTo("extension_package_unavailable"));
     }
 
+    // 【補足】マニフェスト（Base64URL エンコードされた JSON）のデコードと検証。
+    // schemaVersion と compilerVersion の不一致、未対応プラットフォーム（windows/x64）は拒否する。
+    // 検証はホスト環境（実行中の OS など）を参照せず宣言内容だけで行う。SettingsCommand の toString() に秘密値が出ないことも確認。
     @Test
     void validatesManifestWithoutResolvingHostEnvironment() throws Exception {
         String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(json.writeValueAsBytes(manifest));
@@ -604,6 +709,7 @@ class ManagedExtensionPackageServiceTest {
         assertThat(new SettingsCommand(0, Map.of("API_KEY", "private-value")).toString()).doesNotContain("private-value");
     }
 
+    // 【補足】DB に直接パッケージ行を挿入するヘルパー（アーカイブ実体は作らない）。カタログ検索系テストの前提データ作成用。
     private Pin insertPackage(String tenant, String workspace, String id, long revision, String state, boolean listed) throws Exception {
         String digest = DigestUtils.sha256Hex(ManagedSchemaKeys.key(tenant, workspace, id, Long.toString(revision)));
         var version = new Manifest(1, 1, manifest.name(), Long.toString(revision), manifest.target(), manifest.components());
@@ -613,6 +719,7 @@ class ManagedExtensionPackageServiceTest {
         return new Pin(id, revision, digest, null);
     }
 
+    // 【補足】サービス / リポジトリを新しく作る。テスト中に再度呼ぶことで「コントロールプレーンの再起動」（メモリ上の状態を捨てて DB から読み直す）を再現する。
     private ManagedExtensionPackageService service() {
         return new ManagedExtensionPackageService(repository(), workspaces, properties, archives, json);
     }

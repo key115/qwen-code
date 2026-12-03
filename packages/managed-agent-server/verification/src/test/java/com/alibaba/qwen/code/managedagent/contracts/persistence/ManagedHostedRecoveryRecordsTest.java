@@ -11,9 +11,25 @@ import java.nio.charset.StandardCharsets;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ManagedHostedRecoveryRecords（contracts/persistence）の検証ロジックをテストする。
+// Hosted（サーバー管理下）で動くエージェントのターンを、サーバー再起動や中断の後に「続きから再開」するための
+// 内部レコード（Session Store にリソースとして保存される JSON）を検証する。主な種類:
+//   - hosted-approval-continuation: ツール実行の承認待ちなどで止まったターンの継続情報（どのツール呼び出しを、
+//     どのランタイムで、どの定義で再開するか）
+//   - hosted-turn-cleanup: ターン終了後に必要な後片付けの記述子
+//   - hosted-model-request: 再送可能なモデル（LLM）呼び出しの準備済みリクエスト
+// レコードは他のリソース（定義・ルートスナップショット・ツール入力など）を resourceId + kind + バイト長 + ダイジェストの
+// 型付き参照で指し、validateResource() は参照先まで（閉包 closure）たどって整合性を確認する。
+// 再開時に誤ったセッション・ツール・ランタイムで処理を続けるのは危険なので、余計なフィールドや型の自動変換、
+// 他スコープの値をすべて拒否する。ヘルパー stored() / reference() でリソースとその参照を作る。
 class ManagedHostedRecoveryRecordsTest {
     private final ObjectMapper json = new ObjectMapper();
 
+    // 【補足】メモリ系ツール（context_search など）の承認継続は、ランタイム（runtime: null）無しでも受理されることを検証する
+    // （ワークスペースの実行環境を必要としないツールのため）。一方で次は拒否する:
+    //   - prepareKey が別プロンプトのもの → "correlation"（呼び出しとの対応付けが崩れる）
+    //   - ツール名がシェル実行など別のツール → "another tool"（ランタイム無しで実行環境が要るツールを再開させない）
+    //   - runtime キー自体が無い → "exactly"（キーは null でも明示的に存在しなければならない）
     @ParameterizedTest
     @ValueSource(strings = {"context_search", "context_remember", "context_get", "context_forget"})
     void acceptsMemoryContinuationWithoutRuntimeAndRejectsOtherTools(String tool) {
@@ -52,6 +68,8 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(validate).hasMessageContaining("exactly");
     }
 
+    // 【補足】妥当なターン後片付け記述子（cleanup）の本文を作るヘルパー。プロンプト ID、ランタイムセッション ID、
+    // バインディング ID、世代番号（文字列で持つ long）、ファイル履歴のターン ID とセッションキーを持つ。
     private ObjectNode cleanup() {
         ObjectNode body = json.createObjectNode().put("v", 1).put("promptId", "prompt")
                 .put("runtimeSessionId", "prompt").put("bindingId", "binding")
@@ -60,6 +78,8 @@ class ManagedHostedRecoveryRecordsTest {
         return body;
     }
 
+    // 【補足】本文を指定 kind のリソースとして validateResource() にかけるヘルパー。
+    // cleanup 記述子は他のリソースを参照しないので、参照先の読み込みが呼ばれたら AssertionError にする。
     private void validate(String kind, ObjectNode body) {
         byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
         ManagedHostedRecoveryRecords.validateResource(new ManagedSessionStoreModels.StoredResource(
@@ -67,6 +87,8 @@ class ManagedHostedRecoveryRecordsTest {
                 id -> { throw new AssertionError("No nested resource belongs to this cleanup descriptor"); });
     }
 
+    // 【補足】どの種類のレコードも必須キーが欠けていれば拒否し（全 KINDS でループ）、
+    // 未知のキーがあっても拒否する（閉じた形式 closed envelope）ことを検証する。完全な cleanup は受理される。
     @Test
     void requiresCompleteClosedRecoveryEnvelopes() {
         for (String kind : ManagedHostedRecoveryRecords.KINDS) {
@@ -79,6 +101,9 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatCode(() -> validate("hosted-turn-cleanup", cleanup())).doesNotThrowAnyException();
     }
 
+    // 【補足】次を拒否することを検証する: バージョン v が文字列 "1" や小数 1.5（型の自動変換を許さない）、
+    // 別セッションのセッションキー、プロンプト ID と対応しないランタイムセッション ID（所有者違い）、
+    // long の範囲を超える世代番号（9223372036854775808 = Long.MAX_VALUE + 1）。
     @Test
     void rejectsCoercedVersionsForeignScopesAndWrongOwners() {
         assertThatThrownBy(() -> validate("hosted-turn-cleanup", cleanup().put("v", "1"))).isInstanceOf(RuntimeException.class);
@@ -90,6 +115,8 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validate("hosted-turn-cleanup", cleanup().put("generation", "9223372036854775808"))).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】参照自体の形式（必須項目の欠落、未対応の schemaVersion）は、ストレージから読む前に検証して拒否することを検証する。
+    // 読み込み関数が呼ばれたら AssertionError になるようにして「ストレージに到達していない」ことを確かめている。
     @Test
     void validatesTypedReferencesBeforeResolvingThem() {
         var partial = json.createObjectNode().put("resourceId", "missing").put("kind", "hosted-model-request");
@@ -104,6 +131,8 @@ class ManagedHostedRecoveryRecordsTest {
                 })).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】起床（wake）で始まったターン（プロンプト ID "monitor:wake:run"）では、ランタイムセッション ID が
+    // "wake-" + プロンプト ID の SHA-256 という正規形でなければならないことを検証する（プロンプト ID そのままは拒否）。
     @Test
     void acceptsCanonicalWakeRuntimeOwner() {
         String prompt = "monitor:wake:run";
@@ -114,6 +143,8 @@ class ManagedHostedRecoveryRecordsTest {
                 .isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】ユーザーへの質問ツール（ask_user_question）の継続は、プロバイダー指定（provisionerKind）無しの旧形式でも、
+    // local-process を固定（pin）した形式でも受理されること、通常ツール（read_file）も受理されることを検証する。
     @Test
     void acceptsLegacyQuestionsAndLocalQuestionProviderPins() {
         ObjectNode body = nativeContinuation("ask_user_question");
@@ -123,6 +154,9 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatCode(() -> validateNativeContinuation(nativeContinuation("read_file"))).doesNotThrowAnyException();
     }
 
+    // 【補足】拡張コンポーネント用・MCP 用の永続的なランタイム所有者（"<接頭辞>" + 64 桁の 16 進）では、
+    // フック結果（hookResults: PreToolUse → PermissionRequest の順のフック実行結果のダイジェスト）を持てることを検証する。
+    // 同じイベントの重複（順序違反）、不正なダイジェスト、複数のツール呼び出しにまたがるフック結果は拒否される。
     @ParameterizedTest
     @ValueSource(strings = {"extensions-components-", "mcp-"})
     void acceptsDurableRuntimeOwnersWithHookResults(String prefix) {
@@ -145,6 +179,10 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validateNativeContinuation(body)).hasMessageContaining("Hook results");
     }
 
+    // 【補足】ランタイム所有者と準備キー（prepareKey = "<ランタイムセッション ID>:<呼び出し ID>"）の整合性を検証する:
+    //   - MCP ツールを永続的な所有者 ID で再開するのは OK、prepareKey がずれていれば "Runtime correlation" で拒否
+    //   - 形式が不正な所有者 ID、フック結果を持つのにアクティベーション単位（非永続）の所有者、
+    //     質問ツールを local-process 固定と MCP 所有者の組み合わせで再開しようとする場合は "Runtime owner" で拒否
     @Test
     void enforcesDurableNativeOwnerAndPrepareCorrelation() {
         ObjectNode body = nativeContinuation("mcp_" + "a".repeat(32));
@@ -167,6 +205,11 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validateNativeContinuation(question)).hasMessageContaining("Runtime owner");
     }
 
+    // 【補足】シェル実行（run_shell_command）の継続では、ツール公開 ID（publicationId: 出力を公開ストレージへ保存するときの ID）の
+    // 有無が、固定された定義と一致しなければならないことを検証する。
+    //   - 定義に captureBytes がある（公開あり）→ publicationId が必須
+    //   - 定義に captureBytes が無い（公開なし）→ publicationId は null 必須
+    // 逆の組み合わせやキー自体の欠落は "publication identity" で拒否される。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void validatesVersionZeroShellIdentityAgainstPinnedDefinition(boolean publicationLane) {
@@ -192,6 +235,8 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validateNativeContinuation(body, definition)).hasMessageContaining("publication identity");
     }
 
+    // 【補足】publicationId キーを持てるのは、ツールプロファイルが公開シェル（hosted-workspace-shell）で、
+    // かつツールがシェル実行の場合だけであることを検証する（ファイル系プロファイルや read_file では拒否）。
     @Test
     void requiresPublicShellProfileAndToolForPublicationIdentity() {
         ObjectNode definition = json.createObjectNode().put("toolProfile", "hosted-workspace-files/1");
@@ -205,6 +250,7 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validateNativeContinuation(body, definition)).hasMessageContaining("publication identity");
     }
 
+    // 【補足】質問ツールの継続で固定できるプロバイダーは local-process だけで、それ以外（SSH、外部、static、空、似た名前）は拒否することを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"ssh-process", "external-workspace", "static", "", "local-process-extra"})
     void rejectsUnsupportedNativeQuestionProviders(String provider) {
@@ -213,6 +259,9 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validateNativeContinuation(body)).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】プロバイダー固定（provisionerKind）は「質問ツールの呼び出しが 1 つだけ」の継続でのみ使えることを検証する:
+    //   - 値が null・真偽値、runtime に未知のキー → 拒否
+    //   - 通常ツール（read_file）だけ、質問 + 通常ツールの混在、拡張コマンドの手順（commandStep）付き → 拒否
     @Test
     void requiresProviderPinsToNameOnlyOneNativeQuestion() {
         ObjectNode invalidType = nativeContinuation("ask_user_question");
@@ -244,6 +293,8 @@ class ManagedHostedRecoveryRecordsTest {
                 .hasMessageContaining("Native Runtime provider pin requires a single question.");
     }
 
+    // 【補足】ランタイム付き（native）の承認継続レコードを、指定ツールの呼び出し 1 件で作るヘルパー。
+    // ランタイムセッション ID は "prompt"（アクティベーション単位の所有者）で、prepareKey も "prompt:call" と対応している。
     private ObjectNode nativeContinuation(String toolName) {
         ObjectNode body = json.createObjectNode().put("v", 1).put("promptId", "prompt")
                 .put("batchId", "batch").put("model", "model").put("round", 0).put("stage", "approval")
@@ -266,6 +317,7 @@ class ManagedHostedRecoveryRecordsTest {
         return body;
     }
 
+    // 【補足】ランタイム所有者を差し替えるヘルパー。整合性を保つため、prepareKey と prepareReference.sessionId も同時に更新する。
     private static void setNativeRuntimeOwner(ObjectNode body, String runtimeSessionId) {
         ((ObjectNode) body.get("runtime")).put("runtimeSessionId", runtimeSessionId);
         ObjectNode call = (ObjectNode) body.path("calls").get(0);
@@ -277,6 +329,8 @@ class ManagedHostedRecoveryRecordsTest {
         validateNativeContinuation(body, json.createObjectNode());
     }
 
+    // 【補足】継続レコードを検証するヘルパー。固定する定義（pinnedDefinition）の本文から定義リソースを作って参照を張り直し、
+    // 参照先の読み込みでは定義以外のリソースを kind に合わせた空 JSON として返す。
     private void validateNativeContinuation(ObjectNode body, ObjectNode pinnedDefinition) {
         var definition = stored("definition", "managed-definition", pinnedDefinition);
         body.set("definitionRef", reference(definition));
@@ -287,6 +341,9 @@ class ManagedHostedRecoveryRecordsTest {
                 id -> id.equals("definition") ? definition : stored(id, kinds.get(id), json.createObjectNode()));
     }
 
+    // 【補足】複数のルート（ここでは 12 個の managed-action-options）が同じ入れ子リソースを参照する場合、
+    // 検証済みメモ（seen）を共有してストレージ読み込みは 1 回で済むことを検証する（性能のための最適化）。
+    // ただしメモ済みでも、同じ ID なのにダイジェストが異なる参照は矛盾として拒否する（読み込みは増えない）。
     @ParameterizedTest
     @ValueSource(ints = {3, 4})
     void sharesClosureMemoAcrossRootsAndStillRejectsConflictingMetadata(int version) {
@@ -317,6 +374,9 @@ class ManagedHostedRecoveryRecordsTest {
         org.assertj.core.api.Assertions.assertThat(reads.get()).isEqualTo(1);
     }
 
+    // 【補足】定義リソースの中の agentDefinition.skillsRef（スキル一覧リソースへの参照）まで閉包としてたどることを検証する:
+    // スキル一覧が読めれば OK、読めなければその例外が伝わり、メタデータ（ダイジェスト）が参照と食い違えば
+    // "Hosted nested resource conflicts" で拒否される。
     @Test
     void validatesAgentSkillReferencesInsideTheManagedDefinitionClosure() {
         byte[] bytes = "[{\"name\":\"review\",\"description\":\"Review\",\"body\":\"Read the diff.\"}]"
@@ -354,6 +414,10 @@ class ManagedHostedRecoveryRecordsTest {
                 .hasMessageContaining("Hosted nested resource conflicts");
     }
 
+    // 【補足】後片付けイベント（hosted.cleanup）の cleanupId を検証する。プロンプト ID が最大長（512 文字）の場合、
+    // "hosted-cleanup:<prompt>:<prompt>" をそのまま ID にすると 512 UTF-8 バイトの上限を超えるので、
+    // その SHA-256 ダイジェストを使った "hosted-cleanup:<ダイジェスト>" 形式を受理し（owed / confirmed の両状態）、
+    // 上限を超える生の形式は "512 UTF-8 bytes" で拒否することを確認する。
     @Test
     void acceptsDigestCleanupIdentityForTheMaximumStablePrompt() {
         String prompt = "a".repeat(512);
@@ -373,6 +437,7 @@ class ManagedHostedRecoveryRecordsTest {
                 "tenant", "workspace", "session", id -> resource)).hasMessageContaining("512 UTF-8 bytes");
     }
 
+    // 【補足】準備済みモデルリクエストの再試行方針 allowPersistentRetry は、キー無し（旧形式）でも true/false でも受理されることを検証する。
     @Test
     void acceptsLegacyAndBooleanPreparedRetryPolicies() {
         ObjectNode legacy = modelRequest();
@@ -384,6 +449,8 @@ class ManagedHostedRecoveryRecordsTest {
         }
     }
 
+    // 【補足】contextPrefixLength（履歴の先頭何件がコンテキストの固定部分か）は 0〜5 を受理し、
+    // 履歴にその件数以上のエントリがあれば OK であることを検証する。未知のキーを足すと "exactly" で拒否される。
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 2, 3, 4, 5})
     void acceptsOptionalPreparedContextBoundaries(int prefixLength) {
@@ -400,6 +467,8 @@ class ManagedHostedRecoveryRecordsTest {
         }
     }
 
+    // 【補足】contextPrefixLength に範囲外（-1, 6）・小数・文字列・真偽値・null・オブジェクト・配列を入れた場合や、
+    // 履歴の件数より大きい値（履歴 0 件で 1）の場合に拒否することを検証する。
     @Test
     void rejectsInvalidPreparedContextBoundaries() {
         for (var value : java.util.List.of(json.getNodeFactory().numberNode(-1),
@@ -415,12 +484,14 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validateModel(shortHistory)).hasMessageContaining("contextPrefixLength");
     }
 
+    // 【補足】モデル呼び出しのラウンド番号 round は、0 から安全なカウンタの最大値（MAX_SAFE_COUNTER）まで受理することを検証する。
     @ParameterizedTest
     @ValueSource(longs = {0, 15, 16, 20, ManagedSessionStoreModels.MAX_SAFE_COUNTER})
     void acceptsNonnegativeSafeModelRoundCounters(long round) {
         assertThatCode(() -> validateModel(modelRequest().put("round", round))).doesNotThrowAnyException();
     }
 
+    // 【補足】round に負数・小数・文字列・最大値 +1 を入れると拒否することを検証する。
     @Test
     void rejectsInvalidModelRoundCounters() {
         for (var value : java.util.List.of(json.getNodeFactory().numberNode(-1),
@@ -432,6 +503,8 @@ class ManagedHostedRecoveryRecordsTest {
         }
     }
 
+    // 【補足】allowPersistentRetry が真偽値以外（null・文字列 "true"・数値・オブジェクト・配列）なら "retry policy" で拒否し、
+    // 旧形式・新形式のどちらでも prepared に未知のキーがあれば "exactly" で拒否することを検証する。
     @Test
     void rejectsInvalidPreparedRetryTypesAndUnknownFields() {
         for (var value : java.util.List.of(json.getNodeFactory().nullNode(), json.getNodeFactory().textNode("true"),
@@ -448,6 +521,8 @@ class ManagedHostedRecoveryRecordsTest {
         assertThatThrownBy(() -> validateModel(currentExtra)).hasMessageContaining("exactly");
     }
 
+    // 【補足】妥当な旧形式のモデルリクエスト（hosted-model-request）本文を作るヘルパー。prepared には
+    // ルート選択子・プロバイダー固定値・実際のリクエスト（model/contents/config）・履歴・完了済みツール呼び出し ID を持つ。
     private ObjectNode modelRequest() {
         ObjectNode body = json.createObjectNode().put("v", 1).put("promptId", "prompt")
                 .put("sourceBootId", "boot").put("sourceEventEpoch", "epoch").put("messageId", "message")
@@ -466,6 +541,8 @@ class ManagedHostedRecoveryRecordsTest {
         return body;
     }
 
+    // 【補足】prepared の SHA-256 を requestDigest に設定してから（改ざん検出用のダイジェストを本文と一致させる）、
+    // 定義・ルートの参照先を用意してモデルリクエストを検証するヘルパー。
     private void validateModel(ObjectNode body) {
         body.put("requestDigest", ToolPublicationContract.sha256(body.get("prepared").toString().getBytes(StandardCharsets.UTF_8)));
         var resources = java.util.Map.of(
@@ -475,6 +552,8 @@ class ManagedHostedRecoveryRecordsTest {
                 "tenant", "workspace", "session", resources::get);
     }
 
+    // 【補足】JSON 本文から保存済みリソース（ID・種別・スキーマ版 1・バイト長・SHA-256・本文バイト列）を作るヘルパー。
+    // reference() はそのリソースを指す型付き参照（resourceId/kind/schemaVersion/byteLength/digest）を作る。
     private ManagedSessionStoreModels.StoredResource stored(String id, String kind, ObjectNode body) {
         byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
         return new ManagedSessionStoreModels.StoredResource(id, kind, 1, bytes.length, ToolPublicationContract.sha256(bytes), bytes);

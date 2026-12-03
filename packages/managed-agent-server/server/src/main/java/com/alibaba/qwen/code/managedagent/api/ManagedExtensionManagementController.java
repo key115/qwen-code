@@ -15,6 +15,14 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: セッション単位で拡張機能（extension）をインストール・更新などする管理 API。
+// 管理操作は時間がかかるため「操作（operation）」として非同期に扱い、次の流れで使う:
+//   1. submit: Idempotency-Key 付きでコマンド（JSON）を投入し、operation を作る
+//   2. query / operations/{operationId}: 進捗・結果を問い合わせる
+//   3. lookup: 冪等キーから operation を探す（投入応答を受け取れなかった場合の再接続用）
+//   4. continue: 中断した operation を再開、recover-previous: 前の状態への復旧として再開（resume の最後の引数 true）
+// 公開 API（/v1/agents/sessions/{sessionId}/extensions）と Web Shell 用（/api/agent/web-shell/v1/session-extensions）がある。
+// 実処理は control-plane の extensions/ManagedExtensionManagementService.java。
 @RestController
 public class ManagedExtensionManagementController {
     private static final String BASE = "/v1/agents/sessions/{sessionId}/extensions";
@@ -57,6 +65,7 @@ public class ManagedExtensionManagementController {
         return noStore(service.resume(tenant.tenantId(), tenant.requireActorId(), sessionId, operationId, true));
     }
 
+    // 【補足】Web Shell 用の要求本文。record は Java 16 以降の不変データクラスで、@NotBlank 等は @Valid で検証される。
     public record WebQuery(@NotBlank String sessionId, String operationId) { }
     public record WebSubmit(@NotBlank String sessionId, @NotBlank String idempotencyKey, @NotNull JsonNode command) { }
     public record WebLookup(@NotBlank String sessionId, @NotBlank String idempotencyKey) { }

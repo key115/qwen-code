@@ -44,6 +44,16 @@
 //! は公開ラベルを推奨し、毎回同じラベルを指定する必要があることを伝える。
 //! ライフサイクル管理ツールでは対象リソース固有の文言を維持する。
 
+// 【補足】このファイルの役割: CUA（Computer Use Agent）ドライバーが MCP 経由で公開する
+// 各ツール（click / scroll / get_window_state など）の引数スキーマ（JSON Schema）のうち、
+// 全 OS 共通で使う部品を一元管理する。
+// - 利用側: crates/platform-macos/src/tools/*.rs などが
+//   `cua_driver_core::tool_schema::session_schema()` のように呼んでスキーマを組み立てる。
+// - 検査側: crates/cua-driver/tests/schema_consistency_test.rs が全ツールに対して
+//   shared_schema_violations() を呼び、OS 間でスキーマの形がずれていないかを CI で検出する。
+// このスキーマは LLM がツールを呼ぶときの「引数の仕様書」になるため、OS ごとに形が違うと
+// 同じエージェントが Windows では失敗する、といった事故につながる。
+
 use serde_json::{json, Value};
 
 // ── Fragments ────────────────────────────────────────────────────────────────
@@ -170,7 +180,7 @@ pub fn element_token_schema() -> Value {
 }
 
 // ── The gate ─────────────────────────────────────────────────────────────────
-// ── 整合性検査 ─────────────────────────────────────────────────────────────────
+// ── 整合性のチェック（ゲート） ─────────────────────────────────────────────────────────────────
 
 /// The canonical *shape* of each shared param (description stripped). `None` for
 /// any param name that is not part of the shared, cross-platform contract —
@@ -246,6 +256,10 @@ fn structural(schema: &Value) -> Value {
     Value::Object(out)
 }
 
+// 【補足】`session` 引数の説明文検査を免除するツールの一覧。セッション自体を開始・終了・
+// 参照するツールやエージェントカーソル設定ツールは「どのセッションを操作するか」を説明する
+// 独自の文言が必要なので、操作ツール向けの定型ガイダンスを強制しない。
+// `matches!` は「値がパターンのどれかに一致するか」を bool で返す Rust のマクロ。
 fn session_guidance_is_exempt(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -262,6 +276,10 @@ fn session_guidance_is_exempt(tool_name: &str) -> bool {
     )
 }
 
+// 【補足】`session` の説明文に「短い公開ラベルを使い、毎回同じラベルを渡す」旨の
+// 必須フレーズが含まれるかを判定する。説明文は Rust の文字列リテラルで `\` 改行を
+// 使うと空白が入り混じるため、split_whitespace で空白を 1 つに正規化してから検索する。
+// これが欠けると LLM がセッションラベルを毎回付けず、操作が別セッション扱いになる恐れがある。
 fn session_description_has_multi_call_guidance(schema: &Value) -> bool {
     schema
         .get("description")
@@ -333,10 +351,13 @@ pub fn shared_schema_violations(tool_name: &str, input_schema: &Value) -> Vec<St
     violations
 }
 
+// 【補足】以下は単体テスト。`#[cfg(test)]` はテストビルド時だけコンパイルされるモジュールで、
+// Java の src/test に相当する。検査（ゲート）自体が正しく違反を検出／見逃さないことを確かめる。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】structural() が説明文を落とし type/enum だけを残すこと。説明文の違いで誤検出しないための前提。
     #[test]
     fn structural_strips_description_keeps_type_and_enum() {
         let with_prose = json!({ "type": "string", "enum": ["a", "b"], "description": "x" });
@@ -344,6 +365,7 @@ mod tests {
         assert_eq!(s, json!({ "type": "string", "enum": ["a", "b"] }));
     }
 
+    // 【補足】標準の session スキーマ自体が必須ガイダンス文言を含んでいること（自己整合性の確認）。
     #[test]
     fn session_description_prefers_named_multi_call_runs() {
         let schema = session_schema();
@@ -355,6 +377,7 @@ mod tests {
         assert!(description.contains("implicit lifecycle session"));
     }
 
+    // 【補足】操作ツール（clipboard_write）でガイダンスのない session 説明は違反として 1 件検出されること。
     #[test]
     fn action_session_description_without_repeat_guidance_is_flagged() {
         let tool = json!({
@@ -368,6 +391,7 @@ mod tests {
         assert!(violations[0].contains("repeat it on every accepting call"));
     }
 
+    // 【補足】免除リストにある end_session は独自の説明文でも違反にならないこと。
     #[test]
     fn lifecycle_session_tools_keep_resource_specific_descriptions() {
         let tool = json!({
@@ -406,6 +430,7 @@ mod tests {
         assert_eq!(v.len(), 1, "stale capture_mode enum must be flagged: {v:?}");
     }
 
+    // 【補足】共通パラメーターでない OS 固有の引数（bundle_id）は検査対象外であること。
     #[test]
     fn non_shared_param_is_ignored() {
         let tool = json!({ "type": "object", "properties": { "bundle_id": { "type": "string" } } });
@@ -421,6 +446,7 @@ mod tests {
         assert!(v.iter().any(|s| s.contains("required")), "got {v:?}");
     }
 
+    // 【補足】click の required が標準どおり空配列なら違反なし（正常系）。
     #[test]
     fn canonical_click_required_passes() {
         let tool = json!({ "type": "object", "required": [], "properties": {} });

@@ -1105,6 +1105,10 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             }
             configuration_changes.push((key.to_owned(), change.value));
         }
+        // 【補足】オリジン制限付きマニフェストでの禁止ツール。
+        // click や type_text などの汎用ツールは座標やウィンドウを直接操作し、「今どのサイトを
+        // 開いているか」を確認する型付きブラウザーアダプターを経由しない。これらを許可すると
+        // オリジン制限を迂回して別サイトを操作できてしまうため、組み合わせ自体を読み込み時に拒否する。
         if !browser_origins.is_empty() {
             const ORIGIN_BYPASS_TOOLS: &[&str] = &[
                 "page",
@@ -1138,6 +1142,9 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             }
         }
 
+        // 【補足】ハッシュの計算。先頭に「用途とバージョンを表すドメイン文字列 + NUL」を混ぜることで、
+        // 同じバイト列でも別形式として解釈された場合に別のハッシュ値になるようにしている（ドメイン分離）。
+        // expires_unix_ms は「読み込んだ時刻 + expires_after」で決まる。
         let mut digest = Sha256::new();
         let digest_domain = if version == 3 {
             "cua-driver-capability-manifest"
@@ -1173,6 +1180,9 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
     }
 }
 
+// 【補足】ツール名リストを検証して集合にする。authorization.rs のリスク分類表
+// （advertised_risk_for）に載っていない＝レビューされていないツール名はエラーにする。
+// これにより、マニフェストで未知の（将来追加される）ツールを先回りして許可することはできない。
 #[cfg(feature = "yaml")]
 fn validate_tools(section: &str, tools: Vec<String>) -> Result<HashSet<String>, String> {
     let mut validated = HashSet::new();
@@ -1195,6 +1205,7 @@ fn validate_tools(section: &str, tools: Vec<String>) -> Result<HashSet<String>, 
     Ok(validated)
 }
 
+// 【補足】ツールの別名を正式名にそろえる。type_text_chars は type_text と同じ権限として扱う。
 fn canonical_tool_name(tool: &str) -> &str {
     match tool {
         "type_text_chars" => "type_text",
@@ -1216,6 +1227,10 @@ fn validate_positive_pids(section: &str, pids: Vec<i64>) -> Result<HashSet<i64>,
     Ok(validated)
 }
 
+// 【補足】apps の各要素を検証して ApplicationGrant に変換する。
+// - bundle_id と executable は「ちょうど一方だけ」指定する。
+// - executable は絶対パスで、canonical_manifest_path() で正規化する。
+// - windows は現状 "all" のみ（省略時も all）。terminate は省略時 deny。
 #[cfg(feature = "yaml")]
 fn validate_applications(
     applications: Vec<RawApplicationResource>,
@@ -1282,6 +1297,8 @@ fn validate_applications(
     Ok(validated)
 }
 
+// 【補足】files.read / files.write を、完全一致パスの集合とディレクトリ許可の一覧に分ける。
+// ディレクトリ許可は v2 以降のみ。既存のパスがディレクトリでなければエラー。
 #[cfg(feature = "yaml")]
 fn validate_manifest_path_resources(
     section: &str,
@@ -1322,6 +1339,11 @@ fn validate_manifest_path_resources(
     Ok((exact, roots))
 }
 
+// 【補足】マニフェストに書かれたパスを厳格に検証して正規化する。拒否する例:
+// - 相対パス、`..` や `.` を含むパス（パストラバーサル対策）
+// - "/" のようなファイルシステムのルート（全体を許可してしまうため）
+// - 末尾が区切り文字のパスや、正規形と異なる綴り
+// 最後に canonical_manifest_path() でシンボリックリンクを解決した実体パスにそろえる。
 #[cfg(feature = "yaml")]
 fn validate_manifest_paths(section: &str, paths: Vec<String>) -> Result<HashSet<String>, String> {
     let mut validated = HashSet::new();
@@ -1372,6 +1394,12 @@ fn validate_manifest_paths(section: &str, paths: Vec<String>) -> Result<HashSet<
     Ok(validated)
 }
 
+// 【補足】パスが許可範囲内かを判定する。
+// 1. 完全一致の集合にあれば許可。
+// 2. ディレクトリ許可については、ディレクトリ自身に一致するか、
+//    recursive なら配下のどこか（starts_with はパス要素単位の前方一致）、
+//    非 recursive なら直下（親ディレクトリが一致）であれば許可。
+// 例: root=/out, recursive=false → /out/a.png は可、/out/sub/a.png は不可。
 fn path_allowed(path: &str, exact: &HashSet<String>, roots: &[PathGrant]) -> bool {
     if exact.contains(path) {
         return true;
@@ -1387,6 +1415,12 @@ fn path_allowed(path: &str, exact: &HashSet<String>, roots: &[PathGrant]) -> boo
     })
 }
 
+// 【補足】まだ存在しないかもしれないパス（例: これから書き出すスクリーンショット）を正規化する。
+// 1. パスが存在すれば std::fs::canonicalize でシンボリックリンクを解決して返す。
+// 2. 存在しなければ、存在する祖先ディレクトリまで遡りながら、途中の名前を suffix に積む。
+//    途中に壊れたシンボリックリンクやディレクトリでない祖先があればエラー。
+// 3. 最も深い既存の祖先を canonicalize し、積んだ名前を逆順に付け直す。
+// こうしておくと、実行時に申告されるパス（同様に正規化済み）と文字列比較できる。
 #[cfg(feature = "yaml")]
 fn canonical_manifest_path(path: &Path) -> Result<String, String> {
     if path.exists() {
@@ -1440,6 +1474,9 @@ fn canonical_manifest_path(path: &Path) -> Result<String, String> {
     Ok(canonical.to_string_lossy().into_owned())
 }
 
+// 【補足】URL またはオリジン文字列から「スキーム://ホスト[:ポート]」形式のオリジンを取り出す。
+// about:blank は特別扱いでそのまま返す。http/https 以外（file: など）は拒否する。
+// url クレートの port() は既定ポート（https の 443 など）を None にするため、既定ポートは表記されない。
 fn canonical_origin(raw: &str) -> Result<String, String> {
     let value = raw.trim();
     if value == "about:blank" {
@@ -1455,7 +1492,7 @@ fn canonical_origin(raw: &str) -> Result<String, String> {
     let host = parsed
         .host_str()
         .ok_or_else(|| format!("browser URL or origin '{raw}' has no host"))?;
-    let mut origin = format!("{}://{}", parsed.scheme(), host);
+    let mut origin = format!("{}://{}", parsed.scheme(), host); // 【補足】たとえば "https://app.example.com" になる
     if let Some(port) = parsed.port() {
         origin.push(':');
         origin.push_str(&port.to_string());
@@ -1463,6 +1500,8 @@ fn canonical_origin(raw: &str) -> Result<String, String> {
     Ok(origin)
 }
 
+// 【補足】"30m" や "8h" のような「整数 + 単位 1 文字（s/m/h）」の期間文字列を解析する。
+// 日（d）や単位なしは受け付けない。saturating_mul は桁あふれ時に最大値で止める乗算。
 #[cfg(any(feature = "yaml", test))]
 fn parse_duration(raw: &str) -> Result<Duration, String> {
     let value = raw.trim();
@@ -1495,10 +1534,13 @@ fn now_unix_ms() -> u128 {
         .as_millis()
 }
 
+// 【補足】単体テスト。YAML 文字列を一時ファイルに書いて load_manifest() で読み込み、
+// 読み込み時の検証と、ツール・リソースの許可判定が仕様どおりかを確認する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】テスト用ヘルパー。YAML を一時ディレクトリのファイルに書き出して読み込む。
     #[cfg(feature = "yaml")]
     fn manifest(source: &str) -> Result<SessionManifest, String> {
         let dir = tempfile::tempdir().unwrap();
@@ -1507,6 +1549,8 @@ mod tests {
         load_manifest(&path)
     }
 
+    // 【補足】旧形式（v1）の ask.tools が deny と同じ扱いになること、
+    // どこにも書かれていないツールが Undeclared（＝呼び出し側で拒否）になることを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn legacy_ask_is_deny_and_undeclared_tools_fail_closed() {
@@ -1532,6 +1576,8 @@ ask:
         assert_eq!(loaded.decision("click"), ManifestDecision::Undeclared);
     }
 
+    // 【補足】v3 では期限なしでも読み込めるが Bounded モードでは不合格になること、
+    // および v3 で mode や ask.tools を書くと読み込みエラーになることを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn version_three_removes_mode_and_ask_and_allows_optional_lifetimes() {
@@ -1563,6 +1609,7 @@ ask:
         );
     }
 
+    // 【補足】v3 でも期限を宣言すれば反映され、Bounded モードの要件を満たすことを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn version_three_lifetimes_are_enforced_when_declared() {
@@ -1577,6 +1624,7 @@ ask:
             .is_ok());
     }
 
+    // 【補足】旧形式の mode: autonomous が bounded の別名として引き続き読み込めることを確認する（後方互換）。
     #[cfg(feature = "yaml")]
     #[test]
     fn autonomous_manifest_mode_remains_a_compatibility_alias() {
@@ -1588,6 +1636,11 @@ ask:
         assert_eq!(loaded.version(), 1);
     }
 
+    // 【補足】v2 の新機能をまとめて確認する:
+    // - apps の executable（テスト実行ファイル自身のパスを使用）でウィンドウ観察を許可できる
+    // - terminate: driver_launched ではドライバーが起動したプロセスだけ終了できる
+    // - profiles の existing_profile 種別で、pid を列挙せずに既存プロファイルを許可できる
+    // - dir の recursive=true は配下すべて、false は直下のみを許可する
     #[cfg(feature = "yaml")]
     #[test]
     fn version_two_supports_prelaunch_identities_profile_kinds_and_directory_roots() {
@@ -1719,6 +1772,8 @@ allow:
             .is_err());
     }
 
+    // 【補足】既存プロファイルの (pid, window_id) とオリジンの制限が効くことを確認する。
+    // 許可したウィンドウ以外や、リダイレクト先の別オリジンは拒否されなければならない。
     #[cfg(feature = "yaml")]
     #[test]
     fn browser_resources_bind_existing_profile_and_origins() {
@@ -1762,7 +1817,7 @@ allow:
             )
             .is_err());
         manifest
-            .authorize_browser_url("https://app.example.com/work?q=1")
+            .authorize_browser_url("https://app.example.com/work?q=1") // 【補足】パスやクエリは無視しオリジンで照合
             .unwrap();
         manifest
             .authorize_protected_resource(
@@ -1777,10 +1832,12 @@ allow:
             )
             .unwrap();
         assert!(manifest
-            .authorize_browser_url("https://evil.example/redirect")
+            .authorize_browser_url("https://evil.example/redirect") // 【補足】未許可オリジンは拒否
             .is_err());
     }
 
+    // 【補足】about:blank（空ページ）をオリジンとして許可した場合に、URL 判定と
+    // 保護リソース判定の両方で同じ綴り "about:blank" が通ることを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn about_blank_uses_one_manifest_and_protected_resource_spelling() {
@@ -1811,6 +1868,8 @@ allow:
             .unwrap();
     }
 
+    // 【補足】escalate_session（デスクトップ全体への拡張）は、escalate_session ツールが
+    // 許可されているだけでは足りず、desktop.display: true の許可も必要であることを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn desktop_escalation_requires_the_manifest_display_grant() {
@@ -1861,6 +1920,8 @@ allow:
             .unwrap();
     }
 
+    // 【補足】まだ存在しないファイルのパスでも、祖先のシンボリックリンク（macOS の /tmp 相当）を
+    // 解決して正規化できること、祖先がファイルへのリンクならエラーになることを確認する（Unix のみ）。
     #[cfg(all(feature = "yaml", unix))]
     #[test]
     fn manifest_paths_resolve_a_symlinked_deepest_ancestor() {
@@ -1886,6 +1947,8 @@ allow:
         );
     }
 
+    // 【補足】保護リソースの種類ごとに「許可したもの」は通り「1 つでもずれたもの」は拒否されることを、
+    // ウィンドウ、ディスプレイ、オリジン、ファイル、プロセス、設定変更のすべてで対にして確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn protected_resources_are_exactly_bounded_by_the_manifest() {
@@ -1956,7 +2019,7 @@ allow:
                 "browser_bound_input",
                 &serde_json::json!({
                     "kind": "authenticated_browser_tab",
-                    "live_origin": "https://app.example.com"
+                    "live_origin": "https://app.example.com" // 【補足】許可済みオリジン
                 }),
             )
             .unwrap();
@@ -1965,7 +2028,7 @@ allow:
                 "browser_bound_input",
                 &serde_json::json!({
                     "kind": "authenticated_browser_tab",
-                    "live_origin": "https://other.example.com"
+                    "live_origin": "https://other.example.com" // 【補足】未許可オリジン
                 }),
             )
             .is_err());
@@ -2028,6 +2091,7 @@ allow:
             .is_err());
     }
 
+    // 【補足】"/"（Windows ならドライブのルート）のようなルートをファイル許可に書けないことを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn manifest_file_resources_reject_filesystem_roots() {
@@ -2042,6 +2106,8 @@ allow:
         assert!(error.contains("must not name a filesystem root"));
     }
 
+    // 【補足】リンク先が存在しないシンボリックリンクを許可パスに書けないことを確認する。
+    // 後からリンク先が作られると、承認時とは別の場所へ書き込める恐れがあるため。
     #[cfg(all(feature = "yaml", unix))]
     #[test]
     fn manifest_file_resources_reject_broken_symlink_leaves() {
@@ -2056,6 +2122,9 @@ allow:
         assert!(error.contains("broken symbolic link"));
     }
 
+    // 【補足】前半: 最終呼び出し時刻を 2 秒前に書き換えて idle_timeout(1s) を超えさせ、
+    // どの権限モードでも失効扱いになり、以後 commit しても復活しないことを確認する。
+    // 後半: オリジン制限付きのマニフェストで page / verify_state を許可すると読み込みエラーになることを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn idle_timeout_is_terminal_and_origin_bypass_tools_are_rejected() {
@@ -2110,6 +2179,7 @@ allow:
         }
     }
 
+    // 【補足】未レビューのツール名と、allow と deny の両方に現れるツールが読み込み時に拒否されることを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn unknown_and_overlapping_tools_are_rejected() {
@@ -2126,6 +2196,7 @@ allow:
         assert!(overlap.contains("more than one decision set"));
     }
 
+    // 【補足】期間の解析は単位必須で、s/m/h 以外（例: 1d）を受け付けないことを確認する。
     #[test]
     fn duration_parser_is_bounded_and_explicit() {
         assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));

@@ -17,6 +17,13 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+// 【補足】このファイルの役割: SSH ランタイムのノード（リモートホスト）上のディレクトリを、ワークスペースとして
+// 登録するための Web Shell 向け API。流れ:
+//   1. runtime-nodes/query: 利用可能な SSH ノードの一覧を取得
+//   2. workspaces/check-directory: 指定ノード上のパスがワークスペースとして使えるか確認
+//   3. workspaces/register: 登録を受け付ける（非同期なので 202 と操作情報を返す。Idempotency-Key 付き）
+//   4. workspaces/operations/get: 登録操作の進捗を確認
+// 実処理は workspace/SshWorkspaceService（実際のリモート操作は runtime-ssh の SshConnectionManager 経由）。
 @RestController
 @RequestMapping("/api/agent/web-shell/v1")
 public class SshWorkspaceController {

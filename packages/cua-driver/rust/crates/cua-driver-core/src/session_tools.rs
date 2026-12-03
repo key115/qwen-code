@@ -22,6 +22,16 @@
 //! ライフサイクルやポリシーのツールが受け付けるのは公開の `session` 名だけである。
 //! 通信メタデータからキャプチャポリシーを新規作成したり変更したりはできない。
 
+// 【補足】このファイルの役割:
+// エージェント（LLM）から呼べるセッション管理ツール 6 種を実装する:
+//   start_session / escalate_session / get_session_state / get_session / list_sessions / end_session
+// いずれも Tool トレイト（Java のインターフェースに相当）を実装し、tool.rs のツール登録処理で
+// レジストリに登録される。実際の状態管理は crate::session（ライフサイクル・所有者）と
+// crate::capture_scope（画面キャプチャの範囲: auto / window / desktop）に委譲する。
+// 引数のうち `_` で始まるキー（_session_id、_transport_session_id、_public_session_label、
+// _session_idle_ttl_ms）は、信頼済みのレジストリ境界がツール呼び出しに注入する内部用フィールド。
+// 「別の接続（トランスポート）のセッションを見たり操作したりできない」ことが重要な安全要件。
+
 use crate::capture_scope::{bind_session, escalate_session, get_session, BindError, EscalateError};
 use crate::protocol::ToolResult;
 use crate::tool::{Tool, ToolDef};
@@ -42,6 +52,9 @@ use std::sync::OnceLock;
 /// 信頼済みのレジストリ境界で追加されたランタイム専用の
 /// ライフサイクル ID を解決する。明示した公開ラベルを
 /// 優先し、それがなければ通信リースの暗黙の ID を使う。
+///
+/// 【補足】"session" → "_session_id" の順に、空でも "default" でもない最初の値を返す。
+/// どちらも無ければ None（呼び出し側のツールがエラーを返す）。
 fn session_id_of(args: &Value) -> Option<String> {
     let args = args.as_object()?;
     ["session", "_session_id"].into_iter().find_map(|key| {
@@ -52,6 +65,7 @@ fn session_id_of(args: &Value) -> Option<String> {
     })
 }
 
+// 【補足】レジストリ境界が注入した、利用者に見せてよい公開ラベル（明示されたセッション名）を取り出す。
 fn public_label_of(args: &Value) -> Option<String> {
     args.get("_public_session_label")
         .and_then(Value::as_str)
@@ -59,6 +73,8 @@ fn public_label_of(args: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+// 【補足】応答に載せるセッション名を決める。公開ラベル → 明示された session 名から求めた公開ラベル →
+// "implicit" の順。内部 ID をそのまま応答に出さないための関数。
 fn response_session_label(args: &Value, session_id: &str) -> String {
     public_label_of(args).unwrap_or_else(|| {
         if args
@@ -77,6 +93,8 @@ fn response_session_label(args: &Value, session_id: &str) -> String {
     })
 }
 
+// 【補足】セッションの所有者（どの接続のものか）を表す ID。_transport_session_id が無ければ
+// セッション ID 自身を所有者とみなす。所有者が違うセッションは見えない・操作できない。
 fn owner_transport_of(args: &Value, session_id: &str) -> String {
     args.get("_transport_session_id")
         .and_then(Value::as_str)
@@ -85,6 +103,7 @@ fn owner_transport_of(args: &Value, session_id: &str) -> String {
         .to_owned()
 }
 
+// 【補足】無操作で自動終了するまでの時間（ミリ秒）をレジストリ境界が指定していれば取り出す。
 fn lifecycle_idle_ttl_of(args: &Value) -> Option<std::time::Duration> {
     args.get("_session_idle_ttl_ms")
         .and_then(Value::as_u64)
@@ -92,6 +111,8 @@ fn lifecycle_idle_ttl_of(args: &Value) -> Option<std::time::Duration> {
         .map(std::time::Duration::from_millis)
 }
 
+// 【補足】内部のセッション状態スナップショットを、公開契約（cua_driver_contract）の出力型へ変換する。
+// get_session と list_sessions の応答で共通に使う。内部 enum を契約側の enum に 1 対 1 で写している。
 fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> SessionOutput {
     let cursor_visible = crate::session::cursor_visible(&snapshot.runtime_id);
     let recording_active = crate::session::recording_active(&snapshot.runtime_id);
@@ -126,9 +147,18 @@ fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> Sessi
 }
 
 // ── start_session ─────────────────────────────────────────────────────────────
+// （start_session ツール）
+// 【補足】セッションを開始（または終了済みのものを再開）する。処理の流れ:
+// 1. セッション ID を決め、非推奨の capture_scope 引数があれば値を検証する。
+// 2. 引数を型付きの StartSessionInput に変換する。
+// 3. capture_scope が指定され、既存セッションが別のポリシーなら衝突エラー。
+// 4. 所有者への紐付けと再開を不可分に行う（他の接続のセッションなら session_unavailable）。
+// 5. capture_scope 指定時はキャプチャポリシーを紐付ける（一度決めたら終了まで変更不可）。
+// 6. 再開した場合はプラットフォーム側へ通知し、構造化された結果を返す。
 
 pub struct StartSessionTool;
 
+// 【補足】ツール定義（名前・説明・入力スキーマ）を初回アクセス時に一度だけ作ってキャッシュする。
 static START_DEF: OnceLock<ToolDef> = OnceLock::new();
 
 #[async_trait]
@@ -141,6 +171,8 @@ impl Tool for StartSessionTool {
         let Some(id) = session_id_of(&args) else {
             return ToolResult::error("start_session requires an authenticated transport lease or a non-empty `session` label.");
         };
+        // 【補足】型付き変換より先に capture_scope を手で検証し、分かりやすいエラーコード
+        // invalid_capture_scope を返す（汎用の引数エラーにしないため）。
         if let Some(raw) = args.get("capture_scope") {
             let Some(raw) = raw.as_str() else {
                 return ToolResult::error(
@@ -202,6 +234,8 @@ impl Tool for StartSessionTool {
                     .with_structured(json!({ "code": "session_unavailable" }));
             }
         };
+        // 【補足】capture_scope 指定あり → bind_session で紐付け（既存と違えば衝突エラー）。
+        // 指定なし → 既存のポリシーを使い、無ければ Auto として扱う。
         let scope = if legacy_capture {
             match bind_session(&id, requested) {
                 Ok((bound, _)) => bound,
@@ -258,6 +292,12 @@ impl Tool for StartSessionTool {
 }
 
 // ── escalate_session ─────────────────────────────────────────────────────────
+// （escalate_session ツール）
+// 【補足】auto スコープのセッションを、ウィンドウ単位の操作が失敗したときなどに
+// デスクトップ全体スコープへ拡張する。reason（理由の列挙値）は必須、detail は 200 文字以内。
+// 呼び出し元の接続から見えないセッションは拡張できない。window（厳格なウィンドウ限定）
+// スコープや、すでにデスクトップスコープのセッションはエラーになる。
+// 機能マニフェストがある場合は、別途 session_manifest.rs で desktop.display の許可も必要。
 
 pub struct EscalateSessionTool;
 
@@ -335,6 +375,9 @@ impl Tool for EscalateSessionTool {
 }
 
 // ── get_session_state ────────────────────────────────────────────────────────
+// （get_session_state ツール）
+// 【補足】セッションのキャプチャポリシー（capture_scope）と、実際に有効なスコープ
+// （effective_scope。auto が拡張済みなら desktop）を返す。
 
 pub struct GetSessionStateTool;
 
@@ -375,6 +418,10 @@ impl Tool for GetSessionStateTool {
 }
 
 // ── get_session / list_sessions ─────────────────────────────────────────────
+// （get_session / list_sessions ツール）
+// 【補足】get_session は 1 つのセッションのライフサイクル情報（状態、クライアント種別、
+// カーソル表示、記録中か、アイドル時間など）を返す。list_sessions は呼び出し元の接続が
+// 所有するセッションだけをページング付きで列挙する。
 
 pub struct GetSessionTool;
 
@@ -430,6 +477,8 @@ impl Tool for ListSessionsTool {
             return ToolResult::error("list_sessions requires an authenticated transport lease")
                 .with_structured(json!({ "code": "transport_lease_required" }));
         };
+        // 【補足】ページング: limit は 1〜100（省略時 50）。cursor は "o:<開始位置>" という
+        // 単純なオフセット形式の文字列で、続きがある場合は応答の next_cursor に次の位置が入る。
         let limit = input.limit.unwrap_or(50);
         if limit == 0 || limit > 100 {
             return ToolResult::error("list_sessions.limit must be from 1 to 100")
@@ -468,6 +517,12 @@ impl Tool for ListSessionsTool {
 }
 
 // ── end_session ───────────────────────────────────────────────────────────────
+// （end_session ツール）
+// 【補足】セッションを終了し、登録済みの後始末フック（録画の停止など）を走らせる。
+// - 自分が所有するセッションなら終了処理を行い、後始末が未完了（実行中の操作待ち）や
+//   一部失敗なら、エラーとして状態を返す（呼び出し側は end_session を再試行して最終状態を得る）。
+// - 他の接続のセッションや存在しないセッションでも成功を返す。存在の有無で応答を変えると、
+//   他人のセッション名を推測・列挙できてしまうため（"non-enumerating"）。
 
 pub struct EndSessionTool;
 
@@ -536,12 +591,16 @@ impl Tool for EndSessionTool {
     }
 }
 
+// 【補足】cua_driver_contract クレートにある正規のツール契約（名前・説明・スキーマ）から ToolDef を作る。
+// 契約が無いのはビルド構成の誤りなので panic させる。
 fn session_tool_def(name: &str) -> ToolDef {
     let contract = cua_driver_contract::tool_contract(name)
         .unwrap_or_else(|| panic!("canonical contract missing {name}"));
     ToolDef::from_contract(&contract)
 }
 
+// 【補足】単体テスト。各ツールの invoke() を直接呼び、応答の is_error と構造化データの code を確認する。
+// セッション状態はプロセス全体で共有されるため、各テストは process::id() を含む固有の ID を使って衝突を避ける。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,10 +609,13 @@ mod tests {
         Arc,
     };
 
+    // 【補足】構造化応答から "code" フィールド（エラー種別）を取り出すヘルパー。
     fn result_code(result: &ToolResult) -> Option<&str> {
         result.structured_content.as_ref()?.get("code")?.as_str()
     }
 
+    // 【補足】公開の "session" が優先され、空なら "_session_id" に落ちること、
+    // 空文字や "default" はセッション ID として扱わないことを確認する。
     #[test]
     fn session_id_of_prefers_public_and_uses_trusted_implicit_fallback() {
         assert_eq!(
@@ -573,6 +635,8 @@ mod tests {
         assert_eq!(session_id_of(&json!({ "session": "default" })), None);
     }
 
+    // 【補足】暗黙セッションの開始応答で、セッション名が "implicit" になり、
+    // 内部の通信 ID（owner）が応答のどこにも含まれないことを確認する（情報漏えい防止）。
     #[tokio::test]
     async fn implicit_start_does_not_expose_its_private_transport_identity() {
         let id = format!("private-implicit-session-{}", std::process::id());
@@ -596,6 +660,8 @@ mod tests {
             .await;
     }
 
+    // 【補足】生きているセッションの capture_scope は変更できず（衝突エラー）、
+    // 終了後に同じ ID で開始し直せば新しいポリシーで再開（revived=true）できることを確認する。
     #[tokio::test]
     async fn live_policy_is_immutable_and_ended_id_gets_fresh_policy() {
         let id = format!("session-tool-policy-{}", std::process::id());
@@ -627,6 +693,9 @@ mod tests {
         assert_eq!(structured["revived"], true);
     }
 
+    // 【補足】再開フック（オーバーレイ等への通知）が、新規開始では呼ばれず、終了後の再開で
+    // ちょうど 1 回だけ呼ばれ、同じ内容での再呼び出し（冪等な呼び出し）では増えないことを、
+    // 呼び出し回数を数えるテスト用フックで確認する。
     #[tokio::test]
     async fn successful_explicit_revival_notifies_session_owned_subsystems_once() {
         let id = format!("session-tool-revive-hook-{}", std::process::id());
@@ -665,6 +734,9 @@ mod tests {
         EndSessionTool.invoke(json!({"session": id})).await;
     }
 
+    // 【補足】最初の 2 回だけ失敗する後始末フック（エラー文にローカルパスを含む）を登録し、
+    // 1) 失敗時の応答が session_cleanup_partial で、エラー詳細（パス）が伏せられていること、
+    // 2) end_session を再試行するたびにフックが再実行され、3 回目で成功することを確認する。
     #[tokio::test]
     async fn cleanup_failure_response_redacts_adapter_error_details() {
         let id = format!("session-tool-cleanup-redaction-{}", std::process::id());
@@ -701,6 +773,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
+    // 【補足】接続 A が作ったセッションに、同じ公開ラベルを使って接続 B からアクセスしても、
+    // 取得・状態参照・一覧に現れず、end_session は成功を装うだけで実際には終了せず、
+    // start_session による乗っ取りも session_unavailable で拒否されることを確認する。
     #[tokio::test]
     async fn lifecycle_tools_do_not_expose_or_mutate_foreign_transport_sessions() {
         let id = format!("session-tool-owner-scope-{}", std::process::id());
@@ -752,6 +827,8 @@ mod tests {
         EndSessionTool.invoke(owned_args).await;
     }
 
+    // 【補足】auto セッションは明示的な escalate_session でデスクトップスコープになり、
+    // 2 回目の拡張は desktop_already_active エラーになることを確認する。
     #[tokio::test]
     async fn auto_requires_explicit_bounded_escalation() {
         let id = format!("session-tool-auto-{}", std::process::id());

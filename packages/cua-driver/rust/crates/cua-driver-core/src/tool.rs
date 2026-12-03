@@ -2,6 +2,18 @@
 //!
 //! ツールを定義するトレイトと、ツールを登録するレジストリ。
 
+// 【補足】このファイルの役割:
+// cua-driver（Computer Use Agent 用のデスクトップ操作ドライバー）の中核で、
+// 1. `Tool` トレイト: 1 つのツール（click, type_text, get_window_state など）の実装が満たす契約。
+//    Java でいえば interface に相当し、`Box<dyn Tool>` で実行時に多態的に扱う。
+// 2. `ToolDef`: ツール名・説明・入力スキーマなど、MCP の tools/list に出すメタデータ。
+// 3. `ToolRegistry`: 名前 → ツールの表。MCP サーバーや CLI から呼ばれる共通の実行入口
+//    （認可・保護リソースへの同意確認・座標変換・記録 recording など）をまとめて担う。
+// 各プラットフォーム（platform-macos / platform-windows / platform-linux）のクレートが
+// ToolRegistry にツールを登録し、MCP サーバー側がそれを経由して呼び出す。
+// 呼び出しごとの認可情報などは tokio の task_local（非同期タスク単位のスレッドローカル相当）で
+// 入れ子の呼び出し（軌跡の再生 replay など）にも引き継がれる。
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,13 +42,23 @@ tokio::task_local! {
     /// Authorization inherited by nested registry dispatch such as trajectory
     /// replay. The value is installed only by a trusted runtime/session action
     /// surface; caller arguments and public session labels cannot influence it.
+    ///
+    /// 軌跡の再生（trajectory replay）のように、レジストリ内で入れ子に実行される呼び出しへ
+    /// 引き継がれる認可情報。値を設定できるのは信頼されたランタイム／セッション操作の入口だけで、
+    /// 呼び出し元の引数や公開されたセッションラベルからは影響を与えられない。
     static DISPATCH_AUTHORIZATION_CONTEXT:
         Arc<crate::session_authorization::EffectiveAuthorizationContext>;
     /// Adapter-proved per-call facts inherited by nested registry dispatch.
     /// This value is never populated from the caller's public JSON object.
+    ///
+    /// アダプター（MCP などのプロトコル層）が証明した、呼び出しごとの事実。入れ子の実行にも引き継がれる。
+    /// 呼び出し元が送ってくる公開 JSON から値が入ることは決してない。
     static DISPATCH_TRUSTED_INVOCATION_EVIDENCE: TrustedInvocationEvidence;
     /// Opaque generation for runtime-owned mutable resources. Nested
     /// dispatches inherit this key, while public arguments can never select it.
+    ///
+    /// ランタイムが所有する可変リソースの世代を表す不透明なキー。入れ子の実行はこのキーを引き継ぐが、
+    /// 公開引数でこのキーを選ぶことはできない。
     static DISPATCH_RUNTIME_SCOPE: String;
     static DISPATCH_COMPUTER_USE_NATIVE: bool;
     static DISPATCH_AX_READINESS_DEADLINE: Option<std::time::Instant>;
@@ -509,6 +531,19 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // so we deliberately do NOT claim `terminal_safe` here — the
         // contract is intentionally narrower than `type_text`'s. It
         // still accepts `element_token`, hence the tokens claim.
+        //
+        // キーボード入力。
+        // type_text が terminal_safe を名乗れるのは、どのプラットフォームの実装も
+        // 入力先がターミナルエミュレーターかを判定し（macOS はバンドル ID、Linux は WM_CLASS や
+        // プロセス名、Windows はウィンドウクラス）、アクセシビリティ経由のテキスト設定ではなく
+        // キーイベントの合成で入力するため。これにより Ghostty / iTerm2 / Terminal.app /
+        // Windows Terminal / mintty / GVim などで入力が黙って捨てられる問題を回避する。
+        // 判定対象の一覧は各プラットフォームの terminal モジュール、どちらの経路を使ったかは
+        // 応答の path: "ax" | "key_events" フィールドで分かる。
+        // type_text_chars は非推奨の別名で、macOS/Windows では呼び出し時に type_text に解決される。
+        // Linux ではまだ独立して登録されており（platform-linux/impl_.rs）、ターミナル判定なしに
+        // 1 文字ずつ XSendEvent を送るため、意図的に terminal_safe は名乗らない（type_text より契約が狭い）。
+        // element_token は受け付けるので、トークン関連の機能は名乗る。
         "type_text_chars" => &["input.keyboard.type", "accessibility.element_tokens"],
         "set_value" => &[
             // Bulk-set an editable field's value — semantically a
@@ -661,6 +696,11 @@ pub fn advertised_capabilities_for(tool_name: &str, input_schema: &Value) -> Vec
 }
 
 /// Runtime-owned provenance for protected-resource admission.
+///
+/// 保護リソース（ユーザーのファイルやブラウザーなど）への操作を許可するか判断するための、
+/// ランタイムが管理する「誰のリソースか」の出自情報。
+/// 【補足】UserOwned はユーザー所有（同意が必要になり得る）、DriverOwned はドライバー自身が
+/// 作った使い捨てリソース（同意を省略できる場合がある）を表す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtectedResourceOwnership {
     UserOwned,
@@ -679,6 +719,11 @@ pub trait Tool: Send + Sync {
     /// resources. The default is deliberately conservative: caller arguments
     /// never establish ownership, and an adapter may skip protected consent
     /// only when the concrete tool can prove it from runtime-owned state.
+    ///
+    /// 確認の手間を省ける使い捨てリソースについて、実装側が信頼できる形で示す出自情報。
+    /// 既定値は意図的に保守的（UserOwned）にしてある。呼び出し元の引数で所有権が決まることはなく、
+    /// アダプターが保護リソースへの同意確認を省略できるのは、具体的なツールがランタイム所有の
+    /// 状態からそれを証明できる場合だけ。
     async fn protected_resource_ownership(
         &self,
         _adapter_id: &str,
@@ -691,6 +736,10 @@ pub trait Tool: Send + Sync {
     /// resource. Callers cannot supply this value directly. Adapters that
     /// require process or browser identity fail closed when the concrete tool
     /// cannot produce it.
+    ///
+    /// 対象となる保護リソースを正確に特定する、実装側が保証した識別情報を返す。
+    /// 呼び出し元がこの値を直接渡すことはできない。プロセスやブラウザーの識別情報を必要とする
+    /// アダプターは、ツールがそれを返せない場合は安全側に倒して失敗させる（fail closed）。
     async fn protected_resource_scope(
         &self,
         _adapter_id: &str,
@@ -701,6 +750,11 @@ pub trait Tool: Send + Sync {
 
     /// Re-prove a protected scope immediately before a destructive dispatch.
     /// The default is conservative equality against a fresh attestation.
+    ///
+    /// 破壊的な操作を実行する直前に、保護対象の範囲をもう一度証明し直す。
+    /// 既定の実装は、改めて取得した識別情報が承認時のものと完全に一致するかを保守的に比べる。
+    /// 【補足】同意を得た後、実行までの間に対象（ウィンドウやプロセスなど）が入れ替わる
+    /// TOCTOU（確認と使用の時間差）攻撃を防ぐための再確認。
     async fn validate_protected_resource_scope(
         &self,
         adapter_id: &str,
@@ -714,6 +768,10 @@ pub trait Tool: Send + Sync {
         }
     }
 
+    // 【補足】ツール本体の処理。args は MCP の tools/call で渡された JSON 引数（レジストリが
+    // 予約フィールドの除去やセッション名の変換を済ませた後のもの）。結果は ToolResult
+    // （テキストや画像の Content と structuredContent）で返し、失敗も is_error で表す。
+    // 直接呼ばず、必ず ToolRegistry::invoke 経由で呼ばれる（認可や記録を通すため）。
     async fn invoke(&self, args: Value) -> ToolResult;
 }
 
@@ -734,6 +792,12 @@ impl Drop for RuntimeCleanup {
 /// input. Keeping the evidence separate lets the registry reject forged
 /// underscore-prefixed fields without discarding facts proved by the host
 /// transport.
+///
+/// 信頼されたプロトコルアダプターを通してのみ受け入れる、通信経路（transport）由来の証拠。
+///
+/// 値はアダプター専用の引数の包み（envelope）から取り出され、正規の認可境界が呼び出し元の
+/// 入力を評価する前に取り除かれる。証拠を別に保持することで、レジストリは偽造された
+/// アンダースコア始まりのフィールドを拒否しつつ、ホスト側の通信経路が証明した事実は失わずに済む。
 #[derive(Clone, Default)]
 pub struct TrustedInvocationEvidence {
     session_id: Option<String>,
@@ -808,6 +872,10 @@ impl TrustedInvocationEvidence {
 /// Thread-safe collection of all registered tools.
 ///
 /// 登録されたすべてのツールを保持する、スレッドセーフなレジストリ。
+/// 【補足】各プラットフォームのクレートが register() でツールを登録し、MCP サーバーや SDK は
+/// invoke() / invoke_from_trusted_adapter() を通して呼び出す。単なる HashMap ではなく、
+/// 認可・保護リソースの同意（approval_broker 等）・記録・座標変換を一か所に集めた
+/// 「すべての呼び出しが必ず通る関所」として設計されている。
 pub struct ToolRegistry {
     computer_use: Option<Arc<crate::computer_use::ComputerUseRuntime>>,
     preview_enabled: bool,
@@ -831,6 +899,10 @@ pub struct ToolRegistry {
     /// adapter. Keeping it at the canonical dispatch boundary prevents
     /// browser, desktop, and file adapters from growing independent provider
     /// identities or grant lifecycles.
+    ///
+    /// すべてのリソースアダプターが共有する、ランタイム所有の保護同意の仲介役（broker）。
+    /// 正規の実行境界に 1 つだけ置くことで、ブラウザー・デスクトップ・ファイルの各アダプターが
+    /// 別々の提供元や許可のライフサイクルを持つようになるのを防ぐ。
     approval_broker: Arc<crate::consent::ApprovalBroker>,
     protected_resource_grants: Arc<crate::consent::ProtectedResourceGrants>,
     protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
@@ -847,6 +919,12 @@ impl ToolRegistry {
 
     /// Construct a registry with a provider installed by a trusted embedding
     /// host. Public tool calls and transport metadata cannot replace it.
+    ///
+    /// 信頼された組み込み側ホストが用意した同意の提供元（provider）を設定してレジストリを作る。
+    /// 公開されたツール呼び出しや通信のメタデータで差し替えることはできない。
+    /// 【補足】内部ではセッション終了時のフックを登録し、そのセッションの要素トークン・所有権・
+    /// 同意の許可をまとめて破棄する。フックからは Weak 参照（Arc::downgrade）で辿るので、
+    /// レジストリが先に破棄されても循環参照でメモリが残らない。
     pub fn new_with_protected_consent_provider(
         provider: Option<Arc<dyn crate::consent::ProtectedConsentProvider>>,
     ) -> Self {
@@ -920,6 +998,10 @@ impl ToolRegistry {
     /// This is intentionally not exposed through MCP/CLI arguments. Platform
     /// registries pass the clone to resource adapters while assembling one
     /// trusted runtime.
+    ///
+    /// アダプターを組み立てるために、ランタイム所有の仲介役を返す。
+    /// MCP や CLI の引数からは意図的に触れられないようにしてある。各プラットフォームのレジストリが
+    /// 1 つの信頼されたランタイムを組み立てる際に、この複製（Arc の clone）をリソースアダプターへ渡す。
     pub fn approval_broker(&self) -> Arc<crate::consent::ApprovalBroker> {
         self.approval_broker.clone()
     }
@@ -1231,6 +1313,11 @@ impl ToolRegistry {
     /// Invoke a tool by name and (if recording is enabled) write its result to disk.
     ///
     /// 名前でツールを呼び出し、記録が有効であれば結果をディスクに書き込む。
+    /// 【補足】2 通りの経路がある。
+    /// 1. 既に task_local に認可コンテキストがある（replay など入れ子の呼び出し）場合:
+    ///    予約引数を除去し、session 引数を親と同じセッションに固定してから invoke_authorized へ。
+    ///    別セッションを指定した入れ子呼び出しは拒否する（権限の横取り防止）。
+    /// 2. トップレベルの呼び出しの場合: プロセス共通の互換コンテキストで invoke_with_context へ。
     pub async fn invoke(&self, name: &str, args: Value) -> ToolResult {
         if let Ok(context) = DISPATCH_AUTHORIZATION_CONTEXT.try_with(Arc::clone) {
             let mut args = args;
@@ -1278,6 +1365,11 @@ impl ToolRegistry {
 
     /// Invoke from a protocol adapter that already stripped caller-owned
     /// reserved fields before adding its own transport evidence.
+    ///
+    /// プロトコルアダプター（MCP サーバーなど）から呼び出す入口。アダプターは呼び出し元が
+    /// 送った予約フィールドを取り除いたうえで、自分の通信経路の証拠を追加してからこれを呼ぶ。
+    /// 【補足】引数から証拠（TrustedInvocationEvidence）を抜き出し、プロセス共通の互換用
+    /// 認可コンテキスト（legacy_context）で invoke_with_context_and_evidence へ進む。
     #[doc(hidden)]
     pub async fn invoke_from_trusted_adapter(&self, name: &str, mut args: Value) -> ToolResult {
         let evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
@@ -1305,6 +1397,16 @@ impl ToolRegistry {
     /// boundary a second time would publish an action result inside the worker
     /// and then make the parent publish it again, losing the internal action
     /// record required for truthful SDK projection.
+    ///
+    /// 認証済みの UIAccess 親プロセスが、このレジストリの正規の認可・調停・記録の境界を
+    /// 既に通過した後で、プラットフォーム実装を呼び出す。
+    ///
+    /// 親との専用パイプ（private parent pipe）は、解析の前に呼び出し元の PID と SID を証明する。
+    /// 予約されたセッションの証拠を残すのは、ワーカー内でリビジョンや要素トークンの状態を
+    /// セッションごとに分離しておくためだけ。正規の境界をもう一度通すと、ワーカー内で操作結果を
+    /// 公開した後に親でも再度公開することになり、SDK に正しく反映するのに必要な内部の操作記録が失われる。
+    /// 【補足】UIAccess は Windows で昇格したウィンドウにも入力できる特権。特権を持つワーカー
+    /// プロセスに処理を委譲する Windows 固有の経路で使われる。
     #[doc(hidden)]
     pub async fn invoke_from_authenticated_uiaccess_parent(
         &self,
@@ -1344,6 +1446,12 @@ impl ToolRegistry {
     /// The task-local scope deliberately propagates the same authority through
     /// nested registry calls. Without this, replay or another composite tool
     /// could accidentally fall back to the process compatibility context.
+    ///
+    /// 信頼されたランタイムのホストが選んだ、変更できない認可コンテキストを使って呼び出す。
+    ///
+    /// task_local のスコープは、入れ子のレジストリ呼び出しにも同じ権限を意図的に伝える。
+    /// これがないと、replay などの複合ツールがうっかりプロセス共通の互換コンテキストに
+    /// 戻ってしまう（本来より広い・異なる権限で実行される）恐れがある。
     pub async fn invoke_with_context(
         &self,
         name: &str,
@@ -1367,6 +1475,9 @@ impl ToolRegistry {
         context: Arc<crate::session_authorization::EffectiveAuthorizationContext>,
         evidence: TrustedInvocationEvidence,
     ) -> ToolResult {
+        // 【補足】3 つの task_local（ランタイムスコープ・証拠・認可コンテキスト）を入れ子の
+        // scope で設定してから invoke_authorized を実行する。scope の内側で走る非同期処理
+        // （入れ子のツール呼び出しを含む）からだけ、これらの値が読める。
         let runtime_scope = context.runtime_scope_key();
         DISPATCH_RUNTIME_SCOPE
             .scope(runtime_scope, async {
@@ -1396,6 +1507,17 @@ impl ToolRegistry {
         // future same-process embedder to remember it: underscore-prefixed
         // fields carry registry-internal attestations and must not be
         // caller-forgeable here.
+        //
+        // この関数がネイティブ実行の正規の境界。通信経路側での除去も多層防御として残すが、
+        // 将来同じプロセスに組み込む側がそれを忘れないとは限らないので当てにしない。
+        // アンダースコア始まりのフィールドはレジストリ内部の証明を運ぶため、
+        // ここで呼び出し元が偽造できてはならない。
+        // 【補足】invoke_authorized の大まかな流れ:
+        // 1. 予約引数の除去、ランタイム停止・失効の確認
+        // 2. ポリシー／権限モードによる認可（authorize_tool_call_with_context）
+        // 3. セッションラベルをランタイム内部の名前空間付き ID に変換
+        // 4. 保護リソースのアダプター（観測・ファイル・デスクトップ入力・ブラウザーなど）で同意を確認
+        // 5. デスクトップ入力の直列化、記録（recording）、プラットフォーム実装の invoke 呼び出し
         crate::tool_args::sanitize_reserved_args(&mut args);
 
         if crate::session::is_runtime_scope_suspended(&context.runtime_scope_key()) {
@@ -1456,6 +1578,15 @@ impl ToolRegistry {
         // Transports may still reject earlier for defense in depth, but those
         // checks must remain side-effect free. Active consent/grant adapters
         // run only downstream of this boundary so a call cannot prompt twice.
+        //
+        // このレジストリは、同一プロセスの SDK とすべての通信アダプターが共有する、ネイティブ実行の
+        // 正規の境界。認可はここで行う必要がある。通信経路だけで確認していると、
+        // CuaDriver::create() からポリシー・権限モード・不変条件・レビュー済みリスクの
+        // チェックなしにプラットフォームのツールを呼べてしまう。
+        //
+        // 多層防御として通信経路が先に拒否するのは構わないが、その確認は副作用を持ってはならない。
+        // 同意や許可を実際に求めるアダプターはこの境界より後でだけ動くので、1 回の呼び出しで
+        // 確認が 2 度出ることはない。
         if let Err(error) =
             crate::authorization::authorize_tool_call_with_context(resolved_name, &args, context)
         {
@@ -1468,6 +1599,12 @@ impl ToolRegistry {
         // but mutable core/platform state must not be keyed by that
         // caller-chosen label alone. Translate it only after authorization so
         // policy and manifests continue to evaluate the public request.
+        //
+        // 公開セッションラベルは通信の安定した契約の一部として残すが、コアやプラットフォームの
+        // 可変状態を、呼び出し元が選んだラベルだけをキーにして管理してはならない。
+        // ポリシーやマニフェストが公開リクエストのまま評価できるよう、変換は認可の後で行う。
+        // 【補足】例: 別々のランタイムが同じ "s1" というセッション名を使っても、内部では
+        // ランタイム固有の接頭辞付きキーになるので状態が混ざらない。
         let runtime_prefix = namespace_runtime_args(&mut args, context, evidence);
         let has_lifecycle_session = args
             .get("_session_id")
@@ -1605,6 +1742,10 @@ impl ToolRegistry {
         // not grantable through a model-time confirmation: only a trusted
         // host's unrestricted launch acknowledgement admits them, and the
         // legacy feature flag still applies downstream.
+        //
+        // 生の（従来型の）ページ変更操作は、特定のブラウザーとの厳密な結び付きを持たない。
+        // そのためモデル実行中の確認では許可できず、信頼されたホストが起動時に無制限モードを
+        // 承認した場合に限り受け入れる。さらに後段では従来の機能フラグも適用される。
         if has_adapter("browser_unbounded_script")
             && context.mode() != crate::authorization::PermissionMode::Unrestricted
         {
@@ -1638,6 +1779,12 @@ impl ToolRegistry {
         // avoids prompting for a call the capability manifest will refuse, while
         // preserving the public arguments in the grant scope and the private
         // runtime session key in its revocation lifecycle.
+        //
+        // リソースアダプターは、ポリシーやマニフェストによる受け入れ判定と同じ正規の境界で動く。
+        // タイミングはセッションのキャプチャ範囲の検証より後、記録やプラットフォームのツールが
+        // ユーザーの状態を見るより前。こうすることで、機能マニフェストが拒否するはずの呼び出しで
+        // 確認を出してしまうのを避けつつ、許可の範囲には公開引数を、失効の管理には内部の
+        // ランタイムセッションキーを使い分けられる。
         let observation_grant = if has_adapter("private_observation")
             && ((!runtime_proves_driver_owned
                 && tool
@@ -1690,6 +1837,8 @@ impl ToolRegistry {
             // File adapters rewrite exact paths to their canonical form after
             // approval. Dispatch must receive those same values, while the
             // private session namespace remains transport-internal.
+            // ファイルのアダプターは承認後に正確なパスを正規形に書き換える。実行時にも同じ値を
+            // 渡す必要があるため公開引数から作り直し、内部のセッション名前空間は通信内部に留める。
             args = public_args.clone();
             namespace_runtime_args(&mut args, context, evidence);
         }
@@ -1918,6 +2067,11 @@ impl ToolRegistry {
             // which the foreground target can lose keyboard eligibility
             // between the fixture's focus proof and SendInput. Contended
             // runtimes still wait and serialize through the same mutex.
+            //
+            // プロセス全体の入力レーンが空いているときは、実行タスクを譲らない（await しない）。
+            // Windows では、ここで譲ると、テスト用ウィンドウのフォーカス確認から SendInput までの間に
+            // 前面の対象がキーボード入力を受けられなくなる隙間ができてしまう。
+            // 競合している場合は従来どおり同じ mutex で待ち、直列に実行する。
             Some(match coordinator.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => coordinator.lock().await,
@@ -2174,6 +2328,8 @@ impl ToolRegistry {
         {
             // Standard observation is promptless, but browser observations
             // still have to attest their live target before dispatch.
+            // 標準の観測（画面や UI ツリーの読み取り）は確認なしで行えるが、ブラウザーの観測は
+            // 実行前に、現在開いている対象（最上位のオリジン）を証明できなければならない。
             if browser_target.is_some()
                 && tool
                     .protected_resource_scope("private_observation", args)
@@ -2269,6 +2425,11 @@ impl ToolRegistry {
             // content-free; calling its platform implementation directly
             // avoids recursive authorization while making a display topology
             // change produce a different grant digest.
+            //
+            // デスクトップ全体や絞り込みなしの一覧取得は、現在のディスプレイ構成を範囲として扱う。
+            // get_screen_size の読み取りはリスク R0 で内容も含まないので、プラットフォーム実装を
+            // 直接呼んで再帰的な認可を避ける。こうするとディスプレイ構成が変わったときに
+            // 許可のダイジェストも変わる（古い許可が新しい構成に流用されない）。
             let display = self
                 .tools
                 .get("get_screen_size")
@@ -2332,6 +2493,8 @@ impl ToolRegistry {
             // Standard and unrestricted input do not need a protected grant.
             // Bounded mode continues below so the exact resource can be
             // checked against its approved manifest.
+            // 標準モードと無制限モードの入力には保護された許可は不要。
+            // 制限付き（bounded）モードでは下に進み、対象のリソースを承認済みマニフェストと照合する。
             return Ok(());
         }
         let delivery_mode = if tool_name == "bring_to_front" || args["scope"] == "desktop" {
@@ -2929,6 +3092,18 @@ fn canonical_existing_file(raw: &str) -> Result<String, ToolResult> {
 /// A deepest existing ancestor that is itself a symbolic link to a directory
 /// (macOS `/tmp` -> `/private/tmp`) is resolved like any other symlinked
 /// parent. A link to a non-directory is refused.
+///
+/// まだ存在しない出力先のパスを、承認前に作成することなく解決する。
+///
+/// まず、存在する最も深い祖先ディレクトリを正規化（canonicalize）するので、シンボリックリンクの
+/// 親も承認済みの識別情報に含まれる。その祖先の後ろに付け足せるのは通常のパス要素だけで、
+/// 字句上の親参照（`..`）が保護リソースのダイジェストに入ることはない。呼び出し元は生の引数を
+/// この正規パスで置き換えるので、ツールはまさに承認された場所に書き込む。
+///
+/// 存在する最も深い祖先自体がディレクトリへのシンボリックリンク（macOS の `/tmp` -> `/private/tmp`）
+/// の場合も、他のリンクされた親と同様に解決する。ディレクトリ以外へのリンクは拒否する。
+/// 【補足】例: `/tmp/out/a.png`（out は未作成）→ 祖先 `/tmp` を `/private/tmp` に解決し、
+/// `/private/tmp/out/a.png` を返す。`/tmp/../etc/x` のような `..` を含む要素は拒否される。
 fn canonical_proposed_path(raw: &str) -> Result<String, ToolResult> {
     let path = expanded_path(raw)?;
     if path.exists() {
@@ -2973,6 +3148,8 @@ fn canonical_proposed_path(raw: &str) -> Result<String, ToolResult> {
     }
     // Follow a symlinked ancestor: `exists()` above already resolved it, and
     // `canonicalize` below records its target in the approved identity.
+    // シンボリックリンクの祖先はたどる。上の exists() で既に解決されており、下の canonicalize が
+    // リンク先を承認済みの識別情報として記録する。
     let metadata = std::fs::metadata(existing)
         .map_err(|_| protected_scope_refusal("the output ancestor is unavailable"))?;
     if !metadata.is_dir() {
@@ -3038,6 +3215,19 @@ fn is_physical_desktop_action(tool: &str) -> bool {
 /// namespaced public session label contains, so it cannot be selected by
 /// passing a crafted `session` argument. Even a collision would only reach
 /// processes this same runtime scope launched.
+///
+/// ある呼び出しが終了させてよいプロセスを所有する「バケット」（区分）を決める。
+///
+/// セッションを宣言した呼び出しは起動したプロセスをそのセッションに結び付けるので、
+/// 同じランタイムを共有する並行エージェント同士が互いのプロセスを終了させることはできない。
+/// セッションなしの呼び出しにはそうした識別情報がない。そこで起動をランタイムスコープ単位で
+/// 区分けし、拒否メッセージが述べる保証（「この Cua ランタイムが起動したもの」）をそのまま守る。
+/// 以前のように所有権を記録しないと、セッションなしの launch_app の後の kill_app が
+/// 標準モードでは永久に拒否されてしまっていた。
+///
+/// バケットはセッションと同じ名前空間の形をとるが、名前に NUL 文字を含む。名前空間付きの
+/// 公開セッションラベルには NUL が入らないので、細工した session 引数で選ぶことはできない。
+/// 万一衝突しても、届くのは同じランタイムスコープが起動したプロセスだけ。
 fn process_ownership_key(runtime_session: Option<&str>, runtime_prefix: &str) -> String {
     match runtime_session {
         Some(session) => session.to_owned(),
@@ -3099,6 +3289,12 @@ fn namespace_runtime_args(
     // the trusted ownership key here, after authorization, so recording and
     // every other session-owned resource use the same runtime-private identity
     // regardless of which adapter invoked the registry.
+    //
+    // レジストリは、すべての通信経路と SDK の直接呼び出しが共通に通る最初の境界。
+    // 通信アダプターが既に `_session_id` を注入している場合もあるが、ランタイムの直接呼び出しは
+    // 公開の `session` フィールドしか持たない。そこで認可の後にここで信頼できる所有キーを作り、
+    // どのアダプターから呼ばれても、記録などセッション所有のリソースがすべて同じ
+    // ランタイム内部の識別情報を使うようにする。
     if !arguments.contains_key("_session_id") {
         if let Some(session) = arguments
             .get("session")
@@ -3225,6 +3421,9 @@ fn restore_public_runtime_value(value: &mut Value, runtime_prefix: &str) -> bool
     }
 }
 
+// 【補足】runtime_isolation_tests: task_local の値（AX 準備待ちの期限など）がタスク単位で
+// 分離され、spawn_blocking のワーカースレッドには自動で伝わらない（明示的に渡す必要がある）
+// ことを検証するテスト群。
 #[cfg(test)]
 mod runtime_isolation_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4772,6 +4971,9 @@ resources:
         // A call without a public label now receives the runtime's implicit
         // lifecycle identity, so launch provenance and the matching kill_app
         // resolve through that stable private bucket.
+        // 公開ラベルのない呼び出しにもランタイムの暗黙のライフサイクル識別情報が付くようになったので、
+        // 起動の出自と対応する kill_app は、その安定した内部バケットを通して解決される。
+        // 【補足】終了前にプロセスの指紋（PID と起動時刻）を再確認することを検証する。
         let hits = Arc::new(AtomicUsize::new(0));
         let registry = attested_registry("kill_app", None, hits.clone(), false);
         let context = standard_context();
@@ -4875,6 +5077,8 @@ resources:
         // The anonymous bucket must not become a backdoor into another
         // agent's processes: a launch attributed to a session stays killable
         // only through that session.
+        // 匿名バケットが他のエージェントのプロセスへの抜け道になってはならない。
+        // セッションに帰属する起動は、そのセッション経由でしか終了できないことを確かめる。
         let hits = Arc::new(AtomicUsize::new(0));
         let registry = attested_registry("kill_app", None, hits.clone(), false);
         let context = standard_context();
@@ -4911,6 +5115,8 @@ resources:
         assert!(anonymous.starts_with(prefix));
         // A namespaced public session label is prefix + the caller's string;
         // the NUL keeps the anonymous bucket outside that space.
+        // 名前空間付きの公開セッションラベルは「接頭辞 + 呼び出し元の文字列」。
+        // NUL を含めることで匿名バケットをその空間の外に置いている。
         assert!(anonymous.contains('\u{0}'));
     }
 
@@ -5132,6 +5338,9 @@ resources:
     #[test]
     fn proposed_output_scope_resolves_a_symlinked_deepest_ancestor() {
         // Mirrors macOS `/tmp/x.png`, where `/tmp` links to `/private/tmp`.
+        // macOS の `/tmp/x.png`（`/tmp` は `/private/tmp` へのリンク）と同じ状況を再現する。
+        // 【補足】未作成のファイルでもリンク先の正規パスに解決され、承認前にファイルが
+        // 作られないこと（!proposed.exists()）を検証する。
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("private-tmp");
         std::fs::create_dir(&target).unwrap();
@@ -5150,6 +5359,7 @@ resources:
         );
         assert!(!proposed.exists());
         // The same file already existing was always resolved; both agree.
+        // ファイルが既に存在する場合は以前から解決できていた。両者の結果が一致することを確かめる。
         std::fs::write(target.join("x.png"), b"").unwrap();
         assert_eq!(
             canonical_proposed_path(proposed.to_str().unwrap()).unwrap(),
@@ -5851,7 +6061,7 @@ mod capability_tests {
         "set_value",
         "perform_secondary_action",
         // screen
-        // 画面。
+        // 画面に関するもの。
         "zoom",
         "get_screen_size",
         "get_desktop_state",
@@ -5940,7 +6150,7 @@ mod capability_tests {
         "input.keyboard.press",
         "input.delivery_mode",
         // screen
-        // 画面。
+        // 画面に関するもの。
         "screen.capture",
         "screen.capture.window",
         "screen.capture.region",
@@ -5979,12 +6189,12 @@ mod capability_tests {
         "window.frame.set",
         "window.debug_info",
         // permissions
-        // 権限。
+        // 権限に関するもの。
         "system.permissions.tcc",
         "system.permissions.tcc.accessibility",
         "system.permissions.tcc.screen_recording",
         // config
-        // 設定。
+        // 設定に関するもの。
         "system.config.read",
         "system.config.write",
         // sessions
@@ -6004,7 +6214,7 @@ mod capability_tests {
         "agent_cursor.set_theme",
         "agent_cursor.state",
         // recording
-        // 記録。
+        // 記録に関するもの。
         "recording.start",
         "recording.stop",
         "recording.state",
@@ -6470,6 +6680,10 @@ mod capability_tests {
         // is the bare per-char XSendEvent path, with no terminal
         // short-circuit). Freezing the token name here makes a
         // future-PR rename a hard test failure.
+        // 各プラットフォームに実装されたターミナル向けの代替経路は、機能として発見できなければならない。
+        // そうすれば利用側は type_text_chars（Linux 実装はターミナル判定のない 1 文字ずつの
+        // XSendEvent）より type_text を安心して選べる。ここでトークン名を固定しておくことで、
+        // 将来の PR で名前を変えるとテストが確実に失敗する。
         let caps = default_capabilities_for("type_text");
         let cap_strs: Vec<&str> = caps.iter().map(String::as_str).collect();
         assert!(
@@ -6488,6 +6702,9 @@ mod capability_tests {
         // Linux uses a per-character XSendEvent path that does not
         // route past the AT-SPI/value channel on terminals. Tightening
         // this gate prevents a future drive-by edit from over-claiming.
+        // 契約は意図的に狭くしてある。Linux の type_text_chars は 1 文字ずつ XSendEvent を送る経路で、
+        // ターミナルに対して AT-SPI／値設定の経路を迂回しない。ここを厳しく検査しておくことで、
+        // 将来の軽い修正で過大な機能を名乗ってしまうのを防ぐ。
         let caps = default_capabilities_for("type_text_chars");
         let cap_strs: Vec<&str> = caps.iter().map(String::as_str).collect();
         assert!(

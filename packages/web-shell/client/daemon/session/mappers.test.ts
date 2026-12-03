@@ -28,6 +28,20 @@ import {
 } from './mappers.js';
 import type { DaemonConnectionState } from './types.js';
 
+// 【補足】このファイルの役割: mappers.ts（daemon から届くイベント・REST 応答を、Web Shell の UI 状態
+// ＝ DaemonConnectionState などへ変換するマッパー群）のユニットテスト。
+// 主な検証対象:
+//   - モデル一覧・推論（reasoning）設定・スキル/スラッシュコマンドの変換
+//   - トークン使用量（コンテキスト使用率表示）の replay からの復元
+//   - updateConnectionFromDaemonEvent: daemon イベント 1 件で接続状態を更新する中心的なリデューサー。
+//     セッション名、Goal（長時間タスクの目標）、git ブランチ/ステータス、Plan モード、バックグラウンド実行、
+//     ワークフローモードなどの「古い/他ワークスペース由来/不正な」データで状態を巻き戻さないこと
+// daemon 側のバージョン差（古い daemon が送る旧形式・欠落フィールド）にも耐えることを多く確認している。
+// 純粋関数のテストなのでモックは使わず、イベントオブジェクトを手で組み立てて渡す。
+
+// 【補足】セッションのモデルカタログ（availableModels の _meta）に載っている詳細情報（認証方式・
+// ベースモデル・入力モダリティ・接続先 URL・API キーの環境変数名など）を UI のモデル情報へ漏れなく写す。
+// daemon 側の contextLimit は UI 側では contextWindow という名前に変わる点も確認している。
 it('preserves resolved model details from the session catalog', () => {
   const details = {
     authType: 'openai',
@@ -75,6 +89,10 @@ it('preserves resolved model details from the session catalog', () => {
   ]);
 });
 
+// 【補足】applySessionConfigContext: セッション設定（context）の応答を接続状態へ反映する。
+//   - availableModels: [] が明示されたら（catalog: true）モデル一覧を空にする（本当に空になったという情報）
+//   - availableModels が無い部分的な応答（catalog: false）なら、既存の一覧を保持する（情報が無いだけ）
+// どちらでも現在のモデルとコンテキストウィンドウは維持される。「空」と「欠落」を区別するのがポイント。
 it.each([false, true])(
   'respects an explicit empty catalog while retaining a partial snapshot (catalog: %s)',
   (hasCatalog) => {
@@ -101,6 +119,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】サブスクリプションからログアウトしたことで、modelId が空の model_switched イベントが届いた場合、
+// 現在のモデル選択とコンテキストウィンドウをクリアする（ログアウト後に古いモデルを表示し続けない）。
 it('clears an observer selection on an empty model switch after logout', () => {
   const after = applyEvent(
     {
@@ -119,6 +139,7 @@ it('clears an observer selection on an empty model switch after logout', () => {
   expect(after.contextWindow).toBeUndefined();
 });
 
+// 【補足】ヘルパー: スラッシュコマンド・スキル一覧の更新イベント（available_commands_update）を作る。
 function availableCommandsEvent(
   availableCommands: Array<Record<string, unknown>>,
   availableSkills: string[],
@@ -137,6 +158,9 @@ function availableCommandsEvent(
   } as DaemonEvent;
 }
 
+// 【補足】ヘルパー: updateConnectionFromDaemonEvent は React の setState 形式（値または
+// 「前の値 → 次の値」の関数）で更新を通知するので、それを受け取って次の状態を計算し返す。
+// React を使わずにリデューサーの結果だけを検証するための小さなアダプター。
 function applyEvent(
   current: DaemonConnectionState,
   event: DaemonEvent,
@@ -148,6 +172,7 @@ function applyEvent(
   return next;
 }
 
+// 【補足】ヘルパー: エージェント応答の断片（agent_message_chunk）に、トークン使用量 _meta.usage を付けたイベントを作る。
 function usageEvent(
   id: number,
   usage: Record<string, unknown>,
@@ -167,6 +192,7 @@ function usageEvent(
   };
 }
 
+// 【補足】ターン完了イベント（使用量を持たないイベントの例として使う）。
 const turnComplete: DaemonEvent = {
   id: 99,
   v: 1,
@@ -174,7 +200,10 @@ const turnComplete: DaemonEvent = {
   data: { stopReason: 'end_turn' },
 };
 
+// 【補足】セッション名（displayName）と、その名前の由来 titleSource（'manual' = ユーザーが手動で付けた等）の扱い。
+// 由来が手動なら自動タイトル生成で上書きしない、といった判断に使われるため、正しく保持・破棄されることを確認する。
 describe('session title metadata', () => {
+  // 【補足】手動リネームのイベントで、名前と由来 'manual' が両方記録される。
   it('keeps manual provenance with a renamed session', () => {
     expect(
       applyEvent(
@@ -196,6 +225,8 @@ describe('session title metadata', () => {
     });
   });
 
+  // 【補足】PR（プルリクエスト）の紐づけ時に、名前は同じで titleSource を含まないイベントが届いても、
+  // 名前が変わっていないので 'manual' の由来を消さない。
   it('keeps manual provenance when a pr-only event echoes the same name', () => {
     const renamed = applyEvent(
       { status: 'connected' },
@@ -221,6 +252,8 @@ describe('session title metadata', () => {
         type: 'session_metadata_updated',
         // The bridge's pr-binding publish echoes the name without a
         // provenance: binding a PR must not wipe the manual title.
+        // ブリッジが PR 紐づけ時に送る通知は、由来（provenance）を付けずに名前だけを繰り返す。
+        // PR を紐づけただけで手動タイトルの由来を消してはならない。
         data: {
           sessionId: 'session-1',
           displayName: 'Bug hunt',
@@ -238,6 +271,7 @@ describe('session title metadata', () => {
     });
   });
 
+  // 【補足】逆に、由来を含まないイベントで名前自体が変わった場合は、手動の由来はもう当てはまらないので破棄する。
   it('drops provenance when an unstamped event changes the name', () => {
     const renamed = applyEvent(
       { status: 'connected' },
@@ -263,7 +297,13 @@ describe('session title metadata', () => {
   });
 });
 
+// 【補足】mapReasoningControls: ACP の設定項目（configOptions）のうち 'reasoning_effort'（推論＝思考の強さ）を、
+// UI の推論コントロール（ON/OFF と強さの選択肢）に変換する。'none' は推論 OFF、'default' はプロバイダー既定。
+// _meta['qwenCode/reasoning'] には daemon からの追加情報（既定の強さ、有効化時に送る値、有効化可否など）が入る。
 describe('mapReasoningControls', () => {
+  // 【補足】enableValue（推論を ON にするとき送る値）は 'default' のときだけ採用し、それ以外（'max'・null・
+  // false・undefined）は捨てる。未知の値をそのまま送り返して daemon 側で不正な設定にしないため。
+  // 現在値 'none' なので enabled は false、表示上の強さは既定値 'medium'。
   it.each(['default', 'max', null, false, undefined])(
     'accepts only the explicit reset enable value %j',
     (enableValue) => {
@@ -287,6 +327,8 @@ describe('mapReasoningControls', () => {
     },
   );
 
+  // 【補足】canEnable は「明示的な false」のときだけ結果に残す（文字列 'false' や null は無視）。
+  // 段階的な強さを選べるモデル（toggleOnly: false）でも ON/OFF だけのモデル（toggleOnly: true）でも同じ。
   it.each([false, true, 'false', null, undefined])(
     'preserves only an explicit cannot-enable capability %j for tiered and toggle-only controls',
     (canEnable) => {
@@ -311,6 +353,7 @@ describe('mapReasoningControls', () => {
     },
   );
 
+  // 【補足】toggleOnly のモデルは強さを選べないので、efforts は空配列（UI は ON/OFF スイッチだけを出す）。
   it('maps toggle-only reasoning without exposing an effort list', () => {
     expect(
       mapReasoningControls([
@@ -330,6 +373,8 @@ describe('mapReasoningControls', () => {
     });
   });
 
+  // 【補足】思考が必須（thinkingMandatory）のモデルは選択肢に 'none' が無い。そこへ勝手に
+  // 「Thinking off」を作らず、canDisable: false（OFF にできない）として返す。
   it('maps mandatory reasoning without inventing Thinking off', () => {
     expect(
       mapReasoningControls([
@@ -354,6 +399,8 @@ describe('mapReasoningControls', () => {
     });
   });
 
+  // 【補足】daemon が現在値 'default' を返したら、それをそのまま強さとして表示する。以前に選んでいた強さ
+  // （休眠中の値）を UI 側で勝手に復元しない。efforts は 'none' と 'default' を除いた選択肢。
   it('does not restore a dormant effort when the daemon confirms default', () => {
     expect(
       mapReasoningControls([
@@ -376,6 +423,8 @@ describe('mapReasoningControls', () => {
   });
 });
 
+// 【補足】mapProviderStatus: ワークスペースのモデルプロバイダー状態（モデル選択メニューの元データ）の変換。
+// 各モデルの configOptions から「そのモデルを選んだらどんな推論設定になるか」のプレビューを作る。
 describe('mapProviderStatus reasoning preview', () => {
   it('maps a valid preview onto its model entry', () => {
     const result = mapProviderStatus(
@@ -428,6 +477,8 @@ describe('mapProviderStatus reasoning preview', () => {
       ],
     },
   ])('ignores $name preview', ({ configOptions }) => {
+    // 【補足】configOptions が無い・空・'none' を含まない・現在値が選択肢に無い、のいずれでもプレビューを付けない。
+    // テスト名の $name は、each に渡したオブジェクトの name プロパティで置き換えられる。
     const result = mapProviderStatus(
       workspaceProvidersWithConfigOptions(configOptions),
     );
@@ -435,6 +486,7 @@ describe('mapProviderStatus reasoning preview', () => {
   });
 });
 
+// 【補足】ヘルパー: プロバイダー 1 つ・モデル 1 つのワークスペース状態を作る。configOptions を渡したときだけ付与する。
 function workspaceProvidersWithConfigOptions(
   configOptions: unknown[] | undefined,
 ): DaemonWorkspaceProvidersStatus {
@@ -464,11 +516,15 @@ function workspaceProvidersWithConfigOptions(
   };
 }
 
+// 【補足】getReplayTokenCount / getReplayTokenUsage: セッションを開き直したとき、再生（replay）したイベント列から
+// 直近のトークン使用量を復元する。UI のコンテキスト使用率（あと何トークン入るか）表示に使う。
+// 使用量はエージェント応答イベントの _meta.usage に載っている。
 describe('getReplayTokenCount', () => {
   it('returns undefined for an empty array', () => {
     expect(getReplayTokenCount([])).toBeUndefined();
   });
 
+  // 【補足】使用量を持つイベントが 1 つも無ければ undefined（0 と区別して「不明」を表す）。
   it('returns undefined when no event carries usage', () => {
     const plainChunk: DaemonEvent = {
       id: 1,
@@ -484,6 +540,7 @@ describe('getReplayTokenCount', () => {
     expect(getReplayTokenCount([plainChunk, turnComplete])).toBeUndefined();
   });
 
+  // 【補足】使用量はターンごとに増えていくので、最後に記録された値（23,000）を採用する。
   it('returns the latest usage, not the first', () => {
     expect(
       getReplayTokenCount([
@@ -495,6 +552,10 @@ describe('getReplayTokenCount', () => {
     ).toBe(23_000);
   });
 
+  // 【補足】2 つの形式と、サブエージェントの扱いを確認する:
+  //   - id 2: data.update で包まれていない「フラット」な旧形式で永続化された使用量も読める
+  //   - id 3: parentToolCallId を持つ＝サブエージェント内部の応答。メインの会話のコンテキスト使用量とは
+  //     無関係なので、より新しくても無視する
   it('restores flat persisted usage and ignores newer subagent usage', () => {
     const usage = { inputTokens: 23_000, totalTokens: 25_000 };
     const events: DaemonEvent[] = [
@@ -528,6 +589,8 @@ describe('getReplayTokenCount', () => {
     expect(getReplayTokenCount(events)).toBe(23_000);
   });
 
+  // 【補足】getReplayTokenUsage は数値 1 つではなく、キャッシュ読み込み・入力・出力・思考・合計の内訳を返す。
+  // 値 0 も「有効な最新値」として採用される（cachedReadTokens: 0 など）。
   it('returns the latest structured usage fields', () => {
     expect(
       getReplayTokenUsage([
@@ -556,6 +619,7 @@ describe('getReplayTokenCount', () => {
     });
   });
 
+  // 【補足】コンテキストの占有量としては入力トークン数が最も正確なので優先し、無ければ合計トークン数で代用する。
   it('prefers inputTokens over totalTokens and falls back to totalTokens', () => {
     expect(
       getReplayTokenCount([
@@ -567,6 +631,7 @@ describe('getReplayTokenCount', () => {
     );
   });
 
+  // 【補足】0 や数値でない値は壊れたデータとみなして無視し、それ以前の正しい値（5,000）を返す。
   it('ignores non-positive and non-numeric usage values', () => {
     expect(
       getReplayTokenCount([
@@ -577,6 +642,7 @@ describe('getReplayTokenCount', () => {
     ).toBe(5_000);
   });
 
+  // 【補足】data が null の不正なイベントがあっても、例外にせず他のイベントの走査を続ける。
   it('skips events with non-record payloads and keeps scanning', () => {
     const nullData = {
       id: 2,
@@ -589,6 +655,8 @@ describe('getReplayTokenCount', () => {
     ).toBe(500);
   });
 
+  // 【補足】data を読むと例外を投げる（Object.defineProperty で getter を仕込んだ）異常なイベントでも、
+  // 1 件の不良データで使用量の復元全体が失敗しないことを確認する。
   it('skips events whose payload getter throws and keeps scanning', () => {
     const throwing = {
       id: 2,
@@ -606,11 +674,16 @@ describe('getReplayTokenCount', () => {
   });
 });
 
+// 【補足】mapWorkspaceSkills: ワークスペースのスキル（SKILL.md で定義される再利用可能な手順書）一覧を、
+// 入力欄のスラッシュコマンド補完（/review など）用のコマンド情報に変換する。
 describe('mapWorkspaceSkills', () => {
   it('returns empty commands and skills for undefined status', () => {
     expect(mapWorkspaceSkills(undefined)).toEqual({ commands: [], skills: [] });
   });
 
+  // 【補足】status が 'disabled'（設定で無効化）のスキルは除外する。argumentHint（引数のヒント）は
+  // ACP のコマンド形式 input.hint に写し、ヒントが無ければ input: null。_meta.source: 'skill' で
+  // 通常のコマンドと区別できるようにする。
   it('maps workspace skills into skill slash commands', () => {
     const status: DaemonWorkspaceSkillsStatus = {
       v: 1,
@@ -674,7 +747,13 @@ describe('mapWorkspaceSkills', () => {
   });
 });
 
+// 【補足】updateConnectionFromDaemonEvent: daemon イベント 1 件で接続状態（DaemonConnectionState）を更新する。
+// 前半は Goal（/goal コマンドで設定する長期目標。エージェントが複数ターンにわたって追いかける）の状態管理。
+// Goal のスナップショットはイベントや REST の読み込みで届くが、ネットワーク上で順序が入れ替わることがあるため、
+// goalId（目標の識別子）・revision（改訂番号）・updatedAt（更新時刻）・clearedGoal（削除の記録＝tombstone）を
+// 使って「古い情報で新しい状態を巻き戻さない」ことを細かく検証している。
 describe('updateConnectionFromDaemonEvent', () => {
+  // 【補足】応答イベントの _meta.goalState で Goal が設定され、goal: null のスナップショットで消えること。
   it('updates and clears the authoritative Goal snapshot', () => {
     const goal = {
       goalId: 'goal-1',
@@ -725,6 +804,8 @@ describe('updateConnectionFromDaemonEvent', () => {
     });
   });
 
+  // 【補足】同じ goalId で revision 7 を持っているところへ revision 6 のフレームが遅れて届いても無視する。
+  // 結果が同じオブジェクト参照（toBe）であることで、状態が一切変わらない（React の再描画も起きない）ことを確認。
   it('does not regress the same Goal to an older revision', () => {
     const goal = {
       goalId: 'goal-1',
@@ -762,6 +843,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next.goalState).toBe(current.goalState);
   });
 
+  // 【補足】revision が同じなら updatedAt で新旧を判定する（20 < 30 なので新着は古い）。
   it('orders equal-revision Goal snapshots by updatedAt', () => {
     const current = {
       v: 2 as const,
@@ -787,9 +869,13 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(selectGoalState(current, stale)).toBe(current);
   });
 
+  // 【補足】「bare-null」= 削除記録（clearedGoal）を伴わない goal: null の読み込み結果。
   it('holds a bare-null Goal read back from the Goal it never observed', () => {
     // The stamp is what separates "the daemon cleared the goal I read" from
     // "the daemon answered before the goal I now hold existed".
+    // 「daemon が、自分が読んだ Goal を消した」のか、「今持っている Goal ができる前に daemon が答えた」のかを
+    // 区別するのが、読み込み開始時の記録（stamp）である。
+    // 【補足】selectGoalStateFromRead の第 3 引数がその stamp で、「REST で読み込みを始めた時点で手元にあった goalId」。
     const created = {
       v: 2 as const,
       activity: 'running' as const,
@@ -808,17 +894,21 @@ describe('updateConnectionFromDaemonEvent', () => {
     const bareNull = { v: 2 as const, goal: null, activity: 'idle' as const };
 
     // Issued while goal-less: cannot clear the goal that landed meanwhile...
+    // Goal が無い時点で発行した読み込みは、その間に到着した Goal を消せない……
     expect(selectGoalStateFromRead(created, bareNull, undefined)).toBe(created);
     // ...and leaves no tombstone, so the goal's own later frames still apply.
+    // ……そして削除の記録（tombstone）も残さないので、その Goal 自身の後続フレームは引き続き適用される。
     expect(selectGoalState(created, { ...created, activity: 'idle' })).toEqual({
       ...created,
       activity: 'idle',
     });
     // Issued while holding this goal: the clear is authoritative.
+    // この Goal を持っている間に発行した読み込みなら、削除は正しい（信頼できる）。
     expect(
       selectGoalStateFromRead(created, bareNull, 'goal-new').goal,
     ).toBeNull();
     // A tombstoned clear is authoritative whatever the read observed.
+    // 削除の記録（clearedGoal）付きの削除は、読み込み時に何を見ていたかに関係なく正しい。
     expect(
       selectGoalStateFromRead(
         created,
@@ -831,6 +921,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     ).toBeNull();
   });
 
+  // 【補足】Goal を削除した後に、削除前の古いスナップショットが届いても Goal を復活させない。
   it('does not resurrect a cleared Goal from a stale snapshot', () => {
     const active = {
       v: 2 as const,
@@ -860,6 +951,9 @@ describe('updateConnectionFromDaemonEvent', () => {
     // A replacement mints a new goalId and `goal-runtime` sends no
     // `clearedGoal` tombstone for it, so the replaced goal's ordering identity
     // is the only thing that can reject its late frames.
+    // 置き換え（replacement）では新しい goalId が発行され、`goal-runtime` はそれに対して `clearedGoal` の
+    // 削除記録を送らない。そのため、置き換えられた Goal の遅れて届くフレームを拒否できる手がかりは、
+    // 置き換えられた Goal の順序情報（goalId・revision・updatedAt）しかない。
     const replaced = {
       v: 2 as const,
       activity: 'running' as const,
@@ -896,6 +990,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(selectGoalState(current, replaced)).toBe(current);
   });
 
+  // 【補足】a → b → c と 2 回置き換えた後も、a・b どちらの古いフレームも拒否し続ける（台帳が引き継がれる）。
   it('keeps rejecting a replaced Goal across further replacements', () => {
     const first = {
       v: 2 as const,
@@ -939,6 +1034,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(selectGoalState(current, second)).toBe(current);
   });
 
+  // 【補足】goal-1 を削除 → goal-2 が開始、の後に goal-1 の古いフレームが届いても復活させない。
   it('does not resurrect a cleared Goal after a new Goal starts', () => {
     const active = {
       v: 2 as const,
@@ -973,9 +1069,13 @@ describe('updateConnectionFromDaemonEvent', () => {
 
     // The cleared goal's identity survives the new goal, so a frame the daemon
     // emitted before the clear cannot come back over it.
+    // 削除された Goal の識別情報は新しい Goal が始まっても残るので、daemon が削除前に送ったフレームが
+    // 後から届いても上書きできない。
     expect(selectGoalState(next, active)).toBe(next);
   });
 
+  // 【補足】ただし置き換えられた Goal（goal-a）でも、daemon が revision を進めた（4 → 5）新しいフレームを
+  // 送ってきたら、それは本当に再開されたものなので受け入れる（永久に拒否するわけではない）。
   it('accepts a superseded Goal again when the daemon advances its revision', () => {
     const first = {
       v: 2 as const,
@@ -1011,6 +1111,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(selectGoalState(current, revived)).toBe(revived);
   });
 
+  // 【補足】別の Goal（goal-g）を対象とした削除記録が遅れて届いても、現在の置き換え後の Goal（goal-h）は消さない。
   it('does not apply a delayed clear tombstone to a replacement Goal', () => {
     const replacement = {
       v: 2 as const,

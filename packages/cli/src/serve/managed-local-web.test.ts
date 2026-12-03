@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-local-web.ts の単体テスト。このモジュールは WebShell を配信する
+// ゲートウェイ（Express、いわゆるフロントドア）から、ループバック上の Java 製コントロールプレーンへ
+// API リクエストとターミナル用 WebSocket を中継（リバースプロキシ）する。
+// ブラウザーは Java に直接アクセスせず、ゲートウェイがテナント/アクター情報と HMAC 署名を付け直して転送する。
+// テストでは本物の Java の代わりに Node の http サーバー（java 変数）を立て、受け取ったリクエストを calls に記録する。
+// 主な観点: 署名の互換性、ブラウザー由来の身元・秘密ヘッダーの除去、許可パスの限定、Origin/Host 検査
+// （DNS リバインディング対策）、本文サイズ上限、SSE ストリーミングと切断伝播、WebSocket の後片付け。
 import { createHash, createHmac } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
@@ -20,11 +27,16 @@ import {
   mountManagedLocalWeb,
 } from './managed-local-web.js';
 
+// 【補足】HMAC 署名用のテスト鍵（32 文字）。
 const SIGNING_KEY = '0123456789abcdef0123456789abcdef';
 
+// 【補足】署名ヘッダー生成関数（signedManagedHeaders）のテスト。
 describe('signedManagedHeaders', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】検証内容: Java 側の署名検証と同じ計算になること。日本語・中国語などの生 UTF-8 本文、
+  // エンコード済みクエリ（%2F や +）、冪等性キー（Idempotency-Key）を含めても、期待どおりの署名値になる。
+  // Date.now を固定して時刻依存を無くし、既知の正解値（Java 実装と突き合わせた値【推測】）と比較している。
   it('matches the Java signature over raw UTF-8, encoded query and idempotency key', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
     expect(
@@ -48,6 +60,7 @@ describe('signedManagedHeaders', () => {
   });
 });
 
+// 【補足】フロントドア全体（createServeApp に managedLocalWeb を組み込んだもの）の統合寄りテスト。
 describe('Managed local front door', () => {
   let directory: string;
   let java: ReturnType<typeof createServer>;
@@ -61,6 +74,11 @@ describe('Managed local front door', () => {
   }> = [];
   let javaUrl: string;
 
+  // 【補足】各テストの前準備:
+  // 1. 一時ディレクトリに WebShell の index.html と静的アセットを置く
+  // 2. 偽の Java サーバーを 127.0.0.1 のランダムポートで起動（受信内容を calls に記録し、handler で応答）
+  // 3. createServeApp で Bearer 認証必須のフロントドアを作り、別のランダムポートで起動する
+  // port は listen 後に決まるため、`() => port` という関数で遅延して参照させている。
   beforeEach(async () => {
     calls.length = 0;
     directory = await mkdtemp(path.join(tmpdir(), 'qwen-managed-web-'));
@@ -121,6 +139,7 @@ describe('Managed local front door', () => {
     };
   });
 
+  // 【補足】フロントドアの中継設定。modelPresets は Web UI に提示するモデルの選択肢。
   function options() {
     return {
       javaUrl,
@@ -133,6 +152,7 @@ describe('Managed local front door', () => {
     };
   }
 
+  // 【補足】ブラウザー用トークンを付けてフロントドアへリクエストするヘルパー。
   function get(url: string, init?: RequestInit) {
     return fetch(`${web!.url}${url}`, {
       ...init,
@@ -148,6 +168,9 @@ describe('Managed local front door', () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  // 【補足】検証内容: 公開 HTML/アセットは認証なしで配信されるが、HTML にはマネージドモードの目印 meta タグだけを入れ、
+  // トークンや署名鍵を含めない。クエリ（daemon=, fanout=）で外部 URL を指定されても CSP（Content-Security-Policy）に
+  // 反映せず同一オリジンのみに限定する。静的配信なので Java へは一切転送しない（calls が 0 件）。
   it('serves public compiled assets with only a Managed marker and same-origin CSP', async () => {
     const response = await fetch(
       `${web!.url}/?daemon=https://attacker.example&fanout=https://other.example`,
@@ -167,6 +190,8 @@ describe('Managed local front door', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // 【補足】検証内容: /managed/boot（起動オプション）と /capabilities は Bearer 認証が必須（無ければ 401）。
+  // 認証済みなら boot はキャッシュ禁止（no-store）で公開してよい設定だけを返す。どちらもゲートウェイ内で応答し Java へは転送しない。
   it('requires the front-door bearer for capabilities and public boot options', async () => {
     for (const url of ['/managed/boot', '/capabilities']) {
       const unauthenticated = await fetch(`${web!.url}${url}`);
@@ -187,6 +212,8 @@ describe('Managed local front door', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // 【補足】検証内容: QWEN_SERVE_ACP_HTTP=0 で ACP の WebSocket ディスパッチャーが無効な場合、
+  // 到達できないターミナル機能を宣伝するのではなく、アプリ作成時点でエラーにする。
   it('refuses an ACP-disabled configuration instead of advertising an unreachable terminal', () => {
     vi.stubEnv('QWEN_SERVE_ACP_HTTP', '0');
     try {
@@ -209,6 +236,12 @@ describe('Managed local front door', () => {
     }
   });
 
+  // 【補足】検証内容: 中継時の書き換え規則。
+  // - 本文のバイト列とクエリ文字列は 1 バイトも変えずに転送する（署名が本文ハッシュと生クエリに依存するため）
+  // - ブラウザーが送ったテナント/アクター/署名ヘッダーは信用せず、ゲートウェイの値（local / owner）と新しい署名に置き換える
+  // - Authorization・Cookie・Origin・内部トークン系ヘッダーは Java へ渡さない
+  // - Java からの set-cookie や内部トークン系の応答ヘッダーもブラウザーへ返さない
+  // 最後に、正規化文字列（canonical）を自前で組み立てて HMAC-SHA256 を計算し、署名が一致することを確認する。
   it('preserves exact raw bytes and query while replacing browser identity and private headers', async () => {
     handler = (_request, response) => {
       response.setHeader('content-type', 'application/json');
@@ -255,6 +288,8 @@ describe('Managed local front door', () => {
     );
   });
 
+  // 【補足】検証内容: /health や通常のセッション API（/session）は Java へ転送せずデーモン自身が処理し、
+  // 壊れた JSON には 400 を返す。
   it('keeps ordinary health reads and JSON request handling in the daemon', async () => {
     const response = await get('/health');
     expect(response.status).toBe(200);
@@ -268,6 +303,9 @@ describe('Managed local front door', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // 【補足】検証内容: 成果物（artifact）の本文取得は、厳密に一致するパスの GET/HEAD だけを Java へ中継し、
+  // 条件付き取得・範囲取得用のヘッダー（If-Match, Range）を保持する。
+  // それ以外（POST、余分なパス、一覧、内部 API、バージョン違い等）は 404 の JSON で拒否し、Java には届かない（calls は 2 件のみ）。
   it('allows only exact artifact content reads and preserves range validators', async () => {
     const target =
       '/v1/agents/sessions/session-1/artifacts/artifact-1/content?revision=abc';
@@ -302,6 +340,8 @@ describe('Managed local front door', () => {
     expect(calls).toHaveLength(2);
   });
 
+  // 【補足】検証内容: 他オリジン（Origin: attacker.example）や不正な Host ヘッダー（DNS リバインディング攻撃）からの
+  // リクエストは、正しいトークン付きでも 403 で拒否する。Host を任意に指定するため fetch ではなく http.request を使っている。
   it('rejects foreign browser origins and DNS-rebinding Host values', async () => {
     expect(
       (
@@ -331,6 +371,8 @@ describe('Managed local front door', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // 【補足】検証内容: 10 MiB を超える本文は 413 で拒否し、Idempotency-Key ヘッダーが複数あれば 400 で拒否する。
+  // どちらも Java に転送する前に弾く（署名対象が曖昧になる要求を通さない）。
   it('bounds signed bodies and refuses repeated idempotency headers before Java', async () => {
     const target = '/api/agent/web-shell/v1/sessions/create';
     const oversized = await get(target, {
@@ -360,6 +402,8 @@ describe('Managed local front door', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // 【補足】検証内容: SSE（Server-Sent Events、text/event-stream）の応答は完了を待たずに逐次ブラウザーへ流し、
+  // ブラウザーが切断（AbortController.abort）したら Java 側の接続も閉じる（無駄な処理を残さない）。
   it('streams SSE before completion and cancels Java when the browser disconnects', async () => {
     let disconnected = false;
     handler = (_request, response) => {
@@ -384,6 +428,9 @@ describe('Managed local front door', () => {
     await vi.waitFor(() => expect(disconnected).toBe(true));
   });
 
+  // 【補足】検証内容: ターミナル用 WebSocket の upgrade 要求を Java が 401 で拒否し続けても、
+  // 接続ごとのリスナーやソケットが溜まらない（MaxListenersExceededWarning が出ず、tracked が空に戻る）こと。
+  // 12 回繰り返すのは、Node の既定のリスナー上限（10）を超えたらリークが警告として表面化するため。
   it('closes repeated keep-alive 401 responses without leaking upstream listeners', async () => {
     handler = (_request, response) => {
       response.setHeader('Connection', 'keep-alive');
@@ -449,6 +496,8 @@ describe('Managed local front door', () => {
     }
   });
 
+  // 【補足】検証内容: 中継先の javaUrl がループバック（127.0.0.1 等）でなければ設定時点で拒否する。
+  // 署名済みリクエストを外部ホストへ送ってしまうことを防ぐ。
   it('refuses non-loopback Java targets', () => {
     expect(() =>
       mountManagedLocalWeb(express(), {

@@ -25,6 +25,14 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 import java.util.Locale;
 
+// 【補足】このファイルの役割: Workspace（エージェントが作業するディレクトリ／リポジトリの
+// 登録単位）の一覧・取得・作成・ディレクトリ探索を提供する REST コントローラー。
+// 2 系統の API を同じサービス（WorkspaceDiscoveryService / WorkspaceCreationStore）で提供する:
+// - 公開 API: GET /v1/agents/workspaces...（JSON キーは snake_case、"object" フィールド付きの
+//   OpenAI 風レスポンス形式）
+// - Web Shell 用 API: POST /api/agent/web-shell/v1/workspaces/...（camelCase、機能フラグ多め）
+// どの API も利用者（actorId）必須で、本人が使える Workspace だけを返す。
+// レスポンスは状態が変わりやすいので Cache-Control: no-store を付けて返す（noStore()）。
 @RestController
 public class WorkspaceDiscoveryController {
     private final WorkspaceDiscoveryService service;
@@ -40,6 +48,9 @@ public class WorkspaceDiscoveryController {
         this.artifacts = artifacts;
     }
 
+    // 【補足】公開 API の一覧。defaultWorkspace（既定の Workspace）があれば別枠で返す。
+    // capabilities は「Workspace をセッションに紐づけられる（true）」「Workspace コンテキストは
+    // 未対応（false）」という固定の機能宣言。
     @GetMapping("/v1/agents/workspaces")
     public ResponseEntity<PublicPage> publicList(TenantContext tenant,
             @RequestParam(required = false) String cursor,
@@ -61,6 +72,9 @@ public class WorkspaceDiscoveryController {
                 tenant.requireActorId(), workspaceId)));
     }
 
+    // 【補足】Web Shell 用の一覧。capabilities は Web Shell の UI 表示を切り替えるための機能フラグで、
+    // Workspace 作成・ディレクトリ選択・ローカルディレクトリ取り込みは WorkspaceCreationStore の設定、
+    // 成果物ライブラリ（artifact library）は設定で有効かつ保存先が対応している場合だけ true になる。
     @PostMapping("/api/agent/web-shell/v1/workspaces/query")
     public ResponseEntity<WebShellPage> webShellList(TenantContext tenant,
             @RequestBody QueryRequest request) {
@@ -82,6 +96,9 @@ public class WorkspaceDiscoveryController {
                 tenant.requireActorId(), request.workspaceId())));
     }
 
+    // 【補足】Workspace の新規作成。作成元は (a) 既存 Workspace の一部ディレクトリ
+    // （sourceWorkspaceId + cwdRelative）か (b) サーバー上のローカルパス（localPath）。
+    // idempotencyKey により、同じ作成要求を再送しても重複作成しない。
     @PostMapping("/api/agent/web-shell/v1/workspaces/create")
     public ResponseEntity<WorkspaceSummary> webShellCreate(TenantContext tenant,
             @Valid @RequestBody CreateRequest request) {
@@ -93,6 +110,9 @@ public class WorkspaceDiscoveryController {
     @PostMapping("/api/agent/web-shell/v1/workspaces/directories/query")
     public ResponseEntity<WorkspaceCreationStore.DirectoryPage> webShellDirectories(TenantContext tenant,
             @Valid @RequestBody DirectoryRequest request) {
+        // 【補足】Workspace 作成画面のディレクトリ選択用。2 つのモードは排他:
+        // 1. localPath 指定 → サーバーのローカルディレクトリを列挙（他の指定と併用不可）
+        // 2. workspaceId + cwdRelative 指定 → 既存 Workspace 内のサブディレクトリを列挙
         String actor = tenant.requireActorId();
         if (request.localPath() != null) {
             if (request.workspaceId() != null || request.cwdRelative() != null) {
@@ -111,6 +131,9 @@ public class WorkspaceDiscoveryController {
                 request.workspaceId(), request.cwdRelative()));
     }
 
+    // 【補足】@JsonAnySetter は「record に定義されていない JSON キー」を受け取るフック。
+    // ここで例外を投げることで、未知のフィールド（タイプミスや未対応オプション）を
+    // 黙って無視せず 400 系エラーとして拒否する（厳格な入力検証）。
     public record CreateRequest(@NotBlank String displayName, @NotBlank String idempotencyKey,
             String sourceWorkspaceId, String cwdRelative, String localPath) {
         @JsonAnySetter
@@ -126,6 +149,8 @@ public class WorkspaceDiscoveryController {
         }
     }
 
+    // 【補足】内部の WorkspaceSummary を各 API のレスポンス形式に変換する。
+    // どちらも state（列挙値の大文字名）を小文字に揃えて返す。
     private static PublicItem publicItem(WorkspaceSummary item) {
         return new PublicItem(item.workspaceId(), "agent.workspace",
                 item.displayName(),
@@ -150,6 +175,9 @@ public class WorkspaceDiscoveryController {
     public record GetRequest(@NotBlank String workspaceId) {
     }
 
+    // 【補足】Web Shell に通知する機能フラグ。引数の少ないコンストラクタ群は、
+    // 後から追加されたフラグを false で埋める後方互換用のオーバーロード（既存の呼び出し元・
+    // テストを変えずに済むようにしている）。
     public record WebShellCapabilities(boolean workspaceBinding,
             boolean workspaceContext, boolean workspaceCreation, boolean approvalModeSelection,
             boolean workspaceDirectorySelection, boolean localDirectoryImport,
@@ -181,6 +209,7 @@ public class WorkspaceDiscoveryController {
             String nextCursor, WebShellCapabilities capabilities) {
     }
 
+    // 【補足】以下は公開 API 用の型。@JsonProperty で JSON キーを snake_case に変えている。
     public record PublicCapabilities(
             @JsonProperty("workspace_binding") boolean workspaceBinding,
             @JsonProperty("workspace_context") boolean workspaceContext) {
