@@ -38,6 +38,7 @@ describe('canonicalizeWorkspace inside a POSIX container sandbox (#7139)', () =>
     vi.unstubAllEnvs();
   });
 
+  // 【補足】コンテナサンドボックス内では、Windows 形式のパスがバインドマウント先へ変換されることを確認する。
   it.skipIf(process.platform === 'win32')(
     'resolves a Windows-shaped workspace to its bind-mount location',
     () => {
@@ -53,6 +54,7 @@ describe('canonicalizeWorkspace inside a POSIX container sandbox (#7139)', () =>
     },
   );
 
+  // 【補足】サンドボックス外では変換せず、従来どおり cwd 相対で解決されることを確認する。
   it.skipIf(process.platform === 'win32')(
     'keeps Windows-shaped input untouched outside a sandbox',
     () => {

@@ -10,8 +10,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: 2 つの安全性・期限の性質を検証する。
+//   1. src/bridge/socket-path.ts の prepareSocketDirectory(): ソケットの親ディレクトリを作る瞬間に、
+//      別の誰かが先回りして危険なディレクトリ（他人所有・公開パーミッション）を作った場合（競合状態）でも拒否する
+//   2. transport/chrome-extension-transport.ts のリクエスト期限: 通常のブリッジ要求は 30 秒、
+//      CDP コマンド（cdp.send）は CDP_REQUEST_TIMEOUT_MS（120 秒の操作上限より長い）で期限切れになる
+// prepareSocketDirectory は native-host/index.ts や discovery.ts から、トランスポートは SDK 本体から使われる。
+
 // A scripted lstat returns the directory seen after mkdir, including a
 // concurrent creator that supplied unsafe ownership or permissions.
+//
+// 日本語
+// 台本どおりに振る舞う lstat モックで、mkdir の後に見えるディレクトリを返す。
+// これには、安全でない所有者やパーミッションでディレクトリを作った並行の作成者（競合相手）も含まれる。
 const lstatMock = vi.hoisted(() => vi.fn());
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -22,6 +33,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 // ones do not exist in the VM realm the recovery path runs in), so
 // vi.useFakeTimers() cannot see them; this mock records each request timer
 // with its budget instead.
+//
+// 日本語
+// トランスポートはタイマーを意図的に node:timers から import している（回復処理が動く VM レルムには
+// グローバルのタイマーが存在しないため）。そのため vi.useFakeTimers() ではそれらを捕捉できない。
+// 代わりにこのモックが、リクエストごとのタイマーをその持ち時間（ms）とともに記録する。
+// 【補足】fire(ms) は指定した持ち時間のタイマーだけを即座に発火させ、期限切れを任意の順序で再現する。
+// unref() はプロセス終了を妨げないための Node タイマーの API で、モックでは自分自身を返すだけ。
 const requestTimers = vi.hoisted(() => {
   interface Handle {
     callback: () => void;
@@ -94,9 +112,12 @@ afterEach(async () => {
   requestTimers.reset();
 });
 
+// 【補足】現在のユーザーの uid。Windows には process.getuid が無いので undefined になり、該当テストは skip する。
 const owner =
   typeof process.getuid === 'function' ? process.getuid() : undefined;
 
+// 【補足】lstat の戻り値（fs.Stats）を偽装する最小オブジェクト。0o040000 は「ディレクトリ」を表す
+// ファイル種別ビット（S_IFDIR）で、下位ビットにパーミッションを合成する。
 function directoryInfo(uid: number, mode: number) {
   return {
     isDirectory: () => true,
@@ -106,7 +127,9 @@ function directoryInfo(uid: number, mode: number) {
   };
 }
 
+// 【補足】mkdir 直後の lstat で leaf ディレクトリが危険な状態に見えるよう仕込み、拒否されることを確認する。
 describe('prepareSocketDirectory creation checks', () => {
+  // 【補足】本人所有でもパーミッションが 0755（他人が中を見られる）なら拒否すること。
   it.skipIf(process.platform === 'win32' || owner === undefined)(
     'rejects a permissive directory that appears during creation',
     async () => {
@@ -125,6 +148,7 @@ describe('prepareSocketDirectory creation checks', () => {
     },
   );
 
+  // 【補足】パーミッションが 0700 でも所有者が別ユーザー（uid+1）なら拒否すること。
   it.skipIf(process.platform === 'win32' || owner === undefined)(
     'rejects a foreign-owned directory that appears during creation',
     async () => {
@@ -144,6 +168,12 @@ describe('prepareSocketDirectory creation checks', () => {
   );
 });
 
+// 【補足】リクエスト期限の振り分けを検証する。手順:
+//   1. 偽の Host（client.hello に hello を返すだけのサーバー）を立て、本物のトランスポートを接続
+//   2. cdp.send と ping を同時に発行し、30 秒と CDP_REQUEST_TIMEOUT_MS の 2 種類のタイマーが登録されるのを待つ
+//   3. 30 秒タイマーだけ発火 → ping だけが OPERATION_TIMEOUT になり、cdp.send はまだ未決着
+//   4. CDP 用タイマーを発火 → cdp.send もメソッド名入りの OPERATION_TIMEOUT になる
+// 【推測】CDP コマンドは 120 秒の操作上限ぎりぎりまで実行されうるため、上限より先に期限切れにしないよう長めにしている。
 describe('request deadlines', () => {
   it.skipIf(process.platform === 'win32')(
     'lets a CDP command outlive the 120s operation ceiling',
@@ -199,6 +229,7 @@ describe('request deadlines', () => {
         .catch((error: unknown) => error as unknown);
 
       // The request bodies reach their timer registration on a microtask.
+      // リクエスト本体がタイマー登録に到達するのはマイクロタスク（await の後続処理）の中なので、登録を待つ。
       await vi.waitFor(() => {
         const budgets = [...requestTimers.pending.values()].map(
           (entry) => entry.ms,
@@ -209,6 +240,7 @@ describe('request deadlines', () => {
       });
 
       // The non-CDP default still applies to every other bridge request.
+      // CDP 以外のすべてのブリッジ要求には、引き続き既定の期限（30 秒）が適用される。
       requestTimers.fire(30_000);
       await expect(ping).resolves.toMatchObject({ code: 'OPERATION_TIMEOUT' });
       expect(cdpSettled).toBe(false);

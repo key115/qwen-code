@@ -18,6 +18,32 @@
  *     npx vitest run --config integration-tests/vitest.firstoutput.config.ts
  *
  * See readBenchmarkConfig() for the intentionally strict bundle-path contract.
+ *
+ * 日本語
+ * 明示的に有効化したときだけ動く、daemon の「最初の出力（first output）」ベンチマーク。
+ *
+ * single-bundle（単一バンドル）モードは、cold（1 回目）/ warm（2 回目）の 2 セッションから成る
+ * ベースラインを記録する。comparison（比較）モードは、control（対照）/ candidate（候補）の
+ * プロセスを AB/BA の釣り合った順序でペアにして実行する。すべてのプロセス、ワークスペース、
+ * HOME、QWEN_HOME、リスナーは互いに隔離される。
+ *
+ * 遅延の数値はホスト上で他に競合する処理が無いときにしか意味を持たないため、このファイルは
+ * 共有の統合テスト設定から除外されており、専用の直列実行設定で動かす必要がある（上記コマンド）。
+ *
+ * バンドルパスについて意図的に厳格な取り決めは readBenchmarkConfig() を参照。
+ *
+ * 【補足】このファイルの役割: 「ユーザーがプロンプトを送ってから最初のモデル出力が届くまで」を
+ * 段階ごとに分解して計測し、ビルド成果物（バンドル）同士の性能差を統計的に判定する。
+ * 全体の流れ:
+ * 1. readBenchmarkConfig() で環境変数から single / compare モードとバンドルを決める
+ * 2. 1 サンプル＝1 プロセス（runProcessSample）: 隔離ディレクトリを作り、遅延 50ms の
+ *    フェイク OpenAI プロバイダーと daemon を起動し、セッション（single は 2 つ、compare は 1 つ）を実行
+ * 3. 1 セッション（runSession）: セッション作成 → SSE 購読 → プロンプト送信 → 終端イベントまで、
+ *    各段階の時刻を FirstOutputTracker（_first-output-benchmark.ts）で記録
+ * 4. 結果を artifact（JSON）に組み立て、パーセンタイル・ブートストラップ信頼区間で判定し、
+ *    .qwen/investigations/daemon-first-output-benchmark/<時刻>/ に JSON と Markdown を出力する
+ * 統計処理・判定ロジック・Markdown 生成は integration-tests/cli/_first-output-benchmark.ts にある。
+ * 計測を汚さないため、プロセスリーク（残留子プロセス）を厳しく検出して失敗扱いにする。
  */
 
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
@@ -72,10 +98,18 @@ import {
   type FakeOpenAIServer,
 } from '../fake-openai-server.js';
 
+// 【補足】有効化と前提条件。QWEN_SANDBOX は「未設定」ではなく厳密に 'false' であることを
+// readBenchmarkConfig() で要求する（サンドボックス越しの計測は意味が無いため）。
 const ENABLED = process.env['QWEN_FIRST_OUTPUT_BENCHMARK'] === '1';
 const SANDBOX_DISABLED = process.env['QWEN_SANDBOX'] === 'false';
 const SKIP = !ENABLED || process.platform === 'win32';
 
+// 【補足】サンプル数とタイムアウトの定数群。
+// - SINGLE_*: single モードはウォームアップ 2 プロセス + 計測 50 プロセス、各プロセスで 2 セッション
+// - COMPARE_*: compare モードはウォームアップ 2 ペア、各プロセスで 1 セッション（計測ペア数は 10 か 30）
+// - PROVIDER_DELAY_MS: フェイクプロバイダーが応答前に待つ時間（実 LLM の応答待ちの代わり）
+// - *_TIMEOUT_BUDGET_MS: 各段階の最大待ち時間を積み上げて、最悪ケースでのテスト全体の
+//   タイムアウト（BENCHMARK_TEST_TIMEOUT_MS = 最大予算 × 1.25 + 5 分）を算出している
 const SINGLE_WARMUPS = 2;
 const SINGLE_MEASURED = 50;
 const COMPARE_WARMUP_PAIRS = 2;
@@ -112,6 +146,8 @@ const BENCHMARK_TEST_TIMEOUT_MS =
       1.25,
   ) +
   5 * 60_000;
+// 【補足】プロンプトは常に 128 文字に揃える（長さの違いが計測値に影響しないように）。
+// EXPECTED_ANSWER はフェイクプロバイダーが返す固定の回答で、最終テキストの検証に使う。
 const PROMPT_LENGTH = 128;
 const TOKEN = 'daemon-first-output-benchmark-token';
 const EXPECTED_ANSWER = 'benchmark response complete';
@@ -123,7 +159,12 @@ const OUTPUT_DIR = path.join(
   'daemon-first-output-benchmark',
   new Date().toISOString().replace(/[:.]/g, '').replace(/Z$/, ''),
 );
+// 【補足】ブートストラップ（リサンプリングによる信頼区間推定）の乱数シード。固定することで
+// 同じデータから毎回同じ信頼区間が得られる（結果の再現性）。
 const BOOTSTRAP_SEED = 0x51f02026;
+// 【補足】このベンチマークが所有する「生きているリソース」の登録簿。正常系では各サンプルの
+// finally で削除されるが、例外やタイムアウトで取り残された場合は afterAll の
+// cleanupActiveResources() がここを見て緊急停止・削除する（プロセス/ポート/一時ファイルのリーク防止）。
 const activeDaemons = new Set<BenchmarkDaemon>();
 const activeProcessGroups = new Set<ActiveProcessGroup>();
 const activeFakeProviders = new Set<FakeOpenAIServer>();
@@ -131,9 +172,15 @@ const activeTempDirs = new Set<string>();
 const activeCompileCacheDirs = new Set<string>();
 let promptSequence = 0;
 
+// 【補足】バンドルの役割。single は単独計測、control は比較の基準（変更前）、
+// candidate は比較対象（変更後）。PairOrder の AB は control → candidate の順、BA はその逆。
+// 順序を交互にするのは「先に走った方が有利/不利」という順序効果を打ち消すため。
 type BundleRole = 'single' | 'control' | 'candidate';
 type PairOrder = 'AB' | 'BA';
 
+// 【補足】解決済みバンドル。シンボリックリンクを解決した実パスと SHA-256 を持ち、
+// control と candidate が実は同じファイルだった、という設定ミスを検出できるようにする。
+// compileCacheDir はバリアントごとに専用の Node コンパイルキャッシュ（NODE_COMPILE_CACHE）。
 interface ResolvedBundle {
   role: BundleRole;
   configuredPath: string;
@@ -156,8 +203,12 @@ interface CompareBenchmarkConfig {
   measuredPairs: 10 | 30;
 }
 
+// 【補足】`mode` プロパティで区別される判別可能ユニオン（discriminated union）。
+// `config.mode === 'single'` と比較すると、TypeScript がその分岐内で型を自動的に絞り込む
+// （Java の instanceof によるダウンキャストを、プロパティ値で行うイメージ）。
 type BenchmarkConfig = SingleBenchmarkConfig | CompareBenchmarkConfig;
 
+// 【補足】起動済み daemon 1 つ分の情報。時刻は performance.now() 基準のミリ秒。
 interface BenchmarkDaemon {
   client: DaemonClient;
   child: ChildProcess;
@@ -170,6 +221,9 @@ interface BenchmarkDaemon {
   processGroup: ActiveProcessGroup;
 }
 
+// 【補足】daemon のプロセスグループと、観測した子孫プロセス（ACP 子・MCP 孫）の PID 集合。
+// daemon が先に終了すると子孫を pgrep でたどれなくなるため、生きているうちに PID を記録しておき、
+// 停止後にそれらがすべて消えたかを確認する。descendantSnapshotComplete は列挙が成功したかどうか。
 interface ActiveProcessGroup {
   child: ChildProcess;
   pid: number;
@@ -183,6 +237,9 @@ interface ProviderTiming {
   readyAtMs: number;
 }
 
+// 【補足】1 プロセス（＝1 サンプル）分の結果。失敗情報と後始末の結果も含む。
+// safeToContinue が false なら、リソースの停止を確認できなかったので後続のサンプルを
+// 走らせない（残留プロセスが次の計測を汚すため）。
 interface ProcessSample {
   sampleId: string;
   role: BundleRole;
@@ -210,16 +267,24 @@ interface ProcessSample {
   deferredTempRoot: string | null;
 }
 
+// 【補足】フェイクプロバイダーが受け付けるべきリクエスト。プロンプトごとに 1 回だけ届くことを
+// count で検証し、到着時刻と応答準備完了時刻を timing に記録する。
 interface ExpectedRequest {
   prompt: string;
   count: number;
   timing?: ProviderTiming;
 }
 
+// 【補足】プロバイダー側で検出した失敗を外へ伝えるための入れ物（ハンドラ内の例外は
+// HTTP エラーになるだけで呼び出し側には届かないため、オブジェクト経由で共有する）。
 interface ProviderFailureState {
   value: FirstOutputFailure | null;
 }
 
+// 【補足】失敗コード（FirstOutputFailureCode）付きの例外。artifact の failuresByCode で
+// 失敗の種類別に集計できるようにするため、汎用 Error ではなくこれを投げる。
+// `readonly code` のようにコンストラクタ引数に修飾子を付けると、同名のプロパティが自動で
+// 宣言・代入される（TypeScript のパラメータプロパティ。Java のフィールド宣言 + 代入を省略できる）。
 class BenchmarkFailure extends Error {
   constructor(
     readonly code: FirstOutputFailureCode,
@@ -231,6 +296,8 @@ class BenchmarkFailure extends Error {
   }
 }
 
+// 【補足】daemon の起動（listening 待ち）に失敗したときの例外。起動失敗後の後始末の結果
+// （残留プロセス数、続行して安全か等）も運び、runProcessSample() がサンプル結果に反映する。
 class BenchmarkSpawnFailure extends BenchmarkFailure {
   constructor(
     primary: FirstOutputFailure,
@@ -248,6 +315,7 @@ class BenchmarkSpawnFailure extends BenchmarkFailure {
   }
 }
 
+// 【補足】停止処理後も子孫プロセスが生き残っていたことを表す例外。
 class ResidualProcessFailure extends BenchmarkFailure {
   constructor(
     message: string,
@@ -258,6 +326,8 @@ class ResidualProcessFailure extends BenchmarkFailure {
   }
 }
 
+// 【補足】withTimeout() が期限切れのときに投げる例外。呼び出し側はこれかどうかで
+// 「タイムアウト」と「その他の失敗」の失敗コードを使い分ける。
 class BenchmarkTimeoutError extends Error {
   constructor(label: string, timeoutMs: number) {
     super(`${label} timed out after ${timeoutMs}ms.`);
@@ -265,6 +335,8 @@ class BenchmarkTimeoutError extends Error {
   }
 }
 
+// 【補足】任意の例外を { code, message } 形式の失敗に変換する。BenchmarkFailure ならその
+// コードを使い、それ以外は fallback（既定は harness_error＝計測ハーネス側の問題）にする。
 function firstOutputFailure(
   error: unknown,
   fallback: FirstOutputFailureCode = 'harness_error',
@@ -274,6 +346,14 @@ function firstOutputFailure(
     : { code: fallback, message: errorMessage(error) };
 }
 
+// 【補足】環境変数からベンチマーク設定を読み、矛盾があれば即座に例外を投げる（曖昧な設定で
+// 長時間の計測を走らせて誤った結論を出すのを防ぐため、意図的に厳格にしている）。
+// - BENCHMARK_CLI_PATH のみ → single モード（dwell・計測ペア数の指定は不可）
+// - BENCHMARK_CONTROL_CLI_PATH と BENCHMARK_CANDIDATE_CLI_PATH の両方 → compare モード
+// - 両系統の混在、片方だけ、どちらも無し → エラー
+// compare モードでは、2 つのバンドルの実パスやハッシュが同一ならエラー（比較にならないため）。
+// BENCHMARK_POST_SESSION_DWELL_MS（0/100/500ms）は SSE 接続後プロンプト送信までの待機時間で、
+// 500ms の場合は計測ペア数 10（診断専用）、それ以外は 30 と決まっている（measuredPairCountForDwell）。
 function readBenchmarkConfig(): BenchmarkConfig {
   if (!SANDBOX_DISABLED) {
     throw new Error(
@@ -331,6 +411,11 @@ function readBenchmarkConfig(): BenchmarkConfig {
   // Parsed only after the compare-only rejections above, so an unsupported
   // value in single mode reports that the variable is compare-only rather than
   // listing the dwell values compare mode would have accepted.
+  //
+  // 日本語
+  // 上の「compare 専用」の拒否チェックの後でだけ解析する。こうすることで、single モードで
+  // 未対応の値が指定された場合に、compare モードなら受け付けた dwell 値の一覧を出すのではなく、
+  // 「この変数は compare 専用である」と報告できる。
   const dwell = parseBenchmarkPostSessionDwell(
     process.env['BENCHMARK_POST_SESSION_DWELL_MS'],
   );
@@ -360,6 +445,10 @@ function readBenchmarkConfig(): BenchmarkConfig {
   };
 }
 
+// 【補足】バンドルパスを絶対パス化 → realpath でシンボリックリンク解決 → 通常ファイルか確認 →
+// SHA-256 を計算し、バリアント専用のコンパイルキャッシュ用一時ディレクトリを作る。
+// キャッシュディレクトリはベンチマーク全体で使い回し（ウォームアップで温める）、
+// 終了時に cleanupActiveResources() で削除する。
 function resolveBundle(input: string, role: BundleRole): ResolvedBundle {
   const configuredPath = path.resolve(input);
   let realPath: string;
@@ -395,6 +484,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// 【補足】指定バンドルで `qwen serve` を起動し、listening 行が出るまで待って
+// DaemonClient（@qwen-code/sdk の HTTP クライアント）付きの BenchmarkDaemon を返す。
+// - detached: true で子プロセスを新しいプロセスグループのリーダーにし、後でグループごと停止できるようにする
+// - --max-sessions 0 はセッション数上限の無効化
+// - 起動に失敗した場合は、その場でプロセスグループを停止してから BenchmarkSpawnFailure を投げる
+//   （停止に失敗したら safeToContinue=false として以降のサンプルを止める）
+// processStartedAtMs は spawn 直前の時刻で、各「process → X」指標の起点になる。
 async function spawnBenchmarkDaemon(
   bundle: ResolvedBundle,
   workspace: string,
@@ -416,6 +512,8 @@ async function spawnBenchmarkDaemon(
       workspace,
       // The benchmark measures first-output latency, not the host-load
       // gate; a shared runner's real load must not pause session creation.
+      // このベンチマークが測るのは最初の出力までの遅延であり、ホスト負荷による受付制御
+      // （load admission）ではない。共有ランナーの実際の負荷でセッション作成が保留されてはならない。
       '--no-load-admission',
       '--max-sessions',
       '0',
@@ -499,6 +597,11 @@ async function spawnBenchmarkDaemon(
   return daemon;
 }
 
+// 【補足】stdout に listening 行が現れるのを待ち、ポート番号を返す。
+// 決着の条件: listening 行を検出（resolve）/ 子プロセスの終了・spawn エラー
+// （daemon_exited_before_listen で reject）/ BOOT_TIMEOUT_MS 経過（daemon_boot_timeout で reject）。
+// settled フラグで二重決着を防ぎ、cleanup() でイベントリスナーとタイマーを確実に外す。
+// stdout の蓄積は呼び出し元のリスナーが行い、ここでは蓄積済みの全文を毎回照合する。
 function waitForListening(
   child: ChildProcess,
   stdout: { value: string },
@@ -558,6 +661,8 @@ function waitForListening(
   });
 }
 
+// 【補足】daemon のプロセスグループを停止し、登録簿から外す。失敗時は例外を投げる。
+// 戻り値は常に null（呼び出し側で `cleanupFailure ??= ...` と合成するための形）。
 async function terminateBenchmarkDaemon(
   daemon: BenchmarkDaemon,
 ): Promise<null> {
@@ -567,6 +672,8 @@ async function terminateBenchmarkDaemon(
   return null;
 }
 
+// 【補足】daemon 配下の ACP 子プロセス（コマンドラインに `--acp` を含むもの）と MCP 孫プロセスの
+// PID を、重複を除いて返す。実際の列挙は _daemon-harness.ts の countDescendants()（pgrep -P）が行う。
 function benchmarkDescendantPids(pid: number): number[] {
   const descendants = benchmarkDescendants(pid);
   return [
@@ -589,6 +696,12 @@ function rememberDescendantPids(
   }
 }
 
+// 【補足】記録済みの子孫も含めてプロセスグループを停止し、残留が無いことを確認する。手順:
+// 1. daemon がまだ生きていれば、今の子孫 PID を列挙して記録に追加する
+// 2. terminateProcessGroup() で SIGTERM → 必要なら SIGKILL を送り、生き残った PID を受け取る
+// 3. 消えた PID は記録から外す
+// 4. 生き残りがあれば ResidualProcessFailure、子孫の列挙に失敗していれば cleanup_timeout を投げる
+//    （列挙できていない＝見落とした子孫がいるかもしれないので「安全に停止できた」とは言えない）
 async function terminateTrackedProcessGroup(
   processGroup: ActiveProcessGroup,
 ): Promise<void> {
@@ -631,6 +744,9 @@ async function terminateTrackedProcessGroup(
   }
 }
 
+// 【補足】プロセスグループ全体に SIGTERM を送り、リーダー（daemon）と子孫の終了を待つ。
+// リーダーが終了しなければ SIGKILL で再試行し、それでも終わらなければ cleanup_timeout を投げる。
+// 戻り値は期限内に終了しなかった子孫の PID 一覧。
 async function terminateProcessGroup(
   child: ChildProcess,
   descendantPids: number[],
@@ -665,6 +781,8 @@ async function terminateProcessGroup(
   return remaining;
 }
 
+// 【補足】指定 PID 群が終了するまで 25ms 間隔でポーリングし、期限までに残った PID を返す。
+// 子孫は直接の子ではないので 'exit' イベントを受け取れず、ポーリングで確認するしかない。
 async function waitForDescendantsExit(
   descendantPids: readonly number[],
   timeoutMs: number,
@@ -678,6 +796,8 @@ async function waitForDescendantsExit(
   return remaining;
 }
 
+// 【補足】負の PID を指定してプロセスグループ全体にシグナルを送る。ESRCH（該当プロセス無し＝
+// すでに全員終了済み）は正常として無視し、それ以外のエラーは再送出する。
 function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pid, signal);
@@ -691,6 +811,8 @@ function hasChildExited(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
 }
 
+// 【補足】子プロセスの終了を最大 timeoutMs 待つ。終了したら true、期限切れなら false
+// （例外は投げない。判断は呼び出し側に任せる）。
 function waitForChildExit(
   child: ChildProcess,
   timeoutMs: number,
@@ -711,6 +833,8 @@ function waitForChildExit(
   });
 }
 
+// 【補足】シグナル 0 を送ると実際には何も送らず「プロセスが存在するか」だけを確認できる
+// （POSIX の慣用句）。ESRCH なら存在しない、EPERM なら存在するが権限が無い（＝生きている）。
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -733,6 +857,14 @@ function fakeProviderPort(server: FakeOpenAIServer): number {
   return port;
 }
 
+// 【補足】daemon 用の隔離された環境変数を作る。親プロセスの環境は PATH 以外引き継がない
+// （開発者の API キーや設定が計測に混入しないように）。主な設定:
+// - HOME / QWEN_HOME / TMPDIR / XDG_* をサンプル専用の一時ディレクトリへ向ける
+// - NODE_COMPILE_CACHE をバリアント専用のコンパイルキャッシュへ向ける
+// - ワークスペースを信頼済みフォルダとして trustedFolders.json に登録する
+//   （未信頼だと確認ダイアログ等で挙動が変わるため）
+// - テレメトリ・更新チェック・色付き出力を無効化し、ロケールとタイムゾーンを固定する
+// - OPENAI_* をフェイクプロバイダーへ向け、モデル名を fake-model にする
 function isolatedDaemonEnv(
   home: string,
   qwenHome: string,
@@ -777,6 +909,10 @@ function isolatedDaemonEnv(
   };
 }
 
+// 【補足】サンプルごとの一時ディレクトリ構造（root/workspace, root/home/.qwen, root/tmp）を作り、
+// フォローアップ提案（enableFollowupSuggestions）を無効にした settings.json を置く。
+// 【推測】フォローアップ提案は回答後に追加のモデル呼び出しを発生させ、プロバイダーへの
+// リクエスト数（プロンプトごとに 1 回）の検証を壊すため無効化している。
 function prepareIsolatedDirectories(sampleId: string): {
   root: string;
   workspace: string;
@@ -804,6 +940,9 @@ function prepareIsolatedDirectories(sampleId: string): {
   return { root, workspace, home, qwenHome, tempDir };
 }
 
+// 【補足】連番マーカー入りの一意なプロンプトを作り、'x' で 128 文字に埋める。
+// 一意にすることで、フェイクプロバイダーが受け取ったリクエストがどのセッションのものかを
+// メッセージ本文から特定できる。
 function makePrompt(): string {
   promptSequence++;
   const marker = `first-output-${String(promptSequence).padStart(6, '0')}`;
@@ -814,6 +953,14 @@ function makePrompt(): string {
   return prefix.padEnd(PROMPT_LENGTH, 'x');
 }
 
+// 【補足】時刻計測付きのフェイク OpenAI プロバイダーを起動する。各リクエストについて:
+// 1. stream=true かつ model=fake-model であることを確認する
+// 2. messages の中に期待プロンプトがちょうど 1 つ含まれることを確認し、どのセッションかを特定する
+// 3. 同じプロンプトが 2 回以上届いたら失敗（リトライ等による二重送信の検出）
+// 4. 到着時刻を記録し、PROVIDER_DELAY_MS 待ってから準備完了時刻を記録して固定の回答を返す
+// 違反は failureState に最初の 1 件だけ記録し（`??=` は左辺が null/undefined のときだけ代入）、
+// 例外を投げてリクエストを失敗させる。keepAlive: false で応答ごとに接続を閉じ、
+// 接続の再利用による計測のばらつきを無くす。
 function startTimedFakeProvider(
   expectedRequests: Map<string, ExpectedRequest>,
   failureState: ProviderFailureState,
@@ -865,6 +1012,17 @@ function startTimedFakeProvider(
   );
 }
 
+// 【補足】1 セッション分の計測。ordinal は同じプロセス内で何番目のセッションか
+// （1 = cold: ACP 子プロセスの準備を含む、2 = warm: 準備済み）。手順:
+// 1. セッションを作成（sessionScope: 'thread' で毎回新規）
+// 2. SSE 購読をバックグラウンドで開始し、届いたイベントを FirstOutputTracker に渡す。
+//    epoch（購読確立の合図）を受けたら sseReady を記録する
+// 3. SSE 準備完了から postSessionDwellMs 経過するまで待つ
+// 4. promptNonBlocking でプロンプトを送り、受理（promptId）を検証してトラッカーに伝える
+// 5. 対応する終端イベントを待ち、出力の種類・最終回答テキスト・プロバイダーへのリクエスト数を検証する
+// 6. /daemon/status からプロンプトのキュー待ち時間を取得する
+// 7. finally で SSE とプロンプトを中断し、各時刻から所要時間（timings）を計算して返す
+// 失敗は例外として投げず、結果の failure に格納して返す（呼び出し側が集計できるように）。
 async function runSession(
   daemon: BenchmarkDaemon,
   workspace: string,
@@ -921,6 +1079,12 @@ async function runSession(
     }
     timestamps.sessionReady = performance.now();
 
+    // 【補足】SSE 購読を即時実行の async 関数で起動し、その Promise を streamTask に保持する
+    // （await しないので購読は裏で進み、この関数はプロンプト送信へ進める）。
+    // epochReady / terminalReady は外から resolve/reject できる Promise（deferred）で、
+    // ストリーム側から「接続確立」「終端到達」をメイン側へ通知するのに使う。
+    // terminalReady に空の catch を付けているのは、待つ前に reject された場合の
+    // 「未処理の Promise 拒否（unhandled rejection）」警告を防ぐため。
     abort = new AbortController();
     const epochReady = deferred<void>();
     const terminalReady = deferred<void>();
@@ -985,6 +1149,14 @@ async function runSession(
     // The SSE connect sits between the two: anchoring to sessionReady lets a
     // slow connect consume the whole window, silently degrading the scenario
     // into an immediate-prompt run that still reports its configured dwell.
+    //
+    // 日本語
+    // dwell（待機時間）は、プロンプト送信前に candidate へ本当に何もしない時間を与えるためにある。
+    // そのため起点はセッション準備完了ではなく SSE 準備完了にしている。SSE 接続は両者の間に
+    // 挟まるので、sessionReady を起点にすると、接続が遅い場合にその時間で待機枠を使い切ってしまい、
+    // 設定どおりの dwell を報告しながら実際には「即時プロンプト」のシナリオへ黙って劣化してしまう。
+    // 【補足】【推測】dwell は、セッション作成後にバックグラウンドで進む準備処理（予熱など）が
+    // プロンプト前に完了する余地を与え、その効果を測るためのシナリオ。
     if (timestamps.sseReady === null) {
       throw new BenchmarkFailure(
         'harness_error',
@@ -996,6 +1168,11 @@ async function runSession(
       await sleep(promptNotBefore - performance.now());
     }
 
+    // 【補足】promptNonBlocking はプロンプトを投入して受理（promptId）だけを返す API で、
+    // 応答本文は SSE で別途届く。受理に失敗した場合、トラッカー側ですでに具体的な失敗
+    // （例: イベントバッファ溢れ）を検出していればそちらのコードを優先する。
+    // `Awaited<ReturnType<DaemonClient['promptNonBlocking']>>` は「メソッドの戻り値の
+    // Promise を解いた型」を型レベルで取り出す書き方。
     timestamps.promptStart = performance.now();
     promptAbort = new AbortController();
     let accepted: Awaited<ReturnType<DaemonClient['promptNonBlocking']>>;
@@ -1036,6 +1213,9 @@ async function runSession(
         acceptance.failure.message,
       );
     }
+    // 【補足】受理した promptId をトラッカーに伝えると、受理前にバッファされていたイベントが
+    // まとめて照合される。その時点ですでに終端（または失敗）が確定していれば、
+    // ストリーム側からの通知を待たずに terminalReady を解決する。
     timestamps.promptAccepted = performance.now();
     promptId = acceptance.promptId;
     tracker.acceptPrompt(promptId);
@@ -1070,6 +1250,12 @@ async function runSession(
         { cause: error },
       );
     }
+    // 【補足】終端到達後の検証。次のどれかに違反したら、計測値として信用できないので失敗にする:
+    // - 有効な最初の出力と終端がある / ユーザーメッセージのエコーが中継された
+    // - 最初の出力が answer_text（回答本文）である / 最終回答が EXPECTED_ANSWER と一致する
+    // - プロバイダーへのリクエストがちょうど 1 回で、時刻が記録されている
+    // - /daemon/status の promptQueueWait の件数がこのセッションの通し番号と一致する
+    //   （隔離された daemon なので、他のプロンプトが混ざっていないことの確認になる）
     const tracked = tracker.snapshot();
     if (tracked.failureCode !== null) {
       throw new BenchmarkFailure(
@@ -1142,6 +1328,8 @@ async function runSession(
     }
   }
 
+  // 【補足】成功・失敗にかかわらず、記録できた時刻から所要時間を計算する。
+  // 負の値など不正な所要時間があれば null にして harness_error を記録する（集計を汚さないため）。
   const tracked = tracker.snapshot();
   if (expectedRequest.timing) {
     timestamps.providerRequestArrival = expectedRequest.timing.requestAtMs;
@@ -1200,10 +1388,14 @@ async function runSession(
   };
 }
 
+// 【補足】2 時刻の差。どちらかが未記録（null）なら null。
 function duration(end: number | null, start: number | null): number | null {
   return end === null || start === null ? null : end - start;
 }
 
+// 【補足】外部から resolve/reject できる Promise を作る（Java の CompletableFuture に近い）。
+// `let resolve!:` の `!` は確定代入アサーションで、「Promise のコンストラクタ内で必ず代入される」
+// ことを TypeScript に伝え、未初期化エラーを抑える。
 function deferred<T>(): {
   promise: Promise<T>;
   resolve(value: T): void;
@@ -1218,6 +1410,8 @@ function deferred<T>(): {
   return { promise, resolve, reject };
 }
 
+// 【補足】Promise に期限を付ける。期限内に決着すればその結果を、期限切れなら
+// BenchmarkTimeoutError を返す。元の処理自体は中断しない（中断は AbortController 側で行う）。
 function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -1240,6 +1434,17 @@ function withTimeout<T>(
   });
 }
 
+// 【補足】1 プロセス＝1 サンプルを実行する。手順:
+// 1. 隔離ディレクトリを作り、フェイクプロバイダーと daemon を起動する
+// 2. sessionCount 個のセッションを順に runSession() で実行する。2 セッションの場合は、
+//    cold と warm が同じ 1 つの ACP 子プロセスを使ったことを PID で確認する
+//    （別プロセスだと warm の比較が成り立たないため）。失敗したらそこで打ち切る
+// 3. セッションをクローズし、2 つのセッション ID とプロンプト ID が別々であることを確認する
+// 4. finally で daemon を停止し、プロバイダーへのリクエスト総数がセッション数と一致するかを
+//    daemon 終了「後」に確認する（終了間際の余計なリクエストも捕捉するため）
+// 5. プロバイダーを閉じ、安全に続行できる場合のみ一時ディレクトリを削除する
+//    （停止を確認できない場合は、プロセスが使用中かもしれないので削除を後回しにする）
+// 例外は投げず、すべて ProcessSample の failure / cleanup に記録して返す。
 async function runProcessSample(options: {
   sampleId: string;
   bundle: ResolvedBundle;
@@ -1422,6 +1627,7 @@ async function runProcessSample(options: {
     }
   }
 
+  // 【補足】失敗時だけ daemon の stdout/stderr の末尾を結果に含める（成功時は成果物を小さく保つ）。
   const failed = failure !== null || cleanupFailure !== null;
   return {
     sampleId: options.sampleId,
@@ -1461,11 +1667,16 @@ async function runProcessSample(options: {
   };
 }
 
+// 【補足】文字列の末尾 4KB（バイト単位）だけを返す。ログを成果物に載せる際の肥大化防止。
+// 【推測】バイト境界でマルチバイト文字が分断された場合、先頭に置換文字が入ることがある。
 function tailUtf8(value: string): string {
   const bytes = Buffer.from(value);
   return bytes.subarray(Math.max(0, bytes.length - 4_096)).toString();
 }
 
+// 【補足】single モード: ウォームアップ 2 プロセス（コンパイルキャッシュを温める）→ 計測 50 プロセスを
+// 直列に実行する。どれか 1 つでも失敗したらその時点でサンプリングを打ち切る
+// （失敗の連鎖や汚れた状態で計測を続けないため）。
 async function runSingleSamples(config: SingleBenchmarkConfig): Promise<{
   warmups: ProcessSample[];
   measured: ProcessSample[];
@@ -1507,6 +1718,7 @@ async function runSingleSamples(config: SingleBenchmarkConfig): Promise<{
   return { warmups, measured };
 }
 
+// 【補足】集計前の比較ペア 1 組（control と candidate のプロセスサンプル）。
 interface RawPair {
   pairIndex: number;
   order: PairOrder;
@@ -1516,6 +1728,8 @@ interface RawPair {
   safeToContinue: boolean;
 }
 
+// 【補足】compare モード: ウォームアップ 2 ペア（AB と BA を 1 回ずつ）→ 計測ペアを
+// 奇数番目は AB、偶数番目は BA の順で交互に実行する。ペアが無効になったら打ち切る。
 async function runComparisonPairs(
   config: CompareBenchmarkConfig,
 ): Promise<{ warmups: RawPair[]; measured: RawPair[] }> {
@@ -1543,6 +1757,9 @@ async function runComparisonPairs(
   return { warmups, measured };
 }
 
+// 【補足】1 ペアを指定の順序で実行する。1 本目（arm）のリソース停止を確認できなかった場合
+// （safeToContinue=false）は、2 本目を起動せずに「未実行」のダミーサンプルで埋める。
+// `as const` はタプル型（要素数と順序が固定の配列型）として推論させる指定。
 async function runComparisonPair(
   config: CompareBenchmarkConfig,
   pairIndex: number,
@@ -1597,6 +1814,10 @@ async function runComparisonPair(
   };
 }
 
+// 【補足】サンプルが成功か: 失敗・後始末失敗が無く、セッション数が期待どおりで、
+// 全セッションが計測対象として有効（runEligible）であること。
+// 引数を構造的な型（必要なプロパティだけ）で受けるので、ProcessSample と
+// FirstOutputProcessRunResult の両方を渡せる（TypeScript の構造的型付け。Java の名前的型付けとの違い）。
 function isSuccessfulProcessSample(
   sample: {
     failure: FirstOutputFailure | null;
@@ -1621,6 +1842,7 @@ function isSuccessfulRawPair(pair: RawPair): boolean {
   );
 }
 
+// 【補足】起動しなかった arm を表すダミーのサンプル（harness_error として記録される）。
 function skippedProcessSample(
   sampleId: string,
   bundle: ResolvedBundle,
@@ -1664,6 +1886,10 @@ function logProgress(message: string): void {
   console.log(`[first-output-benchmark] ${message}`);
 }
 
+// 【補足】集計する指標の一覧。名前は「起点 To 終点 Ms」の形で、例えば
+// promptToFirstModelOutputMs は「プロンプト送信 → 最初のモデル出力受信」の所要時間。
+// 並び順のインデックスは compare モードのブートストラップのシード差分（index × 10）に使われるので、
+// 既存の指標の位置を変えると過去の結果と再現性が合わなくなる。
 const METRICS: readonly FirstOutputMetricName[] = [
   'processToListenMs',
   'processToSessionReadyMs',
@@ -1675,6 +1901,7 @@ const METRICS: readonly FirstOutputMetricName[] = [
   'processToFirstModelOutputMs',
   'promptToTerminalMs',
   // Appended so existing metrics keep their bootstrap seed offsets.
+  // 既存の指標がブートストラップのシードオフセットを維持できるよう、末尾に追加している。
   'promptToAcceptanceMs',
   'acceptanceToProviderRequestArrivalMs',
   'promptToUserEchoMs',
@@ -1682,6 +1909,7 @@ const METRICS: readonly FirstOutputMetricName[] = [
   'daemonPromptQueueWaitMs',
 ];
 
+// 【補足】内部用の ProcessSample を、成果物（artifact）用の FirstOutputProcessRunResult 形式へ変換する。
 function toProcessRun(
   sample: ProcessSample,
   sampleIndex: number,
@@ -1718,6 +1946,8 @@ function toProcessRun(
   };
 }
 
+// 【補足】RawPair を成果物用のペア結果へ変換する。順序から各 arm の実行位置（1 番目/2 番目）を決め、
+// どちらかに失敗・後始末失敗・無効なセッションがあれば、理由を連結してペアを無効（valid=false）にする。
 function toPairResult(
   pair: RawPair,
   sampleIndex: number,
@@ -1752,6 +1982,9 @@ function toPairResult(
   };
 }
 
+// 【補足】セッション結果から指定の指標値を取り出す。processToListenMs はセッション単位ではなく
+// プロセス単位の指標なので null を返す。switch が全ケースを網羅しているため、指標名のユニオン型に
+// 値が増えると戻り値が無い経路ができて型エラーになり、追加漏れに気付ける。
 function sessionMetric(
   session: FirstOutputSessionRunResult,
   metric: FirstOutputMetricName,
@@ -1788,6 +2021,9 @@ function sessionMetric(
   }
 }
 
+// 【補足】single モードの指標集計。processToListenMs はプロセス単位で全体（all）を、
+// それ以外はセッション番号別（session_1 = cold、session_2 = warm）のパーセンタイルを出す。
+// 失敗したプロセスの値は null として除外される（nullablePercentiles）。
 function buildSingleMetricSummary(
   runs: readonly FirstOutputProcessRunResult[],
   metric: FirstOutputMetricName,
@@ -1820,6 +2056,10 @@ function buildSingleMetricSummary(
   };
 }
 
+// 【補足】compare モードの指標集計。各ペアの candidate − control の差から、中央値・ブートストラップ
+// 信頼区間・順序効果を算出し、improved / regressed / inconclusive / invalid を判定する
+// （pairedCandidateControlStats）。compare モードは 1 プロセス 1 セッションなので session_1 のみ。
+// seedOffset で指標ごとに乱数シードをずらし、指標間でリサンプリングが相関しないようにする。
 function buildPairedMetricSummary(
   pairs: readonly FirstOutputPairResult[],
   metric: FirstOutputMetricName,
@@ -1855,6 +2095,7 @@ function buildPairedMetricSummary(
   };
 }
 
+// 【補足】プロセス結果から、指定番号のセッションの指標値を取り出す（無ければ null）。
 function metricForOrdinal(
   run: FirstOutputProcessRunResult,
   ordinal: number,
@@ -1866,6 +2107,8 @@ function metricForOrdinal(
   return session ? sessionMetric(session, metric) : null;
 }
 
+// 【補足】対比較統計のオプション。materialThresholdMs は「実務上意味のある差」とみなす最小の差、
+// orderSensitivityThresholdMs は AB/BA で結論が食い違うときに順序効果ありとみなす差。
 function pairedOptions(seedOffset: number): {
   seed: number;
   bootstrapIterations: number;
@@ -1880,6 +2123,9 @@ function pairedOptions(seedOffset: number): {
   };
 }
 
+// 【補足】全モード共通の成果物フィールド（バージョン、取得時刻、git コミット、ホスト情報）。
+// CPU 数やロードアベレージも記録し、計測時にホストが混雑していなかったかを後から確認できるようにする。
+// `Pick<T, K>` は型 T からプロパティ K だけを抜き出したユーティリティ型。
 function commonArtifactFields(): Pick<
   FirstOutputBenchmarkArtifactV2,
   'version' | 'benchmark' | 'capturedAt' | 'harnessGitCommit' | 'platform'
@@ -1904,6 +2150,7 @@ function commonArtifactFields(): Pick<
   };
 }
 
+// 【補足】成果物に記録する共通の計測条件（シード、プロバイダー遅延、dwell、プロンプト形状、各タイムアウト）。
 function commonConfig(postSessionDwellMs: number): {
   seed: number;
   providerDelayMs: number;
@@ -1940,6 +2187,7 @@ function commonConfig(postSessionDwellMs: number): {
   };
 }
 
+// 【補足】成果物に記録するバリアント（バンドル）の識別情報とコンパイルキャッシュの方針。
 function variantDescriptor(bundle: ResolvedBundle): {
   cliPath: string;
   realpath: string;
@@ -1960,6 +2208,14 @@ function variantDescriptor(bundle: ResolvedBundle): {
   };
 }
 
+// 【補足】single モードの成果物を組み立てる。
+// 1. 全指標をセッション別に集計する
+// 2. ウォームアップ・計測が全件そろって全件成功したか（complete）を判定する
+// 3. 「プロバイダー準備のプロトタイプ（試作）を作る価値があるか」のゲートを評価する
+//    （evaluateSingleBundlePrototypeGate）。cold − warm の「プロンプト → プロバイダー到着」時間の差について、
+//    ブートストラップ 95% 信頼区間の下限が 25ms 以上、または cold の最初の出力 P50 の 10% 以上なら通過
+// 4. outcome は invalid（不完全）/ prototype_allowed（ゲート通過）/ stop（改善余地が小さい）のいずれか
+// single モードは 1 つのバンドルの現状を測るだけで、最適化の効果を主張するものではない。
 function buildSingleArtifact(
   config: SingleBenchmarkConfig,
   raw: Awaited<ReturnType<typeof runSingleSamples>>,
@@ -2068,6 +2324,12 @@ function buildSingleArtifact(
   };
 }
 
+// 【補足】compare モードの成果物を組み立てる。判定の主指標は session 1 の
+// processToFirstModelOutputMs（プロセス起動 → 最初のモデル出力）。
+// - ウォームアップ・計測ペアがすべて有効なら主指標の判定（improved / regressed / inconclusive）を採用
+// - 計測ペア数 10（dwell 500ms）は診断専用なので、有効でも常に inconclusive
+// - それ以外は invalid
+// 理由（reasons）には、判定の根拠と、この成果物が評価していない範囲を明記する。
 function buildPairedArtifact(
   config: CompareBenchmarkConfig,
   raw: Awaited<ReturnType<typeof runComparisonPairs>>,
@@ -2160,6 +2422,8 @@ function buildPairedArtifact(
   };
 }
 
+// 【補足】成功した各プロセスについて「cold − warm」の差（プロンプト → プロバイダー到着）を集める。
+// 同じプロセス内の 2 セッションを対にすることで、プロセス間のばらつきを打ち消す（対応のある比較）。
 function coldWarmProviderDeltas(
   runs: readonly FirstOutputProcessRunResult[],
 ): number[] {
@@ -2172,10 +2436,12 @@ function coldWarmProviderDeltas(
   return deltas;
 }
 
+// 【補足】single モード（2 セッション）前提での成功判定。
 function isSuccessfulRun(run: FirstOutputProcessRunResult): boolean {
   return isSuccessfulProcessSample(run, SINGLE_SESSIONS_PER_PROCESS);
 }
 
+// 【補足】失敗コードごとの件数を数える（本体の失敗と後始末の失敗の両方）。
 function countRunFailures(
   runs: readonly FirstOutputProcessRunResult[],
 ): Partial<Record<FirstOutputFailureCode, number>> {
@@ -2197,6 +2463,8 @@ function countPairFailures(
   );
 }
 
+// 【補足】設定エラーなどで計測自体ができなかったときの成果物。要求されたモードを環境変数から推定し、
+// 失敗理由とともに outcome=invalid として記録する（失敗時も成果物を残して原因を追えるようにする）。
 function buildFatalArtifact(
   failure: FirstOutputFailure,
 ): FirstOutputBenchmarkArtifactV2 {
@@ -2223,6 +2491,8 @@ function buildFatalArtifact(
   };
 }
 
+// 【補足】ハーネスのある作業ツリーの HEAD コミットを取得する（取得できなければ null）。
+// _daemon-harness.ts にも同名の関数があるが、こちらはこのファイル専用のローカル実装。
 function gitHead(): string | null {
   try {
     return execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -2235,6 +2505,10 @@ function gitHead(): string | null {
   }
 }
 
+// 【補足】緊急後始末（afterAll から呼ばれる）。登録簿に残っているプロセスグループを停止し、
+// フェイクプロバイダーを閉じる。そこまで全部成功した場合に限り一時ディレクトリと
+// コンパイルキャッシュを削除する（プロセスが残っている可能性があるのに削除しないため）。
+// 1 件でも失敗があれば AggregateError（複数の例外をまとめる組み込み例外）で報告する。
 async function cleanupActiveResources(): Promise<void> {
   const failures: unknown[] = [];
   for (const processGroup of [...activeProcessGroups]) {
@@ -2288,6 +2562,10 @@ async function cleanupActiveResources(): Promise<void> {
   }
 }
 
+// 【補足】テスト本体（1 件のみ）。設定を読み、モードに応じて計測と成果物の組み立てを行う。
+// 例外が出ても finally で成果物（失敗時は buildFatalArtifact）を必ず書き出してから、
+// 例外を再送出する。成果物の outcome が invalid の場合もテスト失敗にする。
+// 設定解決前の例外は invalid_configuration、解決後は harness_error として分類する。
 (SKIP ? describe.skip : describe).sequential(
   'daemon first-output benchmark (opt-in, POSIX-only)',
   { retry: 0 },

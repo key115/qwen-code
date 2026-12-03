@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 端末ウィンドウにフォーカスがあるか（DEC 1004 のフォーカス報告で
+// 判定）をコンテキストで配る。状態そのものは ink/terminal-focus-state.ts のモジュール内変数で
+// 管理され、ここでは useSyncExternalStore で購読して React に橋渡しする。
+// Provider は ink/components/App.tsx、読む側は ink/hooks/use-terminal-focus.ts など
+// （ClockContext.tsx はフォーカス喪失時にアニメーションの刻みを間引くのに使う）。
+// 関数本体は React Compiler の自動メモ化出力（Box.tsx の補足を参照）。
 import { c as _c } from 'react/compiler-runtime';
 import { createContext, useSyncExternalStore } from 'react';
 import {
@@ -37,6 +43,8 @@ TerminalFocusContext.displayName = 'TerminalFocusContext';
 export function TerminalFocusProvider(t0: any) {
   const $ = _c(6);
   const { children } = t0;
+  // 【補足】useSyncExternalStore(subscribe, getSnapshot) は React 外部の状態ストアを購読する
+  // 標準フック。ストアの変化時に getSnapshot の値が変わっていれば再描画する。
   const isTerminalFocused = useSyncExternalStore(
     subscribeTerminalFocus,
     getTerminalFocused,

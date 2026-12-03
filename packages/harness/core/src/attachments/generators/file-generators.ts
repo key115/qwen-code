@@ -918,6 +918,8 @@ async function checkFileForChanges(
         { wholeFile: true },
       );
       if (newContent === fileState.content) return null;
+      // 【補足】旧内容と新内容から、変更箇所の前後を含む差分スニペットを作る（diff-utils.ts）。
+      // 状態は先に更新し、差分が空白だけなら通知はしない。
       const snippet = getDiffContextSnippet(fileState.content, newContent);
       const readMtime = Math.floor(mtimeMs);
       setFileState(ctx, filePath, newContent, readMtime);
@@ -939,6 +941,8 @@ async function checkFileForChanges(
       ) {
         // Keep the last complete diff baseline; a failed read is not a deletion
         // or a new complete view. Notify once for this on-disk version.
+        // 最後に完全に読めた差分の基準を保持する。読み込み失敗は削除でも新しい完全な
+        // 表示でもないため。ディスク上のこの版については一度だけ通知する。
         ctx.readFileState.set(filePath, {
           ...fileState,
           changeNoticeMtime: newMtime,
@@ -958,7 +962,9 @@ async function checkFileForChanges(
   }
 }
 
-/** A diff/notice does not deliver a complete Read result to the model. */
+// 【補足】下の関数は両キャッシュに contentNotInModelContext を立て、次に @メンションされた際に
+// already_read_file として省略されず、全文が改めて送られるようにする（generateFileAttachment の手順 1 参照）。
+/** A diff/notice does not deliver a complete Read result to the model. （差分や通知は、完全な Read 結果をモデルに届けるものではない） */
 function markChangedContentUnseen(
   ctx: AttachmentToolUseContext,
   filePath: string,

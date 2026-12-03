@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: assets.ts（`qwen review publish-assets` が使う証拠画像の命名・URL・検証規則）の
+// ユニットテスト。呼び出し元は packages/cli/src/commands/review/publish-assets.ts。
+// 検証している主な観点:
+//   1. 公開先ブランチ名・リポジトリ内パス・参照 URL の組み立て規則（衝突回避、コミット固定、パスの無害化）
+//   2. QWEN_REVIEW_ASSETS_REPO の owner/repo 形式の厳格な解析
+//   3. 拡張子の許可リスト・サイズ上限（ファイル単体と一括の合計）
+//   4. 先頭バイト（マジックナンバー）による画像形式の判定と、拡張子との一致確認
+// すべて純粋関数なので、GitHub やファイルシステムのモックを使わずバイト列と文字列だけで検証する。
+
 import { describe, expect, it } from 'vitest';
 import {
   ASSET_EXTENSIONS,
@@ -20,6 +29,7 @@ import {
   validateAssetFile,
 } from './assets.js';
 
+// 【補足】assetsBranch: PR 番号から証拠画像の公開用ブランチ名を決める規則を検証する。
 describe('assetsBranch', () => {
   it('mirrors the manual convention with a -review suffix', () => {
     // `-review` so hand-published evidence (`pr-assets/<PR>-verify`) and
@@ -29,7 +39,11 @@ describe('assetsBranch', () => {
   });
 });
 
+// 【補足】remoteAssetPath: リポジトリ内の保存パス `<PR>-review/<内容ハッシュ先頭12桁>-<ファイル名>` を検証する。
+// 内容ハッシュを前置することで、同名ファイルの衝突回避と、同一内容の再実行時の重複排除（冪等性）を両立する。
+// 最後のテストは `/`・`$`・空白などを `_` に置き換え、URL や git パスへの注入を防ぐことを確認する。
 describe('remoteAssetPath', () => {
+  // 【補足】64 桁の 16 進文字列（SHA-256 相当）のダミー。
   const sha = 'abcdef0123456789'.repeat(4);
 
   it('prefixes the content hash so same-named files cannot collide', () => {
@@ -52,6 +66,8 @@ describe('remoteAssetPath', () => {
   });
 });
 
+// 【補足】rawAssetUrl: 画像を参照する URL がブランチ名でなくコミット SHA に固定されること、
+// GitHub Enterprise のホストでも同じ `/raw/` 形式で組み立てられることを検証する。
 describe('rawAssetUrl', () => {
   it('pins to the commit, not the branch', () => {
     // A branch-addressed URL re-resolves on every push; a comment's evidence
@@ -79,6 +95,9 @@ describe('rawAssetUrl', () => {
   });
 });
 
+// 【補足】parseAssetsRepo: 環境変数 QWEN_REVIEW_ASSETS_REPO の値を解析する。未設定なら例外でなく
+// `{ error }` を返し、`owner/repo` 以外（階層が多い、空白・クエリ・ドット要素を含む等）はすべて拒否することを検証する。
+// 戻り値は `{ repo } | { error }` のユニオン型で、`'error' in r` によりどちらかを判別する（TypeScript の in 演算子による型の絞り込み）。
 describe('parseAssetsRepo', () => {
   it('refuses an unset designation with an explanation, not a crash', () => {
     const r = parseAssetsRepo(undefined);
@@ -117,6 +136,8 @@ describe('parseAssetsRepo', () => {
   });
 });
 
+// 【補足】validateAssetFile: ファイル名（拡張子）とバイト数だけで受け入れ可否を判定する第 1 の関門。
+// 戻り値は `{ ok: true } | { ok: false, reason }` 形式で、例外を投げずに理由を返す設計。
 describe('validateAssetFile', () => {
   it('allows the image types and only the image types', () => {
     expect(validateAssetFile('a.png', 100).ok).toBe(true);
@@ -130,6 +151,8 @@ describe('validateAssetFile', () => {
     expect(validateAssetFile('figure-1.final.png', 100).ok).toBe(true);
   });
 
+  // 【補足】it.each は配列の各要素でテストを繰り返すパラメータ化テスト（JUnit の @ParameterizedTest に相当）。
+  // `%s` はテスト名に要素の値を埋め込む書式指定子。
   it.each([
     // SVG is a script container; the rest are simply not evidence images.
     // SVG はスクリプトを含められる形式。
@@ -152,6 +175,8 @@ describe('validateAssetFile', () => {
   });
 });
 
+// 【補足】validateAssetBatch: 複数ファイルをまとめて公開する際に、ファイル単体の検査に加えて合計サイズの上限
+// （MAX_TOTAL_ASSET_BYTES）を適用し、拒否時には原因のファイル名を理由に含めることを検証する。
 describe('validateAssetBatch', () => {
   it('refuses a batch whose files individually pass but jointly exceed the cap', () => {
     // Five 9MB files: each clears the 10MB per-file cap, 45MB total does not.
@@ -181,7 +206,12 @@ describe('validateAssetBatch', () => {
   });
 });
 
+// 【補足】sniffImageFormat / validateAssetContent: ファイル先頭のシグネチャ（マジックナンバー）から実際の
+// 画像形式を判定し、拡張子が主張する形式と一致するかを確かめる第 2 の関門のテスト。
+// 拡張子だけを偽装した任意のバイト列（シェルスクリプト等）が github.com の URL で配布されるのを防ぐのが目的。
 describe('sniffImageFormat / validateAssetContent', () => {
+  // 【補足】各形式の正しいシグネチャを持つ最小のバイト列。Uint8Array は Java の byte[] に相当する
+  // （ただし値は 0〜255 の符号なし）。WebP は「RIFF + 4 バイトのサイズ + WEBP + VP8 系チャンク名」の構造。
   const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const JPEG = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]);
   const GIF = Uint8Array.from([...'GIF89a'].map((c) => c.charCodeAt(0)));
@@ -304,6 +334,8 @@ describe('sniffImageFormat / validateAssetContent', () => {
     ['WEBP fourcc byte 15', sig('RIFF\u0000\u0000\u0000\u0000WEBPVP8\u0000')],
   ];
 
+  // 【補足】上の表の各行（ラベル, ヘッダー）についてテストを生成する。比較を 1 つでも省いた実装
+  // （ミューテーション）があれば、該当するバイトの行で null 以外が返って失敗する。
   it.each(ONE_BYTE_OFF)(
     'refuses %s — one byte off a real signature',
     (_label, header) => {
@@ -333,6 +365,7 @@ describe('sniffImageFormat / validateAssetContent', () => {
   it('refuses a name whose content is a different format — or no image at all', () => {
     // The attack shape: arbitrary bytes named *.png hosted at a github.com
     // URL through a review's evidence push.
+    // 想定する攻撃: 任意のバイト列に *.png という名前を付け、レビューの証拠資料の push を通じて github.com の URL で配布させる。
     const shell = Uint8Array.from(
       [...'#!/bin/sh\n'].map((c) => c.charCodeAt(0)),
     );
@@ -402,6 +435,8 @@ describe('sniffImageFormat / validateAssetContent', () => {
     // このテストは両者を対応付ける。
     // 名前だけ許可してシグネチャを識別できないと、本物もすべて拒否されるため、機能しない形式の名前を CI に出す。
     // 公開時に読む ASSET_HEADER_BYTES バイトだけを使うので、それより先まで必要なシグネチャは、この定数を更新するまでテストを通らない。
+    // 【補足】Record<string, Uint8Array> はキーが文字列・値が Uint8Array のオブジェクト型（Java の Map<String, byte[]> に近い）。
+    // 許可リストにある拡張子ごとに代表的なシグネチャを引き、内容検査でも受理されることを確かめる。
     const canonical: Record<string, Uint8Array> = {
       png: PNG,
       jpg: JPEG,

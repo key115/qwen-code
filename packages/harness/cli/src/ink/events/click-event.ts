@@ -8,6 +8,11 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: <Box onClick> に渡されるマウスクリックイベントのクラス。
+// 型としては components/Box.tsx・events/event-handlers.ts・types.d.ts から参照されるが、
+// 現時点でこのフォーク内に `new ClickEvent(...)` で生成・配信している箇所は見当たらない
+// （上流 Claude Code 系の Ink から移植された、マウス操作対応用の受け皿と思われる【推測】）。
+
 import { Event } from './event.js';
 
 /**

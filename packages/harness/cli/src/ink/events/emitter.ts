@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Ink 内部で使うイベントエミッター（発行/購読の仕組み）。
+// Node 標準の EventEmitter を継承し、emit() のループ中にリスナーが
+// event.stopImmediatePropagation() を呼んだら残りのリスナーを呼ばないようにしている。
+// インスタンスは ink/components/App.tsx が作成して StdinContext の internal_eventEmitter として配り、
+// App.tsx が stdin から解析したキー入力（InputEvent）を 'input' イベントで emit する。
+// 購読側: ink/hooks/use-input.ts、src/ui/contexts/KeypressContext.tsx など。
+// `import { A as B }` は名前を付け替えて import する構文（ここでは自クラスと名前が衝突するため）。
+
 import { EventEmitter as NodeEventEmitter } from 'events';
 import { Event } from './event.js';
 
@@ -38,6 +46,9 @@ export class EventEmitter extends NodeEventEmitter {
       return false;
     }
 
+    // 【補足】第 1 引数が Event 派生クラスなら伝播停止フラグを確認できるようにする。
+    // rawListeners() は once() で登録されたラッパーも含めた実際のリスナー配列を返す。
+    // listener.apply(this, args) は this を固定して引数配列を展開して呼ぶ（Java のリフレクション呼び出しに近い）。
     const ccEvent = args[0] instanceof Event ? args[0] : null;
 
     for (const listener of listeners) {

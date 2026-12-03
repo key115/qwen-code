@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 1 回分の描画結果「フレーム（Frame）」と、端末へ送る差分命令「パッチ（Patch）」の型を定義する。
+// 描画パイプラインの流れ（ink.tsx の onRender()）:
+//   1. renderer.ts の createRenderer() が DOM → Yoga レイアウト → 画面バッファー（Screen）を作り Frame を返す。
+//   2. log-update.ts の LogUpdate.render() が前フレームと今フレームを比べ、Patch の配列（Diff）を作る。
+//   3. optimizer.ts の optimize() がパッチを結合・重複除去する。
+//   4. terminal.ts の writeDiffToTerminal() がパッチを ANSI エスケープ列に直列化して stdout に書く。
+// ink.tsx は frontFrame（表示中）と backFrame（次に描く）の 2 枚を持つダブルバッファー方式で、初期値に emptyFrame() を使う。
+
 import type { Cursor } from './cursor.js';
 import type { Size } from './layout/geometry.js';
 import type { ScrollHint } from './render-node-to-output.js';
@@ -19,6 +27,8 @@ import {
   type StylePool,
 } from './screen.js';
 
+// 【補足】`readonly` は Java の final フィールドに近く、作成後の再代入をコンパイル時に禁止する。
+// screen = セル単位の画面バッファー、viewport = 端末の表示領域サイズ、cursor = 描画後に置くカーソル位置。
 export type Frame = {
   readonly screen: Screen;
   readonly viewport: Size;
@@ -32,6 +42,9 @@ export type Frame = {
   readonly scrollDrainPending?: boolean;
 };
 
+// 【補足】高さ 0・幅 0 の空画面を持つ初期フレームを作る。ink.tsx のコンストラクターや
+// 画面リセット時に frontFrame / backFrame の初期化で使われる。プール（StylePool など）は
+// スタイル・文字・リンクを ID に変換して共有するためのもので、フレーム間で同じものを使い回す。
 export function emptyFrame(
   rows: number,
   columns: number,
@@ -46,6 +59,8 @@ export function emptyFrame(
   };
 }
 
+// 【補足】画面を消去・再描画する理由を表す文字列リテラルのユニオン型群（Java の enum の代わり）。
+// FlickerReason は画面のちらつき（flicker）を引き起こす全理由で、FrameEvent.flickers に記録される。
 export type ViewportResetReason = 'resize' | 'offscreen' | 'recovery';
 export type RendererResetReason =
   | ViewportResetReason
@@ -53,6 +68,8 @@ export type RendererResetReason =
 export type DestructiveClearReason = 'clear';
 export type FlickerReason = RendererResetReason | DestructiveClearReason;
 
+// 【補足】1 フレーム描画するごとに root.ts / ink.tsx のオプション onFrame コールバックへ渡される計測情報。
+// 性能調査（どの段階が遅いか、ちらつきが起きたか）用。
 export type FrameEvent = {
   durationMs: number;
   /** Phase breakdown in ms + patch count. Populated when the ink instance
@@ -109,6 +126,9 @@ export type FrameEvent = {
   }>;
 };
 
+// 【補足】端末に対する 1 つの操作を表す判別共用体（discriminated union）。
+// `type` プロパティの値で種類を判別し、switch (patch.type) と書くと TypeScript が各分岐で型を絞り込む
+// （Java の sealed interface + パターンマッチに近い）。terminal.ts の writeDiffToTerminal() が ANSI に変換する。
 export type Patch =
   | { type: 'stdout'; content: string }
   | { type: 'clear'; count: number }
@@ -137,6 +157,7 @@ export type Patch =
   // fromId と toId の組でキャッシュするため、キャッシュが温まれば追加のメモリ確保はない。
   | { type: 'styleStr'; str: string };
 
+// 【補足】1 フレーム分の差分＝パッチの配列。
 export type Diff = Patch[];
 
 /**
@@ -151,6 +172,9 @@ export type Diff = Patch[];
 // 現在と直前のフレームを基に、画面を消去する理由を返す。
 // 端末の表示領域の寸法が変われば resize、現在または直前の画面の高さが端末の行数を超えれば offscreen。
 // 消去が不要なら undefined を返す。
+// 【注意: 実装との差異】英語コメントは「行数を超えたとき（exceeds）」とあるが、実装は `>=` で、
+// 端末の行数とちょうど同じ高さでも 'offscreen' を返す（renderer.ts の補足コメント参照）。
+// 【補足】現時点のソースでは本関数を直接呼ぶ箇所は見当たらず、renderer.ts のコメントで参照されるのみ。
 export function shouldClearScreen(
   prevFrame: Frame,
   frame: Frame,

@@ -453,6 +453,8 @@ describe('QWEN_HOME environment variable', () => {
       );
 
       // Overwrite the workspace settings.json with V1 format so migration is observable
+      // マイグレーションを観測できるよう、ワークスペースの settings.json を V1 形式で上書きする。
+      // 【補足】<testDir>/.qwen/settings.json は rig.setup() が事前に作成している。
       const workspaceSettingsPath = join(
         rig.testDir!,
         '.qwen',
@@ -474,15 +476,22 @@ describe('QWEN_HOME environment variable', () => {
 
       // `extensions list` triggers loadSettings() (including migration)
       // without needing an API key.
+      // `extensions list` は API キー無しで loadSettings()（マイグレーションを含む）を起動する。
       try {
         await rig.runCommand(['extensions', 'list']);
       } catch {
         // Tolerate non-zero exit; migration runs regardless.
+        // 非ゼロ終了は許容する。マイグレーションはそれとは関係なく実行される。
       }
 
       // The workspace settings.json must have been migrated to the current
       // settings version, proving the CLI read it from the workspace dir, not
       // from QWEN_HOME.
+      //
+      // 日本語
+      // ワークスペースの settings.json は最新の設定バージョンへマイグレーションされて
+      // いなければならない。これで CLI が QWEN_HOME ではなくワークスペースから読んだことが
+      // 証明される。独自キー customWorkspaceKey が保持されていることも合わせて確認する。
       const workspaceRaw = readFileSync(workspaceSettingsPath, 'utf-8');
       const workspaceSettings = JSON.parse(workspaceRaw) as Record<
         string,
@@ -492,6 +501,7 @@ describe('QWEN_HOME environment variable', () => {
       expect(workspaceSettings['customWorkspaceKey']).toBe('workspace-value');
 
       // The QWEN_HOME settings.json must be unchanged (still at the version we wrote)
+      // QWEN_HOME 側の settings.json は変更されていない（書き込んだ時のバージョンのまま）こと。
       const globalRaw = readFileSync(
         join(customConfigDir, 'settings.json'),
         'utf-8',
@@ -504,6 +514,7 @@ describe('QWEN_HOME environment variable', () => {
   // -------------------------------------------------------------------------
   // Group 4: Interaction with QWEN_RUNTIME_DIR
   // -------------------------------------------------------------------------
+  // グループ 4: QWEN_RUNTIME_DIR との相互作用
 
   describe('Group 4: Interaction with QWEN_RUNTIME_DIR', () => {
     /**
@@ -511,6 +522,15 @@ describe('QWEN_HOME environment variable', () => {
      *
      * Config files (installation_id) go to QWEN_HOME.
      * Runtime files (debug logs) go to QWEN_RUNTIME_DIR.
+     *
+     * 日本語
+     * 4a. QWEN_HOME と QWEN_RUNTIME_DIR はそれぞれ独立して設定できること。
+     *
+     * 設定ファイル（installation_id）は QWEN_HOME に置かれる。
+     * 実行時ファイル（デバッグログ）は QWEN_RUNTIME_DIR に置かれる。
+     *
+     * 【補足】QWEN_DEBUG_LOG_FILE=1 でデバッグログのファイル出力を有効にし、
+     * 実行時ファイルが確実に生成されるようにしている。
      */
     it('4a: config files land in QWEN_HOME and runtime files land in QWEN_RUNTIME_DIR', async () => {
       await rig.setup('qwen-home-4a-independence');
@@ -528,9 +548,11 @@ describe('QWEN_HOME environment variable', () => {
         await rig.run('say hello');
       } catch {
         // May fail without a valid API key — tolerate the error
+        // 有効な API キーが無いと失敗し得るので、エラーは許容する。
       }
 
       // Config file must be inside QWEN_HOME
+      // 設定ファイルは QWEN_HOME 内になければならない。
       const installationIdPath = join(customConfigDir, 'installation_id');
       expect(
         existsSync(installationIdPath),
@@ -538,6 +560,7 @@ describe('QWEN_HOME environment variable', () => {
       ).toBe(true);
 
       // Debug logs must be inside QWEN_RUNTIME_DIR (under debug/)
+      // デバッグログは QWEN_RUNTIME_DIR 内（debug/ 配下）になければならない。
       const debugDir = join(runtimeDir, 'debug');
       const debugFiles = listFilesRecursive(debugDir);
       expect(
@@ -546,6 +569,7 @@ describe('QWEN_HOME environment variable', () => {
       ).toBeGreaterThan(0);
 
       // installation_id must NOT appear in the runtime dir
+      // installation_id が実行時ディレクトリに現れてはならない。
       const runtimeInstallationId = join(runtimeDir, 'installation_id');
       expect(
         existsSync(runtimeInstallationId),

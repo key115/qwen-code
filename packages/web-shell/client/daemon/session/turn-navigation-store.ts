@@ -4,6 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話の「ターン単位ナビゲーション」と「過去履歴の閲覧・検索」を担う
+// 外部ストア（React 外で状態を持ち、subscribe/getSnapshot で購読させる、useSyncExternalStore 向けの形）。
+// - ターンインデックス（turn index）: daemon の getTurnIndexPage() から、各ターン（ユーザー発言単位）の
+//   turnId・序数（ordinal）・ラベルをページ単位で取得し、メモリ予算内（ページ数・推定バイト数）でキャッシュする。
+// - ターン位置の解決（locateOrdinal）: 指定ターンがライブウィンドウ（メモリ上の直近会話）にあれば live、
+//   無ければ getTranscriptPage() で過去ページを取得し、transcript-page-table.ts のページテーブルに
+//   アンカーとして登録して historical として返す。
+// - 会話検索（scanConversation）: インデックスとトランスクリプトを先頭から順に読み、一致したメッセージを列挙する。
+// - provisional（仮）ターン: 送信したが、まだインデックスに現れていないプロンプトを一時的に表示する。
+// - 巨大セッション（413 transcript_too_large 等）では 'legacy' モードへ退避（フォールバック）する。
+// 生成元: daemon/session/DaemonSessionProvider.tsx（createDaemonTurnNavigationStore）。
+// 主な利用者: components/GlobalTurnNavigation.tsx、components/ConversationSearch.tsx、
+// components/MessageList.tsx、hooks/useTranscriptViewport.ts。
+// 【補足】非同期処理の競合対策として「エポック（世代番号）」を多用する。await の前に sessionEpoch /
+// chainEpoch / selectionGeneration などを控えておき、await 後に値が変わっていれば結果を捨てる。
+// これにより、セッション切替や巻き戻し（rewind）後に古い応答が状態を壊すのを防いでいる。
+
 import type {
   DaemonEvent,
   DaemonSessionTranscriptPage,
@@ -33,6 +50,8 @@ import {
   type TranscriptGapResolution,
 } from './transcript-page-table.js';
 
+// 【補足】ターンインデックスのページがキャッシュ予算（maxIndexPages / maxIndexBytes）に収まらないときの
+// 内部エラー。捕捉側（loadOrdinal / handleIndexError）で 'too_large' フォールバックへ切り替える合図になる。
 class TurnIndexPageTooLargeError extends Error {
   constructor() {
     super('Turn-index page exceeds the cache budget');
@@ -40,6 +59,10 @@ class TurnIndexPageTooLargeError extends Error {
   }
 }
 
+// 【補足】会話検索の 1 件のヒット。snapshot / revision は検索時点の識別子で、後で位置を解決する
+// （locateViewportSearchHit）ときに「検索結果が古くなっていないか」の確認に使う。
+// recordId=一致した永続化レコード、turnId/turnOrdinal=それが属するターン、liveBlockId=ライブウィンドウ上の
+// 対応ブロック（あれば）、matchStart/matchEnd=snippet 内の一致範囲。
 export interface ConversationSearchHit {
   sessionId: string;
   snapshot: string;
@@ -54,6 +77,7 @@ export interface ConversationSearchHit {
   matchEnd: number;
 }
 
+// 【補足】検索結果全体。complete=最後まで走査できたか、truncated=ヒットが上限（200 件）を超えて省略されたか。
 export interface ConversationSearchResult {
   hits: ConversationSearchHit[];
   messageCount: number;
@@ -62,11 +86,16 @@ export interface ConversationSearchResult {
   truncated: boolean;
 }
 
+// 【補足】検索オプション。onProgress はページを読むたびに途中結果を通知するコールバック、
+// stopAfterMessages は走査するメッセージ数の上限。isCurrent()（継承元）が false になると検索を中止する。
 export interface ConversationSearchOptions extends HistoryViewportRequest {
   onProgress?: (result: ConversationSearchResult) => void;
   stopAfterMessages?: number;
 }
 
+// 【補足】検索語に一致した位置の前後（前 60 文字・後ろ 140 文字）を切り出してスニペットを作る。
+// 検索語は正規表現の特殊文字をエスケープしてから、大文字小文字を区別しない（i）Unicode（u）検索をする。
+// 切り詰めた側には「…」を付け、matchStart/matchEnd はスニペット内での一致位置に補正する。
 export function createConversationSearchSnippet(text: string, query: string) {
   if (!query) return undefined;
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -82,6 +111,8 @@ export function createConversationSearchSnippet(text: string, query: string) {
   };
 }
 
+// 【補足】キャッシュしたターンインデックスの 1 ページ。[start, end) の序数範囲のターンを持ち、
+// snapshot はそのページを取得した時点の daemon 側スナップショット ID（同じスナップショットで続きを取得する）。
 export interface DaemonTurnIndexPage {
   start: number;
   end: number;
@@ -90,6 +121,8 @@ export interface DaemonTurnIndexPage {
   retainedBytes: number;
 }
 
+// 【補足】送信・受理済みだが、まだ daemon のターンインデックスに載っていない「仮のターン」。
+// インデックスに同じ promptId が現れたら reconcileProvisionals() で取り除かれる。
 export interface DaemonProvisionalTurn {
   provisionalId: string;
   promptId: string;
@@ -97,6 +130,8 @@ export interface DaemonProvisionalTurn {
   blockId?: string;
 }
 
+// 【補足】ターンが画面上のどこにあるか。view='live' ならライブウィンドウ内の blockId、
+// 'historical' ならページテーブル内のレンジ（rangeId）とページ（pageId）上の blockId。
 export interface DaemonTurnLocation {
   turnId: string;
   blockId: string;
@@ -105,6 +140,7 @@ export interface DaemonTurnLocation {
   pageId?: string;
 }
 
+// 【補足】ユーザーが選択（ジャンプ）したターンの状態。loading=位置解決中、ready=解決済み、unavailable=失敗。
 export interface DaemonSelectedTurnState {
   ordinal: number;
   turnId?: string;
@@ -112,6 +148,8 @@ export interface DaemonSelectedTurnState {
   location?: DaemonTurnLocation;
 }
 
+// 【補足】ナビゲーションのエラー。operation は失敗した処理（index=インデックス取得、locate=位置解決、
+// older/newer=前後ページの追加読み込み）。retryable なら retry() で再試行できる。
 export interface DaemonTurnNavigationError {
   operation: 'index' | 'locate' | 'older' | 'newer';
   message: string;
@@ -120,6 +158,10 @@ export interface DaemonTurnNavigationError {
   ordinal?: number;
 }
 
+// 【補足】UI に公開する不変（immutable）スナップショット。publish() のたびに Object.freeze した新しい
+// オブジェクトに差し替えるので、参照比較で変更を検知できる。
+// mode: legacy=ターンナビ非対応/退避中、loading=初回取得中、ready=利用可能、degraded=初回取得に失敗。
+// effectiveTurnCount = totalTurns（インデックス上の件数）+ provisional ターン数。
 export interface DaemonTurnNavigationSnapshot {
   sessionId?: string;
   mode: 'legacy' | 'loading' | 'ready' | 'degraded';
@@ -135,6 +177,10 @@ export interface DaemonTurnNavigationSnapshot {
   error?: DaemonTurnNavigationError;
 }
 
+// 【補足】ストアが daemon と通信するための最小インターフェース（DaemonSessionProvider が実際の
+// セッションクライアントを包んで渡す）。owner はクライアントの同一性判定用オブジェクトで、
+// 再接続などで owner が変わると進行中の要求は無効として扱われる（isCurrentClient）。
+// materializeTranscriptEvents は daemon イベント列を表示用ブロックに変換する。
 export interface DaemonTurnNavigationClient {
   owner: object;
   getTurnIndexPage(
@@ -162,6 +208,13 @@ export interface DaemonPromptAdmission {
   blockId?: string;
 }
 
+// 【補足】ターンナビゲーションの基本 API。
+// - configure: 現在のセッション/クライアントを設定（Provider が接続状態の変化ごとに呼ぶ）
+// - observeLiveBlocks: ライブウィンドウのブロック列を渡し、ターン → ブロックの対応表を更新
+// - recordPromptAdmitted / recordPromptRemoved: プロンプトの受理・取り消しを provisional ターンに反映
+// - handleSessionEvent: rewind やターン完了などのイベントでインデックスを更新
+// - loadOrdinal / locateOrdinal: 序数でインデックスを取得 / 表示位置を解決
+// - loadOlder / loadNewer / retry: 過去ページの前後読み込みと再試行
 export interface DaemonTurnNavigationStore {
   getSnapshot(): DaemonTurnNavigationSnapshot;
   subscribe(listener: () => void): () => void;
@@ -178,6 +231,9 @@ export interface DaemonTurnNavigationStore {
   retry(): Promise<void>;
 }
 
+// 【補足】履歴ビューポート（hooks/useTranscriptViewport.ts）向けのスナップショット。ページテーブルの
+// 全ページ・全レンジ（アンカー型と逐次型の両方）を含む。revision はクライアント所有者の変更や
+// チェーンのリセットで増え、検索結果などが古くなったかの判定に使う。
 export interface DaemonHistoryViewportSnapshot {
   sessionId?: string;
   revision: number;
@@ -186,10 +242,14 @@ export interface DaemonHistoryViewportSnapshot {
   ranges: readonly HistoricalViewportRange[];
 }
 
+// 【補足】要求がまだ有効か（ユーザーが別の操作をしていないか）を呼び出し側が答えるコールバック。
+// 非同期処理の各 await の後で確認し、false なら結果を捨てる。
 export interface HistoryViewportRequest {
   isCurrent(): boolean;
 }
 
+// 【補足】DaemonTurnNavigationStore に、会話検索と履歴ビューポート操作を加えた拡張インターフェース。
+// createDaemonTurnNavigationStore() は実際にはこちらを返す。
 export interface DaemonHistoryNavigationStore
   extends DaemonTurnNavigationStore {
   scanConversation(
@@ -226,6 +286,9 @@ export interface DaemonHistoryNavigationStore
   ): Promise<void>;
 }
 
+// 【補足】ストア生成オプション。省略時は constants/sessions.ts の WEB_SHELL_* 定数を使う。
+// captureLiveBoundary はライブウィンドウの最古レコード（beforeRecordId）と、そこから永続履歴を
+// 遡れるか（reachable）を Provider 側から教えてもらうためのコールバック。
 export interface CreateDaemonTurnNavigationStoreOptions {
   captureLiveBoundary?: () => LiveHistoryBoundary;
   indexPageSize?: number;
@@ -240,6 +303,8 @@ export interface LiveHistoryBoundary extends HistoryViewportRequest {
   reachable: boolean;
 }
 
+// 【補足】初期（セッション未設定）状態の共有スナップショット。`Map<never, never>` は要素を入れられない
+// 空 Map の型で、どの Map 型にも代入できるので空の既定値として使い回せる。
 const EMPTY_MAP = new Map<never, never>();
 const EMPTY_SNAPSHOT: DaemonTurnNavigationSnapshot = Object.freeze({
   mode: 'legacy',

@@ -144,6 +144,10 @@ export class AcpAppFramework extends AppFramework {
       .catch(() => {});
     this.startConfigService();
     this.startMcp();
+    // 【補足】ThreadManager は会話スレッド（セッション）の生成と管理を担う中心オブジェクト。
+    // create ではプラグイン・MCP・イベントバスの準備完了を待ってから構築し、
+    // init でランタイムを初期化する。AbortSignal.any で「起動キャンセル」と「この資源の dispose」の
+    // どちらでも初期化を中断できるようにしている。initialize() は whenCreated() までしか待たない。
     this.threadManager ??= new AsyncInitializer({
       create: async () => {
         await this.appPlugins!.whenReady();
@@ -359,6 +363,8 @@ export class AcpAppFramework extends AppFramework {
       dispose: (manager) => manager.dispose(),
     }));
   }
+  // 【補足】ThreadManager のランタイム（組み込みプラグインの取り込み等）を初期化する。
+  // 派生クラスがオーバーライドして処理を追加できるよう protected メソッドに切り出している。
   protected async initializeThreadManager(
     manager: ThreadManager,
     signal: AbortSignal,
@@ -368,6 +374,8 @@ export class AcpAppFramework extends AppFramework {
       signal,
     });
   }
+  // 【補足】ACP プロトコルのサーバーを作る。startup/options/acp.ts から呼ばれる。
+  // 製品側の派生クラスがオーバーライドして独自のサーバーに差し替えられる。
   createAcpServer(params: AcpServerParams): AcpServer {
     return new AcpServer(params);
   }

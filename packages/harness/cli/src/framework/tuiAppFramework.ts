@@ -62,12 +62,22 @@ import { registerCliUiMessages } from '../ui/i18n/register.js';
 import type { AppContainerComponent } from '../ui/AppContainerProps.js';
 import { createAuthGate } from '../ui/auth/authGate.js';
 
+// 【補足】このファイルの役割: 対話型 TUI（端末 UI、Ink/React で描画）モードの実行フレームワーク。
+// 設定・リソース・i18n・権限・プラグイン・MCP・モデル通信など、TUI セッションが必要とする共通サービスを
+// AsyncInitializer（非同期の生成・初期化・破棄の管理、asyncInitializer.ts）で順に起動し、dispose() で逆順に止める。
+// 生成元は startup/frameworkFactory.ts（mode が tui のとき `new TuiAppFramework(...)`）。
+// 公開 API として framework.ts から再公開され、商用製品はこれを継承して create* 系の protected メソッド
+// （createModelTransports / createModelProviders / createAppPlugins / createConfigService 等）を上書きし、
+// 独自のプロバイダーや認証・プラグインを差し込む（テンプレートメソッドパターン）。
 export class TuiAppFramework extends AppFramework {
+  // 【補足】`as const` で型を string ではなくリテラル型 'tui' に固定する（判別可能なユニオンの判別子として使う）。
   readonly mode = 'tui' as const;
   readonly displayName: string = CLI_DISPLAY_NAME;
   /** Open-build session gate; commercial frameworks override the container. */
   // 公開ビルドのセッション開始条件。商用フレームワークはコンテナーを差し替える。
   private readonly sessionGate = createAuthGate();
+  // 【補足】以下は各サービスの遅延初期化の入れ物。`?` 付きなのは init() で初めて作られるため。
+  // `this.x ??= new AsyncInitializer(...)` で「未作成のときだけ作る」ので、init() を複数回呼んでも二重生成しない。
   resources?: AsyncInitializer<ResourceService>;
   configService?: AsyncInitializer<ConfigService>;
   i18nService?: AsyncInitializer<I18nService>;
@@ -94,11 +104,16 @@ export class TuiAppFramework extends AppFramework {
     return () => {};
   }
 
+  // 【補足】TUI のルートコンポーネントを返す。AppContainer に認証ゲート（SessionGate）を props として注入した
+  // 関数コンポーネントを作る（createElement は JSX を使わずに React 要素を作る関数）。
   getAppContainer(): AppContainerComponent {
     const SessionGate = this.sessionGate;
     return (props) => createElement(AppContainer, { ...props, SessionGate });
   }
 
+  // 【補足】フレームワークの初期化を開始し、その Promise を返す（1 回だけ実行、2 回目以降は同じ Promise）。
+  // `void this.initialization.catch(() => {})` は、誰も待っていなくても未処理の拒否（unhandled rejection）として
+  // プロセスが落ちないようにするための定型句。呼び出し元は返り値の Promise でエラーを受け取れる。
   init(): Promise<void> {
     this.assertStarting();
     this.initialization ??= super.initializeRuntime(
@@ -109,6 +124,9 @@ export class TuiAppFramework extends AppFramework {
     void this.initialization.catch(() => {});
     return this.initialization;
   }
+  // 【補足】初期化の本体。各段階の間で assertStarting() を呼び、途中で dispose や中断があれば即座に止める。
+  // 順序: リソース準備 → i18n → プラグイン起動（非同期で進行）→ 権限マネージャー → クエリイベント基盤
+  //       → プラグインのツールチェッカーを権限マネージャーに登録（プラグイン準備完了後）→ 設定サービス → MCP。
   private async initialize(): Promise<void> {
     this.assertStarting();
     await this.prepareResources();
@@ -140,6 +158,8 @@ export class TuiAppFramework extends AppFramework {
     this.startConfigService();
     this.startMcp();
   }
+  // 【補足】基礎リソースを順に準備する: プロキシ・リソースサービス（--bare でなければユーザーのスキル・エージェント等を先読み）
+  // → モデル通信（transport）マネージャー → 独自プロバイダーマネージャー → 設定サービス。
   protected async prepareResources(): Promise<void> {
     this.settingsService.getUserSettingsSource(Storage.getGlobalSettingsPath());
     this.proxyInstance ??= new AsyncInitializer<ProxyInstance>({
@@ -222,6 +242,11 @@ export class TuiAppFramework extends AppFramework {
    * 会话级 provider 贡献钩子：每次调用都新建一组实例，归调用方会话的 manager
    * 启停。公共层贡献 user scope settings 解析的 CustomModelProvider；产品子类
    * 覆写时追加自己的 provider。
+   *
+   * 日本語
+   * セッション単位のプロバイダー（モデル提供元）を提供するフック。呼ぶたびに新しいインスタンス群を作り、
+   * その起動・停止は呼び出し元セッションのマネージャーが受け持つ。共通層は user スコープの設定から解析した
+   * CustomModelProvider を提供し、製品のサブクラスは上書きして自分のプロバイダーを追加する。
    */
   protected createModelProviders(): readonly ModelProvider[] {
     return createPublicProviders(
@@ -231,7 +256,7 @@ export class TuiAppFramework extends AppFramework {
       this.input.settings.merged.security?.auth?.qoderRegion,
     );
   }
-  /** 会话装配点的取用面：只交出工厂，实例在会话 Config 构造时才建。 */
+  /** 会话装配点的取用面：只交出工厂，实例在会话 Config 构造时才建。 （セッション組み立て時の取得口。渡すのはファクトリー関数だけで、インスタンスはセッションの Config 生成時に初めて作られる） */
   getModelProviderFactory(): NonNullable<
     ConfigParameters['modelProviderFactory']
   > {
@@ -246,6 +271,10 @@ export class TuiAppFramework extends AppFramework {
   protected isLocalSession(): boolean {
     return true;
   }
+  // 【補足】アプリプラグインの登録簿（AppPluginRegistry）を非同期に作り始める（ここでは待たない）。
+  // PeersPlugin は常に先頭に入り、その後に createAppPlugins() の製品プラグインが続く。
+  // getLaunchSetting は起動時フラグ設定、isSettingSourceAllowed は --setting-sources の許可判定、
+  // runtime.getSetting は任意パスの設定解決をプラグインに提供する。
   protected startPlugins(): void {
     this.appPlugins ??= new AsyncInitializer({
       create: async () => {
@@ -281,11 +310,13 @@ export class TuiAppFramework extends AppFramework {
   protected async prepareCommandWorkspace(_path: string): Promise<void> {
     this.assertStarting();
   }
+  // 【補足】i18n と設定サービスをグローバルに導入（install）し、設定サービスの初期化を開始する。
   protected startConfigService(): void {
     this.startI18nService();
     installConfigService(this.configService!.get());
     void this.whenConfigReady().catch(() => {});
   }
+  // 【補足】設定サービスの初期化完了を待つ。raceWithAbortSignal により、中断シグナルが先に来たらそちらで拒否される。
   whenConfigReady(): Promise<void> {
     return raceWithAbortSignal(
       Promise.all([initializeConfigService()]).then(() => undefined),
@@ -319,10 +350,12 @@ export class TuiAppFramework extends AppFramework {
       dispose: (manager) => manager.dispose(),
     }));
   }
+  // 【補足】破棄済みまたは中断済みなら例外を投げる。初期化の各段階で呼び、無駄な処理や破棄後の生成を防ぐ。
   protected assertStarting(): void {
     if (this.disposed) throw new Error('Framework is disposed');
     this.signal.throwIfAborted();
   }
+  // 【補足】破棄処理（冪等）。進行中の初期化が終わる（失敗も含む）のを待ってから、資源を決められた順に破棄する。
   dispose(): Promise<void> {
     this.disposed = true;
     this.disposal ??= Promise.resolve().then(async () => {
@@ -335,6 +368,8 @@ export class TuiAppFramework extends AppFramework {
     void this.disposal.catch(() => {});
     return this.disposal;
   }
+  // 【補足】disposeInOrder は配列の順に 1 つずつ破棄する（1 つ失敗しても残りを続け、最後に AggregateError で報告）。
+  // 利用する側（MCP・プラグイン）から先に止め、土台（リソース・プロキシ）を後に止める。
   protected disposeResources(): Promise<void> {
     return disposeInOrder([
       () => this.mcpManager?.dispose(),

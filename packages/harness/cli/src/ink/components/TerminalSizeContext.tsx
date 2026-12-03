@@ -8,6 +8,11 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 現在の端末サイズ（列数 columns・行数 rows）を配るコンテキスト。
+// 値は ink/components/App.tsx が Provider で設定し（リサイズ時に更新）、
+// ink/components/AlternateScreen.tsx、ink/hooks/use-terminal-viewport.ts、
+// src/ui/hooks/useTerminalSize.ts などが読む。null は Provider の外（サイズ不明）を表す。
+
 import { createContext } from 'react';
 export type TerminalSize = {
   columns: number;

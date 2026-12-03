@@ -12,7 +12,22 @@
  * stdio 通道复用 `sdk/handlers/session/sessionHost.ts` 的 `can_use_tool` 反向请求；
  * named 通道没有 wire，只有「执行工具 → 解析 JSON 判决」两步，所以实现放在这里，
  * 由 headlessSession 在构造 ThreadHost 时替换 `requests.canUseTool`。
+ *
+ * 日本語
+ * headless の named-tool（名前付きツール）権限チャネル。ホストの `canUseTool`（ツール使用可否の問い合わせ）を、
+ * `--permission-prompt-tool <tool-name>` で指定されたローカルのツールの実行に置き換える。
+ *
+ * stdio チャネルは `sdk/handlers/session/sessionHost.ts` の `can_use_tool` 逆方向リクエストを流用する。
+ * 一方 named チャネルには通信路（wire）が無く、「ツールを実行 → 結果の JSON 判定を解析」の 2 段階だけなので、
+ * 実装をここに置き、headlessSession が ThreadHost を組み立てる際に `requests.canUseTool` を差し替える。
  */
+
+// 【補足】このファイルの役割: 権限確認を「指定名のツール（例: MCP サーバーが提供する承認用ツール）を呼び、
+// その出力 JSON を許可/拒否として解釈する」方式で実装する。
+// 主な利用箇所:
+//   - createNamedToolAskHandler(): headlessSession.ts の createThreadHost() で canUseTool に設定される。
+//   - applyUpdatedPermissions(): 上記と、stdio チャネル（askOverControlChannel）の両方で権限ルール更新に使う。
+// 失敗（ツールが無い・実行エラー・空応答・不正 JSON）はすべて deny（拒否）に倒す、安全側の設計。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -30,6 +45,7 @@ import type {
 } from '../thread-manager/thread-session/contract/hostContext.js';
 import { normalizeProtocolError } from '../thread-manager/support/protocolError.js';
 
+// 【補足】承認ツールの応答を解析した中間表現。allowed が判定本体で、他は付随情報。
 interface ParsedPermissionDecision {
   allowed: boolean;
   reason?: string;
@@ -39,6 +55,10 @@ interface ParsedPermissionDecision {
   interrupt?: boolean;
 }
 
+// 【補足】ThreadHostRequests.canUseTool として使えるハンドラー関数を生成して返す（高階関数）。
+// getConfig を関数で受け取るのは、ハンドラー生成時点ではまだセッションの Config が無い場合があり、
+// 呼び出し時点の Config を遅延取得するため。
+// 許可時は権限ルール更新を Config に反映し、updatedInput が無ければ元の入力をそのまま使う。
 export function createNamedToolAskHandler(params: {
   readonly getConfig: () => Config;
   readonly permissionPromptToolName: string;
@@ -81,6 +101,13 @@ export function createNamedToolAskHandler(params: {
   };
 }
 
+// 【補足】承認ツールを実際に呼び出して判定を得る。手順:
+//   1. ツールレジストリから承認ツールを探す（無ければ deny）
+//   2. { tool_name, input, tool_use_id, permission_kind?, details? } を入力として build → execute
+//      （signal が無ければ中断されない新しい AbortController の signal を渡す）
+//   3. 実行結果のテキスト（llmContent、無ければ returnDisplay）を取り出す
+//   4. JSON.parse → parsePermissionDecision() で判定に変換。
+//      許可かつ updatedInput が空オブジェクトなら「入力変更なし」とみなし元の入力を使う。
 export async function callNamedPermissionPromptTool(params: {
   readonly config: Config;
   readonly permissionPromptToolName: string;
@@ -154,6 +181,9 @@ export async function callNamedPermissionPromptTool(params: {
   }
 }
 
+// 【補足】承認側が返した権限ルール更新（例: 「このコマンドは今後常に許可」）を、
+// セッションの権限マネージャー（config.permission）の現在のルールに適用する。
+// `?.length` はオプショナルチェーン: updatedPermissions が undefined でも例外にならず undefined を返す。
 export function applyUpdatedPermissions(
   config: Config,
   updatedPermissions: readonly PermissionUpdate[] | undefined,
@@ -166,6 +196,8 @@ export function applyUpdatedPermissions(
   );
 }
 
+// 【補足】ツールレジストリから名前でツールを引く。プロパティ toolRegistry と
+// メソッド getToolRegistry() の両方に対応する（Config の実装差を吸収するため【推測】）。
 function resolveNamedPermissionPromptTool(
   config: Config,
   permissionPromptToolName: string,
@@ -192,6 +224,11 @@ function deny(reason: string): ParsedPermissionDecision {
   return { allowed: false, reason };
 }
 
+// 【補足】承認ツールが返す JSON を判定に変換する。2 種類の形式を受け付ける:
+//   A. { behavior: 'allow' | 'allow_session' | それ以外, message?, interrupt?, updatedInput?, ... }
+//      'allow_session' はスコープを 'session' に固定した許可。それ以外の behavior は拒否。
+//   B. { allowed: boolean, reason?, updatedInput?, ... }（旧形式【推測】）
+// どちらでもなければ「認識できない応答」として拒否。
 function parsePermissionDecision(inner: unknown): ParsedPermissionDecision {
   if (!inner || typeof inner !== 'object') {
     return { allowed: false, reason: 'Unrecognizable permission response' };
@@ -250,6 +287,7 @@ function parsePermissionDecision(inner: unknown): ParsedPermissionDecision {
   };
 }
 
+// 【補足】スコープのキー名の揺れ（permission_scope / permissionScope / scope）を吸収する。
 function extractPermissionScope(
   record: Record<string, unknown>,
 ): 'once' | 'session' | 'persist' | undefined {

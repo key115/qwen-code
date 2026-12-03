@@ -14,6 +14,22 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 
+// 【補足】このファイルの役割: デスクトップアプリ（Tauri）に同梱した Node.js ランタイムで `qwen serve` デーモンを
+// 子プロセスとして起動・監視・停止する。
+// - main.rs の start_runtime_async() が resolve_workspace() でワークスペースを正規化し、DesktopRuntime::start() を呼ぶ。
+// - デーモンは 127.0.0.1 のランダムポート（--port 0）で待ち受け、標準出力の "qwen serve listening on <URL>" 行で URL を知らせる。
+// - 起動確認は「待ち受け URL の受信」→「/health?deep=true が status:ok を返す」の 2 段階で、全体の上限は 45 秒。
+// - 認証用のランダムトークンを環境変数 QWEN_SERVER_TOKEN でデーモンに渡し、WebView には URL フラグメント（#token=...）で渡す。
+// - 子プロセスはプロセスグループ（command_group クレート）で起動し、停止時はグループごと kill する。
+// - 監視スレッドが予期しない終了を "runtime-process-stopped" イベントで main.rs に通知する。
+// 【補足】Rust の Arc<Mutex<T>> は Java の「スレッド間で共有する参照 + synchronized」に近い。
+// lock() が Err（poisoned: ロック保持中のスレッドが panic した）でも into_inner() で中身を使い続ける書き方が繰り返し出てくる。
+
+// 【補足】LISTEN_PREFIX はデーモンが標準出力に出す待ち受け通知行の接頭辞（parse_listening_url で使う）。
+// STARTUP_TIMEOUT は起動全体（待ち受け + ヘルスチェック）の上限、HEALTH_* はヘルスチェックの再試行間隔と 1 回の要求の上限、
+// FAILURE_OUTPUT_LIMIT は起動失敗のエラーメッセージに添えるランタイム出力の上限（16 KiB）。
+// NEXT_RUNTIME_ID はランタイムごとの連番。main.rs の "runtime-process-stopped" リスナーが、
+// 現在のランタイムと ID を比べて古いランタイムの終了通知を無視するのに使う。
 const LISTEN_PREFIX: &str = "qwen serve listening on ";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const HEALTH_RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -21,6 +37,7 @@ const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const FAILURE_OUTPUT_LIMIT: usize = 16 * 1024;
 static NEXT_RUNTIME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+// 【補足】"runtime-process-stopped" イベントのペイロード。serde の rename_all により JSON では runtimeId になる。
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeStopped {
@@ -28,6 +45,9 @@ struct RuntimeStopped {
     status: String,
 }
 
+// 【補足】起動済みのデーモン 1 つを表す。child は起動待ち中のハンドル（main.rs の PendingRuntime）と共有され、
+// stopping は「意図的な停止」を示すフラグで、monitor_runtime が終了イベントを送るかの判断に使う。
+// 下の Drop 実装により、値が破棄されるとデーモンも停止する（RAII。Java の try-with-resources の close に近い）。
 pub struct DesktopRuntime {
     id: u64,
     pub base_url: Url,
@@ -41,6 +61,14 @@ impl DesktopRuntime {
         self.id
     }
 
+    // 【補足】デーモンを起動し、待ち受けとヘルスチェックが成功するまでブロックする（main.rs の start_runtime_async が
+    // spawn_blocking のスレッドから呼ぶ）。手順:
+    // 1. 同梱 node とエントリースクリプトを解決し、トークンを生成して環境変数に設定する
+    // 2. プロセスグループで起動し、stdout/stderr を読むスレッドを起動する
+    // 3. on_spawned で子のハンドルを呼び出し元へ渡す（FnOnce は一度だけ呼べるクロージャ型）
+    // 4. wait_for_listening で起動完了を待ち、失敗したら子を停止して Err を返す
+    // 5. 終了監視スレッド（monitor_runtime）を起動する
+    // 途中で失敗した場合はどの段階でも子プロセスを停止してから Err を返し、デーモンを取り残さない。
     pub fn start(
         app: &AppHandle,
         workspace: &Path,
@@ -87,6 +115,7 @@ impl DesktopRuntime {
                 return Err(error);
             }
         };
+        // 【補足】mpsc チャネル: stdout 読み取りスレッドが待ち受け URL を送り、wait_for_listening が受け取る（Java の BlockingQueue に近い）。
         let (listen_sender, listen_receiver) = std::sync::mpsc::channel();
         capture_stdout(
             stdout,
@@ -123,6 +152,7 @@ impl DesktopRuntime {
         })
     }
 
+    // 【補足】stopping を先に立てることで、monitor_runtime が意図的な停止を異常終了として通知しないようにする。
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         stop_runtime_handle(&self.child);
@@ -132,6 +162,8 @@ impl DesktopRuntime {
         &self.base_url
     }
 
+    // 【補足】トークンを URL フラグメント（#token=...）に入れた Web Shell の URL。フラグメントは HTTP リクエストで送信されず、
+    // Web Shell 側（packages/web-shell/client/config/daemon.ts）が読み取って保存する。main.rs が WebView をこの URL へ遷移させる。
     pub fn authenticated_web_url(&self) -> Url {
         let mut url = self.base_url.clone();
         url.set_fragment(Some(&format!("token={}", self.token)));
@@ -165,6 +197,9 @@ fn spawn_runtime_group(command: &mut Command) -> std::io::Result<GroupChild> {
     command.group_spawn()
 }
 
+// 【補足】同梱ランタイムのファイル配置（node 実行ファイルと cli-entry.js）。resolve() は
+// 環境変数 QWEN_DESKTOP_RUNTIME_DIR → デバッグビルドならソースツリーの ../runtime/qwen-code → リリースなら Tauri のリソースディレクトリ
+// の順にルートを決め、両方のファイルが存在することを確認する。
 struct RuntimeLayout {
     node: PathBuf,
     entry: PathBuf,
@@ -216,6 +251,7 @@ fn require_file(path: &Path, description: &str) -> Result<(), String> {
     Err(format!("{description} is missing at {}", path.display()))
 }
 
+// 【補足】dunce で除去できなかった Windows の拡張長パス（\\?\ 形式。UNC 共有、260 文字超のパスなど）を拒否する。
 fn ensure_supported_workspace_path(path: &Path) -> Result<(), String> {
     if matches!(
         path.components().next(),
@@ -229,6 +265,8 @@ fn ensure_supported_workspace_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// 【補足】設定されたワークスペースを正規化（シンボリックリンク解決・絶対パス化）し、ディレクトリであることを確認する。
+// main.rs の start_runtime_async() から呼ばれ、結果は設定に保存されて DesktopRuntime::start() に渡される。
 pub(crate) fn resolve_workspace(configured: &Path) -> Result<PathBuf, String> {
     // dunce::canonicalize strips the Windows `\\?\` prefix when safe (#8615).
     // dunce::canonicalize は安全に変換できる場合に Windows の `\\?\` 接頭辞を取り除く（#8615）。
@@ -249,6 +287,7 @@ pub(crate) fn resolve_workspace(configured: &Path) -> Result<PathBuf, String> {
     }
 }
 
+// 【補足】32 バイトの暗号学的乱数を 16 進文字列（64 文字）にした認証トークン。起動ごとに作り直す。
 fn random_token() -> String {
     use std::fmt::Write as _;
     let mut bytes = [0_u8; 32];
@@ -260,6 +299,8 @@ fn random_token() -> String {
     token
 }
 
+// 【補足】stdout を行単位で読むスレッドを起動する。各行を起動失敗用バッファとログファイルに書き、待ち受け通知行なら URL をチャネルへ送る。
+// プロセス終了で stdout が閉じるとループが終わり、送信側が破棄されるので受信側は Disconnected になる。
 fn capture_stdout(
     stdout: impl Read + Send + 'static,
     failure_output: Arc<Mutex<String>>,
@@ -290,6 +331,8 @@ fn capture_stderr(
     });
 }
 
+// 【補足】起動失敗時のメッセージ用に出力を最大 FAILURE_OUTPUT_LIMIT バイトまで貯める。
+// UTF-8 の文字境界（is_char_boundary）まで戻して切り詰め、マルチバイト文字の途中で切らない（&line[..end] は境界外だと panic するため）。
 fn append_failure_output(output: &Mutex<String>, line: &str) {
     let mut output = match output.lock() {
         Ok(guard) => guard,
@@ -312,6 +355,7 @@ fn append_failure_output(output: &Mutex<String>, line: &str) {
     }
 }
 
+// 【補足】ランタイムのログファイルを追記モードで開く（親ディレクトリがなければ作成する）。
 fn open_log(path: &Path) -> Result<File, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -324,6 +368,7 @@ fn open_log(path: &Path) -> Result<File, String> {
         .map_err(|error| format!("Failed to open desktop runtime log: {error}"))
 }
 
+// 【補足】プロセスグループ全体を kill し、wait で回収（reap）してゾンビプロセスを残さない。エラーは無視する。
 fn stop_runtime_child(child: &mut GroupChild) {
     let _ = child.kill();
     let _ = child.wait();
@@ -353,6 +398,10 @@ fn append_log(log: &Mutex<File>, stream: &str, line: &str) {
     let _ = log.flush();
 }
 
+// 【補足】250ms ごとに子プロセスの終了を try_wait（非ブロッキング）で確認する監視スレッド。
+// - stopping が立っていれば（意図的な停止）何もせず終わる
+// - 共有ハンドルが空なら（別の停止処理が子を取り出した）終わる
+// - 終了していたらグループに残ったプロセスを kill し、意図的な停止でなければ "runtime-process-stopped" を main.rs へ送る
 fn monitor_runtime(
     app: AppHandle,
     id: u64,
@@ -403,6 +452,8 @@ fn monitor_runtime(
     });
 }
 
+// 【補足】"qwen serve listening on http://127.0.0.1:<port> (...)" の行から URL を取り出す。
+// 安全のため http かつ 127.0.0.1（ループバック）の URL だけを受け付け、それ以外は None を返す。
 fn parse_listening_url(line: &str) -> Option<Url> {
     let rest = line.strip_prefix(LISTEN_PREFIX)?;
     let raw_url = rest.split_whitespace().next()?;
@@ -414,6 +465,7 @@ fn parse_listening_url(line: &str) -> Option<Url> {
     }
 }
 
+// 【補足】起動待ち中の子プロセスの状態。Running（実行中）、Exited（終了済み。終了ステータス付き）、Stopped（下記）。
 enum StartupChildState {
     Running,
     Exited(String),
@@ -438,6 +490,8 @@ fn startup_child_state(child: &Mutex<Option<GroupChild>>) -> Result<StartupChild
     }
 }
 
+// 【補足】起動の第 1 段階。子の状態を確認しながら、100ms ずつ待ち受け URL の受信を待つ。受信したら第 2 段階の wait_for_health へ進む。
+// 子の終了・停止、stdout のクローズ、締め切り超過はいずれも（貯めた出力を添えた）エラーにする。
 fn wait_for_listening(
     child: &Mutex<Option<GroupChild>>,
     listen_receiver: std::sync::mpsc::Receiver<Url>,
@@ -517,6 +571,8 @@ fn wait_for_health(
                 ));
             }
         }
+        // 【補足】起動時に渡したトークンで Bearer 認証し、本文に "status":"ok" が含まれれば準備完了とみなす。
+        // 接続エラーや 503 の間は HEALTH_RETRY_INTERVAL ごとに締め切りまで再試行する。
         let response = agent
             .get(health_url.as_str())
             .header("Authorization", &format!("Bearer {token}"))
@@ -537,6 +593,7 @@ fn wait_for_health(
     ))
 }
 
+// 【補足】エラーメッセージに、貯めておいたランタイム出力（空でなければ）を付け加える。
 fn startup_error(message: &str, output: &Mutex<String>) -> String {
     let output = match output.lock() {
         Ok(guard) => guard.clone(),
@@ -549,6 +606,8 @@ fn startup_error(message: &str, output: &Mutex<String>) -> String {
     }
 }
 
+// 【補足】デーモンの起動引数。--port 0 は OS に空きポートを選ばせる指定、--hostname 127.0.0.1 でループバックのみで待ち受け、
+// --require-auth でトークン認証を必須にし、--no-open でブラウザを開かせない（表示は Tauri の WebView が担う）。
 fn runtime_arguments(workspace: &Path) -> Vec<OsString> {
     [
         OsString::from("serve"),
@@ -613,6 +672,7 @@ fn merged_daemon_path(inherited: &str, prepend: &[String]) -> String {
     merged.join(":")
 }
 
+// 【補足】追加する項目がない（macOS 以外）なら PATH を変更せず、子プロセスは親の環境をそのまま継承する。
 fn apply_daemon_path_env(command: &mut Command) {
     let prepend = daemon_path_prepend_entries();
     if prepend.is_empty() {
@@ -624,6 +684,8 @@ fn apply_daemon_path_env(command: &mut Command) {
     command.env("PATH", merged_daemon_path(&inherited, &prepend));
 }
 
+// 【補足】単体テスト（cargo test で実行）。#[cfg(unix)] / #[cfg(windows)] / #[cfg(target_os = "macos")] が付いたテストは
+// 該当する OS でのみコンパイル・実行される。
 #[cfg(test)]
 mod tests {
     use super::{
@@ -643,6 +705,7 @@ mod tests {
     use std::sync::Mutex;
     use url::Url;
 
+    // 【補足】実在するディレクトリを resolve_workspace に通し、結果に Windows の \\?\ 接頭辞が残らないことを確認する（#8615 の回帰防止）。
     #[test]
     fn resolve_workspace_strips_windows_verbatim_prefix() {
         let dir = std::env::temp_dir().join(format!("qwen-desktop-ws-{}", std::process::id()));
@@ -656,6 +719,7 @@ mod tests {
         );
     }
 
+    // 【補足】dunce で除去できない \\?\ 形式（ドライブ・UNC・GLOBALROOT）を ensure_supported_workspace_path が拒否することを確認する。
     #[cfg(windows)]
     #[test]
     fn rejects_residual_windows_verbatim_workspace_paths() {
@@ -670,6 +734,7 @@ mod tests {
         }
     }
 
+    // 【補足】270 文字を超える長いパスは正規化しても \\?\ が残るので、resolve_workspace がエラーにすることを確認する。
     #[cfg(windows)]
     #[test]
     fn resolve_workspace_rejects_residual_verbatim_paths() {
@@ -725,6 +790,7 @@ mod tests {
         );
     }
 
+    // 【補足】\\?\ 付きのリソースディレクトリから作った node / エントリーのパスで接頭辞が除去されることを確認する（#8929）。
     #[cfg(windows)]
     #[test]
     fn runtime_layout_strips_windows_verbatim_prefix() {
@@ -741,39 +807,45 @@ mod tests {
         }
     }
 
+    // 【補足】ループバックの待ち受け通知行から URL を取り出せることを確認する。
     #[test]
     fn parses_loopback_listening_line() {
         let url = parse_listening_url(
             "qwen serve listening on http://127.0.0.1:49152 (mode=stdio, workspace=/tmp)",
+            // 【補足】実際の serve の出力と同じく、URL の後ろに括弧付きの付加情報がある行を使う。
         )
         .expect("listening URL");
         assert_eq!(url.as_str(), "http://127.0.0.1:49152/");
     }
 
+    // 【補足】127.0.0.1 以外の URL は拒否されることを確認する（外部に公開されたアドレスへ接続しないため）。
     #[test]
     fn rejects_non_loopback_listening_line() {
         assert!(parse_listening_url(
-            "qwen serve listening on http://0.0.0.0:4170 (mode=stdio, workspace=/tmp)"
+            "qwen serve listening on http://0.0.0.0:4170 (mode=stdio, workspace=/tmp)" // 【補足】0.0.0.0 は全インターフェースで待ち受けるアドレスなので受け付けない。
         )
         .is_none());
     }
 
+    // 【補足】トークンは authenticated_web_url のフラグメントにだけ入り、base_url には含まれないことを確認する。
     #[test]
     fn carries_the_daemon_token_only_in_the_url_fragment() {
         let runtime = DesktopRuntime {
             id: 1,
             base_url: Url::parse("http://127.0.0.1:49152/").expect("base URL"),
+            // 【補足】child は None（子プロセスなし）でよい。このテストは URL の組み立てだけを見る。
             token: "secret-token".to_string(),
             child: std::sync::Arc::new(std::sync::Mutex::new(None)),
             stopping: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         assert_eq!(
             runtime.authenticated_web_url().as_str(),
-            "http://127.0.0.1:49152/#token=secret-token"
+            "http://127.0.0.1:49152/#token=secret-token" // 【補足】フラグメントはサーバーへ送られないので、トークンが HTTP リクエストのパスやアクセスログに残らない。
         );
         assert_eq!(runtime.base_url().as_str(), "http://127.0.0.1:49152/");
     }
 
+    // 【補足】起動引数が「空きポート・ループバック限定・認証必須・ブラウザを開かない」になっていることを固定する。
     #[test]
     fn runtime_arguments_enable_ephemeral_authenticated_web_shell() {
         let args = runtime_arguments(Path::new("/tmp/workspace"));
@@ -797,6 +869,7 @@ mod tests {
         );
     }
 
+    // 【補足】不足する項目が指定順に先頭へ追加され、継承した PATH が後ろに続くことを確認する。
     #[test]
     fn merged_daemon_path_prepends_missing_entries() {
         let merged = merged_daemon_path(
@@ -814,6 +887,7 @@ mod tests {
         );
     }
 
+    // 【補足】継承した PATH に既にある項目は重複させず、元の位置のまま残すことを確認する。
     #[test]
     fn merged_daemon_path_keeps_inherited_entries_in_place() {
         let merged = merged_daemon_path(
@@ -830,6 +904,7 @@ mod tests {
         );
     }
 
+    // 【補足】継承した PATH が空でも末尾に空要素（末尾の ":"）を作らないことを確認する。空要素はカレントディレクトリと解釈されうる。
     #[test]
     fn merged_daemon_path_without_inherited_has_no_empty_entry() {
         assert_eq!(
@@ -838,6 +913,7 @@ mod tests {
         );
     }
 
+    // 【補足】macOS では Homebrew・/usr/local/bin・~/.local/bin を返し、他の OS では空であることを確認する。
     #[test]
     fn daemon_path_prepend_entries_match_the_platform() {
         let entries = daemon_path_prepend_entries();
@@ -860,6 +936,7 @@ mod tests {
         }
     }
 
+    // 【補足】macOS で、実際の Command に設定される PATH が前置ルールどおりになることを確認する。
     #[cfg(target_os = "macos")]
     #[test]
     fn apply_daemon_path_env_prepends_macos_locations() {
@@ -910,6 +987,7 @@ mod tests {
         }
     }
 
+    // 【補足】macOS 以外では環境変数を一切設定しないことを確認する。
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn apply_daemon_path_env_is_inert_off_macos() {
@@ -918,6 +996,7 @@ mod tests {
         assert_eq!(command.get_envs().count(), 0);
     }
 
+    // 【補足】イベントのペイロードが JSON で camelCase（runtimeId）になることを確認する。
     #[test]
     fn runtime_stopped_payload_uses_camel_case_runtime_id() {
         let payload = RuntimeStopped {
@@ -931,6 +1010,7 @@ mod tests {
         );
     }
 
+    // 【補足】残り 1 バイトのところへ 3 バイトの "中" を足しても文字の途中で切らず、何も追加しないことを確認する。
     #[test]
     fn failure_output_limit_respects_utf8_boundaries() {
         let output = Mutex::new("a".repeat(FAILURE_OUTPUT_LIMIT - 1));
@@ -941,6 +1021,7 @@ mod tests {
         );
     }
 
+    // 【補足】テスト用に sleep をプロセスグループで起動する（実際のデーモンの代わり）。
     #[cfg(unix)]
     fn spawn_sleep(seconds: &str) -> command_group::GroupChild {
         use command_group::CommandGroup;
@@ -969,6 +1050,8 @@ mod tests {
         assert!(handle.lock().expect("handle").is_none());
     }
 
+    // 【補足】起動待ち中に別スレッドから stop_runtime_handle が呼ばれると、wait_for_listening が「停止された」エラーで終わることを確認する。
+    // _listen_sender を最後まで保持するのは、送信側が破棄されて Disconnected（stdout クローズ）のエラーになるのを防ぐため。
     #[cfg(unix)]
     #[test]
     fn wait_for_listening_reports_a_stop_during_startup() {

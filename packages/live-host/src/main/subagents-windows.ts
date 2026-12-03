@@ -1,3 +1,19 @@
+// 【補足】このファイルの役割: Live Host のオーバーレイ（球体 orb）の横に出る「サブエージェント」小窓
+// （Electron の BrowserWindow）を管理する。親エージェントが起動した子タスク（サブエージェント）の
+// 一覧・詳細を表示し、停止や権限許可／拒否といった操作（control）をデーモンへ中継する。
+// - 生成: packages/live-host/src/main/index.ts の app.whenReady() で new SubagentsWindows({...})。
+//   anchor（orb の画面上の矩形）・hoverRegions・requestControl（daemon.requestSubagents）が注入される。
+// - 更新: index.ts の publishState() / onSubagents コールバックから update()、テーマ変更で setTheme()、
+//   orb のホバーやキーボード操作で setOrbHovered() / setOrbKeyboardHeld() が呼ばれる。
+// - レンダラー側: renderer/subagents.html（src/renderer/subagents-main.ts）と preload/subagents.ts が
+//   'live:subagents:*' チャネルで IPC 通信する。
+//
+// 表示モード（mode）は 3 種類:
+//   'summary' … orb にホバーしたときだけ出る小さなピーク表示（132x62）。カーソルが離れると自動で閉じる。
+//   'list' / 'detail' … クリックで展開した固定（pinned）パネル（330x430）。明示的に閉じるまで残る。
+//
+// セキュリティ: すべての IPC ハンドラで event.sender が自分のウィンドウの webContents か確認し、
+// 他ウィンドウ（オーバーレイ等）からの偽装要求を拒否している。
 import { BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import type { LiveLanguage } from '@qwen-code/qwen-live/i18n';
@@ -17,6 +33,11 @@ import {
 } from './subagents-position.ts';
 import type { DisplayWorkArea } from './overlay-position.ts';
 
+// 【補足】コンストラクタ引数。
+// - baseDirectory: preload・HTML の配置ディレクトリ（ビルド出力 dist。index.ts では __dirname）
+// - anchor: orb の画面上の可視矩形を返す関数（非表示・セットアップ中は undefined）
+// - hoverRegions: 「まだホバー中」とみなす領域群（orb・ツールバー・ステータス表示）。省略時は anchor のみ
+// - requestControl: デーモンへのサブエージェント操作要求（一覧取得／停止／権限応答）。省略時は操作不可
 type Options = {
   baseDirectory: string;
   anchor: () => DisplayWorkArea | undefined;
@@ -27,6 +48,16 @@ type Options = {
   ) => Promise<SubagentsControlResult>;
 };
 
+// 【補足】主なフィールドの意味:
+// - snapshot: デーモンから push される最新のサブエージェント状況（revision 付き）
+// - page / pageOffset / pageError: requestControl({action:'list'}) で取得するページング済み一覧
+// - pageGeneration: 一覧取得要求の世代番号。状態リセットのたびに増やし、古い応答を捨てるのに使う
+// - refreshTask / refreshAgain: 実行中の一覧取得 Promise と、実行中に再取得要求が来たことのフラグ
+//   （同時に 1 本だけ走らせ、終わったら必要に応じてもう 1 回だけ取り直す）
+// - orbHovered / sideHovered / *KeyboardHeld: orb またはこの窓がホバー／キーボードフォーカス中か
+// - blocked / dragging: 設定パネル表示中・orb ドラッグ中はピーク表示を出さない
+// - cursorTimer / outsideSince: summary 表示中にカーソル位置をポーリングし、外れて 1 秒経ったら閉じる
+// - instanceId: 接続先デーモンのインスタンス識別子。変われば別デーモンなので状態を破棄する
 export class SubagentsWindows {
   private window?: BrowserWindow;
   private snapshot?: SubagentsSnapshot;
@@ -55,6 +86,9 @@ export class SubagentsWindows {
   private refreshTask?: Promise<void>;
   private refreshAgain = false;
 
+  // 【補足】コンストラクタでレンダラーからの IPC を登録する。
+  // ipcMain.handle は invoke（Promise で応答を返す要求／応答型）、ipcMain.on は send（一方向通知）用。
+  // 引数は `unknown` で受けて typeof 等で実行時検証する（レンダラーは信頼境界の外とみなす）。
   constructor(private readonly options: Options) {
     ipcMain.handle('live:subagents:get-state', (event) =>
       this.stateFor(event.sender),
@@ -94,6 +128,8 @@ export class SubagentsWindows {
     ipcMain.on('live:subagents:close', (event) => {
       if (event.sender === this.window?.webContents) this.closePanel();
     });
+    // 【補足】詳細表示要求。ID は長さ上限を設け、現在表示中の一覧（page）またはスナップショットに
+    // 実在するタスクの場合のみ受け付ける。
     ipcMain.handle('live:subagents:detail', (event, id: unknown) => {
       if (event.sender !== this.window?.webContents)
         throw new Error('Untrusted subagent detail request');
@@ -108,6 +144,8 @@ export class SubagentsWindows {
       this.selectedId = id;
       this.openMode('detail');
     });
+    // 【補足】操作要求（一覧／停止／権限応答）。parseSubagentsControlRequest() で形式を検証してから
+    // control() に渡す。エラーは例外ではなく { type: 'error', code } の値で返す。
     ipcMain.handle(
       'live:subagents:control',
       (event, instanceId: unknown, value: unknown) => {
@@ -120,6 +158,12 @@ export class SubagentsWindows {
     );
   }
 
+  // 【補足】index.ts からの状態更新。処理の流れ:
+  //   1. デーモンのインスタンスが変わったら選択・スナップショット・ページを破棄しパネルを閉じる
+  //   2. 再接続直後、またはスナップショットの revision が変わったら一覧を再取得（refresh）する
+  //   3. 切断中や操作不可なら進行中の一覧取得を無効化
+  //   4. 固定表示でなく、未接続またはスナップショット無しならパネルを閉じる
+  //   5. レンダラーへ状態を送信し、固定表示中または orb ホバー中なら表示する
   update(
     language: LiveLanguage,
     connected: boolean,
@@ -151,6 +195,7 @@ export class SubagentsWindows {
     if (refresh) void this.refreshPage();
   }
 
+  // 【補足】テーマ変更。ウィンドウ背景色（描画前のちらつき防止用）も合わせて切り替える。
   setTheme(theme: LiveTheme, appearance: ResolvedTheme): void {
     if (this.theme === theme && this.appearance === appearance) return;
     this.theme = theme;
@@ -174,6 +219,9 @@ export class SubagentsWindows {
     if (held) this.show();
   }
 
+  // 【補足】setBlocked: 設定パネル表示中（index.ts の 'live:settings-open'）はピーク表示を閉じる。
+  // setDragging: orb のドラッグ中はピーク表示を閉じる。dismissPeek: レイアウト変更時などに閉じる。
+  // いずれも固定表示（list/detail）中のパネルには影響しない。
   setBlocked(blocked: boolean): void {
     this.blocked = blocked;
     if (blocked && !this.isPinned()) this.closePanel();
@@ -186,6 +234,8 @@ export class SubagentsWindows {
     if (!this.isPinned()) this.closePanel();
   }
 
+  // 【補足】ディスプレイ構成の変更時（index.ts の clampOverlayToDisplays() から）。ピーク表示は閉じ、
+  // 固定表示中は現在位置・サイズのまま、所属ディスプレイの作業領域内に収め直す。
   displaysChanged(): void {
     if (!this.isPinned()) {
       this.closePanel();
@@ -204,6 +254,8 @@ export class SubagentsWindows {
     }
   }
 
+  // 【補足】アプリ終了時（index.ts の 'before-quit'）に呼ばれる。ウィンドウを破棄し、
+  // コンストラクタで登録した IPC ハンドラ／リスナーをすべて解除する（二重登録エラーやリーク防止）。
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -232,6 +284,8 @@ export class SubagentsWindows {
   private isKeyboardHeld(): boolean {
     return this.orbKeyboardHeld || this.sideKeyboardHeld;
   }
+  // 【補足】レンダラーへ渡す状態オブジェクトを組み立てる。`...(cond ? { key } : {})` は
+  // 値があるときだけプロパティを含める TypeScript/JS の定番イディオム（undefined のキーを作らない）。
   private stateFor(sender: Electron.WebContents): SubagentsWindowState {
     if (sender !== this.window?.webContents)
       throw new Error('Untrusted subagent window');
@@ -250,6 +304,8 @@ export class SubagentsWindows {
       ...(this.pageError ? { pageError: this.pageError } : {}),
     };
   }
+  // 【補足】固定表示（list / detail）に切り替える。既に固定表示中なら位置を維持してサイズだけ合わせ、
+  // ピークからの展開なら orb の隣に配置し直す。カーソル監視を止め、フォーカスを与え、一覧を取り直す。
   private openMode(mode: 'list' | 'detail'): void {
     if (this.disposed || !this.window || this.window.isDestroyed()) return;
     const preservePosition = this.isPinned();
@@ -263,6 +319,13 @@ export class SubagentsWindows {
     void this.refreshPage();
   }
 
+  // 【補足】レンダラーからの操作要求を処理する。検証の順序:
+  //   1. instanceId が現在の接続先と一致しなければ 'stale_instance'（古い画面からの要求）
+  //   2. 未接続・破棄済みなら 'unavailable'、操作機能が無ければ 'unsupported'
+  //   3. 固定表示中でなければ 'unavailable'（ピーク表示からは操作させない）
+  // 'list' はページ位置を更新して refreshPage() を待ち、その結果を返す。
+  // それ以外（stop / permission）はデーモンへ転送し、完了後に一覧を非同期で取り直す。
+  // await の前後で instanceId を再確認しているのは、待機中に再接続されて別デーモンになり得るため。
   private async control(
     instanceId: unknown,
     request: SubagentsControlRequest,

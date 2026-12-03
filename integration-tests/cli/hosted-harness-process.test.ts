@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: パッケージ済み CLI（dist/cli.js）を `qwen serve --profile hosted-harness` として
+// 子プロセス起動し、「Hosted Harness」（外部のマネージド実行基盤から HTTP で操作されるホスト型実行モード）の
+// プロセスレベルの挙動を検証する統合テスト。
+// - CLI 起動: ../helpers/hosted-harness-process.ts の HostedHarnessProcess（隔離した HOME・環境変数で起動）。
+// - セッション永続化: ../helpers/hosted-session-store.ts の startHostedSessionStore()（HTTP 経由のジャーナル/リソース保存の代役）。
+// - モデル: ../fake-openai-server.ts の偽 OpenAI 互換サーバー。
+// 主な検証観点: ツール無しプロファイルでの応答・イベント再生（replay）・再読み込み（reload）、
+// 失敗/キャンセル/空応答ターンが履歴に残らないこと、認証・プロトコル版・boot ID による境界、
+// 通常 daemon のルートが隠されていること、子プロセスへ呼び出し元の環境が漏れないこと、後始末の確実さ。
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -27,6 +36,10 @@ import {
 } from '../helpers/hosted-harness-process.js';
 import { startHostedSessionStore } from '../helpers/hosted-session-store.js';
 
+// 【補足】Event はトランスクリプト/SSE で返るイベント 1 件、Receipt はプロンプト受付時の受領情報
+// （promptId・その時点の最終イベント ID・イベント系列のエポック）。
+// 以下のモジュールスコープ変数はテスト間で共有され、afterEach で後始末される。
+// releaseModel は偽モデルの応答を保留しているゲートを開く関数（キャンセル系テストで使用）。
 interface Event {
   v: number;
   id: number;
@@ -53,8 +66,17 @@ let releaseModel: (() => void) | undefined;
 
 // The required no-AK gate runs this file under the default integration config,
 // which leaves vitest's 10 s hook default; pin one teardown budget everywhere.
+//
+// 日本語
+// 必須の no-AK（アクセスキー不要）ゲートはこのファイルを既定の統合テスト設定で実行するため、vitest の
+// フック既定タイムアウト 10 秒のままになる。どこで実行しても同じ後始末の予算になるよう固定する。
 const HOOK_TIMEOUT_MS = 15_000;
 
+// 【補足】各テスト後の後始末と「後始末が確実に行われたこと」自体の検証:
+// 1. 失敗時は子プロセスの状態・出力・ストアの失敗記録を出力して原因調査を助ける。
+// 2. CLI → ストア → 偽モデル → ブローカーの順に、例外が出ても次を必ず閉じるよう try/finally を入れ子にする。
+// 3. 子プロセスが終了していること、作業ディレクトリが削除されたこと、使っていたポートが解放されたことを確認する。
+// `({ task })` は vitest がフックに渡すコンテキストの分割代入（task.result.state でテスト結果を参照できる）。
 afterEach(async ({ task }) => {
   releaseModel?.();
   releaseModel = undefined;
@@ -96,6 +118,9 @@ afterEach(async ({ task }) => {
   for (const url of urls) await assertPortReleased(url);
 }, HOOK_TIMEOUT_MS);
 
+// 【補足】偽モデル・Hosted CLI・セッションストアを起動し、新しいセッション ID を割り当てる。
+// handler の既定は常に HOSTED_REPLY を返す。supportedStorageVersion はストアが対応する保存形式のバージョン。
+// `Parameters<T>[1]` は関数型 T の 2 番目の引数の型を取り出すユーティリティ型。
 async function start(
   handler: FakeOpenAIHandler = () => ({ content: 'HOSTED_REPLY' }),
   options: Parameters<HostedHarnessProcess['start']>[1] = {},
@@ -109,6 +134,8 @@ async function start(
   store = await startHostedSessionStore(sessionId, { supportedStorageVersion });
 }
 
+// 【補足】セッション作成時に渡す managedSessionStore の接続情報。writerId に CLI の bootId を使い、
+// 書き込み権（ライター・リース）がこの CLI プロセスの世代に属することを示す。
 function connection() {
   return {
     baseUrl: store!.baseUrl,
@@ -119,6 +146,8 @@ function connection() {
   };
 }
 
+// 【補足】Hosted CLI の HTTP API を JSON で呼び、ステータスコードを検証して本文を返す汎用ヘルパー。
+// body の有無で既定メソッド（GET/POST）が決まる。
 async function json<T>(
   route: string,
   body?: unknown,
@@ -135,6 +164,7 @@ async function json<T>(
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+// 【補足】セッションを新規作成（load=false）または既存のものを読み込み（load=true）、返された clientId を保持する。
 async function open(load = false) {
   const created = await json<{ sessionId: string; clientId: string }>(
     load ? `/session/${sessionId}/load` : '/session',
@@ -148,6 +178,8 @@ async function open(load = false) {
   clientId = created.clientId;
 }
 
+// 【補足】プロンプト本文と、冪等性のための promptId・内容のダイジェスト（SHA-256）を組み立てる。
+// 同じ payload を再送すると、同じ受領情報が返る（再推論しない）ことを後のテストで確認する。
 function payload(text: string) {
   const prompt = [{ type: 'text', text }];
   return {
@@ -157,6 +189,7 @@ function payload(text: string) {
   };
 }
 
+// 【補足】プロンプトを送信し、202 Accepted と受領情報を確認する（処理は非同期で進む）。
 async function submit(body: ReturnType<typeof payload>) {
   const receipt = await json<Receipt>(
     `/session/${sessionId}/prompt`,
@@ -167,6 +200,8 @@ async function submit(body: ReturnType<typeof payload>) {
   return receipt;
 }
 
+// 【補足】実行中のプロンプトが無くなるまでポーリングし、ストアの書き込み失敗が無いことを確認してから、
+// トランスクリプト（全イベント）を返す。
 async function settled() {
   await waitUntil(
     async () =>
@@ -179,6 +214,7 @@ async function settled() {
     .events;
 }
 
+// 【補足】Hosted のツール無しプロファイルでは、モデルへのリクエストにツール定義が含まれないことを確認する。
 function expectNoTools(request: Record<string, unknown>) {
   expect(
     request.tools === undefined ||
@@ -188,10 +224,16 @@ function expectNoTools(request: Record<string, unknown>) {
   ).toBe(true);
 }
 
+// 【補足】指定プロンプトのイベント列が「本文の差分（session_update）→ 確定メッセージ（managed_journal_event）
+// → ターン完了（turn_complete, end_turn）」の 3 件であることを確認する。
 function assertCompleted(events: Event[], promptId: string, text: string) {
   const visible = events.filter((event) => event.promptId === promptId);
   // Assistant text streams as durable message.delta chunks; the committed
   // message then projects as managed_journal_event, not a second chunk.
+  //
+  // 日本語
+  // アシスタントのテキストは永続化される message.delta チャンクとしてストリームされ、確定したメッセージは
+  // 2 つ目のチャンクではなく managed_journal_event として投影される。
   expect(visible.map((event) => event.type)).toEqual([
     'session_update',
     'managed_journal_event',
@@ -201,6 +243,10 @@ function assertCompleted(events: Event[], promptId: string, text: string) {
   expect(visible[2].data.stopReason).toBe('end_turn');
 }
 
+// 【補足】SSE（Server-Sent Events）の /events エンドポイントに Last-Event-ID とエポックを付けて再接続し、
+// after より後のイベントを last まで読み取って返す（再接続時の再生＝replay の検証用）。
+// SSE のフレームは空行（\n\n）区切りで、各フレームの `id:` / `event:` / `data:` 行を確認しながら解析する。
+// 10 秒でタイムアウトし、finally で必ずストリームを中断・解放する。
 async function replay(after: number, epoch: string, last: number) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
@@ -247,6 +293,7 @@ async function replay(after: number, epoch: string, last: number) {
   }
 }
 
+// 【補足】指定 URL のポートで新たに listen できる（＝前のプロセスがポートを解放済み）ことを確認する。
 async function assertPortReleased(url: string) {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -257,9 +304,14 @@ async function assertPortReleased(url: string) {
 }
 
 describe(
+  // 【補足】`describe(name, { timeout, retry }, fn)` でスイート全体のタイムアウト 90 秒・リトライなしを指定。
   'Hosted packaged no-tool process',
   { timeout: 90_000, retry: 0 },
   () => {
+    // 【補足】hosted-workspace-shell/1 ツールプロファイルで、基本ツール（glob, todo_write, run_shell_command 等）が
+    // 公開され、todo_write で保存した TODO がセッションの切断（detach）→ 再読み込み（load）後も復元されることを検証する。
+    // 偽のランタイムブローカー（broker）は warm と active-holds 以外の要求を「想定外の作業」として 404 にし、
+    // ブローカーへの要求がその 2 種だけであることも確認する。
     it('keeps basic tools and Shell todos across a packaged session reload', async () => {
       const brokerRequests: string[] = [];
       broker = createHttpServer((req, res) => {
@@ -375,6 +427,9 @@ describe(
       expect(store!.failures).toEqual([]);
     });
 
+    // 【補足】保存形式 v4 のストアで、アシスタントのメッセージに実行診断（diagnostics）の参照が付き、
+    // 同じプロンプトの再送では新たな確定（commit）も推論も起きず、再読み込み後の次のターンでは
+    // 同じ epochId を引き継いだ新しい診断が記録されることを検証する。
     it('persists an execution diagnostic epoch through packaged text output, replay and reload', async () => {
       await start(undefined, {}, 4);
       await open();
@@ -438,6 +493,12 @@ describe(
       expect(model!.requests).toHaveLength(2);
     });
 
+    // 【補足】新規セッションでの基本動作を検証する:
+    // 1. 1 回だけ推論し、ツール定義は送らない。
+    // 2. 可視イベント（3 件）とストアのジャーナル（delta / committed / turn.settled）が 1 対 1 で対応し、
+    //    確定メッセージの本体はリソースとして保存されている。
+    // 3. 同じ payload の再送は同じ受領情報を返し、SSE の再生で受領時点以降・途中以降のイベントを取り直せる（推論は増えない）。
+    // 4. detach / DELETE でストアの封印（seal）が行われ、再読み込み後の新しいターンに完了済み履歴が含まれる。
     it('initializes a fresh canonical Session and replays committed text without duplicate inference', async () => {
       await start();
       await open();
@@ -458,6 +519,10 @@ describe(
       // The answer streams as a durable message.delta chunk; the committed
       // message carries the same messageId and projects as the journal
       // record instead of a second chunk.
+      //
+      // 日本語
+      // 回答は永続化される message.delta チャンクとしてストリームされ、確定メッセージは同じ messageId を持ち、
+      // 2 つ目のチャンクではなくジャーナルレコードとして投影される。
       expect(visible.map((event) => event.type)).toEqual([
         'session_update',
         'managed_journal_event',
@@ -535,6 +600,9 @@ describe(
       ).toBe(true);
     });
 
+    // 【補足】最初のターン A が「失敗 / キャンセル / 空応答」で終わった場合、その未回答の A は後続ターン B・C の
+    // 履歴に含まれず、成功したターン（B とその応答）だけが C の履歴に残ることを検証する。
+    // キャンセルのケースでは偽モデルが PARTIAL を 1 チャンク送った後に応答を保留し、その途中結果も履歴に残らないことを確認する。
     it.each(['failed', 'cancelled', 'empty'] as const)(
       'omits %s A through successful B and C while retaining completed history',
       async (outcome) => {
@@ -549,6 +617,7 @@ describe(
             holdUntil: held,
           },
           // A thought-only reply completes the turn without answer text.
+          // 日本語: 思考（reasoning）のみの応答は、回答テキストなしでターンを完了させる。
           empty: { reasoning: 'THOUGHT_ONLY' },
         }[outcome];
         await start(({ requestIndex }) =>
@@ -616,6 +685,8 @@ describe(
       },
     );
 
+    // 【補足】ツール無しプロファイルで偽モデルがシェル実行を要求しても、ターンはエラー（hosted_turn_failed）になり、
+    // コマンドは実行されず（マーカーファイルが作られない）、ログに拒否メッセージが出ることを検証する。
     it('refuses a model-requested shell without local tools or a filesystem side effect', async () => {
       await start(() => ({
         toolCalls: [
@@ -643,6 +714,12 @@ describe(
       expect(existsSync(path.join(cli.root, 'forbidden-marker'))).toBe(false);
     });
 
+    // 【補足】境界の検証:
+    // 1. トークン無し/誤りは 401、プロトコル版ヘッダー無しは 426（Upgrade Required）、未対応版は 400。
+    // 2. 別の boot ID（古い世代のクライアント）は 409 hosted_harness_generation_mismatch。
+    // 3. /health も認証必須。通常 daemon のルート（/daemon/status, /acp 等）や WebSocket の /acp は
+    //    素の 404「Not Found」で存在自体が隠される。
+    // 4. 別の writerId でのセッション作成は 409、ストア停止中は 503。モデルへのリクエストは一切発生しない。
     it('enforces authentication, protocol, boot identity, storage and private HTTP/WebSocket boundaries', async () => {
       await start();
       for (const headers of [
@@ -685,6 +762,10 @@ describe(
       ).toBe(401);
       // Only a Hosted gate's bare 404 `Not Found` passes; whatever an ordinary
       // route answers instead fails, even its own JSON 404.
+      //
+      // 日本語
+      // Hosted のゲートが返す素の 404 `Not Found` だけを合格とする。通常のルートが代わりに返す応答は、
+      // そのルート独自の JSON 形式の 404 であっても不合格になる。
       const hidden = async (
         method: string,
         route: string,
@@ -697,10 +778,15 @@ describe(
         ).toEqual([404, 'Not Found']);
       };
       // Hidden before authentication, not merely refused after it.
+      // 日本語: 認証後に拒否されるのではなく、認証より前の段階で隠されていること。
       await hidden('GET', '/daemon/status', new Headers());
       // A default-profile daemon answers the first four GETs with 200 and /acp
       // with 406 for the same token; the ordinary shell route sits under the
       // /session/ prefix the Hosted routes share.
+      //
+      // 日本語
+      // 既定プロファイルの daemon なら、同じトークンで最初の 4 つの GET には 200、/acp には 406 を返す。
+      // 通常のシェル用ルートは、Hosted のルートと共通の /session/ 接頭辞の下にある。
       for (const [method, route] of [
         ['GET', '/daemon/status'],
         ['GET', '/workspace/settings'],
@@ -754,6 +840,9 @@ describe(
       expect(model!.requests.length).toBe(0);
     });
 
+    // 【補足】呼び出し元（テストプロセス）の HOME・QWEN_HOME・任意の環境変数が子プロセスへ漏れないことを検証する。
+    // CLI の代わりに `node -e` で環境変数を出力するだけのスクリプトを起動し（すぐ終了するので start は失敗する）、
+    // その出力から HOME 等が隔離ディレクトリを指し、独自変数は無く、QWEN_CODE_MODELS_DEV_REFRESH は 'off' に固定されることを確認する。
     it("keeps the caller's HOME, QWEN_HOME and environment out of the child", async () => {
       vi.stubEnv('QWEN_HOME', 'caller-qwen-home');
       vi.stubEnv('HOSTED_CALLER_ONLY', 'leaked');
@@ -782,6 +871,7 @@ describe(
       ]);
     });
 
+    // 【補足】テスト中にアサーションが失敗しても、finally での後始末によりプロセス終了・ディレクトリ削除・ポート解放が行われることを検証する。
     it('portable startup: binds loopback and cleans up after an assertion failure', async () => {
       await start();
       const urls = [cli.baseUrl, store!.baseUrl, model!.baseUrl];
@@ -803,6 +893,8 @@ describe(
       for (const url of urls) await assertPortReleased(url);
     });
 
+    // 【補足】ループバック以外（0.0.0.0）での待受は拒否されること、起動タイムアウト時に子プロセスを確実に終了させ
+    // 作業ディレクトリを削除すること（ゾンビ・残骸を残さない）を検証する。
     it('portable startup: refuses non-loopback and reaps a startup timeout', async () => {
       cli = new HostedHarnessProcess();
       await expect(

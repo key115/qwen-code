@@ -8,6 +8,11 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: <Text> 内に改行を入れる <Newline count={n} /> コンポーネント。
+// 'ink-text' ホスト要素に '\n' を count 個（既定 1）入れて返すだけの単純なもの。
+// 利用例: src/ui/components/Help.tsx、src/ui/components/InputPrompt.tsx。
+// 次行の `/// <reference>` は JSX 要素 'ink-text' の型宣言（../types.d.ts）を読み込む指令で、
+// 関数本体は React Compiler の自動メモ化出力（Box.tsx の補足を参照）。
 /// <reference path="../types.d.ts" />
 import { c as _c } from 'react/compiler-runtime';
 
@@ -19,6 +24,7 @@ import { c as _c } from 'react/compiler-runtime';
 export default function Newline(t0: any) {
   const $ = _c(4);
   const { count: t1 } = t0;
+  // 【補足】count 未指定なら 1。'\n'.repeat(count) で改行を count 個並べた文字列を作る。
   const count = t1 === undefined ? 1 : t1;
   let t2;
   if ($[0] !== count) {

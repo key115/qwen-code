@@ -8,6 +8,16 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: ブラウザーの DOM イベントと同じ「キャプチャー → ターゲット →
+// バブリング」の 3 段階でイベントを Ink のノード木に配信する Dispatcher クラス。
+// あわせて、React の更新優先度（どのイベント由来の更新を同期的に処理するか）を決める状態を持つ。
+// インスタンスは reconciler.ts でモジュール単位に 1 つ作られ（`export const dispatcher`）、
+// React のホスト設定（host config）の getCurrentUpdatePriority / resolveUpdatePriority /
+// resolveEventType / resolveEventTimeStamp がその状態を読む。
+// 【補足】現時点でこのフォーク内から dispatchDiscrete() / dispatchContinuous() を呼ぶ箇所は
+// 見当たらず、discreteUpdates を注入するコードも無い。キー入力は主に events/emitter.ts の
+// EventEmitter 経由（'input' イベント）で配信されている。
+// 次行の `/// <reference>` は Ink 独自 JSX 要素の型宣言（../types.d.ts）を読み込む指令。
 /// <reference path="../types.d.ts" />
 import {
   ContinuousEventPriority,
@@ -21,12 +31,17 @@ import type { EventTarget, TerminalEvent } from './terminal-event.js';
 
 // --
 
+// 【補足】配信キューの 1 要素。どのノードのどのハンドラーを、どの段階（phase）で呼ぶか。
+// phase は文字列リテラルのユニオン型で、取り得る値を 3 つに限定している。
 type DispatchListener = {
   node: EventTarget;
   handler: (event: TerminalEvent) => void;
   phase: 'capturing' | 'at_target' | 'bubbling';
 };
 
+// 【補足】ノードに登録されたハンドラーを取り出す。reconciler.ts が props の onKeyDown などを
+// node._eventHandlers に保存しており、HANDLER_FOR_EVENT（event-handlers.ts）でイベント種別から
+// props 名を引いて参照する。
 function getHandler(
   node: EventTarget,
   eventType: string,
@@ -54,7 +69,14 @@ function getHandler(
  *
  * Result: [root-cap, ..., parent-cap, target-cap, target-bub, parent-bub, ..., root-bub]
  */
-// - 対象からルートへたどる。
+// あるイベントのリスナーを配信順にすべて集める。
+// react-dom の 2 段階蓄積パターンを使う:
+// - 対象（target）からルートへたどる。
+// - キャプチャー用ハンドラーは先頭に追加（unshift）→ ルートに近いものが先。
+// - バブリング用ハンドラーは末尾に追加（push）→ 対象に近いものが先。
+// 結果: [root-cap, ..., parent-cap, target-cap, target-bub, parent-bub, ..., root-bub]
+// 【補足】event.bubbles が false のイベント（例: focus/blur）では、バブリング用ハンドラーは
+// 対象ノード自身のものだけが呼ばれる。
 function collectListeners(
   target: EventTarget,
   event: TerminalEvent,
@@ -109,6 +131,8 @@ function processDispatchQueue(
       break;
     }
 
+    // 【補足】stopPropagation() は「同じノードの残りのハンドラーは呼ぶが、次のノードへは進まない」、
+    // stopImmediatePropagation() は「その場で全停止」。DOM 仕様と同じ違いを 2 つの判定で表している。
     if (event._isPropagationStopped() && node !== previousNode) {
       break;
     }
@@ -117,6 +141,7 @@ function processDispatchQueue(
     event._setCurrentTarget(node);
     event._prepareForTarget(node);
 
+    // 【補足】1 つのハンドラーの例外で他のハンドラーや描画ループが止まらないよう、ログだけ出して続行する。
     try {
       handler(event);
     } catch (error) {
@@ -135,6 +160,9 @@ function processDispatchQueue(
  */
 // 端末イベントの種類と React のスケジューリング優先度を対応付ける。
 // react-dom の getEventPriority() の分岐に合わせる。
+// 【補足】React 18 以降の並行レンダリング（concurrent rendering）では更新に優先度があり、
+// Discrete（キー入力など、即座に同期処理）> Continuous（リサイズ等の連続イベント）> Default の順。
+// `as number` は react-reconciler の定数の型を number として扱うための型アサーション。
 function getEventPriority(eventType: string): number {
   switch (eventType) {
     case 'keydown':
@@ -155,6 +183,8 @@ function getEventPriority(eventType: string): number {
 
 // --
 
+// 【補足】react-reconciler の discreteUpdates(fn, a, b, c, d) の型。<A, B> はジェネリック関数の型引数。
+// fn を「離散イベント優先度」で実行し、その中で発生した state 更新を同期的に反映させる。
 type DiscreteUpdates = <A, B>(
   fn: (a: A, b: B) => boolean,
   a: A,
@@ -207,6 +237,7 @@ export class Dispatcher {
   // キャプチャーとバブリングの両段階でイベントを配信する。
   // preventDefault() が呼ばれなかったときに true を返す。
   dispatch(target: EventTarget, event: TerminalEvent): boolean {
+    // 【補足】配信中のイベントを currentEvent に置き、finally で必ず元に戻す（入れ子の配信にも対応）。
     const previousEvent = this.currentEvent;
     this.currentEvent = event;
     try {

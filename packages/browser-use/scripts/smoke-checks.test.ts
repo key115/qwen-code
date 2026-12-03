@@ -206,11 +206,17 @@ describe('smoke observation claims', () => {
     {},
   ) as (calls: Array<{ code: string; output: string }>) => boolean;
 
+  // 【補足】正常系の最初の node-repl 呼び出し: cua.getBrowser() でブラウザーを取得し、
+  // 出力に SDK ドキュメント見出し '# Qwen Browser Use' が含まれる。
   const bootstrap = {
     code: 'var browser = await cua.getBrowser();',
     output: '# Qwen Browser Use\nBrowser documentation',
   };
 
+  // 【補足】[ラベル, 呼び出し履歴, 期待値] の表形式テスト。true になるのは正常なブートストラップだけで、
+  // 呼び出し無し・出力無し（失敗/未観測）・コメントアウト・文字列として出力しただけ・手動 import・
+  // ブートストラップ前に別のセットアップ・ブートストラップ後のフォールバック import はすべて false。
+  // checks の他の項目（完了ページ観測・合計金額）は固定値を与え、常に true であることも併せて確認する。
   it.each([
     ['the preloaded browser bootstrap', [bootstrap], true],
     ['no calls', [], false],
@@ -265,6 +271,10 @@ describe('smoke observation claims', () => {
   });
 });
 
+// 【補足】smoke-qwen-saucedemo.ts の pricesFromCall() を検証する。これは node-repl 呼び出し履歴から
+// 「商品一覧の価格読み取り」と「カートの価格読み取り」を取り出す関数で、
+// tab.url() で cart.html を確認した呼び出しを一覧／カートの境界として扱う。
+// 「カートの 3 商品が一覧の最安 3 件と一致するか」の判定（cartMatchesLowestThree）の基礎になる。
 describe('smoke price reads', () => {
   const smoke = readFileSync(
     new URL('./smoke-qwen-saucedemo.ts', import.meta.url),
@@ -296,6 +306,7 @@ describe('smoke price reads', () => {
     output: "[ '$7.99', '$9.99', '$15.99' ]",
   };
 
+  // 【補足】cart.html 確認の前の読み取りは一覧（6 件）、後の読み取りはカート（3 件）に振り分けられること。
   it('attributes reads to the inventory or the cart by the cart.html confirmation', () => {
     const calls = [inventory, cartConfirmed, cart];
     expect(
@@ -306,9 +317,12 @@ describe('smoke price reads', () => {
     ]);
   });
 
+  // 【補足】cart.html の確認が無ければ、価格が 3 件以上読めていてもカート読み取りとはみなさない（null）こと。
   it('reports no cart read without a cart.html confirmation, even for a three-price read', () => {
     // A run that only sorted the inventory "Price (low to high)" and read it
     // again printed three matching prices without ever visiting the cart.
+    // 一覧を「Price (low to high)」で並べ替えて読み直しただけの実行が、カートを一度も訪れずに
+    // （先頭 3 件が）一致する 3 つの価格を出力したことがある。
     const sortedInventory = {
       code: "tab.playwright.locator('.inventory_item_price').allTextContents()",
       output: "[ '$7.99', '$9.99', '$15.99', '$15.99', '$29.99', '$49.99' ]",
@@ -326,6 +340,8 @@ describe('smoke price reads', () => {
     ).toBeNull();
   });
 
+  // 【補足】同じセルで読み取り結果の後に選択した商品（や小計）を echo しても、
+  // 出力の先頭 expectedCount 件だけを読み取り値として採用すること。
   it('takes the leading prices when the same cell echoes a selection afterwards', () => {
     const inventoryWithEcho = {
       code: "const prices = await tab.playwright.locator('.inventory_item_price').allTextContents(); nodeRepl.write(JSON.stringify(prices)); nodeRepl.write(JSON.stringify(prices.slice(0, 3)));",
@@ -341,6 +357,7 @@ describe('smoke price reads', () => {
       ),
     ).toEqual([29.99, 9.99, 15.99, 49.99, 7.99, 15.99]);
     // An inventory echo is never a cart read.
+    // 一覧の echo はカートの読み取りには決してならない。
     expect(
       pricesFromCall([inventoryWithEcho], '.inventory_item_price', 3, 'cart'),
     ).toBeNull();
@@ -358,6 +375,8 @@ describe('smoke price reads', () => {
     ).toEqual([7.99, 9.99, 15.99]);
   });
 
+  // 【補足】価格クラスに対して allTextContents() を使っていない読み取り（例: first().innerText()）は
+  // 一覧・カートどちらの読み取りとしても数えないこと。
   it('ignores reads that did not use allTextContents on the price class', () => {
     const innerText = {
       code: "tab.playwright.locator('.inventory_item_price').first().innerText()",
@@ -377,6 +396,10 @@ describe('smoke price reads', () => {
   });
 });
 
+// 【補足】smoke-qwen-saucedemo.ts の verifySauceCompletion()（実ブラウザーで完了ページを確認する）と
+// claimAfterPreviousSessionExits()（前セッションがデバッガーを手放すまで claim を再試行する）を検証する。
+// 'async function verifySauceCompletion(' 以降のソース末尾までをまとめて切り出し、
+// ChromeExtensionTransport / PlaywrightRuntime の代わりに偽クラスを VM コンテキストへ注入する。
 describe('smoke completion verification', () => {
   const smoke = readFileSync(
     new URL('./smoke-qwen-saucedemo.ts', import.meta.url),
@@ -389,6 +412,11 @@ describe('smoke completion verification', () => {
     target: 'node22',
   }).code;
 
+  // 【補足】検証内容:
+  //   - bridge.start() の完了後に初めて ping を送ること（未接続のまま要求しない）
+  //   - ping のタイムアウトが 35 秒以上（未指定なら既定値を 35 秒とみなす）であること。
+  //     【推測】拡張機能の Service Worker が再接続アラームで戻ってくるまでの待ち時間を許容するため。
+  //   - 完了タブを claim して URL とスナップショットを返し、最後に runtime.stop() を 1 回呼ぶこと
   it('starts the bridge before ping and allows the reconnect alarm', async () => {
     let started = false;
     const stop = vi.fn(async () => undefined);
@@ -438,6 +466,9 @@ describe('smoke completion verification', () => {
     expect(stop).toHaveBeenCalledOnce();
   });
 
+  // 【補足】claim の再試行は TAB_DEBUGGER_CONFLICT（前セッションがまだデバッガーを保持）のときだけ行い、
+  // 2 回失敗後の 3 回目で成功すること。STALE_TAB など他のエラーは再試行せず即座に投げ直すこと。
+  // `as const` は配列要素をリテラル型（'TAB_DEBUGGER_CONFLICT' | 'STALE_TAB'）として扱わせる TS 構文。
   it.each(['TAB_DEBUGGER_CONFLICT', 'STALE_TAB'] as const)(
     'only retries a previous debugger attachment: %s',
     async (code) => {

@@ -12,6 +12,14 @@ import chalk from 'chalk';
 import { BRAND_FIXED_ENV_PREFIX } from '@qwen-code/core';
 import type { Color, TextStyles } from './styles.js';
 
+// 【補足】このファイルの役割: 端末出力に色・装飾を付けるユーティリティ（ライブラリ chalk のラッパー）。
+//   1. モジュール読み込み時に、端末環境（VS Code 系 xterm.js / tmux / GNU screen）に応じて chalk の色レベル
+//      （0=色なし、1=16 色、2=256 色、3=True Color 24 ビット）を補正する。
+//   2. colorize(): 色指定文字列（'red'・'ansi:red'・'#ff8800'・'ansi256(174)'・'rgb(1,2,3)'）を ANSI 付き文字列にする。
+//   3. applyTextStyles() / applyColor(): 構造化されたスタイルから ANSI コードを組み立てる。
+// 主な呼び出し元は同じ ink ディレクトリの render-node-to-output.ts（テキスト描画）と render-border.ts（枠線描画）。
+// chalk はプロセス全体で 1 つの共有インスタンスなので、ここでのレベル変更はアプリ全体の色出力に効く。
+
 /**
  * xterm.js (VS Code, Cursor, code-server, Coder) has supported truecolor
  * since 2017, but code-server/Coder containers often don't set
@@ -74,6 +82,9 @@ function clampChalkLevelForTmux(): boolean {
   // configured their tmux correctly.
   // bg.ts は接続前に terminal-overrides の :Tc を設定して True Color を中継できるため制限を省く。
   // 適切に tmux を設定している場合にも、この方法で制限を外せる。
+  // 【注意: 実装との差異】上の英語コメントが言う bg.ts はこのリポジトリに存在せず、環境変数
+  // QODEER_TMUX_TRUECOLOR を設定する箇所も見当たらない（下の GNU screen 用と違いブランド接頭辞も付いていない）。
+  // 利用者が手動で設定した場合のみ有効な「抜け道」として機能する。
   if (process.env['QODEER_TMUX_TRUECOLOR']) return false;
   if (process.env['TMUX'] && chalk.level > 2) {
     chalk.level = 2;
@@ -82,6 +93,9 @@ function clampChalkLevelForTmux(): boolean {
   return false;
 }
 
+// 【補足】GNU screen 上で動いているかの判定。STY は screen が設定する環境変数。
+// tmux も TERM=screen-* を使うことがあるため、TMUX があれば screen ではないとみなす。
+// それ以外は TERM / TERMCAP の値で判定する。
 function isGnuScreenCompatibilityLayer(): boolean {
   if (process.env['STY']) {
     return true;
@@ -124,11 +138,14 @@ export const CHALK_BOOSTED_FOR_XTERMJS = boostChalkLevelForXtermJs();
 export const CHALK_CLAMPED_FOR_TMUX = clampChalkLevelForTmux();
 export const CHALK_CLAMPED_FOR_GNU_SCREEN = clampChalkLevelForGnuScreen();
 
+// 【補足】前景色（文字色）か背景色かを表す文字列リテラルのユニオン型（Java の enum 相当として使う）。
 export type ColorType = 'foreground' | 'background';
 
 const RGB_REGEX = /^rgb\(\s?(\d+),\s?(\d+),\s?(\d+)\s?\)$/;
 const ANSI_REGEX = /^ansi256\(\s?(\d+)\s?\)$/;
 
+// 【補足】色指定の形式ごとに chalk の対応 API を呼び分ける。どの形式にも当てはまらない、または形式が
+// 壊れている場合は色を付けずに元の文字列を返す（描画を止めない方針）。
 export const colorize = (
   str: string,
   color: string | undefined,

@@ -10,6 +10,14 @@
 
 import type { DOMElement } from '../dom.js';
 
+// 【補足】このファイルの役割: ブラウザーの ResizeObserver API を真似た、端末 UI（Ink）向けの要素サイズ監視。
+// Ink は React 要素を Yoga（Flexbox レイアウトエンジン）で配置する。レイアウト計算後に ink.tsx が
+// triggerResizeObservers() を呼び、サイズが変わった要素の監視者へ ResizeObserverEntry を通知する。
+// 通知は queueMicrotask で遅延させるが、ink.tsx のフレームごとのループからは flushResizeObserversSync() で
+// 描画前に同期的に配信する。ink/index.ts から公開され、UI 側（例: src/ui/components/shared/MaxSizedBox.tsx）が
+// 文字列の長さを自前で測らずにレイアウト結果のサイズを受け取るために使う。
+// 【補足】GMN は Gemini CLI（google-gemini/gemini-cli）が使う Ink フォークを指す略称と思われる【推測】。
+
 export type ResizeObserverCallback = (
   entries: ResizeObserverEntry[],
   observer: ResizeObserver,
@@ -21,6 +29,7 @@ export type ResizeObserverCallback = (
  */
 // 監視対象の一つの要素について新しいサイズを表す項目。
 // GMN の Ink の ResizeObserverEntry と同じ形を使う。
+// 【補足】contentRect は Yoga が計算した幅・高さ（端末のセル数、整数に丸めた値）。
 export class ResizeObserverEntry {
   readonly target: DOMElement;
   readonly contentRect: { width: number; height: number };
@@ -138,6 +147,8 @@ export default class ResizeObserver {
     activeObservers.add(this);
   }
 
+  // 【補足】observe / unobserve / disconnect はブラウザー API と同じ意味。disconnect は全監視を外し、
+  // グローバル集合 activeObservers からも自分を取り除く（以後 triggerResizeObservers の対象外になる）。
   observe(element: DOMElement): void {
     this.observedElements.add(element);
   }

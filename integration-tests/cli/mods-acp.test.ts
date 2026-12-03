@@ -9,6 +9,17 @@
  * own Mods, hears its session and turn events on either agent loop, calls the
  * model and the store, and sends its log lines to the client as
  * `qwen/notify/session/mod-log`.
+ *
+ * 日本語
+ * ACP セッションでの Mods（ユーザーが書くフックモジュールによる拡張）を、ビルド済み CLI を `--acp` で起動して検証する:
+ * 各セッションが自分専用の Mods を読み込み、どちらのエージェントループ（従来 / 共有）でも
+ * セッションとターンのイベントを受け取り、モデルとストア（キー値保存）を呼び出し、
+ * ログ行を `qwen/notify/session/mod-log` 通知としてクライアントへ送る。
+ *
+ * 【補足】このファイルの役割: 上記の E2E テスト。Claude 互換プラグイン（`.claude-plugin/plugin.json` + hooks/hooks.json の
+ * modules）として Mod を `qwen extensions install` で導入し、ACP クライアント（@agentclientprotocol/sdk の
+ * ClientSideConnection）から複数セッションでプロンプトを送り、mod-log 通知の内容で挙動を確認する。
+ * `describe.each([false, true])` で従来ループ / 共有ループ（experimental.unifiedAgentLoop）の両方を実行する。
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -28,6 +39,9 @@ import {
 import { E2E_MEMORY_SETTINGS_DEFAULTS } from '../e2e-memory-defaults.js';
 import { removeScratchDir } from '../scratch-dir.js';
 
+// 【補足】repo はリポジトリのルート、bundle はビルド済み CLI。run は execFile を Promise 化したもの
+// （`promisify` はコールバック形式の Node API を Promise を返す関数に変換する）。
+// json() は整形した JSON をファイルに書くヘルパー、text() は OpenAI 形式の content をテキストに平坦化する。
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const bundle = join(repo, 'dist/cli.js');
 const run = promisify(execFile);
@@ -46,6 +60,7 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
   let server: FakeOpenAIServer | undefined;
   let scratch: string | undefined;
 
+  // 【補足】偽モデルの停止と、一時ディレクトリの削除（removeScratchDir）をテストごとに行う。
   afterEach(async () => {
     await server?.close();
     server = undefined;
@@ -53,6 +68,13 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
     scratch = undefined;
   });
 
+  // 【補足】シナリオの全体像:
+  // 1. 一時ディレクトリにワークスペース・HOME・Mod プラグインを用意し、設定で Mods を有効化する。
+  // 2. 偽モデルを起動し、プラグインをインストールしてから `qwen --acp` を子プロセスで起動する。
+  // 3. 2 セッションで計 3 ターン実行 → 各セッションのログ（start / turn.start / turn.complete の note / end）を確認。
+  // 4. 最初のチャンク受信後に Mod が turn.abort でターンを中断 → stopReason=cancelled、ログ「ended aborted」。
+  // 5. セッションのトークン上限（sessionTokenLimit）超過 → stopReason=max_tokens、ログ「ended error」。
+  // 6. /goal（自動で継続するゴール）実行中にツール呼び出し上限（maxToolCallsPerTurn）を超える → 「ended error」。
   it('runs session-local Mods and reports turn outcomes', async () => {
     scratch = mkdtempSync(join(tmpdir(), 'qwen-mods-acp-'));
     const workspace = join(scratch, 'workspace');
@@ -75,6 +97,9 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
         skipNextSpeakerCheck: true,
         sessionTokenLimit: 9_000,
         // The Goal scenario's third tool call crosses the cap and ends its
+        //
+        // 日本語
+        // Goal シナリオの 3 回目のツール呼び出しが上限を超え、そのターンはエラーで終わる。
         // turn with an error.
         maxToolCallsPerTurn: 2,
       },
@@ -91,6 +116,11 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
     });
     json(join(plugin, 'hooks/hooks.json'), { modules: ['./register.js'] });
     // `turns` lives in the module, so each session's worker counts its own.
+    // 日本語: `turns` はモジュール内に置かれるので、各セッションのワーカーはそれぞれ自分のターン数を数える。
+    // 【補足】以下の文字列が Mod 本体（register.js）。`on(イベント名, ($, e, next) => ...)` でフックを登録する
+    // ミドルウェア形式で、`$` は Mod から使える API（ui.log, model.complete, store, turn.abort, session.surfaces など）、
+    // `e` はイベント、`next(e)` で後続処理へ渡す。tool.call は ACP では未対応のイベントなので警告ログが出る。
+    // turn.complete では、回答で終わったターンなら要約をモデルに依頼し、ストアに保存・取得した値を合わせて返す。
     writeFileSync(
       join(plugin, 'hooks/register.js'),
       `let turns = 0;
@@ -121,6 +151,10 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
       }`,
     );
 
+    // 【補足】テスト側で外から解決できる Promise（いわゆる deferred）を 2 つ用意する。
+    // firstChunk: 中断シナリオで最初のチャンクがクライアントに届いたら解決 → Mod の「Wait for first chunk」呼び出しが返る。
+    // heldStream: 偽モデルの応答を保留しておき、後始末時に解放する。
+    // 以下のフラグ/カウンターは偽モデルが Goal シナリオの進行状況を記録するためのもの。
     let onFirstChunk!: () => void;
     const firstChunk = new Promise<void>((resolve) => {
       onFirstChunk = resolve;
@@ -134,6 +168,14 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
     let testingGoal = false;
     let automaticGoalStarted = false;
     let goalToolAttempts = 0;
+    // 【補足】偽モデルの応答ロジック（最後の user メッセージの内容で分岐）:
+    // - Mod からの「Wait for first chunk」→ firstChunk が解決するまで待ってから応答。
+    // - Mod からの要約依頼（Summarize: ...）→ 'SUMMARY'。
+    // - Goal シナリオ中: steer 前の自動ターンは保留、steer 後は毎回 read_file を呼ばせ上限超過を誘発する。
+    // - 中断シナリオ: 1 チャンク目だけ送って残りを保留する。
+    // - トークン上限シナリオ: usage で大きなトークン数を報告し、次のターンで上限を超えさせる。
+    // - 「Hello two」: まず read_file を呼ばせ、ツール結果の後に回答する。
+    // - それ以外: 連番の「Answer N」を返す（stream=false の補助呼び出しには '{}'）。
     server = await startFakeOpenAIServer(async ({ body }) => {
       const messages = (body['messages'] ?? []) as Message[];
       const last = text(
@@ -176,6 +218,9 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
           },
         };
       // The second prompt reads a file first: its turn has two responses,
+      //
+      // 日本語
+      // 2 番目のプロンプトは先にファイルを読む。そのターンには応答が 2 回あり、回答は最後の応答のものになる。
       // and the answer is the last one's.
       if (
         body['stream'] === true &&
@@ -195,6 +240,8 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
         ? { content: `Answer ${++answered}` }
         : { content: '{}' };
     });
+    // 【補足】子プロセス用の環境変数。HOME 等を一時ディレクトリに向け、偽モデルへ接続させ、
+    // ループの種類を arm（shared）に合わせて環境変数で強制する。
     const env = {
       PATH: process.env['PATH'],
       HOME: home,
@@ -218,6 +265,10 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
       { cwd: workspace, env, timeout: 120_000 },
     );
 
+    // 【補足】`qwen --acp` を起動し、標準入出力上の改行区切り JSON（ndJsonStream）で ACP 接続を張る。
+    // Node のストリームを Web Streams に変換（toWeb）して SDK に渡している。
+    // クライアント側の実装: 中断マーカーのチャンクを受けたら onFirstChunk()、権限要求は常にキャンセル、
+    // 拡張通知 qwen/notify/session/mod-log は logs に貯める。
     const child = spawn(process.execPath, [bundle, '--acp'], {
       cwd: workspace,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -252,6 +303,9 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
       ),
     );
     // The turn's note: its answer, the model call's and the stored one.
+    // 日本語: ターンの note（記録）: その回答、モデル呼び出しの結果、そしてストアに保存された値。
+    // 【補足】正規表現の `\\1` は後方参照で、ストアから読んだ値が回答（Answer N）と同じであることを確認する。
+    // of() は指定セッションのログだけを「プラグイン名: 本文」の形で取り出す。
     const note = (turn: number) =>
       expect.stringMatching(
         new RegExp(`^acp-probe: turn ${turn}: (Answer \\d+) / SUMMARY / \\1$`),
@@ -279,6 +333,7 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
         expect(response.stopReason, stderr).toBe('end_turn');
       }
       // `/clear` ends the first session's Mods session without a new start.
+      // 日本語: `/clear` は最初のセッションの Mods セッションを終了させ、新たな開始は行わない。
       await client.prompt({
         sessionId: first.sessionId,
         prompt: [{ type: 'text', text: '/clear' }],
@@ -295,6 +350,7 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
             'acp-probe: end clear',
           ]);
           // The second session's worker counts its own turns.
+          // 日本語: 2 番目のセッションのワーカーは自分のターンを数える（note は turn 1 から始まる）。
           expect(of(second.sessionId)).toEqual([
             'acp-probe: Hooks for unsupported events will not run: tool.call',
             'acp-probe: start null false []',
@@ -305,6 +361,7 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
         { timeout: 30_000, interval: 200 },
       );
 
+      // 【補足】中断シナリオ: Mod が turn.start で最初のチャンクを待ってから turn.abort を呼ぶ。
       const aborted = await client.newSession({
         cwd: workspace,
         mcpServers: [],
@@ -320,6 +377,7 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
         { timeout: 5_000 },
       );
 
+      // 【補足】トークン上限シナリオ: 1 ターン目で 15,002 トークンを報告し、上限 9,000 を超えた状態で 2 ターン目を送る。
       const limited = await client.newSession({
         cwd: workspace,
         mcpServers: [],
@@ -339,6 +397,8 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
         { timeout: 5_000 },
       );
 
+      // 【補足】Goal シナリオ: /goal set で自動継続ターンが始まったら、steer（割り込み指示）を送る。
+      // その後のツール呼び出しが 3 回目で上限 2 を超え、ターンがエラーで終わる。
       const goal = await client.newSession({ cwd: workspace, mcpServers: [] });
       const goalPrompt = (text: string) =>
         client.prompt({
@@ -359,6 +419,7 @@ describe.each([false, true])('Mods in an ACP session (shared=%s)', (shared) => {
       );
       expect(goalToolAttempts).toBe(3);
     } finally {
+      // 【補足】保留中の Promise をすべて解放し、子プロセスを SIGTERM で終了させる（5 秒で終わらなければ SIGKILL）。
       onFirstChunk();
       releaseStream();
       if (child.exitCode === null && child.signalCode === null) {

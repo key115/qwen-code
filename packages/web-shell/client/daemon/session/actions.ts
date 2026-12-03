@@ -467,7 +467,8 @@ export function getWorkspaceModelsAfterSessionClear(
 
 // 【補足】推論強度（reasoning_effort）の設定オプションを、対象モデルのプロバイダー情報に反映した
 // 新しい providers を返す（イミュータブル更新）。変更が無ければ元のオブジェクトをそのまま返し、
-// React の不要な再レンダーを避ける。モデル切り替え前に UI で推論設定をプレビュー表示するために使う【推測】。
+// React の不要な再レンダーを避ける。setReasoningEffort で persist した設定を、モデル一覧（providers）側の
+// 表示にも即座に反映するために使われる【推測】。
 function withPersistedReasoningPreview(
   providers: DaemonConnectionState['providers'],
   modelId: string | undefined,
@@ -1992,6 +1993,7 @@ export function createDaemonSessionActions({
           }
           throw error;
         } finally {
+          // 【補足】送信の成否にかかわらず、セッションが（再接続等で）新しい clientId を得ていれば接続状態に反映する。
           setConnection((current) => {
             const clientId = session.clientId;
             if (
@@ -2041,7 +2043,13 @@ export function createDaemonSessionActions({
         );
         // The prompt is admitted to the session here — signal it before we wait
         // out the (possibly long) turn, so an admission-only caller can proceed.
+        // ここでプロンプトはセッションに受理された。（長くなりうる）ターンの終了を待つ前に通知し、
+        // 受理だけを知りたい呼び出し側が先に進めるようにする。
         options?.onAdmitted?.({ promptId: accepted.promptId });
+        // 【補足】ターン完了の待ち方は 2 系統ある。
+        //   - turnResult: イベントストリーム経由で activePromptsRef の resolve/reject が呼ばれるのを待つ。
+        //   - accepted.completion: SDK が提供する完了 Promise（ある場合）。解決したらこちらからも resolve する。
+        // どちらか先に来た方でターンが決着する。
         const turnResult = waitForAcceptedPromptCompletion(
           activePromptsRef.current,
           settledPromptsRef.current,
@@ -2093,6 +2101,9 @@ export function createDaemonSessionActions({
           throw error;
         }
       } catch (error) {
+        // 【補足】エラーの種類に応じて後始末を分ける。キャンセル（AbortError）は通常 'cancelled' として正常終了扱い、
+        // beforeDispatch 失敗と daemon のターンエラー（isDaemonTurnError）は通知を出さずそのまま再送出、
+        // それ以外は 'error' でアシスタント出力を閉じて通知付きで投げる。MCP App 由来の受理失敗は呼び出し元に返す。
         if (isAbortError(error)) {
           if (sessionRef.current?.sessionId === sessionId) {
             store.dispatch({ type: 'assistant.done', reason: 'cancelled' });
@@ -2141,6 +2152,11 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】中断されたターン（daemon 再起動などで途切れたもの）を再開する。
+    // 接続済み・ロード完了済みで、context.recovery.canContinue が true の場合のみ実行できる。
+    // 二重実行を防ぐため、開始時に canContinue を楽観的に false にし、受理されなかった・4xx で拒否された場合だけ
+    // 終了時に refreshSessionRecovery で daemon の実際の復旧状態を読み直す。
+    // isCurrentConversation は「待っている間にセッション切り替え等が起きていないか」を判定する。
     async continueSession(options = {}) {
       const session = requireSessionForAction(
         addNotice,
@@ -2243,6 +2259,8 @@ export function createDaemonSessionActions({
         if (isDaemonTurnError(error)) throw error;
         // A lost admission response leaves recovery disabled until a server
         // event or a reload reconciles it. Never automatically POST again.
+        // 受理応答が失われた場合、サーバーイベントか再読み込みで突き合わせるまで復旧は無効のままになる。
+        // 自動的に再度 POST してはならない（ターンが二重に再開されるおそれがあるため【推測】）。
         publishStandaloneWorkingDirectoryError(sessionId, error);
         throw dispatchActionError(
           addNotice,
@@ -2273,6 +2291,9 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】sendPrompt と似ているが、こちらは「受理（admission）まで」を行い、ターン完了を待たずに
+    // 受理結果（promptId）を返す版。ターンの完了は completion で非同期に処理し、onPromptSettled で通知する。ローカルの activePromptsRef 管理や再試行ループを持たない点が sendPrompt と異なる。
+    // options.sessionId を渡すと、送信直前に現在のセッションが変わっていないかを検証する。
     async submitPrompt(text, options) {
       const session = requireSessionForAction(
         addNotice,
@@ -2350,6 +2371,8 @@ export function createDaemonSessionActions({
         // Only a cancelled upload has a payload that must not be submitted.
         // Without uploads the prompt still goes through admission so the
         // accepted id can be removed exactly by the aborted-signal path below.
+        // 送信してはならないペイロードを持つのは、キャンセルされたアップロードだけ。アップロードが無い場合は
+        // プロンプトはそのまま受理処理に進み、受理された ID を下の中断シグナル経路で正確に取り除けるようにする。
         if (options?.signal?.aborted && uploaded.references.length > 0) {
           await removeUploadedAttachments(session, uploaded.references);
           options.signal.throwIfAborted();
@@ -2423,6 +2446,8 @@ export function createDaemonSessionActions({
         }
         throw error;
       }
+      // 【補足】SDK の完了 Promise を「完了/キャンセル/失敗」の決着オブジェクトに変換しておく。
+      // `'completed' as const` はリテラル型として推論させ、後で outcome による判別ユニオンとして扱えるようにする。
       const completion = accepted.completion?.then(
         () => ({ outcome: 'completed' as const, stopReason: 'end_turn' }),
         (error: unknown) =>
@@ -2452,6 +2477,8 @@ export function createDaemonSessionActions({
         label: text,
         ...(optimisticBlockId ? { blockId: optimisticBlockId } : {}),
       });
+      // 【補足】受理の直前・最中にキャンセルされていた場合は、daemon のキューから受理済みプロンプトを取り除く。
+      // 取り除けたら添付も削除して removedAfterAbort: true を返す。取り除けなければ（既に実行開始等）通知を出す。
       if (options?.signal?.aborted) {
         try {
           const removal = await session.removePendingPrompt(accepted.promptId);
@@ -2483,6 +2510,8 @@ export function createDaemonSessionActions({
         uploaded.fileReferences,
         displayedFiles,
       );
+      // 【補足】ターンが決着したら onPromptSettled に通知する。コールバックが false を返した（自分で処理した）、
+      // セッションが切り替わった、または別のプロンプトが実行中なら UI 側の後始末はしない。
       void completion?.then((settlement) => {
         if (
           onPromptSettled?.({
@@ -2525,6 +2554,11 @@ export function createDaemonSessionActions({
       // transcript store, prompt status, or connection: they belong to the
       // session the user navigated to. The daemon keeps the session and runs
       // the turn after this client detaches.
+      // 最初のプロンプトのために作られたセッションへの、受理のみのディスパッチ。送信者はセッション作成中に
+      // 別の画面へ移動している。ここではトランスクリプトストア・プロンプト状態・接続のいずれにも書き込んではならない
+      // （それらはユーザーが移動した先のセッションのものだから）。daemon はセッションを保持し、
+      // このクライアントが detach した後にターンを実行する。
+      // 【補足】最後に finally で必ず session.detach() し、この一時的な接続を閉じる。
       try {
         const normalizedImages: Array<{ data: string; mimeType: string }> = (
           options?.images ?? []
@@ -2543,6 +2577,9 @@ export function createDaemonSessionActions({
           // can supersede it, and its command snapshot must never publish to
           // the current connection (the setConnection guard below stays
           // keyed on sessionRef).
+          // 切り離されたクライアントはこのディスパッチが所有しているので、セッション切り替えで置き換えられることは無く、
+          // そのコマンドスナップショットを現在の接続に公開してはならない（下の setConnection のガードは
+          // 引き続き sessionRef をキーにしている）。
           () => true,
         );
         const discardAttachments =
@@ -2616,6 +2653,12 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッションで実行中のプロンプトをキャンセルする。
+    // 1. ローカルの AbortController を abort して待機を解除する。
+    // 2. daemon への cancel 完了までの間、「キャンセル中の目印」として別の AbortController（cancelGuard）を
+    //    activePromptsRef に置く。sendPrompt は activePromptsRef にエントリがあると「実行中」として拒否するため、
+    //    キャンセル完了前に新しいプロンプトが送られるのを防げる。
+    // 3. daemon の session.cancel() を呼び、復旧情報があれば読み直す。最後に目印を外し状態を idle に戻す。
     async cancel() {
       const session = requireSessionForAction(
         addNotice,
@@ -2667,6 +2710,11 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】ワークスペースのモデル一覧を再取得する（/model 系 UI や設定変更後に使用）。
+    // options.reloadProviders === false なら読み取り専用（daemon にプロバイダーの再読み込みをさせない）。
+    // isCurrent() で「接続・セッション・ワークスペース・クライアントが開始時から変わっていない」ことを各 await 後に確認し、
+    // 変わっていたら結果を捨てて終了する。サブスクリプション（qwen-subscription）で選択中のモデルが一覧から
+    // 消えた場合は、/model で選び直すよう促すエラーを投げる。
     async refreshModels(beforeRefresh, options) {
       const session = sessionRef.current;
       const before = getConnection();
@@ -2713,6 +2761,7 @@ export function createDaemonSessionActions({
       if (!isCurrent()) return;
       if (readOnly && session) {
         // Invalidate older reconnect snapshots without starting a config write.
+        // 設定の書き込みを開始せずに、古い再接続スナップショットを無効化する。
         observeSessionConfig(sessionConfigGeneration, session);
       }
       const workspace = client.workspaceByCwd(workspaceCwd);
@@ -2848,6 +2897,12 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッションのモデルを切り替える。
+    // 1. daemon に setModel を送り（設定変更として追跡、ただし自動の reconcile はしない）、
+    // 2. 成功したら modelMutationGeneration を進めて currentModel を楽観的に更新（推論設定はリセット）、
+    // 3. session.context() を読み直して設定オプション・推論設定・コンテキスト情報を反映する。
+    // 各段階で世代番号と所有者を確認し、後から別のモデル変更が始まっていれば古い結果は捨てる。
+    // 失敗時は daemon の実際の設定を読み直す処理をキューに積んでから、通知付きエラーを投げる。
     async setModel(modelId) {
       const session = requireSessionForAction(
         addNotice,
@@ -2941,6 +2996,9 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】ワークフローモード（workflow_mode 設定オプション）の ON/OFF を切り替える。
+    // 利用可能な状態（ready かつ available）で、同じセッションへの書き込みが進行中でないときだけ実行できる。
+    // daemon が persisted: true で永続化を確認しない限り失敗扱い。終了時は 'syncing' にして実際の値を読み直す。
     async setWorkflowMode(requested) {
       const session = requireSessionForAction(
         addNotice,
@@ -3010,6 +3068,10 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】推論強度（reasoning_effort: 'none' / 'default' / 具体的な強度）を設定する。
+    // - opts.persist が true なら永続化も要求し、その完了を pendingPersistedReasoningAction で他のアクションが待てるようにする。
+    // - daemon の応答（configOptions）から実際に反映された値を確認し、一致しなければエラー。
+    // - actionToken / modelMutationGeneration / sourceModel で、より新しい推論変更やモデル変更が無い場合だけ UI に適用する。
     async setReasoningEffort(value, opts) {
       const session = requireSessionForAction(
         addNotice,
@@ -3065,6 +3127,8 @@ export function createDaemonSessionActions({
           appliedReasoningActionToken = actionToken;
           // Check freshness before enqueueing: our own readback can start
           // before React applies this update. Later observations enqueue after it.
+          // キューに積む前に新しさを確認する。自分自身の読み戻しは、React がこの更新を適用する前に
+          // 始まりうるため。それより後の観測はこの更新の後にキューへ積まれる。
           setConnection((current) => {
             if (
               !isOwner(current) ||
@@ -3133,6 +3197,8 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】承認モード（approval mode: ツール実行時にユーザー確認を求めるかどうかの方針。plan モード等を含む）を設定する。
+    // daemon の応答で確定したモードを currentMode に反映し、plan モードなら計画実行モードも保持する。
     async setApprovalMode(mode, opts) {
       const session = requireSessionForAction(
         addNotice,
@@ -3178,6 +3244,8 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】ツール実行の権限要求（permission request）に対するユーザーの応答（許可/拒否など）を daemon に送る。
+    // requestId は daemon がイベントで通知した権限要求の ID。
     async respondToPermission(requestId, response) {
       const session = requireSessionForAction(
         addNotice,
@@ -3232,12 +3300,16 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】daemon へ生存確認（heartbeat）を送る。daemon が heartbeat をサポートしない場合は何もしない。
+    // 定期的に送ることで、daemon 側がこのクライアントを「接続中」とみなし続けられる【推測】。
     async heartbeat() {
       const session = sessionRef.current;
       if (!session || !heartbeatSupportedRef.current) return undefined;
       return withActionTimeout(session.heartbeat(), 'Heartbeat timed out');
     },
 
+    // 【補足】セッション一覧を取得する。standalone 文脈なら standalone セッション一覧、
+    // それ以外は現在のワークスペース（workspaceCwd）のセッション一覧を返す。
     async listSessions(options) {
       const session = sessionRef.current;
       if (!session) return [];
@@ -3263,10 +3335,13 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】指定セッションを 'load' モード（トランスクリプトを読み込んで表示する）で開く。
     async loadSession(sessionId, options) {
       return startSessionSwitch(sessionId, 'load', options);
     },
 
+    // 【補足】git worktree 上のセッションを、現在の画面に結び付けずに（detached）復元する。
+    // 過負荷エラー（system_overloaded）の場合のみ通知を出し、エラーはそのまま呼び出し側に返す。
     async restoreWorktreeSession(sessionId, options) {
       try {
         return await restoreDetachedWorktreeSession(
@@ -3287,6 +3362,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッションを同じコンテキストで再読み込みする（replaySource でイベント再生元を指定可能）。
     async reloadSession(signal, options) {
       const session = requireSessionForAction(
         addNotice,
@@ -3307,6 +3383,7 @@ export function createDaemonSessionActions({
       );
     },
 
+    // 【補足】指定セッションを 'resume' モード（中断した会話を再開する）で開く。load との違いは Provider 側の復元処理による。
     async resumeSession(sessionId, options) {
       return startSessionSwitch(sessionId, 'resume', options);
     },
@@ -3326,6 +3403,17 @@ export function createDaemonSessionActions({
       sourceVersion?: number;
       getCurrentSourceVersion?: () => number;
     }) {
+      // 【補足】新しいセッションを daemon 上に作成する。
+      // 分岐:
+      //   A. 現在アクティブなセッションがある場合: 画面のセッションは切り替えず、新セッションのクライアントを返すだけ
+      //      （standalone なら createDetachedStandaloneSession、ワークスペースなら createOrAttachSession）。
+      //   B. アクティブなセッションが無い場合: 作成したセッションを sessionRef に設定し、接続状態を 'connected' にする。
+      //      ただし作成中にユーザーが別セッション/ワークスペースへ移動した場合は、keepOnNavigation なら
+      //      未バインドで返し、そうでなければ detach して AbortError にする。
+      // Live コンテキストでは作成不可。standalone では sourceType/worktree/branch を、
+      // ワークスペースでは modelServiceId を受け付けない。
+      // trackCreate: タイムアウト等で呼び出し側が諦めた後に作成が遅れて完了した場合、その結果を detach して
+      // daemon 側にセッションが孤立して残らないようにする仕組み（retireLateResult フラグ）。
       let targetSessionContext: DaemonProductSessionContext | undefined;
       let rawCreateStarted = false;
       let rawCreateSettled = false;
@@ -3399,6 +3487,10 @@ export function createDaemonSessionActions({
         // `setApprovalMode` round-trip. Approval mode is fail-closed at spawn:
         // an application failure aborts creation (this call rejects) rather than
         // leaving the session in a different mode than the caller requested.
+        // 初期の承認モードを作成リクエストに含め、daemon が spawn 時に原子的に適用するようにする
+        // （`POST /session` → `spawnOrAttach({ approvalMode })`）。これで後続の `setApprovalMode` 往復を避けられる。
+        // 承認モードは spawn 時に fail-closed（安全側）で扱われる。適用に失敗すると、呼び出し側が要求したのとは
+        // 異なるモードのままセッションを残すのではなく、作成自体が中止される（この呼び出しは reject される）。
         const requestOverrides = {
           ...(options?.approvalMode !== undefined
             ? { approvalMode: options.approvalMode }
@@ -3502,6 +3594,9 @@ export function createDaemonSessionActions({
             // navigated away: hand the client back unbound so the caller can
             // dispatch without hijacking the navigation. Binding here would
             // replace the session the user just opened.
+            // ユーザーが別の画面へ移動しても、送信済みのプロンプトがこのセッションを所有している。
+            // そこでクライアントを未バインドのまま返し、呼び出し側が移動を乗っ取らずにディスパッチできるようにする。
+            // ここでバインドすると、ユーザーが今開いたセッションを置き換えてしまう。
             if (options.navigationOutcome) {
               options.navigationOutcome.bound = false;
             }
@@ -3564,6 +3659,9 @@ export function createDaemonSessionActions({
         });
         return nextSession;
       } catch (error) {
+        // 【補足】作成リクエストが未決着のまま失敗（主にタイムアウト）した場合、後で完了したセッションを捨てる印を立てる。
+        // standalone 作成の結果が不明（DaemonStandaloneCreationOutcomeUnknownError）な場合は、
+        // 復旧情報付きのエラー状態を接続に設定し、UI から復旧操作ができるようにする。
         if (rawCreateStarted && !rawCreateSettled) retireLateResult = true;
         if (
           publishStandaloneRecovery &&
@@ -3609,6 +3707,8 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッションに（再）attach する。保留中ロードを 'attach' モードで登録し、
+    // setAttachSessionNonce で Provider 側の attach 処理を起動、その完了を待つ。
     async attachSession() {
       const session = requireSessionForAction(
         addNotice,
@@ -3627,6 +3727,9 @@ export function createDaemonSessionActions({
       return loadPromise;
     },
 
+    // 【補足】現在のセッションを画面から外し、「新しいチャット」状態にする（daemon 側のセッションは削除しない）。
+    // 永続化中の推論強度変更があれば完了を待ってから、ローカル状態をクリアして接続状態を更新する。
+    // dropSessionContext が true なら Live 等のセッションコンテキストも捨てる（getConnectionAfterSessionClear 参照）。
     async clearSession(options?: { dropSessionContext?: boolean }) {
       const session = sessionRef.current;
       manualSessionClearRef.current = true;
@@ -3660,6 +3763,9 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】「新しいチャット」を開始する。Live 文脈では作成不可。ローカル状態をクリアし、
+    // setNewSessionNonce で Provider 側の新規セッション準備を起動する（実際のセッション作成は最初のプロンプト時に
+    // 遅延して行われる。getConnectionAfterSessionClear のコメントの #6066 参照）。
     async newSession() {
       if (getConnection().sessionContext?.kind === 'live') {
         throw dispatchActionError(
@@ -3690,6 +3796,9 @@ export function createDaemonSessionActions({
         // The release dialog is reachable from the empty new-session screen,
         // where no session client exists yet. Fall back to the workspace
         // daemon client so the recovery action still frees the slot.
+        // 解放ダイアログは、まだセッションクライアントが存在しない空の新規セッション画面からも開ける。
+        // その場合はワークスペースの daemon クライアントにフォールバックし、復旧操作でも枠（slot）を解放できるようにする。
+        // 【補足】セッション数上限（session_limit_exceeded）に達したときに、既存セッションを閉じて枠を空けるための操作。
         const client = session?.client ?? getClient?.();
         if (!client) {
           throw new Error('Daemon session is not connected');
@@ -3709,6 +3818,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッションを daemon 上で閉じる（session.close()）。clearSession（画面から外すだけ）とは異なる。
     async closeSession() {
       const session = requireSessionForAction(
         addNotice,
@@ -3728,6 +3838,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】利用可能なスラッシュコマンド・スキル一覧を daemon から取り直して接続状態に反映する。
     async refreshCommands() {
       const session = requireSessionForAction(
         addNotice,
@@ -3759,6 +3870,8 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】セッションのコンテキスト（設定オプション、承認モード、モデル、推論設定、復旧情報など）を取得し、
+    // 接続状態に反映してから返す。opts.silent では、セッション未接続や一時的な読み込みエラーを通知なしで投げる。
     async getContext(opts) {
       const currentSession = sessionRef.current;
       if (!currentSession && opts?.silent) {
@@ -3826,6 +3939,9 @@ export function createDaemonSessionActions({
 
     async getContextUsage(opts) {
       // Mirrors getStats: a missing session rethrows raw without a notice.
+      // getStats と同じ挙動: セッションが無い場合は通知を出さずにそのまま例外を投げる。
+      // 【補足】コンテキストウィンドウの使用量（トークン数）を取得する。syncCounters が true で、待っている間に
+      // モデル・トークン数等が変わっていなければ、UI のトークンカウンター（tokenCount）も更新する。
       const session = sessionRef.current;
       if (!session) throw new Error('Daemon session is not connected');
       const before = getConnection();
@@ -3867,6 +3983,9 @@ export function createDaemonSessionActions({
         // context panel): notifying there would stack identical notices for
         // as long as the session is down. User-initiated callers keep the
         // attributed notice and the suppressed duplicate toast.
+        // 自動で再収集する画面（コンテキストパネル）向けのオプトインの沈黙。そこで通知すると、セッションが
+        // 落ちている間ずっと同じ通知が積み重なってしまう。ユーザー操作による呼び出し側は、帰属付きの通知と
+        // 重複トーストの抑制をそのまま維持する。
         if (opts?.silent && isTransientSessionReadError(error)) {
           throw error;
         }
@@ -3874,6 +3993,9 @@ export function createDaemonSessionActions({
         // session-scoped, and only register dedupe keys while this session is
         // still live, so a stale in-flight failure neither toasts for a
         // session the user left nor suppresses the current session's notice.
+        // noticeForSession を経由させて重複排除の登録簿をセッション単位に保ち、重複排除キーはこのセッションが
+        // まだ有効な間だけ登録する。こうすると、古い処理中の失敗が、ユーザーが離れたセッションについてトーストを
+        // 出すことも、現在のセッションの通知を抑制することもない。
         const live = sessionRef.current === session;
         throw dispatchActionError(
           noticeForSession(session),
@@ -3893,6 +4015,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】セッションの表示名を変更する（メタデータ更新）。
     async renameSession(displayName) {
       const session = requireSessionForAction(
         addNotice,
@@ -3915,6 +4038,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】セッションに Pull Request の情報を紐付ける（メタデータ更新）。
     async bindSessionPr(pr) {
       const session = requireSessionForAction(
         addNotice,
@@ -3937,6 +4061,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】セッションの要約（recap）を daemon に生成させて返す。
     async recapSession(): Promise<DaemonSessionRecapResult> {
       const session = requireSessionForAction(
         addNotice,
@@ -3959,6 +4084,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】アシスタントの応答（ターン）への評価（フィードバック）をテレメトリとして送る。失敗は警告ログのみ。
     async rateAssistantTurn(promptId, rating) {
       const session = sessionRef.current;
       if (!session) return;
@@ -3972,6 +4098,9 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】`async *` は非同期ジェネレーター（AsyncGenerator）。`for await (const ev of ...)` で
+    // 逐次イベントを受け取れる。`yield*` は内側のジェネレーター（SDK の generateContent）の値をそのまま流す委譲構文。
+    // セッション文脈で任意のコンテンツをストリーミング生成する用途【推測】。
     async *generateSessionContent(
       prompt: string,
       opts?: { signal?: AbortSignal },
@@ -3985,6 +4114,7 @@ export function createDaemonSessionActions({
       yield* session.generateContent(prompt, opts);
     },
 
+    // 【補足】巻き戻し（rewind）可能な地点（スナップショット）の一覧を取得する。
     async getRewindSnapshots(opts?: { silent?: boolean }): Promise<{
       snapshots: DaemonRewindSnapshotInfo[];
     }> {
@@ -4010,6 +4140,8 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】指定プロンプトの地点まで会話を巻き戻す。rewindFiles が true ならファイル変更も戻す。
+    // 成功したら MCP App の生成 UI を無効化（'rewound'）する。
     async rewindSession(
       promptId: string,
       opts?: { rewindFiles?: boolean; silent?: boolean },
@@ -4038,6 +4170,9 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】「btw（ちなみに）」質問: メインの会話の流れを止めずに、セッション文脈で脇道の質問をする機能。
+    // daemon が 'session_btw_stream' に対応していればストリーミングで回答を逐次 yield し、
+    // 非対応なら一括の btw() を呼んで最後に 'done' だけを返す。
     async *btwSessionStream(
       question: string,
       opts?: { signal?: AbortSignal },
@@ -4086,6 +4221,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】btw 質問の非ストリーミング版。回答全体をまとめて返す。中断（abort）は通知せずにそのまま投げる。
     async btwSession(
       question: string,
       opts?: { signal?: AbortSignal },
@@ -4114,6 +4250,10 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】添付を事前アップロードする（入力欄に貼り付けた時点などで呼ばれる【推測】）。
+    // 'name' を持つならファイル、持たなければ画像として扱う（`'name' in attachment` はユニオン型を絞り込む型ガード）。
+    // アップロード先のクライアント/セッション/clientId を記録し、後でセッションが切り替わった後でも
+    // removeAttachment で元のセッションから削除できるようにする。
     async uploadAttachment(attachment, opts) {
       const session = requireSessionForAction(
         addNotice,
@@ -4149,6 +4289,7 @@ export function createDaemonSessionActions({
       );
     },
 
+    // 【補足】アップロード済み添付の内容を読み出す（プレビュー表示用）。
     async readAttachment(attachmentId) {
       const session = requireSessionForAction(
         addNotice,
@@ -4162,11 +4303,16 @@ export function createDaemonSessionActions({
     async listAttachments() {
       // Background panel refresh: failures are swallowed by the caller, so a
       // missing or unreachable session must never surface a user-facing notice.
+      // バックグラウンドのパネル更新: 失敗は呼び出し側で握りつぶされるので、セッションが無い・到達できない場合でも
+      // ユーザー向けの通知を出してはならない。
       const session = sessionRef.current;
       if (!session) throw new Error('Daemon session is not connected');
       return await session.listAttachments();
     },
 
+    // 【補足】添付を削除する。対象が現在のセッションならそのまま削除。別セッション（切り替え前にアップロードしたもの）
+    // なら、そのセッション用に永続化された clientId（または uploadAttachment 時に記録した clientId）で認証して削除する。
+    // clientId が無効と言われた場合（isInvalidClientIdError）は clientId なしで再試行する。
     async removeAttachment(attachmentId, opts) {
       const session = sessionRef.current;
       const sessionId = opts?.sessionId ?? session?.sessionId;
@@ -4210,6 +4356,11 @@ export function createDaemonSessionActions({
       // locally. With a stable id, transport failure is ambiguous (the POST may
       // already have committed), so let the caller reconcile instead of
       // reporting a false rejection.
+      // ID なしの呼び出しは古い daemon 向けの互換経路で、失敗時はローカルにフォールバックする。
+      // 安定した ID がある場合、通信失敗は曖昧（POST が既にコミットされているかもしれない）なので、
+      // 誤った拒否を報告するのではなく、呼び出し側に突き合わせ（reconcile）を任せる。
+      // 【補足】mid-turn メッセージ: アシスタントがターンを実行中に、ユーザーが追加で送るメッセージ。
+      // daemon のキューに積まれ、ターンの合間に取り込まれる。
       const session = sessionRef.current;
       if (!session) return { accepted: false };
       try {
@@ -4226,6 +4377,10 @@ export function createDaemonSessionActions({
         // OTHER error (daemon down, 4xx/5xx, network, timeout) silently disables
         // mid-turn drain for every client, so surface it at debug for DevTools
         // without raising a user-facing notice.
+        // 中断（abort）は設計上の完了時キャンセル（メッセージは次のターンのためにブラウザのキューに残る）であり、
+        // 失敗ではないので何も出さない。それ以外のエラー（daemon ダウン、4xx/5xx、ネットワーク、タイムアウト）は
+        // すべてのクライアントで mid-turn の取り込みを黙って無効化してしまうので、ユーザー向け通知は出さずに
+        // DevTools 用に debug レベルで出力する。
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           console.debug(
             '[enqueueMidTurnMessage] legacy push failed; kept for next turn',
@@ -4236,6 +4391,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】キューに積んだ mid-turn メッセージを取り消す。
     async removeMidTurnMessage(
       messageId: string,
       opts,
@@ -4245,6 +4401,7 @@ export function createDaemonSessionActions({
       if (opts?.sessionId && session.sessionId !== opts.sessionId) {
         // Authenticate against the target session when editing a row restored
         // after a session switch.
+        // セッション切り替え後に復元された行を編集する場合は、対象セッションに対して認証する。
         const targetClientId =
           getPersistedClientId(opts.sessionId) ?? session.clientId;
         return await session.client.removeMidTurnMessage(
@@ -4258,6 +4415,7 @@ export function createDaemonSessionActions({
       return await session.removeMidTurnMessage(messageId);
     },
 
+    // 【補足】キューにある mid-turn メッセージを、ターンの区切りを待たずに今すぐ送るよう daemon に要求する。
     async sendMidTurnMessagesNow(
       opts,
     ): Promise<DaemonSendMidTurnMessagesNowResult> {
@@ -4266,6 +4424,7 @@ export function createDaemonSessionActions({
       if (opts?.sessionId && session.sessionId !== opts.sessionId) {
         // Authenticate against the target session, like removals of rows
         // restored after a session switch.
+        // セッション切り替え後に復元された行の削除と同様に、対象セッションに対して認証する。
         const targetClientId =
           getPersistedClientId(opts.sessionId) ?? session.clientId;
         return await session.client.sendMidTurnMessagesNow(opts.sessionId, {
@@ -4282,6 +4441,9 @@ export function createDaemonSessionActions({
       // is a bookkeeping recovery aid (page refresh / missed echo), not a
       // user-initiated action. `undefined` means callers preserve their
       // current state because delivery is unknown.
+      // `enqueueMidTurnMessage` と同様にベストエフォートかつ無通知。この突き合わせは記録の復旧補助
+      // （ページ更新・取りこぼしたエコー）であり、ユーザーが起こした操作ではない。`undefined` は配送状況が
+      // 不明なので、呼び出し側は現在の状態を維持することを意味する。
       const session = sessionRef.current;
       if (!session) return undefined;
       try {
@@ -4297,6 +4459,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】daemon のキューに積まれた（まだ実行されていない）プロンプトの一覧を取得する。
     async getPendingPrompts(opts) {
       const session = sessionRef.current;
       if (!session)
@@ -4307,6 +4470,8 @@ export function createDaemonSessionActions({
       return await session.getPendingPrompts();
     },
 
+    // 【補足】キュー内の保留中プロンプトを削除する。別セッションのものならクライアント経由で削除し、
+    // onPromptRemoved に所有元セッション ID を渡す（CreateDaemonSessionActionsArgs.onPromptRemoved のコメント参照）。
     async removePendingPrompt(promptId: string, opts) {
       const session = sessionRef.current;
       if (!session) return { removed: false };
@@ -4325,6 +4490,8 @@ export function createDaemonSessionActions({
       return result;
     },
 
+    // 【補足】シェルコマンド（入力欄の `!` コマンド等【推測】）を daemon 上で実行する。
+    // 通常のプロンプトと区別するため、activePromptsRef には getShellPromptKey() の専用キーで登録する。
     async sendShellCommand(command: string) {
       const session = requireSessionForAction(
         addNotice,
@@ -4359,6 +4526,8 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】セッションのタスク一覧（バックグラウンドタスク等）を取得する。includeSubSessions でサブセッション分も含める。
+    // opts.silent（定期ポーリング）では一時的なエラーは通知せず、恒久的なエラーも同じものは 1 回だけ通知する。
     async getTasks(opts) {
       const session = sessionRef.current;
       if (!session) throw new Error('Daemon session is not connected');
@@ -4399,12 +4568,15 @@ export function createDaemonSessionActions({
       if (!session) throw new Error('Daemon session is not connected');
       // Polled by an open detail panel; a transient failure is rendered
       // inline there, so this must not raise a notice on every tick.
+      // 開いている詳細パネルからポーリングされる。一時的な失敗はそこでインライン表示されるので、
+      // ここでポーリングのたびに通知を出してはならない。
       return await withActionTimeout(
         session.taskRuntime(taskId),
         'Get task runtime timed out',
       );
     },
 
+    // 【補足】ワークフロータスクの一覧を取得する（エラー処理は getTasks と同じ方針）。
     async getWorkflowTasks(opts) {
       const session = sessionRef.current;
       if (!session) throw new Error('Daemon session is not connected');
@@ -4438,6 +4610,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】タスクをキャンセルする。source はスケジュール由来（cron / wakeup）のタスクを区別するため。
     async cancelTask(
       taskId: string,
       kind: DaemonSessionCancelableTaskKind,
@@ -4464,6 +4637,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】ワークフロータスクを操作する（一時停止・再開・リトライ・再実行・履歴削除）。
     async controlWorkflowTask(
       taskId: string,
       action: 'pause' | 'resume' | 'retry' | 'rerun' | 'delete-history',
@@ -4489,6 +4663,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】保存済みワークフローを名前指定で実行する。daemon の応答の changed を started に読み替えて返す。
     async runSavedWorkflow(name: string) {
       const session = requireSessionForAction(
         addNotice,
@@ -4517,6 +4692,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】保存済みワークフローの定義を読み出す。
     async readSavedWorkflow(name: string) {
       const session = requireSessionForAction(
         addNotice,
@@ -4540,6 +4716,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】ゴール（セッションに設定する長期目標。/goal 系機能【推測】）を解除する。
     async clearGoal() {
       const session = requireSessionForAction(
         addNotice,
@@ -4574,6 +4751,10 @@ export function createDaemonSessionActions({
       // tombstone, so reconciling it would wipe the new goal. Stamp the read
       // with the goal observed at issue time: a bare-null response may only
       // clear the goal it actually observed.
+      // ゴールが無い状態で daemon が応答した読み込みは、並行して行われた作成の後に解決することがある。
+      // その「単なる null」のスナップショットは `clearedGoal` の墓標（tombstone: 削除済みの印）を持たないので、
+      // それで突き合わせると新しいゴールを消してしまう。そこで読み込みに発行時点で観測していたゴールを刻印する。
+      // 単なる null の応答が消してよいのは、実際に観測していたゴールだけ。
       const observedGoalId = getConnection().goalState?.goal?.goalId;
       try {
         const response = await withActionTimeout(
@@ -4601,6 +4782,8 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】イベント等で受け取ったゴールのスナップショットを、対象セッションが現在のものなら接続状態に反映する。
+    // selectGoalState（mappers.ts）が新旧スナップショットのどちらを採用するかを決める。
     applyGoalSnapshot(sessionId: string, snapshot: GoalSnapshotV2) {
       setConnection((current) =>
         current.sessionId === sessionId
@@ -4612,6 +4795,7 @@ export function createDaemonSessionActions({
       );
     },
 
+    // 【補足】ゴールの作成・更新などの制御要求を daemon に送り、応答のスナップショットを反映する。
     async controlGoal(request: GoalControlRequest) {
       const session = requireSessionForAction(
         addNotice,
@@ -4646,6 +4830,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】セッションの統計情報を取得する。接続断エラーは通知せずそのまま投げる。
     async getStats() {
       const session = sessionRef.current;
       if (!session) throw new Error('Daemon session is not connected');
@@ -4664,6 +4849,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】以下 3 つはセッションソース（会話の参照資料として登録した添付・リンク等）の一覧取得・追加/更新・削除。
     async listSources() {
       const session = sessionRef.current;
       if (!session) throw new Error('Daemon session is not connected');
@@ -4688,6 +4874,7 @@ export function createDaemonSessionActions({
       );
     },
 
+    // 【補足】セッションのアーティファクト（会話中に生成された成果物）を読み込む／追加する。
     async loadArtifacts(): Promise<DaemonSessionArtifactsEnvelope> {
       const session = sessionRef.current;
       if (!session) throw new Error('Daemon session is not connected');
@@ -4705,6 +4892,7 @@ export function createDaemonSessionActions({
       );
     },
 
+    // 【補足】セッションに属さない（daemon 全体の）権限要求に応答する。respondToPermission はセッション単位。
     async respondToGlobalPermission(
       requestId: string,
       response: PermissionResponse,
@@ -4730,6 +4918,13 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッションから分岐（branch）した新しいセッションを daemon に作らせ、可能ならそちらに切り替える。
+    // - branchInFlight で多重実行を防ぐ（InvalidStateError を投げる）。
+    // - 分岐リクエスト中にユーザーが別セッションへ移動していなければ（switchStarted）、新セッションを 'load' で開く。
+    //   切り替え完了は switchCompleted（Promise<boolean>）で呼び出し側に返す。
+    // - atRecordId 無し、または worktree 指定がある場合、daemon は分岐セッションに attach 済みの clientId を返すので、
+    //   それを永続化し、切り替えない／失敗したときは detach して後始末する。
+    // - 古い分岐点（stale branch point）や worktree 有効化失敗は、呼び出し側が独自に表示するため通知済み扱いにして投げる。
     async branchSession(options: DaemonBranchSessionRequest = {}) {
       if (branchInFlight) {
         throw new DOMException(
@@ -4827,6 +5022,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッション用に git worktree のブランチを作成する。
     async createWorktreeBranch(name: string) {
       const session = requireSessionForAction(
         addNotice,
@@ -4851,6 +5047,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】セッションの作業場所をローカル（元のワークスペース）と worktree の間で引き渡す（handoff）。
     async handoffWorktree(to: 'local' | 'worktree') {
       const session = requireSessionForAction(
         addNotice,
@@ -4875,6 +5072,7 @@ export function createDaemonSessionActions({
       }
     },
 
+    // 【補足】現在のセッションを指示文（directive）付きで fork（複製して別タスクとして走らせる）する。
     async forkSession(directive: string): Promise<DaemonForkSessionResult> {
       const session = requireSessionForAction(
         addNotice,
@@ -4902,6 +5100,11 @@ export function createDaemonSessionActions({
   };
 }
 
+// 【補足】受理済みプロンプト（promptId）のターン完了を待つ Promise を返す。
+// 仕組み: activePrompts のエントリに resolve/reject を書き込み、DaemonSessionProvider.tsx 側のイベント処理が
+// ターン終了イベント（turn_complete 等）を受けたときにそれを呼ぶ。イベントが先に来てしまった場合に備え、
+// Provider は settledPrompts（getPromptSettledKey をキーとする完了記録）にも結果を残すので、まずそちらを確認する。
+// AbortController が中断されたら AbortError で reject する。
 function waitForAcceptedPromptCompletion(
   activePrompts: Map<string, ActivePrompt>,
   settledPrompts: Map<string, SettledPrompt>,
@@ -4914,6 +5117,9 @@ function waitForAcceptedPromptCompletion(
     // may have already freed the active slot (allowing a new prompt to start).
     // If we checked activePrompts first, we'd find the NEXT prompt's controller
     // and incorrectly reject this one as aborted.
+    // 重要: activePrompts より「前に」settledPrompts を確認すること。ターンイベントが既にアクティブ枠を解放して
+    // いる（次のプロンプトが開始できる状態になっている）可能性がある。activePrompts を先に確認すると、
+    // 「次の」プロンプトの controller を見つけてしまい、このプロンプトを中断されたものとして誤って reject してしまう。
     const settledKey = getPromptSettledKey(sessionId, promptId);
     const settled = settledPrompts.get(settledKey);
     if (settled) {
@@ -4974,6 +5180,11 @@ function waitForAcceptedPromptCompletion(
  * Key under which a shell command tracks its prompt in the active-prompt map.
  * Shell commands run as their own prompt alongside a conversation turn, so they
  * cannot share the plain session key.
+ *
+ * 日本語
+ * シェルコマンドがアクティブプロンプトのマップ内で自分のプロンプトを管理するときのキー。
+ * シェルコマンドは会話のターンと並行して独自のプロンプトとして動くので、素のセッションキーを共有できない。
+ * 【補足】例: sessionId が "abc" なら "abc:shell"。sendShellCommand と hasLocallySubmittedPrompt で使われる。
  */
 export function getShellPromptKey(sessionId: string): string {
   return `${sessionId}:shell`;
@@ -4986,6 +5197,15 @@ export function getShellPromptKey(sessionId: string): string {
  * membership check would silently miss a new prompt kind, and a reader that
  * answers "no local prompt" for one that is running lets a lagging live-state
  * sample settle a turn this browser is still driving (#9487).
+ *
+ * 日本語
+ * このブラウザが `sessionId` について、何らかの種類のプロンプトを実行中かどうか。
+ *
+ * アクティブプロンプトのキー体系はすべてここに集約する。メンバーシップ判定を手書きした読み手は新しい
+ * プロンプト種別を黙って見落としてしまう。また、実行中のプロンプトについて「ローカルのプロンプトは無い」と
+ * 答える読み手がいると、遅れて届いたライブ状態のサンプルが、このブラウザがまだ進めているターンを
+ * 完了扱いにしてしまう（#9487）。
+ * 【補足】呼び出し元: 本ファイルの setDaemonActivePrompt / startSessionSwitch、DaemonSessionProvider.tsx。
  */
 export function hasLocallySubmittedPrompt(
   activePrompts: ReadonlyMap<string, ActivePrompt>,
@@ -4997,6 +5217,8 @@ export function hasLocallySubmittedPrompt(
   );
 }
 
+// 【補足】settledPrompts マップのキー。[sessionId, promptId] を JSON 文字列化して、区切り文字の衝突なく一意にする。
+// DaemonSessionProvider.tsx がターン完了時にこのキーで結果を保存し、waitForAcceptedPromptCompletion が読む。
 export function getPromptSettledKey(
   sessionId: string,
   promptId: string,
@@ -5004,6 +5226,8 @@ export function getPromptSettledKey(
   return JSON.stringify([sessionId, promptId]);
 }
 
+// 【補足】セッションコンテキストの state.modes から現在のモード ID（currentModeId または旧名 currentMode）を取り出す。
+// state は unknown 型の緩い構造なので、typeof チェックで安全に絞り込んでいる。
 function getModeFromSessionContext(
   context: DaemonSessionContextStatus,
 ): string | undefined {
@@ -5015,6 +5239,7 @@ function getModeFromSessionContext(
   return typeof mode === 'string' ? mode : undefined;
 }
 
+// 【補足】同様に state.models から現在のモデル ID（currentModelId または currentModel）を取り出す。
 function getModelFromSessionContext(
   context: DaemonSessionContextStatus,
 ): string | undefined {
@@ -5026,6 +5251,8 @@ function getModelFromSessionContext(
   return typeof model === 'string' ? model : undefined;
 }
 
+// 【補足】セッションが無ければ「未接続」エラー通知を出して例外を投げ、あればそのセッションを返す。
+// 戻り値の型が DaemonSessionClient（undefined を含まない）になるので、呼び出し側で null チェックが不要になる。
 function requireSessionForAction(
   addNotice: AddDaemonSessionNotice,
   session: DaemonSessionClient | undefined,
@@ -5043,6 +5270,11 @@ function requireSessionForAction(
   return session;
 }
 
+// 【補足】アクション失敗を UI 通知（notice）に変換し、「通知済み」の印を付けた Error を返す（呼び出し側で throw する）。
+// - 既に通知済み（_alreadyDispatched）のエラーは二重通知しない。
+// - 中断（AbortError）は通知しない。
+// - 過負荷（system_overloaded）は warning、それ以外は error。ACP 子プロセス枠の枯渇は専用コードにする。
+// - noticeOnceKey と dispatchedNoticeKeys を渡すと、同じキーの通知は 1 回だけ出す（ポーリングでの通知連発防止）。
 function dispatchActionError(
   addNotice: AddDaemonSessionNotice,
   action: string,
@@ -5096,6 +5328,7 @@ function dispatchActionError(
   );
 }
 
+// 【補足】重複通知抑制用のキー（操作名 + エラーメッセージ）。
 function getActionErrorNoticeKey(
   operation: DaemonNoticeOperation,
   error: unknown,
@@ -5107,6 +5340,8 @@ function getActionErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// 【補足】一時的なエラー（中断、5xx、408 タイムアウト、429 レート制限、タイムアウト/ネットワーク系メッセージ）かを判定する。
+// silent なポーリングではこれらを通知せずに投げ、次回のポーリングに任せる。
 function isTransientActionError(error: unknown): boolean {
   if (isAbortError(error)) return true;
   const status = extractHttpStatus(error);
@@ -5122,6 +5357,8 @@ function isTransientActionError(error: unknown): boolean {
   );
 }
 
+// 【補足】signal が中断されたら reject する（決して resolve しない）Promise。Promise.race と組み合わせて
+// 「中断されたら待つのをやめる」ために使う。戻り値型 Promise<never> は「正常値を返さない」ことを表す。
 function rejectOnAbort(signal: AbortSignal): Promise<never> {
   if (signal.aborted) {
     return Promise.reject(
@@ -5137,6 +5374,7 @@ function rejectOnAbort(signal: AbortSignal): Promise<never> {
   });
 }
 
+// 【補足】中断エラーかを判定する。ブラウザの DOMException と、name を 'AbortError' にした通常の Error の両方を対象にする。
 function isAbortError(error: unknown): boolean {
   return (
     (error instanceof DOMException && error.name === 'AbortError') ||
@@ -5144,6 +5382,8 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+// 【補足】エラーオブジェクトに _alreadyDispatched: true を付ける（Object.assign で元のオブジェクトを書き換える）。
+// 上位の catch で dispatchActionError が再度呼ばれても、二重に通知しないための印。
 function markNoticeDispatched(error: Error): Error {
   return Object.assign(error, {
     _alreadyDispatched: true as const,
@@ -5154,6 +5394,7 @@ function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
+// 【補足】読み込みモード（load/resume/attach）を通知用の操作名に対応付ける。
 function getSessionLoadNoticeOperation(
   mode: PendingSessionLoad['mode'],
 ): DaemonNoticeOperation {

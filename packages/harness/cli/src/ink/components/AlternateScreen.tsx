@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 子要素を端末の「代替画面（alternate screen buffer）」で
+// 表示する React コンポーネント <AlternateScreen> を定義する。代替画面は vim や less が使う
+// 全画面モードで、終了すると元の画面（シェルの履歴）がそのまま戻る。
+// ink/index.ts から公開されるが、本体 UI（src/ui/AppContainer.tsx）は Ink インスタンスの
+// enterAlternateScreen()（ink.tsx）を直接呼ぶ方式で代替画面に入っている。
+// 【推測】このコンポーネントは上流 ink 互換の API として残されている。
+// 関連: ink.tsx の setAltScreenActive()、termio/dec.js のエスケープシーケンス定数。
+
 import { type ReactNode, useContext, useInsertionEffect, useRef } from 'react';
 import instances from '../instances.js';
 import {
@@ -61,11 +69,19 @@ export function AlternateScreen({
   // Ink が描画に使うストリームへ書く。
   // 対話 CLI は余計な出力が UI に出ないよう process.stdout.write を差し替えているので、そこに DEC 1049 を書くと切り替えが捨てられ、代替画面向けのフレームを主画面に描いてしまう。
   const { stdout } = useContext(StdoutContext);
+  // 【補足】useRef は再描画をまたいで値を保持する箱（.current を書き換えても再描画は起きない）。
+  // 下の effect は依存配列 [] で初回マウント時に 1 回だけ実行されるので、最新の stdout や
+  // mouseTracking を ref 経由で参照できるようにしている。
   const stdoutRef = useRef(stdout);
   stdoutRef.current = stdout;
   const mouseTrackingRef = useRef(mouseTracking);
   mouseTrackingRef.current = mouseTracking;
 
+  // 【補足】useInsertionEffect は useLayoutEffect / useEffect より前、DOM（ここでは Ink の
+  // 仮想ノード）への反映直後に同期実行される。最初のフレームが描かれる前に代替画面へ
+  // 切り替えるため、最も早いタイミングのフックを使っている【推測】。
+  // instances は stdout ごとの Ink インスタンスを保持する Map（instances.ts）。
+  // 戻り値の関数はアンマウント時のクリーンアップ（Java の try-finally の finally に近い役割）。
   useInsertionEffect(() => {
     const ink = instances.get(process.stdout);
     const stdout = stdoutRef.current;
@@ -92,6 +108,9 @@ export function AlternateScreen({
     };
   }, []);
 
+  // 【補足】端末サイズが取得できない場合（TerminalSizeContext の値が null）は 24 行とみなす。
+  // `?.` はオプショナルチェーン（null/undefined なら undefined を返す）、`??` は左辺が
+  // null/undefined のときだけ右辺を使う演算子。
   const rows = size?.rows ?? 24;
 
   return (

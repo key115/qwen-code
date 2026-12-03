@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 解析済みのキー入力（ParsedKey）を、useInput() 互換の
+// 「key（押されたキーの真偽値フラグ群）+ input（入力された文字列）」に変換した InputEvent を定義する。
+// 流れ: stdin の生バイト列 → parse-keypress.ts で ParsedKey に分解 → ink/components/App.tsx が
+// `new InputEvent(item)` を作り internal_eventEmitter.emit('input', event) で配信 →
+// ink/hooks/use-input.ts や src/ui/contexts/KeypressContext.tsx が受け取る。
+// parseKey() の大部分は、端末ごとに異なるエスケープシーケンス（Kitty の CSI u、xterm の
+// modifyOtherKeys、マウス報告の断片など）が「文字としてプロンプトに漏れ込む」のを防ぐ防御処理。
+
 import { nonAlphanumericKeys, type ParsedKey } from '../parse-keypress.js';
 import { Event } from './event.js';
 
@@ -34,6 +42,14 @@ export type Key = {
   super: boolean;
 };
 
+// 【補足】戻り値の `[Key, string]` はタプル型（要素数と各要素の型が固定された配列）。
+// Java なら小さな結果クラスを作るところを、配列で 2 値を返して分割代入で受け取る（下の constructor 参照）。
+// 処理順（各段階で input を書き換えていく）:
+// 1. key フラグを keypress.name などから作る。
+// 2. input を Ctrl 付きならキー名、そうでなければ生のシーケンスで初期化する。
+// 3. 名前の無いファンクションキーやマウス/CSI u の断片など、漏れてはいけない入力を空にする。
+// 4. 先頭の ESC を除去し、CSI u / modifyOtherKeys / アプリケーションキーパッドを文字に変換する。
+// 5. 矢印などの非英数字キーは input を空にし、大文字なら shift=true にする。
 function parseKey(keypress: ParsedKey): [Key, string] {
   const key: Key = {
     upArrow: keypress.name === 'up',
@@ -112,6 +128,7 @@ function parseKey(keypress: ParsedKey): [Key, string] {
   // 後半は名前が空のテキストとして届き、ESC を前提とする正規表現にも非英数字キーの除去にも一致せず、プロンプトに残ってしまう。
   // ここでは F13 と同じく入力を防ぐ。
   // 原因となるトークン化と強制出力の競合はこの層より前にある。
+  // 【補足】正規表現の例: `[<64;74;16M` は SGR マウス報告（ボタン;列;行 + M=押下/m=解放）から ESC が欠けたもの。
   if (!keypress.name && /^\[<\d+;\d+;\d+[Mm]/.test(input)) {
     input = '';
   }
@@ -253,6 +270,9 @@ function parseKey(keypress: ParsedKey): [Key, string] {
   return [key, input];
 }
 
+// 【補足】App.tsx から生成される入力イベント。keypress は解析前の情報（生シーケンス等）、
+// key / input は parseKey() による useInput 互換の値。Event を継承しているので、
+// リスナーが stopImmediatePropagation() を呼ぶと以降のリスナーには届かない（emitter.ts）。
 export class InputEvent extends Event {
   readonly keypress: ParsedKey;
   readonly key: Key;

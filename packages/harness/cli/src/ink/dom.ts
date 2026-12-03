@@ -8,6 +8,16 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Ink の「仮想 DOM」ノードの型と操作関数を定義する。
+// React は描画先（ホスト環境）を差し替えられる設計で、ブラウザーでは本物の DOM を、Ink では
+// ここで定義する軽量なノード木（DOMElement / TextNode）を操作する。
+// - reconciler.ts（React の react-reconciler 実装）が createNode / appendChildNode /
+//   insertBeforeNode / removeChildNode / setStyle などを呼んでノード木を組み立てる。
+// - 各ノードは Yoga（Flexbox レイアウトエンジン、layout/engine.ts 経由）のノード yogaNode を持ち、
+//   ink.tsx がフレームごとにレイアウトを計算する。
+// - render-node-to-output.ts がノード木を走査して画面バッファーに描く。
+// 変更があったノードと祖先には dirty フラグを立て、変化のない部分の描画を省略（blit 最適化）する。
+
 import type { FocusManager } from './focus.js';
 import { createLayoutNode } from './layout/engine.js';
 import type { LayoutNode } from './layout/node.js';
@@ -19,12 +29,16 @@ import type { Styles, TextStyles } from './styles.js';
 import { expandTabs } from './tabstops.js';
 import wrapText from './wrap-text.js';
 
+// 【補足】全ノード共通のプロパティ。DOMElement と TextNode はこれと交差型（`&`）で合成される。
 type InkNode = {
   parentNode: DOMElement | undefined;
   yogaNode?: LayoutNode;
   style: Styles;
 };
 
+// 【補足】ノード名は文字列リテラルのユニオン型で列挙する（Java の enum に近いが実体はただの文字列）。
+// 'ink-root' は木の根、'ink-box' は <Box>、'ink-text' は <Text>、'ink-virtual-text' は <Text> 内に
+// 入れ子になった <Text>、'ink-raw-ansi' は整形済み ANSI 文字列をそのまま描くノード。
 export type TextName = '#text';
 export type ElementNames =
   | 'ink-root'
@@ -135,6 +149,9 @@ export type TextNode = {
   nodeValue: string;
 } & InkNode;
 
+// 【補足】条件型（conditional type）と `infer` による型計算。T の nodeName が '#text' なら TextNode、
+// それ以外なら DOMElement になる。型引数を省略した DOMNode は TextNode | DOMElement のユニオン。
+// 実行時には何も生成しない、コンパイル時だけの型の仕組み（Java のジェネリクスより表現力が高い）。
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export type DOMNode<T = { nodeName: NodeNames }> = T extends {
   nodeName: infer U;
@@ -147,6 +164,11 @@ export type DOMNode<T = { nodeName: NodeNames }> = T extends {
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export type DOMNodeAttribute = boolean | string | number;
 
+// 【補足】要素ノードを生成する。reconciler.ts の createInstance() から呼ばれる。
+// レイアウトに参加しない要素（virtual-text / link / progress）には Yoga ノードを作らない。
+// ink-text と ink-raw-ansi は中身の文字列から大きさが決まるので、Yoga に「計測関数
+// （measure function）」を登録し、レイアウト計算中に Yoga から寸法を問い合わせてもらう。
+// `bind(null, node)` は第 1 引数を node に固定した新しい関数を作る（部分適用）。
 export const createNode = (nodeName: ElementNames): DOMElement => {
   const needsYogaNode =
     nodeName !== 'ink-virtual-text' &&
@@ -171,6 +193,8 @@ export const createNode = (nodeName: ElementNames): DOMElement => {
   return node;
 };
 
+// 【補足】子ノードを末尾に追加する。既に別の親にいる場合は先に外す（DOM の appendChild と同じ動作）。
+// DOM 側の childNodes と Yoga 側の子リストの両方を更新し、親を dirty にする。
 export const appendChildNode = (
   node: DOMElement,
   childNode: DOMElement,
@@ -265,6 +289,8 @@ export const removeChildNode = (
   markDirty(node);
 };
 
+// 【補足】削除された部分木の各ノードが前フレームで描いた矩形（nodeCache に記録）を
+// 「消去待ち」として登録する。次の描画でその領域を空白で塗り直し、残像が残らないようにする。
 function collectRemovedRects(
   parent: DOMElement,
   removed: DOMNode,
@@ -328,6 +354,8 @@ export const setTextStyles = (
   node: DOMElement,
   textStyles: TextStyles,
 ): void => {
+  // 【注意: 実装との差異】現在の Text.tsx に buildTextStyles という関数は無い（React Compiler 出力の
+  // 本体内で textStyles を組み立てている）。比較が必要という趣旨は変わらない。
   // Same dirty-check guard as setStyle: React (and buildTextStyles in Text.tsx)
   // allocate a new textStyles object on every render even when values are
   // unchanged, so compare by value to avoid markDirty -> yoga re-measurement
@@ -346,6 +374,9 @@ function stylesEqual(a: Styles, b: Styles): boolean {
   return shallowEqual(a, b);
 }
 
+// 【補足】浅い比較（shallow equal）。トップレベルのプロパティを === で比べるだけで、入れ子の
+// オブジェクトの中身までは見ない。`<T extends object>` は型引数 T をオブジェクト型に制約する
+// ジェネリクス（Java の `<T extends Object>` に相当）。
 function shallowEqual<T extends object>(
   a: T | undefined,
   b: T | undefined,
@@ -387,6 +418,11 @@ export const createTextNode = (text: string): TextNode => {
   return node;
 };
 
+// 【補足】ink-text ノード用の Yoga 計測関数。レイアウト計算中に「幅 width で描いたら何行×何列に
+// なるか」を答える。手順:
+// 1. 子のテキストノードを 1 つの文字列に連結（squashTextNodes）し、タブを展開する。
+// 2. 折り返さない場合の寸法を測り、幅制約なし・または収まるならそのまま返す。
+// 3. 収まらなければ textWrap 設定（wrap / truncate など）に従って折り返し・切り詰めてから測り直す。
 const measureTextNode = function (
   node: DOMNode,
   width: number,
@@ -478,6 +514,7 @@ export const markDirty = (node?: DOMNode): void => {
   }
 };
 
+// 【補足】テキストノードの文字列を更新する。reconciler.ts の commitTextUpdate() などから呼ばれる。
 export const setTextNodeValue = (node: TextNode, text: string): void => {
   if (typeof text !== 'string') {
     text = String(text);
@@ -498,6 +535,9 @@ export const setTextNodeValue = (node: TextNode, text: string): void => {
 // all yogaNode references to prevent dangling pointers.
 // 解放前に yogaNode の参照を再帰的に消す。
 // freeRecursive() はノードとすべての子を解放するので、解放済みの領域を指す参照を残さない。
+// 【補足】Yoga（yoga-layout）は WebAssembly 側にメモリを持つ実装があり、JavaScript の GC 任せにできず明示的な
+// 解放（free）が必要。解放後に古い参照を使うと不正メモリアクセスになるので、参照を undefined にする。
+// `'childNodes' in node` は in 演算子による型ガードで、DOMElement の場合だけ子を再帰処理する。
 export const clearYogaNodeReferences = (node: DOMElement | TextNode): void => {
   if ('childNodes' in node) {
     for (const child of node.childNodes) {

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: H4e で導入されたエージェントチーム（agent team）の 4 つの拡張ドメインを
+// LocalManagedSessionAuthority.commitExtensionRecord() でコミットしたときの検証規則を確認する。
+//   - team_state   … チーム本体（リーダー = このセッション、メンバー = 子 Session 実行、ライフサイクル）
+//   - team_task    … チームのタスクボード（番号・担当者 owner・依存 blockedBy・状態）
+//   - team_message … チーム内メールボックス（リーダー／メンバー間のメッセージと配送状態）
+//   - team_plan    … プランモード必須メンバーからの計画承認リクエスト
+// いずれもタスクを生成しない（taskId/task が null）。再オープン後の復元も確認する。
+// 被テスト本体: ./managed-session-authority.ts の assertExtensionRevision()、
+// レコード定義: ./managed-team-record.ts、子実行ヘルパー: ./managed-child-operations.ts。
+
 import { LocalJsonlManagedSessionJournalStore } from './local-jsonl-managed-session-journal-store.js';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -33,6 +43,15 @@ import { type TeamMember } from './managed-team-record.js';
 // for submission. The flags below lift the domain gate for those two (and
 // the shell kind gate for one planting), so the suite runs the commit and
 // rebuild paths ahead of their enablement.
+//
+// 日本語
+// H4e-a で 4 つのチームドメインが登録・検査されるようになり、H4e-b1 で team_state と team_task が
+// 有効化された。一方 team_message と team_plan は投稿に対しては無効のまま。下のフラグはその 2 つの
+// ドメインゲート（および 1 箇所で shell を仕込むための shell 種類ゲート）を外すので、このスイートは
+// 有効化に先立ってコミットと再構築の経路を実行できる。
+// 【補足】vi.hoisted() は巻き上げられる vi.mock ファクトリから参照するため。teams が true の間は
+// team_message / team_plan のゲート検査を飛ばし、それ以外は本物の検査（actual）に委ねる部分モック。
+// afterEach で既定値に戻す。
 const enablement = vi.hoisted(() => ({ teams: true, shellKind: false }));
 
 vi.mock('./managed-session-records.js', async (importOriginal) => {
@@ -79,6 +98,8 @@ const sessionKey = {
   workspaceId: 'workspace-1',
   sessionId,
 };
+// 【補足】`as const` で readonly タプル（各要素がリテラル型）にし、ループ変数を 4 つの文字列の
+// ユニオン型として扱えるようにしている。
 const TEAM_DOMAINS = [
   'team_state',
   'team_task',
@@ -86,6 +107,7 @@ const TEAM_DOMAINS = [
   'team_plan',
 ] as const;
 
+// 【補足】テスト用環境。commands はコマンド ID を一意にするための連番カウンタ。
 interface Harness {
   readonly runtimeBaseDir: string;
   readonly transcriptPath: string;
@@ -111,6 +133,8 @@ async function createHarness(): Promise<Harness> {
   };
 }
 
+// 【補足】書き込みリース（SessionWriterLease）を取得して authority を開き、run 実行後に必ず解放する。
+// options.create === false なら既存ジャーナルを再オープンする（プロセス再起動後の復元を模擬）。
 async function withAuthority<T>(
   harness: Harness,
   run: (authority: LocalManagedSessionAuthority) => Promise<T>,
@@ -163,6 +187,7 @@ interface Refs {
   readonly content: ManagedSessionDurableRef;
 }
 
+// 【補足】レコードが参照する永続リソースを事前にストアへ公開する（コミット時に存在が検査されるため）。
 async function publishRefs(harness: Harness): Promise<Refs> {
   return {
     input: await harness.store.publish(
@@ -184,7 +209,9 @@ async function publishRefs(harness: Harness): Promise<Refs> {
   };
 }
 
-/** A child run's revisions, from launch to its settled result. */
+/** A child run's revisions, from launch to its settled result. （子実行の起動から結果確定までのリビジョン列） */
+// 【補足】[0] launched → [1] dispatched → [2] attached（子セッション session-<runId> 確定）→ [3] settled。
+// メンバーは子 Session 実行として参加するため、まず子実行をコミットしておく必要がある。
 function childLife(
   refs: Refs,
   childRunId: string,
@@ -217,6 +244,8 @@ function childLife(
   return [launched, dispatched, attached, settled];
 }
 
+// 【補足】commitTeamRecord 操作で 1 リビジョンをコミットする。commandId は連番で毎回新しくする
+// （同じ ID だとリプレイ扱いになるため）。
 function commit(
   harness: Harness,
   authority: LocalManagedSessionAuthority,
@@ -236,7 +265,7 @@ function commit(
   );
 }
 
-/** Commits the first `count` revisions of a child run. */
+/** Commits the first `count` revisions of a child run. （子実行の先頭 `count` 個のリビジョンをコミットする） */
 async function commitChild(
   harness: Harness,
   authority: LocalManagedSessionAuthority,
@@ -248,6 +277,7 @@ async function commitChild(
   }
 }
 
+// 【補足】外部実行を伴わない「論理的な」レコード用の run。state 以外はすべて null。
 function logical(state: string) {
   return {
     state,
@@ -263,6 +293,8 @@ function logical(state: string) {
   };
 }
 
+// 【補足】テスト用メンバー。alice は run-1、bob は run-2 の子実行として参加し、
+// bob だけがプランモード必須（planModeRequired: true）。
 const ALICE: TeamMember = {
   name: 'alice',
   childRunId: 'run-1',
@@ -274,6 +306,8 @@ const BOB: TeamMember = {
   planModeRequired: true,
 };
 
+// 【補足】team_state レコードの雛形。membershipRevision はメンバー数 + 1（メンバー追加ごとに
+// 増えるリビジョン）。deleted なら run は cancelled、それ以外は admitted。
 function team(
   members: readonly TeamMember[],
   lifecycle = 'active',
@@ -291,6 +325,8 @@ function team(
   };
 }
 
+// 【補足】team_task レコードの雛形（既定は team-1 の 1 番タスク、未割り当て・pending）。
+// `??` は null/undefined のときだけ右辺を使う演算子（Java の Objects.requireNonNullElse に近い）。
 function task(refs: Refs, overrides: Record<string, unknown> = {}) {
   const status = (overrides['status'] as string | undefined) ?? 'pending';
   return {
@@ -309,6 +345,8 @@ function task(refs: Refs, overrides: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】team_message レコードの雛形（既定はリーダー → alice）。planned の間は宛先セッション未確定、
+// accepted/consumed になると inputId が付く。配送状態は run.delivery.state で表す。
 function message(
   refs: Refs,
   state = 'planned',
@@ -334,6 +372,7 @@ function message(
   };
 }
 
+// 【補足】team_plan レコードの雛形（bob の計画承認リクエスト、判定前なので waiting）。
 function plan(refs: Refs, overrides: Record<string, unknown> = {}) {
   return {
     teamId: 'team-1',
@@ -348,7 +387,9 @@ function plan(refs: Refs, overrides: Record<string, unknown> = {}) {
   };
 }
 
-/** A team with alice and bob, both attached and running. */
+/** A team with alice and bob, both attached and running. （alice と bob の両方がアタッチ済みで稼働中のチーム） */
+// 【補足】run-1・run-2 を attached までコミットし、team_state を [] → [alice] → [alice, bob] の
+// 3 リビジョンで作る（メンバーは 1 人ずつ追加される）。
 async function staffed(
   harness: Harness,
   authority: LocalManagedSessionAuthority,
@@ -361,6 +402,8 @@ async function staffed(
   await commit(harness, authority, 'team_state', team([ALICE, BOB]));
 }
 
+// 【補足】ドメインのレコード本体が何個公開されたかを数える。拒否時に本体が公開されていない
+// （孤立した本体が残らない）ことの確認に使う。ディレクトリが無ければ 0。
 async function publishedBodies(
   harness: Harness,
   domain: string,
@@ -383,6 +426,8 @@ async function publishedBodies(
 }
 
 describe('managed session authority team records (H4e)', () => {
+  // 【補足】ゲートの持ち上げを止めた（teams = false）状態で、有効な team_state / team_task はコミットされ
+  // 本体が 1 つ公開される一方、未有効の team_message / team_plan は本体公開前に拒否されること。
   it('commits the enabled team domains and refuses the disabled ones without publishing them', async () => {
     enablement.teams = false;
     const harness = await createHarness();
@@ -410,6 +455,10 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】正常系の一連の流れ: チーム作成 → タスク 2 件（task-2 は task-1 に依存し alice が着手）→
+  // リーダーから alice へのメッセージ（planned〜consumed）→ alice からリーダーへの報告 → bob の計画を承認 →
+  // チームを closing → deleted。再オープン後に各レコードの最終リビジョンと内容が復元され、
+  // どれもタスクを持たない（task: null）ことを確認する。
   it('chains a team, its board, its mailbox and a plan, and rebuilds them', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -498,6 +547,7 @@ describe('managed session authority team records (H4e)', () => {
     );
   });
 
+  // 【補足】チームはリーダーのジャーナルにだけ存在するので、leadSessionId が別セッションなら拒否されること。
   it('refuses a team that another Session leads', async () => {
     const harness = await createHarness();
     await withAuthority(harness, async (authority) => {
@@ -513,6 +563,8 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】メンバーとして追加できるのは「このセッションの、終了していない子 Session 実行」だけ。
+  // 子実行が無い・shell 型・既に settled のいずれも拒否され、launched だけの実行（アタッチ前）は受理されること。
   it('admits a member only as a live child Session run of this Session', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -554,6 +606,7 @@ describe('managed session authority team records (H4e)', () => {
         commit(harness, authority, 'team_state', team([ALICE])),
       ).rejects.toThrow(refusal);
       // A run that only launched is live: it may join before it attaches.
+      // 起動しただけの実行も稼働中である: アタッチ前でも参加できる。
       await commitChild(harness, authority, childLife(refs, 'run-2'), 1);
       await commit(
         harness,
@@ -564,6 +617,8 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】メンバー検査は新しく加わったメンバーにだけ掛かるので、既に参加済みの alice の子実行が
+  // 終了した後でも、同じメンバー構成で team_state を更新（closing）できること。
   it('keeps a member that already joined after its run ends', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -584,6 +639,8 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】1 つの子実行は 1 つのチームにしか所属できない。元のチームが deleted になった後でも、
+  // 名前を変えて（robert）別チームへ参加させることはできないこと。
   it('keeps each child run in one team, even after that team is deleted', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -622,6 +679,9 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】タスク・メッセージ・計画の新規作成はチームが存在し active のときだけ可能。チームを closing に
+  // した後は新規作成が拒否されるが、既に開いているレコードの後続リビジョン（配送の進行・タスク削除・
+  // 計画の取り消し）は引き続きコミットでき、残りを処理し切れる（drain）こと。
   it('opens team records only in an active team, and lets open ones drain', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -676,6 +736,8 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】タスク番号はチーム内で一意。削除済みタスクの番号も再利用できないが、
+  // 別チーム（team-2）なら同じ番号を使えること。
   it('keeps task numbers unique within a team', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -698,6 +760,7 @@ describe('managed session authority team records (H4e)', () => {
         task(refs, { taskId: 'task-1', status: 'deleted' }),
       );
       // A deleted task keeps its number.
+      // 削除されたタスクも自分の番号を保持し続ける。
       await expect(
         commit(
           harness,
@@ -715,6 +778,8 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】タスクの担当者（owner）はリーダー（'leader'）かチームメンバーだけ。部外者 carol は開始時も
+  // 後続リビジョンでも拒否され、null（担当解除）は許されること。
   it('gives a task only to the leader or a member of its team', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -749,6 +814,10 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】依存（blockedBy）は同じチームの既存タスクだけを指せる（存在しない・他チームは拒否）。
+  // task-1 ← task-2 ← task-3 の鎖に対し task-1 を task-3 や task-2 に依存させると循環になるので拒否、
+  // task-3 が task-2 と task-1 の両方に依存する（同じ先への 2 経路）のは循環ではないので受理されること。
+  // `at` はタスク ID・番号・依存だけを指定して task() を呼ぶ短縮ヘルパー。
   it('refuses a dependency outside the team or one that closes a cycle', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -797,6 +866,7 @@ describe('managed session authority team records (H4e)', () => {
         commit(harness, authority, 'team_task', at('task-1', 1, ['task-2'])),
       ).rejects.toThrow('Team task dependencies must not form a cycle.');
       // A second path to the same blocker is no cycle.
+      // 同じブロッカーへの 2 本目の経路は循環ではない。
       await commit(
         harness,
         authority,
@@ -806,6 +876,12 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】チームメッセージの経路規則:
+  //   1. 送信者・受信者はリーダーかメンバーのみ（carol は拒否）
+  //   2. 後続リビジョンで宛先を部外者に変えると ManagedSessionConflictError で拒否され、記録は変わらない
+  //   3. targetSessionId は受信者のセッション（リーダーならこのセッション、メンバーならアタッチした子セッション）
+  //      と一致しなければならない
+  //   4. アタッチ前のメンバー（dave = run-3 は launched のみ）宛ては planned のまま進めない
   it("routes a message only within the team and to its recipient's Session", async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -844,6 +920,9 @@ describe('managed session authority team records (H4e)', () => {
       await commit(harness, authority, 'team_message', message(refs));
       // A successor that readdresses the message to a stranger is refused
       // as the conflict it is, before anything looks its recipient up.
+      // メッセージの宛先を部外者に変える後続リビジョンは、受信者を探しにいく前に、
+      // 本来そうであるとおり衝突（conflict）として拒否される。
+      // 【補足】同じ Promise に対して 2 回 expect し、エラーの型とメッセージの両方を確認している。
       const readdressed = commit(
         harness,
         authority,
@@ -874,6 +953,7 @@ describe('managed session authority team records (H4e)', () => {
         message(refs, 'accepting'),
       );
       // dave's run has not attached, so a message to him stays planned.
+      // dave の実行はまだアタッチしていないので、彼宛てのメッセージは planned のまま留まる。
       const toDave = (state: string, targetSessionId: string | null) =>
         message(refs, state, {
           messageId: 'message-2',
@@ -910,6 +990,8 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】計画承認リクエストを出せるのは planModeRequired が true のメンバー（bob）だけ。
+  // プランモード不要の alice や部外者 carol からのリクエストは拒否されること。
   it('takes a plan request only from a member that must plan', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -937,6 +1019,8 @@ describe('managed session authority team records (H4e)', () => {
     });
   });
 
+  // 【補足】レコードが参照するリソース（説明・メタデータ・本文・計画・フィードバック）のどれか 1 つでも
+  // ストアに存在しなければ、コミット時のリソース検査で拒否されること。
   it('refuses a team record whose content this Session does not hold', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);

@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: npm 版 ink 互換の useStdin() フックを提供する。
+// StdinContext（components/StdinContext.ts）から公開してよい 3 項目だけを返し、
+// エンジン内部のフィールドは隠す。ink/index.ts から 'ink' の useStdin として再エクスポートされ、
+// src/ui/contexts/KeypressContext.tsx などが stdin と setRawMode を得るのに使う。
+// 内部フィールドが必要な場合は use-stdin-internal.ts の useStdinInternal() を使う。
+
 import { useContext } from 'react';
 import StdinContext from '../components/StdinContext.js';
 
@@ -52,6 +58,8 @@ export type StdinProps = {
 // useStdin() の互換実装。
 // エンジンの hooks/use-stdin も StdinContext を読むが、internal_eventEmitter、internal_exitOnCtrlC、internal_querier など内部構造まで返す。
 // GMN 側は Node の EventEmitter、エンジン側は独自の実装で型も異なるため、GMN のコンポーネントが依存する公開値 stdin、setRawMode、isRawModeSupported だけを提供する。
+// 【補足】GMN は上流の Gemini CLI（gemini-cli の UI 層）を指すと思われる【推測】。
+// 型の互換性を保つため、余分なフィールドを含まない新しいオブジェクトを返している。
 const useStdin = (): StdinProps => {
   const { stdin, setRawMode, isRawModeSupported } = useContext(StdinContext);
   return { stdin, setRawMode, isRawModeSupported };

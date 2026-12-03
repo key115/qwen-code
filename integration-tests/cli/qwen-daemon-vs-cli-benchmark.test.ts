@@ -16,6 +16,30 @@
  *
  * Outputs a JSON + Markdown snapshot to the integration test output
  * directory, similar to `qwen-serve-baseline.test.ts`.
+ *
+ * 日本語
+ * daemon 対 CLI — 性能ベンチマーク。
+ *
+ * qwen-code の 2 つの実行モード（毎回プロセスを起動する CLI と常駐する daemon）を、
+ * 起動遅延、セッション作成、メモリ使用量、そして（モデルの API キーがあれば）
+ * プロンプトの往復遅延と同時実行時のキューイング挙動について比較する。
+ *
+ * QWEN_BENCHMARK_ENABLED=1 のときだけ実行され、既定の CI スイートでは実行されない。
+ * POSIX 専用（`ps`、`pgrep`、`/usr/bin/time` を使う）。
+ *
+ * `qwen-serve-baseline.test.ts` と同様に、JSON + Markdown のスナップショットを
+ * 統合テストの出力ディレクトリへ書き出す。
+ *
+ * 【補足】このファイルの役割: 3 つのフェーズで構成される。
+ *   - Phase 1（モデル不要）: CLI のコールドスタート、daemon 起動 + 初回セッション、
+ *     ウォームなセッション作成、プロセスツリー全体の RSS
+ *   - Phase 2（モデル必要）: 単発プロンプト遅延の CLI/daemon 比較、daemon の同時プロンプト
+ *   - Phase 3（モデル不要のストレス）: 同時バースト、持続スループット、セッション生成/破棄の
+ *     繰り返しによるリーク検出、セッション上限の飽和と復旧、SSE 接続の大量同時オープン
+ * プロセス起動・計測の補助は _daemon-harness.ts（spawnDaemon 等）と
+ * _daemon-benchmark-helpers.ts（/usr/bin/time ラッパーや RSS 計測）に、
+ * レポート出力は _daemon-perf-report.ts にある。各テストは結果を snapshot に書き込み、
+ * 最後の afterAll でコンソール要約とレポートファイルを出力する。
  */
 
 import * as fs from 'node:fs';
@@ -51,6 +75,8 @@ import {
 // ---------------------------------------------------------------------------
 // Skip logic
 // ---------------------------------------------------------------------------
+// スキップ判定
+// 【補足】明示的に有効化されていない、Windows、またはサンドボックス内で実行中ならスキップ。
 
 const SKIP =
   process.env['QWEN_BENCHMARK_ENABLED'] !== '1' ||
@@ -63,6 +89,9 @@ const SKIP =
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
+// 設定
+// 【補足】BENCHMARK_HEAVY=1 で反復回数・同時数・計測時間窓を増やした重いモードになる。
+// 各値は個別の環境変数でも上書きできる。
 
 const HEAVY = process.env['BENCHMARK_HEAVY'] === '1';
 const ITERATIONS = Number(
@@ -79,6 +108,9 @@ const CHURN_ROUNDS = Number(
   process.env['BENCHMARK_CHURN_ROUNDS'] ?? ITERATIONS * 4,
 );
 
+// 【補足】モデル認証情報の有無の判定。既知の API キー環境変数か、QWEN_CUSTOM_API_KEY_ で
+// 始まる環境変数のどれかに値があれば「モデルにアクセスできる」とみなす。
+// 無ければ Phase 2（実モデルが必要なプロンプト計測）をスキップする。
 const PROMPT_CREDENTIAL_ENV_KEYS = [
   'DASHSCOPE_API_KEY',
   'OPENAI_API_KEY',
@@ -96,6 +128,7 @@ const SKIP_PROMPT = !HAS_MODEL_KEY;
 
 const OUTPUT_DIR = resolveOutputDir('benchmark');
 
+// 【補足】合否判定の閾値（ミリ秒、MB）。性能の大幅な劣化だけを検出するための緩い上限。
 const THRESH = {
   cliColdStartP99MaxMs: 10_000,
   daemonBootP99MaxMs: 30_000,
@@ -107,6 +140,11 @@ const THRESH = {
 // ---------------------------------------------------------------------------
 // Snapshot accumulator
 // ---------------------------------------------------------------------------
+// スナップショットの蓄積先
+// 【補足】各テストが自分の計測結果を対応するプロパティに書き込む。プロパティが `?:`
+// （省略可能）なのは、スキップや失敗で書き込まれない項目があり得るため。レポート側では
+// 未設定の項目を 'not run' と表示する。`Percentiles & {...}` は交差型（intersection type）で、
+// 2 つの型のプロパティを併せ持つ型を表す（Java のインターフェース多重継承に近い）。
 
 interface BenchmarkSnapshot {
   version: 1;
@@ -190,6 +228,14 @@ const snapshot: BenchmarkSnapshot = {
   capturedAt: new Date().toISOString(),
   gitCommit: gitHead(),
   platform: collectPlatformInfo(),
+  // 【補足】レポートに載せる計測方法の注記。要旨:
+  // - CLI コールドスタートは -p モード + QWEN_CODE_PROFILE_STARTUP=1 で完全な初期化を計測し、
+  //   プロファイラの fullStartupMs があればそれ、無ければ壁時計時間を使う
+  // - daemon 起動遅延は HTTP リスナー起動を含む。ACP 子プロセスはリスナー起動後に
+  //   投げっぱなし（fire-and-forget）で予熱され、初回セッション作成は予熱中ならそれに合流する
+  // - RSS は daemon 本体だけでなくプロセスツリー全体（daemon + ACP 子 + MCP 孫）で計測する
+  // - Stage 1 の daemon は ACP 子プロセス 1 つなので同時プロンプトは ACP 層で直列処理される。
+  //   同時キューイング指標は HTTP 層の並行処理を測るもので、真の並列実行ではない
   notes: [
     'CLI cold start uses -p mode with QWEN_CODE_PROFILE_STARTUP=1 to ' +
       'measure full initialization (Node startup + ESM + config + MCP ' +
@@ -215,6 +261,8 @@ const snapshot: BenchmarkSnapshot = {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+// テスト本体
+// 【補足】retry: 0 で自動再試行を無効化（偶然の成功で性能劣化を見逃さないため）。
 
 (SKIP ? describe.skip : describe)(
   'daemon vs CLI benchmark (POSIX-only, QWEN_BENCHMARK_ENABLED=1)',
@@ -223,7 +271,13 @@ const snapshot: BenchmarkSnapshot = {
     // -----------------------------------------------------------------------
     // Phase 1: no-model metrics
     // -----------------------------------------------------------------------
+    // フェーズ 1: モデル不要の指標
     describe('Phase 1: no-model metrics', () => {
+      // 【補足】CLI のコールドスタート計測。`qwen -p` を毎回新しいプロセスで起動し、
+      // 起動プロファイラ（measureCliStartupWithProfiler）でモジュール読み込み・設定初期化・
+      // MCP 確定までの各フェーズ時間を得る。初回はディスクキャッシュ等の影響を除くため捨てる。
+      // 最後に /usr/bin/time 経由でもう 1 回起動し、CPU 時間やページフォールト等の
+      // リソース指標を resourceProfile.cli に記録する。p99 が閾値未満かを検証する。
       it(
         'CLI cold start latency (full init via startup profiler)',
         async () => {
@@ -233,11 +287,13 @@ const snapshot: BenchmarkSnapshot = {
             let lastResult: StartupPhasesResult | null = null;
 
             // Warmup (excluded)
+            // ウォームアップ（集計から除外）
             await measureCliStartupWithProfiler({ cwd: ws });
 
             for (let i = 0; i < ITERATIONS; i++) {
               const result = await measureCliStartupWithProfiler({ cwd: ws });
               // Use fullStartupMs (profiler) if available, else wall-clock
+              // プロファイラの fullStartupMs があればそれを、無ければ壁時計時間を使う。
               latencies.push(result.fullStartupMs ?? result.wallClockMs);
               lastResult = result;
             }
@@ -257,6 +313,11 @@ const snapshot: BenchmarkSnapshot = {
             };
 
             // Capture CLI resource metrics from last iteration
+            // 最後の反復で CLI のリソース指標を取得する。
+            // 【注意: 実装との差異】実際には計測ループの最終回の結果ではなく、ループ後に
+            // spawnCliWithTime() で別途 1 回起動した結果を使っている。
+            // 【補足】`...snapshot.resourceProfile` のスプレッド構文で既存の値（daemon 側）を
+            // 残したまま cli 側だけを上書きする（テストの実行順に依存しないため）。
             const cliTimeResult = await spawnCliWithTime(
               ['-p', 'x', '--output-format', 'text'],
               { cwd: ws },
@@ -285,6 +346,10 @@ const snapshot: BenchmarkSnapshot = {
         ITERATIONS * 30_000 + 60_000,
       );
 
+      // 【補足】daemon の起動 + 初回セッション作成までの時間を計測する。毎回新しいワークスペースで
+      // daemon を起動し直すので、ACP 子プロセスの生成コストも含まれる（CLI のコールドスタートと
+      // 比較できる数値になる）。最終回だけは /usr/bin/time 経由で起動し、daemon の
+      // ライフサイクル全体のリソース指標を resourceProfile.daemon に記録する。
       it(
         'daemon boot latency (including first session)',
         async () => {
@@ -298,6 +363,12 @@ const snapshot: BenchmarkSnapshot = {
             if (isLast) {
               // Last iteration: use /usr/bin/time wrapper to capture
               // resource metrics for the daemon lifecycle.
+              // 最終回: /usr/bin/time ラッパーを使い、daemon のライフサイクルの
+              // リソース指標を取得する。
+              // 【補足】getResourceMetrics() は /usr/bin/time の出力を解析するため、
+              // プロセス終了後（dispose 後）に呼ぶ必要がある。finally の 2 回目の dispose は
+              // 途中で例外が出た場合の保険。spawnDaemonWithTime() の dispose
+              // （_daemon-benchmark-helpers.ts）は終了済みプロセスなら何もせず返るので、2 回呼んでも安全。
               let timedDaemon:
                 | (SpawnedDaemon & {
                     getResourceMetrics: () => ProcessResourceMetrics;
@@ -353,6 +424,10 @@ const snapshot: BenchmarkSnapshot = {
         ITERATIONS * 50_000 + 60_000,
       );
 
+      // 【補足】ACP 子プロセスが起動済みの「温まった」daemon で、新規セッション作成だけの
+      // オーバーヘッドを計測する。--max-sessions 0 はセッション数上限の無効化
+      // （packages/cli/src/commands/serve.ts のオプション説明より）。
+      // sessionScope: 'thread' は既存セッションへの合流ではなく毎回新しいセッションを作る指定。
       it(
         'warm session creation latency',
         async () => {
@@ -366,6 +441,7 @@ const snapshot: BenchmarkSnapshot = {
             });
 
             // Warmup: first session triggers ACP child spawn.
+            // ウォームアップ: 最初のセッションで ACP 子プロセスが起動される。
             await daemon.client.createOrAttachSession({
               workspaceCwd: ws,
             });
@@ -392,10 +468,16 @@ const snapshot: BenchmarkSnapshot = {
         ITERATIONS * 10_000 + 60_000,
       );
 
+      // 【補足】メモリのベースライン計測。CLI 1 回分のピーク RSS と、daemon のプロセスツリー
+      // （daemon + ACP 子 + MCP 孫）の RSS をセッション数 1 / 5 / 10 の時点で測り、
+      // 1 セッションあたりの増加量を算出する。セッションを足すたびに 1 秒待ってから測るのは、
+      // 割り当て直後の一時的なメモリ変動が落ち着くのを待つため【推測】。
+      // セッション 1 個時点の RSS が閾値未満であることを検証する。
       it('memory baseline (process tree RSS)', async () => {
         const ws = makeTempWorkspace('memory');
 
         // CLI peak RSS via /usr/bin/time (full init path)
+        // /usr/bin/time による CLI のピーク RSS（完全な初期化経路）
         const cliResult = await spawnCliWithTime(
           ['-p', 'x', '--output-format', 'text'],
           { cwd: ws },
@@ -403,6 +485,10 @@ const snapshot: BenchmarkSnapshot = {
         const cliPeakRss = cliResult.peakRssMB;
 
         // Daemon RSS at 0/5/10 sessions
+        // セッション 0/5/10 個時点での daemon の RSS
+        // 【注意: 実装との差異】実際の計測点はセッション 1/5/10 個の時点（rss0 は最初のセッションを
+        // 作った後に測っている）。そのため増加量は (rss10 - rss0) / 9 で割っており、レポートの
+        // Markdown でも "Daemon at 1 session" と表示している。
         let daemon: SpawnedDaemon | undefined;
         const sessionIds: string[] = [];
         try {
@@ -413,6 +499,7 @@ const snapshot: BenchmarkSnapshot = {
           });
 
           // Trigger ACP child spawn with first session
+          // 最初のセッションで ACP 子プロセスを起動させる。
           const firstSession = await daemon.client.createOrAttachSession({
             workspaceCwd: ws,
           });
@@ -423,6 +510,7 @@ const snapshot: BenchmarkSnapshot = {
             : null;
 
           // Create 4 more sessions (total 5)
+          // さらに 4 セッション作成（合計 5）
           for (let i = 0; i < 4; i++) {
             const s = await daemon.client.createOrAttachSession({
               workspaceCwd: ws,
@@ -436,6 +524,7 @@ const snapshot: BenchmarkSnapshot = {
             : null;
 
           // Create 5 more sessions (total 10)
+          // さらに 5 セッション作成（合計 10）
           for (let i = 0; i < 5; i++) {
             const s = await daemon.client.createOrAttachSession({
               workspaceCwd: ws,
@@ -473,6 +562,7 @@ const snapshot: BenchmarkSnapshot = {
                 await daemon.client.closeSession(sid);
               } catch {
                 /* best-effort */
+                /* ベストエフォート（失敗しても無視） */
               }
             }
             await daemon.dispose();
@@ -485,8 +575,14 @@ const snapshot: BenchmarkSnapshot = {
     // -----------------------------------------------------------------------
     // Phase 2: model-dependent metrics
     // -----------------------------------------------------------------------
+    // フェーズ 2: モデルに依存する指標
+    // 【補足】`if (!SKIP_PROMPT)` で it の登録自体を切り替えている。認証情報が無い場合は
+    // 代わりに「スキップ理由を snapshot に記録するだけ」のテストを 1 件登録する。
     describe('Phase 2: model-dependent metrics', () => {
       if (!SKIP_PROMPT) {
+        // 【補足】同じ短いプロンプトについて、CLI（プロセス起動 + 初期化 + モデル呼び出し + 終了）と
+        // daemon（既存セッションへの HTTP 往復 + モデル呼び出し）の所要時間を比較する。
+        // 差分がおおよそ「daemon 化で償却される CLI 起動コスト」になる。
         it(
           'single prompt latency — CLI vs daemon',
           async () => {
@@ -494,8 +590,10 @@ const snapshot: BenchmarkSnapshot = {
             let daemon: SpawnedDaemon | undefined;
             try {
               // --- CLI side ---
+              // --- CLI 側（CLI のプロセス起動ごとの計測）---
               const cliLatencies: number[] = [];
               // Warmup
+              // ウォームアップ
               await spawnCliWithTime(
                 [
                   '-p',
@@ -519,6 +617,7 @@ const snapshot: BenchmarkSnapshot = {
               }
 
               // --- Daemon side ---
+              // --- daemon 側（常駐 daemon での計測）---
               daemon = await spawnDaemon({
                 workspaceCwd: ws,
                 bootTimeoutMs: 35_000,
@@ -529,6 +628,7 @@ const snapshot: BenchmarkSnapshot = {
 
               const daemonLatencies: number[] = [];
               // Warmup
+              // ウォームアップ
               await daemon.client.prompt(session.sessionId, {
                 prompt: [
                   { type: 'text', text: 'reply with the single word ok' },
@@ -564,6 +664,10 @@ const snapshot: BenchmarkSnapshot = {
           ITERATIONS * 180_000 + 60_000,
         );
 
+        // 【補足】daemon で CONCURRENT_SESSIONS 個のセッションを作り、各セッションへ同時に
+        // プロンプトを送る。全体の壁時計時間・秒あたり処理数・各プロンプトの遅延を記録する。
+        // ACP 子プロセスが 1 つで直列処理になるため、壁時計時間が
+        // 「セッション数 × プロンプト p99 上限」未満であることだけを検証する緩い判定にしている。
         it(
           'concurrent queuing latency (daemon only)',
           async () => {
@@ -577,6 +681,7 @@ const snapshot: BenchmarkSnapshot = {
               });
 
               // Create M sessions
+              // M 個のセッションを作成する。
               for (let i = 0; i < CONCURRENT_SESSIONS; i++) {
                 const s = await daemon.client.createOrAttachSession({
                   workspaceCwd: ws,
@@ -586,6 +691,9 @@ const snapshot: BenchmarkSnapshot = {
               }
 
               // Fire all prompts concurrently
+              // すべてのプロンプトを同時に送信する。
+              // 【補足】`daemon!` の `!` は非 null アサーション（コールバック内では TypeScript が
+              // daemon の undefined 除外を追跡できないため、開発者が「null ではない」と明示する）。
               const perPromptLatencies: number[] = [];
               const wallT0 = performance.now();
 
@@ -631,6 +739,7 @@ const snapshot: BenchmarkSnapshot = {
                     await daemon.client.closeSession(sid);
                   } catch {
                     /* best-effort */
+                    /* ベストエフォート（失敗しても無視） */
                   }
                 }
                 await daemon.dispose();
@@ -642,6 +751,8 @@ const snapshot: BenchmarkSnapshot = {
         );
       }
 
+      // 【補足】認証情報が無い場合のプレースホルダーテスト。スキップ理由を snapshot に残し、
+      // レポートに「なぜプロンプト計測が無いのか」が表示されるようにする。
       if (SKIP_PROMPT) {
         it('prompt tests skipped (no model credential env)', () => {
           snapshot.singlePromptLatency = {
@@ -673,7 +784,10 @@ const snapshot: BenchmarkSnapshot = {
     // -----------------------------------------------------------------------
     // Phase 3: stress tests (no model required)
     // -----------------------------------------------------------------------
+    // フェーズ 3: ストレステスト（モデル不要）
     describe('Phase 3: stress tests', () => {
+      // 【補足】温まった daemon に対して CONCURRENT_SESSIONS 個のセッション作成を同時に投げ、
+      // 全件成功すること、および p99 が 15 秒未満であることを検証する。
       it(
         'concurrent burst — N simultaneous session creations (daemon)',
         async () => {
@@ -688,6 +802,8 @@ const snapshot: BenchmarkSnapshot = {
             });
             // First session triggers ACP child spawn (included in boot,
             // not in burst measurement).
+            // 最初のセッションで ACP 子プロセスが起動される（これは起動側の時間に含め、
+            // バースト計測には含めない）。
             const warmup = await daemon.client.createOrAttachSession({
               workspaceCwd: ws,
             });
@@ -725,6 +841,7 @@ const snapshot: BenchmarkSnapshot = {
                   await daemon.client.closeSession(sid);
                 } catch {
                   /* best-effort */
+                  /* ベストエフォート（失敗しても無視） */
                 }
               }
               await daemon.dispose();
@@ -735,6 +852,12 @@ const snapshot: BenchmarkSnapshot = {
         CONCURRENT_SESSIONS * 20_000 + 60_000,
       );
 
+      // 【補足】一定時間窓（THROUGHPUT_WINDOW_S 秒）の間「作成 → クローズ」を繰り返し、
+      // 秒あたりの操作数を 2 つの条件で測る。
+      //   - anchored: 常駐用の「錨（anchor）」セッションを 3 つ開いたままにし、ACP 子プロセスが
+      //     生き続ける定常状態のコスト
+      //   - unanchored: 錨なし。最後のセッションを閉じるたびに ACP 子プロセスが終了し、
+      //     次の作成で再起動されるコールドサイクルのコスト
       it(
         'sustained throughput — session create+close ops/sec (daemon)',
         async () => {
@@ -751,6 +874,7 @@ const snapshot: BenchmarkSnapshot = {
             const windowMs = THROUGHPUT_WINDOW_S * 1000;
 
             // --- Anchored: 3 anchor sessions keep ACP child alive ---
+            // --- anchored: 3 つの錨セッションで ACP 子プロセスを生かしておく ---
             for (let i = 0; i < 3; i++) {
               const s = await daemon.client.createOrAttachSession({
                 workspaceCwd: ws,
@@ -771,11 +895,15 @@ const snapshot: BenchmarkSnapshot = {
             }
 
             // Clean up anchors before unanchored run
+            // unanchored の計測前に錨セッションを片付ける。
+            // 【補足】`anchorIds.length = 0` は配列を空にする JavaScript の慣用句。
+            // finally で二重にクローズしないようにするため。
             for (const sid of anchorIds) {
               try {
                 await daemon.client.closeSession(sid);
               } catch {
                 /* best-effort */
+                /* ベストエフォート（失敗しても無視） */
               }
             }
             anchorIds.length = 0;
@@ -783,6 +911,11 @@ const snapshot: BenchmarkSnapshot = {
             // --- Unanchored: no anchor sessions, each close kills ACP ---
             // First create triggers ACP respawn; subsequent cycles include
             // full ACP teardown + respawn cost.
+            //
+            // 日本語
+            // --- unanchored: 錨セッションなし。クローズのたびに ACP が終了する ---
+            // 最初の作成で ACP が再起動され、以降の各サイクルには ACP の完全な停止と
+            // 再起動のコストが含まれる。
             let unanchoredOps = 0;
             const unanchoredEnd = performance.now() + windowMs;
             while (performance.now() < unanchoredEnd) {
@@ -817,6 +950,7 @@ const snapshot: BenchmarkSnapshot = {
                   await daemon.client.closeSession(sid);
                 } catch {
                   /* best-effort */
+                  /* ベストエフォート（失敗しても無視） */
                 }
               }
               await daemon.dispose();
@@ -827,6 +961,10 @@ const snapshot: BenchmarkSnapshot = {
         THROUGHPUT_WINDOW_S * 2 * 1000 + 120_000,
       );
 
+      // 【補足】セッションの作成・クローズを CHURN_ROUNDS 回繰り返し、前後のプロセスツリー RSS の
+      // 差（ドリフト）を測ってメモリリークを検出する。錨セッション 3 つで ACP を生かしたまま
+      // 行うので、ACP 再起動によるメモリ解放がリークを隠すことはない。
+      // ドリフトの絶対値が 100MB 未満なら正常（V8 のヒープ断片化程度）とみなす。
       it(
         'session churn + leak detection (daemon only)',
         async () => {
@@ -841,6 +979,7 @@ const snapshot: BenchmarkSnapshot = {
             });
 
             // 3 anchor sessions keep ACP alive
+            // 3 つの錨セッションで ACP を生かしておく。
             for (let i = 0; i < 3; i++) {
               const s = await daemon.client.createOrAttachSession({
                 workspaceCwd: ws,
@@ -891,6 +1030,7 @@ const snapshot: BenchmarkSnapshot = {
                   await daemon.client.closeSession(sid);
                 } catch {
                   /* best-effort */
+                  /* ベストエフォート（失敗しても無視） */
                 }
               }
               await daemon.dispose();
@@ -901,6 +1041,11 @@ const snapshot: BenchmarkSnapshot = {
         CHURN_ROUNDS * 5_000 + 120_000,
       );
 
+      // 【補足】--max-sessions 5 で daemon を起動し、上限まで埋めた後の 6 個目の作成が
+      // HTTP 503 + エラーコード session_limit_exceeded で拒否されること、そして 1 つ閉じて
+      // 枠を空ければ再び作成できる（復旧する）ことを検証する。
+      // DaemonHttpError は @qwen-code/sdk の daemon クライアントが HTTP エラー時に投げる例外で、
+      // status（HTTP ステータス）と body（応答本文）を持つ。
       it('session limit saturation and recovery (daemon only)', async () => {
         const MAX = 5;
         const ws = makeTempWorkspace('limit');
@@ -914,6 +1059,7 @@ const snapshot: BenchmarkSnapshot = {
           });
 
           // Fill to max
+          // 上限まで埋める。
           for (let i = 0; i < MAX; i++) {
             const s = await daemon.client.createOrAttachSession({
               workspaceCwd: ws,
@@ -923,6 +1069,7 @@ const snapshot: BenchmarkSnapshot = {
           }
 
           // Attempt to exceed — expect 503
+          // 上限超過を試みる — 503 を期待する。
           let limitEnforced = false;
           let errorCode = '';
           try {
@@ -939,6 +1086,8 @@ const snapshot: BenchmarkSnapshot = {
           }
 
           // Release one slot and recover
+          // 枠を 1 つ解放して復旧させる。
+          // 【補足】shift() は配列の先頭要素を取り出して削除する（finally で二重クローズしないため）。
           await daemon.client.closeSession(sessionIds.shift()!);
           let recoverySucceeded = false;
           try {
@@ -968,6 +1117,7 @@ const snapshot: BenchmarkSnapshot = {
                 await daemon.client.closeSession(sid);
               } catch {
                 /* best-effort */
+                /* ベストエフォート（失敗しても無視） */
               }
             }
             await daemon.dispose();
@@ -976,6 +1126,11 @@ const snapshot: BenchmarkSnapshot = {
         }
       }, 60_000);
 
+      // 【補足】1 つのセッションに対して SSE 購読を N 本（CONCURRENT_SESSIONS × 2）同時に開き、
+      // すべてが replay_complete（過去イベントの再生完了＝接続が確立し生きている印）を受け取ること、
+      // その後も daemon の health が ok であることを検証する。
+      // 各接続には AbortController を割り当て、10 秒で強制中断するタイマーを付けている。
+      // 中断による AbortError は正常系として握りつぶし、それ以外のエラーは再送出する。
       it('SSE connection flood (daemon only)', async () => {
         const N = CONCURRENT_SESSIONS * 2;
         const ws = makeTempWorkspace('sse-flood');
@@ -994,6 +1149,12 @@ const snapshot: BenchmarkSnapshot = {
 
           // Open N SSE connections concurrently.
           // Each waits for replay_complete (proves connection is live).
+          //
+          // 日本語
+          // N 本の SSE 接続を同時に開く。
+          // それぞれ replay_complete を待つ（接続が生きている証拠になる）。
+          // 【補足】`for await ... of` は非同期イテレータ（subscribeEvents が返す SSE イベント列）を
+          // 1 件ずつ await しながら回す構文。break するとイテレータが閉じられ接続も終わる。
           let connectedCount = 0;
           const connectionResults = await Promise.allSettled(
             Array.from({ length: N }, async () => {
@@ -1025,11 +1186,13 @@ const snapshot: BenchmarkSnapshot = {
           );
 
           // Abort all remaining connections
+          // 残っている接続をすべて中断する。
           for (const ac of abortControllers) {
             ac.abort();
           }
 
           // Verify daemon is still healthy
+          // daemon がまだ健全であることを確認する。
           const health = await daemon.client.health();
           const daemonHealthy = health.status === 'ok';
 
@@ -1054,6 +1217,7 @@ const snapshot: BenchmarkSnapshot = {
               await daemon.client.closeSession(sessionId);
             } catch {
               /* best-effort */
+              /* ベストエフォート（失敗しても無視） */
             }
             await daemon.dispose();
           }
@@ -1065,10 +1229,14 @@ const snapshot: BenchmarkSnapshot = {
     // -----------------------------------------------------------------------
     // Output
     // -----------------------------------------------------------------------
+    // 出力
+    // 【補足】全テスト終了後に、コンソールへ要約を表示し、JSON/Markdown レポートを書き出す。
+    // 未実行（undefined）の項目は表示を省くか 'n/a' とする。
     afterAll(() => {
       if (SKIP) return;
 
       // Console summary
+      // コンソール用の要約
       const fmtP = (p: Percentiles | null | undefined): string =>
         p && p.count > 0
           ? `p50=${p.p50.toFixed(0)}ms  p90=${p.p90.toFixed(0)}ms  p99=${p.p99.toFixed(0)}ms  (n=${p.count})`
@@ -1124,6 +1292,7 @@ const snapshot: BenchmarkSnapshot = {
       }
 
       // Phase 3 stress tests
+      // フェーズ 3 のストレステスト
       const burst = snapshot.burstStress;
       if (burst) {
         console.log(
@@ -1202,6 +1371,11 @@ const snapshot: BenchmarkSnapshot = {
 // ---------------------------------------------------------------------------
 // Markdown renderer
 // ---------------------------------------------------------------------------
+// Markdown レンダラー
+// 【補足】snapshot をフェーズごとの見出し付き Markdown レポートに変換する。
+// 未計測の項目は 'not run'、スキップされた項目は理由付きで 'skipped (...)' と出力する。
+// `(() => { ... })()` は即時実行関数（IIFE）で、配列リテラルの中で複数行の組み立て処理を
+// 1 つの式として書くために使っている。
 
 function renderMarkdown(s: BenchmarkSnapshot): string {
   const fmtP = formatPercentiles;
@@ -1314,6 +1488,7 @@ function renderMarkdown(s: BenchmarkSnapshot): string {
   }
 
   // Phase 3: stress tests
+  // フェーズ 3: ストレステスト
   lines.push(``, `## Phase 3: Stress Tests`, ``);
 
   const burst = s.burstStress;
@@ -1386,6 +1561,7 @@ function renderMarkdown(s: BenchmarkSnapshot): string {
   }
 
   // Resource profile
+  // リソースプロファイル（/usr/bin/time で取得した CPU 時間・コンテキストスイッチ等）
   const rp = s.resourceProfile;
   lines.push(``, `## Resource Profile (via /usr/bin/time)`, ``);
   if (rp && (rp.cli || rp.daemon)) {

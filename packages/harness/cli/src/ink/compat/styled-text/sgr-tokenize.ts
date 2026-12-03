@@ -11,6 +11,27 @@
  *       which handles *input-side* keyboard escape sequences.
  */
 
+// 日本語（上のヘッダーコメントの訳）
+// SGR テキストのトークナイザー。ANSI 書式付き文字列を「文字トークン」と
+// 「エスケープシーケンストークン」の列に変換し、そこから StyledLine を組み立てる。
+// @jrichman/ink@6.6.7 の build/tokenize.js を単独の TypeScript に移植したもの
+// （元のライセンスは MIT。全文は packages/cli/src/ink/LICENSE を参照）。
+// 注意: これは「描画側」のトークナイザー（書式付きテキスト → StyledLine）であり、
+// 「入力側」のキーボードエスケープシーケンスを扱う packages/cli/src/ink/termio/tokenize.ts
+// とはまったく別物である。
+//
+// 【補足】このファイルの役割:
+// - tokenize(): 文字列を AnsiToken / ControlToken / CharToken の配列に分解する。
+// - styledLineFromTokens(): トークン列を走査して「現在の書式状態」を追跡し、
+//   1 文字ずつ書式付きで StyledLine に積む（styled-line.ts）。
+// - styledLineToString(): StyledLine を最小限のエスケープコードで文字列に戻す。
+// 主な呼び出し元: 同ディレクトリの measure.ts の toStyledCharacters()
+// （tokenize + styledLineFromTokens）と、compat/styled-text.ts 経由で
+// styledLineToString() を使う src/ui/utils/TableRenderer.tsx（表の折り返し描画）。
+// 【補足】SGR（Select Graphic Rendition）は `ESC [ ... m` 形式の端末制御コードで、
+// 太字・色などを指定する。OSC（Operating System Command）は `ESC ] ...` 形式で、
+// ここではハイパーリンク（OSC 8）を扱う。
+
 import { eastAsianWidth } from 'get-east-asian-width';
 import {
   CC_ESC,
@@ -69,11 +90,20 @@ interface CharToken {
   fullWidth: boolean;
 }
 
+// 【補足】Token は 3 種類のユニオン型（union type）。`type` プロパティの文字列リテラルで
+// 種類を判別できる「判別可能なユニオン（discriminated union）」で、`token.type === 'ansi'`
+// と書くと TypeScript がその分岐内で AnsiToken 型に絞り込む（Java の instanceof +
+// キャストを型システムが自動でやるイメージ）。
+// - AnsiToken: 書式を変える SGR コードや OSC 8 リンク。endCode はその書式を閉じるコード。
+// - ControlToken: リンク以外の OSC など、書式に影響しない制御シーケンス（描画では無視）。
+// - CharToken: 表示文字 1 つ。fullWidth は全角（2 列幅）かどうか。
 type Token = AnsiToken | ControlToken | CharToken;
 
 // ── OSC / SGR parsers ────────────────────────────────────────────────────────
 // OSC と SGR の解析。
 
+// 【補足】OSC シーケンスの終端位置を探す。終端は BEL(0x07)、C1 の ST(0x9C)、
+// または ESC + バックスラッシュ（7 ビット版の ST）のいずれか。見つからなければ -1。
 function findOSCTerminatorIndex(string: string, startIndex: number): number {
   for (let i = startIndex; i < string.length; i++) {
     const ch = string.charCodeAt(i);
@@ -89,6 +119,8 @@ function findOSCTerminatorIndex(string: string, startIndex: number): number {
   return -1;
 }
 
+// 【補足】offset 位置から OSC 8 ハイパーリンク（`ESC ] 8 ; params ; URL 終端`）を
+// 切り出す。リンク形式でなければ undefined を返し、呼び出し元は汎用 OSC として再解析する。
 function parseLinkCode(string: string, offset: number): string | undefined {
   string = string.slice(offset);
   for (let index = 1; index < linkCodePrefixCharCodes.length; index++) {
@@ -109,6 +141,9 @@ function parseOSCSequence(string: string, offset: number): string | undefined {
   return string.slice(0, endIndex + 1);
 }
 
+// 【補足】`ESC [` の後ろが数字と ';' だけで構成され 'm' で終わる場合のみ SGR とみなし、
+// 'm' の位置を返す。それ以外（カーソル移動など他の CSI）は -1 で、トークン化されずに
+// 通常文字として扱われる。
 function findSGRSequenceEndIndex(str: string): number {
   for (let index = 2; index < str.length; index++) {
     const charCode = str.charCodeAt(index);
@@ -127,6 +162,10 @@ function parseSGRSequence(string: string, offset: number): string | undefined {
   return string.slice(0, endIndex + 1);
 }
 
+// 【補足】`ESC[1;31m` のような複合 SGR を `ESC[1m`, `ESC[31m` に分解する。
+// 38/48（前景/背景の拡張色）は後続パラメーターとセットで 1 つにまとめる:
+// 例 `38;5;196`（256 色）は 3 要素、`38;2;R;G;B`（トゥルーカラー）は 5 要素。
+// 分解しておくと styledLineFromTokens() の switch で 1 コードずつ判定できる。
 function splitCompoundSGRSequences(code: string): string[] {
   if (!code.includes(';')) return [code];
   const codeParts = code.slice(2, -1).split(';');
@@ -164,11 +203,14 @@ export function tokenize(
   endChar = Number.POSITIVE_INFINITY,
 ): Token[] {
   const ret: Token[] = [];
+  // 【補足】visible はここまでに積んだ表示列数（全角は 2 列）。endChar に達したら打ち切る。
   let visible = 0;
   let i = 0;
 
   while (i < str.length) {
     const codePoint = str.codePointAt(i)!;
+    // 【補足】JavaScript の文字列は UTF-16 なので、U+FFFF を超える文字（絵文字など）は
+    // サロゲートペアで 2 要素を占める。そのため 1 文字の長さを 1 か 2 に切り替える。
     const charLength = codePoint > 0xff_ff ? 2 : 1;
     const charStr = str.slice(i, i + charLength);
 
@@ -196,6 +238,8 @@ export function tokenize(
           }
         }
       }
+      // 【補足】エスケープシーケンスとして解析できた場合だけ、その長さ分読み飛ばす。
+      // 解析できなかった ESC は下の処理で通常文字として扱われる。
       if (code) {
         i += code.length;
         continue;
@@ -234,6 +278,8 @@ export function tokenize(
 // 適用中の SGR コードを追跡し、書式区間のメタデータとして蓄積する。
 export function styledLineFromTokens(tokens: Token[]): StyledLine {
   const line = new StyledLine();
+  // 【補足】現在の書式状態。formatFlags は太字・斜体などをビットフラグで重ね合わせた整数
+  // （*_MASK は ansi-constants.ts で定義）。色とリンクはエスケープコード文字列そのものを保持する。
   let formatFlags = 0;
   let fgColor: string | undefined;
   let bgColor: string | undefined;
@@ -305,6 +351,10 @@ export function styledLineFromTokens(tokens: Token[]): StyledLine {
           formatFlags &= ~HIDDEN_MASK;
           break;
         }
+        // 【補足】色とリンクは種類が多いので switch の case ではなく default 内で判定する。
+        // 前景色: 38;（拡張色）、30〜37（標準色）、90〜97（明るい色）。
+        // 背景色: 48;、40〜47、100〜107。文字列の大小比較で範囲判定している点に注意
+        // （同じ長さのコード同士なので辞書順比較が数値の範囲判定として機能する）。
         default: {
           if (
             code.startsWith('\u001B[38;') ||
@@ -333,6 +383,7 @@ export function styledLineFromTokens(tokens: Token[]): StyledLine {
           }
         }
       }
+    // 【補足】ControlToken は書式に影響しないので何もしない（出力にも残らない）。
     } else if (token.type === 'char') {
       let finalFlags = formatFlags;
       if (token.fullWidth) finalFlags |= FULL_WIDTH_MASK;
@@ -353,6 +404,8 @@ export function styledLineFromTokens(tokens: Token[]): StyledLine {
 // StyledLine を ANSI エスケープ付きの文字列に戻す。
 // 書式区間の変わり目ごとに必要最小限の開始・終了コードだけを出力する。
 export function styledLineToString(line: StyledLine): string {
+  // 【補足】直前の文字の書式（prev*）と比べ、変化した属性についてだけ開始/終了コードを出す。
+  // 書式が同じ文字が続く間はエスケープを挟まずに value を連結する。
   let ret = '';
   let prevFormatFlags = 0;
   let prevFgColor: string | undefined;

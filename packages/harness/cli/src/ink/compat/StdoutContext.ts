@@ -10,6 +10,11 @@
 
 import { createContext } from 'react';
 
+// 【補足】このファイルの役割: 標準出力ストリームを React コンテキストで配る互換実装。
+// ink/components/App.tsx が Provider で実際の stdout と write 関数を供給し、
+// ink/components/AlternateScreen.tsx や useStdout フック（compat/use-stdout.ts）が useContext で読む。
+// React のコンテキストは、props を経由せずに深い子コンポーネントへ値を渡す仕組み（DI コンテナーに近い役割）。
+
 export type Props = {
   /**
    * Stdout stream passed to `render()` in `options.stdout` or `process.stdout`
@@ -47,6 +52,7 @@ const StdoutContext = createContext<Props>({
   },
 });
 
+// 【補足】displayName は React DevTools 等での表示名。動作には影響しない。
 StdoutContext.displayName = 'InternalStdoutContext';
 
 export default StdoutContext;

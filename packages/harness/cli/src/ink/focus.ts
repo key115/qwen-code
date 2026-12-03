@@ -8,9 +8,19 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: ブラウザーの document.activeElement / focus() / blur() を真似た、
+// Ink 端末 UI 用のフォーカス管理（FocusManager）と、ノードからルート・FocusManager を引く補助関数を定義する。
+// - ink.tsx の Ink コンストラクターが ink-root ノードに `new FocusManager(() => false)` を設定する。
+// - reconciler.ts の commitMount()（autoFocus 属性）から handleAutoFocus()、
+//   removeChild() / removeChildFromContainer() から handleNodeRemoved() が呼ばれる。
+// - Tab 移動の候補は tabIndex 属性（0 以上の数値）を持つノード。
+// 【補足】ink.tsx では配信関数として `() => false` を渡しているため、現状 focus/blur イベントは
+// どのハンドラーにも届かず、activeElement の状態管理だけが働く【推測】。
+
 import type { DOMElement } from './dom.js';
 import { FocusEvent } from './events/focus-event.js';
 
+// 【補足】フォーカス履歴スタックの上限。超えたら最も古い履歴（先頭）から捨てる。
 const MAX_FOCUS_STACK = 32;
 
 /**
@@ -27,6 +37,7 @@ const MAX_FOCUS_STACK = 32;
 // ツリーをたどるときだけ呼び出し側がルートを渡す。
 // ルートの DOMElement に保存するので、ブラウザーの node.ownerDocument のようにどのノードからでも parentNode をたどって取得できる。
 export class FocusManager {
+  // 【補足】現在フォーカスを持つノード。null はどこにもフォーカスがない状態。
   activeElement: DOMElement | null = null;
   private dispatchFocusEvent: (
     target: DOMElement,
@@ -41,6 +52,10 @@ export class FocusManager {
     this.dispatchFocusEvent = dispatchFocusEvent;
   }
 
+  // 【補足】node にフォーカスを移す。手順:
+  // 1. 既にフォーカス中、または disable() 中なら何もしない。
+  // 2. 直前の要素を履歴スタックへ積み（重複は除去、上限超過なら古いものを破棄）、blur を配信。
+  // 3. activeElement を差し替え、focus イベント（relatedTarget = 直前の要素）を配信。
   focus(node: DOMElement): void {
     if (node === this.activeElement) return;
     if (!this.enabled) return;
@@ -108,6 +123,7 @@ export class FocusManager {
     this.focus(node);
   }
 
+  // 【補足】クリックされたノードが tabIndex（数値）を持つ場合だけフォーカスする（ブラウザーと同じ方針）。
   handleClickFocus(node: DOMElement): void {
     const tabIndex = node.attributes['tabIndex'];
     if (typeof tabIndex !== 'number') return;
@@ -130,6 +146,9 @@ export class FocusManager {
     this.moveFocus(-1, root);
   }
 
+  // 【補足】Tab / Shift+Tab 相当の移動。direction はリテラル型のユニオン `1 | -1` で、
+  // Java の int と違いこの 2 値以外はコンパイルエラーになる。
+  // ツリー順（深さ優先）に並べた候補の中で循環的に次/前へ進む。未フォーカスなら先頭/末尾から始める。
   private moveFocus(direction: 1 | -1, root: DOMElement): void {
     if (!this.enabled) return;
 
@@ -154,6 +173,7 @@ export class FocusManager {
   }
 }
 
+// 【補足】root 以下を深さ優先で走査し、tabIndex >= 0 のノードを文書順に集める（テキストノードは除外）。
 function collectTabbable(root: DOMElement): DOMElement[] {
   const result: DOMElement[] = [];
   walkTree(root, result);
@@ -173,6 +193,7 @@ function walkTree(node: DOMElement, result: DOMElement[]): void {
   }
 }
 
+// 【補足】node から親をたどって root に到達できるか（＝まだ root 配下にマウントされているか）を判定する。
 function isInTree(node: DOMElement, root: DOMElement): boolean {
   let current: DOMElement | undefined = node;
   while (current) {
@@ -194,6 +215,8 @@ export function getRootNode(node: DOMElement): DOMElement {
     if (current.focusManager) return current;
     current = current.parentNode;
   }
+  // 【補足】アンマウント途中などでルートから切り離されていると到達する。
+  // reconciler.ts の removeChildFromContainer() はこの例外を try/catch で握りつぶしている。
   throw new Error('Node is not in a tree with a FocusManager');
 }
 

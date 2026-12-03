@@ -8,6 +8,15 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Ink アプリ全体の操作（終了・再描画・画面リセットなど）を
+// 子コンポーネントへ渡すための React コンテキスト（Context）を定義する。
+// コンテキストは「Provider で上位から値を流し、useContext で下位が受け取る」仕組みで、
+// props のバケツリレーを避ける依存性注入（DI）のような役割を持つ。
+// 値を供給するのは ink/components/App.tsx、読むのは ink/hooks/use-app.ts の useApp() と、
+// 'ink' の AppContext として再エクスポートされたものを使う src/ui/AppContainer.tsx
+// （setOptions / dumpCurrentFrame を取り出す）。
+// 注意: src/ui/contexts/AppContext.ts は名前が同じだが別物（アプリ状態用のコンテキスト）。
+
 import { createContext } from 'react';
 
 export type Props = {
@@ -81,6 +90,9 @@ export type Props = {
  * `AppContext` is a React context, which exposes a method to manually exit the app (unmount).
  */
 // AppContext は React コンテキストで、アプリを明示的に終了してアンマウントするメソッドを提供する。
+// 【補足】createContext の引数は Provider が無い場合の既定値。何もしない関数を入れておくことで、
+// テストなど Provider 外で描画しても exit() 等の呼び出しで例外にならない。
+// `?` 付きの任意メソッドは既定値に含まれないため、呼び出し側は `?.()` などで存在を確認する。
 // eslint-disable-next-line @typescript-eslint/naming-convention
 const AppContext = createContext<Props>({
   exit() {},

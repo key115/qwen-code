@@ -4,16 +4,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: qwen-playwright-transport.ts（Playwright の connectOverCDP に渡す
+// 独自トランスポート）の単体テスト。本物の Chrome や拡張機能は使わず、ChromeBridge を実装した
+// FakeBridge で「拡張機能への request とイベント通知」を模倣し、次を検証する。
+// - タブの登録（registerTab）/ 解除（unregisterTab）/ close の順序と後始末（tabs.attach / tabs.detach）
+// - Playwright から来る CDP コマンドへの擬似応答（Browser.getVersion、Target.* など）と転送（cdp.send）
+// - ブリッジのイベントを Playwright 向けメッセージに変換する処理と、切断時のクローズ
+// - 別レルム（Node REPL の VM）で作られたトランスポートを包む playwrightTransportAdapter
 import { runInNewContext } from 'node:vm';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】node:os の platform() だけを差し替えるモック。vi.mock は import より先に評価される
+// （巻き上げ: hoisting）ため、そこで参照する変数は vi.hoisted() で作る必要がある。
+// importOriginal で本物の node:os を読み込み、platform 以外はそのまま使う。
+// osMock.platform を書き換えると Browser.getVersion の userAgent が変わる（後述のテスト）。
 const osMock = vi.hoisted(() => ({ platform: process.platform }));
 vi.mock('node:os', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:os')>()),
   platform: () => osMock.platform,
 }));
 
+// 【補足】各テスト後に platform を実際の値へ戻し、テスト間で状態が漏れないようにする。
 afterEach(() => {
   osMock.platform = process.platform;
 });
@@ -30,6 +42,11 @@ import {
   QwenPlaywrightTransport,
 } from './qwen-playwright-transport.js';
 
+// 【補足】ChromeBridge のテスト用偽実装。
+// - calls / timeouts: request() に渡された method・params・タイムアウトを記録し、後で検証する
+// - request(): Target.getTargetInfo と Runtime.evaluate だけ固定値を返し、他は null を返す
+// - emit(): 拡張機能からのイベント通知を模倣して登録済みリスナーへ配る
+// - disconnect(): Native Messaging の切断を模倣し、接続状態リスナーに false を通知する
 class FakeBridge implements ChromeBridge {
   readonly calls: Array<{
     method: string;
@@ -83,7 +100,12 @@ class FakeBridge implements ChromeBridge {
   }
 }
 
+// 【補足】テストの多くは vi.spyOn(bridge, 'request') で request の振る舞いを一時的に上書きし、
+// deferred()（ファイル末尾）で作った「外から resolve できる Promise」を使って、
+// 非同期処理を特定の地点で止め、競合状態（race）の順序を再現している。
 describe('QwenPlaywrightTransport', () => {
+  // 【補足】Page.setDownloadBehavior（ブラウザレベルのコマンド）が拒否されてもタブ登録が成功し、
+  // targetId を返すことを確認する。拡張機能経由ではダウンロード設定を変更しない（できない）ため。
   it('registers tabs without changing the browser download policy', async () => {
     const bridge = new FakeBridge();
     const request = bridge.request.bind(bridge);
@@ -98,6 +120,9 @@ describe('QwenPlaywrightTransport', () => {
     await transport.close();
   });
 
+  // 【補足】it.each で 2 通り（onmessage が同期的に throw / Promise を reject）を同じ手順で検証する。
+  // Playwright 側のメッセージ処理が失敗したら、トランスポートを理由付きで閉じ、登録済みタブを
+  // 1 回だけ tabs.detach で解放し、以後の registerTab は「closed」で拒否されることを確認する。
   it.each(['throw', 'reject'] as const)(
     'closes and releases tabs when message delivery %s fails',
     async (mode) => {
@@ -122,6 +147,10 @@ describe('QwenPlaywrightTransport', () => {
     },
   );
 
+  // 【補足】tabs.attach の途中で close() が呼ばれた場合の順序を検証する。
+  // 1. attach の完了を待つまで close は完了しない（closed が呼ばれていない）
+  // 2. attach が終わると registerTab は「transport is closed」で失敗する
+  // 3. close と重複して呼んだ unregisterTab があっても tabs.detach は 1 回だけ送られる
   it('drains a partial attachment before releasing it once on close', async () => {
     const bridge = new FakeBridge();
     const request = bridge.request.bind(bridge);
@@ -155,6 +184,9 @@ describe('QwenPlaywrightTransport', () => {
     ]);
   });
 
+  // 【補足】attach 中に拡張機能から qwenBrowser.tabRemoved（タブが閉じられた）が届いたら、
+  // registerTab が失敗し、Playwright へ Target.attachedToTarget を通知しないことを確認する。
+  // 通知してしまうと、存在しないタブを Playwright が Page として扱ってしまう。
   it('aborts the attachment when the tab is removed mid-attach', async () => {
     const bridge = new FakeBridge();
     const request = bridge.request.bind(bridge);
@@ -193,6 +225,8 @@ describe('QwenPlaywrightTransport', () => {
     await transport.close();
   });
 
+  // 【補足】同じタブの解放（tabs.detach）が進行中に再登録すると、解放が終わるまで tabs.attach を
+  // 送らないことを確認する。順序が逆転すると、遅れて届いた detach が新しい attach を外してしまう。
   it('waits for a pending release before reattaching the same tab', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -223,6 +257,9 @@ describe('QwenPlaywrightTransport', () => {
     await transport.close();
   });
 
+  // 【補足】ブリッジが一度切断され再接続された（新しい接続になった）場合、古い接続で作った
+  // アタッチを新しい接続経由で tabs.detach しないことを確認する（別接続のタブを誤って外さないため）。
+  // 切断通知の時点でトランスポートが閉じられ、BrowserModel.close() が所有タブの記録を破棄する。
   it('does not release old attachments through a replacement bridge connection', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -235,6 +272,9 @@ describe('QwenPlaywrightTransport', () => {
     ).toHaveLength(0);
   });
 
+  // 【補足】Target.getTargetInfo が返す browserContextId を検証する。空でない文字列なら
+  // Playwright へそのまま渡し、数値や空文字なら「invalid target information」で登録を失敗させ、
+  // Playwright には何も通知せず、アタッチ済みのタブを tabs.detach で後始末することを確認する。
   it.each(['context-7', 3, ''])(
     'validates a supplied browser context id: %s',
     async (browserContextId) => {
@@ -276,6 +316,8 @@ describe('QwenPlaywrightTransport', () => {
     },
   );
 
+  // 【補足】Page.screencastFrame / Page.screencastVisibilityChanged は Playwright に渡さず
+  // （スクリーンショット用ランタイムが自前で扱うため）、それ以外のイベントは転送することを確認する。
   it('leaves screenshot frames to the runtime without Playwright acknowledgements', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -300,6 +342,9 @@ describe('QwenPlaywrightTransport', () => {
     );
     transport.close();
   });
+  // 【補足】Browser.getVersion への擬似応答を検証する。Playwright はこの文字列から OS 判定や
+  // 機能判定を行うので、userAgent がホスト OS（ここでは darwin → Macintosh）を表し、
+  // "Headless" を含まず、product のメジャーバージョンが数値として解析できる必要がある。
   it('reports a parseable Chrome version and the host platform', async () => {
     osMock.platform = 'darwin';
     const bridge = new FakeBridge();
@@ -323,6 +368,9 @@ describe('QwenPlaywrightTransport', () => {
     transport.close();
   });
 
+  // 【補足】runInNewContext で別レルムのオブジェクトを作ると、ホスト側の Object の instanceof に
+  // ならない（false）。playwrightTransportAdapter で包むとホスト側レルムのオブジェクトになり、
+  // onmessage / onclose の代入が元のトランスポートへ委譲されることを確認する。
   it('adapts a Node REPL VM transport into the host realm Playwright expects', () => {
     const foreignTransport = runInNewContext(`({
       open() {},
@@ -348,6 +396,8 @@ describe('QwenPlaywrightTransport', () => {
     expect(foreignTransport.onclose).toBe(onclose);
   });
 
+  // 【補足】未対応のブラウザレベルのコマンド（Browser.getWindowForTarget）は拡張機能へ送らず
+  // （bridge.calls が空）、code -32001 付きのエラー応答を返し、トランスポートは閉じないことを確認する。
   it('rejects unsupported browser-level commands', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -364,6 +414,9 @@ describe('QwenPlaywrightTransport', () => {
     // Playwright swallows an orphan error response only when it carries
     // code -32001; an untagged one trips its internal assert and the
     // rejection would tear down the whole transport.
+    // 日本語
+    // Playwright は、孤立したエラー応答をコード -32001 が付いているときだけ黙って捨てる。
+    // コードの無い応答は内部の assert に引っかかり、その reject がトランスポート全体を落としてしまう。
     await vi.waitFor(() =>
       expect(messages).toContainEqual({
         id: 1,
@@ -378,6 +431,8 @@ describe('QwenPlaywrightTransport', () => {
     expect(onclose).not.toHaveBeenCalled();
   });
 
+  // 【補足】タブ向けコマンドの実行中に拡張機能側が失敗（Target crashed）した場合も、
+  // エラー応答に code -32001 を付け、トランスポートを閉じないことを確認する。
   it('tags an in-flight command failure with the orphan-swallow code', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -399,6 +454,9 @@ describe('QwenPlaywrightTransport', () => {
     // A tab crash clears Playwright's callback for the in-flight id, so the
     // reply arrives orphaned; the code is what keeps that reply from being
     // asserted into a transport teardown.
+    // 日本語
+    // タブがクラッシュすると Playwright は実行中 id のコールバックを消すので、応答は孤立した状態で届く。
+    // このコードがあるおかげで、その応答が assert に引っかかってトランスポートの破棄に至らずに済む。
     await vi.waitFor(() =>
       expect(messages).toContainEqual({
         id: 9,
@@ -410,6 +468,13 @@ describe('QwenPlaywrightTransport', () => {
     await transport.close();
   });
 
+  // 【補足】Playwright の newCDPSession などが使う明示的なセッションの流れを検証する。
+  // 1. Target.attachToBrowserTarget → 擬似のブラウザセッション pw-browser-2 を払い出す
+  // 2. そのセッション上で Target.attachToTarget → タブ用 CDP セッション pw-cdp-3 を払い出す
+  // 3. pw-cdp-3 上の Target.getTargetInfo はローカルで応答し、Runtime.evaluate は tabId 7 の
+  //    cdp.send として拡張機能へ転送（タイムアウトは 120 秒より長く設定される）
+  // 4. タブのイベントは pw-cdp-3 のセッション ID を付けて Playwright へ配送される
+  // 5. Target.detachFromTarget で Target.detachedFromTarget 通知が出る
   it('provides explicit target sessions for Playwright CDP sessions', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -507,6 +572,8 @@ describe('QwenPlaywrightTransport', () => {
     });
   });
 
+  // 【補足】実タブのセッション（pw-tab-1）上で送られた Target.attachToTarget（iframe など子ターゲット
+  // へのアタッチ）は擬似応答せず、そのまま拡張機能へ cdp.send で転送することを確認する。
   it('forwards target attachment from a real tab session', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -540,6 +607,10 @@ describe('QwenPlaywrightTransport', () => {
     );
   });
 
+  // 【補足】ユーザーが渡した（claim した）Chrome タブを Playwright のターゲットとして見せる基本の流れ。
+  // Target.setAutoAttach の後に registerTab すると、tabs.attach を送り、Playwright へ
+  // Target.attachedToTarget（sessionId: pw-tab-1、既定コンテキスト qwen-default-context）を通知する。
+  // 以後 pw-tab-1 宛てのコマンドは tabId 7 の cdp.send に変換され、結果がそのまま返る。
   it('maps a claimed Chrome tab to a Playwright target session', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -599,6 +670,9 @@ describe('QwenPlaywrightTransport', () => {
     });
   });
 
+  // 【補足】タブのイベント（Page.loadEventFired）が pw-tab-1 のセッション付きで転送されること、
+  // Page.downloadWillBegin はブラウザレベルの Browser.downloadWillBegin に読み替えられること、
+  // ブリッジ切断時に onclose が「Chrome extension disconnected」で呼ばれることを確認する。
   it('forwards tab events and closes when Native Messaging disconnects', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -647,6 +721,9 @@ describe('QwenPlaywrightTransport', () => {
     expect(onclose).toHaveBeenCalledWith('Chrome extension disconnected');
   });
 
+  // 【補足】タブ内の子ターゲット（iframe）のセッション child-1 について、
+  // コマンドは tabId と sessionId を付けて転送され、拡張機能独自の qwenBrowser.sessionDetached
+  // イベントは CDP 標準の Target.detachedFromTarget（親セッション pw-tab-1 上）に変換されることを確認する。
   it('maps child target sessions and their detach lifecycle', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -703,6 +780,8 @@ describe('QwenPlaywrightTransport', () => {
     });
   });
 
+  // 【補足】子ターゲットの targetInfo に必須項目（type, title, url）が欠けている場合、
+  // 不正な情報として理由付きでトランスポートを閉じ、登録済みタブを 1 回だけ解放することを確認する。
   it('closes when Chrome reports malformed child target information', async () => {
     const bridge = new FakeBridge();
     const transport = new QwenPlaywrightTransport(bridge);
@@ -733,6 +812,8 @@ describe('QwenPlaywrightTransport', () => {
   });
 });
 
+// 【補足】外部から resolve できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// `let resolve!:` の `!` は「代入前に使わない」とコンパイラに伝える明確な代入アサーション。
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {

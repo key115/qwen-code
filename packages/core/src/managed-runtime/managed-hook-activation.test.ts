@@ -32,6 +32,19 @@ import {
   withModelObservationSource,
 } from '../telemetry/model-observation.js';
 
+// 【補足】このファイルの役割: managed-hook-activation.ts の ManagedHookActivationController の統合寄りの単体テスト。
+// コントローラーは 1 セッションにつき 1 つの「モデルスロット」を管理し、
+// - runTurn: 通常ターン内でメインのモデル試行（beginMainAttempt）と Prompt Hook の評価（evaluate）を行う
+// - runHookOperation: ターン外の Hook 操作のためにアクティベーションを hook_operation 型に一時的に置き換え、
+//   終了後に決定的な ID（managedHookRestoreActivationId）で元に戻す
+// その過程で model.attempt / message.committed イベントと、使用量・予算・コンテキストのリソースをジャーナルに記録する。
+// ここでは一時ディレクトリ上に本物の Managed セッション（openManagedSession）を開き、
+// サイズ上限・予算とトークン統計の復元（コールドリストア）・再送（replay）の検証・スロット排他・
+// アクティベーションの復元・Harness 復旧中の拒否などを検証する。
+// 本番では packages/cli/src/serve/hosted-harness-session/turn.ts や lifecycle-routes.ts から使われる。
+
+// 【補足】テスト共通の Hook 操作識別子・評価要求・Hook 実行結果のひな形。
+// `as const` はリテラル型（例: 'success' 型）として扱わせるための指定で、文字列一般（string）に広げない。
 const operation = {
   operationId: 'operation-1',
   occurrenceId: 'occurrence-1',
@@ -49,6 +62,8 @@ const result = {
   outcome: 'success' as const,
   duration: 2,
 };
+// 【補足】各テストで開いたセッションと一時ディレクトリを記録し、afterEach でまとめて閉じる・削除する。
+// `splice(0)` は配列を空にしつつ中身を取り出すイディオム。
 const sessions: ManagedSession[] = [];
 const dirs: string[] = [];
 
@@ -59,6 +74,11 @@ afterEach(async () => {
   );
 });
 
+// 【補足】テスト用 Managed セッションを作るヘルパー。
+// 1. 一時ディレクトリを作り、ローカルのリソースストアにダミーの定義/ルートスナップショットを公開する
+// 2. openManagedSession で新規セッションを作成（create 付き）して開く
+// 3. UI テレメトリのセッション集計をリセットし（テスト間のトークン数の持ち越し防止）、コントローラーを作る
+// options は再オープン（コールドリストア）時にも同じ値で使い回す。
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hook-model-'));
   dirs.push(root);
@@ -92,6 +112,11 @@ async function fixture() {
 }
 
 describe('Managed Hook model activation', () => {
+  // 【補足】コンテキストスナップショット（モデルに送ったコンテキストの内訳）の最終版が 8192 バイト以内に収まることを検証する。
+  // ループで「attemptId と観測した使用量（inputTokens / cachedTokens）を足すと 8192 バイトを超える」ぎりぎりの
+  // スナップショットを探し、それを使ってメイン試行を完了させる。保存されたコンテキストは
+  // attemptId・使用量を含めたうえで詳細を切り詰め（detailsTruncated=true）、内訳（breakdown）は保ち、上限内に収まる。
+  // また長い turnId から作るイベント ID は managedCommandId により「先頭 56 文字 + ':sha256:' + ハッシュ」に縮められる。
   it('bounds the final context after inserting its attempt id and observed usage', async () => {
     const { session, controller, options } = await fixture();
     await enableManagedSessionDiagnostics(session);
@@ -178,6 +203,8 @@ describe('Managed Hook model activation', () => {
     );
   });
 
+  // 【補足】メイン試行が失敗（complete(false)）して abandoned で終わった場合は、準備したコンテキストを
+  // 保存しない（usage リソースの context が null）ことを検証する。
   it('omits the prepared context from an abandoned main terminal', async () => {
     const { session, controller } = await fixture();
     await enableManagedSessionDiagnostics(session);
@@ -222,6 +249,13 @@ describe('Managed Hook model activation', () => {
     expect(body.context).toBeNull();
   });
 
+  // 【補足】ターン中の入れ子のモデル呼び出し（履歴圧縮 compression と Hook の評価）を含む統計が 1 回だけ記録され、
+  // 再オープン後に予算カウンターが復元されることを検証する。
+  // - invoke(): モデル観測（統計用）と UI テレメトリの API 応答イベント（予算用の出力トークン 3）を同時に発生させる
+  // - complete を 2 回呼んでも二重記録されない（2 回目は再送として無視）
+  // - 保存された予算には指示文（directiveText）を含めない（プロンプト本文を永続化しない）
+  // - セッションを閉じてテレメトリをリセットしても、再オープン後に出力トークン合計 9 が復元され、
+  //   次のターンで 12 に増える。enableManagedSessionDiagnostics の 2 回呼び出しは冪等であることも兼ねる
   it('persists nested Hook and compression calls once and restores bounded budget counters', async () => {
     const { session, controller, options } = await fixture();
     await enableManagedSessionDiagnostics(session);
@@ -318,6 +352,12 @@ describe('Managed Hook model activation', () => {
     expect(continued.statistics.rawOutputTokensTotal).toBe(12);
   });
 
+  // 【補足】小数を含む生の出力トークン数（8, 9, 10, 11.25, 12）が 5 ターンと再読み込みをまたいで正確に累積されることを検証する。
+  // cold=true ではテレメトリを消してから再オープンし、ジャーナルだけから 38.25 を復元できることを確かめる。
+  // 各ターンの開始時点の出力トークン数（outputTokensAtTurnStart）が直前までの合計と一致することも確認する。
+  // 一方、統計用のモデル観測（telemetry/model-observation.ts の update()）は安全な整数でない値を捨てるので、
+  // 小数を含む 4 ターン目（index 3）は正規化済み統計では「使用量不明」（missing_usage）扱いとなり、
+  // usageKnown.candidates はその分 1 少なくなる（生の予算カウンターは UI テレメトリ側から小数のまま累積される）。
   it.each([false, true])(
     'preserves fractional raw budgets across five turns and a reload (cold=%s)',
     async (cold) => {
@@ -395,6 +435,8 @@ describe('Managed Hook model activation', () => {
     },
   );
 
+  // 【補足】完了しないままプロセスが落ちた（ことを模した）メイン試行があると、再オープン後の統計に
+  // ギャップ 'unclosed_model_attempt' が記録され、その後の成功呼び出しがあってもギャップが消えないことを検証する。
   it('preserves an unclosed attempt gap after later successful invocations', async () => {
     const { session, controller, options } = await fixture();
     await enableManagedSessionDiagnostics(session);
@@ -432,6 +474,9 @@ describe('Managed Hook model activation', () => {
     expect(saved.statistics.totals.requests.success).toBe(1);
   });
 
+  // 【補足】試行途中で中断されたターンを、再オープン後に turn_result（cancelled / interrupted）レコードで決着させるとき、
+  // その turn.settled の使用量リソースに前のターン（warmup）の予算を持ち込まない（budget が null）ことと、
+  // 未完了試行のギャップが記録されることを検証する。
   it('settles an interrupted cold-restored turn without carrying the prior turn budget', async () => {
     const { session, controller, options } = await fixture();
     await enableManagedSessionDiagnostics(session);
@@ -477,6 +522,13 @@ describe('Managed Hook model activation', () => {
     expect(saved.statistics.coverage.gaps).toContain('unclosed_model_attempt');
   });
 
+  // 【補足】最終的なアシスタント応答（思考パート・大きなテキスト・画像を含む）を、モデル試行の出力確定と同じ
+  // トランザクション（model.attempt + message.committed の 2 イベント）でコミットすることを検証する。
+  // - アクティベーション更新（renewActivation）と並行に完了しても、更新が先にコミットされ、その後に出力が続く
+  // - 同じ内容での再完了は何もしない（committedSequence 不変）。使用量やパートが違えば 'replay differs' で拒否
+  // - 成功後の失敗完了（complete(false)）は 'Only successful' で拒否
+  // - 本文は 64 KiB を超えるので managed-message-chunks（分割保存）になる
+  // - 実際のトランスクリプト JSONL を読み、イベントの並び順（renew → attempt → message → コミットマーカー）を確認する
   it('commits complete final Parts with its output marker after renewal and refuses changed replay', async () => {
     const { session, controller, options } = await fixture();
     await createManagedHarnessHandle(session).ensureRunnable();
@@ -559,6 +611,11 @@ describe('Managed Hook model activation', () => {
     );
   });
 
+  // 【補足】ターン予算とモデル使用量が、コールドリストア後のライフサイクル Hook（ターン外の Hook 操作）にも引き継がれることを検証する。
+  // - ターン開始前に 100 トークン消費 → 予算 5k、開始時点 100 で束縛。同じターン内で別プロンプトで再束縛しても元の予算のまま
+  // - 再オープン後の Hook 操作で束縛した予算は元のターンと同じで、合計出力トークン 150（100+20+30）が復元される
+  // - Hook 操作中はメインのモデルループを実行できない（'cannot run the main model loop'）
+  // - Hook 評価の 10 トークンを含め、ターン開始からの消費は 60 になる
   it('shares the original turn budget and all model usage with lifecycle Hooks after cold restore', async () => {
     const { session, controller, options } = await fixture();
     await createManagedHarnessHandle(session).ensureRunnable();
@@ -648,6 +705,12 @@ describe('Managed Hook model activation', () => {
     });
   });
 
+  // 【補足】Hook 操作のアクティベーションのライフサイクルを検証する:
+  // - 開始時にエポック（epoch: アクティベーションの世代番号）が +1 され、主体（subject）が hook_operation になる。更新しても主体は保たれる
+  // - 終了時に元のアクティベーションが復元され（エポック +2、ID は managedHookRestoreActivationId で導出）、
+  //   終了後のスコープ（expired）での評価は拒否される
+  // - Hook 操作はターンではないので turn.settled や checkpoint.committed を書かず、
+  //   Harness の実行許可状態は 'initial' のまま（再オープン後も同じ）
   it('owns a new epoch, preserves its subject on renewal and survives cold restore without a turn', async () => {
     const { session, controller, options } = await fixture();
     const initialEpoch = session.activation.epoch;
@@ -716,6 +779,8 @@ describe('Managed Hook model activation', () => {
     });
   });
 
+  // 【補足】旧形式（legacy）の Hook 使用量ペイロードはスキーマが固定（closed）されているため、新しく追加された
+  // 失敗時レイテンシなどの項目を混ぜず、api には totalRequests / totalErrors / totalLatencyMs だけが入ることを検証する。
   it('keeps new failure latency out of the closed legacy usage payload', async () => {
     const { session, controller, options } = await fixture();
     uiTelemetryService.addEvent(
@@ -757,6 +822,8 @@ describe('Managed Hook model activation', () => {
     });
   });
 
+  // 【補足】モデルスロットはコントローラーのインスタンス単位ではなくセッション（authority）単位で共有され、
+  // ターン実行中は別インスタンスからの Hook 操作・ターンも 'slot is busy' で拒否されることを検証する。
   it('shares the Session slot with turns and other controller instances', async () => {
     const { session, controller } = await fixture();
     const other = new ManagedHookActivationController(session);
@@ -771,6 +838,8 @@ describe('Managed Hook model activation', () => {
     await other.runHookOperation(operation, async () => undefined);
   });
 
+  // 【補足】Hook 用アクティベーションのインストールに失敗した場合でも、評価関数は呼ばれず、
+  // 元のアクティベーションが（復元用 ID で）active な状態に戻り、その後のターンや Hook 操作が正常に動くことを検証する。
   it('restores a turn activation when installing a Hook activation fails', async () => {
     const { session, controller } = await fixture();
     const replaced = session.activation.activationId;
@@ -805,6 +874,8 @@ describe('Managed Hook model activation', () => {
 
   it('derives a stable restore activation ID', () => {
     // A later build must still recognize the restores an earlier one recorded.
+    // 後のビルドでも、以前のビルドが記録した復元を認識できなければならない。
+    // 【補足】そのため導出結果を固定値で検証し、UUID v5 形式であることも確認する。
     const id = managedHookRestoreActivationId(
       '00000000-0000-4000-8000-000000000000',
     );
@@ -814,6 +885,9 @@ describe('Managed Hook model activation', () => {
     );
   });
 
+  // 【補足】ターン内の Prompt Hook 評価が直列化される（1 つ目が終わるまで 2 つ目が始まらない）こと、
+  // ターン内の評価ではアクティベーションやチェックポイントを変更しないことを検証する。
+  // finish 関数を外に取り出した Promise で 1 つ目の完了タイミングを手動制御している。
   it('serializes prompt Hooks inside a turn and preserves the checkpoint', async () => {
     const { session, controller } = await fixture();
     await createManagedHarnessHandle(session).ensureRunnable();
@@ -851,6 +925,9 @@ describe('Managed Hook model activation', () => {
     ).toEqual(['started', 'output_committed', 'started', 'output_committed']);
   });
 
+  // 【補足】Harness が復旧待ちのフェーズ（before_model / turn_settled 以外）にあるとき、
+  // Hook 操作が割り込んで復旧を迂回しないよう 'pending Harness recovery' で拒否し、
+  // 評価関数を呼ばずエポックも変えないことを検証する。harnessRunAuthorization をモックしてフェーズを注入する。
   it.each([
     'await_runtime',
     'await_action',
@@ -871,6 +948,10 @@ describe('Managed Hook model activation', () => {
     expect(session.activation.epoch).toBe(epoch);
   });
 
+  // 【補足】評価の失敗と不正な評価要求の扱いを検証する:
+  // - 別のターン由来（originTurnId 不一致）の評価は 'does not belong' で拒否
+  // - プロバイダー失敗時は試行を abandoned として記録して例外を伝える
+  // - 同じ操作の再評価は 'already exists' で拒否（再送で二重にモデルを呼ばない）
   it('records failed evaluation as abandoned and refuses replay or cross-origin evaluation', async () => {
     const { session, controller } = await fixture();
     await controller.runHookOperation(operation, async (scope) => {

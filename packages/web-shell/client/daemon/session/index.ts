@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: daemon/session ディレクトリの公開窓口（バレルファイル / barrel）。
+// 外部（daemon/index.ts → パッケージ公開 API の client/index.ts）へ再エクスポートする
+// コンポーネント・フック・型・セレクターだけをここに列挙する。ここに無いもの
+// （mappers.ts の内部関数など）はディレクトリ内部専用。
+// 【補足】`export type { ... }` は型だけを再エクスポートする ESM/TypeScript 構文で、
+// コンパイル後の JS からは消える（verbatimModuleSyntax 有効時は型と値を区別する必要がある）。
 export {
   DaemonSessionProvider,
   DEFAULT_MAX_BLOCKS,

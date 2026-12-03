@@ -21,6 +21,14 @@
 // Ansi は ANSI エスケープシーケンスを解析し、装飾付きの Ink の Text ノードに変換する。
 // ユーザー指定のステータス行スクリプトなどが返す整形済みの ANSI 文字列で、色、太字、淡色、斜体などを Ink 内に表示したい場合に使う。
 // 内部では端末の画面バッファーと同じ termio パーサーで操作に変換し、各書式区間を対応するプロパティの Text 要素にする。
+//
+// 【補足】このファイルの役割: ANSI 付き文字列 → <Text> 要素の配列への変換コンポーネント。
+// 主な利用箇所: src/ui/components/StatusLine.tsx（ユーザー定義のステータスライン出力の表示）、
+// src/ui/components/shared/RawAnsi.tsx。処理は 3 段階:
+// 1. termio の Parser（termio/parser.ts）で文字列を「テキスト/カーソル移動/消去…」の
+//    アクション列に変換する。
+// 2. テキストアクションだけを取り出し、同じ書式が続く部分を 1 つの Span にまとめる。
+// 3. 各 Span を <Text color=... bold ...> に変換して並べる。
 
 import React, { memo } from 'react';
 import Text from './Text.js';
@@ -81,8 +89,12 @@ const NAMED_COLOR_MAP: Record<NamedColor, Color> = {
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-// ─── 補助関数 ─────────────────────────────────────────────────────────────────
+// ─── 補助関数（ヘルパー） ─────────────────────────────────────────────────────
 
+// 【補足】termio の色表現（判別可能なユニオン型。color.type で種類を判別）を、Ink の <Text> が
+// 受け付ける色文字列（'ansi:red'、'ansi256(n)'、'rgb(r,g,b)'）に変換する。
+// 'default'（端末の既定色）は undefined を返して色指定なしにする。
+// `as Color` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
 function colorToString(color: TermioColor): Color | undefined {
   switch (color.type) {
     case 'named':
@@ -174,6 +186,9 @@ function parseToSpans(input: string): Span[] {
 // StyledText。
 // 太字と淡色の排他を扱う。
 
+// 【補足】Ink の <Text> では bold と dim を同時に指定すると片方が打ち消される（どちらも
+// SGR 22 で終了するため）ので、dim を優先していずれか一方だけを渡す。
+// `...rest` は残余プロパティ（rest properties）で、bold/dim/children 以外の props をまとめて受け取る。
 function StyledText({
   bold,
   dim,
@@ -206,6 +221,9 @@ function StyledText({
  */
 // children に含まれる ANSI エスケープコードを解析して装飾付きの Ink の Text ノードを描く。
 // 不要な再描画を避けるためメモ化する。
+// 【補足】React.memo は props が前回と同じなら再描画を省略する高階コンポーネント。
+// ANSI 解析は文字列ごとにコストがかかるため、同じ文字列での再解析を避ける。
+// 型上 children は string だが、実行時に文字列以外が渡された場合は String() で表示する防御をしている。
 export const Ansi = memo(function Ansi({
   children,
   dimColor,

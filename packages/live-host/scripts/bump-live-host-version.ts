@@ -1,3 +1,6 @@
+// 【補足】このファイルの役割: Live Host の package.json の version を指定したバージョンに書き換えるスクリプト。
+// `npm run bump-version -- <version>` で tsx から実行され、.github/workflows/live-host-release.yml の
+// リリースジョブが使う。先頭の "v" は取り除き、semver として不正な値やビルドメタデータ（"+..."）付きは拒否する。
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { valid } from 'semver';
@@ -16,6 +19,8 @@ try {
   if (!version || candidate.includes('+')) {
     throw new Error(`Invalid Live Host release version "${input}".`);
   }
+  // 【補足】`as { version?: unknown }` は型アサーション（Java のキャストに近いが実行時の検査はしない）。
+  // unknown にしておき、直後の typeof で string か確認してから使う。
   const packageJson = JSON.parse(readFileSync(packagePath, 'utf8')) as {
     version?: unknown;
   };
@@ -23,6 +28,7 @@ try {
   if (typeof currentVersion !== 'string') {
     throw new Error('Live Host package does not define a version.');
   }
+  // 【補足】同じバージョンなら書き込まない（ファイルの差分を出さない）。書き込みは 2 スペースインデント + 末尾改行。
   if (currentVersion !== version) {
     packageJson.version = version;
     writeFileSync(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`);

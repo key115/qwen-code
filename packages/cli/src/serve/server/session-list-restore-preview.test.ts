@@ -179,6 +179,9 @@ describe('worktree restoration preview metadata', () => {
     expect(worktree?.canRestore).toBe(false);
   });
 
+  // 【補足】過去の削除処理がサイドカーへ worktreeRemoved を書き損ねたケース。チェックアウトが本当に無く、
+  // セッション/slug が一致するスナップショットがあれば復元可能として表示する。
+  // ただし一覧取得は読み取り専用なので、サイドカーに結び付けを書き戻してはいけない（最後の 2 つの expect）。
   it('offers restoration after a historical removal omitted its binding without writing the record', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target, { writeBinding: false });
@@ -198,6 +201,12 @@ describe('worktree restoration preview metadata', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】結び付けの無いスナップショットを「採用」してはいけない 3 つの状況をパラメータ化テスト（it.each）で検証する。
+  // - another-workspace: サイドカーの workspaceCwd が別リポジトリを指す。
+  // - occupied-directory: チェックアウトのパスに別のディレクトリが存在する（ENOENT ではない）。
+  // - coordinate-mismatch: サイドカーの worktreePath が管理下の想定位置（座標）と一致しない。
+  // いずれも worktree 情報は表示されず、サイドカーも書き換えられないこと。
+  // 【補足】`as const` で配列要素をリテラル型に固定し、scenario の型を 3 つの文字列のユニオン型にしている。
   it.each([
     'another-workspace',
     'occupied-directory',
@@ -232,6 +241,8 @@ describe('worktree restoration preview metadata', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】サイドカーが指すスナップショット tar.gz を削除すると、削除済み情報は残るが canRestore は false になることを確認する
+  // （「組（pair）」は tar.gz とメタ JSON の 2 ファイル）。
   it('refuses availability when the owned archive pair no longer exists', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target);
@@ -244,6 +255,8 @@ describe('worktree restoration preview metadata', () => {
     expect(map.get(record.id)!.worktree?.canRestore).toBe(false);
   });
 
+  // 【補足】結び付け自体はあっても、サイドカーの workspaceCwd が選択中ランタイムと違えば復元不可とすることを確認する
+  // （別ワークスペースの worktree を誤って復元しないためのワークスペース境界チェック）。
   it('rejects a sidecar whose workspace does not match the selected runtime', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const other = makeRetentionRepo(root, 'secondary');
@@ -258,6 +271,8 @@ describe('worktree restoration preview metadata', () => {
     expect(map.get(record.id)!.worktree?.canRestore).toBe(false);
   });
 
+  // 【補足】originalCwd が選択中ランタイムのルート外なら復元不可とする。さらに、プレビュー判定の過程で
+  // 削除アクション（stderr に出る `action=delete` ログ）が一切発生しないこと、つまり判定が副作用を持たないことも確認する。
   it('refuses availability when the original cwd is outside the selected runtime roots', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const other = makeRetentionRepo(root, 'secondary');
@@ -280,6 +295,8 @@ describe('worktree restoration preview metadata', () => {
     ).toEqual([]);
   });
 
+  // 【補足】サイドカーに supersededBy（チェックアウトが後継セッションへ引き継がれた印）がある場合は復元不可とし、
+  // 同様に削除アクションが走らないことを確認する。
   it('refuses availability when the checkout belongs to a replacement session', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target);
@@ -301,6 +318,8 @@ describe('worktree restoration preview metadata', () => {
     ).toEqual([]);
   });
 
+  // 【補足】チェックアウトとマーカーが健在な通常の worktree では、同じディレクトリに孤立したスナップショットがあっても
+  // それを採用せず、worktreeRemoved / canRestore プロパティ自体を付けない（toHaveProperty で「存在しない」ことを確認）。
   it('preserves a normal marker-owned worktree without adopting an orphan archive', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const session = await makeRetainedSession(target, {
@@ -326,6 +345,11 @@ describe('worktree restoration preview metadata', () => {
     expect(worktree).not.toHaveProperty('canRestore');
   });
 
+  // 【補足】既定ビューと organized ビューの両方で、稼働中（live）セッション側が持つ古い worktreeRemoved / canRestore より、
+  // ディスク上の現在の状態（永続サイドカー＋スナップショット）が優先されることを検証する。
+  // 1. 削除済み状態: archiveKey は永続側の値、canRestore は true。一方 branch は live 側の値を使う。
+  // 2. サイドカーから結び付けを外し、チェックアウトとマーカーを再作成（＝復元済み）すると、削除系フィールドは消える。
+  // また、live と永続の重複マージで同じ sessionId の行が 1 件だけになることも確認する。
   it.each([undefined, 'organized'] as const)(
     'uses current snapshot lifecycle fields instead of stale live fields (%s)',
     async (view) => {
@@ -381,6 +405,9 @@ describe('worktree restoration preview metadata', () => {
     },
   );
 
+  // 【補足】organized ビューは永続一覧をキャッシュする（session-list.ts の persistedSessionListCache）。
+  // 2 回目の読み込みでサイドカー読み取りが「不確定」（WorktreeSessionReadInconclusiveError）になった場合、
+  // キャッシュ済みの削除済み情報は残しつつ canRestore だけを false にする（不確かなら復元させない）ことを確認する。
   it('keeps a cached removed record disabled when revalidation is inconclusive', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target);
@@ -412,6 +439,9 @@ describe('worktree restoration preview metadata', () => {
     expect(retained.worktree?.canRestore).toBe(false);
   });
 
+  // 【補足】サイドカーが壊れている（JSON が途中で切れている）場合と、本当に存在しない場合の扱いの違いを検証する。
+  // - 破損: 読み取り失敗として、削除済み情報は保持しつつ canRestore=false。
+  // - 不在: worktree 情報そのものを行から取り除く。
   it('preserves an invalid removed binding but clears it for genuine absence', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target);
@@ -442,10 +472,14 @@ describe('worktree restoration preview metadata', () => {
     expect((await load()).worktree).toBeUndefined();
   });
 
+  // 【補足】enrichWorktreeSidecars() の「座標を更新するのはいつか」という規則（通常は走査時の値を保持、
+  // 削除済み→復元直後だけ更新）を 2 つのケースで検証する。
   it('preserves a non-removed scan snapshot across concurrent sidecar writes while refreshing a restored entry', async () => {
     const target = makeRetentionRepo(root, 'primary');
 
     // 1. A non-removed scan snapshot must not be torn by a concurrent sidecar write.
+    // 1. 削除済みでない走査スナップショットは、並行するサイドカー書き込みによって中途半端に書き換わってはならない。
+    // 【補足】enrich 前にサイドカーの slug/branch を変えても、行の worktree は走査時の値（before-*）のまま残ることを確認する。
     const live = await makeRetainedSession(target, {
       slug: 'before-sidecar-write',
     });
@@ -471,6 +505,7 @@ describe('worktree restoration preview metadata', () => {
     );
 
     // 2. A cached removed entry that has just been restored to detached HEAD refreshes branch and clears removal fields.
+    // 2. キャッシュ上は削除済みだったエントリが detached HEAD として復元された直後は、branch を更新（'' に）し、削除系フィールドを消す。
     const restored = await makeRetainedSession(target, {
       slug: 'restored-detached-refresh',
     });
@@ -499,6 +534,8 @@ describe('worktree restoration preview metadata', () => {
     expect(restoredMap.get(restored.id)!.worktree?.canRestore).toBeUndefined();
   });
 
+  // 【補足】enrichWorktreeSidecars() の第 5 引数 isSessionRetirementFenced が true を返すセッション（退役処理中）は、
+  // スナップショットが揃っていても canRestore=false になることを確認する（第 4 引数 AbortSignal は undefined）。
   it('sets canRestore to false when a retained session is fenced for retirement', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target, { slug: 'retired-preview' });
@@ -518,6 +555,12 @@ describe('worktree restoration preview metadata', () => {
     expect(map.get(record.id)!.worktree?.canRestore).toBe(false);
   });
 
+  // 【補足】アンアーカイブ（archived → active への移動）が途中で中断し、スナップショットの tar.gz とメタ JSON が
+  // ハードリンクで両ディレクトリに存在する（nlink === 2）状態を fs.linkSync で再現する。
+  // 1. 退役台帳が正常なら、この中断状態は収束可能と判断され canRestore=true。プレビューは双子ファイルを消さない（読み取り専用）。
+  // 2. 退役台帳の読み取りが例外を投げる（破損）場合、一覧では canRestore=false（fail closed）。
+  // 3. 全文検索（searchWorkspaceSessionsForResponse）経由でも、isBridgeSessionRetirementFenced() を渡せば同様に false。
+  // mergeLive: false は稼働中セッションとのマージを省き、永続側だけを検証するための指定。
   it('keeps canRestore true for an interrupted unarchive twin (nlink === 2) and fails closed on corrupt retirement ledger in list/search', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target, {
@@ -561,6 +604,7 @@ describe('worktree restoration preview metadata', () => {
     const openRow = openListed.sessions.find((s) => s.sessionId === record.id);
     expect(openRow?.worktree?.canRestore).toBe(true);
     // Preview must remain strictly read-only (twins untouched on disk).
+    // プレビューは厳密に読み取り専用でなければならない（ディスク上の双子ファイルには触れない）。
     expect(fs.existsSync(path.join(archivedDir, record.archiveKey))).toBe(true);
 
     const corruptLedgerBridge = {
@@ -587,6 +631,7 @@ describe('worktree restoration preview metadata', () => {
         ?.canRestore,
     ).toBe(false);
 
+    // 【補足】検索でヒットさせるため、会話記録（JSONL）を検索語を含むユーザーメッセージ 1 行で上書きする。
     fs.writeFileSync(
       record.transcriptPath,
       JSON.stringify({
@@ -624,6 +669,9 @@ describe('worktree restoration preview metadata', () => {
     expect(searchRow?.session.worktree?.canRestore).toBe(false);
   });
 
+  // 【補足】旧形式の大文字 UUID のセッション ID でも、退役台帳は小文字に正規化した ID で引かれる。
+  // isBridgeSessionRetirementFenced() が生の ID と正規化後の ID の両方を確認するので、
+  // 小文字キーにしか応答しないブリッジでもフェンスが効き canRestore=false になることを確認する。
   it('fences an uppercase legacy UUID session in list preview when retirement lookup only matches lowercase', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const upperId = '550E8400-E29B-41D4-A716-446655440901';
@@ -655,6 +703,7 @@ describe('worktree restoration preview metadata', () => {
     ).toBe(true);
 
     // Bridge answers ONLY the normalized lowercase key, never the raw uppercase key.
+    // このブリッジは正規化済みの小文字キーにだけ応答し、生の大文字キーには決して応答しない。
     const lowercaseOnlyBridge = {
       listSessions: () => [],
       getSessionRetirement: (candidateId: string) =>
@@ -686,6 +735,8 @@ describe('worktree restoration preview metadata', () => {
     ).toBe(false);
   });
 
+  // 【補足】中断したアンアーカイブの双子状態でも、スナップショットのメタ JSON の slug がサイドカーと食い違っていれば
+  // 収束可能とは見なさず canRestore=false にすることを確認する（別 worktree のスナップショットを誤って使わないため）。
   it('rejects an interrupted unarchive twin in list preview when snapshot metadata slug does not match', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target, {
@@ -733,6 +784,8 @@ describe('worktree restoration preview metadata', () => {
     ).toBe(false);
   });
 
+  // 【補足】複数の削除済みレコードがあっても、ランタイムのルート（Git の top-level）の取得は 1 回だけであることを
+  // GitWorktreeService.prototype.getRepoTopLevel へのスパイで確認する（enrichWorktreeSidecars() 内の遅延キャッシュの検証）。
   it('attests the selected runtime root once for multiple preview records', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const first = await removedRecord(target);
@@ -751,11 +804,13 @@ describe('worktree restoration preview metadata', () => {
     expect(map.get(second.id)!.worktree?.canRestore).toBe(true);
   });
 
+  // 【補足】2 段階で canRestore=false になるケースを検証する: 座標（worktreePath）の不一致と、アーカイブ済みセッション。
   it('does not advertise canRestore for archived sessions or mismatched coordinates', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const record = await removedRecord(target);
 
     // Mismatched managed coordinates with an existing binding must not be restorable.
+    // 結び付けが存在していても、管理下の座標が一致しなければ復元可能としてはならない。
     await writeWorktreeSession(record.sidecarPath, {
       ...record.sidecar,
       worktreePath: path.join(
@@ -769,6 +824,8 @@ describe('worktree restoration preview metadata', () => {
     expect(mismatchedMap.get(record.id)!.worktree?.canRestore).toBe(false);
 
     // Archived sessions require unarchiving before restoration.
+    // アーカイブ済みセッションは、復元の前にアンアーカイブが必要。
+    // 【補足】サイドカーとスナップショット一式をアーカイブ側ディレクトリへ移動し、archiveState='archived' で enrich する。
     await writeWorktreeSession(record.sidecarPath, {
       ...record.sidecar,
       worktreeRemoved: { archiveKey: record.archiveKey },
@@ -799,6 +856,8 @@ describe('worktree restoration preview metadata', () => {
     expect(archivedMap.get(record.id)!.worktree?.canRestore).toBe(false);
   });
 
+  // 【補足】organized ビューのキャッシュに worktree 情報が載った後で、チェックアウト内のマーカーが別セッションの ID に
+  // 書き換わった（チェックアウトを他者が取得した）場合、次の読み込みで worktree 情報が取り除かれることを確認する。
   it('removes a cached projection when its current marker has a new owner', async () => {
     const target = makeRetentionRepo(root, 'primary');
     const session = await makeRetainedSession(target, {

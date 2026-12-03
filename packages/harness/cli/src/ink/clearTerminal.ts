@@ -15,6 +15,12 @@
 // スクロール履歴も含めて各 OS の端末を消去する。
 // 履歴を消す ESC[3J に対応した端末を判定する。
 
+// 【補足】このファイルの役割: 端末画面を消去するための ANSI エスケープシーケンス（文字列）を作る。
+// 実際に書き込むのは terminal.ts で、描画差分（patch）の type が 'clearTerminal' なら getClearTerminalSequence()、
+// 'eraseViewport' なら getEraseViewportSequence(rows) の結果を出力バッファーに足す。
+// 主なシーケンス: ESC[2J=画面消去、ESC[3J=スクロールバック（画面外に流れた履歴）消去、ESC[H=カーソルを左上へ、
+// ESC[2K=行消去。古い Windows コンソールは ESC[3J を解釈できないため、環境変数で端末の種類を判定して切り替える。
+
 import {
   CURSOR_HOME,
   csi,
@@ -29,6 +35,7 @@ import { LINK_END } from './termio/osc.js';
 // 従来の Windows でカーソルを原点に移す HVP（水平・垂直位置）。
 const CURSOR_HOME_WINDOWS = csi(0, 'f');
 
+// 【補足】WT_SESSION は Windows Terminal が子プロセスに設定する環境変数。
 function isWindowsTerminal(): boolean {
   return process.platform === 'win32' && !!process.env['WT_SESSION'];
 }
@@ -98,6 +105,9 @@ export function getClearTerminalSequence(): string {
  */
 // 端末のスクロール履歴で各行の対応を変えず、表示中の範囲だけを消す。
 // 下端で新たな履歴行を作らないよう、カーソル移動には LF ではなく CUD を使う。
+// 【補足】手順: ハイパーリンク終端（LINK_END）と属性リセット（ESC[0m）で装飾状態を戻し、左上へ移動
+// → rows 行分「行消去 → 1 行下へ（CUD = ESC[1B）」を繰り返す → 最後に再び左上へ戻る。
+// LF（改行）だと最下行で画面がスクロールして履歴行が増えてしまうため、スクロールを起こさない CUD を使う。
 export function getEraseViewportSequence(rows: number): string {
   const viewportRows = Math.max(0, Math.floor(rows));
   let sequence = LINK_END + '\x1b[0m' + CURSOR_HOME;
@@ -117,4 +127,6 @@ export function getEraseViewportSequence(rows: number): string {
  */
 // 端末画面を消去する。
 // 対応する端末ではスクロール履歴も消す。
+// 【補足】モジュール読み込み時に 1 回だけ評価した定数。実行中に環境が変わらない前提で、
+// 呼び出し側は関数を呼ばずに文字列として使える。
 export const clearTerminal = getClearTerminalSequence();

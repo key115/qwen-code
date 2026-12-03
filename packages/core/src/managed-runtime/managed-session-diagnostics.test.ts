@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./managed-session-diagnostics.ts の ManagedSessionDiagnostics が
+// ジャーナル（イベント列）とリソースからモデル利用統計を復元する restore() と、
+// ターン完了時の代替公開 publishTurnFallback() / 明示的な publish() の挙動をテストする。
+// 主な検証観点:
+// - 旧形式の履歴（legacy_history）や未完了の試行・ターン（unclosed_*）を gap として正しく記録するか
+// - 統計スナップショットの読み込みを同時 8 件に制限しつつ、最大 revision を採用するか
+// - 同じ revision で内容が食い違うなどの不整合を検出して例外にするか
+// 実際の ManagedSession は使わず、authority / resources を最小限に模したフェイクで動かす。
+
 import { createHash, randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ManagedSession } from './managed-session-assembly.js';
@@ -16,11 +25,26 @@ import {
 } from './managed-model-statistics.js';
 import { uiTelemetryService } from '../telemetry/uiTelemetry.js';
 
+// 【補足】uiTelemetryService はプロセス全体で共有されるシングルトンなので、テストごとに
+// 作った sessionId の出力トークン集計を afterEach で破棄し、テスト間の干渉を防ぐ。
+// `splice(0)` は配列を空にしつつ取り出した要素を返す書き方。
 const sessionIds: string[] = [];
 afterEach(() => {
   sessionIds.splice(0).forEach((id) => uiTelemetryService.resetSession(id));
 });
 
+// 【補足】テスト用の偽 Session と診断インスタンスを作る。
+//   1. bytes: リソース ID → 内容 のインメモリのリソースストア。resource() で JSON を保存し、
+//      SHA-256 ダイジェスト付きの永続参照（DurableRef）を返す。
+//   2. revisions の各値について、その revision の統計スナップショット（出力トークン = revision×10、
+//      予算 promptId = `turn-<revision>`）を作って保存する。
+//   3. maintenance=false: 各スナップショットを usageRef に持つ turn.settled イベントを作る。
+//      maintenance=true: スナップショットを modelStatsRef に持つ history_maintenance v2 レコード
+//      （carrier）を作り、それを指す domain.committed イベントにする。さらに先頭イベントを重複させ、
+//      同じ carrier が 1 回しか読まれない（ダイジェストで重複排除される）ことを後で確認できるようにする。
+//   4. read / publish は vi.fn() のモックで、呼び出し回数・引数を検証できる。
+//   5. `as unknown as ManagedSession` で、restore() が使う最小限のメンバーだけを持つ
+//      オブジェクトを ManagedSession 型として扱う（テスト用の型キャスト）。
 function fixture(revisions: number[], maintenance = false) {
   const sessionId = randomUUID();
   sessionIds.push(sessionId);
@@ -147,6 +171,13 @@ function fixture(revisions: number[], maintenance = false) {
 }
 
 describe('Managed diagnostic restore', () => {
+  // 【補足】統計スナップショットが 1 件も無いジャーナルで、モデル履歴（message.committed）だけから
+  // 旧形式かどうかを推定するテスト。各行は [role, clientSkills, interrupted, 期待 gap]:
+  // - user メッセージは判定に使わない（gap なし）
+  // - assistant メッセージに clientInitiatedSkills マーカーが無ければ legacy_history
+  //   （マーカー付きはクライアント起動の Skill の足場なので旧履歴ではない）
+  // - started のまま終わっていない model.attempt があれば unclosed_model_attempt
+  // gap が無ければ dirty にならず publishTurnFallback は何も公開しない。
   it.each([
     ['user', false, false, []],
     ['user', false, true, ['unclosed_model_attempt']],
@@ -184,6 +215,8 @@ describe('Managed diagnostic restore', () => {
     },
   );
 
+  // 【補足】マーカー付き assistant メッセージの後にマーカー無しのものが続く場合、最初の 1 件で
+  // 判定を打ち切らずに後続も調べ、legacy_history を検出することを確認する。
   it('does not let client Skill scaffolding hide later legacy model history', async () => {
     const state = fixture([]);
     for (const clientSkills of [true, false]) {
@@ -202,6 +235,9 @@ describe('Managed diagnostic restore', () => {
     expect(saved.statistics.coverage.gaps).toEqual(['legacy_history']);
   });
 
+  // 【補足】大きなメッセージは managed-message-chunks（部分リソースの一覧）として保存される。
+  // その場合も readManagedMessageBody で本体を組み立ててマーカーを読み取れること
+  // （= legacy と誤判定せず、何も公開しない）を確認する。
   it('recognizes the client Skill marker in a chunked assistant record', async () => {
     const state = fixture([]);
     const part = state.resource('managed-message-part', {
@@ -220,6 +256,10 @@ describe('Managed diagnostic restore', () => {
     expect(state.publish).not.toHaveBeenCalled();
   });
 
+  // 【補足】(1) usageRef が null の abandoned（放棄）試行は旧形式とはみなさない。
+  // (2) 保存済みスナップショットに既にあった gap（unclosed_model_attempt）は復元後も消えない。
+  // スナップショットの内容を書き換えたので、参照の byteLength / digest も更新して整合させている。
+  // requests.total=1 はスナップショットに記録済みの 1 回の観測がそのまま引き継がれたことを示す。
   it('does not classify null abandoned usage as legacy or clear earlier recovery gaps', async () => {
     const state = fixture([1]);
     const ref = state.refs[0];
@@ -257,6 +297,10 @@ describe('Managed diagnostic restore', () => {
     expect(saved.statistics.totals.requests.total).toBe(1);
   });
 
+  // 【補足】旧形式の usage リソース（kind=managed-hosted-model-usage）だけがある場合、
+  // 各モデルの candidates（出力トークン）を合計した値（27 + 11.25 = 38.25、小数も切り捨てない）を
+  // uiTelemetryService の基準値と公開スナップショットの rawOutputTokensTotal に引き継ぐ。
+  // 新形式の観測は無いので requests.total は 0、gap は legacy_history。
   it('retains fractional legacy raw output when enabling diagnostics', async () => {
     const state = fixture([1]);
     const ref = { ...state.refs[0], kind: 'managed-hosted-model-usage' };
@@ -291,6 +335,13 @@ describe('Managed diagnostic restore', () => {
     expect(saved.statistics.totals.requests.total).toBe(0);
   });
 
+  // 【補足】コールドスタート（プロセス再起動後）で復元した予算（budget）を、どのターンの
+  // フォールバック公開に添付するかを検証する。保存済み budget は turn-3 / 当該 Session のもの。
+  // - matching: 公開対象のターンも turn-3 → budget を添付
+  // - different-turn: turn-3 は settled 済みで別ターン（interrupted-turn）が中断 → 添付しない
+  // - foreign-session: budget の sessionId が別 Session → 添付しない
+  // いずれの場合も getBudget() 自体は復元した値を返し、統計本体（totals・出力トークン 30）は
+  // 引き継がれ、revision は 3 → 4 に進む。未完了ターン・未完了試行の gap も付く。
   it.each(['matching', 'different-turn', 'foreign-session'] as const)(
     'keeps a cold-restored fallback budget only for its %s owner',
     async (owner) => {
@@ -346,6 +397,15 @@ describe('Managed diagnostic restore', () => {
     },
   );
 
+  // 【補足】リソース読み込みの同時実行数が 8 に制限されること、および最大 revision（17）の
+  // スナップショットが採用されることを検証する。revision は [17, 1..16] の 17 件で、最大値を
+  // 先頭に置いて「後から読んだ小さい revision で上書きされない」ことも確かめている。
+  // 仕組み: read のモックは Promise を保留して pending に積み、テスト側のループが
+  // setImmediate でイベントループを 1 周させるたびに溜まった分（= 1 波）をまとめて解決する。
+  // 波の大きさが [8, 8, 1] なら 8 件ずつのバッチ処理になっている。maintenance=true では
+  // carrier（17 件、重複イベントは 1 回だけ読む）→ スナップショット（17 件）の 2 段なので
+  // [8, 8, 1, 8, 8, 1] で計 34 回。解決順を reverse() して完了順に依存しないことも確認する。
+  // 公開後の snapshotRevision は 17 + 1 = 18、出力トークンは 17×10 = 170。
   it.each([false, true])(
     'bounds concurrent reads and keeps the highest revision when maintenance=%s',
     async (maintenance) => {
@@ -397,6 +457,13 @@ describe('Managed diagnostic restore', () => {
     },
   );
 
+  // 【補足】revision 1..8 を読んだ後、2 回目の波で遅れて届く 9 件目（revision 1 の別リソース）が
+  // 壊れている場合、既により高い revision を得ていても復元全体が失敗することを確認する
+  // （「古いから無視」ではなく不整合として扱う）:
+  // - read: リソース読み込み自体が失敗 → その例外がそのまま伝播
+  // - json: 内容が不正な JSON → 'record is not valid JSON.'
+  // - revision: 同じ revision 1 なのに内容が異なる → 'Conflicting model statistics revision.'
+  // 失敗時は何も公開されない。
   it.each(['read', 'json', 'revision'] as const)(
     'rejects a late older resource with a %s failure after restoring a higher revision',
     async (failure) => {

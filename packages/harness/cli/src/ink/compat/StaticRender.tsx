@@ -11,6 +11,10 @@
 import { type ReactNode } from 'react';
 import { type Styles } from '../styles.js';
 
+// 【補足】このファイルの役割: 元の Ink にある <StaticRender> コンポーネントの互換版（shim）。
+// ink/index.ts から公開され、src/ui/components/shared/VirtualizedList.tsx などが使う。
+// 実体は幅を固定した縦並びの <ink-box>（Ink の内部要素。ブラウザーの div に相当）で子要素を包むだけ。
+
 export type Props = {
   /**
    * Content to render inside the static render zone.
@@ -41,6 +45,8 @@ export type Props = {
 // Ink の StaticRender の互換実装。
 // 元のコンポーネントは更新中の領域の上に固定幅の静的出力欄を持つが、このエンジンには同じ領域がない。
 // 代わりに width で指定した幅の縦方向のフレックスボックス内に子を描き、一般的な静的コンテンツで同等の配置にする。
+// 【補足】style を後ろに展開（スプレッド構文 ...style）しているので、呼び出し側の style が
+// flexDirection や width を上書きできる。
 export function StaticRender({ children, width, style }: Props): ReactNode {
   return (
     <ink-box style={{ flexDirection: 'column', width, ...style }}>

@@ -8,10 +8,16 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: キーボード入力を受け取る React フック useInput を提供する（Ink 標準 API）。
+// 入力の流れ: stdin（raw モード）→ parse-keypress.ts がキー列を解析 → components/App.tsx が InputEvent を作り
+// internal_eventEmitter.emit('input', event) → ここで登録したリスナー handleData → 利用側の inputHandler。
+// index.ts から `useInput` として再エクスポートされ、ui/components/InputPrompt.tsx など多数の UI が使う。
+
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import type { InputEvent, Key } from '../events/input-event.js';
 import useStdin from './use-stdin.js';
 
+// 【補足】利用側のコールバック型。input は入力文字列、key は修飾キーや特殊キーのフラグ（key.ctrl, key.leftArrow など）。
 type Handler = (input: string, key: Key, event: InputEvent) => void;
 
 type Options = {
@@ -27,6 +33,9 @@ type Options = {
   isActive?: boolean;
 };
 
+// 【補足】参照（関数の同一性）は常に同じだが、呼ぶと最新の callback を実行する関数を返す補助フック。
+// ジェネリクス `<TArgs extends unknown[], TResult>` で引数・戻り値の型をそのまま引き継ぐ
+// （`...args: TArgs` は可変長引数の型をタプルとして受け取る書き方）。
 function useEventCallback<TArgs extends unknown[], TResult>(
   callback: (...args: TArgs) => TResult,
 ): (...args: TArgs) => TResult {
@@ -112,11 +121,15 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
     // so all listeners are already within a high-priority update context.
     // Ctrl+C で終了しない設定なら入力リスナーに処理させる。
     // App がイベントの発行時に discreteUpdates を呼ぶため、どのリスナーもすでに高優先度の更新内にある。
+    // 【補足】条件の意味: 「Ctrl+C ではない」または「Ctrl+C で自動終了しない設定」のときだけ利用側へ渡す。
+    // Ctrl+C かつ自動終了する設定なら、終了処理は App.tsx 側で行うのでここでは渡さない。
     if (!(input === 'c' && key.ctrl) || !internal_exitOnCtrlC) {
       inputHandler(input, key, event);
     }
   });
 
+  // 【補足】Node.js の EventEmitter に 'input' イベントのリスナーを登録し、アンマウント時に外す。
+  // `?.` はオプショナルチェーンで、internal_eventEmitter が undefined なら呼び出し自体をしない。
   useEffect(() => {
     internal_eventEmitter?.on('input', handleData);
 

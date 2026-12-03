@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: build-budget.ts が定義する `build-test`（/review がビルド・テストを実行する工程）の
+// 時間予算の定数どうしの関係を固定するテスト。値そのものではなく「シェルツールの上限 600 秒を超えない」
+// 「1 コマンドの期限は最も遅いスイート（401 秒）より長く全体予算より短い」といった不変条件を検証する。
+// 定数の利用先: packages/cli/src/commands/review/agent-prompt.ts、lib/agent-briefs.ts、lib/npm-toolchain.ts、base-tree.ts。
+// 最後のテストは agent-prompt.ts のソース文字列を直接読み、600000 という数値の直書きが無いことを確かめる。
+
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +22,7 @@ import {
   MAX_RESUME_CALLS,
 } from './build-budget.js';
 
+// 【補足】Java の static final 定数に相当する export const 群を対象にした、定数間の整合性テスト。
 describe('build-test budget constants', () => {
   it('keeps the whole-call budget inside the shell tool the brief welds on', () => {
     // The ceiling is not a policy choice: `run_shell_command` refuses
@@ -56,6 +63,8 @@ describe('build-test budget constants', () => {
     // 以前は予算のコメントとエージェントへの指示に「600秒」を別々に書き、両者の対応を説明文だけに頼っていた。
     const here = dirname(fileURLToPath(import.meta.url));
     const brief = readFileSync(join(here, '..', 'agent-prompt.ts'), 'utf8');
+    // 【補足】import.meta.url は ESM で「このモジュール自身の URL」を返す（CommonJS の __dirname の代替）。
+    // ここから 1 つ上の階層の agent-prompt.ts を読み、定数名を参照していて数値リテラルを書いていないことを確認する。
     expect(brief).toContain('SHELL_TOOL_MAX_TIMEOUT_MS');
     expect(brief).not.toContain('`timeout: 600000`');
   });

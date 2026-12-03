@@ -8,6 +8,15 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Ink のレイアウト用基本コンポーネント <Box> を定義する。
+// 次行の `/// <reference path>`（トリプルスラッシュ指令）は、JSX の独自要素 'ink-box' の型を宣言した
+// ../types.d.ts をコンパイラーに読み込ませるためのもの。
+// <Box> 自体は props を整えて 'ink-box' ホスト要素を返すだけで、実際のレイアウト計算は
+// reconciler.ts（React → DOM ノード変換）と dom.ts / Yoga レイアウトエンジン、描画は
+// render-node-to-output.ts が行う。
+// 【補足】関数本体は React Compiler の出力形式（`_c(46)` で作ったキャッシュ配列 `$` に前回の
+// 入力と結果を保存し、入力が同じなら前回の JSX を再利用する自動メモ化）になっている。
+// 手書きの useMemo の代わりで、`t0`〜`t20` は props の分割代入をコンパイラーが展開した一時変数。
 /// <reference path="../types.d.ts" />
 import { c as _c } from 'react/compiler-runtime';
 import { type Ref } from 'react';
@@ -18,6 +27,10 @@ import type { FocusEvent } from '../events/focus-event.js';
 import type { KeyboardEvent } from '../events/keyboard-event.js';
 import type { Styles } from '../styles.js';
 import * as warn from '../warn.js';
+// 【補足】`Except<Styles, 'textWrap'>`（type-fest）は Styles 型から textWrap を除いた型、`&` は
+// 交差型（intersection type）で、両方のプロパティを併せ持つ型になる。
+// つまり Box の props = レイアウト用スタイル（margin/padding/flex 等） + イベントハンドラー等。
+// textWrap はテキスト専用なので <Text> 側（Text.tsx）にだけある。
 export type Props = Except<Styles, 'textWrap'> & {
   ref?: Ref<DOMElement>;
   /**
@@ -150,6 +163,9 @@ function Box(t0: any) {
     scrollTop = t19;
     stickyScroll = t20;
     style = t18;
+    // 【補足】既定値の適用: flexWrap='nowrap'、flexDirection='row'、flexGrow=0、flexShrink=1
+    // （CSS の flexbox と同じ既定値）。続く warn.ifNotInteger() は、端末は整数セル単位でしか
+    // 描けないため、margin/padding/gap に小数が渡されたら開発時に警告する。
     flexWrap = t2 === undefined ? 'nowrap' : t2;
     flexDirection = t3 === undefined ? 'row' : t3;
     flexGrow = t4 === undefined ? 0 : t4;
@@ -214,6 +230,8 @@ function Box(t0: any) {
     scrollTop = $[42];
     stickyScroll = $[43];
   }
+  // 【補足】overflowX / overflowY が個別指定されていなければ overflow の値、それも無ければ
+  // 'visible' を使う。ここで作った t3 が 'ink-box' の style になる。
   const t1 = style.overflowX ?? style.overflow ?? 'visible';
   const t2 = style.overflowY ?? style.overflow ?? 'visible';
   let t3;

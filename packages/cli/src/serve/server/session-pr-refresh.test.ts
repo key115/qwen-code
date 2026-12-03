@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: session-pr-refresh.ts（セッションにバインドされた PR / Aone MR の状態と
+// 「PR が閉じる Issue」のスナップショットを定期更新するデーモン巡回）のユニットテスト。
+// - resolveSessionPrRefreshIntervalMs(): 環境変数 QWEN_SESSION_PR_REFRESH_MINUTES の解釈。
+// - refreshWorkspaceSessionPrStates(): 1 ワークスペース分の 1 回の巡回（GitHub 経路と Aone 経路）。
+// - startSessionPrRefreshTimer(): 定期タイマー本体と、PR 状態ウォッチ（pr-watch-*.ts）の観測／配信ドレイン。
+// GitHub への問い合わせ（fetchGitHubPullRequests / fetchGitHubPullRequestIssues）はモックし、
+// サイドカーファイル（セッションごとの PR バインド JSON）やトランスクリプトは一時ディレクトリに実ファイルで作る。
+// 本体は serve/run-qwen-serve.ts から動的 import で起動される。
 import { execSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -63,6 +71,14 @@ import {
 // vitest truncates the case before the last wait reports its own assertion.
 // An idle host keeps vi.waitFor's 1s default; a saturated one gets the
 // contended budget.
+//
+// 日本語
+// 上記のタイマー上限は（ホスト負荷から）導出された値なので、その中で行う待機も導出値にしなければならない:
+// 高速ホスト用の 15 秒の上限に、ハードコードした 10 秒 + 10 秒 + 30 秒の待機連鎖は収まらず、最後の待機が
+// 自身のアサーション結果を報告する前に vitest がテストケースを打ち切ってしまう。アイドルなホストでは
+// vi.waitFor の既定 1 秒のまま、高負荷のホストでは競合時の予算を与える。
+// 【補足】slowHostBudgetMs(通常値, 高負荷時の値) は test-utils/slow-test-host.ts の関数で、
+// CI などの遅いホストかどうかで待機時間を切り替える。
 const OBSERVE_WAIT_MS = slowHostBudgetMs(1_000, 10_000);
 const SETTLE_WAIT_MS = slowHostBudgetMs(1_000, 30_000);
 
@@ -71,6 +87,13 @@ const SETTLE_WAIT_MS = slowHostBudgetMs(1_000, 30_000);
 // fake-timer case `setTimeout` is the faked one. Vitest fakes `setImmediate`
 // as well (it excludes only nextTick/queueMicrotask), so the setImmediate
 // settle idiom used by the real-timer cases below cannot serve here.
+//
+// 日本語
+// フェイクタイマーを導入するケースより前、モジュール読み込み時に取得しておく: 回転ループは更新処理の
+// 後半（tail）に「実際の」経過時間を与える必要があるが、フェイクタイマーのケース内では `setTimeout`
+// はフェイク化されたものになっている。Vitest は `setImmediate` もフェイク化する（除外されるのは
+// nextTick と queueMicrotask だけ）ため、下の実タイマーのケースで使う setImmediate による待ち合わせの
+// 慣用句はここでは使えない。
 const realSetTimeout = globalThis.setTimeout;
 
 // dispose() stops the next tick but does not await the sweep already in
@@ -78,6 +101,12 @@ const realSetTimeout = globalThis.setTimeout;
 // walks it — recursive rm then fails with ENOTEMPTY when a file lands between
 // its readdir and rmdir. Retry so cleanup waits the writer out instead of
 // failing a test that already passed.
+//
+// 日本語
+// dispose() は次の tick を止めるが、すでに実行中の巡回を await しない。そのため後片付けが一時ディレクトリを
+// 走査している間も巡回がその下に書き込んでいる可能性があり、readdir と rmdir の間にファイルが作られると
+// 再帰的な rm が ENOTEMPTY で失敗する。リトライさせて、後片付けが書き込み側の完了を待つようにし、
+// すでに合格したテストを失敗させないようにする。
 const removeTempTree = (dir: string) =>
   fsp.rm(dir, {
     recursive: true,
@@ -93,6 +122,15 @@ const removeTempTree = (dir: string) =>
 // assertion for a host artifact. A single attempt with headroom keeps the
 // assertion reading "resolution succeeded" instead of "the second attempt
 // succeeded".
+//
+// 日本語
+// 委譲型のスパイ: Aone のテストは実際のリポジトリを用意するので、リポジトリ解決は本当に実行されなければ
+// ならない — スパイは巡回ごとのコスト（呼び出し回数）を観測できるようにするだけ。プローブの予算はテスト向けに
+// 余裕を持たせる: 高負荷ホストでは本番の子プロセス起動がタイムアウトし、解決結果が undefined に劣化して、
+// テストケースの値のアサーションがホスト起因の現象と入れ替わってしまう。余裕を持った 1 回の試行にすることで、
+// アサーションが「2 回目の試行で成功した」ではなく「解決が成功した」ことを意味するようにする。
+// 【補足】vi.hoisted() は vi.mock() のファクトリ（モジュール読み込み時に巻き上げて実行される）から参照できる
+// 値を作るための仕組み。通常の const はファクトリ実行時点ではまだ初期化されていない。
 const aoneMocks = vi.hoisted(() => ({
   resolveAoneWorkspaceRepo: vi.fn(),
 }));
@@ -103,6 +141,9 @@ vi.mock('./aone-mrs.js', async (importOriginal) => {
       // Derived, not copied: a hand-written literal would drop below the
       // production budget if GIT_ORIGIN_TIMEOUT_MS ever rose, and resolution
       // would degrade to undefined again on a saturated host.
+      // 日本語
+      // コピーではなく導出値にする: 手書きの数値リテラルだと、GIT_ORIGIN_TIMEOUT_MS が将来上がったときに
+      // 本番の予算を下回り、高負荷ホストで解決結果がまた undefined に劣化してしまうため。
       actual.resolveAoneWorkspaceRepo(
         cwd,
         env,
@@ -115,12 +156,17 @@ vi.mock('./aone-mrs.js', async (importOriginal) => {
   };
 });
 
+// 【補足】core の実装はそのまま使い、`gh` CLI を呼ぶ 2 つの関数だけをモックに差し替える
+// （PR 一覧の取得と、PR が閉じる Issue の取得）。各テストが mockResolvedValue で応答を指定する。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@qwen-code/qwen-code-core')>()),
   fetchGitHubPullRequests: vi.fn(),
   fetchGitHubPullRequestIssues: vi.fn(),
 }));
 
+// 【補足】node:fs/promises の readFile を「既定では本物に委譲する」モックに差し替える。
+// 特定のテストだけ mockImplementation で割り込み、サイドカーの N 回目の読み込み直後に削除や
+// 世代クローズなどの競合を起こすために使う。afterEach で本物の実装に戻す。
 const fsMocks = vi.hoisted(() => ({
   readFile: vi.fn<typeof import('node:fs/promises').readFile>(),
   realReadFile: undefined as
@@ -140,6 +186,8 @@ const fetchGitHubPullRequestIssuesMock = vi.mocked(
   fetchGitHubPullRequestIssues,
 );
 
+// 【補足】テスト用ファクトリ群: closingIssue() は PR が閉じる Issue 1 件、prIssues() は
+// fetchGitHubPullRequestIssues の成功応答（PR 番号 → Issue 一覧の Map）、pr() は PR 一覧の 1 件を作る。
 function closingIssue(number: number, state: 'open' | 'completed' = 'open') {
   return { number, url: `https://github.com/o/r/issues/${number}`, state };
 }
@@ -176,6 +224,8 @@ function pr(number: number, state: string) {
   };
 }
 
+// 【補足】環境変数 QWEN_SESSION_PR_REFRESH_MINUTES → 更新間隔（ms）の変換を検証する。
+// 既定 5 分、0 で無効化（undefined）、空白・不正値・1 分未満・32 ビットタイマー上限超えは既定値に戻る。
 describe('resolveSessionPrRefreshIntervalMs', () => {
   it('defaults to five minutes', () => {
     expect(resolveSessionPrRefreshIntervalMs({})).toBe(300_000);
@@ -231,6 +281,10 @@ describe('resolveSessionPrRefreshIntervalMs', () => {
   it('falls back to the default when the converted ms overflows the 32-bit timer max', () => {
     // setInterval clamps out-of-range delays to 1 ms; without the fallback a
     // "monthly" interval would become a continuous sweep hot loop.
+    // 日本語
+    // setInterval は範囲外の遅延を 1 ms に切り詰める。このフォールバックがないと「月 1 回」のつもりの間隔が
+    // 連続した巡回の高速ループになってしまう。
+    // 【補足】2^31-1 ms ≒ 35791.39 分。35791 分は上限内、35792 分は上限超えの境界値テスト。
     expect(
       resolveSessionPrRefreshIntervalMs({
         QWEN_SESSION_PR_REFRESH_MINUTES: '43200',
@@ -254,6 +308,10 @@ describe('resolveSessionPrRefreshIntervalMs', () => {
   });
 });
 
+// 【補足】1 回分の巡回（refreshWorkspaceSessionPrStates）を直接呼んで検証する。
+// beforeEach で一時ディレクトリにランタイム／ワークスペースを作り、WorkspaceRuntime を最小限の
+// 偽オブジェクト（`as unknown as` で型を強制）として組み立てる。bridge.markSessionCatalogChanged は
+// 「セッションカタログが変わった」通知で、サイドバー再取得のトリガーになるためスパイで呼び出しを確認する。
 describe('refreshWorkspaceSessionPrStates', () => {
   let runtimeDir: string;
   let workspaceCwd: string;
@@ -295,6 +353,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     await fsp.rm(workspaceCwd, { recursive: true, force: true });
   });
 
+  // 【補足】セッションのトランスクリプト（chats/<id>.jsonl）を 1 行だけ書いて「存在するセッション」を作る。
+  // 先頭行の cwd は、巡回がそのセッションをこのワークスペースの所属と判定する根拠になる
+  // （トランスクリプトが無い場合の扱いは 'refreshes a sidecar written before ...' のケースを参照）。
   async function seedSession(sessionId: string): Promise<void> {
     const chatsDir = path.join(
       new Storage(workspaceCwd).getProjectDir(),
@@ -316,6 +377,8 @@ describe('refreshWorkspaceSessionPrStates', () => {
     );
   }
 
+  // 【補足】基本ケース: open のバインドが gh 一覧で merged と分かれば書き換えられ、createdAt は保持される。
+  // また gh 一覧が state=all / limit=500 / slim で呼ばれることも固定する。
   it('rewrites open bindings to merged, preserving createdAt', async () => {
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
@@ -351,11 +414,20 @@ describe('refreshWorkspaceSessionPrStates', () => {
   // to a flat 60s — never below the probe budget on an idle host, and never
   // below the 60s the autofix verification gate grants via --testTimeout
   // (a lower per-file ceiling would outrank that flag; see R4-1).
+  //
+  // 日本語
+  // 実際の git による origin プローブは上記のテスト向けの余裕ある予算（GIT_ORIGIN_TIMEOUT_MS * 3 = 15 秒）
+  // で動く。この上限は、プローブ + 用意した git 操作 + 更新処理の後半を、高負荷ホストでもレーンの予算内に
+  // 収めるためのもの。値は一律 60 秒に引き上げている — アイドルなホストでもプローブ予算を下回らず、
+  // 自動修正の検証ゲートが --testTimeout で与える 60 秒も下回らない（ファイル単位の上限の方が低いと、
+  // そのフラグより優先されてしまう。R4-1 参照）。
   const AONE_CEILING_MS = 60_000;
   describe('on an Aone workspace', { timeout: AONE_CEILING_MS }, () => {
     const AONE_URL =
       'https://code.alibaba-inc.com/jspt/agentic_coding/codereview/26430560';
 
+    // 【補足】Aone（Alibaba 社内のコードホスティング）ワークスペースとして判定させるため、実際に git init し
+    // origin を gitlab.alibaba-inc.com に向ける。Aone 経路では gh ではなく a1 CLI の `mr view` で状態を取る。
     beforeEach(() => {
       execSync('git init', { cwd: workspaceCwd, stdio: 'pipe' });
       execSync(
@@ -364,6 +436,8 @@ describe('refreshWorkspaceSessionPrStates', () => {
       );
     });
 
+    // 【補足】a1 バックエンドの偽物。既定では view() が常に merged を返す。overrides で差し替え可能。
+    // `Partial<T>` は T の全プロパティを省略可能にした型（Java の Builder 的な部分上書きに相当）。
     function fakeAoneBackend(
       overrides: Partial<AoneMrBackend> = {},
     ): AoneMrBackend {
@@ -377,6 +451,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
       };
     }
 
+    // 【補足】Aone 経路の基本: gh 一覧は呼ばれず、`mr view`（リポジトリパス, MR 番号）で状態を取得して書き換える。
     it('refreshes a binding state through mr view', async () => {
       await seedSession(SESSION_A);
       const prPath = sessionService.getPrSessionPathForArchiveState(
@@ -408,6 +483,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // Closing references are GitHub-only, so a merged Aone binding
       // would otherwise keep the workspace pending forever — one origin
       // resolution per sweep for nothing.
+      // 日本語
+      // Issue のクローズ参照は GitHub 専用なので、何もしなければ merged の Aone バインドはワークスペースを
+      // 永遠に「未確定」のままにし、巡回ごとに無意味な origin 解決を 1 回ずつ行うことになる。
+      // 【補足】そのため 1 回目に空の Issue スナップショット（[]）で収束させ、2 回目以降はコスト 0 になることを確認する。
       await seedSession(SESSION_A);
       const prPath = sessionService.getPrSessionPathForArchiveState(
         SESSION_A,
@@ -437,12 +516,16 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // No pending target at all: the sweep returns before it even
       // resolves the workspace repository (no `aoneConsumed`, no origin
       // spawn).
+      // 日本語
+      // 未確定の対象が 1 つもない: 巡回はワークスペースのリポジトリ解決よりも前に return する
+      // （`aoneConsumed` なし、origin 用の子プロセス起動なし）。
       expect(second).toEqual({ scanned: 1, updated: 0 });
       expect(backend.view).not.toHaveBeenCalled();
       expect(fetchGitHubPullRequestIssuesMock).not.toHaveBeenCalled();
       expect(aoneMocks.resolveAoneWorkspaceRepo).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】複数セッションが同じ MR をバインドしていても `mr view` は 1 回だけ（重複排除）で、結果は両方に反映される。
     it('dedupes one mr view across sessions binding the same MR', async () => {
       await seedSession(SESSION_A);
       await seedSession(SESSION_B);
@@ -477,6 +560,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // 'closed' stays in the pending set (only merged is terminal), so a
       // reopened MR's fresh 'open' must reach the sidecar — pinning the
       // view.state passthrough against a hardcoded-state mutation.
+      // 日本語
+      // 'closed' は未確定集合に残る（終端状態は merged だけ）ので、再オープンされた MR の新しい 'open' は
+      // サイドカーまで届かなければならない — view.state をそのまま反映していることを固定し、状態を
+      // ハードコードするような変更（ミューテーション）を検出する。
       await upsertSessionPr(prPath, {
         number: 26430560,
         url: AONE_URL,
@@ -516,6 +603,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
       });
 
       // consumed counts views STARTED (one was, and failed), not updates.
+      // 日本語
+      // consumed は更新数ではなく「開始した」view の数を数える（1 回開始して失敗した）。
+      // 【補足】a1 が 403 などで失敗してもバインドは書き換えず、そのまま次の巡回で再試行される。
       expect(result).toEqual({ scanned: 1, updated: 0, aoneConsumed: 1 });
       expect((await readSessionPrs(prPath))?.[0]?.state).toBeUndefined();
     });
@@ -524,6 +614,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // Spread AONE_MAX_MR_VIEW_CALLS_PER_RUN + 2 unique numbers over
       // several sessions (one sidecar caps at 10 entries) so the sweep
       // collects more pending numbers than the per-sweep view budget.
+      // 日本語
+      // AONE_MAX_MR_VIEW_CALLS_PER_RUN + 2 個の異なる番号を複数のセッションに分散させ（1 つのサイドカーは
+      // 最大 10 件）、巡回が 1 回あたりの view 予算より多い未確定番号を集めるようにする。
+      // 【補足】3 セッション × 9 件 = 27 件、上限 25 件。25 回で打ち切られることを検証する。
       const sessionIds = [SESSION_A, SESSION_B, SESSION_C];
       let number = 1;
       for (const sessionId of sessionIds) {
@@ -562,6 +656,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // Manual binding is platform-neutral: a foreign URL can never match
       // an attested detailUrl, so viewing its number (a global id — one
       // usually exists) would only burn a capped slot every sweep.
+      // 日本語
+      // 手動バインドはプラットフォームを問わない: 他所の URL は検証済み detailUrl とは決して一致しないので、
+      // その番号（グローバル ID なので大抵は何かが存在する）を view しても、巡回ごとに上限枠を 1 つ無駄に
+      // 消費するだけになる。
       await seedSession(SESSION_A);
       const prPath = sessionService.getPrSessionPathForArchiveState(
         SESSION_A,
@@ -594,6 +692,11 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // web-host detailUrl a1 attests, so viewing it would spend a capped
       // slot (and part of the sweep budget) on a state that can never land.
       // The filter excludes it entirely — no view, no wasted slot.
+      // 日本語
+      // 同一性チェックは書き込み経路の厳密な正規化後の一致と同じ判定でなければならない: GIT 側のホスト名で
+      // 書かれた detailUrl は、a1 が保証する Web 側ホストの detailUrl とは決して一致しないので、それを view
+      // すると反映されることのない状態のために上限枠（と巡回予算の一部）を浪費する。フィルタはこれを完全に
+      // 除外する — view もせず、枠も浪費しない。
       await seedSession(SESSION_A);
       const prPath = sessionService.getPrSessionPathForArchiveState(
         SESSION_A,
@@ -624,6 +727,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // would starve the tail; the timer rotates sweepStart per sweep.
       // View returns a NON-terminal state so nothing leaves the pending
       // set between the two sweeps.
+      // 日本語
+      // 恒常的に未確定な番号が上限より多いとき、固定の先頭部分だけを処理すると末尾が放置される（starvation）。
+      // タイマーは巡回ごとに sweepStart を回転させる。view は終端でない状態（open）を返すので、2 回の巡回の
+      // 間に未確定集合から抜けるものはない。
       const sessionIds = [SESSION_A, SESSION_B, SESSION_C];
       let number = 1;
       for (const sessionId of sessionIds) {
@@ -662,12 +769,18 @@ describe('refreshWorkspaceSessionPrStates', () => {
       expect(view).toHaveBeenCalledTimes(2 * AONE_MAX_MR_VIEW_CALLS_PER_RUN);
       // Two rotated windows cover all 27 numbers; a fixed prefix repeats
       // the first 25 and never reaches 26/27.
+      // 日本語
+      // 回転した 2 つのウィンドウで 27 個すべてを網羅する。固定の先頭部分だと最初の 25 個を繰り返し、
+      // 26/27 には決して届かない。
       expect(seen.size).toBe(27);
     });
 
     it('stops starting views once the aggregate sweep budget is spent', async () => {
       // Per-call timeouts bound one view; the aggregate budget bounds the
       // loop, or a hung a1 could stall the whole timer past its interval.
+      // 日本語
+      // 呼び出しごとのタイムアウトは 1 回の view を制限し、合計予算はループ全体を制限する。そうしないと、
+      // 応答しない a1 がタイマー全体を間隔を超えて停滞させかねない。
       await seedSession(SESSION_A);
       const prPath = sessionService.getPrSessionPathForArchiveState(
         SESSION_A,
@@ -681,6 +794,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
       }
       // Each view "hangs" for the full per-call timeout; the 60s budget
       // admits four of five before the loop stops starting new views.
+      // 日本語
+      // 各 view は呼び出しごとのタイムアウト分まるごと「ハング」したことにする。60 秒の予算では 5 個中 4 個が
+      // 許可され、その後ループは新しい view を開始しなくなる。
+      // 【補足】now オプションに偽の時計を渡し、view 1 回ごとに 20 秒進めることで実時間を使わずに予算超過を再現する。
       let clock = 0;
       const view = vi.fn(async (_repoPath: string, id: number) => {
         clock += 20_000;
@@ -707,6 +824,11 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // else the truncated tail falls in the gap between windows. Five
       // pending numbers, a clock advancing a full per-call timeout per view,
       // admit four; consumed must report 4, not the cap of 25.
+      // 日本語
+      // 合計予算の下では、タイマーは回転を固定の上限ではなく、ウィンドウが実際に「到達した」位置
+      // （aoneConsumed）だけ進めなければならない — さもないと打ち切られた末尾がウィンドウ間の隙間に落ちる。
+      // 未確定番号 5 個、view ごとに呼び出しタイムアウト分進む時計で 4 個が許可される。consumed は上限の 25
+      // ではなく 4 を報告しなければならない。
       await seedSession(SESSION_A);
       const prPath = sessionService.getPrSessionPathForArchiveState(
         SESSION_A,
@@ -744,6 +866,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // foreign-repo PR whose number collides with this workspace's own; the
     // workspace's same-numbered PR state must not leak onto it (a wrong
     // 'merged' would also be permanent — merged entries leave the sweep).
+    // 日本語
+    // メタデータ route は任意の http(s) の pr.url を受け付けるので、クライアントはこのワークスペース自身の
+    // PR と番号が衝突する他リポジトリの PR をバインドできる。ワークスペース側の同じ番号の PR の状態がそこに
+    // 漏れてはならない（誤った 'merged' は永続的にもなる — merged のエントリは巡回対象から外れるため）。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -770,6 +896,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // mutation queue. Land the deletion the moment the queued refresh read
     // resolves; without the commit-step guard the write recreates the
     // sidecar at the stale path and it haunts every future sweep.
+    // 日本語
+    // セッション削除はトランスクリプトとサイドカーを変更キューの外で unlink する。キューに入った更新処理の
+    // 読み込みが完了した瞬間に削除を割り込ませる。コミット段階のガードがないと、書き込みが古いパスに
+    // サイドカーを再作成し、以後のすべての巡回に亡霊のように現れ続ける。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -796,6 +926,8 @@ describe('refreshWorkspaceSessionPrStates', () => {
         prPathReads += 1;
         // Second read is the queued refresh write's own read — the
         // deletion lands right after it captured the contents.
+        // 日本語
+        // 2 回目の読み込みは、キューに入った更新書き込み自身の読み込み — 内容を取得した直後に削除が起きる。
         if (prPathReads === 2) {
           await fsp.unlink(transcriptPath);
           await fsp.unlink(prPath);
@@ -811,6 +943,8 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect(markSessionCatalogChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】ランタイムに「世代ガード」を後付けする。ワークスペースの信頼設定や環境変数の入れ替えで
+  // ランタイムが差し替わると古い世代のガードが close され、以後その世代での副作用（gh 実行・書き込み）を禁じる。
   function attachGuard(target: WorkspaceRuntime): WorkspaceGenerationGuard {
     const guard = createWorkspaceGenerationGuard();
     (target as { generationGuard?: WorkspaceGenerationGuard }).generationGuard =
@@ -841,6 +975,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The timer snapshots the runtime from the registry; a trust/env
     // replacement that lands while the sidecar scan awaits closes its guard,
     // and `gh` must not run with the retired generation's env.
+    // 日本語
+    // タイマーはレジストリからランタイムのスナップショットを取る。サイドカー走査を await している間に
+    // 信頼／環境変数の入れ替えが起きるとそのガードが閉じられ、退役した世代の環境変数で `gh` を実行しては
+    // ならない。
     attachGuard(runtime).close();
 
     await expect(
@@ -867,6 +1005,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
         prPathReads += 1;
         // Second read is the queued write's own read: the replacement lands
         // after the sweep already fetched from gh and planned the rewrite.
+        // 日本語
+        // 2 回目の読み込みはキューに入った書き込み自身の読み込み: 巡回が gh から取得し書き換えを計画した
+        // 後に入れ替えが起きる。
         if (prPathReads === 2) guard.close();
       }
       return content;
@@ -889,6 +1030,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     let release!: () => void;
     // An archive/delete in flight holds the session's exclusive lane across
     // its renames; the commit must not race it.
+    // 日本語
+    // 実行中のアーカイブ／削除は、リネームの間ずっとセッションの排他レーンを保持する。コミットはそれと
+    // 競合してはならない。
+    // 【補足】レーンが塞がっている間の巡回は書き込みを見送り（updated: 0）、解放後の次の巡回で反映されることを検証する。
     const archiving = archiveCoordinator.runExclusiveMany(
       [SESSION_A],
       () =>
@@ -914,6 +1059,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect(markSessionCatalogChanged).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】デーモン停止（drain）中にセッション保守が封印されると、巡回は DaemonDrainingError で中断し何も書かない。
   it('stops the sweep once the daemon seals session maintenance', async () => {
     const prPath = await seedOpenBinding(SESSION_A);
     fetchGitHubPullRequestsMock.mockResolvedValue({
@@ -941,6 +1087,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     );
     // 42 changes, 43 stays open: counting every pending binding present in
     // the gh page would report two rewrites for one actual change.
+    // 日本語
+    // 42 は変化し、43 は open のまま: gh の一覧ページにある未確定バインドをすべて数えてしまうと、実際の
+    // 変更 1 件に対して書き換え 2 件と報告されてしまう。
     await upsertSessionPr(prPath, {
       number: 42,
       url: 'https://github.com/o/r/pull/42',
@@ -971,6 +1120,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The sidebar refetch is catalog-version-gated and the live-state
     // payload carries no `prs`; a rewrite without this pairing leaves the
     // stale badge on an otherwise-idle workspace indefinitely.
+    // 日本語
+    // サイドバーの再取得はカタログのバージョンで制御されており、ライブ状態のペイロードは `prs` を含まない。
+    // 書き換え時にこの組（キャッシュ無効化 + カタログ変更通知）がないと、他に動きのないワークスペースでは
+    // 古いバッジがいつまでも残る。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1005,6 +1158,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     }
   });
 
+  // 【補足】上の裏返し: 状態が変わらなければキャッシュ無効化もカタログ通知も行わない（無駄な再取得を防ぐ）。
   it('leaves the cache and catalog untouched when no binding changed', async () => {
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
@@ -1066,6 +1220,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
 
     // Merged bindings that predate the issue snapshot get one by-number
     // lookup (legacy sidecars), never the list query.
+    // 日本語
+    // Issue スナップショット導入以前からある merged バインド（旧形式のサイドカー）は、番号指定の問い合わせを
+    // 1 回だけ受け、一覧クエリは決して受けない。
     const first = await refreshWorkspaceSessionPrStates(runtime);
 
     expect(first).toEqual({ scanned: 2, updated: 2 });
@@ -1120,6 +1277,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
 
     // Closing references change while a PR is open: the next sweep tracks
     // an issue added to the body, and a closed issue's state.
+    // 日本語
+    // クローズ参照は PR が open の間に変化する: 次の巡回では本文に追加された Issue や、クローズされた Issue の
+    // 状態を追跡する。
     await updateSessionPrStates(
       prPath,
       new Map([[42, { state: 'open' as const, url: persisted![0]!.url }]]),
@@ -1160,6 +1320,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The repository cannot resolve a foreign binding, so the lookup
     // converges it with an empty snapshot instead of re-querying it every
     // sweep forever.
+    // 日本語
+    // このリポジトリでは他所のバインドを解決できないので、問い合わせは毎回の巡回で永遠に再問い合わせする
+    // 代わりに、空のスナップショットで収束させる。
     expect(await refreshWorkspaceSessionPrStates(runtime)).toEqual({
       scanned: 1,
       updated: 1,
@@ -1180,6 +1343,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // have at all: the lookup succeeds with an empty result, and the
     // binding must leave the sweep on that success instead of being
     // re-queried every five minutes.
+    // 日本語
+    // このリポジトリにはその番号自体が存在しない、他リポジトリの merged PR: 問い合わせは空の結果で成功し、
+    // バインドは 5 分ごとに再問い合わせされるのではなく、その成功をもって巡回対象から外れなければならない。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1211,6 +1377,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The list query names this workspace's repository; an open binding to
     // another repository can never resolve here and must not cost the
     // lookup every sweep (the Aone branch filters the same way).
+    // 日本語
+    // 一覧クエリはこのワークスペースのリポジトリを指す。他リポジトリへの open バインドはここでは決して
+    // 解決できないので、巡回ごとに問い合わせのコストを払わせてはならない（Aone 側の分岐も同じように除外する）。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1240,6 +1409,8 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect((await readSessionPrs(prPath))?.[0]?.issues).toBeUndefined();
   });
 
+  // 【補足】gh CLI 自体が使えない（cli_unavailable）など「構造的に問い合わせ不可能」な応答なら、
+  // merged バインドは空スナップショットでローカルに収束し、以後は問い合わせしない。
   it('converges merged bindings locally when the lookup is structurally impossible', async () => {
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
@@ -1269,6 +1440,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect(fetchGitHubPullRequestIssuesMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】not_a_repo / repo_unresolved も同様に恒久的な失敗として扱い、収束させることを 2 パターンで確認する。
   it('converges merged bindings when the cwd is not a git repository or gh has no usable remote', async () => {
     for (const kind of ['not_a_repo', 'repo_unresolved'] as const) {
       const sessionId = kind === 'not_a_repo' ? SESSION_A : SESSION_B;
@@ -1305,6 +1477,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // `.diff`, `.patch` all name the same PR and must receive its issues,
     // not a false empty snapshot (which would be permanent for a merged
     // binding).
+    // 日本語
+    // バインド経路は任意の http(s) URL を受け付ける: `/files`、`www.`、`http:`、`.diff`、`.patch` はいずれも
+    // 同じ PR を指すので、その Issue を受け取らなければならず、誤った空スナップショットになってはならない
+    // （merged バインドではそれが永続化してしまう）。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1338,6 +1514,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The list query reports the canonical url; the write must still ride
     // the entry's own spelling or the sidecar's canonical gate drops it and
     // the badge stays open for as long as the lookup keeps failing.
+    // 日本語
+    // 一覧クエリは正規化された URL を報告する。書き込みはエントリ自身の表記に沿って行わなければならない。
+    // さもないとサイドカーの正規化ゲートがそれを捨て、問い合わせが失敗し続ける限りバッジは open のままになる。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1370,6 +1549,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The list query (run for the open local binding) names the
     // repository; the merged foreign binding can never resolve here, so it
     // converges even while the lookup itself is failing.
+    // 日本語
+    // （ローカルの open バインドのために実行される）一覧クエリがリポジトリを特定する。merged の他所バインドは
+    // ここでは決して解決できないので、問い合わせ自体が失敗している間でも収束する。
     await seedSession(SESSION_A);
     const prPathA = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1416,6 +1598,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
   it('keeps retrying a merged binding after a transient lookup failure', async () => {
     // A 5xx or rate limit says nothing about the PR's references; an
     // empty snapshot here would permanently record "fetched, none".
+    // 日本語
+    // 5xx やレート制限は PR の参照について何も語らない。ここで空のスナップショットを書くと「取得済み・該当なし」
+    // と永続的に記録してしまう。
+    // 【補足】一時的失敗（failed）では issues を未設定（undefined）のまま残し、次回も再試行することを 2 回の巡回で確認する。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1445,6 +1631,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
   it('runs the list query for a mixed workspace', async () => {
     // One legacy merged binding (issue catch-up only) next to one open
     // binding: the open one still needs its state refreshed.
+    // 日本語
+    // 旧形式の merged バインド 1 件（Issue の追いつき更新のみ必要）と open バインド 1 件が並ぶ場合:
+    // open の方は依然として状態の更新が必要なので、一覧クエリを実行する。
     await seedSession(SESSION_A);
     const prPathA = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1484,6 +1673,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     const guard = attachGuard(runtime);
     fetchGitHubPullRequestsMock.mockImplementation(async () => {
       // A trust/env replacement lands while the list query is in flight.
+      // 一覧クエリの実行中に信頼／環境変数の入れ替えが起きる（以後の Issue 問い合わせは実行されてはならない）。
       guard.close();
       return { kind: 'ok', pullRequests: [pr(42, 'merged')] };
     });
@@ -1497,6 +1687,8 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect(markSessionCatalogChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】次の 2 ケースは「一覧クエリ」と「Issue 問い合わせ」が互いに独立して失敗できることを確認する
+  // （片方が失敗しても、もう片方の結果は反映される）。
   it('still snapshots issues when the list query fails', async () => {
     const prPath = await seedOpenBinding(SESSION_A);
     fetchGitHubPullRequestsMock.mockResolvedValue({ kind: 'cli_unavailable' });
@@ -1536,6 +1728,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect((await readSessionPrs(prPath))?.[0]?.issues).toBeUndefined();
   });
 
+  // 【補足】closed は終端ではない（再オープンされ得る）ので、gh が open と返せば open に戻す。
   it('tracks a reopened closed PR back to open', async () => {
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
@@ -1558,6 +1751,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect((await readSessionPrs(prPath))?.[0]?.state).toBe('open');
   });
 
+  // 【補足】gh が使えない場合も例外を投げずに（巡回タイマーを止めずに）何も更新しないことを確認する。
   it('swallows gh failures and updates nothing', async () => {
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
@@ -1579,6 +1773,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect((await readSessionPrs(prPath))?.[0]?.state).toBe('open');
   });
 
+  // 【補足】セッションを作ってからトランスクリプトを chats/archive/ へ移し、アーカイブ済みセッションを再現する。
   async function seedArchivedSession(sessionId: string): Promise<void> {
     await seedSession(sessionId);
     const chatsDir = path.join(
@@ -1595,6 +1790,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
   it('refreshes a sidecar written before the session flushed a transcript', async () => {
     // No transcript: the bind route persists the sidecar before the first
     // flush, and the sweep must still discover it.
+    // 日本語
+    // トランスクリプトなし: バインド route は最初のフラッシュ（トランスクリプトの書き出し）より前にサイドカーを
+    // 永続化するので、巡回はそれでも見つけ出さなければならない。
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
       'active',
@@ -1615,6 +1813,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect((await readSessionPrs(prPath))?.[0]?.state).toBe('merged');
   });
 
+  // 【補足】未確定のセッションが複数あっても gh 一覧はワークスペースごとに 1 回だけ（API コスト削減）。
   it('updates every pending session with one gh call per workspace', async () => {
     await seedSession(SESSION_A);
     const prPathA = sessionService.getPrSessionPathForArchiveState(
@@ -1654,6 +1853,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     expect((await readSessionPrs(prPathB))?.[0]?.state).toBe('merged');
   });
 
+  // 【補足】chats ディレクトリを読み取り専用（0o555）にしてアクティブ側のサイドカー書き込みを失敗させても、
+  // アーカイブ側（chats/archive/）のセッションの更新は続行されることを確認する。パーミッションビットが
+  // 効かない環境（Windows や root 実行）ではスキップする。
   it.skipIf(!arePermissionBitsEnforced())(
     'keeps sweeping archived sessions when a sidecar write fails',
     async () => {
@@ -1699,6 +1901,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
     },
   );
 
+  // 【補足】gh 一覧（最大 500 件）に載っていない番号は「不明」として扱い、何も書き換えない。
   it('does not write back open for bindings missing from the gh page', async () => {
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
@@ -1725,6 +1928,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The sibling case seeds 'open', so a regression defaulting gh-absent
     // numbers to 'open' would rewrite nothing and survive it; a 'closed'
     // seed turns red under the same mutation.
+    // 日本語
+    // 兄弟ケースは 'open' で用意するので、gh に無い番号を既定で 'open' にしてしまう退行があっても何も
+    // 書き換わらず見逃される。'closed' で用意すれば、同じ変更（ミューテーション）で失敗する。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1750,6 +1956,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // The sidecar snapshot has no 'draft' variant, and isValidSessionPr
     // rejects it — a persisted 'draft' would hide the session's bindings.
     // Seeded 'closed' so the normalization is an observable rewrite.
+    // 日本語
+    // サイドカーのスナップショットには 'draft' という値がなく、isValidSessionPr はそれを不正として弾く —
+    // 'draft' が永続化されるとセッションのバインドが見えなくなってしまう。正規化が観測可能な書き換えになるよう
+    // 'closed' で用意しておく。
     await seedSession(SESSION_A);
     const prPath = sessionService.getPrSessionPathForArchiveState(
       SESSION_A,
@@ -1783,6 +1993,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
       state: 'open',
     });
     // Invalid JSON makes readSessionPrs return null...
+    // 不正な JSON だと readSessionPrs は null を返す…
     await seedSession(SESSION_B);
     const prPathB = sessionService.getPrSessionPathForArchiveState(
       SESSION_B,
@@ -1791,6 +2002,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     await fsp.writeFile(prPathB, '{invalid', 'utf8');
     // ...and a directory at the path makes it throw (EISDIR). Neither may
     // abort the sweep for the healthy sessions that follow.
+    // 日本語
+    // …そしてパスにディレクトリがあると例外（EISDIR）を投げる。どちらも、後に続く正常なセッションの巡回を
+    // 中断させてはならない。
     await seedSession(SESSION_C);
     const prPathC = sessionService.getPrSessionPathForArchiveState(
       SESSION_C,
@@ -1822,6 +2036,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     });
     // A head that parses as an object but carries no string cwd is
     // inconclusive; it must not abort the whole workspace's sweep.
+    // 日本語
+    // オブジェクトとしてはパースできるが文字列の cwd を持たない先頭行は判定不能であり、ワークスペース全体の
+    // 巡回を中断させてはならない。
     const chatsDir = path.join(
       new Storage(workspaceCwd).getProjectDir(),
       'chats',
@@ -1856,6 +2073,11 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // sanitizeCwd maps every non-alphanumeric to '-', so `my-app` and
     // `my.app` share one chats dir; the sweep must stay on its own side of
     // the collision.
+    // 日本語
+    // sanitizeCwd は英数字以外をすべて '-' に置き換えるので、`my-app` と `my.app` は 1 つの chats
+    // ディレクトリを共有してしまう。巡回は衝突の自分側だけにとどまらなければならない。
+    // 【補足】所属判定はトランスクリプト先頭行の cwd で行うため、他プロジェクト（cwdA）のセッションは
+    // runtimeB の巡回で走査対象にならない（scanned: 0）。
     const parent = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pr-collide-'),
     );
@@ -1922,6 +2144,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
     // yet: the belongs-check is inconclusive and deliberately fails open so
     // pre-flush bindings stay refreshable. Harm is bounded — only `state`
     // is rewritten, and the owner's flush reasserts its own project.
+    // 日本語
+    // 上と同じ衝突だが、他所のセッションにはまだトランスクリプトがない: 所属判定は決着がつかず、フラッシュ前の
+    // バインドを更新可能に保つため意図的にフェイルオープン（判定不能時は許可）にしている。影響は限定的 —
+    // 書き換えるのは `state` だけで、所有者側のフラッシュが自分のプロジェクトを改めて確定させる。
     const parent = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pr-collide-open-'),
     );
@@ -1967,6 +2193,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     }
   });
 
+  // 【補足】PR ウォッチ有効時（prWatch オプションあり）、gh 一覧で得た各 PR の状態をウォッチファイル
+  // （pr-watch-store.ts が管理する PR ごとの JSON）に記録する「一覧由来の書き込み」を検証する。
+  // 戻り値の listedKeys（'host/repo#number' 形式）はタイマーが次の tick の観測に引き継ぐ。
   describe('PR watch listing write', () => {
     const identity42 = {
       host: 'github.com',
@@ -1976,6 +2205,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
 
     const allowedHosts = new Set(['github.com']);
 
+    // 【補足】session_source=agent-host のシステムレコードを追記し、カタログ（セッション一覧）には表示されない
+    // 隠しセッションを作る。withWatchDir() は一時ウォッチディレクトリを作って後片付けまで行うヘルパー、
+    // seedBinding() は SESSION_A に指定番号（既定 42）の open バインドを作るヘルパー。
     async function seedHiddenCatalogSession(sessionId: string): Promise<void> {
       await seedSession(sessionId);
       const chatsDir = path.join(
@@ -2062,6 +2294,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
         expect(closed.state.state).toBe('closed');
         expect(closed.state.observedAt).toBe('2026-11-10T00:00:00.000Z');
         // A draft is still open in the watch snapshot.
+        // ドラフトもウォッチのスナップショットでは open として扱う。
         const draft = readPrWatchStateSync(watchDir, {
           ...identity42,
           number: 43,
@@ -2109,11 +2342,15 @@ describe('refreshWorkspaceSessionPrStates', () => {
         if (after.kind !== 'state') throw new Error('unreachable');
         expect(after.state.state).toBe('closed');
         // The listing observes state only; the view's own fields survive.
+        // 一覧は状態だけを観測する。view が書いた独自フィールド（headSha、delivered）は残る。
         expect(after.state.headSha).toBe('b'.repeat(40));
         expect(after.state.delivered).toEqual(['ci_failure@old']);
         // The undelivered queue survives, and the closure the listing just
         // observed is appended to it — the listing is an observer, so it must
         // fire the state_change the now-skipped view would have fired.
+        // 日本語
+        // 未配信のキューは残り、一覧が今観測したクローズがそこに追加される — 一覧も観測者なので、
+        // （一覧で済んだため）省略された view が本来発火していたはずの state_change を発火しなければならない。
         expect(after.state.pending).toEqual([
           {
             type: 'ci_failure',
@@ -2140,6 +2377,12 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // the claim outright. A foreign pid alone would not: the claim only
       // treats a record as live when its process token matches, so a stale
       // pid with our own token is swept rather than honoured.
+      // 日本語
+      // このマシンでは検証できない記録 — 別の PID 名前空間のもの — は所有権の取得を即座に阻む。他所の pid
+      // だけでは阻まない: 取得処理はプロセストークンが一致する場合にのみ記録を生存中とみなすので、自分の
+      // トークンを持つ古い pid は尊重されず掃除される。
+      // 【補足】ウォッチディレクトリは複数のデーモンで共有され得るため、所有者記録（owner record）を持つ
+      // デーモンだけが書き込める。
       const record = buildPrWatchOwnerRecord();
       await fsp.writeFile(
         prWatchOwnerPath(watchDir),
@@ -2160,6 +2403,8 @@ describe('refreshWorkspaceSessionPrStates', () => {
         );
         // The keys are still reported: they describe what the listing saw,
         // not what this daemon was allowed to write.
+        // 日本語
+        // キーはそれでも報告される: キーは一覧が何を見たかを表すもので、このデーモンが何を書けたかではない。
         expect(result.listedKeys).toEqual(new Set(['github.com/o/r#42']));
         expect(readPrWatchStateSync(watchDir, identity42).kind).toBe('absent');
       } finally {
@@ -2181,6 +2426,11 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // Hold the lock the observation takes — the watch file path, not the
       // logical key. Holding the key would let a write that locks the key
       // proceed and this case would pass while serializing with nothing.
+      // 日本語
+      // 観測処理が取るロック — 論理キーではなくウォッチファイルのパス — を保持する。キーの方を保持すると、
+      // キーでロックする書き込みは先に進めてしまい、何とも直列化されていないのにこのケースが合格してしまう。
+      // 【補足】PathMutexRegistry はパス単位の非同期ミューテックス。gate（手動で resolve する Promise）を
+      // 開くまでロックを握り続け、その間は一覧由来の書き込みが待たされることを確認する。
       const held = locks.runExclusive(
         prWatchFilePath(watchDir, identity42),
         async () => {
@@ -2192,6 +2442,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // filesystem work before it reaches the lock, so any fixed number of
       // event-loop turns is a machine-speed verdict. A bare promise wait would
       // hang instead of reddening when the lock is never taken at all.
+      // 日本語
+      // イベントループの回数ではなく条件で待つ: 更新処理はロックに到達する前に実際のファイルシステム操作を
+      // 行うので、固定回数のイベントループ待ちはマシン速度に依存した判定になる。素の Promise 待ちだと、
+      // ロックが一度も取られない場合に失敗せずハングしてしまう。
       await vi.waitFor(() => expect(holding).toBe(true), { timeout: 15_000 });
       fetchGitHubPullRequestsMock.mockResolvedValue({
         kind: 'ok',
@@ -2201,6 +2455,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
       try {
         // Record the lock attempt itself, so the assertion is about a lock that
         // was actually taken rather than one that has not been reached yet.
+        // 日本語
+        // ロックの取得試行そのものを記録し、アサーションが「まだ到達していないロック」ではなく
+        // 「実際に取りに行ったロック」についてのものになるようにする。
         const attempts: string[] = [];
         const real = locks.runExclusive.bind(locks);
         locks.runExclusive = <T>(
@@ -2218,8 +2475,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
           timeout: 15_000,
         });
         // The identity is the watch file path, not the logical key.
+        // ロックの識別子は論理キーではなくウォッチファイルのパス。
         expect(attempts).toEqual([prWatchFilePath(watchDir, identity42)]);
         // The lock is held by someone else, so the write must still be waiting.
+        // ロックは他者が保持しているので、書き込みはまだ待機中でなければならない。
         expect(readPrWatchStateSync(watchDir, identity42).kind).toBe('absent');
         openGate();
         await held;
@@ -2231,6 +2490,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
         // Settle the refresh before removing the tree: otherwise it writes into
         // a fixture that is already being torn down and removeTempTree throws
         // ENOTEMPTY, masking whatever the case actually asserted.
+        // 日本語
+        // ツリーを削除する前に更新処理を完了させる: さもないと後片付け中のフィクスチャに書き込み、
+        // removeTempTree が ENOTEMPTY を投げて、このケースが本来検証した内容を覆い隠してしまう。
         await pending?.catch(() => {});
         await removeTempTree(watchDir);
       }
@@ -2265,6 +2527,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
         if (after.kind !== 'state') throw new Error('unreachable');
         expect(after.state.state).toBe('closed');
         // A lost baseline must not be silent on this path either.
+        // 基準状態の喪失は、この経路でも黙って起きてはならない（ログに残す）。
         expect(logged.some((m) => m.includes('invalid watch file'))).toBe(true);
       } finally {
         await removeTempTree(watchDir);
@@ -2289,12 +2552,16 @@ describe('refreshWorkspaceSessionPrStates', () => {
           },
         );
         // The key is still reported — it describes what the listing covered.
+        // キーはそれでも報告される — 一覧が何を対象にしたかを表すため。
         expect(result.listedKeys).toEqual(
           new Set(['github.com/o/r#42', 'github.com/o/r#43']),
         );
         expect(readPrWatchStateSync(watchDir, identity42).kind).toBe('state');
         // But the unbound one gets no file: the drain deletes unbound files on
         // a complete scan, so writing it would churn every tick.
+        // 日本語
+        // ただしバインドのない方にはファイルを作らない: ドレインは完全な走査の際にバインドのないファイルを
+        // 削除するので、書いてしまうと tick ごとに作成と削除を繰り返すことになる。
         expect(
           readPrWatchStateSync(watchDir, { ...identity42, number: 43 }).kind,
         ).toBe('absent');
@@ -2335,6 +2602,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
         expect(readPrWatchStateSync(watchDir, identity42).kind).toBe('state');
         // The binder scan the observation and drain share excludes archived
         // sessions, so this PR is unbound to them despite having a sidecar.
+        // 日本語
+        // 観測とドレインが共有するバインド走査はアーカイブ済みセッションを除外するので、この PR はサイドカーが
+        // あってもバインドなし扱いになる（よってウォッチファイルは作らない）。
         expect(
           readPrWatchStateSync(watchDir, { ...identity42, number: 43 }).kind,
         ).toBe('absent');
@@ -2371,6 +2641,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
         // The view is the only other producer of transitions and the write
         // above makes the observation skip it, so without this entry the merge
         // would never be delivered.
+        // 日本語
+        // 状態遷移を生成するもう一方は view だけであり、上の書き込みによって観測はその view を省略する。
+        // したがってこのエントリがなければ、マージは決して配信されない。
         expect(after.state.pending).toEqual([
           {
             type: 'state_change',
@@ -2389,6 +2662,11 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // this state_change and deliver it to an operator who subscribed only
       // head_change. The state write itself is not filtered — only the
       // transition it implies.
+      // 日本語
+      // 上のケースの裏返しで、フィルタが「2 つ目の」生成元にまで届いていることの唯一の証拠。一覧由来の書き込みは
+      // それ自体が生成元である: フィルタを view 経路だけにかけると、この state_change はキューに入り、
+      // head_change しか購読していない運用者に配信されてしまう。状態の書き込み自体はフィルタされない —
+      // フィルタされるのは、それが意味する状態遷移だけ。
       await seedBinding();
       await withWatchDir(async (watchDir) => {
         writePrWatchStateSync(watchDir, identity42, {
@@ -2422,6 +2700,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
       // The alias path passes no global set; the listing must use the same
       // per-host one as the observation, or the second producer would queue a
       // transition the first one filtered.
+      // 日本語
+      // エイリアス経路はグローバルな集合を渡さない。一覧は観測と同じホスト別の集合を使わなければならない。
+      // さもないと、1 つ目の生成元がフィルタした遷移を 2 つ目の生成元がキューに入れてしまう。
       await seedBinding();
       await withWatchDir(async (watchDir) => {
         writePrWatchStateSync(watchDir, identity42, {
@@ -2455,6 +2736,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
     it('writes no baseline for a host the per-host subscription does not cover', async () => {
       // Advancing a baseline for an unwatched PR would hide the first
       // transition after the operator subscribes that host.
+      // 日本語
+      // ウォッチ対象外の PR の基準状態（baseline）を進めてしまうと、運用者がそのホストを購読した後の最初の
+      // 状態遷移が見えなくなってしまう。
       await seedBinding();
       await withWatchDir(async (watchDir) => {
         fetchGitHubPullRequestsMock.mockResolvedValue({
@@ -2479,6 +2763,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
       await withWatchDir(async (watchDir) => {
         // A slim file: state and observedAt only, exactly what a previous
         // listing write leaves. The view path initialises silently on it too.
+        // 日本語
+        // 最小限のファイル: state と observedAt だけで、以前の一覧由来の書き込みが残すものと全く同じ。
+        // view 経路もこれに対しては黙って（通知を出さずに）初期化する。
         writePrWatchStateSync(watchDir, identity42, {
           pr: identity42,
           state: 'open',
@@ -2503,6 +2790,7 @@ describe('refreshWorkspaceSessionPrStates', () => {
       });
     });
 
+    // 【補足】記録済みの状態と同じ（closed → closed）なら遷移ではないので pending に何も積まない（重複通知の防止）。
     it('does not fire again for a PR already recorded as closed', async () => {
       await seedBinding();
       await withWatchDir(async (watchDir) => {
@@ -2559,6 +2847,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
         expect(result.listedKeys).toEqual(new Set(['github.com/o/r#47']));
         // The shared scan drops hidden-catalog sessions, so the drain would
         // delete this file on every complete scan.
+        // 日本語
+        // 共有の走査は隠しカタログのセッションを除外するので、書いてしまうとドレインが完全な走査のたびに
+        // このファイルを削除することになる。
         expect(
           readPrWatchStateSync(watchDir, { ...identity42, number: 47 }).kind,
         ).toBe('absent');
@@ -2586,6 +2877,9 @@ describe('refreshWorkspaceSessionPrStates', () => {
         // The key is still reported; only the write is gated. The drain
         // delivers pending with no host check, so writing here would deliver
         // an event for a host the observation refuses to view.
+        // 日本語
+        // キーはそれでも報告され、ゲートされるのは書き込みだけ。ドレインはホスト検査なしで pending を配信する
+        // ので、ここで書いてしまうと、観測が view を拒否するホストのイベントを配信してしまう。
         expect(result.listedKeys).toEqual(new Set(['github.com/o/r#42']));
         expect(readPrWatchStateSync(watchDir, identity42).kind).toBe('absent');
       });
@@ -2614,6 +2908,10 @@ describe('refreshWorkspaceSessionPrStates', () => {
             // Still unreadable: the write goes through temp-file-and-rename,
             // which succeeds over an unreadable target, so without the
             // fail-closed return this file would have been replaced.
+            // 日本語
+            // 依然として読めないまま: 書き込みは「一時ファイルに書いてリネーム」方式で、読めない対象の上にも
+            // 成功してしまうので、フェイルクローズ（読めなければ書かずに戻る）の return がなければこのファイルは
+            // 置き換えられていた。
             expect(readPrWatchStateSync(watchDir, identity42).kind).toBe(
               'error',
             );
@@ -2659,11 +2957,16 @@ describe('refreshWorkspaceSessionPrStates', () => {
         expect(after.state.pending).toHaveLength(PR_WATCH_PENDING_CAP);
         // The oldest entry was evicted, so the diagnostic must say so — the
         // view path logs the same overflow.
+        // 日本語
+        // 最も古いエントリが追い出されたので、診断ログはそれを伝えなければならない — view 経路も同じ
+        // あふれをログに出す。
+        // 【補足】pending は上限 PR_WATCH_PENDING_CAP の FIFO キュー。満杯で 1 件追加すると先頭（queued-0）が消える。
         expect(after.state.pending?.[0]?.key).toBe('ci_failure@queued-1');
         expect(logged.some((m) => m.includes('pending overflow'))).toBe(true);
       });
     });
 
+    // 【補足】prWatch オプションを渡さない（ウォッチ無効）場合、戻り値に listedKeys が一切含まれないことを確認する。
     it('leaves the result shape untouched without the watch seam', async () => {
       await seedBinding();
       fetchGitHubPullRequestsMock.mockResolvedValue({
@@ -2687,7 +2990,19 @@ describe('refreshWorkspaceSessionPrStates', () => {
 // inherits whatever the lane grants (15s off-ECS, or the autofix gate's
 // --testTimeout=60000) instead of outranking it with a lower per-file figure
 // (R4-1); a saturated host gets 120s of headroom for the nightly load.
+//
+// 日本語
+// タイマーのケースは実時間の vi.waitFor の予算を連鎖させ（回転のケースは、待機に加えて最大 40 回の間隔進行を、
+// 更新処理後半の実ファイル操作のための実タイマーの一時停止と交互に行う）、Aone のケースは実際の git による
+// origin プローブを起動する。ECS 外の既定 15 秒では、高負荷ホストでそれらの待機が終わる前にランナーが
+// 結果を決めてしまう。vi.waitFor は vi.useFakeTimers() 下でも実時間を測るので、フェイクの時計で延長されることは
+// ない。待機時間は導出値。上限の高速側は undefined のままにして、レーンが与える値（ECS 外なら 15 秒、自動修正
+// ゲートなら --testTimeout=60000）をそのまま継承させ、ファイル単位の低い値で上書きしないようにする（R4-1）。
+// 高負荷ホストには夜間の負荷に備えて 120 秒の余裕を与える。
 const TIMER_CEILING_MS = isSlowTestHost() ? 120_000 : undefined;
+// 【補足】定期タイマー startSessionPrRefreshTimer() の検証。WorkspaceRegistry（複数ワークスペースの登録簿）に
+// 信頼済み／未信頼のランタイムを登録し、vi.useFakeTimers() で時間を進めて tick を発火させる。
+// 戻り値のハンドル（dispose / stopWatch / drainNow）と、PR ウォッチの観測・配信ドレインの連携も扱う。
 describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
   let baseDir: string;
   let trustedCwd: string;
@@ -2713,6 +3028,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     }
   });
 
+  // 【補足】タイマー用の最小限の WorkspaceRuntime を作る。primary は既定で trusted と同じ値になる
+  // （TypeScript のデフォルト引数は前の引数を参照できる）。seedPendingBinding() はトランスクリプトと
+  // open の PR バインドを作り、サイドカーのパスを返す。
   function timerRuntime(
     workspaceId: string,
     workspaceCwd: string,
@@ -2786,6 +3104,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // A watch file with no binder in this scan. A targeted drain scans one
     // workspace, so every other workspace's bindings are absent from the rows:
     // declaring the coverage complete would delete this file as unbound.
+    // 日本語
+    // この走査ではバインド元のないウォッチファイル。対象を絞ったドレインは 1 つのワークスペースしか走査しない
+    // ので、他のワークスペースのバインドはすべて行（rows）から欠けている: 網羅が完全だと宣言してしまうと、この
+    // ファイルをバインドなしとして削除してしまう。
+    // 【補足】drainNow() はセッション復元直後に呼ばれる即時ドレイン。getPrDrainDeps はドレインの依存一式
+    // （走査、セッション起床、プロンプト受け入れなど）で、ここでは全て偽物を返す。
     const orphan = { host: 'github.com', repo: 'other/repo', number: 99 };
     writePrWatchStateSync(watchDir, orphan, {
       pr: orphan,
@@ -2836,6 +3160,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // sibling case does: no owner claim and no watch-file write. A drainNow
     // that fell back to a default directory and delivered a previous owner's
     // entry would have to claim and write, and this would redden.
+    // 日本語
+    // ドレインのウォッチディレクトリの出どころはただ 1 つ — deps ゲートを通過した後にだけ到達する
+    // drainDeps.watchDir — なので、deps なしのドレインが見に行く場所にフィクスチャでファイルを置くことは
+    // できない。代わりに、tick 側の兄弟ケースと同じく副作用を固定する: 所有権の取得なし、ウォッチファイルの
+    // 書き込みなし。既定のディレクトリにフォールバックして前の所有者のエントリを配信するような drainNow は、
+    // 所有権を取得し書き込まねばならないので、このテストが失敗する。
     const getPrDrainDeps = vi.fn(() => undefined);
     const store = await import('./pr-watch-store.js');
     const claim = vi.spyOn(store, 'claimPrWatchOwnershipSync');
@@ -2861,6 +3191,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // The tick only watches trusted-or-primary workspaces. An on-demand drain
     // must apply the same filter: the ledger runs git in the checkout, and an
     // untrusted non-primary is never observed in the first place.
+    // 日本語
+    // tick は信頼済みまたはプライマリのワークスペースしかウォッチしない。オンデマンドのドレインも同じフィルタを
+    // 適用しなければならない: 台帳（ledger）はチェックアウト内で git を実行するし、未信頼の非プライマリは
+    // そもそも観測されない。
+    // 【補足】未信頼のリポジトリで git を実行すると、悪意ある git 設定（hooks など）が動き得るためのセキュリティ境界。
     const untrusted = timerRuntime('un', untrustedCwd, false, false);
     const primary = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([primary, untrusted]);
@@ -2891,6 +3226,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     }
   });
 
+  // 【補足】drain deps が無い場合と、レジストリに登録されていない cwd を指定した場合の両方で、drainNow は何もしない。
   it('drainNow is inert without drain deps or a registered workspace', async () => {
     const trustedRuntime = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([trustedRuntime]);
@@ -2939,6 +3275,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // owner record regardless, so shutdown must learn about the claim from
     // drainNow: a leaked record reads as "held by a live pid" to a successor,
     // whose entire watch then stays inert until this process dies.
+    // 日本語
+    // 最初の tick は 1 分先なので、まだ観測は走っておらず、タイマーの有効なウォッチディレクトリも未設定のまま。
+    // それでもドレインは所有者記録を取得するので、シャットダウン処理は drainNow からその取得を知らなければ
+    // ならない: 漏れた記録は後継のデーモンには「生存中の pid が保持している」と読め、このプロセスが終了するまで
+    // 後継のウォッチ全体が動かなくなってしまう。
     const trustedRuntime = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([trustedRuntime]);
     const watchDir = await fsp.mkdtemp(
@@ -2963,6 +3304,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       // No timer advance: the claim has to come from drainNow alone. Proving
       // it exists first keeps the release assertion below from passing just
       // because nothing ever claimed.
+      // 日本語
+      // タイマーは進めない: 取得は drainNow だけから来なければならない。先に記録が存在することを証明しておけば、
+      // 下の解放のアサーションが「そもそも誰も取得しなかった」ために合格してしまうことを防げる。
       await handle?.drainNow(trustedCwd);
       await expect(
         fsp.access(prWatchOwnerPath(watchDir)),
@@ -2971,6 +3315,8 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       await expect(fsp.access(prWatchOwnerPath(watchDir))).rejects.toThrow();
       // A resume arriving after shutdown must not claim it back — nothing
       // would release that record again.
+      // 日本語
+      // シャットダウン後に届いた復元（resume）が記録を再取得してはならない — それを再び解放するものが何もない。
       await handle?.drainNow(trustedCwd);
       await expect(fsp.access(prWatchOwnerPath(watchDir))).rejects.toThrow();
     } finally {
@@ -2983,6 +3329,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // Every other positive case lets primary default to trusted, so the trusted
     // half of the filter was never exercised on its own. The scan call is the
     // positive evidence that the drain tick actually ran.
+    // 日本語
+    // 他の肯定ケースはすべて primary を既定で trusted と同じ値にしているので、フィルタの「信頼済み」側だけが
+    // 単独で試されたことはなかった。走査の呼び出しが、ドレインの tick が実際に走ったことの肯定的な証拠になる。
     const secondaryCwd = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pr-watch-secondary-'),
     );
@@ -3015,6 +3364,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       await handle?.drainNow(secondaryCwd);
       // The trusted non-primary workspace is scanned. The drain now scans every
       // watched workspace, so assert this one was reached rather than a count.
+      // 日本語
+      // 信頼済みの非プライマリのワークスペースが走査される。ドレインは現在ウォッチ対象の全ワークスペースを
+      // 走査するので、回数ではなく、このワークスペースに到達したことをアサートする。
       expect(
         scanBindings.mock.calls.some(
           ([runtime]) => runtime.workspaceCwd === secondaryCwd,
@@ -3034,6 +3386,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // The reset this seam exists for. Without the clear, a session excluded by
     // an earlier archive or worktree loss stays filtered out for the whole
     // rejoin horizon even after the user resumes it.
+    // 日本語
+    // この差し込み口が存在する理由であるリセット。クリアがなければ、以前のアーカイブやワークツリー消失で
+    // 除外されたセッションは、ユーザーが復元した後でも再参加の猶予期間（rejoin horizon）の間ずっと
+    // フィルタで除外されたままになる。
+    // 【補足】Gone マーク = wakeSession が 'gone'（セッションが存在しない）を返した受信者に付ける印。
+    // drainNow(cwd, sessionId) とセッション ID を渡したときだけ、その印が消える。
     const trustedRuntime = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([trustedRuntime]);
     await seedPendingBinding(trustedRuntime, SESSION_A, 42);
@@ -3086,9 +3444,13 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
         // The drain reads its own `now ?? Date.now`. Without this the fixture's
         // literal detectedAt ages against the real wall clock and the case
         // starts failing seven days after that date.
+        // 日本語
+        // ドレインは自前の `now ?? Date.now` を読む。これがないとフィクスチャの固定の detectedAt が実際の
+        // 壁時計に対して古くなり、その日付の 7 日後からこのケースが失敗し始める。
         now: () => clock,
       }),
     });
+    // 【補足】setImmediate を 20 回待って、非同期処理の連鎖（Promise の後続処理）を落ち着かせる簡易な待機。
     const settle = async (): Promise<void> => {
       for (let i = 0; i < 20; i++) {
         await new Promise((resolve) => setImmediate(resolve));
@@ -3096,6 +3458,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     };
     try {
       // Dormant and the wake reports Gone: the recipient is marked, not admitted.
+      // 休止中で、起床処理が Gone を報告する: 受信者には印が付き、プロンプトは受け入れられない。
       await handle?.drainNow(trustedCwd);
       await vi.waitFor(() => expect(wakeSession).toHaveBeenCalledTimes(1));
       await settle();
@@ -3104,12 +3467,16 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       // The session is live again, but a drain that does not name it must still
       // respect the mark. If the mark had never been set this arm would admit,
       // so the pair below is self-proving rather than vacuous.
+      // 日本語
+      // セッションは再び生存しているが、それを名指ししないドレインは依然として印を尊重しなければならない。
+      // 印が一度も付いていなければこの分岐は受け入れてしまうので、下の 2 つの組は空虚ではなく自己証明的になる。
       live = true;
       await handle?.drainNow(trustedCwd);
       await settle();
       expect(admitPrompt).not.toHaveBeenCalled();
 
       // Naming the restored session clears the mark and delivers.
+      // 復元されたセッションを名指しすると印が消え、配信される。
       await handle?.drainNow(trustedCwd, SESSION_A);
       await settle();
       expect(admitPrompt).toHaveBeenCalledTimes(1);
@@ -3124,6 +3491,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // coveragePartial gates only delete/drop. Scanning just the resumed
     // workspace would hide the more recent binder, deliver to the local one,
     // and record the key — consuming the transition the leader is owed.
+    // 日本語
+    // 受信者の選択と永続化される配信済みリング（delivered）はグローバルだが、coveragePartial がゲートするのは
+    // 削除／破棄だけ。復元したワークスペースだけを走査すると、より新しいバインド元（リーダー）が隠れ、
+    // ローカル側に配信してキーを記録してしまう — リーダーが受け取るべき遷移を消費してしまう。
+    // 【補足】リーダー = 同じ PR をバインドするセッションのうち updatedAt が最も新しいもの。
     const cwdA = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'qwen-pr-watch-leader-a-'),
     );
@@ -3199,6 +3571,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
         resolveRuntime: (cwd: string) => (cwd === cwdA ? runtimeA : runtimeB),
         // The leader is dormant, the local binder is live: only the complete
         // row set keeps the drain from preferring the live one.
+        // 日本語
+        // リーダーは休止中で、ローカルのバインド元は生存中: 完全な行集合があって初めて、ドレインが生存中の方を
+        // 優先しないで済む。
         isSessionLive: (_runtime: WorkspaceRuntime, sessionId: string) =>
           sessionId === 'S_alt',
         wakeSession,
@@ -3215,6 +3590,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       // The transition goes to the leader, not to the live local binder. With
       // a one-workspace row set the leader is invisible and this admission
       // would name S_alt instead, consuming what the leader is owed.
+      // 日本語
+      // 遷移は生存中のローカルのバインド元ではなくリーダーへ届く。1 ワークスペース分の行集合だとリーダーが
+      // 見えず、この受け入れは代わりに S_alt を指名し、リーダーが受け取るべきものを消費してしまう。
       expect(wakeSession).toHaveBeenCalledWith('S_leader', cwdB);
       expect(admitPrompt).toHaveBeenCalledTimes(1);
       expect(admitPrompt.mock.calls[0]?.[1]).toBe('S_leader');
@@ -3236,6 +3614,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // and from there into the detector. A lost hop persists an English
     // state_change while the view producer persists zh, and the drain passes
     // the persisted summary through verbatim.
+    // 日本語
+    // 一覧由来の書き込みは 2 つ目の要約文の生成元。受け渡しを直接固定する: タイマーの watchSeam は
+    // watchDeps.language を prWatch.language へ、そこから検出器（detectPrTransitions）へ運ばなければならない。
+    // 受け渡しが途切れると、view 側の生成元が zh（中国語）で保存する一方で英語の state_change が保存され、
+    // ドレインは保存された要約をそのまま配信してしまう。
+    // 【補足】detectPrTransitions をスパイし、第 6 引数（call[5]）が 'zh' であることを確認する。
     const trustedRuntime = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([trustedRuntime]);
     await seedPendingBinding(trustedRuntime, SESSION_A, 42);
@@ -3291,6 +3675,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       // the closed-PR observations, which this fixture produces from the
       // listing alone; the view producer is pinned by
       // pr-watch-drain.scenario.test.ts.
+      // 日本語
+      // 一覧由来の書き込みの各呼び出しは言語を運ぶ。フィルタは closed-PR の観測だけを残す（このフィクスチャでは
+      // 一覧のみから生成される）。view 側の生成元は pr-watch-drain.scenario.test.ts で固定している。
       const listingCalls = detect.mock.calls.filter(
         (c) =>
           c[2] !== undefined && (c[2] as { state: string }).state === 'closed',
@@ -3317,6 +3704,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // observation logs its own wording and skips; only the listing write says
     // "listing write skipped", so asserting that substring cannot be satisfied
     // by the observation's log alone.
+    // 日本語
+    // ウォッチファイルの場所にディレクトリを置くと、すべての読み込みが失敗する。観測は独自の文言でログを出して
+    // スキップする。"listing write skipped" と言うのは一覧由来の書き込みだけなので、その部分文字列の
+    // アサーションは観測のログだけでは満たされない（＝ log が一覧側まで受け渡されていることの証拠になる）。
     const identity = { host: 'github.com', repo: 'o/r', number: 42 };
     await fsp.mkdir(prWatchFilePath(watchDir, identity));
     const logged: string[] = [];
@@ -3383,13 +3774,17 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       getPrWatchDeps,
     });
     try {
-      await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay
+      await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay （初回実行の遅延を越える）
       await vi.waitFor(() => {
         expect(fetchGitHubPullRequestsMock).toHaveBeenCalled();
       });
       // Enablement is deps presence: the tick consults the seam, finds it
       // unprovisioned, and does nothing further. Pin each named effect, not
       // just the seam read — a claim or a write would otherwise pass silently.
+      // 日本語
+      // 有効化は deps の有無で決まる: tick は差し込み口を参照し、未設定と分かればそれ以上何もしない。
+      // 差し込み口の読み取りだけでなく、名前の付いた副作用それぞれを固定する — さもないと所有権の取得や
+      // 書き込みが黙って通ってしまう。
       expect(getPrWatchDeps).toHaveBeenCalled();
       expect(claim).not.toHaveBeenCalled();
       expect(write).not.toHaveBeenCalled();
@@ -3425,6 +3820,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       await handle?.stopWatch();
       // Shutdown must not read a seam the off state never reads, nor even
       // attempt to release an owner record this daemon never claimed.
+      // 日本語
+      // シャットダウンは、無効状態では決して読まない差し込み口を読んではならず、このデーモンが一度も取得して
+      // いない所有者記録の解放を試みることすらしてはならない。
       expect(getPrWatchDeps).not.toHaveBeenCalled();
       expect(getPrDrainDeps).not.toHaveBeenCalled();
       expect(release).not.toHaveBeenCalled();
@@ -3439,6 +3837,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // Stop before any tick runs, like 'stops ticking after dispose' — once a
     // sweep is in flight its `running` guard skips later ticks under fake
     // timers, so a post-sweep count would not distinguish armed from stopped.
+    // 日本語
+    // 無効経路の早期 return は同じ dispose() を呼ぶので、効果で固定する。'stops ticking after dispose' と
+    // 同様に、tick が走る前に停止する — 巡回が実行中になると、フェイクタイマー下ではその `running` ガードが
+    // 後続の tick をスキップするので、巡回後の回数では「動作中」と「停止済み」を区別できない。
     const trustedRuntime = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([trustedRuntime]);
     await seedPendingBinding(trustedRuntime, SESSION_A);
@@ -3457,6 +3859,8 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       await handle?.stopWatch();
       // Far past the first-run delay and many default intervals: a still-armed
       // timer would have swept long before this point.
+      // 日本語
+      // 初回実行の遅延も既定の間隔も何回分も大きく越える: タイマーがまだ動いていれば、ずっと前に巡回している。
       await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
       expect(fetchGitHubPullRequestsMock).not.toHaveBeenCalled();
     } finally {
@@ -3504,6 +3908,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     try {
       await vi.advanceTimersByTimeAsync(60_000);
       // The observation claimed the watch; shutdown must hand it back.
+      // 観測がウォッチの所有権を取得した。シャットダウンはそれを返却しなければならない。
       await vi.waitFor(() => {
         expect(
           readPrWatchStateSync(watchDir, {
@@ -3518,6 +3923,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       // Pin the stop-timer arm by its effect, not its mechanism: three more
       // intervals must produce no further view or listing, and must not
       // re-claim the record this daemon just handed back.
+      // 日本語
+      // タイマー停止の分岐を仕組みではなく効果で固定する: さらに 3 間隔分進めても view も一覧も増えてはならず、
+      // このデーモンが今返却した記録を再取得してもならない。
       const viewsAtStop = view.mock.calls.length;
       const listingsAtStop = fetchGitHubPullRequestsMock.mock.calls.length;
       expect(viewsAtStop).toBeGreaterThan(0);
@@ -3537,6 +3945,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // The observation holds the claim for the whole tick, but it is not drain
     // work: the drain state cannot see it. Releasing on drain-idle alone would
     // let a successor claim and deliver while this daemon is still viewing.
+    // 日本語
+    // 観測は tick の間ずっと所有権を保持するが、それはドレインの仕事ではないので、ドレインの状態からは見えない。
+    // ドレインがアイドルかどうかだけで解放すると、このデーモンがまだ view している最中に後継が所有権を取得して
+    // 配信できてしまう。
+    // 【補足】viewGate（手動で開く Promise）で view を途中で止め、その間 stopWatch() が完了しないことを確認する。
     const trustedRuntime = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([trustedRuntime]);
     await seedPendingBinding(trustedRuntime, SESSION_A, 42);
@@ -3587,6 +4000,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     try {
       await vi.advanceTimersByTimeAsync(60_000);
       // Parked mid-view: the claim is held, no drain tick has started.
+      // view の途中で停止中: 所有権は保持され、ドレインの tick はまだ始まっていない。
       await started;
       let stopped = false;
       const stopping = handle?.stopWatch().then(() => {
@@ -3612,6 +4026,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // enters the drain and dispatches a dormant restore that outlives it.
     // Drain-idle sampled alongside the tick is already true, so the record
     // would be released while that restore is still admitting.
+    // 日本語
+    // すべての組み合わせ: 観測の最中にシャットダウンが入り、その後 tick はドレインに入り、tick より長生きする
+    // 休止セッションの復元を発行する。tick と同時に採取したドレインのアイドル状態はすでに true なので、
+    // その復元がまだ受け入れ中なのに記録が解放されてしまう。
     const trustedRuntime = timerRuntime('trusted', trustedCwd, true);
     const registry = createWorkspaceRegistry([trustedRuntime]);
     await seedPendingBinding(trustedRuntime, SESSION_A, 42);
@@ -3717,6 +4135,8 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       expect(stopped).toBe(false);
       // Let the observation finish and the tick run on into the drain. The
       // state sweep below is only reached once the drain tick has returned.
+      // 日本語
+      // 観測を終わらせ、tick をドレインまで進める。下の状態の巡回は、ドレインの tick が return した後にのみ到達する。
       openView();
       await vi.waitFor(() => {
         expect(fetchGitHubPullRequestsMock).toHaveBeenCalled();
@@ -3724,6 +4144,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       await vi.waitFor(() => expect(wakeSession).toHaveBeenCalledTimes(1));
       await vi.advanceTimersByTimeAsync(0);
       // The tick is over, its restore is not: the record must still be held.
+      // tick は終わったが、その復元は終わっていない: 記録はまだ保持されていなければならない。
       expect(stopped).toBe(false);
       await expect(
         fsp.access(prWatchOwnerPath(watchDir)),
@@ -3754,16 +4175,21 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       env: {},
       getPrDrainDeps,
     });
-    await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay
+    await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay （初回実行の遅延を越える）
     await vi.waitFor(() => {
       expect(fetchGitHubPullRequestsMock).toHaveBeenCalled();
     });
     // No deps are provisioned: the drain seam is never read (no drain, no
     // admission, no restore, no deletion), exactly like the observation seam.
+    // 日本語
+    // deps が用意されていない: 観測の差し込み口と全く同じく、ドレインの差し込み口も決して読まれない
+    // （ドレインなし、受け入れなし、復元なし、削除なし）。
     expect(getPrDrainDeps).not.toHaveBeenCalled();
     handle?.dispose();
   });
 
+  // 【補足】未信頼プライマリ／信頼済み非プライマリ／未信頼非プライマリの 3 ワークスペースを登録し、
+  // 観測と同じゲート（信頼済みまたはプライマリ）を通ったワークスペースだけがドレイン対象になることを検証する。
   it('drains the tick transitions behind the same gate, only for covered workspaces', async () => {
     const untrustedPrimary = timerRuntime('up', untrustedCwd, false, true);
     const trustedNonPrimary = timerRuntime('tn', trustedCwd, true, false);
@@ -3785,6 +4211,8 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     const identity = { host: 'github.com', repo: 'o/r', number: 42 };
     // The transition the observation queues; the view below reports the same
     // head, so the observation preserves it and the drain delivers it.
+    // 日本語
+    // 観測がキューに入れる遷移。下の view は同じ head を報告するので、観測はそれを保持し、ドレインが配信する。
     writePrWatchStateSync(watchDir, identity, {
       pr: identity,
       observedAt: new Date(clock).toISOString(),
@@ -3873,6 +4301,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       expect(admitPrompt.mock.calls[0][3]).toBe('k-timer-drain');
       // The drain sees the covered list (trusted plus primary), never the
       // untrusted non-primary workspace the timer filters out.
+      // 日本語
+      // ドレインが見るのは対象リスト（信頼済み + プライマリ）であり、タイマーが除外する未信頼の非プライマリの
+      // ワークスペースは決して見ない。
       const scannedCwds = scanBindings.mock.calls.map((c) => c[0].workspaceCwd);
       expect(scannedCwds).toContain(trustedCwd);
       expect(scannedCwds).toContain(untrustedCwd);
@@ -3912,6 +4343,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     }));
     // The old refresh's slim listing burns 40s, past the 30s observation
     // deadline (1-minute interval). Observation must run first to get views.
+    // 日本語
+    // 旧来の更新処理の最小一覧取得は 40 秒かかり、30 秒の観測期限（1 分間隔の半分）を超える。view を実行できる
+    // ように、観測が先に走らなければならない。
     fetchGitHubPullRequestsMock.mockImplementation(async () => {
       clock += 40_000;
       return { kind: 'ok', pullRequests: [] };
@@ -3932,13 +4366,18 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       }),
     });
     try {
-      await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay
+      await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay （初回実行の遅延を越える）
       // Wait for BOTH: the refresh runs after the observation in the same tick,
       // so asserting it outside the wait races the awaits in between on a
       // saturated runner. The ordering is still pinned by the clock — were the
       // refresh first, its 40s would pass the 30s deadline and `view` would
       // never be called. The explicit timeout replaces waitFor's 1s default,
       // which also expired under load.
+      // 日本語
+      // 「両方」を待つ: 更新処理は同じ tick 内で観測の後に走るので、待機の外でアサートすると、高負荷の
+      // ランナーではその間の await と競合する。順序は時計によって依然として固定されている — もし更新処理が先なら、
+      // その 40 秒が 30 秒の期限を超え、`view` は決して呼ばれない。明示的なタイムアウトは waitFor の既定 1 秒
+      // （これも負荷下で期限切れになった）を置き換える。
       await vi.waitFor(
         () => {
           expect(view).toHaveBeenCalled();
@@ -3956,6 +4395,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // One primary (untrusted), a trusted non-primary, and an untrusted
     // non-primary. The filter `trusted || primary` must admit the first two
     // and exclude the third; each disjunct is load-bearing.
+    // 日本語
+    // プライマリ（未信頼）1 つ、信頼済みの非プライマリ 1 つ、未信頼の非プライマリ 1 つ。フィルタ
+    // `trusted || primary` は最初の 2 つを許可し 3 つ目を除外しなければならない。OR の各項がそれぞれ意味を持つ。
     const untrustedPrimary = timerRuntime('up', untrustedCwd, false, true);
     const trustedNonPrimary = timerRuntime('tn', trustedCwd, true, false);
     const unCwd = await fsp.mkdtemp(
@@ -3968,6 +4410,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       untrustedNonPrimary,
     ]);
     // Distinct PRs so the per-tick dedup does not collapse the workspaces.
+    // tick ごとの重複排除でワークスペースがまとめられないよう、PR はそれぞれ別にする。
     await seedPendingBinding(untrustedPrimary, SESSION_A, 42);
     await seedPendingBinding(trustedNonPrimary, SESSION_B, 43);
     await seedPendingBinding(untrustedNonPrimary, SESSION_A, 44);
@@ -3979,6 +4422,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // Each view burns 40s, past the 30s half-interval deadline, so only the
     // FIRST workspace in the rotated order is viewed per tick. Rotation then
     // decides which workspace that is.
+    // 日本語
+    // 各 view は 40 秒かかり、30 秒（間隔の半分）の期限を超えるので、tick ごとに view されるのは回転後の順序で
+    // 「最初の」ワークスペースだけになる。どのワークスペースがそれになるかは回転が決める。
     const view = vi.fn(async (url: string) => {
       clock += 40_000;
       return {
@@ -4014,10 +4460,14 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     });
     try {
       // Tick 1: rotation 0 → untrusted primary first, views PR 42.
+      // tick 1: 回転 0 → 未信頼プライマリが先頭で、PR 42 を view する。
       await vi.advanceTimersByTimeAsync(60_000);
       // The explicit timeout replaces waitFor's 1s default, which expires
       // under load on the contended macOS nightly hosts (same shape as the
       // sibling observation-order case above).
+      // 日本語
+      // 明示的なタイムアウトは waitFor の既定 1 秒を置き換える。既定値は競合する macOS の夜間ホストで負荷下に
+      // 期限切れになる（上の兄弟ケース、観測順序のケースと同じ形）。
       await vi.waitFor(
         () => {
           expect(view).toHaveBeenCalledTimes(1);
@@ -4028,6 +4478,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       // re-entrancy guard silently skips the next interval while it is still
       // in flight (the race `sweepDone` documents). This tick commits no
       // sidecar, so the issue lookup that ends the tail is the signal.
+      // 日本語
+      // tick 1 の更新処理の後半は view の後に走り、実ファイル操作を await する。それがまだ実行中の間は、再入防止
+      // ガードが次の間隔を黙ってスキップする（`sweepDone` が説明している競合）。この tick はサイドカーを
+      // 何もコミットしないので、後半の最後に行う Issue 問い合わせを完了の合図とする。
       await vi.waitFor(
         () => {
           expect(fetchGitHubPullRequestIssuesMock).toHaveBeenCalledTimes(1);
@@ -4055,6 +4509,20 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       // this one is still in flight. The loop reads the call count only
       // after the tick it just triggered has had real time to finish, and
       // exits on the second view.
+      // 日本語
+      // tick 2: 回転 1 → 信頼済みの非プライマリが先頭で、PR 43 を view する。
+      // 再入防止ガードは、前の更新処理の後半（負荷下の実ファイル操作）がまだ実行中の間隔をスキップし、
+      // スキップされた tick は回転カウンターを進めない — そのため「すぐ次の間隔が走る」と仮定せず、2 回目の
+      // view が来るまで間隔を進め続ける。実行された tick の回転はどちらにしても 1 で、順序は [42, 43] のまま。
+      // advanceTimersByTimeAsync はフェイクタイマーとマイクロタスクを消化するので、それだけだと各進行が
+      // tick() の `if (running) return` がまだ立っている間に走り得て、どれも回転を進めない — dispatch
+      // 43599265724（cli 1/3）は 30 秒経っても view 1 回で終わった。代わりに実のマクロタスクを譲る方式
+      // （MessageChannel、進行ごとに 10 回）でも足りない: 負荷 14 と 22 のホストで測定したところ、その方式でも
+      // 約 30 秒で失敗した。後半のファイル操作にはイベントループの回数ではなく実時間が必要だからである。そこで
+      // 実タイマーで一時停止する。この一時停止自体が 3 回目の tick を開始することはない: 停止中はフェイクの
+      // 時計が凍結されているので次の間隔は発火せず、この tick が実行中の間はガードが次の進行の tick をスキップする。
+      // ループは、直前に発火させた tick に実時間で完了する猶予を与えた後にだけ呼び出し回数を読み、2 回目の
+      // view で抜ける。
       for (let i = 0; i < 40 && view.mock.calls.length < 2; i++) {
         await vi.advanceTimersByTimeAsync(60_000);
         await new Promise((resolve) => realSetTimeout(resolve, 200));
@@ -4070,6 +4538,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
         'https://github.com/o/r/pull/43',
       ]);
       // The untrusted non-primary's PR 44 is never viewed.
+      // 未信頼の非プライマリの PR 44 は決して view されない（上の toEqual が 42 と 43 だけであることで確認済み）。
     } finally {
       handle?.dispose();
       await removeTempTree(watchDir);
@@ -4101,10 +4570,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     });
     expect(handle).toBeDefined();
     // The first sweep is delayed to stay out of boot's way.
+    // 最初の巡回は起動処理の邪魔をしないよう遅延される（30 秒時点ではまだ実行されない）。
     await vi.advanceTimersByTimeAsync(30_000);
     expect(fetchGitHubPullRequestsMock).not.toHaveBeenCalled();
 
-    await vi.advanceTimersByTimeAsync(30_000); // crosses the first-run delay
+    await vi.advanceTimersByTimeAsync(30_000); // crosses the first-run delay （初回実行の遅延を越える）
     await vi.waitFor(() => {
       expect(fetchGitHubPullRequestsMock).toHaveBeenCalledTimes(1);
     });
@@ -4117,6 +4587,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       expect((await readSessionPrs(trustedPrPath))?.[0]?.state).toBe('merged');
     });
     // The untrusted workspace's sidecar must never be read or rewritten.
+    // 未信頼ワークスペースのサイドカーは決して読まれも書き換えられもしてはならない。
     expect((await readSessionPrs(untrustedPrPath))?.[0]?.state).toBe('open');
 
     handle?.dispose();
@@ -4144,6 +4615,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // The first tick reaches the (hung) gh fetch and holds `running`; every
     // tick that lands while it is in flight must be skipped, not start a
     // second sweep.
+    // 日本語
+    // 最初の tick は（ハングさせた）gh 取得に到達して `running` を保持する。それが実行中の間に来たすべての tick は
+    // スキップされねばならず、2 つ目の巡回を開始してはならない。
+    // 【補足】mockReturnValue に未解決の Promise を渡し、releaseFetch() を呼ぶまで gh 取得を止めておく。
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => {
       expect(fetchGitHubPullRequestsMock).toHaveBeenCalledTimes(1);
@@ -4177,6 +4652,8 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
 
     // Far past the first-run delay and several default intervals: a
     // still-armed timer would have swept long before this point.
+    // 日本語
+    // 初回実行の遅延も既定の間隔の数回分も大きく越える: タイマーがまだ動いていれば、ずっと前に巡回している。
     await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
     expect(fetchGitHubPullRequestsMock).not.toHaveBeenCalled();
   });
@@ -4191,6 +4668,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     });
     // The daemon parks the coordinator on the serve app, which exists only
     // after the timer starts — so it is looked up per tick, not captured.
+    // 日本語
+    // デーモンはコーディネーターを serve アプリに置くが、そのアプリはタイマー開始後にしか存在しない — そのため
+    // 開始時に取り込むのではなく tick ごとに参照する。
     const app: { archiveCoordinator?: SessionArchiveCoordinator } = {};
     const getArchiveCoordinator = vi.fn(() => app.archiveCoordinator);
     vi.useFakeTimers();
@@ -4220,6 +4700,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
   // stay pending across sweeps) across ceil(total/10) sessions — one sidecar
   // caps at SESSION_PR_LIST_LIMIT — in a git repo whose origin is Aone, so
   // the sweep's platform detection keys on the a1 path.
+  //
+  // 日本語
+  // detailUrl 形式の未確定バインドを `total` 件、ceil(total/10) 個のセッションに分けて用意する（すべて merged
+  // 以外なので巡回をまたいでも未確定のまま。1 つのサイドカーは SESSION_PR_LIST_LIMIT で上限がある）。origin が
+  // Aone の git リポジトリ内に作るので、巡回のプラットフォーム判定は a1 経路になる。
   async function seedAoneTimerWorkspace(
     runtime: WorkspaceRuntime,
     total: number,
@@ -4266,6 +4751,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     }
   }
 
+  // 【補足】上の describe の attachGuard() と同じく、ランタイムに世代ガードを後付けするヘルパー。
   function attachTimerGuard(
     target: WorkspaceRuntime,
   ): WorkspaceGenerationGuard {
@@ -4281,6 +4767,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
   // under full-suite load — advancing the fake clock the instant the VIEW
   // count lands races the tick's real-fs commit tail, and the re-entrancy
   // guard then silently skips the next tick (intermittent red).
+  //
+  // 日本語
+  // 巡回の完了を観測できる合図: bridge 通知（markSessionCatalogChanged）は tick の「最後の」サイドカー
+  // コミットの後にだけ発火する。次の間隔を越える前にそれを待つことが、スイート全体の負荷下でもこれらの
+  // タイマーテストを決定的に保つ — VIEW 回数がそろった瞬間にフェイクの時計を進めると tick の実ファイル
+  // コミットの後半と競合し、再入防止ガードが次の tick を黙ってスキップする（たまに失敗する）。
   const sweepDone = (runtime: WorkspaceRuntime, times: number): Promise<void> =>
     vi.waitFor(
       () => {
@@ -4296,6 +4788,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // a DIFFERENT window — the timer advances sweepStart, so the union of
     // the two windows covers all 30. A dropped sweepStart passthrough (a
     // fixed prefix) would re-view the same first 25 both ticks.
+    // 日本語
+    // 未確定 30 件（上限 25 を超える）: tick 1 は最初のウィンドウを、tick 2 は「別の」ウィンドウを view
+    // しなければならない — タイマーが sweepStart を進めるので、2 つのウィンドウの和集合が 30 件すべてを
+    // 網羅する。sweepStart の受け渡しが欠落すると（固定の先頭部分）、両方の tick で同じ最初の 25 件を
+    // 再 view してしまう。
     const total = 30;
     const runtime = timerRuntime('aone', trustedCwd, true);
     await seedAoneTimerWorkspace(runtime, total);
@@ -4307,10 +4804,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
         number: id,
         url: `https://code.alibaba-inc.com/jspt/agentic_coding/codereview/${id}`,
         // Non-terminal: nothing leaves the pending set between ticks.
+        // 終端でない状態: tick の間に未確定集合から抜けるものはない。
         state: 'open' as const,
       };
     });
     const backend: AoneMrBackend = { view };
+    // 【補足】レジストリは listAll() だけを持つ偽物で十分（タイマーは tick ごとに listAll() で対象を列挙する）。
     const registry = {
       listAll: () => [runtime],
     } as unknown as WorkspaceRegistry;
@@ -4322,15 +4821,15 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
       aoneBackend: backend,
     });
 
-    await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay
+    await vi.advanceTimersByTimeAsync(60_000); // crosses the first-run delay （初回実行の遅延を越える）
     await vi.waitFor(() => {
       expect(view).toHaveBeenCalledTimes(AONE_MAX_MR_VIEW_CALLS_PER_RUN);
     });
-    await sweepDone(runtime, 1); // tick 1 fully committed before next tick
+    await sweepDone(runtime, 1); // tick 1 fully committed before next tick （次の tick の前に tick 1 のコミットを完了させる）
     perTickViews.push(current);
     current = [];
 
-    await vi.advanceTimersByTimeAsync(5 * 60_000); // next interval
+    await vi.advanceTimersByTimeAsync(5 * 60_000); // next interval （次の間隔）
     await vi.waitFor(() => {
       expect(view).toHaveBeenCalledTimes(2 * AONE_MAX_MR_VIEW_CALLS_PER_RUN);
     });
@@ -4340,6 +4839,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     const union = new Set(perTickViews.flat());
     // Both windows together cover every pending number; a fixed prefix would
     // cap the union at the window size.
+    // 日本語
+    // 2 つのウィンドウを合わせると未確定の番号をすべて網羅する。固定の先頭部分だと和集合はウィンドウサイズで
+    // 頭打ちになる。
     expect(union.size).toBe(total);
     handle?.dispose();
   });
@@ -4349,6 +4851,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // stale window; pruning resets it to 0, so the re-added workspace's first
     // sweep re-views the first window (ids 21..25 included, which a stale
     // offset-25 window would skip).
+    // 日本語
+    // オフセットが削除後も残っていると、ワークスペースを再追加したときに古いウィンドウから再開してしまう。
+    // 刈り取り（prune）によって 0 にリセットされるので、再追加されたワークスペースの最初の巡回は最初の
+    // ウィンドウを再 view する（id 21..25 を含む。古いオフセット 25 のウィンドウではこれらを飛ばしてしまう）。
     const total = 30;
     const runtime = timerRuntime('aone', trustedCwd, true);
     await seedAoneTimerWorkspace(runtime, total);
@@ -4376,21 +4882,26 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     });
 
     // Tick 1: workspace swept, offset advances past 0.
+    // tick 1: ワークスペースが巡回され、オフセットが 0 より先に進む。
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => {
       expect(view).toHaveBeenCalledTimes(AONE_MAX_MR_VIEW_CALLS_PER_RUN);
     });
-    await sweepDone(runtime, 1); // tick 1 fully committed before removal
+    await sweepDone(runtime, 1); // tick 1 fully committed before removal （削除の前に tick 1 のコミットを完了させる）
     perTickViews.push(current);
     current = [];
 
     // Tick 2: workspace removed → not swept, its offset must be pruned.
+    // tick 2: ワークスペースを削除 → 巡回されず、そのオフセットは刈り取られなければならない。
     runtimes.length = 0;
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     await vi.advanceTimersByTimeAsync(10);
 
     // Tick 3: workspace re-added → a pruned offset restarts at the first
     // window (ids 21..25 present); a stale offset would start mid-set.
+    // 日本語
+    // tick 3: ワークスペースを再追加 → 刈り取られたオフセットは最初のウィンドウから再開する（id 21..25 を含む）。
+    // 古いオフセットだと集合の途中から始まってしまう。
     runtimes.push(runtime);
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     await vi.waitFor(() => {
@@ -4400,6 +4911,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // commits nothing and the catalog notification does not refire — wait on
     // the view count and let the tick's synchronous tail settle instead of
     // sweepDone.
+    // 日本語
+    // tick 3 は tick 1 ですでに 'open' になった最初のウィンドウを再 view するので、何もコミットせず、カタログ通知も
+    // 再発火しない — sweepDone の代わりに view 回数を待ち、tick の同期的な後半を落ち着かせる。
     await vi.advanceTimersByTimeAsync(10);
     perTickViews.push(current);
 
@@ -4419,6 +4933,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // next sweep must then begin at the truncation point. Mutant
     // `sweepStart + AONE_MAX_MR_VIEW_CALLS_PER_RUN` would start the second
     // window cap positions ahead and leave the truncated tail unviewed.
+    // 日本語
+    // R1-4 の証拠: タイマーはオフセットを固定の上限ではなく、巡回が実際に「開始した」view の数（aoneConsumed）
+    // だけ進めなければならない。偽の view は注入した時計に対して呼び出しタイムアウト分まるごとハングするので、
+    // 60 秒の予算でウィンドウは上限よりずっと手前で打ち切られる。次の巡回はその打ち切り地点から始まらねば
+    // ならない。`sweepStart + AONE_MAX_MR_VIEW_CALLS_PER_RUN` というミュータント（誤った変更）だと、
+    // 2 つ目のウィンドウが上限分先から始まり、打ち切られた末尾が view されないまま残る。
     const total = 30;
     const runtime = timerRuntime('aone', trustedCwd, true);
     await seedAoneTimerWorkspace(runtime, total);
@@ -4427,7 +4947,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     let clock = 0;
     const view = vi.fn(async (_repoPath: string, id: number) => {
       current.push(id);
-      clock += 20_000; // each view burns the per-call timeout
+      clock += 20_000; // each view burns the per-call timeout （各 view が呼び出しタイムアウト分を消費する）
       return {
         number: id,
         url: `https://code.alibaba-inc.com/jspt/agentic_coding/codereview/${id}`,
@@ -4448,6 +4968,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     });
 
     // Tick 1: budget admits far fewer views than the cap.
+    // tick 1: 予算が許可する view 数は上限よりずっと少ない。
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => {
       expect(view.mock.calls.length).toBeGreaterThan(0);
@@ -4462,6 +4983,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     current = [];
 
     // Tick 2: must begin at the truncation point, not cap positions ahead.
+    // tick 2: 上限分先ではなく、打ち切り地点から始まらなければならない。
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     await vi.waitFor(() => {
       expect(view.mock.calls.length).toBeGreaterThan(consumed);
@@ -4473,6 +4995,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // at the truncation offset picks up exactly where tick 1's window left
     // off. A cap-advance mutant would start the second window cap positions
     // ahead and leave a gap.
+    // 日本語
+    // 未確定の番号は連続する 1..30 なので、打ち切りオフセットから始まるウィンドウは tick 1 のウィンドウが
+    // 終わったところからちょうど再開する。上限分進めるミュータントだと 2 つ目のウィンドウが上限分先から
+    // 始まり、隙間が残る。
     expect(perTickViews[1][0]).toBe(
       perTickViews[0][perTickViews[0].length - 1] + 1,
     );
@@ -4486,6 +5012,12 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // failed window. Tick 1 views window 1; tick 2 throws (generation guard
     // closed); tick 3 must start where tick 1 left off (offset 25), not cap
     // positions further ahead.
+    // 日本語
+    // R4-4 の証拠: 巡回が（drain 以外の理由で）例外を投げたワークスペースは、次の tick が同じウィンドウを再試行
+    // できるようオフセットを保たなければならない。「catch 内でオフセットを進める／書き込みを finally に移す」
+    // というミュータントは、失敗したウィンドウを飛ばしてしまう。tick 1 はウィンドウ 1 を view し、tick 2 は
+    // 例外を投げる（世代ガードが閉じている）。tick 3 は上限分さらに先ではなく、tick 1 が終わった位置
+    // （オフセット 25）から始まらなければならない。
     const total = 30;
     const runtime = timerRuntime('aone', trustedCwd, true);
     await seedAoneTimerWorkspace(runtime, total);
@@ -4512,6 +5044,7 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     });
 
     // Tick 1: window 1 viewed, offset advances to 25.
+    // tick 1: ウィンドウ 1 を view し、オフセットは 25 に進む。
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => {
       expect(view).toHaveBeenCalledTimes(AONE_MAX_MR_VIEW_CALLS_PER_RUN);
@@ -4526,6 +5059,11 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // test-owned closed guard — before concluding the tick threw: asserting
     // the view count alone races the scan, and the guard can be re-opened
     // before the sweep reaches the assert, so no throw ever happens.
+    // 日本語
+    // tick 2: ガードが閉じている → 巡回は drain 以外の例外を投げる → オフセットは進んではならない。新しい view も
+    // 発火しない。ガードの検査（assertOpen）は巡回の実ファイルによるサイドカー走査の「後」にあるので、tick が
+    // 例外を投げたと結論づける前に、検査そのもの — テスト側が持つ閉じたガードへのスパイ — を待つ: view 回数だけを
+    // アサートすると走査と競合し、巡回が検査に到達する前にガードが再び開かれて、例外が一度も起きない可能性がある。
     const closedGuard = attachTimerGuard(runtime);
     closedGuard.close();
     const assertOpen = vi.spyOn(closedGuard, 'assertOpen');
@@ -4540,6 +5078,9 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
 
     // Tick 3: guard re-opened → sweep retries the window tick 1 left off at
     // (offset 25), not the window a cap-advance would have jumped to.
+    // 日本語
+    // tick 3: ガードを再び開く（新しいガードを付け直す）→ 巡回は、上限分進める実装なら飛んでいたはずの
+    // ウィンドウではなく、tick 1 が終わった位置（オフセット 25）のウィンドウを再試行する。
     attachTimerGuard(runtime);
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     await vi.waitFor(() => {
@@ -4552,6 +5093,10 @@ describe('startSessionPrRefreshTimer', { timeout: TIMER_CEILING_MS }, () => {
     // exactly where tick 1's left off (pending numbers are the consecutive
     // 1..30). A cap-advance mutant would have jumped the window cap
     // positions ahead on the thrown tick.
+    // 日本語
+    // 例外を投げた tick をまたいでもオフセットは動かなかった: tick 3 のウィンドウは tick 1 が終わった位置から
+    // ちょうど再開する（未確定の番号は連続する 1..30）。上限分進めるミュータントだと、例外を投げた tick で
+    // ウィンドウが上限分先へ飛んでいたはず。
     expect(perTickViews[1][0]).toBe(
       perTickViews[0][perTickViews[0].length - 1] + 1,
     );

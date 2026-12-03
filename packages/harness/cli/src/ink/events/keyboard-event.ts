@@ -8,6 +8,13 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: ブラウザーの KeyboardEvent に倣った 'keydown' イベントのクラス。
+// TerminalEvent（terminal-event.ts）を継承し、events/dispatcher.ts でノード木をキャプチャー/バブリング
+// しながら <Box onKeyDown> に届けるためのもの。input-event.ts の InputEvent（EventEmitter で配信、
+// useInput 用）とは別系統。
+// 【補足】現時点でこのフォーク内に `new KeyboardEvent(...)` を生成する箇所は見当たらない
+// （型は components/Box.tsx の onKeyDown で参照される）。
+
 import type { ParsedKey } from '../parse-keypress.js';
 import { TerminalEvent } from './terminal-event.js';
 
@@ -42,6 +49,9 @@ export class KeyboardEvent extends TerminalEvent {
   }
 }
 
+// 【補足】ParsedKey からブラウザー風の key 文字列を決める。例:
+// Ctrl+C → 'c'、'3' → '3'、下矢印 → 'down'（ブラウザーの 'ArrowDown' ではなく parse-keypress の名前）。
+// `??` で sequence / name が undefined の場合に空文字列にしている。
 function keyFromParsed(parsed: ParsedKey): string {
   const seq = parsed.sequence ?? '';
   const name = parsed.name ?? '';

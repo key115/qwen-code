@@ -379,11 +379,11 @@ export interface LocalAgentDefinition<
    * 'plan' も受け付けるが、その場合は既定モードのまま plan 状態に入る。
    */
   permissionMode?: string;
-  /** Per-agent frontmatter hooks, scoped to this agent's session. （エージェントごとのフロントマター定義フック。このエージェントのセッション内でのみ有効。） */
   // 【補足】キーはフックイベント名、値は matcher（対象ツール名等のパターン）とフック定義の配列。
   // フック定義は type で判別されるユニオン型:
   //   'command'（シェルコマンド実行）/ 'http'（HTTP 呼び出し）/ 'prompt'（LLM への問い合わせ）/
   //   'agent'（エージェント実行）。asyncRewake は非同期フック完了時にエージェントを再起動させる指定。
+  /** Per-agent frontmatter hooks, scoped to this agent's session. （エージェントごとのフロントマター定義フック。このエージェントのセッション内でのみ有効。） */
   hooks?: Record<
     string,
     Array<{

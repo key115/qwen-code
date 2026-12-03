@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: hooks/use-after-layout.ts が使う「レイアウト後コールバック」の登録簿
+// （AfterLayoutRegistry）を実装する。ink.tsx が Ink ルートごとに createAfterLayoutRegistry() で 1 つ作り、
+// settleLayoutForFrame() のループで hasPending() / runPending() を呼ぶ。
+// 1 フレームの流れ: コミットで markPending → calculateLayout → runPending（状態更新）→ ツリーが変われば再計算、
+// を最大 MAX_LAYOUT_SETTLE_PASSES（ink.tsx、現在 3）回まで繰り返して収束させる。
+
 /**
  * Callbacks that need fresh yoga layout but must not force one.
  *
@@ -56,12 +62,16 @@ export interface AfterLayoutRegistry {
   runPending(): void;
 }
 
+// 【補足】登録 1 件分の内部データ。pending が true の間だけ次の runPending() で実行される。
 interface Entry {
   callback: () => void;
   priority: number;
   pending: boolean;
 }
 
+// 【補足】クラスではなくクロージャーで状態（entries）を隠すファクトリー関数。返すオブジェクトリテラルが
+// AfterLayoutRegistry インターフェースを満たす（TypeScript は構造的型付けなので implements 宣言は不要）。
+// Map のキーは関数そのもの（参照の同一性で比較）なので、use-after-layout.ts は同一参照の stable 関数を渡している。
 export function createAfterLayoutRegistry(): AfterLayoutRegistry {
   const entries = new Map<() => void, Entry>();
 
@@ -82,6 +92,8 @@ export function createAfterLayoutRegistry(): AfterLayoutRegistry {
       }
       return false;
     },
+    // 【補足】先に pending を false に戻してから実行するので、実行中のコールバックが
+    // 状態更新で再び markPending されれば、次の settle パスで再実行される。
     runPending() {
       if (entries.size === 0) return;
       const due: Entry[] = [];

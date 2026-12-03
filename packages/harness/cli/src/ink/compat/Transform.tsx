@@ -25,6 +25,10 @@
 // グラデーションは装飾だけなのでこの扱いを許容する。
 import { type ReactNode } from 'react';
 
+// 【補足】このファイルの役割: ink/index.ts から Transform として公開する互換コンポーネント。
+// transform プロパティは型としては受け取るが使わず、子要素をフラグメント（<>...</>）でそのまま返す。
+// 外部ライブラリが Ink の Transform を import しても動くようにするためのもの。
+
 interface TransformProps {
   /**
    * Function to transform each line of output (ignored in the ink engine).

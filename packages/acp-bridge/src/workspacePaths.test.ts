@@ -61,6 +61,7 @@ describe('canonicalizeWorkspaces', () => {
     ]);
   });
 
+  // 【補足】空配列を渡したら空配列を返す（境界値の確認）。
   it('returns an empty array for empty input', () => {
     expect(canonicalizeWorkspaces([])).toEqual([]);
   });
@@ -72,6 +73,7 @@ describe('canonicalizeWorkspaces', () => {
 // 取り込み時の処理順序を強制する唯一の箇所: 絶対パスチェックの前に変換を行う。
 // ワークスペースを取り込む 5 箇所すべてで共有される。
 describe('translateAndCheckAbsoluteWorkspacePath', () => {
+  // 【補足】サンドボックス内では Windows 形式の入力がマウント先の POSIX 絶対パスに変換されてから絶対パス判定を通ることを確認する。
   it.skipIf(process.platform === 'win32')(
     'returns the translated mount for Windows-shaped input in a sandbox',
     () => {
@@ -105,6 +107,7 @@ describe('translateAndCheckAbsoluteWorkspacePath', () => {
     }
   });
 
+  // 【補足】通常の POSIX 絶対パスは変換対象外なので、そのまま返る。
   it('passes POSIX absolute paths through unchanged', () => {
     expect(translateAndCheckAbsoluteWorkspacePath('/work/a')).toBe('/work/a');
   });
@@ -161,6 +164,7 @@ describe('translateWindowsWorkspaceForPosixSandbox', () => {
     ).toBe('C:\\qwen-repro');
   });
 
+  // 【補足】`..` でドライブのマウント（/c）の外へ出るパスは変換を拒否し、入力をそのまま返すことを確認する（パストラバーサル対策）。
   it('refuses ..-laden input that escapes the drive mount', () => {
     // existsSync would resolve /c/../../etc to /etc and return true — the
     // guard must refuse before the probe can bless an out-of-mount path.

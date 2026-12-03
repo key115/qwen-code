@@ -16,13 +16,31 @@ import {
 import { originalHookSettingsPath } from '@qwen-code/resource';
 import type { LoadedSettings } from './config/settings.js';
 
+// 【補足】このファイルの役割: フック（hooks: ツール実行前後などにユーザー定義コマンドを走らせる仕組み）の
+// 設定に関する診断情報（読み込み失敗・不正な設定項目など）をまとめたスナップショットを作り、変化時に配信する。
+//   - buildHookDiagnostics(): 現在の診断を集めて HookDiagnosticsSnapshot を返す。
+//   - createHookDiagnosticsPublisher(): HookDiagnosticsChanged イベントを購読し、変化のたびに非同期で再構築して publish する。
+// 主な呼び出し元は thread-manager/thread-session/turn/sessionBroadcast.ts。配信された診断は
+// headless/streamJsonOutput.ts の hook_diagnostics フレームなどとして外部に出る。
+// 診断は外部に出るため、生のエラー内容・パス・スタックトレースを漏らさない方針で作られている。
+
 /** Project existing diagnostics only. This does not read files or run hooks. */
 // すでにある診断情報だけを表示用に変換する。ファイル読み込みやフック実行は行わない。
+// 【補足】引数 failed は「前回の再読み込み自体が失敗した」ことを示し、true なら hook_reload_error を追加する。
+// 診断の集め方:
+//   1. フックレジストリが持つ実行時の診断（hook_ref で設定ファイル上の位置を参照付け）
+//   2. 設定ソース（user / project / local / flag）ごとの読み込み失敗・検証エラー
+//      （project / local は信頼済みフォルダーのときだけ対象）
+//   3. プラグインのフック読み込み失敗
+// readStatus は failed → 'failed'、一部読めない設定があれば 'partial'、それ以外 'complete'。
 export function buildHookDiagnostics(
   config: Config,
   settings: LoadedSettings,
   failed = false,
 ): HookDiagnosticsSnapshot {
+  // 【補足】設定ソース・イベント名・グループ番号・フック番号から、元の設定ファイル内のフック定義を指す参照（hook_ref）を作る。
+  // runtimePosition が true のときは、実行時の配列位置を元の設定ファイル上の位置へ変換してから引く
+  // （実行時の配列は不正項目を除外するなどで位置がずれ得るため【推測】）。該当が無ければ undefined。
   const reference = (
     source: string,
     event: string,
@@ -97,6 +115,8 @@ export function buildHookDiagnostics(
       // Never forward raw parser errors, paths, plugin identities or stack traces.
       // 回復可能な設定の検証エラーには、すでに対象フィールドが含まれている。
       // 生のパーサーエラー、パス、プラグインの識別情報、スタックトレースを転送しない。
+      // 【補足】「Ignored invalid setting "hooks.PreToolUse[0].hooks[1]": 理由」形式のメッセージだけを拾い、
+      // フィールド名と理由を取り出す。さらにフィールドからイベント名・グループ番号・フック番号を抜いて hook_ref を作る。
       const match =
         /^Ignored invalid setting "(hooks(?:\.[\w]+|\[\d+\])*)": (.+)$/s.exec(
           error.message,
@@ -148,6 +168,9 @@ export function buildHookDiagnostics(
 
 /** Session-local subscription; initial publication is deferred until SDK init. */
 // セッション内だけで購読する。最初の公開は SDK の初期化まで待つ。
+// 【補足】戻り値は start()/dispose() を持つオブジェクト。start() 前の変化通知は無視され、start() 時に初回を配信する。
+// 短時間に続く通知は setImmediate で 1 回にまとめ（pending があれば再予約しない）、最新の failed 状態で再構築する。
+// dispose() で予約の取り消しとイベント購読の解除を行う。
 export function createHookDiagnosticsPublisher(options: {
   config: Config;
   getSettings: () => LoadedSettings;

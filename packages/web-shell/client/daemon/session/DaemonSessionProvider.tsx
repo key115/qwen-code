@@ -4218,10 +4218,16 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // metadata await can still be outstanding. Recreating the domain
           // after that await invalidated their ownership tokens mid-write and
           // silently dropped daemon-confirmed values (#16065).
+          // 設定同期（config-sync）のドメインはアタッチに属するので、下の SSE セットアップ時ではなく
+          // ここで確立する: 保留中のロードを resolve すると、メタデータの await がまだ終わっていなくても
+          // 最初のプロンプトの設定書き込みをすぐに開始できる。その await の後でドメインを作り直すと、
+          // 書き込み途中の所有権トークンが無効になり、デーモンが確定した値が黙って捨てられていた（#16065）。
           resetSessionConfigSync(
             sessionConfigGenerationRef.current,
             activeSession,
           );
+          // 【補足】actions.ts の loadSession などが待っている Promise（PendingSessionLoad）をここで resolve し、
+          // 「セッションの切り替え完了」を呼び出し元へ知らせる。
           if (pendingLoadToResolve) {
             lastHandledSessionIdRef.current = activeSession.sessionId;
             lastHandledSessionContextRef.current = activeProductSessionContext;
@@ -4269,6 +4275,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                 activeSession,
               )
             : undefined;
+          // 【補足】セッションのメタデータ（プロバイダー/モデル、サポートコマンド、コンテキスト、git ブランチ）
+          // を並列取得する。既存セッションへの再アタッチで既に持っている場合は取得を省略する。
           const metadataPromise = Promise.allSettled([
             canReuseSessionMetadata || !activeWorkspaceScoped
               ? Promise.resolve(undefined)
@@ -4282,6 +4290,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // Hydrate Goal ownership independently so unrelated metadata cannot
           // leave Slash commands blocked. Reconcile against any Goal frame
           // that landed while the read was in flight.
+          // Goal（目標機能）の所有状態は独立して読み込み、無関係なメタデータのせいでスラッシュコマンドが
+          // ブロックされたままにならないようにする。読み込み中に届いた Goal フレームとは整合（reconcile）させる。
           const goalPromise = activeSession
             .goal()
             .then(
@@ -4426,6 +4436,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               sessionId: activeSession.sessionId,
               // Surface the bound client id for consumers of legacy
               // originator-stamped frames.
+              // 送信元（originator）が刻印された旧形式のフレームを扱う利用側のために、バインドされた
+              // クライアント ID を公開する。
               ...(activeSession.clientId
                 ? { clientId: activeSession.clientId }
                 : {}),
@@ -4444,6 +4456,11 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // would let a genuinely-empty snapshot leave a stale command list
               // in place (see getConnectionAfterSessionClear, which now
               // preserves commands across a clear).
+              // サポートコマンドの取得が成功した場合は、空リストが返っても正とする: 保存済みの
+              // `current.commands` にフォールバックするのは取得がスキップまたは失敗した場合
+              // （supportedCommands === undefined）だけ。長さで判定すると、本当に空のスナップショットで
+              // 古いコマンド一覧が残ってしまう（getConnectionAfterSessionClear は今やクリアをまたいで
+              // コマンドを保持するため）。
               commands:
                 supportedCommands !== undefined ? commands : current.commands,
               skills: supportedCommands !== undefined ? skills : current.skills,
@@ -4507,6 +4524,11 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // observed when it was issued (`goalStateAtLoadStart`) — a create
               // that lands inside the load window must not be wiped, and
               // tombstoned, by a bare-null answer that predates it.
+              // 参照比較ではなく整合（reconcile）させる: ロード応答とロード中に届いたフレームは同じ
+              // リビジョン空間を共有しており、`selectGoalState` を通すことで「クリア済み goal の墓標
+              // （tombstone）」が登録され、後から来た古いフレームがクリア済みの goal を復活させるのを防ぐ。
+              // 読み込みには発行時に観測した goal（`goalStateAtLoadStart`）が刻印されている —
+              // ロード中に作成された goal を、それより前の単なる null 応答で消して墓標化してはならない。
               goalState: goalState
                 ? selectGoalStateFromRead(
                     current.goalState,
@@ -4528,6 +4550,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               catchingUp:
                 // Replay already injected above — keep the cleared flag rather
                 // than re-arming it (nothing before SSE would clear it again).
+                // リプレイは上で注入済み — クリアしたフラグを再設定せずそのまま保つ（SSE より前に
+                // それを再びクリアする処理は無いため）。
                 replayInjected
                   ? current.catchingUp
                   : isSameSessionReconnect ||
@@ -4579,6 +4603,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             // The current SSE cursor and any restored/local prompt activity may
             // describe the old epoch, so do a full /load and let
             // hasActivePrompt from that fresh snapshot become authoritative.
+            // エポックリセットは、デーモン/EventBus のタイムラインが作り直されたことを意味する。
+            // 現在の SSE カーソルや、復元済み/ローカルのプロンプト実行状態は古いエポックのものかもしれない
+            // ので、/load をやり直し、その新しいスナップショットの hasActivePrompt を正とする。
             const active = activePromptsRef.current.get(
               activeSession.sessionId,
             );
@@ -4594,6 +4621,7 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             setPromptStatus('idle');
             clearPendingTranscriptEvents();
             // Keep the visible transcript until the replacement snapshot loads.
+            // 代わりのスナップショットがロードされるまで、表示中の transcript はそのまま残す。
             resyncSnapshotPending = true;
             if (!sessionAdapterRef.current) activeSession.setLastEventId(0);
             reconnectSessionId = activeSession.sessionId;
@@ -4613,6 +4641,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               ),
             }));
           };
+          // 【補足】ここから SSE イベントストリームの購読準備。eventStreamController は
+          // このストリームだけを中断するための AbortController で、Provider 全体の abort にも連動させる。
           const eventStreamController = new AbortController();
           eventStream = {
             sessionId: activeSession.sessionId,
@@ -4695,6 +4725,11 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             activeSession,
             activeSession.lastEventId === undefined,
           );
+          // 【補足】SSE のメイン受信ループ。`for await ... of` は非同期イテレーター（AsyncIterable）を
+          // 1 件ずつ await しながら回す構文で、events() はデーモンからの SSE を DaemonEvent として順に返す。
+          // ストリームが切れるとループを抜け、後続のエラー処理/再接続へ進む。各イベントでは:
+          //   設定同期 → 削除/巻き戻し/サイドチャネル等の特殊イベント処理 → 正規化 → transcript へ enqueue
+          //   → プロンプト状態の更新 → ワークスペース変更シグナルの通知、を行う。
           for await (const event of activeSession.events({
             signal: eventStreamController.signal,
             maxQueued,
@@ -4794,6 +4829,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               if (midTurnInjected) {
                 // Keep the sidechannel for queue dedupe, but still normalize the
                 // event below so chat UIs can render the inserted-message status.
+                // キューの重複排除のためにサイドチャネルへ流しつつ、チャット UI が「メッセージ挿入」の
+                // ステータスを描画できるよう、下でイベントの正規化も続行する。
                 publishSidechannelMidTurnInjected(midTurnInjected);
                 if (event.originatorClientId !== activeSession.clientId) {
                   publishSidechannelRemotePrompt({
@@ -4854,6 +4891,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               );
               // A `/send` message is recorded here without a turn here, so it
               // never says this session is working.
+              // `/send` メッセージはここでターンを伴わずに記録されるので、このセッションが
+              // 作業中であることを示すものではない。
               const turnEvents = uiEvents.filter((e) => !isSentMessageEvent(e));
               if (
                 event.originatorClientId !== activeSession.clientId &&
@@ -4931,6 +4970,7 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                   (event.type === 'turn_complete' ||
                     event.type === 'turn_error' ||
                     // A rewind can drop the interrupted turn itself.
+                    // 巻き戻しは中断されたターン自体を落とすことがある。
                     event.type === 'session_rewound' ||
                     uiEvents.some((item) => item.type === 'prompt.cancelled')))
               ) {
@@ -4950,6 +4990,7 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                 ) => {
                   // Publish receipt invalidation even when the read fails or
                   // the response owner is wrong.
+                  // 読み込みが失敗しても、応答の所有者が違っても、受領の無効化は発行する。
                   if (
                     disposed ||
                     abort.signal.aborted ||
@@ -5040,6 +5081,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // settle (and the restored-prompt / observer branches below)
               // dispatch. Guarded to turn terminals so steady streaming keeps
               // batching.
+              // ターンを確定させる前にバッファ中の transcript イベントをフラッシュし、そのターンの
+              // 内容が、確定処理（および下の復元プロンプト/観察者の分岐）が dispatch する assistant.done
+              // より前に適用されるようにする。ターンの終端イベントに限定し、定常的なストリーミングでは
+              // バッチ化を維持する。
               const pendingRepair = liveJournalRepairRef.current;
               const repairTargetsTerminal =
                 pendingRepair?.sessionId === activeSession.sessionId &&
@@ -5054,6 +5099,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               }
               // An old background terminal must not claim a local prompt
               // whose HTTP admission has not returned its ID yet.
+              // 古いバックグラウンド実行の終端イベントが、HTTP での受付がまだ ID を返していない
+              // ローカルのプロンプトを「完了」扱いしてはならない。
               const activePromptSettled =
                 !backgroundTerminal &&
                 !ignoreStaleTerminal &&
@@ -5073,6 +5120,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                 // A background execution's own terminal is not authoritative
                 // for a restored FOREGROUND prompt; the live-state authority
                 // still releases a background-only session on its next poll.
+                // バックグラウンド実行自身の終端イベントは、復元された「フォアグラウンド」のプロンプトに
+                // ついては正ではない。バックグラウンドのみのセッションは、ライブ状態の権威側が次の
+                // ポーリングで解放する。
                 !(
                   backgroundTerminal &&
                   getDaemonActivePrompt(activeSession) === true
@@ -5084,6 +5134,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                 // local ActivePrompt entry or prompt promise to settle. The daemon
                 // terminal event is still authoritative, so end the restored
                 // running state here instead of relying on the observer branch.
+                // リロードしたページは、ローカルの ActivePrompt エントリも確定させるプロンプトの Promise も
+                // 無いまま、既に実行中のプロンプトを復元する。デーモンの終端イベントは依然として正なので、
+                // 観察者の分岐に頼らず、ここで復元された実行中状態を終わらせる。
                 settleRestoredActivePrompt();
                 restoredPromptSettled = true;
                 clearPassiveAssistantDoneTimer(passiveAssistantDoneTimerRef);
@@ -5112,6 +5165,12 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // and let the debug event split it. Commit the buffer first so the
               // guard sees the effective state. Scoped to block-path debug events
               // because unrecognized diagnostics route to the sidechannel.
+              // 下の debug ガードは確定済みストアのアクティブなアシスタントブロックを読むが、バッチ化により、
+              // 同じバースト内の先行チャンクはマクロタスクでのフラッシュまで保留バッファに残る。観察者側の
+              // バーストでアシスタントのチャンクの間に debug イベントが挟まると、まだ保留中のアシスタント
+              // ブロックを見逃し、debug イベントがそれを分割してしまう。そこで先にバッファを確定させ、
+              // ガードが実効状態を見られるようにする。未認識の診断はサイドチャネルへ回るので、対象は
+              // ブロック経路の debug イベントに限定する。
               if (!hasSessionActivePrompt() && hasBlockPathDebugEvent) {
                 flushTranscriptSync();
               }
@@ -5122,6 +5181,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // instead of `blocks[]` (#8823), so they cannot split the
               // streaming assistant block and must not be dropped here;
               // only block-path debug events still need the guard.
+              // `unrecognized_*` の debug イベントは `blocks[]` ではなくサイドチャネルへ回る（#8823）ので、
+              // ストリーミング中のアシスタントブロックを分割することはなく、ここで捨ててはならない。
+              // ガードが必要なのはブロック経路の debug イベントだけ。
               const eventsToDispatch = shouldGuardAssistant
                 ? transcriptUiEvents.filter(
                     (e) =>
@@ -5154,6 +5216,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                   // Flush first so the awaitingResync read below reflects every
                   // event up to replay_complete (e.g. a buffered
                   // state_resync_required from this same burst).
+                  // 先にフラッシュし、下の awaitingResync の読み取りが replay_complete までのすべての
+                  // イベント（例: 同じバーストでバッファされた state_resync_required）を反映するようにする。
                   flushTranscriptSync();
                   setConnection((c) => ({ ...c, catchingUp: undefined }));
                   if (store.getSnapshot().awaitingResync) {
@@ -5172,6 +5236,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                     // an observer pane reconnecting mid-turn would otherwise
                     // settle here and — inside a long silent tool call there is
                     // no next event to revive it — stay settled (#9487).
+                    // 「履歴が追いついた」は「ターンが終わった」ではない。上でリプレイされたストリーミング
+                    // ブロックを完了させるのはどちらにせよ正しいが、ターン途中で再接続した観察者ペインは
+                    // そうしないとここで確定してしまい — 長く静かなツール呼び出し中には復帰させる次の
+                    // イベントが無いので — 確定したままになる（#9487）。
                     if (maySettleToIdle()) {
                       setPromptStatus('idle');
                     }
@@ -5182,6 +5250,11 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // browser did not submit it. Treat it as active here too; otherwise
               // the passive observer timer can briefly mark a still-running turn
               // idle between sparse tool/thinking updates.
+              // 復元された実行中プロンプトは、このブラウザが送信したものではないので activePromptsRef に無い。
+              // ここでもそれを実行中として扱う。そうしないと、ツール/思考の更新がまばらな間に、受動的な
+              // 観察者タイマーがまだ実行中のターンを一瞬 idle にしてしまう。
+              // 【補足】「観察者（observer）」= このブラウザ以外（別タブ・別クライアント）が送ったプロンプトを
+              // 眺めているだけの状態。イベントから実行状態を推測して表示する。
               const isObserver =
                 !activePromptSettled &&
                 !restoredPromptSettled &&
@@ -5235,6 +5308,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                     // #9487. The stale streaming block is still finished
                     // above; settle the prompt state only when the daemon
                     // does not contradict it.
+                    // 無音は終端シグナルではない: ツール呼び出し 1 回がこの時間枠よりずっと長くイベントを
+                    // 出さずに動くのはよくあることで、そこでペインの読み込み中表示を落とすのがまさに #9487 の
+                    // ターン途中でのインジケーター消失。古いストリーミングブロックは上で完了させるが、
+                    // プロンプト状態はデーモンがそれと矛盾しない場合にのみ確定させる。
                     if (!maySettleToIdle()) return;
                     setPromptStatus('idle');
                   },
@@ -5259,6 +5336,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               ) {
                 // `turn_error` adds its terminal error block after the earlier
                 // pre-settlement flush. Commit that projection before hosts run.
+                // `turn_error` は、先の確定前フラッシュの後に終端のエラーブロックを追加する。
+                // ホスト側の処理が走る前に、その反映を確定させる。
                 flushTranscriptSync();
                 const settlement = promptSettledFromTurnEvent(
                   activeSession.sessionId,
@@ -5279,6 +5358,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // signals. For epoch_reset and ring_evicted we reload the session
               // snapshot; the fresh /load response is the source of truth for
               // hasActivePrompt and transcript replay.
+              // （── state_resync_required の処理 ──）
+              // 再同期は transcript の回復シグナルであり、プロンプトの終端シグナルではない。epoch_reset と
+              // ring_evicted ではセッションのスナップショットを再ロードする。新しい /load 応答が
+              // hasActivePrompt と transcript リプレイの正となる。
               if (event.type === 'state_resync_required') {
                 const reason =
                   typeof event.data === 'object' && event.data !== null
@@ -5288,6 +5371,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                   // Resync asks us to rebuild transcript state, but it is not a
                   // prompt terminal signal. Keep loading alive for local/restored
                   // prompts until turn_complete, turn_error, or prompt_cancelled.
+                  // 再同期は transcript 状態の再構築を求めるが、プロンプトの終端シグナルではない。
+                  // ローカル/復元プロンプトの読み込み中表示は、turn_complete・turn_error・prompt_cancelled
+                  // のいずれかまで維持する。
                   if (maySettleToIdle()) {
                     setPromptStatus('idle');
                     clearPassiveAssistantDoneTimer(
@@ -5298,6 +5384,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                   resyncSnapshotPending = true;
                   // The transport cannot guarantee incremental replay. Reload
                   // the snapshot so compactedReplay/liveJournal rebuild the window.
+                  // トランスポートは差分リプレイを保証できない。スナップショットを再ロードし、
+                  // compactedReplay/liveJournal でウィンドウを再構築する。
                   console.warn(
                     '[DaemonSessionProvider] event stream resync (sessionId=%s, reason=%s)',
                     activeSession.sessionId,
@@ -5328,6 +5416,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               // session, undoing the user's delete action.
               // Other reasons (idle_timeout, last_client_detached)
               // fall through to the normal reconnect path.
+              // reason が 'client_close' の session_closed は、ユーザーが明示的にセッションを削除したことを
+              // 意味する。再接続ループを止める — これが無いと次の周で createOrAttach が呼ばれて新しい
+              // セッションが自動作成され、ユーザーの削除操作を取り消してしまう。
+              // その他の理由（idle_timeout, last_client_detached）は通常の再接続経路に進む。
               if (
                 event.type === 'session_closed' &&
                 (event.data as Record<string, unknown> | undefined)?.reason ===
@@ -5385,6 +5477,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // The stream ended or broke: apply any buffered transcript events now
           // so post-loop handling (and consumers reading the snapshot) see a
           // complete transcript without waiting for the scheduled flush.
+          // ストリームが終了または切断された: バッファ中の transcript イベントを今すぐ適用し、ループ後の
+          // 処理（およびスナップショットを読む利用側）が、予定されたフラッシュを待たずに完全な
+          // transcript を見られるようにする。
           flushTranscriptSync();
           const restartRequested = eventStream.restartRequested;
           clearEventStream();
@@ -5425,6 +5520,11 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             // here because restoreSessionId is in the useEffect dependency
             // array — changing it would trigger an effect re-run that could
             // create a new session via createOrAttach.
+            // セッションが明示的に閉じられた（ユーザーが削除した）。再接続してはならない — 再接続すると
+            // 新しいセッションが自動作成される。
+            // 注意: ここで setRestoreSessionId(undefined) を意図的に呼ばない。restoreSessionId は
+            // useEffect の依存配列に入っているので、変更すると effect が再実行され、createOrAttach 経由で
+            // 新しいセッションが作られうるため。
             dispatchTranscriptNow({
               type: 'assistant.done',
               reason: 'cancelled',
@@ -5464,6 +5564,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             nextSseConnectReason = 'stream_end';
             // Keep the session handle after a normal SSE close so the next
             // subscription can resume from DaemonSessionClient.lastEventId.
+            // 通常の SSE クローズの後もセッションハンドルを保持し、次の購読が
+            // DaemonSessionClient.lastEventId から再開できるようにする。
             if (sessionRef.current === activeSession) {
               console.debug('[DaemonSessionProvider] SSE stream ended');
               clearPassiveAssistantDoneTimer(passiveAssistantDoneTimerRef);
@@ -5478,6 +5580,13 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
                 // timeout mid silent tool gap) must not settle the pane — the
                 // resume finds no new events inside the gap to revive it
                 // (#9487).
+                // 通信のクローズが安全な「完了」シグナルになるのは受動的な観察者だけ。ローカル/復元
+                // プロンプトがまだ実行中なら、Last-Event-ID で再接続している間もデーモンは処理を続けている
+                // かもしれないので、本物の turn_complete/turn_error/prompt_cancelled が届くまでプロンプトを
+                // streaming 状態のままにする。デーモンのライブなプロンプト状態も同じく権威であり、それが
+                // ターン実行中と報告している間は、ストリームの切断（静かなツール実行の合間でのプロキシの
+                // アイドルタイムアウト）でペインを確定させてはならない — 再開してもその合間には復帰させる
+                // 新しいイベントが無いため（#9487）。
                 setPromptStatus('idle');
                 dispatchTranscriptNow({
                   type: 'assistant.done',
@@ -5496,6 +5605,12 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             }));
           }
         } catch (error) {
+          // 【補足】接続試行中のエラー処理。エラーの種類で分岐する:
+          //   - 復元処理中 / セッションクローズ中 → 待ってから同じ周をやり直す
+          //   - 認証失敗（401/403）→ セッションを捨ててエラー表示（再接続しない）
+          //   - 終端エラー（404/410/409 archived/上限超の 413）→ セッションを捨てて切断表示
+          //   - 容量不足・非対応機能など → エラー表示で終了
+          //   - それ以外（ネットワーク断等）→ セッションを保持し、バックオフ後に差分再開（経路 A）
           if (runnerSession)
             trajectoryLiveStore.invalidate(runnerSession, 'stream_error');
           const restartRequested = eventStream?.restartRequested === true;
@@ -5524,6 +5639,11 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // Last-Event-ID without resetting the store — clearing would drop
           // events the SSE client already yielded (lastSeenEventId has advanced
           // past them).
+          // ループが例外を投げたので、try 内のループ後フラッシュはスキップされた。バッファ中の transcript
+          // イベントを今適用する: 予約済みタイマーに任せると、再接続によるリセットの後で発火して古い
+          // イベントを dispatch してしまう。クリアではなくフラッシュするのは、下の再試行可能な経路が
+          // ストアをリセットせずに Last-Event-ID で再開するため — クリアすると、SSE クライアントが既に
+          // 渡し終えた（lastSeenEventId がそれより先に進んだ）イベントを失ってしまう。
           flushTranscriptSync();
           const capacityRejected = isAcpChildCapacityError(error);
           const message = capacityRejected
@@ -5655,6 +5775,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // observed turn the daemon still reports in flight: the reconnect
           // resumes into the same silent gap with no events to revive a
           // settled indicator (#9487).
+          // 再試行可能な通信障害はプロンプトの終端イベントではない。復元/ローカルのプロンプトは、デーモンが
+          // turn_complete・turn_error・prompt_cancelled を送るまで streaming 状態のままにする — デーモンが
+          // まだ実行中と報告している観察中のターンも同様: 再接続は同じ静かな合間に戻るだけで、確定済みの
+          // インジケーターを復帰させるイベントは無い（#9487）。
           clearPassiveAssistantDoneTimer(passiveAssistantDoneTimerRef);
           if (isAuthFailure || isTerminal || maySettleToIdle()) {
             setPromptStatus('idle');
@@ -5743,6 +5867,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             // Auth failures (401/403) and terminal session errors (404/410, and
             // 409 session_archived) must clear the session — the server-side
             // state is gone or inaccessible, so delta resume is impossible.
+            // 認証失敗（401/403）と終端セッションエラー（404/410、および 409 session_archived）では
+            // セッションをクリアしなければならない — サーバー側の状態が消えたかアクセス不能なので、
+            // 差分再開は不可能。
             session = undefined;
             sessionRef.current = undefined;
             if (isAuthFailure) {
@@ -5802,6 +5929,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
               ),
               // SSE errors should not create the missing-session empty state,
               // but they also must not clear one confirmed by load/heartbeat.
+              // SSE のエラーで「セッションが見つからない」空状態を作るべきではないが、load/ハートビートで
+              // 確認済みのその状態を消してもいけない。
               missingSession:
                 missingLoadedSession || current.missingSession === true,
               sessionArchived: isSessionArchivedHttpError(error) || undefined,
@@ -5819,6 +5948,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             // The refresh failed before replacing the old handle. Resume its
             // SSE directly instead of retrying load and registering another
             // attachment after the caller's promise has already been rejected.
+            // 再読み込みが古いハンドルを置き換える前に失敗した。呼び出し元の Promise が既に reject された
+            // 後で load を再試行して別のアタッチを登録するのではなく、古いハンドルの SSE をそのまま再開する。
             session = sessionRef.current;
             reconnectSessionId = session.sessionId;
             reconnectAttempt = 0;
@@ -5846,6 +5977,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             // Last-Event-ID and the daemon serves only delta events.
             // The transcript store is NOT reset — new events append to
             // existing blocks, avoiding a full re-render.
+            // 再試行可能なエラー（ネットワーク障害、タイムアウト等）— セッションを保持し、次の周では
+            // 完全な load() を飛ばして直接 events() へ進む。DaemonSessionClient は lastSeenEventId を内部で
+            // 追跡しており、次の SSE 購読は Last-Event-ID を送り、デーモンは差分イベントだけを返す。
+            // transcript ストアはリセットしない — 新しいイベントは既存ブロックに追記され、全体の再描画を避けられる。
             console.debug(
               '[DaemonSessionProvider] retriable SSE error, preserving session for delta resume (sessionId=%s)',
               session?.sessionId,
@@ -5894,6 +6029,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           return;
         }
 
+        // 【補足】再接続前のバックオフ待ち。試行回数に応じて待ち時間を増やす（timing.ts の
+        // getReconnectDelayMs）。reconnectAbortRef を abort するとこの待ちを即座に打ち切れる
+        // （プロンプト送信時の restartEventStream から使われる）。
         reconnectAttempt += 1;
         const reconnectConfig = reconnectConfigRef.current;
         const delayMs = getReconnectDelayMs(
@@ -5917,6 +6055,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
     };
 
     void run();
+    // 【補足】接続 effect のクリーンアップ。依存値の変化やアンマウントで呼ばれ、実行中の run() を abort する。
+    // 同じアタッチのまま effect を再実行する場合（keepSessionForNextEffect）はセッションを維持し、
+    // それ以外では保留中ロードの reject とデーモンからの detach（クライアント登録解除）を行う。
     return () => {
       const isUnmounting = !mountedRef.current;
       const session = isUnmounting
@@ -5951,10 +6092,14 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
         }
         // A same-attachment effect restart must flush events already yielded by
         // the SSE client, because its resume cursor has advanced past them.
+        // 同じアタッチでの effect 再起動では、SSE クライアントが既に渡し終えたイベントをフラッシュしなければ
+        // ならない。再開カーソルはそれらより先に進んでいるため。
         flushTranscriptSync();
       } else {
         // A replacement attachment owns the store now. Never let the old
         // runner's pending macrotask append its buffered events to that owner.
+        // 今は置き換え後のアタッチがストアを所有している。古い実行の保留中マクロタスクが、
+        // バッファしたイベントをその新しい所有者に追記することを決して許さない。
         clearPendingTranscriptEvents();
       }
       if (ownsCurrentSession && (!keepSessionForNextEffect || isUnmounting)) {
@@ -6051,6 +6196,11 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
     setConnectionSynchronous,
   ]);
 
+  // 【補足】ハートビート effect。接続済みかつデーモンが client_heartbeat に対応している場合に、
+  // heartbeatIntervalMs ごとに session.heartbeat() を送る。heartbeatFailureThreshold 回連続で失敗したら:
+  //   - 401/403（認証失敗）→ status 'error' にしてセッションを破棄
+  //   - 404/410（セッション消失）→ 'disconnected' にしてセッションを破棄（manualSessionClear で再作成を抑止）
+  //   - その他 → 'disconnected' 表示のみ（成功すれば 'connected' に戻す）
   useEffect(() => {
     if (
       availability !== 'available' ||
@@ -6223,6 +6373,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
     availability,
   ]);
 
+  // 【補足】HTTP でプロンプトが受け付けられて promptId が判明した後に呼ばれ、その ID が判明する前に
+  // 既に届いていた終端イベント（replayedTurnEvents）があれば、それでプロンプトを完了させる。
   const settleAdmittedPrompt = useCallback(
     (owner: DaemonSessionClient, promptId: string) => {
       const active = activePromptsRef.current.get(owner.sessionId);
@@ -6246,6 +6398,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
     [store, turnNotifications],
   );
 
+  // 【補足】子コンポーネントへ提供するアクション群（プロンプト送信、キャンセル、セッション切り替え等）。
+  // 実装は ./actions.ts の createDaemonSessionActions にあり、ここではその依存（ref やコールバック）を
+  // 注入している（Java でいうコンストラクタインジェクションに近い）。ref を渡すことで、
+  // アクション側は常に最新の値を参照でき、actions オブジェクト自体は作り直さずに済む。
   const actions = useMemo<DaemonSessionActions>(
     () =>
       createDaemonSessionActions({
@@ -6279,6 +6435,7 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           const eventStream = eventStreamRef.current;
           if (eventStream?.sessionId === sessionId) {
             // Live stream: restart it only in the opt-in prompt-restart mode.
+            // ストリームが生きている場合: オプトインの prompt-restart モードのときだけ再起動する。
             if (!restartEventStreamOnPrompt) return;
             eventStream.restartRequested = true;
             eventStream.controller.abort();
@@ -6287,6 +6444,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // The stream is already down (reconnecting with backoff): a prompt
           // was submitted, so skip the remaining wait and rebuild the SSE
           // immediately so the response events land without the backoff delay.
+          // ストリームが既に切れている（バックオフしながら再接続中）: プロンプトが送信されたので、残りの
+          // 待ち時間を飛ばして SSE を即座に張り直し、応答イベントがバックオフの遅延なしに届くようにする。
           if (sessionRef.current?.sessionId === sessionId) {
             reconnectAbortRef.current?.abort();
           }
@@ -6443,6 +6602,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
         },
         onGeneratedUiInvalidated: invalidateGeneratedUi,
         onPromptSettled: publishPromptSettlement,
+        // 【補足】プロンプトがデーモンに受け付けられたときのコールバック。promptId をローカルにバインドし、
+        // 楽観的に表示済みのユーザーブロックへ promptId を付与し、通知・ターンナビゲーションに記録する。
         onPromptAdmitted: (owner, admission) => {
           bindPrompt(
             locallyBoundPromptIdsRef.current,
@@ -6514,10 +6675,19 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
   );
   repairReloadRef.current = actions.reloadSession;
   refreshModelsRef.current = actions.refreshModels;
+  // 【補足】プロンプトが idle に戻ったら、保留中の live-journal 修復を試みる。
   useEffect(() => {
     if (promptStatus !== 'idle') return;
     queueMicrotask(() => tryLiveJournalRepairRef.current?.());
   }, [promptStatus]);
+  // 【補足】過去の transcript を 1 ページ読み込んで先頭に追加する（DaemonTranscriptHistory.loadMore の実体）。
+  // 手順:
+  //   1. 読み込み中・セッション不一致・hasMore=false なら何もしない（force 時はエラーラッチを解除して再試行）
+  //   2. cursor または beforeRecordId で getTranscriptPage を呼ぶ
+  //   3. 取得中にトリミングで世代番号が変わっていたらページを捨てる
+  //   4. イベントを UI イベントに変換し materializeTranscriptHistory で受け入れ判定
+  //   5. 受け入れ可なら applyTranscriptHistory を store.reset で適用し、次のアンカーを更新
+  //   6. 失敗時は 5xx/408/429/非 HTTP エラーなら再試行可能、それ以外は paginationError をラッチ
   const loadMoreTranscript = useCallback(
     async (options?: { force?: boolean }) => {
       const history = transcriptHistoryRef.current;
@@ -6538,6 +6708,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
         // oldest page, which would be prepended below the window and re-stamp
         // a bogus anchor. Refuse to re-arm anchor-less; the affordance stays
         // closed until a later trim re-establishes an anchor.
+        // fail-closed のトリミングは両方のアンカーを落とすことがある。cursor も beforeRecordId も無いと、
+        // デーモンはリクエストを journal の最古のページとして扱い、それがウィンドウの下に先頭追加されて
+        // 偽のアンカーが刻印されてしまう。アンカー無しでの再開は拒否し、後のトリミングでアンカーが
+        // 再確立されるまで導線は閉じたままにする。
         if (
           history.beforeRecordId === undefined &&
           history.cursor === undefined
@@ -6546,6 +6720,7 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
         }
         // The failed page's cursor was never advanced, so clearing the
         // latched error retries that exact page.
+        // 失敗したページの cursor は進めていないので、ラッチしたエラーを解除すればまさにそのページを再試行する。
         history.paginationError = false;
         history.hasMore = true;
       } else if (!history.hasMore) {
@@ -6587,6 +6762,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // evicted-but-persisted records unreachable. Drop it without
           // mutating pagination state — every record it carries is older
           // than the new anchor and will be re-served by the next fetch.
+          // このページの取得中に、保持のトリミングがページングのアンカーを付け直した。このページは古い
+          // アンカーに対して取得したもので、マージすると追い出し範囲より下にアンカーが進み、追い出された
+          // （が永続化済みの）レコードに到達できなくなる。ページング状態を変更せずに捨てる — 含まれる
+          // レコードはすべて新しいアンカーより古く、次の取得で再び返される。
           history.loading = false;
           setTranscriptHistoryState({
             hasMore: history.hasMore,
@@ -6665,6 +6844,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             // capacity latch — otherwise every later trim would re-offer the
             // same doomed page, and everything older than it would stay
             // unreachable with no terminal signal.
+            // 単独でウィンドウ全体（ブロック数またはバイト予算）を超えるページは、どの占有状態でも
+            // 受け入れられない。再オープン可能な容量ラッチではなく、終端のページング失敗として表示する —
+            // そうしないと以後のトリミングのたびに同じ見込みの無いページを再提示し、それより古いものは
+            // 終端の通知も無く到達不能のままになる。
             history.rejectedPage = undefined;
             terminalFailure = true;
             throw new Error(
@@ -6677,6 +6860,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // Remember the rejected page's footprint: the eviction re-open
           // must only fire once enough capacity has been freed for THIS page
           // to be admitted, or streaming trims churn fetch/reject/re-render.
+          // 拒否したページの大きさを記録する: 追い出しによる再オープンは、「この」ページが受け入れられる
+          // だけの容量が空いたときにだけ発火しなければならない。そうしないとストリーミング中のトリミングで
+          // 取得/拒否/再描画が繰り返される。
           history.rejectedPage = {
             blocks: admission.pageBlocks,
             bytes: admission.pageBytes,
@@ -6735,6 +6921,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
           // anchor-less state the fail-closed branch just closed, and the next
           // fetch (no cursor, no beforeRecordId) would default to the oldest
           // page and corrupt the anchor. Leave the fail-closed state intact.
+          // この取得中に、保持のトリミングがページングのアンカーを付け直した — あるいは fail-closed 分岐が
+          // アンカーを落とした。ここで `hasMore` を戻すと、fail-closed 分岐が閉じたばかりのアンカー無し状態で
+          // 「古い履歴を読む」導線が復活し、次の取得（cursor も beforeRecordId も無し）が最古のページを既定と
+          // してアンカーを壊してしまう。fail-closed の状態はそのまま残す。
           history.loading = false;
           setTranscriptHistoryState({
             hasMore: history.hasMore,
@@ -6791,6 +6981,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
       loadMore: loadMoreTranscript,
     };
   }, [connection.sessionId, loadMoreTranscript, transcriptHistoryState]);
+  // 【補足】下の「制御されたセッション（controlled session）」effect が最後に処理した sessionId /
+  // 文脈 / clientId。初期値 UNHANDLED_SESSION は「まだ一度も処理していない」ことを表す。
+  // `typeof UNHANDLED_SESSION` は値から型を取り出す TS の型演算子（unique symbol 型になる）。
   const lastHandledSessionIdRef = useRef<
     string | undefined | typeof UNHANDLED_SESSION
   >(UNHANDLED_SESSION);
@@ -6799,6 +6992,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
   >(undefined);
   const lastHandledClientIdRef = useRef<string | undefined>(undefined);
 
+  // 【補足】「制御されたセッション」effect: ホストが props.sessionId を変えたとき（サイドバーでの
+  // セッション切り替え等）に、actions.loadSession（新しい ID）または actions.clearSession（ID が消えた）
+  // を呼んでセッションを切り替える。同じ値を二重に処理しないよう lastHandled* と比較する。
   useEffect(() => {
     if (sessionContextResolutionError) return;
     const targetSessionContext =
@@ -6806,6 +7002,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
       // A failed controlled load leaves the target's workspace on the
       // connection for error rendering; never feed it back into the next
       // workspace-less switch.
+      // 制御されたロードが失敗すると、エラー表示のために対象のワークスペースが接続状態に残る。
+      // それを次のワークスペース指定なしの切り替えに決して戻し入れない。
       (connectionRef.current.error
         ? undefined
         : connectionRef.current.sessionContext);
@@ -6858,6 +7056,8 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
     sessionId,
   ]);
 
+  // 【補足】セッション所有者ガード。非同期処理の開始時に capture() しておき、完了時に isCurrent() で
+  // 「まだ同じセッション（と同じ回復世代）か」を確認するためのもの。古い応答で UI を上書きしないために使う。
   const ownerGuardValue = useMemo<DaemonSessionOwnerGuard>(
     () => ({
       capture: (options) => {
@@ -6975,6 +7175,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
             // this capture. Comparing with the generation seen at render as
             // well rejected every attach during a turn: sending a prompt
             // advances the generation without changing the capability receipt.
+            // owner.isCurrent() は、この capture の後に始まった回復処理を既に拒否する。描画時に見た
+            // 世代番号とも比較すると、ターン中のアタッチがすべて拒否されてしまっていた: プロンプトを送ると
+            // 能力の受領（capability receipt）を変えずに世代番号が進むため。
             owner.isCurrent() &&
             !manualSessionClearRef.current &&
             generatedUiScopeRef.current === generatedUiScope &&
@@ -7099,6 +7302,10 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
     };
   }, [appSession, connection.sessionId, viewStateSupported]);
 
+  // 【補足】すべての Context Provider を入れ子にして children を包む。外側から順に、生成 UI スコープ、
+  // MCP App、軌跡（trajectory）、transcript ストア、ターンナビゲーション、接続状態、プロンプト状態、
+  // 通知、ワークスペースイベント、アクション、所有者ガード、履歴、プロンプト完了購読、フック統計、
+  // Mod 行の各 Context。子コンポーネントは useDaemon* フックで必要なものだけを取り出す。
   return (
     <GeneratedUiScopeContext.Provider value={generatedUiScopeContext}>
       <McpAppGeneratedUiOwnerContext.Provider value={generatedUiOwner}>
@@ -7154,6 +7361,9 @@ export function DaemonSessionProvider(props: DaemonSessionProviderProps) {
   );
 }
 
+// 【補足】turn_complete / turn_error イベントから、購読者へ通知するプロンプト完了イベント
+// （DaemonPromptSettledEvent）を作る。stopReason から outcome（completed/cancelled/failed）を決める。
+// promptId が無いイベントや他の種類のイベントでは undefined を返す。
 function promptSettledFromTurnEvent(
   sessionId: string,
   event: DaemonEvent,
@@ -7179,6 +7389,10 @@ function promptSettledFromTurnEvent(
         // published settlement report one failure identically. A codeless
         // `turn_error` is the common shape — the bridge omits `code` whenever
         // `extractErrorCode` finds none.
+        // `matchTurnEvent` がこのフレームを送信者向けの `DaemonHttpError` に変換するときと同じ既定値を使い、
+        // reject された Promise と発行される完了通知が同じ失敗を同じように報告するようにする。
+        // code の無い `turn_error` はよくある形 — ブリッジは `extractErrorCode` が何も見つけられないと
+        // `code` を省略する。
         message: getString(data, 'message') ?? 'Prompt failed',
         code: getString(data, 'code') ?? 'turn_error',
       },
@@ -7207,6 +7421,14 @@ function promptSettledFromTurnEvent(
  * buffered (batched) transcript events must flush them first
  * (`flushTranscriptSync()`) — otherwise `assistant.done` is applied ahead of
  * the turn's still-buffered transcript content.
+ *
+ * 日本語
+ * `turn_complete` / `turn_error` イベントから、セッションの実行中プロンプトを完了させる。
+ * `store` に直接 `assistant.done` を dispatch するので、transcript イベントをバッファ（バッチ化）して
+ * いる呼び出し側は先にそれをフラッシュ（`flushTranscriptSync()`）しなければならない — そうしないと、
+ * まだバッファ中のターンの transcript 内容より先に `assistant.done` が適用されてしまう。
+ * 【補足】戻り値は「このイベントでローカルのプロンプトを完了させたか」。promptId が一致する
+ * ActivePrompt があれば、その resolve/reject（actions.ts の sendPrompt が待つ Promise）を呼ぶ。
  */
 function settleActivePromptFromTurnEvent(
   activePrompts: Map<string, ActivePrompt>,
@@ -7235,6 +7457,9 @@ function settleActivePromptFromTurnEvent(
   ) {
     // Keep continuation terminals until the ACK identifies their owner; a
     // later queued turn can finish before that ACK too.
+    // 継続（continuation）の終端イベントは、ACK（受付応答）で所有者が判明するまで保持しておく。
+    // キューに積まれた後続のターンが、その ACK より先に終わることもある。
+    // 【補足】保持したイベントは settleAdmittedPrompt（Provider 内）で promptId 判明後に処理される。
     active.replayedTurnEvents?.set(promptId, event);
     if (!opts.requireBoundPromptId) {
       store.dispatch(
@@ -7296,6 +7521,10 @@ function isPromptLifecycleTurnEvent(event: DaemonEvent): boolean {
   return event.type === 'turn_complete';
 }
 
+// 【補足】生のデーモンイベント（DaemonEvent）を transcript 用の UI イベント（DaemonUiEvent）列へ
+// 正規化する共通入口。SDK の normalizeDaemonEvent を呼び、必要なら接続状態（モデル・モード等）も
+// 更新する（updateConnectionFromDaemonEvent）。turn_complete は assistant.done を呼び出し側で別途
+// 付けるため、ここではキャンセル表示だけを残す。Goal の状態イベントがあれば末尾に追加する。
 function normalizeAndFilterEvent(
   event: DaemonEvent,
   clientId: string | undefined,
@@ -7324,6 +7553,8 @@ function normalizeAndFilterEvent(
   return goalStatusEvent ? [...normalized, goalStatusEvent] : normalized;
 }
 
+// 【補足】settings_reloaded（設定ファイルの再読込）イベントをデバッグログに出す。値そのものは出さず、
+// 変更されたキー名や再読込されたセッションなどの概要だけを抽出する（秘密情報を漏らさないため【推測】）。
 function logSettingsReloadEvent(event: DaemonEvent): void {
   if (event.type !== 'settings_reloaded') return;
   console.debug(
@@ -7371,6 +7602,10 @@ function getStringArray(value: unknown): string[] | undefined {
   return value.filter((item): item is string => typeof item === 'string');
 }
 
+// 【補足】UI イベントのうち、transcript に載せるものと通知（notice）に回すものを振り分ける。
+// 'error' イベントは turn_error 由来ならターン内のエラーとして transcript に残し、それ以外は
+// daemonErrorEventToNotice で通知に変換する（transcript には載せない）。
+// suppressSideEffects=true（ナビゲーション/修復時の再処理）では通知を出さない。
 function filterDaemonUiEventsForTranscript(
   sourceEvent: DaemonEvent,
   events: DaemonUiEvent[],
@@ -7418,6 +7653,8 @@ function filterDaemonUiEventsForTranscript(
 
 type DaemonUiErrorEvent = Extract<DaemonUiEvent, { type: 'error' }>;
 
+// 【補足】エラーの発生源イベントの種類ごとに、通知の重大度（severity）・分類（category）・
+// 操作（operation）・コードを決める。switch の各 case は Java の switch とほぼ同じ。
 function daemonErrorEventToNotice(
   sourceEvent: DaemonEvent,
   event: DaemonUiErrorEvent,
@@ -7488,6 +7725,10 @@ function daemonErrorEventToNotice(
   }
 }
 
+// 【補足】以下は子コンポーネント向けの公開フック群。基本は useContext で Context の値を取り出し、
+// Provider の外で呼ばれたら例外を投げる。useOptional* 版は Provider 外では undefined を返す。
+// useSyncExternalStore は、React の外にあるストア（transcript ストア等）の変化を購読して
+// 再レンダリングさせるための React 標準フック。
 export function useDaemonSession(): DaemonSessionContextValue {
   return {
     store: useDaemonTranscriptStore(),
@@ -7567,6 +7808,12 @@ export function useDaemonPendingPermissions() {
   // only `state.blocks`; subscribing to the full state caused this
   // hook to re-render on every daemon event (text deltas, tool
   // updates, sidechannel changes) even when blocks were unchanged.
+  // wenshao R5 (qwen3.7-max): transcript 状態全体ではなく blocks 単位で購読する。
+  // `selectPendingPermissionBlocks` は `state.blocks` しか読まないが、状態全体を購読すると、
+  // blocks が変わっていなくてもデーモンイベントのたび（テキスト差分、ツール更新、サイドチャネルの
+  // 変化）にこのフックが再レンダリングされていた。
+  // 【注意: 実装との差異】コメントは `selectPendingPermissionBlocks` と書いているが、実際に呼んでいるのは
+  // selectors.ts の selectDaemonPendingPermissions。
   const blocks = useDaemonTranscriptBlocks();
   return useMemo(() => selectDaemonPendingPermissions(blocks), [blocks]);
 }
@@ -7630,6 +7877,9 @@ export function useDaemonPromptStatus(): DaemonPromptStatus {
   return promptStatus;
 }
 
+// 【補足】プロンプト完了通知の購読を管理する内部フック。listener を ref に入れておくことで、
+// 呼び出し側が毎回新しい関数を渡しても購読をやり直さずに最新の listener を呼べる。
+// subscribe が返す解除関数を useEffect のクリーンアップとしてそのまま返している。
 function useDaemonPromptSettledSubscription(
   listener: DaemonPromptSettledListener | undefined,
 ): DaemonPromptSettlementSubscribe | undefined {
@@ -7687,6 +7937,10 @@ export function useDaemonSessionNotices(): {
 /**
  * The message a person sent to another session with `/send`, as recorded in
  * this one. It is not a turn of this session.
+ *
+ * 日本語
+ * ユーザーが `/send` で別のセッションへ送ったメッセージが、このセッションに記録されたもの。
+ * このセッションのターンではない。
  */
 function isSentMessageEvent(event: DaemonUiEvent): boolean {
   if (event.type !== 'user.text.delta') return false;
@@ -7696,6 +7950,8 @@ function isSentMessageEvent(event: DaemonUiEvent): boolean {
   );
 }
 
+// 【補足】「モデルが生成中」を示すイベント（アシスタント本文/思考の差分、ツール更新）が含まれるか。
+// MCP App 由来のツール呼び出し（toolCallId が 'mcp-app-' で始まる）は UI 操作なので除外する。
 function hasActiveGenerationSignal(
   events: ReadonlyArray<DaemonUiEvent>,
 ): boolean {
@@ -7708,6 +7964,8 @@ function hasActiveGenerationSignal(
   );
 }
 
+// 【補足】agent_message_chunk の _meta.goalStatus（Goal 機能の状態変化）を、transcript に表示する
+// 'status'（source: 'goal'）の UI イベントに変換する。対象外なら null。
 function normalizeGoalStatusEvent(event: DaemonEvent): DaemonUiEvent | null {
   if (event.type !== 'session_update') return null;
   const data = isRecord(event.data) ? event.data : undefined;
@@ -7737,6 +7995,12 @@ function normalizeGoalStatusEvent(event: DaemonEvent): DaemonUiEvent | null {
   // kinds, and dropping any of them regresses the bug recorded beside its
   // `paused` entry. This return is only the fallthrough for an event that
   // carried no card.
+  // 反復ごとの "checking" イベントは意図的に transcript のカードにしない: stop-hook のターンごとに
+  // 1 枚ずつカードを出すと transcript があふれるし、アクティブな goal の状態はステータスバーで既に
+  // 見えている。どの種類がカードになるかを決めるのはここではなく下の `normalizeGoalStatus` で —
+  // 終端の種類に加えて `paused`, `cleared`, `usage_limited` も受け入れており、どれかを落とすと
+  // `paused` の項目の横に記録されたバグが再発する。この return は、カードを持たないイベントの
+  // フォールスルー（素通り）にすぎない。
   return null;
 }
 
@@ -7762,6 +8026,8 @@ function restoreCanonicalGoalStatusKind(
 ): Record<string, unknown> {
   // V2 updates pair a legacy card with canonical state. Keep the legacy wire
   // value stable for older clients while restoring its precise Web Shell label.
+  // V2 の更新は旧形式のカードと正規の状態を対にして送る。旧クライアント向けにワイヤー上の旧値
+  // （'aborted'）は変えずに保ちつつ、Web Shell では正確なラベル（blocked / usage_limited）に戻す。
   if (status['kind'] !== 'aborted' || !isRecord(goalState)) return status;
   const goal = goalState['goal'];
   if (!isRecord(goal)) return status;
@@ -7785,6 +8051,8 @@ function normalizeGoalStatus(value: unknown): Record<string, unknown> | null {
     // Rejecting 'paused' made every surface keep showing a paused goal as
     // actively running: the card never rendered and the active-goal
     // derivation fell back to the previous 'set' card.
+    // 'paused' を拒否していたせいで、どの画面でも一時停止中の goal が実行中として表示され続けた:
+    // カードが描画されず、アクティブ goal の導出が直前の 'set' カードにフォールバックしたため。
     kind !== 'paused'
   ) {
     return null;
@@ -7821,6 +8089,11 @@ function getNumber(
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
 }
 
+// 【補足】受信した UI イベントのうち、ワークスペース/セッションの付随情報（メモリ、エージェント、
+// ツール、設定、スキル、MCP、拡張機能、成果物、ソース、初期化、認証、サブセッションタスク）の変化を
+// 種類ごとに数え、DaemonWorkspaceEventSignals の各 *Version カウンターを増やす。
+// UI 側（useDaemonWorkspaceEventSignals の利用者）はバージョン番号の変化を見て一覧を再取得する。
+// 何も変化が無ければ setSignals を呼ばず、無駄な再レンダリングを避ける。
 function bumpSessionEventSignals(
   events: readonly DaemonUiEvent[],
   setSignals: Dispatch<SetStateAction<DaemonWorkspaceEventSignals>>,
@@ -7999,6 +8272,8 @@ function bumpSessionEventSignals(
   });
 }
 
+// 【補足】以下は HTTP エラーの分類ヘルパー。接続ループの catch 側で、再試行するか・終端とするかの
+// 判断に使う。413 はレスポンス本文に retryable: true があるときだけ再試行可能（メモリ逼迫）とみなす。
 function isRetryablePayloadTooLargeHttpError(error: unknown): boolean {
   const status = extractHttpStatus(error);
   return (
@@ -8023,6 +8298,13 @@ function isTerminalSessionHttpError(error: unknown): boolean {
  * An archived session will not, so retrying loops forever on an empty
  * transcript — treat the error as terminal and park with a visible error
  * instead of reconnecting.
+ *
+ * 日本語
+ * アーカイブ済みセッションに対するアクティブ系ルートの load/resume/attach には、デーモンは常に
+ * 409 `{ code: 'session_archived' }` を返す。単なる 409（例: セッション書き込み権の競合）は
+ * 再試行可能のまま: その競合は自然に解消しうる。アーカイブ済みセッションは解消しないので、再試行すると
+ * 空の transcript のまま永久にループする — 終端エラーとして扱い、再接続せずにエラーを表示して停止する。
+ * 【補足】client/components/SplitView.tsx からも import されている。
  */
 export function isSessionArchivedHttpError(error: unknown): boolean {
   if (!(error instanceof DaemonHttpError) || error.status !== 409) return false;
@@ -8035,6 +8317,9 @@ function isAuthFailureHttpError(error: unknown): boolean {
   return status !== undefined && AUTH_FAILURE_HTTP_STATUSES.has(status);
 }
 
+// 【補足】「セッションがクローズ処理中」を表す 404 か（クローズ完了後に再試行すればよい）。
+// 新しいデーモンは code: 'session_closing' を返し、client_identity 非対応の古いデーモンでは
+// エラーメッセージ文字列の末尾で判定する（allowLegacyMessage）。
 function isClosingSessionLoadError(
   error: unknown,
   allowLegacyMessage = false,
@@ -8059,6 +8344,11 @@ function isRestoreInProgressLoadError(
   return body?.['code'] === 'restore_in_progress';
 }
 
+// 【補足】409 restore_in_progress（別の復元が進行中）の場合の再試行待ち時間（ミリ秒）を返す。
+// retryAfterSeconds があればそれを使い（上限 RESTORE_IN_PROGRESS_RETRY_MAX_MS）、無ければ 5 秒。
+// 再試行不可、または放棄された復元の後始末待ち（awaiting_abandoned_cleanup）なら undefined。
+// `error is DaemonHttpError` を返す上の isRestoreInProgressLoadError は型ガードで、true の分岐では
+// error が DaemonHttpError 型として扱える（Java の instanceof 後のキャストが不要になるイメージ）。
 function getRestoreInProgressRetryDelayMs(error: unknown): number | undefined {
   if (!isRestoreInProgressLoadError(error)) return undefined;
   const body = isRecord(error.body) ? error.body : undefined;

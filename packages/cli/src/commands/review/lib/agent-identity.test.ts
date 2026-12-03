@@ -10,13 +10,25 @@
 // `agent-prompt` が各起動プロンプトに組み込む識別行を解析する共通のパーサー。
 // 以前は cost-ledger（行ラベル）と coverage（開示項目のラベル）がそれぞれ同じ構文を実装していた。
 
+// 【補足】このファイルの役割: agent-identity.ts の 2 つの公開関数のユニットテスト。
+//   - labelFromIdentityLine(line): 1 行だけを受け取り、識別行ならラベル、それ以外は null を返す。
+//     呼び出し元は packages/cli/src/commands/review/cost-ledger.ts（プロンプトの先頭行だけを渡す）。
+//   - labelFromLaunchPrompt(prompt): 起動プロンプト全体を走査し、行頭に一致する最初の識別行のラベルを返す。
+//     呼び出し元は packages/cli/src/commands/review/lib/coverage.ts。
+// 識別行を生成する側（agent-prompt）の書式と、ここで検証する解析結果がずれていないかを固定する役割もある。
+// モックは使わず、純粋関数に文字列を与えて戻り値を比較するだけのテスト。
+
 import { describe, expect, it } from 'vitest';
 import {
   labelFromIdentityLine,
   labelFromLaunchPrompt,
 } from './agent-identity.js';
 
+// 【補足】labelFromIdentityLine のテスト群: 役割名・ラウンド接尾辞・担当ファイル接尾辞・区画（chunk）役割の
+// 各パターンを正しくラベル化できるか、また識別行でない入力に null を返すかを検証する。
 describe('labelFromIdentityLine', () => {
+  // 【補足】基本形 `agent <role>` と、`(round N)` / `(<path>)` / `chunk N` の各派生、
+  // 両接尾辞が同時にある場合はラウンドが優先されることを 1 つのテストでまとめて確認する。
   it('parses the role, keeping round and owned-file suffixes distinct', () => {
     expect(
       labelFromIdentityLine('You are review agent `security` — inspect auth'),
@@ -91,6 +103,8 @@ describe('labelFromIdentityLine', () => {
   });
 });
 
+// 【補足】labelFromLaunchPrompt のテスト群: 複数行のプロンプトから「本人の」識別行を見つけられるか、
+// および labelFromIdentityLine と振る舞いが意図的に異なることを検証する。
 describe('labelFromLaunchPrompt', () => {
   it('finds the identity line under a launcher-prepended context line', () => {
     // Twelve live finders shared one PR-summary first line; a first-line-only

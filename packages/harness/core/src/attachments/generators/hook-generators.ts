@@ -27,7 +27,38 @@
  * Prebuilt HookAttachment entries from ctx.pendingHookAttachments are drained
  * through the same attachment pipeline. Provider visibility is decided later
  * by normalizeAttachmentForAPI() for each attachment type.
+ *
+ * 日本語
+ * フック（hook）出力の添付ジェネレーター。
+ *
+ *   drainHookOutputAttachments() — 同期的にキューを空にする（drain）
+ *
+ * キュー（ctx.pendingHookOutputs）は、フックの結果にモデルへ注入すべき
+ * additionalContext や stdout が含まれていたとき、エージェントループが積む。
+ * 各項目は型付きの添付として出力され、次の API リクエストの前に正規化される。
+ * 一部の添付種別は <system-reminder> メッセージになり、それ以外はトランスクリプト／UI
+ * 専用で、正規化すると []（モデルには送られない）になる。
+ *
+ * PendingHookOutput の `sourceType` フィールドで、生成する添付の種別が決まる:
+ *   'stdout'           → hook_success     （SessionStart/UserPromptSubmit ではモデルに届く）
+ *   'systemMessage'    → hook_system_message （UI 専用。モデルには決して送らない）
+ *   'blockingError'    → hook_blocking_error （system-reminder としてモデルへ）
+ *   'stoppedContinuation' → hook_stopped_continuation
+ *   'additionalContext' / undefined → hook_output （既定）
+ *
+ * ctx.pendingHookAttachments にある組み立て済みの HookAttachment も、同じ添付の
+ * 流れで取り出される。プロバイダー（LLM API）に見せるかどうかは、後で添付種別ごとに
+ * normalizeAttachmentForAPI() が決める。
  */
+
+// 【補足】このファイルの役割:
+// - フック（ユーザー定義のシェルコマンド等をイベント時に実行する仕組み）の出力を、
+//   ctx 上のキューから取り出して添付に変換する。
+// - drainHookOutputAttachments() は attachments/get-attachments.ts の getAttachments()（Layer 2）から、
+//   enqueueHookOutput() は harness/cli 側（useLocalTuiSessionOrchestrator.ts、
+//   sessionQueryRunner.ts）などから呼ばれる。
+// - 生産者（enqueue）と消費者（drain）をキューで分離しているので、フックがいつ実行されても
+//   次のターンの添付収集でまとめてモデルに渡せる。
 
 import { HookSuccessAttachment } from '../models/hook-attachments.js';
 import { HookSystemMessageAttachment } from '../models/hook-attachments.js';
@@ -45,6 +76,16 @@ import type { Attachment, AttachmentToolUseContext } from '../types.js';
  * SessionStart context can be offered by several entry points (and is already
  * present in restored transcript history), and queueing it twice would inject
  * a second copy into the model prefix.
+ *
+ * 日本語
+ * フックのペイロードを、次の drain 用にキューへ積む。
+ *
+ * SessionStart の重複排除はこの関数が担うので、どの生産者からの呼び出しにも適用される。
+ * 同じ SessionStart コンテキストが複数の入口から渡され得る（しかも復元された
+ * トランスクリプト履歴にすでに含まれている）ため、二重にキューに積むとモデルの
+ * プレフィックスに 2 つ目のコピーが注入されてしまう。
+ * 【補足】出力内容のフィンガープリント（指紋）を ctx.seenSessionStartHookOutputs（Set）に
+ * 記録し、既出なら何もしない。SessionStart 以外のイベントは重複排除しない。
  */
 export function enqueueHookOutput(
   ctx: AttachmentToolUseContext,
@@ -63,6 +104,15 @@ export function enqueueHookOutput(
  *
  * Returns the drained items as typed Attachment array and clears the queue.
  * This is a synchronous operation — no I/O involved.
+ *
+ * 日本語
+ * コンテキストのキューに溜まっているフック出力をすべて取り出す。
+ *
+ * 取り出した項目を型付きの Attachment 配列として返し、キューを空にする。
+ * 同期処理であり、I/O は伴わない。
+ * 【補足】`splice(0)` は配列の全要素を取り除いて返す（取り出しと同時に元配列を空にする）。
+ * switch 文で sourceType ごとに添付クラスを切り替える。共通項目 base はスプレッド構文
+ * `...base` で各添付に展開している。
  */
 export function drainHookOutputAttachments(
   ctx: AttachmentToolUseContext,
@@ -122,6 +172,8 @@ export function drainHookOutputAttachments(
         default:
           // Default: backward-compatible hook_output for external callers
           // (remotecontrol, TUI) and additionalContext entries.
+          // 既定: 外部の呼び出し元（remotecontrol、TUI）や additionalContext の項目向けに、
+          // 後方互換の hook_output を作る。
           result.push(
             new HookOutputAttachment({
               type: 'hook_output' as const,
@@ -137,6 +189,8 @@ export function drainHookOutputAttachments(
 
   // Drain prebuilt hook attachments; normalizeAttachmentForAPI decides whether
   // each attachment type reaches the provider.
+  // 組み立て済みのフック添付も取り出す。各添付種別がプロバイダーに届くかどうかは
+  // normalizeAttachmentForAPI が決める。
   if (ctx.pendingHookAttachments?.length > 0) {
     const attachments = ctx.pendingHookAttachments.splice(0);
     result.push(...(attachments as Attachment[]));

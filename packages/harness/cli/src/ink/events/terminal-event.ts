@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: DOM 風の伝播（キャプチャー/バブリング）に対応した端末イベントの基底
+// クラス TerminalEvent と、配信対象ノードの最小インターフェース EventTarget を定義する。
+// events/dispatcher.ts の Dispatcher が _set* 系メソッドで状態を書き換えながらハンドラーを呼ぶ。
+// 派生クラス: keyboard-event.ts の KeyboardEvent、focus-event.ts の FocusEvent など。
+// reconciler.ts の resolveEventType / resolveEventTimeStamp は配信中イベントの type / timeStamp を読む。
+
 import { Event } from './event.js';
 
 type EventPhase = 'none' | 'capturing' | 'at_target' | 'bubbling';
@@ -41,6 +47,8 @@ export class TerminalEvent extends Event {
   private _propagationStopped = false;
   private _defaultPrevented = false;
 
+  // 【補足】init 省略時は bubbles・cancelable とも true（ブラウザーの Event 既定値 false とは異なる点に注意）。
+  // timeStamp は performance.now()（プロセス起動からの高精度ミリ秒）。
   constructor(type: string, init?: TerminalEventInit) {
     super();
     this.type = type;
@@ -49,6 +57,8 @@ export class TerminalEvent extends Event {
     this.cancelable = init?.cancelable ?? true;
   }
 
+  // 【補足】`get` はゲッター（アクセサープロパティ）。`event.target` のようにフィールド風に読めるが、
+  // 書き込みはできない。Java の getTarget() をプロパティ構文で呼べるようにしたもの。
   get target(): EventTarget | null {
     return this._target;
   }
@@ -69,11 +79,14 @@ export class TerminalEvent extends Event {
     this._propagationStopped = true;
   }
 
+  // 【補足】即時停止は通常の伝播停止も兼ねる。`override` は基底クラスのメソッドを上書きすることを明示する
+  // キーワード（Java の @Override に相当し、基底に無ければコンパイルエラー）。
   override stopImmediatePropagation(): void {
     super.stopImmediatePropagation();
     this._propagationStopped = true;
   }
 
+  // 【補足】cancelable なイベントでだけ既定動作のキャンセルを記録する。Dispatcher.dispatch() の戻り値に反映される。
   preventDefault(): void {
     if (this.cancelable) {
       this._defaultPrevented = true;
@@ -83,27 +96,27 @@ export class TerminalEvent extends Event {
   // -- Internal setters used by the Dispatcher
   // Dispatcher が使う内部用の設定メソッド。
 
-  /** @internal */
+  /** @internal （内部用。Dispatcher からだけ呼ぶ） */
   _setTarget(target: EventTarget): void {
     this._target = target;
   }
 
-  /** @internal */
+  /** @internal （内部用。Dispatcher からだけ呼ぶ） */
   _setCurrentTarget(target: EventTarget | null): void {
     this._currentTarget = target;
   }
 
-  /** @internal */
+  /** @internal （内部用。Dispatcher からだけ呼ぶ） */
   _setEventPhase(phase: EventPhase): void {
     this._eventPhase = phase;
   }
 
-  /** @internal */
+  /** @internal （内部用。Dispatcher からだけ呼ぶ） */
   _isPropagationStopped(): boolean {
     return this._propagationStopped;
   }
 
-  /** @internal */
+  /** @internal （内部用。Dispatcher からだけ呼ぶ） */
   _isImmediatePropagationStopped(): boolean {
     return this.didStopImmediatePropagation();
   }
@@ -117,6 +130,8 @@ export class TerminalEvent extends Event {
   _prepareForTarget(_target: EventTarget): void {}
 }
 
+// 【補足】配信対象として必要な最小の形（構造的型付け: この 2 プロパティを持てば何でも EventTarget として扱える）。
+// 実際には dom.ts の DOMElement がこれを満たす。Java の interface と違い implements 宣言は不要。
 export type EventTarget = {
   parentNode: EventTarget | undefined;
   _eventHandlers?: Record<string, unknown>;

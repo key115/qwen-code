@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: <Text> の入れ子（ink-text / ink-virtual-text / ink-link とテキストノード）を平らにまとめる。
+// - squashTextNodesToSegments(): スタイルとリンク先付きの区間配列にする。render-node-to-output.ts が描画時に使う。
+// - squashTextNodes()（default エクスポート）: スタイルなしの文字列にする。dom.ts の measureTextNode() が
+//   Yoga のテキスト計測に使う。
+// 例: <Text color="red">a<Text bold>b</Text></Text> → [{text:'a', styles:{color:red}}, {text:'b', styles:{color:red, bold}}]
+
 import type { DOMElement } from './dom.js';
 import type { TextStyles } from './styles.js';
 
@@ -35,6 +41,8 @@ export function squashTextNodesToSegments(
   inheritedHyperlink?: string,
   out: StyledSegment[] = [],
 ): StyledSegment[] {
+  // 【補足】スプレッド構文で親のスタイルに自分のスタイルを上書き合成する（同じキーは後勝ち）。
+  // out は結果を溜める配列で、再帰呼び出しでも同じ配列に push していく（余計な配列結合を避ける）。
   const mergedStyles = node.textStyles
     ? { ...inheritedStyles, ...node.textStyles }
     : inheritedStyles;
@@ -63,6 +71,7 @@ export function squashTextNodesToSegments(
         out,
       );
     } else if (childNode.nodeName === 'ink-link') {
+      // 【補足】リンク（OSC 8 ハイパーリンク）の URL は子孫のテキストへ受け継がれる。内側のリンクが優先。
       const href = childNode.attributes['href'] as string | undefined;
       squashTextNodesToSegments(
         childNode,

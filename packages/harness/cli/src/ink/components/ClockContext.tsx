@@ -8,6 +8,13 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: アニメーション（スピナー等）用の共有「時計」を作り、React
+// コンテキスト ClockContext で配る。各コンポーネントが個別に setInterval を持つ代わりに
+// 1 つのタイマーを共有し、同じ刻み（tick）で全購読者を一斉に更新することで描画をまとめる。
+// ClockProvider は ink/components/App.tsx でアプリ全体を包む位置に置かれる。
+// 【補足】現状このリポジトリ内で ClockContext を useContext で読む箇所は見当たらない
+// （上流 ink 由来の仕組みとして提供だけされている）。
+// 関数本体の `_c` / `$` / `t0` は React Compiler の自動メモ化出力（Box.tsx の補足を参照）。
 import { c as _c } from 'react/compiler-runtime';
 import { createContext, useEffect, useState } from 'react';
 import { FRAME_INTERVAL_MS } from '../constants.js';
@@ -17,6 +24,12 @@ export type Clock = {
   now: () => number;
   setTickInterval: (ms: number) => void;
 };
+// 【補足】時計オブジェクトを生成する（クラスではなくクロージャーで状態を隠す JavaScript の定番パターン）。
+// - subscribe(onChange, keepAlive): 刻みごとに onChange を呼ぶよう登録し、解除関数を返す。
+//   keepAlive=true の購読者が 1 人でもいる間だけ setInterval を動かす（全員 false なら停止して CPU を節約）。
+// - now(): 時計開始からの経過ミリ秒。
+// - setTickInterval(ms): 刻み間隔を変更し、タイマーを張り直す。
+// subscribers は Map<コールバック, keepAlive> で、同じ関数の二重登録は上書きになる。
 export function createClock(tickIntervalMs: number): Clock {
   const subscribers = new Map<() => void, boolean>();
   let interval: ReturnType<typeof setInterval> | null = null;
@@ -81,6 +94,7 @@ export function createClock(tickIntervalMs: number): Clock {
   };
 }
 export const ClockContext = createContext<Clock | null>(null);
+// 【補足】端末ウィンドウがフォーカスを失っている間は刻みを 2 倍に間引き、無駄な再描画を減らす。
 const BLURRED_TICK_INTERVAL_MS = FRAME_INTERVAL_MS * 2;
 
 // Own component so App.tsx doesn't re-render when the clock is created.
@@ -124,6 +138,7 @@ export function ClockProvider(t0: any) {
   }
   return t3;
 }
+// 【補足】useState の初期化関数（React Compiler が外へ切り出したもの）。初回描画時に 1 回だけ時計を作る。
 function _temp() {
   return createClock(FRAME_INTERVAL_MS);
 }

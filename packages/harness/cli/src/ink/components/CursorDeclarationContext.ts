@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 「端末の実カーソルをどこに置くか」を子コンポーネントが宣言する
+// ためのコンテキスト。入力欄（テキスト入力）などが、IME の変換候補ウィンドウや画面読み上げが
+// 正しい位置に出るよう、描画後のカーソル位置をノード相対座標で宣言する【推測】。
+// Provider は ink/components/App.tsx、宣言側のフックは ink/hooks/use-declared-cursor.ts、
+// 宣言を受けて最終的なカーソル移動を行うのは ink/ink.tsx。
+
 import { createContext } from 'react';
 import type { DOMElement } from '../dom.js';
 
@@ -42,6 +48,7 @@ export type CursorDeclarationSetter = (
   clearIfNode?: DOMElement | null,
 ) => void;
 
+// 【補足】既定値は何もしない関数。Provider の外では宣言しても無視される。
 const CursorDeclarationContext = createContext<CursorDeclarationSetter>(
   () => {},
 );

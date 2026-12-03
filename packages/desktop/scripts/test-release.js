@@ -22,6 +22,21 @@ import {
   verifyExtractedRuntime,
 } from './smoke-linux-installers.js';
 
+// 【補足】このファイルの役割: デスクトップアプリ（packages/desktop）のリリース関連の設定・スクリプトを
+// まとめて検証する自前のテストランナー（vitest ではなく node:assert を直接使う）。
+// `npm run test:release`（package.json の test:release）や `node scripts/test-release.js` で実行され、
+// .github/workflows/desktop-release.yml の CI ジョブからも呼ばれる。
+// 検証対象は主に次の 4 種類:
+// 1. ファイル内容の静的検査: .github/workflows/desktop-release.yml、tauri.conf.json、capabilities/*.json、
+//    Rust ソース（main.rs / runtime.rs）、NSIS インストーラーフックなどを正規表現で読み、
+//    セキュリティや互換性に必要な記述が消えていないかを確認する（回帰防止の「ゲート」）。
+// 2. JS の実行検査: bootstrap/bootstrap.js や main.rs 内の ZOOM_HOTKEY_SCRIPT を node:vm のサンドボックスで実行し、
+//    DOM / Tauri API の偽物（ハーネス）に対する振る舞いを確認する。
+// 3. 補助スクリプトの単体検査: resolve-log-root.js、smoke-linux-installers.js、runtime-smoke-checks.js、
+//    prepare-runtime.js、version.js、更新マニフェスト生成スクリプトを一時ディレクトリ上で実行する。
+// 4. 上の各 test* 関数は下のトップレベル try ブロックで順に呼ばれ、最初の assert 失敗で例外終了する。
+// 作業用の一時ディレクトリ（root）は finally で必ず削除する。
+
 const packageDir = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -47,6 +62,9 @@ const tauriConfig = JSON.parse(
   ),
 );
 
+// 【補足】ESM のトップレベル await（下の await testBootstrapWorkspaceVisibility()）が使えるので、
+// 非同期テストもそのまま順番に待てる。canSpawnShebang は「#! 付きスクリプトを直接実行できる環境か」で、
+// 実行できない環境（noexec の一時領域など）では実行系のテストを一部スキップするために各テストへ渡す。
 const root = fs.mkdtempSync(
   path.join(os.tmpdir(), 'qwen-desktop-release-test-'),
 );
@@ -84,6 +102,7 @@ try {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+// 【補足】`#!/usr/bin/env sh` 付きの小さなスクリプトを書いて実行し、終了コード 0 なら true を返す。
 function probeShebangExecution(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, '#!/usr/bin/env sh\nexit 0\n');
@@ -92,6 +111,12 @@ function probeShebangExecution(file) {
   return !result.error && result.status === 0;
 }
 
+// 【補足】起動画面（bootstrap/index.html と bootstrap.js）の検証:
+// - ロゴ画像が同梱され、reduced-motion（視差効果を減らす OS 設定）時も中央揃えのスタイルが残っていること
+// - runtime.rs がコンソール窓を出さないヘルパー（spawn_runtime_group）でデーモンを起動していること
+// - 起動中はワークスペース表示を隠し、失敗時は表示すること。再試行後に遅れて届いた古い bootstrap_state の
+//   結果が新しい状態を上書きしないこと。選択ダイアログをキャンセルしたら idle に戻り表示を保つこと
+// createBootstrapHarness で bootstrap.js を偽の DOM / Tauri API 上で実行して確認する。
 async function testBootstrapWorkspaceVisibility() {
   const bootstrapHtml = fs.readFileSync(
     path.join(packageDir, 'bootstrap', 'index.html'),
@@ -195,6 +220,12 @@ async function testBootstrapWorkspaceVisibility() {
   );
 }
 
+// 【補足】bootstrap.js を実行するためのテスト用ハーネス（偽物の実行環境）。
+// - element(selector): querySelector の代わりに、addEventListener を記録するだけの偽要素を返す
+// - tauri.core.invoke: 呼ばれたコマンド名を commands に記録し、bootstrap_state は外から解決できる Promise を返す
+//   （resolveBootstrapState で好きなタイミングに応答させ、応答の遅延を再現する）。restart_runtime は永遠に解決しない
+// - tauri.event.listen: 登録されたリスナーを listeners に保存し、テストからイベントを直接発火できるようにする
+// vm.runInNewContext で document / window だけを与えた隔離コンテキストでスクリプトを実行する。
 async function createBootstrapHarness() {
   const elements = {};
   const element = (selector) => {
@@ -250,6 +281,9 @@ async function createBootstrapHarness() {
   };
 }
 
+// 【補足】旧 Electron 版からの移行に必要な識別情報を検証する。製品名・アプリ識別子が Electron 版と同じであること、
+// Windows の NSIS インストーラーフック（electron-migration.nsh）が旧版のレジストリキーを見つけ、
+// 旧版のアンインストーラーをサイレント実行し、失敗したら中断（Abort）すること。
 function testLegacyApplicationIdentity() {
   const config = JSON.parse(
     fs.readFileSync(
@@ -284,6 +318,9 @@ function testLegacyApplicationIdentity() {
   assert.match(migrationHook, /\$\{If\} \$R2 != 0\s*\n\s*Abort/);
 }
 
+// 【補足】Windows インストーラーが、ファイルのコピー前に同梱ランタイム（runtime\qwen-code\node\node.exe）の
+// プロセスを停止することを検証する。実行中の node.exe がロックしていると上書きできず更新が失敗するため。
+// macroBody は .nsh から指定マクロ（!macro 名 ... !macroend）の本文を取り出すヘルパー。
 function testWindowsInstallerStopsBundledRuntime() {
   const hook = fs.readFileSync(
     path.join(packageDir, 'src-tauri', 'windows', 'electron-migration.nsh'),
@@ -299,6 +336,10 @@ function testWindowsInstallerStopsBundledRuntime() {
   // An update driven by a build that predates the app-side runtime stop can
   // only be unlocked by the installer, and the pre-install stage is the only
   // hook that runs before the copy stage (#15933).
+  //
+  // 日本語
+  // アプリ側でランタイムを停止する処理が入る前のビルドから更新する場合、ロックを外せるのはインストーラーだけで、
+  // コピー段階より前に実行されるフックは pre-install（NSIS_HOOK_PREINSTALL）しかない（#15933）。
   assert.match(
     macroBody('NSIS_HOOK_PREINSTALL'),
     /!insertmacro StopBundledRuntime/,
@@ -315,6 +356,8 @@ function testWindowsInstallerStopsBundledRuntime() {
   );
   // Matching the image path, not the process name, is what keeps a node.exe
   // the user runs elsewhere alive; a name-only kill has to redden the gate.
+  // プロセス名ではなく実行ファイルのパスで照合することで、ユーザーが別の場所で動かしている node.exe を
+  // 巻き込まずに済む。名前だけで kill する実装（taskkill など）になったら、このゲートで失敗させる。
   assert.match(stop, /Get-CimInstance Win32_Process/);
   assert.match(
     stop,
@@ -324,6 +367,8 @@ function testWindowsInstallerStopsBundledRuntime() {
   assert.doesNotMatch(stop, /KillProcess|taskkill/i);
   // Killing is not unlocking: the step has to wait for the image to become
   // writable instead of running into the copy while a handle lingers.
+  // プロセスを止めてもすぐにロックが外れるとは限らない。ハンドルが残ったままコピーに進まず、
+  // 実行ファイルが書き込み可能になるまで待つ必要がある。
   assert.match(
     stop,
     /\[IO\.File\]::Open\(\$\$exe,\[IO\.FileMode\]::Open,\[IO\.FileAccess\]::Write,/,
@@ -333,12 +378,20 @@ function testWindowsInstallerStopsBundledRuntime() {
   // nsExec failing to run PowerShell, must abort before the copy rather than
   // falling through to the Ignore dialog. The message gives the user an
   // actionable recovery path; a silent install must not show a dialog.
+  //
+  // 日本語
+  // 明示的に 0 が返ったときだけ続行する。待っても残るロックや、nsExec が PowerShell を実行できなかった場合は、
+  // 「無視」ダイアログに進まずコピー前に中断しなければならない。中断メッセージにはユーザーが取れる対処法を示し、
+  // サイレントインストールではダイアログを出さない。
   assert.match(
     stop,
     /\$\{If\} \$R1 != "0"\s*\n\s*\$\{If\} \$\{Silent\}\s*\n\s*Abort\s*\n\s*\$\{Else\}\s*\n\s*Abort "/,
   );
 }
 
+// 【補足】旧 Electron 版の自動更新（electron-updater）利用者を Tauri 版へ移行させる「ブリッジ」リリースの
+// ワークフロー設定を検証する。latest-mac.yml / latest.yml / latest-linux.yml を生成・公開すること、
+// ブリッジ版が新しい安定版のフィードを上書きしようとしたらエラーにすること、macOS の zip/dmg 成果物名など。
 function testElectronBridgeWorkflow() {
   const workflow = fs.readFileSync(
     path.join(repoRoot, '.github', 'workflows', 'desktop-release.yml'),
@@ -375,6 +428,8 @@ function testElectronBridgeWorkflow() {
   }
 }
 
+// 【補足】リリースワークフローのビルドマトリクス（rust_target の一覧）と、更新マニフェスト生成スクリプト
+// （.github/scripts/create-desktop-update-manifest.mjs）が公開するプラットフォーム一覧が 1 対 1 に一致することを検証する。
 function testReleaseMatrixCoversUpdaterPlatforms() {
   const workflow = fs.readFileSync(
     path.join(repoRoot, '.github', 'workflows', 'desktop-release.yml'),
@@ -386,6 +441,12 @@ function testReleaseMatrixCoversUpdaterPlatforms() {
   // A leg nobody taught the manifest about still ships its artifact while the
   // feed omits it, and nothing downstream fails loudly: that is how an arm64
   // Linux installer ends up pulling the x86_64 AppImage (#12806).
+  //
+  // 日本語
+  // マトリクスは Rust のターゲット名で、更新フィードは Tauri の `${os}-${arch}` キーで書かれており、
+  // 両者を結び付けているのはこの対応表だけである。マニフェストに登録されていないビルドは成果物だけ出荷され
+  // フィードから漏れるが、下流で目立つ失敗は起きない。arm64 Linux のインストーラーが x86_64 の AppImage を
+  // 取得してしまった不具合（#12806）はこうして起きた。
   const updaterPlatformByRustTarget = {
     'aarch64-apple-darwin': 'darwin-aarch64',
     'x86_64-apple-darwin': 'darwin-x86_64',
@@ -407,6 +468,8 @@ function testReleaseMatrixCoversUpdaterPlatforms() {
   assert.ok(built.size > 0, 'the build matrix must declare rust targets');
   // Keyed on the `[platform, selectArtifact(` entry shape, so commenting out
   // one of the multi-line entries stops it counting as published.
+  // `[platform, selectArtifact(` という要素の形で数えるので、複数行にわたるエントリの 1 つを
+  // コメントアウトすれば公開対象として数えられなくなる。
   const published = new Set();
   for (const [, platform] of manifestSource.matchAll(
     /\[\s*'((?:darwin|linux|windows)-(?:x86_64|aarch64))'\s*,/g,
@@ -421,6 +484,10 @@ function testReleaseMatrixCoversUpdaterPlatforms() {
   );
 }
 
+// 【補足】Linux 向けビルド（マトリクスの各 leg）が glibc の下限（glibc_floor）を宣言し、それを守る環境で
+// ビルドされることを検証する。古い glibc のディストリビューションでも動くよう、rpm を作らない leg は
+// ubuntu-22.04（glibc 2.35）固定、rpm を作る leg はダイジェスト固定（@sha256:...）のコンテナで作る。
+// 各 leg の YAML を正規表現で取り出して { name, os, container, ... } の配列にしてから確認する。
 function testLinuxReleaseLegsHaveGlibcContracts() {
   const workflow = fs.readFileSync(
     path.join(repoRoot, '.github', 'workflows', 'desktop-release.yml'),
@@ -457,6 +524,8 @@ function testLinuxReleaseLegsHaveGlibcContracts() {
   // The parity check above keys on `rust_target:` lines alone; this walk keys
   // on whole matrix entries, so a shape drift that hides an `os:` from the
   // entry regex has to surface as a count mismatch rather than as silence.
+  // 上の対応チェックは `rust_target:` 行だけを見るが、ここではマトリクスのエントリ全体を見る。
+  // 書式の変化でエントリ用の正規表現から `os:` が見えなくなった場合に、黙って見逃さず件数の不一致として表面化させる。
   const targetLines = workflow.match(/^ +rust_target: '[^']+'\s*$/gm) ?? [];
   assert.equal(
     legs.length,
@@ -524,6 +593,8 @@ function testLinuxReleaseLegsHaveGlibcContracts() {
   }
 }
 
+// 【補足】リリースワークフローのコード署名設定を検証する。証明書とパスワードの片方だけ設定されている
+// 不完全な状態では失敗させる（fail closed）こと、署名設定がある場合に未署名のインストーラーを許さないことなど。
 function testDesktopReleaseSigningWorkflow() {
   const workflow = fs.readFileSync(
     path.join(repoRoot, '.github', 'workflows', 'desktop-release.yml'),
@@ -560,6 +631,12 @@ function testDesktopReleaseSigningWorkflow() {
   // payload without this package changing — an unsigned renderer library
   // reached the notary service that way. These assertions pin the discovery
   // and the properties the old list guaranteed by construction.
+  //
+  // 日本語
+  // 以前このステップは署名するバイナリを名前で列挙していたが、今は自動で探索する。ランタイムは CLI の dist
+  // ツリーのコピーで、このパッケージを変えなくてもネイティブバイナリが増えうるためで、実際に未署名の
+  // レンダラーライブラリが公証（notarization）サービスに届いてしまった。以下のアサーションは、探索処理と、
+  // 旧リストなら構造上保証されていた性質（Node.js だけに entitlements を付ける等）を固定する。
   assert.match(
     workflow,
     /if \[ "\$\(file -b --mime-type "\$file"\)" = 'application\/x-mach-binary' \]; then/,
@@ -658,6 +735,9 @@ function testDesktopReleaseSigningWorkflow() {
   );
 }
 
+// 【補足】リリースワークフローの堅牢化（hardening）設定を検証する。プレリリースが安定版の版番号を使わないこと、
+// 収集する成果物を拡張子の許可リストで絞ること、Node.js アーカイブのキャッシュ、ランタイムのチェックサム作成後の置換、
+// Linux ビルドで patchelf がチェックサム済みランタイムを書き換えないためのラッパー、各ステップの実行順序など。
 function testDesktopReleaseHardening() {
   const workflow = fs.readFileSync(
     path.join(repoRoot, '.github', 'workflows', 'desktop-release.yml'),
@@ -762,6 +842,13 @@ function testDesktopReleaseHardening() {
   );
 }
 
+// 【補足】scripts/patchelf-immutable-runtime.sh（patchelf のラッパー）を偽の patchelf で実行して検証する。
+// Tauri の AppImage ビルドは同梱 ELF に patchelf をかけるが、チェックサム済みランタイム配下の ELF を書き換えると
+// 整合性検査が壊れるため、ラッパーはランタイム配下（*/runtime/qwen-code/*）への --set-rpath だけを
+// スキップし、それ以外（読み取り専用の --print-rpath やアプリ本体への書き換え）は本物の patchelf に委譲する。
+// 偽 patchelf は受け取った引数を QWEN_TEST_PATCHELF_LOG に記録し、終了コードを環境変数で制御できる。
+// 検証: スキップ時は偽 patchelf が呼ばれない / 委譲時は引数がそのまま渡る / 終了コードが伝播する /
+// 対象ファイルが無ければ失敗する。
 function testImmutableRuntimePatchelf(directory, canSpawnShebang) {
   if (!canSpawnShebang) {
     console.log('SKIP patchelf wrapper: shebang execution unavailable');
@@ -858,6 +945,9 @@ function testImmutableRuntimePatchelf(directory, canSpawnShebang) {
   assert.match(missing.stderr, /Runtime ELF is missing/);
 }
 
+// 【補足】smoke-linux-installers.js の findLinuxInstallers / findRuntimeRoot を検証する。既定では AppImage と deb、
+// ['rpm'] 指定時は rpm だけを探すこと、展開ツリーから manifest.json のあるランタイムを見つけること、
+// 同種のインストーラーが 2 つ見つかったら曖昧なのでエラーにすること。
 function testLinuxInstallerSmokeDiscovery(directory) {
   const bundleRoot = path.join(directory, 'bundle');
   const appImage = path.join(bundleRoot, 'appimage', 'Desktop.AppImage');
@@ -896,6 +986,9 @@ function testLinuxInstallerSmokeDiscovery(directory) {
   );
 }
 
+// 【補足】smoke-linux-installers.js のコマンドライン引数パーサー parseInstallerArgs を検証する。
+// 正常系 2 パターンと、値の欠落・不正値・未知オプション・引数の組み合わせ違反（rpm には --expect-glibc が必須、
+// その逆も不可）がそれぞれ適切なメッセージで例外になること。
 function testLinuxInstallerSmokeArguments() {
   assert.deepEqual(parseInstallerArgs(['bundle']), {
     bundleRoot: 'bundle',
@@ -933,6 +1026,10 @@ function testLinuxInstallerSmokeArguments() {
   }
 }
 
+// 【補足】rpm パッケージの依存関係チェック verifyRpmDependencies を検証する。rpm コマンドの代わりに
+// runWith が返す偽の実行関数（依存性注入）を渡し、アーキテクチャ・依存ライブラリ・同梱ファイルの出力を差し替える。
+// 正常な rpm は通り、noarch、WebKitGTK 依存の欠落、glibc 要件の欠落、WebKitGTK の同梱、
+// 想定より新しい glibc の要求はそれぞれエラーになること。
 function testRpmDependencyVerification() {
   const installer = '/tmp/qwen-code.rpm';
   const runWith =
@@ -1002,6 +1099,10 @@ function testRpmDependencyVerification() {
   }
 }
 
+// 【補足】AppImage の依存閉包（同梱 ELF が必要とする共有ライブラリが、同梱物かホストの基本ライブラリで
+// すべて満たされるか）を検査する verifyAppImageClosure を検証する。PATH の先頭に偽の readelf を置き、
+// 各 ELF の NEEDED（依存ライブラリ）出力を差し替えて、不足・ホスト基本ライブラリの同梱などのケースを再現する。
+// PATH は finally で元に戻す。
 function testAppImageDependencyClosure(directory, canSpawnShebang) {
   if (!canSpawnShebang) {
     console.log('SKIP AppImage dependency closure: shebang unavailable');
@@ -1059,6 +1160,12 @@ function testAppImageDependencyClosure(directory, canSpawnShebang) {
     // under the Debian multiarch directory rather than usr/lib, so the error
     // has to name where it sits: the extraction tree is deleted before anyone
     // reads the message.
+    //
+    // 日本語
+    // libwayland-client.so.0 はホストが必ず持つ基本ライブラリなので、イメージに同梱すると AppImage の
+    // LD_LIBRARY_PATH によってホスト側のコピーが隠され、ホストの libEGL_mesa.so.0 が壊れる（issue #18486）。
+    // このコピーは usr/lib ではなく Debian の multiarch ディレクトリに置かれるため、エラーには置き場所を
+    // 含める必要がある（メッセージが読まれる前に展開ツリーは削除されてしまう）。
     writeElf('usr/lib/x86_64-linux-gnu/libwayland-client.so.0');
     assert.throws(
       () => verifyAppImageClosure(extractedRoot),
@@ -1074,6 +1181,8 @@ function testAppImageDependencyClosure(directory, canSpawnShebang) {
     // The wayland siblings resolve from the host too, so a GTK or WebKitGTK
     // library can depend on them without carrying a copy; that image passes
     // closure only because nothing else is missing.
+    // wayland 系の兄弟ライブラリもホストから解決されるので、GTK や WebKitGTK のライブラリはコピーを同梱せずに
+    // それらへ依存できる。下のイメージが閉包チェックを通るのは、他に不足が無い場合に限られる。
     fs.rmSync(bundledLibrary);
     const gdk = writeElf('usr/lib/libgdk-3.so.0');
     fs.writeFileSync(
@@ -1102,6 +1211,11 @@ function testAppImageDependencyClosure(directory, canSpawnShebang) {
     // the image shadows it just like a bundled libwayland-client.so.0 does.
     // Listed literally rather than looped over HOST_PROVIDED_SONAMES, so an
     // entry dropped from that set fails here instead of at release time.
+    //
+    // 日本語
+    // 兄弟ライブラリはどれも単独でホストから解決できなければならず、イメージ内のコピーは同梱した
+    // libwayland-client.so.0 と同じくホスト側を隠してしまう。HOST_PROVIDED_SONAMES をループで回さず
+    // 名前を直接列挙しているのは、その集合から項目が消えたときにリリース時ではなくここで失敗させるため。
     fs.rmSync(gdk);
     for (const soname of [
       'libwayland-cursor.so.0',
@@ -1136,6 +1250,11 @@ function testAppImageDependencyClosure(directory, canSpawnShebang) {
   }
 }
 
+// 【補足】runtime-smoke-checks.js / smoke-linux-installers.js のランタイム整合性検査を検証する。
+// 一時ディレクトリに最小構成の同梱ランタイム（manifest.json、node、cli-entry.js、web-shell、generated-ui、ripgrep）と
+// その SHA-256 チェックサム（checksums.json）を作り、正常時に manifest が返ることを確認した後、
+// ファイルの欠落・チェックサムの欠落・manifest の必須項目欠落・内容改ざん・ripgrep の欠落や
+// 未対応ターゲット・実行権限なし・バージョン確認失敗をそれぞれ 1 つずつ作ってはエラーを確認し、元に戻す。
 function testRuntimeSmokeChecks(directory, canSpawnShebang) {
   const runtimeRoot = path.join(directory, 'runtime', 'qwen-code');
   const manifest = {
@@ -1301,6 +1420,10 @@ function testRuntimeSmokeChecks(directory, canSpawnShebang) {
   );
 }
 
+// 【補足】prepare-runtime.js のターゲット対応を検証する。ソースから NODE_PTY_PREBUILD_PACKAGE の Map リテラルや
+// desktopTarget() の許可リストを正規表現で切り出し、vm で評価して実際の値として比較する（スクリプトを import せずに
+// 内部定数を検査する工夫）。また OpenTUI のネイティブ資産を対象ターゲット分だけ残すコード片を、
+// 全ターゲットについて一時ディレクトリ上で実際に実行して確認する。
 function testRuntimeTargetMappings() {
   const prepareRuntime = fs.readFileSync(
     path.join(packageDir, 'scripts', 'prepare-runtime.js'),
@@ -1329,6 +1452,9 @@ function testRuntimeTargetMappings() {
     // The wrapper requires `@lydell/node-pty-${process.platform}-${process.arch}`
     // at runtime, and the standalone packager keys Windows as 'win-x64': reusing
     // that map here would stage '@lydell/node-pty-undefined' for 'win32-x64'.
+    // ラッパーは実行時に `@lydell/node-pty-${process.platform}-${process.arch}` を require するが、
+    // スタンドアロン用のパッケージャーは Windows を 'win-x64' と表す。その対応表を流用すると
+    // 'win32-x64' に対して '@lydell/node-pty-undefined' を配置してしまう。
     assert.equal(
       mapping.get(target),
       `@lydell/node-pty-${target}`,
@@ -1361,6 +1487,8 @@ function testRuntimeTargetMappings() {
     fs.writeFileSync(path.join(scope, 'core', 'parser.worker.js'), 'common');
     // Run the actual preparation block against disk for every release target;
     // the full cross-build preparation fixture below verifies its call site.
+    // 実際の準備処理のコード片を、各リリースターゲットについてディスク上で実行する。
+    // 呼び出し位置が正しいかは、後述のクロスビルド準備の総合テスト（testRuntimePreparation）で確認する。
     vm.runInNewContext(assetFilter, { fs, path, libDir, target });
     assert.deepEqual(fs.readdirSync(scope).sort(), ['core', `core-${target}`]);
     assert.equal(
@@ -1410,6 +1538,8 @@ function testRuntimeTargetMappings() {
 
   // Cross-built prebuilds must stay exact so staging fetches the same version
   // that the frozen root install verified (#11872).
+  // クロスビルド用の prebuild は厳密なバージョン指定のままにし、ステージング時にルートの frozen install
+  // （lockfile 固定のインストール）で検証済みと同じバージョンを取得させる（#11872）。
   const rootPackage = JSON.parse(
     fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'),
   );
@@ -1420,6 +1550,18 @@ function testRuntimeTargetMappings() {
   );
 }
 
+// 【補足】prepare-runtime.js（同梱ランタイムの組み立てスクリプト）を、一時ディレクトリ上の偽リポジトリに対して
+// 実際に子プロセスで実行する総合テスト。外部通信と npm は差し替える:
+// - fetch: NODE_OPTIONS の --import で mock-fetch.mjs を先読みさせ、globalThis.fetch を置き換えて
+//   Node.js アーカイブと SHASUMS256.txt をローカルファイルから返す（取得した URL は fetch.log に記録）
+// - npm: npm_execpath を mock-npm.mjs に向け、渡された引数を記録しつつ --prefix 配下にパッケージを作る
+// 検証の流れ:
+// 1. 初回: キャッシュ無しで成功し、OpenTUI の資産が対象ターゲット分だけ残り、node-pty の prebuild・ripgrep・
+//    generated-ui が配置されてチェックサムに含まれること。npm には対象ターゲットの固定版が --force 付きで渡ること
+// 2. 2 回目: キャッシュ済みの Node.js アーカイブを使うこと
+// 3. キャッシュ改ざん: チェックサム不一致を検知して再取得すること
+// 4. node-pty の固定版が無い場合: 失敗せず警告して Web Terminal 抜きで続行すること
+// 5. 組み立て途中の失敗: 既存のランタイムを壊さず、作業用の .prepare-* ディレクトリを残さないこと
 function testRuntimePreparation(directory) {
   const testPackageDir = path.join(directory, 'packages', 'desktop');
   const testScript = path.join(testPackageDir, 'scripts', 'prepare-runtime.js');
@@ -1431,6 +1573,9 @@ function testRuntimePreparation(directory) {
   // target's prebuild can never come from a host node_modules — the same shape
   // as the release matrix's x86_64-apple-darwin leg, which cross-builds on an
   // arm64 macos-15 runner (#11872).
+  // あえて darwin-x64 を対象にする。このテストは linux-x64 の CI ホストで動くので、対象の prebuild が
+  // ホストの node_modules から来ることはありえない。arm64 の macos-15 ランナーでクロスビルドする
+  // リリースマトリクスの x86_64-apple-darwin と同じ状況になる（#11872）。
   const archiveName = `node-v${nodeVersion}-darwin-x64.tar.gz`;
   const cacheDir = path.join(cacheRoot, `v${nodeVersion}`);
   const cachedArchivePath = path.join(cacheDir, archiveName);
@@ -1446,6 +1591,7 @@ function testRuntimePreparation(directory) {
     recursive: true,
   });
   // The exact pins staging resolves its package specs from.
+  // ステージング時にパッケージ指定（name@version）を解決する元になる、厳密なバージョン固定。
   const nodePtyPins = {
     '@lydell/node-pty': '0.0.0-test',
     '@lydell/node-pty-darwin-x64': '0.0.0-test',
@@ -1524,6 +1670,12 @@ function testRuntimePreparation(directory) {
   // target's addon (#11872), so npm is stubbed: it records the argv it is
   // given and materializes those packages under --prefix. Nothing here creates
   // sourceRoot/node_modules, and the assertions below check it stays absent.
+  //
+  // 日本語
+  // ステージングでは、クロスビルド対象のネイティブアドオンを持ちえないホストの node_modules を読まず、
+  // 対象の固定版パッケージを使い捨てのプレフィックスにインストールする（#11872）。そのため npm をスタブにし、
+  // 受け取った引数を記録して --prefix 配下にそのパッケージを作らせる。ここでは sourceRoot/node_modules を
+  // 一切作らず、後のアサーションでそれが存在しないままであることを確認する。
   fs.writeFileSync(
     npmStub,
     `import fs from 'node:fs';
@@ -1639,6 +1791,8 @@ globalThis.fetch = async (url) => {
   // The Web Terminal resolves its PTY backend from lib/, so the runtime has to
   // carry the wrapper and this target's prebuild under lib/node_modules
   // (#11872).
+  // Web Terminal は PTY バックエンドを lib/ から解決するので、ランタイムはラッパーと対象ターゲットの
+  // prebuild を lib/node_modules 配下に持っていなければならない（#11872）。
   const stagedLydellDir = path.join(
     runtimeDir,
     'qwen-code',
@@ -1710,6 +1864,8 @@ globalThis.fetch = async (url) => {
   // ...and it has to get there by fetching the TARGET's pinned package, at the
   // version package.json pins, not out of a host node_modules that cannot
   // contain a darwin-x64 addon.
+  // ……しかもそれは、darwin-x64 のアドオンを含みえないホストの node_modules からではなく、
+  // package.json が固定したバージョンの「対象ターゲットの」パッケージを取得して配置されなければならない。
   const installs = fs
     .readFileSync(npmLog, 'utf8')
     .trim()
@@ -1730,6 +1886,8 @@ globalThis.fetch = async (url) => {
     'staging must not read or need a host node_modules',
   );
 
+  // 【補足】2 回目の実行はキャッシュ済みアーカイブを使う。続けてキャッシュを改ざんし、
+  // ハッシュ不一致を検知して再取得すること（改ざん版を使わず、キャッシュの SHASUMS256.txt も消すこと）を確認する。
   const second = spawnSync(process.execPath, [testScript], {
     encoding: 'utf8',
     env,
@@ -1765,6 +1923,12 @@ globalThis.fetch = async (url) => {
   // there would trade a missing Web Terminal for no app at all (#11872).
   // Emptying optionalDependencies reproduces that for this fixture's target,
   // which desktopTarget() accepts.
+  //
+  // 日本語
+  // リポジトリが何も固定していないターゲットでもランタイムは作れなければならない。縮退処理は未知のターゲットではなく
+  // 固定版の欠落で発動するもので、そこで失敗すると「Web Terminal が無い」代わりに「アプリそのものが無い」ことになる
+  // （#11872）。optionalDependencies を空にすると、desktopTarget() が受け付けるこのフィクスチャのターゲットで
+  // その状況を再現できる。
   fs.writeFileSync(
     path.join(sourceRoot, 'package.json'),
     JSON.stringify({ version: '0.0.0-test' }),
@@ -1782,6 +1946,8 @@ globalThis.fetch = async (url) => {
 
   // A missing target-specific prebuild pin should identify that package
   // instead of blaming the wrapper package, which remains pinned here.
+  // ターゲット固有の prebuild の固定版が欠けている場合は、ここでは固定されたままのラッパーパッケージではなく、
+  // 欠けている prebuild パッケージの名前を示すべきである。
   fs.writeFileSync(
     path.join(sourceRoot, 'package.json'),
     JSON.stringify({
@@ -1799,6 +1965,9 @@ globalThis.fetch = async (url) => {
     /@lydell\/node-pty-darwin-x64 is not pinned/,
   );
 
+  // 【補足】最後に、既存ランタイムを .prepare-stranded/previous へ退避したまま中断した状態を作り、LICENSE を消して
+  // 組み立てを失敗させる。失敗しても退避されていた既存ランタイム（marker 入り）が元の位置に戻り、
+  // .prepare-* の作業ディレクトリが掃除されることを確認する。
   const marker = path.join(runtimeDir, 'qwen-code', 'complete-marker');
   fs.writeFileSync(marker, 'preserve me');
   const strandedRoot = path.join(runtimeDir, '.prepare-stranded');
@@ -1820,6 +1989,9 @@ globalThis.fetch = async (url) => {
   );
 }
 
+// 【補足】自動更新の設定を検証する。tauri.conf.json の更新フィード URL が国内ミラー（Aliyun OSS）→ GitHub の順であること、
+// main.rs が更新確認にタイムアウトを設定し、QWEN_DESKTOP_DISABLE_UPDATES を読み、更新確認の非同期タスクを
+// 起動する前にその無効化判定を行うこと（main.rs のソースを正規表現で検査する）。
 function testUpdaterMirrorConfiguration() {
   assert.deepEqual(tauriConfig.plugins?.updater?.endpoints, [
     'https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/desktop/latest/desktop-latest.json',
@@ -1840,6 +2012,8 @@ function testUpdaterMirrorConfiguration() {
   assert.match(main, /"QWEN_DESKTOP_DISABLE_UPDATES"/);
   // The adapter must actually read the env var: without this pin, rewiring
   // updates_disabled() to any other source keeps every other gate green.
+  // アダプター関数が実際に環境変数を読んでいることを確認する。これを固定しないと、updates_disabled() が
+  // 別の情報源を読むよう書き換えられても他のチェックはすべて通ってしまう。
   assert.match(
     main,
     /fn updates_disabled\(\) -> bool \{\s*updates_disabled_value\(\s*std::env::var_os\(DISABLE_UPDATES_ENV\)\s*\.as_deref\(\)\s*,?\s*\)\s*\}/,
@@ -1847,6 +2021,8 @@ function testUpdaterMirrorConfiguration() {
   );
   // The gate must run before the task is spawned: moving it inside the task,
   // after check_for_update, would still phone home to the update feed.
+  // 無効化判定はタスクを起動する前に行わなければならない。タスク内の check_for_update の後へ移すと、
+  // 無効化していても更新フィードへの通信が発生してしまう。
   assert.match(
     main,
     /fn check_updates_silently\(app: AppHandle\) \{\s*if cfg!\(debug_assertions\) \|\| updates_disabled\(\) \{\s*return;\s*\}\s*tauri::async_runtime::spawn\(/,
@@ -1854,6 +2030,13 @@ function testUpdaterMirrorConfiguration() {
   assert.equal((main.match(/check_for_update\(&app\)/g) ?? []).length, 2);
 }
 
+// 【補足】Tauri の IPC 権限（capabilities）設定を検証する。権限管理の要となるテスト:
+// - 起動画面用の bootstrap 権限はローカル（アプリ同梱ページ）専用で、remote を持たず、許可コマンドが固定リストどおり
+// - build.rs の COMMANDS（アプリコマンドの ACL マニフェスト）と main.rs の generate_handler! の登録が一致し、
+//   すべてのコマンドが bootstrap 権限で許可されている
+// - デーモン配信の Web Shell 用権限（web-shell-external-url）は http://127.0.0.1:* だけに適用され、
+//   外部 URL を開くこととズーム変更の 2 つしか許可しない
+// - macOS のタイトルバー設定が main.rs に残っている
 function testBootstrapBridgeConfiguration() {
   assert.equal(
     tauriConfig.app?.withGlobalTauri,
@@ -1892,6 +2075,8 @@ function testBootstrapBridgeConfiguration() {
   // Declaring an app ACL manifest makes every app command opt-in, so one that
   // is registered but missing from build.rs is denied at runtime with no build
   // error to point at it.
+  // アプリの ACL マニフェストを宣言すると、すべてのアプリコマンドが明示的な許可制（opt-in）になる。
+  // そのため登録済みでも build.rs に載っていないコマンドは、ビルドエラーも無いまま実行時に拒否される。
   const build = fs.readFileSync(
     path.join(packageDir, 'src-tauri', 'build.rs'),
     'utf8',
@@ -1907,6 +2092,13 @@ function testBootstrapBridgeConfiguration() {
   // command that is registered but ungranted ships green and is only denied at
   // runtime. Both parses stay bounded to the declaration slices, so the wide
   // class cannot pick up unrelated identifiers elsewhere in the file.
+  //
+  // 日本語
+  // 両方のパーサーで同じ文字クラスを共有し、どんな Rust 識別子でも受け付けられる広さにする。
+  // 両者がずれたり、文字クラスが実際の名前より狭かったりすると、あるコマンドが `listed` と `registered` の
+  // 両方から同じように落ちる。すると deepEqual は通り、下の許可ループもその権限を要求しないので、
+  // 登録済みなのに許可されていないコマンドが検査を通過して出荷され、実行時に初めて拒否される。
+  // どちらの解析も宣言部分の切り出しに限定しているので、広い文字クラスがファイル内の無関係な識別子を拾うことはない。
   const COMMAND_NAME = '[A-Za-z0-9_]+';
   const commandsStart = build.indexOf('const COMMANDS');
   const listed = [
@@ -1955,6 +2147,8 @@ function testBootstrapBridgeConfiguration() {
   // The daemon-served page reaches exactly two things: the external-URL opener
   // and the zoom shortcut. The workspace, updater, and log commands stay
   // bootstrap-only.
+  // デーモンが配信するページから使えるのは、外部 URL を開く機能とズームショートカットの 2 つだけ。
+  // ワークスペース、更新、ログのコマンドは起動画面専用のままにする。
   assert.deepEqual(webShellCapability.permissions, [
     'core:window:allow-start-dragging',
     {
@@ -1969,6 +2163,14 @@ function testBootstrapBridgeConfiguration() {
   assert.match(main, /initialization_script\(MACOS_TITLEBAR_INIT_SCRIPT\)/);
 }
 
+// 【補足】main.rs の ZOOM_HOTKEY_SCRIPT（WebView に注入するズーム用 JS）を検証する。
+// 1. main.rs の静的検査: スクリプトが注入され、保存済み倍率が起動時と各文書の読み込み完了時に適用されること
+// 2. スクリプトを vm で実行し、偽の window（addEventListener を記録、__TAURI__.core.invoke を記録）に対して
+//    キー入力・ホイールイベントを dispatch で送り、change_zoom の呼び出しと preventDefault / stopPropagation を確認する:
+//    - Ctrl/Cmd + = + - 0 はズームし、それ以外のショートカットや Shift 付きホイール、通常スクロールは素通りさせる
+//    - iframe（self !== top）ではリスナーを登録しない
+//    - トラックパッドのピンチ（小さな deltaY の連続）は累積が閾値 60 に達したときに 1 段階だけズームする
+//      （30 回 × -2 = -60 でちょうど 1 回、29 回では 0 回）。閾値の上下両側から固定する
 function testZoomHotkeyScript() {
   const main = fs.readFileSync(
     path.join(packageDir, 'src-tauri', 'src', 'main.rs'),
@@ -1980,12 +2182,19 @@ function testZoomHotkeyScript() {
   assert.ok(script, 'main.rs must keep the zoom shortcut script.');
   // Simulating the constant proves nothing if the webview never receives it, so
   // pin the injection the same way the titlebar script is pinned above.
+  // WebView に注入されていなければ定数をシミュレートしても何の証明にもならないので、
+  // 上のタイトルバー用スクリプトと同じ方法で注入箇所を固定する。
   assert.match(main, /initialization_script\(ZOOM_HOTKEY_SCRIPT\)/);
   // Pinning only the injection would leave the persisted factor free to go
   // unapplied: both application sites discard their Result via `let _ =`, so
   // dropping either - or re-applying on Started, before the document exists -
   // ships green with no runtime error, and the README's "the chosen factor is
   // restored on the next launch" quietly stops being true.
+  //
+  // 日本語
+  // 注入だけを固定すると、保存した倍率が適用されなくなっても気付けない。2 か所の適用箇所はどちらも
+  // `let _ =` で Result を捨てているので、どちらかを消したり、文書がまだ無い Started で適用し直したりしても
+  // 実行時エラーなしに検査を通過し、README の「選んだ倍率は次回起動時に復元される」がいつの間にか嘘になる。
   assert.match(main, /\.on_page_load\(/);
   assert.match(
     main,
@@ -2058,6 +2267,8 @@ function testZoomHotkeyScript() {
       // Spied rather than left unstubbed: without it a stopPropagation() on any
       // path throws a TypeError before send() and the failure names the stub
       // instead of the gesture the script claims.
+      // スタブを省かずスパイにしている。無いとどこかの経路で stopPropagation() を呼んだ時点で send() より前に
+      // TypeError が投げられ、失敗メッセージがスクリプトの意図するジェスチャーではなくスタブを指してしまう。
       stopPropagation: () => {
         stopped = true;
       },
@@ -2073,6 +2284,8 @@ function testZoomHotkeyScript() {
   );
   // Read field by field: the options object comes from the vm realm, so it has
   // a different Object.prototype than a literal here.
+  // フィールドごとに比較する。options オブジェクトは vm の別レルム（realm）で作られており、
+  // ここで書いたリテラルとは Object.prototype が異なるため、deepEqual での丸ごと比較は使えない。
   const wheel = listeners.find((entry) => entry.event === 'wheel').options;
   assert.equal(wheel.capture, true);
   assert.equal(
@@ -2093,6 +2306,7 @@ function testZoomHotkeyScript() {
   }
 
   // Shortcuts the shell does not own must reach the page untouched.
+  // シェルが扱わないショートカットは、手を加えずにページへ届けなければならない。
   const owned = invoked.length;
   for (const properties of [
     { ctrlKey: true, key: 'a' },
@@ -2105,6 +2319,8 @@ function testZoomHotkeyScript() {
 
   // A trackpad pinch reaches the page as a ctrlKey wheel event, in both
   // directions: one discrete notch stays exactly one zoom step.
+  // トラックパッドのピンチは ctrlKey 付きの wheel イベントとしてページに届く。どちらの方向でも、
+  // 1 ノッチ分の離散的な操作はちょうど 1 段階のズームになる。
   assert.equal(dispatch('wheel', { ctrlKey: true, deltaY: -120 }), true);
   assert.equal(invoked.at(-1).command, 'change_zoom');
   assert.equal(invoked.at(-1).args.action, 'in');
@@ -2112,6 +2328,9 @@ function testZoomHotkeyScript() {
   // page's own wheel consumers then read a scroll that provably will not
   // happen. TranscriptViewport drops the selection and scroll anchor and pages
   // history in; MessageList marks user scroll intent.
+  // 既定動作を取り消すだけでは足りない。ノッチのイベントは伝播を続け、ページ側の wheel ハンドラーが
+  // 実際には起きないスクロールとして解釈してしまう。TranscriptViewport は選択とスクロール位置のアンカーを外して
+  // 履歴を読み込み、MessageList はユーザーがスクロールしようとしたと記録する。
   assert.equal(
     stopped,
     true,
@@ -2121,6 +2340,7 @@ function testZoomHotkeyScript() {
   assert.equal(invoked.at(-1).args.action, 'out');
   assert.equal(stopped, true, 'Both pinch directions must stop propagating.');
   // ctrl+shift+wheel is the horizontal-scroll gesture, not a pinch.
+  // ctrl+shift+ホイールは横スクロールの操作であり、ピンチではない。
   assert.equal(
     dispatch('wheel', { ctrlKey: true, shiftKey: true, deltaY: -120 }),
     false,
@@ -2142,6 +2362,8 @@ function testZoomHotkeyScript() {
   // A real pinch arrives as a burst of small deltas. Steps must follow the
   // accumulated movement, not the event count, or a gentle pinch sweeps the
   // factor to the clamp and the flusher persists it.
+  // 実際のピンチは小さな差分の連続として届く。ズーム段階はイベント数ではなく累積移動量に従わなければならない。
+  // さもないと軽いピンチでも倍率が上限まで振り切れ、定期保存処理がそれを保存してしまう。
   const burst = invoked.length;
   for (let event = 0; event < 30; event += 1) {
     dispatch('wheel', { ctrlKey: true, deltaY: -2 });
@@ -2151,6 +2373,11 @@ function testZoomHotkeyScript() {
   // which is the clamp-sweeping outcome this comment says the accumulator
   // prevents - and when it is raised past the burst total, where the pinch path
   // is simply dead and emits nothing.
+  //
+  // 日本語
+  // 上限だけでなく値を厳密に確認する。上限チェックだけだと、閾値が下げられた場合（マウス 1 ノッチの 3 分の 1 で
+  // 1 段階進む、つまりこのアキュムレーターが防ぐはずの「上限まで振り切れる」状態）と、閾値が連続入力の合計を
+  // 超えて引き上げられた場合（ピンチ経路が死んで何も出さない）の両方で通ってしまう。
   assert.equal(
     invoked.length - burst,
     1,
@@ -2162,6 +2389,8 @@ function testZoomHotkeyScript() {
 
   // No vertical movement means nothing to zoom: the event, and the horizontal
   // scroll it belongs to, must pass through unowned.
+  // 縦方向の移動が無ければズームするものは無い。そのイベントと、それが属する横スクロールは、
+  // シェルが扱わずにそのまま通さなければならない。
   const afterBurst = invoked.length;
   assert.equal(dispatch('wheel', { ctrlKey: true, deltaY: 0 }), false);
   assert.equal(
@@ -2180,6 +2409,12 @@ function testZoomHotkeyScript() {
   // though - preventDefault has cancelled its scroll on every event - so it
   // must stop propagating too, or the page's wheel consumers read a scroll that
   // cannot happen once per sub-threshold event while no zoom is emitted.
+  //
+  // 日本語
+  // 閾値の反対側で、閾値を下から固定する確認。1 イベント足りない連続入力では何も起きてはならない。
+  // ただしその入力はすでにシェルが扱っている（各イベントで preventDefault がスクロールを取り消している）ので、
+  // 伝播も止めなければならない。さもないとズームが出ないまま、閾値未満のイベントごとに、ページ側の
+  // wheel ハンドラーが起こりえないスクロールを読み取ってしまう。
   const subThreshold = invoked.length;
   for (let event = 0; event < 29; event += 1) {
     assert.equal(
@@ -2202,6 +2437,10 @@ function testZoomHotkeyScript() {
   );
 }
 
+// 【補足】resolve-log-root.js の resolveLogRoot（OS ごとのデスクトップアプリのログ置き場の算出）を検証する。
+// macOS は ~/Library/Logs/<appId>、Linux は <state>/<appId>/logs、Windows は %LOCALAPPDATA%\<appId>\logs で、
+// Windows で LOCALAPPDATA が無ければエラー。さらに関数経由では確かめられない smoke-packaged.js の構造上の約束を
+// ソースの正規表現で確認する。
 function testResolveLogRoot() {
   const paths = {
     isolatedHome: path.join('/', 'home'),
@@ -2229,6 +2468,8 @@ function testResolveLogRoot() {
   // Structural invariants that cannot be tested through the exported helper:
   // the smoke must not override LOCALAPPDATA in the child env, and the
   // pre-spawn snapshot must precede the spawn call.
+  // エクスポートされたヘルパー経由では確かめられない構造上の不変条件: スモークテストは子プロセスの環境で
+  // LOCALAPPDATA を上書きしてはならず、起動前のスナップショット取得は spawn 呼び出しより前になければならない。
   const smoke = fs.readFileSync(
     path.join(packageDir, 'scripts', 'smoke-packaged.js'),
     'utf8',
@@ -2286,6 +2527,8 @@ function testResolveLogRoot() {
   );
 }
 
+// 【補足】resolve-log-root.js の sliceNewLog（ログの増分だけを取り出す）を検証する。基準が空なら全文、
+// 基準が先頭に一致すれば差分だけを返し、ログが書き直されて先頭が一致しなければ全文を返して基準を空に戻す。
 function testSliceNewLog() {
   assert.deepEqual(sliceNewLog('hello', ''), {
     text: 'hello',
@@ -2301,6 +2544,12 @@ function testSliceNewLog() {
   });
 }
 
+// 【補足】.github/scripts/create-desktop-update-manifest.mjs（Tauri 自動更新用フィード desktop-latest.json の生成）を
+// 偽の成果物と署名ファイル（.sig）で実際に実行して検証する:
+// - 5 プラットフォームすべてが署名と GitHub Releases の URL 付きで出力される。--base-url でミラー URL に差し替えられる
+// - --allow-missing-platform は「本当に成果物が無いとき」だけ欠落を許す（あれば通常どおり公開し警告も出さない）
+// - 単一値のオプション（--version / --output）を重複指定したら後勝ちで上書きし、カンマ連結しない
+// - 許可されていないプラットフォームの欠落はエラーにする、など
 function testUpdateManifest(directory) {
   const assets = path.join(directory, 'assets');
   fs.mkdirSync(assets, { recursive: true });
@@ -2399,6 +2648,13 @@ function testUpdateManifest(directory) {
   // `spawnOptions`/`outputValue` exist for the relative --output spelling both
   // production callers use (`cd`, then `--output desktop-latest.json`); every
   // other run here passes absolute paths and inherits this test's cwd.
+  //
+  // 日本語
+  // 公開済みリリースを再ミラーする際には、そのリリースが出荷したフィードを再現できなければならない。
+  // そのため、そのリリースより後に追加されたプラットフォームを、名前を指定して、かつ本当に存在しない場合に限り、
+  // 任意（optional）扱いにできる（#12806）。`spawnOptions` / `outputValue` は、本番の 2 つの呼び出し元が使う
+  // 相対パスの --output 指定（`cd` してから `--output desktop-latest.json`）のためにある。
+  // ここでの他の実行はすべて絶対パスを渡し、このテストのカレントディレクトリを引き継ぐ。
   const spawnManifest = (spawnOptions, outputValue, ...extra) =>
     spawnSync(
       process.execPath,
@@ -2428,6 +2684,13 @@ function testUpdateManifest(directory) {
   // escape hatch into a blanket opt-out that omits the arm64 leg from the
   // mirror feed (the first updater endpoint) while the asset sits in the same
   // bucket, exits 0, and prints a warning that is false. That is #12806 again.
+  //
+  // 日本語
+  // 「欠落を許容するが実際には存在する」ケース。これは唯一の本番の呼び出し元での通常ケースで、
+  // sync-desktop-to-oss.yml は SOURCE=release の再ミラーのたびに --allow-missing-platform linux-aarch64 を渡し、
+  // このリリース以降はその成果物がダウンロード済みアセットに含まれる。この実行が無いと `matches.length === 0 &&`
+  // の条件が固定されない。それを消すと抜け道が無条件の除外になり、成果物が同じバケットにあるのに
+  // ミラーのフィード（最初の更新エンドポイント）から arm64 が漏れ、終了コード 0 で偽の警告を出す。#12806 の再発である。
   const toleratedButPresent = runManifest(
     '--allow-missing-platform',
     'linux-aarch64',
@@ -2455,6 +2718,12 @@ function testUpdateManifest(directory) {
   // `"version": "0.1.0,0.1.0"` in the signed feed, which the updater client
   // cannot parse as semver, and for --output it would write a file named
   // `<f>,<f>` so no feed exists at all -- both with the step exiting 0.
+  //
+  // 日本語
+  // 値の蓄積は --allow-missing-platform だけのもの。単一値のフラグを重複指定したら上書きでなければならない。
+  // カンマ連結すると、署名付きフィードに更新クライアントが semver として解釈できない
+  // `"version": "0.1.0,0.1.0"` が入り、--output では `<f>,<f>` という名前のファイルに書いてフィード自体が
+  // 存在しなくなる。どちらもステップは終了コード 0 で成功してしまう。
   const duplicatedVersion = runManifest('--version', '0.1.0');
   assert.equal(duplicatedVersion.status, 0, duplicatedVersion.stderr);
   assert.equal(
@@ -2467,6 +2736,11 @@ function testUpdateManifest(directory) {
   // does not exist, so `status === 0` only caught it by accident of the
   // fixture; deleting the feed first makes the assertion about where the run
   // wrote rather than about whether the write happened to fail.
+  //
+  // 日本語
+  // duplicatedVersion と同じ方法でフィードを読み戻す。絶対パスのフィクスチャでは、カンマ連結された --output は
+  // 存在しない親ディレクトリのため ENOENT で失敗するので、`status === 0` で検出できたのはフィクスチャの偶然に過ぎない。
+  // 先にフィードを消しておくことで、「書き込みがたまたま失敗したか」ではなく「どこに書いたか」を確認するアサーションにする。
   fs.rmSync(output);
   const duplicatedOutput = runManifest('--output', output);
   assert.equal(
@@ -2485,6 +2759,10 @@ function testUpdateManifest(directory) {
   // comma-joined value is a legal filename in the cwd: the run exits 0, writes
   // `desktop-latest.json,desktop-latest.json`, and the upload step checksums a
   // path that holds no feed.
+  // 本番の 2 つの呼び出し元はどちらも `cd` の後に --output を相対パスで指定する
+  // （sync-desktop-to-oss.yml:135、desktop-release.yml:721）。その場合カンマ連結された値はカレントディレクトリで
+  // 正当なファイル名になり、終了コード 0 で `desktop-latest.json,desktop-latest.json` を書き、
+  // アップロードステップはフィードの入っていないパスのチェックサムを取ってしまう。
   const relativeDir = path.join(directory, 'relative-output');
   fs.mkdirSync(relativeDir, { recursive: true });
   const duplicatedRelativeOutput = spawnManifest(
@@ -2539,6 +2817,8 @@ function testUpdateManifest(directory) {
   // A dropped key is otherwise invisible: the run exits 0 and its log is
   // byte-identical to a complete one, so the omission is only discoverable by
   // diffing the published feed against the previous mirror.
+  // 警告が無いと、キーの欠落は目に見えない。実行は終了コード 0 で、ログも完全な場合とバイト単位で同じになり、
+  // 公開されたフィードを前回のミラーと diff しない限り欠落に気付けない。
   assert.match(
     tolerant.stdout,
     /::warning::no updater artifact for linux-aarch64/,
@@ -2547,6 +2827,8 @@ function testUpdateManifest(directory) {
   // Both spellings of a multi-valued option must mean the same thing: a
   // bash-array caller writes repeated flags, and plain assignment in
   // parseArguments would silently keep only the last one.
+  // 複数値オプションは 2 通りの書き方が同じ意味にならなければならない。bash 配列で組み立てる呼び出し元は
+  // フラグを繰り返して書くが、parseArguments が単純代入だと黙って最後の 1 つしか残らない。
   fs.rmSync(path.join(assets, artifacts[0]));
   fs.rmSync(path.join(assets, `${artifacts[0]}.sig`));
   for (const spelling of [
@@ -2572,6 +2854,12 @@ function testUpdateManifest(directory) {
   // a warning emitted at selection time turns a red run into a claim that
   // sends oncall looking for a truncated desktop-latest.json that never
   // existed, while the real cause is the other leg named in stderr.
+  //
+  // 日本語
+  // darwin-aarch64 は許容されるが linux-aarch64 は許容されないので、この実行は例外で終わりフィードを書かない。
+  // そのとき「不完全なフィードを公開した」という注釈まで出してはならない。GitHub は stdout からワークフローコマンドを
+  // 解釈するので、選択時点で警告を出すと、失敗した実行が誤った主張に変わり、本当の原因は stderr に書かれた別の leg
+  // なのに、当番担当者が存在しない切り詰められた desktop-latest.json を探し回ることになる。
   const refusedAfterTolerating = runManifest(
     '--allow-missing-platform',
     'darwin-aarch64',
@@ -2595,12 +2883,17 @@ function testUpdateManifest(directory) {
     );
   }
 
+  // 【補足】成果物を元に戻した後、署名ファイル（.sig）が欠けていれば失敗することを確認する。
   fs.rmSync(path.join(assets, `${artifacts[3]}.sig`));
   const failure = runManifest();
   assert.notEqual(failure.status, 0);
   assert.match(failure.stderr, /Missing updater signature/);
 }
 
+// 【補足】.github/scripts/create-electron-bridge-manifest.mjs（旧 Electron 版の electron-updater 向けフィード
+// latest-mac.yml / latest.yml / latest-linux.yml の生成）を実行して検証する。各成果物の SHA-512（base64）・サイズが
+// 正しく書かれ、macOS は zip と dmg の 4 つ、Windows と Linux は x64 の 1 つだけを選ぶこと。
+// 同じプラットフォームの候補が複数ある、必要な成果物が無い、バージョンが不正、といった場合は失敗すること。
 function testElectronBridgeManifest(directory) {
   const assets = path.join(directory, 'assets');
   fs.mkdirSync(assets, { recursive: true });
@@ -2618,6 +2911,8 @@ function testElectronBridgeManifest(directory) {
     'Qwen-Code-Desktop_0.1.0_amd64.AppImage',
     // Not selected by any platform: the release matrix builds a second Linux
     // AppImage, and the linux manifest must keep picking the x64 one.
+    // （どのプラットフォームにも選ばれない成果物。リリースマトリクスは 2 つ目の Linux AppImage を作るが、
+    // Linux 用マニフェストは x64 のほうを選び続けなければならない）
     'Qwen-Code-Desktop_0.1.0_aarch64.AppImage',
   );
   for (const artifact of artifacts.slice(4)) {
@@ -2754,6 +3049,9 @@ function testElectronBridgeManifest(directory) {
   assert.match(missingOutput.stderr, /Missing --output/);
 }
 
+// 【補足】scripts/version.js を検証する。本物の package.json / Cargo.toml / tauri.conf.json を一時ディレクトリに
+// コピーし、QWEN_DESKTOP_PACKAGE_DIR でそこを対象にして 1.2.3 を設定し、3 ファイルすべてが更新されることを確認する
+// （リポジトリ内の実ファイルは書き換えない）。
 function testVersionSynchronization(directory) {
   fs.mkdirSync(path.join(directory, 'src-tauri'), { recursive: true });
   fs.copyFileSync(

@@ -8,6 +8,10 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: テキストを最大幅 maxWidth で折り返したときの「表示幅」と「表示行数」を求める。
+// dom.ts の Yoga 計測関数 measureTextNode() から呼ばれ、Yoga がテキストノードの大きさを決めるのに使う。
+// 1 フレームに何度も呼ばれる処理なので、配列確保を避けた 1 パス実装になっている。
+
 import { lineWidth } from './line-width-cache.js';
 
 type Output = {
@@ -49,6 +53,9 @@ function measureText(text: string, maxWidth: number): Output {
     if (noWrap) {
       height++;
     } else {
+      // 【補足】空行も 1 行と数える。例: 幅 25 の行を maxWidth 10 で折り返すと ceil(2.5) = 3 行。
+      // dom.ts の measureTextNode() は、収まらない場合に先に wrapText() で折り返した文字列を渡し直すので、
+      // その 2 回目の呼び出しでは各行が maxWidth 以内となり、行数がそのまま表示行数になる。
       height += w === 0 ? 1 : Math.ceil(w / maxWidth);
     }
 

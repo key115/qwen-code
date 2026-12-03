@@ -14,6 +14,15 @@ import { arePermissionBitsEnforced } from './permission-bits.js';
 // must not break the probe into returning false via an inconclusive TypeError.
 // The probe resolves node:path outside vitest's module graph so chmod-gated
 // tests still run there instead of silently skipping.
+//
+// 日本語
+// node:path を自動モック（automock）するテストファイル（例: sessionService.test.ts）でも、
+// プローブが「判定不能」の TypeError を起こして false を返すようになってはならない。
+// プローブは node:path を vitest のモジュールグラフの外で解決するため、chmod 依存の
+// テストはそこでも黙って skip されずに実行される。
+// 【補足】このファイルの役割: permission-bits.ts の「vi.mock('node:path') の影響を受けない」
+// 性質の回帰テスト。引数なしの vi.mock() は全関数を undefined を返すモックに置き換える
+// （automock）ので、モック版の path.join を使うとパスが undefined になり失敗する。
 vi.mock('node:path');
 
 const nodeRequire = createRequire(import.meta.url);
@@ -33,6 +42,9 @@ function refusedWithEacces(attempt: () => unknown): boolean {
 it.skipIf(process.platform === 'win32')(
   'answers for the kernel without going inconclusive while the test file mocks node:path',
   () => {
+    // 【補足】まず automock が効いている（join が undefined を返す）ことを確認し、本物の
+    // fs/path で期待値を測ってから、プローブが同じ答えを返し、かつ「[permission-bits]」の
+    // 診断（判定不能の報告）を stderr に一切出さないことを検証する。
     expect(mockedPath.join('a', 'b')).toBeUndefined();
     expect(mockedPathDefault.join('a', 'b')).toBeUndefined();
 

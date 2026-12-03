@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
+// 【補足】このファイルの役割: デスクトップアプリの永続設定（最後に開いたワークスペース、ウィンドウの
+// 位置・サイズ・最大化状態、ズーム倍率）を OS のアプリ設定ディレクトリの desktop-state.json に読み書きする。
+// - main.rs の setup_app で SettingsStore::load し、ApplicationState.settings として共有される。
+// - ウィンドウ状態とズームは main.rs の spawn_window_state_flusher（300ms 周期）と終了時に保存される。
+// - 書き込みは一時ファイル＋リネームの原子的置換（write_atomic）で、途中でクラッシュしても壊れたファイルを残さない。
+// - 環境変数 QWEN_DESKTOP_DISABLE_SETTINGS_PERSISTENCE=1 で保存を無効化できる（scripts/smoke-packaged.js などのスモークテスト用）。
+
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 820;
 const MIN_WIDTH: u32 = 900;
@@ -19,8 +26,11 @@ const MAX_ZOOM: f64 = 3.0;
 const ZOOM_STEP: f64 = 0.1;
 const ZOOM_GRID: f64 = 10.0;
 const DISABLE_SETTINGS_PERSISTENCE_ENV: &str = "QWEN_DESKTOP_DISABLE_SETTINGS_PERSISTENCE";
+// 【補足】一時ファイル名を書き込みごとに一意にする連番（同時書き込みで一時ファイルが衝突しないように）。
 static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(1);
 
+// 【補足】desktop-state.json の中身。#[serde(default)] により欠けたフィールドは既定値（None）で読み込むので、
+// 古いバージョンが書いたファイルにフィールドが追加されても読める（後方互換）。Option<T> は Java の Optional / null 許容に相当。
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DesktopSettings {
@@ -29,6 +39,8 @@ pub struct DesktopSettings {
     pub zoom: Option<f64>,
 }
 
+// 【補足】保存するウィンドウ状態。座標・サイズは物理ピクセル（PhysicalPosition / PhysicalSize）。
+// 最大化中は最大化前の通常サイズを保持する（saved_window_state を参照）。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WindowState {
     pub width: u32,
@@ -38,12 +50,16 @@ pub struct WindowState {
     pub maximized: bool,
 }
 
+// 【補足】設定のメモリ上のコピーと保存先パスを持つストア。複数スレッド（メインスレッド、定期保存スレッド、
+// ランタイム起動スレッド）から使われるため Mutex で保護する。
 pub struct SettingsStore {
     path: PathBuf,
     settings: Mutex<DesktopSettings>,
 }
 
 impl SettingsStore {
+    // 【補足】設定ファイルを読み込む。ファイルが無ければ既定値、壊れていても既定値（parse_settings）で起動を続け、
+    // それ以外の読み取りエラー（権限など）だけを Err にする。
     pub fn load(app: &AppHandle) -> Result<Self, String> {
         let path = settings_path(app)?;
         let settings = match fs::read_to_string(&path) {
@@ -71,6 +87,7 @@ impl SettingsStore {
         self.with_settings(|settings| settings.window.clone())
     }
 
+    // 【補足】保存値が手で編集されて範囲外でも、0.5～3.0 に収めてから返す。
     pub fn zoom(&self) -> Option<f64> {
         self.with_settings(|settings| settings.zoom.map(|zoom| zoom.clamp(MIN_ZOOM, MAX_ZOOM)))
     }
@@ -86,6 +103,8 @@ impl SettingsStore {
         self.with_settings_mut(|settings| settings.zoom = Some(zoom));
     }
 
+    // 【補足】現在のウィンドウの位置・サイズ・最大化状態を読み取り、ファイルへ保存する
+    // （main.rs の save_window_state から呼ばれる）。ステージ済みのズームもこのとき一緒に書き込まれる。
     pub fn save_window(&self, window: &WebviewWindow) -> Result<(), String> {
         let position = window
             .outer_position()
@@ -129,6 +148,8 @@ impl SettingsStore {
         self.with_settings_mut(|settings| read(&*settings))
     }
 
+    // 【補足】ロックを取ってクロージャに設定を渡す共通処理。他スレッドのパニックで Mutex が毒された（poisoned）
+    // 場合も中身を取り出して続行する。impl FnOnce(...) は「1 回だけ呼べる任意のクロージャ」を受け取る引数型。
     fn with_settings_mut<T>(&self, update: impl FnOnce(&mut DesktopSettings) -> T) -> T {
         let mut settings = match self.settings.lock() {
             Ok(guard) => guard,
@@ -148,6 +169,9 @@ fn settings_persistence_disabled_value(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
+// 【補足】起動時に保存済みのウィンドウ状態を復元する（main.rs の setup_app から呼ばれる）。
+// 保存が無ければ中央に配置する。保存位置がどのモニターにも乗らない（モニター構成が変わった）場合も中央に置き、
+// 画面外に出てしまうのを防ぐ。サイズは最小サイズ未満にしない。
 pub fn restore_window(window: &WebviewWindow, state: Option<&WindowState>) {
     let Some(state) = state else {
         let _ = window.center();
@@ -190,10 +214,14 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("Failed to resolve desktop settings directory: {error}"))
 }
 
+// 【補足】JSON として解釈できなければ黙って既定値にする（壊れた設定ファイルで起動不能にしないため）。
 fn parse_settings(contents: &str) -> DesktopSettings {
     serde_json::from_str(contents).unwrap_or_default()
 }
 
+// 【補足】保存するウィンドウ状態を計算する。最大化中に読んだサイズは画面いっぱいのサイズなので保存せず、
+// 前回の通常サイズ・位置を残して maximized だけ true にする（前回が無ければ既定サイズ）。
+// これにより、次回起動で最大化を解除したとき元の大きさに戻れる。
 fn saved_window_state(
     previous: Option<&WindowState>,
     position: PhysicalPosition<i32>,
@@ -224,6 +252,11 @@ fn saved_window_state(
     }
 }
 
+// 【補足】原子的なファイル置換。手順:
+// 1. 親ディレクトリを作成し、連番付きの一時ファイル（desktop-state.json.<n>.tmp）に書き込む
+// 2. rename で本来のパスに置き換える（同一ファイルシステム内の rename は原子的）
+// 3. Windows では既存ファイルがあると rename が失敗することがあるため、既存ファイルを .bak に退避してから
+//    置き換え、失敗したら .bak を戻す。成功したら .bak を削除する
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -259,6 +292,8 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// 【補足】設定ストアのユニットテスト。Tauri のウィンドウを使わない関数（JSON の解釈、ズーム計算、
+// ウィンドウ状態の計算、原子的書き込み、保存無効化の判定）を検証する。
 #[cfg(test)]
 mod tests {
     use super::{
@@ -269,6 +304,7 @@ mod tests {
     use std::fs;
     use tauri::{PhysicalPosition, PhysicalSize};
 
+    // 【補足】空の JSON（古いバージョンの設定に相当）でも全フィールド None で読み込めることを検証する。
     #[test]
     fn settings_remain_backward_compatible_when_fields_are_missing() {
         let settings: DesktopSettings = serde_json::from_str("{}").expect("settings");
@@ -277,6 +313,7 @@ mod tests {
         assert!(settings.zoom.is_none());
     }
 
+    // 【補足】壊れた JSON でもパニックせず既定値になることを検証する（起動不能を防ぐ）。
     #[test]
     fn corrupt_settings_fall_back_to_defaults() {
         let settings = parse_settings("{");
@@ -285,6 +322,7 @@ mod tests {
         assert!(settings.zoom.is_none());
     }
 
+    // 【補足】ズームが 0.1 刻みに丸められ（1.0 + 0.1×3 がちょうど 1.3 になる）、上限・下限を超えないことを検証する。
     #[test]
     fn zoom_steps_snap_to_the_grid_and_stay_in_bounds() {
         assert_eq!(zoom_after(DEFAULT_ZOOM, 1), 1.1);
@@ -300,6 +338,7 @@ mod tests {
         assert_eq!(zoom, 1.3);
     }
 
+    // 【補足】WindowState を JSON に書き出して読み戻しても値が保たれることを検証する。
     #[test]
     fn window_state_round_trips() {
         let state = WindowState {
@@ -315,6 +354,7 @@ mod tests {
         assert!(restored.maximized);
     }
 
+    // 【補足】最大化中の保存では画面いっぱいのサイズ（1920x1080）ではなく前回の通常サイズ・位置が残ることを検証する。
     #[test]
     fn maximized_save_preserves_previous_normal_bounds() {
         let previous = WindowState {
@@ -337,6 +377,7 @@ mod tests {
         assert!(state.maximized);
     }
 
+    // 【補足】前回の状態が無いまま最大化中に保存した場合、通常サイズとして既定の 1280x820 を使うことを検証する。
     #[test]
     fn maximized_first_save_uses_default_normal_size() {
         let state = saved_window_state(
@@ -352,6 +393,7 @@ mod tests {
         assert!(state.maximized);
     }
 
+    // 【補足】既存ファイルがある状態で write_atomic しても内容が置き換わることを、一時ディレクトリで検証する。
     #[test]
     fn atomic_write_replaces_existing_contents() {
         let root = std::env::temp_dir().join(format!("qwen-desktop-state-{}", std::process::id()));
@@ -362,6 +404,7 @@ mod tests {
         fs::remove_dir_all(root).expect("cleanup");
     }
 
+    // 【補足】保存の無効化は値がちょうど "1" のときだけ有効になることを検証する（スモークテストがユーザー設定を汚さないための仕組み）。
     #[test]
     fn smoke_can_disable_settings_persistence() {
         assert!(settings_persistence_disabled_value(Some(OsStr::new("1"))));

@@ -8,6 +8,13 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 自前フォーク版 Ink エンジンの公開 API をまとめた「バレル（barrel）ファイル」。
+// packages/harness/cli/tsconfig.json の paths で `"ink": ["./src/ink/index.ts"]` と別名が付いているため、
+// UI コード（src/ui/**）の `import { Box, Text } from 'ink'` は npm の ink ではなくこのファイルに解決される。
+// Java でいえば、複数パッケージのクラスを 1 つの窓口クラス経由で公開するファサードに近い。
+// `export { default as X } from '...'` は他モジュールの default エクスポートを名前 X で再公開する ESM 構文、
+// `export type { ... }` は型だけを再公開する（実行時には消える。verbatimModuleSyntax のため型と値を区別する）。
+
 /**
  * Ink Engine — barrel export for GMN.
  *
@@ -47,7 +54,7 @@ export { default as useIsScreenReaderEnabled } from './compat/use-is-screen-read
 export { useTerminalViewport } from './hooks/use-terminal-viewport.js';
 
 // --- Measurement ---
-// 計測処理。
+// 計測のための処理。
 export { default as measureElement } from './measure-element.js';
 export {
   AFTER_LAYOUT_PRIORITY,
@@ -60,7 +67,7 @@ export { getBoundingBox } from './compat/getBoundingBox.js';
 export type { DOMElement, DOMNode } from './dom.js';
 
 // --- Utilities ---
-// 補助処理。
+// 補助的な処理。
 export {
   default as ResizeObserver,
   ResizeObserverEntry,
@@ -86,6 +93,7 @@ export {
 
 // --- Render entry point ---
 // 描画の呼び出し口。
+// 【補足】render() はアプリ起動時に呼ばれる入口（render.ts）。renderSync / createRoot は root.ts の低レベル API。
 export { render } from './render.js';
 export type { Instance, GMNRenderOptions as RenderOptions } from './render.js';
 

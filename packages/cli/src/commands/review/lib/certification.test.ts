@@ -15,8 +15,20 @@ import {
 import { briefPath } from './prompt-record.js';
 import type { AgentRecord } from './transcripts.js';
 
+// 【補足】このファイルの役割: certification.ts の判定関数（エージェントが本当に担当範囲を確認したかを
+// 実行記録 AgentRecord から判定する「認定」ロジック）のユニットテスト。
+//   - chunkOfKey: レビュー計画のキー文字列から担当チャンク番号を取り出す。
+//   - declaresOwnUncoverable: 担当者が「自分のチャンクはレビュー不能」と宣言したかを判定する。
+//   - openedBrief / readBrief / readFindingsPointer: 指示書（brief）や指摘一覧をツール呼び出しで開いた・読んだかを判定する。
+// 主な利用元: lib/coverage.ts、lib/layer-audit-gate.ts、lib/retirement.ts、recover-findings.ts。
+// 実ファイルには触れず、パス文字列とシリアライズ済みツール引数（JSON 文字列）だけで判定を検証する。
+
+// 【補足】テスト用の計画ファイルのパス。実在する必要はなく、briefPath() で指示書パスを組み立てる起点として使う。
 const PLAN = '/tmp/certification-test/plan.json';
 
+// 【補足】AgentRecord（transcripts.ts が実行記録から組み立てるエージェント 1 件分の記録）のテスト用ファクトリ。
+// Partial<T> は T の全プロパティを省略可能にした型で、`...over` のスプレッド構文で既定値の一部だけを上書きする
+// （Java のビルダーパターンを簡潔に書いたものに近い）。
 function rec(over: Partial<AgentRecord>): AgentRecord {
   return {
     agentId: 'a1',
@@ -35,6 +47,8 @@ function rec(over: Partial<AgentRecord>): AgentRecord {
   };
 }
 
+// 【補足】chunkOfKey: `chunk-N` 単体のキーと、`--chunk-N` 区間を含む監査用キーの両方から番号を取り出せること、
+// チャンクを含まないキーや「chunky」のような紛らわしい文字列では null になることを検証する。
 describe('chunkOfKey', () => {
   it('parses the bare chunk key', () => {
     expect(chunkOfKey('chunk-13')).toBe(13);
@@ -61,6 +75,8 @@ describe('chunkOfKey', () => {
   });
 });
 
+// 【補足】declaresOwnUncoverable: 「Uncoverable: chunk N」宣言を自分のチャンク番号と一致する場合だけ認めること、
+// 正規表現の /m（複数行）・/i（大小文字無視）フラグと行頭固定 ^ の効果をそれぞれ 1 テストずつ固定する。
 describe('declaresOwnUncoverable', () => {
   const declaring = 'Uncoverable: chunk 3 — binary payload, no readable lines';
 
@@ -110,9 +126,13 @@ describe('declaresOwnUncoverable', () => {
   });
 });
 
+// 【補足】openedBrief / readBrief: 指示書パスの「正確な一致」だけを認め、言及（rm コマンド・grep）、
+// 接頭辞が同じ別ファイル（.bak）、別キーの指示書を誤って認定しないことを検証する。
+// openedBrief は任意の成功したツール呼び出しで足りるが、readBrief は read_file の成功を要求する点が違う。
 describe('openedBrief / readBrief', () => {
   const key = 'chunk-2';
   const needle = JSON.stringify(briefPath(PLAN, key));
+  // 【補足】read_file などのツール引数をシリアライズした形を模した JSON 文字列。
   const arg = `{"absolute_path":${needle}}`;
 
   it('does not credit a shell command that merely MENTIONS the brief', () => {
@@ -193,6 +213,8 @@ describe('openedBrief / readBrief', () => {
   });
 });
 
+// 【補足】readFindingsPointer: プロンプトが指摘一覧ファイル（findings pointer）を指定していなければ常に true、
+// 指定があれば正確なパスへの read_file 成功だけを認めることを検証する。
 describe('readFindingsPointer', () => {
   const pointer =
     '/tmp/certification-test/plan.json-prompts/round-2.findings.md';

@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 標準入力まわりの機能を子コンポーネントへ配る React コンテキスト。
+// Provider は ink/components/App.tsx。公開用の読み口は compat/use-stdin.ts の useStdin()、
+// 内部用は compat/use-stdin-internal.ts の useStdinInternal()、さらに 'ink' から
+// InternalStdinContext として直接エクスポートされ、src/ui/contexts/KeypressContext.tsx や
+// MouseContext.tsx が internal_eventEmitter（解析済みキー入力の 'input' イベント）を購読する。
+
 import { createContext } from 'react';
 import { EventEmitter } from '../events/emitter.js';
 import type { TerminalQuerier } from '../terminal-querier.js';
@@ -36,6 +42,9 @@ export type Props = {
   // 非対応の環境に合わせるため、setRawMode を使うコンポーネントは isRawModeSupported を確認できる。
   readonly isRawModeSupported: boolean;
 
+  // 【補足】internal_exitOnCtrlC: true なら Ctrl+C で Ink がアプリを終了する（render() のオプション由来）。
+  // internal_eventEmitter: App.tsx が stdin を読んで解析したキー入力を 'input' イベントとして配信する
+  // 独自の EventEmitter（events/emitter.ts。Node の EventEmitter とは別実装）。
   readonly internal_exitOnCtrlC: boolean;
 
   readonly internal_eventEmitter: EventEmitter;
@@ -52,6 +61,7 @@ export type Props = {
  */
 // 入力ストリームを公開する React コンテキスト。
 
+// 【補足】既定値は Provider の外で使われたときの保険で、実際の値は App.tsx が設定する。
 const StdinContext = createContext<Props>({
   stdin: process.stdin,
 

@@ -17,6 +17,22 @@ import { jpegDimensions } from './runtime-helpers.js';
 import type { TabState } from './runtime-state.js';
 import { captureTabScreenshot } from './screenshot.js';
 
+// 【補足】このファイルの役割: screenshot.ts の captureTabScreenshot() の単体テスト。
+// 本物の Chrome 拡張の代わりに偽ブリッジ ScreenshotBridge を使い、CDP（Chrome DevTools
+// Protocol）コマンドへの応答とスクリーンキャストのフレームイベントを自在に発生させて、
+// 次の点を検証する:
+//   1. ページ内プローブ（requestAnimationFrame 2 回 or 250ms で devicePixelRatio を返す）の挙動
+//   2. ビューポート撮影は Page.startScreencast の新しいフレームを使う高速経路を通ること
+//   3. フレームが得られない/不正なときに Page.captureScreenshot へフォールバックすること
+//   4. devicePixelRatio の偽装・異常値への耐性と Chrome 実ピクセルからの補正
+//   5. clip / fullPage 時の座標（origin）計算、サイズ・バイト数の上限チェック
+//   6. 同一タブへの撮影の直列化、イベントリスナーの解放
+// 呼び出し元の本体は packages/browser-use/src/playwright/playwright-runtime.ts。
+
+// 【補足】ChromeBridge を実装した偽ブリッジ。request() は vi.fn() で包まれ、呼ばれた CDP
+// メソッドの順序を methods() で検査できる。onStart/onCapture/onStop フックを差し替えると、
+// スクリーンキャスト開始時のフレーム送出や失敗をテストごとに再現できる。
+// 既定では viewport 800x600・DPR 2 で、開始と同時に新しいフレームを 1 枚送る。
 class ScreenshotBridge implements ChromeBridge {
   listeners = new Set<BridgeEventListener>();
   viewport = { clientWidth: 800, clientHeight: 600, pageX: 0, pageY: 0 };
@@ -70,9 +86,12 @@ class ScreenshotBridge implements ChromeBridge {
       }
     },
   );
+  // 【補足】登録済みリスナー全員にブリッジイベントを配る（拡張から CDP イベントが届いた状況の再現）。
   emit(event: BridgeEvent) {
     for (const listener of this.listeners) listener(event);
   }
+  // 【補足】Page.screencastFrame イベントを 1 枚送る。既定はタブ 17・現在時刻のタイムスタンプ・
+  // ビューポートと同サイズの JPEG。params / source で一部を上書きして不正フレームも作れる。
   frame(
     params: Record<string, unknown> = {},
     source: Partial<BridgeEvent> = {},
@@ -100,9 +119,14 @@ class ScreenshotBridge implements ChromeBridge {
 
 function tab(): TabState {
   // Screenshot acquisition needs only the owned provider target, not a Page.
+  // スクリーンショット取得に必要なのは所有しているプロバイダー側ターゲット（タブ ID）だけで、
+  // Playwright の Page は不要。【補足】そのため最小限のオブジェクトを `as TabState` で型変換している。
   return { providerTabId: 17 } as TabState;
 }
 
+// 【補足】指定サイズの最小限の JPEG ヘッダー（SOI + SOF0 + EOI）を作る。画素データは無いが、
+// jpegDimensions() が幅・高さを読めれば十分なので、サイズ検証用のダミー画像として使う。
+// SOF0 セグメント内のオフセット 7 に高さ、9 に幅をビッグエンディアンで書き込む。
 function jpeg(width: number, height: number): Buffer {
   const bytes = Buffer.from([
     0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 0, 0, 0, 1, 1, 0x11, 0, 0xff, 0xd9,
@@ -113,6 +137,10 @@ function jpeg(width: number, height: number): Buffer {
 }
 
 describe('Chrome screenshot acquisition', () => {
+  // 【補足】Runtime.evaluate に送られたプローブ式を node:vm の別コンテキストで実際に評価し、
+  // (a) requestAnimationFrame が 2 回発火したとき（paint）、(b) 250ms のタイマーが先に切れた
+  // とき（timeout）のどちらでも devicePixelRatio で解決し、残りの rAF/タイマーを確実に
+  // 解除することを検証する。描画同期の待ちが無制限にならないことの確認。
   it.each(['paint', 'timeout'])(
     'bounds rendering synchronization via %s',
     async (completion) => {
@@ -154,6 +182,8 @@ describe('Chrome screenshot acquisition', () => {
     },
   );
 
+  // 【補足】高速経路: スクリーンキャストの新しいフレームをそのまま返し、captureScreenshot を
+  // 呼ばないこと、CDP 呼び出し順、startScreencast の引数、リスナー解放を検証する。
   it('returns a fresh screencast frame without a capture or Playwright font wait', async () => {
     const bridge = new ScreenshotBridge();
     const image = await captureTabScreenshot(tab(), {}, bridge);
@@ -208,6 +238,10 @@ describe('Chrome screenshot acquisition', () => {
     expect(image.base64).toBe(jpeg(800, 600).toString('base64'));
     // The fallback capture answers the same bytes, so only the absence of a
     // capture shows the fresh frame was accepted.
+    // フォールバック撮影も同じバイト列を返すので、新しいフレームが採用されたことは
+    // captureScreenshot が呼ばれていないことでしか確認できない。
+    // 【補足】別タブ・子セッション（sessionId 付き）のイベントは無視され、古いフレーム（10 秒前）は
+    // ACK だけ返して捨てられ、その後の新しいフレームが採用されることを検証している。
     expect(bridge.methods()).not.toContain('Page.captureScreenshot');
     expect(
       bridge.request.mock.calls
@@ -227,12 +261,17 @@ describe('Chrome screenshot acquisition', () => {
     // The frame's pixels and its scroll offsets are a matched pair, so the
     // envelope describes the accepted frame; a fallback capture clipped to
     // the stale pre-scroll origin would certify pixels it does not contain.
+    // フレームの画素とそのスクロールオフセットは対になっているため、結果のエンベロープは
+    // 採用したフレームを記述する。スクロール前の古い origin で切り抜いたフォールバック撮影を
+    // すると、実際には含まない画素をあたかも含むかのように保証してしまう。
+    // 【補足】計測時の pageY=700 よりフレームの scrollOffsetY=200 を優先して origin に使うこと。
     expect(bridge.methods()).not.toContain('Page.captureScreenshot');
     expect(bridge.methods()).toContain('Page.screencastFrameAck');
     expect(image.origin).toEqual({ x: 0, y: 200 });
     expect(bridge.listeners.size).toBe(0);
   });
 
+  // 【補足】フレームのスクロール位置が計測値と一致する通常ケースでも高速経路のままであること。
   it('keeps the fast path when the frame matches the measured origin', async () => {
     const bridge = new ScreenshotBridge();
     bridge.viewport.pageY = 700;
@@ -245,6 +284,7 @@ describe('Chrome screenshot acquisition', () => {
     expect(image.origin).toEqual({ x: 0, y: 700 });
   });
 
+  // 【補足】ページ内プローブ（Runtime.evaluate）が失敗しても撮影は続行し、DPR は既定値 1 として報告されること。
   it('captures without page script when the settle probe fails', async () => {
     const bridge = new ScreenshotBridge();
     bridge.probeError = new Error('Execution context was destroyed');
@@ -269,6 +309,9 @@ describe('Chrome screenshot acquisition', () => {
     bridge.onCapture = () => {
       // The mock reads captureData after this hook, so flip it only for the
       // re-capture that follows the measurement.
+      // モックはこのフックの後で captureData を読むので、計測後の再撮影（2 回目）のときだけ
+      // 値を切り替える。【補足】1 回目は scale=1 で 1600x1200 が返り、実際の比率 2 を推定して
+      // scale=0.5 で撮り直す流れを再現している。
       captures += 1;
       if (captures === 2)
         bridge.captureData = jpeg(800, 600).toString('base64');
@@ -292,6 +335,9 @@ describe('Chrome screenshot acquisition', () => {
     const bridge = new ScreenshotBridge();
     // A page (or a privacy extension) reports devicePixelRatio 3 on a real
     // DPR-2 host, so the first fallback capture lands at two-thirds size.
+    // ページ（またはプライバシー保護拡張）が実際は DPR 2 のホストで devicePixelRatio 3 を
+    // 報告するため、最初のフォールバック撮影は 2/3 のサイズになる。
+    // 【補足】Chrome の実画素から本当の比率 2 を復元し、scale 0.5 で撮り直すことを検証する。
     bridge.pixelRatio = 3;
     bridge.onStart = () => {
       throw new Error('Screencast unavailable');
@@ -328,10 +374,14 @@ describe('Chrome screenshot acquisition', () => {
         devicePixelRatio: 1,
       });
       // The rejected value never reaches clip.scale.
+      // 却下された値は clip.scale に決して使われない（範囲外の比率は無視され DPR=1 扱い）。
       expect(captureScales(bridge)).toEqual([1]);
     },
   );
 
+  // 【補足】フレームが来ない場合、FRAME_TIMEOUT_MS（2 秒）で待ちを打ち切り、スクリーンキャストを
+  // 止めてから viewport 範囲（captureBeyondViewport: false）の captureScreenshot に切り替えること。
+  // 実時間で約 2 秒かかるテスト。
   it('stops an idle screencast after two seconds, then uses bounded capture', async () => {
     const bridge = new ScreenshotBridge();
     bridge.onStart = () => undefined;
@@ -364,6 +414,8 @@ describe('Chrome screenshot acquisition', () => {
     expect(bridge.listeners.size).toBe(0);
   });
 
+  // 【補足】タブ非表示・開始エラー・サイズ不一致・不正画像のいずれでもフォールバック撮影に切り替わり、
+  // スクリーンキャストを停止し、イベントリスナーを解放する（リークしない）こと。
   it.each(['hidden', 'start-error', 'wrong-size', 'invalid-image'])(
     'falls back after %s and releases its listeners',
     async (failure) => {
@@ -395,6 +447,7 @@ describe('Chrome screenshot acquisition', () => {
     },
   );
 
+  // 【補足】stopScreencast（後片付け）が失敗しても、既に受け取ったフレームを捨てずに返すこと。
   it('does not let cleanup failure lose a captured frame', async () => {
     const bridge = new ScreenshotBridge();
     bridge.onStop = () => {
@@ -407,6 +460,9 @@ describe('Chrome screenshot acquisition', () => {
     expect(bridge.methods().at(-1)).toBe('Page.screencastFrameAck');
   });
 
+  // 【補足】同じタブへの 2 つの撮影要求が直列化されること（1 つ目の実行中は 2 つ目が
+  // getLayoutMetrics すら呼ばない）、1 つ目が失敗しても 2 つ目は正常に完了することを検証する。
+  // blocked Promise を手動で resolve して 1 つ目の進行を制御している。
   it('serializes captures on the same tab, including recovery after failure', async () => {
     const bridge = new ScreenshotBridge();
     const target = tab();
@@ -437,6 +493,8 @@ describe('Chrome screenshot acquisition', () => {
     expect(bridge.listeners.size).toBe(0);
   });
 
+  // 【補足】clip 指定時はスクリーンキャストを使わず、ビューポート相対の clip 座標にスクロール量
+  // （pageX/pageY）を加えたドキュメント座標で captureScreenshot すること。
   it('preserves viewport-relative crop coordinates after scrolling', async () => {
     const bridge = new ScreenshotBridge();
     bridge.viewport.pageX = 120;
@@ -464,6 +522,7 @@ describe('Chrome screenshot acquisition', () => {
     );
   });
 
+  // 【補足】fullPage 指定時はスクロール位置に関係なく、コンテンツ全体のサイズ（cssContentSize）で撮ること。
   it('uses content dimensions for full-page capture', async () => {
     const bridge = new ScreenshotBridge();
     bridge.viewport.pageY = 300;
@@ -477,6 +536,8 @@ describe('Chrome screenshot acquisition', () => {
     });
   });
 
+  // 【補足】結果の origin（画像左上のドキュメント座標）が、fullPage では (0,0)、clip ではスクロール量＋
+  // clip 座標、通常のビューポート撮影ではスクロール量になること。CUA がクリック座標を変換する際に使う値。
   it('publishes the document origin of full-page and clipped captures', async () => {
     const full = new ScreenshotBridge();
     full.viewport.pageX = 120;
@@ -507,6 +568,7 @@ describe('Chrome screenshot acquisition', () => {
     ).resolves.toMatchObject({ origin: { x: 120, y: 800 } });
   });
 
+  // 【補足】ビューポート撮影には clip 用の画素数上限（MAX_SCREENSHOT_PIXELS）を適用せず、2560x1440 でもそのまま返すこと。
   it('does not shrink a large viewport to the explicit-crop pixel budget', async () => {
     const bridge = new ScreenshotBridge();
     bridge.viewport.clientWidth = 2560;
@@ -517,6 +579,8 @@ describe('Chrome screenshot acquisition', () => {
     expect(bridge.methods()).not.toContain('Page.captureScreenshot');
   });
 
+  // 【補足】DPR < 1（ズームアウト等）では、スクリーンキャストだと拡大（upscale）が必要になるため使わず、
+  // scale = 1/DPR で captureScreenshot すること。
   it('bypasses screencast if it would have to upscale pixels', async () => {
     const bridge = new ScreenshotBridge();
     bridge.pixelRatio = 0.8;
@@ -527,6 +591,8 @@ describe('Chrome screenshot acquisition', () => {
     });
   });
 
+  // 【補足】スクリーンキャストを経由しないビューポート撮影でも、エンコード後のバイト数上限
+  // （MAX_SCREENSHOT_BYTES）を超えたら OPERATION_FAILED で拒否すること。
   it('bounds a viewport capture that bypasses the screencast', async () => {
     const bridge = new ScreenshotBridge();
     bridge.pixelRatio = 0.5;
@@ -549,6 +615,8 @@ describe('Chrome screenshot acquisition', () => {
     expect(bridge.methods()).not.toContain('Page.startScreencast');
   });
 
+  // 【補足】以下 3 件はサイズ検証: CSS 1:1 にならないフォールバック撮影・clip 撮影は拒否し、
+  // fullPage はビューポートより縦長でも許可すること。
   it('rejects a fallback capture that does not match the CSS viewport', async () => {
     const bridge = new ScreenshotBridge();
     bridge.onStart = () => {
@@ -587,6 +655,8 @@ describe('Chrome screenshot acquisition', () => {
     ).resolves.toMatchObject({ width: 1920, height: 3000 });
   });
 
+  // 【補足】以下はモデルへ送れる画像サイズの上限チェック: デコード後のバイト数超過、撮影前の
+  // 画素数超過（INVALID_ARGUMENT で captureScreenshot 自体を呼ばない）、空・非画像データの拒否。
   it('rejects a capture whose decoded bytes exceed the model image ceiling', async () => {
     const bridge = new ScreenshotBridge();
     bridge.captureData = Buffer.concat([

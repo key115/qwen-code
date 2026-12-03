@@ -140,6 +140,8 @@ async function installUpdate() {
   }
 }
 
+// 【補足】「ログを開く」ボタンの処理。Rust 側 open_logs がデスクトップのランタイムログを OS の既定アプリで開く。
+// 開けなかった場合はエラー表示にするが、ワークスペースのパス表示は残る（test-release.js で検証）。
 async function openLogs() {
   if (!invoke) return;
   try {
@@ -159,6 +161,18 @@ retry.addEventListener('click', retryRuntime);
 logs.addEventListener('click', openLogs);
 update.addEventListener('click', installUpdate);
 
+// 【補足】起動画面の初期化。手順:
+//   1. Tauri ブリッジ（invoke / listen）が無ければエラー表示にして終了する。
+//   2. 3 つのイベントリスナーを登録する（listen は登録完了を Promise で返すので Promise.all で全部待つ）。
+//      - runtime-starting: 起動開始。payload は対象ワークスペースのパス
+//      - runtime-failed: 起動失敗または実行中の異常終了。payload はエラーメッセージ
+//      - update-available: 新バージョンあり。payload はバージョン番号で、更新ボタンを表示する
+//   3. リスナー登録後に bootstrap_state で現在の状態のスナップショットを取得する。
+//      先にリスナーを登録するのは、取得中に発生したイベントを取りこぼさないため。
+//   4. 取得を待つ間にイベントやボタン操作で状態が決まっていれば（snapshotOverrideStatus）、
+//      古いスナップショットで画面を上書きしない。failed の場合だけワークスペース表示を補う。
+//   5. それ以外はスナップショットの status（starting / ready / idle）と error に応じて表示する。
+//      ready は「ランタイム起動済みで Web Shell へ遷移する直前」の状態。
 async function initialize() {
   if (!invoke || !listen) {
     setStatus(
@@ -198,6 +212,8 @@ async function initialize() {
 
   const state = await invoke('bootstrap_state');
   version.textContent = `Desktop ${state.desktopVersion}`;
+  // 【補足】`||=` は論理 OR 代入。currentWorkspace が空文字（falsy）のときだけ右辺を代入する。
+  // イベントで既に分かっているワークスペースをスナップショットの値で上書きしないため。
   currentWorkspace ||= String(state.workspace || '');
   if (snapshotOverrideStatus) {
     if (snapshotOverrideStatus === 'failed') setWorkspace(currentWorkspace);
@@ -231,6 +247,8 @@ async function initialize() {
   }
 }
 
+// 【補足】スクリプト読み込み時に初期化を開始する。async 関数内の未処理例外（bootstrap_state の失敗など）は
+// ここで捕捉してエラー表示にする（catch しないと Promise の未処理拒否になり画面が起動中のまま止まる）。
 initialize().catch((failure) => {
   setStatus(
     'error',

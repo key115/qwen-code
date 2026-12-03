@@ -8,6 +8,10 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: log-update.ts が作った差分（Patch の配列）を、端末へ書く前に縮める最適化処理。
+// ink.tsx の onRender() で LogUpdate.render() の直後に optimize(diff) として呼ばれ、
+// 結果が terminal.ts の writeDiffToTerminal() に渡される。書き込むバイト数が減るほど描画が速く、ちらつきも減る。
+
 import type { Diff } from './frame.js';
 
 /**
@@ -31,6 +35,7 @@ export function optimize(diff: Diff): Diff {
     return diff;
   }
 
+  // 【補足】result.length を毎回読まず、長さを len で自前管理している（ホットパスでの微小な高速化）。
   const result: Diff = [];
   let len = 0;
 
@@ -39,6 +44,8 @@ export function optimize(diff: Diff): Diff {
 
     // Skip no-ops
     // 何も変えないパッチは省く。
+    // 【補足】`type === 'stdout'` の分岐内では TypeScript が patch を stdout 型に絞り込む（判別共用体）ため、
+    // patch.content のような種類固有のプロパティに型エラーなくアクセスできる。
     if (type === 'stdout') {
       if (patch.content === '') continue;
     } else if (type === 'cursorMove') {
@@ -56,6 +63,7 @@ export function optimize(diff: Diff): Diff {
 
       // Merge consecutive cursorMove
       // 連続する cursorMove を結合する。
+      // 【補足】cursorMove は相対移動なので、(1,0) と (2,-1) は (3,-1) の 1 回にまとめられる。
       if (type === 'cursorMove' && lastType === 'cursorMove') {
         result[lastIdx] = {
           type: 'cursorMove',

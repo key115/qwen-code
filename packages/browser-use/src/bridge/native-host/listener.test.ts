@@ -12,6 +12,9 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, expect, test, vi } from 'vitest';
 import * as listener from './listener.js';
 
+// 【補足】このファイルの役割: src/bridge/native-host/listener.ts（Native Host のソケット待ち受けと、
+// 残骸ソケットの安全な回収）の単体テスト。listener.ts は native-host/index.ts の start() から使われる。
+// 実ソケットを使うため、タイムアウトを延長している。
 vi.setConfig({ testTimeout: 20_000, hookTimeout: 10_000 });
 const roots: string[] = [];
 const servers: Server[] = [];
@@ -22,6 +25,8 @@ afterEach(async () => {
     fs.rmSync(root, { recursive: true, force: true });
 });
 
+// 【補足】別プロセスに listen させて即終了させ、「誰も待ち受けていないソケットファイル」（残骸）を作る。
+// あわせて、そのパスで listen し直すためのサーバー（未 listen）を返す。
 function fixture() {
   const root = fs.mkdtempSync('/tmp/qbu-lock-');
   roots.push(root);
@@ -45,6 +50,7 @@ function fixture() {
   };
 }
 
+// 【補足】ソケットに接続できることを確かめ、すぐ切断する（接続失敗なら once が reject してテスト失敗）。
 async function assertConnects(socketPath: string) {
   const socket = connect(socketPath);
   try {
@@ -54,6 +60,9 @@ async function assertConnects(socketPath: string) {
   }
 }
 
+// 【補足】別の VM レルム（runInNewContext の中）で作られた Error は、こちらの Error クラスとは別物なので
+// instanceof Error が false になる。isAddressInUse() が instanceof に頼らず code プロパティで
+// EADDRINUSE を判定できることを確認する（バンドルや vm 経由のエラーでも誤判定しないため）。
 test('recognizes address-in-use errors from another VM realm', () => {
   const error = runInNewContext(
     "Object.assign(new Error('busy'), { code: 'EADDRINUSE' })",
@@ -62,6 +71,9 @@ test('recognizes address-in-use errors from another VM realm', () => {
   expect(listener.isAddressInUse(error)).toBe(true);
 });
 
+// 【補足】残骸を消して別サーバー owner に生きた待ち受けをさせた状態で recoverStaleSocketAndListen() を呼ぶと、
+// 「生きているソケットは残骸ではない」と判断して false を返し、ソケットファイル（dev/ino）を置き換えず、
+// owner への接続も引き続き成功することを確認する（稼働中の Host を乗っ取らない）。
 test.skipIf(process.platform === 'win32')(
   'a recovery attempt preserves a live listener',
   async () => {

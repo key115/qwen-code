@@ -8,6 +8,13 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: <Box> などに渡せるイベントハンドラー props の型と、
+// それを引くための対応表を定義する。
+// - EventHandlerProps: onKeyDown / onFocus などの props の型（components/Box.tsx の Props と対応）。
+// - HANDLER_FOR_EVENT: イベント種別 → props 名。events/dispatcher.ts がノードからハンドラーを取り出すのに使う。
+// - EVENT_HANDLER_PROPS: reconciler.ts が props を「イベントハンドラー」と「通常属性」に振り分けるのに使う。
+// `import type` は型情報だけを読み込む構文で、コンパイル後の JavaScript には残らない。
+
 import type { ClickEvent } from './click-event.js';
 import type { FocusEvent } from './focus-event.js';
 import type { KeyboardEvent } from './keyboard-event.js';
@@ -66,6 +73,8 @@ export const HANDLER_FOR_EVENT: Record<
   resize: { bubble: 'onResize' },
   click: { bubble: 'onClick' },
 };
+// 【補足】onMouseEnter / onMouseLeave は表に無い。これらはバブリングしない（Box.tsx の説明参照）ため、
+// キャプチャー/バブリングを行う dispatcher 経由ではなく別経路で呼ぶ想定と思われる【推測】。
 
 /**
  * Set of all event handler prop names, for the reconciler to detect

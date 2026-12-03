@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` daemon の「チャネルワーカー」機能の結合テスト。
+// チャネルとは Slack/Telegram のような外部チャットからエージェントを操作する仕組みで、
+// daemon はワークスペースごとにチャネルワーカー（子プロセス）を起動して外部サービスと接続する。
+// - 外部サービスの代わりに packages/channels/plugin-example の createMockServer
+//   （WebSocket のモックサーバー）を立て、同パッケージを拡張機能として QWEN_HOME/extensions に
+//   シンボリックリンクで配置してワーカーに読み込ませる。
+// - 検証対象の HTTP ルート: `GET/PUT/DELETE /workspace/channel`（実行時のチャネル制御）、
+//   `GET /daemon/status`（ワーカー状態）、`POST /workspaces`（起動後のワークスペース登録）。
+// - モデルは OPENAI_BASE_URL に到達不能な 127.0.0.1:9 を指定した偽物で、LLM 通信は行わない。
+// - 各テストは dist/cli.js（または TEST_CLI_PATH）を `serve` サブコマンドで直接 spawn する。
+
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
   mkdirSync,
@@ -39,13 +50,31 @@ const TOKEN = 'multi-workspace-channel-test-token';
 // ceiling is 300s: two full budgets (240s) plus the scenario's fixed cost. It
 // creates two tasks before the daemon restart and reloads both after, so two
 // slow starts, not four, are what the budget has to absorb.
+//
+// 日本語
+// 本番の 10 秒のハンドシェイク予算はデスクトップ向けの値で、共有 CI ランナー向けではない。
+// macOS の E2E シャードは #11030 でこれが原因で落ち、#11034 でも再び赤くなった。このフィクスチャは
+// #14584 までは qwen-serve-routes.test.ts と同じ値にしていた。さらにこのテストはリンクした
+// チャネル拡張を読み込む Docker サンドボックス内のネストした ACP セッションも起動し（#10318）、
+// 時間が伸びるのはその起動部分である。#14584 の実行 39121969242 では、下にある
+// 「チャネル無しで起動」シナリオの 3 回の試行で計 139.9 秒を消費した。健全時の sandbox:docker での
+// コストは 16.3 秒だが、同じジョブのサンドボックス化された CLI 起動はそれぞれ 22〜26 秒かかっていた。
+// そのシナリオのテストごとの上限は 300 秒で、予算 2 回分（240 秒）+ シナリオ固定コストに相当する。
+// daemon 再起動の前に 2 つのタスクを作り、再起動後に両方を再読み込みするので、予算が吸収すべき
+// 遅い起動は 4 回ではなく 2 回である。
+// 【補足】この値は `serve --initialize-timeout-ms` に渡され、ACP 子プロセスの initialize 待ち時間の上限になる。
 const ACP_INITIALIZE_TIMEOUT_MS = 120_000;
 
+// 【補足】テストごとに作り直す共有状態。afterEach でまとめて停止・削除し undefined に戻す。
 let daemon: ChildProcess | undefined;
 let primaryServer: MockServerHandle | undefined;
 let secondaryServer: MockServerHandle | undefined;
 let testRoot: string | undefined;
 
+// 【補足】以下 3 つの interface は daemon の HTTP 応答のうちテストで参照する部分だけを
+// 表した型。`GET /daemon/status` の runtime 部分、起動失敗の詳細、`/workspace/channel` の状態。
+// selection の `{ mode: 'all' } | { mode: 'names'; names: string[] } | null` はユニオン型で、
+// mode の値によって形が変わる（Java の sealed interface に近い表現）。
 interface ChannelWorkersStatus {
   runtime?: {
     channelWorker?: {
@@ -84,6 +113,9 @@ interface ChannelControlState {
   }>;
 }
 
+// 【補足】「接続を拒否される」WebSocket URL を作る。ポート 0 で一度 listen して OS に空き
+// ポートを割り当てさせ、すぐ close することで、誰も待ち受けていないポートを得る。
+// これをチャネルの serverWsUrl に使うと、ワーカーの接続が ECONNREFUSED で失敗する。
 async function createClosedWebSocketUrl(): Promise<string> {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -106,6 +138,10 @@ function writeJson(file: string, value: unknown): void {
   writeFileSync(file, JSON.stringify(value, null, 2));
 }
 
+// 【補足】daemon の stdout を監視し、"listening on http://127.0.0.1:<port>" が出たら
+// そのポート番号で resolve する。20 秒のタイムアウト、プロセスのエラー、listen 前の終了の
+// いずれかで reject する。どの経路でも cleanup() でタイマーとイベントリスナーを外し、
+// リスナーのリーク（解除漏れ）を防いでいる。
 function waitForListening(child: ChildProcess): Promise<number> {
   return new Promise((resolve, reject) => {
     let stdout = '';
@@ -154,6 +190,8 @@ function waitForListening(child: ChildProcess): Promise<number> {
   });
 }
 
+// 【補足】daemon を SIGTERM で停止し、5 秒以内に終了しなければ SIGKILL で強制終了する。
+// Promise.race で「終了イベント」と「強制終了タイマー」の早いほうを待つ。既に終了済みなら何もしない。
 async function stopDaemon(child: ChildProcess | undefined): Promise<void> {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((resolve) =>
@@ -178,6 +216,8 @@ async function stopDaemon(child: ChildProcess | undefined): Promise<void> {
   }
 }
 
+// 【補足】`GET /daemon/status` を 50ms 間隔でポーリングし、チャネルワーカーが期待数そろって
+// すべて 'running' になるまで待つ（最大 15 秒）。ワーカーの起動は非同期なので待機が必要。
 async function waitForRunningWorkers(
   baseUrl: string,
   expectedWorkers = 2,
@@ -204,6 +244,8 @@ async function waitForRunningWorkers(
   );
 }
 
+// 【補足】`GET /workspace/channel` をポーリングし、チャネルが有効・遷移中でない（'idle'）・
+// ワーカー 1 つが 'running' という状態になるまで待つ（最大 15 秒）。
 async function waitForRunningControl(
   baseUrl: string,
 ): Promise<ChannelControlState> {
@@ -230,6 +272,8 @@ async function waitForRunningControl(
   );
 }
 
+// 【補足】各テスト後に daemon とモックサーバーを停止し、一時ディレクトリを削除する。
+// Promise.allSettled は一部が失敗しても全部の完了を待つ（片方の close 失敗で他が漏れないように）。
 afterEach(async () => {
   await stopDaemon(daemon);
   await Promise.allSettled([
@@ -244,6 +288,17 @@ afterEach(async () => {
 });
 
 describe('qwen serve multi-workspace channel workers', () => {
+  // 【補足】チャネル指定なしで起動した daemon に対し、実行時 API でチャネルを操作するテスト。
+  // 流れ:
+  // 1. 起動直後は `GET /workspace/channel` が無効状態（enabled=false, workers=[]）であること
+  // 2. `PUT` で 'runtime' チャネルを有効化 → 201、モックサーバーに接続され running になること
+  // 3. alice/bob の 2 ユーザーからチャネル経由で `/session new|close|use|current` 等の
+  //    コマンドを送り、名前付きタスク "review" が共有され、ユーザーごとに選択状態が独立していること
+  // 4. 同じ selection で再度 `PUT` → 200・changed=false で、ワーカーの PID が変わらない（冪等）こと
+  // 5. `DELETE` で停止 → changed=true・無効状態に戻ること
+  // 6. daemon を再起動しても無効状態のまま（実行時の有効化は永続化されない）であること
+  // 7. 再度有効化すると、再起動前に作ったタスク "review" を alice も bob も選び直せること
+  //    （タスク情報はディスクに永続化されている）
   it('controls a real mock-plugin worker after a channel-less boot', async () => {
     testRoot = realpathSync(
       mkdtempSync(path.join(tmpdir(), 'qwen-serve-channel-runtime-')),
@@ -255,6 +310,12 @@ describe('qwen serve multi-workspace channel workers', () => {
     mkdirSync(runtimeDir);
     primaryServer = await createMockServer({ httpPort: 0, wsPort: 0 });
 
+    // 【補足】テスト環境の準備（以降のテストもほぼ同じ手順）:
+    // - plugin-example パッケージを拡張機能ディレクトリにシンボリックリンクする
+    //   （Windows ではディレクトリジャンクション）
+    // - ユーザー設定でフォルダー信頼（folderTrust）を有効にし、ワークスペースを信頼済みに登録する。
+    //   信頼されていないワークスペースではチャネル等の機能が制限されるため。
+    // - ワークスペースの .qwen/settings.json にチャネル定義（接続先はモックサーバー）を書く
     const extensionDir = path.join(qwenHome, 'extensions');
     mkdirSync(extensionDir, { recursive: true });
     symlinkSync(
@@ -279,6 +340,10 @@ describe('qwen serve multi-workspace channel workers', () => {
         },
       },
     });
+    // 【補足】`...process.env` はスプレッド構文で、現在の環境変数をコピーしたうえで一部を上書きする。
+    // QWEN_HOME/QWEN_RUNTIME_DIR を一時ディレクトリに向け、開発者の実環境を汚さないようにする。
+    // SANDBOX_MOUNTS はサンドボックス実行時にリポジトリをマウントさせ、シンボリックリンク先の
+    // 拡張機能をコンテナ内から読めるようにするため【推測】。
     const env = {
       ...process.env,
       QWEN_HOME: qwenHome,
@@ -303,6 +368,8 @@ describe('qwen serve multi-workspace channel workers', () => {
           '--no-web',
           // Channel-worker contracts, not host-load admission, are under
           // test here; keep a shared runner's load out of session creation.
+          // ここで検証するのはチャネルワーカーの契約であり、ホスト負荷による受付制御
+          // （load admission）ではない。共有 CI ランナーの負荷がセッション作成に影響しないようにする。
           '--no-load-admission',
           '--token',
           TOKEN,
@@ -352,6 +419,9 @@ describe('qwen serve multi-workspace channel workers', () => {
       ],
     });
 
+    // 【補足】同じグループチャット（group-1）にいる別ユーザー alice / bob として、モックサーバー
+    // 経由でチャネルコマンドを送る。sendMessage はワーカーからの返信テキストで resolve する。
+    // sessionScope: 'user' なので選択中タスクはユーザーごとに独立し、名前付きタスクは共有される。
     const aliceTarget = { senderId: 'alice', chatId: 'group-1' };
     const bobTarget = { senderId: 'bob', chatId: 'group-1' };
     await expect(
@@ -380,6 +450,7 @@ describe('qwen serve multi-workspace channel workers', () => {
       primaryServer.sendMessage('/session current', aliceTarget),
     ).resolves.toContain('Current task: review');
 
+    // 【補足】同じ selection での再 PUT は何も変えない（200・changed=false・同じ PID）ことを確認。
     const same = await fetch(`${baseUrl}/workspace/channel`, {
       method: 'PUT',
       headers: authHeaders,
@@ -403,6 +474,7 @@ describe('qwen serve multi-workspace channel workers', () => {
       state: { enabled: false, selection: null, workers: [] },
     });
 
+    // 【補足】daemon を再起動。ポートは 0 指定なので再起動のたびに変わり、baseUrl を取り直す。
     await stopDaemon(daemon);
     daemon = spawnDaemon();
     port = await waitForListening(daemon);
@@ -434,6 +506,11 @@ describe('qwen serve multi-workspace channel workers', () => {
     ).resolves.toContain('Selected task "review"');
   }, 300_000);
 
+  // 【補足】接続できるチャネル（reachable）と接続拒否されるチャネル（unreachable）を両方設定し、
+  // 全チャネル有効化（mode: 'all'）したときの「部分的成功」を検証する。
+  // - PUT 応答が 201・partial=true で、ワーカーは reachable だけで running、unreachable は
+  //   startupFailures（phase='connect', code='ECONNREFUSED'）に記録されること
+  // - 同じ失敗情報が `GET /workspace/channel` と `GET /daemon/status` の両方から取得できること
   it('returns partial startup failures from control and daemon status', async () => {
     testRoot = realpathSync(
       mkdtempSync(path.join(tmpdir(), 'qwen-serve-channel-partial-')),
@@ -488,6 +565,8 @@ describe('qwen serve multi-workspace channel workers', () => {
         '--no-web',
         // Channel-worker contracts, not host-load admission, are under
         // test here; keep a shared runner's load out of session creation.
+        // ここで検証するのはチャネルワーカーの契約であり、ホスト負荷による受付制御
+        // （load admission）ではない。共有 CI ランナーの負荷がセッション作成に影響しないようにする。
         '--no-load-admission',
         '--token',
         TOKEN,
@@ -575,6 +654,11 @@ describe('qwen serve multi-workspace channel workers', () => {
     });
   }, 60_000);
 
+  // 【補足】接続できないチャネルだけを設定した場合、有効化が全面失敗することを検証する。
+  // - PUT 応答が 502（code='channel_worker_start_failed', rolledBack=true）で、試行した失敗内容が
+  //   応答の startupFailures に含まれること
+  // - ロールバック後の状態は無効（enabled=false）で、失敗情報を保持し続けない
+  //   （JSON 全体に 'startupFailures' が含まれない）こと
   it('returns attempted failures on 502 and does not retain them after rollback', async () => {
     testRoot = realpathSync(
       mkdtempSync(path.join(tmpdir(), 'qwen-serve-channel-failed-')),
@@ -621,6 +705,8 @@ describe('qwen serve multi-workspace channel workers', () => {
         '--no-web',
         // Channel-worker contracts, not host-load admission, are under
         // test here; keep a shared runner's load out of session creation.
+        // ここで検証するのはチャネルワーカーの契約であり、ホスト負荷による受付制御
+        // （load admission）ではない。共有 CI ランナーの負荷がセッション作成に影響しないようにする。
         '--no-load-admission',
         '--token',
         TOKEN,
@@ -690,6 +776,9 @@ describe('qwen serve multi-workspace channel workers', () => {
     expect(JSON.stringify(current)).not.toContain('startupFailures');
   }, 60_000);
 
+  // 【補足】`--workspace` を 2 つ、`--channel` を 2 つ指定して起動すると、ワークスペースごとに
+  // 別々のチャネルワーカーが起動し、それぞれのモックサーバーに接続して running になることを検証する
+  // （マルチワークスペース対応）。
   it('starts real workers for primary and secondary workspaces', async () => {
     testRoot = realpathSync(
       mkdtempSync(path.join(tmpdir(), 'qwen-serve-channel-workers-')),
@@ -755,6 +844,8 @@ describe('qwen serve multi-workspace channel workers', () => {
         '--no-web',
         // Channel-worker contracts, not host-load admission, are under
         // test here; keep a shared runner's load out of session creation.
+        // ここで検証するのはチャネルワーカーの契約であり、ホスト負荷による受付制御
+        // （load admission）ではない。共有 CI ランナーの負荷がセッション作成に影響しないようにする。
         '--no-load-admission',
         '--token',
         TOKEN,
@@ -818,6 +909,8 @@ describe('qwen serve multi-workspace channel workers', () => {
     expect(daemon.exitCode).toBeNull();
   }, 45_000);
 
+  // 【補足】`--channel` フラグなしで起動しても、各ワークスペースの settings.json に保存された
+  // `serve.channels` からそれぞれのチャネルワーカーが復元されることを検証する。
   it("restores each workspace's own serve.channels on a flagless boot", async () => {
     testRoot = realpathSync(
       mkdtempSync(path.join(tmpdir(), 'qwen-serve-channel-restore-')),
@@ -850,6 +943,8 @@ describe('qwen serve multi-workspace channel workers', () => {
     });
     // Each workspace asks for its own channel the way the management API
     // persists it, and the daemon starts with no --channel at all.
+    // 各ワークスペースは管理 API が永続化するのと同じ形式で自分のチャネルを要求しておき、
+    // daemon は --channel を一切付けずに起動する。
     writeJson(path.join(primaryWorkspace, '.qwen', 'settings.json'), {
       channels: {
         primary: {
@@ -887,6 +982,8 @@ describe('qwen serve multi-workspace channel workers', () => {
         '--no-web',
         // Channel-worker contracts, not host-load admission, are under
         // test here; keep a shared runner's load out of session creation.
+        // ここで検証するのはチャネルワーカーの契約であり、ホスト負荷による受付制御
+        // （load admission）ではない。共有 CI ランナーの負荷がセッション作成に影響しないようにする。
         '--no-load-admission',
         '--token',
         TOKEN,
@@ -945,6 +1042,8 @@ describe('qwen serve multi-workspace channel workers', () => {
     );
     expect(daemon.exitCode).toBeNull();
   }, 45_000);
+  // 【補足】起動後に `POST /workspaces` で追加登録したワークスペースについても、その
+  // settings.json の `serve.channels` からチャネルワーカーが起動することを検証する。
   it('restores a workspace registered after boot from its own serve.channels', async () => {
     testRoot = realpathSync(
       mkdtempSync(path.join(tmpdir(), 'qwen-serve-channel-late-')),
@@ -976,6 +1075,8 @@ describe('qwen serve multi-workspace channel workers', () => {
     });
     // The daemon boots knowing only the primary workspace, which hosts no
     // channels at all; the secondary workspace arrives through the API.
+    // daemon はチャネルを持たない primary ワークスペースだけを知った状態で起動し、
+    // secondary ワークスペースは後から API 経由で追加される。
     writeJson(path.join(secondaryWorkspace, '.qwen', 'settings.json'), {
       channels: {
         late: {
@@ -1001,6 +1102,8 @@ describe('qwen serve multi-workspace channel workers', () => {
         '--no-web',
         // Channel-worker contracts, not host-load admission, are under
         // test here; keep a shared runner's load out of session creation.
+        // ここで検証するのはチャネルワーカーの契約であり、ホスト負荷による受付制御
+        // （load admission）ではない。共有 CI ランナーの負荷がセッション作成に影響しないようにする。
         '--no-load-admission',
         '--token',
         TOKEN,

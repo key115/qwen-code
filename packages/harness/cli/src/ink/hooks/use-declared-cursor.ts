@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: テキスト入力欄が「描画後に端末の実カーソルをどこへ置くか」を宣言する React フック。
+// - 宣言は components/CursorDeclarationContext.ts のコンテキスト経由で ink.tsx に届き、
+//   ink.tsx がフレーム描画後にカーソルを移動する（App.tsx が Provider を設定）。
+// - 主な利用側: ui/components/InputPrompt.tsx（メイン入力欄）、ui/components/shared/TextInput.tsx。
+// - 日本語入力（IME）の未確定文字が入力位置に表示されるのはこの仕組みのおかげで、無いと画面の隅などに出てしまう。
+
 import { useCallback, useContext, useLayoutEffect, useRef } from 'react';
 import CursorDeclarationContext from '../components/CursorDeclarationContext.js';
 import type { DOMElement } from '../dom.js';
@@ -40,6 +46,8 @@ export function useDeclaredCursor({
   const setCursorDeclaration = useContext(CursorDeclarationContext);
   const nodeRef = useRef<DOMElement | null>(null);
 
+  // 【補足】React の ref コールバック。Box がマウントされると DOMElement、アンマウントで null が渡される。
+  // useCallback で関数の同一性を保ち、毎回の描画で ref が付け直されないようにする。
   const setNode = useCallback((node: DOMElement | null) => {
     nodeRef.current = node;
   }, []);
@@ -48,6 +56,7 @@ export function useDeclaredCursor({
   // (only if the currently-declared node is ours).
   // 有効時は無条件に設定する。
   // 無効時は現在宣言されているノードが自身の場合だけ消去する。
+  // 【補足】依存配列なしなので毎コミット実行され、line / column / active の最新値で宣言し直す。
   useLayoutEffect(() => {
     const node = nodeRef.current;
     if (active && node) {

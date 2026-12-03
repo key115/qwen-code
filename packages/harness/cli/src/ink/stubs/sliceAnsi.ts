@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: npm の slice-ansi パッケージの代替実装。
+// 主な呼び出し元: packages/harness/cli/src/ink/wrap-text.ts（truncate 系の切り詰め）、wrapAnsi.ts（長い単語の分割）、
+// output.ts（描画領域からはみ出した部分のクリップ）。テストは同じディレクトリの sliceAnsi.test.ts。
+// 【補足】ここでの「表示上の文字位置」は UTF-16 のコード単位（code unit）単位で数えている。
+// 全角文字や絵文字の表示幅（セル幅）は考慮しないので、幅を考慮した切り出しは呼び出し側で行う【推測】。
+//
 // ANSI-aware string slice that preserves active ANSI styles.
 // Slices a string by visible character positions while maintaining
 // ANSI escape code context — active styles at the slice start point
@@ -16,9 +22,14 @@
 // ANSI スタイルを保ちながら、表示上の文字位置で文字列を切り出す。
 // 開始位置ですでに有効なスタイルを先頭に補うので、切り出した部分は元の文字列の同じ範囲と同じ見た目になる。
 
+// 【補足】ANSI_RE の `y`（sticky）フラグは「lastIndex の位置ちょうどからだけ一致を試みる」指定。
+// SGR（Select Graphic Rendition、色や太字などの指定）形式 `ESC [ 数字;数字 m` だけを ANSI コードとして認識する。
 const ESC = 0x1b;
 const ANSI_RE = /\x1b\[[0-9;]*m/y;
 
+// 【補足】引数 start / end は表示文字のインデックス（end は含まない、String.prototype.slice と同じ半開区間）。
+// end 省略時は末尾まで。戻り値は「開始位置で有効なスタイル + 範囲内の生文字列」。
+// 範囲内に含まれる ANSI コード（終了リセット等）はそのまま残るが、末尾に閉じのリセットは追加しない点に注意。
 export default function sliceAnsi(
   str: string,
   start: number,
@@ -53,6 +64,7 @@ export default function sliceAnsi(
     i++;
   }
 
+  // 【補足】範囲を [0, visible] に収め、空の範囲なら空文字列を返す。
   const actualEnd = end === undefined ? visible : Math.min(end, visible);
   const actualStart = Math.max(0, start);
 
@@ -63,6 +75,9 @@ export default function sliceAnsi(
   // the cumulative SGR state.  We track: endCode → most-recent startCode.
   // 切り出し開始位置で有効な ANSI スタイルを特定する。
   // visibleIndex が actualStart 以下のコードを順に適用して SGR の状態を求め、終了コードに対応する最新の開始コードを記憶する。
+  // 【補足】Map のキーは「そのスタイルを解除するコード」（例: 前景色なら '\x1b[39m'）、値は最後に適用された開始コード。
+  // 同じ種類のスタイル（例: 赤 → 青）は同じキーなので上書きされ、最新のものだけが残る。
+  // 開始位置ちょうど（visibleIndex === actualStart）のコードは切り出し範囲の外にあるため、ここで反映しておく必要がある。
   const activeStyles = new Map<string, string>();
 
   for (const entry of ansiBeforeVisible) {
@@ -73,6 +88,7 @@ export default function sliceAnsi(
   // Extract the raw substring for the visible range.
   // 表示する範囲の元の部分文字列を取り出す。
   const rawStart = visibleToRaw[actualStart] ?? 0;
+  // 【補足】actualEnd が末尾以上なら元の文字列の最後まで（末尾の ANSI コードも含める）。
   const rawEnd =
     actualEnd >= visible ? str.length : (visibleToRaw[actualEnd] ?? str.length);
 
@@ -118,6 +134,8 @@ function applyCode(code: string, active: Map<string, string>): void {
  */
 // code の効果を解除する SGR リセットコードを返す。
 // すでにリセットコードならその code を、未知のコードなら null を返す。
+// 【補足】例: '\x1b[1m'（太字）→ '\x1b[22m'、'\x1b[31m'（赤）→ '\x1b[39m'、'\x1b[22m' → '\x1b[22m'（自身）。
+// 複数パラメーターを含むコード（'\x1b[1;31m' 等）は parseInt が先頭の 1 だけを読むため、太字としてのみ扱われる。
 function sgrEndCode(code: string): string | null {
   const match = code.match(/^\x1b\[([0-9;]*)m$/);
   if (!match) return null;
@@ -139,12 +157,12 @@ function sgrEndCode(code: string): string | null {
     // スタイルの有効化と解除。
     case  1: return '\x1b[22m'  // bold（太字。）
     case  2: return '\x1b[22m'  // dim（淡色表示。）
-    case  3: return '\x1b[23m'  // italic（斜体。）
-    case  4: return '\x1b[24m'  // underline（下線。）
+    case  3: return '\x1b[23m'  // italic（斜体にする。）
+    case  4: return '\x1b[24m'  // underline（下線を引く。）
     case  7: return '\x1b[27m'  // inverse（前景色と背景色の反転。）
-    case  8: return '\x1b[28m'  // hidden（非表示。）
+    case  8: return '\x1b[28m'  // hidden（非表示にする。）
     case  9: return '\x1b[29m'  // strikethrough（取り消し線。）
-    case 53: return '\x1b[55m'  // overline（上線。）
+    case 53: return '\x1b[55m'  // overline（上線を引く。）
 
     // ── 3/4-bit foreground ───────────────────────────────
     // 3 ビットまたは 4 ビットの前景色。

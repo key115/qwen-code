@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Ink の Box / Text に渡す style プロパティの型定義（Styles, TextStyles, Color）と、
+// その値をレイアウトエンジン（Yoga 互換の LayoutNode）の設定メソッド呼び出しへ変換する関数 styles() を提供する。
+// 【補足】主な利用箇所:
+// - packages/harness/cli/src/ink/reconciler.ts（React のプロップ更新時に applyStyles として default export を呼ぶ）
+// - packages/harness/cli/src/ink/dom.ts（DOM ノードに style / textStyles を保持する）
+// - components/Box.tsx, components/Text.tsx（プロップの型として Styles / Color を使う）
+// 【補足】CSS の Flexbox とほぼ同じ語彙だが、単位は px ではなく端末の「セル（文字）」数。
+// 色やテキスト装飾（TextStyles）はレイアウトに影響しないので、ここでは扱わず描画側（render-node-to-output.ts 等）で使う。
 import {
   LayoutAlign,
   LayoutDisplay,
@@ -22,6 +30,9 @@ import {
 } from './layout/node.js';
 import type { BorderStyle, BorderTextOptions } from './render-border.js';
 
+// 【補足】以下はテンプレートリテラル型（template literal type）。文字列の「形」を型で制約できる TypeScript 固有の機能で、
+// 例えば RGBColor は 'rgb(255,0,0)' のような文字列だけを受け付ける（Java の String より厳密にコンパイル時検査される）。
+// AnsiColor は 16 色パレットの名前を列挙した文字列リテラルのユニオン型（Java の enum に近い役割）。
 export type RGBColor = `rgb(${number},${number},${number})`;
 export type HexColor = `#${string}`;
 export type Ansi256Color = `ansi256(${number})`;
@@ -66,7 +77,12 @@ export type TextStyles = {
   readonly inverse?: boolean;
 };
 
+// 【補足】Box などのレイアウト用スタイル。すべて readonly かつ省略可能（`?:`）なプロパティ。
+// 「キーが存在するか（'x' in style）」と「値が undefined か」を区別して扱う点に注意（下の apply* 関数を参照）。
+// reconciler からは差分（変更されたキーだけ）が渡されることがあるため、キーの有無で「変更あり」を判定している。
 export type Styles = {
+  // 【補足】textWrap: テキストが幅に収まらないときの扱い。'wrap' は折り返し、'truncate-*' は省略記号付きで切り詰める。
+  // 実際の処理は packages/harness/cli/src/ink/wrap-text.ts の wrapText() が行う。
   readonly textWrap?:
     | 'wrap'
     | 'wrap-trim'
@@ -77,6 +93,8 @@ export type Styles = {
     | 'truncate-middle'
     | 'truncate-start';
 
+  // 【補足】position と top/bottom/left/right: 'absolute' にすると通常のフロー外に置き、親を基準に配置する。
+  // 位置は数値（セル数）か '50%' のようなパーセント文字列で指定する。
   readonly position?: 'absolute' | 'relative';
   readonly top?: number | `${number}%`;
   readonly bottom?: number | `${number}%`;
@@ -510,6 +528,8 @@ export type Styles = {
   readonly noSelect?: boolean | 'from-left-edge';
 };
 
+// 【補足】ここから下は Styles の各グループを LayoutNode の setter 呼び出しに変換する内部関数群。
+// どれも「style にキーが存在するときだけ」設定するので、差分適用（一部のキーだけ変更）でも他の設定を壊さない。
 const applyPositionStyles = (node: LayoutNode, style: Styles): void => {
   if ('position' in style) {
     node.setPositionType(
@@ -524,6 +544,8 @@ const applyPositionStyles = (node: LayoutNode, style: Styles): void => {
   if ('right' in style) applyPositionEdge(node, 'right', style.right);
 };
 
+// 【補足】位置の 1 辺を設定する。文字列は '50%' のようなパーセント指定とみなし parseInt で数値化する。
+// undefined の場合は NaN を設定する。Yoga では NaN が「未指定（auto）」を意味する。
 function applyPositionEdge(
   node: LayoutNode,
   edge: 'top' | 'bottom' | 'left' | 'right',
@@ -561,6 +583,9 @@ const applyOverflowStyles = (node: LayoutNode, style: Styles): void => {
   }
 };
 
+// 【補足】marginLeft / marginRight は LayoutEdge.Start / End（書字方向に依存する論理的な辺）に設定している。
+// 一方 padding は Left / Right（物理的な辺）を使う。左から右に書く端末環境では結果は同じ【推測: 上流 Ink の実装を踏襲】。
+// 個別の辺で `||` を使っているのは、0 や undefined をすべて 0 として扱うため（?? は null/undefined だけを置き換える）。
 const applyMarginStyles = (node: LayoutNode, style: Styles): void => {
   if ('margin' in style) {
     node.setMargin(LayoutEdge.All, style.margin ?? 0);
@@ -621,6 +646,8 @@ const applyPaddingStyles = (node: LayoutNode, style: Styles): void => {
   }
 };
 
+// 【補足】Flexbox 関連のプロパティを設定する。文字列で受け取った値を LayoutFlexDirection 等の定数に対応付ける。
+// flexShrink は数値以外（undefined）が来たら CSS の既定値と同じ 1 に戻す。
 const applyFlexStyles = (node: LayoutNode, style: Styles): void => {
   if ('flexGrow' in style) {
     node.setFlexGrow(style.flexGrow ?? 0);
@@ -737,6 +764,8 @@ const applyFlexStyles = (node: LayoutNode, style: Styles): void => {
   }
 };
 
+// 【補足】幅・高さ・最小/最大サイズを設定する。数値はセル数、文字列はパーセント指定として扱う。
+// width / height が undefined の場合は auto（内容に合わせる）に戻す。
 const applyDimensionStyles = (node: LayoutNode, style: Styles): void => {
   if ('width' in style) {
     if (typeof style.width === 'number') {
@@ -807,6 +836,8 @@ const applyDisplayStyles = (node: LayoutNode, style: Styles): void => {
   }
 };
 
+// 【補足】枠線はレイアウト上 1 セル分の幅を占めるので、ここで各辺の枠線幅（0 か 1）を設定する。
+// 枠線の文字や色そのものは packages/harness/cli/src/ink/render-border.ts が描画する。
 const applyBorderStyles = (
   node: LayoutNode,
   style: Styles,
@@ -875,6 +906,10 @@ const applyGapStyles = (node: LayoutNode, style: Styles): void => {
   }
 };
 
+// 【補足】エントリポイント。reconciler.ts から次の 2 通りで呼ばれる:
+// 1. applyProp() で style プロップ全体を適用する（resolvedStyle なし）。
+// 2. commitUpdate で差分だけを適用する（第 3 引数に新しい style 全体を resolvedStyle として渡す）。
+// 適用順は固定で、後のグループが前のグループの設定を上書きすることはない（扱うプロパティが重ならないため）。
 const styles = (
   node: LayoutNode,
   style: Styles = {},

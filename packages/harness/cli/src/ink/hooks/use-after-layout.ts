@@ -8,9 +8,20 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 「Yoga レイアウト計算の直後」にコンポーネントの計測処理を走らせる
+// React フック useAfterLayout と、その実行順序を決める優先度定数 AFTER_LAYOUT_PRIORITY を提供する。
+// - 登録先（AfterLayoutRegistry）は layout-effects.ts で実装され、ink.tsx が Ink ルートごとに 1 つ作り、
+//   components/App.tsx の AfterLayoutContext.Provider でツリーへ配る。
+// - ink.tsx の settleLayoutForFrame() が各フレームで calculateLayout → runPending() を呼ぶ。
+// - 主な利用側: ui/components/shared/VirtualizedList.tsx、ui/components/AskUserPreview.tsx、
+//   ui/hooks/useFlickerDetector.ts（いずれも描画後の高さを読む処理）。
+
 import { useContext, useLayoutEffect, useRef } from 'react';
 import AfterLayoutContext from '../components/AfterLayoutContext.js';
 
+// 【補足】React のテスト補助 act() の中で動いているかを判定する。React Testing Library などが
+// globalThis.IS_REACT_ACT_ENVIRONMENT = true を設定する。`as { ... }` は型アサーション（Java のキャストに近いが
+// 実行時チェックはない）で、globalThis に存在しないプロパティを型エラーなしで読むために使う。
 function isActEnvironment(): boolean {
   return (
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
@@ -20,6 +31,7 @@ function isActEnvironment(): boolean {
 
 /** Runs before children so a parent's measurement can feed their props. */
 // 親の計測結果を子のプロパティに渡せるよう、子より先に実行する。
+// 【補足】`as const` を付けると各値がリテラル型（0, 1, 9）かつ readonly になり、定数表として扱える（Java の static final 定数群に近い）。
 export const AFTER_LAYOUT_PRIORITY = {
   /** Container geometry that other consumers derive their props from. */
   // 他の利用側がプロパティを求める基になるコンテナの位置と寸法。
@@ -71,15 +83,20 @@ export function useAfterLayout(
   // この環境では、このフックが置き換えた従来の方式であるコミットごとのレイアウトエフェクトに戻す。
   // テストではコミットごとに同期描画するため、計測値もすでに新しいものになっている。
   const registry = isActEnvironment() ? null : contextRegistry;
+  // 【補足】最新の callback を ref に毎回入れ直す「最新値 ref」パターン。登録済みの関数（stable）は
+  // 変えずに、呼ばれたときは常に最新のクロージャーを実行できる。
   const callbackRef = useRef(callback);
   callbackRef.current = callback;
 
   // Stable identity so the registry can key on it across renders.
   // 描画が変わっても登録先が同じキーを使えるよう、参照を一定にする。
   const stableRef = useRef<() => void>(undefined);
+  // 【補足】`??=` は左辺が null/undefined のときだけ代入する（初回描画時に 1 度だけ関数を作る）。
   stableRef.current ??= () => callbackRef.current();
   const stable = stableRef.current;
 
+  // 【補足】マウント時（および registry / priority 変更時）に登録し、戻り値の解除関数を
+  // React がアンマウント時のクリーンアップとして呼ぶ。登録直後は pending: true なので初回レイアウトで実行される。
   useLayoutEffect(() => {
     if (!registry) return undefined;
     return registry.register(stable, priority);

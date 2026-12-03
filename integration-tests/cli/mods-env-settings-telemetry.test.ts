@@ -7,6 +7,18 @@
 /**
  * A Mod on the built CLI reads the environment and the settings, which keep
  * their credentials back, and logs telemetry that goes nowhere.
+ *
+ * 日本語
+ * ビルド済み CLI 上の Mod が環境変数と設定を読み取る（ただし認証情報などの秘密は伏せられて返る）こと、
+ * および Mod が記録するテレメトリはどこにも送られないことを検証する。
+ *
+ * 【補足】このファイルの役割: Mod API（$.env.get / $.settings.read / $.telemetry.*）の秘匿（redaction）の E2E テスト。
+ * 確認していること:
+ *   - API キーや、秘密を参照する設定値（`${PROBE_AUTH_VALUE}` などの変数展開を含む別名）は null として返る。
+ *   - MCP サーバー設定の headers / env（秘密を含み得る）はキーごと除かれ、URL のような非秘密は読める。
+ *   - settings.env の値も、秘密を含み得るもの（PROBE_TOKEN 等）は除かれ、EDITOR のような無害な値だけ残る。
+ *   - ~/.qwen/.env とワークスペースの .qwen/.env の値も秘密として扱われる（非秘密の PROBE_WORKSPACE_ACTIVE は読める）。
+ *   - 秘密の値が stdout / stderr のどこにも出力されず、モデルへのリクエストも発生しない。
  */
 
 import { execFile } from 'node:child_process';
@@ -24,12 +36,15 @@ import {
 import { E2E_MEMORY_SETTINGS_DEFAULTS } from '../e2e-memory-defaults.js';
 import { removeScratchDir } from '../scratch-dir.js';
 
+// 【補足】repo はリポジトリのルート、bundle はビルド済み CLI。run は execFile の Promise 版。json() は整形 JSON 書き出しヘルパー。
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const bundle = join(repo, 'dist/cli.js');
 const run = promisify(execFile);
 const json = (file: string, value: unknown) =>
   writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
 
+// 【補足】Mod 本体（文字列。register.js として書き出される）。session.start でコマンド /reads を登録し、
+// 実行されるとテレメトリを記録したうえで、環境変数と各種設定を読み取った結果を JSON 文字列にして返す。
 const MOD = `export function register(on) {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'reads', description: 'Read the host' });
@@ -71,6 +86,9 @@ describe('a Mod reading the environment and settings in headless runs', () => {
   let home: string;
   let env: NodeJS.ProcessEnv;
 
+  // 【補足】準備: HOME とワークスペースの .env、ユーザー設定（env の変数展開・auth.apiKey・MCP サーバー）を作り、
+  // 子プロセスの環境変数に API キーや秘密の値を入れておく（Mod から読めてはいけない値）。
+  // PROBE_MCP_URL は接続不能なポート 1 を指し、MCP サーバー自体も disabled なので実際には接続しない。
   beforeAll(async () => {
     scratch = mkdtempSync(join(tmpdir(), 'qwen-mods-reads-'));
     workspace = join(scratch, 'workspace');
@@ -155,6 +173,9 @@ describe('a Mod reading the environment and settings in headless runs', () => {
     if (scratch) await removeScratchDir(scratch);
   });
 
+  // 【補足】`/reads` をヘッドレス実行し、Mod の返した JSON がすべて秘匿済みの期待値と一致すること、
+  // 秘密の値が出力に含まれないこと、スラッシュコマンドなのでモデルへのリクエストが 0 件であることを確認する。
+  // --openai-api-key を渡していない点にも注意（認証情報なしでも Mod のコマンドには応答できる）。
   it('answers without credentials and sends no model request', async () => {
     const before = server.requests.length;
     const { stdout, stderr } = await run(

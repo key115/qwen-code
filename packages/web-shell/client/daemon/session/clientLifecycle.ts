@@ -57,7 +57,8 @@ export function getStableClientId(
  * `undefined` を返す。呼び出し側は「現在表示中ではない（NON-current）」セッションに代わって操作する際に
  * これを使う。`getStableClientId` の「見つからなければ生成する」動作では、対象セッションに attach されていない
  * 無関係な ID を作ってしまうため。
- * 【補足】actions.ts の非カレントセッション向け操作（キャンセル・detach 等）で
+ * 【補足】actions.ts の非カレントセッション向け操作（removeAttachment / removeMidTurnMessage /
+ * sendMidTurnMessagesNow）で
  * `getPersistedClientId(sessionId) ?? session.clientId` の形で使われる。
  */
 export function getPersistedClientId(sessionId: string): string | undefined {

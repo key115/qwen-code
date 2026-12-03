@@ -8,6 +8,9 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Yoga（Flexbox レイアウトエンジン）のレイアウト統計を返す関数の代替実装。
+// 呼び出し元: packages/harness/cli/src/ink/ink.tsx と reconciler.ts（デバッグ・性能計測用の数値取得）。
+// 値は常に 0 のまま変化しない。
 // Yoga counter tracking stub
 // The engine's custom yoga fork tracks layout stats internally.
 // With npm yoga-layout, we provide no-op counters.

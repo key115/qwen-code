@@ -8,6 +8,9 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Yoga（Flexbox レイアウトエンジン）ノードの「内容領域の幅」を求める小さな関数。
+// render-node-to-output.ts がテキストの折り返し幅を決めるときに呼ぶ（呼び出し側で画面幅 output.width - x に制限している）。
+
 import { LayoutEdge, type LayoutNode } from './layout/node.js';
 
 /**
@@ -29,6 +32,7 @@ import { LayoutEdge, type LayoutNode } from './layout/node.js';
 // 縦向きのフレックスでは幅は交差軸に当たり、align-items: stretch は子を本来の幅より縮めないため、標準の CSS と同様にテキストがあふれる。
 // Yoga は葉ノードの幅を AtMost、高さを Exactly の二段階で求め、getComputedWidth() は広い方、getComputedHeight() は狭い幅での高さを返す。
 // 折り返しに使う場合は実際の画面幅に制限し、表示行数とレイアウト上の高さをそろえる。
+// 【補足】計算式: 計算済み幅 − 左右の内余白（padding）− 左右の枠線（border）。
 const getMaxWidth = (yogaNode: LayoutNode): number => {
   return (
     yogaNode.getComputedWidth() -

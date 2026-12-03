@@ -10,6 +10,10 @@
 
 import type { DOMElement } from '../dom.js';
 
+// 【補足】このファイルの役割: 端末 UI 上の要素の位置とサイズ（端末セル単位の x, y, width, height）を求める。
+// ink/index.ts から公開され、src/ui/contexts/ScrollProvider.tsx がマウス操作（クリック・ホイール）の
+// 当たり判定で「どのスクロール領域の上か」を調べるのに使う。
+
 /**
  * Get the bounding box of a DOMElement relative to the viewport.
  *
@@ -36,6 +40,8 @@ export function getBoundingBox(node: DOMElement): {
   // マウスハンドラーはフレームの合間に発火する。
   // レイアウトの再計算はフレーム単位になったので、当たり判定の際には明示的に最新の計算を依頼する。
   // そうしないと高速な受信中のクリックで古い矩形を使ってしまう。
+  // 【補足】ルート要素までたどり、ensureLayout があれば呼んでレイアウトを最新化する
+  // （`?.()` はメソッドが存在するときだけ呼ぶオプショナル呼び出し）。
   let root: DOMElement = node;
   while (root.parentNode) root = root.parentNode;
   root.ensureLayout?.();
@@ -48,6 +54,7 @@ export function getBoundingBox(node: DOMElement): {
   let x = yogaNode.getComputedLeft();
   let y = yogaNode.getComputedTop();
 
+  // 【補足】Yoga の getComputedLeft/Top は親要素からの相対位置なので、祖先の値を足し合わせて画面上の絶対位置にする。
   let parent = node.parentNode;
   while (parent) {
     if (parent.yogaNode) {

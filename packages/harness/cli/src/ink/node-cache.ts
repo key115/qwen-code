@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 前回描画したときの各ノードの位置・大きさをキャッシュし、
+// 「変化していない部分は前フレームの画面からコピー（blit）する」最適化と、削除されたノード跡の消去を支える。
+// - render-node-to-output.ts が描画時に nodeCache を読み書きし、pendingClears を消費する。
+// - dom.ts のノード削除処理が addPendingClear() で消去予定の矩形を登録する。
+// - renderer.ts がフレームごとに consumeAbsoluteRemovedFlag() を呼び、blit を無効化するか決める。
+
 import type { DOMElement } from './dom.js';
 import type { Rectangle } from './layout/geometry.js';
 
@@ -28,6 +34,8 @@ export type CachedLayout = {
   top?: number;
 };
 
+// 【補足】WeakMap はキー（DOMElement）への参照を弱く持つ Map。ノードが他から参照されなくなれば
+// エントリーごと GC で回収されるので、削除済みノードのキャッシュを手動で消す必要がない（Java の WeakHashMap に相当）。
 export const nodeCache = new WeakMap<DOMElement, CachedLayout>();
 
 /** Rects of removed children that need clearing on next render */
@@ -49,6 +57,7 @@ export const pendingClears = new WeakMap<DOMElement, Rectangle[]>();
 // 各描画の初めにリセットする。
 let absoluteNodeRemoved = false;
 
+// 【補足】parent の下で削除された子の矩形 rect を、次の描画で消去するよう登録する。
 export function addPendingClear(
   parent: DOMElement,
   rect: Rectangle,
@@ -65,6 +74,7 @@ export function addPendingClear(
   }
 }
 
+// 【補足】フラグを読み取ると同時に false へ戻す（read-and-reset）。renderer.ts の描画開始時に 1 回呼ばれる。
 export function consumeAbsoluteRemovedFlag(): boolean {
   const had = absoluteNodeRemoved;
   absoluteNodeRemoved = false;

@@ -28,6 +28,19 @@ import {
 } from './bridge/protocol.js';
 import { arePermissionBitsEnforced } from './test-utils/permission-bits.js';
 
+// 【補足】このファイルの役割: src/native-host-installer.ts（Chrome の Native Messaging Host を
+// macOS / Linux のユーザー環境に登録・確認・削除するインストーラー）の単体テスト。
+// 実際のホームディレクトリには触れず、一時ディレクトリに偽のホーム（createFixture）と
+// ブラウザーのプロファイルディレクトリ（createBrowserProfile）を作って検証する。
+// 主な観点:
+//   - インストール済み Host が CLI 側のファイル削除・更新から独立していること（内容ハッシュ名でコピー）
+//   - 冪等性（2 回目のインストールでファイルを書き換えない）とパーミッションの修復
+//   - 他者（foreign）のランチャー・マニフェストを決して上書き・削除しないこと
+//   - 初回利用時の ensureChromeNativeHost() によるプロトコル版・リビジョン比較（更新・再利用・拒否）
+//   - Chrome の Local State と拡張ストレージからのプロファイル名推定（describeChromeProfiles）
+// 呼び出し元: scripts/native-host-setup.ts（install/status/uninstall）、src/runtime.ts（ensure/describe）。
+// arePermissionBitsEnforced() は root 実行などでパーミッションが効かない環境を判定し、該当テストを skip する。
+
 const roots: string[] = [];
 
 afterEach(() => {
@@ -36,10 +49,17 @@ afterEach(() => {
   }
 });
 
+// 【補足】旧形式のランチャー。自分のマーカー行はあるが、3 行目のインストール情報（# installation {...}）が無い。
 const LEGACY_LAUNCHER =
   '#!/bin/sh\n# qwen-browser-use native host\nexec /old/node /old/host.js\n';
 
 describe('Chrome Native Host installer', () => {
+  // 【補足】Host スクリプトは内容の SHA-256 名のディレクトリへコピーされるため:
+  //   1. 'first' 版をインストールして起動 → 'first' を出力
+  //   2. 'second' 版を再インストール → 別パスにコピーされ、元の CLI 側ファイル（ディレクトリごと）を消しても状態は ready
+  //   3. 起動中の 'first' プロセスは影響を受けず応答し続け、新たに起動すると 'second' が動く
+  // ことを確認する。CLI の更新や別チェックアウトの削除で、Chrome が使っている Host が壊れないための設計。
+  // onTestFinished() はテスト終了時に必ず呼ばれる後始末の登録（起動した子プロセスを kill する）。
   it.skipIf(process.platform === 'win32')(
     'keeps installed and running Hosts independent of CLI files and updates',
     async () => {
@@ -83,6 +103,11 @@ describe('Chrome Native Host installer', () => {
     },
   );
 
+  // 【補足】statusChromeNativeHost() がランチャーのインストール情報を読むだけでファイルを書き換えないことと、
+  // 次の各状態を正しく報告することを確認する:
+  //   - プロトコル版を 1 に書き換え → protocolVersion: 1 として報告
+  //   - 旧形式ランチャー（インストール情報なし）→ ready: false、protocolVersion: null（mtime も不変）
+  //   - コピー済み Host ファイルが消えた → ready: false
   it('reports legacy, missing and incompatible installation metadata without rewriting files', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
@@ -109,6 +134,8 @@ describe('Chrome Native Host installer', () => {
     expect((await statusChromeNativeHost(options)).ready).toBe(false);
   });
 
+  // 【補足】ready になるには、ランチャーに実行権限があり（0600 では不可・0700 で可）、
+  // ランチャーが指す Node 実行ファイルが存在することが必要であることを確認する。
   it.skipIf(process.platform === 'win32')(
     'requires an executable launcher and the installed Node interpreter',
     async () => {
@@ -125,6 +152,11 @@ describe('Chrome Native Host installer', () => {
     },
   );
 
+  // 【補足】macOS の Chrome プロファイルがある環境でのインストール結果を検証する:
+  //   - manifestPaths は候補 3 つ（Chrome / Chrome for Testing / Chromium）で、Chrome 用のパスを含む
+  //   - マニフェストの内容（name、description、path=ランチャー、type=stdio、allowed_origins=許可拡張 ID 全部）
+  //   - ランチャーは 0700 の /bin/sh スクリプトで、Host パスをシェル用にシングルクォートでエスケープして埋め込む
+  //   - Host は hosts/<64 桁の SHA-256>/native-host.mjs にコピーされ、内容は元と同じ
   it('installs the manifest for an existing macOS Chrome profile', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'darwin', 'chrome');
@@ -166,6 +198,7 @@ describe('Chrome Native Host installer', () => {
     expect(result.protocolVersion).toBe(CHROME_BRIDGE_PROTOCOL_VERSION);
   });
 
+  // 【補足】macOS の Chrome for Testing（自動テスト用 Chrome）のプロファイルにもマニフェストを登録することを確認する。
   it('registers the documented macOS Chrome for Testing profile', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'darwin', 'chrome-for-testing');
@@ -179,6 +212,9 @@ describe('Chrome Native Host installer', () => {
     );
   });
 
+  // 【補足】ランチャーまたはマニフェストが読めない（パーミッション 0）他者のファイルに置き換わっている場合、
+  // install / status / uninstall のいずれも EACCES で失敗し、そのファイルの権限も内容も変えないことを確認する。
+  // 自分のものか判定できないファイルを勝手に上書き・削除しないための安全策。
   it.skipIf(!arePermissionBitsEnforced()).each(['launcher', 'manifest'])(
     'preserves an unreadable %s during install, status and uninstall',
     async (kind) => {
@@ -210,6 +246,11 @@ describe('Chrome Native Host installer', () => {
     },
   );
 
+  // 【補足】Linux（Chrome と Chromium のプロファイルあり）で:
+  //   - 2 回目のインストールは結果が同一で、ファイルの inode・mtime も変わらない（冪等＝書き換えない）
+  //   - マニフェスト候補は ~/.config 配下の google-chrome / google-chrome-for-testing / chromium の 3 つ
+  //   - プロファイルの無い Chrome for Testing（候補 [1]）には書かず、installedPaths はそれ以外とランチャー
+  //   - status の installedPaths もインストール結果と一致する
   it('uses the documented Linux user paths and updates idempotently', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
@@ -263,6 +304,9 @@ describe('Chrome Native Host installer', () => {
     expect(status.installedPaths).toEqual(second.installedPaths);
   });
 
+  // 【補足】ランチャーやマニフェストが既に正しい内容なら、置き場所のディレクトリが読み取り専用（0500）でも
+  // 再インストールは成功し、ファイルに一切触れない（inode・mtime・mode が不変）ことを確認する。
+  // 内容が同じなら書き込まない atomicWrite の振る舞いの検証。
   it
     .skipIf(!arePermissionBitsEnforced())
     .each(['launcher', 'manifest'] as const)(
@@ -294,6 +338,8 @@ describe('Chrome Native Host installer', () => {
     },
   );
 
+  // 【補足】内容が変わっていない自分のファイルでも、権限が崩れていれば再インストールで修復する
+  // （ランチャー 0600 → 0700、マニフェスト 0644 → 0600）ことを確認する。
   it.skipIf(process.platform === 'win32')(
     'repairs permissions on unchanged owned files',
     async () => {
@@ -312,6 +358,9 @@ describe('Chrome Native Host installer', () => {
     },
   );
 
+  // 【補足】Node のパスが変わってランチャーの更新が必要なのにディレクトリが書き込み不可なら、
+  // エラー（EACCES）を握りつぶさず呼び出し元に伝え、ランチャーは元のまま残ることを確認する。
+  // 書き込み可能に戻せば、新しい Node パスでランチャーが更新される。
   it.skipIf(!arePermissionBitsEnforced())(
     'propagates a required launcher update failure and updates when writable',
     async () => {
@@ -345,6 +394,8 @@ describe('Chrome Native Host installer', () => {
     },
   );
 
+  // 【補足】アンインストール時、他者のもの（name が違う）に置き換わったマニフェストは skippedForeignPaths に入れて残し、
+  // 自分のランチャーと残りのマニフェストだけを削除することを確認する。
   it('uninstalls owned files without deleting a foreign manifest', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'darwin', 'chrome');
@@ -366,6 +417,7 @@ describe('Chrome Native Host installer', () => {
     }
   });
 
+  // 【補足】インストール時、同じ場所に既に他者のマニフェストがあれば上書きせずスキップすることを確認する。
   it('does not overwrite a foreign manifest during install', async () => {
     const fixture = createFixture();
     const manifestPath = path.join(
@@ -382,6 +434,8 @@ describe('Chrome Native Host installer', () => {
     expect(fs.readFileSync(manifestPath, 'utf8')).toContain('foreign.host');
   });
 
+  // 【補足】Host 名・拡張 ID が同じでも、path が別のランチャーを指すマニフェストは自分のものとみなさず、
+  // スキップすることを確認する（別の場所にインストールされた Qwen Code の登録を奪わない）。
   it('does not claim a matching host manifest for another launcher', async () => {
     const fixture = createFixture();
     const manifestPath = path.join(
@@ -411,6 +465,8 @@ describe('Chrome Native Host installer', () => {
     ['naming another extension', ['c'.repeat(32)]],
     ['with no extension at all', [] as string[]],
   ])('leaves a registration %s alone', async (_label, extraIds) => {
+    // 【補足】allowed_origins に許可外の拡張 ID を含む、または空のマニフェストは（ランチャーのパスが自分のものでも）
+    // 他者の登録とみなし、ensureChromeNativeHost() が内容を一切変えずにスキップすることを確認する。
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'darwin', 'chrome');
     const options = { ...fixture, platform: 'darwin' as const };
@@ -431,9 +487,12 @@ describe('Chrome Native Host installer', () => {
     expect(fs.readFileSync(manifestPath, 'utf8')).toBe(foreign);
   });
 
+  // 【補足】信頼する拡張 ID の一覧がドキュメントどおりの 2 つ（開発版とウェブストア版【推測】）に固定されていることを確認する。
   it('trusts exactly the documented extension ids', () => {
     // A typo or placeholder id here would widen what the Native Host accepts
     // and what Chrome may launch it for, with every other test still green.
+    // ここに誤字や仮の ID が入ると、他のテストはすべて緑のまま、Native Host が受け付ける相手や
+    // Chrome が Host を起動してよい拡張機能の範囲が広がってしまう。
     expect(CHROME_EXTENSION_IDS).toEqual([
       'idkijaaipeeinemigojbjkmfmabokbdk',
       'hdhmmjclhibojdddmancfgbkleahfaph',
@@ -449,6 +508,8 @@ describe('Chrome Native Host installer', () => {
       const installed = await installChromeNativeHost(options);
       const manifestPath = installed.manifestPaths[0]!;
       // What an install from before the other id existed left behind.
+      // もう一方の ID が存在する前のインストールが残していったもの（許可 ID が 1 つだけのマニフェスト）。
+      // 【補足】自分の ID の一部だけを列挙した登録は自分の古いインストールとみなし、全 ID を列挙する形に更新されること。
       fs.writeFileSync(
         manifestPath,
         JSON.stringify({
@@ -472,6 +533,7 @@ describe('Chrome Native Host installer', () => {
     },
   );
 
+  // 【補足】Host スクリプトのパスが相対パスなら拒否すること（Chrome が起動するときの作業ディレクトリは不定なため）。
   it('requires absolute executable paths', async () => {
     const fixture = createFixture();
     await expect(
@@ -483,6 +545,7 @@ describe('Chrome Native Host installer', () => {
     ).rejects.toThrow('must be absolute');
   });
 
+  // 【補足】Node のパスが相対（'node'）なら拒否し、~/.qwen を作成するなどの書き込みも一切行わないこと。
   it('requires an absolute Node path', async () => {
     const fixture = createFixture();
     await expect(
@@ -495,6 +558,8 @@ describe('Chrome Native Host installer', () => {
     expect(fs.existsSync(path.join(fixture.homeDir, '.qwen'))).toBe(false);
   });
 
+  // 【補足】Host スクリプトが存在しなければ ENOENT で失敗し、~/.qwen もマニフェスト用ディレクトリも作らないこと
+  // （中途半端なインストール状態を残さない）。
   it('rejects a missing Native Host before writing anything', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
@@ -516,6 +581,7 @@ describe('Chrome Native Host installer', () => {
     ).toBe(false);
   });
 
+  // 【補足】未対応プラットフォーム（win32）では、macOS と Linux のみ対応である旨のエラーで拒否し、ホームディレクトリすら作らないこと。
   it('refuses unsupported platforms without writing anything', async () => {
     const fixture = createFixture();
     await expect(
@@ -526,6 +592,10 @@ describe('Chrome Native Host installer', () => {
     expect(fs.existsSync(fixture.homeDir)).toBe(false);
   });
 
+  // 【補足】ランチャーの位置（~/.qwen/browser-use/host.sh）に自分のマーカーが無い他者のスクリプトがある場合:
+  //   - install は置き換えを拒否するエラーになり、マニフェスト用ディレクトリも作らない
+  //   - status は installedPaths が空、skippedForeignPaths にそのランチャーを報告する
+  //   - uninstall もそのランチャーを削除せずスキップする
   it('refuses to replace a foreign launcher and skips it afterwards', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'darwin', 'chrome');
@@ -535,6 +605,7 @@ describe('Chrome Native Host installer', () => {
       '.qwen/browser-use/host.sh',
     );
     // A different program's launcher: a shell script without the owned marker.
+    // 別のプログラムのランチャー: 所有マーカーの無いシェルスクリプト。
     const foreign = '#!/bin/sh\nexec /other/tool "$@"\n';
     fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
     fs.writeFileSync(launcherPath, foreign, { mode: 0o755 });
@@ -558,6 +629,8 @@ describe('Chrome Native Host installer', () => {
     expect(fs.readFileSync(launcherPath, 'utf8')).toBe(foreign);
   });
 
+  // 【補足】アンインストールで、インストールした全ファイル（マニフェスト 2 つ + ランチャー）と
+  // コピー済み Host のディレクトリが削除され、status の installedPaths も空になることを確認する。
   it('removes every owned manifest on uninstall', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
@@ -579,6 +652,8 @@ describe('Chrome Native Host installer', () => {
     expect(fs.existsSync(path.dirname(installed.nativeHostPath!))).toBe(false);
   });
 
+  // 【補足】Host の内容を変えて 2 回インストールすると hosts/ 配下にハッシュ違いのコピーが 2 つ残るが、
+  // アンインストールでは hosts ディレクトリごと（古いコピーも含めて）削除されることを確認する。
   it('removes every installed Host copy on uninstall', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
@@ -595,6 +670,7 @@ describe('Chrome Native Host installer', () => {
     expect(fs.existsSync(store)).toBe(false);
   });
 
+  // 【補足】アンインストール時、同じ Host 名でも別のランチャーを指すマニフェストは削除せず残し、自分のランチャーは削除することを確認する。
   it('keeps a same-name manifest for another launcher on uninstall', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'darwin', 'chrome');
@@ -617,6 +693,10 @@ describe('Chrome Native Host installer', () => {
     expect(fs.existsSync(installed.launcherPath)).toBe(false);
   });
 
+  // 【補足】Node のパス（空白入り）や Host のパス（アポストロフィ ' 入り）をシェル用に正しくクォートして
+  // ランチャーに書き込むことを確認する。Node の代わりに「引数を 1 行ずつ出力するだけのスクリプト」を置き、
+  // ランチャーを実際に実行して、Host パスと追加引数（--stdio）が分割・破損せずに渡ることを検証する。
+  // クォートを誤ると、パス次第で任意コマンドが実行されるシェルインジェクションにもなりうる。
   it.skipIf(process.platform === 'win32')(
     'quotes the interpreter and an apostrophe-bearing host path in the launcher',
     async () => {
@@ -629,6 +709,7 @@ describe('Chrome Native Host installer', () => {
       fs.mkdirSync(path.dirname(nativeHostPath), { recursive: true });
       fs.writeFileSync(nativeHostPath, '# host');
       // A stand-in interpreter that echoes its operands one per line.
+      // 受け取った引数を 1 行に 1 つずつ出力する、代役のインタープリター。
       fs.writeFileSync(fixture.nodePath, '#!/bin/sh\nprintf "%s\\n" "$@"\n', {
         mode: 0o755,
       });
@@ -659,7 +740,12 @@ describe('Chrome Native Host installer', () => {
   );
 });
 
+// 【補足】初回利用時の自動セットアップ ensureChromeNativeHost()（src/runtime.ts から呼ばれる）の判定を検証する。
+// 既存の Host を「新規インストール（installed）」「そのまま再利用（reused）」「拒否（NativeHostNewerError）」のどれにするか。
 describe('first-use Native Host setup', () => {
+  // 【補足】1 回目はインストール（installed）。その後、別チェックアウトの同プロトコル版 Host が現れても
+  // 2 回目は再利用（reused）してランチャーを向け直さず、新しく現れたブラウザー（Chromium）にはマニフェストを追加することを確認する。
+  // 複数のチェックアウトの CLI が交互に Host を置き換え合うのを防ぐため。
   it('installs once, then reuses a same-protocol Host without repointing it', async () => {
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
@@ -671,6 +757,7 @@ describe('first-use Native Host setup', () => {
 
     // Another checkout of the same protocol bundles a different Host build,
     // and a second browser appeared since.
+    // 同じプロトコルの別チェックアウトが異なる Host ビルドを同梱しており、さらにその後 2 つ目のブラウザーが現れた。
     fs.writeFileSync(fixture.nativeHostPath, '# another checkout');
     const chromium = path.join(
       createBrowserProfile(fixture.homeDir, 'linux', 'chromium'),
@@ -687,6 +774,8 @@ describe('first-use Native Host setup', () => {
     expect(fs.readFileSync(first.launcherPath, 'utf8')).toBe(launcher);
   });
 
+  // 【補足】ランチャーに埋め込まれたインストール情報 JSON の protocolVersion / revision を delta だけずらす
+  // 文字列置換関数を返すヘルパー（既存インストールが古い／新しい状況を作るため）。
   const bump = (field: 'protocolVersion' | 'revision', delta: number) => {
     const current =
       field === 'revision'
@@ -713,6 +802,11 @@ describe('first-use Native Host setup', () => {
       'refused',
     ],
   ] as const)('%s', async (_label, edit, outcome) => {
+    // 【補足】既存のランチャーを書き換えたうえで ensureChromeNativeHost() を呼び、期待どおりの結果になることを確認する:
+    //   - プロトコルが古い／リビジョンが低い／インストール情報が無い → installed（ランチャーが書き直される）
+    //   - リビジョンが高い → reused（ランチャーはそのまま）
+    //   - プロトコルが新しい → NativeHostNewerError（「Qwen Code を更新して」）で拒否し、ダウングレードしない
+    // 最後の expect は「installed のときだけランチャーが書き換わった」ことを検証している。
     const fixture = createFixture();
     createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
     const options = { ...fixture, platform: 'linux' as const };
@@ -744,6 +838,9 @@ describe('first-use Native Host setup', () => {
     );
   });
 
+  // 【補足】旧プロトコル 2 の Qwen Code は、別名の Host（com.qwen.browser）と別パスのランチャー（native-host.sh）を
+  // 初回利用のたびに書き直す。現行版の登録（別名・host.sh）はそれと衝突せず、旧版が登録を向け直しても
+  // 現行の status は ready のまま・ランチャーも不変で、ensure も reused になる（旧版の登録には触らない）ことを確認する。
   it('is unaffected by the protocol 2 registration older Qwen Code rewrites', async () => {
     const fixture = createFixture();
     const browserRoot = createBrowserProfile(
@@ -753,6 +850,7 @@ describe('first-use Native Host setup', () => {
     );
     const options = { ...fixture, platform: 'linux' as const };
     // What a protocol 2 CLI writes on every first use.
+    // プロトコル 2 の CLI が初回利用のたびに書き込むもの。
     const legacyLauncher = path.join(
       fixture.homeDir,
       '.qwen/browser-use/native-host.sh',
@@ -790,6 +888,7 @@ describe('first-use Native Host setup', () => {
     const launcher = fs.readFileSync(installed.launcherPath, 'utf8');
 
     // An older CLI runs again and repoints its own registration.
+    // 古い CLI が再び実行され、自分の登録を向け直す。
     writeLegacy('/old/checkout-b/native-host.js');
 
     await expect(statusChromeNativeHost(options)).resolves.toMatchObject({
@@ -805,7 +904,12 @@ describe('first-use Native Host setup', () => {
   });
 });
 
+// 【補足】describeChromeProfiles()（拡張のインスタンス ID → 「ブラウザー名 · プロファイル名」と最後に使用したか）の検証。
 describe('Chrome profile descriptions', () => {
+  // 【補足】プロファイルの拡張ストレージ（Local Extension Settings/<拡張 ID>）に、拡張が chrome.storage.local へ
+  // 保存した browserUseInstanceId を模した LevelDB 風のファイル（.log / .ldb）を作る。
+  // LevelDB は短い文字列をそのまま書き込むので、先頭のダミーバイトの後に生の文字列を置けば実装の単純検索に一致する。
+  // storedId が undefined ならディレクトリだけ作る。
   function seedProfile(
     browserRoot: string,
     directory: string,
@@ -829,6 +933,10 @@ describe('Chrome profile descriptions', () => {
       );
   }
 
+  // 【補足】Chrome と Chromium の Local State（profile.info_cache と last_used）から名前を付けることを確認する:
+  //   - 名前があれば「Chrome · Work」、空ならディレクトリ名（「Chrome · Profile 1」）を使う
+  //   - last_used に一致するプロファイルだけ lastUsed: true（ブラウザーごとに判定）
+  //   - .log でも .ldb でも ID を見つけられ、どこにも無い ID（id-unknown）は結果から省く
   it('names profiles from Local State and marks the last used one', async () => {
     const fixture = createFixture();
     const chrome = createBrowserProfile(fixture.homeDir, 'linux', 'chrome');
@@ -867,6 +975,8 @@ describe('Chrome profile descriptions', () => {
     });
   });
 
+  // 【補足】Local State が無ければ ID が保存されていても何も返さず、Local State があっても
+  // 該当 ID が拡張ストレージに無ければ何も返さない（空の Map）ことを確認する。
   it('describes nothing without Local State or extension storage', async () => {
     const fixture = createFixture();
     const chrome = createBrowserProfile(fixture.homeDir, 'darwin', 'chrome');
@@ -888,6 +998,8 @@ describe('Chrome profile descriptions', () => {
   });
 });
 
+// 【補足】インストール先ホームの決定（環境変数 QWEN_BROWSER_USE_INSTALL_HOME 優先、空白だけなら未設定扱い、
+// 未設定なら OS のホームディレクトリ）を検証する。
 describe('nativeHostInstallHome', () => {
   it('resolves a configured install home', () => {
     expect(
@@ -909,6 +1021,9 @@ describe('nativeHostInstallHome', () => {
   });
 });
 
+// 【補足】一時ディレクトリにテスト用の環境を作る。わざと空白やアポストロフィを含むパス
+// （"user's home"、"extension with spaces"、"node with spaces"）にして、シェルのクォート処理を常に試す。
+// homeDir はまだ作成しない（何も書き込まないことの検証に使う）。nodePath は何もせず終了する偽の Node。
 function createFixture(): {
   homeDir: string;
   nativeHostPath: string;
@@ -928,6 +1043,9 @@ function createFixture(): {
   return { homeDir, nativeHostPath, nodePath };
 }
 
+// 【補足】指定ブラウザーのユーザーデータディレクトリ（macOS は ~/Library/Application Support/...、
+// Linux は ~/.config/...）を作り、そのパスを返す。インストーラーは、このディレクトリが存在するブラウザーにだけ
+// マニフェストを書く（未インストールのブラウザーには書かない）。
 function createBrowserProfile(
   homeDir: string,
   platform: 'darwin' | 'linux',

@@ -13,7 +13,28 @@ import { parseSdkInputBlock } from '@qwen-code/core';
  *
  * 由 Framework 在 init 阶段创建并注入已启动的 ThreadManager；`run()` 打开会话、
  * 装配执行内核、接管输入输出并收尾。
+ *
+ * 日本語
+ * Pure headless（純粋な非対話モード）のセッション。`-p` による 1 回限りのプロンプトを実行し、text/json で出力する。
+ * ドキュメントで約束している `--input-format stream-json` による構造化入力と、
+ * `--output-format stream-json` によるフレーム出力にも対応する。
+ *
+ * Framework が init 段階で生成し、起動済みの ThreadManager を注入する。`run()` はセッションを開き、
+ * 実行カーネルを組み立て、入出力を引き受け、最後に後始末をする。
  */
+
+// 【補足】このファイルの役割: `qwen -p "..."` や `echo ... | qwen` のような非対話実行の本体。
+// 生成元は framework/headlessAppFramework.ts の createSession()、実行は startup/options/headless.ts の
+// `session.run()`。製品側は headless.ts 経由でこのクラスを継承し、protected メソッド
+// （validateCompatibility / decorateInitMessage / applyStartupModel 等）を上書きして独自処理を足せる。
+// 全体の流れ（run()）:
+//   1. 終了コードのリセットと引数の組み合わせチェック（initInput）
+//   2. セッションを開く（openSession: 再開情報の解決 → ThreadManager.open → worktree/モデル等の準備）
+//   3. text 入力なら 1 ターンだけ実行（runTextTurn）、stream-json 入力なら stdin の行ごとにターン実行
+//   4. 結果を出力形式（text / json / stream-json）に合わせて書き、終了コードを決める
+//   5. finally で権限チャネル・セッション・ThreadManager を閉じ、exitHeadlessMode() で終了
+// ターンの完了は「result 型メッセージ（または turnFailed イベント）を受け取ったとき」で判定し、
+// TurnWaiter（自前の Promise と resolve の組）で submitTurn() の呼び出し側に結果を返す。
 
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
@@ -86,6 +107,8 @@ import { createStartupModelApplier } from '../startup/applyStartupModel.js';
 import { ToolFailureLog } from './toolFailureLog.js';
 import { readPrintBackgroundWindDownPolicy } from './backgroundWindDownPolicy.js';
 
+// 【補足】コンストラクター引数。inheritedWorktreeRequest は、起動前段で既に決まった git worktree 作成要求を
+// 引き継ぐためのもの（無ければ --worktree 引数から作る）。
 export interface HeadlessSessionParams {
   readonly settings: LoadedSettings;
   readonly cliArgs: CliArgs;
@@ -96,12 +119,14 @@ export interface HeadlessSessionParams {
 
 type HeadlessResultMode = 'text' | 'json';
 
+// 【補足】1 ターン分の完了待ち。外部から resolve を呼べる Promise（いわゆる deferred）。
+// Java の CompletableFuture に相当する使い方をしている。
 type TurnWaiter = {
   promise: Promise<SDKMessage>;
   resolve: (message: SDKMessage) => void;
 };
 
-/** 纯 headless 对 /plan 的固定拒绝文案与退出语义。 */
+/** 纯 headless 对 /plan 的固定拒绝文案与退出语义。 （pure headless で /plan コマンドを拒否するときの固定文言と終了時の扱い） */
 const PLAN_MODE_UNAVAILABLE_MESSAGE =
   'Plan mode is not available in headless mode.';
 const PLAN_COMMAND_PATTERN = /^\/plan(\s|$)/;
@@ -110,7 +135,7 @@ function isPlanCommand(input: string): boolean {
   return PLAN_COMMAND_PATTERN.test(input.trim());
 }
 
-/** 落盘类错误：text 输出额外把原始错误打到 stderr。 */
+/** 落盘类错误：text 输出额外把原始错误打到 stderr。 （ディスク書き込み系のエラーコード。text 出力のときは元のエラーを追加で stderr にも出す） */
 const FILESYSTEM_ERROR_CODES = new Set([
   'EPERM',
   'EACCES',
@@ -134,6 +159,13 @@ function isFilesystemError(error: unknown): boolean {
 }
 
 export class HeadlessSession {
+  // 【補足】主なフィールド:
+  //   - outputFormat / resultMode: 出力形式。resultMode は stream-json 以外のときの最終結果の書き方（text か json）。
+  //   - streamJsonInput / streamJsonOutput: stream-json の入力・出力を使うか（出力はオブジェクトの有無で判定）。
+  //   - permissionChannel: `--permission-prompt-tool stdio` 時の stdin/stdout 権限チャネル。
+  //   - openedSessionId / host: ThreadManager.open() で得たセッション ID と、セッションに渡すホスト（イベント受信・逆方向リクエスト処理）。
+  //   - turnWaiter: 実行中ターンの完了待ち（同時に 1 つだけ）。
+  //   - pendingFork: --fork-session で作った複製履歴。初期化に失敗したら finish() で削除（ロールバック）する。
   private readonly toolFailureLog = new ToolFailureLog();
   protected readonly outputFormat: OutputFormat;
   private readonly resultMode: HeadlessResultMode;
@@ -157,6 +189,7 @@ export class HeadlessSession {
 
   constructor(private readonly params: HeadlessSessionParams) {
     this.manager = params.threadManager;
+    // 【補足】出力形式の優先順位: CLI 引数 --output-format → 設定 output.format → 既定 TEXT。
     this.outputFormat = (params.cliArgs.outputFormat ??
       (params.settings.merged.output as { format?: OutputFormat } | undefined)
         ?.format ??
@@ -180,6 +213,12 @@ export class HeadlessSession {
         : undefined;
   }
 
+  // 【補足】headless 実行のエントリーポイント。最後に exitHeadlessMode() でプロセスを終了するため、
+  // 正常時もこのメソッドから呼び出し元へは実質的に戻らない。
+  // try/catch/finally の役割:
+  //   - catch: 起動中断（HeadlessStartupAbort）と stream-json での予期しない失敗は、ここで result フレームを書いて吸収する。
+  //            それ以外（text 出力時のエラーや FatalError）は再 throw して入口側のエラー処理（stderr + 終了コード）に任せる。
+  //   - finally: 成否に関係なく権限チャネルと stdout エラーハンドラーを外し、セッションを閉じる。
   async run(): Promise<void> {
     resetHeadlessExitCode();
     this.validateCompatibility();
@@ -211,6 +250,10 @@ export class HeadlessSession {
       ) {
         // stream-json 的会话级意外失败以单帧 result 收尾；text 与 FatalError
         // 仍走入口的错误出口（stderr + 对应退出码）。
+        //
+        // 日本語
+        // stream-json でのセッション単位の予期しない失敗は、result フレーム 1 つで締めくくる。
+        // text 出力と FatalError は、従来どおり入口のエラー出口（stderr ＋ 対応する終了コード）を通す。
         this.renderSessionFailure(error);
       } else {
         throw error;
@@ -228,10 +271,11 @@ export class HeadlessSession {
     await exitHeadlessMode();
   }
 
-  /** 读取输入并校验只有 stream-json 输出才支持的选项；入口不再做特判。 */
+  /** 读取输入并校验只有 stream-json 输出才支持的选项；入口不再做特判。 （入力を読み込み、stream-json 出力でしか使えないオプションの組み合わせを検証する。入口側ではもう個別判定しない） */
   private async initInput(): Promise<void> {
     const streamJsonOutput = this.outputFormat === OutputFormat.STREAM_JSON;
     // 参数组合错误固定带 Error: 前缀与句号，退出码 1。
+    // 引数の組み合わせエラーは必ず「Error: 」接頭辞と末尾の句点を付け、終了コード 1 にする。
     if (this.streamJsonInput && !streamJsonOutput) {
       throw new FatalError(
         'Error: --input-format=stream-json requires output-format=stream-json.',
@@ -245,6 +289,7 @@ export class HeadlessSession {
       );
     }
     // 仅在 stream-json 输入输出同时开启时回显用户消息。
+    // ユーザーメッセージのエコーは、stream-json の入力と出力が両方有効なときだけ行う。
     if (
       this.params.cliArgs.replayUserMessages &&
       !(this.streamJsonInput && streamJsonOutput)
@@ -255,6 +300,8 @@ export class HeadlessSession {
       );
     }
     // hook 三帧由 StreamJsonOutput 转发。
+    // フックの 3 種のフレームは StreamJsonOutput が転送する。
+    // 【補足】直下の判定は --bare（セッション制御専用の最小モード【推測】）の組み合わせチェック。
     if (
       this.params.cliArgs.bare === true &&
       !(this.streamJsonInput && streamJsonOutput)
@@ -275,6 +322,8 @@ export class HeadlessSession {
     if (this.streamJsonInput) return;
 
     // stdio 权限工具下 stdin 属于控制通道，不能当 prompt 读。
+    // stdio 権限ツール使用時は stdin が制御チャネルになるので、プロンプトとして読んではならない。
+    // 【補足】TTY（端末）でない＝パイプやリダイレクトで入力が来ている場合だけ stdin を読む。
     if (
       !process.stdin.isTTY &&
       !isStdioPermissionPromptTool(this.params.cliArgs.permissionPromptTool)
@@ -283,7 +332,9 @@ export class HeadlessSession {
     }
   }
 
-  /** 文本输入由会话自己的 Config 组装：argv prompt + session agent 的 initialPrompt，再拼 stdin。 */
+  /** 文本输入由会话自己的 Config 组装：argv prompt + session agent 的 initialPrompt，再拼 stdin。 （テキスト入力はセッション自身の Config から組み立てる: 引数のプロンプト＋セッションエージェントの initialPrompt に、stdin を連結する） */
+  // 【補足】stdin とプロンプトの両方があれば「stdin の内容 → 空行 → プロンプト」の順に連結する。
+  // 例: `cat log.txt | qwen -p "要約して"` → ログ本文の後に指示が続く 1 つの入力になる。
   private composeTextInput(): string {
     const prompt = this.currentConfig().getEffectiveQuestion() ?? '';
     const stdin = this.stdinText;
@@ -298,7 +349,7 @@ export class HeadlessSession {
     return this.openedSessionId;
   }
 
-  /** 产品层读会话自己的 Config；它由 ThreadManager 从 argv 装配，不是入口 Config。 */
+  /** 产品层读会话自己的 Config；它由 ThreadManager 从 argv 装配，不是入口 Config。 （製品層はセッション自身の Config を読む。これは ThreadManager が argv から組み立てたもので、入口の Config ではない） */
   protected get settings(): LoadedSettings {
     return this.params.settings;
   }
@@ -307,6 +358,7 @@ export class HeadlessSession {
     return this.params.cliArgs;
   }
 
+  // 【補足】セッションごとの Config を返す。セッションを開く前に呼ぶと例外になる。
   protected currentConfig(): Config {
     const session = this.manager?.get(this.sessionId);
     if (!session) {
@@ -315,7 +367,7 @@ export class HeadlessSession {
     return session.requireConfig();
   }
 
-  /** `adoptProcessAuth` 消费的进程运行期选项。 */
+  /** `adoptProcessAuth` 消费的进程运行期选项。 （製品層の `adoptProcessAuth` が使う、プロセス実行時のオプション。現状は --proxy のみ） */
   protected get authRuntime(): { proxy?: string } {
     return {
       ...(this.params.cliArgs.proxy
@@ -324,6 +376,12 @@ export class HeadlessSession {
     };
   }
 
+  // 【補足】セッションを開いて実行可能な状態まで準備する。手順:
+  //   1. resolveHeadlessResume(): --continue / --resume / --fork-session の再開データを解決
+  //   2. fork した場合は pendingFork に記録（初期化前に失敗したら finish() で複製を消す）
+  //   3. ThreadManager.open(): セッション生成（再開データ・起動モード・バックグラウンド終了ポリシー等を渡す）
+  //   4. ホスト生成、再開 transcript の書き込み可否チェック、再開時の設定と worktree の復元
+  //   5. prepareHeadlessSession()（fast hooks）、起動モデルの適用、init フレーム用のモデル表示名の取得
   protected async openSession(): Promise<void> {
     const resumedSessionData = await resolveHeadlessResume({
       cliArgs: this.params.cliArgs,
@@ -347,6 +405,7 @@ export class HeadlessSession {
       };
     }
     // 恢复/续接沿用源会话身份；fork 沿用 builder 生成的 fork id（与旧入口一致）。
+    // 再開・継続では元セッションの ID を引き継ぐ。fork ではビルダーが生成した fork 用 ID を使う（旧入口と同じ）。
     const declaredSessionId =
       this.params.cliArgs.sessionId ?? resumedSessionData?.sessionId;
     try {
@@ -381,6 +440,10 @@ export class HeadlessSession {
           : {}),
         // headless 的 resume/fork 前置链（buildResumedSessionData）已把 fork 副本落盘；
         // Manager 只接收「已是 fork 产物」的事实，不重复 fork。
+        //
+        // 日本語
+        // headless の resume/fork 前処理（buildResumedSessionData）が fork の複製を既にディスクへ書き出している。
+        // Manager は「既に fork 済みの成果物である」という事実だけを受け取り、fork を重ねて行わない。
         forked: this.params.cliArgs.forkSession === true,
         startupMode: 'headless',
         backgroundWindDownPolicy: this.backgroundWindDownPolicy(),
@@ -389,11 +452,16 @@ export class HeadlessSession {
           : { phaseLog: new SessionPhaseLog(declaredSessionId) }),
       });
     } finally {
+      // 【補足】open の成否に関わらず、再開の試行（ロック等の資源を持つ【推測】）を終了させる。
       resumedSessionData?.resumeAttempt?.finish();
     }
     this.host = this.createThreadHost();
     // 在首个 append 前打开 resume transcript；不可写时在会话 init 之前失败。
     // 这里用一次 append 打开复刻该时序。
+    //
+    // 日本語
+    // 最初の追記（append）より前に再開対象の transcript を開き、書き込めなければセッションの init 前に失敗させる。
+    // ここでは追記モードで一度開くことで、その順序を再現している。
     await this.assertResumeTranscriptWritable(resumedSessionData?.sessionPath);
     await this.applyResumeAndWorktreeState(
       resumedSessionData,
@@ -408,7 +476,7 @@ export class HeadlessSession {
     await this.recordModelDisplayName();
   }
 
-  /** 本地入口在初始恢复完成后校正启动模型；产品子类自行决定认证后的时机。 */
+  /** 本地入口在初始恢复完成后校正启动模型；产品子类自行决定认证后的时机。 （ローカル入口では初期の再開処理が終わった後に起動モデル〔-m 指定〕を適用する。製品のサブクラスは認証後など適用時期を自分で決める） */
   protected async applyStartupModel(): Promise<void> {
     await createStartupModelApplier(this.cliArgs.model)(this.currentConfig());
   }
@@ -416,6 +484,11 @@ export class HeadlessSession {
   /**
    * init 帧的 model 用展示名：会话快照只带内部 key，装配期查成展示名；
    * 查询失败或自定义 provider 模型保留内部 key。
+   *
+   * 日本語
+   * init フレームの model には表示名を使う。セッションのスナップショットは内部キーしか持たないので、
+   * 組み立て段階で表示名を引いておく。取得に失敗した場合や独自プロバイダーのモデルは内部キーのままにする。
+   * 【補足】stream-json 出力でなければ init フレームを出さないので何もしない。失敗はデバッグログのみで握りつぶす。
    */
   private async recordModelDisplayName(): Promise<void> {
     const output = this.streamJsonOutput;
@@ -438,6 +511,10 @@ export class HeadlessSession {
 
   /**
    * 恢复会话的 transcript 是否可追加；不可写时在 init 帧与任何 turn 之前抛出。
+   *
+   * 日本語
+   * 再開するセッションの transcript に追記できるかを確認する。書き込めなければ、init フレームやターンより前に例外を投げる。
+   * 【補足】セッションの永続化が無効なら書き込まないのでチェック不要。open(path, 'a') は追記モードで開くだけで内容は変えない。
    */
   private async assertResumeTranscriptWritable(
     filePath: string | undefined,
@@ -448,6 +525,7 @@ export class HeadlessSession {
     await handle.close();
   }
 
+  // 【補足】git worktree の作成要求を決める。親から引き継いだ要求を優先し、無ければ --worktree <name> から作る。
   private resolveWorktreeStartupRequest(): WorktreeStartupRequest | undefined {
     if (this.params.inheritedWorktreeRequest) {
       return this.params.inheritedWorktreeRequest;
@@ -461,6 +539,7 @@ export class HeadlessSession {
     };
   }
 
+  // 【補足】再開データに含まれる実行時設定（モデル等）を Config に戻し、必要なら worktree の状態を復元・作成する。
   private async applyResumeAndWorktreeState(
     resumed: SessionResumeData | undefined,
     worktreeStartupRequest: WorktreeStartupRequest | undefined,
@@ -474,6 +553,7 @@ export class HeadlessSession {
       return;
     }
     // transcript writer 与 runtime binding 由 runner 建立；worktree 恢复需要它们。
+    // transcript の書き込み器とランタイムの紐付けは runner（クエリ実行器）が作る。worktree の復元にはそれらが必要。
     await session.getQueryRunner();
     if (resumed) {
       await applyResumeWorktreeState(
@@ -489,7 +569,9 @@ export class HeadlessSession {
     }
   }
 
-  /** 进程内 initialize：没有 wire 握手，直接完成会话装配。 */
+  /** 进程内 initialize：没有 wire 握手，直接完成会话装配。 （プロセス内での initialize。通信上のハンドシェイクは無く、直接セッションの組み立てを完了させる） */
+  // 【補足】初期化に成功したら --name のタイトルを保存し、pendingFork を消す（以後は fork を残す＝ロールバックしない）。
+  // stream-json 出力の init フレームはこの初期化の中でセッションスナップショットとして発行される【推測】。
   private async initializeSession(): Promise<void> {
     const session = this.manager.requireSession(this.sessionId);
     const result = await this.manager.initialize(
@@ -524,6 +606,11 @@ export class HeadlessSession {
     return { signal, host: this.host };
   }
 
+  // 【補足】後始末。1 回だけ実行される（finished フラグ）。
+  //   1. セッションを閉じる → 2. ThreadManager を停止（書き込み器の書き出し完了＝writersDrained）
+  //   3. 初期化前に終わった fork があれば、その複製ファイルを削除してロールバックする。
+  //      ただし停止が不完全で書き込み中の可能性があるときは、壊さないよう削除せず残す。
+  // 各段階の失敗は警告ログだけにして、後続の後始末を続ける。
   protected async finish(): Promise<void> {
     if (this.finished) return;
     this.finished = true;
@@ -587,6 +674,8 @@ export class HeadlessSession {
     return readPrintBackgroundWindDownPolicy();
   }
 
+  // 【補足】stdio 権限チャネルを開始する。stdin を直接渡さず PassThrough に pipe するのは、
+  // チャネル側の readline が stdin を独占・終了させないよう間に緩衝を挟むため【推測】。
   private startPermissionConnection(): void {
     const input = new PassThrough();
     if (!process.stdin.readableEnded) {
@@ -599,7 +688,13 @@ export class HeadlessSession {
     );
   }
 
-  /** Framework 用它把 Manager 的 createHost 接到会话上。 */
+  /** Framework 用它把 Manager 的 createHost 接到会话上。 （Framework はこれを使って Manager の createHost をセッションに接続する。headlessAppFramework.ts の provideHost から呼ばれる） */
+  // 【補足】ThreadHost はセッション（エージェント実行側）からホスト（このクラス）への窓口で、2 つの役割を持つ:
+  //   - events.emit: セッションからのイベント受信。ツール失敗ログ・stream-json 出力に流し、
+  //     result メッセージや turnFailed でターン完了（resolveTurn）とする。
+  //   - requests: セッションからホストへの逆方向リクエスト。権限確認（canUseTool）以外の
+  //     elicit・フックコールバック・SDK MCP 等は headless では使えないので、キャンセルや例外を返す。
+  // 一度作ったら同じインスタンスを返す（キャッシュ）。
   createThreadHost(): ThreadHost {
     if (this.host) return this.host;
     const permissionPromptTool = this.params.cliArgs.permissionPromptTool;
@@ -620,6 +715,10 @@ export class HeadlessSession {
         if (event.kind === 'turnFailed') {
           // text 输出对落盘失败是双通道：stdout 出合成 result，stderr 另打一条
           // critical error；json / stream-json 只有 result。
+          //
+          // 日本語
+          // text 出力ではディスク書き込み失敗を 2 経路で伝える: stdout には合成した result、stderr には別途
+          // critical error を出す。json / stream-json では result だけを出す。
           if (
             this.streamJsonOutput === undefined &&
             this.resultMode === 'text' &&
@@ -639,6 +738,12 @@ export class HeadlessSession {
     const requests: ThreadHostRequests = {
       // 没有提示工具时不给回调：会话按「没人可问」走 hook-only 串行裁决，而不是拿到
       // 一个立刻 deny 的回调，把 PermissionRequest hook 的 allow 裁决抢掉。
+      //
+      // 日本語
+      // 権限確認ツールが無いときはコールバックを渡さない（undefined）。そうするとセッションは「問い合わせ先が無い」
+      // ものとして、フックだけで順に判定する。即座に deny するコールバックを渡してしまうと、
+      // PermissionRequest フックが出した allow 判定を横取りして潰してしまうため。
+      // 【補足】3 通り: 名前付きツール → createNamedToolAskHandler、stdio → 制御チャネル経由、それ以外 → undefined。
       canUseTool: namedPermissionPromptTool
         ? createNamedToolAskHandler({
             getConfig: () => this.currentConfig(),
@@ -661,6 +766,7 @@ export class HeadlessSession {
       },
       resolveSessionArtifacts: async () => null,
       // 内核原始错误：text 输出对落盘失败额外打 stderr critical error。
+      // カーネル（実行エンジン）が報告する元のエラー。text 出力でディスク書き込み失敗なら、stderr に critical error を追加で出す。
       reportQueryError: (error) => {
         if (
           this.streamJsonOutput === undefined &&
@@ -680,6 +786,7 @@ export class HeadlessSession {
     return this.host;
   }
 
+  // 【補足】stdio 権限チャネルで問い合わせ、応答に権限ルール更新があれば Config に反映してから判定を返す。
   private async askOverControlChannel(
     request: ThreadCanUseToolRequest,
     options?: ThreadReverseRequestOptions,
@@ -701,6 +808,11 @@ export class HeadlessSession {
   /**
    * 文本输入的一轮：空 prompt 只记运行日志、stderr 保持干净、退出码 42；
    * /plan 按固定文案拒绝。
+   *
+   * 日本語
+   * テキスト入力での 1 ターン。プロンプトが空なら運用ログに記録するだけで stderr は汚さず、終了コード 42 にする。
+   * /plan は固定文言で拒否する。
+   * 【補足】42 は ExitCodes.FATAL_INPUT_ERROR の値。通常は initializeSession → submitTurn → renderResult の順。
    */
   private async runTextTurn(): Promise<void> {
     const prompt = this.composeTextInput();
@@ -720,6 +832,7 @@ export class HeadlessSession {
     this.renderResult(result);
   }
 
+  // 【補足】/plan（計画モード）は対話的な承認が必要なため headless では使えない。エラー結果（error_code 500）を出す。
   private emitPlanRejection(): void {
     const failure = buildErrorResultMessage(this.sessionId, {
       errors: [PLAN_MODE_UNAVAILABLE_MESSAGE],
@@ -733,6 +846,9 @@ export class HeadlessSession {
     this.renderResult(failure);
   }
 
+  // 【補足】stream-json 入力: stdin を 1 行ずつ非同期に読み（for await ... of で readline を反復）、
+  // type: 'user' の行ごとに 1 ターン実行する。前のターンの完了を待ってから次の行を処理するので、ターンは直列に進む。
+  // stdin が閉じる（EOF）とループを抜ける。
   private async runStreamJsonInput(): Promise<void> {
     const reader = createInterface({
       input: process.stdin,
@@ -750,13 +866,17 @@ export class HeadlessSession {
           line.length,
         );
         // 坏帧：已发出唯一失败结果，停止读取。
+        // 壊れたフレーム: 唯一の失敗結果を既に出したので、読み取りを止める。
         if (parsed === undefined) return;
         // 非 user 类型静默跳过（不报错、不建会话）。
+        // user 以外の type は黙って読み飛ばす（エラーにせず、セッション初期化もしない）。
         if (parsed === null || parsed['type'] !== 'user') continue;
         const prompt = this.tryParseUserPrompt(parsed);
         // 缺 content：同样静默跳过。
+        // content が無い場合も同様に黙って読み飛ばす。
         if (prompt === undefined || prompt.length === 0) continue;
         // init 延迟到第一条有效用户消息之前，空输入/坏帧不会先发 init。
+        // init は最初の有効なユーザーメッセージの直前まで遅らせる。空入力や壊れたフレームだけなら init は出ない。
         if (!initialized) {
           await this.initializeSession();
           initialized = true;
@@ -774,6 +894,11 @@ export class HeadlessSession {
 
   /**
    * 坏帧以单帧 result（`API Error: invalid_stream_json…`）收尾，rc=1，不先发 init。
+   *
+   * 日本語
+   * 壊れたフレームは result フレーム 1 つ（`API Error: invalid_stream_json…`）で締めくくり、終了コード 1 とする。init は先に出さない。
+   * 【補足】戻り値の 3 状態: オブジェクト＝解析成功、null＝JSON だがオブジェクトでない（読み飛ばし）、
+   * undefined＝JSON として不正（失敗結果を出力済み、読み取り終了）。
    */
   private tryParseStreamJsonLine(
     line: string,
@@ -807,6 +932,9 @@ export class HeadlessSession {
     this.renderResult(failure);
   }
 
+  // 【補足】user フレームの message.content からプロンプトを取り出す。文字列ならそのまま、
+  // 配列なら各要素を入力ブロック（テキスト・画像等）に変換する。不正なブロックは FatalInputError。
+  // 空テキストだけの配列や content 無しは undefined（呼び出し側で読み飛ばす）。
   private tryParseUserPrompt(
     message: Record<string, unknown>,
   ): string | ThreadUserMessage['message']['content'] | undefined {
@@ -834,6 +962,8 @@ export class HeadlessSession {
     return undefined;
   }
 
+  // 【補足】ターンの完了待ちを作る。`let resolve!:` の `!` は確定代入アサーションで、
+  // 「Promise のコンストラクター内で必ず代入される」ことをコンパイラーに伝えている。
   private beginTurn(): TurnWaiter {
     if (this.turnWaiter) {
       throw new Error('A headless turn is already in progress.');
@@ -847,6 +977,7 @@ export class HeadlessSession {
     return waiter;
   }
 
+  // 【補足】ターンを完了させる。events.emit の result / turnFailed から呼ばれ、submitTurn() の待ちを解く。
   private resolveTurn(message: SDKMessage): void {
     this.toolFailureLog.clearTurn();
     const waiter = this.turnWaiter;
@@ -854,6 +985,8 @@ export class HeadlessSession {
     waiter?.resolve(message);
   }
 
+  // 【補足】ユーザーメッセージを組み立てて ThreadManager に送信し、ターン完了（result）まで待つ。
+  // submitMessage() 自体は受付で戻るので、結果は beginTurn() で作った Promise で受け取る。
   private async submitTurn(
     prompt: string | ThreadUserMessage['message']['content'],
   ): Promise<SDKMessage> {
@@ -884,6 +1017,8 @@ export class HeadlessSession {
     return waiter.promise;
   }
 
+  // 【補足】最終結果の出力。stream-json では result フレームは events 経由で既に出ているので終了コードだけ設定する。
+  // json なら result を JSON 1 行で、text なら結果本文を writeHeadlessTextResult() で出す（終了コードもそちらで設定）。
   private renderResult(result: SDKMessage): void {
     if (this.streamJsonOutput) {
       setStreamJsonResultExitCode(result);
@@ -905,6 +1040,11 @@ export class HeadlessSession {
    * 启动失败（如非法 -m）的终态结果：三种输出格式都要让消费者拿到 result 帧与
    * rc=1，不能只留 stderr / 空 stdout。stream-json 的帧出口不经 renderResult，
    * 这里显式写一帧。
+   *
+   * 日本語
+   * 起動失敗（例: 不正な -m）の最終結果。3 種の出力形式のいずれでも、利用側が result フレームと終了コード 1 を
+   * 受け取れるようにし、stderr だけ・stdout が空のままにはしない。stream-json のフレーム出力は renderResult を
+   * 通らないので、ここで明示的に 1 フレーム書く。
    */
   private renderStartupFailure(error: unknown): void {
     const failure = buildTurnFailureResult(
@@ -929,6 +1069,11 @@ export class HeadlessSession {
   /**
    * stream-json 的会话级失败终态：单帧 result，错误文案走旧映射（EPERM 等映射成
    * 权限提示），`error_code` 取结构化错误码。不补 init/artifacts/hook 帧。
+   *
+   * 日本語
+   * stream-json でのセッション単位の失敗の最終状態: result フレーム 1 つを出す。エラー文言は旧来の対応付けを使い
+   * （EPERM などは権限に関する案内文に変換）、`error_code` には構造化されたエラーコードを入れる。
+   * init/artifacts/hook フレームを後から補うことはしない。
    */
   private renderSessionFailure(error: unknown): void {
     const failure = buildErrorResultMessage(this.sessionId, {
@@ -940,6 +1085,9 @@ export class HeadlessSession {
     setStreamJsonResultExitCode(failure);
   }
 
+  // 【補足】stdout への書き込みエラー（例: `qwen -p ... | head` で読み手が先に終了し EPIPE になる）を処理する。
+  // 未処理の 'error' イベントはプロセスを落とすため、ハンドラーを登録して警告ログに留め、終了コードを 0 にし、
+  // 権限チャネルも閉じる（応答を書けない以上、問い合わせを続けられないため）。
   private installStdoutErrorHandler(): void {
     const handler = (error: Error) => {
       runLogger.warn('[headless] stdout stream failed', {

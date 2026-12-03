@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./managed-session-authority.ts の LocalManagedSessionAuthority
+// （Managed Session の「意味上の権威」= ジャーナルを検証しながら書き込み・再構築するクラス）の
+// 中核機能を、実ファイルの JSONL トランスクリプトと書き込みリース（SessionWriterLease）を使って
+// 検証するテスト。describe ブロックごとの主題:
+// - 基本: ヘッダー書き込み、入力受付、冪等な command id、コミットマーカーの連鎖、ページ読み
+// - activation fences: Harness 実行権（activation）のエポックによるフェンシングと更新（renewal）の競合
+// - log integrity / scan strictness: 壊れた・改ざんされたログを開かない（fail closed）
+// - serialisation: 並行トランザクションの直列化
+// - uncommitted tail recovery / first transaction recovery: クラッシュで残った未コミット末尾の回復
+// - engine ownership / write barrier at rest: 旧形式（legacy）操作との排他、封印（seal）の引き継ぎ
+// - checkpoints: Harness チェックポイントのコミット・復元・実行許可判定と、書き込み時の本体検証
+// - assertManagedSessionRestoreBundle: 復元バンドルの組み合わせ検証
+// ドメイン別のテスト（hook / team / extension 等）は managed-session-authority.*.test.ts に分かれている。
+
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -40,6 +54,8 @@ import {
 } from './managed-session-records.js';
 import type { ManagedSessionJournalHandle } from './managed-session-storage.js';
 
+// 【補足】DIGEST: テスト用の SHA-256 風ダイジェスト（16 進 64 桁）。実際の内容とは無関係なダミー。
+// temporaryDirectories: 作成した一時ディレクトリ。afterEach でまとめて削除する。
 const DIGEST = 'b'.repeat(64);
 const temporaryDirectories = new Set<string>();
 
@@ -50,6 +66,8 @@ afterEach(async () => {
   temporaryDirectories.clear();
 });
 
+// 【補足】ダミーの永続リソース参照（DurableRef）を作る。多くのテストでは参照先の実体を
+// 検証しない経路を通るので、kind だけ変えた固定値で足りる。
 function ref(kind = 'managed-test'): ManagedSessionDurableRef {
   return {
     resourceId: 'res-1',
@@ -66,6 +84,8 @@ interface Fixture {
   sessionId: string;
 }
 
+// 【補足】一時ディレクトリにランタイム基準ディレクトリとプロジェクトを作り、実際のワークスペースと
+// 同じ配置（<projectDir>/chats/<sessionId>.jsonl）のトランスクリプトパスを用意する。
 async function createFixture(sessionId = 'managed-session'): Promise<Fixture> {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), 'qwen-managed-authority-'),
@@ -77,7 +97,11 @@ async function createFixture(sessionId = 'managed-session'): Promise<Fixture> {
   await fs.mkdir(runtimeBaseDir, { recursive: true });
   /* Sealing records the transcript path relative to the runtime base
      directory, so the transcript has to live under it, as it does in a real
-     workspace. */
+     workspace.
+
+     日本語
+     封印（sealing）はトランスクリプトのパスをランタイム基準ディレクトリからの相対パスで
+     記録するため、実際のワークスペースと同じくトランスクリプトはその配下に置く必要がある。 */
   const transcriptPath = path.join(
     new Storage(projectRoot, runtimeBaseDir).getProjectDir(),
     'chats',
@@ -100,6 +124,12 @@ interface OpenedAuthority {
   release(): Promise<void>;
 }
 
+// 【補足】書き込みリース（SessionWriterLease、同時に 1 人だけが書けるようにするロック）を取得し、
+// それを使うジャーナルストアで authority を開く。
+// - create を省略/true: 空のトランスクリプトなら定義・ルートスナップショット参照付きで新規作成
+// - create: false: 既存ログを読み直すだけ（コールドリオープン = プロセス再起動後の復元を模擬）
+// open が失敗した場合はリースを解放してから例外を再送出する（ロックの取りこぼし防止）。
+// 戻り値の release() でリースを解放する。
 async function openAuthority(
   fixture: Fixture,
   options: { create?: boolean } = {},
@@ -135,6 +165,9 @@ async function openAuthority(
   }
 }
 
+// 【補足】authority へ渡すコマンド（操作名・冪等性キー commandId・対象 Session・内容ダイジェスト）。
+// 同じ commandId + 同じ contentDigest の再送はリプレイ、内容が違えば衝突として扱われる。
+// inputRequest は submitInput で受け付ける入力 1 件の標準形。
 function inputCommand(
   fixture: Fixture,
   overrides: Partial<ManagedSessionCommand> = {},
@@ -158,6 +191,10 @@ const inputRequest = {
   wakeReason: 'input',
 };
 
+// 【補足】以下はトランスクリプトを直接読むヘルパー: readLines = 空行を除く生の行、
+// readRecords = 各行の JSON、readBodies = managedSession プロパティ（Managed Session の
+// ヘッダー/イベント/コミットマーカー本体）だけを抽出したもの、indexOfSubtype = 指定 subtype の
+// 最初の行番号、rewrite = 行配列でファイルを上書き（改ざん・破損の模擬に使う）。
 async function readLines(fixture: Fixture): Promise<string[]> {
   const text = await fs.readFile(fixture.transcriptPath, 'utf8');
   return text.split('\n').filter((line) => line !== '');
@@ -192,6 +229,9 @@ async function rewrite(fixture: Fixture, lines: string[]): Promise<void> {
 }
 
 describe('managed session authority', () => {
+  // 【補足】新規作成時のログ構造を確認する: 実行エンジン記録 → ヘッダー → イベント 2 件
+  // （input.accepted と wake.requested）→ コミットマーカー。Harness（モデル実行側）が
+  // 動いていなくても入力は受け付けられ、sequence 1〜2 が 1 トランザクションでコミットされる。
   it('writes a header once and accepts input without a live harness', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -220,6 +260,9 @@ describe('managed session authority', () => {
     ).toBe(true);
   });
 
+  // 【補足】入力受付と「起こしてほしい」意図（wake.requested）が同じコミットマーカー
+  // （eventCount=2）にまとまること、最初のマーカーは直前マーカーのダイジェストが null であることを確認。
+  // 別トランザクションだとクラッシュ時に「入力はあるのに誰も起こされない」状態になりうる。
   it('persists the input and the wake intent in one transaction', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -235,6 +278,9 @@ describe('managed session authority', () => {
     expect(bodies[3]['previousCommitDigest']).toBeNull();
   });
 
+  // 【補足】同じオブジェクトを a/b の両方から参照する構造を 28 段重ねると、オブジェクト数は少ないが
+  // JSON 化すると 2^28 通りの経路に展開される（「共有参照による爆発」）。これを検証段階で
+  // ManagedSessionRecordError として拒否し、ファイルに 1 バイトも書かないことを確認する。
   it('refuses a shared-reference expansion before any byte is written', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -249,6 +295,11 @@ describe('managed session authority', () => {
     // refused during validation, or commit() stringifies every path and
     // the rejection surfaces as tens of seconds of blocked event loop
     // plus an untyped RangeError instead.
+    //
+    // 日本語
+    // 29 個の異なるオブジェクトが約 2^28 通りの経路を持つ: この展開は検証の段階で拒否しなければ
+    // ならない。さもないと commit() がすべての経路を文字列化し、拒否が数十秒のイベントループ停止と
+    // 型の無い RangeError という形で表面化してしまう。
     await expect(
       opened.authority.appendExecution(
         inputCommand(fixture, {
@@ -280,6 +331,8 @@ describe('managed session authority', () => {
     await opened.release();
   });
 
+  // 【補足】一度閉じて create: false で開き直す（コールドリオープン）と、コミット済みのイベントが
+  // 復元され、ヘッダーは重複して書かれない（1 行だけ）ことを確認する。
   it('reads the committed prefix back from a cold reopen', async () => {
     const fixture = await createFixture();
     const first = await openAuthority(fixture);
@@ -302,6 +355,8 @@ describe('managed session authority', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】同じ commandId の再送は新しく書き込まず、最初の受領情報（transactionId 等）を
+  // replayed: true で返す（冪等性）。ログ行数が 5 のまま増えないことで確認している。
   it('returns the original receipt for a repeated command id', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -321,6 +376,7 @@ describe('managed session authority', () => {
     expect(await readLines(fixture)).toHaveLength(5);
   });
 
+  // 【補足】冪等性がプロセス再起動をまたいでも保たれる（commandId の索引がログから再構築される）ことを確認。
   it('survives a repeated command id across a cold reopen', async () => {
     const fixture = await createFixture();
     const first = await openAuthority(fixture);
@@ -342,6 +398,7 @@ describe('managed session authority', () => {
     expect(await readLines(fixture)).toHaveLength(5);
   });
 
+  // 【補足】同じ commandId で contentDigest が異なれば ManagedSessionConflictError（ID の使い回しは不可）。
   it('rejects the same command id carrying different content', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -356,6 +413,8 @@ describe('managed session authority', () => {
     expect(await readLines(fixture)).toHaveLength(5);
   });
 
+  // 【補足】sessionKey（テナント・ワークスペース・Session）が一致しないコマンドは拒否され、
+  // ログはヘッダーまでの 2 行のまま（別ワークスペースへの誤書き込み防止）。
   it('rejects a command for another workspace', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -371,6 +430,8 @@ describe('managed session authority', () => {
     expect(await readLines(fixture)).toHaveLength(2);
   });
 
+  // 【補足】expectedSequence は楽観的並行性制御（optimistic concurrency）。呼び出し側が想定する
+  // コミット済み sequence と実際（2）が違えば拒否する。
   it('rejects a stale expectedSequence', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -384,6 +445,8 @@ describe('managed session authority', () => {
     await opened.release();
   });
 
+  // 【補足】各コミットマーカーは直前のマーカーのダイジェスト（previousCommitDigest）を持ち、
+  // ハッシュチェーンになる（途中の改ざん・欠落を検出できる）。2 つ目は sequence 3 から始まる。
   it('chains each commit marker to the previous one', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -403,6 +466,8 @@ describe('managed session authority', () => {
     expect(markers[1]['firstSequence']).toBe(3);
   });
 
+  // 【補足】readEvents のページング: limit 件ずつ読み、afterSequence（カーソル）で続きから読める。
+  // limit が 0 以下ならエラー。
   it('bounds a page read and continues from the cursor', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -426,7 +491,13 @@ describe('managed session authority', () => {
   });
 });
 
+// 【補足】activation（アクティベーション）= ある Worker が Session の Harness を実行する権利。
+// activationId と epoch（世代番号）で識別され、phase が active → released/revoked と遷移する。
+// Harness からの書き込み（model.attempt など）は、現在コミット済みの activation を提示した
+// ものだけが受理される（古い Worker の書き込みを弾くフェンシング）。
 describe('managed session authority activation fences', () => {
+  // 【補足】activation.changed イベントを組み立てる。released/revoked（閉じた状態）のときだけ
+  // boundaryRef（終了時点の境界情報への参照）を持つ。
   function activationEvent(
     fixture: Fixture,
     options: {
@@ -463,6 +534,8 @@ describe('managed session authority activation fences', () => {
     };
   }
 
+  // 【補足】Harness が書く代表的なイベント（モデル呼び出し試行の開始）。subject に
+  // どの activation として書いたかを持ち、フェンス検査の対象になる。
   function modelAttempt(
     fixture: Fixture,
     sequence: number,
@@ -492,6 +565,9 @@ describe('managed session authority activation fences', () => {
     };
   }
 
+  // 【補足】入力を受け付けた後、coordinator（調停役）として act-1 / epoch 1 の activation を
+  // active でコミットした状態の authority を返す。holds() は「この activation を保持している
+  // Harness」としての書き込み主体（actor）を作る。`as const` でリテラル型を保つ。
   async function withActivation(fixture: Fixture): Promise<OpenedAuthority> {
     const opened = await openAuthority(fixture);
     await opened.authority.submitInput(inputCommand(fixture), inputRequest);
@@ -516,6 +592,8 @@ describe('managed session authority activation fences', () => {
   const holds = (activationId: string, epoch: number) =>
     ({ class: 'harness', activation: { activationId, epoch } }) as const;
 
+  // 【補足】コミットされた activation の状態（ID・epoch・Worker・phase・有効期限・更新回数 renewalSeq・
+  // インストール本体の参照）が currentActivation として見えることを確認する。
   it('tracks the committed activation', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -531,6 +609,7 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】同じ activation 状態がコールドリオープン後にログから復元されることを確認する。
   it('recovers the committed activation from a cold reopen', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -549,6 +628,7 @@ describe('managed session authority activation fences', () => {
     await reopened.release();
   });
 
+  // 【補足】activation が 1 つもコミットされていない Session には、Harness は何も書けない。
   it('refuses a harness append when no activation is committed', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -566,6 +646,7 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】現在コミット済みの activation（act-1/1）を提示した Harness の書き込みは受理される。
   it('accepts an append from the committed activation', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -582,6 +663,8 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】新しい activation（act-2/epoch 2）がコミットされた後は、古い act-1 を保持する
+  // Harness（取って代わられた Worker）の書き込みは拒否される（スプリットブレイン防止）。
   it('refuses an append from a superseded activation', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -613,6 +696,7 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】activation が released（解放済み）になった後は、同じ activation でも書き込めない。
   it('refuses an append once the activation is released', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -644,6 +728,8 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】epoch は authority が順番に割り当てる値（現在 1 なら次は 2）。飛び番の epoch で
+  // 新 activation を主張したり、既存 activation の epoch を書き換えたりする操作は拒否される。
   it('refuses an epoch the authority would not assign', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -684,6 +770,8 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】書き込み主体（actor）が保持する activation と、イベントの subject に書かれた
+  // activation が食い違う場合は拒否（他人の名義での書き込み防止）。
   it('refuses a harness append whose subject names another activation', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -700,6 +788,7 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】Harness クラスの actor が activation を提示しない場合も拒否される。
   it('requires a harness to present the activation it holds', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -716,6 +805,7 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】拒否された書き込みはログに 1 行も残さない（トランザクションの原子性）。
   it('leaves no partial records behind a rejected append', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);

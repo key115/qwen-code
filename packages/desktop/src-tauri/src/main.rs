@@ -1091,6 +1091,8 @@ mod tests {
     use std::sync::Mutex;
     use url::Url;
 
+    // 【補足】起動画面に表示するワークスペースは、起動を試みているものが保存済みより優先されることを検証する
+    // （起動失敗時に、失敗したワークスペースではなく古い保存値を表示してしまわないため）。
     #[test]
     fn bootstrap_prefers_the_workspace_being_started() {
         let attempted = PathBuf::from("/tmp/attempted");
@@ -1110,11 +1112,13 @@ mod tests {
         assert_eq!(bootstrap_workspace(None, None), None);
     }
 
+    // 【補足】macOS 専用。(1) Dock 再表示の判定 should_restore_main_window の全 8 通りの組み合わせと、
+    // (2) 隠す予約をキャンセルした後は古い世代の予約が実行されず、新しい世代の予約だけが消費されることを検証する。
     #[cfg(target_os = "macos")]
     #[test]
     fn fullscreen_hide_lifecycle_state() {
         // has_visible, main_needs_restore, FULLSCREEN_PENDING → expected
-        // has_visible、main_needs_restore、FULLSCREEN_PENDING → 期待値
+        // has_visible、main_needs_restore、FULLSCREEN_PENDING → 期待する結果
         let cases: &[(bool, bool, bool, bool)] = &[
             (true, false, false, false),
             (true, false, true, true),
@@ -1149,23 +1153,26 @@ mod tests {
         assert!(take_pending_fullscreen_hide(second_hide));
     }
 
+    // 【補足】is_same_origin が、パスが違っても同じホスト・ポートなら同一、ポートやホストが違えば別オリジンと判定することを検証する。
     #[test]
     fn allows_only_the_daemon_origin_in_the_main_window() {
-        let origin = Url::parse("http://127.0.0.1:49152/").expect("origin");
+        let origin = Url::parse("http://127.0.0.1:49152/").expect("origin"); // 【補足】デーモンのオリジン
         assert!(is_same_origin(
-            &Url::parse("http://127.0.0.1:49152/session/123").expect("same origin"),
+            &Url::parse("http://127.0.0.1:49152/session/123").expect("same origin"), // 【補足】パス違いは同一
             &origin,
         ));
         assert!(!is_same_origin(
-            &Url::parse("http://127.0.0.1:49153/").expect("different port"),
+            &Url::parse("http://127.0.0.1:49153/").expect("different port"), // 【補足】ポート違いは別
             &origin,
         ));
         assert!(!is_same_origin(
-            &Url::parse("https://example.com/").expect("external"),
+            &Url::parse("https://example.com/").expect("external"), // 【補足】外部サイトは別
             &origin,
         ));
     }
 
+    // 【補足】既定ワークスペースが <home>/Documents/Qwen になり、作成が冪等（2 回目もエラーにならない）であることを
+    // 一時ディレクトリで検証する。
     #[test]
     fn creates_and_reuses_the_default_workspace() {
         let home = std::env::temp_dir().join(format!(
@@ -1183,6 +1190,8 @@ mod tests {
         fs::remove_dir_all(home).expect("cleanup");
     }
 
+    // 【補足】Documents が通常ファイルでディレクトリを作れない場合に、ensure_workspace_dir がエラーを返す
+    // （パニックや無視をしない）ことを検証する。
     #[test]
     fn reports_an_uncreatable_default_workspace() {
         let home = std::env::temp_dir().join(format!(
@@ -1198,12 +1207,14 @@ mod tests {
         fs::remove_dir_all(home).expect("cleanup");
     }
 
+    // 【補足】QWEN_DEFAULT_WORKSPACE_DIR が未設定・空文字なら上書きなしとして扱うことを検証する（Electron 版の || と同じ挙動）。
     #[test]
     fn treats_an_unset_or_empty_workspace_override_as_absent() {
         assert_eq!(default_workspace_override_dir(None), None);
         assert_eq!(default_workspace_override_dir(Some(OsString::new())), None);
     }
 
+    // 【補足】空でない上書き値は加工せずそのままのパスとして使うことを検証する。
     #[test]
     fn uses_a_non_empty_workspace_override_verbatim() {
         let custom = PathBuf::from("/tmp/qwen-custom-workspace");
@@ -1213,6 +1224,7 @@ mod tests {
         );
     }
 
+    // 【補足】上書き先が指定されたら、そこにワークスペースを作り、~/Documents には何も作らないことを検証する。
     #[test]
     fn honors_the_default_workspace_directory_override() {
         let home = std::env::temp_dir().join(format!(
@@ -1237,6 +1249,7 @@ mod tests {
         fs::remove_dir_all(custom).expect("cleanup override");
     }
 
+    // 【補足】QWEN_DESKTOP_DISABLE_UPDATES は "1" のときだけ更新確認を止めることを検証する。
     #[test]
     fn disables_updates_only_on_explicit_opt_out() {
         assert!(!updates_disabled_value(None));
@@ -1245,55 +1258,60 @@ mod tests {
         assert!(updates_disabled_value(Some(OsStr::new("1"))));
     }
 
+    // 【補足】起動画面 URL の判定が OS ごとに正しいこと（http://tauri.localhost は Windows でだけ起動画面扱い）を検証する。
     #[test]
     fn allows_platform_bootstrap_origins() {
         assert!(is_bootstrap_url(
-            &Url::parse("tauri://localhost/").expect("tauri bootstrap")
+            &Url::parse("tauri://localhost/").expect("tauri bootstrap") // 【補足】全 OS で起動画面
         ));
         if cfg!(target_os = "windows") {
             assert!(is_bootstrap_url(
-                &Url::parse("http://tauri.localhost/").expect("windows bootstrap")
+                &Url::parse("http://tauri.localhost/").expect("windows bootstrap") // 【補足】Windows では起動画面
             ));
         } else {
             assert!(!is_bootstrap_url(
-                &Url::parse("http://tauri.localhost/").expect("not a bootstrap origin")
+                &Url::parse("http://tauri.localhost/").expect("not a bootstrap origin") // 【補足】他 OS では対象外
             ));
         }
     }
 
+    // 【補足】復旧時に戻る BOOTSTRAP_URL が、ビルド対象 OS に合った値になっていることを検証する。
     #[test]
     fn recovery_uses_the_platform_bootstrap_origin() {
         let expected = if cfg!(windows) {
-            "http://tauri.localhost"
+            "http://tauri.localhost" // 【補足】Windows の期待値
         } else {
-            "tauri://localhost"
+            "tauri://localhost" // 【補足】それ以外の期待値
         };
         assert_eq!(BOOTSTRAP_URL, expected);
     }
 
+    // 【補足】0.0.0.0 のようなループバック以外のアドレスをデーモンのオリジンとして受け入れないことを検証する。
     #[test]
     fn rejects_non_loopback_runtime_origins() {
-        let error = origin_of(&Url::parse("http://0.0.0.0:4170/").expect("url"))
+        let error = origin_of(&Url::parse("http://0.0.0.0:4170/").expect("url")) // 【補足】全インターフェース待ち受けは拒否
             .expect_err("non-loopback origin");
         assert!(error.contains("non-loopback"));
     }
 
+    // 【補足】新規ウィンドウ要求を外部ブラウザで開くのは https/http/mailto だけで、file: や javascript: は拒否することを検証する。
     #[test]
     fn new_windows_allow_only_browser_safe_schemes() {
         assert!(is_safe_external_url(
-            &Url::parse("https://qwen.ai/").expect("https")
+            &Url::parse("https://qwen.ai/").expect("https") // 【補足】https は許可
         ));
         assert!(is_safe_external_url(
             &Url::parse("mailto:test@example.com").expect("mailto")
         ));
         assert!(!is_safe_external_url(
-            &Url::parse("file:///etc/passwd").expect("file")
+            &Url::parse("file:///etc/passwd").expect("file") // 【補足】ローカルファイルは拒否
         ));
         assert!(!is_safe_external_url(
             &Url::parse("javascript:alert(1)").expect("javascript")
         ));
     }
 
+    // 【補足】デーモンのオリジンが未記録の間は、起動画面だけが許可されループバックのデーモン URL でも拒否されることを検証する。
     #[test]
     fn allows_bootstrap_but_not_a_runtime_url_before_origin_is_set() {
         let origin = Mutex::new(None);
@@ -1302,34 +1320,36 @@ mod tests {
             &origin,
         ));
         assert!(!is_allowed_navigation(
-            &Url::parse("http://127.0.0.1:49152/").expect("runtime"),
+            &Url::parse("http://127.0.0.1:49152/").expect("runtime"), // 【補足】未記録なので拒否
             &origin,
         ));
     }
 
+    // 【補足】オリジン記録後は、そのオリジンと同一（ポートまで一致）の URL だけが許可されることを検証する。
     #[test]
     fn allows_only_the_recorded_origin_once_it_is_set() {
         let origin = Mutex::new(Some(
-            Url::parse("http://127.0.0.1:49152/").expect("origin"),
+            Url::parse("http://127.0.0.1:49152/").expect("origin"), // 【補足】記録済みのデーモンのオリジン
         ));
         assert!(is_allowed_navigation(
-            &Url::parse("http://127.0.0.1:49152/session/123").expect("same origin"),
+            &Url::parse("http://127.0.0.1:49152/session/123").expect("same origin"), // 【補足】同一オリジンなので許可される
             &origin,
         ));
         assert!(!is_allowed_navigation(
-            &Url::parse("http://127.0.0.1:49153/").expect("different port"),
+            &Url::parse("http://127.0.0.1:49153/").expect("different port"), // 【補足】ポート違いは拒否
             &origin,
         ));
         assert!(!is_allowed_navigation(
-            &Url::parse("https://example.com/").expect("external"),
+            &Url::parse("https://example.com/").expect("external"), // 【補足】外部サイトは拒否
             &origin,
         ));
     }
 
+    // 【補足】デーモン稼働中でも起動画面へは戻れる（復旧画面への遷移が拒否されない）ことを検証する。
     #[test]
     fn allows_bootstrap_even_after_origin_is_set() {
         let origin = Mutex::new(Some(
-            Url::parse("http://127.0.0.1:49152/").expect("origin"),
+            Url::parse("http://127.0.0.1:49152/").expect("origin"), // 【補足】記録済みのオリジン
         ));
         assert!(is_allowed_navigation(
             &Url::parse(BOOTSTRAP_URL).expect("bootstrap"),
@@ -1337,11 +1357,12 @@ mod tests {
         ));
     }
 
+    // 【補足】Web Shell のプレビュー用 iframe（about:srcdoc）は、オリジン記録の有無にかかわらず許可されることを検証する。
     #[test]
     fn allows_saved_preview_srcdoc_frames() {
         for runtime_origin in [
             None,
-            Some(Url::parse("http://127.0.0.1:49152/").expect("origin")),
+            Some(Url::parse("http://127.0.0.1:49152/").expect("origin")), // 【補足】記録済みの場合
         ] {
             assert!(is_allowed_navigation(
                 &Url::parse("about:srcdoc").expect("srcdoc"),
@@ -1350,16 +1371,18 @@ mod tests {
         }
     }
 
+    // 【補足】srcdoc の例外が完全一致に限られ、他の about: / data: / blob: / file: / javascript: への遷移は
+    // 拒否されることを検証する（例外を前方一致などで広げてしまう退行を防ぐ）。
     #[test]
     fn srcdoc_exception_does_not_allow_other_navigation() {
-        let origin = Mutex::new(Some(Url::parse("http://127.0.0.1:49152/").expect("origin")));
+        let origin = Mutex::new(Some(Url::parse("http://127.0.0.1:49152/").expect("origin"))); // 【補足】記録済みのオリジン
         for url in [
             "about:blank",
             "about:config",
             "about:srcdoc/other",
             "data:text/html,<p>preview</p>",
-            "blob:http://127.0.0.1:49152/preview",
-            "file:///etc/passwd",
+            "blob:http://127.0.0.1:49152/preview", // 【補足】同じホストでも blob: は遷移先として拒否
+            "file:///etc/passwd", // 【補足】ローカルファイルは拒否
             "javascript:alert(1)",
         ] {
             assert!(
@@ -1369,16 +1392,18 @@ mod tests {
         }
     }
 
+    // 【補足】require_bootstrap_origin の判定（is_bootstrap_url）が起動画面だけを通し、デーモンの Web Shell・
+    // 外部サイト・srcdoc からのコマンド呼び出しを拒否することを検証する。
     #[test]
     fn command_origin_gate_accepts_only_bootstrap() {
         assert!(is_bootstrap_url(
             &Url::parse(BOOTSTRAP_URL).expect("bootstrap")
         ));
         assert!(!is_bootstrap_url(
-            &Url::parse("http://127.0.0.1:49152/").expect("runtime")
+            &Url::parse("http://127.0.0.1:49152/").expect("runtime") // 【補足】Web Shell からは不可
         ));
         assert!(!is_bootstrap_url(
-            &Url::parse("https://example.com/").expect("external")
+            &Url::parse("https://example.com/").expect("external") // 【補足】外部サイトからは不可
         ));
         assert!(!is_bootstrap_url(
             &Url::parse("about:srcdoc").expect("srcdoc")

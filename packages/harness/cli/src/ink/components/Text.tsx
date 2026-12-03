@@ -8,6 +8,12 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 文字列を表示する Ink の基本コンポーネント <Text> を定義する。
+// props（色・太字・折り返し方法など）を 'ink-text' ホスト要素の style / textStyles に変換して
+// 返すだけで、実際の折り返し計算は dom.ts の measureTextNode()（wrap-text.ts）、
+// ANSI への変換・出力は render-node-to-output.ts が行う。UI 全体（src/ui/**）で最も多く使われる部品。
+// 次行の `/// <reference>` は JSX 要素 'ink-text' の型宣言（../types.d.ts）を読み込む指令で、
+// 関数本体は React Compiler の自動メモ化出力（Box.tsx の補足を参照）。
 /// <reference path="../types.d.ts" />
 import { c as _c } from 'react/compiler-runtime';
 import type { ReactNode } from 'react';
@@ -68,6 +74,9 @@ type BaseProps = {
  */
 // 端末の太字と淡色は排他的。
 // この型ではどちらか一方だけを指定できる。
+// 【補足】`never` 型は「値を取り得ない」型。`bold?: never` は「bold を指定してはいけない」という意味になり、
+// 3 つのオブジェクト型のユニオンで「bold だけ / dim だけ / どちらも無し」のいずれかに制約している。
+// <Text bold dim> と書くとコンパイルエラーになる（Java のオーバーロードでは表現しにくい制約を型で表現）。
 type WeightProps =
   | {
       bold?: never;
@@ -82,6 +91,10 @@ type WeightProps =
       bold?: never;
     };
 export type Props = BaseProps & WeightProps;
+// 【補足】折り返しモードごとのスタイルを事前に作っておく定数表。毎回新しいオブジェクトを作ると
+// 参照が変わって再描画・再レイアウトの比較が無駄に走るため、同じ参照を使い回す。
+// `Record<K, V>` は「キー K → 値 V」のマップ型（Java の Map<K, V> に相当する型だが実体は普通のオブジェクト）。
+// `as const` はリテラル値を読み取り専用・最も狭い型として扱わせる指定。
 const memoizedStylesForWrap: Record<NonNullable<Styles['textWrap']>, Styles> = {
   wrap: {
     flexGrow: 0,
@@ -156,6 +169,9 @@ export default function Text(t0: any) {
   const strikethrough = t3 === undefined ? false : t3;
   const inverse = t4 === undefined ? false : t4;
   const wrap = t5 === undefined ? 'wrap' : t5;
+  // 【補足】children が無ければ何も描画しない。以下 t6〜t13 は、指定された装飾だけを
+  // `{ color }` のような小さなオブジェクトにし（未指定なら false/undefined）、t14 でスプレッド構文
+  // `...` により 1 つの textStyles に合成している（false/undefined のスプレッドは何も足さない）。
   if (children === undefined || children === null) {
     return null;
   }

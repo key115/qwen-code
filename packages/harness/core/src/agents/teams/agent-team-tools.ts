@@ -5,6 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エージェント間メッセージ送信ツール「SendMessage」の定義と実装。
+// モデルが SendMessage を呼ぶと、宛先（to）に応じて次の順にルーティングする:
+//   1. 同じチームのメンバー（チームメイト / リーダー 'team-lead'・'main'）→ 受信箱に書き込み、
+//      相手を起こす（実行中ならシグナル、停止中なら agent-team-wakeup.ts で再開）
+//   2. チーム外の通常のバックグラウンドエージェント → agent-message-delivery.ts で
+//      実行中ならキューに積み、停止済みならトランスクリプトから再開
+//   3. 同じマシン上の別セッション（クロスセッション機能が有効な場合のみ）→ UNIX ドメインソケット（UDS）で送信
+//   4. どれにも該当しなければ「到達できない」エラーを返す
+// また、構造化メッセージ（shutdown_request / shutdown_response）によるチームメイトの終了プロトコルも扱う。
+// 主な呼び出し元: config/config.ts（メインセッションへのツール登録）、
+// agents/run-agent.ts（サブエージェント/チームメイトへのツール登録。senderName 等を指定）。
+
 import { MODEL_ONLY_HINTS } from '../../codemode/types.js';
 import {
   getBusinessInfoFromContext,
@@ -85,6 +97,8 @@ import {
 } from '../../messaging/peer-listing.js';
 import { sendCrossSessionMessage } from '../../messaging/uds-client.js';
 
+// 【補足】ツール生成時に渡されるコンテキスト。teamName / senderName が無いときはメインセッションとして
+// 扱われ、チーム名はセッション ID から導出される。agentLoopContext はタスクレジストリ等へのアクセスに使う。
 export interface AgentTeamToolContext {
   config: Config;
   teamName?: string;
@@ -92,6 +106,9 @@ export interface AgentTeamToolContext {
   agentLoopContext?: AgentLoopContext;
 }
 
+// 【補足】構造化メッセージ（チームメイトの終了プロトコル）。
+// shutdown_request: リーダーがチームメイトに終了を依頼 / shutdown_response: チームメイトが承認・拒否を返す。
+// StructuredSendMessage は `type` を判別子とするユニオン型で、switch (message.type) で型が絞り込まれる。
 interface ShutdownRequestMessage {
   type: 'shutdown_request';
   reason?: string;
@@ -113,6 +130,9 @@ interface SendMessageParams {
   files?: string[];
 }
 
+// 【補足】モデルに見せる SendMessage ツールの説明文（プロンプトの一部）。宛先の指定方法、
+// 「通常のテキスト出力は他のエージェントに見えないので必ずこのツールで伝えること」、
+// 終了プロトコルへの応答方法などを指示している。文字列を変えるとプロンプトキャッシュが無効になる点に注意。
 const SEND_MESSAGE_MODEL_DESCRIPTION = `
 # SendMessage
 
@@ -143,6 +163,14 @@ Approving shutdown terminates your process. Don't originate \`shutdown_request\`
 /**
  * Appended to the description only when cross-session messaging is enabled, so
  * a session without the feature renders the byte-identical original string.
+ *
+ * 日本語
+ * クロスセッションメッセージ機能が有効な場合にだけ説明文へ追記する。
+ * そのため機能が無効なセッションでは、元の文字列とバイト単位で同一の説明文になる。
+ *
+ * 【補足】追記内容は、別セッションの指定方法、送信してよい場面の制限（勝手な問い合わせ・ポーリング禁止）、
+ * ユーザー発言なしの連続送信上限、権限境界はセッションごとであること（他セッションの依頼を
+ * ユーザーの承認とみなさない）など、セキュリティ上の注意を含む。
  */
 function sendMessageCrossSessionSection(): string {
   return `
@@ -160,12 +188,14 @@ Permission boundaries are per-session. NEVER ask a peer to perform an action tha
 `.trim();
 }
 
+// 【補足】機能ゲートに応じて最終的なツール説明文を組み立てる。
 function buildSendMessageDescription(): string {
   return isCrossSessionMessagingEnabled()
     ? `${SEND_MESSAGE_MODEL_DESCRIPTION}\n\n${sendMessageCrossSessionSection()}`
     : SEND_MESSAGE_MODEL_DESCRIPTION;
 }
 
+// 【補足】チーム名の決定: 明示指定があればそれ、無ければセッション ID から `session-xxxxxxxx` を導出する。
 function resolveTeamName(
   context: AgentTeamToolContext,
   toolContext: ToolUseContext,
@@ -185,6 +215,11 @@ function resolveAgentLoopContext(
   return context.agentLoopContext ?? toolContext.agentLoopContext;
 }
 
+// 【補足】送り手を特定する。
+//   - エージェントループに agentId が無い → メインセッション（リーダー）。origin は 'coordinator'
+//   - agentId がある → サブエージェントまたはチームメイト。名前は senderName 指定 → タスクの agentName → agentId の順で決め、
+//     origin は 'peer'（送り手のタスク ID 付き）
+// origin は受信側でメッセージを送り手ごとにラップ・表示するために使われる。
 function resolveSender(params: {
   context: AgentTeamToolContext;
   toolContext: ToolUseContext;
@@ -224,6 +259,7 @@ function resolveSender(params: {
   };
 }
 
+// 【補足】'main' はメイン会話（リーダー）を指す予約名。内部ではリーダーのメンバー名 'team-lead' に正規化する。
 function isMainRecipient(recipient: string): boolean {
   return recipient.trim().toLowerCase() === 'main';
 }
@@ -232,6 +268,7 @@ function normalizeRecipient(recipient: string): string {
   return isMainRecipient(recipient) ? TEAM_LEAD_MEMBER_NAME : recipient.trim();
 }
 
+// 【補足】宛先を名簿から探す（名前または agentId で一致、stopped のメンバーは除外）。
 async function resolveRecipientMember(
   teamName: string,
   recipient: string,
@@ -245,6 +282,9 @@ async function resolveRecipientMember(
   );
 }
 
+// 【補足】ディスクに保存されたエージェントタスクの状態を、タスクレジストリの状態へ変換する。
+// 'running' / 'interrupted' が 'failed' になるのは、プロセス再起動などで記録だけが残った
+// 「実際には動いていない」エージェントとみなすため【推測】。いずれも再開（resume）の対象になる。
 function mapPersistedStatus(
   status: AgentTaskStatus,
 ): AgentUnifiedTask['status'] {
@@ -261,6 +301,11 @@ function mapPersistedStatus(
   }
 }
 
+// 【補足】宛先をチーム外の通常バックグラウンドエージェント（local_agent）として探す。
+//   1. メモリ上のタスクレジストリで agentId か名前が一致するものを探す。ちょうど 1 件ならそれを返す。
+//      2 件以上（名前の曖昧さ）なら undefined。
+//   2. 見つからなければ、ディスク上のタスク記録（過去に終了したエージェント）を agentId で探し、
+//      チームに属さないものなら AgentUnifiedTask の形に復元して返す（再開に使う）。
 async function resolveBackgroundAgent(
   context: AgentTeamToolContext,
   toolContext: ToolUseContext,
@@ -306,6 +351,8 @@ async function resolveBackgroundAgent(
   };
 }
 
+// 【補足】ツール結果を組み立てるヘルパー。モデルには payload を JSON 化したもの（llmContent）を、
+// UI には人間向けの文章（returnDisplay）を返す。payload に message が無ければ文章を message として補う。
 function toolResult(llmContent: string, payload: unknown): ToolResult {
   const modelPayload =
     typeof payload === 'object' &&
@@ -320,6 +367,7 @@ function toolResult(llmContent: string, payload: unknown): ToolResult {
   };
 }
 
+// 【補足】message が構造化メッセージ（type プロパティを持つオブジェクト）かを判定する型ガード。
 function isStructuredMessage(value: unknown): value is StructuredSendMessage {
   return (
     typeof value === 'object' &&
@@ -329,6 +377,9 @@ function isStructuredMessage(value: unknown): value is StructuredSendMessage {
   );
 }
 
+// 【補足】プレーンテキストとして送られた本文が、システム内部で使うライフサイクル/タスクプロトコルの JSON
+// （idle_notification など）を装っていないかを判定する。モデルが偽の通知を送ってリーダーを混乱させるのを防ぐ。
+// JSON として解析できなければ通常のテキストなので false。
 function isReservedLifecycleMessage(text: string): boolean {
   try {
     const parsed = JSON.parse(text) as unknown;
@@ -352,6 +403,9 @@ function isReservedLifecycleMessage(text: string): boolean {
   }
 }
 
+// 【補足】終了依頼・応答を受信箱に保存する JSON 文字列に変換する。承認時は 'shutdown_approved'、
+// 拒否時は 'shutdown_rejected'（理由付き）になる。paneId / backendType は【推測】別実装（ターミナルペイン型の
+// チームメイト）との互換のためのフィールドで、ここでは常に 'in-process'。
 function buildShutdownRequestMessage(params: {
   requestId: string;
   from: string;
@@ -396,6 +450,10 @@ function isInProcessTeammateTask(task: UnifiedTask): task is AgentUnifiedTask {
   return task.type === IN_PROCESS_TEAMMATE_TASK_TYPE;
 }
 
+// 【補足】終了を承認したチームメイト自身のタスクを停止する。
+//   1. タスクレジストリで自分（同じチーム・名前・実行中）のタスクを探し、killed に更新
+//   2. SDK 向けイベント（バックグラウンドタスク一覧の変更、タスク更新、タスク停止通知）を送る
+//   3. 実行の通知済みフラグを立て、AbortController で実行を中断する
 function abortOwnTeammate(params: {
   context: AgentTeamToolContext;
   teamName: string;
@@ -464,6 +522,12 @@ function abortOwnTeammate(params: {
   task.abortController?.abort('shutdown-approved');
 }
 
+// 【補足】チームのメンバー宛てにメッセージを送り、相手を起こす。
+//   1. 宛先の受信箱にメッセージを書き込む（送り手の表示色を付与）
+//   2. 宛先がリーダーなら、メインエージェントのキューにも積み（即時配信）、受信箱側はすぐ既読にする
+//   3. 宛先のコントローラーが動いていればシグナルで起こして終了（already_running）
+//   4. そうでなければ wakeTeamMemberIfIdle() で停止中のチームメイトを再開する
+//      （allowStaleRunning: true … 名簿上 running でもコントローラーが無ければ古い状態とみなして起こす）
 async function sendMessageAndWake(params: {
   context: AgentTeamToolContext;
   toolContext: ToolUseContext;
@@ -542,6 +606,12 @@ async function sendMessageAndWake(params: {
  *
  * Names `ListAgents` only when that tool is registered; otherwise the user is
  * the one who points at a session.
+ *
+ * 日本語
+ * 宛先を指定できない別セッションが必要になったとき、モデルに何をすべきか案内する文言。
+ *
+ * `ListAgents` ツールが登録されている場合だけそれを案内する。そうでなければ、
+ * どのセッションかを指し示すのはユーザーの役目とする。
  */
 function findPeerAdvice(): string {
   return isListAgentsToolEnabled()
@@ -549,7 +619,7 @@ function findPeerAdvice(): string {
     : 'Ask your user to @-mention the session they mean.';
 }
 
-/** Maps a socket errno to advice the model can act on. */
+/** Maps a socket errno to advice the model can act on. （ソケットのエラー番号を、モデルが対処できる助言に変換する。） */
 function peerSendFailureHint(code: string | undefined): string {
   switch (code) {
     case 'ENOENT':
@@ -564,6 +634,8 @@ function peerSendFailureHint(code: string | undefined): string {
   }
 }
 
+// 【補足】同じ表示名を持つ他の生存セッションがあれば、ハンドル（`-46` のような接尾辞）で明示的に
+// 指定するよう促す注記を返す。
 function describeSiblings(
   peers: readonly PeerEntry[],
   peer: PeerEntry,
@@ -583,6 +655,17 @@ function describeSiblings(
  * fall through to its existing "no such agent" error. A recognised peer that
  * fails to accept the message reports `success: false` with the reason — never
  * an optimistic success, because the socket close tells us the truth.
+ *
+ * 日本語
+ * 別セッション（peer session）への配信を試みる。
+ *
+ * 宛先がそもそも別セッションでなければ undefined を返し、呼び出し元が既存の
+ * 「そのようなエージェントはない」エラーへ進めるようにする。認識できた別セッションが
+ * メッセージを受け取れなかった場合は理由付きで `success: false` を返す。ソケットのクローズ結果が
+ * 真実を教えてくれるので、楽観的に成功と報告することは決してない。
+ *
+ * 【注意: 実装との差異】この JSDoc は直後の crossSessionSenderName() ではなく、
+ * 下にある trySendToPeerSession() の説明である（2 つの JSDoc が連続して置かれている）。
  */
 /**
  * The identity a peer session should see on an inbound message.
@@ -598,6 +681,17 @@ function describeSiblings(
  * `from-name` is the label its own listing shows for us, and a reply addressed
  * to that string lands back here. A session that never bound has no handle and
  * also no way to be replied to, so it signs its base name.
+ *
+ * 日本語
+ * 別セッションが受信メッセージ上で見るべき送り手の識別名。
+ * プロセス内のルーティングでは送り手を「このセッション内での名前」で表すが、メイン会話の場合は
+ * 定数 `team-lead` になる。どのセッションのメイン会話も同じ名前を名乗るので、相手にとっては誰が
+ * 話しているのか何も分からない。相手が必要とするのは「どのセッションか」であり、チームメイトが
+ * 送り手の場合は両方（セッション名 / チームメイト名）を伝える価値がある。
+ * セッション自身の名前は、相手がこちらを名付けるのと同じ規則（タイトル未設定セッションのハンドルを含む）
+ * で解決する。そのため相手が `from-name` で読む名前は、相手側の一覧に表示されるこちらのラベルと一致し、
+ * その文字列宛てに返信すればここに届く。一度もソケットをバインドしていないセッションはハンドルを持たず、
+ * 返信を受ける手段も無いので、基本名で署名する。
  */
 function crossSessionSenderName(
   context: AgentTeamToolContext,
@@ -614,6 +708,13 @@ function crossSessionSenderName(
     : `${sessionName} / ${senderName}`;
 }
 
+// 【補足】別セッションへの送信手順:
+//   1. 機能無効なら undefined（別セッション扱いしない）
+//   2. 宛先が自分自身のアドレスなら失敗を返す
+//   3. resolvePeerRecipient() で宛先を解決。該当なし → undefined、終了済みアドレス → 失敗、
+//      曖昧（複数該当）→ 候補一覧付きで失敗
+//   4. ユーザー発言なしの連続送信上限（peerSendAllowed）を確認
+//   5. 添付ファイルを検証し、UDS 経由で送信。成功したら送信回数を記録（notePeerSend）
 async function trySendToPeerSession(params: {
   context: AgentTeamToolContext;
   recipient: string;
@@ -630,6 +731,12 @@ async function trySendToPeerSession(params: {
   // Answered before anything else so this session is not reported as exited:
   // `/peers` and `/status` both display it, so it can reach the model and be
   // sent to.
+  //
+  // 日本語
+  // 一覧は自分自身を除外するので、自分のアドレスは誰にも解決されない。
+  // このセッションが「終了済み」と報告されないよう、他の判定より先に答える。
+  // `/peers` と `/status` はどちらも自分のアドレスを表示するので、それがモデルに伝わり、
+  // 宛先として使われることがありうる。
   const trimmed = params.recipient.trim();
   if (trimmed.length > 0 && trimmed === boundPeerIdentity()?.address) {
     const message =
@@ -647,6 +754,12 @@ async function trySendToPeerSession(params: {
   // matches nobody is a session that has exited, and saying so is the whole
   // point of the stale-address answer. Bailing out on an empty list first sent
   // exactly that case back through "check the spelling".
+  //
+  // 日本語
+  // 一覧が空でも解決処理は実行する。形式として正しいのに誰にも一致しないアドレスは
+  // 終了したセッションであり、それを伝えることこそが「古いアドレス」応答の目的だから。
+  // 以前は空の一覧で先に処理を打ち切っていたため、まさにこのケースが「綴りを確認せよ」という
+  // 誤った案内に回されていた。
   const match = resolvePeerRecipient(peers, params.recipient);
   if (!match) return undefined;
 
@@ -668,6 +781,12 @@ async function trySendToPeerSession(params: {
     // display name; for a bare base name shared by two untitled sessions the
     // display names all differ, and the filter returned one option for a
     // two-way ambiguity — under a label that would have resolved fine.
+    //
+    // 日本語
+    // 一覧を `displayName` で絞り込んだものではなく、リゾルバーが実際に一致させた候補を使う。
+    // 両者が一致するのは、一致の決め手となった段階が表示名だった場合だけ。タイトル未設定の
+    // 2 つのセッションが同じ基本名を共有している場合、表示名はすべて異なるので、絞り込みでは
+    // 2 者の曖昧さに対して候補が 1 つしか返らず、しかもそれは本来問題なく解決できるラベルだった。
     const options = match.candidates
       .map((peer) => `"${addressLabel(peers, peer)}"`)
       .join(', ');
@@ -715,6 +834,11 @@ async function trySendToPeerSession(params: {
       // Only declared when the gate is on. The receiver discards an undeclared
       // sender's claim anyway, and sending one regardless would let a peer on
       // an older build keep sliding past a gate that is meant to be closed.
+      //
+      // 日本語
+      // ゲート（機能フラグ）が有効なときだけ送り手のモード（fromMode）を宣言する。
+      // 受信側はどのみち宣言されていない送り手の主張を破棄するし、常に送ってしまうと、
+      // 古いビルドの相手が、閉じているはずのゲートをすり抜け続けることになる。
       ...(isPeerModeEmitEnabled() &&
         currentModeClass() !== undefined && { fromMode: currentModeClass() }),
       ...(files?.length && { files }),
@@ -746,6 +870,9 @@ async function trySendToPeerSession(params: {
   }
 }
 
+// 【補足】SendMessage ツールの宣言的な定義（名前・説明・パラメータの JSON スキーマ・検証・実行処理）。
+// defineDeclarativeTool() に渡すとツールクラスが生成される。ジェネリクスの 3 つの型引数は
+// <パラメータ型, 結果型, ツール生成時のコンテキスト型>。
 const sendMessageToolConfig: DefineDeclarativeToolConfig<
   SendMessageParams,
   ToolResult,
@@ -755,6 +882,7 @@ const sendMessageToolConfig: DefineDeclarativeToolConfig<
   displayName: SEND_MESSAGE_TOOL_NAME,
   exposureHints: MODEL_ONLY_HINTS,
   // Replaced per build in createSendMessageTool(); see design §5 decision 2.
+  // createSendMessageTool() でビルドごとに置き換えられる。設計書 §5 の決定事項 2 を参照。
   description: SEND_MESSAGE_MODEL_DESCRIPTION,
   kind: Kind.Other,
   parameterSchema: {
@@ -818,6 +946,11 @@ const sendMessageToolConfig: DefineDeclarativeToolConfig<
     },
     required: ['to', 'message'],
   },
+  // 【補足】isConcurrencySafe: 他のツール呼び出しと並行実行してよいことを示す。
+  // validateParams: 実行前の検証。エラーメッセージ文字列を返すと実行されず、null なら有効。
+  // 主な規則: ブロードキャスト（'*'）禁止、宛先に '@' 不可（1 セッション 1 チーム）、
+  // テキスト送信時は summary 必須（200 文字以内）、内部プロトコルを装った本文の禁止、
+  // shutdown_response はリーダー宛てのみ・拒否時は理由必須・承認時は理由不可。
   isConcurrencySafe: () => true,
   validateParams: (params) => {
     const recipient = params.to?.trim();
@@ -875,6 +1008,13 @@ const sendMessageToolConfig: DefineDeclarativeToolConfig<
     return null;
   },
   getDescription: (params) => `Send message to ${params.to}`,
+  // 【補足】実行処理。大まかな流れ:
+  //   1. 送り手を特定。メイン会話が 'main' 宛てに送る、チームメイト以外のサブエージェントが
+  //      構造化メッセージを送る、といった不正な組み合わせを拒否
+  //   2. 宛先がチームメンバーでなければ: バックグラウンドエージェント → 別セッション → 到達不可エラー の順に試す
+  //   3. チームメンバーなら本文（または終了プロトコルの JSON）を作り、sendMessageAndWake() で配信
+  //   4. 終了を承認した場合は名簿から自分を削除し、自分のタスクを中断する
+  //   5. 結果に応じたツール結果（モデル向け JSON と UI 向け文章）を返す
   execute: async (params, toolContext, context) => {
     const teamName = resolveTeamName(context, toolContext);
     const sender = resolveSender({ context, toolContext });
@@ -982,6 +1122,8 @@ const sendMessageToolConfig: DefineDeclarativeToolConfig<
       }
       // Peer sessions are consulted last so no existing in-process routing
       // changes behaviour when the feature is on.
+      // （別セッションは最後に照会する。そうすれば機能を有効にしても、既存のプロセス内ルーティングの
+      // 挙動は何も変わらない。）
       if (typeof params.message === 'string') {
         const peerResult = await trySendToPeerSession({
           context,
@@ -1013,6 +1155,7 @@ const sendMessageToolConfig: DefineDeclarativeToolConfig<
       text = params.message;
     } else {
       switch (params.message.type) {
+        // 【補足】リクエスト ID は `shutdown-<時刻>@<宛先名>`。応答側はこれを request_id として返す。
         case 'shutdown_request':
           requestId = `shutdown-${Date.now()}@${recipient.name}`;
           text = buildShutdownRequestMessage({
@@ -1053,6 +1196,7 @@ const sendMessageToolConfig: DefineDeclarativeToolConfig<
       params.message.type === 'shutdown_response' &&
       params.message.approve
     ) {
+      // 【補足】名簿からの削除に失敗しても、finally で必ず自分のタスクを中断する。
       try {
         await removeAgentTeamMember({
           teamName,
@@ -1123,6 +1267,16 @@ const sendMessageToolConfig: DefineDeclarativeToolConfig<
  * The description is resolved here rather than at module load so the
  * cross-session section tracks the feature gate. With the gate off the string is
  * byte-identical to the pre-feature constant, which keeps the prompt cache warm.
+ *
+ * 日本語
+ * ツールクラスを構築する。
+ *
+ * 説明文はモジュール読み込み時ではなくここで決定する。そうすることでクロスセッションの節が
+ * 機能ゲートの状態に追従する。ゲートが無効なら文字列は機能導入前の定数とバイト単位で同一になり、
+ * プロンプトキャッシュが有効なまま保たれる。
+ *
+ * 【補足】`...sendMessageToolConfig` はオブジェクトのスプレッド構文で、設定を複製しつつ
+ * description だけを上書きしている。
  */
 function createSendMessageTool() {
   return defineDeclarativeTool<
@@ -1135,6 +1289,8 @@ function createSendMessageTool() {
   });
 }
 
+// 【補足】外部公開の入口。コンテキストを束縛した SendMessage ツールのインスタンスを配列で返す。
+// config/config.ts（メインセッション）と agents/run-agent.ts（サブエージェント/チームメイト）から呼ばれる。
 export function createAgentTeamTools(
   context: AgentTeamToolContext,
 ): AnyDeclarativeTool[] {

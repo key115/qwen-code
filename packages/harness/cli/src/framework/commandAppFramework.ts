@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `--list-extensions`・`--list-models`・`--list-sessions`・`--delete-session`
+// などの短時間で終わる操作や、アプリプラグインのサブコマンドを実行するための軽量な Framework。
+// startup/rootCommandHandler.ts と app-plugins/commands.ts が 'command' モードで起動する。
+// input.command（'local' | 'resources' | 'auth' | 'client' | 'plugins'）に応じて、
+// 必要なリソースだけを起動する（TUI のように全部は起動しない）のが特徴。
+
 import { AsyncInitializer } from './asyncInitializer.js';
 import { AppFramework, type FrameworkInitInput } from './appFramework.js';
 import {
@@ -55,6 +61,11 @@ import {
   initializeMcp,
 } from './resourceInitialization.js';
 
+// 【補足】各フィールドは AsyncInitializer（framework/asyncInitializer.ts）で包んだリソース。
+// `?:` は「まだ作られていないかもしれない」ことを表し、`this.x ??= new AsyncInitializer(...)` で
+// 未作成のときだけ作る（`??=` は左辺が null/undefined のときだけ代入する演算子）。
+// 生成・初期化はコンストラクタ時点で非同期に始まり、利用側は whenReady() / whenCreated() で待つ。
+// `readonly mode = '...' as const` は、EntryFramework ユニオンから mode で型を絞り込む（判別ユニオン）ための目印。
 export class CommandAppFramework extends AppFramework {
   readonly mode = 'command' as const;
   resources?: AsyncInitializer<ResourceService>;
@@ -78,6 +89,10 @@ export class CommandAppFramework extends AppFramework {
     super();
   }
 
+  // 【補足】起動処理の入口。initialization に Promise を保持するので、何度呼んでも初期化は 1 回だけ。
+  // 基底クラス AppFramework.initializeRuntime() が Windows のシェル準備などを済ませてから initialize() を呼ぶ。
+  // `void this.initialization.catch(() => {})` は、誰も待っていない間に失敗しても
+  // 「未処理の Promise 拒否（unhandled rejection）」でプロセスが落ちないようにするため。
   init(): Promise<void> {
     this.assertStarting();
     this.initialization ??= super.initializeRuntime(
@@ -88,6 +103,11 @@ export class CommandAppFramework extends AppFramework {
     void this.initialization.catch(() => {});
     return this.initialization;
   }
+  // 【補足】リソースと i18n を準備した後、コマンドの種類で起動対象を絞る:
+  // - 'local'   : i18n だけ開始（セッション一覧/削除などローカルで完結する操作）
+  // - 'plugins' : プラグインと ConfigService を開始
+  // - 'client'  : ConfigService を開始（--list-models のように推論エンドポイントへ署名付き要求を送るため）
+  // - 'resources' / 'auth' : prepareResources の範囲のみ（resources はユーザーリソースも読み込む）
   private async initialize(): Promise<void> {
     this.assertStarting();
     await this.prepareResources();
@@ -99,6 +119,11 @@ export class CommandAppFramework extends AppFramework {
     if (this.input.command === 'plugins' || this.input.command === 'client')
       this.startConfigService();
   }
+  // 【補足】基盤リソースを依存順に準備する。
+  // 1. User 設定ファイルの読み込み元を登録 → 2. プロキシ設定 → 3. ResourceService（スキル・エージェント等のユーザー資源）
+  // → 4. ModelTransportManager（OpenAI 互換 / Anthropic Messages / Gemini などの通信方式）
+  // → 5. CustomProviderManager（設定で定義したカスタムプロバイダー）→ 6. ConfigService（環境変数ベースの設定源）
+  // 各段階の間で assertStarting() を呼び、途中でキャンセル・破棄されたら即座に中断する。
   protected async prepareResources(): Promise<void> {
     this.settingsService.getUserSettingsSource(Storage.getGlobalSettingsPath());
     this.proxyInstance ??= new AsyncInitializer<ProxyInstance>({
@@ -106,6 +131,9 @@ export class CommandAppFramework extends AppFramework {
         new ProxyInstance({ settingsService: this.settingsService }),
       dispose: async () => {},
     });
+    // 【補足】initializeResources の第 4 引数（snapshot）が true のときだけユーザーリソース（スキル・
+    // エージェント等）を読み込む。拡張一覧などそれを使うコマンド（'resources' / 'plugins'）に限定し、
+    // 他の短い操作を速くする。
     this.resources ??= new AsyncInitializer({
       create: () =>
         initializeResources(
@@ -175,6 +203,11 @@ export class CommandAppFramework extends AppFramework {
    * 会话级 provider 贡献钩子：每次调用都新建一组实例，归调用方会话的 manager
    * 启停。公共层贡献 user scope settings 解析的 CustomModelProvider；产品子类
    * 覆写时追加自己的 provider。
+   *
+   * 日本語
+   * セッション単位でモデルプロバイダー（provider）を提供するフック。呼ぶたびに新しいインスタンス群を作り、
+   * その起動・停止は呼び出し元セッションのマネージャーが管理する。共通層は User スコープの設定を解析した
+   * CustomModelProvider を提供し、製品側のサブクラスはオーバーライドして独自のプロバイダーを追加する。
    */
   protected createModelProviders(): readonly ModelProvider[] {
     return createPublicProviders(
@@ -185,6 +218,7 @@ export class CommandAppFramework extends AppFramework {
     );
   }
   /** 会话装配点的取用面：只交出工厂，实例在会话 Config 构造时才建。 */
+  // セッションを組み立てる側に渡す窓口。ファクトリー（生成関数）だけを渡し、実インスタンスはセッションの Config 構築時に初めて作る。
   getModelProviderFactory(): NonNullable<
     ConfigParameters['modelProviderFactory']
   > {
@@ -196,6 +230,10 @@ export class CommandAppFramework extends AppFramework {
   protected isLocalSession(): boolean {
     return false;
   }
+  // 【補足】アプリプラグイン（インストール管理 QwenInstallationPlugin、認証 AuthPlugin など）の登録表を作る。
+  // getLaunchSetting は --settings フラグで渡された原本の設定、isSettingSourceAllowed は
+  // --setting-sources の許可判定、runtime.getSetting は指定ワークスペースの設定解決をプラグインに提供する。
+  // CommandAppFramework では外部（app-plugins のコマンド）からも呼べるよう public にし、登録表を返す。
   startPlugins(): AsyncInitializer<AppPluginRegistry> {
     this.assertStarting();
     this.appPlugins ??= new AsyncInitializer({
@@ -230,11 +268,15 @@ export class CommandAppFramework extends AppFramework {
   protected async prepareCommandWorkspace(_path: string): Promise<void> {
     this.assertStarting();
   }
+  // 【補足】i18n とグローバルな ConfigService をインストールし、ConfigService の初期化を待たずに開始する
+  // （失敗は whenConfigReady() を待つ側で扱う）。
   protected startConfigService(): void {
     this.startI18nService();
     installConfigService(this.configService!.get());
     void this.whenConfigReady().catch(() => {});
   }
+  // 【補足】raceWithAbortSignal は「Promise の完了」と「中断シグナル」の早い方で決着させる。
+  // 起動がキャンセルされたら、ConfigService の初期化完了を待たずに拒否される。
   whenConfigReady(): Promise<void> {
     return raceWithAbortSignal(initializeConfigService(), this.signal);
   }
@@ -265,10 +307,15 @@ export class CommandAppFramework extends AppFramework {
       dispose: (manager) => manager.dispose(),
     }));
   }
+  // 【補足】破棄済み、または起動キャンセル（signal が abort 済み）なら例外を投げる。
+  // 非同期処理の各 await の後に呼び、破棄と初期化が競合したときに古い処理を続行しないためのガード。
   protected assertStarting(): void {
     if (this.disposed) throw new Error('Framework is disposed');
     this.signal.throwIfAborted();
   }
+  // 【補足】終了処理。disposed を先に立てて新たな初期化を止め、進行中の初期化（成功・失敗問わず）の
+  // 終了を待ってから、リソース → 実行環境の準備（Windows シェル準備・フック差し替え）の順に片付ける。
+  // disposal に Promise を保持するので、多重に呼んでも片付けは 1 回だけ。
   dispose(): Promise<void> {
     this.disposed = true;
     this.disposal ??= Promise.resolve().then(async () => {
@@ -281,6 +328,8 @@ export class CommandAppFramework extends AppFramework {
     void this.disposal.catch(() => {});
     return this.disposal;
   }
+  // 【補足】依存する側から順に（生成とほぼ逆順に）破棄する。disposeInOrder は途中で失敗しても
+  // 残りをすべて試み、最後に失敗をまとめて AggregateError で投げる（resourceInitialization.ts）。
   protected disposeResources(): Promise<void> {
     return disposeInOrder([
       () => this.mcpManager?.dispose(),

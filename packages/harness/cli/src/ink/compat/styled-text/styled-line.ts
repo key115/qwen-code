@@ -16,13 +16,44 @@
  *                bgColor, link) shared across consecutive equal-styled chars.
  */
 
+// 日本語（上のヘッダーコメントの訳）
+// StyledLine — 書式付き端末テキスト 1 行分を「書式区間（span）」単位で表現するクラス。
+// @jrichman/ink@6.6.7 の build/styled-line.js を単独の TypeScript に移植したもの
+// （元のライセンスは MIT。全文は packages/cli/src/ink/LICENSE を参照）。
+//
+// 内部表現:
+// - `text`     … 表示される全書記素（grapheme）の UTF-16 文字を連結した文字列
+// - `charData` … Uint16Array。各要素は、対応する書記素クラスタが `text` 内で始まる
+//                オフセットを下位 15 ビット（MAX_SAFE_OFFSET = 0x7FFF）に、
+//                全角フラグをビット 15（0x8000）に詰めて保持する。
+// - `spans`    … 書式メタデータ（formatFlags, fgColor, bgColor, link）をランレングス
+//                符号化したもの。同じ書式が連続する文字で 1 つの span を共有する。
+//
+// 【注意: 実装との差異】英語コメントは "byte-offset" と書いているが、実際に格納されるのは
+// `text`（JavaScript の UTF-16 文字列）内のインデックス、つまり UTF-16 コード単位の位置である。
+//
+// 【補足】このファイルの役割:
+// 1 行を「1 文字 1 オブジェクト」で持つとメモリと GC 負荷が大きいため、文字列 + 型付き配列 +
+// ランレングスの書式配列という省メモリな構造にしている。インデックス i は「表示上の i 番目の
+// 書記素（列ではない。全角 1 文字は 1 インデックスで 2 列）」を指す。
+// 生成元: sgr-tokenize.ts の styledLineFromTokens()（pushChar で 1 文字ずつ追加）。
+// 利用先: wrap.ts の wrapStyledChars()、measure.ts、compat/styled-text.ts 経由で
+// src/ui/utils/TableRenderer.tsx など。
+// 例: "a" + 赤字の "漢字" → text="a漢字", charData=[0, 1|0x8000, 2|0x8000],
+//     spans=[{length:1, formatFlags:0}, {length:2, formatFlags:0, fgColor:赤}]
+
 import { FULL_WIDTH_MASK, INVERSE_MASK } from './ansi-constants.js';
 
+// 【補足】charData の下位 15 ビットで表せる最大オフセット（32767）。1 行の `text` がこれを
+// 超えないよう、pushChar() などは超過分を切り捨てて末尾に '…' を付ける。
 const MAX_SAFE_OFFSET = 0x7f_ff;
 
 // ── Public types ─────────────────────────────────────────────────────────────
 // ── 公開する型 ─────────────────────────────────────────────────────────────
 
+// 【補足】Span は「length 文字ぶん同じ書式が続く」ことを表す。`?:` はオプショナル
+// プロパティで、値が無ければ undefined（＝色やリンクなし）。
+// StyledChar はイテレーター（下の [Symbol.iterator]）が 1 文字ずつ返す展開済みの形。
 export interface Span {
   length: number;
   formatFlags: number;
@@ -47,6 +78,9 @@ export interface StyledChar {
 export class StyledLine {
   // ── Static cache for empty lines ──────────────────────────────────────────
   // 空行用の静的キャッシュ。
+  // 【補足】同じ長さの空行は何度も作られるため、凍結（Object.freeze）した原本を長さごとに
+  // キャッシュし、呼び出し側には clone() を返す。原本を凍結するのは、誤って共有インスタンスが
+  // 書き換えられるのを防ぐため。キャッシュが 100 件を超えたら全消去して肥大化を防ぐ。
   private static readonly emptyCache = new Map<number, StyledLine>();
 
   /** Return a mutable clone of an empty line padded to `length` spaces. */
@@ -90,6 +124,10 @@ export class StyledLine {
 
   // ── Instance fields ────────────────────────────────────────────────────────
   // ── インスタンスフィールド ────────────────────────────────────────────────────────
+  // 【補足】`!:`（definite assignment assertion）は「コンストラクターで初期化していないが
+  // 使う前に必ず代入される」とコンパイラーに伝える記法。実際には ensureInitialized() などで
+  // 遅延初期化されるので、各メソッドは `=== undefined` を確認してから使っている。
+  // length は書記素の数（表示列数ではない）。
   length: number;
   text!: string;
   charData!: Uint16Array;
@@ -102,6 +140,8 @@ export class StyledLine {
   // ── Per-index accessors ────────────────────────────────────────────────────
   // インデックスを指定して読み取るメソッド。
 
+  // 【補足】index 番目の書記素の文字列を返す。charData[index] と charData[index+1] の
+  // オフセット差で切り出すので、サロゲートペアや結合文字でも 1 書記素として取り出せる。
   getValue(index: number): string {
     if (this.text === undefined || index < 0 || index >= this.length) return '';
     const start = this.charData[index]! & 0x7f_ff;
@@ -112,6 +152,7 @@ export class StyledLine {
     return this.text.slice(start, end);
   }
 
+  // 【補足】index を含む span を先頭から線形探索で探す（span 数は通常少ないため）。
   getSpan(index: number): Span | undefined {
     if (this.spans === undefined || index < 0 || index >= this.length)
       return undefined;
@@ -129,6 +170,7 @@ export class StyledLine {
     return (this.charData[index]! & 0x80_00) !== 0;
   }
 
+  // 【補足】全角フラグ以外の書式・色・リンクのどれかがあれば「書式あり」とみなす。
   hasStyles(index: number): boolean {
     const span = this.getSpan(index);
     if (!span) return false;
@@ -161,6 +203,11 @@ export class StyledLine {
   // ── Mutation helpers ───────────────────────────────────────────────────────
   // 内容を変更する補助処理。
 
+  // 【補足】1 文字だけ書式を変える set* 系メソッドの共通手順:
+  // 1. index の前後で span を分割し、対象文字だけの長さ 1 の span を作る。
+  // 2. その span の属性を書き換える。
+  // 3. mergeSpans() で隣と同じ書式になった span を再結合する。
+  // 【推測】反転表示（INVERSE）はカーソル位置や選択範囲の表示に使われる。
   setInverted(index: number, inverted: boolean): void {
     if (index < 0 || index >= this.length) return;
     this.ensureInitialized();
@@ -210,6 +257,8 @@ export class StyledLine {
     this.mergeSpans();
   }
 
+  // 【補足】index 番目の文字を別の文字・書式に置き換える。新旧の文字列長が違う場合は、
+  // それ以降の charData のオフセットを差分だけずらす（全角ビットは保持）。
   // eslint-disable-next-line max-params
   setChar(
     index: number,
@@ -268,6 +317,9 @@ export class StyledLine {
     this.mergeSpans();
   }
 
+  // 【補足】行末に 1 文字追加する。直前の span と書式が同じならその length を増やすだけで、
+  // 違えば新しい span を積む。容量上限（MAX_SAFE_OFFSET）に近づいたら '…' を 1 つだけ付けて
+  // 以降は無視する。charData は容量不足になると 2 倍に拡張する（Java の ArrayList と同じ発想）。
   // eslint-disable-next-line max-params
   pushChar(
     value: string,
@@ -328,6 +380,9 @@ export class StyledLine {
     return result;
   }
 
+  // 【補足】[start, end) の書記素範囲を切り出した新しい行を返す（Array.prototype.slice と同様に
+  // end は含まない）。text・charData のオフセットを切り出し位置基準に付け替え、
+  // 範囲に重なる span だけを長さを詰めて残す。
   slice(start: number, end?: number): StyledLine {
     if (this.charData === undefined) return new StyledLine();
     const actualStart = Math.max(0, start);
@@ -372,6 +427,9 @@ export class StyledLine {
     return result;
   }
 
+  // 【補足】this と others を連結した新しい行を返す（`...others` は可変長引数で、Java の
+  // `StyledLine... others` に相当）。合計長が上限を超える場合は instanceConcat() で 1 行ずつ
+  // 連結し、溢れた分を '…' で切り詰める。
   combine(...others: StyledLine[]): StyledLine {
     if (others.length === 0) return this.clone();
     const allLines = [this, ...others].filter((l) => l.length > 0);
@@ -422,6 +480,8 @@ export class StyledLine {
     return result;
   }
 
+  // 【補足】末尾の「書式なしの半角空白」を除いた長さを返す。背景色などの書式付き空白は
+  // 見た目に影響するので削らない。trimEnd() がこれを使って末尾空白を落とす。
   getTrimmedLength(): number {
     if (this.length === 0) return 0;
     if (this.text === undefined || this.charData === undefined) return 0;
@@ -457,6 +517,8 @@ export class StyledLine {
     return this.slice(0, trimmedLength);
   }
 
+  // 【補足】テキスト・span・charData（全角フラグ含む）がすべて一致するかを比較する。
+  // 【推測】描画結果の差分検出（前フレームと同じ行なら再出力しない）などに使われる。
   equals(other: StyledLine): boolean {
     if (this.length !== other.length) return false;
     if (this.length === 0) return true;
@@ -501,6 +563,9 @@ export class StyledLine {
     return Array.from({ length: this.length }, (_, i) => this.getValue(i));
   }
 
+  // 【補足】`*[Symbol.iterator]` はジェネレーター関数で、これを定義すると
+  // `for (const ch of line)` で 1 文字ずつ StyledChar を取り出せる（Java の Iterable 実装に相当）。
+  // span を先頭から順に消費するので、getSpan() を毎回呼ぶより効率が良い。
   *[Symbol.iterator](): Generator<StyledChar> {
     if (this.length === 0) return;
     let currentSpanIdx = 0;
@@ -536,6 +601,10 @@ export class StyledLine {
   // ── Private helpers ────────────────────────────────────────────────────────
   // ── 非公開の補助関数 ────────────────────────────────────────────────────────
 
+  // 【注意: 実装との差異】見出しは "Private helpers" だが、ensureInitialized() と
+  // applyValuesAndSpans() には private 修飾子が付いておらず、外部からも呼べる。
+  // 【補足】length だけ設定された未初期化の行（text/charData/spans が undefined）を、
+  // length 個の空白で埋めた状態に初期化する。
   ensureInitialized(initialCapacity = 16): void {
     if (this.charData === undefined) {
       this.text = '';
@@ -549,6 +618,9 @@ export class StyledLine {
     }
   }
 
+  // 【補足】legacyCreateStyledLine() 用。書記素配列 values と spans から内部表現を組み立てる。
+  // 上限を超える分は切り捨てて末尾に書式なしの '…' を 1 文字加える。
+  // 全角フラグは spans の formatFlags から charData のビット 15 へ移し、span 側からは外す。
   applyValuesAndSpans(values: string[], spans: Span[]): void {
     let totalTextLen = 0;
     let visibleChars = 0;
@@ -604,6 +676,7 @@ export class StyledLine {
     this.mergeSpans();
   }
 
+  // 【補足】this の後ろに other を、上限に収まる分だけ連結する（溢れたら '…' を付ける）。
   private instanceConcat(other: StyledLine): StyledLine {
     const spaceForOther = MAX_SAFE_OFFSET - 1 - this.getText().length;
     if (spaceForOther <= 0) {
@@ -665,6 +738,7 @@ export class StyledLine {
     return result;
   }
 
+  // 【補足】index が span の途中にあれば、その span を index の位置で 2 つに分割する。
   private splitSpansAt(index: number): void {
     if (this.spans === undefined || index <= 0 || index >= this.length) return;
     let current = 0;
@@ -685,6 +759,7 @@ export class StyledLine {
     }
   }
 
+  // 【補足】長さ 0 の span を捨て、隣り合う同一書式の span を 1 つにまとめる（正規化）。
   private mergeSpans(): void {
     if (this.spans === undefined) return;
     const newSpans: Span[] = [];

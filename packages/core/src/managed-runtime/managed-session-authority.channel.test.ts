@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: チャネル（メール等の外部メッセージング連携）用の 2 つの
+// Stage H ドメインを LocalManagedSessionAuthority でコミットしたときの規則を検証するテスト。
+//   - channel_route: 外部アカウント／チャット範囲とセッションを結び付ける「経路」の束縛。
+//     ポリシー（policyRef）でアダプター（email など）や送信者許可リストを指定する。
+//   - channel_delivery: セッションの出力をセグメントに分けて外部へ送る「配送」。
+//     セグメントごとにプロバイダーの受領（receipt）を記録し、ACK 喪失時は 'unknown' で再送を禁止する。
+// 主な検証: リビジョンチェーン（世代の後退禁止）、配送状態の遷移、参照リソースの閉包、
+// アダプターの有効化ゲート、配送と経路リビジョンの結合、再オープン時の復元とリプレイ。
+// レコード形式: ./managed-channel-record.ts、操作: ./managed-channel-operations.ts。
+
 import { LocalJsonlManagedSessionJournalStore } from './local-jsonl-managed-session-journal-store.js';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -20,6 +30,9 @@ import {
 // H5b/H5c enabled both domains for the email adapter: this suite drives the
 // real gates — the adapter named by the route's committed policy, and the
 // delivery's binding to its committed route.
+// 日本語
+// H5b/H5c でメールアダプター向けに両ドメインが有効化された: このスイートは本物のゲート
+// （経路のコミット済みポリシーが指定するアダプター、および配送とコミット済み経路の結合）を通して動かす。
 const temporaryDirectories = new Set<string>();
 
 afterEach(async () => {
@@ -36,6 +49,7 @@ const sessionKey = {
   sessionId,
 };
 
+// 【補足】テスト用環境（一時ディレクトリ・リソースストア・疑似時計 now）。本番の Harness とは別物。
 interface Harness {
   readonly runtimeBaseDir: string;
   readonly transcriptPath: string;
@@ -63,6 +77,8 @@ async function createHarness(): Promise<Harness> {
   };
 }
 
+// 【補足】リースを取得して authority を開き、run 実行後に必ず解放する。
+// options.create === false なら既存ジャーナルを再オープンする（復旧の模擬）。
 async function withAuthority<T>(
   harness: Harness,
   run: (authority: LocalManagedSessionAuthority) => Promise<T>,
@@ -106,6 +122,8 @@ async function withAuthority<T>(
   }
 }
 
+// 【補足】経路ポリシーの内容: メールアダプター、許可リスト方式で sender-1 のみ受け付け、
+// 'followup' モードで配送する。
 const EMAIL_POLICY = {
   adapter: 'email',
   senderPolicy: 'allowlist',
@@ -123,6 +141,9 @@ interface ChannelRefs {
 
 // The writer-side closure reads every reference a body names, so the test
 // publishes real content and builds records from the returned refs.
+// 日本語
+// 書き込み側の閉包検査はレコード本体が指すすべての参照を読み込むので、テストは
+// 実際の内容を公開し、返された参照からレコードを組み立てる。
 async function publishRefs(harness: Harness): Promise<ChannelRefs> {
   return {
     policy: await harness.store.publish(
@@ -148,12 +169,16 @@ async function publishRefs(harness: Harness): Promise<ChannelRefs> {
   };
 }
 
+// 【補足】プロバイダー（メールサーバ等）が受理したことを示す受領情報の雛形。proofRef は
+// 受理の証拠（例: SMTP 応答）を保存したリソースへの参照で、null も可。
 const RECEIPT_1 = {
   providerMessageId: 'provider-msg-1',
   acceptedAt: 1_750_000_000_000,
   proofRef: null,
 };
 
+// 【補足】channel_route レコードの雛形（routeRevision 3、accountGeneration 7、admitted）。
+// overrides でトップレベル、runOverrides で run（実行状態）を上書きする。
 function route(
   refs: ChannelRefs,
   overrides: Record<string, unknown> = {},
@@ -191,6 +216,10 @@ function route(
   };
 }
 
+// 【補足】channel_delivery レコードの雛形。2 セグメント固定で、receipts[i] が i 番目の
+// セグメントの受領（null = 未受領）。runState は run.state、lineState は配送ライン
+// （run.delivery.state: planned / sending / unknown / delivered 等）の状態。
+// `receipts[index] ?? null` の `??` は左辺が null/undefined のときだけ右辺を使う演算子。
 function delivery(
   refs: ChannelRefs,
   receipts: ReadonlyArray<object | null>,
@@ -229,6 +258,7 @@ function delivery(
   };
 }
 
+// 【補足】ドメインに応じた操作名（commitChannelRoute / commitChannelDelivery）のコマンドを作る。
 function command(
   domain: 'channel_route' | 'channel_delivery',
   commandId: string,
@@ -246,7 +276,8 @@ function command(
 
 const TRUSTED = { class: 'trusted_entry' } as const;
 
-/** Every delivery goes out through a committed route at its revision. */
+/** Every delivery goes out through a committed route at its revision. （すべての配送は、そのリビジョンのコミット済み経路を通じて送り出される） */
+// 【補足】配送テストの前提として route-1 の初回リビジョンをコミットするヘルパー。
 async function bindRoute(
   authority: LocalManagedSessionAuthority,
   refs: ChannelRefs,
@@ -259,6 +290,9 @@ async function bindRoute(
 }
 
 describe('managed session authority channel records', () => {
+  // 【補足】経路のリビジョンを admitted → running → 世代繰り上げ（routeRevision 4 / generation 8）と
+  // 連鎖させられること、operationId は最初のコマンド ID のままであること、経路はタスクとして
+  // 投影されないことを検証する。
   it('chains route revisions including a generation rollover and projects no task', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -290,6 +324,9 @@ describe('managed session authority channel records', () => {
       // A provider re-key rolls the account generation forward with the
       // binding revision; the old generation admits nothing new because the
       // chain keying forbids a rollback.
+      // 日本語
+      // プロバイダー側の鍵の再発行（re-key）で、束縛リビジョンとともにアカウント世代が
+      // 進む。チェーンのキー付けが巻き戻しを禁じるので、古い世代は新しいものを何も受け付けない。
       harness.now = 3_000;
       const rolled = await authority.commitExtensionRecord(
         command('channel_route', 'route-1:3'),
@@ -314,6 +351,7 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】アカウント世代を後退させる（7 → 6）繰り上げは拒否され、何もコミットされないことを検証。
   it('refuses a route rollover that moves the generation backwards', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -338,6 +376,7 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】routeRevision を上げずに束縛先（sessionId）だけ変える再束縛は拒否されることを検証。
   it('refuses a same-revision rebind', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -360,6 +399,9 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】配送が planned → sending（1 つ目受領）→ unknown（2 つ目の ACK 喪失）→ delivered
+  // （両方受領）と進められること、配送が経路セッションのタスク（channel_delivery, completed）として
+  // 投影されることを検証する。
   it('chains a delivery from plan through a lost ACK to proven delivery', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -384,6 +426,9 @@ describe('managed session authority channel records', () => {
       );
       // The second segment's ACK is lost: the record says the provider may
       // hold it, and nothing may resend it.
+      // 日本語
+      // 2 つ目のセグメントの ACK が失われた: レコードは「プロバイダーが保持しているかもしれない」
+      // ことを表し、何者もそれを再送してはならない（二重送信の防止）。
       harness.now = 3_000;
       await authority.commitExtensionRecord(
         command('channel_delivery', 'delivery-1:3'),
@@ -409,6 +454,7 @@ describe('managed session authority channel records', () => {
       );
       expect(last.revision).toBe(4);
       // A delivery is a task of its route Session (#13746 F3).
+      // 配送は、その経路が属するセッションのタスクである（#13746 F3）。
       expect(authority.taskViews()).toEqual([
         expect.objectContaining({
           kind: 'channel_delivery',
@@ -421,6 +467,7 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】一度 'unknown'（届いたか不明）になった配送は 'sending' へ戻れない（再送禁止）ことを検証。
   it('never lets an unknown delivery return to sending', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -452,6 +499,8 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】同じ commandId の再送がリプレイになること、再オープン後に経路・配送の両チェーンと
+  // タスク（pending）が復元されることを検証する。
   it('rebuilds both chains on reopen and replays a repeated command', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -497,6 +546,7 @@ describe('managed session authority channel records', () => {
     );
   });
 
+  // 【補足】未公開のリソース参照を含む経路・配送はどちらも拒否されることを検証する。
   it('refuses a record whose reference was never published', async () => {
     const harness = await createHarness();
     const unpublished: ManagedSessionDurableRef = {
@@ -536,6 +586,7 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】受領に証拠参照（proofRef）を持つ配送もコミットでき、再オープン後も復元されることを検証。
   it('commits a delivery whose receipt carries a proof reference', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -593,6 +644,8 @@ describe('managed session authority channel records', () => {
     );
   });
 
+  // 【補足】参照の種類（結果本体・セグメント・受領の証拠・経路ポリシー）ごとに、1 つだけ欠けても
+  // 個別に拒否されることを検証する（どの参照も閉包検査の対象であることの確認）。
   it('refuses each unpublished reference kind on its own', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -605,6 +658,7 @@ describe('managed session authority channel records', () => {
     });
     await withAuthority(harness, async (authority) => {
       // Only the formal result is missing.
+      // 正式な結果本体だけが欠けている場合。
       const noResult = {
         ...refs,
         result: unpublished('no-result', 'managed-tool-result'),
@@ -620,6 +674,7 @@ describe('managed session authority channel records', () => {
         ),
       ).rejects.toThrow(/no-result|resource|reference/im);
       // Only one segment's bytes are missing.
+      // 1 つのセグメントの内容だけが欠けている場合。
       const noSeg = {
         ...refs,
         seg2: unpublished('no-seg-2', 'channel-delivery-segment'),
@@ -635,6 +690,7 @@ describe('managed session authority channel records', () => {
         ),
       ).rejects.toThrow(/no-seg-2|resource|reference/im);
       // Only the receipt's proof is missing.
+      // 受領の証拠だけが欠けている場合。
       const noProof = {
         ...refs,
         proof: unpublished('no-proof', 'channel-delivery-receipt'),
@@ -655,6 +711,7 @@ describe('managed session authority channel records', () => {
         ),
       ).rejects.toThrow(/no-proof|resource|reference/im);
       // Only the route's policy is missing.
+      // 経路のポリシーだけが欠けている場合。
       const noPolicy = {
         ...refs,
         policy: unpublished('no-policy', 'channel-policy'),
@@ -669,6 +726,8 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】ポリシーが未有効化のアダプター（telegram）を指す経路や、形式不正なポリシーは拒否されること、
+  // このゲートは初回だけでなく世代繰り上げの再束縛でも適用されることを検証する。
   it('refuses a route whose committed policy names an adapter that is not enabled', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
@@ -709,6 +768,9 @@ describe('managed session authority channel records', () => {
       // The gate runs on every revision: a rollover rebind that rebinds the
       // policy cannot carry an adapter the enablement list does not admit,
       // for a chain opened by email or anyone else.
+      // 日本語
+      // ゲートはすべてのリビジョンで実行される: ポリシーを束縛し直す繰り上げ再束縛は、
+      // メールで開かれたチェーンであれ他のものであれ、有効化リストが認めないアダプターを持ち込めない。
       await bindRoute(authority, refs);
       const opened = authority.committedSequence;
       await expect(
@@ -728,12 +790,16 @@ describe('managed session authority channel records', () => {
     });
   });
 
+  // 【補足】配送は「ピン留めしたリビジョンのコミット済み経路」が必要: 経路なし・古いリビジョンは拒否、
+  // 正しいリビジョンなら計画をコミットでき、その後経路が改訂されても既存の計画は取り消されない。
+  // 経路が廃止（cancelled）されると新しい配送は受け付けないことを検証する。
   it('refuses a delivery without its committed route at the pinned revision', async () => {
     const harness = await createHarness();
     const refs = await publishRefs(harness);
     const planned = () => delivery(refs, [null, null], 'admitted', 'planned');
     await withAuthority(harness, async (authority) => {
       // No route at all.
+      // 経路がまったく存在しない場合。
       await expect(
         authority.commitExtensionRecord(
           command('channel_delivery', 'delivery-1:1'),
@@ -743,6 +809,7 @@ describe('managed session authority channel records', () => {
       ).rejects.toThrow(/committed route at the pinned revision/);
       await bindRoute(authority, refs);
       // The route exists at revision 3; a plan against 2 is stale.
+      // 経路はリビジョン 3 で存在する。リビジョン 2 に対する計画は古い。
       await expect(
         authority.commitExtensionRecord(
           command('channel_delivery', 'delivery-1:1'),
@@ -757,6 +824,9 @@ describe('managed session authority channel records', () => {
       ).rejects.toThrow(/committed route at the pinned revision/);
       // The pinned revision commits; a later route revision does not undo
       // a committed plan.
+      // 日本語
+      // ピン留めしたリビジョンならコミットできる。後の経路リビジョンがコミット済みの計画を
+      // 取り消すことはない。
       await authority.commitExtensionRecord(
         command('channel_delivery', 'delivery-1:1'),
         { domain: 'channel_delivery', record: planned() },
@@ -779,6 +849,7 @@ describe('managed session authority channel records', () => {
         TRUSTED,
       );
       // A retired route admits no new delivery.
+      // 廃止された経路は新しい配送を受け付けない。
       await authority.commitExtensionRecord(
         command('channel_route', 'route-1:3'),
         {

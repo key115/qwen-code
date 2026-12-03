@@ -1113,6 +1113,8 @@ describe('GitDialog', () => {
     });
   });
 
+  // 【補足】PR 作成後のセッション紐付けが失敗しても、PR 作成成功の表示は残し、
+  // 失敗は console.warn の警告に留めることを検証する（vi.spyOn で console.warn を監視・抑制）。
   it('keeps the PR-creation success when the session binding fails', async () => {
     workspaceGitDiff.mockResolvedValue({
       files: [],
@@ -1184,6 +1186,7 @@ describe('GitDialog', () => {
     });
     await flush();
     // Let the rejected binding promise settle.
+    // （訳）reject された紐付けの Promise が確定するのを待つ。
     await flush();
 
     expect(updateSessionMetadata).toHaveBeenCalledWith('sess-1', {
@@ -1194,11 +1197,19 @@ describe('GitDialog', () => {
       },
     });
     // The binding failure is a warning only — the created PR status stays.
+    // （訳）紐付けの失敗は警告のみ — 作成済み PR の状態表示はそのまま残る。
     expect(document.body.textContent).toContain('#99');
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
   });
 
+  // 【補足】props の sessionId が死んでいる（デーモン再起動等）場合のリトライと紐付け先を検証する。
+  // 手順:
+  //   1. Commit タブを開くとコミットメッセージ生成のため btwSession('sess-stale') が呼ばれ失敗する。
+  //   2. resolveSessionForWorkspace(cwd, force=true) で新しいセッション 'sess-fresh' を作り、
+  //      btwSession を再試行して成功する。
+  //   3. その後 PR を作成すると、紐付け先は古い ID ではなく 'sess-fresh' になる
+  //      （解決済みの ID を ref で再描画をまたいで保持しているため）。
   it('binds the PR to the freshly resolved session after a stale-id retry', async () => {
     workspaceGitDiff.mockResolvedValue({
       files: [{ path: 'a.ts', added: 3, removed: 1, isBinary: false }],
@@ -1220,11 +1231,18 @@ describe('GitDialog', () => {
     // The prop session is dead (daemon restarted); the dialog's side query
     // force-creates a fresh one and the ref must keep it across re-renders
     // until doCreatePr binds the PR.
+    //
+    // 日本語
+    // props のセッションは死んでいる（デーモンが再起動した）。ダイアログのサイドクエリが
+    // 新しいセッションを強制作成し、doCreatePr が PR を紐付けるまで、ref はそれを
+    // 再描画をまたいで保持しなければならない。
     btwSession
       .mockRejectedValueOnce(new Error('no session'))
       .mockResolvedValue({ answer: 'feat: change a' });
     // The resolver's list path returns the dead id (generation's first
     // btwSession fails on it); the force-create path returns the fresh id.
+    // （訳）リゾルバーの一覧経由の経路は死んだ ID を返し（生成処理の最初の btwSession はそれで失敗する）、
+    // 強制作成の経路（force=true）は新しい ID を返す。
     const resolveSessionForWorkspace = vi
       .fn()
       .mockImplementation((_cwd: string, force?: boolean) =>
@@ -1253,6 +1271,8 @@ describe('GitDialog', () => {
 
     // Commit-message generation ran through the retry: first call on the
     // stale id failed, the retry hit the fresh id.
+    // （訳）コミットメッセージ生成はリトライを経由して実行された: 古い ID での最初の呼び出しは
+    // 失敗し、再試行は新しい ID に当たった。
     expect(btwSession).toHaveBeenCalledTimes(2);
     expect(btwSession.mock.calls[0]?.[0]).toBe('sess-stale');
     expect(btwSession.mock.calls[1]?.[0]).toBe('sess-fresh');
@@ -1301,6 +1321,9 @@ describe('GitDialog', () => {
     });
   });
 
+  // 【補足】AutofixPrContext がある状態で PR を作成すると、直後に「Autofix」ボタンが出て、
+  // クリックでダイアログを閉じ（onClose）、`/autofix-pr <URL>` プロンプトで新しいセッションを
+  // 開始する（startInNewSession）ことを検証する。
   it('offers an autofix button right after creating a PR and closes the dialog on click', async () => {
     workspaceGitDiff.mockResolvedValue({
       v: 1,
