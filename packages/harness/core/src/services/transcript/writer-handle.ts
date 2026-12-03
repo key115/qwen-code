@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: transcript（会話ログ JSONL）書き込み器の「利用者ごとの貸出券」。
+// TranscriptStore（./store.ts）は同じセッション・同じファイルに対する書き込み状態
+// （ManagedSessionWriterState、実体は session-writer.ts の SessionWriter）を 1 つだけ持ち、
+// 複数の利用者（メインのエージェントループ、サブエージェント、fork 等）で共有させる。
+// store.acquireSessionWriter() が参照カウントを +1 してこのハンドルを返し、利用者は
+// 使い終わったら close() で返却する。最後のハンドルが返却されると実際の writer が閉じる。
+// 各メソッドは assertActive() で「返却済みハンドルの使い回し」を検出してから、
+// 共有 writer に処理を委譲（delegate）するだけの薄いラッパー。
 import type {
   ContentReplacementEntry,
   FileHistorySnapshotEntry,
@@ -24,16 +32,33 @@ import type {
  *
  * Declared as a projection of {@link TranscriptWriterHandle} so the two cannot
  * drift, and so wrappers that degrade persistence can stand in for a handle.
+ *
+ * 日本語
+ * サブエージェント実行や fork 実行が使う、サイドチェーン（sidechain = 本線とは別枝の会話記録）
+ * 書き込み用の最小インターフェース。
+ *
+ * {@link TranscriptWriterHandle} から必要なメソッドだけを射影（projection）した型として
+ * 宣言しているので、両者の定義がずれることがない。また、永続化に失敗しても処理を
+ * 続けられるよう劣化させたラッパーを、ハンドルの代わりに渡すこともできる。
+ * 【補足】`Pick<T, 'a' | 'b'>` は TypeScript の組み込み型で、型 T から指定キーだけを
+ * 抜き出した新しい型を作る（Java で言えば必要メソッドだけのインターフェースを自動生成する感覚）。
+ * 実装例は services/subagent-transcript.ts、利用側は agents/run-agent.ts・run-subagent.ts・
+ * core/forkedAgent.ts。
  */
 export type SidechainTranscriptRecorder = Pick<
   TranscriptWriterHandle,
   'recordSidechainMessages' | 'close'
 >;
 
-/** A caller-owned lease over one shared session writer state. */
+/** A caller-owned lease over one shared session writer state. （共有されたセッション writer 状態 1 つに対する、呼び出し側が所有する貸出券（lease）） */
 export class TranscriptWriterHandle {
+  // 【補足】このハンドル自身がまだ使用可能か。close() / invalidate() で false になり、
+  // 以降の呼び出しは assertActive() が例外にする（共有 writer 自体の状態とは別物）。
   private active = true;
 
+  // 【補足】TypeScript の「パラメータプロパティ」: コンストラクタ引数に private readonly を
+  // 付けると、同名フィールドの宣言と代入を自動で行う（Java のフィールド + this.x = x の省略形）。
+  // store.ts の acquireSessionWriter() / acquireExistingSessionWriter() からのみ生成される。
   constructor(
     private readonly store: TranscriptStore,
     private readonly state: ManagedSessionWriterState,
@@ -55,6 +80,8 @@ export class TranscriptWriterHandle {
     return this.filePath;
   }
 
+  // 【補足】以下の record* / 各種メソッドはすべて「使用可能か確認 → 共有 writer に委譲」の形。
+  // 実際の JSONL への追記・バッファリング・親 UUID の連結は session-writer.ts 側の責務。
   hasMessageUuid(messageUuid: string): boolean {
     this.assertActive();
     return this.state.writer.hasMessageUuid(messageUuid);
@@ -173,6 +200,9 @@ export class TranscriptWriterHandle {
     return this.state.writer.recordActiveLeaf(leafUuid, options);
   }
 
+  // 【補足】transcript ファイルを別パスへ移す（例: worktree に入った/出たことで
+  // プロジェクトディレクトリが変わる場合）。共有状態のキー（sessionId + パス）が変わるため、
+  // writer ではなく store 側（relocateWriter）で状態表の付け替えも含めて処理する。
   relocate(options: RelocateSessionTranscriptOptions): Promise<void> {
     this.assertActive();
     return this.store.relocateWriter(this.state, options);
@@ -206,6 +236,8 @@ export class TranscriptWriterHandle {
     return this.state.writer.flush();
   }
 
+  // 【補足】ハンドルの返却。二重 close しても安全（2 回目以降は何もしない）。
+  // store.releaseWriter() が参照カウントを減らし、0 になれば実 writer を閉じて状態表から消す。
   async close(): Promise<void> {
     if (!this.active) {
       return;
@@ -214,6 +246,9 @@ export class TranscriptWriterHandle {
     await this.store.releaseWriter(this.state);
   }
 
+  // 【補足】参照カウントは減らさずにこのハンドルだけを使用不可にする。
+  // 【推測】store 側が状態を強制的に閉じた（forceClose 等）後など、返却処理を
+  // 走らせてはいけない場面で使う想定。
   invalidate(): void {
     this.active = false;
   }

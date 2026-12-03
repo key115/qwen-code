@@ -1,6 +1,15 @@
 /**
  * Unit tests for query() option mapping
+ *
+ * 日本語
+ * query() のオプション変換（QueryOptions → TransportOptions）の単体テスト。
  */
+
+// 【補足】このファイルの役割: SDK の公開関数 query()（src/query/createQuery.ts）が、
+// 利用者から受け取った QueryOptions を、CLI 子プロセスを起動する ProcessTransport の
+// TransportOptions へ正しく写し替えるかを検証する。
+// 実際にプロセスを起動しないよう、ProcessTransport・Query・prepareSpawnInfo をモックに差し替え、
+// 「ProcessTransport のコンストラクタに何が渡されたか」だけを見る。
 
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { QueryOptions } from '../../src/query/createQuery.js';
@@ -9,6 +18,8 @@ const mockProcessTransport = vi.fn();
 const mockQuery = vi.fn();
 const mockPrepareSpawnInfo = vi.fn();
 
+// 【補足】vi.mock はモジュール読み込みを差し替える（vitest がファイル先頭へ巻き上げる）。
+// 各テストで createQuery.js を動的 import（await import）しているので、その時点でモックが適用される。
 vi.mock('../../src/transport/ProcessTransport.js', () => ({
   ProcessTransport: mockProcessTransport,
 }));
@@ -25,6 +36,8 @@ describe('query()', () => {
   beforeEach(() => {
     vi.clearAllMocks();
 
+    // 【補足】CLI 実行ファイルの探索結果は不要なので undefined を返す。
+    // ProcessTransport / Query は query() が触るメソッド・プロパティだけを持つ最小のスタブにする。
     mockPrepareSpawnInfo.mockReturnValue(undefined);
     mockProcessTransport.mockImplementation(() => ({
       write: vi.fn(),
@@ -58,6 +71,8 @@ describe('query()', () => {
     );
   });
 
+  // 【補足】{ type: 'preset', append } 形式は「既定のシステムプロンプトを残したまま末尾に追記する」指定。
+  // systemPrompt（全置換）ではなく appendSystemPrompt に入ることを確認する。
   it('maps preset systemPrompt append to TransportOptions.appendSystemPrompt', async () => {
     const { query } = await import('../../src/query/createQuery.js');
 
@@ -78,6 +93,9 @@ describe('query()', () => {
     expect(transportOptions.systemPrompt).toBeUndefined();
   });
 
+  // 【補足】preset は 'qwen_code' のみ有効。型では弾かれる値を as never で無理やり渡し、
+  // 実行時バリデーション（型チェックを経ない JS 利用者向け）でも例外になり、
+  // プロセス起動前に止まる（ProcessTransport が呼ばれない）ことを確認する。
   it('rejects non-qwen preset names at runtime validation', async () => {
     const { query } = await import('../../src/query/createQuery.js');
 
@@ -96,6 +114,9 @@ describe('query()', () => {
     expect(mockProcessTransport).not.toHaveBeenCalled();
   });
 
+  // 【補足】追加されたオプション群がそのまま TransportOptions へ渡ること。
+  // 末尾の sessionId の検証: forkSession（再開元セッションを分岐して新しいセッションにする）のときは、
+  // resume で指定した ID を流用せず、新しい UUID が採番されることを確認している。
   it('passes new option fields through to TransportOptions', async () => {
     const { query } = await import('../../src/query/createQuery.js');
 
@@ -142,6 +163,7 @@ describe('query()', () => {
     expect(transportOptions.sessionId).toMatch(/^[0-9a-f]{8}-/);
   });
 
+  // 【補足】fork 時でも利用者が sessionId を明示したら、自動採番ではなくその値を使うこと。
   it('uses explicit sessionId when forkSession is true', async () => {
     const { query } = await import('../../src/query/createQuery.js');
 

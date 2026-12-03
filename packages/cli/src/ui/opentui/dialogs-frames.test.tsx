@@ -18,7 +18,25 @@
  * taller than the region still paints its border past it, and a body with an
  * explicit height (the /diff and /subagents scrollboxes) windows that height
  * from the region budget instead of relying on the clip.
+ *
+ * 日本語
+ * 兄弟関係にある 4 つのダイアログ枠（arena、memory + statusline の外枠、stats、skills）の
+ * 構造を固定（pin）するテスト: ポップアップ領域にぴったり接して開き（marginTop なし）、
+ * 自然な高さを保つ（flexShrink 0）。縮む枠だとレンダラーがテキスト行を高さ 0 まで押し潰し、
+ * 行同士が重なって描かれてしまう（/stats と /statusline は 80x24、/skills は 100x20 で実測）。
+ * 縮まない枠なら行は連続したまま残り、領域のクリップが末尾を切る（ink が /stats を切るのと同じ）。
+ * ただしクリップは子のテキストは切るが枠自身の罫線は切らないので、領域より高い枠は罫線が
+ * 領域の外まで描かれてしまう。そのため高さを明示した本文（/diff や /subagents のスクロールボックス）は
+ * クリップに頼らず、領域の行予算から高さを決める（ウィンドウ化する）。
  */
+
+// 【補足】このファイルの役割: 複数のダイアログ（dialogs-arena / dialogs-shared の DialogFrame /
+// dialogs-memory-status / dialogs-statusline / dialogs-stats-skills / dialogs-theme）を
+// jsdom 上で描画し、OpenTUI のレイアウト props（flexShrink・marginTop・height・width・border 等）
+// が意図どおりかを検証する。ここで言う「領域（region）」は、画面下部でダイアログ表示に
+// 割り当てられた行数（availableTerminalHeight）のこと。
+// OpenTUI のレイアウトは Yoga（CSS Flexbox 互換エンジン）で計算されるので、flexShrink など
+// CSS と同じ名前の props が使われている。
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, within } from '@testing-library/react';
@@ -26,6 +44,7 @@ import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
 import type { LoadedSettings } from '../../config/settings.js';
 import { getCachedStringWidth } from '../utils/textUtils.js';
 
+// 【補足】テストごとに変える端末幅。vi.hoisted により vi.mock のファクトリからも参照できる。
 const frameState = vi.hoisted(() => ({ width: 100 }));
 vi.mock('@opentui/react', async () => ({
   useAppContext: (
@@ -39,6 +58,10 @@ vi.mock('@opentui/react', async () => ({
   useTerminalDimensions: () => ({ width: frameState.width, height: 40 }),
 }));
 
+// 【補足】OpenTUI 用 JSX ランタイムの代替。box → div、text → span に変換し、
+// プリミティブ値（と配列）の props を JSON にして data-p 属性へ記録する。
+// これによりネイティブレンダラーを起動せずに「宣言されたレイアウト」を layoutOf() で読める。
+// scrollbox はさらに data-kind="scrollbox" を付けて、枠内の他の box と区別できるようにする。
 const buildJsxRuntime = vi.hoisted(() => async () => {
   const React = await import('react');
   const jsx = (
@@ -51,6 +74,8 @@ const buildJsxRuntime = vi.hoisted(() => async () => {
     if (type === 'scrollbox') {
       // Same attribute capture as box/text, tagged so tests can find the
       // scrollbox among the frame's boxes.
+      // box/text と同じ方法で属性を記録し、枠内の box 群の中から scrollbox を
+      // 見つけられるよう目印を付ける。
       const captured = JSON.stringify(
         Object.fromEntries(
           Object.entries(config ?? {}).filter(
@@ -76,6 +101,8 @@ const buildJsxRuntime = vi.hoisted(() => async () => {
     if (type === 'box' || type === 'text') {
       // Keep the layout primitives as an attribute so the frame's declared
       // geometry is readable without booting the native renderer.
+      // レイアウト関連の値を属性として残し、ネイティブレンダラーを起動しなくても
+      // 枠の宣言上の寸法を読めるようにする。
       const captured = JSON.stringify(
         Object.fromEntries(
           Object.entries(config ?? {}).filter(
@@ -107,6 +134,10 @@ vi.mock('@opentui/react/jsx-dev-runtime', () => buildJsxRuntime());
 
 // theme.ts builds a SyntaxStyle at module scope, which needs the OpenTUI
 // native FFI — unavailable in the test runtime. Stub the graphics surface.
+//
+// 日本語
+// theme.ts はモジュール読み込み時に SyntaxStyle を生成するが、それには OpenTUI の
+// ネイティブ FFI が必要で、テスト実行環境では使えない。描画まわりをスタブに置き換える。
 vi.mock('@opentui/core', () => ({
   SyntaxStyle: { fromStyles: () => ({}) },
   MouseButton: { LEFT: 0 },
@@ -124,7 +155,7 @@ import { OpenTuiThemeDialog } from './dialogs-theme.js';
 
 const SETTINGS = { merged: {} } as unknown as LoadedSettings;
 
-/** The layout primitives the jsx mock captured on the element. */
+/** The layout primitives the jsx mock captured on the element. （jsx モックが要素に記録したレイアウト値） */
 function layoutOf(node: Element | null | undefined): Record<string, unknown> {
   return JSON.parse(node?.getAttribute('data-p') ?? '{}') as Record<
     string,
@@ -141,6 +172,10 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     // Measured on /mcp's tool list: a shrinkable frame let a short region
     // squeeze the unsized tool rows to zero and paint them over each other
     // mid-list while the cursor kept walking and Enter kept opening them.
+    //
+    // 日本語
+    // /mcp のツール一覧で実測: 縮む枠だと、低い領域でサイズ未指定のツール行が高さ 0 に押し潰され、
+    // 一覧の途中で行同士が重なって描かれた。それでもカーソルは進み続け、Enter でその行が開けてしまった。
     const { container } = render(
       <DialogFrame>
         <span />
@@ -211,6 +246,11 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     // rows, so a fifteen-row region leaves the twelve-row body nine. Without
     // the window the unshrinkable frame paints its border past the region's
     // bottom edge and the list's tail has no reveal path.
+    //
+    // 日本語
+    // 枠の罫線・パディング・タイトルと本文の margin で 6 行を使うので、15 行の領域では
+    // 12 行の本文が 9 行に縮む。このウィンドウ化が無いと、縮まない枠は領域の下端を越えて
+    // 罫線を描き、一覧の末尾はスクロールしても見る手段がなくなる。
     const { container } = render(
       <OpenTuiSkillsDialog
         config={null}
@@ -238,6 +278,12 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     // owns 45% of the frame's content less its padding — 39 columns — so an
     // unclipped '(Also modified in Workspace)' wraps the row the window
     // charge paid for into two.
+    //
+    // 日本語
+    // 両カラムの枠計算はタイトルを「1 行 + margin」として数えるが、スコープ表示メッセージは
+    // タイトルと同じ行に並ぶ。幅 100 では左カラムは枠の内容幅の 45% からパディングを引いた 39 桁なので、
+    // 切り詰めなければ '(Also modified in Workspace)' が折り返し、1 行分として計上した行が 2 行になってしまう。
+    // 【補足】user と workspace の両方にテーマ設定があると、このメッセージが表示される。
     const themeSettings = {
       merged: { ui: { theme: 'Dark' } },
       user: { settings: { ui: { theme: 'Dark' } } },
@@ -254,6 +300,8 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     );
     const message = within(container).getByText(/Also modified in/);
     // The row leaves the message 39 - 15 ('> Select Theme ') = 24 columns.
+    // 行のうちメッセージに残るのは 39 - 15（'> Select Theme ' の幅）= 24 桁。
+    // 【補足】getCachedStringWidth は全角文字を 2 桁と数える表示幅計算。末尾が … なら切り詰め済み。
     expect(getCachedStringWidth(message.textContent ?? '')).toBeLessThanOrEqual(
       24,
     );
@@ -264,6 +312,10 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     // Region 12 leaves the columns six rows — below the pane's two-row
     // minimum — so the 55% preview column is skipped; the list column takes
     // the whole frame instead of leaving the pane's share blank.
+    //
+    // 日本語
+    // 領域 12 行ではカラムに 6 行しか残らず、プレビュー欄の最小 2 行を下回るので 55% の
+    // プレビューカラムは省略される。その場合、一覧カラムは空白を残さず枠の幅全体を使う。
     const themeSettings = {
       merged: {},
       user: { settings: {} },
@@ -284,6 +336,7 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     narrow.unmount();
 
     // With the pane painted, the 45/55 split stays.
+    // プレビュー欄が描ける高さなら 45/55 の分割のまま。
     const tall = render(
       <OpenTuiThemeDialog
         onSelect={() => {}}
@@ -303,6 +356,11 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     // twelve-row region pays the scroll arrows and one theme row, where the
     // flat count paid two rows — and the unshrinkable frame grew a row past
     // the region.
+    //
+    // 日本語
+    // 40 桁の端末では 44 桁のフッターヒントが 2 行に折り返すので、測定上の枠行数は固定の 8 ではなく 9。
+    // 12 行の領域ではスクロール矢印とテーマ 1 行分しか払えない。固定値で数えていた頃は 2 行分払ってしまい、
+    // 縮まない枠が領域から 1 行はみ出していた。
     frameState.width = 40;
     const themeSettings = {
       merged: {},
@@ -319,6 +377,7 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
       />,
     );
     // One numbered theme row paints; the second is beyond the window.
+    // 番号付きのテーマ行は 1 行だけ描かれ、2 行目は表示範囲（ウィンドウ）の外。
     expect(within(container).getByText(/^\s*1\.$/)).toBeTruthy();
     expect(within(container).queryByText(/^\s*2\.$/)).toBeNull();
     expect(within(container).getByText(/Tab to configure scope/)).toBeTruthy();
@@ -333,6 +392,13 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     // so the label owns 12 - 2 - 4 = 6 of them and a longer name clips
     // instead of wrapping onto a second row. The custom theme is the
     // highlighted (last) row, so the window follows the cursor down to it.
+    //
+    // 日本語
+    // 各テーマ行は物理 1 行として計上されるので、ラベルはその行が持つ桁数で切り詰める。
+    // 40 桁の端末でプレビュー欄ありのとき、カラム幅は 32 * 0.45 - 2 = 12。DialogSelect の行は
+    // `›` 記号の箱に 2 桁、番号の箱に「桁数 + 2」桁を使うので、ラベルに残るのは 12 - 2 - 4 = 6 桁。
+    // それより長い名前は 2 行目へ折り返さず切り詰められる。カスタムテーマが選択中（最後の）行なので、
+    // 表示範囲はカーソルを追ってその行まで下がる。
     frameState.width = 40;
     const themeSettings = {
       merged: { ui: { theme: 'a-very-long-custom-theme-name' } },
@@ -357,6 +423,9 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     frameState.width = 100;
   });
 
+  // 【補足】1〜6 行の極端に低い領域では、タイトル・パディング（3 行未満なら罫線も）を省いた
+  // コンパクト表示にして、本文（'no skills available'）を読める状態に保つことを検証する。
+  // it.each は配列の各値で同じテストを繰り返す（%i にその値が入る）。
   it.each([1, 2, 3, 4, 5, 6])(
     'keeps skills readable in a %i-row region by shedding chrome',
     (height) => {
@@ -381,6 +450,8 @@ describe('sibling dialog frames (region clips, frame does not shrink)', () => {
     },
   );
 
+  // 【補足】領域が 5 行 → 15 行に広がったら、タイトル・罫線・パディングを元に戻し、
+  // スクロール本文は key の変化により作り直される（同じ DOM 要素ではない）ことを確認する。
   it('restores skills chrome and remounts its sized body after resize', () => {
     const dialog = (height: number) => (
       <OpenTuiSkillsDialog

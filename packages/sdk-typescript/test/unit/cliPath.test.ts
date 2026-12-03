@@ -7,7 +7,23 @@
 /**
  * Unit tests for CLI path utilities
  * Tests executable detection, parsing, and spawn info preparation
+ *
+ * 日本語
+ * CLI パス関連ユーティリティの単体テスト。
+ * 実行ファイルの検出、指定文字列の解析、子プロセス起動情報（spawn info）の準備を検証する。
  */
+
+// 【補足】このファイルの役割: src/utils/cliPath.ts の prepareSpawnInfo / findBundledCliPath を検証する。
+// SDK の query() は qwen CLI を子プロセスとして起動して通信する。そのとき利用者が渡した
+// pathToQwenExecutable（例: 'qwen'、'/path/cli.js'、'index.ts'、未指定）から
+// 「どのコマンドを、どの引数で起動するか」（{ command, args, type, originalInput }）を決めるのが
+// prepareSpawnInfo。拡張子で起動方法が変わる:
+//   - 未指定           → SDK に同梱された cli.js を node で起動（type: 'node'）
+//   - パス区切りなし名 → PATH 上のコマンドとしてそのまま起動（type: 'native'）
+//   - .js/.mjs/.cjs    → process.execPath（今動いている node）で起動（type: 'node'）
+//   - .ts/.tsx         → tsx があれば tsx で起動、なければ native 扱い
+//   - その他のパス     → 実行ファイルとして直接起動（type: 'native'）
+// 実ファイルシステムに依存しないよう fs と child_process はモックしている。
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as fs from 'node:fs';
@@ -19,10 +35,12 @@ import {
 } from '../../src/utils/cliPath.js';
 
 // Mock fs module
+// fs モジュールをモック化（existsSync / statSync の戻り値をテストごとに制御する）
 vi.mock('node:fs');
 const mockFs = vi.mocked(fs);
 
 // Mock child_process module
+// child_process モジュールをモック化（tsx が使えるかの判定に execSync を使っているため）
 vi.mock('node:child_process');
 const mockExecSync = vi.mocked(execSync);
 
@@ -30,18 +48,24 @@ describe('CLI Path Utilities', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     // Default: mock statSync to return a proper file stat object
+    // 既定: statSync は「ファイルである」stat オブジェクトを返す
     mockFs.statSync.mockReturnValue({
       isFile: () => true,
     } as ReturnType<typeof import('fs').statSync>);
     // Default: return true for existsSync (can be overridden in specific tests)
+    // 既定: existsSync は true を返す（個別のテストで上書き可能）
     mockFs.existsSync.mockReturnValue(true);
     // Default: tsx is available (can be overridden in specific tests)
+    // 既定: tsx が利用可能（execSync が例外を投げない＝コマンドが見つかった扱い。個別テストで上書き可能）
     mockExecSync.mockReturnValue(Buffer.from(''));
   });
 
+  // 【補足】npm パッケージに同梱された CLI（.../cli/cli.js）を探索する関数のテスト。
+  // 見つからない場合は、どこを探したかを含む分かりやすいエラーにすることも確認する。
   describe('findBundledCliPath', () => {
     it('should find bundled CLI when it exists', () => {
       // Mock existsSync to return true for bundled CLI
+      // 同梱 CLI のパス（POSIX / Windows 両方の区切り）に対してだけ true を返す
       mockFs.existsSync.mockImplementation((p) => {
         const pathStr = p.toString();
         return (
@@ -66,6 +90,7 @@ describe('CLI Path Utilities', () => {
     describe('auto-detection (no spec provided)', () => {
       it('should auto-detect bundled CLI when no spec provided', () => {
         // Mock existsSync to return true for bundled CLI
+        // 同梱 CLI のパスに対してだけ true を返す
         mockFs.existsSync.mockImplementation((p) => {
           const pathStr = p.toString();
           return (
@@ -88,6 +113,8 @@ describe('CLI Path Utilities', () => {
       });
     });
 
+    // 【補足】'/' や '\\' を含まない文字列はコマンド名とみなし、PATH 解決は OS に任せる。
+    // 使える文字を英数字・. - _ に限定するのは、シェルのメタ文字などを混ぜた不正入力を早期に弾くため。
     describe('command name detection', () => {
       it('should detect command names without path separators', () => {
         const result = prepareSpawnInfo('qwen');
@@ -172,6 +199,7 @@ describe('CLI Path Utilities', () => {
 
       it('should use tsx for .ts files when tsx is available', () => {
         // tsx is available by default in beforeEach
+        // beforeEach の既定で tsx は利用可能になっている
         const result = prepareSpawnInfo('/path/to/index.ts');
 
         expect(result).toEqual({
@@ -195,6 +223,7 @@ describe('CLI Path Utilities', () => {
 
       it('should fallback to native when tsx is not available', () => {
         // Mock tsx not being available
+        // tsx が利用できない状況をモックする（execSync が例外を投げる）
         mockExecSync.mockImplementation(() => {
           throw new Error('Command not found');
         });
@@ -255,6 +284,7 @@ describe('CLI Path Utilities', () => {
         );
       });
 
+      // 【補足】存在はするがディレクトリの場合も、起動時の分かりにくいエラーではなく事前に明確なエラーにする。
       it('should throw when path is a directory', () => {
         mockFs.existsSync.mockReturnValue(true);
         mockFs.statSync.mockReturnValue({
@@ -268,6 +298,9 @@ describe('CLI Path Utilities', () => {
     });
   });
 
+  // 【補足】Windows 形式のパス（ドライブレター、'/' と '\\' の混在、UNC パス）でも
+  // 拡張子による判定とパス解決が正しく行われることを確認する。'D:' のコロンなどを
+  // 「コマンド名として不正な文字」と誤判定しないことが重要。
   describe('Windows path handling', () => {
     beforeEach(() => {
       mockFs.existsSync.mockReturnValue(true);
@@ -299,6 +332,7 @@ describe('CLI Path Utilities', () => {
       const result = prepareSpawnInfo(windowsPath);
 
       // Should use node runtime based on .js extension
+      // .js 拡張子なので node ランタイムが使われるべき
       expect(result.type).toBe('node');
       expect(result.command).toBe(process.execPath);
     });
@@ -313,17 +347,20 @@ describe('CLI Path Utilities', () => {
 
     it('should handle mixed path separators', () => {
       // Users might paste paths with mixed separators
+      // 利用者は区切り文字が混在したパスを貼り付けることがある
       const mixedPath = 'C:\\Users/project\\cli.js';
       const result = prepareSpawnInfo(mixedPath);
 
       expect(result.command).toBe(process.execPath);
       expect(result.type).toBe('node');
       // path.resolve normalizes the separators
+      // path.resolve が区切り文字を正規化する
       expect(result.args[0]).toBe(path.resolve(mixedPath));
     });
 
     it('should handle UNC paths', () => {
       // Windows network paths: \\server\share\path
+      // Windows のネットワークパス（UNC パス）: \\server\share\path
       const uncPath = '\\\\server\\share\\path\\cli.js';
       const result = prepareSpawnInfo(uncPath);
 
@@ -337,6 +374,7 @@ describe('CLI Path Utilities', () => {
       const result = prepareSpawnInfo(windowsPath);
 
       // .exe files without .js extension should be treated as native
+      // .js 拡張子でない .exe ファイルはネイティブ実行ファイルとして扱う
       expect(result.type).toBe('native');
       expect(result.command).toBe(path.resolve(windowsPath));
       expect(result.args).toEqual([]);

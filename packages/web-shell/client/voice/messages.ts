@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 音声入力（voice）機能の UI 文言の翻訳辞書（英語・中国語・ロシア語）。
+// i18n.tsx・i18n-zh-cn.ts・i18n-ru.ts が読み込んで全体の翻訳テーブルに合流させる。
+// キー（'voice.error.noModel' など）は voice/voice-error.ts の formatVoiceError() や
+// voice/VoiceButton.tsx から t('キー') で参照される。
+// トランスクリプト用ビルドでは messages.transcript-stub.ts（空）に差し替えられる。
+
+// 【補足】文言は固定文字列か、変数（{ message } 等）を受け取って文字列を返す関数のどちらか（ユニオン型）。
 type VoiceMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);

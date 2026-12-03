@@ -1,8 +1,22 @@
 /**
  * Unit tests for ProcessTransport
  * Tests subprocess lifecycle management and IPC
+ *
+ * 日本語
+ * ProcessTransport のユニットテスト。
+ * サブプロセス（子プロセス）のライフサイクル管理とプロセス間通信（IPC）を検証する。
  */
 
+// 【補足】このファイルの役割: ProcessTransport（packages/sdk-typescript/src/transport/ProcessTransport.ts）のテスト。
+// ProcessTransport は SDK が qwen CLI を子プロセスとして起動し、stdin に JSON Lines（1 行 1 JSON）を書き込み、
+// stdout から JSON Lines を読み取って通信するトランスポート。src/query/createQuery.ts で生成され Query に渡される。
+// 本テストでは実プロセスを起動せず、node:child_process の spawn/fork、CLI パス解決（cliPath）、
+// JSON Lines パーサー（jsonLines）をモックし、主に次を検証する:
+//   1. オプション → CLI 引数（--system-prompt、--resume など）への変換
+//   2. 終了処理: close() で SIGTERM → 5 秒後も残っていれば SIGKILL へエスカレーション
+//   3. waitForExit() / exitError: 終了コードやシグナルから「正常終了」か「異常終了」かを判定する規則
+//   4. 書き込み・読み取り、環境変数・cwd・stderr の扱い、親プロセス終了時の後始末
+//   5. FORK_MODE（child_process.fork + IPC チャネル）での起動方法
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { ProcessTransport } from '../../src/transport/ProcessTransport.js';
 import { AbortError } from '../../src/types/errors.js';
@@ -15,6 +29,10 @@ import * as cliPath from '../../src/utils/cliPath.js';
 import * as jsonLines from '../../src/utils/jsonLines.js';
 
 // Mock modules
+// モジュールをモックする
+// 【補足】vi.mock はファイル先頭に巻き上げ（hoist）られ、import より先に適用される。これにより
+// ProcessTransport 内部の spawn/fork 呼び出しは本物の子プロセスを作らず、テストが返り値を制御できる。
+// vi.mocked() は「モック化された関数」として型付けし直すだけのヘルパー（実行時の処理は無い）。
 vi.mock('node:child_process');
 vi.mock('../../src/utils/cliPath.js');
 vi.mock('../../src/utils/jsonLines.js');
@@ -25,6 +43,10 @@ const mockPrepareSpawnInfo = vi.mocked(cliPath.prepareSpawnInfo);
 const mockParseJsonLinesStream = vi.mocked(jsonLines.parseJsonLinesStream);
 
 // Helper function to create a mock child process with optional overrides
+// 偽の子プロセス（ChildProcess）を作るヘルパー関数。overrides で任意のプロパティを上書きできる
+// 【補足】EventEmitter に stdin/stdout/stderr・pid・kill などを Object.assign で付け足して、
+// ChildProcess に見えるオブジェクトを作る。'close' や 'error' イベントは emit() で手動発火して
+// 「プロセスが終了した」状況を再現する。複数の子プロセスを区別したいテストで使う。
 function createMockChildProcess(
   overrides: Partial<ChildProcess> = {},
 ): ChildProcess & EventEmitter {
@@ -77,6 +99,9 @@ describe('ProcessTransport', () => {
     vi.clearAllMocks();
 
     // Clean up environment variables for FORK_MODE tests
+    // FORK_MODE テストのために環境変数を掃除する
+    // 【補足】FORK_MODE や process.versions.electron は ProcessTransport の起動方式の分岐条件。
+    // 前のテストの設定が残ると spawn/fork の選択が変わるため、毎回消してから始める。
     delete process.env.FORK_MODE;
     delete (process.versions as { electron?: string }).electron;
 
@@ -89,6 +114,7 @@ describe('ProcessTransport', () => {
       write: mockWriteFn,
     });
     // Override write with a spy so we can track calls
+    // 呼び出しを追跡できるよう write をスパイ（モック関数）で上書きする
     mockStdin.write = mockWriteFn as unknown as typeof mockStdin.write;
 
     mockStdout = new Readable({ read: vi.fn() });
@@ -120,7 +146,14 @@ describe('ProcessTransport', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】生成と初期化のテスト。TransportOptions の各項目が CLI 引数に正しく変換されること
+  // （常に --input-format/--output-format stream-json で JSON Lines 通信モードにする等）、
+  // 未指定のオプションでは余計なフラグを出さないこと、AbortController の扱いを検証する。
+  // mockPrepareSpawnInfo は「CLI をどう起動するか（native 実行ファイル / node / bun）」の解決結果を偽装している。
   describe('Construction and Initialization', () => {
+    // 【補足】Transport を 12 個作っても process の 'exit' リスナーが 1 個しか増えないこと。
+    // インスタンスごとに登録すると Node.js の MaxListenersExceededWarning（既定上限 10）が出てしまうため、
+    // 全インスタンス共通のハンドラーを 1 つだけ登録する設計になっている。
     it('should not add one process exit listener per transport instance', async () => {
       mockPrepareSpawnInfo.mockReturnValue({
         command: 'qwen',
@@ -568,6 +601,8 @@ describe('ProcessTransport', () => {
       );
     });
 
+    // 【補足】extraArgs の自由テキスト（プロンプト）が --sandbox=true の値として誤解釈されないよう、
+    // --sandbox は値付きの 1 トークン（--sandbox=true）で渡し、その後ろに extraArgs を並べること。
     it('keeps text extraArgs separate from automatic sandbox selection', () => {
       mockPrepareSpawnInfo.mockReturnValue({
         command: 'qwen',
@@ -752,6 +787,12 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】子プロセスのライフサイクル:
+  // - 生成時に即座に spawn し、isReady=true。プロセスの 'error' で isReady=false。
+  // - close() は SIGTERM（終了要求）を送り、5 秒（偽タイマーで進める）経っても終了しなければ SIGKILL（強制終了）。
+  //   abort による終了でも同様。SIGTERM 後に killed が true になっても（Node は送信成功で killed=true にする）
+  //   エスカレーションは行う。すぐ終了した場合はタイマーを解除して SIGKILL を送らない。
+  // - waitForExit() は終了を待ち、非 0 終了コードやシグナル終了は Error、abort なら AbortError で reject する。
   describe('Lifecycle Management', () => {
     it('should spawn subprocess during construction', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -1056,6 +1097,9 @@ describe('ProcessTransport', () => {
       await Promise.resolve();
       const settledAfterClose = onSettled.mock.calls.length;
       // Release a broken waiter so the regression leaves no pending listener.
+      // 不具合で待ち続けている waiter を解放し、回帰時にも未解決のリスナーが残らないようにする。
+      // 【補足】既に close 済みのプロセスに対する waitForExit() は、'close' イベントを待たずに即座に reject すべき。
+      // 不具合があると永遠に待つので、ここで 'close' を再発火してテストが固まらないようにしている。
       if (settledAfterClose === 0) {
         mockChildProcess.emit('close', null, 'SIGTERM');
       }
@@ -1139,6 +1183,16 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】「自分（SDK）が要求した終了」を正常終了として扱い、それ以外は異常として報告する判定規則のテスト。
+  // - 自分が SIGTERM を送った後の終了コード 130（128+SIGINT）/143（128+SIGTERM）（Linux）、1（Windows）は、
+  //   CLI がシグナルを受けて自ら終了した結果なので正常扱い（exitError は null）。
+  // - 自分が送っていないシグナル（SIGABRT/SIGSEGV/SIGKILL 等）や、close 前から見えていた終了コード、
+  //   無関係な終了コード 1（Linux/macOS）、kill() が失敗した（false を返した）場合は異常として報告する。
+  // - 他の誰かが既にシグナルを送っていた（killed=true）場合、それを自分の要求とはみなさない。
+  // - 自分の SIGKILL エスカレーションが成功した結果は正常扱い。
+  // timing（waiting / exit-before-close / after-close）は「waitForExit() を呼ぶタイミング」と
+  // 「exitCode が見えるタイミング」と「'close' イベント配送」の順序の違いで、どの順でも同じ結論になることを確認する。
+  // process.platform は Object.defineProperty で一時的に書き換え、finally で必ず元に戻す。
   describe('Shutdown outcomes', () => {
     beforeEach(() => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -1454,6 +1508,8 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】readMessages() は stdout を JSON Lines パーサー（ここではモック）に通し、メッセージを 1 件ずつ yield する。
+  // プロセスが 'close' するとイテレーションが終わる。stdout が無い場合はエラー。
   describe('Message Reading', () => {
     it('should read JSON Lines from stdout', async () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -1489,6 +1545,7 @@ describe('ProcessTransport', () => {
       })();
 
       // Give time for the async generator to start and yield messages
+      // 非同期ジェネレーターが開始してメッセージを yield するまで少し待つ
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       mockChildProcess.emit('close', 0, null);
@@ -1496,7 +1553,7 @@ describe('ProcessTransport', () => {
       await readPromise;
 
       expect(messages).toEqual(mockMessages);
-    }, 5000); // Set a reasonable timeout
+    }, 5000); // Set a reasonable timeout （妥当なタイムアウトを設定）
 
     it('should throw if reading from transport without stdout', async () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -1523,6 +1580,8 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】write() は stdin に文字列を書き込む。準備未完了・close 済み・abort 済み・stdin 終了済み・
+  // プロセス終了済み・プロセス異常終了の各状態では例外を投げ、壊れた状態で黙って書き込みを捨てないこと。
   describe('Message Writing', () => {
     it('should write message to stdin', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -1585,6 +1644,7 @@ describe('ProcessTransport', () => {
       await transport.close();
 
       // After close(), isReady is false, so we get "Transport not ready" error first
+      // close() 後は isReady が false なので、先に "Transport not ready" エラーになる
       expect(() => transport.write('test')).toThrow(
         'Transport not ready for writing',
       );
@@ -1675,12 +1735,15 @@ describe('ProcessTransport', () => {
       mockChildProcess.emit('close', 1, null);
 
       // After process closes with error, isReady is false, so we get "Transport not ready" error first
+      // プロセスがエラーで終了した後は isReady が false なので、先に "Transport not ready" エラーになる
       expect(() => transport.write('test')).toThrow(
         'Transport not ready for writing',
       );
     });
   });
 
+  // 【補足】exitError（プロセス異常の記録）の設定条件: 'error' イベント、非 0 終了コード、シグナル終了、
+  // abort（AbortError）。終了コード 0 の正常終了では設定しない。Query はこの値を保留中リクエストの失敗理由に使う。
   describe('Error Handling', () => {
     it('should set exitError on process error', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -1795,6 +1858,9 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】後始末のテスト。親プロセス（SDK を使うアプリ）が終了するとき子プロセスを残さないよう、
+  // 共通の 'exit' ハンドラー（globalProcessExitHandler）が生存中の全子プロセスへ SIGTERM と SIGKILL を送る。
+  // close() では 'exit' リスナーと abort リスナーを外し、stdin を end() する（リスナーリーク防止）。
   describe('Resource Cleanup', () => {
     it('should register cleanup on parent process exit', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -1861,6 +1927,7 @@ describe('ProcessTransport', () => {
         pathToQwenExecutable: 'qwen',
       });
 
+      // 【補足】private な static メソッドを型キャストで無理やり呼び出し、親プロセス終了時の動作を再現している。
       (
         ProcessTransport as unknown as {
           globalProcessExitHandler: () => void;
@@ -1961,6 +2028,7 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】子プロセスの作業ディレクトリ（cwd）: 指定があればそれ、無ければ process.cwd()。
   describe('Working Directory', () => {
     it('should spawn process in specified cwd', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -2012,6 +2080,7 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】子プロセスの環境変数: 既定では親の環境変数を引き継ぎ、指定された env はその上にマージ（上書き）する。
   describe('Environment Variables', () => {
     it('should pass environment variables to subprocess', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -2097,6 +2166,8 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】stderr の扱い: debug=true または stderr コールバック指定時のみ 'pipe'（読み取る）、
+  // それ以外は 'ignore'（捨てる）。読まない stderr を pipe にするとバッファが詰まり子プロセスが止まる恐れがあるため。【推測】
   describe('Debug and Stderr Handling', () => {
     it('should pipe stderr when debug is true', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -2187,23 +2258,28 @@ describe('ProcessTransport', () => {
       const options: TransportOptions = {
         pathToQwenExecutable: 'qwen',
         stderr: stderrCallback,
-        debug: true, // Enable debug to ensure stderr data is logged
+        debug: true, // Enable debug to ensure stderr data is logged （stderr のデータが確実にログされるよう debug を有効化）
       };
 
       new ProcessTransport(options);
 
       // Clear previous calls from logger.info during initialization
+      // 初期化中の logger.info による呼び出し記録を消しておく
       stderrCallback.mockClear();
 
       mockStderr.emit('data', Buffer.from('error message'));
 
       // The stderr data is passed through logger.debug, which formats it
       // So we check that the callback was called with a message containing 'error message'
+      // 日本語
+      // stderr のデータは logger.debug を通り、そこで整形される。
+      // そのため、コールバックが 'error message' を含むメッセージで呼ばれたことを確認する。
       expect(stderrCallback).toHaveBeenCalled();
       expect(stderrCallback.mock.calls[0][0]).toContain('error message');
     });
   });
 
+  // 【補足】getInputStream()/getOutputStream() で子プロセスの stdin/stdout を直接取得でき、endInput() で stdin を閉じられること。
   describe('Stream Access', () => {
     it('should provide access to stdin via getInputStream()', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -2264,6 +2340,7 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】境界ケース: 即座に終了したプロセス、終了済みでの waitForExit()、kill 済みでの close()、stdin/stdout が null の場合。
   describe('Edge Cases', () => {
     it('should handle process that exits immediately', () => {
       mockPrepareSpawnInfo.mockReturnValue({
@@ -2386,6 +2463,11 @@ describe('ProcessTransport', () => {
     });
   });
 
+  // 【補足】FORK_MODE=1 のときの起動方式。child_process.fork は Node.js（や Bun）の JS ファイルを子プロセスとして
+  // 起動し、stdio の 4 番目に 'ipc'（親子間メッセージチャネル）を追加する。
+  // - type が node/bun（JS で配布された CLI）→ fork（execPath で実行ランタイムを指定）
+  // - type が native（単体実行ファイル）→ fork できないので通常の spawn にフォールバック
+  // - Electron 環境では process.execPath が Electron 本体になるため、引数から cli.js を取り出して modulePath にする
   describe('Fork Mode', () => {
     it('should use fork when FORK_MODE=1', () => {
       process.env.FORK_MODE = '1';
@@ -2409,6 +2491,7 @@ describe('ProcessTransport', () => {
 
     it('should use spawn when FORK_MODE is not set', () => {
       // process.env.FORK_MODE is not set
+      // process.env.FORK_MODE は設定されていない
       mockPrepareSpawnInfo.mockReturnValue({
         command: 'qwen',
         args: [],
@@ -2445,8 +2528,9 @@ describe('ProcessTransport', () => {
 
       // In non-Electron environment, JS file is used as modulePath
       // and execPath is set to the runtime (node)
+      // 非 Electron 環境では JS ファイルを modulePath とし、execPath には実行ランタイム（node）を設定する
       expect(mockFork).toHaveBeenCalledWith(
-        '/path/to/cli.js', // modulePath is the JS file
+        '/path/to/cli.js', // modulePath is the JS file （modulePath は JS ファイル）
         expect.arrayContaining([]),
         expect.objectContaining({
           execPath: 'node',
@@ -2474,7 +2558,7 @@ describe('ProcessTransport', () => {
         expect.any(String),
         expect.any(Array),
         expect.objectContaining({
-          stdio: ['pipe', 'pipe', 'ignore', 'ipc'], // 4th element is ipc
+          stdio: ['pipe', 'pipe', 'ignore', 'ipc'], // 4th element is ipc （4 番目の要素が ipc チャネル）
         }),
       );
     });
@@ -2500,7 +2584,7 @@ describe('ProcessTransport', () => {
         expect.any(String),
         expect.any(Array),
         expect.objectContaining({
-          stdio: ['pipe', 'pipe', 'pipe', 'ipc'], // stderr is also pipe
+          stdio: ['pipe', 'pipe', 'pipe', 'ipc'], // stderr is also pipe （stderr も pipe）
         }),
       );
     });
@@ -2524,6 +2608,7 @@ describe('ProcessTransport', () => {
       new ProcessTransport(options);
 
       // In Electron environment, should extract cli.js as modulePath
+      // Electron 環境では cli.js を取り出して modulePath にするはず
       expect(mockFork).toHaveBeenCalledWith(
         '/path/to/cli.js',
         expect.arrayContaining(['--some-arg']),
@@ -2534,6 +2619,7 @@ describe('ProcessTransport', () => {
     it('should handle normal JS execution in non-Electron environment', () => {
       process.env.FORK_MODE = '1';
       // process.versions.electron is not set
+      // process.versions.electron は設定されていない
 
       mockPrepareSpawnInfo.mockReturnValue({
         command: 'node',
@@ -2551,6 +2637,7 @@ describe('ProcessTransport', () => {
 
       // In normal Node.js, JS file is used as modulePath
       // and execPath is set to the runtime (node)
+      // 通常の Node.js では JS ファイルを modulePath とし、execPath には実行ランタイム（node）を設定する
       expect(mockFork).toHaveBeenCalledWith(
         '/path/to/cli.js',
         expect.arrayContaining(['--some-arg']),
@@ -2659,6 +2746,7 @@ describe('ProcessTransport', () => {
       new ProcessTransport(options);
 
       // Native type should fallback to spawn, not fork
+      // native タイプは fork ではなく spawn にフォールバックするはず
       expect(mockFork).not.toHaveBeenCalled();
       expect(mockSpawn).toHaveBeenCalledWith(
         'qwen',
@@ -2686,6 +2774,7 @@ describe('ProcessTransport', () => {
       new ProcessTransport(options);
 
       // Bun type should use fork with execPath set to bun
+      // bun タイプは execPath を bun にして fork を使うはず
       expect(mockSpawn).not.toHaveBeenCalled();
       expect(mockFork).toHaveBeenCalledWith(
         '/path/to/cli.js',

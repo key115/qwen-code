@@ -8,7 +8,19 @@
  * Unit tests for createSdkMcpServer
  *
  * Tests MCP server creation and tool registration.
+ *
+ * 日本語
+ * createSdkMcpServer の単体テスト。MCP サーバーの生成とツール登録を検証する。
  */
+
+// 【補足】このファイルの役割: src/daemon-mcp/createSdkMcpServer.ts と tool.ts を検証する。
+// SDK 利用者は tool(名前, 説明, zod スキーマ, ハンドラー) で独自ツールを定義し、
+// createSdkMcpServer({ name, version, tools }) で「SDK プロセス内で動く MCP サーバー」
+// （type: 'sdk'）にまとめて、エージェントに Tool Calling で呼ばせることができる。
+// MCP（Model Context Protocol）は LLM にツールを提供するための標準プロトコル。
+// ここでは主に入力検証（名前・バージョン・ツール配列・ツール名重複）と、
+// 各種ハンドラーを登録しても生成が失敗しないことを確認している。
+// ハンドラーを実際に呼び出す検証は MCP SDK との結合が必要なため、このファイルでは行っていない。
 
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -52,6 +64,8 @@ describe('createSdkMcpServer', () => {
       );
     });
 
+    // 【補足】型では防げない誤用（JS 利用者や as による型の抜け道）を実行時に弾くことの確認。
+    // as unknown as ... は TypeScript の型チェックを意図的に迂回するための二段キャスト。
     it('should throw error with non-array tools', () => {
       expect(() =>
         createSdkMcpServer({
@@ -102,6 +116,7 @@ describe('createSdkMcpServer', () => {
       expect(server).toBeDefined();
     });
 
+    // 【補足】同じサーバー内でツール名が重複すると、LLM がどちらを呼んだか判別できないためエラーにする。
     it('should throw error for duplicate tool names', () => {
       const tool1 = tool('duplicate', 'Tool 1', {}, async () => ({
         content: [{ type: 'text', text: 'result1' }],
@@ -122,7 +137,7 @@ describe('createSdkMcpServer', () => {
 
     it('should validate tool names', () => {
       const invalidTool = {
-        name: '123invalid', // Starts with number
+        name: '123invalid', // Starts with number （数字で始まる＝不正なツール名）
         description: 'Invalid tool',
         inputSchema: {},
         handler: async () => ({
@@ -162,6 +177,12 @@ describe('createSdkMcpServer', () => {
 
       // Note: Actual invocation testing requires MCP SDK integration
       // This test verifies the handler was properly registered
+      //
+      // 日本語
+      // 注意: 実際の呼び出しのテストには MCP SDK との結合が必要。
+      // このテストはハンドラーが正しく登録されたことを確認するだけ。
+      // 【補足】実際には expect(handler).toBeDefined() しか見ていないため、登録の成否は
+      // createSdkMcpServer が例外を投げないことで間接的に確認している程度である。
       expect(handler).toBeDefined();
     });
 
@@ -187,6 +208,8 @@ describe('createSdkMcpServer', () => {
     });
   });
 
+  // 【補足】zod スキーマ { name: z.string(), age: z.number() } から、ハンドラー引数の型
+  // （{ name: string; age: number }）が推論されることを想定したテスト。実行時には生成成功のみを確認する。
   describe('Type Safety', () => {
     it('should preserve input type in handler', async () => {
       const handler = vi.fn().mockImplementation(async (input) => {
@@ -231,6 +254,7 @@ describe('createSdkMcpServer', () => {
 
       expect(server).toBeDefined();
       // Error handling occurs during tool invocation
+      // エラー処理はツール呼び出し時に行われる（登録時点では失敗しない）
     });
 
     it('should handle synchronous tool handler errors', async () => {
@@ -359,6 +383,8 @@ describe('createSdkMcpServer', () => {
       expect(server2.name).toBe('server2');
     });
 
+    // 【補足】ツール名の一意性はサーバー単位。別サーバーなら同名ツールを持てる
+    // （エージェント側ではサーバー名で区別される）。
     it('should allow same tool name in different servers', () => {
       const tool1 = tool('shared_name', 'Tool in server 1', {}, async () => ({
         content: [{ type: 'text', text: 'result1' }],

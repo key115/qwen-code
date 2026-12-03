@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 保存済みセッション（transcript = 会話ログ JSONL ファイル）の
+// 一覧表示とセッション再開（resume）のための読み込みを担当するサービス。
+// - listTranscriptSessions(): ~/.qwen/projects/<プロジェクト>/ 配下の *.jsonl を走査し、
+//   セッションピッカーや --list-sessions 用の情報（TranscriptSessionInfo）を作る。
+// - resolveTranscriptSession() / resolveLatestTranscriptSession(): --resume <番号|uuid> や
+//   --continue の指定から 1 セッションを決め、再開に必要なメッセージ列などを読み込む。
+// - hasResumableTranscriptMessages() 等: 「再開する価値がある会話か」「表示件数」を判定する補助関数。
+// 主な呼び出し元: worktree-discovery.ts（worktree 横断のセッション検索）、
+// fork-session-service.ts、packages/harness/cli/src/ui/hooks/useSessionSummaryProps.ts。
+// 実際のファイル解析は transcript/repository.ts（TranscriptRepository）、再開時の読み取り上限は
+// transcript/resume-read-budget.ts（ResumeReadAttempt）に委ねる。
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { getTranscriptProjectDir } from './transcript-paths.js';
@@ -42,12 +53,19 @@ import type {
 } from '../protocol/transcript/entry.js';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】一覧作成時に同時に読むファイル数の上限。全ファイルを一度に Promise.all すると
+// ファイルディスクリプタやメモリを使いすぎるため、8 件ずつのバッチで処理する。
 const SESSION_LIST_READ_CONCURRENCY = 8;
+
+// 【補足】ユニオン型（union type）: 文字列リテラルのどれか 1 つだけを許す型。
+// Java の enum に近いが、実体はただの文字列。
 
 export type TranscriptSessionErrorCode =
   | 'NO_SESSIONS_FOUND'
   | 'INVALID_SESSION_IDENTIFIER';
 
+// 【補足】セッション解決の失敗を表す例外。code で原因を判別でき、CLI 側は
+// メッセージをそのままユーザーに表示する（そのため文言に --resume 等の使い方案内を含む）。
 export class TranscriptSessionError extends Error {
   constructor(
     readonly code: TranscriptSessionErrorCode,
@@ -76,11 +94,20 @@ export class TranscriptSessionError extends Error {
   }
 }
 
+// 【補足】全文検索用に正規化した 1 メッセージ（role と平文テキストだけ）。
 export interface TranscriptSessionTextMessage {
   role: 'user' | 'assistant';
   content: string;
 }
 
+// 【補足】セッション 1 件分の一覧表示用情報。ピッカー（選択 UI）での表示・並べ替え・検索と、
+// 選択後の再開処理（buildSessionResult）への受け渡しに使う。
+// - id / file: セッション ID（= ファイル名から .jsonl を除いたもの）
+// - index: 新しい順に 1 から振った番号（--resume 3 のように番号指定で使う）
+// - displayName: タイトル表示。customTitle → aiTitle → lastPrompt → summary → 最初のユーザー発話 の優先順
+// - messageCount / userMessageCount: 表示対象のメッセージ数（ツール結果や隠しメッセージは除く）
+// - fullContent / messages: includeFullContent 指定時のみ。会話本文の検索に使う
+// `?:` が付いたフィールドは省略可能（undefined になりうる）。
 export interface TranscriptSessionInfo {
   id: string;
   file: string;
@@ -105,30 +132,33 @@ export interface TranscriptSessionInfo {
     sessionId: string;
     messageUuid: string;
   };
-  /** The project root that owns this transcript bucket (for writer rebinding on resume). */
+  /** The project root that owns this transcript bucket (for writer rebinding on resume). （この transcript 置き場（bucket）を所有するプロジェクトルート。再開時に writer を結び直すために使う） */
   transcriptProjectRoot?: string;
-  /** Absolute path to the transcript project directory (~/.qwen/projects/<sanitized>). */
+  /** Absolute path to the transcript project directory (~/.qwen/projects/<sanitized>). （transcript 用プロジェクトディレクトリの絶対パス） */
   transcriptProjectDir?: string;
-  /** Project scope checked by a project picker; revalidated on selected resume. */
+  /** Project scope checked by a project picker; revalidated on selected resume. （プロジェクトピッカーが確認したプロジェクト範囲。選択して再開するときに再検証される） */
   transcriptScopeProjectRoot?: string;
-  /** The worktree path this session came from (for scope attribution, only set for cross-worktree sessions). */
+  /** The worktree path this session came from (for scope attribution, only set for cross-worktree sessions). （このセッションの出所となる worktree のパス。どの範囲のセッションか示すためのもので、別 worktree 由来のセッションにだけ設定される） */
   sourceWorktreePath?: string;
-  /** Logical project path shown in session pickers, independent of transcript storage. */
+  /** Logical project path shown in session pickers, independent of transcript storage. （セッションピッカーに表示する論理的なプロジェクトパス。transcript の保存場所とは無関係） */
   displayProjectPath?: string;
-  /** Most recently recorded git branch in the active transcript chain. */
+  /** Most recently recorded git branch in the active transcript chain. （有効な会話チェーン上で最後に記録された git ブランチ） */
   gitBranch?: string;
-  /** Effective cwd after folding transcript relocation entries. */
+  /** Effective cwd after folding transcript relocation entries. （transcript の移動（relocation）エントリをすべて反映した後の実効カレントディレクトリ） */
   cwd?: string;
-  /** Latest persisted main-session worktree state; null means explicitly exited. */
+  /** Latest persisted main-session worktree state; null means explicitly exited. （メインセッションの最新の worktree 状態。null は worktree から明示的に抜けたことを表す） */
   worktreeSession?: TranscriptWorktreeSession | null;
-  /** 从既有 Worktree 记录推导的逻辑项目根；不随退出清空，也不是物理 bucket。 */
+  /** 从既有 Worktree 记录推导的逻辑项目根；不随退出清空，也不是物理 bucket。 （既存の worktree 記録から導いた論理的なプロジェクトルート。worktree を抜けても消えず、物理的な保存先 bucket でもない） */
   originalCwd?: string;
-  /** Transcript file size in bytes. */
+  /** Transcript file size in bytes. （transcript ファイルのバイト数） */
   fileSize?: number;
-  /** True when the picker loaded only bounded catalog metadata. */
+  /** True when the picker loaded only bounded catalog metadata. （ピッカーが上限付きのカタログ用メタデータだけを読んだ場合に true。本文は未読） */
   isMetadataOnly?: boolean;
 }
 
+// 【補足】再開対象として 1 セッションを解決した結果。messages は再開後に会話履歴として
+// 復元するメッセージ列、fileHistorySnapshots はファイル変更の巻き戻し（/rewind 等）用のスナップショット、
+// runtimeConfig は前回のモデル設定などの実行時設定。
 export interface ResolveTranscriptSessionResult {
   sessionPath: string;
   messages: Message[];
@@ -136,22 +166,26 @@ export interface ResolveTranscriptSessionResult {
   runtimeConfig?: RuntimeConfigEntry;
   displayInfo: string;
   sessionInfo: TranscriptSessionInfo;
-  /** 本次恢复读取派生的初始化数据，不持久化。 */
+  /** 本次恢复读取派生的初始化数据，不持久化。 （今回の再開読み取りから導いた初期化データ。永続化はしない） */
   transcriptReadState?: TranscriptResumeReadState;
   resumeCandidate?: ResumeTranscriptResult;
   resumeAttempt?: ResumeReadAttempt;
 }
 
+// 【補足】一覧取得のオプション。
+// - signal: 中断シグナル（AbortSignal）。ユーザーのキャンセルで読み取りを止める
+// - resumeAttempt / forResume: 再開目的の読み取りでは読み取り量の予算（budget）を共有して上限を守る
+// - includeFullContent: 本文検索用に会話テキストも集める（重い）
 export interface ListTranscriptSessionsOptions {
   signal?: AbortSignal;
   resumeAttempt?: ResumeReadAttempt;
   forResume?: boolean;
   includeFullContent?: boolean;
-  /** Read bounded catalog metadata instead of constructing resume graphs. */
+  /** Read bounded catalog metadata instead of constructing resume graphs. （再開用の会話グラフを組み立てず、上限付きのカタログ用メタデータだけを読む） */
   lightweight?: boolean;
-  /** Override the transcript project directory (bypasses getTranscriptProjectDir). */
+  /** Override the transcript project directory (bypasses getTranscriptProjectDir). （transcript のプロジェクトディレクトリを上書き指定する。getTranscriptProjectDir を使わない） */
   projectDir?: string;
-  /** Session files that must not be opened while building the catalog. */
+  /** Session files that must not be opened while building the catalog. （一覧作成中に開いてはいけないセッションファイル（例: 書き込み中の現在セッション）） */
   excludeSessionIds?: readonly string[];
 }
 
@@ -164,6 +198,10 @@ interface LoadedTranscriptSession {
   resumeCandidate?: ResumeTranscriptResult;
 }
 
+// 【補足】一覧（軽量メタデータ）から選ばれたセッションについて、本格的に全文を読み直して
+// 再開用の結果を組み立てる。一覧時は isMetadataOnly の軽量情報しかないため、ここで
+// resolveTranscriptSessionById() により messages 等を取得し、一覧側の情報（index など）とマージする。
+// `{ ...a, ...b }` は後ろのオブジェクトのプロパティが優先される浅いマージ。
 async function buildSessionResult(
   selected: TranscriptSessionInfo,
   attempt?: ResumeReadAttempt,
@@ -183,6 +221,10 @@ async function buildSessionResult(
   return result;
 }
 
+// 【補足】assistant メッセージから text ブロックだけを連結する（tool_use や thinking は除外）。
+// filter の `(block): block is X => ...` は型ガード（type guard）で、戻り値が true の要素は
+// 型 X として扱えると TypeScript に伝える。Extract<U, {type:'text'}> はユニオン型 U から
+// type が 'text' のメンバーだけを取り出す組み込み型。
 function getSearchTextForAssistantMessage(message: Message): string {
   if (message.type !== 'assistant') {
     return '';
@@ -201,6 +243,8 @@ function getSearchTextForAssistantMessage(message: Message): string {
     .join('');
 }
 
+// 【補足】会話本文検索用に、表示対象の user/assistant メッセージだけを平文で集める。
+// 隠しメッセージ（システムが注入したもの等）と圧縮要約（compact summary）は除く。
 function getSearchMessages(
   messages: readonly Message[],
 ): TranscriptSessionTextMessage[] {
@@ -232,6 +276,7 @@ function getSearchMessages(
   return normalized;
 }
 
+// 【補足】末尾から遡って、最後に記録された git ブランチ名を探す。
 function getLastGitBranch(messages: readonly Message[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index--) {
     const gitBranch = messages[index]?.gitBranch;
@@ -242,6 +287,9 @@ function getLastGitBranch(messages: readonly Message[]): string | undefined {
   return undefined;
 }
 
+// 【補足】一覧で表示する「最初のユーザー発話」を求める。本物のプロンプトが見つかれば即返し、
+// 見つからなければ最初に得られた代替テキスト（fallback）、それもなければ 'Empty conversation'。
+// `??=` は「左辺が null/undefined のときだけ代入」する演算子なので、最初の fallback が保持される。
 export function getFirstUserMessage(messages: readonly Message[]): string {
   let fallback: string | null = null;
 
@@ -257,6 +305,9 @@ export function getFirstUserMessage(messages: readonly Message[]): string {
   return fallback ?? 'Empty conversation';
 }
 
+// 【補足】この user メッセージが「再開する意味のある文脈」かを判定する。
+// 圧縮要約は会話の要約なので再開対象、隠しメッセージは対象外、
+// 人間が入力したプロンプトやシェルコマンドは対象、という順で判定する。
 function isResumableUserMessage(message: Message): boolean {
   if (message.type !== 'user') {
     return false;
@@ -277,6 +328,10 @@ function isResumableUserMessage(message: Message): boolean {
 
   // Shell commands are resumable context even when no model turn follows.
   // Slash-command wrappers alone only represent local UI actions.
+  //
+  // 日本語
+  // シェルコマンド（! で実行したもの）は、その後にモデルの応答がなくても再開する価値のある文脈である。
+  // 一方、スラッシュコマンドのラッパーだけでは、ローカルの UI 操作を表すにすぎない。
   if (
     getUserTextBlocks(message).some(
       (text) => parseBashInputPromptText(text) !== null,
@@ -290,9 +345,18 @@ function isResumableUserMessage(message: Message): boolean {
   // <user-pasted-image> tags — and no model reply was persisted yet. Without
   // this, a turn cancelled before the first assistant message leaves the
   // whole session unresumable.
+  //
+  // 日本語
+  // 人間が送信したプロンプトのターンは、テキストブロックをうまく分類できなくても
+  // （例: ホストが注入した <user-pasted-image> タグで始まるプロンプト）、まだモデルの応答が
+  // 保存されていなくても、再開する価値のある文脈である。これがないと、最初の assistant
+  // メッセージより前にキャンセルされたターンのせいで、セッション全体が再開できなくなる。
   return isHumanTaskInputMessage(message);
 }
 
+// 【補足】セッションに再開可能なメッセージが 1 つでもあるか。false のセッションは一覧から外される
+// （例: 起動してすぐ終了しただけの空セッション）。CLI の終了時サマリー
+// （cli/src/ui/hooks/useSessionSummaryProps.ts）でも「再開案内を出すか」の判定に使われる。
 export function hasResumableTranscriptMessages(
   messages: readonly Message[],
 ): boolean {
@@ -304,6 +368,7 @@ export function hasResumableTranscriptMessages(
   );
 }
 
+// 【補足】一覧に載せられなかったセッションの診断ログ用に、メッセージを種類別に数える。
 function getSessionIndexMessageCounts(messages: readonly Message[]): {
   assistant: number;
   displayableUser: number;
@@ -351,6 +416,7 @@ function getSessionIndexMessageCounts(messages: readonly Message[]): {
   return { assistant, displayableUser, compactSummary, hiddenUser, system };
 }
 
+// 【補足】表示対象のユーザーメッセージ数（隠し・圧縮要約を除く。ツール結果は含む）。
 export function countUserMessages(messages: readonly Message[]): number {
   return messages.filter(
     (message) =>
@@ -360,6 +426,7 @@ export function countUserMessages(messages: readonly Message[]): number {
   ).length;
 }
 
+// 【補足】一覧に表示する「メッセージ数」。assistant と、表示対象かつツール結果でない user を数える。
 export function countDisplayMessages(messages: readonly Message[]): number {
   return messages.filter((message) => {
     if (message.type === 'assistant') {
@@ -378,6 +445,8 @@ export function countDisplayMessages(messages: readonly Message[]): number {
   }).length;
 }
 
+// 【補足】transcript 内のメタデータ索引から、タイトル類と要約を取り出す。
+// summary は会話の葉（leaf = 最後のメッセージ）の UUID に紐づいて保存されている。
 function getSessionMetadata(
   sessionId: string,
   leafUuid: string | undefined,
@@ -396,6 +465,9 @@ function getSessionMetadata(
   };
 }
 
+// 【補足】セッションの追加ワークスペースディレクトリ（/directory add 等で増やしたもの）を得る。
+// 新形式ではセッション状態ストア（SessionStateStore）に保存されており、無い・読めない場合は
+// 旧形式（transcript 内に記録された値）にフォールバックする。
 export async function getSessionWorkspaceDirectories(
   projectRoot: string,
   sessionId: string,
@@ -412,6 +484,16 @@ export async function getSessionWorkspaceDirectories(
   }
 }
 
+// 【補足】transcript ファイル 1 つを読み、一覧用情報と再開用データを作る中心関数。
+// 手順:
+//   1. attempt（再開読み取り予算）があれば上限付きの readForResume()、なければ
+//      全体解析の resolveSession() で読む（bounded / full のどちらか一方だけが値を持つ）。
+//   2. 再開可能なメッセージも、空のチェックポイントも、worktree 状態もなければ、
+//      理由を診断ログに出して null（一覧に載せない）。
+//   3. ファイルの更新日時・サイズ、ワークスペースディレクトリ、タイトル類を集める。
+//   4. cwd は worktree 中なら worktree のパス、worktree を抜けた（null）なら元の cwd、
+//      それ以外は relocation 反映後の cwd → 会話末尾の cwd の優先順で決める。
+// `full!` の `!` は非 null アサーション（「ここでは undefined でない」とコンパイラに伝える）。
 async function loadTranscriptSession(
   projectRoot: string,
   filePath: string,
@@ -456,6 +538,8 @@ async function loadTranscriptSession(
     );
     return null;
   }
+  // 【補足】bounded 読み取り時は読み取り時点のスナップショット情報を使い、ファイルを再度 stat しない
+  // （読み取り中に書き込まれても一貫した値にするため）。
   const stat = bounded
     ? { mtime: new Date(bounded.snapshot.modifiedTimeMs), size: bounded.snapshot.size }
     : await fs.stat(filePath);
@@ -526,6 +610,8 @@ async function loadTranscriptSession(
   };
 }
 
+// 【補足】一覧表示用に 1 セッションの情報だけを読む。'compact-tail' プロファイルは
+// 最後の圧縮境界（compact boundary）以降を中心に読む軽めのスキャン。
 export async function loadTranscriptSessionInfo(
   projectRoot: string,
   filePath: string,
@@ -554,6 +640,8 @@ interface TranscriptFileCandidate {
   mtime: Date;
 }
 
+// 【補足】ファイル名一覧を stat して、通常ファイルだけを「新しい更新日時順（同時刻ならファイル名降順）」
+// で返す。stat に失敗したファイル（途中で削除された等）は debug ログを出して黙って除外する。
 async function listTranscriptFileCandidates(
   projectDir: string,
   fileNames: readonly string[],
@@ -598,6 +686,9 @@ async function listTranscriptFileCandidates(
   );
 }
 
+// 【補足】軽量モードの 1 セッション読み込み。ファイル全体を解析せず、session-catalog.ts の
+// readTranscriptSessionCatalogMetadata() で先頭・末尾などに限ったメタデータだけを読む。
+// そのため messageCount は 0 固定で、isMetadataOnly: true を付ける（選択後に buildSessionResult で全文を読む）。
 async function loadLightweightTranscriptSessionInfo(
   projectRoot: string,
   candidate: TranscriptFileCandidate,
@@ -647,6 +738,14 @@ async function loadLightweightTranscriptSessionInfo(
   };
 }
 
+// 【補足】プロジェクトの保存済みセッション一覧を、新しい順・番号付きで返す。
+// 手順:
+//   1. transcript ディレクトリの *.jsonl を列挙（ディレクトリが無ければ空配列）。excludeSessionIds は除外。
+//   2. 軽量モード: 更新日時順に候補を作り、8 件ずつメタデータだけを読む。
+//      通常モード: 8 件ずつ全体解析して読む。
+//   3. 同じ ID が複数あれば更新日時が新しい方を残す。
+//   4. 更新日時の降順に並べ、index に 1, 2, 3... を振る。
+// 個々のファイルの読み込み失敗はログを出して null（一覧から除外）にし、一覧全体は失敗させない。
 export async function listTranscriptSessions(
   projectRoot: string,
   currentSessionId?: string,
@@ -658,6 +757,7 @@ export async function listTranscriptSessions(
   try {
     fileNames = await fs.readdir(projectDir);
   } catch (error) {
+    // 【補足】ENOENT = ディレクトリが存在しない（このプロジェクトでまだ一度もセッションがない）。
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
       return [];
     }
@@ -704,6 +804,10 @@ export async function listTranscriptSessions(
       );
       skippedUnresumable += loaded.filter((session) => session === null).length;
       for (const session of loaded) {
+        // 【補足】再開目的のときは、一覧としてメモリに保持する量を読み取り予算に計上する。
+        // 文字列は UTF-16 でメモリ上 2 バイト/文字程度になるため ×2 で概算し、
+        // オブジェクト自体のオーバーヘッドとして 512 バイトを足している。予算超過時は
+        // addStructure() が例外を投げ、巨大な一覧でメモリを使い切るのを防ぐ。
         if (session && options.forResume && options.resumeAttempt) {
           let bytes = 512;
           for (const value of Object.values(session)) {
@@ -716,6 +820,8 @@ export async function listTranscriptSessions(
         }
         rawSessions.push(session);
       }
+      // 【補足】バッチごとにイベントループへ制御を返す（setImmediate）。大量のファイルがあっても
+      // UI 描画やキャンセル処理が止まらないようにするため。
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     if (skippedUnresumable > 0) {
@@ -744,6 +850,8 @@ export async function listTranscriptSessions(
               options,
               repository,
             ).catch((err) => {
+              // 【補足】再開目的で予算超過・キャンセルなどが起きた場合は、そのファイルだけ
+              // 飛ばすのではなく一覧取得全体を中断する。
               if (options.forResume && isResumeReadError(err)) throw err;
               runLogger.warn(
                 'transcript.session.load_failed',
@@ -788,17 +896,24 @@ export async function listTranscriptSessions(
   return sessions;
 }
 
+// 【補足】ユーザー入力のセッション ID をそのままファイル名に使うため、パストラバーサル
+// （../ で別ディレクトリに出る攻撃・事故）を防ぐ検証。英数字始まりで英数字・. _ - のみ、かつ '..' を含まないこと。
 export function isSafeSessionFileStem(sessionId: string): boolean {
   return (
     /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sessionId) && !sessionId.includes('..')
   );
 }
 
+// 【補足】'3' のような正の整数表記かを判定（'03' や '3a' は false）。--resume 3 を番号指定とみなすため。
 function isNumericSessionIndex(value: string): boolean {
   const index = Number.parseInt(value, 10);
   return !Number.isNaN(index) && String(index) === value && index > 0;
 }
 
+// 【補足】セッション ID から直接ファイルを開いて再開用データを作る。ファイルが無ければ null。
+// resumeAttempt が渡されなかった場合はここで新たに読み取り試行を開始し、失敗時や null を返すときは
+// 自分で finish()（同時実行枠の解放）する。成功時は結果に attempt を載せて返し、呼び出し側が
+// 再開処理の完了後に finish する責任を持つ。
 export async function resolveTranscriptSessionById(
   projectRoot: string,
   sessionId: string,
@@ -851,6 +966,8 @@ export async function resolveTranscriptSessionById(
   }
 }
 
+// 【補足】--resume <引数> の解決。数値以外なら UUID 等の ID として直接探し、
+// 数値なら一覧の番号（1 = 最新）として選ぶ。どちらでも見つからなければ使い方案内付きの例外。
 export async function resolveTranscriptSession(
   projectRoot: string,
   resumeArg: string,
@@ -901,6 +1018,8 @@ export async function resolveTranscriptSession(
     );
   }
 
+  // 【補足】配列の length を 0 にすると要素がすべて捨てられる。全文読み込みの前に
+  // 一覧のメモリを解放しておくための処理。
   sessions.length = 0;
   return await buildSessionResult(selected, attempt);
   } catch (error) {
@@ -909,6 +1028,7 @@ export async function resolveTranscriptSession(
   }
 }
 
+// 【補足】--continue 用。現在のプロジェクトで最も新しく更新されたセッションを再開対象にする。
 export async function resolveLatestTranscriptSession(
   projectRoot: string,
   currentSessionId?: string,

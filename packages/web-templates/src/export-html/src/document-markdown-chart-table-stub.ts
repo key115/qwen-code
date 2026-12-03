@@ -26,6 +26,27 @@
  * Nothing calls this at runtime. If exported transcripts should render chart
  * tables, give the document entry a real registry deliberately and re-measure
  * the budget, because that puts the AG Grid graph back.
+ *
+ * 日本語
+ * `/export html` 用ドキュメントバンドルで `@datafe-open/markdown-chart-table` をビルド時に
+ * 差し替えるスタブ。
+ *
+ * `@datafe-open/markdown-chart-react@0.4.1` は `createTableRenderer` と
+ * `createTableDataViewProvider` を静的 import しており、`MarkdownChart` が自動レジストリを
+ * 作るときにだけ呼ぶ。ドキュメントモードではこのコンポーネントは描画されない。`Markdown.tsx` が
+ * 対話シェル以外ではチャート連携を無効にするため、エクスポート内の ```markdown-chart フェンスは
+ * ただのコードブロックのままで、チャートレジストリも作られない。それでも import は静的で、
+ * エクスポート用ビルドは esbuild の `format: 'iife'`・出力 1 ファイルなのでコード分割できない。
+ * このスタブが無いと AG Grid Community 一式（0.4.1 時点で圧縮前 2.4 MB）が、エクスポートを
+ * 読む全員がダウンロードするレンダラー資産に平坦に埋め込まれてしまう。
+ *
+ * `packages/web-templates/src/export-html/build.mjs` がパッケージをこのモジュールに解決させ、
+ * esbuild の metafile から本物のパッケージや ag-grid-community/ag-stack がバンドルに
+ * 入っていないことを検証する。
+ *
+ * 実行時にこれを呼ぶものは無い。エクスポートでチャートの表を描画したくなったら、
+ * ドキュメント用エントリに本物のレジストリを意図的に与え、サイズ予算を測り直すこと
+ * （AG Grid 一式が戻ってくるため）。
  */
 function unavailable(): never {
   throw new Error(

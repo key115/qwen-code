@@ -45,6 +45,39 @@
  * them to inline SVG at export time in the CLI (option 2 in #11091), not to
  * make this stub work, which would put those megabytes back into every reader's
  * first open.
+ *
+ * 日本語
+ * `/export html` 用ドキュメントバンドルで `mermaid`（図を描くライブラリ）をビルド時に差し替えるスタブ。
+ *
+ * 同じ階層の Shiki / ECharts のスタブと違い、これは死んだコードの除去ではなく「製品上の判断」を
+ * 記録したものである。#11091 以前はエクスポートしたトランスクリプトで Mermaid 図が*描画されていた*が、
+ * 今は描画しない。`packages/web-shell/client/components/messages/Markdown.tsx` の `CodeBlock` は
+ * ドキュメントモード以外でだけ `MermaidBlock` の分岐に入るので、エクスポート内の ```mermaid
+ * フェンスはソースをそのまま入れた `<pre>` として表示される。これはシンタックスハイライトに対して
+ * 同モードが既に行っている劣化と同じで、ソースは読めて、選択も検索もできる。
+ *
+ * 図がその配信コストに見合わなかった理由: #9812 以降、レンダラーはエクスポートの隣に既にある
+ * ファイルではなく、エクスポートを初めて開いたときにダウンロードされるものになり、しかも失敗時は
+ * 安全側に閉じる（fail closed）必要がある経路にある。Mermaid とグラフ関連の依存は圧縮前で約 6 MB と
+ * 最大の入力で、図を含むかどうかに関係なく全エクスポートの全読者がその分を負担していた。
+ * `Markdown.tsx` は `import()` で遅延読み込みし、対話アプリでは Vite が正しく分割するが、
+ * エクスポート用ビルドは esbuild の `format: 'iife'`・出力 1 ファイルで IIFE はコード分割できないため、
+ * 遅延 import がそのまま埋め戻されていた。そもそも分割はこの用途に合わない。ドキュメントは
+ * `default-src 'none'` の下で SRI（Subresource Integrity: ハッシュでの改ざん検知）で固定した
+ * 外部アセットをちょうど 1 つだけ読み込む設計で、チャンクを増やすとそれぞれにバージョン固定 URL、
+ * ハッシュ、追加の往復通信が必要になる。
+ *
+ * `packages/web-templates/src/export-html/build.mjs` が `mermaid` をこのモジュールに解決させ、
+ * esbuild の metafile から mermaid の入力がバンドルに入っていないことを検証する。
+ *
+ * 数式は*意図的に*同じ方法でスタブ化していない。`rehype-katex` は Mermaid の約 1/10 の大きさで
+ * 予算の問題にならないうえ、劣化の仕方も違う。フェンスなら元々ブロックだったものがコードブロックに
+ * なるだけだが、インラインの `$…$` は文章の途中に生の区切り記号が残ってしまう。
+ * チャートブロックは document-echarts-stub.ts で既に対処済み。
+ *
+ * 実行時にこれを呼ぶものは無い（ドキュメントモードは到達前に return する）。再び図を描画したいなら、
+ * このスタブを動かすのではなく、CLI でエクスポート時にインライン SVG へ事前描画すること
+ * （#11091 の案 2）。スタブを動かすと全読者の初回表示に数 MB が戻ってしまう。
  */
 export function initialize(): never {
   throw new Error(

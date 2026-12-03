@@ -30,6 +30,29 @@
  * the fix is to give the renderer a real runtime deliberately (see #11091) rather
  * than to make this stub work — and to re-measure the budget, because doing so puts
  * those megabytes back.
+ *
+ * 日本語
+ * `/export html`（会話ログを単一 HTML として書き出すコマンド）用ドキュメントバンドルで、
+ * `echarts` をビルド時に差し替えるためのスタブ（stub: 中身のない代用品）。
+ *
+ * `@datafe-open/markdown-chart-echarts` の `createEChartsRenderer` は末尾で
+ * `options.loadECharts ?? (async () => await import('echarts'))` としており、
+ * チャート実行環境（echarts）はこの既定値経由でしか読み込まれない。Web Shell はここに到達しない。
+ * `MarkdownChartRenderer.tsx` は常に `loadECharts` を渡すからだ。`adaptLegacyRuntimeLoader` は
+ * `loadEcharts` prop が無ければ `'Chart runtime is unavailable.'` を投げる関数を返し、
+ * `packages/web-shell/client/` のどの呼び出し箇所もその prop を渡していない。
+ * つまり `??` の既定値はこのリポジトリでは死んだコードだが、バンドラーはそれを証明できない。
+ * さらにエクスポート用ビルドは esbuild の `format: 'iife'`・出力 1 ファイルなのでコード分割
+ * （code-split）ができず、動的 import がレンダラーにそのまま平坦に埋め込まれてしまう。
+ * その結果、必ず例外になるだけのコードパスのために、圧縮前で `echarts` 3,841,596 バイトと
+ * `zrender` 624,992 バイトを抱えていた。
+ *
+ * `packages/web-templates/src/export-html/build.mjs` が `echarts` をこのモジュールに解決させ、
+ * esbuild の metafile（入力ファイル一覧）から echarts / zrender がバンドルに入っていないことを検証する。
+ *
+ * 実行時にこれを呼ぶものは無い。将来エクスポートでチャートを描画したくなったら、
+ * このスタブを動くようにするのではなく、レンダラーに本物の実行環境を意図的に渡すこと（#11091 参照）。
+ * その際はサイズ予算も測り直すこと（数 MB が戻ってくるため）。
  */
 export function init(): never {
   throw new Error(
